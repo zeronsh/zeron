@@ -3805,6 +3805,10 @@
         "windows": {
           "title": "Open windows of its own"
         },
+        "fonts": {
+          "title": "Add fonts of its own",
+          "detail": "Text in a font it adds, Zeron's included, may draw in its version of that font"
+        },
         "scene3d": {
           "title": "Draw 3D scenes"
         },
