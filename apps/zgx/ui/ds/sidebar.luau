@@ -849,12 +849,23 @@ return ui.component(function(props: Props): Node
 	local function hinting(): boolean
 		return props.jump_hints ~= nil and props.jump_hints() and not railed()
 	end
+	local alike_titles = ui.computed(function(): { [string]: number }
+		local count: { [string]: number } = {}
+		for _, s in index:get().by_id do
+			local t = string.lower(s.title)
+			count[t] = (count[t] or 0) + 1
+		end
+		return count
+	end)
+	local function alike(s: Session): boolean
+		return (alike_titles:get()[string.lower(s.title)] or 0) > 1
+	end
 	local function detail(s: Session, by: Organize): string
 		local p = project_of(s.id)
-		return SessionRow.detail(if p then p.name else nil, s.device, s.branch, by, details.location:get(), details.branch:get())
+		return SessionRow.detail(if p then p.name else nil, s.device, s.branch, by, details.location:get() or alike(s), details.branch:get())
 	end
 	local function session_h(s: Session, by: Organize): number
-		if compact:get() or detail(s, by) == "" then
+		if (compact:get() and not alike(s)) or detail(s, by) == "" then
 			return SLOT
 		end
 		return TALL
@@ -1186,7 +1197,7 @@ return ui.component(function(props: Props): Node
 		end
 		local cur = now_of(s)
 		local function second_line(): boolean
-			return not compact:get() and detail(cur(), by_here:get()) ~= ""
+			return (not compact:get() or alike(cur())) and detail(cur(), by_here:get()) ~= ""
 		end
 		local second = SessionRow.second_line(function(): string
 			return detail(cur(), by_here:get())
