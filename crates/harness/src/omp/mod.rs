@@ -774,6 +774,7 @@ impl Runner {
                         "Oh My Pi prompt: {}",
                         frame["error"].as_str().unwrap_or("command failed")
                     ));
+                    self.deliveries.retain(|d| *d != id);
                     if self.unacked.contains(&id) {
                         return self.completed(&id).await;
                     }
