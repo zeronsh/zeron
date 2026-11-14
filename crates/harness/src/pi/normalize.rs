@@ -28,6 +28,9 @@ impl Normalizer {
             window: None,
         }
     }
+    fn omp(&self) -> bool {
+        self.label != "Pi"
+    }
     pub fn reset(&mut self) {
         self.error = None;
         self.aborted = false;
@@ -121,7 +124,7 @@ impl Normalizer {
                     let args = frame["args"].clone();
                     events.push(AgentEvent::ToolCall {
                         id: id.clone(),
-                        call: tool(name, &args),
+                        call: tool(name, &args, self.omp()),
                     });
                     self.tools.insert(id, (name.into(), args));
                 }
@@ -137,15 +140,16 @@ impl Normalizer {
                         .collect::<Vec<_>>()
                         .join("\n")
                 });
+                let omp = self.omp();
                 let diff = info.as_ref().and_then(|(name, args)| {
                     if frame["isError"] == true {
                         return None;
                     }
                     match name.as_str() {
-                        "edit" if edit_text(args, "new").is_some() => Some(ToolDiff {
+                        "edit" if !omp || edit_text(args, "new", omp).is_some() => Some(ToolDiff {
                             path: string(args, "path").into(),
-                            old_text: Some(cap(edit_text(args, "old").unwrap_or(""), 65536)),
-                            new_text: cap(edit_text(args, "new").unwrap_or(""), 65536),
+                            old_text: Some(cap(edit_text(args, "old", omp).unwrap_or(""), 65536)),
+                            new_text: cap(edit_text(args, "new", omp).unwrap_or(""), 65536),
                         }),
                         "write" => Some(ToolDiff {
                             path: string(args, "path").into(),
@@ -165,7 +169,7 @@ impl Normalizer {
                     exit_code: None,
                 });
             }
-            "compaction_end" | "auto_compaction_end" => {
+            "compaction_end" => {
                 if let Some(tokens) = frame["result"]["estimatedTokensAfter"].as_u64() {
                     events.push(AgentEvent::ContextUsage {
                         tokens: Some(tokens),
@@ -196,15 +200,17 @@ fn cap(text: &str, limit: usize) -> String {
     }
     format!("{}\n… [truncated]", &text[..at])
 }
-fn edit_text<'a>(args: &'a Value, side: &str) -> Option<&'a str> {
-    let (pi, omp) = if side == "old" {
+fn edit_text<'a>(args: &'a Value, side: &str, omp: bool) -> Option<&'a str> {
+    let (pi, omp_key) = if side == "old" {
         ("oldText", "old_string")
     } else {
         ("newText", "new_string")
     };
-    args[pi].as_str().or_else(|| args[omp].as_str())
+    args[pi]
+        .as_str()
+        .or_else(|| args[omp_key].as_str().filter(|_| omp))
 }
-fn tool(name: &str, args: &Value) -> ToolCall {
+fn tool(name: &str, args: &Value, omp: bool) -> ToolCall {
     match name {
         "bash" => ToolCall::Exec {
             command: string(args, "command").into(),
@@ -218,14 +224,17 @@ fn tool(name: &str, args: &Value) -> ToolCall {
         },
         "edit" => ToolCall::EditFile {
             path: string(args, "path").into(),
-            old_string: edit_text(args, "old").map(str::to_owned),
-            new_string: edit_text(args, "new").map(str::to_owned),
+            old_string: edit_text(args, "old", omp).map(str::to_owned),
+            new_string: edit_text(args, "new", omp).map(str::to_owned),
         },
         "grep" => ToolCall::Search {
             pattern: string(args, "pattern").into(),
             path: args["path"].as_str().map(str::to_owned),
         },
-        "find" | "glob" => ToolCall::Glob {
+        "find" => ToolCall::Glob {
+            pattern: string(args, "pattern").into(),
+        },
+        "glob" if omp => ToolCall::Glob {
             pattern: string(args, "pattern").into(),
         },
         name if name.starts_with("zeron_") => ToolCall::Mcp {
@@ -294,5 +303,26 @@ mod tests {
         let error = n.map(&json!({"type":"message_end","message":{"role":"assistant","stopReason":"error","content":[]}}));
         assert!(error.is_empty());
         assert_eq!(n.error.as_deref(), Some("Oh My Pi provider failed"));
+    }
+    #[test]
+    fn omp_shapes_do_not_change_what_pi_frames_map_to() {
+        let mut n = Normalizer::default();
+        n.map(&json!({"type":"tool_execution_start","toolCallId":"e","toolName":"edit","args":{"path":"a","old_string":"old","new_string":"new"}}));
+        let events = n.map(&json!({"type":"tool_execution_end","toolCallId":"e","isError":false,"result":{"content":[]}}));
+        assert!(
+            matches!(&events[0],AgentEvent::ToolResult{diff:Some(diff),..} if diff.old_text.as_deref()==Some("") && diff.new_text.is_empty())
+        );
+        let glob = n.map(&json!({"type":"tool_execution_start","toolCallId":"g","toolName":"glob","args":{"pattern":"*.rs"}}));
+        assert!(matches!(
+            &glob[0],
+            AgentEvent::ToolCall {
+                call: ToolCall::Unknown { .. },
+                ..
+            }
+        ));
+        assert!(
+            n.map(&json!({"type":"auto_compaction_end","result":{"estimatedTokensAfter":9}}))
+                .is_empty()
+        );
     }
 }
