@@ -92,6 +92,7 @@ pub enum HarnessId {
     Opencode,
     Antigravity,
     Muse,
+    Omp,
     Mock,
     Registry(RegistryAgent),
     Unrecognized(UnrecognizedHarness),
@@ -121,6 +122,7 @@ impl<'de> Deserialize<'de> for HarnessId {
                     "opencode",
                     "antigravity",
                     "muse",
+                    "omp",
                     "mock",
                     "acp.<registry id>",
                 ],
@@ -130,7 +132,7 @@ impl<'de> Deserialize<'de> for HarnessId {
 }
 
 impl HarnessId {
-    pub const ALL: [HarnessId; 12] = [
+    pub const ALL: [HarnessId; 13] = [
         HarnessId::ClaudeCode,
         HarnessId::Codex,
         HarnessId::Cursor,
@@ -142,6 +144,7 @@ impl HarnessId {
         HarnessId::Opencode,
         HarnessId::Antigravity,
         HarnessId::Muse,
+        HarnessId::Omp,
         HarnessId::Mock,
     ];
 
@@ -158,6 +161,7 @@ impl HarnessId {
             HarnessId::Opencode => "opencode",
             HarnessId::Antigravity => "antigravity",
             HarnessId::Muse => "muse",
+            HarnessId::Omp => "omp",
             HarnessId::Mock => "mock",
             HarnessId::Registry(agent) => agent.slug(),
             HarnessId::Unrecognized(unknown) => unknown.slug(),
