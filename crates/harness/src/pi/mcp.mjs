@@ -198,6 +198,7 @@ export function createExtension(config) {
       pi.registerTool({
         name: fullName, label: `${config.name === "zeron" ? "Zeron" : config.name}: ${tool.name}`,
         description: tool.description, parameters: tool.inputSchema,
+        loadMode: "essential",
         async execute(_id, args, signal) {
           if (!activeCatalog.has(fullName)) {
             throw new Error(`Zeron tool "${tool.name}" is no longer available`);
