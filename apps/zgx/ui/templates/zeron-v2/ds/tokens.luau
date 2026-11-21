@@ -14,10 +14,28 @@ function M.setup()
 	end)
 	ui.theme.tokens {
 		zeron = {
+			-- The corner of what stands as a panel: a dialog, a card, a tray, a
+			-- message's bubble.
+			radius = { panel = 16 },
+			-- What a step shows in a flow's dots (ds/steps): one, and the long one.
+			steps = { dot = 6, long = 20 },
+			-- The traffic lights a preview's title bar draws.
+			lights = { red = "{palette.red.400}", amber = "{palette.amber.400}", green = "{palette.green.400}" },
+			-- Half-steps of the spacing scale (space.1 to 8: 4, 8, 12, 16, 24,
+			-- 32, 48, 64), for controls: a thumb's inset in its track, a chip's
+			-- padding and gap, a small button's padding.
 			space = { hair = 2, tight = 6, snug = 10 },
 			list = { gap = 2 },
+			-- A sidebar row's height.
+			sidebar = { row = 30 },
+			-- A session's lanes card: a card as the settings' are, in its own
+			-- names.
+			lanes = { edge = "{zeron.settings.edge}", card = "{zeron.settings.card}", rule = "{zeron.settings.rule}" },
+			-- An icon button (ds/icon_button): a glyph alone on a square. Three
+			-- sizes: a row's corner or a bar's tight controls, a title bar's, a
+			-- toolbar's; the glyph at each; and its corner, a button's 8.
 			icon_button = {
-				sm = 22,
+				sm = 24,
 				md = 24,
 				lg = 28,
 				glyph = { sm = 14, md = 16, lg = 16 },
@@ -46,10 +64,17 @@ function M.setup()
 				heading = 24,
 				glyph = { box = 18, size = 16 },
 				width = 232,
+				panel_width = 300,
+				-- The `@` launcher (ds/mention_launcher): its width, the least it
+				-- narrows to in a small window, a scope tab's height, and on each
+				-- row the time's column and the ↵ key's width (a key cap's: the
+				-- lit row's text fades out under it).
 				launcher = { width = 440, min_width = 320, tab = 24, time = 40, key = 18 },
 				blur = 30,
 			},
 			island = {
+				-- Its hairline's width.
+				edge = 1,
 				radius = 12,
 				inset = 6,
 				pad = 4,
@@ -86,16 +111,10 @@ function M.setup()
 					edge = "{border}",
 					scrim = "#00000073",
 					scrim_ink = "#ffffff",
+					scrim_faint = "alpha({zeron.composer.chip.scrim_ink}, 0.3)",
 				},
 				tray = {
-					tint = "{zeron.menu.tint}",
-					solid = "{zeron.menu.solid}",
-					edge = "{border}",
-					blur = "{zeron.menu.blur}",
-					radius = 16,
-					step = 16,
-					tuck = 10,
-					header = 32,
+					radius = "{zeron.radius.panel}",
 					row = 32,
 					body = 216,
 				},
@@ -104,8 +123,17 @@ function M.setup()
 					tab = 30,
 					thumb = "{zeron.menu.selected}",
 				},
-				option = { h = 36, key = 20, ring = "{accent}" },
-				token = { trigger = "{text.tertiary}", file = "{text.primary}", action = "{accent}", weight = 500 },
+				-- A question's option (ds/composer_ask): its row, its corner, the
+				-- number cap at its start; chosen, a ring (never a fill).
+				-- (Its corner and its number cap's are made below, concentric
+				-- with the pill's.)
+				option = { key = 20, ring = "{accent}" },
+				-- Something mentioned in the draft, in type alone (zgx's text
+				-- has no inline chips): its trigger greyed as a markdown marker
+				-- is, a file's name in the text's own ink and a command's or a
+				-- skill's in the accent, both a weight up. And the track that
+				-- unrolls from the microphone while dictating.
+				token = { trigger = "{text.tertiary}", file = "{text.primary}", action = "{accent}" },
 				voice = { h = 28, ink = "{accent}", bg = "{zeron.secondary.bg}" },
 			},
 			glyph = { stroke = 1.1667 },
@@ -123,7 +151,33 @@ function M.setup()
 				status = 26,
 			},
 			match = { ink = "{text.primary}", wash = "alpha({accent}, 0.2)" },
-			palette = { tint = "{surface.overlay}", solid = "{zeron.menu.solid}" },
+			-- The command palette's card: in the window over its dimmed page
+			-- (not over the platform's material, as a menu is), so a denser
+			-- glass than a menu's tint over its own blur.
+			-- Its width, and its rows: a command's, a session's (two lines), a
+			-- section's title, the first one's (nothing above it).
+			palette = {
+				tint = "{surface.overlay}",
+				solid = "{zeron.menu.solid}",
+				width = 640,
+				row = 36,
+				session = 52,
+				head = 32,
+				head_first = 26,
+			},
+			-- A transcript, set for reading at length. Prose a step up from
+			-- Zeron's 14 on 22: 15 on 24 (a 1.6 leading) reads easier over a
+			-- long reply on glass. Headings in three real steps, tight above
+			-- what they head; tables a touch smaller than prose; code in Geist
+			-- Mono at 13 on 20, which sits at the prose's x-height, and inline
+			-- a half point larger, so a `name` in a sentence doesn't shrink.
+			-- `measure`: the column, never wider, about 85 characters of prose.
+			-- An agent's visual (ds/visual): its six type sizes on the
+			-- transcript's scale (`body` the prose's, `xl` and `xxl` its
+			-- headings'); and the chart colours after the accent, six fixed
+			-- hues of which the five farthest from the accent show
+			-- (ds/visual_ink), at a middle step here and at each theme's own
+			-- in the themes (brighter on dark, deeper on light).
 			visual = {
 				text = {
 					xs = { size = 12, line = 16 },
@@ -157,7 +211,7 @@ function M.setup()
 					edge = "{border.subtle}",
 				},
 				measure = 660,
-				bubble = { bg = "{zeron.secondary.bg}", radius = 16 },
+				bubble = { bg = "{zeron.secondary.bg}", radius = "{zeron.radius.panel}" },
 				thumb = { w = 120, h = 84, radius = 10 },
 				picture = {
 					w = 660,
@@ -189,6 +243,15 @@ function M.setup()
 				renamed = "{accent}",
 				deleted = "{danger}",
 				conflict = "{danger}",
+				-- The git pages' and plugins' own: a form's measure, its two
+				-- branch pickers, the file list beside a diff (Changes', a pull
+				-- request's in its narrower panel), the rule over a docked commit.
+				measure = "{zeron.settings.measure}",
+				branch = 240,
+				base = 200,
+				list = 360,
+				list_narrow = 300,
+				rule = "{zeron.settings.rule}",
 			},
 			drop = { scrim = "#00000066" },
 			files = {
@@ -252,10 +315,10 @@ function M.setup()
 			tone = {
 				neutral = { ink = "{text.secondary}", wash = "{zeron.secondary.bg}", edge = "{border}" },
 				accent = { ink = "{accent}", wash = "alpha({accent}, 0.14)", edge = "alpha({accent}, 0.3)" },
-				info = { ink = "{info}", wash = "alpha({info}, 0.12)", edge = "alpha({info}, 0.28)" },
-				success = { ink = "{success}", wash = "alpha({success}, 0.12)", edge = "alpha({success}, 0.28)" },
-				warning = { ink = "{warning}", wash = "alpha({warning}, 0.12)", edge = "alpha({warning}, 0.28)" },
-				danger = { ink = "{danger}", wash = "alpha({danger}, 0.12)", edge = "alpha({danger}, 0.28)" },
+				info = { ink = "{info}", wash = "alpha({info}, 0.12)", edge = "alpha({info}, 0.28)", solid = "{palette.blue.600}" },
+				success = { ink = "{success}", wash = "alpha({success}, 0.12)", edge = "alpha({success}, 0.28)", solid = "{palette.emerald.600}" },
+				warning = { ink = "{warning}", wash = "alpha({warning}, 0.12)", edge = "alpha({warning}, 0.28)", solid = "{palette.amber.600}" },
+				danger = { ink = "{danger}", wash = "alpha({danger}, 0.12)", edge = "alpha({danger}, 0.28)", solid = "{palette.red.600}" },
 			},
 			badge = { wash = 0.12, ink = 0.9, lit = { wash = 0.22, ink = 1 } },
 			review = { approved = "{success}", changes = "{danger}", commented = "{text.secondary}", pending = "{warning}" },
@@ -271,18 +334,21 @@ function M.setup()
 				solid = "{zeron.menu.solid}",
 				shadow = "{shadow.lg}",
 				stage = "0 0 0 0 #00000000",
-				radius = 16,
+				radius = "{zeron.radius.panel}",
+				-- (The dim is zgx's own `backdrop`, set by each theme.)
 				scrim = "{backdrop}",
 				sm = 380,
 				md = 460,
 				lg = 560,
 				sheet = 400,
+				sheet_h = 360,
+				sheet_edge = 8,
 			},
 			toast = { width = 340 },
 			lightbox = { inset = 40, foot = 72, island_inset = 16, blur = 24, scrim = "{backdrop}", shadow = "{zeron.dialog.stage}" },
 			settings = {
 				measure = 640,
-				row = 52,
+				row = 42,
 				control = 240,
 				card = "{surface.base}",
 				edge = "{border.subtle}",
@@ -298,26 +364,41 @@ function M.setup()
 				veil = "alpha({zeron.window}, 0.56)",
 				shadow = "{zeron.card.shadow}",
 			},
+			-- A member card: a printed card, the same in either theme. Paper,
+			-- its inks (strong and muted), rules; its type (sans for the name, mono for the rest) and its
+			-- shadow.
 			card = {
 				paper = "#f1efe8",
 				ink = "#161616",
 				muted = "#55534e",
-				faint = "#9a978e",
-				violet = "#5a46c8",
 				rule = "#16161633",
 				light = "#ffffff",
 				pill = "#16161680",
 				edge = "#0000001f",
 				caption = "{text.tertiary}",
 				mono = "{font.mono}",
-				size = { name = 34, tagline = 12, number = 12, mark = 16, tag = 11, caption = 11, badge = 10 },
+				size = { name = 34, tagline = "{font.size.sm}", number = "{font.size.sm}", mark = 16, tag = "{font.size.xs}", caption = "{font.size.xs}", badge = 10 },
+				line = { badge = 12 },
 				shadow = "0 24 48 0 #0000004d",
-				radius = 16,
+				-- Its corners: a printed card's, apart from the interface's
+				-- radius scale.
+				radius = "{zeron.radius.panel}",
+				-- A card shown as a gift: how much its own sky, blurred large
+				-- behind it, lights the window.
 				glow = 0.5,
 			},
-			mark = { bg = "#ffffff", border = "#ffffffcc" },
+			-- A harness mark's tile (light in both themes: the marks are drawn
+			-- for white).
+			mark = { bg = "#ffffff", border = "#ffffffcc", ink = "#000000" },
+			-- What stands on the intro's scene (night, then sunrise), the same
+			-- in either theme, since it stands on art, not on a window: the
+			-- words, light; and the way in, setup's forward pill
+			-- (ds.Onboarding.WayIn), solid white with dark words, a touch
+			-- greyer as it's touched. (`blur` is the glass it once was, still
+			-- warmed by the intro.)
 			scene = {
 				words = "#ffffff",
+				word_size = 80,
 				pill = {
 					tint = "#ffffff",
 					hover = "#ededed",

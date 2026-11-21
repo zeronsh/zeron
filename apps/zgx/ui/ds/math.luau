@@ -1,5 +1,8 @@
 local M = {}
 
+-- A display formula's clear space (markdown/math.rs's DISPLAY_PAD_Y).
+local DISPLAY_PAD = 6
+
 M.render = ui.persist("math_render", true)
 M.face = ui.persist("math_face", "fira")
 M.size = ui.persist("math_size", 100)
@@ -74,7 +77,7 @@ function M.Math(props: Props): Node?
 		local now = M.lay_out(tex, display)
 		return if now and now.error == nil then now else first
 	end)
-	local text = props.size or (ui.theme.get("zeron.prose.size") :: number?) or 15
+	local text = props.size or (ui.theme.get("zeron.prose.size") :: number)
 	local function scale(): number
 		return text * M.size:get() / 100
 	end
@@ -137,7 +140,13 @@ function M.Display(tex: string, fallback: () -> Node): Node
 			w_full = true,
 			min_w = 0,
 			overflow = "hidden",
-			py = ui.raw(6, "a display formula's clear space, as markdown/math.rs's DISPLAY_PAD_Y"),
+			-- Room above and below, as the shipping app keeps (6 at the text's
+			-- size), with the blocks' gap around it.
+			py = ui.raw(DISPLAY_PAD, "a display formula's clear space"),
+			-- Its source, unseen, under the formula and as large: selecting
+			-- across it washes the formula's box behind its ink, as a picture
+			-- selects, and copying gives `$$tex$$`. (First, so it paints
+			-- under the formula.)
 			ui.text {
 				source,
 				literal = true,
@@ -146,13 +155,14 @@ function M.Display(tex: string, fallback: () -> Node): Node
 				text_size = size,
 				absolute = true,
 				left = 0,
-				top = ui.raw(6, "the formula's top, past the clear space above it"),
+				top = DISPLAY_PAD,
 				w = w,
 				h = h,
 				line_height = h,
 				wrap = false,
 				overflow = "hidden",
-				color = ui.raw("#00000000", "unseen: only selection and copy read it"),
+				-- (Unseen: only selection and copy read it.)
+				color = "transparent",
 			},
 			formula,
 		}

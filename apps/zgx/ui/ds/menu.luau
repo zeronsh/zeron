@@ -2,6 +2,9 @@ local Icon = require("@self/icon")
 local FadeText = require("@self/fade_text")
 local Kbd = require("@self/kbd")
 local glass = require("@self/glass")
+local control = require("@self/control")
+local Text = require("@self/text")
+local SectionTitle = require("@self/section_title")
 
 local M = {}
 
@@ -13,6 +16,8 @@ export type RowProps = {
 	description: (string | Message)?,
 	shortcut: string?,
 	checked: (State<boolean> | () -> boolean)?,
+	-- With `checked`: one choice of a group (a sort), not a toggle.
+	radio: boolean?,
 	submenu: boolean?,
 	danger: boolean?,
 	disabled: boolean?,
@@ -29,6 +34,7 @@ local OWN = {
 	description = true,
 	shortcut = true,
 	checked = true,
+	radio = true,
 	submenu = true,
 	danger = true,
 	disabled = true,
@@ -36,7 +42,9 @@ local OWN = {
 	trail = true,
 }
 
-function M.glyph(name: Icon.Name | () -> Icon.Name, ink: string?): Node
+-- The box a row's glyph sits in (a tile's size): every name starts at the
+-- same place, with a glyph or without.
+function M.glyph(name: Icon.Name | () -> Icon.Name, ink: (string | () -> any)?): Node
 	return ui.div {
 		w = "$zeron.menu.glyph.box",
 		h = "$zeron.menu.glyph.box",
@@ -44,7 +52,7 @@ function M.glyph(name: Icon.Name | () -> Icon.Name, ink: string?): Node
 		items = "center",
 		justify = "center",
 		color = ink or "$text.secondary",
-		Icon { name = name, size = (ui.theme.get("zeron.menu.glyph.size") :: number?) or 16 },
+		Icon { name = name, size = (ui.theme.get("zeron.menu.glyph.size") :: number) },
 	}
 end
 
@@ -60,12 +68,12 @@ function M.check(on: State<boolean> | () -> boolean): Node
 		shrink = 0,
 		items = "center",
 		color = "$text.secondary",
-		ui.show(on, Icon { name = "check", size = 14 }),
+		ui.show(on, Icon { name = "check", size = "sm" }),
 	}
 end
 
 function M.chevron(): Node
-	return ui.div { shrink = 0, color = "$text.tertiary", Icon { name = "alt-arrow-right", size = 14 } }
+	return ui.div { shrink = 0, color = "$text.tertiary", Icon { name = "alt-arrow-right", size = "sm" } }
 end
 
 function M.row_radius(): string
@@ -99,7 +107,7 @@ end
 function M.lights(props: { [any]: any }, i: number, lit: State<number>, els: { any }): { [any]: any }
 	local enabled = not props.disabled
 	props.bg = function()
-		return if lit:get() == i then "$hover" else "#00000000"
+		return if lit:get() == i then "$hover" else "transparent"
 	end
 	props.hover = {}
 	props.active = if enabled then { bg = "$pressed" } else {}
@@ -133,14 +141,17 @@ function M.Row(props: RowProps): Node
 		end
 	end
 	local enabled = not props.disabled
-	local ink = if not enabled then "$text.disabled" elseif props.danger then "$danger" else "$text.primary"
-	local glyph_ink = if not enabled then "$text.disabled" elseif props.danger then "$danger" else nil
+	local ink: any = if props.danger then "$danger" else "$text.primary"
+	local glyph_ink: any = if props.danger then "$danger" else nil
 	local tall = props.description ~= nil
 	M.look(p, tall)
 	if not enabled then
 		p.cursor = "default"
 		p.hover = {}
 		p.active = {}
+		-- The row dims (ds/control), its inks kept.
+		glyph_ink = glyph_ink or "$text.secondary"
+		p.opacity = "$zeron.disabled"
 	end
 	local hover: Styles? = p.hover
 	if props.danger and enabled and hover and hover.bg == "$hover" then
@@ -158,14 +169,16 @@ function M.Row(props: RowProps): Node
 			if type(rest) == "function" then
 				return rest()
 			end
-			return rest or "#00000000"
+			return rest or "transparent"
 		end
 		p.hover = {}
 	end
 	p.label = p.label or (if type(props.label) == "string" or typeof(props.label) == "MessageUd" then props.label else nil)
 	if props.checked then
-		p.role = p.role or "checkbox"
+		p.role = p.role or (if props.radio then "menuitemradio" else "menuitemcheckbox")
 		p.checked = props.checked
+	else
+		p.role = p.role or "menuitem"
 	end
 	p.disabled = props.disabled
 
@@ -182,7 +195,7 @@ function M.Row(props: RowProps): Node
 		table.insert(p, c)
 	end
 	if own == 0 and props.label then
-		local name = FadeText { props.label, text_size = "$font.size.md", color = ink, grow = 1 }
+		local name = FadeText { props.label, style = "body", color = ink, grow = 1 }
 		if props.description then
 			table.insert(
 				p,
@@ -191,12 +204,11 @@ function M.Row(props: RowProps): Node
 					min_w = 0,
 					gap = "$zeron.space.hair",
 					name,
-					ui.text {
+					Text {
 						props.description,
 						literal = true,
-						text_size = "$font.size.sm",
-						line_height = "$font.line.sm",
-						color = "$text.tertiary",
+						style = "caption",
+						tone = "tertiary",
 						wrap = true,
 					},
 				}
@@ -209,7 +221,12 @@ function M.Row(props: RowProps): Node
 		table.insert(p, t)
 	end
 	if props.shortcut then
-		table.insert(p, Kbd { keys = props.shortcut, look = "plain", size = "md", tone = if enabled then "quiet" else "disabled" })
+		table.insert(p, Kbd {
+			keys = props.shortcut,
+			look = "plain",
+			size = "md",
+			tone = "quiet",
+		})
 	end
 	if props.checked then
 		table.insert(p, M.check(props.checked))
@@ -224,24 +241,20 @@ function M.Heading(props: { [any]: any }): Node
 	local first = props.first == true
 	return ui.row {
 		w_full = true,
+		-- (A first one has no room over it: its line and this make the height
+		-- `line_height`, below, counts on.)
 		h = if first then nil else "$zeron.menu.heading",
-		pb = if first then "$space.1" else nil,
+		pb = if first then "$zeron.space.tight" else nil,
 		px = "$space.2",
 		items = if first then "end" else "center",
 		shrink = 0,
 		aria_hidden = true,
-		ui.text {
-			props[1],
-			literal = true,
-			text_size = "$font.size.xs",
-			weight = "$font.weight.medium",
-			color = "$text.tertiary",
-		},
+		SectionTitle { props[1] },
 	}
 end
 
 function M.Rule(_props: { [any]: any }?): Node
-	return ui.div { h = 1, w_full = true, shrink = 0, bg = "$border.subtle", aria_hidden = true }
+	return ui.div { h = control.HAIRLINE, w_full = true, shrink = 0, bg = "$border.subtle", aria_hidden = true }
 end
 
 function M.Group(props: { heading: (string | Message)?, [any]: any }): Node
@@ -278,14 +291,14 @@ end
 
 local function line_height(line: string, i: number, row: number): number
 	if line == "heading" then
-		local heading = (ui.theme.get("zeron.menu.heading") :: number?) or 24
-		local inset = (ui.theme.get("space.1") :: number?) or 4
+		local heading = (ui.theme.get("zeron.menu.heading") :: number)
+		local inset = (ui.theme.get("space.1") :: number)
 		return if i == 1 then heading - inset else heading
 	end
 	return row
 end
 local function list_gap(): number
-	return (ui.theme.get("zeron.list.gap") :: number?) or 2
+	return (ui.theme.get("zeron.list.gap") :: number)
 end
 
 function M.list_height(lines: { string }, rows: number, row: number): number
@@ -339,6 +352,26 @@ function M.Panel(props: ContainerProps): Node
 	p.gap = p.gap or 0
 	glass.style(p, "menu")
 	return ui.column(p)
+end
+
+-- The panel's props for zgx's own popovers (`ui.popover`, `ui.submenu`):
+-- the glass and the edge-to-edge layout, added to `props`.
+-- A menu's trigger: a press focuses it first (a menu's own press doesn't),
+-- so it's where focus comes back as the menu closes.
+function M.trigger(props: { [any]: any }): any
+	local ref: any = props.ref or ui.ref()
+	props.ref = ref
+	local given: any = props.on_press
+	props.on_press = function(...)
+		local el = ref:peek()
+		if el then
+			el:focus()
+		end
+		if given ~= nil then
+			(given :: any)(...)
+		end
+	end
+	return props
 end
 
 function M.panel(props: { [any]: any }): { [any]: any }
@@ -726,6 +759,25 @@ function M.corridor(): Corridor
 	end
 
 	return self
+end
+
+-- A row's "⋯" menu: the panel under its button, at the button's end, at the
+-- menus' width. `ui.menu(Menu.more { open = state, anchor = button, … })`.
+function M.more(props: { [any]: any }): { [any]: any }
+	props.placement = props.placement or { side = "bottom", align = "end", offset = 4 }
+	props.w = props.w or "$zeron.menu.width"
+	return M.panel(props)
+end
+
+-- Focus back on `ref`'s control once what stood in for it is gone (a rename
+-- done), so the keyboard carries on from there.
+function M.refocus(ref: any)
+	ui.after(0, function()
+		local el = ref:peek()
+		if el then
+			el:focus()
+		end
+	end)
 end
 
 return M

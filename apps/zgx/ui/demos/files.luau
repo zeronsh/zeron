@@ -365,21 +365,20 @@ return {
 					size = "sm",
 					on_click = open_from_disk,
 				},
-				ui.text {
+				ds.Text {
 					function(): string
 						return did:get()
 					end,
 					literal = true,
-					text_size = "$font.size.sm",
-					color = "$text.tertiary",
+					style = "caption",
+					tone = "tertiary",
 				},
 			},
 			ui.presence(function(): string
 				checkout_made:get()
 				local from = source:get()
-				return `{if from == "checkout" and checkout_ == nil then "waiting" else from}|{head:get()}`
-			end, function(key: string): Node
-				local which = string.match(key, "^[^|]*") or "checkout"
+				return if from == "checkout" and checkout_ == nil then "waiting" else from
+			end, function(which: string): Node
 				if which == "waiting" then
 					return ui.div { grow = 1 }
 				end
@@ -390,7 +389,7 @@ return {
 					id = "files-pane",
 					ref = pane_ref,
 					shown = tree_shown,
-					head = head:peek(),
+					head = head,
 					commands = pane_commands,
 					w = function(): Length
 						local w = pane:get()

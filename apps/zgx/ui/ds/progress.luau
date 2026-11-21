@@ -1,6 +1,7 @@
 local motion = require("@self/motion")
 local control = require("@self/control")
 local locale = require("@self/locale")
+local Text = require("@self/text")
 
 local function said(label: Label?, v: number?): string
 	local name = control.text(label) or locale.s("ds.progress.name")
@@ -102,7 +103,7 @@ M.ProgressBar = ui.component(function(props: BarProps): Node
 				else ink(props.tone),
 			w = motion.tween(ui.computed(function(): number
 				return math.clamp(get() or 0, 0, 1) * (track.width or 0)
-			end), { duration = 300, ease = "out(3)" }),
+			end), motion.step("page", "enter")),
 		}
 	end
 	return ui.div {
@@ -163,15 +164,25 @@ M.ProgressRing = ui.component(function(props: RingProps): Node
 	local size = props.size or 16
 	local get = reader(props.value)
 	local spin = props.value == nil
+	-- (Still, with motion reduced, as the bar is: a quarter of the ring,
+	-- held, says it's busy without moving.)
+	local arc = get
+	if spin and motion.reduced_now() then
+		spin = false
+		arc = function(): number?
+			return 0.25
+		end
+	end
+	-- The stroke: an eighth of the ring, never under a point and a half.
 	local stroke = math.max(1.5, size / 8)
 	local GROOVE = 0.18
 	local ring = ui.ref()
 	if not spin then
 		ui.effect(function()
-			local v = get() or 0
+			local v = arc() or 0
 			local el = ring:get()
 			if el then
-				anime.animate(el, { shaderParam4 = v, duration = 300, ease = "out(3)" })
+				anime.animate(el, motion.timed({ shaderParam4 = v }, "page", "enter") :: ElementParams)
 			end
 		end)
 	end
@@ -185,9 +196,20 @@ M.ProgressRing = ui.component(function(props: RingProps): Node
 			return said(props.label, v)
 		end,
 		bg_shader = if spin then SPIN else STILL,
-		shader_params = { ink(props.tone), { get() or 0, if spin then 1 else 0, stroke, GROOVE } },
+		shader_params = { ink(props.tone), { arc() or 0, if spin then 1 else 0, stroke, GROOVE } },
 		ref = ring,
 	}
 end)
+
+-- A line saying something is on its way: the ring (`label` its name) before
+-- the words, quiet. `progress.Line { ui.t("…"), label = "Loading" }`.
+function M.Line(props: { [number]: any, label: string }): Node
+	return ui.row {
+		gap = "$space.2",
+		items = "center",
+		M.ProgressRing { size = 14, tone = "neutral", label = props.label },
+		Text { props[1], style = "caption", tone = "tertiary" },
+	}
+end
 
 return M

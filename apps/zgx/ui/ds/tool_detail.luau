@@ -2,6 +2,7 @@ local locale = require("@self/locale")
 local Badge = require("@self/badge")
 local Icon = require("@self/icon")
 local Syntax = require("@self/syntax")
+local Text = require("@self/text")
 local control = require("@self/control")
 
 local M = {}
@@ -52,12 +53,14 @@ local BLOBS = ui.state("tool_blobs", {} :: { [string]: Blob })
 local WHOLE_OUTPUTS = ui.state("tool_whole_outputs", {} :: { [string]: Blob })
 local asked = 0
 
-M.fetch = function(blob_ref: string): any
-	return ui.call("chat.tool_blob", { ref = blob_ref })
+-- How a ref is fetched (the chat's store sets it; a test or the gallery
+-- brings its own). Nothing fetched is a failed fetch.
+M.fetch = function(_blob_ref: string): any
+	return nil
 end
 
-M.fetch_output = function(chat: string, id: string, execution_key: string?): any
-	return ui.call("chat.tool_output", { chat = chat, id = id, execution_key = execution_key })
+M.fetch_output = function(_chat: string, _id: string, _execution_key: string?): any
+	return nil
 end
 
 local function put(store: State<{ [string]: Blob }>, key: string, blob: Blob)
@@ -445,12 +448,11 @@ local function divider(): Node
 end
 
 local function mono_note(text: () -> string, color: string): Node
-	return ui.text {
+	return Text {
 		text,
+		style = "mono_small",
 		literal = true,
 		px = "$space.3",
-		font = "$font.mono",
-		text_size = "$font.size.xs",
 		line_height = ui.raw(OUT_LINE, "crisp mono leading inside tool cards"),
 		color = color,
 	}
@@ -665,9 +667,9 @@ local function affordance_button(affordance: () -> (string?, string?)): Node
 		shrink = 0,
 		items = "center",
 		rounded = "$radius.sm",
-		bg = "#00000000",
+		bg = "transparent",
 		color = "$text.secondary",
-		hover = { bg = "$hover", color = "$text.primary" },
+		hover = control.wash("$text.primary"),
 		active = { bg = "$pressed", color = "$text.primary" },
 		focus = control.ring,
 		cursor = "pointer",
@@ -678,13 +680,13 @@ local function affordance_button(affordance: () -> (string?, string?)): Node
 				request_blob(r)
 			end
 		end,
-		ui.text {
+		Text {
 			function(): string
 				local _, label = affordance()
 				return label or ""
 			end,
-			text_size = "$font.size.xs",
-			weight = "$font.weight.medium",
+			style = "label",
+			tone = "inherit",
 		},
 	}
 end
@@ -942,16 +944,15 @@ local function output_view(source: () -> Source, tool: () -> Tool, affordance: (
 							return trouble() ~= nil
 						end,
 						function(): Node
-							return ui.text {
+							return Text {
 								function(): string
 									return trouble() or ""
 								end,
+								style = "footnote",
+								tone = "tertiary",
 								class = "tool-output-trouble",
 								px = "$space.3",
 								pb = "$space.2",
-								text_size = "$font.size.xs",
-								line_height = "$font.line.xs",
-								color = "$text.tertiary",
 							}
 						end
 					),
@@ -965,43 +966,40 @@ local function more_line(n: number?): Node?
 	if not n or n <= 0 then
 		return nil
 	end
-	return ui.text {
+	return Text {
 		function(): string
 			return locale.s("ds.tool_detail.more_lines", { n = n })
 		end,
+		style = "mono_small",
+		tone = "tertiary",
 		literal = true,
 		px = "$space.3",
 		pb = "$space.2",
-		font = "$font.mono",
-		text_size = "$font.size.xs",
-		color = "$text.tertiary",
 	}
 end
 
 local function diff_line(l: Line): Node
 	local body = if type(l.text) == "string" then l.text else ""
 	if l.kind == "hunk" then
-		return ui.text {
+		return Text {
 			body,
+			style = "mono_small",
+			tone = "tertiary",
 			literal = true,
 			h = LINE,
 			px = "$space.3",
-			font = "$font.mono",
-			text_size = "$font.size.xs",
-			color = "$text.tertiary",
 		}
 	end
 	local wash = if l.kind == "+" then "$zeron.tone.success.wash" elseif l.kind == "-" then "$zeron.tone.danger.wash" else nil
 	local ink = if l.kind == "+" then "$zeron.diff.added" elseif l.kind == "-" then "$zeron.diff.removed" else "$text.tertiary"
 	local function num(n: number?): Node
-		return ui.text {
+		return Text {
 			if n then tostring(n) else "",
+			style = "mono_small",
+			tone = "tertiary",
 			w = NUM,
 			shrink = 0,
 			align = "right",
-			font = "$font.mono",
-			text_size = "$font.size.xs",
-			color = "$text.tertiary",
 			tabular = true,
 		}
 	end
@@ -1012,15 +1010,13 @@ local function diff_line(l: Line): Node
 		bg = wash,
 		num(l.old),
 		num(l.new),
-		ui.text { l.kind or " ", w = SIGN, shrink = 0, align = "center", font = "$font.mono", text_size = "$font.size.sm", color = ink },
-		ui.text {
+		Text { l.kind or " ", style = "mono", w = SIGN, shrink = 0, align = "center", color = ink },
+		Text {
 			(string.gsub(body, "\t", "    ")),
+			style = "mono",
 			literal = true,
 			shrink = 0,
 			pr = "$space.3",
-			font = "$font.mono",
-			text_size = "$font.size.sm",
-			color = "$text.primary",
 		},
 	}
 end
@@ -1103,10 +1099,10 @@ local function stats_view(stats: { Stat }, affordance: () -> (string?, string?))
 					w_full = true,
 					gap = "$space.2",
 					items = "center",
-					h = 24,
-					ui.text { if type(s.path) == "string" then s.path else "", literal = true, truncate = true, grow = 1, font = "$font.mono", text_size = "$font.size.sm", color = "$zeron.title", min_w = 0 },
-					ui.text { `+{s.added or 0}`, shrink = 0, tabular = true, font = "$font.mono", text_size = "$font.size.xs", color = "$zeron.diff.added" },
-					ui.text { `−{s.removed or 0}`, shrink = 0, tabular = true, font = "$font.mono", text_size = "$font.size.xs", color = "$zeron.diff.removed" },
+					h = control.SCALE.xs,
+					Text { if type(s.path) == "string" then s.path else "", style = "mono", literal = true, truncate = true, grow = 1, color = "$zeron.title", min_w = 0 },
+					Text { `+{s.added or 0}`, style = "mono_small", shrink = 0, tabular = true, color = "$zeron.diff.added" },
+					Text { `−{s.removed or 0}`, style = "mono_small", shrink = 0, tabular = true, color = "$zeron.diff.removed" },
 				})
 			end
 		end

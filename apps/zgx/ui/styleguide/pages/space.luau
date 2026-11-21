@@ -9,13 +9,10 @@ local control = require("@ds/control")
 local SPACE = { "space.1", "space.2", "space.3", "space.4", "space.5", "space.6", "space.7", "space.8" }
 local HALF = { "zeron.space.hair", "zeron.space.tight", "zeron.space.snug" }
 local RADIUS = { "radius.sm", "radius.md", "radius.lg", "radius.xl", "radius.full" }
--- Corners a piece keeps as its own token, off the scale: a panel's 16, the
+-- Corners off the scale: a panel's (a dialog, a card, a tray, a bubble), the
 -- composer's capsule, an attachment's thumbnail.
 local OWN = {
-	"zeron.dialog.radius",
-	"zeron.card.radius",
-	"zeron.prose.bubble.radius",
-	"zeron.composer.tray.radius",
+	"zeron.radius.panel",
 	"zeron.composer.radius",
 	"zeron.prose.thumb.radius",
 }

@@ -13,7 +13,7 @@ return {
 	demo = function()
 		return kit.page(
 			kit.block(
-				"GROWS TO A CAP",
+				"Grows to a cap",
 				ui.row {
 					gap = "$space.6",
 					items = "start",
@@ -30,7 +30,7 @@ return {
 				}
 			),
 			kit.block(
-				"A COMMIT MESSAGE",
+				"A commit message",
 				TextArea {
 					value = message,
 					label = "Message",
@@ -42,7 +42,7 @@ return {
 					hint = "⌘↵ commits.",
 				}
 			),
-			kit.block("SMALL, IN A REVIEW", TextArea { value = review, size = "sm", rows = 2, max_rows = 6, name = "Reply", w = 360 })
+			kit.block("Small, in a review", TextArea { value = review, size = "sm", rows = 2, max_rows = 6, name = "Reply", w = 360 })
 		)
 	end,
 }

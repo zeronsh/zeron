@@ -5,6 +5,7 @@ local Button = require("@self/button")
 local glass = require("@self/glass")
 local control = require("@self/control")
 local locale = require("@self/locale")
+local Text = require("@self/text")
 
 local M = {}
 
@@ -141,6 +142,9 @@ end
 local Card = ui.component(function(props: { toast: any }): Node
 	local t = props.toast
 	local over = ui.use_state(false)
+	-- The × holding keyboard focus: shown then too, not only under the
+	-- pointer (Tab would land on something drawn at 0).
+	local focused = ui.use_state(false)
 	local tone: Tone = t.tone
 	if t.duration > 0 then
 		local timer: any = nil
@@ -187,18 +191,18 @@ local Card = ui.component(function(props: { toast: any }): Node
 			over:set(inside)
 		end,
 		ui.div {
-			pt = ui.raw(1, "centres the 16 glyph on an 18 line"),
+			pt = control.GLYPH_DROP,
 			shrink = 0,
 			color = if tone == "neutral" then "$text.secondary" else `$zeron.tone.{tone}.ink`,
-			Icon { name = GLYPH[tone], size = 16 },
+			Icon { name = GLYPH[tone], size = "md" },
 		},
 		ui.column {
 			grow = 1,
 			min_w = 0,
 			gap = "$zeron.space.hair",
-			ui.text { t.title, literal = true, text_size = "$font.size.md", line_height = "$font.line.md", weight = "$font.weight.medium", color = "$text.primary", wrap = true },
+			Text { t.title, style = "body_strong", wrap = true },
 			if t.body
-				then ui.text { t.body, literal = true, text_size = "$font.size.sm", line_height = "$font.line.sm", color = "$text.secondary", wrap = true }
+				then Text { t.body, style = "caption", tone = "secondary", wrap = true }
 				else nil,
 			if t.action
 				then ui.row {
@@ -221,18 +225,27 @@ local Card = ui.component(function(props: { toast: any }): Node
 				else nil,
 		},
 		ui.div {
-			mt = ui.raw(-4, "as far from the top as from the end"),
+			-- In the corner: as far from the top as from the end, concentric.
+			mt = control.PULL.close_to_top,
 			theme = { zeron = { icon_button = { radius = control.nest("$radius.xl", 1, "$space.2") } } },
 			shrink = 0,
 			opacity = if t.duration == 0
 				then 1
-				else ui.tween(over, { duration = 120 }),
+				else ui.tween(ui.computed(function(): boolean
+					return over:get() or focused:get()
+				end), motion.step("fast")),
 			IconButton {
 				icon = "close",
 				label = locale.t("common.dismiss"),
 				size = "sm",
 				tone = "quiet",
 				tooltip = false,
+				on_focus = function()
+					focused:set(true)
+				end,
+				on_blur = function()
+					focused:set(false)
+				end,
 				on_click = function()
 					if t.key then
 						M.put_away:set_key(t.key, true)
@@ -297,9 +310,9 @@ local function Stack(up: () -> boolean): Node
 		key = function(t: any)
 			return t.id
 		end,
-		animate = motion.layout({ duration = 260, ease = "out(3)" }),
-		enter = motion.transition({ opacity = { 0, 1 }, y = { 16, 0 }, duration = 260, ease = "out(3)" }),
-		exit = motion.transition({ opacity = { 1, 0 }, scale = { 1, 0.96 }, duration = 160, ease = "in(2)" }),
+		animate = motion.layout(motion.step("slow", "enter")),
+		enter = motion.transition(motion.timed({ opacity = { 0, 1 }, y = { 16, 0 } }, "slow", "enter")),
+		exit = motion.transition(motion.timed({ opacity = { 1, 0 }, scale = { 1, 0.96 } }, "base", "exit")),
 		absolute = true,
 		right = 16,
 		bottom = foot,

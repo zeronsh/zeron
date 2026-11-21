@@ -115,7 +115,7 @@
 			"sidebar": { "tint": "#1a1a1a0d" },
 			// A panel's tab: shipping's `tab_frame` wash(0.10) chosen, `tab`'s
 			// wash(0.06) under the pointer (hsla(0, 0, 0.10, a)).
-			"tab": { "selected": "#1a1a1a1a", "hover": "#1a1a1a0f" },
+			"tab": { "selected": "{zeron.selected.flat.bg}", "hover": "#1a1a1a0f" },
 			// Code: the same hues as dark, at deep steps (700; 600 for the
 			// warm ones, which go muddy deeper), so each reads as ink on white
 			// paper and on pale glass. The structure is the text's ink, fainter.
@@ -165,7 +165,7 @@
 			// Menus and dropdowns: a faint cool grey over macOS's popover
 			// material (near-opaque white in light), so it reads as frost, not
 			// a white sheet.
-			"menu": { "tint": "#ffffff73", "solid": "#fbfbfc", "shadow": "0 18 48 0 #0000001c", "selected": "#0000000f" },
+			"menu": { "tint": "#ffffff73", "solid": "#fbfbfc", "shadow": "0 18 48 0 #0000001c", "selected": "{zeron.selected.flat.bg}" },
 			// The composer: whiter glass than the window, a cool slate
 			// hairline; opaque, white on a soft shadow.
 			// Line glyphs a touch heavier than dark's 1.17: dark lines on
@@ -213,7 +213,7 @@
 			// stays light), the picture lifted off it by a soft shadow so a
 			// white screenshot keeps its edge.
 			"lightbox": { "scrim": "#f3f3f5eb", "shadow": "0 10 40 0 #00000024" },
-			"composer": { "tint": "#ffffff59", "tray": { "tint": "{zeron.composer.tint}" }, "solid": "#ffffff", "edge": "#3b475a1f", "shadow": "0 10 28 0 #00000017" },
+			"composer": { "tint": "#ffffff59", "solid": "#ffffff", "edge": "#3b475a1f", "shadow": "0 10 28 0 #00000017" },
 			// Frosted, as Zeron's (crates/ui/src): menus, popovers, the palette and
 			// dialogs the composer's dark tint / the overlay glass (popover.rs
 			// `surface_bg`), the island its overlay glass (shell.rs, theme.rs

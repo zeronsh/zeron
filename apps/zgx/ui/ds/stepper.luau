@@ -15,7 +15,8 @@ export type Props = {
 	hint: (string | Message)?,
 	name: (string | Message)?,
 	size: control.Size?,
-	disabled: boolean?,
+	-- Out of reach (a value, a state or a function, followed by its frame).
+	disabled: Props_disabled,
 	on_change: ((v: number) -> ())?,
 	w: number?,
 }
@@ -57,17 +58,17 @@ return ui.component(function(props: Props): Node
 			py = 0,
 			shrink = 0,
 			justify = "center",
-			rounded = ui.raw(control.nest(control.RADIUS[size], (control.H[size] - box) / 2), "concentric with the field: its corner less the room round the button"),
-			bg = "#00000000",
+			rounded = control.nested(control.RADIUS[size], (control.H[size] - box) / 2),
+			bg = "transparent",
 			color = "$text.secondary",
 			cursor = "pointer",
 			focusable = false,
-			hover = { bg = "$hover", color = "$text.primary" },
+			hover = control.wash("$text.primary"),
 			active = { bg = "$pressed", color = "$text.primary" },
 			disabled = at_end,
 			dim = at_end,
-			opacity = function()
-				return if at_end() then 0.35 else 1
+			opacity = function(): any
+				return if at_end() then "$zeron.disabled" else 1
 			end,
 			on_click = function()
 				set(value:peek() + by)

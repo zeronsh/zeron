@@ -63,9 +63,12 @@ local page = {
 					820,
 					360,
 					ui.text {
-						"Your agents, anywhere.",
+						function(): string
+							return `{ui.t("intro.headline.your"):get()} {ui.t("intro.headline.agents"):get()} {ui.t("intro.headline.anywhere"):get()}`
+						end,
+						-- (The intro's own words, art outside the ds, at this still's scale.)
 						font = ui.raw("Instrument Serif", "the intro's own type, art outside the ds"),
-						text_size = ui.raw(56, "the intro's words, at this still's scale"),
+						text_size = ui.raw(0.7 * (ui.theme.get("zeron.scene.word_size") :: number), "the intro's words, at this still's scale"),
 						color = "$zeron.scene.words",
 					},
 					Onboarding.WayIn { id = "way_in", label = ui.t("intro.get_started") :: any, size = "lg" }
@@ -86,7 +89,7 @@ page.demo = function(): Node
 		ds.Callout {
 			tone = "info",
 			title = "Stills of the intro",
-			body = "These are stills, not the intro: the real intro (intro.luau) is a scene the host and the engine drive, and hands its Get started over to Sign in as it ends. What is real here is the pill, ds.Onboarding.WayIn, the component the intro draws.",
+			body = "These are stills, not the intro: the real intro (intro.luau) is a scene the host and the engine drive, and hands its Get started over to Sign in as it ends. What is real here is the pill, ds.Onboarding.WayIn, the component the intro draws. The words over it are the intro's art, outside the design system.",
 		},
 		specimen(),
 	}

@@ -8,6 +8,8 @@
 
 -- (`pin`: held in its hover or pressed face, for the styleguide: ds/pin.)
 local pin = require("@self/pin")
+local control = require("@self/control")
+
 local recipe = pin.variants {
 	base = {
 		items = "center",
@@ -16,7 +18,8 @@ local recipe = pin.variants {
 		font = "$font.sans",
 		weight = "$font.weight.medium",
 		cursor = "pointer",
-		disabled = { opacity = 0.4 },
+		focus = control.ring,
+		disabled = control.DISABLED,
 	},
 	variants = {
 		tone = {
@@ -29,11 +32,11 @@ local recipe = pin.variants {
 			secondary = {
 				bg = "$zeron.secondary.bg",
 				color = "$text.primary",
-				hover = { bg = "$zeron.secondary.hover" },
+				hover = control.WASH_FILL,
 				active = { bg = "$zeron.secondary.active" },
 			},
 			ghost = {
-				bg = "#00000000",
+				bg = "transparent",
 				color = "$text.secondary",
 				hover = { bg = "$zeron.secondary.bg", color = "$text.primary" },
 				active = { bg = "$zeron.secondary.hover", color = "$text.primary" },
@@ -52,20 +55,22 @@ local recipe = pin.variants {
 			},
 		},
 		size = {
-			xs = { h = 24, px = "$zeron.space.tight", rounded = "$radius.lg", text_size = "$font.size.sm" },
-			sm = { h = 28, px = "$zeron.space.snug", rounded = "$radius.md", text_size = "$font.size.sm" },
-			md = { h = "$control.height", px = "$space.3", rounded = "$radius.lg", text_size = "$font.size.md" },
-			lg = { h = 40, px = "$space.5", rounded = "$radius.lg", text_size = "$font.size.lg" },
+			-- A header's or a bar's: the panel's controls' height (its icon
+			-- buttons', its chips'), their padding and corner.
+			xs = { h = control.SCALE.xs, px = "$zeron.space.tight", rounded = control.SCALE_RADIUS.xs, text_size = "$font.size.sm" },
+			sm = { h = control.SCALE.sm, px = "$zeron.space.snug", rounded = control.SCALE_RADIUS.sm, text_size = "$font.size.sm" },
+			md = { h = control.SCALE.md, px = "$space.3", rounded = control.SCALE_RADIUS.md, text_size = "$font.size.md" },
+			lg = { h = control.SCALE.lg, px = "$space.5", rounded = control.SCALE_RADIUS.lg, text_size = "$font.size.lg" },
 		},
 		shape = { rounded = {}, pill = {} },
 		icon = { [true] = {}, [false] = {} },
 	},
 	compound = {
 		{ shape = "pill", rounded = "$radius.full" },
-		{ icon = true, size = "xs", w = 24, px = 0 },
-		{ icon = true, size = "sm", w = 28, px = 0 },
-		{ icon = true, size = "md", w = "$control.height", px = 0 },
-		{ icon = true, size = "lg", w = 40, px = 0 },
+		{ icon = true, size = "xs", w = control.SCALE.xs, px = 0 },
+		{ icon = true, size = "sm", w = control.SCALE.sm, px = 0 },
+		{ icon = true, size = "md", w = control.SCALE.md, px = 0 },
+		{ icon = true, size = "lg", w = control.SCALE.lg, px = 0 },
 	},
 	defaults = { tone = "primary", size = "md", shape = "rounded", icon = false },
 }
@@ -78,7 +83,10 @@ export type Props = Merge<ContainerProps, {
 	size: Size?,
 	shape: Shape?,
 	icon: boolean?,
-	busy: (State<boolean> | () -> boolean)?,
+	-- Working (a value, a state or a function): a spinner in the label's place, the
+	-- label kept (unseen) so the button holds its width, and clicks ignored.
+	-- Never "Saving…".
+	busy: (boolean | State<boolean> | () -> boolean)?,
 	pin: pin.Pin?,
 	[number]: Child,
 }>
@@ -90,7 +98,7 @@ local INK: { [string]: string } = {
 	accent = "$accent.text",
 	danger = "$zeron.destructive.text",
 }
-local SPIN: { [string]: number } = { sm = 12, md = 14, lg = 16 }
+local SPIN: { [string]: number } = { xs = 12, sm = 12, md = 14, lg = 16 }
 
 local status = require("@self/status")
 local Tooltip = require("@self/tooltip")
@@ -111,7 +119,7 @@ return function(props: Props): Node
 		return ui.button(p)
 	end
 	local function busy(): boolean
-		return if type(given) == "function" then given() == true else (given :: any):get() == true
+		return control.value(given) == true
 	end
 	local label: { [any]: any } = {
 		items = "center",

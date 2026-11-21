@@ -1,12 +1,14 @@
 -- The address bar's suggestions: as an address or words are typed, a list under the field of where Enter could go, and the field finishing the likeliest site as y
 
 local ds = require("@ds")
+local control = require("@ds/control")
 local Icon = require("@ds/icon")
 local Tile = require("@ds/tile")
 local IconButton = require("@ds/icon_button").IconButton
 local data = require("@app/screens/panel/browser_data")
 local api = require("@app/screens/panel/browser_api")
 local motion = require("@ds/motion")
+local Text = require("@ds/text")
 
 local M = {}
 
@@ -538,9 +540,9 @@ function M.use(opts: Options): { [string]: any }
 		end
 		local lead: Node
 		if r.kind == "search" then
-			lead = ui.div { w = 16, h = 16, shrink = 0, items = "center", justify = "center", color = "$text.secondary", Icon { name = "search", size = 14 } }
+			lead = ui.div { w = 16, h = 16, shrink = 0, items = "center", justify = "center", color = "$text.secondary", Icon { name = "search", size = "sm" } }
 		elseif r.kind == "preview" then
-			lead = ui.div { w = 16, h = 16, shrink = 0, items = "center", justify = "center", color = "$text.secondary", Icon { name = "action-play", size = 14 } }
+			lead = ui.div { w = 16, h = 16, shrink = 0, items = "center", justify = "center", color = "$text.secondary", Icon { name = "action-play", size = "sm" } }
 		else
 			lead = Tile {
 				size = 16,
@@ -563,7 +565,7 @@ function M.use(opts: Options): { [string]: any }
 			if x.detail then
 				detail = if x.kind == "visit" or x.kind == "preview"
 					then Matched { runs = M.runs(x.detail, q), ink = "$text.tertiary", size = "$font.size.sm", shrink = 2 }
-					else ui.text { x.detail, literal = true, shrink = 0, text_size = "$font.size.sm", color = "$text.tertiary" }
+					else Text { x.detail, style = "caption", tone = "tertiary", literal = true, shrink = 0 }
 			end
 			return ui.row {
 				grow = 1,
@@ -579,7 +581,7 @@ function M.use(opts: Options): { [string]: any }
 			items = "center",
 			gap = "$space.1",
 			if r.kind == "preview"
-				then ui.text { ui.t("panel.browser.suggest.dev_server"), shrink = 0, text_size = "$font.size.xs", color = "$text.tertiary" }
+				then Text { ui.t("panel.browser.suggest.dev_server"), style = "footnote", tone = "tertiary", shrink = 0 }
 				else nil,
 			if r.visit
 				then IconButton {
@@ -617,7 +619,7 @@ function M.use(opts: Options): { [string]: any }
 			rounded = ROW_RADIUS,
 			cursor = "pointer",
 			bg = function(): string
-				return if lit() or over:get() then "$hover" else "#00000000"
+				return if lit() or over:get() then "$hover" else "transparent"
 			end,
 			on_hover = function(inside: boolean)
 				over:set(inside)
@@ -636,7 +638,7 @@ function M.use(opts: Options): { [string]: any }
 
 	local function list(box: Ref, root: Ref, radius: number): Node
 		local PAD = 4
-		local GAP = (ui.theme.get("zeron.list.gap") :: number?) or 2
+		local GAP = (ui.theme.get("zeron.list.gap") :: number)
 		local rows = ui.each(shown, row, {
 			key = function(r: Row): string
 				return r.key
@@ -671,7 +673,8 @@ function M.use(opts: Options): { [string]: any }
 				left = left,
 				top = top,
 				w = wide,
-				h = motion.tween(target, { duration = 160, ease = "outCubic" }),
+				-- (Unrolled from nothing as it opens, then following its rows.)
+				h = motion.tween(target, motion.step("base", "enter")),
 				overflow = "hidden",
 				bg = "$zeron.menu.solid",
 				border = 1,
@@ -684,7 +687,9 @@ function M.use(opts: Options): { [string]: any }
 				shadow = "$zeron.menu.shadow",
 				role = "listbox",
 				label = ui.t("panel.browser.suggest.label"),
-				ui.div { h = 1, shrink = 0, mx = PAD + 8, bg = "$border.subtle", aria_hidden = true },
+				-- The hairline: inset to the rows' wash, where the field's
+				-- words end and the rows begin.
+				ui.div { h = control.HAIRLINE, shrink = 0, mx = PAD + 8, bg = "$border.subtle", aria_hidden = true },
 				ui.column {
 					w_full = true,
 					shrink = 0,

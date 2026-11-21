@@ -1,8 +1,7 @@
 -- An engine older than the one on disk (src/engine_update.rs says, as shared state `engine.update`: `{ stale, ours }`): one this app started is started again on i
 
 local sessions = require("@account/sessions")
-local Icon = require("@ds/icon")
-local FadeText = require("@ds/fade_text")
+local FootNotice = require("@ds/foot_notice")
 local locale = require("@ds/locale")
 
 local M = {}
@@ -96,52 +95,30 @@ M.Notice = ui.component(function(): Node
 			return M.Old()
 		end
 		local mine = kind == "ours"
-		return ui.row {
+		-- (Reached by Tab while it's a button.)
+		return FootNotice {
 			id = "engine-update",
 			role = if mine then "button" else "status",
 			label = if mine then ui.t("engine.update.restart") else ui.t("engine.update.out_of_date"),
 			tooltip = if mine then locale.s("engine.update.restart_tip") else locale.s("engine.update.theirs_tip"),
-			w_full = true,
-			h = ui.raw(30, "a sidebar row's height (ds/sidebar's SLOT)"),
-			shrink = 0,
-			px = "$space.2",
-			gap = "$zeron.space.tight",
-			items = "center",
-			rounded = "$radius.lg",
-			bg = "$zeron.tone.neutral.wash",
-			hover = if mine then { bg = "$zeron.tone.neutral.edge" } else nil,
-			color = "$zeron.tone.neutral.ink",
-			cursor = if mine then "pointer" else nil,
+			tone = "neutral",
+			-- (An update's arrow while it's ours to restart, else a note.)
+			icon = if mine then "arrow-up" else "info-circle",
+			text = if mine then ui.t("engine.update.restart") else ui.t("engine.update.short"),
 			on_click = if mine then restart else nil,
-			ui.div { shrink = 0, y = 0.5, Icon { name = if mine then "arrow-up" else "info-circle", size = 12 } },
-			FadeText {
-				if mine then ui.t("engine.update.restart") else ui.t("engine.update.short"),
-				grow = 1,
-				min_w = 0,
-				text_size = "$font.size.xs",
-				weight = "$font.weight.medium",
-			},
 		}
 	end, { w_full = true })
 end)
 
 function M.Old(): Node
-	return ui.row {
+	return FootNotice {
 		id = "engine-update",
 		role = "button",
 		label = ui.t("engine.update.old"),
 		tooltip = locale.s("engine.update.old_tip"),
-		w_full = true,
-		h = ui.raw(30, "a sidebar row's height (ds/sidebar's SLOT)"),
-		shrink = 0,
-		px = "$space.2",
-		gap = "$zeron.space.tight",
-		items = "center",
-		rounded = "$radius.lg",
-		bg = "$zeron.tone.neutral.wash",
-		hover = { bg = "$zeron.tone.neutral.edge" },
-		color = "$zeron.tone.neutral.ink",
-		cursor = "pointer",
+		tone = "neutral",
+		icon = "info-circle",
+		text = ui.t("engine.update.short_old"),
 		on_click = function()
 			local ok, route = pcall(function(): any
 				return (require :: any)("@app/screens/shell/route")
@@ -150,14 +127,6 @@ function M.Old(): Node
 				(route :: any).settings("about")
 			end
 		end,
-		ui.div { shrink = 0, y = 0.5, Icon { name = "info-circle", size = 12 } },
-		FadeText {
-			ui.t("engine.update.short_old"),
-			grow = 1,
-			min_w = 0,
-			text_size = "$font.size.xs",
-			weight = "$font.weight.medium",
-		},
 	}
 end
 

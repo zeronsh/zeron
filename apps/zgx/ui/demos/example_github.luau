@@ -2,8 +2,8 @@
 -- window, with GitHub as the engine would report it (account/github's
 -- `now`), made up by the styleguide's fixture (styleguide/fixtures/setup).
 -- Its calls move it as the engine would: Connect asks for a code, Cancel
--- and Disconnect go back to the start. The failures are the host's own
--- words (src/github.rs).
+-- and Disconnect go back to the start. A failure is a word from the host
+-- (src/github.rs), said in the locale.
 
 local fixture = require("@styleguide/fixtures/setup")
 local github = require("@screens/onboarding/github")
@@ -17,8 +17,8 @@ local NOW: { [string]: any } = {
 	idle = { phase = "idle", repos = {} },
 	starting = { phase = "starting", repos = {} },
 	waiting = { phase = "waiting", code = "8F2C-71DA", repos = {} },
-	failed = { phase = "failed", failure = "The code expired before it was approved.", repos = {} },
-	unavailable = { phase = "unavailable", failure = "Cloud isn't available for this account yet. Skip for now.", repos = {} },
+	failed = { phase = "failed", failure = "expired", repos = {} },
+	unavailable = { phase = "unavailable", failure = "cloud_unavailable", repos = {} },
 	connected = { phase = "connected", account = "mara-okafor", repos = REPOS },
 }
 

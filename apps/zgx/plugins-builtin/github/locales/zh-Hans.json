@@ -81,6 +81,7 @@
     "unavailable_body": "检查详情不可用。请在 GitHub 上打开此拉取请求。"
   },
   "viewer": {
+    "actions": "拉取请求操作",
     "tabs": {
       "summary": "摘要",
       "code": "代码",

@@ -8,6 +8,7 @@ local board = require("@styleguide/doc/board")
 local specimen = require("@styleguide/doc/specimen")
 local control = require("@ds/control")
 local FileIcon = require("@ds/file_icons")
+local icon_sizes = require("@ds/icon_sizes")
 local SVGS = require("@ds/icon_svgs") :: { [string]: string }
 local AgentLoader = require("@ds/agent_loader")
 local VoiceWave = require("@ds/voice_wave").VoiceWave
@@ -278,7 +279,7 @@ local function cell(name: string): Node
 		on_click = function()
 			copy(name)
 		end,
-		ds.Icon { name = name, size = 20 },
+		ds.Icon { name = name, size = "xl" },
 		ui.div {
 			self = "stretch",
 			min_w = 0,
@@ -286,10 +287,8 @@ local function cell(name: string): Node
 				function(): string
 					return if copied:get() == name then "Copied" else name
 				end,
-				font = "$font.mono",
-				text_size = "$font.size.xs",
-				line_height = "$font.line.xs",
-				color = "$text.tertiary",
+				style = "mono_small",
+				tone = "tertiary",
 			},
 		},
 	})
@@ -343,14 +342,8 @@ local function drawn(d: Drawn): Node
 		ui.column {
 			self = "stretch",
 			min_w = 0,
-			ds.FadeText {
-				d.name,
-				font = "$font.mono",
-				text_size = "$font.size.xs",
-				line_height = "$font.line.xs",
-				color = "$text.secondary",
-			},
-			ds.FadeText { d.about, text_size = "$font.size.xs", line_height = "$font.line.xs", color = "$text.tertiary" },
+			ds.FadeText { d.name, style = "mono_small", tone = "secondary" },
+			ds.FadeText { d.about, style = "footnote", tone = "tertiary" },
 		},
 	}
 	if not d.press then
@@ -380,14 +373,14 @@ local function drawn_glyphs(): { Child }
 			name = "ds.SidebarIcon",
 			about = "The sidebar's toggle",
 			press = toggle(sidebar_open),
-			glyph = ds.SidebarIcon { open = sidebar_open, size = 20, ink = "$text.primary" },
+			glyph = ds.SidebarIcon { open = sidebar_open, size = icon_sizes.xl, ink = "$text.primary" },
 		},
 		drawn {
 			id = "panel",
 			name = "SidebarIcon, right",
 			about = "The panel's toggle",
 			press = toggle(panel_open),
-			glyph = ds.SidebarIcon { open = panel_open, side = "right", size = 20, ink = "$text.primary" },
+			glyph = ds.SidebarIcon { open = panel_open, side = "right", size = icon_sizes.xl, ink = "$text.primary" },
 		},
 		drawn {
 			id = "fold",
@@ -396,7 +389,7 @@ local function drawn_glyphs(): { Child }
 			press = toggle(fold_closed),
 			glyph = git.chevron(function(): number
 				return if fold_closed:get() then 1 else 0
-			end, 20),
+			end, icon_sizes.xl),
 		},
 		drawn {
 			id = "context",
@@ -427,7 +420,7 @@ local function drawn_glyphs(): { Child }
 			press = toggle(step_doing),
 			glyph = ui.show(function(): boolean
 				return step_doing:get()
-			end, composer_dock.StepRing(18, true), composer_dock.StepRing(18, false)),
+			end, composer_dock.StepRing(icon_sizes.lg, true), composer_dock.StepRing(icon_sizes.lg, false)),
 		},
 		drawn {
 			id = "voice",
@@ -442,46 +435,41 @@ local function drawn_glyphs(): { Child }
 			id = "working",
 			name = "StatusIcon",
 			about = "An agent working",
-			glyph = ds.StatusIcon { kind = "working", size = 20 },
+			glyph = ds.StatusIcon { kind = "working", size = icon_sizes.xl },
 		},
 		drawn {
 			id = "connecting",
 			name = "StatusIcon",
 			about = "Connecting",
-			glyph = ds.StatusIcon { kind = "connecting", size = 20 },
+			glyph = ds.StatusIcon { kind = "connecting", size = icon_sizes.xl },
 		},
 		drawn {
 			id = "progress",
 			name = "ds.ProgressRing",
 			about = "Work of unknown size",
-			glyph = ds.ProgressRing { size = 20, label = "Working" },
+			glyph = ds.ProgressRing { size = icon_sizes.xl, label = "Working" },
 		},
 		drawn {
 			id = "agent",
 			name = "AgentLoader",
 			about = "The agent, not wired yet",
-			glyph = AgentLoader { glyph = "agent", size = 20 },
+			glyph = AgentLoader { glyph = "agent", size = icon_sizes.xl },
 		},
 		drawn {
 			id = "subagent",
 			name = "AgentLoader",
 			about = "A subagent, not wired yet",
-			glyph = AgentLoader { glyph = "subagent", size = 20 },
+			glyph = AgentLoader { glyph = "subagent", size = icon_sizes.xl },
 		},
 	}
 end
 
--- The sizes glyphs are drawn at today. Three are a control's, by its size;
--- the others are written where they're used.
-local SIZES = { 10, 11, 12, 14, 16, 18, 20, 24 }
+-- The icon scale (ds/icon_sizes), small to large. `sm`, `md` and `lg` are
+-- the glyph beside a control's text at that size.
+local SIZES: { icon_sizes.Name } = { "micro", "xxs", "xs", "sm", "md", "lg", "xl", "xxl" }
 
-local function size_role(size: number): string
-	for _, step in { "sm", "md", "lg" } do
-		if (control.ICON :: any)[step] == size then
-			return `control {step}`
-		end
-	end
-	return "by hand"
+local function size_role(step: icon_sizes.Name): string
+	return if step == "sm" or step == "md" or step == "lg" then `control {step}` else "on its own"
 end
 
 local INKS = { "text.primary", "text.secondary", "text.tertiary", "accent", "success", "warning", "danger" }
@@ -519,14 +507,19 @@ return {
 			table.insert(families, family_section("Not sorted yet", "In ds/icon, in no family of this page.", rest))
 		end
 		local sizes: { Child } = {}
-		for _, size in SIZES do
+		for _, step in SIZES do
 			table.insert(
 				sizes,
 				specimen.Spec {
-					name = tostring(size),
-					detail = size_role(size),
-					w = 84,
-					ui.row { h = 24, items = "center", color = "$text.primary", ds.Icon { name = "settings", size = size } },
+					name = step,
+					detail = `{icon_sizes[step]} · {size_role(step)}`,
+					w = 96,
+					ui.row {
+						h = icon_sizes.xxl,
+						items = "center",
+						color = "$text.primary",
+						ds.Icon { name = "settings", size = step },
+					},
 				}
 			)
 		end
@@ -537,18 +530,18 @@ return {
 				specimen.Spec {
 					name = token,
 					w = 104,
-					ds.Icon { name = "bell", size = 20, color = `${token}` },
+					ds.Icon { name = "bell", size = "xl", color = `${token}` },
 				}
 			)
 		end
 		local files: { Child } = {}
 		for _, name in FILES do
-			table.insert(files, specimen.Spec { name = name, w = 112, FileIcon { name = name, size = 20 } })
+			table.insert(files, specimen.Spec { name = name, w = 112, FileIcon { name = name, size = icon_sizes.xl } })
 		end
 		for _, name in FOLDERS do
 			table.insert(
 				files,
-				specimen.Spec { name = `{name}/`, w = 112, FileIcon { name = name, dir = true, size = 20 } }
+				specimen.Spec { name = `{name}/`, w = 112, FileIcon { name = name, dir = true, size = icon_sizes.xl } }
 			)
 		end
 		local body: { Child } = {
@@ -559,7 +552,7 @@ return {
 			},
 			board.Section {
 				title = "Sizes",
-				description = "Eight sizes are in use. A control's glyph follows its size (control.ICON, 16 by default); the others are numbers written where they're drawn.",
+				description = "One scale of eight steps, by name: ds.Icon { size = \"md\" }, the default. sm, md and lg are the glyph beside a control's text at that size.",
 				specimen.Set { direction = "row", gap = "$space.4", table.unpack(sizes) },
 			},
 			board.Section {
@@ -580,9 +573,9 @@ return {
 							gap = "$space.3",
 							items = "center",
 							color = "$text.primary",
-							ds.Icon { name = "settings", size = 14 },
-							ds.Icon { name = "settings", size = 16 },
-							ds.Icon { name = "settings", size = 24 },
+							ds.Icon { name = "settings", size = "sm" },
+							ds.Icon { name = "settings", size = "md" },
+							ds.Icon { name = "settings", size = "xxl" },
 						},
 					},
 					specimen.Spec {
@@ -594,9 +587,9 @@ return {
 							gap = "$space.3",
 							items = "center",
 							color = "$text.primary",
-							ds.Icon { name = "settings", size = 14, glyph_stroke = true },
-							ds.Icon { name = "settings", size = 16, glyph_stroke = true },
-							ds.Icon { name = "settings", size = 24, glyph_stroke = true },
+							ds.Icon { name = "settings", size = "sm", glyph_stroke = true },
+							ds.Icon { name = "settings", size = "md", glyph_stroke = true },
+							ds.Icon { name = "settings", size = "xxl", glyph_stroke = true },
 						},
 					},
 				},
@@ -635,7 +628,7 @@ return {
 			id = "icons-board",
 			title = "Icons",
 			lede = "One line set for the interface, drawn on a 24-unit grid and tinted by the text around it, and a coloured set for files and folders.",
-			source = "assets/icons/ui · ds/icon.luau · ds/icon_svgs.luau · ds/file_icons.luau",
+			source = "assets/icons/ui · ds/icon.luau · ds/icon_sizes.luau · ds/icon_svgs.luau · ds/file_icons.luau",
 			table.unpack(body),
 		}
 	end,

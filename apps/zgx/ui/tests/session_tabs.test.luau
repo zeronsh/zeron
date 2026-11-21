@@ -534,7 +534,7 @@ test("a tab's corner says a chat awaits you over one at work, and its × comes u
 
 	app:hover("#session-tab-a1")
 	app:frames(10)
-	expect(has(app, '#session-tab-a1 >> role:button "Close tab"')).to_be(true)
+	expect(has(app, '#session-tab-a1 >> role:button "Close Tab"')).to_be(true)
 	expect(has(app, "#session-tab-a1-state", 200)).to_be(false)
 	expect(app:error()).to_be_nil()
 end)

@@ -13,7 +13,7 @@ return {
 	demo = function()
 		return kit.page(
 			kit.block(
-				"UNDERLINE, A PULL REQUEST'S SECTIONS",
+				"Underline, a pull request's sections",
 				ui.column {
 					w = 560,
 					Tabs {
@@ -29,7 +29,7 @@ return {
 				}
 			),
 			kit.block(
-				"UNDERLINE, PLAIN",
+				"Underline, plain",
 				ui.column {
 					w = 420,
 					Tabs {
@@ -44,7 +44,7 @@ return {
 				}
 			),
 			kit.block(
-				"PILL",
+				"Pill",
 				Tabs {
 					value = view,
 					look = "pill",

@@ -3,29 +3,53 @@ local FadeText = require("@self/fade_text")
 local control = require("@self/control")
 local SelectionMenu = require("@self/selection_menu")
 local locale = require("@self/locale")
+local Text = require("@self/text")
+local motion = require("@self/motion")
+-- (By the alias the shell mounts the menus' host by: one instance per path.)
 local Links = require("@ds/links")
 
 local M = {}
 
-export type DividerProps = { vertical: boolean?, label: (string | Message)?, strong: boolean? }
+-- A hairline: across, or down (a bar's groups apart). `strong` for the
+-- one rule that divides a whole page. With a label, the word sits in a
+-- gap in it.
+-- (Each piece's words may be messages, `ui.t`, drawn as they are; a
+-- KeyValue's value stays a string or a node: it is copied as text.)
+export type DividerProps = {
+	vertical: boolean?,
+	label: (string | Message)?,
+	strong: boolean?,
+	-- Its ink, for a surface with a hairline of its own (a card's).
+	ink: string?,
+	class: string?,
+	opacity: any,
+}
 
 function M.Divider(props: DividerProps?): Node
 	local p: DividerProps = props or {}
-	local ink = if p.strong then "$border" else "$border.subtle"
+	local ink = p.ink or if p.strong then "$border" else "$border.subtle"
 	if p.vertical then
-		return ui.div { w = 1, h = 16, shrink = 0, self = "center", bg = ink, aria_hidden = true }
+		return ui.div { w = control.HAIRLINE, h = 16, shrink = 0, self = "center", bg = ink, aria_hidden = true }
 	end
 	if p.label then
 		return ui.row {
 			w_full = true,
 			gap = "$space.3",
 			items = "center",
-			ui.div { h = 1, grow = 1, bg = ink },
-			ui.text { p.label, literal = true, shrink = 0, text_size = "$font.size.xs", weight = "$font.weight.medium", color = "$text.tertiary" },
-			ui.div { h = 1, grow = 1, bg = ink },
+			ui.div { h = control.HAIRLINE, grow = 1, bg = ink },
+			Text { p.label, style = "label", tone = "tertiary", shrink = 0 },
+			ui.div { h = control.HAIRLINE, grow = 1, bg = ink },
 		}
 	end
-	return ui.div { h = 1, w_full = true, shrink = 0, bg = ink, aria_hidden = true }
+	return ui.div {
+		class = p.class,
+		h = control.HAIRLINE,
+		w_full = true,
+		shrink = 0,
+		bg = ink,
+		opacity = p.opacity,
+		aria_hidden = true,
+	}
 end
 
 export type LinkProps = {
@@ -35,6 +59,10 @@ export type LinkProps = {
 	href: string?,
 	tone: ("accent" | "quiet")?,
 	size: ("sm" | "md")?,
+	-- A glyph before its words (a way back's chevron).
+	icon: Icon.Name?,
+	-- What assistive technology calls it, when not its words.
+	name: any?,
 }
 
 function M.Link(props: LinkProps): Node
@@ -42,7 +70,7 @@ function M.Link(props: LinkProps): Node
 	local href = props.href
 	return ui.row {
 		role = "link",
-		label = props[1],
+		label = props.name or props[1],
 		focusable = true,
 		cursor = "pointer",
 		gap = "$zeron.space.hair",
@@ -59,8 +87,9 @@ function M.Link(props: LinkProps): Node
 				return href
 			end, props.on_click)
 			else nil,
-		ui.text { props[1], literal = true, text_size = if props.size == "sm" then "$font.size.sm" else "$font.size.md" },
-		if props.external then ui.div { y = -0.5, Icon { name = "arrow-up-right", size = 12 } } else nil,
+		if props.icon then Icon { name = props.icon, size = "sm" } else nil,
+		Text { props[1], style = if props.size == "sm" then "caption" else "body", tone = "inherit" },
+		if props.external then ui.div { y = -0.5, Icon { name = "arrow-up-right", size = "xs" } } else nil,
 	}
 end
 
@@ -73,7 +102,7 @@ function M.Breadcrumbs(props: BreadcrumbsProps): Node
 	for i, c in props.items do
 		local last = i == #props.items
 		if i > 1 then
-			table.insert(out, ui.div { shrink = 0, color = "$text.tertiary", aria_hidden = true, Icon { name = "alt-arrow-right", size = 12 } })
+			table.insert(out, ui.div { shrink = 0, color = "$text.tertiary", aria_hidden = true, Icon { name = "alt-arrow-right", size = "xs" } })
 		end
 		local crumb = ui.row {
 			role = if last then nil else "link",
@@ -91,7 +120,7 @@ function M.Breadcrumbs(props: BreadcrumbsProps): Node
 			hover = if last then nil else { bg = "$hover", color = "$text.primary" },
 			focus = if last then nil else control.ring,
 			on_click = c.on_click,
-			if c.icon then ui.div { shrink = 0, y = -0.5, Icon { name = c.icon, size = 14 } } else nil,
+			if c.icon then ui.div { shrink = 0, y = -0.5, Icon { name = c.icon, size = "sm" } } else nil,
 			FadeText { c.label, text_size = size, weight = if last then "$font.weight.medium" else nil },
 		}
 		table.insert(out, crumb)
@@ -126,12 +155,12 @@ local Pair = ui.component(function(props: { pair: Pair, key_width: number, dense
 		on_hover = function(inside: boolean)
 			over:set(inside)
 		end,
-		ui.text { pair.key, literal = true, w = props.key_width, shrink = 0, text_size = "$font.size.md", color = "$text.tertiary" },
+		Text { pair.key, style = "body", tone = "tertiary", w = props.key_width, shrink = 0 },
 		value,
 		if pair.copy and type(pair.value) == "string"
 			then ui.div {
 				shrink = 0,
-				opacity = ui.tween(over, { duration = 120 }),
+				opacity = ui.tween(over, motion.step("fast")),
 				ui.button {
 					label = locale.t("common.copy"),
 					w = 22,
@@ -140,10 +169,10 @@ local Pair = ui.component(function(props: { pair: Pair, key_width: number, dense
 					py = 0,
 					justify = "center",
 					rounded = "$radius.md",
-					bg = "#00000000",
+					bg = "transparent",
 					color = "$text.tertiary",
 					cursor = "pointer",
-					hover = { bg = "$hover", color = "$text.primary" },
+					hover = control.wash("$text.primary"),
 					focus = control.ring,
 					on_click = function()
 						ui.clipboard.write(pair.value :: string)
@@ -156,7 +185,7 @@ local Pair = ui.component(function(props: { pair: Pair, key_width: number, dense
 						name = function()
 							return if copied:get() then "check" else "copy"
 						end,
-						size = 14,
+						size = "sm",
 					},
 				},
 			}

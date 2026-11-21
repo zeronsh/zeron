@@ -95,28 +95,12 @@ return function(props: Props): Node
 					function(): boolean
 						return badge() > 0
 					end,
-					ui.row {
+					ui.div {
 						absolute = true,
 						right = -2,
 						top = -2,
-						h = 13,
-						min_w = 13,
-						px = ui.raw(3, "production's titlebar count badge (running_pill.rs): its digits 3 in from its round ends"),
-						items = "center",
-						justify = "center",
-						rounded = "$radius.full",
-						bg = "$zeron.status.working",
 						pointer_events = "none",
-						ui.text {
-							function(): string
-								local n = badge()
-								return if n > 99 then "99+" else tostring(n)
-							end,
-							text_size = "$font.size.xs",
-							weight = "$font.weight.medium",
-							color = "$background",
-							tabular = true,
-						},
+						ds.Count { n = badge, color = "$zeron.status.working", solid = true },
 					}
 				),
 			}

@@ -1,3 +1,14 @@
+-- A headline figure over a short label, plain type with no tile: the
+-- figure large and semibold in tabular figures (a number changing in place
+-- doesn't jitter), a change note beside it on its baseline, the label
+-- under it in the secondary ink. A tone marks the change, not the figure;
+-- a figure with no change takes the tone itself (the shipping app's
+-- rule). Each prop may be a function, followed as it changes.
+--
+--   Stat { value = "1,284", label = "Requests", delta = "+12%", tone = "$success" }
+
+local text_styles = require("@self/text_styles")
+
 export type Live<T> = T | () -> T
 export type Props = {
 	value: Live<string>,
@@ -42,7 +53,7 @@ return function(props: Props): Node
 				text_size = props.size or "$zeron.visual.text.xxl.size",
 				line_height = props.line or "$zeron.visual.text.xxl.line",
 				weight = "$font.weight.semibold",
-				letter_spacing = -0.3,
+				letter_spacing = text_styles.TRACK.snug,
 				color = function(): any
 					local tone = read(props.tone)
 					return if tone and delta() == "" then tone else "$text.primary"

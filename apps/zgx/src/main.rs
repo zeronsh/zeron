@@ -561,7 +561,12 @@ fn script_host_at(cx: &mut WindowContext, path: PathBuf, entry: &str) -> ScriptH
         &lent,
     );
     errors::attach_host(&host, entry);
-    zgx_run::install_fetcher(&host);
+    let host = if entry == "gallery.luau" {
+        plugins::lend_to_gallery(host)
+    } else {
+        zgx_run::install_fetcher(&host);
+        host
+    };
     host.window_chrome(
         cx.window_info.titlebar_area.clone(),
         cx.window_info.controls.clone(),

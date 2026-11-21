@@ -7,6 +7,7 @@ local words = require("@app/screens/plugins/words")
 local plugin_settings = require("@app/screens/plugins/settings")
 local devices_page = require("@app/screens/settings/devices")
 local visits = require("@app/screens/settings/visits")
+local Text = require("@ds/text")
 
 local M = {}
 
@@ -233,7 +234,7 @@ local Control = ui.component(function(props: { now: State<any>, on: string? }): 
 		items = "center",
 		ui.div {
 			w = function(): number
-				return (ui.theme.get("zeron.icon_button.sm") :: number?) or 22
+				return (ui.theme.get("zeron.icon_button.sm") :: number)
 			end,
 			shrink = 0,
 			ui.show(function(): boolean
@@ -317,40 +318,30 @@ local Control = ui.component(function(props: { now: State<any>, on: string? }): 
 	}
 end)
 
-local UpdateLink = ui.component(function(props: { now: State<any> }): Node
+-- Update, at the end of the line saying what it changes, so the row's
+-- control and its version stay where every other row has them.
+local function updatable(it: any): boolean
+	return type(it.update) == "table" and it.update.refused == nil and not it.builtin and kind(it) ~= "broken"
+end
+
+local UpdateButton = ui.component(function(props: { now: State<any> }): Node
 	local now = props.now
 	local function busy(): boolean
 		return updating:get() == now:get().id
 	end
 	return ui.show(function(): boolean
-		local it: any = now:get()
-		return type(it.update) == "table" and it.update.refused == nil and not it.builtin and kind(it) ~= "broken"
-	end, ui.row {
-		role = "button",
-		label = ui.t("plugins.page.update"),
-		focusable = function(): boolean
-			return not busy()
-		end,
-		disabled = busy,
+		return updatable(now:get())
+	end, ds.Button {
+		ui.t("plugins.page.update"),
+		tone = "secondary",
+		size = "xs",
 		shrink = 0,
-		cursor = "pointer",
-		color = "$text.primary",
-		hover = { color = "$accent" },
+		busy = busy,
 		on_click = function()
 			if not busy() then
 				update(now:peek().id, now:peek().name)
 			end
 		end,
-		ui.text {
-			function(): string
-				return if busy() then ui.t("plugins.page.updating"):get() else ui.t("plugins.page.update"):get()
-			end,
-			text_size = "$font.size.sm",
-			line_height = "$font.line.sm",
-			weight = "$font.weight.medium",
-			underline = true,
-			underline_offset = 4,
-		},
 	})
 end)
 
@@ -375,11 +366,11 @@ local function row(p: state.Item, _i: number, now: State<any>): Node
 			local it = now:get()
 			return words.grants(it) or words.update(it)
 		end,
-		detail_action = UpdateLink { now = now },
 		truncate = true,
 		control = ui.row {
 			gap = "$space.3",
 			items = "center",
+			UpdateButton { now = now },
 			ui.show(function(): boolean
 				return words.unverified(now:get())
 			end, ds.Badge { ui.t("plugins.words.unverified"), tone = "warning", class = "plugin-unverified" }),

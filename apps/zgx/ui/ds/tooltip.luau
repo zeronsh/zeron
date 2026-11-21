@@ -1,5 +1,6 @@
 local HoverCard = require("@self/hover_card")
 local control = require("@self/control")
+local Text = require("@self/text")
 
 export type Props = { [number]: string | Message | State<string> | () -> string }
 
@@ -11,15 +12,14 @@ local function build(props: Props): Node
 		px = "$space.2",
 		py = "$space.1",
 		max_w = 320,
-		ui.text {
+		Text {
 			if type(text) == "function"
 				then function(): string
 					return control.text(text) or ""
 				end
 				else text,
 			literal = true,
-			text_size = "$font.size.xs",
-			color = "$text.primary",
+			style = "footnote",
 			wrap = true,
 		},
 	}

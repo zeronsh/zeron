@@ -1,12 +1,38 @@
 -- A chat as the host keeps it (src/chat.rs): the session open in this window, its transcript and what streams into it, the models to choose from, and what can be
 
 local Transcript = require("@ds/transcript")
+local ToolDetail = require("@ds/tool_detail")
 local ds = require("@ds")
 local shared = require("@app/screens/chat/shared")
 local prefs = require("@app/screens/settings/prefs")
 local route = require("@app/screens/shell/route")
 
 local M = {}
+
+-- What the transcript asks the host for: a long reply's blocks (src/chat.rs
+-- `set_aside`), a tool's stored blob and a command's whole output.
+local function blocks(name: string, arg: any): { any }
+	local ok, list = pcall(ui.call_sync, name, arg)
+	return if ok and type(list) == "table" then list else {}
+end
+Transcript.set_source {
+	run = function(id: string, key: string): { any }
+		return blocks("chat.reply_run", { id = id, key = key })
+	end,
+	blocks = function(id: string): { any }
+		return blocks("chat.reply_blocks", id)
+	end,
+	run_of = function(id: string, block: string): string?
+		local ok, at = pcall(ui.call_sync, "chat.reply_run_of", { id = id, block = block })
+		return if ok and type(at) == "string" then at else nil
+	end,
+}
+ToolDetail.fetch = function(blob_ref: string): any
+	return ui.call("chat.tool_blob", { ref = blob_ref })
+end
+ToolDetail.fetch_output = function(chat: string, id: string, execution_key: string?): any
+	return ui.call("chat.tool_output", { chat = chat, id = id, execution_key = execution_key })
+end
 
 export type Message = Transcript.Message
 export type Draft = Transcript.Draft

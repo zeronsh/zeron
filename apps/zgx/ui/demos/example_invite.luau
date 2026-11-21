@@ -60,8 +60,10 @@ return {
 					org = { name = "Halcyon Labs", admin = true },
 				}
 			end,
-			screen = function(): Node
+			screen = function(scene: Scene): Node
 				return invite {
+					opens_with = scene.seed,
+					plain_addresses = true,
 					on_back = fixture.note("on_back: actions.back(), to Your card (naming the organization is done for good)."),
 					on_continue = fixture.note("on_continue: actions.next(), on to Connect GitHub."),
 				}

@@ -1,6 +1,7 @@
 -- An agent's sign-in that asks for typed input (a key pasted, a choice made), in a terminal: the panel's terminal (screens/panel/terminal_api, src/terminal.rs) on
 
 local ds = require("@ds")
+local sizes = require("@ds/sizes")
 local api = require("@app/screens/panel/terminal_api")
 
 local M = {}
@@ -43,7 +44,7 @@ local Terminal = ui.component(function(props: { who: Who, key: string, on_termin
 	end
 	return ui.column {
 		w_full = true,
-		h = 320,
+		h = sizes.TERMINAL,
 		rounded = "$radius.md",
 		overflow = "hidden",
 		bg = "$zeron.secondary.bg",

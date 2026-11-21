@@ -7,6 +7,7 @@ local FadeText = require("@self/fade_text")
 local material = require("@self/material")
 local look = require("@self/look")
 local locale = require("@self/locale")
+local motion = require("@self/motion")
 
 local M = {}
 
@@ -32,7 +33,7 @@ local function frame_steps(s: FrameSteps): Node
 		items = "center",
 		justify = "center",
 		pointer_events = "none",
-		opacity = ui.tween(shown, { from = 0, to = 1, duration = 200 }),
+		opacity = ui.tween(shown, motion.timed({ from = 0, to = 1 }, "base")),
 		Steps {
 			count = s.count,
 			current = function()
@@ -60,7 +61,7 @@ function M.Frame(props: FrameProps): Node
 		theme = function()
 			return look.theme()
 		end,
-		bg = ui.tween(frosted, { from = "$zeron.window", to = "$background", duration = 320, ease = "outQuad" }),
+		bg = ui.tween(frosted, motion.timed({ from = "$zeron.window", to = "$background" }, "page", "enter")),
 		table.unpack(kids),
 		ui.div {
 			absolute = true,
@@ -313,7 +314,7 @@ local ScrollStep = ui.component(function(props: ScrollStepProps): Node
 		},
 		ui.row {
 			w_full = true,
-			h = ui.raw(HEADER_GAP, "the real frame's room under its header slot"),
+			h = HEADER_GAP,
 			shrink = 0,
 			px = "$space.6",
 			items = "center",
@@ -330,12 +331,9 @@ local ScrollStep = ui.component(function(props: ScrollStepProps): Node
 				end,
 				aria_hidden = true,
 				min_w = 0,
-				ui.text {
+				Text {
 					props.form.title,
-					text_size = "$font.size.md",
-					line_height = "$font.line.md",
-					weight = "$font.weight.medium",
-					color = "$text.primary",
+					style = "body_strong",
 				},
 			},
 		},
@@ -381,7 +379,7 @@ local ScrollStep = ui.component(function(props: ScrollStepProps): Node
 	}
 	local big = ui.row {
 		absolute = true,
-		top = ui.raw(HEADER + HEADER_GAP + LEAD, "the dots, their room and the lead: where the title rests"),
+		top = HEADER + HEADER_GAP + LEAD,
 		left = 0,
 		right = 0,
 		px = "$space.6",
@@ -448,9 +446,7 @@ function M.Forward(props: Forward): Node
 					function(): string
 						return control.text(choices()[i]) or ""
 					end,
-					text_size = "$font.size.md",
-					line_height = "$font.line.md",
-					weight = "$font.weight.medium",
+					style = "body_strong",
 				},
 			}
 		end, {
@@ -474,7 +470,7 @@ function M.Forward(props: Forward): Node
 			disabled = props.disabled,
 			on_click = props.on_click,
 			stack,
-			Icon { name = "arrow-right", size = 16 },
+			Icon { name = "arrow-right", size = "md" },
 		}
 	end
 	return Button {
@@ -484,7 +480,7 @@ function M.Forward(props: Forward): Node
 		px = "$space.4",
 		disabled = props.disabled,
 		on_click = props.on_click,
-		Icon { name = "arrow-right", size = 16 },
+		Icon { name = "arrow-right", size = "md" },
 	}
 end
 
@@ -510,7 +506,7 @@ local WayInPill = ui.component(function(props: WayIn): Node
 		border = 1,
 		border_color = "$zeron.scene.pill.edge",
 		focus = FOCUS,
-		scale = ui.spring(pressed, { from = 1, to = 0.98, stiffness = 520, damping = 30 }),
+		scale = motion.spring(pressed, { from = 1, to = 0.98, stiffness = 520, damping = 30 }),
 		disabled = props.disabled,
 		on_click = props.on_click,
 		on_press = function()
@@ -546,7 +542,7 @@ end
 
 function M.Back(props: { on_click: (() -> ())? }): Node
 	return Button {
-		Icon { name = "arrow-left", size = 16 },
+		Icon { name = "arrow-left", size = "md" },
 		locale.t("common.back"),
 		tone = "ghost",
 		shape = "pill",
@@ -557,18 +553,10 @@ end
 
 M.LIST_MEASURE = 560
 
-function M.Fact(props: { label: string | Message, value: string | Message | () -> string }): Node
-	return ui.row {
-		w_full = true,
-		px = "$space.4",
-		py = "$space.3",
-		gap = "$space.4",
-		items = "center",
-		justify = "between",
-		ui.text { props.label, shrink = 0, text_size = "$font.size.md", line_height = "$font.line.md", color = "$text.secondary" },
-		FadeText { props.value, text_size = "$font.size.md", line_height = "$font.line.md", color = "$text.primary" },
-	}
-end
+-- The widest a way on whose words name something grows (Open Halcyon
+-- Labs, Continue in Northwind Robotics), past which they fade: Forward's
+-- `max_w` for the ending and the organization's choice.
+M.NAMED_WAY_ON = 260
 
 export type FormProps = {
 	title: string | Message | () -> string,
@@ -577,6 +565,12 @@ export type FormProps = {
 	wide: boolean?,
 	measure: number?,
 	title_hidden: (() -> boolean)?,
+	-- Lines the body keeps room for, whatever it says (a step whose
+	-- failure says more than its line: the field under it stays put).
+	body_lines: number?,
+	-- The room between the words and what's under them, when not the
+	-- usual $space.6 (a step whose content all but fills the window).
+	gap: (string | () -> string)?,
 	[number]: Child,
 }
 
@@ -588,20 +582,24 @@ function M.Form(props: FormProps): Node
 	return ui.column {
 		w_full = true,
 		max_w = props.measure or ui.theme.get(if props.wide then "zeron.form.list" else "zeron.form.measure") :: number?,
-		gap = "$space.6",
+		gap = props.gap or "$space.6",
 		ui.column {
 			w_full = true,
 			items = "center",
 			gap = "$space.2",
 			Text { props.title, style = "title", align = "center", wrap = true, heading = 1, invisible = props.title_hidden },
 			if props.body
-				then ui.text {
+				then Text {
 					props.body,
+					style = "reading",
 					align = "center",
 					wrap = true,
-					text_size = "$font.size.md",
-					line_height = "$font.line.md",
 					color = props.tone or "$text.secondary",
+					min_h = if props.body_lines
+						then function(): number
+							return (props.body_lines :: number) * (ui.theme.get("zeron.prose.line") :: number)
+						end
+						else nil,
 				}
 				else nil,
 		},

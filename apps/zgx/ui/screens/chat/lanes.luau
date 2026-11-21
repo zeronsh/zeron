@@ -383,10 +383,11 @@ function M.Card(): Node
 end
 
 function M.Overlay(): Node
+	local inset = ui.theme.get("space.3") :: number
 	return ui.show(M.shown, ui.column {
 		absolute = true,
-		top = ui.raw(12, "the card's inset from the page's corner"),
-		right = ui.raw(12, "the card's inset from the page's corner"),
+		top = inset,
+		right = inset,
 		M.Card(),
 	})
 end

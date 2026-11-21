@@ -62,7 +62,7 @@ return function(props: Props): Node
 					return now().repos
 				end,
 				failed = function()
-					return now().failure
+					return github.says(now())
 				end,
 				on_connect = function()
 					if now().phase == "unavailable" then

@@ -65,7 +65,7 @@ local SIZED = {
 
 function M.text_theme(size: number?): { [string]: any }?
 	local body = size or M.text_size:get()
-	local base = (ui.theme.get("font.size.md") :: number?) or 13
+	local base = (ui.theme.get("font.size.md") :: number)
 	if body == base then
 		return nil
 	end
@@ -139,6 +139,10 @@ function M.accented_ink(own: any): () -> any
 	end
 end
 
+-- What the main window wears over its theme (ds/palettes, worn by
+-- ds/tokens): the text size,
+-- the fonts chosen, an accent chosen over the theme's own, and the accent
+-- throughout.
 function M.window_theme(): { [string]: any }?
 	local out: { [string]: any }? = nil
 	for _, part in { M.text_theme(), M.font_theme(), M.theme(), M.accented_theme() } do

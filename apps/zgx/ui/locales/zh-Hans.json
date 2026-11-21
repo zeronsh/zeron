@@ -106,7 +106,8 @@
       "clear_filter": "清除筛选",
       "no_match": "没有与“{q}”匹配的文件",
       "empty": "此文件夹为空",
-      "actions": "文件操作"
+      "actions": "文件操作",
+      "tools": "文件树工具"
     },
     "session_lanes": {
       "open_side": "打开侧边对话 {title}",
@@ -271,7 +272,8 @@
         "body": "其中还没有内容。"
       },
       "lines": "{n, plural, other {# 行}}",
-      "toggle_fit": "连按两下以切换适合窗口"
+      "toggle_fit": "连按两下以切换适合窗口",
+      "actions": "文件操作"
     },
     "dropdown": {
       "placeholder": "选择…",
@@ -394,17 +396,12 @@
         "no_alternation": "模式中不能使用 |（交替）"
       },
       "code": "代码",
-      "no_results": "无结果",
-      "count_of": "第 {cur} 项，共 {total} 项",
       "match_case": "区分大小写",
       "whole_word": "全字匹配",
       "use_pattern": "使用正则表达式",
       "show_options": "显示选项",
       "toggle_replace": "切换替换",
       "find": "查找",
-      "previous_match": "上一个匹配项",
-      "next_match": "下一个匹配项",
-      "close": "关闭",
       "replace": "替换",
       "replace_all": "全部替换",
       "go_to_line_label": "前往行",
@@ -539,7 +536,8 @@
       "files": "{count} {n, plural, other {个文件}}",
       "files_in_folders": "{folders} 个文件夹中的 {count} {n, plural, other {个文件}}",
       "files_match": "{total} 个文件中有 {n} 个匹配",
-      "filter": "筛选文件"
+      "filter": "筛选文件",
+      "view": "差异视图"
     },
     "github_block": {
       "connecting": "正在连接 GitHub",
@@ -924,7 +922,8 @@
       "not_found_hint": "{where}中没有与“{q}”匹配的内容",
       "where_starred": "已加星标的模型",
       "where_models": "模型",
-      "add_key": "添加 {name} API 密钥"
+      "add_key": "添加 {name} API 密钥",
+      "agents": "智能体"
     },
     "effort_slider": {
       "reasoning": "推理强度"
@@ -947,7 +946,6 @@
       "account": "账户",
       "in_use": "使用中",
       "banked": "{n, plural, =0 {没有已储存的重置} other {已储存 # 次重置}}",
-      "banked_now": "使用一次可立即重置会话和周限额，无需等到 {at}。",
       "banked_kept": "保留到下次达到限额时使用。",
       "use_reset": "使用一次重置",
       "connect": "连接 {name} 账户",
@@ -1068,7 +1066,8 @@
       "back": "返回",
       "close": "关闭",
       "navigate": "导航",
-      "label": "命令面板"
+      "label": "命令面板",
+      "scopes": "范围"
     },
     "visual": {
       "untitled": "可视化",
@@ -1114,7 +1113,8 @@
         "medium": "中等肤色",
         "medium_dark": "中等偏深肤色",
         "dark": "深肤色"
-      }
+      },
+      "categories": "类别"
     },
     "editor_menu": {
       "cut": "剪切",
@@ -1150,7 +1150,19 @@
         "chats": "没有与“{q}”匹配的对话",
         "attachments": "没有与“{q}”匹配的附件"
       },
-      "placeholder": "搜索文件、对话和附件"
+      "placeholder": "搜索文件、对话和附件",
+      "scopes": "范围"
+    },
+    "steps": {
+      "label": "第 {current} 步，共 {count} 步"
+    },
+    "find_bar": {
+      "find": "查找",
+      "no_results": "无结果",
+      "count_of": "第 {at} 项，共 {total} 项",
+      "previous": "上一个匹配项",
+      "next": "下一个匹配项",
+      "matches": "匹配项"
     }
   },
   "settings": {
@@ -2653,7 +2665,8 @@
       "project_filter": {
         "search": "搜索项目…",
         "new_project": "新建项目",
-        "all_projects": "所有项目"
+        "all_projects": "所有项目",
+        "label": "项目筛选"
       },
       "connection": {
         "unsaved": "无法保存更改",
@@ -2991,6 +3004,9 @@
       "waiting_on_chat": "另一个对话",
       "stop_delegated": "停止子代理",
       "stop_delegated_failed": "无法停止子代理"
+    },
+    "session_tabs": {
+      "label": "已打开的对话"
     }
   },
   "onboarding": {
@@ -3041,7 +3057,17 @@
     },
     "github": {
       "title": "连接 GitHub",
-      "body": "Cloud 智能体在各自的设备上处理你的仓库。连接 GitHub 后，它们便可克隆和推送。"
+      "body": "Cloud 智能体在各自的设备上处理你的仓库。连接 GitHub 后，它们便可克隆和推送。",
+      "failure": {
+        "zeron_unreachable": "目前无法连接 Zeron。可以先跳过。",
+        "cloud_unavailable": "此账户暂不支持 Cloud。可以先跳过。",
+        "cloud_setup_failed": "无法设置 Cloud。可以先跳过。",
+        "cloud_setting_up": "Cloud 仍在设置中。可以先跳过。",
+        "cloud_not_set_up": "此账户尚未设置 Cloud。",
+        "github_unreachable": "无法连接 GitHub，请重试。",
+        "expired": "验证码在批准前已过期。",
+        "not_approved": "GitHub 未批准此连接，请重试。"
+      }
     },
     "org": {
       "creating": "正在创建",
@@ -3070,10 +3096,6 @@
       "hint": "按 Enter 或输入逗号添加下一个地址。他们加入后将成为成员。"
     },
     "username": {
-      "checking_label": "正在检查用户名",
-      "checking": "正在检查",
-      "available": "可用",
-      "taken": "已被使用",
       "reserved": "已保留",
       "invalid": "只能使用字母、数字、_ 和 -",
       "start": "以字母或数字开头",
@@ -3165,12 +3187,7 @@
       "stop": "Zeron：停止当前运行"
     },
     "find": {
-      "no_results": "无结果",
-      "tally": "第 {at} 项，共 {n} 项",
-      "toolbar": "在对话中查找",
-      "find": "查找",
-      "previous": "上一个匹配项",
-      "next": "下一个匹配项"
+      "toolbar": "在对话中查找"
     },
     "appshots": {
       "limit": "请先移除一个 Appshot，再添加新的（待提交的 Appshot 限额为 96 MB）。",
@@ -3447,12 +3464,7 @@
       "annotate_tooltip": "标注元素  {key}",
       "open_in_browser": "在浏览器中打开",
       "find": {
-        "no_results": "无结果",
-        "tally": "第 {current} 项，共 {count} 项",
-        "label": "在页面中查找",
-        "placeholder": "查找",
-        "previous": "上一个匹配项",
-        "next": "下一个匹配项"
+        "label": "在页面中查找"
       },
       "start": {
         "open_preview": "打开 {name} 预览",
@@ -3905,7 +3917,6 @@
       "builtin": "{name}是 Zeron 的一部分",
       "remove_named": "移除 {name}",
       "update": "更新",
-      "updating": "正在更新…",
       "none_yours": "你还没有插件",
       "none": "暂无插件",
       "none_body": "请智能体创建一个。",
@@ -4110,7 +4121,6 @@
       "choose_file": "选择文件",
       "couldnt_install": "无法安装该模板",
       "update": "更新",
-      "updating": "正在更新",
       "updated_toast": "已更新 {name}",
       "updated_toast_version": "已更新 {name} {version}",
       "couldnt_update": "无法更新 {name}"

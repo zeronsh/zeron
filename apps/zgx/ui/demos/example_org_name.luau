@@ -45,8 +45,9 @@ return {
 				local s = SCENES[shown:peek()] or SCENES.ready
 				return { step = "org", seed = s.seed, zeron = s.zeron }
 			end,
-			screen = function(): Node
+			screen = function(scene: Scene): Node
 				return org {
+					opens_with = scene.seed,
 					on_back = fixture.note("on_back: actions.back(), to Your card."),
 				}
 			end,

@@ -1,12 +1,14 @@
 local Button = require("@self/button")
 local Icon = require("@self/icon")
 local control = require("@self/control")
+local toolbar = require("@self/toolbar")
 local FadeText = require("@self/fade_text")
 local Tile = require("@self/tile")
 local Dropdown = require("@self/dropdown")
 local ModelPicker = require("@self/model_picker")
 local Switch = require("@self/switch")
 local Menu = require("@self/menu")
+local SafeTriangle = require("@self/safe_triangle")
 local IconButton = require("@self/icon_button").IconButton
 local status = require("@self/status")
 local markdown = require("@self/markdown_edit")
@@ -27,6 +29,18 @@ local Layout = require("@self/composer_layout")
 local ComposerMotion = require("@self/composer_motion")
 local EditorMenu = require("@self/editor_menu")
 local ComposerAtoms = require("@self/composer_atoms")
+local Text = require("@self/text")
+local motion = require("@self/motion")
+
+-- The place's leading glyph, the square in a Stop button, and dictation's
+-- wave.
+local PLACE_LEAD = 12
+local STOP = { side = 10, corner = 3 }
+local VOICE_WAVE = { h = 16, min_w = 24 }
+
+local function stop_glyph(ink: string): Node
+	return ui.div { w = STOP.side, h = STOP.side, rounded = ui.raw(STOP.corner, "the stop glyph's corner"), bg = ink }
+end
 
 type ViewGeometry = {
 	height: number, header_height: number, tray_inset: number,
@@ -184,7 +198,10 @@ local BRANCH_MIN = 156
 local BRANCH_KEEP, PLACE_CHROME = 72, 50
 local PROJECT_MIN, PROJECT_MAX, BRANCH_MAX, BRANCH_FLOOR = 44, 140, 180, 36
 local DEVICE_MAX, DEVICE_KEEP, DEVICE_MIN = 120, 72, 36
-local PLACE_CHEVRON = 14
+-- What a chevron between two of them takes, with its gap.
+local PLACE_CHEVRON = control.ICON.sm
+-- The footer's chips: one height, one corner (the menus' row corner),
+-- each lead (a glyph's 12) 6 in all round, and as far from its words.
 local CHIP_H, CHIP_RADIUS = 24, "$radius.lg"
 local LIFT = "$zeron.space.hair"
 type Folded = { level: number, access_at: { [string]: number }, where_icon: number?, model_at: { [string]: number }? }
@@ -242,18 +259,14 @@ local function plan_row(plan: State<boolean>): Node
 			grow = 1,
 			min_w = 0,
 			gap = "$zeron.space.hair",
-			ui.text {
+			Text {
 				locale.t("ds.composer.plan.mode"),
-				text_size = "$font.size.md",
-				line_height = "$font.line.md",
-				weight = "$font.weight.medium",
-				color = "$text.primary",
+				style = "body_strong",
 			},
-			ui.text {
+			Text {
 				locale.t("ds.composer.plan.hint"),
-				text_size = "$font.size.sm",
-				line_height = "$font.line.sm",
-				color = "$text.tertiary",
+				style = "caption",
+				tone = "tertiary",
 				wrap = true,
 			},
 		},
@@ -353,7 +366,7 @@ local function fixed_row(label: Message, current: () -> Choice): Node
 			function()
 				return current().label
 			end,
-			text_size = "$font.size.md",
+			style = "body",
 			color = "$text.disabled",
 			grow = 1,
 		},
@@ -405,12 +418,40 @@ local function submenu(
 		placement = { side = "right", align = "start", offset = 7 },
 		trigger = function(menu: Dropdown.Menu): Node
 			return ui.menu_item(Menu.look {
+				ref = menu.ref,
 				label = label,
 				bg = function()
-					return if menu.open:get() then "$hover" else "#00000000"
+					return if menu.open:get() then "$hover" else "transparent"
 				end,
 				on_mount = menu.on_mount,
-				on_click = menu.on_click,
+				-- A press opens it, as hovering does; one already open stays
+				-- open (a hover opened it just before), as a system menu's
+				-- row, and the keys go into it.
+				on_click = function()
+					local was_open = menu.open:peek()
+					if menu.on_click then
+						menu.on_click()
+					elseif not was_open then
+						menu.toggle()
+					end
+					if was_open then
+						menu.enter()
+					end
+				end,
+				-- The arrow toward it opens it, or goes into it.
+				on_key = function(e: KeyEvent): boolean
+					if menu.open:peek() then
+						local from, to = menu.ref:peek(), menu.panel()
+						if from and to and SafeTriangle.into(from, to) == e.key then
+							menu.enter()
+							return true
+						end
+					elseif e.key == "ArrowRight" then
+						menu.toggle()
+						return true
+					end
+					return false
+				end,
 				on_hover = menu.on_hover,
 				on_pointer_move = menu.on_pointer_move,
 				choice_mark(current),
@@ -418,7 +459,7 @@ local function submenu(
 					function()
 						return current().label
 					end,
-					text_size = "$font.size.md",
+					style = "body",
 					color = "$text.primary",
 					grow = 1,
 				},
@@ -428,7 +469,7 @@ local function submenu(
 					self = "center",
 					shrink = 0,
 					color = "$warning",
-					Icon { name = "wifi-off", size = 12 },
+					Icon { name = "wifi-off", size = "xs" },
 				}),
 				Menu.chevron(),
 			})
@@ -638,7 +679,7 @@ local function ring(used: number | () -> number, usage: (() -> Usage?)?, side: (
 			px = "$zeron.space.tight",
 			items = "center",
 			rounded = CHIP_RADIUS,
-			hover = { bg = "$hover" },
+			hover = control.wash(),
 			focusable = usage ~= nil,
 			label = locale.t("ds.composer.context_used"),
 			tooltip = if usage then context_usage.Card { usage = usage } else nil,
@@ -734,8 +775,9 @@ local function place_line(p: Place): { Child }
 			aria_hidden = true,
 		},
 		ui.presence(lead, function(kind: string): Node
-			return ui.div { class = `place-lead-{kind}`, Icon { name = kind :: Icon.Name, size = 12 } }
-		end, { shrink = 0, w = 12, h = 12, items = "center", justify = "center", id = "composer-place-lead" }),
+			-- (Its kind named, for tests: "place-lead-worktree".)
+			return ui.div { class = `place-lead-{kind}`, Icon { name = kind :: Icon.Name, size = "xs" } }
+		end, { shrink = 0, w = PLACE_LEAD, h = PLACE_LEAD, items = "center", justify = "center", id = "composer-place-lead" }),
 		ui.show(function(): boolean
 			return unfolded() and has_device()
 		end, ui.row {
@@ -758,7 +800,7 @@ local function place_line(p: Place): { Child }
 				shrink = 0,
 				color = "$text.disabled",
 				aria_hidden = true,
-				Icon { name = "alt-arrow-right-bold", size = 10 },
+				Icon { name = "alt-arrow-right-bold", size = "micro" },
 			},
 		}),
 		ui.show(function(): boolean
@@ -789,7 +831,8 @@ local function place_line(p: Place): { Child }
 				shrink = 0,
 				color = "$text.disabled",
 				aria_hidden = true,
-				Icon { name = "alt-arrow-right-bold", size = 10 },
+				-- (A heavier stroke: at 10 pt the plain one read as a typed "›".)
+				Icon { name = "alt-arrow-right-bold", size = "micro" },
 			}),
 			FadeText {
 				p.branch,
@@ -1110,7 +1153,7 @@ return ui.component(function(props: Props): Node
 		icon = true,
 		label = locale.t("ds.composer.cancel_dictation"),
 		on_click = props.on_cancel_dictation,
-		Icon { name = "close", size = 16 },
+		Icon { name = "close", size = "md" },
 	}, Button {
 		tone = "secondary",
 		shape = "pill",
@@ -1119,7 +1162,7 @@ return ui.component(function(props: Props): Node
 		label = locale.t("ds.composer.attach"),
 		disabled = disabled,
 		on_click = props.on_attach,
-		Icon { name = "plus", size = 18 },
+		Icon { name = "plus", size = "lg" },
 	})
 	local function side(): string
 		local below = props.menus_below
@@ -1343,7 +1386,7 @@ return ui.component(function(props: Props): Node
 		icon = true,
 		label = locale.t("ds.composer.stop_dictating"),
 		on_click = props.on_dictate,
-		ui.div { w = 10, h = 10, rounded = ui.raw(3, "the stop glyph's corner"), bg = "$accent.text" },
+		stop_glyph("$accent.text"),
 	}, Button {
 		tone = "ghost",
 		shape = "pill",
@@ -1352,7 +1395,7 @@ return ui.component(function(props: Props): Node
 		label = locale.t("ds.composer.dictate"),
 		disabled = disabled,
 		on_click = props.on_dictate,
-		Icon { name = "microphone", size = 18 },
+		Icon { name = "microphone", size = "lg" },
 	})
 	local function send_control(): Node
 		return Button {
@@ -1367,7 +1410,7 @@ return ui.component(function(props: Props): Node
 			end,
 			on_press = if spoken then spoken.on_send_press else nil,
 			on_click = send,
-			Icon { name = "arrow-up", size = 14 },
+			Icon { name = "arrow-up", size = "sm" },
 		}
 	end
 	local send_button = ui.show(
@@ -1392,7 +1435,7 @@ return ui.component(function(props: Props): Node
 		icon = true,
 		label = locale.t("ds.composer.stop"),
 		on_click = props.on_stop,
-		ui.div { w = 10, h = 10, rounded = ui.raw(3, "the stop glyph's corner"), bg = "$zeron.primary.text" },
+		stop_glyph("$zeron.primary.text"),
 	}
 	local function ask_controls(): Node
 		return ui.row {
@@ -1516,35 +1559,34 @@ return ui.component(function(props: Props): Node
 					rounded = "$radius.full",
 					bg = "$zeron.composer.voice.bg",
 					ui.div {
-						w = 8,
-						h = 8,
+						w = control.DOT.lg,
+						h = control.DOT.lg,
 						shrink = 0,
 						rounded = "$radius.full",
 						bg = "$zeron.composer.voice.ink",
-						opacity = ui.loop { from = 0.35, to = 1, duration = 900, fps = 30 },
+						opacity = if motion.reduced_now() then nil else ui.loop { from = 0.35, to = 1, duration = 900, fps = 30 },
 					},
 					if spoken and spoken.levels and spoken.phase then VoiceWave { levels = spoken.levels, phase = spoken.phase } else ui.div {
 						grow = 1,
-						h = 16,
-						min_w = 24,
+						h = VOICE_WAVE.h,
+						min_w = VOICE_WAVE.min_w,
 						bg_shader = VOICE,
 						shader_clock = true,
 						shader_params = { ui.theme.get("zeron.composer.voice.ink"), { 0, 0, 0, 0 }, { 0, 0, 0, 0 }, { 0, 0, 0, 0 } },
 					},
-					ui.text {
+					Text {
 						clock,
+						style = "mono_small",
 						shrink = 0,
 						tabular = true,
-						font = "$font.mono",
-						text_size = "$font.size.xs",
 						color = function()
 							return if VOICE_LIMIT - voice_seconds:get() <= VOICE_WARN then "$warning" else "$text.secondary"
 						end,
 					},
 				}
 			end, {
-				enter = { opacity = { 0, 1 }, x = { 40, 0 }, duration = 320, ease = "out(3)" },
-				exit = { opacity = 0, x = 40, duration = 200, ease = "out(3)" },
+				enter = motion.timed({ opacity = { 0, 1 }, x = { 40, 0 } }, "page", "enter"),
+				exit = motion.timed({ opacity = 0, x = 40 }, "base", "enter"),
 			}),
 		}
 	end
@@ -1647,8 +1689,8 @@ return ui.component(function(props: Props): Node
 			return ask.Approval { approval = approval() :: ask.Approval }
 		end, {
 			w_full = true,
-			enter = { opacity = { 0, 1 }, duration = 200, ease = "outCubic" },
-			exit = { opacity = 0, duration = 120 },
+			enter = motion.timed({ opacity = { 0, 1 } }, "base", "enter"),
+			exit = motion.timed({ opacity = 0 }, "fast"),
 		}),
 		cargo_strip,
 	}
@@ -1744,7 +1786,9 @@ return ui.component(function(props: Props): Node
 		overflow = "hidden",
 		rounded = "$zeron.composer.radius",
 		border = Layout.BORDER,
-		border_color = "#00000000",
+		border_color = "transparent",
+		-- (Neither `on_files` nor its overlay: files are what's around it to
+		-- take, the drop going on up to it.)
 		on_file_hover = if props.on_files or props.drop_overlay ~= false
 			then function(inside: boolean)
 				dropping:set(inside)
@@ -1865,7 +1909,7 @@ return ui.component(function(props: Props): Node
 				py = 0,
 				border = 0,
 				rounded = 0,
-				bg = "#00000000",
+				bg = "transparent",
 				focus = { border = 0, outline = 0 },
 				wrap = true,
 				text_size = "$zeron.composer.text",
@@ -2117,6 +2161,7 @@ return ui.component(function(props: Props): Node
 			end
 			local function chip(menu: Dropdown.Menu, label: Message | () -> string, place: Place): Node
 				return ui.button {
+					ref = menu.ref,
 					label = label :: any,
 					h = CHIP_H,
 					px = "$zeron.space.tight",
@@ -2127,10 +2172,10 @@ return ui.component(function(props: Props): Node
 					text_size = "$font.size.sm",
 					weight = "$font.weight.medium",
 					bg = function(): string
-						return if menu.open:get() then "$hover" else "#00000000"
+						return if menu.open:get() then "$hover" else "transparent"
 					end,
 					color = "$text.tertiary",
-					hover = { bg = "$hover", color = "$text.secondary" },
+					hover = control.wash("$text.secondary"),
 					active = { bg = "$pressed", color = "$text.secondary" },
 					on_click = menu.toggle,
 					table.unpack(place_line(place)),
@@ -2227,22 +2272,30 @@ return ui.component(function(props: Props): Node
 				}
 			)
 		end
-		footer = ui.row {
-			id = props.toolbar_id,
-			on_resize = measure(footer_w, "w"),
-			relative = true,
-			h = 24,
-			mt = function(): any
-				return if on_tray() then `${TRAY_GAP}` else "$space.2"
-			end :: any,
-			mb = function(): any
-				return if on_tray() then `${TRAY_GAP}` else 0
-			end :: any,
-			px = function(): any
-				return if on_tray() then ui.raw(view_geometry:get().tray_inset, "the pill's controls' inset") else "$zeron.space.snug"
-			end :: any,
-			items = "center",
-			gap = "$space.1",
+		-- (Not a roving toolbar: the model, the ring and Send are a Tab stop each.)
+		footer = toolbar.Toolbar {
+			roving = false,
+			h = control.SCALE.xs,
+			box = {
+				id = props.toolbar_id,
+				on_resize = measure(footer_w, "w"),
+				relative = true,
+				-- On the tray: a tight step under the pill and above the tray's
+				-- foot (the pill's full control inset read too airy there), and
+				-- the pill's controls' inset from its sides, lined up with + and
+				-- Send.
+				mt = function(): any
+					return if on_tray() then `${TRAY_GAP}` else "$space.2"
+				end :: any,
+				mb = function(): any
+					return if on_tray() then `${TRAY_GAP}` else 0
+				end :: any,
+				px = function(): any
+					return if on_tray() then ui.raw(view_geometry:get().tray_inset, "the pill's controls' inset") else "$zeron.space.snug"
+				end :: any,
+			},
+			-- Its blank room, between and beside its controls: the draft's,
+			-- as the pill's is.
 			ui.div {
 				absolute = true,
 				left = 0,
@@ -2361,7 +2414,7 @@ return ui.component(function(props: Props): Node
 		w_full = true,
 		relative = true,
 		opacity = function(): number
-			return if disabled() then (ui.theme.get("zeron.disabled") :: number?) or 0.4 else 1
+			return if disabled() then (ui.theme.get("zeron.disabled") :: number) else 1
 		end,
 		ui.presence(function(): string?
 			return if footer_on_tray and footer_on_tray() then "tray" else nil
@@ -2377,12 +2430,9 @@ return ui.component(function(props: Props): Node
 				rounded = "$zeron.composer.tray.radius",
 				rounded_tl = 0,
 				rounded_tr = 0,
-				bg = function(): string
-					return if material.see_through() then "$zeron.composer.tint" else "$zeron.composer.solid"
-				end,
-				backdrop_blur = function(): number
-					return if material.see_through() then 16 else 0
-				end,
+				bg = material.pick("$zeron.composer.tint", "$zeron.composer.solid"),
+				-- (Zeron's MENU_BLUR, the menus' token.)
+				backdrop_blur = material.frosted_blur(),
 			}
 		end, {
 			absolute = true,
@@ -2391,8 +2441,8 @@ return ui.component(function(props: Props): Node
 			bottom = 0,
 			h = tray_h,
 			pointer_events = "none",
-			enter = { opacity = { 0, 1 }, duration = 220, ease = "out(3)" },
-			exit = { opacity = 0, duration = 160 },
+			enter = motion.timed({ opacity = { 0, 1 } }, "slow", "enter"),
+			exit = motion.timed({ opacity = 0 }, "base"),
 		}),
 		ui.column {
 			w_full = true,
@@ -2408,15 +2458,9 @@ return ui.component(function(props: Props): Node
 				rounded = "$zeron.composer.radius",
 				border = 1,
 				border_color = "$zeron.composer.edge",
-				bg = function()
-					return if material.see_through() then "$zeron.composer.tint" else "$zeron.composer.solid"
-				end,
-				backdrop_blur = function()
-					return if material.see_through() then 16 else 0
-				end,
-				shadow = function()
-					return if material.see_through() then "$zeron.composer.rest" else "$zeron.composer.shadow"
-				end,
+				bg = material.pick("$zeron.composer.tint", "$zeron.composer.solid"),
+				backdrop_blur = material.frosted_blur(),
+				shadow = material.pick("$zeron.composer.rest", "$zeron.composer.shadow"),
 			},
 			ui.column { ref = deck_size, w_full = true, shrink = 0, trays },
 			ui.popover(m.popover(surface)),
@@ -2428,7 +2472,7 @@ return ui.component(function(props: Props): Node
 				left = 0,
 				right = 0,
 				justify = "center",
-				top = ui.raw(-(dock.PILL_H + dock.PILL_GAP), "the pill's height and its gap over the composer"),
+				top = -(dock.PILL_H + dock.PILL_GAP),
 				h = dock.PILL_H,
 				pointer_events = "none",
 				tray_pill,

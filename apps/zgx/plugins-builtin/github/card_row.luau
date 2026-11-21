@@ -1,6 +1,8 @@
 --!strict
 
 local Badge = require("@ds/badge")
+local Text = require("@ds/text") :: any
+local control = require("@ds/control")
 
 local GLYPH: { [string]: string } = {
 	open = "pull-request",
@@ -8,7 +10,8 @@ local GLYPH: { [string]: string } = {
 	closed = "pull-request-closed",
 	draft = "pull-request-draft",
 }
-local GLYPH_SIZE = 12
+-- The card's own rows' glyph (ds/session_card).
+local GLYPH_SIZE = control.ICON.xs
 
 return function(pr: () -> any): Node
 	local function state(): string
@@ -22,16 +25,16 @@ return function(pr: () -> any): Node
 		gap = "$space.2",
 		items = "center",
 		ui.div { w = GLYPH_SIZE, h = GLYPH_SIZE, shrink = 0 },
-		ui.text {
+		Text {
 			function(): string
 				local now = pr()
 				return if now then now.title or "" else ""
 			end,
+			style = "footnote",
+			tone = "secondary",
 			grow = 1,
 			min_w = 0,
 			truncate = true,
-			text_size = "$font.size.xs",
-			color = "$text.secondary",
 		},
 		ui.presence(function(): string
 			local now = pr()

@@ -44,7 +44,7 @@ end
 local function sliders(label: string, states: { State<number> }, extra: { [string]: any }, h: number?): any
 	local cells: { Child } = {}
 	for i, value in { states[1], states[2], states[3], states[2] } do
-		local p: { [string]: any } = { value = value, w = 160, disabled = if i == 4 then true else nil }
+		local p: { [string]: any } = { value = value, width = "md", disabled = if i == 4 then true else nil }
 		for k, v in extra do
 			p[k] = v
 		end
@@ -61,16 +61,16 @@ return function(): { Child }
 			label = size,
 			h = 72,
 			cells = {
-				Select { value = merge, options = MERGE, name = "Merge with", size = s, w = 160 },
+				Select { value = merge, options = MERGE, name = "Merge with", size = s, width = "md" },
 				Select {
 					value = editor,
 					options = EDITORS,
 					name = "Open files in",
 					placeholder = "Choose an editor",
 					size = s,
-					w = 160,
+					width = "md",
 				},
-				Select { value = appearance, options = APPEARANCE, name = "Appearance", size = s, w = 160 },
+				Select { value = appearance, options = APPEARANCE, name = "Appearance", size = s, width = "md" },
 				Select {
 					value = editor,
 					options = EDITORS,
@@ -78,9 +78,9 @@ return function(): { Child }
 					placeholder = "Required",
 					error = "Choose one.",
 					size = s,
-					w = 160,
+					width = "md",
 				},
-				Select { value = merge, options = MERGE, name = "Merge with", disabled = true, size = s, w = 160 },
+				Select { value = merge, options = MERGE, name = "Merge with", disabled = true, size = s, width = "md" },
 			},
 		})
 	end

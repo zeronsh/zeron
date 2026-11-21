@@ -22,7 +22,7 @@ return {
 	demo = function()
 		return kit.page(
 			kit.block(
-				"SELECT",
+				"Select",
 				ui.row {
 					gap = "$space.6",
 					items = "start",
@@ -51,7 +51,7 @@ return {
 					Select {
 						value = merge,
 						label = "Merge with",
-						w = 280,
+						width = "lg",
 						options = {
 							{ value = "merge", label = "Merge commit", description = "Every commit, joined by a merge." },
 							{ value = "squash", label = "Squash and merge", description = "One commit on the base." },
@@ -63,7 +63,7 @@ return {
 					Select {
 						value = zone,
 						name = "Time zone",
-						w = 200,
+						width = "md",
 						options = {
 							{ value = "hon", label = "Honolulu" }, { value = "anc", label = "Anchorage" },
 							{ value = "van", label = "Vancouver" }, { value = "den", label = "Denver" },
@@ -78,20 +78,20 @@ return {
 					Select {
 						value = long_one,
 						name = "Long",
-						w = 160,
+						width = "md",
 						options = {
 							{ value = "long", label = "A name far longer than its button" },
 							{ value = "short", label = "Short" },
 						},
 					},
-					Select { value = appearance, size = "lg", w = 200, name = "Large", options = { { value = "system", label = "Match system", icon = "monitor" }, { value = "light", label = "Light", icon = "global" }, { value = "dark", label = "Dark", icon = "moon" } } }
+					Select { value = appearance, size = "lg", width = "md", name = "Large", options = { { value = "system", label = "Match system", icon = "monitor" }, { value = "light", label = "Light", icon = "global" }, { value = "dark", label = "Dark", icon = "moon" } } }
 				),
 				kit.row(
-					Select { value = appearance, size = "sm", w = 160, name = "Small", options = { { value = "system", label = "Match system" }, { value = "light", label = "Light" }, { value = "dark", label = "Dark" } } },
-					Select { value = appearance, disabled = true, w = 180, name = "Disabled", options = { { value = "system", label = "Match system" } } },
+					Select { value = appearance, size = "sm", width = "md", name = "Small", options = { { value = "system", label = "Match system" }, { value = "light", label = "Light" }, { value = "dark", label = "Dark" } } },
+					Select { value = appearance, disabled = true, width = "md", name = "Disabled", options = { { value = "system", label = "Match system" } } },
 					Select {
 						value = editor,
-						w = 200,
+						width = "md",
 						name = "Wrong",
 						placeholder = "Required",
 						options = { { value = "zed", label = "Zed" } },
@@ -102,7 +102,7 @@ return {
 				)
 			),
 			kit.block(
-				"SLIDER",
+				"Slider",
 				ui.column {
 					gap = "$space.5",
 					w = 360,
@@ -145,7 +145,7 @@ return {
 				}
 			),
 			kit.block(
-				"NUMBER STEPPER",
+				"Number stepper",
 				kit.row(
 					NumberStepper { value = agents, min = 1, max = 8, label = "Parallel agents" },
 					NumberStepper { value = timeout, min = 5, max = 300, step = 5, unit = "s", label = "Timeout" },

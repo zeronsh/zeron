@@ -122,7 +122,6 @@ local PARTS: { Part } = {
 					"ex_add_agent",
 					"ex_resets",
 					"ex_git_commit",
-					"ex_git_pr",
 					"ex_git_review",
 					"ex_git_merge",
 				},

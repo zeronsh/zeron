@@ -4,20 +4,25 @@ local api = require("@account/api")
 local state = require("./state")
 local actions = require("./actions")
 
-export type Props = { step: number?, count: number?, on_back: () -> () }
-
-local function slug(s: string): string
-	local out = string.gsub(string.lower(s), "[^%w]+", "-")
-	return (string.gsub(out, "^%-*(.-)%-*$", "%1"))
-end
+export type Props = {
+	step: number?,
+	count: number?,
+	on_back: () -> (),
+	-- The name its field opens with (empty by default).
+	opens_with: string?,
+}
 
 local MAX = 80
 
 return function(props: Props): Node
-	local name = ui.use_state("")
+	local name = ui.use_state(props.opens_with or "")
 	local saving = ui.use_state(false)
 	local failed = ui.use_state(nil :: string?)
 
+	-- Already in one (the answer at sign-in came late, or never came): work
+	-- in it, and on. Until that's known the step stands whole, its line
+	-- saying it's checking and its way on waiting.
+	-- (Asked once a visit: a hot reload doesn't ask again, the answer kept.)
 	local known = {
 		get = function(_): boolean
 			return state.answered("orgs")
@@ -99,13 +104,11 @@ return function(props: Props): Node
 			end,
 			disabled = function()
 				local n = trimmed()
-				return saving:get() or n == "" or #n > MAX
+				return saving:get() or not known:get() or n == "" or #n > MAX
 			end,
 			on_click = create,
 		},
-		ui.show(function()
-			return known:get()
-		end, Onboarding.Form {
+		Onboarding.Form {
 			title = ui.t("onboarding.org.title") :: any,
 			body = function()
 				return if failed:get()
@@ -129,13 +132,13 @@ return function(props: Props): Node
 				ds.AddressLine {
 					prefix = "zeron.sh/",
 					value = function()
-						return slug(name:get())
+						return state.slug(name:get())
 					end,
 					status = function()
-						return ""
+						return if not known:get() then "checking" else ""
 					end,
 				},
 			},
-		}),
+		},
 	}
 end

@@ -1,3 +1,29 @@
+-- The ways to share a member card, as one quiet control: Share on X, Copy
+-- link, Save image, each its glyph and its words, in one surface (the base
+-- surface with a hairline, nothing like a screen's filled way on), a
+-- hairline between each. A row of them under a card, or a column beside
+-- one (`vertical`, with the width the column takes).
+--
+-- Each is a ghost pill that starts at its pad, not its middle, as wide as
+-- its words at rest, and settles into its done word in place (Shared,
+-- Copied: each shorter than the words it replaces), so the control keeps
+-- its shape in every state. Which is done is the page's `state`
+-- ("shared", "copied", anything else for neither); a click sets it, or
+-- sets it back to "ready" (`on_share`, `on_copy`, `on_save` run first,
+-- when given: the page's own share, clipboard and picture). Save image is
+-- drawn only when `on_save` is given.
+--
+-- Its forms (`form`): "row" (under a card), "column" (beside one), and
+-- "glyphs" (under a small card, a profile's preview): the glyphs alone in
+-- a pill as wide as the card, its equal segments filling it, each glyph
+-- centred in its own, the segment its button, the hairlines on the segments' boundaries; each its
+-- words as a tooltip and its name to assistive technology, a check in a
+-- glyph's place once done.
+--
+--   CardActions { state = shown }
+--   CardActions { state = shown, form = "column", w = 152 }
+--   CardActions { state = shown, form = "glyphs", w = 180 }
+
 local Button = require("@self/button")
 local Icon = require("@self/icon")
 local control = require("@self/control")
@@ -35,8 +61,22 @@ return function(props: Props): Node
 	local form: Form = props.form or (if props.vertical then "column" elseif props.compact then "glyphs" else "row")
 	local vertical = form == "column"
 	local compact = form == "glyphs"
-	local hair = (ui.theme.get("zeron.space.hair") :: number?) or 2
-	local segment = ((props.w or 180) - 2 - hair * 2 - (1 + hair * 2) * 2) / 3
+	-- A segment's width: the pill's, less its edges and inset, and the two
+	-- hairlines with their room (zgx's buttons don't grow into a row).
+	local hair = (ui.theme.get("zeron.space.hair") :: number)
+	-- The ways it has: Share and Copy always, Save image only with the
+	-- page's own `on_save` (no picture to write, no button that does
+	-- nothing).
+	local runs = { props.on_share, props.on_copy, props.on_save }
+	local ways: { number } = {}
+	for i, a in ACTIONS do
+		if a.state ~= nil or runs[i] ~= nil then
+			table.insert(ways, i)
+		end
+	end
+	local n = #ways
+	local segment = ((props.w or 180) - 2 - hair * 2 - (1 + hair * 2) * (n - 1)) / n
+	-- A segment's height, when the pill's is set: inside its edge and inset.
 	local segment_h = if props.h then props.h - 2 - hair * 2 else nil
 	local function action(a: Action, run: (() -> ())?): Node
 		local function is_done(): boolean
@@ -46,7 +86,7 @@ return function(props: Props): Node
 			if a.mark then
 				return ui.svg { src = a.mark, tint = "currentColor", w = 14, h = 14 }
 			end
-			return Icon { name = a.icon, size = 16 }
+			return Icon { name = a.icon, size = "md" }
 		end
 		local function press()
 			if run then
@@ -64,7 +104,7 @@ return function(props: Props): Node
 				items = "center",
 				justify = "center",
 				Button {
-					ui.show(is_done, Icon { name = "check", size = 16 }, rest()),
+					ui.show(is_done, Icon { name = "check", size = "md" }, rest()),
 					w = segment,
 					h = segment_h,
 					px = 0,
@@ -91,10 +131,10 @@ return function(props: Props): Node
 			on_click = press,
 		}
 	end
-	local runs = { props.on_share, props.on_copy, props.on_save }
 	local kids: { Node } = {}
-	for i, a in ACTIONS do
-		if i > 1 then
+	for at, i in ways do
+		local a = ACTIONS[i]
+		if at > 1 then
 			table.insert(kids, ui.div {
 				w = if vertical then nil else 1,
 				h = if vertical then 1 elseif segment_h then segment_h - 12 else 20,

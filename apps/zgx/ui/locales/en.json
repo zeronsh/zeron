@@ -106,7 +106,8 @@
       "clear_filter": "Clear filter",
       "no_match": "No files match “{q}”",
       "empty": "This folder is empty",
-      "actions": "Files actions"
+      "actions": "Files actions",
+      "tools": "File tree tools"
     },
     "session_lanes": {
       "open_side": "Open side chat {title}",
@@ -271,7 +272,8 @@
         "body": "There's nothing in it yet."
       },
       "lines": "{n, plural, one {# line} other {# lines}}",
-      "toggle_fit": "Double-click to toggle fit"
+      "toggle_fit": "Double-click to toggle fit",
+      "actions": "File actions"
     },
     "dropdown": {
       "placeholder": "Choose…",
@@ -394,17 +396,12 @@
         "no_alternation": "No | (alternation) in patterns"
       },
       "code": "Code",
-      "no_results": "No results",
-      "count_of": "{cur} of {total}",
       "match_case": "Match Case",
       "whole_word": "Whole Word",
       "use_pattern": "Use Pattern",
       "show_options": "Show Options",
       "toggle_replace": "Toggle Replace",
       "find": "Find",
-      "previous_match": "Previous Match",
-      "next_match": "Next Match",
-      "close": "Close",
       "replace": "Replace",
       "replace_all": "All",
       "go_to_line_label": "Go to line",
@@ -539,7 +536,8 @@
       "files": "{count} {n, plural, one {file} other {files}}",
       "files_in_folders": "{count} {n, plural, one {file} other {files}} in {folders} folders",
       "files_match": "{n} of {total} files match",
-      "filter": "Filter files"
+      "filter": "Filter files",
+      "view": "Diff view"
     },
     "github_block": {
       "connecting": "Connecting GitHub",
@@ -924,7 +922,8 @@
       "not_found_hint": "Nothing in {where} matches “{q}”",
       "where_starred": "starred models",
       "where_models": "models",
-      "add_key": "Add {name} API key"
+      "add_key": "Add {name} API key",
+      "agents": "Agents"
     },
     "effort_slider": {
       "reasoning": "Reasoning"
@@ -947,7 +946,6 @@
       "account": "Account",
       "in_use": "In use",
       "banked": "{n, plural, =0 {No resets banked} one {# reset banked} other {# resets banked}}",
-      "banked_now": "One starts the session and week over now, instead of waiting until {at}.",
       "banked_kept": "Kept for the next time a limit is hit.",
       "use_reset": "Use a reset",
       "connect": "Connect a {name} account",
@@ -1068,7 +1066,8 @@
       "back": "Back",
       "close": "Close",
       "navigate": "Navigate",
-      "label": "Command palette"
+      "label": "Command palette",
+      "scopes": "Scopes"
     },
     "visual": {
       "untitled": "Visual",
@@ -1114,7 +1113,8 @@
         "medium": "Medium",
         "medium_dark": "Medium-dark",
         "dark": "Dark"
-      }
+      },
+      "categories": "Categories"
     },
     "editor_menu": {
       "cut": "Cut",
@@ -1150,7 +1150,19 @@
         "chats": "No chats match “{q}”",
         "attachments": "No attachments match “{q}”"
       },
-      "placeholder": "Search files, chats, attachments"
+      "placeholder": "Search files, chats, attachments",
+      "scopes": "Scopes"
+    },
+    "steps": {
+      "label": "Step {current} of {count}"
+    },
+    "find_bar": {
+      "find": "Find",
+      "no_results": "No results",
+      "count_of": "{at} of {total}",
+      "previous": "Previous Match",
+      "next": "Next Match",
+      "matches": "Matches"
     }
   },
   "settings": {
@@ -2653,7 +2665,8 @@
       "project_filter": {
         "search": "Search projects…",
         "new_project": "New project",
-        "all_projects": "All projects"
+        "all_projects": "All projects",
+        "label": "Project filter"
       },
       "connection": {
         "unsaved": "Changes could not be saved",
@@ -2991,6 +3004,9 @@
       "waiting_on_chat": "Another chat",
       "stop_delegated": "Stop subagents",
       "stop_delegated_failed": "Couldn't stop the subagents"
+    },
+    "session_tabs": {
+      "label": "Open chats"
     }
   },
   "onboarding": {
@@ -3041,7 +3057,17 @@
     },
     "github": {
       "title": "Connect GitHub",
-      "body": "Cloud agents work in your repositories on machines of their own. Connect GitHub so they can clone and push."
+      "body": "Cloud agents work in your repositories on machines of their own. Connect GitHub so they can clone and push.",
+      "failure": {
+        "zeron_unreachable": "Zeron can't be reached right now. Skip for now.",
+        "cloud_unavailable": "Cloud isn't available for this account yet. Skip for now.",
+        "cloud_setup_failed": "Cloud couldn't be set up. Skip for now.",
+        "cloud_setting_up": "Cloud is still setting up. Skip for now.",
+        "cloud_not_set_up": "Cloud isn't set up for this account yet.",
+        "github_unreachable": "GitHub couldn't be reached. Try again.",
+        "expired": "The code expired before it was approved.",
+        "not_approved": "GitHub didn't approve the connection. Try again."
+      }
     },
     "org": {
       "creating": "Creating",
@@ -3070,10 +3096,6 @@
       "hint": "Enter or a comma adds another. They join as members."
     },
     "username": {
-      "checking_label": "Checking the username",
-      "checking": "Checking",
-      "available": "Available",
-      "taken": "Taken",
       "reserved": "Reserved",
       "invalid": "Letters, digits, _ and - only",
       "start": "Start with a letter or digit",
@@ -3165,12 +3187,7 @@
       "stop": "Zeron: stop the active run"
     },
     "find": {
-      "no_results": "No results",
-      "tally": "{at} of {n}",
-      "toolbar": "Find in chat",
-      "find": "Find",
-      "previous": "Previous Match",
-      "next": "Next Match"
+      "toolbar": "Find in chat"
     },
     "appshots": {
       "limit": "Remove an Appshot before adding another (96 MB staged Appshot limit).",
@@ -3447,12 +3464,7 @@
       "annotate_tooltip": "Annotate an element  {key}",
       "open_in_browser": "Open in Browser",
       "find": {
-        "no_results": "No results",
-        "tally": "{current} of {count}",
-        "label": "Find in page",
-        "placeholder": "Find",
-        "previous": "Previous Match",
-        "next": "Next Match"
+        "label": "Find in page"
       },
       "start": {
         "open_preview": "Open {name} preview",
@@ -3905,7 +3917,6 @@
       "builtin": "{name} is part of Zeron",
       "remove_named": "Remove {name}",
       "update": "Update",
-      "updating": "Updating…",
       "none_yours": "None of yours yet",
       "none": "No plugins yet",
       "none_body": "Ask an agent to make one.",
@@ -4110,7 +4121,6 @@
       "choose_file": "Choose File",
       "couldnt_install": "Couldn't install the template",
       "update": "Update",
-      "updating": "Updating",
       "updated_toast": "Updated {name}",
       "updated_toast_version": "Updated {name} {version}",
       "couldnt_update": "Couldn't update {name}"

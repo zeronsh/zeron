@@ -20,6 +20,7 @@ local chat_shared = require("@app/screens/chat/shared")
 local DropOverlay = require("@ds/drop_overlay")
 local Dock = require("@app/screens/chat/dock")
 local control = require("@ds/control")
+local sizes = require("@ds/sizes")
 local Glass = require("@ds/glass")
 
 export type Props = {
@@ -29,13 +30,23 @@ export type Props = {
 	settings: (() -> Node)?,
 }
 
-local TITLE_H = 38
+-- The title bar's height (Zeron's): the pages start under it, the
+-- wallpaper runs under it to the window's top.
+local TITLE_H = require("@app/screens/chat/dock").TITLE_H
+-- The top bar over the cards: a tab on the bar's line, the window's gap over
+-- and under it. Its height is the title bar's own, as the platform draws it.
 local function top_bar(): number
 	return ds.TitleBar.bar_height()
 end
-local WINDOW_EDGE = 5
-local SIDEBAR_GAP = 5
-local EXPAND = 24
+local WINDOW_EDGE = sizes.FRAME.edge
+-- The window's gap before the sidebar's card, part of the sidebar's move
+-- (screens/shell/sidebar `before`).
+local SIDEBAR_GAP = WINDOW_EDGE
+local EDGE_PAD = ui.raw(WINDOW_EDGE, "the window's edge: fixed geometry, not a step of the scale")
+-- The panel's Expand on the top bar (the bar's controls' size).
+local EXPAND = control.SCALE.xs
+-- What the title line's right end keeps for the bar's controls there. (The
+-- line itself is the bar's: `ds.TitleBar.middle`.)
 local TITLE_RIGHT = 64
 local TITLE_ROW_PAD = 10
 local FILES_MIN, FILES_W = fit.RIGHT_PANE_MIN, 660
@@ -129,7 +140,11 @@ return function(props: Props): Node
 	end)
 	pane.rounded = "$zeron.inset.radius"
 	pane.border = 1
-	pane.border_color = "#00000000"
+	pane.border_color = "transparent"
+	-- The card's fill and edge, under all it holds (the fill lighter than the
+	-- window, lifting it), faded by a tween zgx runs as a split starts and ends,
+	-- so no script runs and nothing is laid out as it fades. None in a split:
+	-- there the panes are the cards.
 	local card_shown = motion.tween(ui.computed(function(): number
 		return if grouped() then 0 else 1
 	end), motion.sidebar)
@@ -251,7 +266,14 @@ return function(props: Props): Node
 		local c = open_chat:get()
 		return if c then c.title else ""
 	end)
-	local inset = (ui.theme.get("space.4") :: number?) or 16
+	local inset = (ui.theme.get("space.4") :: number)
+	-- (Collapsed, past the bar's controls by as much as Zeron's title
+	-- stands past its last control's glyph.)
+	-- Where a pane's title starts in its card: past the title bar's
+	-- controls when they stand over it (the sidebar collapsed, the pane at
+	-- the inset's top left), else the page's inset.
+	-- (`full`, `tracked`: as ds.TitleBar's `controls_end`, the bar's
+	-- controls in full screen or out of it.)
 	local function title_left(id: string?, full: boolean?, tracked: boolean?): number
 		return inset
 	end
@@ -289,7 +311,7 @@ return function(props: Props): Node
 			color = "$text.primary",
 			if picture
 				then ui.image { src = picture, absolute = true, left = 0, top = 0, w = w, h = h, fit = "cover" }
-				else ds.FadeText { title, min_w = 0, text_size = "$font.size.sm", weight = "$font.weight.medium" },
+				else ds.FadeText { title, style = "caption_strong", min_w = 0 },
 		}
 		Glass.style(card_props, "menu")
 		card_props.rounded = "$radius.md"
@@ -305,25 +327,22 @@ return function(props: Props): Node
 		end
 		local face: { [any]: any } = {
 			class = "pane-grip",
-			w = 26,
-			h = 16,
+			w = sizes.PANE_GRIP.w,
+			h = sizes.PANE_GRIP.h,
 			items = "center",
 			justify = "center",
 			color = "$text.secondary",
 			rounded = "$radius.md",
-			bg = function(): string
-				return if ds.material.see_through() then "$zeron.composer.tint" else "$zeron.composer.solid"
-			end,
-			backdrop_blur = function(): number
-				return if ds.material.see_through() then 16 else 0
-			end,
+			bg = ds.material.pick("$zeron.composer.tint", "$zeron.composer.solid"),
+			-- (Zeron's MENU_BLUR, the menus' token.)
+			backdrop_blur = ds.material.frosted_blur(),
 			pointer_events = "auto",
 			cursor = function(): string
 				return if held:get() then "grabbing" else "grab"
 			end,
 			opacity = ui.tween(ui.computed(function(): number
 				return if show() then 1 else 0
-			end), { duration = 160 }),
+			end), motion.step("base")),
 			on_drag = function(): any
 				local id = chat()
 				if not id then
@@ -342,11 +361,11 @@ return function(props: Props): Node
 				held:set(false)
 				splits.dragging:set(false)
 			end,
-			ds.Icon { name = "grip-horizontal", size = (ui.theme.get("zeron.menu.glyph.size") :: number?) or 16 },
+			ds.Icon { name = "grip-horizontal", size = (ui.theme.get("zeron.menu.glyph.size") :: number) },
 		}
 		return ui.row {
 			absolute = true,
-			top = ui.raw(6, "off the card's top"),
+			top = ui.theme.get("zeron.space.tight") :: number,
 			left = 0,
 			right = 0,
 			justify = "center",
@@ -413,9 +432,9 @@ return function(props: Props): Node
 				x = full_screen_shift(splits.focused:peek(), ds.TitleBar.full_screen_now(), false),
 				right = function(): number
 					if grouped() then
-						return ui.raw(close_right(splits.focused:get()) + CLOSE + 6, "its pane's × at its right")
+						return close_right(splits.focused:get()) + CLOSE + 6
 					end
-					return ui.raw(TITLE_RIGHT - TITLE_ROW_PAD + ds.TitleBar.actions_right(), "the title bar's controls at the right, and their room")
+					return TITLE_RIGHT - TITLE_ROW_PAD + ds.TitleBar.actions_right()
 				end,
 				gap = "$zeron.space.tight",
 				items = "center",
@@ -427,7 +446,7 @@ return function(props: Props): Node
 						function(): string
 							return chat_title:get()
 						end,
-						text_size = "$font.size.sm",
+						style = "caption",
 					},
 				},
 			}
@@ -903,14 +922,14 @@ return function(props: Props): Node
 	local panel_edge = ui.div {
 			absolute = true,
 			right = function(): number
-				return ui.raw(WINDOW_EDGE + open_w:get() + gap_before:get() / 2 - seam.REACH, "the seam's reach past the gap's middle")
+				return WINDOW_EDGE + open_w:get() + gap_before:get() / 2 - seam.REACH
 			end,
 			top = function(): number
 				return ui.raw(top_bar(), "as the panel's top")
 			end,
-			bottom = ui.raw(WINDOW_EDGE, "the window's edge"),
+			bottom = WINDOW_EDGE,
 			w = function(): number
-				return if expanded() then 0 else ui.raw(2 * seam.REACH, "the seam's reach either side")
+				return if expanded() then 0 else 2 * seam.REACH
 			end,
 			cursor = "col_resize",
 			label = ui.t("shell.page.resize_files"),
@@ -972,7 +991,7 @@ return function(props: Props): Node
 			ui.div {
 				absolute = true,
 				left = function(): number
-					return ui.raw(seam.REACH - gap_before:get() / 2, "the gap, in the seam's reach")
+					return seam.REACH - gap_before:get() / 2
 				end,
 				top = 0,
 				bottom = 0,
@@ -1013,9 +1032,12 @@ return function(props: Props): Node
 		watched = want
 	end)
 	local BAND, LEAST = "25%", 48
+	local OVER_RESTING_COMPOSER = ui.raw(-(Dock.GAP + Dock.REST), "over a composer at rest")
 	local ZONES: { [string]: { [string]: any } } = {
 		top = { left = BAND, right = BAND, top = 0, h = BAND, min_h = LEAST },
-		bottom = { left = BAND, right = BAND, top = "75%", mt = ui.raw(-(Dock.GAP + Dock.REST), "over a composer at rest"), min_h = LEAST },
+		-- (From where it starts over a composer at rest: a taller one takes from it,
+		-- rather than pushing it up the pane into the middle.)
+		bottom = { left = BAND, right = BAND, top = "75%", mt = OVER_RESTING_COMPOSER, min_h = LEAST },
 		left = { left = 0, top = 0, w = BAND, min_w = LEAST },
 		right = { right = 0, top = 0, w = BAND, min_w = LEAST },
 	}
@@ -1026,7 +1048,7 @@ return function(props: Props): Node
 			local own = LaneTab.dock_height(`split-{id}`)
 			props.bottom = function(): number
 				local h = if splits.focused:get() == id then chat_shared.dock_h:get() else own:get()
-				return ui.raw(Dock.GAP + h, "the pane's composer, which attaches")
+				return Dock.GAP + h
 			end
 		end
 		props.pointer_events = "auto"
@@ -1096,11 +1118,11 @@ return function(props: Props): Node
 			bottom = 0,
 			min_w = function(): number
 				local size = splits.opening_size(id)
-				return if size then ui.raw(size.w, "the size it's opening to") else 0
+				return if size then size.w else 0
 			end,
 			min_h = function(): number
 				local size = splits.opening_size(id)
-				return if size then ui.raw(size.h, "the size it's opening to") else 0
+				return if size then size.h else 0
 			end,
 			overflow = "hidden",
 			bg = function(): string
@@ -1214,7 +1236,7 @@ return function(props: Props): Node
 				pointer_events = "none",
 				bg = function(): string
 					if focused() then
-						return "#00000000"
+						return "transparent"
 					end
 					return if hovered:get() then "$zeron.inset.dim_hover" else "$zeron.inset.dim"
 				end,
@@ -1437,7 +1459,7 @@ return function(props: Props): Node
 			bottom = 0,
 			w = function(): any
 				local held = page_hold:get()
-				return if held then ui.raw(held, "the page's width held as the panel expands over it") else "100%"
+				return if held then held else "100%"
 			end,
 			pointer_events = function(): any
 				return if grouped() then "none" else "auto"
@@ -1510,12 +1532,17 @@ return function(props: Props): Node
 		pt = function(): number
 			return ui.raw(top_bar(), "room for the top bar")
 		end,
-		pb = ui.raw(WINDOW_EDGE, "the window's edge"),
+		-- (The window's edges a little more than the gap between cards: the
+		-- same to the eye.)
+		pb = EDGE_PAD,
+		-- (The gap between cards beside the sidebar's, the window's edge
+		-- without it: the one going to the other only over the sidebar's
+		-- last points, so the gap beside its edge holds as it folds.)
 		pl = function(): number
 			local shown = math.min(shell_view.sidebar_shown:get(), WINDOW_EDGE)
 			return ui.raw(WINDOW_EDGE - (WINDOW_EDGE - INSET) * shown / WINDOW_EDGE, "the window's edge, or the gap beside the sidebar")
 		end,
-		pr = ui.raw(WINDOW_EDGE, "the window's edge"),
+		pr = EDGE_PAD,
 		pointer_events = "none",
 		ui.div { id = "shell-drag", absolute = true, left = 0, right = 0, top = 0, h = TITLE_H, window_drag = true },
 		split_area,
@@ -1544,7 +1571,7 @@ return function(props: Props): Node
 				if sidebar_settled() <= 0 then
 					return past
 				end
-				local button = (ui.theme.get("zeron.icon_button.md") :: number?) or 24
+				local button = (ui.theme.get("zeron.icon_button.md") :: number)
 				return past + button + 8
 			end,
 			right = function(): number
@@ -1557,8 +1584,8 @@ return function(props: Props): Node
 		ui.show(updates.shown, ui.div {
 			absolute = true,
 			right = function(): number
-				local toggle = 24 + 8 + ds.TitleBar.actions_right()
-				return ui.raw(if shown:get() then toggle + EXPAND + 8 else toggle, "off the panel toggle")
+				local toggle = EXPAND + 8 + ds.TitleBar.actions_right()
+				return if shown:get() then toggle + EXPAND + 8 else toggle
 			end,
 			top = function(): number
 				return ds.TitleBar.middle() - 14
@@ -1571,7 +1598,7 @@ return function(props: Props): Node
 		end, ui.div {
 			absolute = true,
 			right = function(): number
-				return ui.raw(24 + 8 + ds.TitleBar.actions_right(), "off the panel toggle")
+				return EXPAND + 8 + ds.TitleBar.actions_right()
 			end,
 			top = function(): number
 				return ds.TitleBar.middle() - EXPAND / 2
@@ -1590,7 +1617,7 @@ return function(props: Props): Node
 					on_click = function()
 						shell_view.toggle_expanded()
 					end,
-					ds.Icon { name = if which == "collapse" then "collapse-arrows" else "expand-arrows", size = 14, glyph_stroke = true },
+					ds.Icon { name = if which == "collapse" then "collapse-arrows" else "expand-arrows", size = "sm", glyph_stroke = true },
 				}
 			end),
 		}),

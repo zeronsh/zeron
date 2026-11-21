@@ -10,7 +10,6 @@ function M.EffectSelect(value: State<string>): Node
 	return ds.Select {
 		value = value,
 		name = ui.t("settings.appearance.effect.label"),
-		w = 160,
 		options = function(): { any }
 			local out = {}
 			for _, e in ds.wallpaper.EFFECTS do

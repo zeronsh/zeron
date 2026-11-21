@@ -11,6 +11,10 @@ local tokens = require("@self/mention_tokens")
 local ComposerAtoms = require("@self/composer_atoms")
 local Draft = require("@self/draft_text")
 local locale = require("@self/locale")
+local Text = require("@self/text")
+
+-- How wide an item's name may run before its detail.
+local LABEL_MAX = 180
 
 export type Trigger = tokens.Trigger
 export type Item = tokens.Item
@@ -331,7 +335,7 @@ function M.use(opts: Use)
 		if item.file then
 			lead = FileIcon { name = item.label, dir = item.dir, size = 16 }
 		else
-			lead = Icon { name = item.icon or "command", size = 16 }
+			lead = Icon { name = item.icon or "command", size = "md" }
 		end
 		return ui.button {
 			id = `mention-{i}`,
@@ -347,7 +351,7 @@ function M.use(opts: Use)
 			items = "center",
 			rounded = Menu.row_radius(),
 			bg = function()
-				return if active:get() == i then "$hover" else "#00000000"
+				return if active:get() == i then "$hover" else "transparent"
 			end,
 			hover = {},
 			active = { bg = "$pressed" },
@@ -361,10 +365,10 @@ function M.use(opts: Use)
 			on_click = function()
 				choose(item)
 			end,
-			ui.div { w = 18, h = 18, shrink = 0, items = "center", justify = "center", color = "$text.secondary", lead },
-			FadeText { item.label, literal = true, shrink = 0, max_w = 180, text_size = "$font.size.md", color = "$text.primary" },
+			ui.div { w = "$zeron.menu.glyph.box", h = "$zeron.menu.glyph.box", shrink = 0, items = "center", justify = "center", color = "$text.secondary", lead },
+			FadeText { item.label, style = "body", literal = true, shrink = 0, max_w = LABEL_MAX, color = "$text.primary" },
 			if item.detail
-				then FadeText { item.detail, literal = true, grow = 1, text_size = "$font.size.sm", color = "$text.tertiary" }
+				then FadeText { item.detail, style = "caption", literal = true, grow = 1, color = "$text.tertiary" }
 				else nil,
 		}
 	end
@@ -469,7 +473,7 @@ function M.use(opts: Use)
 							h = ROW,
 							px = "$space.2",
 							items = "center",
-							ui.text { empty, literal = true, text_size = "$font.size.sm", color = "$text.tertiary" },
+							Text { empty, style = "caption", tone = "tertiary" },
 						}),
 					},
 					lines = rows,

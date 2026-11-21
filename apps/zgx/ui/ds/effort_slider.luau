@@ -1,6 +1,8 @@
 local motion = require("@self/motion")
+local text_styles = require("@self/text_styles")
 local decode = require("@self/decode")
 local RollText = require("@self/roll_text")
+local Text = require("@self/text")
 local prefers = require("@self/prefers")
 local locale = require("@self/locale")
 
@@ -16,6 +18,8 @@ export type Props = {
 }
 
 local H, KNOB = 24, 18
+-- The level's colour laid under the pointer.
+local HOVER_WASH = 0.1
 
 local FPS = 12
 
@@ -154,9 +158,9 @@ return ui.component(function(props: Props): Node
 		return hover:get() >= 0 or pressed:get()
 	end
 	local function grow(a: number, b: number): any
-		return ui.tween(ui.computed(function(): number
+		return motion.tween(ui.computed(function(): number
 			return if grown() then b else a
-		end), { duration = 160 })
+		end), motion.step("base"))
 	end
 
 	local pos = ui.use_state(0)
@@ -170,7 +174,7 @@ return ui.component(function(props: Props): Node
 			pos:set(x)
 			return
 		end
-		settling = anime.animate(pos, { value = x, duration = 140, ease = "out(3)" })
+		settling = anime.animate(pos, motion.timed({ value = x }, "fast", "enter") :: TableParams)
 	end
 	local placed = false
 	ui.effect(function()
@@ -247,8 +251,8 @@ return ui.component(function(props: Props): Node
 		top = 0,
 		w = inner,
 		h = H - 4,
-		enter = { opacity = { 0, 1 }, duration = 220 },
-		exit = { opacity = 0, duration = 220 },
+		enter = motion.timed({ opacity = { 0, 1 } }, "slow"),
+		exit = motion.timed({ opacity = 0 }, "slow"),
 	})
 
 	local notches = ui.each(
@@ -349,17 +353,17 @@ return ui.component(function(props: Props): Node
 				top = 2,
 				bottom = 2,
 				pointer_events = "none",
-				w = ui.tween(ui.computed(function(): number
+				w = motion.tween(ui.computed(function(): number
 					return edge(math.max(hover:get(), 0))
-				end), { duration = 140 }),
-				opacity = ui.tween(ui.computed(function(): number
+				end), motion.step("fast")),
+				opacity = motion.tween(ui.computed(function(): number
 					return if hover:get() >= 0 then 1 else 0
-				end), { duration = 120 }),
+				end), motion.step("fast")),
 				ui.div {
 					w_full = true,
 					h_full = true,
 					rounded = "$radius.sm",
-					opacity = 0.1,
+					opacity = HOVER_WASH,
 					bg = function()
 						local h = hover:get()
 						return ink(look(if h >= 0 then nearest(h) else index()))
@@ -458,12 +462,11 @@ return ui.component(function(props: Props): Node
 				grow = 1,
 				min_w = 0,
 				gap = "$zeron.space.hair",
-				ui.text {
+				Text {
 					props.title,
-					font = "$font.mono",
-					text_size = "$font.size.xs",
-					letter_spacing = 1,
-					color = "$text.tertiary",
+					style = "mono_small",
+					tone = "tertiary",
+					letter_spacing = text_styles.TRACK.wide,
 				},
 				RollText {
 					function(): string

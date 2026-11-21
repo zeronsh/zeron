@@ -26,10 +26,10 @@ local function rows(app: any): { string }
 			break
 		elseif inside then
 			local option = line:match('option "([^"]+)"')
-			local heading = line:match('^%s*@%d+ text "(%u%a+)" %d+,%d+ %d+x16$')
+			local heading = line:match('^%s*@%d+ text "(%u%a+)" %d+,%d+ %d+x14$')
 			if option then
 				table.insert(out, option)
-			elseif heading then
+			elseif heading == "Files" or heading == "Chats" or heading == "Attachments" then
 				table.insert(out, `# {heading}`)
 			end
 		end

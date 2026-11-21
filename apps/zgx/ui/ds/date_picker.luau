@@ -2,6 +2,7 @@ local IconButton = require("@self/icon_button").IconButton
 local Select = require("@self/select")
 local control = require("@self/control")
 local locale = require("@self/locale")
+local Text = require("@self/text")
 
 export type Props = {
 	value: State<number?>,
@@ -10,10 +11,15 @@ export type Props = {
 	on_change: ((at: number) -> ())?,
 	id: string?,
 	label: Label?,
+	-- Out of reach (a value, a state or a function): all of it dims to
+	-- `$zeron.disabled` and takes no day, month or time.
+	disabled: (boolean | State<boolean> | () -> boolean)?,
 }
 
 local DAY = 86400
 local CELL_W, CELL_H = 36, 32
+-- The time select, wide enough for "12:30 PM" and its chevron.
+local TIME_W = 132
 local WEEKS = 6
 local STEP = 15
 local MORNING = 9 * 60
@@ -138,7 +144,7 @@ return ui.component(function(props: Props): Node
 		end
 	end
 	local function pick(day: number)
-		if day < min_day:peek() then
+		if day < min_day:peek() or control.value(props.disabled) == true then
 			return
 		end
 		local v = value:peek()
@@ -213,9 +219,9 @@ return ui.component(function(props: Props): Node
 				end,
 				cursor = "pointer",
 				bg = function(): Color
-					return if on() then "$zeron.segmented.thumb" else "#00000000"
+					return if on() then "$zeron.segmented.thumb" else "transparent"
 				end,
-				hover = { bg = "$hover" },
+				hover = control.wash(),
 				active = { bg = "$pressed" },
 				focus = control.ring,
 				on_click = function()
@@ -249,12 +255,12 @@ return ui.component(function(props: Props): Node
 					end
 					return true
 				end,
-				ui.text {
+				Text {
 					function(): string
 						local _, _, d = civil(day())
 						return tostring(d)
 					end,
-					text_size = "$font.size.md",
+					style = "body",
 					tabular = true,
 					weight = function(): any
 						return if on() then "$font.weight.semibold" else "$font.weight.regular"
@@ -266,8 +272,8 @@ return ui.component(function(props: Props): Node
 				ui.div {
 					absolute = true,
 					bottom = 3,
-					w = 4,
-					h = 4,
+					w = control.DOT.xs,
+					h = control.DOT.xs,
 					rounded = "$radius.full",
 					bg = "$accent",
 					opacity = function(): number
@@ -282,16 +288,15 @@ return ui.component(function(props: Props): Node
 	for i = 1, 7 do
 		table.insert(
 			heads,
-			ui.text {
+			Text {
 				function(): string
 					return locale.s("time.weekday_short", { d = tostring((first_weekday:get() + i - 2) % 7 + 1) })
 				end,
+				style = "label",
+				tone = "tertiary",
 				w = CELL_W,
 				shrink = 0,
 				align = "center",
-				text_size = "$font.size.xs",
-				weight = "$font.weight.medium",
-				color = "$text.tertiary",
 				aria_hidden = true,
 			}
 		)
@@ -366,20 +371,21 @@ return ui.component(function(props: Props): Node
 	return ui.column {
 		w_full = true,
 		gap = "$space.3",
+		disabled = props.disabled,
+		opacity = control.faded(props.disabled),
+		-- The month, and its arrows at the right edge.
 		ui.row {
 			w_full = true,
 			items = "center",
-			ui.text {
+			Text {
 				function(): string
 					local m = month:get()
 					return locale.s("ds.date_picker.month_year", { m = tostring(m % 12 + 1), year = tostring(m // 12) })
 				end,
+				style = "body_strong",
 				id = `{base}-title`,
 				grow = 1,
 				min_w = 0,
-				text_size = "$font.size.md",
-				weight = "$font.weight.semibold",
-				color = "$text.primary",
 				live = "polite",
 			},
 			IconButton {
@@ -419,22 +425,22 @@ return ui.component(function(props: Props): Node
 				table.unpack(rows),
 			},
 		},
-		if with_time then ui.div { h = 1, w_full = true, shrink = 0, bg = "$border.subtle", aria_hidden = true } else nil,
+		if with_time then ui.div { h = control.HAIRLINE, w_full = true, shrink = 0, bg = "$border.subtle", aria_hidden = true } else nil,
 		if with_time
 			then ui.row {
 				w_full = true,
 				items = "center",
 				gap = "$space.3",
-				ui.text {
+				Text {
 					locale.t("ds.date_picker.time"),
+					style = "body",
+					tone = "secondary",
 					grow = 1,
 					min_w = 0,
-					text_size = "$font.size.md",
-					color = "$text.secondary",
 				},
 				ui.div {
 					id = `{base}-time`,
-					w = 132,
+					w = TIME_W,
 					shrink = 0,
 					Select {
 						value = time_of_day :: any,

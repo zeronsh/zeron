@@ -1,5 +1,6 @@
 -- Settings → Devices: the computers your sessions sync across, the shipping app's Devices (crates/ui settings/devices.rs): this one first, each with its system, t
 
+local motion = require("@ds/motion")
 local ds = require("@ds")
 local Menu = require("@ds/menu")
 local locale = require("@ds/locale")
@@ -167,7 +168,6 @@ function M.picker(shown: () -> string?, choose: (id: string) -> (), extra: (() -
 				value = chosen,
 				name = ui.t("settings.providers.device"),
 				size = "sm",
-				w = 200,
 				options = function(): { any }
 					local options = {}
 					for _, d in computers() do
@@ -198,15 +198,7 @@ local function device_row(_d: sessions.Device, _i: number, d: State<sessions.Dev
 	local function editing(): boolean
 		return renaming:get() == id
 	end
-	local function refocus()
-		ui.after(0, function()
-			local el = trigger:peek()
-			if el then
-				el:focus()
-			end
-		end)
-	end
-	local more = ds.IconButton {
+	local more = ds.IconButton(Menu.trigger {
 		icon = "more-horizontal",
 		label = ui.t("settings.devices.more_for", { name = d:peek().name }),
 		size = "md",
@@ -214,11 +206,12 @@ local function device_row(_d: sessions.Device, _i: number, d: State<sessions.Dev
 		on_click = function()
 			menu_open:set(not menu_open:peek())
 		end,
-	}
+	})
 	local function online(): boolean
 		return d:get().online == true
 	end
 	local remove_row = Menu.Row {
+		role = "menuitem",
 		icon = "trash-bin-minimalistic",
 		label = locale.s("settings.devices.remove"),
 		danger = true,
@@ -230,18 +223,18 @@ local function device_row(_d: sessions.Device, _i: number, d: State<sessions.Dev
 		end,
 	}
 	local remove_later = Menu.Row {
+		role = "menuitem",
 		icon = "trash-bin-minimalistic",
 		label = locale.s("settings.devices.remove"),
 		description = locale.s("settings.devices.remove_online"),
 		disabled = true,
 	}
-	local menu = ui.menu(Menu.panel {
+	local menu = ui.menu(Menu.more {
 		open = menu_open,
 		anchor = more,
-		placement = { side = "bottom", align = "end", offset = 4 },
-		w = 232,
 		Menu.Group {
 			Menu.Row {
+				role = "menuitem",
 				icon = "pen",
 				label = locale.s("settings.devices.rename"),
 				on_click = function()
@@ -289,11 +282,11 @@ local function device_row(_d: sessions.Device, _i: number, d: State<sessions.Dev
 		end,
 		on_save = function()
 			save_rename(id)
-			refocus()
+			Menu.refocus(trigger)
 		end,
 		on_cancel = function()
 			renaming:set("")
-			refocus()
+			Menu.refocus(trigger)
 		end,
 	}
 end
@@ -356,7 +349,7 @@ function M.view(): Node
 								return d.id
 							end,
 						})
-					end, { w_full = true, enter = { opacity = { 0, 1 }, duration = 120 }, exit = { opacity = 0, duration = 60 }, mode = "wait" }),
+					end, motion.swap({ w_full = true })),
 				}
 			),
 		},
