@@ -4,12 +4,26 @@ local FileTree = require("@ds/file_tree")
 local FileViewer = require("@ds/file_viewer")
 local FilesPane = require("@ds/files_pane")
 local Inline = require("@ds/inline_block")
-local snapshot = require("@demos/files_snapshot")
 
 type Doc = FileViewer.Doc
-local by_path = snapshot :: any
-local IMAGE_SIZES: { [string]: { number } } = by_path.images
-local TEXTS: { [string]: string } = by_path.texts
+-- The snapshot's pictures' sizes (width and height) and files' text, by
+-- path. (Generated data, its tables keyed by literal paths: read here by
+-- any path, so typed as the maps they are, through this one cast.)
+-- (Required as the page first shows, not as the gallery starts: it's
+-- 1.7 MB of Luau.)
+local snapshot_: any = nil
+local function snapshot(): any
+	if snapshot_ == nil then
+		snapshot_ = require("@demos/files_snapshot")
+	end
+	return snapshot_
+end
+local function IMAGE_SIZES(): { [string]: { number } }
+	return snapshot().images
+end
+local function TEXTS(): { [string]: string }
+	return snapshot().texts
+end
 
 local source = ui.state("files_source", "checkout")
 local active = ui.state("files_active", nil :: string?)
@@ -74,7 +88,33 @@ local function ext(path: string): string
 	return string.lower(string.match(path, "%.([^%./]+)$") or "")
 end
 
-local checkout = FileTree.lines(snapshot.name, snapshot.files, snapshot.root)
+-- This checkout.
+local checkout_: FileTree.Model? = nil
+local function checkout(): FileTree.Model
+	if checkout_ == nil then
+		local s = snapshot()
+		checkout_ = FileTree.lines(s.name, s.files, s.root)
+	end
+	return checkout_ :: FileTree.Model
+end
+-- Read, then laid out, a tick each: together they run past a script's
+-- time budget.
+local checkout_made = ui.state("files_checkout_made", 0)
+local warming = false
+local function warm_checkout()
+	if checkout_ ~= nil or warming then
+		return
+	end
+	warming = true
+	ui.after(0, function()
+		snapshot()
+		ui.after(0, function()
+			checkout()
+			warming = false
+			checkout_made:set(checkout_made:peek() + 1)
+		end)
+	end)
+end
 
 local large_model: FileTree.Model? = nil
 local function hash(n: number): number
@@ -147,7 +187,7 @@ local function large(): FileTree.Model
 end
 
 local function model(): FileTree.Model
-	return if source:peek() == "large" then large() else checkout
+	return if source:peek() == "large" then large() else checkout()
 end
 
 local function made_up(path: string, size: number): string
@@ -211,11 +251,13 @@ local function open(path: string?)
 			d.error = "It isn't in this project any more."
 		elseif node.gone then
 			d.state = "gone"
-		elseif IMAGE[e] and m == checkout then
+		elseif IMAGE[e] and m == checkout() then
+			-- The snapshot's root is a made-up place, so only the gallery's own
+			-- pictures (beside this script, under ui/) can be shown.
 			local from = original(path)
 			if string.sub(from, 1, #UI_DIR) == UI_DIR then
 				d.image = string.sub(from, #UI_DIR + 1)
-				local dims = IMAGE_SIZES[from]
+				local dims = IMAGE_SIZES()[from]
 				if dims then
 					d.width, d.height = dims[1], dims[2]
 				end
@@ -225,7 +267,7 @@ local function open(path: string?)
 			end
 		elseif IMAGE[e] and m.root then
 			d.image = `{m.root}/{original(path)}`
-			local dims = IMAGE_SIZES[original(path)]
+			local dims = IMAGE_SIZES()[original(path)]
 			if dims then
 				d.width, d.height = dims[1], dims[2]
 			end
@@ -235,8 +277,8 @@ local function open(path: string?)
 			d.state = "large"
 		elseif made[path] then
 			d.text = ""
-		elseif m == checkout then
-			local text = TEXTS[original(path)]
+		elseif m == checkout() then
+			local text = TEXTS()[original(path)]
 			if text then
 				d.text = text
 			else
@@ -294,6 +336,7 @@ return {
 	fill = true,
 	about = "A project's files beside the one they show, one band across both: the tree hides and shows (its toggle, ⇧⌘E), and in a narrow pane comes over the file. This checkout as git lists it, its status and much of its text; or fifty thousand files, to feel the tree at size.",
 	demo = function(): Node
+		warm_checkout()
 		return ui.column {
 			w_full = true,
 			h_full = true,
@@ -332,10 +375,17 @@ return {
 				},
 			},
 			ui.presence(function(): string
-				return `{source:get()}|{head:get()}`
+				checkout_made:get()
+				local from = source:get()
+				return `{if from == "checkout" and checkout_ == nil then "waiting" else from}|{head:get()}`
 			end, function(key: string): Node
 				local which = string.match(key, "^[^|]*") or "checkout"
-				local m = if which == "large" then large() else checkout
+				if which == "waiting" then
+					return ui.div { grow = 1 }
+				end
+				local m = if which == "large" then large() else checkout()
+				-- The pane, in a frame: Zeron's right pane at its narrowest
+				-- and its default, or all there is.
 				return FilesPane {
 					id = "files-pane",
 					ref = pane_ref,

@@ -1,79 +1,56 @@
-local ds = require("@ds")
-local kit = require("@demos/example_kit")
-local GitHubBlock = require("@ds/github_block")
+-- Connect GitHub: the real step (screens/onboarding/github), in setup's
+-- window, with GitHub as the engine would report it (account/github's
+-- `now`), made up by the styleguide's fixture (styleguide/fixtures/setup).
+-- Its calls move it as the engine would: Connect asks for a code, Cancel
+-- and Disconnect go back to the start. The failures are the host's own
+-- words (src/github.rs).
 
-local shown = ui.state("ex_gh_state", "idle" :: GitHubBlock.Phase)
-local copied = ui.state("ex_gh_copied", false)
+local fixture = require("@styleguide/fixtures/setup")
+local github = require("@screens/onboarding/github")
 
-local CODE = "8F2C-71DA"
-local ACCOUNT = "mara-okafor"
+local shown = ui.state("ex_gh_shown", "idle")
+
 local REPOS = { "halcyon-labs/atlas", "halcyon-labs/web", "mara-okafor/dotfiles" }
+
+local NOW: { [string]: any } = {
+	checking = { phase = "checking", repos = {} },
+	idle = { phase = "idle", repos = {} },
+	starting = { phase = "starting", repos = {} },
+	waiting = { phase = "waiting", code = "8F2C-71DA", repos = {} },
+	failed = { phase = "failed", failure = "The code expired before it was approved.", repos = {} },
+	unavailable = { phase = "unavailable", failure = "Cloud isn't available for this account yet. Skip for now.", repos = {} },
+	connected = { phase = "connected", account = "mara-okafor", repos = REPOS },
+}
 
 return {
 	id = "ex_github",
 	title = "Connect GitHub",
-	about = "This device's third setup step, only when signed in: GitHub for Cloud agents, optional, with Skip for now until it's connected. Settings → Cloud's own GitHub block: Connect, the code to enter on GitHub while it waits for the approval, a code that expired, and the account and its repositories once connected.",
+	source = "screens/onboarding/github.luau",
+	about = "The real step, signed in only: GitHub for Cloud agents, optional, Skip for now beside the way on until it's connected. Settings → Cloud's own block (ds.GitHubBlock) in each phase the engine reports: checking where the account stands, not connected, contacting GitHub, the code to enter there, a code that expired, Cloud not offered to the account, and connected with the repositories Cloud can open.",
 	demo = function()
-		local function connected(): boolean
-			return shown:get() == "connected"
-		end
-		local block = ds.GitHubBlock {
-			state = function()
-				return shown:get()
-			end,
-			code = CODE,
-			account = ACCOUNT,
-			repos = REPOS,
-			copied = copied,
-			on_connect = function()
-				local from = shown:peek()
-				shown:set(if from == "failed" then "waiting" else "starting")
-				if from ~= "failed" then
-					ui.after(900, function()
-						if shown:peek() == "starting" then
-							shown:set("waiting")
-						end
-					end)
-				end
-			end,
-			on_cancel = function()
-				shown:set("idle")
-			end,
-			on_disconnect = function()
-				shown:set("idle")
-			end,
-		}
-		return kit.stage {
+		return fixture.stage {
 			states = {
+				{ value = "checking", label = "Checking" },
 				{ value = "idle", label = "Not connected" },
 				{ value = "starting", label = "Contacting" },
 				{ value = "waiting", label = "Code" },
 				{ value = "failed", label = "Expired" },
+				{ value = "unavailable", label = "No Cloud" },
 				{ value = "connected", label = "Connected" },
 			},
 			state = shown,
-			w = 680,
-			h = 500,
-			kit.step {
-				step = 3,
-				count = 4,
-				back = kit.back {},
-				aside = ui.show(function()
-					return not connected()
-				end, kit.quiet { label = "Skip for now" }),
-				continue = {
-					label = "Continue",
-					disabled = function()
-						return not connected()
-					end,
-				},
-				kit.form {
-					wide = true,
-					title = "Connect GitHub",
-					body = "Cloud agents work in your repositories on machines of their own. Connect GitHub so they can clone and push.",
-					block,
-				},
-			},
+			key = function(): string
+				return shown:get()
+			end,
+			scene = function(): fixture.Scene
+				return { step = "github", github = NOW[shown:peek()] or NOW.idle }
+			end,
+			screen = function(): Node
+				return github {
+					on_back = fixture.note("on_back: actions.back(), to Invite your teammates."),
+					on_continue = fixture.note("on_continue: actions.next(), on to Your agents."),
+				}
+			end,
 		}
 	end,
 }

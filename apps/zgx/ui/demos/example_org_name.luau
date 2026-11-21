@@ -1,113 +1,55 @@
-local ds = require("@ds")
-local kit = require("@demos/example_kit")
+-- Name your organization: the real step (screens/onboarding/org), in
+-- setup's window, fed by the styleguide's made-up Zeron
+-- (styleguide/fixtures/setup). Each state is a name typed and what Zeron
+-- answers; making it (Creating…, refused) comes from pressing Continue, as
+-- in the app.
 
-local name = ui.state("ex_org_name", "Halcyon Labs")
-local shown = ui.state("ex_org_state", "ready")
-local check = ui.state("ex_org_check", "free")
-local failed = ui.state("ex_org_failed", false)
+local fixture = require("@styleguide/fixtures/setup")
+local org = require("@screens/onboarding/org")
 
-local TAKEN = { halcyon = true, acme = true }
+local shown = ui.state("ex_org_shown", "ready")
 
-local function slug(s: string): string
-	local out = string.gsub(string.lower(s), "[^%w]+", "-")
-	return (string.gsub(out, "^%-*(.-)%-*$", "%1"))
-end
+type Scene = fixture.Scene
 
-local attempt = 0
-local function look_up(s: string)
-	attempt += 1
-	local mine = attempt
-	if s == "" then
-		check:set("empty")
-		return
-	end
-	check:set("checking")
-	ui.after(650, function()
-		if mine == attempt then
-			check:set(if TAKEN[s] then "taken" else "free")
-		end
-	end)
-end
+local SCENES: { [string]: { seed: string?, zeron: fixture.Zeron? } } = {
+	ready = { seed = "Halcyon Labs" },
+	empty = {},
+	asking = { zeron = { orgs = { wait = true } } },
+	creating = { seed = "Halcyon Labs", zeron = { create_org = { wait = true } } },
+	refused = { seed = "Halcyon Labs", zeron = { create_org = { word = "failed", ms = 500 } } },
+	member = {
+		zeron = { orgs = { value = { { id = "o1", organization_id = "org_northwind", name = "Northwind Robotics", role = "member" } } } },
+	},
+}
 
 return {
 	id = "ex_org_name",
 	title = "Name your organization",
-	about = "The first step of setup. One field for the name; the address it makes on the line under it, checked a beat after the typing stops; and the way on under that.",
+	source = "screens/onboarding/org.luau",
+	about = "The real step, for someone signed in and in no organization: one field, the address the name makes under it, and the way on, which makes it and goes on to inviting to it. Asking is the step before Zeron has said whether the account is in one (the field stays hidden); In one already is an account Zeron says is a member somewhere: it works there and passes over this step, so the field never shows. Creating and Refused show on Continue.",
 	demo = function()
-		ui.effect(function()
-			local s = shown:get()
-			failed:set(s == "failed")
-			if s == "empty" then
-				name:set("")
-			elseif s == "taken" then
-				name:set("Acme")
-			elseif s == "ready" or s == "failed" then
-				name:set("Halcyon Labs")
-			end
-		end)
-		ui.effect(function()
-			look_up(slug(name:get()))
-		end)
-		local address = ds.AddressLine {
-			prefix = "zeron.sh/",
-			value = function()
-				return slug(name:get())
-			end,
-			status = function()
-				return check:get()
-			end,
-		}
-		return kit.stage {
+		return fixture.stage {
 			states = {
 				{ value = "ready", label = "Ready" },
 				{ value = "empty", label = "Empty" },
-				{ value = "taken", label = "Taken" },
-				{ value = "failed", label = "Failed" },
+				{ value = "asking", label = "Asking" },
+				{ value = "creating", label = "Creating" },
+				{ value = "refused", label = "Refused" },
+				{ value = "member", label = "In one already" },
 			},
 			state = shown,
-			w = 680,
-			h = 500,
-			kit.step {
-				step = 1,
-				count = 3,
-				continue = {
-					label = function()
-						return if failed:get() then "Try again" else "Continue"
-					end,
-					disabled = function()
-						return slug(name:get()) == "" or check:get() == "taken"
-					end,
-					on_click = function()
-						if failed:peek() then
-							shown:set("ready")
-						end
-					end,
-				},
-				kit.form {
-					title = "Name your organization",
-					body = function()
-						return if failed:get()
-							then `Couldn't create {name:get()}. Nothing was saved.`
-							else "It's what your teammates see when they join."
-					end,
-					tone = function()
-						return if failed:get() then "$zeron.tone.danger.ink" else "$text.secondary"
-					end,
-					ui.column {
-						w_full = true,
-						gap = "$space.2",
-						ds.TextField {
-							value = name,
-							name = "Organization name",
-							placeholder = "Your company or team",
-							size = "lg",
-							w_full = true,
-							autofocus = true,
-						},
-						address,
-					},
-				},
-			},
+			key = function(): string
+				return shown:get()
+			end,
+			scene = function(): Scene
+				local s = SCENES[shown:peek()] or SCENES.ready
+				return { step = "org", seed = s.seed, zeron = s.zeron }
+			end,
+			screen = function(): Node
+				return org {
+					on_back = fixture.note("on_back: actions.back(), to Your card."),
+				}
+			end,
 		}
 	end,
 }

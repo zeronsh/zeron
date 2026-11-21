@@ -33,10 +33,10 @@ local function still(src: string, w: number, h: number, ...: Node): Node
 	}
 end
 
-return {
+local page = {
 	id = "ex_way_in",
 	title = "Intro: the way in",
-	about = "The intro's Get started: setup's forward pill (the one sign-in's Create an account is) in frosted glass, a white tint over a blur of the sky, a hairline and light words, so it stands on the night and on the sunrise, and is the same object the intro hands over to sign-in.",
+	about = "Stills of the intro, not the intro itself (intro.luau is a scene the host drives): its Get started, setup's forward pill (the one sign-in's Create an account is) in frosted glass, a white tint over a blur of the sky, a hairline and light words, so it stands on the night and on the sunrise, and is the same object the intro hands over to sign-in.",
 	demo = function()
 		local rows: { Node } = {}
 		for _, plate in PLATES do
@@ -46,7 +46,7 @@ return {
 					cells,
 					ui.column {
 						gap = "$space.2",
-						still(plate.src, 260, 150, Onboarding.WayIn { label = "Get started", size = o.size }),
+						still(plate.src, 260, 150, Onboarding.WayIn { label = ui.t("intro.get_started") :: any, size = o.size }),
 						ds.Text { `{plate.label} · {o.label}`, style = "caption", tone = "tertiary" },
 					}
 				)
@@ -68,10 +68,28 @@ return {
 						text_size = ui.raw(56, "the intro's words, at this still's scale"),
 						color = "$zeron.scene.words",
 					},
-					Onboarding.WayIn { id = "way_in", label = "Get started", size = "lg" }
+					Onboarding.WayIn { id = "way_in", label = ui.t("intro.get_started") :: any, size = "lg" }
 				),
 				ds.Text { "In place, under the words", style = "caption", tone = "tertiary" },
 			},
 		}
 	end,
 }
+
+-- Stills of the intro: said over them.
+local specimen = page.demo
+page.demo = function(): Node
+	return ui.column {
+		w_full = true,
+		gap = "$space.5",
+		items = "start",
+		ds.Callout {
+			tone = "info",
+			title = "Stills of the intro",
+			body = "These are stills, not the intro: the real intro (intro.luau) is a scene the host and the engine drive, and hands its Get started over to Sign in as it ends. What is real here is the pill, ds.Onboarding.WayIn, the component the intro draws.",
+		},
+		specimen(),
+	}
+end
+
+return page

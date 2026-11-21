@@ -1,9 +1,8 @@
 local ds = require("@ds")
 local Menu = ds.Menu
 
-local function block(title: string, ...: Child): Node
-	return ui.column { gap = "$space.3", ds.SectionTitle { title }, ... }
-end
+-- (The gallery's titled block: demos/kit.)
+local block = require("@demos/kit").block
 
 return {
 	id = "menu",
@@ -70,18 +69,18 @@ return {
 			block(
 				"OPENED",
 				ui.row {
-					ui.popover(Menu.panel {
+					-- (zgx's accessible menu, as the screens open theirs: it
+					-- draws its anchor, the trigger, in place.)
+					ui.menu(Menu.panel {
 						open = open,
 						anchor = trigger,
 						placement = { side = "bottom", align = "start", offset = 4 },
 						w = "$zeron.menu.width",
-						build = function()
-							return Menu.Group {
-								Menu.Row { icon = "pen", label = "Rename", on_click = function() open:set(false) end },
-								Menu.Row { icon = "archive-minimalistic", label = "Archive all", on_click = function() open:set(false) end },
-								Menu.Row { icon = "trash-bin-minimalistic", label = "Delete", danger = true, on_click = function() open:set(false) end },
-							}
-						end,
+						Menu.Group {
+							Menu.Row { icon = "pen", label = "Rename", role = "menuitem", on_click = function() open:set(false) end },
+							Menu.Row { icon = "archive-minimalistic", label = "Archive all", role = "menuitem", on_click = function() open:set(false) end },
+							Menu.Row { icon = "trash-bin-minimalistic", label = "Delete", role = "menuitem", danger = true, on_click = function() open:set(false) end },
+						},
 					}),
 				}
 			),

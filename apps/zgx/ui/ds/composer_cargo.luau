@@ -691,4 +691,7 @@ M.Strip = ui.component(function(props: Props): Node
 	}
 end)
 
+-- An upload's ring, for the styleguide's Icons page.
+M.UploadRing = ring
+
 return M

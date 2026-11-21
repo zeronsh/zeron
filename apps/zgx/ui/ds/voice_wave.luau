@@ -65,7 +65,7 @@ M.VoiceWave = ui.component(function(props: { levels: any, phase: any }): Node
 		top = 0,
 		bottom = 0,
 		items = "center",
-		gap = M.GAP,
+		gap = ui.raw(M.GAP, "the wave's own pitch: 3-point bars, 3-point gaps"),
 	}
 	for i = M.COUNT, 1, -1 do
 		table.insert(row, bar(levels, i))

@@ -83,14 +83,16 @@ return {
 			},
 			w = WIN_W,
 			h = WIN_H,
-			signin.screen {
-				status = shown,
-				direction = direction,
-				walls = { one = signin.wall, columns = columns_direction, wall = wall_direction },
-				on_create = function()
-					shown:set(if shown:peek() == "ready" then "waiting" else "ready")
-				end,
-			},
+			kit.real(function(): Node
+				return signin.screen {
+					status = shown,
+					direction = direction,
+					walls = { one = signin.wall, columns = columns_direction, wall = wall_direction },
+					on_create = function()
+						shown:set(if shown:peek() == "ready" then "waiting" else "ready")
+					end,
+				}
+			end),
 		}
 	end,
 }

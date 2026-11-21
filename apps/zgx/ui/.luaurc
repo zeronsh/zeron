@@ -4,6 +4,7 @@
 		"ds": "./ds",
 		"screens": "./screens",
 		"demos": "./demos",
+		"styleguide": "./styleguide",
 		"account": "./account"
 	}
 }

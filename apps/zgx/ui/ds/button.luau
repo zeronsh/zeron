@@ -1,4 +1,14 @@
-local recipe = ui.variants {
+-- Buttons, as Zeron's are: 8-point corners (6 small) unless `shape =
+-- "pill"`. `Button { "Continue", on_click = … }` is the primary; `tone`
+-- picks its weight (`danger` for a confirm that can't be taken back),
+-- `size` its height (`xs`, a header's or a bar's, the panel controls' 24). An icon goes beside the text as a
+-- child (`ds.Icon`); `icon = true` makes a square button of an icon alone
+-- (give it a `label`). Every tone says its own hover and press: zgx's button
+-- would otherwise lay its own pressed wash over the fill.
+
+-- (`pin`: held in its hover or pressed face, for the styleguide: ds/pin.)
+local pin = require("@self/pin")
+local recipe = pin.variants {
 	base = {
 		items = "center",
 		justify = "center",
@@ -69,6 +79,7 @@ export type Props = Merge<ContainerProps, {
 	shape: Shape?,
 	icon: boolean?,
 	busy: (State<boolean> | () -> boolean)?,
+	pin: pin.Pin?,
 	[number]: Child,
 }>
 
@@ -87,8 +98,8 @@ local icon_button = require("@self/icon_button")
 
 return function(props: Props): Node
 	local p = table.clone(props) :: any
-	p.variants = recipe { tone = props.tone, size = props.size, shape = props.shape, icon = props.icon }
-	p.tone, p.size, p.shape, p.icon, p.busy, p.tooltip_side = nil, nil, nil, nil, nil, nil
+	p.variants = recipe { tone = props.tone, size = props.size, shape = props.shape, icon = props.icon, pin = props.pin }
+	p.tone, p.size, p.shape, p.icon, p.busy, p.tooltip_side, p.pin = nil, nil, nil, nil, nil, nil, nil
 	if props.tooltip ~= nil then
 		p.tooltip = Tooltip.of(props.tooltip)
 	end

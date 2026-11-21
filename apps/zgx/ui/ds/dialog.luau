@@ -110,7 +110,10 @@ local function panel(props: ContainerProps): ContainerProps
 	return props
 end
 
-local DialogBody = ui.component(function(args: { props: DialogProps, close: () -> (), phase: State<number> }): Node
+-- What a dialog says, built fresh each time it opens (a typed confirmation
+-- starts empty). `still`: shown in place (the styleguide's), it takes no
+-- focus.
+local DialogBody = ui.component(function(args: { props: DialogProps, close: () -> (), phase: State<number>, still: boolean? }): Node
 	local props, close, phase = args.props, args.close, args.phase
 	local danger = props.tone == "danger"
 	local typed = ui.use_state("")
@@ -226,7 +229,10 @@ local DialogBody = ui.component(function(args: { props: DialogProps, close: () -
 					value = typed,
 					name = locale.t("ds.dialog.type_confirm.name", { word = props.confirm_text }),
 					w_full = true,
-					autofocus = true,
+					autofocus = not args.still,
+					-- Enter confirms; leaving the field never does (an input's
+					-- commit also fires on leaving it changed: typed, then
+					-- Cancel, must not delete anything).
 					on_key = function(e: any): boolean?
 						if e.key == "Enter" and not (e.shift or e.cmd or e.alt or e.ctrl) then
 							go()
@@ -278,7 +284,9 @@ local DialogBody = ui.component(function(args: { props: DialogProps, close: () -
 					disabled = function()
 						return not ready()
 					end,
-					on_mount = if has_field or danger
+					-- Nothing to type in: the way on has the focus, but for a
+					-- danger's, where that is Cancel, the first control.
+					on_mount = if has_field or danger or args.still
 						then nil
 						else function(el: Element)
 							ui.after(0, function()
@@ -309,6 +317,18 @@ M.Dialog = ui.component(function(props: DialogProps): Node
 	}
 end)
 
+-- A dialog's panel as it stands open, in the page rather than a modal: for
+-- the styleguide's grids. It takes no focus, and its buttons close nothing
+-- (`open` is not read).
+M.DialogPanel = ui.component(function(props: DialogProps): Node
+	local phase = ui.use_state(1)
+	return ui.column {
+		w = `$zeron.dialog.{props.size or "sm"}`,
+		shrink = 0,
+		DialogBody { props = props, close = function() end, phase = phase, still = true },
+	}
+end)
+
 export type SheetProps = {
 	open: State<boolean>,
 	title: string | Message | () -> string,
@@ -320,6 +340,70 @@ export type SheetProps = {
 }
 
 local EDGE = 8
+
+-- A sheet's panel: its title (and a × when it has no foot), its body
+-- scrolling, its foot.
+local function sheet_panel(props: SheetProps, children: { any }, close: () -> ()): Node
+	return ui.column(panel {
+		w_full = true,
+		h_full = true,
+		p = 0,
+		gap = 0,
+		overflow = "hidden",
+		ui.row {
+			px = "$space.5",
+			pt = "$space.5",
+			pb = "$space.4",
+			gap = "$space.3",
+			items = "start",
+			shrink = 0,
+			ui.column {
+				grow = 1,
+				min_w = 0,
+				gap = "$zeron.space.tight",
+				ui.text { props.title, literal = true, heading = 2, text_size = "$font.size.lg", line_height = "$font.line.lg", weight = "$font.weight.semibold", color = "$text.primary" },
+				if props.description
+					then ui.text { props.description, literal = true, text_size = "$font.size.md", line_height = 20, color = "$text.secondary", wrap = true }
+					else nil,
+			},
+			if props.foot
+				then nil
+				else ui.div {
+					mt = ui.raw(-2, "centres the × on the title's line"),
+					mr = ui.raw(-4, "the ×'s glyph on the sheet's padding edge"),
+					IconButton {
+						icon = "close",
+						label = locale.t("common.close"),
+						tooltip = false,
+						on_click = close,
+					},
+				},
+		},
+		ui.scroll {
+			grow = 1,
+			min_h = 0,
+			w_full = true,
+			fade = { 12, 12 },
+			fade_overflow = true,
+			-- The inset on a column inside: a scroll clips inside its
+			-- own padding, and its fades would fall short of its edges.
+			ui.column { w_full = true, px = "$space.5", pb = "$space.5", gap = "$space.4", table.unpack(children) },
+		},
+		if props.foot
+			then ui.row {
+				shrink = 0,
+				px = "$space.5",
+				py = "$space.4",
+				gap = "$space.2",
+				justify = "end",
+				items = "center",
+				border_sides = { 1, 0, 0, 0 },
+				border_color = "$border.subtle",
+				props.foot,
+			}
+			else nil,
+	})
+end
 
 M.Sheet = ui.component(function(props: SheetProps): Node
 	local open = props.open
@@ -376,68 +460,31 @@ M.Sheet = ui.component(function(props: SheetProps): Node
 				y = function()
 					return if bottom then travel() * (1 - phase:get()) else 0
 				end,
-				ui.column(panel {
-				w_full = true,
-				h_full = true,
-				p = 0,
-				gap = 0,
-				overflow = "hidden",
-				ui.row {
-					px = "$space.5",
-					pt = "$space.5",
-					pb = "$space.4",
-					gap = "$space.3",
-					items = "start",
-					shrink = 0,
-					ui.column {
-						grow = 1,
-						min_w = 0,
-						gap = "$zeron.space.tight",
-						ui.text { props.title, literal = true, heading = 2, text_size = "$font.size.lg", line_height = "$font.line.lg", weight = "$font.weight.semibold", color = "$text.primary" },
-						if props.description
-							then ui.text { props.description, literal = true, text_size = "$font.size.md", line_height = 20, color = "$text.secondary", wrap = true }
-							else nil,
-					},
-					if props.foot
-						then nil
-						else ui.div {
-							mt = ui.raw(-2, "centres the × on the title's line"),
-							mr = ui.raw(-4, "the ×'s glyph on the sheet's padding edge"),
-							IconButton {
-								icon = "close",
-								label = locale.t("common.close"),
-								tooltip = false,
-								on_click = function()
-									open:set(false)
-								end,
-							},
-						},
-				},
-				ui.scroll {
-					grow = 1,
-					min_h = 0,
-					w_full = true,
-					fade = { 12, 12 },
-					fade_overflow = true,
-					ui.column { w_full = true, px = "$space.5", pb = "$space.5", gap = "$space.4", table.unpack(children) },
-				},
-				if props.foot
-					then ui.row {
-						shrink = 0,
-						px = "$space.5",
-						py = "$space.4",
-						gap = "$space.2",
-						justify = "end",
-						items = "center",
-						border_sides = { 1, 0, 0, 0 },
-						border_color = "$border.subtle",
-						props.foot,
-					}
-					else nil,
-				}),
+				sheet_panel(props, children, function()
+					open:set(false)
+				end),
 			}
 		end,
 	}
 end)
+
+-- A sheet's panel as it stands open, in the page rather than a modal: for
+-- the styleguide's grids. `size` is its width (end) or height (bottom), the
+-- other side `h` (end) or the large dialog's width (bottom). Its × closes
+-- nothing (`open` is not read).
+export type SheetPanelProps = Merge<SheetProps, { h: number? }>
+function M.SheetPanel(props: SheetPanelProps): Node
+	local children: { any } = {}
+	for _, c in ipairs(props :: any) do
+		table.insert(children, c)
+	end
+	local bottom = props.side == "bottom"
+	return ui.column {
+		w = if bottom then "$zeron.dialog.lg" else (props.size or "$zeron.dialog.sheet"),
+		h = if bottom then (props.size or 360) else (props.h or 360),
+		shrink = 0,
+		sheet_panel(props, children, function() end),
+	}
+end
 
 return M
