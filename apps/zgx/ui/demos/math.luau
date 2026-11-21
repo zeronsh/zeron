@@ -73,8 +73,8 @@ return {
 				gap = "$space.3",
 				items = "center",
 				flex_wrap = true,
-				ds.Select { value = math_.face, name = "Math font", size = "sm", w = 180, options = face_options },
-				ds.Select { value = math_.size, name = "Math size", size = "sm", w = 100, options = size_options },
+				ds.Select { value = math_.face, name = "Math font", size = "sm", width = "md", options = face_options },
+				ds.Select { value = math_.size, name = "Math size", size = "sm", width = "sm", options = size_options },
 				-- Settings → Appearance's own switch: off, a reply's math
 				-- shows as its code.
 				ui.row {

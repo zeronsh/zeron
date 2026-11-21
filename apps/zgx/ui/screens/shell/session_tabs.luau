@@ -1,8 +1,8 @@
 -- The tabs on the top bar over the page (`splits` keeps them): one for each two chats or more composed together, and one for a chat alone, which navigating replac
 
 local ds = require("@ds")
-local ContextMenu = require("@ds/context_menu")
 local control = require("@ds/control")
+local sizes = require("@ds/sizes")
 local SessionRow = require("@ds/session_row")
 local motion = require("@ds/motion")
 local TabStrip = require("@ds/tab_strip")
@@ -13,8 +13,8 @@ local splits = require("@app/screens/shell/split")
 
 local M = {}
 
-local TAB_H, SLOT, LABEL_MAX, TILE = 28, 20, 160, 20
-local SLIDE = { duration = 150, ease = "out(3)" }
+local TAB_H, TILE = TabStrip.CHIP_H, 20
+local SLIDE = { duration = motion.STEPS.fast, ease = motion.CURVES.enter }
 local FADE, FADE_RATE = 36, 12
 local STACK = 3
 local FAN = { { x = 0, turn = -3 }, { x = 6, turn = 3 }, { x = 10, turn = 7 } }
@@ -167,8 +167,8 @@ local function others(id: string, side: string?): { string }
 	return out
 end
 
-local tile_enter = { opacity = { 0, 1 }, scale = { 0.6, 1 }, duration = 220, ease = "outBack(1.6)" }
-local tile_exit = { opacity = 0, scale = 0.6, duration = 120, ease = "inQuad" }
+local tile_enter = { opacity = { 0, 1 }, scale = { 0.6, 1 }, duration = motion.STEPS.slow, ease = "outBack(1.6)" }
+local tile_exit = { opacity = 0, scale = 0.6, duration = motion.STEPS.fast, ease = motion.CURVES.exit }
 
 local function pane_tile(id: string, place: number): Node
 	return ui.presence(function(): string
@@ -180,7 +180,7 @@ local function pane_tile(id: string, place: number): Node
 	end, function(which: string): Node
 		local chat = string.match(which, "^[^%z]*") or ""
 		if which ~= chat then
-			return ds.Tile { size = TILE, inside = ds.Icon { name = "side-chat", size = 14 } }
+			return ds.Tile { size = TILE, inside = ds.Icon { name = "side-chat", size = "sm" } }
 		end
 		local function now(): any
 			return project_of(chat_of(chat))
@@ -232,7 +232,7 @@ local function tile(id: string): Node
 				return if stacked() then fan.turn else 0
 			end), SLIDE),
 			bg = function(): string
-				return if stacked() then "$zeron.menu.solid" else "#00000000"
+				return if stacked() then "$zeron.menu.solid" else "transparent"
 			end,
 			shadow = function(): any
 				return if stacked() and at == 1 then "$shadow.sm" else false
@@ -275,22 +275,12 @@ local function still_face(key: string): Node
 			h = TILE,
 			rounded = "$radius.sm",
 			rotate = if count >= 2 then fan.turn else 0,
-			bg = if count >= 2 then "$zeron.menu.solid" else "#00000000",
+			bg = if count >= 2 then "$zeron.menu.solid" else "transparent",
 			shadow = if count >= 2 and at == 1 then "$shadow.sm" else false,
 			pane_tile(key, at),
 		})
 	end
-	return ui.row {
-		grow = 1,
-		min_w = 0,
-		h_full = true,
-		pl = ui.raw(4, "as far in as the tile is from its top"),
-		pr = ui.raw(4, "the tab's inset"),
-		gap = "$zeron.space.tight",
-		items = "center",
-		ui.div(places),
-		ds.FadeText { title(key), max_w = LABEL_MAX, min_w = 0, grow = 1, text_size = "$font.size.sm", weight = "$font.weight.medium" },
-	}
+	return TabStrip.Face(ui.div(places), title(key))
 end
 
 local Tab = ui.component(function(props: { chat: string, strip: any }): Node
@@ -309,89 +299,92 @@ local Tab = ui.component(function(props: { chat: string, strip: any }): Node
 		local s = route.session:get()
 		return s ~= nil and splits.current_key() == id
 	end
-	return ContextMenu {
-		label = ui.t("panel.tab.actions"),
-		ring = "$radius.lg",
-		shrink = 0,
-		items = function(): { any }
-			return {
-				{ label = ui.t("panel.tab.close"):get(), icon = "close-thin", on_select = function()
-					close(id)
-				end },
-				{ label = ui.t("panel.tab.close_others"):get(), on_select = function()
-					close_many(others(id), id)
-				end },
-				{ label = ui.t("panel.tab.close_left"):get(), on_select = function()
-					close_many(others(id, "left"), id)
-				end },
-				{ label = ui.t("panel.tab.close_right"):get(), on_select = function()
-					close_many(others(id, "right"), id)
-				end },
-			}
+	return TabStrip.Chip {
+		id = `session-tab-{id}`,
+		key = id,
+		ref = own,
+		label = function(): string
+			return title(id)
 		end,
-		ui.row {
-			id = `session-tab-{id}`,
-			ref = own,
+		selected = active,
+		hovered = hovered,
+		held = held,
+		strip = strip,
+		tile = tile(id),
+		title = function(): string
+			return title(id)
+		end,
+		-- Its × under the pointer; else whether a chat of it awaits a person or
+		-- is at work.
+		end_slot = TabStrip.EndSlot {
+			hovered = hovered,
+			close = {
+				label = ui.t("panel.tab.close"),
+				tooltip = false,
+				on_click = function()
+					close(id)
+				end,
+			},
+			state = function(): string?
+				return tab_state(id)
+			end,
+			state_node = function(which: string): Node
+				return ui.div { id = `session-tab-{id}-state`, SessionRow.state(which :: any) }
+			end,
+		},
+		on_click = function()
+			route.open_session(face(id))
+		end,
+		on_aux_click = function(e: any)
+			if e.button == "middle" then
+				close(id)
+			else
+				route.aux_click(e)
+			end
+		end,
+		on_key = TabStrip.keys(id, function(): { string }
+			return shown:peek()
+		end, function(other: string)
+			-- (The keys stay on the strip, on the tab chosen.)
+			route.keep_keys()
+			route.open_session(face(other))
+		end, function(other: string): any
+			return tab_refs[other]
+		end),
+		-- (`session`, as a sidebar row's: carried off the strip onto a pane, it
+		-- joins the split, whose panes show where it can land.)
+		payload = function(): any
+			return { session_tab = id, session = face(id) }
+		end,
+		menu = {
+			label = ui.t("panel.tab.actions"),
+			items = function(): { any }
+				return {
+					{ label = ui.t("panel.tab.close"):get(), icon = "close-thin", on_select = function()
+						close(id)
+					end },
+					{ label = ui.t("panel.tab.close_others"):get(), on_select = function()
+						close_many(others(id), id)
+					end },
+					{ label = ui.t("panel.tab.close_left"):get(), on_select = function()
+						close_many(others(id, "left"), id)
+					end },
+					{ label = ui.t("panel.tab.close_right"):get(), on_select = function()
+						close_many(others(id, "right"), id)
+					end },
+				}
+			end,
+		},
+		extra = {
 			on_mount = function()
 				tabs_mounted:set(tabs_mounted:peek() + 1)
-			end,
-			role = "tab",
-			label = function(): string
-				return title(id)
-			end,
-			selected = active,
-			h = TAB_H,
-			shrink = 0,
-			pl = ui.raw(4, "as far in as the tile is from its top"),
-			pr = ui.raw(4, "the tab's inset"),
-			gap = "$zeron.space.tight",
-			items = "center",
-			rounded = "$radius.lg",
-			cursor = "pointer",
-			relative = true,
-			active = { bg = "$pressed" },
-			color = function(): string
-				return if active() or hovered:get() then "$text.primary" else "$text.secondary"
-			end,
-			on_hover = function(inside: boolean)
-				hovered:set(inside)
-			end,
-			on_click = function()
-				route.open_session(face(id))
-			end,
-			on_aux_click = function(e: any)
-				if e.button == "middle" then
-					close(id)
-				else
-					route.aux_click(e)
-				end
-			end,
-			focus = control.ring,
-			on_key = TabStrip.keys(id, function(): { string }
-				return shown:peek()
-			end, function(other: string)
-				route.keep_keys()
-				route.open_session(face(other))
-			end, function(other: string): any
-				return tab_refs[other]
-			end),
-			on_press = function(e: any)
-				strip.press(e)
-			end,
-			on_drag = function(): any
-				strip.begin(id)
-				return { session_tab = id, session = face(id) }
 			end,
 			on_drag_end = function(payload: any, accepted: boolean)
 				splits.dragging:set(false)
 				strip.ended(payload, accepted)
 			end,
-			drag_preview = function(): Node
-				return strip.preview(id)
-			end,
-			opacity = function(): number
-				return strip.opacity(id)
-			end,
+			-- (A tab of these goes to the strip's own drop: a chat, a sidebar's
+			-- row or a pane's head, comes here.)
 			drop_when = function(payload: any): boolean
 				return carried(payload) ~= nil
 			end,
@@ -424,49 +417,6 @@ local Tab = ui.component(function(props: { chat: string, strip: any }): Node
 				route.open_session(face(id))
 				return true
 			end,
-			TabStrip.Wash(function(): boolean
-				return (hovered:get() or held:get()) and not active()
-			end),
-			tile(id),
-			ds.FadeText {
-				function(): string
-					return title(id)
-				end,
-				max_w = LABEL_MAX,
-				min_w = 0,
-				text_size = "$font.size.sm",
-				weight = "$font.weight.medium",
-			},
-			ui.row {
-				w = SLOT,
-				h = SLOT,
-				shrink = 0,
-				items = "center",
-				justify = "center",
-				ui.presence(function(): string
-					return if hovered:get() then "close" else tab_state(id) or ""
-				end, function(which: string): Node
-					if which == "" then
-						return ui.div {}
-					end
-					if which ~= "close" then
-						return ui.div { id = `session-tab-{id}-state`, SessionRow.state(which :: any) }
-					end
-					return ds.IconButton {
-						label = "Close tab",
-						tooltip = false,
-						size = "sm",
-						tone = "quiet",
-						w = SLOT,
-						h = SLOT,
-						rounded = "$radius.sm",
-						on_click = function()
-							close(id)
-						end,
-						ds.Icon { name = "close", size = 12 },
-					}
-				end, { shrink = 0 }),
-			},
 		},
 	}
 end)
@@ -529,7 +479,8 @@ function M.Strip(props: { window_x: () -> number, width: () -> number, start: ()
 			end
 		end
 		local left = 0
-		local gap = (ui.theme.get("zeron.space.hair") :: number?) or 2
+		-- (The tabs' own gap, the strip's hair.)
+		local gap = (ui.theme.get("zeron.space.hair") :: number)
 		for _, id in list do
 			local w = tab_refs[id].width
 			if splits.current_key() == id then
@@ -560,14 +511,14 @@ function M.Strip(props: { window_x: () -> number, width: () -> number, start: ()
 		end,
 		right = 0,
 		top = function(): number
-			return ui.raw(ds.TitleBar.middle() - 17, "on the top bar's line")
+			return ds.TitleBar.middle() - sizes.TAB_BAND / 2
 		end,
-		h = 34,
+		h = sizes.TAB_BAND,
 		pointer_events = "none",
 		ui.row(strip.zone {
 			id = "session-tabs",
 			role = "tablist",
-			label = "Open chats",
+			label = ui.t("shell.session_tabs.label"),
 			relative = true,
 			grow = 1,
 			min_w = 0,
@@ -579,31 +530,22 @@ function M.Strip(props: { window_x: () -> number, width: () -> number, start: ()
 			pr = function(): any
 				return ui.raw(props.right(), "clear of the title bar's controls at the right")
 			end,
-			strip.Frame(ui.scroll_x {
-				id = "session-tabs-scroll",
-				offset = offset,
-				grow = 1,
-				min_w = 0,
-				h = TAB_H,
-				fade_x = bands,
-				ui.row {
-					ref = content,
-					relative = true,
-					gap = "$zeron.space.hair",
-					items = "center",
-					strip.Highlight(),
-					ui.each(strip.order, function(id: string): Node
-						return Tab { chat = id, strip = strip }
-					end, {
-						key = function(id: string): string
-							return id
-						end,
-						direction = "row",
-						gap = "$zeron.space.hair",
-						animate = motion.tab_slide(),
-					}),
+			TabStrip.Band {
+				strip = strip,
+				content = content,
+				scroll = {
+					id = "session-tabs-scroll",
+					offset = offset,
+					fade_x = bands,
 				},
-			}),
+				list = strip.order,
+				tab = function(id: string): Node
+					return Tab { chat = id, strip = strip }
+				end,
+				key = function(id: string): string
+					return id
+				end,
+			},
 		}),
 	}
 end

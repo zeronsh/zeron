@@ -1,3 +1,10 @@
+-- Icons: Zeron's own (assets/icons, Solar Linear), drawn in the
+-- colour of the text around them (a button's, hover included).
+-- `Icon { name = "plus", size = "md" }`: a step of ds/icon_sizes, or points
+-- where a size is worked out.
+
+local icon_sizes = require("@ds/icon_sizes")
+
 export type Name =
 	"plus"
 	| "arrow-right"
@@ -132,7 +139,7 @@ export type Name =
 
 export type Props = {
 	name: Name | () -> Name,
-	size: number?,
+	size: (icon_sizes.Name | number)?,
 	glyph_stroke: boolean?,
 	absolute: boolean?,
 	left: number?,
@@ -149,12 +156,13 @@ local function file(name: string): string
 end
 
 local function in_glyph_stroke(src: string, size: number): string
-	local points = (ui.theme.get("zeron.glyph.stroke") :: number?) or 1.1667
+	local points = (ui.theme.get("zeron.glyph.stroke") :: number)
 	return (string.gsub(src, 'stroke%-width="[%d%.]+"', `stroke-width="{points * 24 / size}"`))
 end
 
 return function(props: Props): Node
-	local size = props.size or 16
+	local given = props.size or "md"
+	local size: number = if type(given) == "string" then icon_sizes[given] else given
 	local name = props.name
 	local themed = props.glyph_stroke == true
 	return ui.svg {

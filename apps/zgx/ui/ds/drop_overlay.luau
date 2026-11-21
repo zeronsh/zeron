@@ -1,5 +1,6 @@
 local glass = require("@self/glass")
 local locale = require("@self/locale")
+local Text = require("@self/text")
 
 export type Props = { shown: () -> boolean, id: string?, label: string? }
 
@@ -8,7 +9,7 @@ return function(props: Props): Node
 		rounded = "$radius.full",
 		px = "$space.3",
 		py = "$space.1",
-		ui.text { props.label or locale.t("ds.drop_overlay.drop"), text_size = "$font.size.md", color = "$text.primary" },
+		Text { props.label or locale.t("ds.drop_overlay.drop"), style = "body" },
 	}, "menu")
 	pill.shadow = nil
 	pill.border = 0

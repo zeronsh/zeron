@@ -3,6 +3,12 @@ local locale = require("@self/locale")
 local Icon = require("@self/icon")
 local SearchField = require("@self/search_field")
 local Rail = require("@self/rail")
+local Text = require("@self/text")
+local Tabs = require("@self/tabs")
+local control = require("@self/control")
+
+-- A hand's glyph in the tones' row, sized to its button.
+local HAND_GLYPH = ui.raw(20, "a hand's glyph, sized to its button")
 
 export type Props = {
 	value: State<string?>?,
@@ -219,11 +225,10 @@ return ui.component(function(props: Props): Node
 			items = "end",
 			pb = "$space.1",
 			px = "$space.1",
-			ui.text {
+			Text {
 				if kind == "found" then locale.t("ds.emoji_picker.results") else locale.t(`ds.emoji_picker.kind.{kind}`),
-				text_size = "$font.size.xs",
-				weight = "$font.weight.medium",
-				color = "$text.tertiary",
+				style = "label",
+				tone = "tertiary",
 			},
 		}
 	end
@@ -243,9 +248,9 @@ return ui.component(function(props: Props): Node
 			label = title(entry.name),
 			bg = function(): string
 				local v = value:get()
-				return if v ~= nil and (v == shown or v == entry.e) then "$zeron.selected.flat.bg" else "#00000000"
+				return if v ~= nil and (v == shown or v == entry.e) then "$zeron.selected.flat.bg" else "transparent"
 			end,
-			hover = { bg = "$hover" },
+			hover = control.wash(),
 			active = { bg = "$pressed" },
 			on_hover = function(inside: boolean)
 				if inside then
@@ -329,49 +334,48 @@ return ui.component(function(props: Props): Node
 			items = "center",
 			justify = "center",
 			gap = "$space.1",
-			ui.text { locale.t("ds.emoji_picker.none"), text_size = "$font.size.md", color = "$text.secondary" },
-			ui.text { locale.t("ds.emoji_picker.none_hint"), text_size = "$font.size.sm", color = "$text.tertiary" },
+			Text { locale.t("ds.emoji_picker.none"), style = "body", tone = "secondary" },
+			Text { locale.t("ds.emoji_picker.none_hint"), style = "caption", tone = "tertiary" },
 		}),
 	}
 
-	local tabs: { Node } = {}
+	-- The tabs: a kind's glyph each, the one the grid shows lit; a click
+	-- scrolls to it. (Away while searching: the matches are one list.)
+	local kinds: { Tabs.Option } = {}
 	for _, k in KINDS do
-		local function lit(): boolean
-			return current() == k.id
-		end
-		table.insert(
-			tabs,
-			ui.show(function(): boolean
-				return k.id ~= "recent" or #recents:get() > 0
-			end, ui.button {
-				label = locale.t(`ds.emoji_picker.kind.{k.id}`),
-				tooltip = locale.s(`ds.emoji_picker.kind.{k.id}`),
-				w = 30,
-				h = 28,
-				px = 0,
-				py = 0,
-				rounded = "$radius.md",
-				justify = "center",
-				items = "center",
-				cursor = "pointer",
-				bg = function(): string
-					return if lit() then "$zeron.selected.flat.bg" else "#00000000"
-				end,
-				color = function(): string
-					return if lit() then "$text.primary" else "$text.tertiary"
-				end,
-				hover = { bg = "$hover", color = "$text.secondary" },
-				active = { bg = "$pressed" },
-				on_click = function()
-					local y = tops:peek()[k.id]
-					if y then
-						offset:set(math.min(y, math.max(0, total:peek() - seen:peek())))
-					end
-				end,
-				Icon { name = k.icon, size = 16 },
-			})
-		)
+		table.insert(kinds, {
+			value = k.id,
+			label = locale.t(`ds.emoji_picker.kind.{k.id}`),
+			icon_only = true,
+			lead = Icon { name = k.icon, size = "md" },
+			when = if k.id == "recent"
+				then function(): boolean
+					return #recents:get() > 0
+				end
+				else nil,
+		})
 	end
+	local tabs = Tabs {
+		look = "icon",
+		tab_w = 30,
+		height = 28,
+		rounded = "$radius.md",
+		rest_ink = "$text.tertiary",
+		hover_ink = "$text.secondary",
+		gap = 0,
+		label = locale.t("ds.emoji_picker.categories"),
+		value = ui.computed(current),
+		reselect = true,
+		follow_focus = false,
+		on_choose = function(kind: any)
+			local y = tops:peek()[kind]
+			if y then
+				offset:set(math.min(y, math.max(0, total:peek() - seen:peek())))
+			end
+		end,
+		options = kinds,
+		box = { w_full = true, justify = "between" },
+	}
 
 	local function hand(t: number): string
 		return toned({ e = HAND, name = "", words = "", tone = true, kind = "" }, t)
@@ -384,8 +388,8 @@ return ui.component(function(props: Props): Node
 			ui.button {
 				label = locale.t(`ds.emoji_picker.tone.{tone_names[t + 1]}`),
 				tooltip = locale.s(`ds.emoji_picker.tone.{tone_names[t + 1]}`),
-				w = 32,
-				h = 32,
+				w = control.SCALE.md,
+				h = control.SCALE.md,
 				px = 0,
 				py = 0,
 				rounded = "$radius.md",
@@ -393,15 +397,15 @@ return ui.component(function(props: Props): Node
 				items = "center",
 				cursor = "pointer",
 				bg = function(): string
-					return if tone:get() == t then "$zeron.selected.flat.bg" else "#00000000"
+					return if tone:get() == t then "$zeron.selected.flat.bg" else "transparent"
 				end,
-				hover = { bg = "$hover" },
+				hover = control.wash(),
 				active = { bg = "$pressed" },
 				on_click = function()
 					tone:set(t)
 					toning:set(false)
 				end,
-				ui.text { hand(t), text_size = ui.raw(20, "a hand's glyph, sized to its button"), aria_hidden = true },
+				ui.text { hand(t), text_size = HAND_GLYPH, aria_hidden = true },
 			}
 		)
 	end
@@ -433,8 +437,8 @@ return ui.component(function(props: Props): Node
 			ui.button {
 				label = locale.t("ds.emoji_picker.tone.title"),
 				tooltip = locale.s("ds.emoji_picker.tone.title"),
-				w = 32,
-				h = 32,
+				w = control.SCALE.md,
+				h = control.SCALE.md,
 				px = 0,
 				py = 0,
 				shrink = 0,
@@ -442,8 +446,8 @@ return ui.component(function(props: Props): Node
 				justify = "center",
 				items = "center",
 				cursor = "pointer",
-				bg = "#00000000",
-				hover = { bg = "$hover" },
+				bg = "transparent",
+				hover = control.wash(),
 				active = { bg = "$pressed" },
 				on_click = function()
 					toning:set(true)
@@ -452,17 +456,17 @@ return ui.component(function(props: Props): Node
 					function(): string
 						return hand(tone:get())
 					end,
-					text_size = ui.raw(20, "a hand's glyph, sized to its button"),
+					text_size = HAND_GLYPH,
 					aria_hidden = true,
 				},
 			},
 		},
 		tones = ui.row {
 			w_full = true,
-			h = 32,
+			h = control.SCALE.md,
 			gap = "$space.1",
 			items = "center",
-			ui.text { locale.t("ds.emoji_picker.tone.title"), text_size = "$font.size.sm", color = "$text.secondary", grow = 1 },
+			Text { locale.t("ds.emoji_picker.tone.title"), style = "caption", tone = "secondary", grow = 1 },
 			table.unpack(tone_choices),
 		},
 	})
@@ -486,7 +490,7 @@ return ui.component(function(props: Props): Node
 	end
 	local foot = ui.row {
 		w_full = true,
-		h = 32,
+		h = control.SCALE.md,
 		gap = "$space.2",
 		items = "center",
 		px = "$space.1",
@@ -498,12 +502,12 @@ return ui.component(function(props: Props): Node
 			text_size = ui.raw(22, "the emoji at the picker's foot, larger than the grid's"),
 			aria_hidden = true,
 		},
-		ui.text {
+		Text {
 			function(): string
 				local e, name = featured()
 				return if e then (name or "") else locale.s("ds.emoji_picker.hint")
 			end,
-			text_size = "$font.size.sm",
+			style = "caption",
 			color = function(): string
 				local e = featured()
 				return if e then "$text.secondary" else "$text.tertiary"
@@ -520,9 +524,9 @@ return ui.component(function(props: Props): Node
 		top,
 		ui.show(function(): boolean
 			return not string.find(query:get(), "%S")
-		end, ui.row { w_full = true, justify = "between", items = "center", table.unpack(tabs) }),
+		end, tabs),
 		grid,
-		ui.div { w_full = true, h = 1, bg = "$border" },
+		ui.div { w_full = true, h = control.HAIRLINE, bg = "$border" },
 		foot,
 	}
 end)

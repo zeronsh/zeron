@@ -1,4 +1,5 @@
 local FadeText = require("@self/fade_text")
+local Text = require("@self/text")
 
 local M = {}
 
@@ -17,7 +18,7 @@ function M.name(grid: Grid, text: () -> string, props: { [string]: any }?): Node
 	local node: { [any]: any } = {
 		text,
 		literal = true,
-		w = ui.raw(grid.name, "the grid's name column"),
+		w = grid.name,
 		shrink = 0,
 		text_size = "$font.size.md",
 		color = "$text.primary",
@@ -32,21 +33,21 @@ function M.cells(grid: Grid, width: State<number>, cells: () -> { string }?): { 
 	local out: { Node } = {}
 	for i, column in grid.columns do
 		table.insert(out, ui.row {
-			w = ui.raw(column.w, "the grid's column"),
+			w = column.w,
 			shrink = 0,
 			justify = "end",
 			hidden = function(): boolean
 				local w = width:get()
 				return w > 0 and w < column.min
 			end,
-			ui.text {
+			Text {
 				function(): string
 					local list = cells()
 					return (list and list[i]) or ""
 				end,
+				style = "caption",
+				tone = "tertiary",
 				tabular = true,
-				text_size = "$font.size.sm",
-				color = "$text.tertiary",
 			},
 		})
 	end
@@ -60,13 +61,13 @@ end
 function M.trail(text: () -> string?, strong: (() -> boolean)?): Node
 	return ui.show(function(): boolean
 		return text() ~= nil
-	end, ui.text {
+	end, Text {
 		function(): string
 			return text() or ""
 		end,
+		style = "footnote",
 		shrink = 0,
 		pr = "$space.2",
-		text_size = "$font.size.xs",
 		color = function(): string
 			return if strong and strong() then "$text.primary" else "$text.secondary"
 		end,

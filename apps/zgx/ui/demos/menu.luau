@@ -24,9 +24,9 @@ return {
 				shrink = 0,
 				Menu.Group {
 					heading = "Organize",
-					Menu.Row { icon = "folder", label = "By project", checked = choice("project"), on_click = function() by:set("project") end },
-					Menu.Row { icon = "laptop", label = "By device", checked = choice("device"), on_click = function() by:set("device") end },
-					Menu.Row { icon = "list", label = "None", checked = choice("none"), on_click = function() by:set("none") end },
+					Menu.Row { icon = "folder", label = "By project", checked = choice("project"), radio = true, on_click = function() by:set("project") end },
+					Menu.Row { icon = "laptop", label = "By device", checked = choice("device"), radio = true, on_click = function() by:set("device") end },
+					Menu.Row { icon = "list", label = "None", checked = choice("none"), radio = true, on_click = function() by:set("none") end },
 				},
 				Menu.Rule {},
 				Menu.Group {
@@ -54,9 +54,9 @@ return {
 		}
 		return ui.column {
 			gap = "$space.6",
-			block("IN PLACE", panel()),
+			block("In place", panel()),
 			block(
-				"WITH A DESCRIPTION",
+				"With a description",
 				Menu.Panel {
 					w = 280,
 					shrink = 0,
@@ -67,7 +67,7 @@ return {
 				}
 			),
 			block(
-				"OPENED",
+				"Opened",
 				ui.row {
 					-- (zgx's accessible menu, as the screens open theirs: it
 					-- draws its anchor, the trigger, in place.)

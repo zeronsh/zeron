@@ -64,8 +64,9 @@ return {
 				local s = SCENES[shown:peek()] or SCENES.free
 				return { step = "username", welcome = run:peek() == "welcome", seed = s.seed, zeron = s.zeron }
 			end,
-			screen = function(): Node
+			screen = function(scene: Scene): Node
 				return username {
+					opens_with = scene.seed,
 					on_back = fixture.note("on_back: actions.back(), to Make it yours."),
 					on_not_now = fixture.note("on_not_now: actions.finish(), into Zeron for now."),
 					on_claimed = fixture.note("on_claimed: actions.claimed_username(card), on to Your card."),

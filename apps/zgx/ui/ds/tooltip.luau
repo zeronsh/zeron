@@ -1,4 +1,5 @@
 local HoverCard = require("@self/hover_card")
+local Text = require("@self/text")
 
 export type Props = { [number]: string | Message | () -> string }
 
@@ -7,6 +8,6 @@ return function(props: Props): Node
 		px = "$space.2",
 		py = "$space.1",
 		max_w = 320,
-		ui.text { props[1], text_size = "$font.size.xs", color = "$text.primary", wrap = true },
+		Text { props[1], style = "footnote", wrap = true },
 	}
 end

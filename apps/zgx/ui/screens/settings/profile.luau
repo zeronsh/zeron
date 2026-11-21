@@ -30,6 +30,8 @@ search.index(M.ID, ui.t("settings.profile.title"), ui.t("settings.profile.terms"
 
 local toast = require("@ds/toast")
 local signing_keys = require("@app/screens/settings/signing_keys")
+local Text = require("@ds/text")
+local motion = require("@ds/motion")
 local function toast_failed(title: string, body: string)
 	toast.show { title = title, body = body, tone = "danger" }
 end
@@ -49,7 +51,7 @@ local function sign_out()
 end
 
 local ZOOM = 0.6
-local W, H = 300, 420
+local W, H = ds.CardSize.W, ds.CardSize.H
 local CARD_W = W * ZOOM
 
 local draft = ui.state("settings_name_draft", "")
@@ -365,14 +367,13 @@ local function preview(): Node
 				return ds.MemberCard(f)
 			end),
 		},
-		ui.text {
+		Text {
 			function()
 				local u = store.username:get()
 				return if u then api.address(u) else ""
 			end,
-			text_size = "$font.size.sm",
-			line_height = "$font.line.sm",
-			color = "$text.tertiary",
+			style = "caption",
+			tone = "tertiary",
 		},
 		CardActions {
 			state = shared,
@@ -492,18 +493,8 @@ local function missing(): Node
 		shrink = 0,
 		gap = "$space.3",
 		items = "center",
-		ui.div {
-			w = CARD_W,
-			h = H * ZOOM,
-			shrink = 0,
-			p = "$space.3",
-			rounded = "$zeron.card.radius",
-			border = 1,
-			border_dash = { 4, 4 },
-			border_color = "$border.strong",
-			ui.text { "zeron", font = "$font.sans", weight = "$font.weight.bold", text_size = "$font.size.xs", color = "$text.disabled" },
-		},
-		ui.text { ui.t("settings.profile.card.none"), text_size = "$font.size.sm", line_height = "$font.line.sm", color = "$text.tertiary" },
+		ds.CardOutline { zoom = ZOOM },
+		ds.Hint { ui.t("settings.profile.card.none") },
 		ds.Button {
 			ui.t("settings.profile.claim.open"),
 			tone = "secondary",
@@ -532,14 +523,12 @@ local function aside(): Node
 				return missing()
 			end
 			return ui.div { w = CARD_W, h = H * ZOOM, rounded = "$zeron.card.radius", bg = "$zeron.secondary.bg" }
-		end, { enter = { opacity = { 0, 1 }, duration = 160 }, exit = { opacity = 0, duration = 80 }, mode = "wait" }) },
+		end, { enter = motion.timed({ opacity = { 0, 1 } }, "base"), exit = motion.timed({ opacity = 0 }, "instant", "exit"), mode = "wait" }) },
 		true
 	)
 end
 
-local function row(key: string, props: any): Node
-	return search.anchor(key, ds.Settings.Row(props))
-end
+local row = search.row
 
 local PREVIEW_SEED = "zeron-account-preview"
 local function today(): string
@@ -563,11 +552,10 @@ local function signed_out(narrow: () -> boolean): Node
 				shrink = 0,
 				ds.MemberCard { number = 0, name = "You", since = today(), seed = PREVIEW_SEED, arrive = true },
 			},
-			ui.text {
+			Text {
 				ui.t("settings.profile.signed_out.yours"),
-				text_size = "$font.size.sm",
-				line_height = "$font.line.sm",
-				color = "$text.tertiary",
+				style = "caption",
+				tone = "tertiary",
 			},
 		},
 		aside_w = CARD_W,
@@ -879,19 +867,15 @@ function M.view(): Node
 					ui.column {
 						w_full = true,
 						gap = "$space.1",
-						ui.text {
+						Text {
 							ui.t("settings.profile.delete.step_up.title"),
-							text_size = "$font.size.md",
-							line_height = 20,
-							weight = "$font.weight.medium",
-							color = "$text.primary",
+							style = "body_strong",
 							wrap = true,
 						},
-						ui.text {
+						Text {
 							ui.t("settings.profile.delete.step_up.body"),
-							text_size = "$font.size.sm",
-							line_height = "$font.line.sm",
-							color = "$text.secondary",
+							style = "caption",
+							tone = "secondary",
 							wrap = true,
 						},
 					}

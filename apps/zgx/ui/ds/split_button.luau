@@ -4,6 +4,12 @@ local Menu = require("@self/menu")
 local Kbd = require("@self/kbd")
 local FadeText = require("@self/fade_text")
 local locale = require("@self/locale")
+local control = require("@self/control")
+local Text = require("@self/text")
+local motion = require("@self/motion")
+
+-- The seam between its two halves: the label's ink, this faint.
+local SEAM_OPACITY = 0.25
 
 export type Item = {
 	label: string | Message,
@@ -29,7 +35,7 @@ local SQUARE: { [Button.Size]: number } = { xs = 24, sm = 28, md = 32, lg = 40 }
 local FILL: { [Button.Tone]: string } = {
 	primary = "$zeron.primary.bg",
 	secondary = "$zeron.secondary.bg",
-	ghost = "#00000000",
+	ghost = "transparent",
 	accent = "$accent",
 	danger = "$zeron.destructive.bg",
 }
@@ -42,7 +48,8 @@ return ui.component(function(props: Props): Node
 		local d = props.disabled
 		return if type(d) == "function" then d() else d == true
 	end
-	local ring: Styles = { outline = "$zeron.focus.width", outline_color = "$zeron.focus.ring", outline_offset = -2 }
+	-- Inside the halves: the row round them clips anything outside.
+	local ring: Styles = control.ring_inset
 	local face: Button.Props = {
 		tone = tone,
 		size = size,
@@ -54,7 +61,7 @@ return ui.component(function(props: Props): Node
 	for _, c in ipairs(props :: any) do
 		table.insert(face, c)
 	end
-	local chevron = Button {
+	local chevron = Button(Menu.trigger {
 		tone = tone,
 		size = size,
 		icon = true,
@@ -70,10 +77,10 @@ return ui.component(function(props: Props): Node
 			open:toggle()
 		end,
 		ui.div {
-			rotate = ui.spring(open, { from = 0, to = 180, stiffness = 380, damping = 30 }),
-			Icon { name = "alt-arrow-down", size = 14 },
+			rotate = motion.spring(open, motion.sprung({ from = 0, to = 180 }, "control")),
+			Icon { name = "alt-arrow-down", size = "sm" },
 		},
-	}
+	})
 	local lit = ui.use_state(0)
 	local els: { any } = {}
 	local rows: { Node } = {}
@@ -89,10 +96,10 @@ return ui.component(function(props: Props): Node
 					grow = 1,
 					min_w = 0,
 					gap = "$zeron.space.hair",
-					FadeText { item.label, text_size = "$font.size.md", color = ink },
-					ui.text { item.description, text_size = "$font.size.sm", line_height = "$font.line.sm", color = "$text.tertiary", wrap = true },
+					FadeText { item.label, style = "body", color = ink },
+					Text { item.description, style = "caption", tone = "tertiary", wrap = true },
 				}
-				else FadeText { item.label, grow = 1, text_size = "$font.size.md", color = ink },
+				else FadeText { item.label, style = "body", grow = 1, color = ink },
 			if item.shortcut then Kbd { keys = item.shortcut, look = "plain", size = "md", tone = "quiet" } else nil,
 		}, item.description ~= nil), i, lit, els)))
 	end
@@ -103,7 +110,7 @@ return ui.component(function(props: Props): Node
 		overflow = "hidden",
 		Button(face),
 		ui.div {
-			w = 1,
+			w = control.HAIRLINE,
 			h = SQUARE[size],
 			shrink = 0,
 			relative = true,
@@ -116,9 +123,9 @@ return ui.component(function(props: Props): Node
 				left = 0,
 				top = 8,
 				bottom = 8,
-				w = 1,
+				w = control.HAIRLINE,
 				bg = if tone == "primary" then "$zeron.primary.text" elseif tone == "accent" then "$accent.text" elseif tone == "danger" then "$zeron.destructive.text" else "$text.primary",
-				opacity = 0.25,
+				opacity = SEAM_OPACITY,
 			},
 		},
 		ui.menu(Menu.panel {

@@ -1,7 +1,6 @@
 -- Find in a chat (⌘F on the chat page): a bar over the conversation, the editor's (ds/code_editor's find row): a field with its tally, ↑ and ↓, and Close.
 
 local ds = require("@ds")
-local locale = require("@ds/locale")
 local MarkdownFind = require("@ds/markdown_find")
 local store = require("@app/screens/chat/store")
 local route = require("@app/screens/shell/route")
@@ -130,25 +129,11 @@ local function bind(name: string, messages: any, can_open: () -> boolean, bar_id
 		}
 	end
 
-	local function tally(): string
-		if M.query:get() == "" then
-			return ""
-		end
-		local n = #M.matches:get()
-		if n == 0 then
-			return locale.s("chat.find.no_results")
-		end
-		return locale.s("chat.find.tally", { at = M.at:get(), n = n })
-	end
-
 	local function none(): boolean
 		return #M.matches:get() == 0
 	end
 
-	local function glyph(label: string, icon: string, run: () -> (), disabled: (() -> boolean)?): Node
-		return ds.IconButton { icon = icon :: any, label = ui.t(label), tooltip = locale.s(label), size = "sm", tooltip_side = "bottom", disabled = disabled, on_click = run }
-	end
-
+	-- The bar, over the conversation's top end: shown while open.
 	function M.Bar(): Node
 		local input = ui.ref()
 		ui.effect(function()
@@ -165,76 +150,19 @@ local function bind(name: string, messages: any, can_open: () -> boolean, bar_id
 			function(): boolean
 				return M.shown:get()
 			end,
-			ui.row {
+			ds.FindBar {
 				id = bar_id,
-				role = "toolbar",
 				label = ui.t("chat.find.toolbar"),
-				absolute = true,
-				top = 8,
-				right = 16,
-				w = 380,
-				p = "$space.1",
-				gap = "$space.1",
-				items = "center",
-				rounded = "$radius.lg",
-				bg = "$surface.overlay",
-				border = 1,
-				border_color = "$border.subtle",
-				shadow = "$shadow.lg",
-				ui.div {
-					w = "$zeron.icon_button.sm",
-					shrink = 0,
-					items = "center",
-					justify = "center",
-					color = "$text.tertiary",
-					ds.Icon { name = "search" :: any, size = 14 },
-				},
-				ds.TextField {
-					input_ref = input,
-					value = M.query,
-					name = ui.t("chat.find.find") :: any,
-					placeholder = function(): string
-						return locale.s("chat.find.find")
-					end,
-					size = "sm",
-					grow = 1,
-					select_on_focus = true,
-					trailing = ui.row {
-						pr = "$space.1",
-						ds.FadeText {
-							tally,
-							literal = true,
-							max_w = 120,
-							tabular = true,
-							text_size = "$font.size.xs",
-							color = "$text.tertiary",
-						},
-					},
-					on_key = function(e: any): boolean?
-						local k = string.lower(e.key)
-						if k == "enter" then
-							M.step(if e.shift then -1 else 1)
-							return true
-						elseif k == "arrowdown" then
-							M.step(1)
-							return true
-						elseif k == "arrowup" then
-							M.step(-1)
-							return true
-						elseif k == "escape" then
-							M.close()
-							return true
-						end
-						return nil
-					end,
-				},
-				glyph("chat.find.previous", "arrow-up", function()
-					M.step(-1)
-				end, none),
-				glyph("chat.find.next", "arrow-down", function()
-					M.step(1)
-				end, none),
-				glyph("common.close", "close", M.close),
+				query = M.query,
+				input_ref = input,
+				tally = function(): string
+					return ds.FindBarTally { query = M.query:get(), count = #M.matches:get(), current = M.at:get() }
+				end,
+				none = none,
+				on_step = M.step,
+				on_close = M.close,
+				placement = "float",
+				box = { top = 8, right = 16, w = 380 },
 			}
 		)
 	end

@@ -73,9 +73,9 @@ return {
 	about = "A picture opened from its thumbnail grows out of it into place, and goes back into it as it closes. Pinch or ⌘-scroll zooms about the pointer, a double click toggles fitted and its own size, a drag pans. ← → go between a set's pictures, ⌘C copies, Escape or a click outside closes. Its controls come up as the pointer moves.",
 	demo = function()
 		return kit.page(
-			kit.block("A MESSAGE'S IMAGES", strip("lb-message", MESSAGE)),
+			kit.block("A message's images", strip("lb-message", MESSAGE)),
 			kit.block(
-				"THE COMPOSER'S CHIPS",
+				"The composer's chips",
 				ui.div {
 					w = 420,
 					rounded = "$zeron.composer.radius",
@@ -95,7 +95,7 @@ return {
 					},
 				}
 			),
-			kit.block("SHAPES AND SIZES", strip("lb-shapes", SHAPES)),
+			kit.block("Shapes and sizes", strip("lb-shapes", SHAPES)),
 			Lightbox.Host()
 		)
 	end,

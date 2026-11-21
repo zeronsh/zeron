@@ -81,6 +81,7 @@
     "unavailable_body": "Check details are unavailable. Open this pull request on GitHub."
   },
   "viewer": {
+    "actions": "Pull request actions",
     "tabs": {
       "summary": "Summary",
       "code": "Code",

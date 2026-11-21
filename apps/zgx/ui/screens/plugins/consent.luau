@@ -1,7 +1,9 @@
 --!strict
 
+local motion = require("@ds/motion")
 local ds = require("@ds")
 local words = require("@screens/plugins/words")
+local Text = require("@ds/text")
 
 local M = {}
 
@@ -31,12 +33,10 @@ local function literal(list: { string }?): Node?
 	end
 	local rows: { Node } = {}
 	for _, v in list do
-		table.insert(rows, ui.text {
+		table.insert(rows, Text {
 			v,
-			font = "$font.mono",
-			text_size = "$font.size.sm",
-			line_height = "$font.line.sm",
-			color = "$text.secondary",
+			style = "mono",
+			tone = "secondary",
 			wrap = true,
 		})
 	end
@@ -52,9 +52,9 @@ local function named(list: { words.Item }?): Node?
 		table.insert(rows, ui.column {
 			w_full = true,
 			gap = "$zeron.space.hair",
-			ui.text { t.name, font = "$font.mono", text_size = "$font.size.sm", line_height = "$font.line.sm", color = "$text.primary", wrap = true },
+			Text { t.name, style = "mono", wrap = true },
 			if t.description
-				then ui.text { t.description, text_size = "$font.size.sm", line_height = "$font.line.sm", color = "$text.secondary", wrap = true }
+				then Text { t.description, style = "caption", tone = "secondary", wrap = true }
 				else nil,
 		})
 	end
@@ -69,29 +69,28 @@ local function line(l: words.Line): Node
 		ui.div {
 			pt = "$zeron.space.hair",
 			color = if l.risky then "$zeron.tone.danger.ink" else "$text.secondary",
-			ds.Icon { name = l.icon :: any, size = 16 },
+			ds.Icon { name = l.icon :: any, size = "md" },
 		},
 		ui.column {
 			grow = 1,
 			min_w = 0,
 			gap = "$zeron.space.hair",
-			ui.text {
+			-- (Read as it's drawn: words.Line's words follow the locale.)
+			Text {
 				function(): string
 					return l.title
 				end,
-				text_size = "$font.size.md",
-				line_height = "$font.line.md",
+				style = "body",
 				color = if l.risky then "$zeron.tone.danger.ink" else "$text.primary",
 				wrap = true,
 			},
 			if l.detail
-				then ui.text {
+				then Text {
 					function(): string
 						return l.detail or ""
 					end,
-					text_size = "$font.size.sm",
-					line_height = "$font.line.sm",
-					color = "$text.secondary",
+					style = "caption",
+					tone = "secondary",
 					wrap = true,
 				}
 				else nil,
@@ -109,7 +108,7 @@ local function section(heading: string | Message, lines: { words.Line }): Node
 	return ui.column {
 		w_full = true,
 		gap = "$space.3",
-		ui.text { heading, text_size = "$font.size.sm", weight = "$font.weight.medium", color = "$text.secondary" },
+		ds.SectionTitle { heading },
 		table.unpack(list),
 	}
 end
@@ -163,7 +162,7 @@ local Sheet = ui.component(function(props: { it: any, elsewhere: string? }): Nod
 
 	local asks: Node
 	if #lines == 0 and #grew == 0 then
-		asks = ui.text { ui.t("plugins.consent.asks_nothing"), text_size = "$font.size.md", color = "$text.secondary", wrap = true }
+		asks = Text { ui.t("plugins.consent.asks_nothing"), style = "body", tone = "secondary", wrap = true }
 	elseif #lines == 0 then
 		asks = ui.div {}
 	else
@@ -235,11 +234,9 @@ local Sheet = ui.component(function(props: { it: any, elsewhere: string? }): Nod
 	local confirm_claim = ui.column {
 		w_full = true,
 		gap = "$space.3",
-		ui.text {
+		Text {
 			ui.t("plugins.consent.mine_confirm", { name = it.name }),
-			text_size = "$font.size.sm",
-			line_height = "$font.line.sm",
-			color = "$text.primary",
+			style = "caption",
 			wrap = true,
 		},
 		ui.row {
@@ -293,13 +290,10 @@ local Sheet = ui.component(function(props: { it: any, elsewhere: string? }): Nod
 						grow = 1,
 						min_w = 0,
 						gap = "$space.1",
-						ui.text {
+						Text {
 							ui.t("plugins.consent.allow_title", { name = it.name }),
+							style = "heading",
 							heading = 1,
-							text_size = "$font.size.lg",
-							line_height = "$font.line.lg",
-							weight = "$font.weight.semibold",
-							color = "$text.primary",
 							wrap = true,
 						},
 						ui.row {
@@ -307,7 +301,7 @@ local Sheet = ui.component(function(props: { it: any, elsewhere: string? }): Nod
 							items = "center",
 							flex_wrap = true,
 							author(it),
-							if v then ui.text { v, font = "$font.mono", text_size = "$font.size.sm", color = "$text.secondary" } else nil,
+							if v then Text { v, style = "mono", tone = "secondary" } else nil,
 							if elsewhere then ds.Badge { ui.t("plugins.consent.on_device", { device = elsewhere }), icon = "laptop" } else nil,
 						},
 					},
@@ -352,7 +346,7 @@ local Sheet = ui.component(function(props: { it: any, elsewhere: string? }): Nod
 										table.insert(out, ui.column {
 											w_full = true,
 											gap = "$zeron.space.hair",
-											ui.text { d.title, text_size = "$font.size.sm", color = "$text.secondary" },
+											Text { d.title, style = "caption", tone = "secondary" },
 											literal(d.list),
 										})
 									end
@@ -363,11 +357,10 @@ local Sheet = ui.component(function(props: { it: any, elsewhere: string? }): Nod
 					}
 					else nil,
 				if elsewhere
-					then ui.text {
+					then Text {
 						ui.t("plugins.consent.allow_there", { device = elsewhere }),
-						text_size = "$font.size.sm",
-						line_height = "$font.line.sm",
-						color = "$text.secondary",
+						style = "caption",
+						tone = "secondary",
 						wrap = true,
 					}
 					else nil,
@@ -396,12 +389,12 @@ local Sheet = ui.component(function(props: { it: any, elsewhere: string? }): Nod
 			pt = "$space.3",
 			ui.show(function(): boolean
 				return consent:get().error ~= nil
-			end, ui.text {
+			end, Text {
 				function(): string
 					local error = consent:get().error
 					return if type(error) == "string" then words.failure(error) else ""
 				end,
-				text_size = "$font.size.sm",
+				style = "caption",
 				color = "$zeron.tone.danger.ink",
 				wrap = true,
 			}),
@@ -436,7 +429,7 @@ function M.View(): Node
 				return "none"
 			end
 			return `{consent:get().device_name or ""}/{it.id}@{it.hash}:{it.author and it.author.kind or ""}`
-		end, body, { w_full = true, h_full = true, enter = { opacity = { 0, 1 }, duration = 120 }, exit = { opacity = 0, duration = 60 }, mode = "wait" }),
+		end, body, motion.swap({ w_full = true, h_full = true })),
 	}
 end
 

@@ -4,7 +4,6 @@ local IconButton = IconButtonModule.IconButton
 local Button = require("@self/button")
 local FadeText = require("@self/fade_text")
 local RollText = require("@self/roll_text")
-local glass = require("@self/glass")
 local motion = require("@self/motion")
 local status = require("@self/status")
 local material = require("@self/material")
@@ -13,6 +12,21 @@ local cargo = require("@self/composer_cargo")
 local locale = require("@self/locale")
 local Grid = require("@self/grid")
 local SelectionMenu = require("@self/selection_menu")
+local Text = require("@self/text")
+local Tabs = require("@self/tabs")
+local toolbar = require("@self/toolbar")
+
+-- A row's fixed pieces: its grip, the queue's number, a thumbnail, the
+-- least a name narrows to, a plan step's least height, the room kept where
+-- a Stop would be (so the rows' ends line up), and where a row's words
+-- start past its inset, glyph and gap.
+local GRIP = { w = 14, h = 22 }
+local NUMBER_W = 12
+local THUMB = { w = 40, h = 28 }
+local NAME_MIN = 48
+local STEP_MIN = 26
+local END_ROOM = "$zeron.space.tight"
+local UNDER_WORDS = 34
 
 local M = {}
 
@@ -97,8 +111,10 @@ local function n(token: string, fallback: number): number
 	return if type(v) == "number" then v else fallback
 end
 
-local FOLD_MS = 240
-local FOLD: TweenOptions = { duration = FOLD_MS, ease = "out(3)" }
+-- How a tray folds and opens (the dropdown's fold).
+local FOLD_MS = motion.STEPS.slow
+local FOLD: TweenOptions = { duration = FOLD_MS, ease = motion.CURVES.enter }
+-- Over how many steps a long plan folds, and to how many.
 local PLAN_FOLD_PAST, PLAN_FOLD_TO = 6, 3
 
 local function step_ring(size: number, doing: boolean): Node
@@ -159,12 +175,16 @@ local function folding(open: () -> boolean, cap: number, body: Node, key: string
 		w_full = true,
 		shrink = 0,
 		overflow = "hidden",
-		h = ui.tween(ui.computed(function(): number
+		-- (Folded to a point, not nothing: a clip of no height holding a
+		-- scroll is a layout warning while the fold plays.)
+		h = motion.tween(ui.computed(function(): number
 			return if open() then want() else 1
 		end), FOLD),
-		opacity = ui.tween(ui.computed(function(): number
+		opacity = motion.tween(ui.computed(function(): number
 			return if open() then 1 else 0
-		end), { duration = 180 }),
+		end), motion.step("base")),
+		-- The scroll fills the clip: as tall as the body, or the cap, and
+		-- past the cap the body scrolls in it.
 		ui.scroll {
 			w_full = true,
 			grow = 1,
@@ -205,25 +225,21 @@ type Tab = {
 	tone: (() -> AlertTone)?,
 }
 
-local tab_ink = ui.variants {
-	base = { bg = "#00000000" },
-	variants = {
-		look = {
-			thumb = { color = "$text.primary", hover = { bg = "#00000000" }, active = { bg = "#00000000" } },
-			title = { color = "$text.primary", hover = { bg = "$hover" }, active = { bg = "$pressed" } },
-			quiet = { color = "$text.secondary", hover = { bg = "$hover", color = "$text.primary" }, active = { bg = "$pressed", color = "$text.primary" } },
-		},
-	},
-	defaults = { look = "quiet" },
-}
-local THUMB_SPRING: SpringOptions = { stiffness = 380, damping = 30 }
+-- The deck's tabs (ds/tabs): a capsule each, quiet until touched; the one
+-- open sits on a thumb that springs from tab to tab (the segmented
+-- control's), there only while there are tabs to choose between and one is
+-- open. One alone reads as a title, in full ink.
+local THUMB_SPRING: SpringOptions = motion.SPRINGS.control
+-- The folded pill: its height and the capsules' inset in it (the "Scroll
+-- to end" pill's height, ds/transcript), and how far over the composer it
+-- floats (that pill's six).
 local PILL_H, PILL_PAD = 30, 3
 local PILL_PAIR_GAP = 8
 M.PILL_PAIR_GAP = PILL_PAIR_GAP
 M.PILL_H, M.PILL_GAP = PILL_H, 6
 
 local function deck(tabs: { Tab }, open: State<Tray?>, geometry: { [string]: number }, narrow: () -> boolean, aside: (() -> number?)?, on_pill_width: ((w: number?) -> ())?): (Node, Node)
-	local inset, tab_h, gap = geometry.inset, geometry.tab, geometry.tab_gap
+	local inset, tab_h = geometry.inset, geometry.tab
 	local function present(): { Tab }
 		local out: { Tab } = {}
 		for _, t in tabs do
@@ -276,131 +292,75 @@ local function deck(tabs: { Tab }, open: State<Tray?>, geometry: { [string]: num
 		end
 	end)
 
-	local refs: { [Tray]: any } = {}
-	local tab_nodes: { Node } = {}
+	local deck_tabs: { Tabs.Option } = {}
 	for _, t in tabs do
 		local id = t.id
-		local ref = ui.ref()
-		refs[id] = ref
-		local function chosen(): boolean
-			return open:get() == id and many()
-		end
 		local function title_key(): string
 			local k = t.title
 			return if type(k) == "function" then k() else k
 		end
-		table.insert(
-			tab_nodes,
-			ui.show(
-				t.present,
-				ui.button {
-					ref = ref,
-					h = tab_h,
-					shrink = 0,
-					pl = "$space.2",
-					pr = ui.raw(10, "a step past the count, so it sits off the capsule's curve"),
-					gap = "$zeron.space.tight",
-					items = "center",
-					rounded = ui.raw(tab_h / 2, "a capsule: the frame's corner less its edge and the header's inset"),
-					cursor = "pointer",
-					role = "tab",
-					selected = chosen,
-					expanded = function(): boolean
-						return open:get() == id
-					end,
-					label = function()
-						return locale.s(if open:get() == id then "ds.composer_dock.fold" else "ds.composer_dock.open", { title = locale.s(title_key()) })
-					end,
-					focus = control.ring,
-					variants = tab_ink {
-						look = function(): string
-							return if chosen() then "thumb" elseif not many() then "title" else "quiet"
-						end,
-					},
-					on_click = function()
-						open:set(if open:peek() == id then nil else id)
-					end,
-					ui.div {
-						w = 18,
-						h = 18,
-						shrink = 0,
-						items = "center",
-						justify = "center",
-						color = function(): string
-							return if open:get() == id or not many() then "$text.secondary" else "$text.tertiary"
-						end,
-						t.glyph,
-					},
-					ui.show(function(): boolean
-						return not (narrow() and many())
-					end, ui.text {
-						function(): string
-							return locale.s(title_key())
-						end,
-						shrink = 0,
-						text_size = "$font.size.md",
-						weight = "$font.weight.medium",
-					}),
-					RollText {
-						t.count,
-						shrink = 0,
-						tabular = true,
-						text_size = "$font.size.md",
-						color = if t.tone
-							then function(): string
-								return `$zeron.tone.{(t.tone :: () -> AlertTone)()}.ink`
-							end
-							else "$text.tertiary",
-					},
-				}
-			)
-		)
+		table.insert(deck_tabs, {
+			value = id,
+			when = t.present,
+			name = function()
+				return locale.s(if open:get() == id then "ds.composer_dock.fold" else "ds.composer_dock.open", { title = locale.s(title_key()) })
+			end,
+			label = function(): string
+				return locale.s(title_key())
+			end,
+			label_when = function(): boolean
+				return not (narrow() and many())
+			end,
+			expanded = function(): boolean
+				return open:get() == id
+			end,
+			lead = ui.div {
+				w = "$zeron.menu.glyph.box",
+				h = "$zeron.menu.glyph.box",
+				shrink = 0,
+				items = "center",
+				justify = "center",
+				color = function(): string
+					return if open:get() == id or not many() then "$text.secondary" else "$text.tertiary"
+				end,
+				t.glyph,
+			},
+			count = RollText {
+				t.count,
+				shrink = 0,
+				tabular = true,
+				text_size = "$font.size.md",
+				color = if t.tone
+					then function(): string
+						return `$zeron.tone.{(t.tone :: () -> AlertTone)()}.ink`
+					end
+					else "$text.tertiary",
+			},
+		})
 	end
-	local function thumb_box(): (number, number)
-		local cur = open:get()
-		local x = 0
-		for _, t in present() do
-			local w = refs[t.id].width or 0
-			if t.id == cur then
-				return x, w
-			end
-			x += w + gap
-		end
-		return 0, 0
-	end
-	local thumb = ui.div {
-		absolute = true,
-		left = 0,
-		top = 0,
-		h = tab_h,
-		rounded = ui.raw(tab_h / 2, "the tab's capsule"),
-		bg = "$zeron.composer.deck.thumb",
-		pointer_events = "none",
-		opacity = ui.tween(ui.computed(function(): number
-			return if is_open() and many() then 1 else 0
-		end), { duration = 160 }),
-		x = motion.spring(ui.computed(function(): number
-			local x = thumb_box()
-			return x
-		end), THUMB_SPRING),
-		w = motion.spring(ui.computed(function(): number
-			local _, w = thumb_box()
-			return w
-		end), THUMB_SPRING),
+	local strip = Tabs {
+		look = "pill",
+		height = tab_h,
+		rounded = "$radius.full",
+		pl = "$space.2",
+		-- (A step past the count, so it sits off the capsule's curve.)
+		pr = "$zeron.space.snug",
+		collapsible = true,
+		hold_chosen = true,
+		label = locale.t("ds.composer_dock.waiting"),
+		value = open,
+		options = deck_tabs,
+		chosen = function(v: any): boolean
+			return open:get() == v and many()
+		end,
+		indicator_when = function(): boolean
+			return is_open() and many()
+		end,
+		rest_ink = function(): string
+			return if many() then "$text.secondary" else "$text.primary"
+		end,
+		box = { h = tab_h, shrink = 1, min_w = 0 },
 	}
-	local strip: { [any]: any } = {
-		relative = true,
-		h = tab_h,
-		shrink = 1,
-		min_w = 0,
-		gap = "$zeron.space.hair",
-		items = "center",
-		role = "tablist",
-		thumb,
-	}
-	for _, node in tab_nodes do
-		table.insert(strip, node)
-	end
 
 	local spacer = ui.div {
 		grow = 1,
@@ -420,31 +380,31 @@ local function deck(tabs: { Tab }, open: State<Tray?>, geometry: { [string]: num
 		end
 	end
 	local chevron = ui.div {
-		w = 28,
-		h = 28,
+		w = control.SCALE.sm,
+		h = control.SCALE.sm,
 		shrink = 0,
 		items = "center",
 		justify = "center",
-		rounded = ui.raw(14, "round, as the pill's controls"),
+		rounded = "$radius.full",
 		color = "$text.tertiary",
 		cursor = "pointer",
 		role = "button",
 		focusable = true,
 		label = locale.t("ds.composer_dock.fold_all"),
-		hover = { bg = "$hover", color = "$text.secondary" },
+		hover = control.wash("$text.secondary"),
 		active = { bg = "$pressed", color = "$text.secondary" },
 		focus = control.ring,
 		on_click = function()
 			open:set(nil)
 		end,
-		Icon { name = "alt-arrow-down", size = 14 },
+		Icon { name = "alt-arrow-down", size = "sm" },
 	}
 	local head_row: { [any]: any } = {
 		h = tab_h,
 		shrink = 0,
 		gap = "$space.2",
 		items = "center",
-		ui.row(strip),
+		strip,
 		spacer,
 	}
 	for _, c in trail do
@@ -477,12 +437,12 @@ local function deck(tabs: { Tab }, open: State<Tray?>, geometry: { [string]: num
 			w_full = true,
 			shrink = 0,
 			overflow = "hidden",
-			h = ui.tween(ui.computed(function(): number
+			h = motion.tween(ui.computed(function(): number
 				return if is_open() then tab_h + inset * 2 else 0
 			end), FOLD),
-			opacity = ui.tween(ui.computed(function(): number
+			opacity = motion.tween(ui.computed(function(): number
 				return if is_open() then 1 else 0
-			end), { duration = 180 }),
+			end), motion.step("base")),
 			ui.column {
 				w_full = true,
 				p = ui.raw(inset, "the header's inset: its capsules concentric with the frame"),
@@ -491,30 +451,32 @@ local function deck(tabs: { Tab }, open: State<Tray?>, geometry: { [string]: num
 		},
 		body,
 		ui.div {
-			h = 1,
+			h = control.HAIRLINE,
 			w_full = true,
 			shrink = 0,
 			bg = "$border.subtle",
 			aria_hidden = true,
-			opacity = ui.tween(ui.computed(function(): number
+			opacity = motion.tween(ui.computed(function(): number
 				return if is_open() then 1 else 0
-			end), { duration = 180 }),
+			end), motion.step("base")),
 		},
 	}
 
 	local pill_w = ui.use_state(0)
 	local function pill(): Node
-		local p = glass.style({
+		local box: { [any]: any } = {
 			h = PILL_H,
 			p = ui.raw(PILL_PAD - 1, "the capsules' inset in the pill, less its border"),
-			gap = "$zeron.space.hair",
-			items = "center",
 			shrink = 0,
-			rounded = ui.raw(PILL_H / 2, "a capsule, as the Scroll to end pill"),
-			role = "toolbar",
+			rounded = "$radius.full",
+			shadow = "$shadow.md",
+		}
+		local p: { [any]: any } = {
+			glass = "menu",
+			gap = "$zeron.space.hair",
 			label = locale.t("ds.composer_dock.waiting"),
-		}, "menu")
-		p.shadow = "$shadow.md"
+			box = box,
+		}
 		local inner = PILL_H - PILL_PAD * 2
 		for _, t in tabs do
 			local id = t.id
@@ -531,11 +493,11 @@ local function deck(tabs: { Tab }, open: State<Tray?>, geometry: { [string]: num
 				gap = "$zeron.space.tight",
 				items = "center",
 				shrink = 0,
-				rounded = ui.raw(inner / 2, "concentric with the pill: its corner less the inset"),
-				bg = "#00000000",
+				rounded = "$radius.full",
+				bg = "transparent",
 				color = "$text.secondary",
 				cursor = "pointer",
-				hover = { bg = "$hover", color = "$text.primary" },
+				hover = control.wash("$text.primary"),
 				active = { bg = "$pressed", color = "$text.primary" },
 				focus = control.ring,
 				label = function()
@@ -551,24 +513,22 @@ local function deck(tabs: { Tab }, open: State<Tray?>, geometry: { [string]: num
 						right = 0,
 						top = 0,
 						bottom = 0,
-						rounded = ui.raw(inner / 2, "the capsule's"),
+						rounded = "$radius.full",
 						pointer_events = "none",
 						bg = function(): string
 							return `$zeron.tone.{tone()}.wash`
 						end,
 					}
 					else nil,
-				ui.div { w = 16, h = 16, shrink = 0, items = "center", justify = "center", t.pill_glyph },
+				ui.div { w = control.ICON.md, h = control.ICON.md, shrink = 0, items = "center", justify = "center", t.pill_glyph },
 				ui.show(function(): boolean
 					return not many()
-				end, ui.text {
+				end, Text {
 					function(): string
 						return locale.s(title_key())
 					end,
+					style = "caption_strong",
 					shrink = 0,
-					text_size = "$font.size.sm",
-					weight = "$font.weight.medium",
-					color = "$text.primary",
 				}),
 				RollText {
 					t.count,
@@ -590,25 +550,25 @@ local function deck(tabs: { Tab }, open: State<Tray?>, geometry: { [string]: num
 			shrink = 0,
 			items = "center",
 			justify = "center",
-			rounded = ui.raw(inner / 2, "round, as the capsules beside it"),
-			bg = "#00000000",
+			rounded = "$radius.full",
+			bg = "transparent",
 			color = "$text.tertiary",
 			cursor = "pointer",
-			hover = { bg = "$hover", color = "$text.primary" },
+			hover = control.wash("$text.primary"),
 			active = { bg = "$pressed", color = "$text.primary" },
 			focus = control.ring,
 			label = locale.t("ds.composer_dock.open_all"),
 			on_click = function()
 				open:set(current())
 			end,
-			Icon { name = "alt-arrow-up", size = 14 },
+			Icon { name = "alt-arrow-up", size = "sm" },
 		})
-		p.on_resize = function(size: { w: number, h: number })
+		box.on_resize = function(size: { w: number, h: number })
 			if math.abs(pill_w:peek() - size.w) >= 1 then
 				pill_w:set(size.w)
 			end
 		end
-		return ui.row(p)
+		return toolbar.Toolbar(p :: any)
 	end
 	local floating = ui.div {
 		shrink = 0,
@@ -618,12 +578,12 @@ local function deck(tabs: { Tab }, open: State<Tray?>, geometry: { [string]: num
 				return 0
 			end
 			return (other + PILL_PAIR_GAP) / 2
-		end), THUMB_SPRING),
+		end), motion.sprung(THUMB_SPRING, "control")),
 		ui.presence(function(): string?
 			return if any() and not is_open() then "pill" else nil
 		end, pill, {
-			enter = { opacity = { 0, 1 }, y = { 8, 0 }, duration = 180, ease = "outQuad" },
-			exit = { opacity = 0, y = 8, duration = 120 },
+			enter = motion.timed({ opacity = { 0, 1 }, y = { 8, 0 } }, "base", "enter"),
+			exit = motion.timed({ opacity = 0, y = 8 }, "fast"),
 		}),
 	}
 	if on_pill_width then
@@ -652,8 +612,8 @@ local function thumbs(items: { cargo.Item }, narrow: () -> boolean): Node?
 		table.insert(
 			shown,
 			ui.overlay {
-				w = 40,
-				h = 28,
+				w = THUMB.w,
+				h = THUMB.h,
 				shrink = 0,
 				rounded = "$zeron.composer.tray.thumb_radius",
 				overflow = "hidden",
@@ -671,9 +631,10 @@ local function thumbs(items: { cargo.Item }, narrow: () -> boolean): Node?
 						fit = "cover",
 						w_full = true,
 						h_full = true,
-						fallback = ui.div { color = "$text.secondary", Icon { name = "paperclip", size = 14 } },
+						-- (Its file gone since: the glyph a file has.)
+						fallback = ui.div { color = "$text.secondary", Icon { name = "paperclip", size = "sm" } },
 					}
-					else ui.div { color = "$text.secondary", Icon { name = if it.kind == "annotation" then "cursor" else "paperclip", size = 14 } },
+					else ui.div { color = "$text.secondary", Icon { name = if it.kind == "annotation" then "cursor" else "paperclip", size = "sm" } },
 			}
 		)
 	end
@@ -683,13 +644,12 @@ local function thumbs(items: { cargo.Item }, narrow: () -> boolean): Node?
 		for i = most + 1, #items do
 			table.insert(names, items[i].name)
 		end
-		table.insert(shown, ui.text {
+		table.insert(shown, Text {
 			`+{rest}`,
+			style = "label",
+			tone = "tertiary",
 			shrink = 0,
 			tabular = true,
-			text_size = "$font.size.xs",
-			weight = "$font.weight.medium",
-			color = "$text.tertiary",
 			tooltip = locale.s("ds.composer_dock.rest", { n = rest, names = table.concat(names, " · ") }),
 		})
 	end
@@ -787,7 +747,7 @@ local function queue_row(q: Queued, i: () -> number, last: () -> boolean, row: S
 		local primary: Node = ui.show(narrow, IconButton(compact), Button {
 			size = "sm",
 			tone = "secondary",
-			h = 24,
+			h = control.SCALE.xs,
 			label = function(): string
 				return now().waiting or words()
 			end,
@@ -796,11 +756,12 @@ local function queue_row(q: Queued, i: () -> number, last: () -> boolean, row: S
 				return locked() or waits()
 			end,
 			on_click = send,
-			ui.text {
+			Text {
 				function(): string
 					return now().waiting or words()
 				end,
-				text_size = "$font.size.xs",
+				style = "footnote",
+				tone = "inherit",
 			},
 		})
 		return ui.row {
@@ -810,7 +771,7 @@ local function queue_row(q: Queued, i: () -> number, last: () -> boolean, row: S
 			ui.row {
 				gap = "$zeron.space.hair",
 				items = "center",
-				opacity = ui.tween(ui.computed(quiet_when), { duration = 120 }),
+				opacity = motion.tween(ui.computed(quiet_when), motion.step("fast")),
 				IconButton {
 					icon = "pen",
 					label = locale.t("ds.composer_dock.edit"),
@@ -860,32 +821,32 @@ local function queue_row(q: Queued, i: () -> number, last: () -> boolean, row: S
 			return if locked() then 0.55 else 1
 		end,
 		bg = function()
-			return if editing() then "$zeron.selected.flat.bg" else "#00000000"
+			return if editing() then "$zeron.selected.flat.bg" else "transparent"
 		end,
-		hover = { bg = "$hover" },
+		hover = control.wash(),
 		on_hover = function(inside: boolean)
 			hovered:set(inside)
 		end,
 		ui.div {
-			w = 14,
-			h = 22,
+			w = GRIP.w,
+			h = GRIP.h,
 			shrink = 0,
 			items = "center",
 			justify = "center",
 			color = "$text.tertiary",
 			cursor = "grab",
-			Icon { name = "drag-handle", size = 14 },
+			Icon { name = "drag-handle", size = "sm" },
 		},
-		ui.text {
+		Text {
 			function()
 				return tostring(i())
 			end,
-			w = 12,
+			style = "footnote",
+			tone = "tertiary",
+			w = NUMBER_W,
 			shrink = 0,
 			tabular = true,
 			align = "right",
-			text_size = "$font.size.xs",
-			color = "$text.tertiary",
 		},
 		ui.show(function()
 			return not narrow() or (q.cargo ~= nil and #(q.cargo :: { cargo.Item }) > 0)
@@ -898,21 +859,21 @@ local function queue_row(q: Queued, i: () -> number, last: () -> boolean, row: S
 				local l = now().locked
 				return if l then l else (string.gsub(now().text, "%s+", " "))
 			end,
+			style = "body",
 			grow = 1,
-			text_size = "$font.size.md",
 			color = function()
 				return if editing() or locked() then "$text.tertiary" else "$text.primary"
 			end,
 		},
 		ui.show(function(): boolean
 			return now().age ~= nil
-		end, ui.text {
+		end, Text {
 			function(): string
 				return now().age or ""
 			end,
+			style = "footnote",
+			tone = "tertiary",
 			shrink = 0,
-			text_size = "$font.size.xs",
-			color = "$text.tertiary",
 		}),
 		ui.show(editing, editing_side, side()),
 	}
@@ -923,14 +884,14 @@ local function todo_row(t: Todo, row: State<Todo>, live: () -> boolean): Node
 		return row:get().state
 	end
 	local glyph = ui.div {
-		w = 14,
-		h = 14,
+		w = control.ICON.sm,
+		h = control.ICON.sm,
 		shrink = 0,
 		items = "center",
 		justify = "center",
 		ui.show(function()
 			return state() == "done"
-		end, ui.div { color = "$success", Icon { name = "check-circle", size = 14 } }),
+		end, ui.div { color = "$success", Icon { name = "check-circle", size = "sm" } }),
 		ui.show(function()
 			return state() == "doing" and live()
 		end, status.StatusIcon { kind = "working", size = 14 }),
@@ -942,22 +903,20 @@ local function todo_row(t: Todo, row: State<Todo>, live: () -> boolean): Node
 		end, step_ring(10, false)),
 	}
 	return ui.row {
-		min_h = 26,
+		min_h = STEP_MIN,
 		px = "$space.2",
 		py = "$space.1",
 		gap = "$space.2",
 		items = "start",
 		role = "listitem",
-		ui.div { h = 18, shrink = 0, items = "center", glyph },
-		ui.text {
+		ui.div { h = "$zeron.menu.glyph.box", shrink = 0, items = "center", glyph },
+		Text {
 			t.text,
 			wrap = true,
 			grow = 1,
 			min_w = 0,
-			text_size = "$font.size.md",
-			line_height = "$font.line.md",
-			weight = function()
-				return if state() == "doing" then "$font.weight.medium" else "$font.weight.regular"
+			style = function()
+				return if state() == "doing" then "body_strong" else "body"
 			end,
 			color = function()
 				local s = state()
@@ -969,25 +928,25 @@ end
 
 local function fold_row(count: () -> number, later: boolean, on_click: () -> ()): Node
 	return ui.row {
-		h = 24,
+		h = control.SCALE.xs,
 		px = "$space.2",
 		gap = "$space.2",
 		items = "center",
 		cursor = "pointer",
 		rounded = "$zeron.composer.tray.row_radius",
-		hover = { bg = "$hover" },
+		hover = control.wash(),
 		role = "button",
 		label = function()
 			return locale.s("ds.composer_dock.show_steps", { n = count(), later = tostring(later) })
 		end,
 		on_click = on_click,
-		ui.div { w = 14, shrink = 0, items = "center", justify = "center", color = "$text.tertiary", Icon { name = if later then "alt-arrow-down" else "alt-arrow-up", size = 12 } },
-		ui.text {
+		ui.div { w = control.ICON.sm, shrink = 0, items = "center", justify = "center", color = "$text.tertiary", Icon { name = if later then "alt-arrow-down" else "alt-arrow-up", size = "xs" } },
+		Text {
 			function()
 				return locale.s("ds.composer_dock.steps", { n = count(), later = tostring(later) })
 			end,
-			text_size = "$font.size.xs",
-			color = "$text.tertiary",
+			style = "footnote",
+			tone = "tertiary",
 		},
 	}
 end
@@ -1130,7 +1089,7 @@ local function task_row(t: Task, row: State<Task>, now: State<number>, props: Pr
 		items = "center",
 		rounded = "$zeron.composer.tray.row_radius",
 		role = if opens then "button" else "listitem",
-		hover = { bg = "$hover" },
+		hover = control.wash(),
 	}
 	if opens then
 		p.label = locale.t("ds.composer_dock.open_agent", { name = t.name })
@@ -1141,8 +1100,8 @@ local function task_row(t: Task, row: State<Task>, now: State<number>, props: Pr
 	end
 	local parts: { Child } = {
 		ui.div {
-			w = 18,
-			h = 18,
+			w = "$zeron.menu.glyph.box",
+			h = "$zeron.menu.glyph.box",
 			shrink = 0,
 			items = "center",
 			justify = "center",
@@ -1161,13 +1120,13 @@ local function task_row(t: Task, row: State<Task>, now: State<number>, props: Pr
 					done = status.StatusIcon { kind = "done", size = 14 },
 					failed = status.StatusIcon { kind = "failed", size = 14 },
 				})
-				else Icon { name = glyph, size = 14 },
+				else Icon { name = glyph, size = "sm" },
 		},
 		FadeText {
 			t.name,
 			literal = true,
 			shrink = 1,
-			min_w = 48,
+			min_w = NAME_MIN,
 			font = if agent then nil else "$font.mono",
 			text_size = if agent then "$font.size.md" else "$font.size.sm",
 			color = function()
@@ -1175,9 +1134,9 @@ local function task_row(t: Task, row: State<Task>, now: State<number>, props: Pr
 			end,
 		},
 		if t.detail
-			then FadeText { one_line(t.detail), literal = true, grow = 1, basis = 0, text_size = "$font.size.sm", color = "$text.tertiary" }
+			then FadeText { one_line(t.detail), style = "caption", literal = true, grow = 1, basis = 0, color = "$text.tertiary" }
 			else ui.div { grow = 1 },
-		ui.text {
+		Text {
 			function(): string
 				local e = row:get().ended
 				if e then
@@ -1186,10 +1145,10 @@ local function task_row(t: Task, row: State<Task>, now: State<number>, props: Pr
 				local since = row:get().since
 				return if since then status.elapsed(now:get() - since) else ""
 			end,
+			style = "footnote",
+			tone = "tertiary",
 			shrink = 0,
 			tabular = true,
-			text_size = "$font.size.xs",
-			color = "$text.tertiary",
 		},
 	}
 	if not agent or t.stops then
@@ -1216,7 +1175,8 @@ local function task_row(t: Task, row: State<Task>, now: State<number>, props: Pr
 			)
 		)
 	else
-		table.insert(parts, ui.div { w = 6, shrink = 0 })
+		-- (Room where a process's Stop is, so the rows' ends line up.)
+		table.insert(parts, ui.div { w = END_ROOM, shrink = 0 })
 	end
 	for _, c in parts do
 		table.insert(p, c)
@@ -1284,10 +1244,10 @@ local function alert_row(a: Alert, row: State<Alert>, props: Props, height: numb
 		items = "center",
 		rounded = "$zeron.composer.tray.row_radius",
 		role = "listitem",
-		hover = { bg = "$hover" },
+		hover = control.wash(),
 		ui.div {
-			w = 18,
-			h = 18,
+			w = "$zeron.menu.glyph.box",
+			h = "$zeron.menu.glyph.box",
 			shrink = 0,
 			items = "center",
 			justify = "center",
@@ -1301,7 +1261,7 @@ local function alert_row(a: Alert, row: State<Alert>, props: Props, height: numb
 				name = function(): Icon.Name
 					return if row:get().tone == "info" then "info-circle" else "danger-triangle"
 				end,
-				size = 14,
+				size = "sm",
 			}),
 		},
 	}
@@ -1324,20 +1284,20 @@ local function alert_row(a: Alert, row: State<Alert>, props: Props, height: numb
 	else
 		table.insert(parts, FadeText {
 			title,
+			style = "body",
 			literal = true,
 			shrink = 1,
-			min_w = 48,
-			text_size = "$font.size.md",
+			min_w = NAME_MIN,
 			color = "$text.primary",
 		})
 		table.insert(parts, FadeText {
 			function(): string
 				return row:get().detail or ""
 			end,
+			style = "caption",
 			literal = true,
 			grow = 1,
 			basis = 0,
-			text_size = "$font.size.sm",
 			color = "$text.tertiary",
 		})
 	end
@@ -1352,7 +1312,7 @@ local function alert_row(a: Alert, row: State<Alert>, props: Props, height: numb
 			},
 			size = "sm",
 			tone = "ghost",
-			h = 24,
+			h = control.SCALE.xs,
 			px = "$space.2",
 			text_size = "$font.size.xs",
 			color = ink,
@@ -1375,9 +1335,9 @@ local function alert_row(a: Alert, row: State<Alert>, props: Props, height: numb
 			on_click = function()
 				(props.on_dismiss_alert :: (string) -> ())(a.id)
 			end,
-		}, ui.div { w = 6, shrink = 0 }))
+		}, ui.div { w = END_ROOM, shrink = 0 }))
 	else
-		table.insert(parts, ui.div { w = 6, shrink = 0 })
+		table.insert(parts, ui.div { w = END_ROOM, shrink = 0 })
 	end
 	if choice then
 		return ui.row(parts)
@@ -1385,20 +1345,19 @@ local function alert_row(a: Alert, row: State<Alert>, props: Props, height: numb
 	local function words(text: () -> string?): Node
 		return ui.show(function(): boolean
 			return text() ~= nil
-		end, ui.text {
+		end, Text {
 			function(): string
 				return text() or ""
 			end,
+			style = "caption",
+			tone = "secondary",
 			literal = true,
 			wrap = true,
 			pl = function(): any
-				return if has_glyph() then ui.raw(34, "under the row's words: its inset, the glyph and the gap") else "$space.2"
+				return if has_glyph() then ui.raw(UNDER_WORDS, "under the row's words: its inset, the glyph and the gap") else "$space.2"
 			end,
 			pr = "$space.2",
 			pb = "$space.1",
-			text_size = "$font.size.sm",
-			line_height = "$font.line.sm",
-			color = "$text.secondary",
 		})
 	end
 	local more = ui.computed(function(): { Alert }
@@ -1426,13 +1385,13 @@ end
 
 local function finished_row(count: () -> number, open: () -> boolean, on_click: () -> ()): Node
 	return ui.row {
-		h = 28,
+		h = control.ROW,
 		px = "$space.2",
 		gap = "$space.2",
 		items = "center",
 		cursor = "pointer",
 		rounded = "$zeron.composer.tray.row_radius",
-		hover = { bg = "$hover" },
+		hover = control.wash(),
 		active = { bg = "$pressed" },
 		focus = control.ring,
 		role = "button",
@@ -1441,13 +1400,13 @@ local function finished_row(count: () -> number, open: () -> boolean, on_click: 
 			return locale.s(if open() then "ds.composer_dock.hide_finished" else "ds.composer_dock.show_finished", { n = count() })
 		end,
 		on_click = on_click,
-		ui.div { w = 18, shrink = 0, items = "center", justify = "center", color = "$text.tertiary", Icon { name = "check-circle", size = 14 } },
-		ui.text {
+		ui.div { w = "$zeron.menu.glyph.box", shrink = 0, items = "center", justify = "center", color = "$text.tertiary", Icon { name = "check-circle", size = "sm" } },
+		Text {
 			function()
 				return locale.s("ds.composer_dock.n_finished", { n = count() })
 			end,
-			text_size = "$font.size.sm",
-			color = "$text.tertiary",
+			style = "caption",
+			tone = "tertiary",
 		},
 		ui.div { grow = 1 },
 		ui.div {
@@ -1457,7 +1416,7 @@ local function finished_row(count: () -> number, open: () -> boolean, on_click: 
 				name = function(): Icon.Name
 					return if open() then "alt-arrow-up" else "alt-arrow-down"
 				end,
-				size = 12,
+				size = "xs",
 			},
 		},
 	}
@@ -1570,9 +1529,9 @@ local function build(props: Props): ({ Tab }, State<Tray?>, { [string]: number }
 				key = function(x: Alert): string
 					return x.id
 				end,
-				animate = { duration = 220, ease = "outCubic" },
-				enter = { opacity = { 0, 1 }, y = { -4, 0 }, duration = 200, ease = "outCubic" },
-				exit = { opacity = 0, duration = 120 },
+				animate = motion.step("slow", "enter"),
+				enter = motion.timed({ opacity = { 0, 1 }, y = { -4, 0 } }, "base", "enter"),
+				exit = motion.timed({ opacity = 0 }, "fast"),
 			}),
 		}
 		table.insert(tabs, {
@@ -1680,7 +1639,7 @@ local function build(props: Props): ({ Tab }, State<Tray?>, { [string]: number }
 			}))
 		end
 		local glyph = ui.div {
-			ui.show(all_done, ui.div { color = "$success", Icon { name = "check-circle", size = 16 } }, Icon { name = "checklist", size = 16 }),
+			ui.show(all_done, ui.div { color = "$success", Icon { name = "check-circle", size = "md" } }, Icon { name = "checklist", size = "md" }),
 		}
 		local body = ui.column {
 			w_full = true,
@@ -1708,16 +1667,16 @@ local function build(props: Props): ({ Tab }, State<Tray?>, { [string]: number }
 				key = function(s: Shown): string
 					return if s.kind == "fold" then (if s.later then "\0later" else "\0earlier") else s.todo.id
 				end,
-				animate = { duration = 220, ease = "outCubic" },
-				enter = { opacity = { 0, 1 }, y = { -4, 0 }, duration = 200, ease = "outCubic" },
-				exit = { opacity = 0, duration = 120 },
+				animate = motion.step("slow", "enter"),
+				enter = motion.timed({ opacity = { 0, 1 }, y = { -4, 0 } }, "base", "enter"),
+				exit = motion.timed({ opacity = 0 }, "fast"),
 			}),
 		}
 		table.insert(tabs, {
 			id = "todos",
 			glyph = glyph,
 			pill_glyph = ui.div {
-				ui.show(all_done, ui.div { color = "$success", Icon { name = "check-circle", size = 14 } }, Icon { name = "checklist", size = 14 }),
+				ui.show(all_done, ui.div { color = "$success", Icon { name = "check-circle", size = "sm" } }, Icon { name = "checklist", size = "sm" }),
 			},
 			title = "ds.composer_dock.todo",
 			count = function()
@@ -1819,7 +1778,7 @@ local function build(props: Props): ({ Tab }, State<Tray?>, { [string]: number }
 					locale.t("ds.composer_dock.stop_all"),
 					size = "sm",
 					tone = "ghost",
-					h = 24,
+					h = control.SCALE.xs,
 					px = "$space.2",
 					text_size = "$font.size.xs",
 					on_click = function()
@@ -1876,9 +1835,9 @@ local function build(props: Props): ({ Tab }, State<Tray?>, { [string]: number }
 					key = function(item: Listed): string
 						return if item.kind == "finished" then "\0finished" else item.task.id
 					end,
-					animate = { duration = 220, ease = "outCubic" },
-					enter = { opacity = { 0, 1 }, y = { -4, 0 }, duration = 200, ease = "outCubic" },
-					exit = { opacity = 0, duration = 120 },
+					animate = motion.step("slow", "enter"),
+					enter = motion.timed({ opacity = { 0, 1 }, y = { -4, 0 } }, "base", "enter"),
+					exit = motion.timed({ opacity = 0 }, "fast"),
 				}),
 			}
 			local glyph_name: Icon.Name = if agents then "side-chat" else "terminal"
@@ -1904,8 +1863,10 @@ local function build(props: Props): ({ Tab }, State<Tray?>, { [string]: number }
 			local name_key = if agents then "ds.composer_dock.subagents" else "ds.composer_dock.running"
 			table.insert(tabs, {
 				id = id,
-				glyph = mark(16, true),
-				pill_glyph = mark(14, false),
+				-- (One of them asking for you: that, until it's answered.)
+				glyph = mark(control.ICON.md, true),
+				pill_glyph = mark(control.ICON.sm, false),
+				-- (Nothing running, the tab held open: what finished.)
 				title = function(): string
 					return if #running() > 0 or agents then name_key else "ds.composer_dock.finished"
 				end,
@@ -1961,9 +1922,9 @@ local function build(props: Props): ({ Tab }, State<Tray?>, { [string]: number }
 					return q.id
 				end,
 				gap = "$zeron.space.hair",
-				animate = { duration = 220, ease = "outCubic" },
-				enter = { opacity = { 0, 1 }, y = { 6, 0 }, duration = 220, ease = "outCubic" },
-				exit = { opacity = 0, duration = 140 },
+				animate = motion.step("slow", "enter"),
+				enter = motion.timed({ opacity = { 0, 1 }, y = { 6, 0 } }, "slow", "enter"),
+				exit = motion.timed({ opacity = 0 }, "fast"),
 				reorder = props.on_queue_reorder,
 				item_label = function(q: Queued): string
 					return q.text
@@ -1972,8 +1933,8 @@ local function build(props: Props): ({ Tab }, State<Tray?>, { [string]: number }
 		}
 		table.insert(tabs, {
 			id = "queue",
-			glyph = Icon { name = "list", size = 16 },
-			pill_glyph = Icon { name = "list", size = 14 },
+			glyph = Icon { name = "list", size = "md" },
+			pill_glyph = Icon { name = "list", size = "sm" },
 			title = "ds.composer_dock.queued",
 			count = function()
 				return tostring(#queue:get())

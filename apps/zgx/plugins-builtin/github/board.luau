@@ -1,11 +1,12 @@
 --!strict
 
+local motion = require("@ds/motion") :: any
 local git = require("@ds/git")
 local Badge = require("@ds/badge")
 local ListRow = require("@ds/list_row").ListRow
 local Button = require("@ds/button")
 local IconButton = require("@ds/icon_button").IconButton
-local Text = require("@ds/text")
+local Text = require("@ds/text") :: any
 local Tabs = require("@ds/tabs")
 local Dropdown = require("@ds/dropdown")
 local SearchField = require("@ds/search_field")
@@ -15,6 +16,7 @@ local banner = require("@ds/banner")
 local skeleton = require("@ds/skeleton")
 local people = require("@ds/people")
 local control = require("@ds/control")
+local sizes = require("@ds/sizes")
 
 export type Item = {
 	number: number,
@@ -112,7 +114,7 @@ local function row_body(item: Item): Node
 			w_full = true,
 			gap = "$space.2",
 			items = "center",
-			FadeText { item.title, grow = 1, min_w = 0, text_size = "$font.size.md", weight = "$font.weight.medium", color = "$text.primary" },
+			FadeText { item.title, style = "body_strong", grow = 1, min_w = 0, color = "$text.primary" },
 			Badge.DiffStat { added = item.additions or 0, removed = item.deletions or 0 },
 		},
 		ui.row {
@@ -521,7 +523,7 @@ return function(zeron: any, pulls: any, _Viewer: any): (props: { page: any, pane
 						),
 					},
 				}
-			end, { w_full = true, grow = 1, enter = { opacity = { 0, 1 }, duration = 120 }, exit = { opacity = 0, duration = 60 }, mode = "wait" })
+			end, { w_full = true, grow = 1, enter = motion.timed({ opacity = { 0, 1 } }, "fast"), exit = motion.timed({ opacity = 0 }, "instant"), mode = "wait" })
 		end
 
 		local function gutter(): string
@@ -556,7 +558,7 @@ return function(zeron: any, pulls: any, _Viewer: any): (props: { page: any, pane
 						pb = "$space.6",
 						ui.column {
 							w_full = true,
-							max_w = ui.raw(960, "the gallery's git window"),
+							max_w = sizes.PAGE_COLUMN,
 							gap = "$space.5",
 							head(),
 							filters(),

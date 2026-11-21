@@ -142,9 +142,6 @@ return {
 			page("ex_git_commit", "Commit", function()
 				return require("@demos/example_git_commit")
 			end),
-			page("ex_git_pr", "Pull request", function()
-				return require("@demos/example_git_pr")
-			end),
 			page("ex_git_review", "Review", function()
 				return require("@demos/example_git_review")
 			end),

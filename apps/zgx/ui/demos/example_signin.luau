@@ -5,7 +5,9 @@ local signin = require("@screens/onboarding/signin")
 local shown = ui.state("ex_si_state", "ready")
 local direction = ui.state("ex_si_direction", "one")
 
-local H = 420
+-- A card's own height, and the gap between cards in a column (space.3, in
+-- points for the sums).
+local H = ds.CardSize.H
 local GAP = 12
 local WIN_W, WIN_H = 680, 500
 

@@ -2,6 +2,7 @@ local motion = require("@self/motion")
 local Icon = require("@self/icon")
 local prefers = require("@self/prefers")
 local locale = require("@self/locale")
+local Text = require("@self/text")
 
 local M = {}
 
@@ -194,7 +195,14 @@ function M.StatusIcon(props: { kind: Kind | () -> Kind, size: number? }): Node
 	local given = props.kind
 	if type(given) ~= "function" then
 		local kind = given :: Kind
-		return ui.div { shrink = 0, color = `$zeron.status.{hue(kind)}`, glyph(kind, size) }
+		-- (Named for assistive technology, as StatusDot is: its long name.)
+		return ui.div {
+			shrink = 0,
+			role = "img",
+			label = KINDS[kind].long,
+			color = `$zeron.status.{hue(kind)}`,
+			glyph(kind, size),
+		}
 	end
 	local kind = given :: () -> Kind
 	local function drawn(): string
@@ -203,6 +211,10 @@ function M.StatusIcon(props: { kind: Kind | () -> Kind, size: number? }): Node
 	end
 	return ui.div {
 		shrink = 0,
+		role = "img",
+		label = function(): string
+			return KINDS[kind()].long
+		end,
 		color = function(): string
 			return `$zeron.status.{hue(kind())}`
 		end,
@@ -262,6 +274,13 @@ function M.StatusDot(props: { kind: Kind, size: number? }): Node
 	if not k.pulse then
 		return ui.div(dot)
 	end
+	return M.pulsing(dot)
+end
+
+-- A live dot's pulse (StatusDot's, badge.Dot's): `props`' node dimming to
+-- half and back every two seconds, in six steps each way, only while it
+-- can be seen, still when motion is reduced.
+function M.pulsing(dot: ContainerProps): Node
 	return looping(dot, function(el)
 		return anime.animate(el, {
 			opacity = { 1, 0.5 },
@@ -282,7 +301,7 @@ function M.StatusTag(props: { kind: Kind }): Node
 		items = "center",
 		color = `$zeron.status.{hue(props.kind)}`,
 		M.StatusDot { kind = props.kind, size = 6 },
-		ui.text { locale.t(NAMES[props.kind][2]), text_size = "$font.size.xs" },
+		Text { locale.t(NAMES[props.kind][2]), style = "footnote", tone = "inherit" },
 	}
 end
 

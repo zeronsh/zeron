@@ -6,9 +6,12 @@ local control = require("@self/control")
 local ContextMenu = require("@self/context_menu")
 local ToggleButton = require("@self/toggle_button")
 local git = require("@self/git")
+local toolbar = require("@self/toolbar")
 local locale = require("@self/locale")
 local look = require("@self/look")
 local material = require("@self/material")
+local Text = require("@self/text")
+local layout = require("@self/layout")
 
 local M = {}
 
@@ -130,14 +133,13 @@ local GroupRow = ui.component(function(props: { dir: string, n: number, folded: 
 		end),
 		FadeText {
 			shown,
+			style = "caption_strong",
 			grow = 1,
-			text_size = "$font.size.sm",
-			weight = "$font.weight.medium",
 			color = function(): string
 				return if over:get() then "$text.secondary" else "$text.tertiary"
 			end,
 		},
-		ui.text { tostring(n), shrink = 0, text_size = "$font.size.xs", color = "$text.tertiary", tabular = true },
+		Text { tostring(n), style = "footnote", tone = "tertiary", shrink = 0, tabular = true },
 	}
 end)
 
@@ -158,7 +160,11 @@ local List = ui.component(function(props: ListProps): Node
 	local split = props.split or git.prefs.split
 	local wrap = props.wrap or git.prefs.wrap
 	local id = props.id or "changes-list"
-	local gap = (ui.theme.get("zeron.list.gap") :: number?) or 2
+	-- The room between a row's wash and the card's edge over the first
+	-- row and under the last: the list's gap, as between the washes, so
+	-- with the wash's own inset the room is the sides' (README rule 6).
+	local gap = (ui.theme.get("zeron.list.gap") :: number)
+	-- Blocks measure themselves; the list takes the height it last saw.
 	local measured: { [string]: number } = {}
 	local remeasure = ui.use_state(0)
 	local seen = ui.use_state(0)
@@ -720,14 +726,15 @@ function M.panel(props: Panel): Node
 		end
 		return locale.s("ds.git_changes.files_match", { n = M.count(n), total = M.count(totals:get().files) })
 	end
-	local head = ui.row {
-		w_full = true,
+	local head = toolbar.Toolbar {
+		look = "bar",
+		roving = false,
+		-- (Its own line under it, as the filter's: `rule` below.)
+		rule = false,
 		h = M.HEAD,
-		shrink = 0,
-		pl = "$space.3",
-		pr = git.HEAD_END,
-		gap = "$space.2",
-		items = "center",
+		inset_start = "$space.3",
+		-- (Its trailing controls end where every card head's do.)
+		inset_end = git.HEAD_END,
 		props.lead,
 		FadeText {
 			function(): string
@@ -736,9 +743,8 @@ function M.panel(props: Panel): Node
 				local w = what()
 				return if extra and extra ~= "" then `{w} · {extra}` else w
 			end,
+			style = "caption_strong",
 			grow = 1,
-			text_size = "$font.size.sm",
-			weight = "$font.weight.medium",
 			color = "$text.secondary",
 		},
 		ui.presence(function(): string
@@ -748,17 +754,17 @@ function M.panel(props: Panel): Node
 			local t = totals:peek()
 			return Badge.DiffStat { added = t.add, removed = t.del }
 		end, { shrink = 0 }),
-		ui.row {
-			id = "diff-view",
-			shrink = 0,
+		-- How the diffs read: side by side, long lines wrapped.
+		toolbar.Group {
+			label = locale.t("ds.git_changes.view"),
 			gap = git.HEAD_GAP,
-			items = "center",
+			box = { id = "diff-view" },
 			ToggleButton { on = props.split or git.prefs.split, icon = "split-columns", label = locale.s("ds.git.split"), size = "md" },
 			ToggleButton { on = props.wrap or git.prefs.wrap, icon = "wrap-text", label = locale.s("ds.git.wrap"), size = "md" },
 		},
 	}
 	local function rule(): Node
-		return ui.div { h = 1, w_full = true, shrink = 0, bg = "$zeron.settings.rule", aria_hidden = true }
+		return layout.Divider { ink = "$zeron.settings.rule" }
 	end
 	local filter = ui.div {
 		w_full = true,

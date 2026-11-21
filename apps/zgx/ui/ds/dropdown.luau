@@ -10,10 +10,12 @@ local Text = require("@self/text")
 local Tile = require("@self/tile")
 local ascii = require("@self/ascii")
 local Menu = require("@self/menu")
+local SafeTriangle = require("@self/safe_triangle")
 local Skeleton = require("@self/skeleton")
 local control = require("@self/control")
 local locale = require("@self/locale")
-local EditorMenu = require("@self/editor_menu")
+local bare_input = require("@self/field").bare
+local text_styles = require("@self/text_styles")
 
 export type Item = {
 	value: string,
@@ -34,6 +36,12 @@ export type Item = {
 	warn: boolean?,
 	disabled: boolean?,
 }
+-- What a caller's own trigger is given: whether the panel is open, and how
+-- to open or close it. A submenu trigger forwards its hover, pointer-move,
+-- mount and press events so the hover corridor can keep it open across gaps
+-- and sibling rows. `ref` goes on the trigger (the panel closes as it leaves
+-- the view); `panel` is the open panel's box; `open_by_pointer` opens it
+-- leaving the keys where they were; `enter` takes the keys into it.
 export type Menu = {
 	open: State<boolean>,
 	toggle: () -> (),
@@ -41,6 +49,10 @@ export type Menu = {
 	on_hover: ((inside: boolean) -> ())?,
 	on_pointer_move: ((ev: PointerEvent) -> ())?,
 	on_click: (() -> ())?,
+	ref: Ref,
+	panel: () -> Element?,
+	open_by_pointer: () -> (),
+	enter: () -> (),
 }
 export type Action = { label: string | Message | () -> string, icon: Icon.Name, on_click: (() -> ())?, shown: (() -> boolean)? }
 export type Empty = { title: string | Message, hint: (string | Message)? }
@@ -76,7 +88,11 @@ export type Props = {
 	on_escape: (() -> boolean)?,
 	head: Node?,
 	extra: Node?,
-	width: number?,
+	-- The panel's width: the menus' by default, `"$zeron.menu.panel_width"` for rows
+	-- that carry more than a name.
+	width: (number | string)?,
+	-- The caller's own trigger in place of the chip (a row of another
+	-- panel opening this one beside it, as a submenu).
 	trigger: ((menu: Menu) -> Node)?,
 	submenu: boolean?,
 	corridor: Menu.Corridor?,
@@ -85,9 +101,19 @@ export type Props = {
 	label: Label?,
 	placement: { side: string?, align: string?, offset: number? }?,
 	bottom_up: boolean?,
+	-- Out of reach (a value, a state or a function): the trigger dims to
+	-- `$zeron.disabled` and doesn't open.
+	disabled: (boolean | State<boolean> | () -> boolean)?,
 }
 
-local ROW = 28
+-- A row of the panel: compact, full width. Actions wash under the pointer;
+-- items wash where the highlight is (the pointer's or the keys'), so the
+-- two never disagree.
+-- (The menus' row, as a number: the list's geometry is worked out from it,
+-- read as the list lays out, the themes loading after this module.)
+local function row_h(): number
+	return ui.theme.get("zeron.menu.row") :: number
+end
 local function row(props: Merge<ContainerProps, { tall: boolean? }>, hover: boolean?): Node
 	local p = table.clone(props)
 	local tall = p.tall == true
@@ -99,12 +125,20 @@ local function row(props: Merge<ContainerProps, { tall: boolean? }>, hover: bool
 	return ui.row(p)
 end
 
-local VIEW, INSET, GUTTER = 220, 4, ROW
+-- The list's geometry: its height before it scrolls, the inset above its
+-- first row, and the room kept between the highlight and either edge as
+-- the keys move it (a row: what comes next always shows).
+local VIEW, INSET = 220, 4
+-- A model's name, about, while the list loads.
+local NAME_W = 64
+-- Between rows: the theme's list gap (`zeron.list.gap`, read as the list
+-- lays out: the themes load after this module); and a row's step down the
+-- list.
 local function gap(): number
-	return (ui.theme.get("zeron.list.gap") :: number?) or 2
+	return (ui.theme.get("zeron.list.gap") :: number)
 end
 local function step(): number
-	return ROW + gap()
+	return row_h() + gap()
 end
 local function list_h(n: number): number
 	return INSET * 2 + math.max(n * step() - gap(), 0)
@@ -121,7 +155,7 @@ local EMPTY_H = 128
 local function text(label: string | Message | () -> string, tone: string?): Node
 	return FadeText {
 		label,
-		text_size = "$font.size.md",
+		style = "body",
 		color = tone or "$text.primary",
 		grow = 1,
 	}
@@ -139,8 +173,8 @@ local function tile(item: Item): Node
 	end
 	if item.svg then
 		return ui.div {
-			w = 18,
-			h = 18,
+			w = "$zeron.menu.glyph.box",
+			h = "$zeron.menu.glyph.box",
 			shrink = 0,
 			items = "center",
 			justify = "center",
@@ -148,12 +182,12 @@ local function tile(item: Item): Node
 		}
 	end
 	if item.mark then
-		return ui.div { w = 18, h = 18, shrink = 0, items = "center", justify = "center", Mark { name = item.mark, size = 14, bare = true } }
+		return ui.div { w = "$zeron.menu.glyph.box", h = "$zeron.menu.glyph.box", shrink = 0, items = "center", justify = "center", Mark { name = item.mark, size = 14, bare = true } }
 	end
 	local label = item.label
 	return ui.div {
-		w = 18,
-		h = 18,
+		w = "$zeron.menu.glyph.box",
+		h = "$zeron.menu.glyph.box",
 		shrink = 0,
 		rounded = "$radius.sm",
 		bg = "$zeron.secondary.bg",
@@ -171,47 +205,49 @@ end
 
 local TRIGGER = {
 	filled = {
-		h = 26,
+		h = control.SCALE.sm,
 		px = "$space.2",
 		gap = "$space.1",
 		rounded = "$radius.md",
 		text_size = "$font.size.sm",
 		bg = "$zeron.secondary.bg",
 		color = "$text.secondary",
-		hover = { bg = "$zeron.secondary.hover", color = "$text.primary" },
+		hover = control.WASH_FIRM,
 		active = { bg = "$zeron.secondary.active", color = "$text.primary" },
 		label = "$text.primary",
 		detail = "$text.tertiary",
-		glyph = 14,
+		glyph = control.ICON.sm,
 	},
 	ghost = {
-		h = 32,
+		h = control.SCALE.md,
 		px = "$zeron.space.tight",
 		gap = "$zeron.space.tight",
 		rounded = "$radius.md",
 		text_size = "$font.size.sm",
-		bg = "#00000000",
+		bg = "transparent",
 		color = "$text.primary",
-		hover = { bg = "$hover" },
+		hover = control.wash(),
 		active = { bg = "$pressed" },
 		label = nil,
 		detail = "$text.tertiary",
-		glyph = 16,
+		glyph = control.ICON.md,
 	},
 	chip = {
-		h = 24,
+		-- (The composer's footer chips: its 24 and 8, its glyph 6 in all
+		-- round.)
+		h = control.SCALE.xs,
 		px = "$zeron.space.tight",
 		gap = "$zeron.space.tight",
 		rounded = "$radius.lg",
 		text_size = "$font.size.sm",
 		lift = "$zeron.space.hair",
-		bg = "#00000000",
+		bg = "transparent",
 		color = "$text.tertiary",
-		hover = { bg = "$hover", color = "$text.secondary" },
+		hover = control.wash("$text.secondary"),
 		active = { bg = "$pressed", color = "$text.secondary" },
 		label = nil,
 		detail = "$text.disabled",
-		glyph = 12,
+		glyph = control.ICON.xs,
 	},
 }
 
@@ -237,6 +273,13 @@ end
 local function rule(): Node
 	return Menu.Rule()
 end
+
+-- Each dropdown's own prefix for its rows' ids, what the search names as
+-- the row the keys are on.
+local instances = 0
+-- The panel open last: how to put the keys back in it, as a submenu the
+-- pointer opened takes them.
+local home: (() -> boolean)? = nil
 
 return ui.component(function(props: Props): Node
 	local function items(): { Item }
@@ -370,19 +413,18 @@ return ui.component(function(props: Props): Node
 				on_mount = function(node: any)
 					el = node
 				end,
-				ui.text {
+				Text {
 					item.label,
+					style = "body",
 					shrink = 0,
-					text_size = "$font.size.md",
-					color = "$text.primary",
 				},
 				ui.show(function(): boolean
 					return hint_shown(item)
-				end, ui.text {
+				end, Text {
 					item.hint :: string,
+					style = "body",
+					tone = "tertiary",
 					shrink = 0,
-					text_size = "$font.size.md",
-					color = "$text.tertiary",
 				}),
 			},
 		}
@@ -401,6 +443,17 @@ return ui.component(function(props: Props): Node
 
 	local hi = ui.use_state(nil :: string?)
 	local offset = ui.use_state(0)
+	instances += 1
+	local instance = instances
+	local function row_id(v: string): string
+		return `dropdown-{instance}-{v}`
+	end
+	-- A panel with more in it than its list: Tab goes through them.
+	local controls = props.head ~= nil or props.extra ~= nil
+	-- With no search, the highlight is the focus: each row takes it in turn.
+	local roving = props.search == false
+	-- The item under the pointer alone (the highlight follows the keys too):
+	-- a folded panel's one row washes only under it.
 	local under = ui.use_state(nil :: string?)
 	local function index_of(v: string?): number?
 		for i, item in shown:peek() do
@@ -418,22 +471,22 @@ return ui.component(function(props: Props): Node
 	local tall_h: { [string]: number } = {}
 	local remeasured = ui.use_state(0)
 	local function height_of(item: Item): number
-		return if item.description then tall_h[key_of(item)] or tall_row() else ROW
+		return if item.description then tall_h[key_of(item)] or tall_row() else row_h()
 	end
 	local function row_at(list: { Item }, i: number): (number, number)
 		local top = INSET + (i - 1) * step()
 		for j = 1, i - 1 do
 			if list[j].description then
-				top += height_of(list[j]) - ROW
+				top += height_of(list[j]) - row_h()
 			end
 		end
-		return top, if list[i] then height_of(list[i]) else ROW
+		return top, if list[i] then height_of(list[i]) else row_h()
 	end
 	local function extent(list: { Item }): number
 		local h = list_h(#list)
 		for _, item in list do
 			if item.description then
-				h += height_of(item) - ROW
+				h += height_of(item) - row_h()
 			end
 		end
 		return h
@@ -453,10 +506,10 @@ return ui.component(function(props: Props): Node
 		local top, h = row_at(list, i)
 		local o = offset:peek()
 		local most = math.max(0, extent(list) - VIEW)
-		if top - GUTTER < o then
-			offset:set(math.max(0, top - GUTTER))
-		elseif top + h + GUTTER > o + VIEW then
-			offset:set(math.min(most, top + h + GUTTER - VIEW))
+		if top - row_h() < o then
+			offset:set(math.max(0, top - row_h()))
+		elseif top + h + row_h() > o + VIEW then
+			offset:set(math.min(most, top + h + row_h() - VIEW))
 		end
 	end
 	local actions: { Action } = props.actions or {}
@@ -474,6 +527,20 @@ return ui.component(function(props: Props): Node
 		end
 		return out
 	end
+	-- The rows' elements (with no search), and the row out of reach the
+	-- pointer last rested on: the keys go on from there.
+	local row_els: { [string]: Element } = {}
+	local past: string? = nil
+	-- The keys on `v`: lit, in view, and with no search, focused.
+	-- (An action: the list at its end, so the order reads on.)
+	local function light(v: string)
+		hi:set(v)
+		past = nil
+		if roving and row_els[v] then
+			row_els[v]:focus()
+		end
+		reveal(index_of(v) or math.max(#shown:peek(), 1))
+	end
 	local function move(by: number)
 		local list = stops()
 		if #list == 0 then
@@ -486,12 +553,69 @@ return ui.component(function(props: Props): Node
 			end
 		end
 		if at == 0 then
-			at = if by > 0 then 0 else #list + 1
+			-- On a row that isn't a stop: from its place among them.
+			local from = index_of(hi:peek() or past)
+			if from then
+				local before = 0
+				local now = shown:peek()
+				for j = 1, from - 1 do
+					if not now[j].disabled then
+						before += 1
+					end
+				end
+				at = if by > 0 then before else before + 1
+			else
+				at = if by > 0 then 0 else #list + 1
+			end
 		end
-		local i = (at + by - 1) % #list + 1
-		hi:set(list[i])
-		local n = #shown:peek()
-		reveal(math.min(i, math.max(n, 1)))
+		-- Round the ends: past the last, the first; before the first, the last.
+		light(list[(at + by - 1) % #list + 1])
+	end
+	-- Typing a name's first letters, with no search to type in: again and
+	-- again, a letter steps through those it starts.
+	local TYPEAHEAD = 750
+	local typed, typed_at = "", 0
+	local function label_of(v: string): string
+		local n = string.match(v, "^action:(%d+)$")
+		if n then
+			local action = actions[tonumber(n) :: number]
+			return if action then control.text(action.label) or "" else ""
+		end
+		for _, item in shown:peek() do
+			if item.value == v then
+				return item.label
+			end
+		end
+		return ""
+	end
+	local function seek(ch: string)
+		local now = ui.now()
+		if now - typed_at > TYPEAHEAD then
+			typed = ""
+		end
+		typed_at = now
+		typed ..= string.lower(ch)
+		local same = string.rep(string.sub(typed, 1, 1), #typed) == typed
+		local want = if same then string.sub(typed, 1, 1) else typed
+		local list = stops()
+		local from = table.find(list, hi:peek() :: any) or 0
+		local start = if same or from == 0 then from else from - 1
+		for k = 1, #list do
+			local v = list[(start + k - 1) % #list + 1]
+			if string.sub(string.lower(label_of(v)), 1, #want) == want then
+				light(v)
+				return
+			end
+		end
+	end
+	-- How the keys go into the open panel, once it is built.
+	local focus_in: (() -> boolean)? = nil
+	local function keys_back()
+		ui.after(0, function()
+			if focus_in then
+				focus_in()
+			end
+		end)
 	end
 	local function run(n: number)
 		open:set(false)
@@ -520,6 +644,11 @@ return ui.component(function(props: Props): Node
 				open:set(false)
 			end
 		end)
+		-- Kept open, the keys stay in it (the search it held them in may
+		-- have folded away).
+		if props.keep_open then
+			keys_back()
+		end
 	end
 	local function settle(list: { Item })
 		local chosen_at = if query:peek() == "" then index_of(value:peek()) else nil
@@ -528,7 +657,15 @@ return ui.component(function(props: Props): Node
 			hi:set(list[chosen_at].value)
 			reveal(chosen_at)
 		else
-			hi:set(if list[1] then list[1].value else nil)
+			-- (The first that can be taken.)
+			local first: string? = nil
+			for _, item in list do
+				if not item.disabled then
+					first = item.value
+					break
+				end
+			end
+			hi:set(first)
 		end
 	end
 
@@ -753,7 +890,7 @@ return ui.component(function(props: Props): Node
 		label_node = FadeText { chosen, roll = true, rolls = rolls, color = TRIGGER[tone].label }
 	end
 	if props.loading then
-		label_node = ui.show(props.loading, Skeleton.Bar { w = ui.raw(64, "about a model's name"), h = 10 }, label_node)
+		label_node = ui.show(props.loading, Skeleton.Bar { w = NAME_W }, label_node)
 	end
 	local corridor = props.corridor
 	local corridor_item: Menu.CorridorItem? = nil
@@ -814,18 +951,38 @@ return ui.component(function(props: Props): Node
 	local function toggle()
 		if open:peek() then
 			open:set(false)
-		else
+		elseif control.value(props.disabled) ~= true then
 			show_panel()
 		end
 	end
+	-- A hover-opened submenu stays open across the gap between its row
+	-- and panel. When coordinated by a `corridor`, the corridor owns the
+	-- hover-intent cone and closing timers; otherwise leaving both starts
+	-- a short, cancellable closing grace, which waits while the keys are in
+	-- it (typing in its search).
 	local over_trigger = false
 	local over_panel = false
+	local keys_inside = false
+	local by_pointer = false
 	local cancel_close: (() -> ())? = nil
 	local function stop_close()
 		if cancel_close then
 			cancel_close()
 			cancel_close = nil
 		end
+	end
+	local function close_soon()
+		stop_close()
+		if over_trigger or over_panel or keys_inside or not open:peek() then
+			return
+		end
+		cancel_close = ui.after(150, function()
+			cancel_close = nil
+			if over_trigger or over_panel or keys_inside then
+				return
+			end
+			open:set(false)
+		end)
 	end
 	local function hover(inside: boolean, panel: boolean)
 		if panel then
@@ -834,14 +991,7 @@ return ui.component(function(props: Props): Node
 			over_trigger = inside
 		end
 		stop_close()
-		if not over_trigger and not over_panel and open:peek() then
-			cancel_close = ui.after(150, function()
-				cancel_close = nil
-				if not over_trigger and not over_panel then
-					open:set(false)
-				end
-			end)
-		end
+		close_soon()
 	end
 	if props.submenu then
 		if corridor then
@@ -855,6 +1005,8 @@ return ui.component(function(props: Props): Node
 			ui.effect(function()
 				if not open:get() then
 					corridor:closed(item)
+					keys_inside = false
+					by_pointer = false
 				end
 			end)
 		else
@@ -863,6 +1015,8 @@ return ui.component(function(props: Props): Node
 				if not open:get() then
 					stop_close()
 					over_panel = false
+					keys_inside = false
+					by_pointer = false
 				end
 			end)
 		end
@@ -876,6 +1030,27 @@ return ui.component(function(props: Props): Node
 			end
 		end)
 	end
+	-- The pointer opening it: the keys stay in the panel it opens from.
+	local function open_by_pointer()
+		if open:peek() then
+			return
+		end
+		by_pointer = true
+		toggle()
+		ui.after(0, function()
+			if open:peek() and by_pointer and home then
+				home()
+			end
+		end)
+	end
+	local function enter()
+		by_pointer = false
+		if focus_in then
+			focus_in()
+		end
+	end
+	-- The submenu's own panel, once built.
+	local panel_el: Element? = nil
 	local trigger_ref = ui.ref()
 	ui.effect(function()
 		local w = trigger_ref.width
@@ -915,16 +1090,26 @@ return ui.component(function(props: Props): Node
 				corridor:click_trigger(corridor_item :: Menu.CorridorItem)
 			end
 			else nil,
-	}) else ui.button {
+		ref = trigger_ref,
+		panel = function(): Element?
+			return panel_el
+		end,
+		open_by_pointer = open_by_pointer,
+		enter = enter,
+	}) else ui.button(text_styles.apply("caption_strong", {
 		ref = trigger_ref,
 		label = props.label,
-		h = trigger_props.h,
+		h = TRIGGER[tone].h,
+		focus = control.ring,
+		expanded = function(): boolean
+			return open:get()
+		end,
+		disabled = props.disabled,
+		opacity = control.faded(props.disabled),
 		px = trigger_props.px,
 		gap = trigger_props.gap,
 		items = "center",
 		rounded = trigger_props.rounded,
-		text_size = trigger_props.text_size,
-		weight = "$font.weight.medium",
 		min_w = 0,
 		bg = trigger_props.bg,
 		color = trigger_props.color,
@@ -939,8 +1124,8 @@ return ui.component(function(props: Props): Node
 			else label_node,
 		detail,
 		props.trail,
-		if tone == "filled" then Icon { name = "alt-arrow-down", size = 12 } else nil,
-	}
+		if tone == "filled" then Icon { name = "alt-arrow-down", size = "xs" } else nil,
+	}))
 
 	local panel = Menu.panel {
 		class = "dropdown-panel",
@@ -950,16 +1135,62 @@ return ui.component(function(props: Props): Node
 		w = props.width or "$zeron.menu.width",
 		build = function()
 			local search_el: any = nil
-			local function keys(e): boolean
-				if
-					props.expanded
-					and not props.expanded()
-					and (e.key == "ArrowDown" or e.key == "ArrowUp")
-				then
-					if props.on_expand then
-						props.on_expand()
-					end
+			-- The folded row, and the panel's root: what holds the keys
+			-- when the search doesn't.
+			local fold_el: any = nil
+			local root_el: any = nil
+			local function focus_row(): boolean
+				local v = hi:peek()
+				local el = if v then row_els[v] else nil
+				if el and el:focus() then
 					return true
+				end
+				for _, stop in stops() do
+					local other = row_els[stop]
+					if other and other:focus() then
+						hi:set(stop)
+						return true
+					end
+				end
+				return false
+			end
+			local function take_keys(): boolean
+				if fold_el and folded() and fold_el:focus() then
+					return true
+				end
+				if search_el and search_el:focus() then
+					return true
+				end
+				if roving and focus_row() then
+					return true
+				end
+				return root_el ~= nil and root_el:focus()
+			end
+			focus_in = take_keys
+			if not props.submenu then
+				home = take_keys
+			end
+			local function keys(e): boolean
+				local plain = not (e.cmd or e.ctrl or e.alt or e.meta)
+				if folded() then
+					-- Folded, the arrows open it out, and typing does, into
+					-- the search.
+					if e.key == "ArrowDown" or e.key == "ArrowUp" then
+						if props.on_expand then
+							props.on_expand()
+						end
+						keys_back()
+						return true
+					elseif #e.key == 1 and e.key ~= " " and plain and props.search ~= false then
+						query:set(e.key)
+						ui.after(0, function()
+							if search_el and search_el:focus() then
+								local n = utf8.len(query:peek()) or #query:peek()
+								search_el:set_selection(n, n)
+							end
+						end)
+						return true
+					end
 				end
 				if e.key == "ArrowDown" then
 					move(1)
@@ -974,14 +1205,49 @@ return ui.component(function(props: Props): Node
 					end
 					return true
 				elseif e.key == "Escape" and props.on_escape and props.on_escape() then
+					keys_back()
 					return true
-				elseif e.key == "Tab" then
+				elseif e.key == "Tab" and not controls then
+					-- Tab leaves it, as it leaves a menu: closed, the keys
+					-- back on its trigger, to go on from there. (With more
+					-- in the panel, it goes through them.)
 					open:set(false)
 					local el = trigger_ref:peek()
 					if el then
 						el:focus()
 					end
 					return true
+				end
+				-- A submenu's way back out: the arrow toward its row (in a
+				-- search, while there's no text for it to move in).
+				if props.submenu and (e.key == "ArrowLeft" or e.key == "ArrowRight") and query:peek() == "" then
+					local from = trigger_ref:peek()
+					if from and panel_el and SafeTriangle.back(from, panel_el) == e.key then
+						open:set(false)
+						return true
+					end
+				end
+				if roving and plain then
+					local list = stops()
+					if e.key == "Home" or e.key == "End" then
+						local v = list[if e.key == "Home" then 1 else #list]
+						if v then
+							light(v)
+						end
+						return true
+					elseif e.key == " " and typed ~= "" and ui.now() - typed_at <= TYPEAHEAD then
+						seek(e.key)
+						return true
+					elseif e.key == " " then
+						local v = hi:peek()
+						if v and not e["repeat"] then
+							choose(v)
+						end
+						return true
+					elseif #e.key == 1 then
+						seek(e.key)
+						return true
+					end
 				end
 				return false
 			end
@@ -1020,24 +1286,28 @@ return ui.component(function(props: Props): Node
 						gap = "$space.2",
 						items = "center",
 						color = "$text.tertiary",
-						Icon { name = "search", size = 14 },
-						ui.input(EditorMenu.on({
+						Icon { name = "search", size = "sm" },
+						ui.input(bare_input({
 							value = query,
 							label = if named or type(given) ~= "function" then search else locale.t("common.search"),
 							placeholder = search,
 							grow = 1,
-							h = 24,
-							px = 0,
-							border = 0,
-							bg = "#00000000",
-							focus = { border = 0, outline = 0 },
+							h = control.SCALE.xs,
 							text_size = "$font.size.md",
 							on_key = keys,
+							-- The row the keys are on, for assistive technology.
+							active_descendant = function(): string?
+								local v = hi:get()
+								return if v then row_id(v) else nil
+							end,
+							-- Typing filters as the panel opens, whatever is
+							-- above the search (a head's rows): focused after
+							-- the popover gives focus to its first row.
 							on_mount = function(el)
 								search_el = el
-								ui.after(0, function()
-									el:focus()
-								end)
+								if not by_pointer then
+									keys_back()
+								end
 							end,
 						})),
 					}
@@ -1073,7 +1343,28 @@ return ui.component(function(props: Props): Node
 				end
 				local function item_row(item: Item, measure: boolean): Node
 					local r = row({
+						id = row_id(item.value),
 						role = "option",
+						disabled = item.disabled,
+						-- With a search the keys stay in it, a press included;
+						-- with none, each row takes them in turn.
+						focusable = roving and not item.disabled,
+						focus_on_press = if roving then nil else false,
+						focus = { outline = 0, border = 0 },
+						on_mount = if roving
+							then function(el: Element)
+								row_els[item.value] = el
+							end
+							else nil,
+						on_focus = if roving
+							then function()
+								hi:set(item.value)
+							end
+							else nil,
+						-- (Out of reach it takes no pointer: the box round it does.)
+						pointer_events = if item.disabled then "none" else nil,
+						-- A row with a hint is heard as it reads: its name,
+						-- then its hint while that shows.
 						label = if item.hint
 							then function(): string
 								return if hint_shown(item) then `{item.label} {item.hint}` else item.label
@@ -1084,15 +1375,16 @@ return ui.component(function(props: Props): Node
 						end,
 						bg = function()
 							if props.expanded and not props.expanded() then
-								return if under:get() == item.value then "$hover" else "#00000000"
+								return if under:get() == item.value then "$hover" else "transparent"
 							end
 							if value:get() == item.value then
 								return "$zeron.menu.selected"
 							end
-							return if hi:get() == item.value then "$hover" else "#00000000"
+							return if hi:get() == item.value then "$hover" else "transparent"
 						end,
 						on_hover = function(inside: boolean)
 							if inside then
+								past = nil
 								hi:set(item.value)
 								under:set(item.value)
 							elseif under:peek() == item.value then
@@ -1118,7 +1410,9 @@ return ui.component(function(props: Props): Node
 								end
 							end
 							else nil,
-						opacity = if item.disabled then ui.raw(0.45, "a choice out of reach, dimmed") else nil,
+						opacity = if item.disabled
+							then "$zeron.disabled"
+							else nil,
 						cursor = if item.disabled then "default" else nil,
 						tile(item),
 						if item.description
@@ -1131,23 +1425,17 @@ return ui.component(function(props: Props): Node
 										item.label,
 										reveal = false,
 										truncate = true,
-										text_size = "$font.size.md",
-										line_height = "$font.line.md",
-										weight = "$font.weight.medium",
-										color = "$text.primary",
+										style = "body_strong",
+										tone = "primary",
 									}
-									else ui.text {
+									else Text {
 										item.label,
-										text_size = "$font.size.md",
-										line_height = "$font.line.md",
-										weight = "$font.weight.medium",
-										color = "$text.primary",
+										style = "body_strong",
 									},
-								ui.text {
+								Text {
 									item.description,
-									text_size = "$font.size.sm",
-									line_height = "$font.line.sm",
-									color = "$text.tertiary",
+									style = "caption",
+									tone = "tertiary",
 									wrap = true,
 								},
 							}
@@ -1156,16 +1444,16 @@ return ui.component(function(props: Props): Node
 							end)
 							else text(item.label),
 						if item.tag
-							then ui.text {
+							then Text {
 								item.tag,
+								style = "footnote",
+								tone = "tertiary",
 								self = "center",
 								shrink = 0,
-								text_size = "$font.size.xs",
-								color = "$text.tertiary",
 							}
 							else nil,
 						if item.warn
-							then ui.div { self = "center", shrink = 0, color = "$warning", Icon { name = "wifi-off", size = 12 } }
+							then ui.div { self = "center", shrink = 0, color = "$warning", Icon { name = "wifi-off", size = "xs" } }
 							else nil,
 						trailing(item),
 						if props.expanded
@@ -1174,10 +1462,27 @@ return ui.component(function(props: Props): Node
 							end, ui.div {
 								self = "center",
 								color = "$text.tertiary",
-								Icon { name = "alt-arrow-down", size = 14 },
+								Icon { name = "alt-arrow-down", size = "sm" },
 							})
 							else nil,
 					}, false)
+					if item.disabled then
+						-- A disabled row hears no pointer: a box round it does,
+						-- so the highlight leaves the row before it (and the
+						-- keys go on from here), and a press on it leaves the
+						-- keys where they are.
+						r = ui.div {
+							w_full = true,
+							focus_on_press = false,
+							on_hover = function(inside: boolean)
+								if inside then
+									past = item.value
+									hi:set(nil)
+								end
+							end,
+							r,
+						}
+					end
 					if props.wrap_item then
 						r = props.wrap_item(item, r)
 					end
@@ -1210,9 +1515,9 @@ return ui.component(function(props: Props): Node
 						end, ui.column {
 							w_full = true,
 							gap = "$zeron.list.gap",
-							Skeleton.Bar { w_full = true, h = ROW, rounded = Menu.row_radius() },
-							Skeleton.Bar { w_full = true, h = ROW, rounded = Menu.row_radius() },
-							Skeleton.Bar { w_full = true, h = ROW, rounded = Menu.row_radius() },
+							Skeleton.Bar { w_full = true, h = row_h(), rounded = Menu.row_radius() },
+							Skeleton.Bar { w_full = true, h = row_h(), rounded = Menu.row_radius() },
+							Skeleton.Bar { w_full = true, h = row_h(), rounded = Menu.row_radius() },
 						}),
 						ui.show(function()
 							return #shown:get() == 0 and not (props.loading ~= nil and props.loading())
@@ -1248,7 +1553,7 @@ return ui.component(function(props: Props): Node
 								end,
 								font = "$font.mono",
 								text_size = "$font.size.xs",
-								letter_spacing = 1,
+								letter_spacing = text_styles.TRACK.wide,
 								color = "$text.secondary",
 							},
 							ui.show(function(): boolean
@@ -1281,7 +1586,20 @@ return ui.component(function(props: Props): Node
 					for _, node in nothing() do
 						table.insert(items, node)
 					end
-					table.insert(rows, gated(ui.column { w_full = true, p = "$space.1", gap = "$zeron.list.gap", table.unpack(items) }))
+					-- (Beside other controls the list is a stop of its own, the
+					-- panel round it no list.)
+					table.insert(
+						rows,
+						gated(ui.column {
+							w_full = true,
+							p = "$space.1",
+							gap = "$zeron.list.gap",
+							role = if controls then "listbox" else nil,
+							label = if controls then props.label else nil,
+							on_key = if controls then keys else nil,
+							table.unpack(items),
+						})
+					)
 				else
 					local h = if props.expanded then view_h else list_height
 					local list = ui.show(
@@ -1297,7 +1615,7 @@ return ui.component(function(props: Props): Node
 							key = key_of,
 							measured = true,
 							height = step(),
-							estimate = { height = step(), has = { description = { height = tall_row() - ROW } } },
+							estimate = { height = step(), has = { description = { height = tall_row() - row_h() } } },
 							offset = offset,
 							fade = function()
 								if folded() then
@@ -1351,8 +1669,20 @@ return ui.component(function(props: Props): Node
 									top = 0,
 									bottom = 0,
 									cursor = "pointer",
-									aria_hidden = true,
-									focusable = false,
+									-- Folded, it is the panel's one row, and holds the keys.
+									role = "button",
+									label = function(): string
+										return label_of(value:get() or "")
+									end,
+									focusable = true,
+									focus = { outline = 0, border = 0 },
+									on_key = keys,
+									on_mount = function(el: Element)
+										fold_el = el
+										if not by_pointer then
+											keys_back()
+										end
+									end,
 									on_hover = function(inside: boolean)
 										under:set(if inside then chosen_value() else nil)
 									end,
@@ -1370,7 +1700,16 @@ return ui.component(function(props: Props): Node
 							),
 						}
 					end
-					table.insert(rows, gated(list))
+					-- (A panel holding only its list is the list itself.)
+					table.insert(
+						rows,
+						gated(ui.column {
+							w_full = true,
+							role = if props.list_when and not controls then nil else "listbox",
+							label = if props.list_when and not controls then nil else props.label,
+							list,
+						})
+					)
 				end
 				if props.actions and #props.actions > 0 then
 					local all = props.actions
@@ -1386,9 +1725,23 @@ return ui.component(function(props: Props): Node
 					for n, action in props.actions do
 						local key = `action:{n}`
 						local made = row({
+							id = row_id(key),
+							focusable = roving,
+							focus_on_press = if roving then nil else false,
+							focus = { outline = 0, border = 0 },
+							on_mount = if roving
+								then function(el: Element)
+									row_els[key] = el
+								end
+								else nil,
+							on_focus = if roving
+								then function()
+									hi:set(key)
+								end
+								else nil,
 							color = "$text.secondary",
 							bg = function()
-								return if hi:get() == key then "$hover" else "#00000000"
+								return if hi:get() == key then "$hover" else "transparent"
 							end,
 							on_hover = function(inside: boolean)
 								if inside then
@@ -1443,6 +1796,21 @@ return ui.component(function(props: Props): Node
 				return ui.column(col)
 			end
 			if props.search == false then
+				-- No field to type in: the rows take the keys, the one lit
+				-- focused as it opens.
+				if controls then
+					return finish {
+						w_full = true,
+						gap = 0,
+						on_mount = function(el: Element)
+							root_el = el
+							if not by_pointer then
+								keys_back()
+							end
+						end,
+						table.unpack(rows),
+					}
+				end
 				return finish {
 					w_full = true,
 					gap = 0,
@@ -1450,19 +1818,29 @@ return ui.component(function(props: Props): Node
 					label = props.label,
 					focusable = true,
 					focus = { outline = 0 },
-					on_mount = function(el)
+					on_mount = function(el: Element)
+						root_el = el
+						if by_pointer then
+							return
+						end
 						el:focus()
+						keys_back()
 					end,
 					on_key = keys,
 					table.unpack(rows),
 				}
 			end
+			-- A list that can go (`list_when`): the panel itself holds the focus
+			-- when it does, as the search it was in goes with it (a popover
+			-- loses its focus, and closes, otherwise), and takes the keys. (With
+			-- rows of its own over the list, the first of them does.)
 			if props.list_when then
 				local list_when = props.list_when
-				local root: any = nil
 				ui.effect(function()
-					if not list_when() and root then
-						local el = root
+					if not list_when() and root_el then
+						-- At once (before the search can take the focus with it),
+						-- and again once the list has gone.
+						local el = root_el
 						el:focus()
 						ui.after(0, function()
 							el:focus()
@@ -1472,14 +1850,14 @@ return ui.component(function(props: Props): Node
 				return finish {
 					w_full = true,
 					gap = 0,
-					role = "listbox",
-					label = props.label,
-					focusable = true,
+					role = if controls then nil else "listbox",
+					label = if controls then nil else props.label,
+					focusable = not controls,
 					focus = { outline = 0 },
-					on_key = keys,
-					on_mount = function(el)
-						root = el
-						if not list_when() then
+					on_key = if controls then nil else keys,
+					on_mount = function(el: Element)
+						root_el = el
+						if not list_when() and not by_pointer then
 							ui.after(0, function()
 								el:focus()
 							end)
@@ -1494,7 +1872,11 @@ return ui.component(function(props: Props): Node
 				gap = 0,
 				on_key = if on_escape
 					then function(e): boolean
-						return e.key == "Escape" and on_escape()
+						if e.key == "Escape" and on_escape() then
+							keys_back()
+							return true
+						end
+						return false
 					end
 					else nil,
 				table.unpack(rows),
@@ -1515,11 +1897,12 @@ return ui.component(function(props: Props): Node
 			end
 			return ui.column {
 				w_full = true,
-				on_mount = if corridor and corridor_item
-					then function(el: Element)
+				on_mount = function(el: Element)
+					panel_el = el
+					if corridor and corridor_item then
 						corridor:mount_panel(corridor_item :: Menu.CorridorItem, el)
 					end
-					else nil,
+				end,
 				on_hover = function(inside: boolean)
 					if corridor and corridor_item then
 						local item = corridor_item :: Menu.CorridorItem
@@ -1531,6 +1914,15 @@ return ui.component(function(props: Props): Node
 					else
 						hover(inside, true)
 					end
+				end,
+				-- The keys in it (its search, typed in) hold it open.
+				on_focus = function()
+					keys_inside = true
+					stop_close()
+				end,
+				on_blur = function()
+					keys_inside = false
+					close_soon()
 				end,
 				build(),
 			}

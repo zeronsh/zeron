@@ -221,7 +221,7 @@ local function controls(e: state.Entry, now: State<any>): Node
 	if #groups == 0 then
 		more = ui.div { w = "$zeron.icon_button.sm", h = "$zeron.icon_button.sm", shrink = 0 }
 	else
-		local anchor = ds.IconButton {
+		local anchor = ds.IconButton(Menu.trigger {
 			icon = "more-horizontal",
 			label = function(): string
 				return ui.t("themes.page.more_for", { name = now:get().name }):get()
@@ -231,15 +231,16 @@ local function controls(e: state.Entry, now: State<any>): Node
 			on_click = function()
 				menu_open:set(not menu_open:peek())
 			end,
-		}
-		local panel: { [any]: any } = { open = menu_open, anchor = anchor, placement = { side = "bottom", align = "end", offset = 4 }, w = 220 }
+		})
+		local panel: { [any]: any } = { open = menu_open, anchor = anchor }
 		for i, g in groups do
 			if i > 1 then
 				table.insert(panel, Menu.Rule {})
 			end
 			table.insert(panel, g)
 		end
-		more = ui.menu(Menu.panel(panel))
+		-- (The menu draws its anchor, the ⋯, in place.)
+		more = ui.menu(Menu.more(panel))
 	end
 	return ui.row {
 		gap = "$space.2",

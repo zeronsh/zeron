@@ -1,6 +1,7 @@
 -- Settings → Archived: the sessions put away, hidden from the sidebar until restored (Zeron's: crates/ui/src/settings/archived.rs).
 
 local ds = require("@ds")
+local control = require("@ds/control")
 local SessionRow = require("@ds/session_row")
 local Tile = require("@ds/tile")
 local Icon = require("@ds/icon")
@@ -8,6 +9,7 @@ local ContextMenu = require("@ds/context_menu")
 local locale = require("@ds/locale")
 local sessions = require("@account/sessions")
 local route = require("@app/screens/shell/route")
+local Text = require("@ds/text")
 
 local M = {}
 
@@ -138,8 +140,8 @@ local Row = ui.component(function(props: { now: State<any> }): Node
 		local p = project_of(pid)
 		if not p then
 			return ui.row {
-				w = 28,
-				h = 28,
+				w = control.SCALE.sm,
+				h = control.SCALE.sm,
 				shrink = 0,
 				items = "center",
 				justify = "center",
@@ -158,7 +160,7 @@ local Row = ui.component(function(props: { now: State<any> }): Node
 	end
 	local corner = ui.row {
 		relative = true,
-		h = 24,
+		h = control.SCALE.xs,
 		items = "center",
 		justify = "end",
 		ui.row {
@@ -193,6 +195,7 @@ local Row = ui.component(function(props: { now: State<any> }): Node
 	}
 	return ContextMenu {
 		label = locale.t("ds.sidebar.session_actions"),
+		ring = "$radius.md",
 		w_full = true,
 		items = function(): { any }
 			local id = now:peek().id
@@ -315,7 +318,7 @@ local function delete_all_button(): Node
 			return #all() > 0
 		end,
 		ui.div {
-			mx = ui.raw(-((ui.theme.get("zeron.space.snug") :: number?) or 10), "the ghost's own padding"),
+			mx = control.past_padding(ui.theme.get("zeron.space.snug") :: number),
 			ds.Button {
 				id = "archived-delete-all",
 				tone = "ghost",
@@ -335,7 +338,7 @@ local function delete_all_button(): Node
 					gap = "$space.1",
 					items = "center",
 					color = "$danger",
-					Icon { name = "trash-bin-minimalistic", size = 14 },
+					Icon { name = "trash-bin-minimalistic", size = "sm" },
 					ui.text { ui.t("settings.archived.delete_all") },
 				},
 			},
@@ -344,7 +347,7 @@ local function delete_all_button(): Node
 end
 
 local function body(says: () -> string): Node
-	return ui.text { says, w_full = true, wrap = true, text_size = "$font.size.md", line_height = 20, color = "$text.secondary" }
+	return Text { says, style = "paragraph", tone = "secondary", w_full = true, wrap = true }
 end
 
 function M.view(): Node

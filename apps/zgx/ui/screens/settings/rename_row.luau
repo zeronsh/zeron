@@ -1,20 +1,21 @@
 -- A Settings row renamed where it stands (Devices', Projects'): its name turns into a field over the row, the field's words exactly where the name's were, Save an
 
 local ds = require("@ds")
+local control = require("@ds/control")
 
 local M = {}
 
 function M.lead(icon: any): Node
 	return ui.row {
-		w = 28,
-		h = 28,
+		w = control.SCALE.sm,
+		h = control.SCALE.sm,
 		shrink = 0,
 		items = "center",
 		justify = "center",
 		rounded = "$radius.lg",
 		bg = "$zeron.secondary.bg",
 		color = "$text.secondary",
-		ds.Icon { name = icon, size = 16 },
+		ds.Icon { name = icon, size = "md" },
 	}
 end
 

@@ -40,14 +40,20 @@ export type Props = {
 	-- Its own room before the icon, in points, where the field's glyph
 	-- must land on an edge (a card's rows' words): its size's by default.
 	pl: number?,
+	-- Held in its hover or focused face, for the styleguide's state grids
+	-- (ds/pin): the frame drawn as the pointer or the keys would leave it.
+	pin: ("hover" | "focus")?,
 }
 
+-- A small square button inside a field (clear, reveal): no fill until the
+-- pointer is on it, as quiet as the placeholder until then.
+local INNER: { [control.Size]: number } = { sm = 20, md = control.SCALE.xs, lg = control.SCALE.xs }
 local function side_room(size: control.Size): number
-	return (control.H[size] - (if size == "sm" then 20 else 24)) / 2
+	return (control.H[size] - INNER[size]) / 2
 end
 
 local function inner(icon: () -> Icon.Name, label: Label, size: control.Size, corner: any, on_click: () -> ()): Node
-	local box = if size == "sm" then 20 else 24
+	local box = INNER[size]
 	return ui.button {
 		label = label,
 		w = box,
@@ -55,11 +61,11 @@ local function inner(icon: () -> Icon.Name, label: Label, size: control.Size, co
 		px = 0,
 		py = 0,
 		shrink = 0,
-		rounded = ui.raw(control.nest(corner, side_room(size)), "concentric with the field: its corner less the room round the button"),
-		bg = "#00000000",
+		rounded = control.nested(corner, side_room(size)),
+		bg = "transparent",
 		color = "$text.tertiary",
 		cursor = "pointer",
-		hover = { bg = "$hover", color = "$text.secondary" },
+		hover = control.wash("$text.secondary"),
 		active = { bg = "$pressed", color = "$text.primary" },
 		focus = control.ring,
 		on_click = on_click,
@@ -224,9 +230,14 @@ return ui.component(function(props: Props): Node
 		rounded = props.rounded,
 		joined = props.joined,
 		border = if props.quiet then 0 else nil,
-		bg = if props.quiet then "#00000000" else nil,
-		outline = if props.quiet then 0 else nil,
-		outline_color = if props.quiet then "#00000000" else nil,
+		bg = if props.quiet then "transparent" else nil,
+		-- (Quiet: no frame, the ring all the same, as every field's.)
+		outline = if props.quiet
+			then function(): any
+				return if focused:get() then "$zeron.focus.width" else 0
+			end
+			else nil,
+		outline_color = if props.quiet then "$zeron.focus.ring" else nil,
 		pl = if props.pl then ui.raw(props.pl, "the room its holder asked for before the icon") else nil,
 		pr = if props.clearable or props.password or props.trailing then ui.raw(side_room(size) - (if props.quiet then 0 else 1), "even with the button's top and foot") else nil,
 		on_click = focus_input,
@@ -245,6 +256,8 @@ return ui.component(function(props: Props): Node
 		w = if props.w_full or props.grow then nil else (props.w or 280),
 		w_full = props.w_full,
 		grow = props.grow,
+		-- Growing, it gives way too: an input alone is 280 wide, and a row
+		-- wouldn't take that back.
 		min_w = if props.grow then 0 else nil,
 		max_w = props.max_w,
 	}

@@ -6,7 +6,7 @@ local board = require("@styleguide/doc/board")
 local specimen = require("@styleguide/doc/specimen")
 local control = require("@ds/control")
 
-local SIZES = { "sm", "md", "lg" }
+local STEPS = { "xs", "sm", "md", "lg" }
 
 local function read(v: any): string
 	if type(v) == "string" and string.sub(v, 1, 1) == "$" then
@@ -15,16 +15,22 @@ local function read(v: any): string
 	return tostring(v)
 end
 
-local function scale_row(size: string): Node
+local function scale_row(step: string): Node
 	local c = control :: any
 	return ui.row {
 		self = "stretch",
 		gap = "$space.6",
 		items = "center",
-		ds.Text { size, style = "mono", w = 48, shrink = 0 },
+		ds.Text { step, style = "mono", w = 48, shrink = 0 },
 		ds.Text {
 			function()
-				return `height {c.H[size]} · corner {read(c.RADIUS[size])} · text {read(c.TEXT[size])} · padding {c.PAD_PT[size]} · icon {c.ICON[size]}`
+				local parts = { `height {c.SCALE[step]}`, `corner {read(c.SCALE_RADIUS[step])}` }
+				if c.TEXT[step] then
+					table.insert(parts, `text {read(c.TEXT[step])}`)
+					table.insert(parts, `padding {c.PAD_PT[step]}`)
+					table.insert(parts, `icon {c.ICON[step]}`)
+				end
+				return table.concat(parts, " · ")
 			end,
 			style = "caption",
 			tone = "secondary",
@@ -42,7 +48,7 @@ return {
 	board = true,
 	demo = function(): Node
 		local rows: { Child } = {}
-		for _, s in SIZES do
+		for _, s in STEPS do
 			table.insert(rows, scale_row(s))
 		end
 		local function buttons(size: string): { Child }
@@ -57,12 +63,12 @@ return {
 			source = "ds/control.luau · ds/button.luau · ds/icon_button.luau · zeron.focus in ds/tokens.luau",
 			board.Section {
 				title = "The scale",
-				description = "control.H, RADIUS, TEXT, PAD and ICON at each size.",
+				description = "control.SCALE and SCALE_RADIUS at each step; TEXT, PAD and ICON where a control carries text. A line of a list or a menu is control.ROW, 28.",
 				specimen.Set { gap = "$space.3", table.unpack(rows) },
 			},
 			board.Section {
 				title = "On the scale",
-				description = "ds.Button and ds.IconButton at each of their sizes.",
+				description = "ds.Button at each step; ds.IconButton stands on xs (its sm and md) and sm (its lg).",
 				specimen.Set {
 					specimen.Matrix {
 						columns = { "xs", "sm", "md", "lg" },
@@ -80,10 +86,10 @@ return {
 							{
 								label = "IconButton",
 								cells = {
-									ds.Text { "—", tone = "tertiary" },
-									ds.IconButton { icon = "plus", label = "Add", size = "sm" },
 									ds.IconButton { icon = "plus", label = "Add", size = "md" },
 									ds.IconButton { icon = "plus", label = "Add", size = "lg" },
+									ds.Text { "—", tone = "tertiary" },
+									ds.Text { "—", tone = "tertiary" },
 								},
 							},
 						},
@@ -92,7 +98,7 @@ return {
 			},
 			board.Section {
 				title = "Focus",
-				description = "control.ring: the accent, outside the edge so it moves nothing, for keyboard focus only. ds.Button, beside it, wears zgx's own ring. Press Tab on this page to see both.",
+				description = "control.ring: the accent, outside the edge so it moves nothing, for keyboard focus only. Every control wears it; a row its card clips wears control.ring_inset. Press Tab on this page to see it.",
 				specimen.Set {
 					direction = "row",
 					gap = "$space.7",
@@ -114,7 +120,7 @@ return {
 					},
 					specimen.Spec {
 						name = "ds.Button",
-						detail = "zgx's default ring",
+						detail = "control.ring",
 						ds.Button { "Focus me", tone = "secondary" },
 					},
 				},

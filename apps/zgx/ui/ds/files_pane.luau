@@ -1,3 +1,33 @@
+-- A project's files and the one they show, as one pane: Zeron's files
+-- panel beside its editor (crates/ui/src/shell/files_panel.rs), here one
+-- surface. The tree at the left, the file beside it, and one band across
+-- the top of both: the tree's filter and tools in its first part, the
+-- file's name and actions in the rest, one hairline under the whole of it,
+-- the tree's divider starting under that; so the pane reads as one thing,
+-- not two glued together.
+--
+-- The tree hides and shows: a toggle at the band's start (the sidebar's
+-- glyph, its panel narrowing as the tree goes), ⇧⌘E while the pane has
+-- focus (an app binds it everywhere with `ui.command` and `commands.toggle`),
+-- or `shown` set from outside. The toggle never moves: it stands at the
+-- pane's edge, over the tree's head while the tree shows and over the
+-- file's while it doesn't, and the file's name slides to meet it. Hiding
+-- slides the tree away whole under the pane's edge, its ink going first,
+-- the file taking the room as it goes (the sidebar's motion); showing is
+-- the same back. `shown` is the caller's, so it can be remembered.
+--
+-- Narrow (too little room for a file beside the tree: under the tree's
+-- width and a file's least, 288 + 240), the two never share the row. With
+-- no file open the tree takes the whole pane, until a file is chosen. With
+-- one open the file has the whole pane: opening a file closes the tree, the
+-- toggle brings the tree over the whole pane, and a file chosen there goes
+-- back to the file. Whether the tree stands beside the file (`shown`) is
+-- left as it was, so widening brings it back if it was out. With no file
+-- at all, the tree shows whatever `shown` says: never an empty file.
+--
+-- `FilesPane { shown = state, tree = { FileTree's props }, viewer = { FileViewer's props }, head = "line" }`.
+
+local control = require("@self/control")
 local FileTree = require("@self/file_tree")
 local FileViewer = require("@self/file_viewer")
 local SidebarIcon = require("@self/sidebar_icon")
@@ -9,7 +39,9 @@ export type Props = {
 	shown: State<boolean>,
 	tree: FileTree.Props,
 	viewer: FileViewer.Props,
-	head: FileViewer.Head?,
+	-- The file's header shape (ds/file_viewer): one line by default.
+	head: control.Live<FileViewer.Head>?,
+	-- The tree's width beside the file (the theme's).
 	width: number?,
 	room: State<number>?,
 	commands: { [string]: () -> () }?,
@@ -19,13 +51,15 @@ export type Props = {
 
 local OWN = { shown = true, tree = true, viewer = true, head = true, width = true, commands = true, room = true, over = true, children = true }
 
-local SLIDE = { duration = 260, ease = "out(3)" }
-local INK = { duration = 160 }
+-- How the tree moves: the sidebar's slide, and its ink a beat quicker.
+local SLIDE = { duration = motion.STEPS.slow, ease = motion.CURVES.enter }
+local INK = { duration = motion.STEPS.base }
+-- The keys that hide and show it.
 local KEYS = "cmd+shift+e"
 local FILE_LEAST = 240
 
-local function num(token: string, fallback: number): number
-	return (ui.theme.get(token) :: number?) or fallback
+local function num(token: string): number
+	return ui.theme.get(token) :: number
 end
 
 local M = {}
@@ -33,10 +67,13 @@ M.keys = KEYS
 
 local made = ui.component(function(props: Props): Node
 	local shown = props.shown
-	local tree_w = props.width or num("zeron.files.tree", 288)
-	local head_h = num(if props.head == "stack" then "zeron.files.stack" else "zeron.files.head", 40)
-	local square = num("zeron.icon_button.lg", 28)
-	local pad = num("space.2", 8)
+	local tree_w = props.width or num("zeron.files.tree")
+	local function head_h(): number
+		return ui.theme.get(if control.value(props.head) == "stack" then "zeron.files.stack" else "zeron.files.head") :: number
+	end
+	local square = num("zeron.icon_button.lg")
+	local pad = num("space.2")
+	-- Room the heads keep at their start: the inset, the toggle, a step.
 	local lead_w = pad + square + pad
 
 	local room = props.room or ui.use_state(0)
@@ -106,7 +143,7 @@ local made = ui.component(function(props: Props): Node
 		if not settled or follows then
 			dock_w:set(to)
 		else
-			dock_easing = anime.animate(dock_w, motion.params({ value = to, duration = SLIDE.duration, ease = SLIDE.ease }))
+			dock_easing = anime.animate(dock_w, motion.params(motion.timed({ value = to }, "slow", "enter") :: TableParams))
 		end
 	end)
 	local lit = ui.use_state(out())
@@ -121,7 +158,7 @@ local made = ui.component(function(props: Props): Node
 		end
 		local to = if on then 1 else 0
 		if settled then
-			fading = anime.animate(ink, motion.params({ value = to, duration = INK.duration }))
+			fading = anime.animate(ink, motion.params(motion.timed({ value = to }, "base") :: TableParams))
 		else
 			ink:set(to)
 		end
@@ -183,7 +220,7 @@ local made = ui.component(function(props: Props): Node
 				right = 0,
 				top = head_h,
 				bottom = 0,
-				w = 1,
+				w = control.HAIRLINE,
 				bg = "$border.subtle",
 				opacity = function(): number
 					return if dock_w:get() >= room:get() - 0.5 then 0 else 1
@@ -210,7 +247,9 @@ local made = ui.component(function(props: Props): Node
 		absolute = true,
 		z = 3,
 		left = pad,
-		top = (head_h - square) / 2,
+		top = function(): number
+			return (head_h() - square) / 2
+		end,
 		IconButton {
 			label = locale.t("ds.files_pane.toggle_tree"),
 			tooltip = locale.s("ds.files_pane.toggle_tree_tip", { keys = ui.shortcut_text(KEYS) }),

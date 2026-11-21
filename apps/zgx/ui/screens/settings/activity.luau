@@ -16,9 +16,7 @@ search.index(M.ID, ui.t("settings.activity.title"), ui.t("settings.activity.term
 	{ key = "archive_after", title = ui.t("settings.activity.archive_after.label"), section = ui.t("settings.activity.archive_section"), terms = ui.t("settings.activity.archive_after.terms") },
 })
 
-local function row(key: string, props: any): Node
-	return search.anchor(key, ds.Settings.Row(props))
-end
+local row = search.row
 
 local function while_on(key: string, props: any): Node
 	return search.anchor(
@@ -82,10 +80,10 @@ function M.view(): Node
 				while_on("archive_after", {
 					label = ui.t("settings.activity.archive_after.label"),
 					description = ui.t("settings.activity.archive_after.description"),
+					control_width = "sm",
 					control = ds.Select {
 						value = activity.archive_after,
 						name = ui.t("settings.activity.archive_after.label"),
-						w = 160,
 						options = archive_options,
 					},
 				}),

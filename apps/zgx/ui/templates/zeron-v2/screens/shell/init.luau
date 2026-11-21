@@ -15,7 +15,7 @@ local host = require("@app/screens/settings/host")
 local appearance = require("@app/screens/shell/appearance")
 local motion = require("@ds/motion")
 
-local TITLE_H = 38
+local TITLE_H = require("@app/screens/chat/dock").TITLE_H
 
 for _, module in {
 	"@app/screens/shell/sidebar",
@@ -359,7 +359,7 @@ return function(): Node
 				min_h = 0,
 				w_full = true,
 				boundary.screen(boundary.named("shell.boundary.screen.sidebar"), "@app/screens/shell/sidebar", function(Sidebar): Node
-					return Sidebar { collapsed = collapsed :: any, limit = sidebar_limit, direct = sidebar_direct, top = TITLE_H, card = false }
+					return Sidebar { collapsed = collapsed :: any, limit = sidebar_limit, direct = sidebar_direct, top = TITLE_H, card = false, flat = true }
 				end),
 				boundary.screen(boundary.named("shell.boundary.screen.page"), "@app/screens/shell/page", function(Page): Node
 					return Page { files = files, width = window_w }
@@ -372,7 +372,7 @@ return function(): Node
 					left = ds.island.metrics().inset,
 					bottom = ds.island.metrics().inset,
 					boundary.screen(boundary.named("shell.boundary.screen.rail"), "@app/screens/shell/sidebar", function(Sidebar): Node
-						return Sidebar { collapsed = collapsed :: any, island = true }
+						return Sidebar { collapsed = collapsed :: any, island = true, flat = true }
 					end, { pass = true }),
 				}
 				else nil,

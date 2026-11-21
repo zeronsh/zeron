@@ -263,15 +263,15 @@ function M.use(target: ReadOnlyState<Layout.Geometry>, snap: State<number>?, set
 			progress:set(0)
 			active:set(true)
 		end)
-		run = anime.animate(progress, {
-			value = 1, duration = 220, ease = "out(3)",
+		run = anime.animate(progress, motion.timed({
+			value = 1,
 			onComplete = function()
 				if alive and generation == own then
 					run = nil
 					active:set(false)
 				end
 			end,
-		})
+		}, "slow", "enter") :: TableParams)
 	end)
 	ui.on_cleanup(function()
 		alive = false

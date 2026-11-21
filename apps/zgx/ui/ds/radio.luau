@@ -1,4 +1,6 @@
 local control = require("@self/control")
+local Text = require("@self/text")
+local motion = require("@self/motion")
 
 export type Option = { value: any, label: string | Message, description: (string | Message)?, disabled: boolean? }
 export type Props = {
@@ -6,7 +8,8 @@ export type Props = {
 	options: { Option },
 	direction: ("column" | "row")?,
 	label: Label?,
-	disabled: boolean?,
+	-- Out of reach (a value, a state or a function, followed).
+	disabled: (boolean | State<boolean> | () -> boolean)?,
 	on_change: ((value: any) -> ())?,
 }
 
@@ -15,6 +18,7 @@ local DOT = 16
 local Radio = ui.component(function(props: { option: Option, value: State<any>, on_choose: (v: any) -> () }): Node
 	local option = props.option
 	local hovered = ui.use_state(false)
+	local edge_hover = "$zeron.field.edge_hover"
 	local function chosen(): boolean
 		return props.value:get() == option.value
 	end
@@ -36,13 +40,15 @@ local Radio = ui.component(function(props: { option: Option, value: State<any>, 
 		on_click = function()
 			props.on_choose(option.value)
 		end,
+		on_key = control.note_arrow,
 		on_focus = function()
-			if not chosen() then
+			-- Arrowing onto an option chooses it, as a native group does.
+			if control.arrowed() and not chosen() then
 				props.on_choose(option.value)
 			end
 		end,
 		ui.div {
-			pt = ui.raw(1, "centres the 16 dot on an 18 line"),
+			pt = control.GLYPH_DROP,
 			shrink = 0,
 			ui.div {
 				w = DOT,
@@ -58,16 +64,16 @@ local Radio = ui.component(function(props: { option: Option, value: State<any>, 
 					if chosen() then
 						return "$zeron.check.on"
 					end
-					return if hovered:get() then "$text.tertiary" else "$zeron.check.edge"
+					return if hovered:get() then edge_hover else "$zeron.check.edge"
 				end,
 				ui.div {
-					w = 6,
-					h = 6,
+					w = control.DOT.md,
+					h = control.DOT.md,
 					rounded = "$radius.full",
 					bg = "$zeron.check.mark",
-					scale = ui.spring(ui.computed(function(): number
+					scale = motion.spring(ui.computed(function(): number
 						return if chosen() then 1 else 0
-					end), { stiffness = 520, damping = 26 }),
+					end), motion.SPRINGS.mark),
 				},
 			},
 		},
@@ -75,19 +81,16 @@ local Radio = ui.component(function(props: { option: Option, value: State<any>, 
 			gap = "$zeron.space.hair",
 			min_w = 0,
 			grow = 1,
-			ui.text {
+			Text {
 				option.label,
-				text_size = "$font.size.md",
-				line_height = "$font.line.md",
-				color = "$text.primary",
+				style = "body",
 				wrap = true,
 			},
 			if option.description
-				then ui.text {
+				then Text {
 					option.description,
-					text_size = "$font.size.sm",
-					line_height = "$font.line.sm",
-					color = "$text.tertiary",
+					style = "caption",
+					tone = "tertiary",
 					wrap = true,
 				}
 				else nil,
@@ -116,8 +119,9 @@ return function(props: Props): Node
 		focus_group = if row then "horizontal" else "vertical",
 		direction = if row then "row" else "column",
 		gap = if row then "$space.5" else "$space.3",
-		disabled = props.disabled,
-		opacity = if props.disabled then "$zeron.disabled" else nil,
+		-- (Followed: a value, a state or a function.)
+		disabled = props.disabled :: any,
+		opacity = control.faded(props.disabled),
 		table.unpack(items),
 	}
 end

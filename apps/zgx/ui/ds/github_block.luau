@@ -4,6 +4,9 @@ local Icon = require("@self/icon")
 local progress = require("@self/progress")
 local control = require("@self/control")
 local locale = require("@self/locale")
+local Text = require("@self/text")
+local motion = require("@self/motion")
+local layout = require("@self/layout")
 local ProgressRing = progress.ProgressRing
 
 export type Phase = "idle" | "starting" | "waiting" | "failed" | "connected"
@@ -35,7 +38,7 @@ local function mark(): Node
 		w = MARK,
 		h = MARK,
 		shrink = 0,
-		rounded = ui.raw(MARK * 0.25, "a mark tile's radius scales with it"),
+		rounded = control.tile_radius(MARK),
 		items = "center",
 		justify = "center",
 		bg = "$zeron.mark.bg",
@@ -57,7 +60,7 @@ local function status(p: Props): Node
 		items = "center",
 		min_w = 0,
 		ui.show(busy, ProgressRing { size = 12, tone = "neutral", label = locale.s("ds.github_block.connecting") }),
-		ui.text {
+		Text {
 			function()
 				local s = p.state()
 				if s == "starting" then
@@ -71,8 +74,7 @@ local function status(p: Props): Node
 				end
 				return locale.s("ds.github_block.not_connected")
 			end,
-			text_size = "$font.size.sm",
-			line_height = "$font.line.sm",
+			style = "caption",
 			color = function()
 				return if p.state() == "failed" then "$zeron.tone.danger.ink" else "$text.tertiary"
 			end,
@@ -154,7 +156,7 @@ local function code(p: Props): Node
 				name = function()
 					return if copied:get() then "check" else "copy"
 				end,
-				size = 14,
+				size = "sm",
 			},
 		},
 	}
@@ -184,8 +186,8 @@ local function second(p: Props): Node
 					gap = "$space.3",
 					ui.column {
 						gap = "$zeron.space.hair",
-						ui.text { locale.t("ds.github_block.enter_code"), text_size = "$font.size.md", line_height = "$font.line.md", weight = "$font.weight.medium", color = "$text.primary" },
-						ui.text { locale.t("ds.github_block.approve"), text_size = "$font.size.sm", line_height = "$font.line.sm", color = "$text.tertiary" },
+						Text { locale.t("ds.github_block.enter_code"), style = "body_strong" },
+						Text { locale.t("ds.github_block.approve"), style = "caption", tone = "tertiary" },
 					},
 					ui.row {
 						gap = "$space.2",
@@ -204,7 +206,7 @@ local function second(p: Props): Node
 									p.on_open()
 								end
 							end,
-							Icon { name = "arrow-up-right", size = 14 },
+							Icon { name = "arrow-up-right", size = "sm" },
 						},
 					},
 				},
@@ -223,17 +225,17 @@ local function second(p: Props): Node
 				end,
 				truncate = true,
 				lead = spacer,
-				control = Button { locale.t("ds.github_block.choose"), tone = "ghost", size = "sm", on_click = p.on_choose, Icon { name = "arrow-up-right", size = 14 } },
+				control = Button { locale.t("ds.github_block.choose"), tone = "ghost", size = "sm", on_click = p.on_choose, Icon { name = "arrow-up-right", size = "sm" } },
 			}
 		else
 			return ui.div {}
 		end
 		return ui.column {
 			w_full = true,
-			ui.div { h = 1, w_full = true, shrink = 0, bg = "$zeron.settings.rule", aria_hidden = true },
+			layout.Divider { ink = "$zeron.settings.rule" },
 			row,
 		}
-	end, { w_full = true, enter = { opacity = { 0, 1 }, duration = 140 }, exit = { opacity = 0, duration = 80 }, mode = "wait" })
+	end, motion.swap({ w_full = true }))
 end
 
 return function(p: Props): Node
@@ -259,7 +261,7 @@ return function(p: Props): Node
 						grow = 1,
 						min_w = 0,
 						gap = "$zeron.space.hair",
-						ui.text { "GitHub", text_size = "$font.size.md", line_height = "$font.line.md", weight = "$font.weight.medium", color = "$text.primary" },
+						Text { "GitHub", style = "body_strong" },
 						status(p),
 					},
 				},

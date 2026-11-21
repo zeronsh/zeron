@@ -1,5 +1,7 @@
 local locale = require("@self/locale")
 local FoldButton = require("@self/fold_button")
+local Text = require("@self/text")
+local control = require("@self/control")
 
 local M = {}
 
@@ -38,12 +40,14 @@ local BLOBS = ui.state("tool_blobs", {} :: { [string]: Blob })
 local OUTPUT_OPEN = ui.state("tool_output_open", {} :: { [string]: boolean })
 local asked = 0
 
-M.fetch = function(blob_ref: string): any
-	return ui.call("chat.tool_blob", { ref = blob_ref })
+-- How a ref is fetched (the chat's store sets it; a test or the gallery
+-- brings its own). Nothing fetched is a failed fetch.
+M.fetch = function(_blob_ref: string): any
+	return nil
 end
 
-M.fetch_output = function(chat: string, id: string, execution_key: string?): any
-	return ui.call("chat.tool_output", { chat = chat, id = id, execution_key = execution_key })
+M.fetch_output = function(_chat: string, _id: string, _execution_key: string?): any
+	return nil
 end
 
 local function put(blob_ref: string, blob: Blob)
@@ -230,13 +234,11 @@ local WHY = {
 }
 
 local function mono_note(text: () -> string, color: string): Node
-	return ui.text {
+	return Text {
 		text,
+		style = "mono_small",
 		literal = true,
 		px = "$space.3",
-		font = "$font.mono",
-		text_size = "$font.size.xs",
-		line_height = "$font.line.xs",
 		color = color,
 	}
 end
@@ -245,7 +247,9 @@ local function output_view(id: string, source: () -> Source, tool: () -> Tool): 
 	local cleaned = ui.computed(function(): Clean
 		return M.clean(source().text)
 	end)
-	local line = (ui.theme.get("font.line.xs") :: number?) or 14
+	local line = (ui.theme.get("font.line.xs") :: number)
+	-- The whole output, on the device that ran it (its key here), when
+	-- the chat kept only its end.
 	local function whole(): string?
 		return whole_key(tool())
 	end
@@ -328,7 +332,7 @@ local function output_view(id: string, source: () -> Source, tool: () -> Tool): 
 			bg = "$zeron.code.wash",
 			border = 1,
 			border_color = function(): string
-				return if failed() then "$zeron.tone.danger.edge" else "#00000000"
+				return if failed() then "$zeron.tone.danger.edge" else "transparent"
 			end,
 			overflow = "hidden",
 			ui.show(function(): boolean
@@ -350,15 +354,13 @@ local function output_view(id: string, source: () -> Source, tool: () -> Tool): 
 						w_full = true,
 						fade_x = { 16, 32 },
 						fade_overflow = true,
-						ui.text {
+						Text {
 							text,
+							style = "mono_small",
+							tone = "secondary",
 							literal = true,
 							class = "tool-output-text",
 							px = "$space.3",
-							font = "$font.mono",
-							text_size = "$font.size.xs",
-							line_height = "$font.line.xs",
-							color = "$text.secondary",
 						},
 					},
 				}
@@ -372,14 +374,13 @@ local function output_view(id: string, source: () -> Source, tool: () -> Tool): 
 				function(): boolean
 					return code() ~= nil
 				end,
-				ui.text {
+				Text {
 					function(): string
 						return locale.s("ds.tool_detail.exit_code", { code = tostring(code() or 0) })
 					end,
+					style = "footnote",
 					class = "tool-exit-code",
 					px = "$space.3",
-					text_size = "$font.size.xs",
-					line_height = "$font.line.xs",
 					color = "$zeron.tone.danger.ink",
 				}
 			),
@@ -388,15 +389,14 @@ local function output_view(id: string, source: () -> Source, tool: () -> Tool): 
 			function(): boolean
 				return trouble() ~= nil
 			end,
-			ui.text {
+			Text {
 				function(): string
 					return trouble() or ""
 				end,
+				style = "footnote",
+				tone = "tertiary",
 				class = "tool-output-trouble",
 				px = "$space.1",
-				text_size = "$font.size.xs",
-				line_height = "$font.line.xs",
-				color = "$text.tertiary",
 			}
 		),
 		ui.show(
@@ -431,42 +431,39 @@ local function more_line(n: number?): Node?
 	if not n or n <= 0 then
 		return nil
 	end
-	return ui.text {
+	return Text {
 		function(): string
 			return locale.s("ds.tool_detail.more_lines", { n = n })
 		end,
+		style = "mono_small",
+		tone = "tertiary",
 		literal = true,
 		px = "$space.3",
 		pb = "$space.2",
-		font = "$font.mono",
-		text_size = "$font.size.xs",
-		color = "$text.tertiary",
 	}
 end
 
 local function diff_line(l: Line): Node
 	if l.kind == "hunk" then
-		return ui.text {
+		return Text {
 			l.text,
+			style = "mono_small",
+			tone = "tertiary",
 			literal = true,
 			h = LINE,
 			px = "$space.3",
-			font = "$font.mono",
-			text_size = "$font.size.xs",
-			color = "$text.tertiary",
 		}
 	end
 	local wash = if l.kind == "+" then "$zeron.tone.success.wash" elseif l.kind == "-" then "$zeron.tone.danger.wash" else nil
 	local ink = if l.kind == "+" then "$zeron.diff.added" elseif l.kind == "-" then "$zeron.diff.removed" else "$text.tertiary"
 	local function num(n: number?): Node
-		return ui.text {
+		return Text {
 			if n then tostring(n) else "",
+			style = "mono_small",
+			tone = "tertiary",
 			w = NUM,
 			shrink = 0,
 			align = "right",
-			font = "$font.mono",
-			text_size = "$font.size.xs",
-			color = "$text.tertiary",
 			tabular = true,
 		}
 	end
@@ -477,15 +474,13 @@ local function diff_line(l: Line): Node
 		bg = wash,
 		num(l.old),
 		num(l.new),
-		ui.text { l.kind, w = SIGN, shrink = 0, align = "center", font = "$font.mono", text_size = "$font.size.sm", color = ink },
-		ui.text {
+		Text { l.kind, style = "mono", w = SIGN, shrink = 0, align = "center", color = ink },
+		Text {
 			(string.gsub(l.text, "\t", "    ")),
+			style = "mono_small",
 			literal = true,
 			shrink = 0,
 			pr = "$space.3",
-			font = "$font.mono",
-			text_size = "$font.size.xs",
-			color = "$text.primary",
 		},
 	}
 end
@@ -514,10 +509,10 @@ local function stats_view(stats: { Stat }): Node
 		table.insert(rows, ui.row {
 			gap = "$space.2",
 			items = "center",
-			h = 24,
-			ui.text { s.path, literal = true, truncate = true, font = "$font.mono", text_size = "$font.size.xs", color = "$text.primary", min_w = 0 },
-			ui.text { `+{s.added}`, shrink = 0, tabular = true, font = "$font.mono", text_size = "$font.size.xs", color = "$success" },
-			ui.text { `−{s.removed}`, shrink = 0, tabular = true, font = "$font.mono", text_size = "$font.size.xs", color = "$danger" },
+			h = control.SCALE.xs,
+			Text { s.path, style = "mono_small", literal = true, truncate = true, min_w = 0 },
+			Text { `+{s.added}`, style = "mono_small", shrink = 0, tabular = true, color = "$success" },
+			Text { `−{s.removed}`, style = "mono_small", tone = "danger", shrink = 0, tabular = true },
 		})
 	end
 	return ui.column {
@@ -637,12 +632,12 @@ M.ToolDetail = ui.component(function(props: { tool: () -> Tool }): Node
 					return label or ""
 				end,
 				self = "start",
-				h = 24,
+				h = control.SCALE.xs,
 				px = "$space.1",
 				rounded = "$radius.md",
-				bg = "#00000000",
+				bg = "transparent",
 				color = "$text.tertiary",
-				hover = { bg = "$hover", color = "$text.primary" },
+				hover = control.wash("$text.primary"),
 				active = { bg = "$pressed", color = "$text.primary" },
 				cursor = "pointer",
 				on_click = function()
@@ -651,12 +646,13 @@ M.ToolDetail = ui.component(function(props: { tool: () -> Tool }): Node
 						request(r)
 					end
 				end,
-				ui.text {
+				Text {
 					function(): string
 						local _, label = affordance()
 						return label or ""
 					end,
-					text_size = "$font.size.xs",
+					style = "footnote",
+					tone = "inherit",
 				},
 			}
 		),

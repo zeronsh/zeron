@@ -28,8 +28,11 @@ export type Stage = {
 	states: { { value: string, label: string } }?,
 	state: State<string>?,
 	also: Node?,
+	-- The window's size; either may be a function (a size that switches).
 	w: number | () -> number,
-	h: number,
+	h: number | () -> number,
+	-- What floats over the window (dialogs, sheets): a modal never mounts
+	-- inside the window's clipped frame, so these stand beside it.
 	overlays: { Node }?,
 	[number]: Child,
 }
@@ -200,13 +203,14 @@ function M.settings(props: { page: string, [number]: Child }): Node
 end
 
 -- A real screen, built as the app builds it. A fault in it shows what it
--- was in place of the page, so the gallery stays up.
-function M.real(build: () -> Node): Node
+-- was in place of the page, so the gallery stays up. `fill`: a screen that
+-- takes the height it's given (a plugin's tab).
+function M.real(build: () -> Node, fill: boolean?): Node
 	local ok, built = pcall(build)
 	if ok then
 		-- (Marked: tests/styleguide.test.luau checks each Screens page shows
 		-- the app's own screen.)
-		return ui.column { id = "real-screen", w_full = true, built }
+		return ui.column { id = "real-screen", w_full = true, h_full = fill, built }
 	end
 	return ds.Callout { tone = "danger", title = "This screen didn't build", body = tostring(built) }
 end

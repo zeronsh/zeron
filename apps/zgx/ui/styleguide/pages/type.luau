@@ -4,32 +4,27 @@
 local ds = require("@ds")
 local board = require("@styleguide/doc/board")
 local specimen = require("@styleguide/doc/specimen")
+local text_styles = require("@ds/text_styles")
 
 local SAMPLE = {
 	display = "Welcome to Zeron",
 	title = "Choose a look",
+	headline = "Appearance",
 	heading = "Agents on this Mac",
+	reading = "Prose outside the transcript, set to be read.",
 	body = "Body copy sits at the theme's medium size, in Geist.",
+	body_strong = "A row's name",
+	paragraph = "A dialog's or a setting's description, on a looser line so a few lines of it read easily.",
 	caption = "A caption, under what it names.",
-	label = "LABEL",
+	caption_strong = "3 changes",
+	label = "Label",
+	footnote = "2 minutes ago",
 	mono = "cargo run --release -- gallery",
+	mono_small = "a1b2c3d",
 }
--- ds/text.luau's styles, in its order, with the tokens each one takes.
-local ORDER = { "display", "title", "heading", "body", "caption", "label", "mono" }
-local STYLES: { [string]: { [string]: any } } = {
-	display = {
-		text_size = "$zeron.display.size",
-		line_height = "$zeron.display.line",
-		weight = "$font.weight.semibold",
-		letter_spacing = -1,
-	},
-	title = { text_size = "$font.size.xxl", line_height = "$font.line.xxl", weight = "$font.weight.semibold" },
-	heading = { text_size = "$font.size.lg", line_height = "$font.line.lg", weight = "$font.weight.medium" },
-	body = { text_size = "$font.size.md", line_height = "$font.line.md" },
-	caption = { text_size = "$font.size.sm", line_height = "$font.line.sm" },
-	label = { text_size = "$font.size.xs", line_height = "$font.line.xs", weight = "$font.weight.medium" },
-	mono = { font = "$font.mono", text_size = "$font.size.sm", line_height = "$font.line.sm" },
-}
+-- ds/text_styles: the styles, in its order, with the tokens each takes.
+local ORDER = text_styles.ORDER
+local STYLES: { [string]: { [string]: any } } = text_styles.STYLES :: any
 local TONES = { "primary", "secondary", "tertiary", "accent", "danger" }
 local SIZES = { "xs", "sm", "md", "lg", "xl", "xxl" }
 local WEIGHTS = { "regular", "medium", "semibold", "bold" }
@@ -158,8 +153,8 @@ return {
 		end
 		return board.Board {
 			title = "Type",
-			lede = "Seven styles. A style is a size, a line and a weight from the theme; a tone is its colour. Use ds.Text with a style and a tone rather than sizes of your own.",
-			source = "ds/text.luau · font.* in the theme files",
+			lede = "Fourteen styles. A style is a size, a line and a weight from the theme; a tone is its colour. Use ds.Text with a style and a tone rather than sizes of your own.",
+			source = "ds/text_styles.luau · font.* in the theme files",
 			board.Section {
 				title = "Styles",
 				description = "ds.Text { …, style = … }: the numbers are size/line in points, read from the tokens each style names.",
@@ -167,7 +162,7 @@ return {
 			},
 			board.Section {
 				title = "Tones",
-				description = "ds.Text { …, tone = … }: primary for what's read, secondary for what supports it, tertiary for what can be skipped; accent and danger say something.",
+				description = "ds.Text { …, tone = … }: primary for what's read, secondary for what supports it, tertiary for what can be skipped; accent and danger say something. tone = \"inherit\" takes the colour of what holds it, as a button's label does.",
 				specimen.Set { direction = "row", gap = "$space.7", table.unpack(tones) },
 			},
 			board.Section {

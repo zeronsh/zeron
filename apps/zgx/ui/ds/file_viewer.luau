@@ -1,7 +1,52 @@
+-- A file, open: Zeron's preview (crates/ui/src/files/preview.rs), and a step
+-- past it. It lives in a sidebar, usually: a pane 360 to 520 points wide
+-- beside the chat. So its header is made for that, and more room only brings
+-- controls back out.
+--
+-- The header says what the file is, on one line (the band a files pane
+-- shares with its tree's head, ds/files_pane): its icon, the folders it is
+-- in (each a click away from the tree; too long, they fade at their start
+-- and give way before the name does), its name, a dot if it has unsaved
+-- changes, and its git status as the tree's letter. Two other shapes,
+-- `head = "stack"` (the name over its place and status, two lines) and
+-- `head = "path"` (the whole path in the code's face, its status letter
+-- leading, as the git pages' file cards), stand beside it for comparison.
+-- What stays at any width: Save, while there is something to save, Find,
+-- the switch a file's kind needs (Preview and Source; an image's zoom,
+-- down to its level), and the menu, which holds everything else. At 440
+-- points Wrap comes out of the menu, at 640 Copy Path, Reveal and Open.
+--
+-- Under the header, the file:
+--
+-- - Code in the design system's code editor (`ds/code_editor`): typed into,
+--   folded, undone; ⌘S saves, ⌘F finds, ⌃G goes to a line. What was typed
+--   is kept while another file is looked at, until it is saved. If the file
+--   changes on disk under unsaved edits, a banner asks which to keep.
+-- - Markdown, set for reading (the transcript's markdown), or its source to
+--   edit; what is typed shows in the preview.
+-- - An image, fitted (never past its own size), over a checkerboard where
+--   it's transparent. ⌘+ ⌘− zoom, ⌘0 fits, ⌘1 is its own size; a pinch or
+--   ⌘-scroll zooms about the pointer; scrolling pans; a double click
+--   toggles between fitted and its own size, there.
+-- - Or why it can't be shown: binary, too big, gone, unreadable; each with
+--   what can be done instead.
+--
+-- At the foot of a preview, quietly: its language, lines and size (an
+-- image's dimensions and zoom); the editor has a status bar of its own.
+-- Opening shows nothing for a beat, then the shape of lines (a quick file
+-- never flashes).
+--
+-- `FileViewer { doc = state, on_save = function(path, text) … end }`: a doc is
+-- { path, state, text?, image?, size?, status?, error? } (`state`: "loading",
+-- "ready", "binary", "large", "gone" or "error"). The handlers say what the
+-- actions do. Without `on_save`, or with `readonly`, nothing can be typed.
+
+local control = require("@self/control")
 local Icon = require("@self/icon")
 local FileIcon = require("@self/file_icons")
 local Kbd = require("@self/kbd")
 local Button = require("@self/button")
+local toolbar = require("@self/toolbar")
 local FadeText = require("@self/fade_text")
 local IconButtonModule = require("@self/icon_button")
 local IconButton = IconButtonModule.IconButton
@@ -17,6 +62,14 @@ local Syntax = require("@self/syntax")
 local SelectionMenu = require("@self/selection_menu")
 local Motion = require("@self/motion")
 local locale = require("@self/locale")
+local Text = require("@self/text")
+
+-- How wide a page's message runs, a loading line, the zoom button (wide
+-- enough for "100%") and the menu under More.
+local SAID_MAX = 420
+local LOADING_LINE = 12
+local ZOOM_W = 52
+local MORE_MENU = 264
 
 export type Status = "modified" | "added" | "untracked" | "renamed" | "deleted" | "conflict" | "ignored"
 export type Head = "line" | "stack" | "path"
@@ -62,14 +115,18 @@ export type Props = {
 	on_block_moved: ((key: string, line: number) -> ())?,
 	drafts: State<{ [string]: { text: string, base: string } }>?,
 	places: State<{ [string]: CodeEditor.Spot }>?,
-	head: Head?,
+	-- Its header's shape (above; `line` by default), and room kept at the
+	-- header's start for a control laid over it (a pane's tree toggle), in
+	-- points or a function of them. (`head` may be a state or a function: the
+	-- band follows it in place.)
+	head: control.Live<Head>?,
 	lead: (number | () -> number)?,
 	hooks: { actions: string? }?,
 	[any]: any,
 }
 
 local function head_height(head: Head?): number
-	return (ui.theme.get(if head == "stack" then "zeron.files.stack" else "zeron.files.head") :: number?) or 40
+	return ui.theme.get(if head == "stack" then "zeron.files.stack" else "zeron.files.head") :: number
 end
 local FOOT = 26
 local ROOM_SWITCH, ROOM_TOOLS, ROOM_ALL = 440, 440, 640
@@ -174,7 +231,7 @@ local function notice(icon: Icon.Name, title: () -> string, body: () -> string, 
 	for _, w in list do
 		table.insert(buttons, ui.button {
 			label = w.label,
-			h = 28,
+			h = control.SCALE.sm,
 			px = "$space.3",
 			rounded = "$radius.lg",
 			bg = if w.primary then "$zeron.primary.bg" else "$zeron.secondary.bg",
@@ -182,7 +239,7 @@ local function notice(icon: Icon.Name, title: () -> string, body: () -> string, 
 			hover = { bg = if w.primary then "$zeron.primary.hover" else "$zeron.secondary.hover" },
 			active = { bg = if w.primary then "$zeron.primary.active" else "$zeron.secondary.active" },
 			on_click = w.on_click,
-			ui.text { w.label, text_size = "$font.size.sm", weight = "$font.weight.medium" },
+			Text { w.label, style = "caption_strong", tone = "inherit" },
 		})
 	end
 	return ui.column {
@@ -192,9 +249,9 @@ local function notice(icon: Icon.Name, title: () -> string, body: () -> string, 
 		justify = "center",
 		px = "$space.6",
 		gap = "$space.2",
-		ui.div { color = "$text.tertiary", mb = "$space.1", Icon { name = icon, size = 24 } },
-		ui.text { title, literal = true, text_size = "$font.size.lg", weight = "$font.weight.medium", color = "$text.primary", align = "center", wrap = true, max_w = 420 },
-		ui.text { body, literal = true, text_size = "$font.size.md", color = "$text.secondary", align = "center", wrap = true, max_w = 420 },
+		ui.div { color = "$text.tertiary", mb = "$space.1", Icon { name = icon, size = "xxl" } },
+		Text { title, style = "heading", literal = true, align = "center", wrap = true, max_w = SAID_MAX },
+		Text { body, style = "body", tone = "secondary", literal = true, align = "center", wrap = true, max_w = SAID_MAX },
 		if ways and #ways > 0 then ui.row(buttons) else nil,
 	}
 end
@@ -204,7 +261,7 @@ local function loading(): Node
 	local bars: ContainerProps = { w_full = true, gap = "$space.2", p = "$space.4", opacity = 0 }
 	for i, w in WIDTHS do
 		table.insert(bars, ui.div {
-			h = 12,
+			h = LOADING_LINE,
 			w = if w > 0 then `{math.floor(w * 100)}%` else 0,
 			ml = if i % 3 == 0 then "$space.5" else 0,
 			rounded = "$radius.sm",
@@ -212,7 +269,7 @@ local function loading(): Node
 		})
 	end
 	bars.on_mount = function(el)
-		anime.animate(el, Motion.params({ opacity = { to = 1, duration = 240, delay = QUIET } }))
+		anime.animate(el, Motion.params({ opacity = Motion.timed({ to = 1, delay = QUIET }, "slow") }))
 	end
 	return ui.column(bars)
 end
@@ -718,9 +775,9 @@ local function component(props: Props): Node
 					py = 0,
 					shrink = 0,
 					rounded = "$radius.sm",
-					bg = "#00000000",
+					bg = "transparent",
 					color = "$text.tertiary",
-					hover = { bg = "$hover", color = "$text.secondary" },
+					hover = control.wash("$text.secondary"),
 					active = { bg = "$pressed", color = "$text.secondary" },
 					on_click = function()
 						if props.on_crumb then
@@ -775,8 +832,8 @@ local function component(props: Props): Node
 	local function unsaved(): Node
 		return ui.show(dirty, ui.div {
 			label = locale.t("ds.file_viewer.unsaved"),
-			w = 6,
-			h = 6,
+			w = control.DOT.md,
+			h = control.DOT.md,
 			shrink = 0,
 			rounded = "$radius.full",
 			bg = "$accent",
@@ -784,11 +841,22 @@ local function component(props: Props): Node
 	end
 	local function status_mark(st: string): Node
 		if st == "ignored" then
-			return ui.text { locale.t("ds.file_viewer.status.ignored"), shrink = 0, text_size = "$font.size.xs", color = "$text.tertiary" }
+			return Text { locale.t("ds.file_viewer.status.ignored"), style = "footnote", tone = "tertiary", shrink = 0 }
 		end
 		return badge.FileStatus { status = st :: any }
 	end
 
+	-- What it is. `line`: its icon, the folders it is in, its name, the dot
+	-- if it is unsaved, its status: one line, the folders giving way first.
+	-- `stack`: the name over its place and status. `path`: its status letter
+	-- and the whole path in the code's face, as a git page's file card.
+	-- One header while a file is open, each part reading the file as it
+	-- stands: another file opened keeps it (the crumbs it shares with the
+	-- last stay put), a status a mark of its own kind.
+	-- The header's shape as it stands.
+	local function head_now(): Head
+		return (control.value(props.head) :: Head?) or "line"
+	end
 	local function title(): Node
 		local function path(): string
 			local d = doc()
@@ -804,10 +872,9 @@ local function component(props: Props): Node
 		local function nested(): boolean
 			return props.root ~= nil or string.find(path(), "/", 1, true) ~= nil
 		end
-		local head: Head = props.head or "line"
-		return ui.presence(function(): string?
-			return if doc() then "file" else nil
-		end, function(): Node
+		return ui.presence(function(): Head?
+			return if doc() then head_now() else nil
+		end, function(head: Head): Node
 			if head == "path" then
 				return ui.row {
 					w_full = true,
@@ -851,9 +918,8 @@ local function component(props: Props): Node
 							items = "center",
 							FadeText {
 								name,
+								style = "body_strong",
 								min_w = 0,
-								text_size = "$font.size.md",
-								weight = "$font.weight.medium",
 								color = "$text.primary",
 							},
 							unsaved(),
@@ -870,12 +936,12 @@ local function component(props: Props): Node
 								ui.show(nested, folders(path, "$font.size.xs", false, 8)),
 								ui.show(function(): boolean
 									return status() ~= nil and nested()
-								end, ui.text { "·", shrink = 0, text_size = "$font.size.xs", color = "$text.disabled" }),
+								end, Text { "·", style = "footnote", shrink = 0, color = "$text.disabled" }),
 								ui.presence(status, function(st: string): Node
-									return ui.text {
+									return Text {
 										if SAID[st] then locale.t(SAID[st]) else st,
+										style = "footnote",
 										shrink = 0,
-										text_size = "$font.size.xs",
 										color = if st == "ignored" then "$text.tertiary" else `$zeron.git.{st}`,
 									}
 								end),
@@ -906,16 +972,14 @@ local function component(props: Props): Node
 						return { 0, if over() then 24 else 0 }
 					end,
 					ui.show(nested, folders(path, "$font.size.md", true, 8)),
-					ui.text {
+					Text {
 						name,
+						style = "body_strong",
 						ref = words,
 						shrink = 0,
 						ml = function(): any
 							return if nested() then "$zeron.space.hair" else 0
 						end,
-						text_size = "$font.size.md",
-						weight = "$font.weight.medium",
-						color = "$text.primary",
 					},
 				},
 				unsaved(),
@@ -1008,9 +1072,9 @@ local function component(props: Props): Node
 				label = locale.t("ds.file_viewer.fit_or_actual"),
 				tooltip = locale.s("ds.file_viewer.fit_or_actual_tip", { fit = ui.shortcut_text("cmd+0"), actual = ui.shortcut_text("cmd+1") }),
 				size = "lg",
-				w = 52,
+				w = ZOOM_W,
 				on_click = zoom("toggle"),
-				ui.text { zoom_label, text_size = "$font.size.sm", tabular = true },
+				Text { zoom_label, style = "caption", tone = "inherit", tabular = true },
 			},
 			ui.show(function(): boolean
 				return room() >= ROOM_SWITCH
@@ -1060,12 +1124,12 @@ local function component(props: Props): Node
 		menu_rows[i] = ui.show(r.when, ui.menu_item(Menu.lights(Menu.look({
 			label = locale.t(r.label, r.args),
 			on_click = r.on_click,
-			if r.icon then Menu.glyph(r.icon) else Menu.glyph("check", "#00000000"),
+			if r.icon then Menu.glyph(r.icon) else Menu.glyph("check", "transparent"),
 			FadeText { function(): string
 				return locale.s(r.label, r.args)
-			end, grow = 1, text_size = "$font.size.md", color = "$text.primary" },
+			end, style = "body", grow = 1, color = "$text.primary" },
 			if r.checked
-				then ui.show(r.checked, ui.div { color = "$text.secondary", shrink = 0, Icon { name = "check", size = 14 } })
+				then ui.show(r.checked, ui.div { color = "$text.secondary", shrink = 0, Icon { name = "check", size = "sm" } })
 				else nil,
 			if r.keys then Kbd { keys = r.keys, look = "plain", size = "md", tone = "quiet" } else nil,
 		}), i, menu_lit, menu_els)))
@@ -1179,8 +1243,8 @@ local function component(props: Props): Node
 					run()
 				end
 			end,
-			Menu.glyph("check", "#00000000"),
-			FadeText { label, grow = 1, text_size = "$font.size.md", color = "$text.primary" },
+			Menu.glyph("check", "transparent"),
+			FadeText { label, style = "body", grow = 1, color = "$text.primary" },
 		}), base_rows + i, menu_lit, menu_els))
 	end, {
 		w_full = true,
@@ -1191,7 +1255,7 @@ local function component(props: Props): Node
 		ui.show(has_extras, Menu.Rule()),
 		ui.show(has_extras, Menu.Group { extras_list }),
 	}
-	local more = IconButton {
+	local more = IconButton(Menu.trigger {
 		label = locale.t("common.more"),
 		tooltip = locale.s("common.more"),
 		icon = "more-horizontal",
@@ -1204,32 +1268,31 @@ local function component(props: Props): Node
 		on_click = function()
 			menu_open:toggle()
 		end,
-	}
+	})
 
 	local function lead(): number
 		local l = props.lead
 		return if type(l) == "function" then l() else (l or 0)
 	end
-	local header = ui.row {
-		id = "file-viewer-head",
-		ref = bar,
-		w_full = true,
-		h = head_height(props.head),
-		shrink = 0,
-		pl = function(): any
-			return ui.raw(math.max((ui.theme.get("space.3") :: number?) or 12, lead()), "past the room kept for the pane's control")
+	local header = toolbar.Toolbar {
+		look = "bar",
+		roving = false,
+		control = "lg",
+		h = function(): number
+			return head_height(head_now())
 		end,
-		pr = ui.raw((head_height(props.head) - 28) / 2, "a 28 control as far from the end as from the band's top and foot"),
-		gap = "$space.2",
-		items = "center",
-		border_sides = { 0, 0, 1, 0 },
-		border_color = "$border.subtle",
+		inset_start = function(): any
+			return ui.raw(math.max((ui.theme.get("space.3") :: number), lead()), "past the room kept for the pane's control")
+		end,
+		inset_end = function(): any
+			local held = ui.theme.get("zeron.icon_button.lg") :: number
+			return ui.raw((head_height(head_now()) - held) / 2, "a control as far from the end as from the band's top and foot")
+		end,
+		box = { id = "file-viewer-head", ref = bar },
 		title(),
-		ui.row {
-			hook = if props.hooks then props.hooks.actions else nil,
-			shrink = 0,
-			gap = "$zeron.space.hair",
-			items = "center",
+		toolbar.Group {
+			label = locale.t("ds.file_viewer.actions"),
+			box = { hook = if props.hooks then props.hooks.actions else nil },
 			ui.show(function(): boolean
 				return dirty:get() and not readonly
 			end, ui.div {
@@ -1253,7 +1316,7 @@ local function component(props: Props): Node
 			end, ui.row {
 				gap = "$zeron.space.hair",
 				items = "center",
-				ui.div { w = 1, h = 16, mx = "$space.1", bg = "$border" },
+				toolbar.Divider(),
 				action(
 					"ds.file_viewer.copy_path",
 					function(): Icon.Name
@@ -1269,7 +1332,7 @@ local function component(props: Props): Node
 				open = menu_open,
 				anchor = more,
 				placement = { side = "bottom", align = "end", offset = 4 },
-				w = 264,
+				w = MORE_MENU,
 				table.unpack(menu_rows_and_more),
 			})),
 		},
@@ -1395,7 +1458,7 @@ local function component(props: Props): Node
 				items = "center",
 				justify = "center",
 				gap = "$space.3",
-				ui.text { locale.t("ds.file_viewer.choose"), text_size = "$font.size.md", color = "$text.tertiary" },
+				Text { locale.t("ds.file_viewer.choose"), style = "body", tone = "tertiary" },
 			}
 		end
 		local doc_: Doc = d
@@ -1521,8 +1584,8 @@ local function component(props: Props): Node
 			end, {
 				w_full = true,
 				h_full = true,
-				enter = Motion.transition({ opacity = { 0, 1 }, duration = 140 }),
-				exit = Motion.transition({ opacity = 0, duration = 80 }),
+				enter = Motion.transition(Motion.timed({ opacity = { 0, 1 } }, "fast")),
+				exit = Motion.transition(Motion.timed({ opacity = 0 }, "instant")),
 				mode = "wait",
 			})
 		end
@@ -1531,8 +1594,8 @@ local function component(props: Props): Node
 		w_full = true,
 		grow = 1,
 		h = 0,
-		enter = Motion.transition({ opacity = { 0, 1 }, duration = 120 }),
-		exit = Motion.transition({ opacity = 0, duration = 60 }),
+		enter = Motion.transition(Motion.timed({ opacity = { 0, 1 } }, "fast")),
+		exit = Motion.transition(Motion.timed({ opacity = 0 }, "instant")),
 		mode = "wait",
 	})
 
@@ -1545,7 +1608,7 @@ local function component(props: Props): Node
 		items = "center",
 		border_sides = { 1, 0, 0, 0 },
 		border_color = "$border.subtle",
-		ui.text {
+		Text {
 			function(): string
 				local d = doc()
 				local k = kind()
@@ -1572,15 +1635,15 @@ local function component(props: Props): Node
 				end
 				return table.concat(parts, "  ·  ")
 			end,
+			style = "footnote",
+			tone = "tertiary",
 			literal = true,
 			grow = 1,
-			text_size = "$font.size.xs",
-			color = "$text.tertiary",
 			tabular = true,
 		},
 		ui.show(function(): boolean
 			return kind() == "image" and room() >= ROOM_SWITCH
-		end, ui.text { locale.t("ds.file_viewer.toggle_fit"), text_size = "$font.size.xs", color = "$text.tertiary" }),
+		end, Text { locale.t("ds.file_viewer.toggle_fit"), style = "footnote", tone = "tertiary" }),
 	}
 
 	local box: { [any]: any } = {}

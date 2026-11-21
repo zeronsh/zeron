@@ -4,18 +4,20 @@ local Menu = require("@self/menu")
 local Kbd = require("@self/kbd")
 local Tile = require("@self/tile")
 local locale = require("@self/locale")
+local Text = require("@self/text")
+local Tabs = require("@self/tabs")
 
 local M = {}
 
 local ROWS, PLACE = 8, 34
 local function row_h(): number
-	return (ui.theme.get("zeron.menu.row") :: number?) or 28
+	return (ui.theme.get("zeron.menu.row") :: number)
 end
 
 function M.width(): number
-	local own = (ui.theme.get("zeron.menu.launcher.width") :: number?) or 440
-	local least = (ui.theme.get("zeron.menu.launcher.min_width") :: number?) or 320
-	local margin = (ui.theme.get("space.4") :: number?) or 16
+	local own = (ui.theme.get("zeron.menu.launcher.width") :: number)
+	local least = (ui.theme.get("zeron.menu.launcher.min_width") :: number)
+	local margin = (ui.theme.get("space.4") :: number)
 	local window = (ui :: any).window
 	local state = if type(window) == "table" or type(window) == "userdata" then window.size else nil
 	local ok, v = pcall(function(): any
@@ -155,7 +157,7 @@ local function tile(item: any): Node
 	if item.file or item.dir or item.file_icon then
 		lead = FileIcon { name = item.file_icon or item.label, dir = item.dir, size = 14 }
 	else
-		lead = Icon { name = item.icon or "paperclip", size = 14 }
+		lead = Icon { name = item.icon or "paperclip", size = "sm" }
 	end
 	return ui.div {
 		w = "$zeron.menu.glyph.box",
@@ -195,7 +197,7 @@ function M.Panel(props: Props): Node
 			w = "$zeron.menu.glyph.box",
 			shrink = 0,
 			justify = "center",
-			ui.text { trigger, text_size = "$font.size.md", line_height = "$font.line.md", color = "$text.tertiary" },
+			Text { trigger, style = "body", tone = "tertiary" },
 		},
 		ui.row {
 			grow = 1,
@@ -208,31 +210,27 @@ function M.Panel(props: Props): Node
 				items = "center",
 				ui.show(function(): boolean
 					return query() ~= ""
-				end, ui.text {
+				end, Text {
 					query,
+					style = "body",
 					min_w = 0,
 					truncate = true,
-					text_size = "$font.size.md",
-					line_height = "$font.line.md",
-					color = "$text.primary",
-				}, ui.text {
+				}, Text {
 					locale.t("ds.mention_launcher.placeholder"),
+					style = "body",
+					tone = "tertiary",
 					min_w = 0,
 					truncate = true,
-					text_size = "$font.size.md",
-					line_height = "$font.line.md",
-					color = "$text.tertiary",
 				}),
 			},
-			ui.text {
+			Text {
 				function(): string
 					return count_text(props.counts()[props.scope:get()] or 0)
 				end,
+				style = "footnote",
+				tone = "tertiary",
 				shrink = 0,
 				tabular = true,
-				text_size = "$font.size.xs",
-				line_height = "$font.line.xs",
-				color = "$text.tertiary",
 			},
 		},
 	})
@@ -240,62 +238,35 @@ function M.Panel(props: Props): Node
 	for _, s in props.sections do
 		table.insert(scope_list, s)
 	end
-	local scopes: { [any]: any } = {
-		w_full = true,
-		gap = "$zeron.space.hair",
-		items = "center",
-		role = "tablist",
-	}
+	local scope_options: { Tabs.Option } = {}
 	for _, s in scope_list do
-		local function chosen(): boolean
-			return props.scope:get() == s.id
-		end
-		table.insert(
-			scopes,
-			ui.button {
-				role = "tab",
-				selected = chosen,
-				label = s.label,
-				h = "$zeron.menu.launcher.tab",
-				px = "$space.2",
-				gap = "$zeron.space.tight",
-				items = "center",
-				rounded = Menu.row_radius(),
-				bg = function(): string
-					return if chosen() then "$zeron.menu.selected" else "#00000000"
-				end,
-				hover = { bg = "$hover" },
-				focus = { outline = 0, border = 0 },
-				focusable = false,
-				on_click = function()
-					props.scope:set(s.id)
-					props.active:set(1)
-				end,
-				ui.row {
-					gap = "$zeron.space.tight",
-					items = "center",
-					ui.text {
-						s.label,
-						text_size = "$font.size.sm",
-						line_height = "$font.line.sm",
-						weight = "$font.weight.medium",
-						color = function(): string
-							return if chosen() then "$text.primary" else "$text.secondary"
-						end,
-					},
-					ui.text {
-						function(): string
-							return tostring(props.counts()[s.id] or 0)
-						end,
-						tabular = true,
-						text_size = "$font.size.xs",
-						line_height = "$font.line.xs",
-						color = "$text.tertiary",
-					},
-				},
-			}
-		)
+		table.insert(scope_options, {
+			value = s.id,
+			label = s.label,
+			count = function(): number
+				return props.counts()[s.id] or 0
+			end,
+		})
 	end
+	-- (Not focusable: the keys stay in the composer, Tab going through them.)
+	local scopes = Tabs {
+		look = "pill",
+		size = "xs",
+		rounded = "$radius.lg",
+		px = "$space.2",
+		glide = false,
+		focusable = false,
+		reselect = true,
+		quiet_count = true,
+		label = locale.t("ds.mention_launcher.scopes"),
+		value = props.scope,
+		options = scope_options,
+		on_change = function()
+			props.active:set(1)
+		end,
+		box = { w_full = true },
+	}
+	-- The rows, and in All a heading over each section's.
 	local labels: { [string]: any } = {}
 	for _, s in props.sections do
 		labels[s.id] = s.label
@@ -309,8 +280,8 @@ function M.Panel(props: Props): Node
 		end
 		local line = ui.ref()
 		local function key_room(): number
-			local key = (ui.theme.get("zeron.menu.launcher.key") :: number?) or 18
-			local gap = (ui.theme.get("zeron.space.tight") :: number?) or 6
+			local key = (ui.theme.get("zeron.menu.launcher.key") :: number)
+			local gap = (ui.theme.get("zeron.space.tight") :: number)
 			return key + gap
 		end
 		local function full(): number?
@@ -319,14 +290,14 @@ function M.Panel(props: Props): Node
 		end
 		local meta: { [any]: any } = { shrink = 100, min_w = 0, gap = "$space.2", items = "baseline", justify = "end" }
 		if item.detail then
-			table.insert(meta, ui.text {
+			table.insert(meta, Text {
 				place(item.detail),
+				style = "caption",
+				tone = "tertiary",
 				literal = true,
 				shrink = 1,
 				min_w = 0,
 				truncate = true,
-				text_size = "$font.size.sm",
-				color = "$text.tertiary",
 			})
 		end
 		if item.side then
@@ -334,7 +305,7 @@ function M.Panel(props: Props): Node
 				w = "$zeron.menu.launcher.time",
 				shrink = 0,
 				justify = "end",
-				ui.text { item.side, literal = true, tabular = true, text_size = "$font.size.sm", color = "$text.tertiary" },
+				Text { item.side, style = "caption", tone = "tertiary", literal = true, tabular = true },
 			})
 		end
 		return ui.button {
@@ -349,7 +320,7 @@ function M.Panel(props: Props): Node
 			items = "center",
 			rounded = Menu.row_radius(),
 			bg = function(): string
-				return if lit() then "$hover" else "#00000000"
+				return if lit() then "$hover" else "transparent"
 			end,
 			hover = {},
 			active = { bg = "$pressed" },
@@ -380,7 +351,7 @@ function M.Panel(props: Props): Node
 							return if lit() and full() then key_room() else 0
 						end,
 						fade_x = function(): { number }
-							return { 0, if lit() and full() then ((ui.theme.get("space.4") :: number?) or 16) else 0 }
+							return { 0, if lit() and full() then ((ui.theme.get("space.4") :: number)) else 0 }
 						end,
 						ui.row {
 							w = full,
@@ -426,7 +397,7 @@ function M.Panel(props: Props): Node
 			items = "center",
 			shrink = 0,
 			keys,
-			ui.text { what, text_size = "$font.size.xs", line_height = "$font.line.xs", color = "$text.tertiary" },
+			Text { what, style = "footnote", tone = "tertiary" },
 		}
 	end
 	local foot = band(ui.row {
@@ -446,7 +417,7 @@ function M.Panel(props: Props): Node
 			w_full = true,
 			px = "$space.2",
 			items = "center",
-			ui.text { words, text_size = "$font.size.sm", color = "$text.tertiary" },
+			Text { words, style = "caption", tone = "tertiary" },
 		}
 	end
 	return ui.column {
@@ -455,7 +426,7 @@ function M.Panel(props: Props): Node
 		w_full = true,
 		gap = 0,
 		head,
-		band(ui.row(scopes)),
+		band(scopes),
 		Menu.Rule(),
 		Menu.List {
 			id = "mention-list",

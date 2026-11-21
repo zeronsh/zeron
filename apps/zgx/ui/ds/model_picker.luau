@@ -13,6 +13,14 @@ local Tooltip = require("@self/tooltip")
 local PrivateText = require("@self/private_text")
 local context_usage = require("@self/context_usage")
 local locale = require("@self/locale")
+local Text = require("@self/text")
+local motion = require("@self/motion")
+local Tabs = require("@self/tabs")
+
+-- How wide a chosen option's name and an account's run, and the agents' tab bar.
+local OPTION_MAX = 120
+local ACCOUNT_MAX = 128
+local TAB_BAR = 36
 
 export type Harness = { id: string, label: string, mark: Mark.Name, icon: string?, auto: boolean? }
 export type Choice = { id: string, label: string }
@@ -64,8 +72,8 @@ export type Props = {
 }
 
 local LEAD = "lead"
-local CHOICES_W = 232
-
+-- A model's options, in order: the lead first (Zeron's `card_order`),
+-- then the rest as the agent lists them.
 local function ordered(m: Model): { Option }
 	local out: { Option } = {}
 	for _, o in m.options or {} do
@@ -244,62 +252,35 @@ return ui.component(function(props: Props): Node
 	end)
 
 	local corner = control.nest("$radius.lg", 1, "$space.1")
-	local function tab_of(id: string, label: Label, glyph: Node): Node
-		local shown = function(): boolean
-			return viewed() == id
+	local tab_options = function(): { Tabs.Option }
+		local out: { Tabs.Option } = {
+			{
+				value = STARRED,
+				label = locale.t("ds.model_picker.starred"),
+				icon_only = true,
+				lead = function(): Node
+					return Icon {
+						name = function(): Icon.Name
+							return if viewed() == STARRED then "star-bold" else "star"
+						end,
+						size = "md",
+					}
+				end,
+			},
+		}
+		-- An agent's tab each, following the agents as they come and go.
+		for _, h in harness_list() do
+			table.insert(out, {
+				value = h.id,
+				label = h.label,
+				icon_only = true,
+				lead = function(): Node
+					return AgentMark { label = h.label, seed = h.id, mark = if h.icon then nil else h.mark, icon = h.icon, size = 16, bare = true }
+				end,
+			})
 		end
-		return ui.button {
-			label = label,
-			role = "tab",
-			shrink = 0,
-			w = 32,
-			h = 32,
-			relative = true,
-			items = "center",
-			justify = "center",
-			rounded = "$zeron.icon_button.radius",
-			bg = "#00000000",
-			color = function()
-				return if shown() then "$text.primary" else "$text.tertiary"
-			end,
-			hover = { bg = "$hover", color = "$text.primary" },
-			active = { bg = "$pressed" },
-			on_click = function()
-				tab:set(id)
-			end,
-			glyph,
-			ui.show(
-				shown,
-				ui.div {
-					absolute = true,
-					left = 8,
-					right = 8,
-					top = if bottom_up then -4 else nil,
-					bottom = if bottom_up then nil else -4,
-					h = 2,
-					rounded = "$radius.full",
-					bg = "$accent",
-				}
-			),
-		}
+		return out
 	end
-	local starred_tab = tab_of(
-		STARRED,
-		locale.t("ds.model_picker.starred"),
-		Icon {
-			name = function(): Icon.Name
-				return if viewed() == STARRED then "star-bold" else "star"
-			end,
-			size = 16,
-		}
-	)
-	local agent_tabs = ui.each(ui.computed(harness_list), function(h: Harness): Node
-		return tab_of(h.id, h.label, AgentMark { label = h.label, seed = h.id, mark = if h.icon then nil else h.mark, icon = h.icon, size = 16, bare = true })
-	end, {
-		key = function(h: Harness): string
-			return h.id
-		end,
-	})
 
 	local function star(item: Dropdown.Item, lit: () -> boolean): Node
 		local button: icon_button.Props = {
@@ -350,7 +331,7 @@ return ui.component(function(props: Props): Node
 				h = g,
 				Icon { name = "fast-tier", size = g },
 				ui.div {
-					opacity = ui.tween(on, { duration = 160 }),
+					opacity = ui.tween(on, motion.step("base")),
 					Icon { name = "fast-tier-bold", size = g },
 				},
 			},
@@ -374,7 +355,10 @@ return ui.component(function(props: Props): Node
 			items = items,
 			label = opt.label,
 			search = false,
-			width = CHOICES_W,
+			-- (A menu's width, the token's: a theme number, read as it's built.)
+			width = ui.theme.get("zeron.menu.width") :: number?,
+			-- Close beside the panel, as a submenu sits: 2 from its edge (the
+			-- row it opens from sits 5 inside it, its inset and border).
 			placement = { side = "right", align = "start", offset = 7 },
 			on_choose = function(c: string)
 				if before then
@@ -384,19 +368,21 @@ return ui.component(function(props: Props): Node
 			end,
 			trigger = function(menu: Dropdown.Menu): Node
 				local row: ContainerProps = {
+					ref = menu.ref,
 					label = opt.label,
 					bg = function()
-						return if menu.open:get() then "$hover" else "#00000000"
+						return if menu.open:get() then "$hover" else "transparent"
 					end,
 					on_click = menu.toggle,
-					ui.text { opt.label, text_size = "$font.size.md", color = "$text.primary", grow = 1 },
+					Text { opt.label, style = "body", grow = 1 },
+					-- The choice, quiet, held to a width (fading past it).
 					FadeText {
 						function(): string
 							return chosen(opt).label
 						end,
-						text_size = "$font.size.md",
+						style = "body",
 						color = "$text.tertiary",
-						max_w = 120,
+						max_w = OPTION_MAX,
 					},
 					Menu.chevron(),
 				}
@@ -478,7 +464,7 @@ return ui.component(function(props: Props): Node
 			end,
 			label = account_label,
 			search = false,
-			width = 300,
+			width = ui.theme.get("zeron.menu.panel_width") :: number?,
 			placement = { side = "right", align = "start", offset = 7 },
 			on_open = sync,
 			actions = {
@@ -523,16 +509,18 @@ return ui.component(function(props: Props): Node
 			end,
 			trigger = function(menu: Dropdown.Menu): Node
 				local row: ContainerProps = {
+					ref = menu.ref,
 					id = "model-picker-account",
 					label = account_label,
 					bg = function()
-						return if menu.open:get() then "$hover" else "#00000000"
+						return if menu.open:get() then "$hover" else "transparent"
 					end,
 					on_click = menu.toggle,
-					ui.text { account_label, text_size = "$font.size.md", color = "$text.primary", grow = 1, min_w = 0, truncate = true },
+					FadeText { account_label, style = "body", grow = 1, min_w = 0 },
+					-- (None in use: none signed in to the model's provider.)
 					ui.show(function(): boolean
 						return in_use() == nil
-					end, ui.text { locale.t("ds.model_picker.no_account"), shrink = 0, text_size = "$font.size.md", color = "$text.tertiary" }),
+					end, Text { locale.t("ds.model_picker.no_account"), style = "body", tone = "tertiary", shrink = 0 }),
 					PrivateText {
 						function(): string
 							local a = in_use()
@@ -540,25 +528,26 @@ return ui.component(function(props: Props): Node
 						end,
 						reveal = false,
 						truncate = true,
-						text_size = "$font.size.md",
-						color = "$text.tertiary",
-						max_w = 128,
+						style = "body",
+						tone = "tertiary",
+						max_w = ACCOUNT_MAX,
 						shrink = 1,
 					},
 					ui.show(function(): boolean
 						local a = in_use()
 						return a ~= nil and a.used ~= nil
-					end, ui.text {
+					end, Text {
 						function(): string
 							return percent(used(in_use()))
 						end,
+						style = "body",
 						tabular = true,
 						shrink = 0,
-						text_size = "$font.size.md",
+						-- (Quiet until it's near a limit, as Zeron's ring's figure.)
 						color = function(): string
 							local f = used(in_use())
 							return if f >= 0.8 then context_usage.usage_ink(f) else "$text.tertiary"
-						end,
+						end
 					}),
 					Menu.chevron(),
 				}
@@ -603,7 +592,7 @@ return ui.component(function(props: Props): Node
 				end
 				on:toggle()
 			end,
-			ui.text { locale.t("ds.model_picker.fast_mode"), text_size = "$font.size.md", color = "$text.primary", grow = 1 },
+			Text { locale.t("ds.model_picker.fast_mode"), style = "body", grow = 1 },
 			Switch {
 				value = on,
 				label = locale.t("ds.model_picker.fast_mode") :: any,
@@ -770,24 +759,34 @@ return ui.component(function(props: Props): Node
 			end
 			return false
 		end,
-		width = 300,
+		width = ui.theme.get("zeron.menu.panel_width") :: number?,
 		open_with = props.open_with,
 		showing = props.showing,
 		head = ui.scroll_x {
 			theme = { zeron = { icon_button = { radius = corner } } },
 			w_full = true,
-			h = 36,
-			mt = if bottom_up then ui.raw(-4, "the tab bar meets the rule") else nil,
-			mb = if bottom_up then nil else ui.raw(-4, "the tab bar meets the rule"),
+			h = TAB_BAR,
+			mt = if bottom_up then control.PULL.tabs_on_rule else nil,
+			mb = if bottom_up then nil else control.PULL.tabs_on_rule,
 			fade_x = { 20, 20 },
 			fade_overflow = true,
 			wheel_across = true,
-			ui.row {
-				h = 36,
-				gap = "$zeron.space.hair",
-				items = if bottom_up then "end" else "start",
-				starred_tab,
-				agent_tabs,
+			Tabs {
+				look = "icon",
+				mark = "bar",
+				-- On the rule between the tabs and the list: under them, or
+				-- over them when the panel reads bottom up.
+				bar_side = if bottom_up then "top" else "bottom",
+				rest_ink = "$text.tertiary",
+				label = locale.t("ds.model_picker.agents"),
+				value = ui.computed(viewed),
+				on_choose = function(id: any)
+					tab:set(id)
+				end,
+				options = tab_options,
+				-- Its tabs to the side away from the list, so the bar (4 past
+				-- them, on the rule by the list) stays inside the strip's clip.
+				box = { h = TAB_BAR, items = if bottom_up then "end" else "start" },
 			},
 		},
 		extra = ui.column {

@@ -5,6 +5,8 @@ local Button = require("@self/button")
 local skeleton = require("@self/skeleton")
 local control = require("@self/control")
 local locale = require("@self/locale")
+local Text = require("@self/text")
+local motion = require("@self/motion")
 
 local M = {}
 
@@ -20,9 +22,9 @@ local function mark(name: string): Node
 		shrink = 0,
 		items = "center",
 		justify = "center",
-		rounded = ui.raw(MARK * 0.25, "a mark tile's radius scales with it"),
+		rounded = control.tile_radius(MARK),
 		bg = "$zeron.secondary.bg",
-		ui.text { string.upper(string.sub(name, 1, 1)), text_size = "$font.size.md", weight = "$font.weight.medium", color = "$text.secondary" },
+		Text { string.upper(string.sub(name, 1, 1)), style = "body_strong", tone = "secondary" },
 	}
 end
 
@@ -33,9 +35,7 @@ local function words(o: Org, picked: (() -> boolean)?): Node
 		gap = "$zeron.space.hair",
 		FadeText {
 			o.name,
-			text_size = "$font.size.md",
-			line_height = "$font.line.md",
-			weight = "$font.weight.medium",
+			style = "body_strong",
 			color = if picked
 				then function()
 					return if picked() then "$text.primary" else "$text.secondary"
@@ -43,7 +43,7 @@ local function words(o: Org, picked: (() -> boolean)?): Node
 				else "$text.primary",
 		},
 		if o.detail
-			then FadeText { o.detail, text_size = "$font.size.sm", line_height = "$font.line.sm", color = "$text.tertiary" }
+			then FadeText { o.detail, style = "caption", color = "$text.tertiary" }
 			else nil,
 	}
 end
@@ -62,7 +62,7 @@ local function shape(props: { [any]: any }, wash: (() -> string)?, kids: { Node 
 			right = WASH_INSET,
 			top = WASH_INSET,
 			bottom = WASH_INSET,
-			rounded = ui.raw(control.nest("$radius.xl", 1, WASH_INSET), "the card's corner, its edge and the wash's inset in"),
+			rounded = control.nested("$radius.xl", 1, WASH_INSET),
 			pointer_events = "none",
 			bg = wash,
 		})
@@ -81,8 +81,8 @@ local function check(on: () -> boolean): Node
 		color = "$accent",
 		opacity = ui.tween(ui.computed(function(): number
 			return if on() then 1 else 0
-		end), { duration = 140 }),
-		Icon { name = "check", size = 16 },
+		end), motion.step("fast")),
+		Icon { name = "check", size = "md" },
 	}
 end
 
@@ -94,7 +94,7 @@ local OrgRow = ui.component(function(props: OrgProps): Node
 		label = props.org.name,
 		focusable = true,
 		cursor = "pointer",
-		focus = { outline = "$zeron.focus.width", outline_color = "$zeron.focus.ring", outline_offset = -2 },
+		focus = control.ring_inset,
 		on_hover = function(inside: boolean)
 			hovered:set(inside)
 		end,
@@ -116,7 +116,7 @@ local OrgRow = ui.component(function(props: OrgProps): Node
 			return false
 		end,
 	}, function(): string
-		return if hovered:get() then "$hover" else "#00000000"
+		return if hovered:get() then "$hover" else "transparent"
 	end, { mark(props.org.name), words(props.org, props.selected), check(props.selected) })
 end)
 

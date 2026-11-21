@@ -73,7 +73,10 @@ function M.add(page: Page)
 	order:set(ids)
 end
 
-local TITLE_H = 38
+-- The list's width (the sidebar's least), and the title bar's strip over
+-- the window (Zeron's: the window's buttons sit in it).
+local TITLE_H = require("@app/screens/chat/dock").TITLE_H
+-- The group the pages that come and go list ahead of.
 local EXTRAS_BEFORE = "Zeron"
 
 M.add {
@@ -210,7 +213,7 @@ function M.View(props: { inset: boolean?, collapsed: State<boolean>? }?): Node
 			overflow = if inset then "hidden" else nil,
 			w = if inset
 				then function(): number
-					return ui.raw(list_open:get() * list_w(), "the list's width, folding")
+					return list_open:get() * list_w()
 				end
 				else nil,
 			mr = if inset

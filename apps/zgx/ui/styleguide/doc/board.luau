@@ -47,8 +47,7 @@ function M.Header(props: BoardProps): Node
 		ds.Text { props.title, style = "display", heading = 1, wrap = true },
 		ds.Text {
 			props.lede,
-			style = "heading",
-			weight = "$font.weight.regular",
+			style = "reading",
 			tone = "secondary",
 			wrap = true,
 			max_w = MEASURE,
@@ -59,8 +58,8 @@ function M.Header(props: BoardProps): Node
 				items = "baseline",
 				pt = "$space.2",
 				ds.Text {
-					"SOURCE",
-					style = "label",
+					"Source",
+					style = "caption_strong",
 					tone = "tertiary",
 					shrink = 0,
 				},
@@ -90,7 +89,7 @@ function M.Heading(title: string, description: string?): Node
 		gap = "$space.1",
 		ds.Text {
 			title,
-			style = "title",
+			style = "headline",
 			heading = 2,
 		},
 		if description then ds.Text { description, tone = "secondary", wrap = true, max_w = MEASURE } else nil,

@@ -15,6 +15,7 @@ local patterns_groups = require("@demos/patterns")
 local styleguide_pages = require("@styleguide/pages")
 -- Its contents: parts and chapters, a find field (styleguide/nav).
 local styleguide_nav = require("@styleguide/nav")
+local icon_sizes = require("@ds/icon_sizes")
 local styleguide_board = require("@styleguide/doc/board")
 -- Each Primitives page's state grids (styleguide/states), over its examples.
 local styleguide_states = require("@styleguide/states") :: { [string]: () -> { any } }
@@ -143,6 +144,8 @@ local BRANCHES: { Dropdown.Item } = {
 -- them. (Geometry, not spacing: Zeron's own numbers.)
 local TOP = 42
 local GAP = (ui.theme.get("zeron.inset.gap") :: number?) or 4
+-- The width of the bar's switches, as the title bar measures it.
+local bar_actions_w = ui.state("styleguide_bar_actions_w", 0)
 local FOOT = 5
 -- The sidebar's width, as Zeron's (screens/shell/fit_policy): its default,
 -- the least its rows read at, the most; dragged at its edge, kept across
@@ -181,8 +184,9 @@ ui.command {
 	id = "styleguide.find",
 	title = "Find a page",
 	menu = "View",
+	-- (The Command palette page keeps ⌘K for itself while it shows.)
 	key = function(): string?
-		return "cmd+k"
+		return if ui.shared("styleguide.palette_shows", false):get() then nil else "cmd+k"
 	end,
 	reserved = true,
 	run = function()
@@ -342,7 +346,7 @@ local GROUPS: { Group } = {
 					return ui.column {
 						gap = "$space.6",
 						block(
-							"TONES",
+							"Tones",
 							row(
 								ds.Button { "Continue" },
 								ds.Button { "Secondary", tone = "secondary" },
@@ -351,7 +355,7 @@ local GROUPS: { Group } = {
 							)
 						),
 						block(
-							"SIZES",
+							"Sizes",
 							row(
 								ds.Button { "Small", size = "sm" },
 								ds.Button { "Medium" },
@@ -359,7 +363,7 @@ local GROUPS: { Group } = {
 							)
 						),
 						block(
-							"SHAPES",
+							"Shapes",
 							row(
 								ds.Button { "Continue", shape = "pill" },
 								ds.Button { "Secondary", tone = "secondary", shape = "pill" },
@@ -368,7 +372,7 @@ local GROUPS: { Group } = {
 							)
 						),
 						block(
-							"WITH AN ICON",
+							"With an icon",
 							row(
 								ds.Button { ds.Icon { name = "plus" }, "New chat" },
 								ds.Button { tone = "secondary", ds.Icon { name = "copy" }, "Copy" },
@@ -378,7 +382,7 @@ local GROUPS: { Group } = {
 							)
 						),
 						block(
-							"ICON ONLY",
+							"Icon only",
 							row(
 								ds.Button { icon = true, label = "New", ds.Icon { name = "plus" } },
 								ds.Button { icon = true, tone = "secondary", label = "Settings", ds.Icon { name = "settings-minimalistic" } },
@@ -387,14 +391,14 @@ local GROUPS: { Group } = {
 								ds.Button { icon = true, tone = "ghost", label = "Delete", ds.Icon { name = "trash-bin-minimalistic" } }
 							),
 							row(
-								ds.Button { icon = true, size = "sm", tone = "secondary", label = "Edit", ds.Icon { name = "pen", size = 14 } },
+								ds.Button { icon = true, size = "sm", tone = "secondary", label = "Edit", ds.Icon { name = "pen", size = icon_sizes.sm } },
 								ds.Button { icon = true, tone = "secondary", label = "Edit", ds.Icon { name = "pen" } },
-								ds.Button { icon = true, size = "lg", tone = "secondary", label = "Edit", ds.Icon { name = "pen", size = 18 } },
+								ds.Button { icon = true, size = "lg", tone = "secondary", label = "Edit", ds.Icon { name = "pen", size = icon_sizes.lg } },
 								ds.Button { icon = true, shape = "pill", tone = "secondary", label = "Close", ds.Icon { name = "close" } },
-								ds.Button { icon = true, shape = "pill", size = "lg", label = "Send", ds.Icon { name = "arrow-right", size = 18 } }
+								ds.Button { icon = true, shape = "pill", size = "lg", label = "Send", ds.Icon { name = "arrow-right", size = icon_sizes.lg } }
 							)
 						),
-						block("STATES", row(ds.Button { "Disabled", disabled = true }, ds.Button { icon = true, disabled = true, label = "Add", ds.Icon { name = "plus" } })),
+						block("States", row(ds.Button { "Disabled", disabled = true }, ds.Button { icon = true, disabled = true, label = "Add", ds.Icon { name = "plus" } })),
 					}
 				end,
 			},
@@ -409,7 +413,7 @@ local GROUPS: { Group } = {
 				about = "A groove and a knob that springs across it; on, the groove fills with the accent.",
 				demo = function()
 					return block(
-						"STATES",
+						"States",
 						row(
 							ds.Switch { value = on, label = "Example" },
 							ds.Text {
@@ -449,7 +453,7 @@ local GROUPS: { Group } = {
 				about = "One of a few options, a flat thumb springing to the chosen one. Tab lands on the chosen segment; the arrows move it.",
 				demo = function()
 					return block(
-						"OPTIONS",
+						"Options",
 						row(
 							ds.Segmented {
 								label = "Density",
@@ -497,7 +501,7 @@ local GROUPS: { Group } = {
 						{ value = "orbit", label = "orbit" },
 					}
 					return block(
-						"PROJECT",
+						"Project",
 						row(
 							ds.Dropdown {
 								value = project,
@@ -529,7 +533,7 @@ local GROUPS: { Group } = {
 					return ui.column {
 						gap = "$space.6",
 						block(
-							"PICKER",
+							"Picker",
 							row(ds.ModelPicker {
 								model = model,
 								effort = effort,
@@ -541,7 +545,7 @@ local GROUPS: { Group } = {
 							})
 						),
 						block(
-							"SLIDER",
+							"Slider",
 							ui.div {
 								w = 280,
 								ds.EffortSlider { value = demo_effort, levels = CLAUDE_EFFORT, title = "REASONING" },
@@ -1171,7 +1175,7 @@ local GROUPS: { Group } = {
 								overflow = "hidden",
 								Browser.Browser { key = key, tab = tab, w_full = true, grow = 1, min_h = 0 },
 							},
-							block("CHIPS, AS THE COMPOSER CARRIES THEM", Cargo.Strip {
+							block("Chips, as the composer carries them", Cargo.Strip {
 								items = items,
 								on_remove = function(id: string)
 									local left = {}
@@ -1237,7 +1241,7 @@ local GROUPS: { Group } = {
 						gap = "$space.6",
 						items = "start",
 						block(
-							"KINDS",
+							"Kinds",
 							row(
 								sample("plain", "Plain"),
 								sample("raised", "Raised"),
@@ -1245,8 +1249,8 @@ local GROUPS: { Group } = {
 								sample("overlay", "Overlay")
 							)
 						),
-						block("INTERACTIVE", row(live("plain", "Plain"), live("raised", "Raised"), live("sunken", "Sunken"))),
-						block("FLAT, AS THE APP'S ROWS", ui.column { gap = "$zeron.space.hair", table.unpack(flat) }),
+						block("Interactive", row(live("plain", "Plain"), live("raised", "Raised"), live("sunken", "Sunken"))),
+						block("Flat, as the app's rows", ui.column { gap = "$zeron.space.hair", table.unpack(flat) }),
 					}
 				end,
 			},
@@ -1306,8 +1310,8 @@ local GROUPS: { Group } = {
 					return ui.column {
 						gap = "$space.6",
 						items = "start",
-						block("OPTIONS, RAISED", row(table.unpack(cards))),
-						block("ROWS, FLAT", ui.column { gap = "$zeron.space.hair", table.unpack(rows) }),
+						block("Options, raised", row(table.unpack(cards))),
+						block("Rows, flat", ui.column { gap = "$zeron.space.hair", table.unpack(rows) }),
 					}
 				end,
 			},
@@ -1335,7 +1339,7 @@ local GROUPS: { Group } = {
 						local id = ui.persist("card_seed_demo", "user_mara")
 						local STORED = 20
 						return block(
-							"FROM A SEED",
+							"From a seed",
 							ui.row {
 								gap = "$space.6",
 								items = "start",
@@ -1354,9 +1358,7 @@ local GROUPS: { Group } = {
 										wrap = true,
 									},
 								},
-								ui.presence(id, function(seed: string): Node
-									return ds.MemberCard { number = 1378, name = "Mara", since = "Oct 30, 2026", seed = seed, scenes = STORED }
-								end, { enter = { opacity = { 0, 1 }, duration = 160 }, exit = { opacity = 0, duration = 80 }, mode = "wait" }),
+								ds.MemberCard { number = 1378, name = "Mara", since = "Oct 30, 2026", seed = id, scenes = STORED },
 							}
 						)
 					end
@@ -1664,7 +1666,7 @@ local GROUPS: { Group } = {
 				about = "The agents Zeron runs, each on its tile.",
 				demo = function()
 					return block(
-						"MARKS",
+						"Marks",
 						row(
 							ds.Mark { name = "claude" },
 							ds.Mark { name = "openai" },
@@ -1695,7 +1697,7 @@ local GROUPS: { Group } = {
 				about = "Where a flow is: a dot per step, the current one drawn out.",
 				demo = function()
 					return block(
-						"STEPS",
+						"Steps",
 						ds.Steps { count = 4, current = picked },
 						row(
 							ds.Button {
@@ -1769,10 +1771,10 @@ local GROUPS: { Group } = {
 					end
 					return ui.column {
 						gap = "$space.6",
-						block("IN A CHAT'S HEADER", ui.column { gap = "$space.3", table.unpack(header) }),
-						block("IN A LIST", ui.column { gap = "$zeron.list.gap", table.unpack(rows) }),
-						block("WITH THEIR NAMES", row(table.unpack(tags))),
-						block("GLYPHS", row(table.unpack(glyphs))),
+						block("In a chat's header", ui.column { gap = "$space.3", table.unpack(header) }),
+						block("In a list", ui.column { gap = "$zeron.list.gap", table.unpack(rows) }),
+						block("With their names", row(table.unpack(tags))),
+						block("Glyphs", row(table.unpack(glyphs))),
 					}
 				end,
 			},
@@ -1965,6 +1967,7 @@ local function top_bar(): Node
 			island = function(): boolean
 				return false
 			end,
+			actions_width = bar_actions_w,
 			actions = ui.row {
 				gap = "$space.2",
 				items = "center",
@@ -1997,7 +2000,9 @@ local function where(): Node
 			return math.max(nav_w:get() + GAP + 12, ds.TitleBar.controls_end())
 		end,
 		-- (Short of the bar's switches: Theme and Window.)
-		right = 280,
+		right = function(): number
+			return ds.TitleBar.actions_right() + bar_actions_w:get() + 12
+		end,
 		items = "center",
 		pointer_events = "none",
 		-- (Body's emphasis, md medium; past the room, it fades, never "…".)
@@ -2068,7 +2073,7 @@ for id, p in PAGES do
 			gap = "$space.7",
 			opacity = 0,
 			on_mount = function(el)
-				anime.animate(el, { opacity = { 0, 1 }, y = { 6, 0 }, duration = motion.ms(220), ease = motion.EASE })
+				anime.animate(el, motion.timed({ opacity = { 0, 1 }, y = { 6, 0 } }, "slow", "enter") :: ElementParams)
 			end,
 			-- A board draws its own header; a page in its room says what it is
 			-- for in a line; any other wears the styleguide's.
@@ -2144,7 +2149,7 @@ return ui.overlay {
 		return if dark:get() then "zeron-dark" else "zeron-light"
 	end,
 	-- The window's glass, or (opaque) its colour: the shell's.
-	bg = motion.tween(frosted, { from = "$zeron.window", to = "$background", duration = 320, ease = "outQuad" }),
+	bg = motion.tween(frosted, motion.timed({ from = "$zeron.window", to = "$background" }, "page", "enter")),
 	-- What the window wears over its theme, as the app's shell does
 	-- (ds.look): the accent, the fonts.
 	ui.overlay {

@@ -1,9 +1,11 @@
 local Icon = require("@self/icon")
+local text_styles = require("@self/text_styles")
 local IconButton = require("@self/icon_button").IconButton
 local Badge = require("@self/badge").Badge
 local control = require("@self/control")
 local SelectionMenu = require("@self/selection_menu")
 local locale = require("@self/locale")
+local Text = require("@self/text")
 
 local M = {}
 
@@ -34,18 +36,16 @@ export type ApprovalProps = { approval: Approval }
 
 local function head(kind: string | () -> string, page: string?, on_close: (() -> ())?, close_hint: (() -> string)?): Node
 	return ui.row {
-		h = 28,
+		h = control.SCALE.sm,
 		items = "center",
 		gap = "$space.2",
-		ui.text {
+		Text {
 			function(): string
 				return string.upper(if type(kind) == "function" then kind() else kind)
 			end,
-			text_size = "$font.size.xs",
-			line_height = "$font.line.xs",
-			weight = "$font.weight.medium",
-			letter_spacing = 0.6,
-			color = "$text.tertiary",
+			style = "label",
+			tone = "tertiary",
+			letter_spacing = text_styles.TRACK.open,
 		},
 		if page then Badge { page, size = "sm", tabular = true } else nil,
 		ui.div { grow = 1 },
@@ -56,7 +56,9 @@ local function head(kind: string | () -> string, page: string?, on_close: (() ->
 				tooltip = if close_hint then close_hint() else locale.s("ds.composer_ask.close"),
 				size = "sm",
 				tone = "quiet",
-				mr = ui.raw(-4, "the ×'s glyph sits on the text's edge, its box past it"),
+				-- Its ink on the right text edge: the box hangs past it by the
+				-- glyph's inset.
+				mr = control.PULL.close_on_edge,
 				on_click = on_close,
 			}
 			else nil,
@@ -72,12 +74,11 @@ local function key(n: number): Node
 		justify = "center",
 		rounded = "$zeron.composer.option.key_radius",
 		bg = "$zeron.secondary.bg",
-		ui.text {
+		Text {
 			tostring(n),
-			text_size = "$font.size.xs",
-			weight = "$font.weight.medium",
+			style = "label",
+			tone = "secondary",
 			tabular = true,
-			color = "$text.secondary",
 		},
 	}
 end
@@ -96,7 +97,9 @@ M.Question = ui.component(function(props: QuestionProps): Node
 		table.insert(
 			rows,
 			ui.row {
-				mx = ui.raw(-8, "the row's wash hangs a step past the text's edge"),
+				-- Its wash and ring hang past the text's edge: the number cap
+				-- sits on the edge the title and the answer share.
+				mx = control.PULL.wash_past_text,
 				pl = "$space.2",
 				pr = "$space.2",
 				py = "$zeron.space.tight",
@@ -108,13 +111,14 @@ M.Question = ui.component(function(props: QuestionProps): Node
 				label = o.label,
 				focusable = true,
 				cursor = "pointer",
-				bg = "#00000000",
+				bg = "transparent",
+				-- Chosen: the accent's ring over the row's edge; never a fill.
 				border = 1,
 				border_over = true,
 				border_color = function()
-					return if on() then "$zeron.composer.option.ring" else "#00000000"
+					return if on() then "$zeron.composer.option.ring" else "transparent"
 				end,
-				hover = { bg = "$hover" },
+				hover = control.wash(),
 				active = { bg = "$pressed" },
 				focus = control.ring,
 				on_click = function()
@@ -136,30 +140,26 @@ M.Question = ui.component(function(props: QuestionProps): Node
 					grow = 1,
 					min_w = 0,
 					gap = 0,
-					ui.text {
+					Text {
 						o.label,
+						style = "body_strong",
 						wrap = true,
-						text_size = "$font.size.md",
-						line_height = "$font.line.md",
-						weight = "$font.weight.medium",
-						color = "$text.primary",
 					},
 					if o.detail
-						then ui.text {
+						then Text {
 							o.detail,
+							style = "caption",
+							tone = "tertiary",
 							wrap = true,
-							text_size = "$font.size.sm",
-							line_height = "$font.line.sm",
-							color = "$text.tertiary",
 						}
 						else nil,
 				},
 				ui.div {
-					w = 14,
+					w = control.ICON.sm,
 					shrink = 0,
 					items = "center",
 					color = "$accent",
-					ui.show(on, Icon { name = "check", size = 14 }),
+					ui.show(on, Icon { name = "check", size = "sm" }),
 				},
 			}
 		)
@@ -181,16 +181,13 @@ M.Question = ui.component(function(props: QuestionProps): Node
 		ui.column {
 			pb = "$space.2",
 			gap = "$zeron.space.hair",
-			ui.text {
+			Text {
 				q.text,
+				style = "heading",
 				wrap = true,
-				text_size = "$font.size.lg",
-				line_height = "$font.line.lg",
-				weight = "$font.weight.medium",
-				color = "$text.primary",
 			},
 			if q.multi
-				then ui.text { locale.t("ds.composer_ask.multi"), text_size = "$font.size.sm", line_height = "$font.line.sm", color = "$text.tertiary" }
+				then Text { locale.t("ds.composer_ask.multi"), style = "caption", tone = "tertiary" }
 				else nil,
 		},
 		ui.column { w_full = true, gap = "$zeron.space.hair", role = if q.multi then "group" else "radiogroup", label = q.text, table.unpack(rows) },
@@ -211,13 +208,10 @@ M.Approval = ui.component(function(props: ApprovalProps): Node
 		ui.column {
 			pb = "$space.2",
 			gap = "$space.2",
-			ui.text {
+			Text {
 				a.title,
+				style = "heading",
 				wrap = true,
-				text_size = "$font.size.lg",
-				line_height = "$font.line.lg",
-				weight = "$font.weight.medium",
-				color = "$text.primary",
 			},
 			if a.command
 				then ui.column {
@@ -243,10 +237,10 @@ M.Approval = ui.component(function(props: ApprovalProps): Node
 				gap = "$space.2",
 				items = "center",
 				if a.cwd
-					then ui.text { a.cwd, literal = true, truncate = true, shrink = 1, min_w = 0, font = "$font.mono", text_size = "$font.size.xs", color = "$text.tertiary" }
+					then Text { a.cwd, style = "mono_small", tone = "tertiary", literal = true, truncate = true, shrink = 1, min_w = 0 }
 					else nil,
 				if a.detail
-					then ui.text { a.detail, wrap = true, grow = 1, min_w = 0, text_size = "$font.size.sm", line_height = "$font.line.sm", color = "$text.secondary" }
+					then Text { a.detail, style = "caption", tone = "secondary", wrap = true, grow = 1, min_w = 0 }
 					else nil,
 			},
 		},

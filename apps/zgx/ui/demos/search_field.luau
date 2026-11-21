@@ -14,9 +14,9 @@ return {
 	about = "A text field with the glass before it: Escape or × clears it. Empty, it can show the keys that reach it; typed into, how many results it found.",
 	demo = function()
 		return kit.page(
-			kit.block("EMPTY, WITH ITS KEYS", SearchField { value = query, placeholder = "Search settings", shortcut = "cmd+f", w = 280 }),
+			kit.block("Empty, with its keys", SearchField { value = query, placeholder = "Search settings", shortcut = "cmd+f", w = 280 }),
 			kit.block(
-				"FILTERING, WITH A COUNT",
+				"Filtering, with a count",
 				SearchField {
 					value = branches,
 					placeholder = "Filter branches",
@@ -34,7 +34,7 @@ return {
 				}
 			),
 			kit.block(
-				"SHAPES AND SIZES",
+				"Shapes and sizes",
 				kit.row(
 					SearchField { value = small, size = "sm", placeholder = "Search files", w = 200 },
 					SearchField { value = pill, shape = "pill", placeholder = "Search pull requests", w = 260 }

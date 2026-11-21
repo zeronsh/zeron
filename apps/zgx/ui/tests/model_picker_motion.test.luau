@@ -8,7 +8,8 @@ local function box(app: any, target: string): (number, number, number, number)
 	return tonumber(x) or -1, tonumber(y) or -1, tonumber(w) or -1, tonumber(h) or -1
 end
 local function height(app: any): number
-	local _, _, _, h = box(app, "role:dialog")
+	-- (The panel; a slow machine can also have a row's tooltip up.)
+	local _, _, _, h = box(app, "role:dialog[1]")
 	return h
 end
 local function alpha(app: any): { panel: number, fold: number }
@@ -19,7 +20,7 @@ local function watch(app: any)
 end
 local function listed(app: any): boolean
 	for line in app:tree():gmatch("[^\n]+") do
-		if line:find(" dialog ", 1, true) and not line:find(" hidden", 1, true) then
+		if line:find(" dialog ", 1, true) and not line:find(' dialog "Tooltip"', 1, true) and not line:find(" hidden", 1, true) then
 			return true
 		end
 	end

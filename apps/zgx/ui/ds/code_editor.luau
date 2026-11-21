@@ -1,11 +1,12 @@
 local Icon = require("@self/icon")
 local Kbd = require("@self/kbd")
-local FadeText = require("@self/fade_text")
 local IconButtonModule = require("@self/icon_button")
 local IconButton = IconButtonModule.IconButton
 local ToggleButton = require("@self/toggle_button")
 local Button = require("@self/button")
 local TextField = require("@self/text_field")
+local Find = require("@self/find_bar")
+local toolbar = require("@self/toolbar")
 local ContextMenu = require("@self/context_menu")
 
 local Folds = require("@self/code_folds")
@@ -15,6 +16,11 @@ local Inline = require("@self/inline_block")
 local locale = require("@self/locale")
 local EditorMenu = require("@self/editor_menu")
 local look = require("@self/look")
+local Text = require("@self/text")
+local control = require("@self/control")
+
+-- A button in the status strip under the code.
+local STRIP_BUTTON = 20
 
 export type Block = { key: string, line: number, [any]: any }
 export type BlockContext = { inset: () -> number, joined: boolean, reveal: { offset: State<number>, frame: () -> any }? }
@@ -54,7 +60,11 @@ local LIMIT = 10000
 local BRACKET_REACH = 64 * 1024
 local REVEAL_HOLD, REVEAL_FADE = 700, 500
 local SETTLE = 90
-local FIND_FOLD, FIND_FIELD, FIND_TALLY = 440, 360, 96
+-- The find bar: the pane's width under which it folds, the widest its fields
+-- get, and the room its count takes in the field at most.
+local FIND_FOLD, FIND_FIELD = 440, 360
+-- How long after typing stops the regions are found again, and how the scan
+-- shares the frames: this long at a time, this many milliseconds apart.
 local RESCAN, SCAN_SECONDS, SCAN_REST = 240, 0.003, 16
 local OVERSCAN, MARGIN = 40, 12
 local TAIL = 4
@@ -64,8 +74,8 @@ local RUN_SECONDS, HISTORY = 1, 2000
 local CHAIN_STEP, CHAIN_SECONDS, CHAIN_REST = 128, 0.002, 16
 
 local function metrics(size: number?): (number, number)
-	local base = (ui.theme.get("zeron.editor.size") :: number?) or 13
-	local line = (ui.theme.get("zeron.editor.line") :: number?) or 20
+	local base = (ui.theme.get("zeron.editor.size") :: number)
+	local line = (ui.theme.get("zeron.editor.line") :: number)
 	if not size or size <= 0 or size == base then
 		return base, line
 	end
@@ -2131,13 +2141,15 @@ return ui.component(function(props: Props): Node
 		if e.cmd and k == "f" then
 			open_find(e.alt)
 			return true
+		-- (Where Ctrl is the command key, ⌃G is Find Next while find is open,
+		-- and Go to Line otherwise.)
+		elseif e.ctrl and k == "g" and not (e.cmd and find_open:peek()) then
+			open_goto()
+			return true
 		elseif e.cmd and k == "g" then
 			if find_open:peek() then
 				step(if e.shift then -1 else 1)
 			end
-			return true
-		elseif e.ctrl and k == "g" then
-			open_goto()
 			return true
 		elseif e.cmd and k == "s" and not e.shift then
 			save()
@@ -2243,7 +2255,7 @@ return ui.component(function(props: Props): Node
 		elseif f == 1 then
 			return "$zeron.editor.current"
 		end
-		return if readonly then "#00000000" else "$zeron.editor.current"
+		return if readonly then "transparent" else "$zeron.editor.current"
 	end
 
 	local function colours(lang: string?): (string, any) -> ({ { any } }, any)
@@ -2339,9 +2351,9 @@ return ui.component(function(props: Props): Node
 			py = 0,
 			border = 0,
 			rounded = 0,
-			bg = "#00000000",
+			bg = "transparent",
 			focus = { border = 0, outline = 0 },
-			caret_color = if readonly then "#00000000" else "$accent",
+			caret_color = if readonly then "transparent" else "$accent",
 			caret_width = 2,
 			current_line = row_color,
 			tab = if readonly then nil else indent:peek(),
@@ -2632,7 +2644,7 @@ return ui.component(function(props: Props): Node
 		if not add then
 			return nil
 		end
-		local box = (ui.theme.get("zeron.icon_button.sm") :: number?) or 22
+		local box = (ui.theme.get("zeron.icon_button.sm") :: number)
 		return ui.show(function(): boolean
 			return pointed() ~= nil
 		end, ui.div {
@@ -2751,22 +2763,6 @@ return ui.component(function(props: Props): Node
 		}
 	end
 
-	local function tally(): string
-		local why = problem:get()
-		if why then
-			return why
-		end
-		if query:get() == "" then
-			return ""
-		end
-		local c = count:get()
-		if c.n == 0 then
-			return locale.s("ds.code_editor.no_results")
-		end
-		local total = if c.more then `{c.n}+` else tostring(c.n)
-		local cur = current:get()
-		return if cur > 0 then locale.s("ds.code_editor.count_of", { cur = tostring(cur), total = total }) else total
-	end
 	local function none(): boolean
 		return count:get().n == 0
 	end
@@ -2785,126 +2781,83 @@ return ui.component(function(props: Props): Node
 			toggle("ds.code_editor.use_pattern", ".*", regex),
 		}
 	end
-	local function under_chevron(): Node
-		return ui.div { w = "$zeron.icon_button.sm", shrink = 0 }
-	end
 	local function bar_row(props_: ContainerProps): ContainerProps
 		props_.w_full = true
 		props_.gap = "$space.1"
 		props_.items = "center"
 		return props_
 	end
-	local find_bar = ui.column {
-		w_full = true,
-		shrink = 0,
-		p = "$space.1",
-		gap = "$space.1",
-		border_sides = { 0, 0, 1, 0 },
-		border_color = "$border.subtle",
-		ui.row(bar_row {
+	local find_bar = Find.FindBar {
+		label = locale.t("ds.code_editor.find"),
+		query = query,
+		input_ref = find_input,
+		tally = function(): string
+			local c = count:get()
+			return Find.tally { query = query:get(), count = c.n, current = current:get(), more = c.more, problem = problem:get() }
+		end,
+		tally_tone = function(): "tertiary" | "danger"
+			return if problem:get() then "danger" else "tertiary"
+		end,
+		none = none,
+		on_step = step,
+		on_close = close_bars,
+		-- The chevron, wherever there is something behind it.
+		lead = ui.show(
+			function(): boolean
+				return not readonly or folded_bar()
+			end,
+			glyph_button(if readonly then "ds.code_editor.show_options" else "ds.code_editor.toggle_replace", function(): Icon.Name
+				return if replacing:get() then "alt-arrow-down" else "alt-arrow-right"
+			end, function()
+				replacing:toggle()
+			end)
+		),
+		tools = ui.show(function(): boolean
+			return not folded_bar()
+		end, toggles()),
+		below = {
+			ui.show(function(): boolean
+				return folded_bar() and (replacing:get() or case:get() or word:get() or regex:get())
+			end, ui.row(bar_row { Find.slot(), toggles() })),
 			ui.show(
-				function(): boolean
-					return not readonly or folded_bar()
+				function()
+					return replacing:get() and not readonly
 				end,
-				glyph_button(if readonly then "ds.code_editor.show_options" else "ds.code_editor.toggle_replace", function(): Icon.Name
-					return if replacing:get() then "alt-arrow-down" else "alt-arrow-right"
-				end, function()
-					replacing:toggle()
-				end),
-				ui.div { w = "$zeron.icon_button.sm", shrink = 0, items = "center", justify = "center", color = "$text.tertiary", Icon { name = "search", size = 14 } }
-			),
-			TextField {
-				input_ref = find_input,
-				value = query,
-				name = locale.t("ds.code_editor.find") :: any,
-				placeholder = function(): string
-					return locale.s("ds.code_editor.find")
-				end,
-				size = "sm",
-				grow = 1,
-				max_w = FIND_FIELD,
-				select_on_focus = true,
-				trailing = ui.row {
-					pr = "$space.1",
-					FadeText {
-						tally,
-						literal = true,
-						max_w = FIND_TALLY,
-						tabular = true,
-						text_size = "$font.size.xs",
-						color = function()
-							return if problem:get() then "$danger" else "$text.tertiary"
+				ui.row(bar_row {
+					Find.slot(),
+					TextField {
+						value = replacement,
+						name = locale.t("ds.code_editor.replace") :: any,
+						placeholder = function(): string
+							return locale.s("ds.code_editor.replace")
+						end,
+						size = "sm",
+						grow = 1,
+						max_w = FIND_FIELD,
+						on_key = function(e: KeyEvent): boolean?
+							if string.lower(e.key) == "enter" then
+								if e.cmd then
+									replace_all()
+								else
+									replace_one()
+								end
+								return true
+							end
+							return nil
 						end,
 					},
-				},
-				on_key = function(e: KeyEvent): boolean?
-					local k = string.lower(e.key)
-					if k == "enter" then
-						step(if e.shift then -1 else 1)
-						return true
-					end
-					return nil
-				end,
-			},
-			ui.show(function(): boolean
-				return not folded_bar()
-			end, toggles()),
-			ui.div { grow = 0.001 },
-			ui.row {
-				shrink = 0,
-				gap = "$zeron.space.hair",
-				items = "center",
-				glyph_button("ds.code_editor.previous_match", "arrow-up", function()
-					step(-1)
-				end, none),
-				glyph_button("ds.code_editor.next_match", "arrow-down", function()
-					step(1)
-				end, none),
-				glyph_button("ds.code_editor.close", "close", close_bars),
-			},
-		}),
-		ui.show(function(): boolean
-			return folded_bar() and (replacing:get() or case:get() or word:get() or regex:get())
-		end, ui.row(bar_row { under_chevron(), toggles() })),
-		ui.show(
-			function()
-				return replacing:get() and not readonly
-			end,
-			ui.row(bar_row {
-				under_chevron(),
-				TextField {
-					value = replacement,
-					name = locale.t("ds.code_editor.replace") :: any,
-					placeholder = function(): string
-						return locale.s("ds.code_editor.replace")
-					end,
-					size = "sm",
-					grow = 1,
-					max_w = FIND_FIELD,
-					on_key = function(e: KeyEvent): boolean?
-						if string.lower(e.key) == "enter" then
-							if e.cmd then
-								replace_all()
-							else
-								replace_one()
-							end
-							return true
-						end
-						return nil
-					end,
-				},
-				Button { locale.t("ds.code_editor.replace"), tone = "secondary", size = "sm", disabled = none, on_click = replace_one },
-				Button { locale.t("ds.code_editor.replace_all"), tone = "secondary", size = "sm", disabled = none, on_click = replace_all },
-			})
-		),
+					Button { locale.t("ds.code_editor.replace"), tone = "secondary", size = "sm", disabled = none, on_click = replace_one },
+					Button { locale.t("ds.code_editor.replace_all"), tone = "secondary", size = "sm", disabled = none, on_click = replace_all },
+				})
+			),
+		},
 	}
 
-	local goto_bar = ui.row(bar_row {
-		shrink = 0,
-		p = "$space.1",
-		border_sides = { 0, 0, 1, 0 },
-		border_color = "$border.subtle",
-		ui.text { locale.t("ds.code_editor.go_to_line_label"), ml = "$space.1", text_size = "$font.size.sm", color = "$text.secondary", shrink = 0, px = "$space.1" },
+	local goto_bar = toolbar.Toolbar {
+		look = "strip",
+		roving = false,
+		label = locale.t("ds.code_editor.go_to_line_label"),
+		Text { locale.t("ds.code_editor.go_to_line_label"), style = "caption", tone = "secondary", ml = "$space.1", shrink = 0, px = "$space.1" },
 		TextField {
 			input_ref = goto_input,
 			value = goto_text,
@@ -2925,21 +2878,21 @@ return ui.component(function(props: Props): Node
 				return nil
 			end,
 		},
-	})
+	}
 
 	local function status_item(text: () -> string, run: (() -> ())?, label: Label?): Node
-		local t = ui.text { text, literal = true, text_size = "$font.size.xs", tabular = true }
+		local t = Text { text, style = "footnote", tone = "inherit", literal = true, tabular = true }
 		if not run then
 			return ui.row { px = "$space.1", items = "center", color = "$text.tertiary", t }
 		end
 		return ui.button {
 			label = label,
-			h = 20,
+			h = STRIP_BUTTON,
 			px = "$space.1",
 			py = 0,
 			rounded = "$radius.sm",
-			bg = "#00000000",
-			hover = { bg = "$hover", color = "$text.secondary" },
+			bg = "transparent",
+			hover = control.wash("$text.secondary"),
 			active = { bg = "$pressed", color = "$text.secondary" },
 			color = "$text.tertiary",
 			focus = { border = 0 },
@@ -2967,8 +2920,8 @@ return ui.component(function(props: Props): Node
 			gap = "$space.1",
 			items = "center",
 			px = "$space.1",
-			ui.div { w = 6, h = 6, rounded = "$radius.full", bg = "$text.tertiary" },
-			ui.text { locale.t("ds.code_editor.edited"), text_size = "$font.size.xs", color = "$text.tertiary" },
+			ui.div { w = control.DOT.md, h = control.DOT.md, rounded = "$radius.full", bg = "$text.tertiary" },
+			Text { locale.t("ds.code_editor.edited"), style = "footnote", tone = "tertiary" },
 		}),
 		status_item(function()
 			local u = indent:get()

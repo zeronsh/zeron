@@ -15,7 +15,7 @@ function M.block(title: string, ...: Child): Node
 		gap = "$space.3",
 		ds.Text {
 			title,
-			style = "label",
+			style = "caption_strong",
 			tone = "tertiary",
 		},
 		ui.column {

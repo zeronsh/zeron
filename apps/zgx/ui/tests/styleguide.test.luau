@@ -175,11 +175,9 @@ end)
 
 -- The Screens chapter shows the app: each page renders the app's own screen
 -- module on a fake app (marked `real-screen` by demos/example_kit.real and
--- styleguide/fixtures/setup). Drawn for now: the intro, a scene the host and
--- the engine drive, shown as stills round its real pill; and the git
--- journey, whose real pages are plugins (plugins-builtin/git, github), which
--- need the plugin runtime and the host's git service.
-local DRAWN = { ex_way_in = true, ex_git_commit = true, ex_git_pr = true, ex_git_review = true, ex_git_merge = true }
+-- styleguide/fixtures/setup, demos/git_host). Drawn: the intro, a scene the
+-- host and the engine drive, shown as stills round its real pill.
+local DRAWN = { ex_way_in = true }
 
 test("every Screens page shows the app's own screen", function()
 	local app = open()

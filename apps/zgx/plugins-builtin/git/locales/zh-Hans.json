@@ -110,6 +110,7 @@
     "current": "当前"
   },
   "history": {
+    "tools": "历史记录操作",
     "head": "{branch} 上的 {n} 个提交",
     "head_more": "{branch} 上最近的 {n} 个提交",
     "older": "显示更早的提交",

@@ -1,7 +1,6 @@
 local ds = require("@ds")
 local Onboarding = ds.Onboarding
 local api = require("@account/api")
-local Icon = require("@ds/icon")
 local state = require("./state")
 
 export type Props = {
@@ -12,15 +11,25 @@ export type Props = {
 	on_claimed: (card: api.Card) -> (),
 	on_signed_out: () -> (),
 	on_has_one: () -> (),
+	-- The name its field opens with (empty by default).
+	opens_with: string?,
 }
 
 local REST = 400
 
 return function(props: Props): Node
-	local typed = ui.use_state("")
+	local typed = ui.use_state(props.opens_with or "")
+	-- What the address line says: a problem (empty, invalid, start, short,
+	-- long), or "checking", "available", "taken", "reserved", "unknown"
+	-- (Zeron couldn't be asked).
 	local check = ui.use_state("empty")
 	local saving = ui.use_state(false)
 	local failed = ui.use_state(nil :: string?)
+	-- Whether the account has one is asked at sign-in, but the answer can
+	-- come after this step opens (or not at all): asked again here. Until
+	-- it's known the step stands whole, its line saying it's checking and
+	-- its way on waiting.
+	-- (Asked once a visit: a hot reload doesn't ask again, the answer kept.)
 	local known = {
 		get = function(_): boolean
 			return state.answered("username")
@@ -116,53 +125,25 @@ return function(props: Props): Node
 		return check:get() == "available"
 	end
 
-	local function status(kind: string, glyph: Node?, label: Label, ink: string): Node
-		return ui.show(function()
-			return check:get() == kind
-		end, ui.row {
-			gap = "$space.1",
-			items = "center",
-			shrink = 0,
-			color = ink,
-			glyph,
-			ui.text { label, text_size = "$font.size.sm", line_height = "$font.line.sm" },
-		})
-	end
-	local function mark(name: Icon.Name): Node
-		return ui.div { y = -0.5, ds.Icon { name = name, size = 12 } }
-	end
-
-	local address = ui.row {
-		w_full = true,
-		items = "center",
-		justify = "between",
-		gap = "$space.3",
-		ui.row {
-			items = "center",
-			min_w = 0,
-			ui.text { "zeron.sh/c/", text_size = "$font.size.sm", line_height = "$font.line.sm", color = "$text.tertiary" },
-			ds.FadeText {
-				handle,
-				text_size = "$font.size.sm",
-				line_height = "$font.line.sm",
-				color = function()
-					local c = check:get()
-					return if c == "taken" or c == "reserved" or c == "invalid" or c == "start" then "$zeron.tone.danger.ink" else "$text.secondary"
-				end,
-			},
-		},
-		ui.row {
-			items = "center",
-			-- zgx-lint: allow(untracked-get)
-			status("checking", ds.ProgressRing { size = 12, tone = "neutral", label = ui.t("onboarding.username.checking_label"):get() }, ui.t("onboarding.username.checking"), "$text.tertiary"),
-			status("available", mark("check-circle"), ui.t("onboarding.username.available"), "$zeron.tone.success.ink"),
-			status("taken", mark("close-circle"), ui.t("onboarding.username.taken"), "$zeron.tone.danger.ink"),
-			status("reserved", mark("close-circle"), ui.t("onboarding.username.reserved"), "$zeron.tone.danger.ink"),
-			status("invalid", mark("info-circle"), ui.t("onboarding.username.invalid"), "$zeron.tone.danger.ink"),
-			status("start", mark("info-circle"), ui.t("onboarding.username.start"), "$zeron.tone.danger.ink"),
-			status("short", nil, ui.t("onboarding.username.short", { n = api.MIN }), "$text.tertiary"),
-			status("long", nil, ui.t("onboarding.username.long", { n = api.MAX }), "$text.tertiary"),
-			status("unknown", mark("info-circle"), ui.t("onboarding.username.unknown"), "$text.tertiary"),
+	-- What the address line says at its end, one at a time: while it isn't
+	-- known, that it's checking; then the check's word.
+	local address = ds.AddressLine {
+		prefix = "zeron.sh/c/",
+		value = handle,
+		status = function(): string
+			if not known:get() then
+				return "checking"
+			end
+			local c = check:get()
+			return if c == "available" then "free" else c
+		end,
+		notes = {
+			{ kind = "reserved", icon = "close-circle", label = ui.t("onboarding.username.reserved"), ink = "$zeron.tone.danger.ink", bad = true },
+			{ kind = "invalid", icon = "info-circle", label = ui.t("onboarding.username.invalid"), ink = "$zeron.tone.danger.ink", bad = true },
+			{ kind = "start", icon = "info-circle", label = ui.t("onboarding.username.start"), ink = "$zeron.tone.danger.ink", bad = true },
+			{ kind = "short", label = ui.t("onboarding.username.short", { n = api.MIN }), ink = "$text.tertiary" },
+			{ kind = "long", label = ui.t("onboarding.username.long", { n = api.MAX }), ink = "$text.tertiary" },
+			{ kind = "unknown", icon = "info-circle", label = ui.t("onboarding.username.unknown"), ink = "$text.tertiary" },
 		},
 	}
 
@@ -185,10 +166,9 @@ return function(props: Props): Node
 			end,
 			on_click = claim,
 		},
-		ui.show(function()
-			return known:get()
-		end, Onboarding.Form {
+		Onboarding.Form {
 			title = ui.t("onboarding.username.title") :: any,
+			body_lines = 2,
 			body = function()
 				local word = failed:get()
 				return if word
@@ -218,6 +198,6 @@ return function(props: Props): Node
 				},
 				address,
 			},
-		}),
+		},
 	}
 end

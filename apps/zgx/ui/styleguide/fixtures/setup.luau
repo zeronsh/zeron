@@ -21,10 +21,8 @@
 -- - Make it yours takes its three choices as props (the app's settings
 --   when left out): its page passes `M.look`, this page's own states, so
 --   its choices stay in its window.
--- - A step's field is its own `ui.use_state`: no prop seeds it. While the
---   step is built, ds.TextField and ds.TokenField are wrapped to fill the
---   first field with the scene's `seed` (each state shows a name typed),
---   and put back as soon as the step returns.
+-- - A step opens with what it's handed (`opens_with`): each page passes its
+--   scene's `seed`, so a state shows a name typed.
 -- - Module state is the module's own (onboarding/state's `step` is not the
 --   gallery's), and `onboarding.*` shared states are only read. GitHub's and
 --   the agents' shared states are set for the page and put back on leaving
@@ -405,38 +403,6 @@ M.look = {
 	accent = ui.state("setup_fixture_accent", "default"),
 }
 
--- Fields of tables swapped while `build` runs, put back as it returns
--- (or fails).
-type Swap = { into: any, key: string, value: any }
-local function swapped(swaps: { Swap }, build: () -> Node): (boolean, any)
-	local before: { any } = {}
-	for i, s in swaps do
-		before[i] = s.into[s.key]
-		s.into[s.key] = s.value
-	end
-	local ok, result = pcall(build)
-	for i = #swaps, 1, -1 do
-		local s = swaps[i]
-		s.into[s.key] = before[i]
-	end
-	return ok, result
-end
-
--- A field constructor that fills the first field built with `seed`.
-local function seeding(make: any, seed: () -> any?): any
-	return function(props: any): Node
-		local v = seed()
-		local value = props.value
-		if v ~= nil and value ~= nil and type(value) ~= "function" then
-			local now = value:peek()
-			if now == "" or (type(now) == "table" and #now == 0) then
-				value:set(v)
-			end
-		end
-		return make(props)
-	end
-end
-
 -- The onboarding state a step reads, as the scene has it.
 local function set_state(scene: Scene)
 	state.welcome = scene.welcome == true
@@ -540,19 +506,7 @@ local Window = ui.component(function(props: { scene: Scene, screen: (Scene) -> N
 		end
 	end)
 
-	local seed = scene.seed
-	local function take(): any?
-		local v = seed
-		seed = nil
-		return v
-	end
-	local swaps: { Swap } = {
-		{ into = ds, key = "TextField", value = seeding(ds.TextField, take) },
-		{ into = ds, key = "TokenField", value = seeding(ds.TokenField, take) },
-	}
-	local ok, built = swapped(swaps, function(): Node
-		return props.screen(scene)
-	end)
+	local ok, built = pcall(props.screen, scene)
 	-- (Marked: tests/styleguide.test.luau checks each Screens page shows the
 	-- app's own screen.)
 	local step = if ok then ui.column { id = "real-screen", w_full = true, h_full = true, built } else fault(built)

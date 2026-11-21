@@ -97,7 +97,10 @@ local function same_pick(a: { [string]: any }?, b: { [string]: any }?): boolean
 end
 local TRAY = ui.state("chat_tray", nil :: ("todos" | "tasks" | "queue")?)
 
-local function Composer(): Node
+-- `panel_on_home = false`: a layout whose panel doesn't open on a new chat, so
+-- what the composer picks there isn't the route's project.
+local function Composer(props: { panel_on_home: boolean? }?): Node
+	-- The session shown, or nil on a new chat.
 	local session_id = ui.computed(function(): string?
 		local now = route.current:get()
 		return if now.name == "session" then now.session else nil
@@ -444,14 +447,17 @@ local function Composer(): Node
 			return req
 		end,
 	}
-	ui.effect(function()
-		if new_chat() then
-			local id = project:get()
-			if route.new_chat_project:peek() ~= id then
-				route.new_chat_project:set(id)
+	-- (A new chat's project, for what follows the route: its panel.)
+	if not props or props.panel_on_home ~= false then
+		ui.effect(function()
+			if new_chat() then
+				local id = project:get()
+				if route.new_chat_project:peek() ~= id then
+					route.new_chat_project:set(id)
+				end
 			end
-		end
-	end)
+		end)
+	end
 
 	local running = ui.computed(function(): boolean
 		local s = open()
@@ -1353,7 +1359,15 @@ local function Composer(): Node
 		local rest = rest_tall:get() or tall
 		return Placement.dock_offset(h, rest, tall, FOOT, Dock.hero_offset())
 	end
-	local GLIDE = { duration = 260, ease = "out(3)" }
+	-- Moving between a new chat and a session: its own send from a new chat
+	-- slides it down with the prompt (`slide_to`); any other move (another
+	-- chat opened, a new chat) puts it there at once, in its new form and
+	-- size, no fade, no slide, nothing growing (and as that size is
+	-- measured, it follows at once too). In the page, as it grows or the window resizes, it
+	-- moves there as the dock's spring did. Motion reduced, it's there.
+	local GLIDE = motion.step("slow", "enter")
+	-- Snap until this context has valid metrics and its destination has
+	-- been laid out. A deferred acknowledgement replaces elapsed deadlines.
 	local place = ui.state("chat_composer_place", 0)
 	local was_new: boolean? = nil
 	local hold = ui.state("chat_composer_hold", 0)
@@ -1490,7 +1504,7 @@ local function Composer(): Node
 				provide = { session = session_id },
 				w_full = true,
 				pointer_events = "auto",
-				max_w = ui.spring(
+				max_w = motion.spring(
 					ui.computed(function(): number
 						return prefs.conversation_width:get()
 					end),

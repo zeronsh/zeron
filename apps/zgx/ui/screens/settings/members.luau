@@ -1,12 +1,14 @@
 -- Settings → Members: the organization you work in, everyone in it and what they can do, found by name, and the invitations still open: the gallery's Members (dem
 
 local ds = require("@ds")
+local sizes = require("@ds/sizes")
 local Menu = require("@ds/menu")
 local api = require("@account/api")
 local store = require("@app/screens/settings/store")
 local search = require("@app/screens/settings/search")
 local locale = require("@ds/locale")
 local visits = require("@app/screens/settings/visits")
+local motion = require("@ds/motion")
 
 local M = {}
 
@@ -79,7 +81,7 @@ local function member_row(_m: store.Member, _i: number, m: State<store.Member>):
 		end
 	end)
 	local menu_open = ui.use_state(false)
-	local more = ds.IconButton {
+	local more = ds.IconButton(Menu.trigger {
 		icon = "more-horizontal",
 		label = ui.t("settings.members.more_for", { name = member_name(first) }),
 		size = "md",
@@ -87,7 +89,7 @@ local function member_row(_m: store.Member, _i: number, m: State<store.Member>):
 		on_click = function()
 			menu_open:set(not menu_open:peek())
 		end,
-	}
+	})
 	return ds.Settings.Row {
 		label = function()
 			return member_name(m:get())
@@ -110,6 +112,7 @@ local function member_row(_m: store.Member, _i: number, m: State<store.Member>):
 		badge = ui.show(function()
 			return m:get().you == true
 		end, ds.Badge { ui.t("settings.members.you") }),
+		control_width = "sm",
 		control = ui.row {
 			gap = "$space.1",
 			items = "center",
@@ -120,19 +123,17 @@ local function member_row(_m: store.Member, _i: number, m: State<store.Member>):
 					value = role,
 					name = ui.t("settings.members.role_of", { name = member_name(first) }),
 					size = "sm",
-					w = 108,
 					options = ROLES,
 					on_change = function(v: string)
 						store.set_role(id, v)
 					end,
 				},
-				ui.menu(Menu.panel {
+				ui.menu(Menu.more {
 					open = menu_open,
 					anchor = more,
-					placement = { side = "bottom", align = "end", offset = 4 },
-					w = 200,
 					Menu.Group {
 						Menu.Row {
+							role = "menuitem",
 							icon = "trash-bin-minimalistic",
 							label = locale.s("settings.members.remove_from_org"),
 							danger = true,
@@ -415,7 +416,7 @@ local function page_body(key: string): Node
 		search.anchor(
 			"people",
 			ds.Settings.Section {
-				ui.presence(list_kind, list_body, { w_full = true, enter = { opacity = { 0, 1 }, duration = 120 }, exit = { opacity = 0, duration = 60 }, mode = "wait" }),
+				ui.presence(list_kind, list_body, motion.swap({ w_full = true })),
 			}
 		),
 		ui.show(
@@ -491,7 +492,7 @@ function M.view(): Node
 			trail = ui.row {
 				gap = "$space.2",
 				items = "center",
-				ds.SearchField { value = query, placeholder = ui.t("settings.members.find") :: any, size = "sm", w = 180, name = ui.t("settings.members.find") :: any },
+				ds.SearchField { value = query, placeholder = ui.t("settings.members.find") :: any, size = "sm", w = sizes.FIELD.search, name = ui.t("settings.members.find") :: any },
 				ui.show(function()
 					return store.admin:get()
 				end, ds.Button {
@@ -503,7 +504,7 @@ function M.view(): Node
 					end,
 				}),
 			},
-			ui.presence(page_kind, page_body, { w_full = true, enter = { opacity = { 0, 1 }, duration = 120 }, exit = { opacity = 0, duration = 60 }, mode = "wait" }),
+			ui.presence(page_kind, page_body, motion.swap({ w_full = true })),
 		},
 		dialogs(),
 	}

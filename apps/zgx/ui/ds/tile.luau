@@ -68,10 +68,10 @@ local function tile(props: Props): Node
 				bg = if type(hue) == "function"
 					then function(): string
 						local h = hue()
-						return if h then `$palette.{h}.500` else "#00000000"
+						return if h then `$palette.{h}.500` else "transparent"
 					end
 					elseif hue then `$palette.{hue}.500`
-					else "#00000000",
+					else "transparent",
 				opacity = WASH,
 			},
 			ui.text {
