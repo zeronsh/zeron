@@ -1,5 +1,18 @@
+-- A segmented control: one of a few options, in a filled track with a flat
+-- thumb that springs to the chosen one, each segment as wide as its label
+-- (the thumb taking the chosen one's place and width). For a choice of two or three
+-- that sits beside other controls (a title bar's), where a switch needs a
+-- label to say what it means.
+-- `Segmented { value = state, options = { { value = false, label = "Light" }, { value = true, label = "Dark" } } }`.
+
+-- (A label may be a message, `ui.t`, drawn as it is.)
+-- (`pin`: held in a face, for the styleguide: ds/pin.)
+local pin = require("@self/pin")
+
 export type Option = { value: any, label: string | Message | () -> string }
 export type Props = {
+	-- Every segment held in its hover face, for the styleguide (ds/pin).
+	pin: pin.Pin?,
 	value: State<any>,
 	options: { Option },
 	segment: number?,
@@ -14,7 +27,7 @@ local TRACK_RADIUS = "$radius.md"
 local motion = require("@self/motion")
 local control = require("@self/control")
 
-local recipe = ui.variants {
+local recipe = pin.variants {
 	base = {
 		cursor = "pointer",
 		rounded = "$radius.sm",
@@ -57,7 +70,7 @@ return function(props: Props): Node
 				role = "radio",
 				checked = chosen,
 				focusable = true,
-				variants = recipe { chosen = chosen },
+				variants = recipe { chosen = chosen, pin = props.pin },
 				w = if props.fill then nil else fixed,
 				grow = if props.fill then 1 else nil,
 				basis = if props.fill then 0 else nil,

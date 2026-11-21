@@ -1,6 +1,8 @@
 local Icon = require("@self/icon")
 
-local recipe = ui.variants {
+-- (`pin`: held in its hover or pressed face, for the styleguide: ds/pin.)
+local pin = require("@self/pin")
+local recipe = pin.variants {
 	base = {
 		shrink = 0,
 		items = "center",
@@ -55,6 +57,7 @@ export type Props = Merge<ContainerProps, {
 	lit: (boolean | State<boolean> | () -> boolean)?,
 	tooltip: (string | false)?,
 	tooltip_side: Side?,
+	pin: pin.Pin?,
 	[number]: Child,
 }>
 
@@ -78,8 +81,8 @@ end
 function M.IconButton(props: Props): Node
 	local p = table.clone(props) :: any
 	local size: Size = props.size or "md"
-	p.variants = recipe { size = size, tone = props.tone, lit = (props.lit or false) :: any }
-	p.size, p.tone, p.lit, p.icon, p.tooltip_side = nil, nil, nil, nil, nil
+	p.variants = recipe { size = size, tone = props.tone, lit = (props.lit or false) :: any, pin = props.pin }
+	p.size, p.tone, p.lit, p.icon, p.tooltip_side, p.pin = nil, nil, nil, nil, nil, nil
 	if props.tooltip == false then
 		p.tooltip = nil
 	elseif props.tooltip == nil then

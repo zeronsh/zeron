@@ -61,6 +61,10 @@ local function settled(value: any, word: string?): any
 	return p
 end
 
+-- (For a fixture of its own, wrapping a call: the styleguide's.)
+M.settled = settled
+
+-- A change: refused if asked to be, else `value`.
 local function change(value: any): any
 	if refuse:peek() then
 		refuse:set(false)
@@ -69,7 +73,7 @@ local function change(value: any): any
 	return settled(value)
 end
 
-local me = { first_name = "Ada", last_name = "Lovelace", name = "Ada Lovelace", email = "ada@example.net" }
+local me = { first_name = "Ada", last_name = "Lovelace", name = "Ada Lovelace", email = "ada@example.net" } :: { [string]: any }
 local card: api.Card = {
 	username = "ada",
 	first_name = "Ada",
@@ -104,6 +108,10 @@ local engine: { [string]: any } = {
 	GetBackgroundSettings = { keepRunningAfterQuit = true },
 }
 local banners = { desktop = true, background_only = true, agent_updates = true }
+-- The organization's name, and the username the card goes by (none yet: a
+-- card's art is WebP, which a headless host can't draw).
+local org_name = "Analytical Engines"
+local username: string? = nil
 
 local function find(list: { any }, id: string): number?
 	for i, item in list do
@@ -364,6 +372,53 @@ local answers: { [string]: (arg: any) -> any } = {
 	end,
 }
 
+-- Another cast, for a host that has a window to draw (the styleguide's
+-- Settings pages, ui/styleguide/fixtures/settings): who you are, your card,
+-- the organization, its members and invitations, and whether you're an
+-- admin. Whatever it leaves out stays as it was; no one calling it, Ada's
+-- is the cast, as the tests see it.
+export type Cast = {
+	me: { [string]: any }?,
+	card: api.Card?,
+	-- `false`: no username yet, and so no card.
+	username: (string | boolean)?,
+	org: string?,
+	role: string?,
+	members: { any }?,
+	invitations: { any }?,
+}
+local function replace(into: { [any]: any }, from: { [any]: any })
+	for k in into do
+		into[k] = nil
+	end
+	for k, v in from do
+		into[k] = if type(v) == "table" then table.clone(v) else v
+	end
+end
+function M.cast(c: Cast)
+	if c.me then
+		replace(me, c.me)
+	end
+	if c.card then
+		replace(card :: any, c.card :: any)
+	end
+	if c.username ~= nil then
+		username = if type(c.username) == "string" then c.username else nil
+	end
+	if c.org then
+		org_name = c.org
+	end
+	if c.role then
+		role:set(c.role)
+	end
+	if c.members then
+		replace(members, c.members)
+	end
+	if c.invitations then
+		replace(invitations, c.invitations)
+	end
+end
+
 local function detail(arg: any): string
 	if type(arg) == "string" then
 		return arg
@@ -393,7 +448,7 @@ end
 local apis = api :: any
 apis.username = function(): any
 	log("account.username")
-	return settled(nil)
+	return settled(username)
 end
 apis.check = function(name: string): any
 	log(`account.check_username:{name}`)
@@ -405,7 +460,7 @@ apis.card = function(name: string): any
 end
 apis.orgs = function(): any
 	log("account.orgs")
-	return settled({ { id = "om_ada", organization_id = "org_1", name = "Analytical Engines", role = role:peek() } })
+	return settled({ { id = "om_ada", organization_id = "org_1", name = org_name, role = role:peek() } })
 end
 apis.invite = function(_org: string, emails: { string }): any
 	log(`account.invite:{#emails}`)

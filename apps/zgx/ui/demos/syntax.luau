@@ -100,22 +100,30 @@ local stress_text = ui.state("syntax_stress", "")
 local stress_cost = ui.state("syntax_stress_cost", "")
 
 local function stress(): Node
-	if stress_text:peek() == "" then
-		stress_text:set(large())
-	end
-	stress_cost:set("Colouring every line…")
-	ui.after(60, function()
-		local m = measure(stress_text:peek(), "rust")
-		stress_cost:set(
-			string.format(
-				"%s lines coloured top to bottom in %.1f ms, %.2f µs a line. The editor colours only the lines in view, and after a keystroke only the edited line and those its state reaches.",
-				(string.reverse((string.gsub(string.reverse(tostring(m.lines)), "(%d%d%d)(%d)", "%1,%2")))),
-				m.total,
-				m.per
+	-- (The text made and measured once the view is up, in a call of its
+	-- own: never as the page builds, and not again on a reload's rebuild
+	-- unless the view is mounted again.)
+	local function start()
+		if stress_text:peek() == "" then
+			stress_text:set(large())
+		end
+		stress_cost:set("Colouring every line…")
+		ui.after(60, function()
+			local m = measure(stress_text:peek(), "rust")
+			stress_cost:set(
+				string.format(
+					"%s lines coloured top to bottom in %.1f ms, %.2f µs a line. The editor colours only the lines in view, and after a keystroke only the edited line and those its state reaches.",
+					(string.reverse((string.gsub(string.reverse(tostring(m.lines)), "(%d%d%d)(%d)", "%1,%2")))),
+					m.total,
+					m.per
+				)
 			)
-		)
-	end)
+		end)
+	end
 	return ui.column {
+		on_mount = function()
+			start()
+		end,
 		gap = "$space.3",
 		w_full = true,
 		Text { stress_cost, style = "caption", tone = "secondary", wrap = true, w_full = true },
@@ -169,7 +177,7 @@ return {
 					},
 				},
 				ui.div { grow = 1 },
-				Text { verdict, style = "caption", tone = if #result.failed == 0 then "tertiary" else "danger" },
+				Text { id = "syntax-verdict", verdict, style = "caption", tone = if #result.failed == 0 then "tertiary" else "danger" },
 			},
 			ui.show(
 				#result.failed > 0,

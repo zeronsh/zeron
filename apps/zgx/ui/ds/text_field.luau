@@ -35,6 +35,10 @@ export type Props = {
 	max_w: number?,
 	rounded: any?,
 	quiet: boolean?,
+	-- Held in its hover or focused face, for the styleguide (ds/pin).
+	pin: ("hover" | "focus")?,
+	-- Its own room before the icon, in points, where the field's glyph
+	-- must land on an edge (a card's rows' words): its size's by default.
 	pl: number?,
 }
 
@@ -68,7 +72,7 @@ end
 return ui.component(function(props: Props): Node
 	local size: control.Size = props.size or "md"
 	local value = props.value
-	local focused = ui.use_state(false)
+	local focused = ui.use_state(props.pin == "focus")
 	if props.on_focus_change then
 		local heard = focused:peek()
 		ui.effect(function()
@@ -79,7 +83,7 @@ return ui.component(function(props: Props): Node
 			end
 		end)
 	end
-	local hovered = ui.use_state(false)
+	local hovered = ui.use_state(props.pin == "hover")
 	local revealed = ui.use_state(false)
 	local input_ref = props.input_ref or ui.ref()
 

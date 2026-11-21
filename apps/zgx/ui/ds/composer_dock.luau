@@ -2004,4 +2004,7 @@ M.Dock = ui.component(function(props: Props): Node
 	}
 end)
 
+-- A plan step's ring, for the styleguide's Icons page.
+M.StepRing = step_ring
+
 return M

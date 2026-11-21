@@ -1,194 +1,78 @@
+-- Claim your username: the real step (screens/onboarding/username), in
+-- setup's window, fed by the styleguide's made-up Zeron
+-- (styleguide/fixtures/setup). Each state is a name typed and what Zeron
+-- answers for it; the step draws the rest itself, so this page is the step
+-- as it ships. A claim's own states (saving, refused) come from pressing
+-- Continue, as in the app.
+
+local fixture = require("@styleguide/fixtures/setup")
+local username = require("@screens/onboarding/username")
 local ds = require("@ds")
-local kit = require("@demos/example_kit")
-local Icon = require("@ds/icon")
 
-local typed = ui.state("ex_un_typed", "mara")
-local shown = ui.state("ex_un_state", "ready")
-local check = ui.state("ex_un_check", "available")
-local failed = ui.state("ex_un_failed", false)
+local shown = ui.state("ex_un_state", "free")
+local run = ui.state("ex_un_run", "first")
 
-local TAKEN = { theo = true, priya = true, jonas = true, ada = true, graham = true, sam = true, lin = true }
-local RESERVED = { admin = true, zeron = true, api = true, www = true, support = true, help = true, settings = true, login = true, signup = true, about = true, me = true }
-local MIN, MAX = 3, 20
+type Scene = fixture.Scene
 
-local function normalise(raw: string): string
-	local s = string.lower(raw)
-	s = string.gsub(s, "^%s+", "")
-	s = string.gsub(s, "%s+$", "")
-	s = string.gsub(s, "^@", "")
-	return s
-end
-
-local function problem(u: string): string?
-	if u == "" then
-		return "empty"
-	elseif string.find(u, "[^%w_%-]") then
-		return "invalid"
-	elseif not string.find(u, "^%w") then
-		return "start"
-	elseif #u < MIN then
-		return "short"
-	elseif #u > MAX then
-		return "long"
-	elseif RESERVED[u] then
-		return "reserved"
-	end
-	return nil
-end
-
-local attempt = 0
-local function look_up(u: string)
-	attempt += 1
-	local mine = attempt
-	local why = problem(u)
-	if why then
-		check:set(why)
-		return
-	end
-	check:set("checking")
-	if shown:peek() == "checking" then
-		return
-	end
-	ui.after(600, function()
-		if mine == attempt then
-			check:set(if TAKEN[u] then "taken" else "available")
-		end
-	end)
-end
-
-local function status(kind: string, glyph: Node?, label: string, ink: string): Node
-	return ui.show(function()
-		return check:get() == kind
-	end, ui.row {
-		gap = "$space.1",
-		items = "center",
-		shrink = 0,
-		color = ink,
-		glyph,
-		ui.text { label, text_size = "$font.size.sm", line_height = "$font.line.sm" },
-	})
-end
-
-local function mark(name: Icon.Name): Node
-	return ui.div { y = -0.5, ds.Icon { name = name, size = 12 } }
-end
+local SCENES: { [string]: { seed: string?, zeron: fixture.Zeron? } } = {
+	free = { seed = "mara" },
+	asking = { zeron = { username = { wait = true } } },
+	empty = {},
+	checking = { seed = "mara_okafor", zeron = { check = { wait = true } } },
+	taken = { seed = "theo" },
+	reserved = { seed = "admin" },
+	invalid = { seed = "mara okafor" },
+	short = { seed = "ma" },
+	unknown = { seed = "mara", zeron = { check = { word = "offline" } } },
+	refused = { seed = "mara", zeron = { claim = { word = "rate_limited", ms = 500 } } },
+}
 
 return {
 	id = "ex_username",
 	title = "Claim your username",
-	about = "Right after the account is made, before the card: one field for the username, the address it makes on the line under it (checked a beat after the typing stops: free, taken, reserved, or not a username yet), and the way on, open once it's free. Chosen once, said calmly.",
+	source = "screens/onboarding/username.luau",
+	about = "The real step, right after sign-in for an account with no username: one field, the address it makes, and a beat after the typing stops what Zeron says of it. Each state is a name typed and Zeron's answer; Asking is the step before Zeron has said whether the account has one (the field stays hidden). Claim refused shows on Continue. Welcome back is someone who already had Zeron: no Back, Not now beside the way on.",
 	demo = function()
-		ui.effect(function()
-			local s = shown:get()
-			failed:set(s == "failed")
-			local samples: { [string]: string } = {
-				ready = "mara",
-				failed = "mara",
-				empty = "",
-				checking = "mara_okafor",
-				taken = "theo",
-				invalid = "mara okafor",
-				short = "ma",
-				reserved = "admin",
-			}
-			local text = samples[s]
-			if text then
-				typed:set(text)
-			end
-		end)
-		ui.effect(function()
-			look_up(normalise(typed:get()))
-		end)
-		local function handle(): string
-			return normalise(typed:get())
-		end
-		local function free(): boolean
-			return check:get() == "available"
-		end
-		local address = ui.row {
-			w_full = true,
-			items = "center",
-			justify = "between",
-			gap = "$space.3",
-			ui.row {
-				items = "center",
-				min_w = 0,
-				ui.text { "zeron.sh/c/", text_size = "$font.size.sm", line_height = "$font.line.sm", color = "$text.tertiary" },
-				ds.FadeText {
-					handle,
-					text_size = "$font.size.sm",
-					line_height = "$font.line.sm",
-					color = function()
-						local c = check:get()
-						return if c == "taken" or c == "reserved" or c == "invalid" or c == "start" then "$zeron.tone.danger.ink" else "$text.secondary"
-					end,
-				},
-			},
-			ui.row {
-				items = "center",
-				status("checking", ds.ProgressRing { size = 12, tone = "neutral", label = "Checking the username" }, "Checking", "$text.tertiary"),
-				status("available", mark("check-circle"), "Available", "$zeron.tone.success.ink"),
-				status("taken", mark("close-circle"), "Taken", "$zeron.tone.danger.ink"),
-				status("reserved", mark("close-circle"), "Reserved", "$zeron.tone.danger.ink"),
-				status("invalid", mark("info-circle"), "Letters, digits, _ and - only", "$zeron.tone.danger.ink"),
-				status("start", mark("info-circle"), "Start with a letter or digit", "$zeron.tone.danger.ink"),
-				status("short", nil, `At least {MIN} characters`, "$text.tertiary"),
-				status("long", nil, `At most {MAX} characters`, "$text.tertiary"),
-			},
-		}
-		return kit.stage {
+		return fixture.stage {
 			states = {
-				{ value = "ready", label = "Available" },
+				{ value = "free", label = "Free" },
+				{ value = "asking", label = "Asking" },
 				{ value = "empty", label = "Empty" },
 				{ value = "checking", label = "Checking" },
 				{ value = "taken", label = "Taken" },
+				{ value = "reserved", label = "Reserved" },
 				{ value = "invalid", label = "Invalid" },
 				{ value = "short", label = "Short" },
-				{ value = "reserved", label = "Reserved" },
-				{ value = "failed", label = "Failed" },
+				{ value = "unknown", label = "Unreachable" },
+				{ value = "refused", label = "Claim refused" },
 			},
 			state = shown,
-			w = 680,
-			h = 500,
-			kit.step {
-				continue = {
-					label = function()
-						return if failed:get() then "Try again" else "Continue"
-					end,
-					disabled = function()
-						return not free() and not failed:get()
-					end,
-					on_click = function()
-						if failed:peek() then
-							shown:set("ready")
-						end
-					end,
-				},
-				kit.form {
-					title = "Claim your username",
-					body = function()
-						return if failed:get()
-							then `Couldn't save @{handle()}. Nothing was changed.`
-							else "It's your card's address, and it's yours for good."
-					end,
-					tone = function()
-						return if failed:get() then "$zeron.tone.danger.ink" else "$text.secondary"
-					end,
-					ui.column {
-						w_full = true,
-						gap = "$space.2",
-						ds.TextField {
-							value = typed,
-							name = "Username",
-							placeholder = "username",
-							size = "lg",
-							w_full = true,
-							autofocus = true,
-						},
-						address,
-					},
+			also = ui.row {
+				gap = "$space.2",
+				items = "center",
+				ds.Text { "Run", style = "caption", tone = "tertiary" },
+				ds.Segmented {
+					value = run,
+					label = "Run",
+					options = { { value = "first", label = "First run" }, { value = "welcome", label = "Welcome back" } },
 				},
 			},
+			key = function(): string
+				return `{shown:get()}/{run:get()}`
+			end,
+			scene = function(): Scene
+				local s = SCENES[shown:peek()] or SCENES.free
+				return { step = "username", welcome = run:peek() == "welcome", seed = s.seed, zeron = s.zeron }
+			end,
+			screen = function(): Node
+				return username {
+					on_back = fixture.note("on_back: actions.back(), to Make it yours."),
+					on_not_now = fixture.note("on_not_now: actions.finish(), into Zeron for now."),
+					on_claimed = fixture.note("on_claimed: actions.claimed_username(card), on to Your card."),
+					on_has_one = fixture.note("on_has_one: actions.has_username(), past this step."),
+					on_signed_out = fixture.note("on_signed_out: actions.signed_out(), back to Sign in."),
+				}
+			end,
 		}
 	end,
 }

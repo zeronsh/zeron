@@ -1,8 +1,7 @@
 local ds = require("@ds")
 
-local function block(title: string, ...: Child): Node
-	return ui.column { gap = "$space.3", ds.SectionTitle { title }, ... }
-end
+-- (The gallery's titled block: demos/kit.)
+local block = require("@demos/kit").block
 local function row(...: Child): Node
 	return ui.row { gap = "$space.3", items = "center", flex_wrap = true, ... }
 end

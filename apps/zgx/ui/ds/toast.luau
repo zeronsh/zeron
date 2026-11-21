@@ -246,6 +246,33 @@ local Card = ui.component(function(props: { toast: any }): Node
 	return ui.row(card)
 end)
 
+-- One card as the stack draws it, standing in the page and out of the stack:
+-- for the styleguide's grids. No timer puts it away, and its buttons do
+-- nothing. (Each its own id, below zero, never a shown toast's.)
+local specimens = 0
+function M.Specimen(given: Toast): Node
+	specimens += 1
+	local tone: Tone = given.tone or "neutral"
+	return Card {
+		toast = {
+			id = -specimens,
+			title = control.text(given.title) or "",
+			body = control.text(given.body),
+			tone = tone,
+			action = if given.action then { label = control.text(given.action.label) or "", run = "" } else nil,
+			duration = given.duration or DURATION[tone],
+			shown = 0,
+		},
+	}
+end
+
+-- The stack, in the bottom corner of what holds it: put one in the
+-- window's root (an overlay), over the page; `show` fills it. (It is
+-- not a zgx layer, which would raise it over dialogs too: zgx draws the
+-- modal dim behind a layer for now.) A modal over the whole window (the
+-- lightbox) puts one in itself, `front` saying whether it's up (a closed
+-- modal keeps what it built): while it is, the stack shows there, and the
+-- root's stands aside.
 local function Stack(up: () -> boolean): Node
 	local visible = ui.computed(function(): { any }
 		if not up() then

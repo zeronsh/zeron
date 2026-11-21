@@ -134,17 +134,36 @@ function M.window(props: { narrow: (() -> boolean)?, fixed: boolean?, [number]: 
 	}
 end
 
+-- The window's pages as the shell lists them (screens/settings/init.luau and
+-- screens/shell/settings: each module's ID and TITLE, its glyph and its
+-- group), so the list beside a real page says what it would. (Cloud and
+-- Billing list only while the account has Cloud: not here.)
 local PAGES: { SettingsTypes.NavItem } = {
 	{ heading = "Personal" },
-	{ value = "profile", label = "Profile", icon = "user-rounded" },
+	{ value = "general", label = "General", icon = "settings-minimalistic" },
 	{ value = "appearance", label = "Appearance", icon = "tuning" },
+	{ value = "activity", label = "Activity", icon = "inbox" },
+	{ value = "notifications", label = "Notifications", icon = "bell" },
+	{ value = "voice", label = "Voice", icon = "microphone" },
+	{ value = "files", label = "Files", icon = "folder" },
 	{ value = "shortcuts", label = "Shortcuts", icon = "keyboard" },
+	{ value = "appshots", label = "Appshots", icon = "gallery" },
+	{ value = "profile", label = "Account", icon = "user-rounded" },
+	{ heading = "Browser" },
+	{ value = "browser", label = "Browsing", icon = "global" },
+	{ value = "browser_history", label = "History", icon = "clock-circle" },
+	-- Agents are per device (their installs and logins live
+	-- there), whichever device the page is showing.
 	{ heading = "Devices" },
 	{ value = "providers", label = "Providers", icon = "widget" },
+	{ value = "devices", label = "Devices", icon = "laptop" },
+	{ value = "projects", label = "Projects", icon = "folder-with-files" },
 	{ heading = "Organization" },
 	{ value = "members", label = "Members", icon = "users-group-rounded" },
-	{ value = "plugins", label = "Plugins", icon = "plug-circle" },
-	{ value = "billing", label = "Billing", icon = "wallet" },
+	{ heading = "Customize" },
+	{ value = "plugins", label = "Plugins", icon = "widget" },
+	{ heading = "Zeron" },
+	{ value = "about", label = "About & updates", icon = "info-square" },
 }
 
 function M.settings(props: { page: string, [number]: Child }): Node
@@ -178,6 +197,115 @@ function M.settings(props: { page: string, [number]: Child }): Node
 			},
 		},
 	}
+end
+
+-- A real screen, built as the app builds it. A fault in it shows what it
+-- was in place of the page, so the gallery stays up.
+function M.real(build: () -> Node): Node
+	local ok, built = pcall(build)
+	if ok then
+		-- (Marked: tests/styleguide.test.luau checks each Screens page shows
+		-- the app's own screen.)
+		return ui.column { id = "real-screen", w_full = true, built }
+	end
+	return ds.Callout { tone = "danger", title = "This screen didn't build", body = tostring(built) }
+end
+
+-- The fixture the Settings pages run on (styleguide/fixtures/settings), and
+-- the real screens it brings in. A module's computeds and effects belong to
+-- whatever was building when it was first required, and go with it: a
+-- screen first loaded while one example was drawn lost its lists as soon as
+-- the next example replaced that one. So they are loaded here from a timer,
+-- which has no builder, a beat after the page asks, and the page draws once
+-- they are there (or says why they aren't).
+local fixture: any = nil
+local failure: string? = nil
+local loading = false
+local loaded = ui.state("sg_settings_fixture_loaded", 0)
+
+-- What the fixture pulls in, warmed one a tick (each a fresh require is a
+-- script's worth of work: all at once, after a reload, it ran past a
+-- script's time budget). Literal requires, so the checker follows them.
+local WARM: { () -> any } = {
+	function(): any
+		return require("@app/settings_stub")
+	end,
+	function(): any
+		return require("@app/screens/settings/store")
+	end,
+	function(): any
+		return require("@app/screens/settings/providers")
+	end,
+	function(): any
+		return require("@app/screens/settings/add_agent")
+	end,
+	function(): any
+		return require("@app/screens/plugins/page")
+	end,
+	function(): any
+		return require("@app/screens/settings/members")
+	end,
+	function(): any
+		return require("@app/screens/settings/profile")
+	end,
+	function(): any
+		return require("@styleguide/fixtures/settings")
+	end,
+}
+
+local function load_fixture()
+	if fixture ~= nil or loading then
+		return
+	end
+	loading = true
+	failure = nil
+	local step = 1
+	local tries = 0
+	local function next_step()
+		ui.after(0, function()
+			local ok, got = pcall(WARM[step])
+			if not ok then
+				-- (A step that ran out of time once gets another tick.)
+				local msg = tostring(got)
+				if string.find(msg, "time budget", 1, true) and tries < 2 then
+					tries += 1
+					next_step()
+					return
+				end
+				failure = msg
+				loading = false
+				loaded:set(loaded:peek() + 1)
+				return
+			end
+			tries = 0
+			if step < #WARM then
+				step += 1
+				next_step()
+				return
+			end
+			fixture = got
+			loading = false
+			loaded:set(loaded:peek() + 1)
+		end)
+	end
+	next_step()
+end
+
+-- `build(fixture)` once the fixture is loaded; its fault, if it has one, in
+-- place of the page.
+function M.with_settings(build: (fixture: any) -> Node): Node
+	load_fixture()
+	return ui.presence(function(): string
+		loaded:get()
+		return if fixture ~= nil then "ready" elseif failure ~= nil then "failed" else "loading"
+	end, function(state: string): Node
+		if state == "ready" then
+			return build(fixture)
+		elseif state == "failed" then
+			return ds.Callout { tone = "danger", title = "The Settings fixture didn't load", body = failure or "" }
+		end
+		return ui.column { w_full = true }
+	end, { w_full = true })
 end
 
 return M

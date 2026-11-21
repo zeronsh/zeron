@@ -1,7 +1,9 @@
 local Icon = require("@self/icon")
 local icon_button = require("@self/icon_button")
 
-local recipe = ui.variants {
+-- (`pin`: held in its hover or pressed face, for the styleguide: ds/pin.)
+local pin = require("@self/pin")
+local recipe = pin.variants {
 	base = {
 		shrink = 0,
 		items = "center",
@@ -48,14 +50,15 @@ export type Props = Merge<ContainerProps, {
 	tooltip: (string | false)?,
 	tooltip_side: icon_button.Side?,
 	on_change: ((on: boolean) -> ())?,
+	pin: pin.Pin?,
 }>
 
 return function(props: Props): Node
 	local p = table.clone(props) :: any
 	local on = props.on
 	local size: icon_button.Size = props.size or "md"
-	p.variants = recipe { size = size, tone = props.tone, on = on :: any }
-	p.on, p.size, p.tone, p.icon, p.text, p.tooltip_side, p.on_change = nil, nil, nil, nil, nil, nil, nil
+	p.variants = recipe { size = size, tone = props.tone, on = on :: any, pin = props.pin }
+	p.on, p.size, p.tone, p.icon, p.text, p.tooltip_side, p.on_change, p.pin = nil, nil, nil, nil, nil, nil, nil, nil
 	if props.tooltip == false then
 		p.tooltip = nil
 	elseif props.tooltip == nil then
