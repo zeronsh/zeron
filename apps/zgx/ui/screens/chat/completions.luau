@@ -188,26 +188,41 @@ function M.bind(b: Bind): { [string]: any }
 			Invocations.load(harness, target)
 		end
 	end)
+	-- What was last searched for, and the last search to answer: kept, so a
+	-- reload doesn't search again. (One asked and cut off by a reload never
+	-- answers: `asking`, this load's own, lets it be asked again.)
 	local searched = ui.state(`{b.key}_mention_searched`, nil :: string?)
-	ui.effect(function()
+	local answered = ui.state(`{b.key}_mention_answered`, nil :: string?)
+	local asking: string? = nil
+	-- The search the draft's `@` calls for, if it calls for one.
+	-- (At the draft's end, read there: a long draft isn't copied for it.)
+	local function search_key(): (string?, any, any)
 		local t = Draft.end_token(b.text)
 		if not t or t.trigger ~= "@" then
-			return
+			return nil, nil, nil
 		end
 		local target: any = b.files()
 		if not target then
+			return nil, nil, nil
+		end
+		return `{target.device or ""}:{target.chat or target.space or ""}:{t.query}`, target, t
+	end
+	ui.effect(function()
+		local key, target, t = search_key()
+		if not key then
 			return
 		end
-		local key = `{target.device or ""}:{target.chat or target.space or ""}:{t.query}`
-		if key == searched:peek() then
+		if key == searched:peek() and (key == answered:peek() or key == asking) then
 			return
 		end
 		ui.after(120, function()
 			searched:set(key)
+			asking = key
 			files.search(target, t.query):after(function(found: any)
 				if searched:peek() ~= key then
 					return
 				end
+				answered:set(key)
 				local items = {}
 				for _, f in found or {} do
 					local name = string.match(f.path, "([^/]+)/?$") or f.path
@@ -227,6 +242,7 @@ function M.bind(b: Bind): { [string]: any }
 				if searched:peek() ~= key then
 					return
 				end
+				answered:set(key)
 				search_failed:set(true)
 				sources:set { ["@"] = {}, ["/"] = {}, ["$"] = {} }
 			end)
@@ -262,6 +278,14 @@ function M.bind(b: Bind): { [string]: any }
 				return nil
 			end,
 		}) :: any,
+		-- Whether `@`'s search has yet to answer: what it counts isn't known.
+		searching = function(trigger: string): boolean
+			if trigger ~= "@" then
+				return false
+			end
+			local key = search_key()
+			return key ~= nil and answered:get() ~= key
+		end,
 		-- A search or a list that couldn't be had, said as Zeron's says it:
 		-- `/` its commands (and its skills, not separate), `$` its skills.
 		failed = function(trigger: string): string?

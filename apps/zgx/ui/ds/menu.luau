@@ -5,6 +5,9 @@ local glass = require("@self/glass")
 local control = require("@self/control")
 local Text = require("@self/text")
 local SectionTitle = require("@self/section_title")
+local Skeleton = require("@self/skeleton")
+local icon_sizes = require("@self/icon_sizes")
+local InlineError = require("@self/inline_error")
 
 local M = {}
 
@@ -288,6 +291,52 @@ function M.List(props: { lines: Node, h: any, before: { Node }?, [any]: any }): 
 		table.insert(col, n)
 	end
 	table.insert(col, ui.scroll(scroll))
+	return ui.column(col)
+end
+
+-- A list's line in place of its rows, at a row's height and inset: what it
+-- has nothing of, or (`failed`) why it couldn't be had.
+function M.Note(props: { [number]: any, id: string?, failed: boolean? }): Node
+	return ui.row {
+		id = props.id,
+		w_full = true,
+		h = "$zeron.menu.row",
+		px = "$space.2",
+		items = "center",
+		if props.failed then InlineError { props[1] } else Text { props[1], style = "caption", tone = "tertiary" },
+	}
+end
+
+-- A list on its way: three rows' silhouettes, at a row's height and inset
+-- with no wash, a small mark in the glyphs' column and a short bar on the
+-- names' edge, so the rows land where they stood. `label` says so to
+-- assistive technology.
+local LOADING_WORDS = { 112, 148, 84 }
+function M.Loading(props: { label: any? }): Node
+	local col: { [any]: any } = {
+		w_full = true,
+		gap = "$zeron.list.gap",
+		role = if props.label then "status" else nil,
+		label = props.label,
+	}
+	for _, words in LOADING_WORDS do
+		table.insert(
+			col,
+			ui.row(M.look {
+				cursor = "default",
+				aria_hidden = true,
+				ui.div {
+					w = "$zeron.menu.glyph.box",
+					h = "$zeron.menu.glyph.box",
+					shrink = 0,
+					items = "center",
+					justify = "center",
+					Skeleton.Bar { w = icon_sizes.xs, h = icon_sizes.xs },
+				},
+				ui.row { grow = 1, min_w = 0, overflow = "hidden", items = "center", Skeleton.Bar { w = words, h = 8 } },
+			})
+		)
+	end
 	return ui.column(col)
 end
 

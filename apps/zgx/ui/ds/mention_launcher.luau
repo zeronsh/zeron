@@ -74,6 +74,9 @@ export type Props = {
 	sections: { Section },
 	counts: () -> { [string]: number },
 	loading: () -> boolean,
+	-- Whether its search has yet to answer: no count is said until it has.
+	searching: (() -> boolean)?,
+	-- What an empty scope says.
 	empty: (scope: string, query: string) -> string,
 	-- Why its list couldn't be had, if it couldn't: said in place of `empty`.
 	failed: (() -> string?)?,
@@ -182,6 +185,13 @@ function M.Panel(props: Props): Node
 	local function count_text(n: number): string
 		return locale.s(if n == 1 then "ds.mention_launcher.result" else "ds.mention_launcher.results", { n = n })
 	end
+	local function uncounted(): boolean
+		return props.searching ~= nil and props.searching()
+	end
+	-- Each band (the top, the scopes, the list, the keys) is inset from the
+	-- panel's edge as a menu's group is, its lines a row's: every band's text
+	-- starts where the rows' tiles do and ends where their ↵ does, and each
+	-- rule has the inset over it and under it.
 	local function band(child: Node): Node
 		return ui.column { w_full = true, shrink = 0, p = "$space.1", child }
 	end
@@ -223,7 +233,7 @@ function M.Panel(props: Props): Node
 			},
 			Text {
 				function(): string
-					return count_text(props.counts()[props.scope:get()] or 0)
+					return if uncounted() then "" else count_text(props.counts()[props.scope:get()] or 0)
 				end,
 				style = "footnote",
 				tone = "tertiary",
@@ -241,9 +251,26 @@ function M.Panel(props: Props): Node
 		table.insert(scope_options, {
 			value = s.id,
 			label = s.label,
-			count = function(): number
-				return props.counts()[s.id] or 0
-			end,
+			-- (Two digits' room whatever it says, so the tabs stand still as
+			-- the counts arrive; the second line is that room, unseen.)
+			count = ui.column {
+				shrink = 0,
+				items = "center",
+				Text {
+					function(): string
+						return if uncounted() then "" else tostring(props.counts()[s.id] or 0)
+					end,
+					style = "footnote",
+					tone = "tertiary",
+					tabular = true,
+				},
+				ui.div {
+					h = 0,
+					overflow = "hidden",
+					aria_hidden = true,
+					Text { "00", style = "footnote", tabular = true, literal = true },
+				},
+			},
 		})
 	end
 	-- (Not focusable: the keys stay in the composer, Tab going through them.)
@@ -412,16 +439,6 @@ function M.Panel(props: Props): Node
 	local function failed(): string?
 		return if props.failed then props.failed() else nil
 	end
-	local function note(words: any, id: string?, tone: any?): Node
-		return ui.row {
-			id = id,
-			h = "$zeron.menu.row",
-			w_full = true,
-			px = "$space.2",
-			items = "center",
-			Text { words, style = "caption", tone = tone or "tertiary" },
-		}
-	end
 	local content_ref, list_ref = ui.ref(), props.list_ref or ui.ref()
 	return ui.column {
 		ref = content_ref,
@@ -435,17 +452,32 @@ function M.Panel(props: Props): Node
 		Menu.List {
 			id = "mention-list",
 			before = {
-				ui.show(props.loading, note(locale.t("ds.mention_launcher.loading"))),
+				-- (In All, under the first section's heading, where its rows land.)
+				ui.show(props.loading, ui.column {
+					w_full = true,
+					gap = "$zeron.list.gap",
+					ui.show(function(): boolean
+						return props.scope:get() == "all"
+					end, Menu.Heading { props.sections[1] and props.sections[1].label or "", first = true }),
+					Menu.Loading { label = locale.t("ds.mention_launcher.loading") },
+				}),
 				ui.show(function(): boolean
 					return not props.loading() and failed() ~= nil
-				end, note(function(): string
-					return failed() or ""
-				end, "mention-failed", "danger")),
+				end, Menu.Note {
+					function(): string
+						return failed() or ""
+					end,
+					id = "mention-failed",
+					failed = true,
+				}),
 				ui.show(function(): boolean
 					return not props.loading() and #props.shown:get() == 0 and failed() == nil
-				end, note(function(): string
-					return props.empty(props.scope:get(), query())
-				end, "mention-empty")),
+				end, Menu.Note {
+					function(): string
+						return props.empty(props.scope:get(), query())
+					end,
+					id = "mention-empty",
+				}),
 			},
 			lines = rows,
 			ref = list_ref,

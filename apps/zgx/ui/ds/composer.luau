@@ -240,6 +240,8 @@ export type Props = {
 	mention_sections: { [string]: { { id: string, label: any } } }?,
 	-- Why a trigger's list couldn't be had (ds/composer_mentions' `failed`).
 	mention_failed: ((trigger: string) -> string?)?,
+	-- Whether a trigger's search has yet to answer (ds/composer_mentions).
+	mention_searching: ((trigger: string) -> boolean)?,
 }
 
 local BRANCH_MIN = 156
@@ -1069,6 +1071,7 @@ return ui.component(function(props: Props): Node
 		enabled = props.mention_enabled,
 		empty = props.mention_empty,
 		failed = props.mention_failed,
+		searching = props.mention_searching,
 		on_choose = props.on_mention,
 		key = props.draft_key,
 		sections = props.mention_sections,

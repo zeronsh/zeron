@@ -1592,13 +1592,7 @@ return ui.component(function(props: Props): Node
 					return {
 						ui.show(function()
 							return #shown:get() == 0 and props.loading ~= nil and props.loading()
-						end, ui.column {
-							w_full = true,
-							gap = "$zeron.list.gap",
-							Skeleton.Bar { w_full = true, h = row_h(), rounded = Menu.row_radius() },
-							Skeleton.Bar { w_full = true, h = row_h(), rounded = Menu.row_radius() },
-							Skeleton.Bar { w_full = true, h = row_h(), rounded = Menu.row_radius() },
-						}),
+						end, Menu.Loading { label = locale.t("common.loading") }),
 						ui.show(function()
 							return #shown:get() == 0 and not (props.loading ~= nil and props.loading())
 						end, ui.column {
@@ -1745,7 +1739,10 @@ return ui.component(function(props: Props): Node
 								shrink = 0,
 								p = "$space.1",
 								gap = "$zeron.list.gap",
-								ui.div { w_full = true },
+								-- (Not over rows on their way: they stand where theirs will.)
+								ui.show(function(): boolean
+								return not (props.loading ~= nil and props.loading())
+								end, ui.div { w_full = true }),
 								table.unpack(nothing()),
 							},
 						}
