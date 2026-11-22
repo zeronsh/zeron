@@ -11,7 +11,7 @@ export type Props = {
 local control = require("@self/control")
 
 local function corner(size: number): string
-	return if size >= 56 then "$radius.xl" elseif size >= 32 then "$radius.md" else "$radius.sm"
+	return if size >= 56 then "$radius.xl" elseif size >= 32 then "$radius.lg" else "$radius.sm"
 end
 
 local EMOJI = 0.62
