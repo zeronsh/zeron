@@ -241,7 +241,7 @@ M.Diagram = ui.component(function(props: Props): Node
 					text_size = "$font.size.xs",
 					hover = control.wash("$text.primary"),
 					active = { bg = "$pressed" },
-					focus = { border = 0 },
+					focus = control.ring,
 					on_click = copy,
 					Icon {
 						name = function()

@@ -1262,7 +1262,8 @@ return ui.component(function(props: Props): Node
 				cursor = "pointer",
 				color = "$text.secondary",
 				hover = { color = "$text.primary", bg = "transparent" },
-				focus = { border = 0 },
+				rounded = "$radius.sm",
+				focus = control.ring_clear,
 				on_click = function()
 					choose(not open())
 				end,
