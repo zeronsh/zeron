@@ -888,7 +888,7 @@ function M.panel(props: Panel): Node
 		grow = 1,
 		min_h = 0,
 		rounded = git.RADIUS,
-		bg = "$zeron.settings.card",
+		bg = material.card(),
 		border = git.EDGE,
 		border_color = "$zeron.settings.edge",
 		overflow = "hidden",
