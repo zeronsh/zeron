@@ -151,7 +151,7 @@ local function scheme_card(scheme: State<string>, chosen_ink: () -> string, valu
 			right = -1,
 			bottom = -1,
 			rounded = "$radius.xl",
-			border = 2,
+			border = control.RING,
 			border_color = chosen_ink,
 			pointer_events = "none",
 			opacity = ui.tween(ui.computed(function(): number
@@ -207,7 +207,7 @@ local function swatch(accent: State<string>, a: look.Accent): Node
 			right = 0,
 			bottom = 0,
 			rounded = "$radius.full",
-			border = 2,
+			border = control.RING,
 			border_color = "$text.secondary",
 			pointer_events = "none",
 			opacity = ui.tween(ui.computed(function(): number

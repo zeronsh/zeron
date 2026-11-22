@@ -81,7 +81,7 @@ M.ProgressBar = ui.component(function(props: BarProps): Node
 				if motion.reduced_now() then
 					return
 				end
-				sweep = anime.animate(el, { x = { -w * 0.4, w }, duration = 1400, ease = "inOut(2)", loop = true })
+				sweep = anime.animate(el, { x = { -w * 0.4, w }, duration = motion.AMBIENT.sweep, ease = "inOut(2)", loop = true })
 			end,
 		}
 		ui.on_cleanup(function()

@@ -1293,7 +1293,7 @@ return function(props: Props): Node
 			end,
 			pointer_events = "none",
 			bg = "$zeron.inset.drop",
-			border = 2,
+			border = control.RING,
 			border_color = "$zeron.inset.drop_edge",
 			rounded = "$zeron.inset.radius",
 		})

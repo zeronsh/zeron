@@ -312,7 +312,7 @@ local function colours(): Node
 				items = "center",
 				justify = "center",
 				bg = "transparent",
-				border = 2,
+				border = control.RING,
 				border_color = function(): string
 					return if chosen() then "$text.primary" else "transparent"
 				end,

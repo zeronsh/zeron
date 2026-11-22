@@ -360,7 +360,8 @@ local Details = ui.component(function(props: { seg: Html.Segment }): Node
 				w_full = true,
 				min_w = 0,
 				gap = "$space.3",
-				pl = ui.raw(20, "the chevron's box and its gap"),
+				-- (In from the chevron, under the summary's words.)
+				pl = ui.raw(control.ICON.md + (ui.theme.get("space.1") :: number), "the chevron's box and its gap"),
 				table.unpack(segments(seg.body or {})),
 			}
 		end, { w_full = true, enter = motion.timed({ opacity = { 0, 1 } }, "fast"), exit = motion.timed({ opacity = 0 }, "instant", "exit") }),

@@ -284,7 +284,7 @@ function M.pulsing(dot: ContainerProps): Node
 	return looping(dot, function(el)
 		return anime.animate(el, {
 			opacity = { 1, 0.5 },
-			duration = 200,
+			duration = motion.AMBIENT.blink,
 			ease = "steps(6)",
 			loop = true,
 			alternate = true,

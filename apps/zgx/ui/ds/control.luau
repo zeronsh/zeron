@@ -27,6 +27,10 @@ M.ROW = "$zeron.menu.row"
 -- A hairline's thickness, whatever draws it, and the round marks set
 -- beside a name: a list's bullet, a changed file's dot.
 M.HAIRLINE = 1
+-- An outline that marks what's chosen or what a drop lands on.
+M.RING = 2
+-- A status's colour laid as a wash under its words.
+M.STATUS_WASH = 0.1
 M.DOT = { xs = 4, sm = 5, md = 6, lg = 8 }
 
 -- A pane of the window (the sidebar, the page, the panel, Settings' list and

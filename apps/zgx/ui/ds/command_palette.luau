@@ -1487,7 +1487,7 @@ local Body = ui.component(function(props: Props & { recent_state: State<{ string
 					end
 					waiting = ui.after((r.count or 1) * 90, function()
 						waiting = nil
-						breathing = anime.animate(breath, { value = 0.9, duration = 700, ease = "inOutSine", loop = true, alternate = true })
+						breathing = anime.animate(breath, { value = 0.9, duration = motion.AMBIENT.breathe, ease = "inOutSine", loop = true, alternate = true })
 					end)
 				end,
 				ui.row {

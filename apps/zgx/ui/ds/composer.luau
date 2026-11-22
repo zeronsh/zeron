@@ -1643,7 +1643,7 @@ return ui.component(function(props: Props): Node
 						shrink = 0,
 						rounded = "$radius.full",
 						bg = "$zeron.composer.voice.ink",
-						opacity = if motion.reduced_now() then nil else ui.loop { from = 0.35, to = 1, duration = 900, fps = 30 },
+						opacity = if motion.reduced_now() then nil else ui.loop { from = 0.35, to = 1, duration = motion.AMBIENT.shimmer, fps = 30 },
 					},
 					if spoken and spoken.levels and spoken.phase then VoiceWave { levels = spoken.levels, phase = spoken.phase } else ui.div {
 						grow = 1,

@@ -28,7 +28,7 @@ function M.Bar(props: Props): Node
 		-- (Still, with motion reduced.)
 		opacity = if motion.reduced_now()
 			then 0.8
-			else ui.loop { from = 0.55, to = 1, duration = 900, yoyo = true, ease = "inOut(2)", fps = 30 },
+			else ui.loop { from = 0.55, to = 1, duration = motion.AMBIENT.shimmer, yoyo = true, ease = "inOut(2)", fps = 30 },
 	}
 end
 
