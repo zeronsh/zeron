@@ -540,9 +540,9 @@ function M.use(opts: Options): { [string]: any }
 		end
 		local lead: Node
 		if r.kind == "search" then
-			lead = ui.div { w = 16, h = 16, shrink = 0, items = "center", justify = "center", color = "$text.secondary", Icon { name = "search", size = "sm" } }
+			lead = ui.div { w = control.ICON.md, h = control.ICON.md, shrink = 0, items = "center", justify = "center", color = "$text.secondary", Icon { name = "search", size = "sm" } }
 		elseif r.kind == "preview" then
-			lead = ui.div { w = 16, h = 16, shrink = 0, items = "center", justify = "center", color = "$text.secondary", Icon { name = "action-play", size = "sm" } }
+			lead = ui.div { w = control.ICON.md, h = control.ICON.md, shrink = 0, items = "center", justify = "center", color = "$text.secondary", Icon { name = "action-play", size = "sm" } }
 		else
 			lead = Tile {
 				size = 16,

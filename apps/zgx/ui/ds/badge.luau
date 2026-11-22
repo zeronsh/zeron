@@ -387,7 +387,7 @@ function M.FileStatus(props: { status: FileState, look: ("letter" | "badge")? })
 	return ui.text {
 		s.letter,
 		shrink = 0,
-		w = 14,
+		w = control.ICON.sm,
 		align = "center",
 		font = "$font.mono",
 		text_size = "$font.size.sm",

@@ -34,6 +34,7 @@ local MenuAt = require("@ds/menu_at")
 local Inline = require("@ds/inline_block")
 local comment = require("@ds/comment")
 local Settings = require("@ds/settings")
+local control = require("@ds/control")
 -- A page's gutters in its card (ds/layout), and where they tighten.
 local layout = require("@ds/layout")
 local banner = require("@ds/banner")
@@ -341,8 +342,8 @@ local Details = ui.component(function(props: { seg: Html.Segment }): Node
 				return nil
 			end,
 			ui.div {
-				w = 16,
-				h = 16,
+				w = control.ICON.md,
+				h = control.ICON.md,
 				shrink = 0,
 				items = "center",
 				justify = "center",

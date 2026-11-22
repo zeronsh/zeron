@@ -661,7 +661,7 @@ M.Panel = ui.component(function(props: Props): Node
 					if path == "" then
 						return Icon { name = "global", size = "sm" }
 					end
-					return ui.image { src = path, w = 14, h = 14, fit = "contain", rounded = "$radius.sm" }
+					return ui.image { src = path, w = control.ICON.sm, h = control.ICON.sm, fit = "contain", rounded = "$radius.sm" }
 				end)
 			elseif tab.kind == "plugin" then Icon { name = (tab.icon or "widget") :: any, size = "sm" }
 			elseif (tab.kind == "side_chat" or tab.kind == "subagent") and Lanes then Icon { name = Lanes.icon(tab) :: any, size = "sm" }

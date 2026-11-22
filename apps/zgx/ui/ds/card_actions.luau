@@ -84,7 +84,7 @@ return function(props: Props): Node
 		end
 		local function rest(): Node
 			if a.mark then
-				return ui.svg { src = a.mark, tint = "currentColor", w = 14, h = 14 }
+				return ui.svg { src = a.mark, tint = "currentColor", w = control.ICON.sm, h = control.ICON.sm }
 			end
 			return Icon { name = a.icon, size = "md" }
 		end

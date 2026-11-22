@@ -408,7 +408,7 @@ local function row_chip(item: Item, row: State<Item>, props: Props): Node
 				ui.image { src = item.src, fit = "cover", w_full = true, h_full = true },
 			},
 			if item.icon
-				then ui.image { src = item.icon, absolute = true, right = -4, bottom = -4, w = 14, h = 14, fit = "contain", aria_hidden = true }
+				then ui.image { src = item.icon, absolute = true, right = -4, bottom = -4, w = control.ICON.sm, h = control.ICON.sm, fit = "contain", aria_hidden = true }
 				else nil,
 		}
 	elseif item.kind == "chat" then

@@ -625,7 +625,7 @@ local function connection_line(): Node
 			items = "center",
 			ui.row {
 				shrink = 0,
-				w = 12,
+				w = control.ICON.xs,
 				items = "center",
 				ui.presence(function(): string
 					return if connection() == "reconnecting" then "ring" else "dot"
