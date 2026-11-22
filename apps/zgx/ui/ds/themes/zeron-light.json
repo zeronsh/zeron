@@ -132,6 +132,7 @@
 				"inserted": "{palette.green.700}", "deleted": "{palette.red.600}", "hunk": "{palette.violet.700}", "meta": "alpha({text.primary}, 0.62)"
 			},
 			"edge": "#0000002e",
+			"image_edge": "#0000001a",
 			// White tiles on a light window: the edge is a dark hairline.
 			"mark": { "border": "#0000001c" },
 			// No light from above on white: the hairline does the work.
@@ -249,6 +250,8 @@
 			// The accent presets a person can choose (crates/theme AccentPreset),
 			// each at this theme's step: deeper on light.
 			"accents": { "default": "#7a55c4", "zeron": "{palette.violet.600}", "orange": "{palette.orange.600}", "amber": "{palette.amber.600}", "green": "{palette.green.600}", "cyan": "{palette.cyan.600}", "blue": "{palette.blue.600}", "pink": "{palette.pink.600}" },
+			// What follows a preset accent: under the pointer, pressed, and as ink on a wash.
+			"accent_set": { "zeron": { "hover": "{palette.violet.700}", "active": "{palette.violet.800}", "ink": "{palette.violet.600}" }, "orange": { "hover": "{palette.orange.700}", "active": "{palette.orange.800}", "ink": "{palette.orange.600}" }, "amber": { "hover": "{palette.amber.700}", "active": "{palette.amber.800}", "ink": "{palette.amber.600}" }, "green": { "hover": "{palette.green.700}", "active": "{palette.green.800}", "ink": "{palette.green.600}" }, "cyan": { "hover": "{palette.cyan.700}", "active": "{palette.cyan.800}", "ink": "{palette.cyan.600}" }, "blue": { "hover": "{palette.blue.700}", "active": "{palette.blue.800}", "ink": "{palette.blue.600}" }, "pink": { "hover": "{palette.pink.700}", "active": "{palette.pink.800}", "ink": "{palette.pink.600}" } },
 			// A dialog: the menu's frost over a light dim (a dark one turns a
 			// pale window muddy).
 			"dialog": { "tint": "{zeron.menu.tint}", "shadow": "0 24 64 0 #00000029" }

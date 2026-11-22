@@ -20,6 +20,7 @@
 -- and the window's; past 880 the Code tab's list stands beside the diff.
 
 local git = require("@ds/git")
+local InlineError = require("@ds/inline_error")
 local toolbar = require("@ds/toolbar")
 local Changes = require("@ds/git_changes")
 local Badge = require("@ds/badge")
@@ -33,6 +34,8 @@ local MenuAt = require("@ds/menu_at")
 local Inline = require("@ds/inline_block")
 local comment = require("@ds/comment")
 local Settings = require("@ds/settings")
+-- A page's gutters in its card (ds/layout), and where they tighten.
+local layout = require("@ds/layout")
 local banner = require("@ds/banner")
 local TextArea = require("@ds/text_area")
 local RadioGroup = require("@ds/radio")
@@ -86,7 +89,11 @@ export type Thread = { id: string, path: string, line: number?, originalLine: nu
 export type Check = { name: string?, context: string?, status: string?, conclusion: string?, state: string?, detailsUrl: string?, targetUrl: string? }
 
 local MAX_LINES = 2000
-local NARROW, SPLIT = 640, 880
+-- Narrow (a pane's: ds/layout `narrow`), the header stacks, the gutters
+-- tighten and a file opens its diff in place (the gallery's side-pane
+-- layout); past this width, the Code tab's list stands beside the diff (its
+-- window layout).
+local SPLIT = 880
 
 local T: any = nil
 
@@ -485,16 +492,16 @@ local CommentBox = ui.component(function(props: {
 		}
 		buttons = if narrow then { approve, changes, comment } else { comment, changes, approve }
 	end
-	local said_line = Text {
-		function(): string
-			local why = said:get()
-			return if why then T.s("viewer.couldnt_send", { why = why }) else ""
-		end,
-		style = "caption",
-		tone = "danger",
+	-- (Its room kept with nothing to say: the buttons stay at the end.)
+	local said_line = ui.div {
 		grow = 1,
 		min_w = 0,
-		wrap = true,
+		ui.show(function(): boolean
+			return said:get() ~= nil
+		end, InlineError { function(): string
+			local why = said:get()
+			return if why then T.s("viewer.couldnt_send", { why = why }) else ""
+		end }),
 	}
 	return ui.column {
 		id = props.anchor,
@@ -1106,7 +1113,7 @@ return function(zeron: any, pulls: any): (props: { tab: any }) -> Node
 				failed = ui.row {
 					gap = "$space.2",
 					items = "center",
-					Text { T.t("viewer.code.failed"), style = "caption", tone = "danger" },
+					InlineError { T.t("viewer.code.failed") },
 					Button { T.t("viewer.try_again"), tone = "ghost", size = "sm", on_click = load_diff },
 				},
 				empty = ui.row { gap = "$space.3", items = "center", Text { T.t("viewer.code.empty"), style = "caption", tone = "tertiary" }, nil },
@@ -1839,13 +1846,14 @@ return function(zeron: any, pulls: any): (props: { tab: any }) -> Node
 					badges = badges,
 				},
 			}
-			local px = if narrow then "$space.4" else "$space.6"
+			-- A page's gutters: a side pane's tighter than the window's.
+			local px = layout.gutter(narrow)
 			if fixed then
 				return ui.column {
 					w_full = true,
 					h_full = true,
 					px = px,
-					pt = "$space.4",
+					pt = layout.TOP,
 					pb = "$space.4",
 					gap = "$space.5",
 					head,
@@ -1868,7 +1876,7 @@ return function(zeron: any, pulls: any): (props: { tab: any }) -> Node
 				ui.column {
 					w_full = true,
 					px = px,
-					pt = "$space.4",
+					pt = layout.TOP,
 					pb = "$space.6",
 					gap = "$space.5",
 					head,
@@ -1912,7 +1920,7 @@ return function(zeron: any, pulls: any): (props: { tab: any }) -> Node
 			ready = function(): Node
 				return ui.presence(function(): string
 					local w = width:get()
-					local narrow = w > 0 and w < NARROW
+					local narrow = layout.narrow(w)
 					local split = w >= SPLIT
 					local code = tab:get() == "code"
 					local l = locale:get()
@@ -1923,7 +1931,7 @@ return function(zeron: any, pulls: any): (props: { tab: any }) -> Node
 						return ui.div {}
 					end
 					local w = width:peek()
-					return page(d, w > 0 and w < NARROW, w >= SPLIT, tab:peek() == "code")
+					return page(d, layout.narrow(w), w >= SPLIT, tab:peek() == "code")
 				end, { w_full = true, h_full = true })
 			end,
 		}

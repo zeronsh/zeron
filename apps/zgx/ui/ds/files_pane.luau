@@ -34,6 +34,7 @@ local SidebarIcon = require("@self/sidebar_icon")
 local IconButton = require("@self/icon_button").IconButton
 local motion = require("@self/motion")
 local locale = require("@self/locale")
+local Tooltip = require("@self/tooltip")
 
 export type Props = {
 	shown: State<boolean>,
@@ -252,7 +253,7 @@ local made = ui.component(function(props: Props): Node
 		end,
 		IconButton {
 			label = locale.t("ds.files_pane.toggle_tree"),
-			tooltip = locale.s("ds.files_pane.toggle_tree_tip", { keys = ui.shortcut_text(KEYS) }),
+			tooltip = Tooltip { locale.t("ds.files_pane.toggle_tree"), keys = KEYS } :: any,
 			tooltip_side = "bottom",
 			size = "lg",
 			tone = "quiet",

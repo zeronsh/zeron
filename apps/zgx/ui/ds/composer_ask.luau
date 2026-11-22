@@ -1,5 +1,4 @@
 local Icon = require("@self/icon")
-local text_styles = require("@self/text_styles")
 local IconButton = require("@self/icon_button").IconButton
 local Badge = require("@self/badge").Badge
 local control = require("@self/control")
@@ -34,6 +33,10 @@ export type Approval = {
 }
 export type ApprovalProps = { approval: Approval }
 
+-- A panel's head: its kind, small (the words alone: no glyph
+-- stands for a question or an approval, as Zeron's panel has none), with
+-- its page among its pages and the × at the end.
+-- (`kind` the agent's header, or a function of the locale's word.)
 local function head(kind: string | () -> string, page: string?, on_close: (() -> ())?, close_hint: (() -> string)?): Node
 	return ui.row {
 		h = control.SCALE.sm,
@@ -41,11 +44,10 @@ local function head(kind: string | () -> string, page: string?, on_close: (() ->
 		gap = "$space.2",
 		Text {
 			function(): string
-				return string.upper(if type(kind) == "function" then kind() else kind)
+				return if type(kind) == "function" then kind() else kind
 			end,
 			style = "label",
 			tone = "tertiary",
-			letter_spacing = text_styles.TRACK.open,
 		},
 		if page then Badge { page, size = "sm", tabular = true } else nil,
 		ui.div { grow = 1 },

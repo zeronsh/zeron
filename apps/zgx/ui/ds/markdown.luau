@@ -242,7 +242,7 @@ local accented_ink = look.accented_ink
 
 local function veil_color(v: Veil, color: any, c: VeilChunk): any
 	local shown = if type(color) == "function" then color() else color
-	local plain = if type(shown) == "string" and string.sub(shown, 1, 1) == "$" then ui.theme.get(string.sub(shown, 2)) else shown
+	local plain = if type(shown) == "string" and string.sub(shown, 1, 1) == "$" then look.worn(string.sub(shown, 2)) else shown
 	local r, g, b, a = string.match(tostring(plain), "^#(%x%x)(%x%x)(%x%x)(%x?%x?)$")
 	if not r then
 		return color
@@ -873,7 +873,9 @@ local TableBlock = ui.component(function(props: { b: any, ctx: Ctx?, veil_id: st
 			wheel_across = true,
 			rounded = "$radius.xl",
 			border = 1,
-			border_color = "$border",
+			border_color = "$zeron.prose.code.edge",
+			-- Each edge fades as far as there's more past it, up to its width:
+			-- nothing at rest on a table that fits.
 			fade_x = function(): { number }
 				local at = offset:get()
 				local more = (content.width or 0) - math.max(0, (box.width or 0) - 2) - at
@@ -1211,7 +1213,9 @@ local function pending_height(b: any): number
 	return lines * 22
 end
 
-local function block(b: MarkdownBlock, ink: string?, ctx: Ctx?, veil_id: string?): Node
+-- One block, by its kind; `ink`, its text's colour where not the primary (a
+-- quote's). `veil_id`: stable path for the streaming veil.
+local function block(b: MarkdownBlock, ink: string?, ctx: Ctx?, veil_id: string?, opens: boolean?): Node
 	if (b :: any).t == "pending" then
 		return ui.div { w_full = true, h = pending_height(b) }
 	end
@@ -1283,7 +1287,10 @@ local function block(b: MarkdownBlock, ink: string?, ctx: Ctx?, veil_id: string?
 			line_height = if small then SMALL_LINE else `${key}.line`,
 			letter_spacing = if level == 1 then text_styles.TRACK.snug else nil,
 			color = ink,
-			pt = if level < 3 then "$space.3" else "$space.1",
+			-- More room above than the blocks keep, less below: a heading
+			-- belongs to what follows it. Opening the text, none: what holds
+			-- the text sets that edge.
+			pt = if opens then 0 elseif level < 3 then "$space.3" else "$space.1",
 			mb = control.PULL.heading_on_text,
 			class = "md-heading",
 		}, ctx, veil_id)
@@ -1630,11 +1637,11 @@ return function(props: Props): Node
 			use_ctx = seeded
 		end
 		if not find or not q or q == "" then
-			return boxed(block(b, ink, use_ctx, id))
+			return boxed(block(b, ink, use_ctx, id, n == 1))
 		end
 		local mine: Ctx = if use_ctx then table.clone(use_ctx) else { tasks = {} }
 		mine.find = { q = string.lower(q), cur = k, n = 0 }
-		local node = block(b, ink, mine, id)
+		local node = block(b, ink, mine, id, n == 1)
 		local reveal = (find :: Find).reveal
 		if k == 0 or not reveal then
 			return boxed(node)
@@ -1669,7 +1676,7 @@ return function(props: Props): Node
 	local function top(b: MarkdownBlock, n: number): Node
 		local id = if ctx and ctx.veil then tostring(n) else nil
 		if not find then
-			return boxed(block(b, ink, ctx, id))
+			return boxed(block(b, ink, ctx, id, n == 1))
 		end
 		local f = find :: Find
 		local r = ui.ref()
@@ -1698,7 +1705,7 @@ return function(props: Props): Node
 						reveal(r)
 					end)
 				end
-				return block(b, ink, mine, id)
+				return block(b, ink, mine, id, n == 1)
 			end, { w_full = true, min_w = 0 }),
 		})
 	end

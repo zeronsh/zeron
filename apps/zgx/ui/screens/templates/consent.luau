@@ -1,6 +1,7 @@
 --!strict
 
 local motion = require("@ds/motion")
+local InlineError = require("@ds/inline_error")
 local ds = require("@ds")
 local words = require("@screens/plugins/words")
 local Text = require("@ds/text")
@@ -173,13 +174,10 @@ local function body(key: string): Node
 			gap = "$space.2",
 			ui.show(function(): boolean
 				return consent:get().error ~= nil
-			end, Text {
+			end, InlineError {
 				function(): string
 					return consent:get().error or ""
 				end,
-				style = "caption",
-				color = "$zeron.tone.danger.ink",
-				wrap = true,
 			}),
 			ui.row {
 				w_full = true,

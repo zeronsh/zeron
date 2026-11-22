@@ -43,6 +43,7 @@ local function about(e: state.Entry): string
 	return ui.t(`themes.page.about.{key}`):get()
 end
 
+-- Where it came from, leading the line under its name.
 local function byline(e: state.Entry): string
 	if e.source == "template" then
 		return ui.t("themes.page.byline.template", { name = template_name(e.template) }):get()
@@ -276,8 +277,10 @@ local function row(e: state.Entry, _i: number, now: State<any>): Node
 			description = function(): string
 				return about(now:get())
 			end,
+			-- (The line left whole to what's wrong, when something is.)
 			byline = function(): string
-				return byline(now:get())
+				local it = now:get()
+				return if it.status and it.status.ok == false then "" else byline(it)
 			end,
 			lead = ThemeSwatch.Swatch {
 				themes = function(): { string }

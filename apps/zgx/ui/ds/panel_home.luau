@@ -114,7 +114,7 @@ function M.Choice(props: ChoiceProps): Node
 		icon = props.icon,
 		label = props.label,
 		on_click = props.on_click,
-		trail = Kbd { text = props.key, size = "md", tone = "quiet" },
+		trail = Kbd { text = props.key, tone = "quiet" },
 	}
 end
 

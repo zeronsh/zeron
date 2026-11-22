@@ -9,7 +9,14 @@ local people = require("@self/people")
 local SelectionMenu = require("@self/selection_menu")
 local locale = require("@self/locale")
 local Text = require("@self/text")
+local Kbd = require("@self/kbd")
 local motion = require("@self/motion")
+
+-- The words either side of the key in "⌘↵ to send" (1 before, 2 after).
+local function send_words(side: number): string
+	local parts = string.split(locale.s("ds.comment.send_hint", { key = "\0" }), "\0")
+	return (string.gsub(parts[side] or "", "^%s*(.-)%s*$", "%1"))
+end
 
 -- A location's chip.
 local LOCATION_H = 22
@@ -209,7 +216,24 @@ M.ReplyComposer = ui.component(function(props: ComposerProps): Node
 				ui.row {
 					gap = "$space.2",
 					items = "center",
-					Text { locale.t("ds.comment.send_hint", { key = ui.shortcut_text("cmd+enter") }), style = "footnote", tone = "tertiary", grow = 1 },
+					-- ("⌘↵ to send", the key where the locale's sentence has it.)
+					ui.row {
+						grow = 1,
+						min_w = 0,
+						gap = "$space.1",
+						items = "center",
+						ui.show(function(): boolean
+							return send_words(1) ~= ""
+						end, Text { function(): string
+							return send_words(1)
+						end, style = "footnote", tone = "tertiary" }),
+						Kbd { keys = "cmd+enter", tone = "quiet" },
+						ui.show(function(): boolean
+							return send_words(2) ~= ""
+						end, Text { function(): string
+							return send_words(2)
+						end, style = "footnote", tone = "tertiary" }),
+					},
 					Button { locale.t("common.cancel"), tone = "ghost", size = "sm", on_click = cancel },
 					if props.secondary then Button { props.secondary.label, tone = "secondary", size = "sm", on_click = props.secondary.on_click } else nil,
 					Button {

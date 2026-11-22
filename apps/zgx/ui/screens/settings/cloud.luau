@@ -1,6 +1,7 @@
 -- Settings → Cloud: chats that run on machines of their own, in your GitHub repositories, the shipping app's Settings → Cloud (crates/ui settings/cloud.rs) in thi
 
 local ds = require("@ds")
+local InlineError = require("@ds/inline_error")
 local sizes = require("@ds/sizes")
 local cloud = require("@account/cloud")
 local github = require("@account/github")
@@ -361,12 +362,7 @@ local function default_machine(): Node
 					MachineChoice {},
 					ui.show(function(): boolean
 						return cloud.now:get().machine_failure ~= nil
-					end, Text {
-						ui.t("settings.cloud.machine.failed"),
-						style = "caption",
-						wrap = true,
-						color = "$zeron.tone.danger.ink",
-					}),
+					end, InlineError { ui.t("settings.cloud.machine.failed") }),
 				},
 			}
 		),

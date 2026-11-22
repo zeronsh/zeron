@@ -67,7 +67,6 @@ export type Name =
 	| "calendar"
 	| "keyboard"
 	| "palette"
-	| "palette-search"
 	| "split-columns"
 	| "volume-loud"
 	| "moon"

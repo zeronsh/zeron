@@ -2685,6 +2685,8 @@ return ui.component(function(props: Props): Node
 			end,
 			scrollbar = true,
 			overscroll = "contain",
+			fade = { control.SCROLL_FADE, control.SCROLL_FADE },
+			fade_overflow = true,
 			w_full = true,
 			h_full = true,
 			on_resize = function(size, el)

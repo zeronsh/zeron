@@ -28,6 +28,14 @@ local recipe = pin.variants {
 				color = "$zeron.primary.text",
 				hover = { bg = "$zeron.primary.hover" },
 				active = { bg = "$zeron.primary.active" },
+				-- Not yet the way on: the quiet fill, so it never outweighs
+				-- what can be used beside it.
+				disabled = {
+					opacity = "$zeron.disabled",
+					cursor = "default",
+					bg = "$zeron.secondary.bg",
+					color = "$text.primary",
+				},
 			},
 			secondary = {
 				bg = "$zeron.secondary.bg",

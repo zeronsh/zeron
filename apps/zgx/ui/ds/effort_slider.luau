@@ -1,5 +1,4 @@
 local motion = require("@self/motion")
-local text_styles = require("@self/text_styles")
 local decode = require("@self/decode")
 local RollText = require("@self/roll_text")
 local Text = require("@self/text")
@@ -11,6 +10,9 @@ export type Props = {
 	value: State<string?>,
 	levels: { Level } | () -> { Level },
 	on_change: ((value: string) -> ())?,
+	-- A header over the track: this title, the level's name beside it
+	-- (rolling as it changes), and the caller's control at its right (a
+	-- toggle: Fast mode).
 	title: (string | Message)?,
 	accessory: Node?,
 	label: Label?,
@@ -329,17 +331,9 @@ return ui.component(function(props: Props): Node
 				return true
 			end
 			else nil,
-		ui.div {
-			absolute = true,
-			left = 0,
-			top = 0,
-			right = 0,
-			bottom = 0,
-			rounded = "$radius.md",
-			border = 1,
-			border_color = "$border",
-			pointer_events = "none",
-		},
+		-- What moves (the ghost, the fill, the notches, the thumb), mounted
+		-- once the track has its width: built before it, they sprang from a
+		-- stand-in width to their place each time the slider opened.
 		ui.show(measured, ui.div {
 			absolute = true,
 			left = 0,
@@ -450,6 +444,8 @@ return ui.component(function(props: Props): Node
 	if not props.title then
 		return groove
 	end
+	-- The header, one line: the title, the level's name beside it (rolling
+	-- as it changes), the caller's control at the right.
 	return ui.column {
 		w_full = true,
 		gap = "$space.2",
@@ -458,24 +454,24 @@ return ui.component(function(props: Props): Node
 			px = "$space.2",
 			items = "center",
 			gap = "$space.2",
-			ui.column {
+			ui.row {
 				grow = 1,
 				min_w = 0,
-				gap = "$zeron.space.hair",
+				gap = "$space.2",
+				items = "center",
+				-- (As the model's chip reads: its name, then its level, quieter.)
 				Text {
 					props.title,
-					style = "mono_small",
-					tone = "tertiary",
-					letter_spacing = text_styles.TRACK.wide,
+					style = "body",
+					shrink = 0,
 				},
 				RollText {
 					function(): string
 						local l = levels()[index()]
 					return if l then l.label else ""
 					end,
-					text_size = "$font.size.sm",
-					weight = "$font.weight.medium",
-					color = "$text.primary",
+					text_size = "$font.size.md",
+					color = "$text.tertiary",
 				},
 			},
 			props.accessory,

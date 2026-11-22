@@ -4,6 +4,7 @@ local control = require("@self/control")
 local material = require("@self/material")
 local EditorMenu = require("@self/editor_menu")
 local Text = require("@self/text")
+local InlineError = require("@self/inline_error")
 
 local M = {}
 
@@ -86,23 +87,9 @@ local function notes(props: WrapProps): Node?
 			grow = 1,
 			min_w = 0,
 			if err
-				then ui.show(problem, ui.row {
-					gap = "$space.1",
-					items = "center",
-					color = "$zeron.tone.danger.ink",
-					live = "polite",
-					-- Half a point up: an icon beside text sits on its
-					-- x-height, not its box.
-					ui.div { y = -0.5, Icon { name = "danger-triangle", size = "xs" } },
-					Text {
-						function()
-							return problem() or ""
-						end,
-						style = "caption",
-						tone = "inherit",
-						wrap = true,
-					},
-				}, if hint then M.hint(hint) else nil)
+				then ui.show(problem, InlineError { function(): string
+					return problem() or ""
+				end }, if hint then M.hint(hint) else nil)
 				elseif hint then M.hint(hint)
 				else nil,
 		},

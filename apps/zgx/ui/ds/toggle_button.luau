@@ -75,7 +75,7 @@ export type Props = Merge<ContainerProps, {
 	text: string?,
 	size: icon_button.Size?,
 	tone: icon_button.Tone?,
-	tooltip: (string | false)?,
+	tooltip: (string | Node | false)?,
 	tooltip_side: icon_button.Side?,
 	on_change: ((on: boolean) -> ())?,
 	pin: pin.Pin?,

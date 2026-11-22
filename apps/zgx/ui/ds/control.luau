@@ -29,6 +29,11 @@ M.ROW = "$zeron.menu.row"
 M.HAIRLINE = 1
 M.DOT = { xs = 4, sm = 5, md = 6, lg = 8 }
 
+-- A pane of the window (the sidebar, the page, the panel, Settings' list and
+-- page): its corners and its one hairline. Where nothing may move for it,
+-- `border_over = true` paints it over what the pane holds.
+M.PANE = { rounded = "$zeron.inset.radius", border = M.HAIRLINE, border_color = "$zeron.inset.edge" }
+
 -- How far a 16 glyph or box sits down to centre on an 18 line.
 M.GLYPH_DROP = ui.raw(1, "centres a 16 glyph on an 18 line")
 
@@ -270,6 +275,21 @@ function M.follow<T>(v: T | Readable<T> | (() -> T)): T | (() -> T)
 		end
 	end
 	return v :: T
+end
+
+-- How deep a list's or a small panel's edges fade.
+M.SCROLL_FADE = 12
+
+-- A scroll's edge fades, for a list (whose runs past its edges zgx doesn't
+-- measure, so `fade_overflow` can't say): each as deep as there is more past
+-- it that way, easing out as an end comes. `over`: how far its content runs
+-- past its view.
+function M.edge_fades(offset: State<number>, over: () -> number, depth: number?): () -> { number }
+	local d = depth or M.SCROLL_FADE
+	return function(): { number }
+		local o = offset:get()
+		return { math.min(o, d), math.min(math.max(0, over() - o), d) }
+	end
 end
 
 return M

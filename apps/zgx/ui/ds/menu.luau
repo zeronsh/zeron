@@ -222,8 +222,6 @@ function M.Row(props: RowProps): Node
 	if props.shortcut then
 		table.insert(p, Kbd {
 			keys = props.shortcut,
-			look = "plain",
-			size = "md",
 			tone = "quiet",
 		})
 	end
@@ -273,7 +271,12 @@ function M.Group(props: { heading: (string | Message)?, [any]: any }): Node
 end
 
 function M.List(props: { lines: Node, h: any, before: { Node }?, [any]: any }): Node
-	local scroll: { [any]: any } = { w_full = true, overscroll = "contain" }
+	local scroll: { [any]: any } = {
+		w_full = true,
+		overscroll = "contain",
+		fade = { control.SCROLL_FADE, control.SCROLL_FADE },
+		fade_overflow = true,
+	}
 	for k, v in props do
 		if k ~= "lines" and k ~= "before" and k ~= "id" and type(k) ~= "number" then
 			scroll[k] = v
@@ -288,6 +291,50 @@ function M.List(props: { lines: Node, h: any, before: { Node }?, [any]: any }): 
 	return ui.column(col)
 end
 
+-- How far a menu's shadow reaches over it: a native panel holds that room
+-- too, and the system won't put it under the menu bar.
+function M.shadow_above(): number
+	local v: any = ui.theme.get("zeron.menu.shadow")
+	local s = if type(v) == "table" and type(v[1]) == "table" then v[1] else v
+	if type(s) ~= "table" or type(s.blur) ~= "number" then
+		return 64
+	end
+	return math.max(0, s.blur * 1.5 + (s.spread or 0) - (s.y or 0))
+end
+
+-- A list's height in a panel with `room` (nil: any): as tall as it wants,
+-- less what the panel's other rows leave it. `content` and `list`: refs on
+-- the panel's content and on the list.
+function M.fitted(want: () -> number, content: any, list: any, room: () -> number?, least: number): () -> number
+	return function(): number
+		local v = want()
+		local most, all, own = room(), content.height, list.height
+		if not most or not all or not own then
+			return v
+		end
+		return math.min(v, math.max(least, most - (all - own)))
+	end
+end
+
+-- The rows a list keeps however short of room it is, while it has them.
+M.LEAST_ROWS = 4
+
+-- Which side of its trigger a panel opens on: the one asked for while all
+-- of it fits there, else the one with more room, so a list is never left a
+-- sliver with the page free on the trigger's other side.
+function M.side(prefer: string, below: number, above: number, need: number): string
+	local there, other = below, above
+	if prefer == "top" then
+		there, other = above, below
+	end
+	if there >= need or there >= other then
+		return prefer
+	end
+	return if prefer == "top" then "bottom" else "top"
+end
+
+-- A line's height there: a row's `row`, a heading's the theme's (a first
+-- one's without the room over it).
 local function line_height(line: string, i: number, row: number): number
 	if line == "heading" then
 		local heading = (ui.theme.get("zeron.menu.heading") :: number)
@@ -319,7 +366,13 @@ function M.list_height(lines: { string }, rows: number, row: number): number
 	return h
 end
 
-function M.reveal(offset: State<number>, lines: { string }, at: number, rows: number, row: number)
+-- Scroll a list (its scroll's `offset`) as little as brings its line `at`
+-- into view whole, with the heading over it if one is (going up, a
+-- section's first row shows under its name). `lines`, `rows` and `row` as
+-- `M.list_height` takes them: the view is the height it gives. A list the
+-- keys move a highlight through calls it as they move it (not as the
+-- pointer does: a row it's over is in view, and the wheel is its own).
+function M.reveal(offset: State<number>, lines: { string }, at: number, rows: number, row: number, standing: number?)
 	if not lines[at] then
 		return
 	end
@@ -335,7 +388,12 @@ function M.reveal(offset: State<number>, lines: { string }, at: number, rows: nu
 		end
 		y += line_height(lines[i], i, row)
 	end
+	-- (`standing`: how tall the list really stands, where its room cut it.)
 	local view = M.list_height(lines, rows, row)
+	if standing and standing > 0 then
+		view = math.min(view, standing)
+	end
+	-- (A heading and its row taller than the view: the row.)
 	top = math.max(top, y - view)
 	local o = offset:peek()
 	if top < o then
@@ -371,6 +429,22 @@ function M.trigger(props: { [any]: any }): any
 		end
 	end
 	return props
+end
+
+-- A row's glyph on a quiet well, in the rows' glyph column: a file's icon,
+-- wherever a list of them is searched.
+function M.well(child: Child): Node
+	return ui.div {
+		w = "$zeron.menu.glyph.box",
+		h = "$zeron.menu.glyph.box",
+		shrink = 0,
+		items = "center",
+		justify = "center",
+		rounded = "$radius.md",
+		bg = "$zeron.chip.well",
+		color = "$text.secondary",
+		child,
+	}
 end
 
 function M.panel(props: { [any]: any }): { [any]: any }

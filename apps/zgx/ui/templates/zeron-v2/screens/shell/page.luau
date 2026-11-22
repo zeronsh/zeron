@@ -379,6 +379,8 @@ return function(props: Props): Node
 	local revealing = ui.use_state(false)
 	local base = open_w:peek()
 	local off = ui.use_state(0)
+	-- (The page lands as the step ends: ds/motion `landing`.)
+	motion.glide("panel", off)
 	local easing: any = nil
 	local steps = 0
 	local function owner(peek: boolean): string

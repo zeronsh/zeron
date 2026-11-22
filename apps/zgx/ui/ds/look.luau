@@ -47,7 +47,13 @@ function M.theme(value: string?): { [string]: any }?
 	if not a.preset then
 		return nil
 	end
-	return { accent = `$zeron.accents.{a.value}` }
+	local set = `$zeron.accent_set.{a.value}`
+	return {
+		accent = `$zeron.accents.{a.value}`,
+		["accent.hover"] = `{set}.hover`,
+		["zeron.accent.active"] = `{set}.active`,
+		["zeron.tone.accent.ink"] = `{set}.ink`,
+	}
 end
 
 M.TEXT_SIZES = { 12, 13, 14, 15, 16 }
@@ -137,6 +143,29 @@ function M.accented_ink(own: any): () -> any
 		end
 		return if type(own) == "function" then own() else own
 	end
+end
+
+-- A token's value as the window wears it, for what has to read a colour
+-- itself (a fade, a chart, a web page's overlay): `ui.theme.get` reads the
+-- theme under the window's overrides, so it would answer the default accent.
+local FOLLOWS_ACCENT = { ["zeron.accented.ink"] = "accent" }
+function M.worn(token: string): any
+	local over = M.window_theme()
+	if over then
+		for _ = 1, 6 do
+			local v = over[token]
+			if type(v) == "string" and string.sub(v, 1, 1) == "$" then
+				token = string.sub(v, 2)
+			elseif v ~= nil then
+				return v
+			elseif FOLLOWS_ACCENT[token] then
+				token = FOLLOWS_ACCENT[token]
+			else
+				break
+			end
+		end
+	end
+	return ui.theme.get(token :: any)
 end
 
 -- What the main window wears over its theme (ds/palettes, worn by

@@ -19,6 +19,7 @@
 -- the session's model while the window is.
 
 local Changes = require("@ds/git_changes")
+local InlineError = require("@ds/inline_error")
 local git = require("@ds/git")
 local Badge = require("@ds/badge")
 local Button = require("@ds/button")
@@ -285,7 +286,7 @@ return function(zeron: any, Repo: any, words: any)
 			end
 			local d = m.diff_of(f)
 			if d and d.problem then
-				return Text { words(d.problem, m.status:peek()).body, style = "caption", color = "$zeron.tone.danger.ink" }
+				return InlineError { words(d.problem, m.status:peek()).body }
 			end
 			if d and d.cut then
 				return Text { zeron.t("diff.cut"), style = "caption", tone = "tertiary" }

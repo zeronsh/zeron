@@ -457,10 +457,11 @@ local function view(plugin: string): Node
 	end
 	return ds.Settings.Page {
 		title = name,
-		trail = ui.show(function(): boolean
+		-- Unverified, on the title's line, for one whose maker Zeron can't
+		-- vouch for (as its row says).
+		actions = ui.show(function(): boolean
 			return words.unverified(item())
 		end, ds.Badge { ui.t("plugins.words.unverified"), tone = "warning", class = "plugin-unverified" }),
-		trail_top = true,
 		description = function(): string
 			local e = M.of(plugin)
 			if e and type(e.description) == "string" and e.description ~= "" then

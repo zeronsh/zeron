@@ -230,7 +230,6 @@
       "zoom_in": "放大",
       "zoom_out": "缩小",
       "fit_or_actual": "适合窗口或实际大小",
-      "fit_or_actual_tip": "适合窗口 {fit} · 实际大小 {actual}",
       "preview_or_source": "预览或源代码",
       "show": "显示",
       "preview": "预览",
@@ -384,7 +383,6 @@
     },
     "files_pane": {
       "toggle_tree": "切换文件树",
-      "toggle_tree_tip": "切换文件树  {keys}",
       "close_tree": "关闭文件树"
     },
     "code_editor": {
@@ -433,15 +431,6 @@
     },
     "sidebar": {
       "unknown_device": "未知设备",
-      "pr": {
-        "open": "打开",
-        "merged": "已合并",
-        "closed": "已关闭",
-        "draft": "草稿",
-        "tooltip": "{state} · {title}",
-        "tooltip_untitled": "{state}的拉取请求",
-        "label": "拉取请求 {n}，{state, select, open {打开} merged {已合并} closed {已关闭} other {草稿}}"
-      },
       "subagents_running": "{n, plural, other {# 个子智能体运行中}}",
       "session_name": "会话名称",
       "archive": "归档",
@@ -568,7 +557,6 @@
       "zoom_out": "缩小",
       "zoom_in": "放大",
       "fit_or_own": "适合窗口或实际大小",
-      "fit_tip": "适合窗口  {fit}  ·  实际大小  {actual}",
       "copy_image": "拷贝图像",
       "copy_image_menu": "拷贝图像",
       "copy_path": "拷贝路径",
@@ -585,27 +573,25 @@
       "access": {
         "label": "访问权限",
         "supervised": "需批准",
-        "supervised_hint": "运行命令和更改文件前先询问。",
+        "supervised_hint": "运行命令和编辑前先询问。",
         "edits": "自动接受编辑",
-        "edits_hint": "应用编辑，执行其他操作前先询问。",
+        "edits_hint": "自动应用编辑，其余操作先询问。",
         "auto": "自动",
-        "auto_hint": "由智能体自己的审查判断：安全的操作直接执行，有风险的会询问你。",
+        "auto_hint": "仅在操作有风险时询问。",
         "auto_unavailable": "自动模式不可用",
-        "auto_unavailable_hint": "此智能体不支持自动模式。请选择其他访问模式或智能体。",
+        "auto_unavailable_hint": "此智能体不支持自动模式。",
         "full": "完全访问",
-        "full_hint": "运行命令和编辑时不询问。"
+        "full_hint": "全部执行，不再询问。"
       },
       "plan": {
         "mode": "计划模式",
-        "hint": "更改前先探索并提出计划。",
+        "hint": "更改前先提出计划。",
         "short": "计划"
       },
       "checkout": {
         "label": "检出",
         "local": "本地检出",
-        "local_hint": "在项目自己的文件夹中工作。",
-        "worktree": "工作树",
-        "worktree_hint": "拥有独立分支的隔离副本。"
+        "worktree": "工作树"
       },
       "work_in": "工作位置",
       "reach": {
@@ -860,7 +846,6 @@
       "send_now_hint": "立即发送，打断当前轮次",
       "steer_hint": "引导：在当前轮次中向智能体传话",
       "send_next_hint": "在下一轮发送",
-      "hint_last": "{what} · {key}",
       "save_to_queue": "保存到队列",
       "cancel": "取消",
       "edit": "编辑",
@@ -911,7 +896,6 @@
       "account_of": "{name} 账户",
       "no_account": "无",
       "model": "模型",
-      "search_starred": "搜索已加星标的模型…",
       "search_agent": "搜索 {agent} 模型…",
       "search_all": "搜索模型…",
       "no_starred": "没有已加星标的模型",
@@ -920,7 +904,6 @@
       "none_to_offer": "{agent}没有可用模型",
       "not_found": "未找到模型",
       "not_found_hint": "{where}中没有与“{q}”匹配的内容",
-      "where_starred": "已加星标的模型",
       "where_models": "模型",
       "add_key": "添加 {name} API 密钥",
       "agents": "智能体"
@@ -1036,7 +1019,6 @@
         "files": "文件",
         "settings": "设置"
       },
-      "pr": "拉取请求 {n}，{state, select, open {打开} merged {已合并} closed {已关闭} other {草稿}}",
       "pinned": "已置顶",
       "recent": "最近",
       "loading": "正在加载…",
@@ -2796,7 +2778,7 @@
       "hide_details": "隐藏会话详情",
       "show_details": "显示会话详情",
       "panel": "面板",
-      "panel_tooltip": "面板  {key}"
+      "panel_tooltip": "面板"
     },
     "page": {
       "plugin": "插件",
@@ -2870,6 +2852,8 @@
       "settings_page": "设置：{title}",
       "go_to": "前往",
       "frosted_glass": "磨砂玻璃",
+      "switch_to_dark": "切换到深色模式",
+      "switch_to_light": "切换到浅色模式",
       "search": "搜索会话、命令和文件…",
       "app": "应用",
       "reload_zeron": "重新启动 Zeron",
@@ -3194,7 +3178,8 @@
       "untitled": "未命名对话"
     },
     "invocations": {
-      "couldnt_list": "无法列出命令"
+      "couldnt_list": "无法列出命令",
+      "couldnt_list_skills": "无法列出技能"
     },
     "reply_images": {
       "couldnt_read": "无法读取"
@@ -3253,6 +3238,7 @@
       "edit_unavailable": "暂时无法编辑该消息",
       "couldnt_stop_task": "无法停止该进程",
       "commands_or_skills": "命令或技能",
+      "couldnt_search_files": "无法搜索文件",
       "drop_to_mention": "松开以提及",
       "mention_sections": {
         "files": "文件",
@@ -3388,7 +3374,7 @@
       "terminal": "终端 {n}",
       "actions": "标签页操作",
       "close": "关闭标签页",
-      "close_tooltip": "关闭标签页  {key}",
+      "close_tooltip": "关闭标签页",
       "close_others": "关闭其他标签页",
       "close_left": "关闭左侧标签页",
       "close_right": "关闭右侧标签页",
@@ -3458,7 +3444,7 @@
       "page_controls": "页面",
       "stop": "停止",
       "annotate": "标注",
-      "annotate_tooltip": "标注元素  {key}",
+      "annotate_tooltip": "标注元素",
       "open_in_browser": "在浏览器中打开",
       "find": {
         "label": "在页面中查找"
@@ -3911,8 +3897,6 @@
       "settings_of": "{name}设置",
       "review": "查看",
       "show_folder": "显示文件夹",
-      "builtin": "{name}是 Zeron 的一部分",
-      "remove_named": "移除 {name}",
       "update": "更新",
       "none_yours": "你还没有插件",
       "none": "暂无插件",
@@ -3945,7 +3929,9 @@
       "install_dialog_title_device": "在 {device} 上安装插件",
       "install_dialog_body_device": "粘贴 .zeron-plugin 文件、GitHub 发布版或代码仓库的链接，或选择这台电脑上的文件。Zeron 会检查是谁签名的，在它在那里运行前，由你允许它请求的权限。",
       "setup_title": "完成账户设置",
-      "setup_body": "选择工作空间后，你的插件会立即加载。"
+      "setup_body": "选择工作空间后，你的插件会立即加载。",
+      "more_for": "{name} 的更多选项",
+      "remove": "移除"
     },
     "consent": {
       "made_by_you": "由你制作",

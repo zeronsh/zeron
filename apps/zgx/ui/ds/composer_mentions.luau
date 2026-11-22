@@ -1,9 +1,40 @@
+-- Mentions in the draft: `@` a file or folder, `/` a command, `$` a skill
+-- (Zeron's triggers, crates/ui/src/composer.rs: `@` and `/` after a space
+-- or at a start, `$` not before a digit, none inside code). As one is
+-- typed, a tray opens from the composer's top with what matches (the deck's
+-- kind, on the composer's own glass, the pill staying where it is), its
+-- first row lit; ↑ and ↓ move (the list scrolling to keep it in view), Enter or Tab
+-- take the row (with no row, Enter sends the draft), Escape puts it away for
+-- that token.
+-- It shows while the caret is in a token, the field has the keys, the
+-- window is at the front and the composer is in view, unless that token's
+-- list was put away; the caret leaving the token, or a trigger typed, ends
+-- that. Hidden is never put away: the window going to the back, Settings
+-- over the page, the field losing the keys. A row chosen lands in the draft
+-- as its token and a space: a file by its name alone (as Zeron's chips name
+-- it), the shortest end of its path that tells it from another of that
+-- name; the path it stands for is kept beside the draft (`refs`).
+--
+-- A token in the draft is styled in type alone (zgx's text has no inline
+-- chips, and a wash made a selection of every mention): its trigger greyed
+-- as a markdown marker is, a file's name in the text's ink a weight up, a
+-- command's or a skill's in the accent. Quiet at rest, plainly a
+-- reference, calm in a long sentence.
+--
+--   local m = mentions.use { field = field, value = draft, sources = { ["@"] = files, ["/"] = commands, ["$"] = skills } }
+--   m.tray()                         -- in the composer's frame
+--   on_key = function(e) if m.keys(e) then return true end … end
+--   on_caret = m.on_caret, highlight = mentions.highlight
+
 local Icon = require("@self/icon")
 local FileIcon = require("@self/file_icons")
 local FadeText = require("@self/fade_text")
 local Menu = require("@self/menu")
 local Skeleton = require("@self/skeleton")
 local Launcher = require("@self/mention_launcher")
+local control = require("@self/control")
+local motion = require("@self/motion")
+local InlineError = require("@self/inline_error")
 
 local M = {}
 
@@ -27,7 +58,19 @@ M.filter = tokens.filter
 M.short = tokens.short
 M.highlight = tokens.highlight
 
-local ROWS, ROW, WIDTH = 7, 32, 320
+-- How many rows show before the list scrolls, and the panel's width.
+local ROWS, WIDTH = 7, 320
+-- A row's height: the menus', as the `@` list's.
+local function row_h(): number
+	return ui.theme.get("zeron.menu.row") :: number
+end
+-- Kept from the window's top where nothing says how much room it has, and
+-- the most it stands (Zeron's completion menus).
+local MARGIN, MAX_H = 8, 320
+-- What a tray holds round its list before it's been measured.
+local TRAY_AROUND = 72
+-- How it opens and folds: the deck's trays' fold.
+local FOLD: TweenOptions = { duration = motion.STEPS.slow, ease = motion.CURVES.enter }
 
 export type Use = {
 	field: any,
@@ -36,11 +79,21 @@ export type Use = {
 	sources: any,
 	titles: { [string]: string }?,
 	empty: { [string]: string }?,
+	-- Why a trigger's list couldn't be had, if it couldn't (a search that
+	-- failed, an agent's commands not listed): said over what did come, in
+	-- place of "No … available". Read as the list shows (followed).
+	failed: ((trigger: Trigger) -> string?)?,
+	-- Called with the item taken (after it lands in the draft).
+	-- (And the token it is in the draft: a file's is its shortest name.)
 	on_choose: ((item: Item, trigger: Trigger, token: string) -> ())?,
 	enabled: ((trigger: Trigger) -> boolean)?,
 	in_view: (() -> boolean)?,
 	key: (() -> any)?,
 	sections: { [string]: { Launcher.Section } }?,
+	-- The composer's frame (a ref), and how much room its page has for the
+	-- tray: without one, what's over the frame in the window.
+	over: any?,
+	room: (() -> number?)?,
 }
 
 local ALL_EACH = 6
@@ -160,34 +213,28 @@ function M.use(opts: Use)
 		end
 		return not opts.in_view or opts.in_view()
 	end
-	local function live_now(): boolean
-		if not focused:peek() or ui.window.active:peek() == false then
-			return false
-		end
-		return not opts.in_view or opts.in_view()
-	end
-	local away = 0
-	ui.effect(function()
-		if ui.window.active:get() == false then
-			away += 1
-		end
-	end)
+	-- The list shows while the caret is in a token whose list wasn't put
+	-- away, wherever it could show. Nothing else decides it.
 	local function open(): boolean
 		local t = token:get()
 		return t ~= nil and away_from() ~= t.from and live()
 	end
 	local offset = ui.use_state(0)
+	-- The plain list's panel and scroll, and the launcher's list.
+	local list_content, list_ref, launcher_list = ui.ref(), ui.ref(), ui.ref()
+	-- The lit row brought into view, as the keys move it: past the rows
+	-- that show, the list scrolls with it.
 	local function reveal(i: number)
 		local t = token:peek()
 		if sections_of(t) then
-			Launcher.reveal(offset, shown:peek(), scope:peek() == "all", i)
+			Launcher.reveal(offset, shown:peek(), scope:peek() == "all", i, launcher_list.height)
 			return
 		end
 		local lines = {}
 		for _ = 1, #shown:peek() do
 			table.insert(lines, "row")
 		end
-		Menu.reveal(offset, lines, i, ROWS, ROW)
+		Menu.reveal(offset, lines, i, ROWS, row_h(), list_ref.height)
 	end
 	ui.effect(function()
 		token:get()
@@ -329,9 +376,9 @@ function M.use(opts: Use)
 	local function row(item: Item, i: number): Node
 		local lead: Node
 		if item.file then
-			lead = FileIcon { name = item.label, dir = item.dir, size = 16 }
+			lead = FileIcon { name = item.label, dir = item.dir, size = 14 }
 		else
-			lead = Icon { name = item.icon or "command", size = "md" }
+			lead = Icon { name = item.icon or "command", size = "sm" }
 		end
 		return ui.button {
 			id = `mention-{i}`,
@@ -340,7 +387,7 @@ function M.use(opts: Use)
 				return active:get() == i
 			end,
 			label = item.label,
-			h = ROW,
+			h = "$zeron.menu.row",
 			w_full = true,
 			px = "$space.2",
 			gap = "$space.2",
@@ -361,14 +408,46 @@ function M.use(opts: Use)
 			on_click = function()
 				choose(item)
 			end,
-			ui.div { w = "$zeron.menu.glyph.box", h = "$zeron.menu.glyph.box", shrink = 0, items = "center", justify = "center", color = "$text.secondary", lead },
+			Menu.well(lead),
 			FadeText { item.label, style = "body", literal = true, shrink = 0, max_w = LABEL_MAX, color = "$text.primary" },
 			if item.detail
 				then FadeText { item.detail, style = "caption", literal = true, grow = 1, color = "$text.tertiary" }
 				else nil,
 		}
 	end
-	local function popover(anchor: Node): { [any]: any }
+	-- The room it has, up to the menus' most, less the rule under it. (Read
+	-- as a token opens: what's typed moving the pill is no reason to lay the
+	-- list out again.)
+	local function room(): number?
+		token:get()
+		local most = if opts.room then opts.room() else nil
+		if most == nil then
+			local el = if opts.over then opts.over:peek() else nil
+			most = if el and el.y then el.y - MARGIN else nil
+		end
+		if most == nil then
+			return nil
+		end
+		return math.clamp(most, row_h() * Menu.LEAST_ROWS, MAX_H) - control.HAIRLINE
+	end
+	-- How tall it stands: all of what it holds, nothing when it's shut.
+	local tray_ref = ui.ref()
+	local tray_h = ui.computed(function(): number
+		if not open() then
+			return 0
+		end
+		return tray_ref.height or 0
+	end)
+	-- The least it stands: what's round its list and the rows a list keeps,
+	-- or all it holds if that's less.
+	local function tray_least(): number
+		local h = tray_h:get()
+		local list = if sections_of(token:get()) ~= nil then launcher_list.height else list_ref.height
+		local around = if h > 0 and list then h - list else TRAY_AROUND
+		local least = around + row_h() * Menu.LEAST_ROWS
+		return if h > 0 then math.min(h, least) else least
+	end
+	local function tray(): Node
 		local function title(): string
 			local t = token:get()
 			if not t then
@@ -392,6 +471,16 @@ function M.use(opts: Use)
 				)
 			return locale.s(if t.query == "" then "ds.composer_mentions.none_available" else "ds.composer_mentions.none_matching", { what = what })
 		end
+		local function failed(): string?
+			local t = token:get()
+			if not t or not opts.failed then
+				return nil
+			end
+			return opts.failed(t.trigger)
+		end
+		-- keyed by position, not by item: a keyed row outlives a re-filter with the
+		-- index it was built at, so the lit row never matched, and two skills
+		-- installed in two places share a name
 		local placed = ui.computed(function(): { { item: Item, i: number } }
 			local out = {}
 			for i, item in shown:get() do
@@ -411,29 +500,14 @@ function M.use(opts: Use)
 		for _ = 1, 3 do
 			table.insert(skeleton, Skeleton.Row { lead = 18, line = 0 })
 		end
-		return Menu.panel {
-			id = "mention-popover",
-			open = open,
-			on_close = function()
-				local t = token:peek()
-				if not t then
-					return
-				end
-				local from, aways, key = t.from, away, key_now()
-				ui.after(0, function()
-					local now = token:peek()
-					if now and now.from == from and away == aways and key_now() == key and live_now() then
-						dismiss(key, from)
-					end
-				end)
-			end,
-			at_caret = true,
-			autofocus = false,
-			w = function(): number
-				return if sections_of(token:get()) then Launcher.width() else WIDTH
-			end,
-			placement = { side = "top", align = "start", offset = 8 },
-			anchor = anchor,
+		local content = ui.column {
+			id = "mention-tray",
+			ref = tray_ref,
+			w_full = true,
+			shrink = 0,
+			-- (A press in it leaves the draft the keys.)
+			focus_on_press = false,
+			-- A launcher's trigger (`@`): the launcher; the others, the list.
 			ui.show(function(): boolean
 				return sections_of(token:get()) ~= nil
 			end, Launcher.Panel {
@@ -445,6 +519,9 @@ function M.use(opts: Use)
 				sections = ((opts.sections or {}) :: any)["@"] or {},
 				counts = counts,
 				loading = loading,
+				failed = failed,
+				room = room,
+				list_ref = launcher_list,
 				empty = function(which: string, q: string): string
 					return locale.s(
 						if q == "" then `ds.mention_launcher.empty.{which}` else `ds.mention_launcher.none.{which}`,
@@ -453,38 +530,69 @@ function M.use(opts: Use)
 				end,
 				choose = choose,
 			}, ui.column {
+				ref = list_content,
 				id = "mention-panel",
 				focus_on_press = false,
 				w_full = true,
 				gap = 0,
+				-- (Its heading clear of the composer's corner.)
+				pt = "$space.1",
 				Menu.List {
 					id = "mention-list",
 					before = {
 						Menu.Heading { title, first = true },
 						ui.show(loading, ui.column { gap = "$zeron.list.gap", table.unpack(skeleton) }),
 						ui.show(function()
-							return not loading() and #shown:get() == 0
+							return not loading() and failed() ~= nil
+						end, ui.row {
+							id = "mention-failed",
+							h = "$zeron.menu.row",
+							px = "$space.2",
+							items = "center",
+							InlineError { function(): string
+								return failed() or ""
+							end },
+						}),
+						ui.show(function()
+							return not loading() and #shown:get() == 0 and failed() == nil
 						end, ui.row {
 							id = "mention-empty",
-							h = ROW,
+							h = "$zeron.menu.row",
 							px = "$space.2",
 							items = "center",
 							Text { empty, style = "caption", tone = "tertiary" },
 						}),
 					},
 					lines = rows,
-					h = function(): number
+					ref = list_ref,
+					h = Menu.fitted(function(): number
 						local lines = {}
 						for _ = 1, #shown:get() do
 							table.insert(lines, "row")
 						end
-						return Menu.list_height(lines, ROWS, ROW)
-					end,
+						return Menu.list_height(lines, ROWS, row_h())
+					end, list_content, list_ref, room, row_h() * Menu.LEAST_ROWS),
 					offset = offset,
 					role = "listbox",
 					label = title,
 				},
 			}),
+			-- The rule between it and what's under it, edge to edge.
+			ui.div { h = control.HAIRLINE, w_full = true, shrink = 0, bg = "$border.subtle", aria_hidden = true },
+		}
+		return ui.column {
+			absolute = true,
+			left = 0,
+			right = 0,
+			bottom = "100%",
+			overflow = "hidden",
+			-- Its rows concentric with the composer's corner.
+			theme = { zeron = { menu = { row_radius = control.nest("$zeron.composer.radius", 1, "$space.1") } } },
+			h = motion.tween(tray_h, FOLD),
+			opacity = motion.tween(ui.computed(function(): number
+				return if open() then 1 else 0
+			end), motion.step("base")),
+			ui.show(open, content),
 		}
 	end
 	return {
@@ -497,7 +605,9 @@ function M.use(opts: Use)
 		on_focus = on_focus,
 		descendant = descendant,
 		choose = choose,
-		popover = popover,
+		tray = tray,
+		tray_h = tray_h,
+		tray_least = tray_least,
 		refs = refs,
 	}
 end

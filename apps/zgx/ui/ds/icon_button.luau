@@ -91,7 +91,7 @@ export type Props = Merge<ContainerProps, {
 	size: Size?,
 	tone: Tone?,
 	lit: (boolean | State<boolean> | () -> boolean)?,
-	tooltip: (string | false)?,
+	tooltip: (string | Node | false)?,
 	tooltip_side: Side?,
 	pin: pin.Pin?,
 	[number]: Child,

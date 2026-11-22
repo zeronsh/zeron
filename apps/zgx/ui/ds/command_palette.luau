@@ -2,12 +2,15 @@ local motion = require("@self/motion")
 local text_styles = require("@self/text_styles")
 local control = require("@self/control")
 local Icon = require("@self/icon")
+local FileIcon = require("@self/file_icons")
 local Mark = require("@self/mark")
 local Tile = require("@self/tile")
 local Text = require("@self/text")
 local FadeText = require("@self/fade_text")
 local Switch = require("@self/switch")
 local Kbd = require("@self/kbd")
+local Badge = require("@self/badge")
+local Tooltip = require("@self/tooltip")
 local Menu = require("@self/menu")
 local status = require("@self/status")
 local ascii = require("@self/ascii")
@@ -43,6 +46,8 @@ export type Item = {
 	section: string,
 	scope: string?,
 	icon: Icon.Name?,
+	-- A file's name: its icon, in place of `icon`, as the `@` list shows it.
+	file_icon: string?,
 	mark: Mark.Name?,
 	hue: string?,
 	src: string?,
@@ -53,6 +58,11 @@ export type Item = {
 	shortcut: string?,
 	session: Session?,
 	toggle: State<boolean>?,
+	-- Its run done in place too (the palette stays open), the row then
+	-- another, with its own id, saying what it would do next ("Switch to
+	-- light mode"), the highlight on it.
+	stays: boolean?,
+	-- The page it opens.
 	page: (() -> Page)?,
 	checked: (() -> boolean)?,
 	pinned: boolean?,
@@ -471,24 +481,8 @@ type Row = {
 -- A rule across the whole card, edge to edge: a menu's.
 local rule = Menu.Rule
 
-local function pr_badge(pr: { number: number, state: ("open" | "merged" | "closed" | "draft")? }): Node
-	local state = pr.state or "open"
-	local hue = `$zeron.pr.{state}`
-	return ui.row {
-		shrink = 0,
-		relative = true,
-		h = control.HUE_BADGE.h,
-		px = "$space.1",
-		gap = "$zeron.space.hair",
-		items = "center",
-		rounded = "$radius.sm",
-		label = locale.t("ds.command_palette.pr", { n = tostring(pr.number), state = state }),
-		ui.div { absolute = true, left = 0, right = 0, top = 0, bottom = 0, rounded = "$radius.sm", bg = hue, opacity = control.HUE_BADGE.wash },
-		ui.div { color = hue, opacity = control.HUE_BADGE.ink, Icon { name = if state == "draft" then "pull-request-draft" else "pull-request", size = "xxs" } },
-		Text { tostring(pr.number), style = "label", color = hue, tabular = true, opacity = control.HUE_BADGE.ink },
-	}
-end
-
+-- What is open: a page, and what it showed when another opened over it
+-- (its search, highlight and scope, given back on the way back).
 type Level = { page: Page, query: string, hi: string?, scope: string }
 
 local Body = ui.component(function(props: Props & { recent_state: State<{ string }> }): Node
@@ -582,6 +576,8 @@ local Body = ui.component(function(props: Props & { recent_state: State<{ string
 	local last: { page: Page?, q: string, found: { Item }, list: { Item }? } = { page = nil, q = "", found = {}, list = nil }
 	local last_query, last_depth, last_scope = nil :: string?, 0, ""
 	local land: string? = nil
+	-- Set as a row is done in place: its place, for the row it became.
+	local stayed_at: number? = nil
 
 	local function build()
 		local q = query:get()
@@ -837,7 +833,13 @@ local Body = ui.component(function(props: Props & { recent_state: State<{ string
 		local fresh = q ~= last_query or d ~= last_depth or sc ~= last_scope
 		last_query, last_depth, last_scope = q, d, sc
 		local now = hi:peek()
-		if fresh or now == nil or new_by_key[now] == nil then
+		local was = stayed_at
+		stayed_at = nil
+		if not fresh and was and now and new_by_key[now] == nil and new_nav[was] then
+			-- A row done in place, now another (its next step): the highlight
+			-- stays where it was, on the row in its place.
+			hi:set(new_nav[was])
+		elseif fresh or now == nil or new_by_key[now] == nil then
 			local want = land
 			if want and new_by_key[want] then
 				land = nil
@@ -1041,6 +1043,13 @@ local Body = ui.component(function(props: Props & { recent_state: State<{ string
 			return
 		end
 		remember(item.id)
+		if item.stays then
+			stayed_at = table.find(nav, r.key)
+			if item.run then
+				item.run()
+			end
+			return
+		end
 		open:set(false)
 		if item.run then
 			item.run()
@@ -1266,7 +1275,7 @@ local Body = ui.component(function(props: Props & { recent_state: State<{ string
 			color = "$text.tertiary",
 			ui.show(function(): boolean
 				return loading:get() or searching:get()
-			end, status.StatusIcon { kind = "working", size = 14 }, Icon { name = "palette-search", size = "md" }),
+			end, status.StatusIcon { kind = "working", size = 14 }, Icon { name = "search", size = "md" }),
 		},
 		ui.show(function(): boolean
 			return depth:get() > 1 or not scoped
@@ -1305,7 +1314,7 @@ local Body = ui.component(function(props: Props & { recent_state: State<{ string
 		table.insert(scope_options, {
 			value = s.id,
 			label = locale.t(s.label),
-			tooltip = ui.shortcut_text(`cmd+{i}`),
+			tooltip = Tooltip { keys = `cmd+{i}` },
 			count = function(): string
 				return count(counts:get()[s.id] or 0)
 			end,
@@ -1353,6 +1362,9 @@ local Body = ui.component(function(props: Props & { recent_state: State<{ string
 	)
 
 	local function glyph(item: Item): Node
+		if item.file_icon then
+			return Menu.well(FileIcon { name = item.file_icon, size = 14 })
+		end
 		local s = item.session
 		local inner: Node? = nil
 		if s then
@@ -1514,7 +1526,7 @@ local Body = ui.component(function(props: Props & { recent_state: State<{ string
 					table.insert(line, tag(locale.s("ds.command_palette.archived")))
 				end
 				if s.pr then
-					table.insert(line, pr_badge(s.pr))
+					table.insert(line, Badge.PullRequest { state = (s.pr.state or "open") :: any, number = s.pr.number, size = "sm" })
 				end
 				local corner = standing(s)
 				if corner then
@@ -1700,11 +1712,10 @@ local Body = ui.component(function(props: Props & { recent_state: State<{ string
 		},
 		Text {
 			function(): string
-				return string.upper(note().title)
+				return note().title
 			end,
-			style = "mono_small",
+			style = "label",
 			tone = "secondary",
-			letter_spacing = text_styles.TRACK.wide,
 		},
 		ui.show(function(): boolean
 			return note().hint ~= nil

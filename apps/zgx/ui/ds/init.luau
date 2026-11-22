@@ -34,6 +34,7 @@ local people = require("@self/people")
 local banner = require("@self/banner")
 local dialog = require("@self/dialog")
 local progress = require("@self/progress")
+local page = require("@self/page")
 local layout = require("@self/layout")
 local toolbar = require("@self/toolbar")
 local find_bar = require("@self/find_bar")
@@ -42,6 +43,14 @@ local inline_block = require("@self/inline_block")
 local skeleton = require("@self/skeleton")
 
 return {
+	-- A page's gutters in its card, as wide as it is: `ds.page.gutter(w)`.
+	page = { gutter = layout.gutter, narrow = layout.narrow, top = layout.TOP, bottom = page.BOTTOM },
+	-- A page in the page's card (ds/page): Settings', a catalog's, a
+	-- plugin's; and its room there, for a page Settings doesn't host.
+	Page = page.Page,
+	PageFrame = page.Frame,
+	-- Loads the themes and declares the app's tokens: an entry calls it
+	-- first, before it builds anything.
 	setup = tokens.setup,
 	Locale = locale,
 	Text = require("@self/text"),
@@ -84,6 +93,7 @@ return {
 	glass = require("@self/glass").style,
 	SectionTitle = require("@self/section_title"),
 	Hint = require("@self/hint"),
+	InlineError = require("@self/inline_error"),
 	FootNotice = require("@self/foot_notice"),
 	-- Primitives: fields, choices, notices, overlays, and the pieces
 	-- settings, onboarding and the git pages are built from.

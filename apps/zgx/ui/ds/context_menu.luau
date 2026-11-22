@@ -512,9 +512,7 @@ local function build_panel(props: PanelProps): Node
 		if e.shortcut then
 			table.insert(trail, Kbd {
 				keys = e.shortcut,
-				look = "plain",
-				size = "md",
-				tone = if enabled then "quiet" else "quiet",
+				tone = if enabled then "quiet" else "disabled",
 			})
 		end
 		if e.checked and not e.shortcut then

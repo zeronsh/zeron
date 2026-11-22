@@ -267,7 +267,7 @@ function M.find(props: Props): Node
 			id = "styleguide-find",
 			name = "Find a page",
 			lead = ds.Icon { name = "search", size = 16 },
-			words = SessionRow.line(SessionRow.label("Find a page"), SessionRow.hint("⌘K")),
+			words = SessionRow.line(SessionRow.label("Find a page"), ds.Kbd { keys = "cmd+k", tone = "quiet" }),
 			on_click = M.start_finding,
 		}
 	end, { w_full = true })

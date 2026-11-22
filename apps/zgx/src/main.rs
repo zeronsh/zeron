@@ -68,6 +68,8 @@ mod composer_layout_tests;
 #[cfg(test)]
 mod composer_motion_tests;
 #[cfg(test)]
+mod composer_glide_tests;
+#[cfg(test)]
 mod hit_sweep_tests;
 #[cfg(test)]
 mod hit_tests;

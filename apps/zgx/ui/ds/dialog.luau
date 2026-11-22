@@ -405,7 +405,7 @@ local function sheet_panel(props: SheetProps, children: { any }, close: () -> ()
 			grow = 1,
 			min_h = 0,
 			w_full = true,
-			fade = { 12, 12 },
+			fade = { control.SCROLL_FADE, control.SCROLL_FADE },
 			fade_overflow = true,
 			-- The inset on a column inside: a scroll clips inside its
 			-- own padding, and its fades would fall short of its edges.

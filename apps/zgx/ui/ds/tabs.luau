@@ -37,7 +37,7 @@ export type Option = {
 	count: any?,
 	-- Whether the label shows (its name stays).
 	label_when: (() -> boolean)?,
-	tooltip: string?,
+	tooltip: (string | Node)?,
 	-- The glyph alone: its label is its name and its tooltip.
 	icon_only: boolean?,
 	-- A heading between runs, in a list: not a tab.

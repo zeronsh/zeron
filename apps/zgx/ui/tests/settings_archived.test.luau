@@ -295,8 +295,12 @@ test("the header's words and the groups' names sit on the cards' text edge", fun
 	expect(first.w).to_be(card.w - 2)
 	expect(wash.x).to_be(first.x)
 	expect(wash.w).to_be(first.w)
+	-- Its project's tile (32, its initial centred) on the text edge, as a
+	-- plugin's is.
 	local initial = box(app, `{row("Port the sidebar fold")} >> "A"`)
-	expect(math.abs(initial.x + initial.w / 2 - (card.x + 17 + 14)) < 1).to_be(true)
+	expect(math.abs(initial.x + initial.w / 2 - (card.x + 17 + 16)) < 1).to_be(true)
+	-- Delete all on the title's line, its ink (inside the ghost's 10) on the
+	-- cards' end edge.
 	local delete = box(app, "#archived-delete-all")
 	expect(math.abs((delete.y + delete.h / 2) - (title.y + title.h / 2)) < 2).to_be(true)
 	expect(math.abs((delete.x + delete.w - 10) - (card.x + card.w - 17)) < 0.5).to_be(true)

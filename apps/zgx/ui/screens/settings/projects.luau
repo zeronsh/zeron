@@ -382,7 +382,7 @@ local function project_row(_p: Row, _i: number, p: State<Row>): Node
 	end
 	local function face(): Node
 		return ds.Tile {
-			size = 28,
+			size = sizes.ROW_LEAD,
 			project = if merged
 				then function(): string?
 					return p:get().id
@@ -609,7 +609,8 @@ function M.view(): Node
 		ds.Settings.Page {
 			title = ui.t("settings.projects.title"),
 			description = ui.t("settings.projects.description"),
-			trail = ui.row {
+			-- The search beside the one action, over the list it filters.
+			actions = ui.row {
 				gap = "$space.2",
 				items = "center",
 				ds.SearchField {

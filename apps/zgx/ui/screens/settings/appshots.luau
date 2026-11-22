@@ -89,7 +89,8 @@ local Recorder = ui.component(function(_: {}): Node
 		Appshots.set_recording(false)
 	end
 	return ds.Button {
-		tone = "secondary",
+		-- (Ghost: its caps are the control's face.)
+		tone = "ghost",
 		size = "sm",
 		label = function(): string
 			return if listening:get() then ui.t("settings.appshots.press"):get() else ui.t("settings.appshots.change_shortcut", { keys = shown(Appshots.shortcut:get()) }):get()
@@ -118,11 +119,11 @@ local Recorder = ui.component(function(_: {}): Node
 			end
 			return true
 		end,
-		ui.text {
-			function(): string
-				return if listening:get() then ui.t("settings.appshots.press_now"):get() else shown(Appshots.shortcut:get())
-			end,
-		},
+		ui.show(listening, ui.text { ui.t("settings.appshots.press_now") }, ui.presence(function(): string
+			return Appshots.shortcut:get()
+		end, function(combo: string): Node
+			return ds.Kbd { keys = combo }
+		end)),
 	} :: any
 end)
 

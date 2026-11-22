@@ -658,6 +658,8 @@ local function composer(chat: string, view: any, name: string, focus: State<numb
 		on_mention = if completions then completions.on_mention else nil,
 		mention_empty = if completions then completions.empty else nil,
 		mention_sections = if completions then completions.sections else nil,
+		mention_failed = if completions then completions.failed else nil,
+		-- (Its own line first, else its Cloud machine's, on a chat with one.)
 		notice = ui.computed(function(): any
 			local mine = notice:get()
 			if mine then

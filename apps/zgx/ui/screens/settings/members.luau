@@ -2,6 +2,7 @@
 
 local ds = require("@ds")
 local sizes = require("@ds/sizes")
+local control = require("@ds/control")
 local Menu = require("@ds/menu")
 local api = require("@account/api")
 local store = require("@app/screens/settings/store")
@@ -103,7 +104,7 @@ local function member_row(_m: store.Member, _i: number, m: State<store.Member>):
 		end,
 		lead = ds.Avatar {
 			seed = first.username or id,
-			size = 32,
+			size = sizes.ROW_LEAD,
 			label = member_name(first),
 			src = function(): string
 				return store.photo_file(m:get().avatar)
@@ -173,12 +174,14 @@ local function invitation_row(_i: store.Invitation, _n: number, inv: State<store
 			end
 			return if day then ui.t("settings.members.invited_on", { day = day }):get() else ui.t("settings.members.invited"):get()
 		end,
-		lead = ds.Avatar { seed = inv:peek().email, size = 32 },
+		lead = ds.Avatar { seed = inv:peek().email, size = sizes.ROW_LEAD },
 		badge = ui.show(function()
 			return inv:get().state == "expired"
 		end, ds.Badge { ui.t("settings.members.expired"), tone = "warning" }),
 		control = ui.row {
 			gap = "$space.1",
+			-- (Revoke's word ends on the column the controls above end on.)
+			me = control.PULL.small_button_on_text,
 			ds.Button {
 				ui.t("settings.members.resend"),
 				tone = "ghost",
@@ -489,7 +492,8 @@ function M.view(): Node
 				local o = store.org:get()
 				return if o then ui.t("settings.members.everyone_in", { org = o.name }):get() else ui.t("settings.members.everyone"):get()
 			end :: any,
-			trail = ui.row {
+			-- The search beside the one action, over the list it filters.
+			actions = ui.row {
 				gap = "$space.2",
 				items = "center",
 				ds.SearchField { value = query, placeholder = ui.t("settings.members.find") :: any, size = "sm", w = sizes.FIELD.search, name = ui.t("settings.members.find") :: any },

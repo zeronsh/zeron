@@ -282,6 +282,13 @@ return ui.component(function(props: Props): Node
 			w_full = true,
 			h_full = true,
 			offset = offset,
+			fade = control.edge_fades(offset, function(): number
+				local all = 0
+				for _, h in heights:get() do
+					all += h
+				end
+				return all - seen:get()
+			end),
 			overscan = 4,
 			heights = function(): { number }
 				return heights:get()
@@ -526,7 +533,7 @@ return ui.component(function(props: Props): Node
 			return not string.find(query:get(), "%S")
 		end, tabs),
 		grid,
-		ui.div { w_full = true, h = control.HAIRLINE, bg = "$border" },
+		ui.div { w_full = true, h = control.HAIRLINE, bg = "$border.subtle" },
 		foot,
 	}
 end)

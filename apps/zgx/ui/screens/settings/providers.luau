@@ -894,8 +894,11 @@ local function agents_page(): Node
 	return ds.Settings.Page {
 		title = ui.t("settings.providers.title"),
 		description = ui.t("settings.providers.description"),
-		trail = devices_page.picker(shown_device, choose_device, cloud_choice),
-		trail_top = true,
+		-- Agents are per device: which one's (a choice once there's more
+		-- than this one).
+		-- (The same choice as Plugins': screens/settings/devices.)
+		-- (On the title's line, as Plugins' is.)
+		actions = devices_page.picker(shown_device, choose_device, cloud_choice),
 		ui.presence(kind, body, motion.swap({ w_full = true })),
 	}
 end

@@ -36,7 +36,10 @@ local OVERHANG = 5
 local GAP = 2
 
 return ui.component(function(props: Props): Node
-	local size: control.Size = props.size or "md"
+	-- In a settings row, the column's own: compact and filled, as a Segmented
+	-- or a Dropdown beside it.
+	local in_row = ui.use_context("in_settings_row", false) == true
+	local size: control.Size = props.size or (if in_row then "sm" else "md")
 	local value = props.value
 	local open = ui.use_state(false)
 	local hovered = ui.use_state(false)
@@ -90,11 +93,16 @@ return ui.component(function(props: Props): Node
 			return open:get()
 		end,
 		bg = function()
+			if in_row then
+				return if hovered:get() or open:get() then "$zeron.secondary.hover" else "$zeron.secondary.bg"
+			end
 			return if material.see_through() then (if hovered:get() or open:get() then "$zeron.field.glass_hover" else "$zeron.field.glass") elseif hovered:get() or open:get() then "$zeron.field.hover" else "$zeron.field.bg"
 		end,
 		border_color = function()
 			if invalid() then
 				return "$zeron.field.edge_error"
+			elseif in_row then
+				return "transparent"
 			elseif open:get() then
 				return "$zeron.field.edge_focus"
 			elseif hovered:get() then
@@ -122,7 +130,12 @@ return ui.component(function(props: Props): Node
 			end
 			return false
 		end,
-		ui.presence(function(): string
+		-- (Only while there's a mark: an empty slot would take the row's gap
+		-- and push the name in.)
+		ui.show(function(): boolean
+				local o = chosen()
+				return o ~= nil and o.mark ~= nil
+			end, ui.presence(function(): string
 				local o = chosen()
 				return if o and o.mark then o.mark else ""
 			end, function(mark: string): Node
@@ -130,7 +143,7 @@ return ui.component(function(props: Props): Node
 					return ui.div {}
 				end
 				return ui.div { shrink = 0, y = -0.5, color = "$text.secondary", Mark { name = mark, size = control.ICON[size], bare = true } }
-			end),
+			end)),
 		ui.show(function(): boolean
 				local o = chosen()
 				return o ~= nil and o.icon ~= nil
@@ -299,7 +312,7 @@ return ui.component(function(props: Props): Node
 			if over or tall then
 				return list
 			end
-			return ui.scroll { w_full = true, max_h = VIEW, offset = offset, fade = { 12, 12 }, fade_overflow = true, list }
+			return ui.scroll { w_full = true, max_h = VIEW, offset = offset, fade = { control.SCROLL_FADE, control.SCROLL_FADE }, fade_overflow = true, list }
 		end,
 	})
 

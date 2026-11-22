@@ -64,6 +64,9 @@ export type Props = {
 	tone: Dropdown.Tone?,
 	label: string?,
 	placement: { side: string?, align: string?, offset: number? }?,
+	fit: boolean?,
+	on_height: ((height: number) -> ())?,
+	-- The panel read bottom up (opening above its trigger).
 	bottom_up: boolean?,
 	favorites: State<{ [string]: boolean }>?,
 	open_with: State<number>?,
@@ -194,11 +197,23 @@ return ui.component(function(props: Props): Node
 	local function starred(value: string): boolean
 		return favorites:get()[value] == true
 	end
+	-- Whether a model in the catalog is starred.
+	local function any_starred(): boolean
+		local known = by_id:peek()
+		for value, on in favorites:peek() do
+			if on and known[value] then
+				return true
+			end
+		end
+		return false
+	end
 	local function toggle_star(value: string)
 		local now = table.clone(favorites:peek())
 		now[value] = if now[value] then nil else true
 		favorites:set(now)
 	end
+	-- The tab shown: the one picked since the panel opened (opening out, the
+	-- starred models, when there are any), else the chosen model's agent.
 	local tab = ui.use_state(nil :: string?)
 	local expanded = ui.use_state(false)
 	local function viewed(): string
@@ -699,15 +714,13 @@ return ui.component(function(props: Props): Node
 		roll_in_panel = true,
 		label = props.label or locale.t("ds.model_picker.model") :: any,
 		search = function(): string
-			if viewed() == STARRED then
-				return locale.s("ds.model_picker.search_starred")
-			end
 			local agent = agents:get()[viewed()]
 			return if agent then locale.s("ds.model_picker.search_agent", { agent = agent.label }) else locale.s("ds.model_picker.search_all")
 		end,
-		filter = function(item: Dropdown.Item): boolean
+		filter = function(item: Dropdown.Item, q: string): boolean
 			if viewed() == STARRED then
-				return starred(item.value)
+				-- (A search from here looks through every model.)
+				return q ~= "" or starred(item.value)
 			end
 			local m = by_id:get()[item.value]
 			return m ~= nil and m.harness == viewed()
@@ -724,14 +737,12 @@ return ui.component(function(props: Props): Node
 					hint = if agent then locale.s("ds.model_picker.none_to_offer", { agent = agent.label }) else nil,
 				}
 			end
-			local where = if viewed() == STARRED
-				then locale.s("ds.model_picker.where_starred")
-				elseif agent then agent.label
-				else locale.s("ds.model_picker.where_models")
+			local where = if agent then agent.label else locale.s("ds.model_picker.where_models")
 			return { title = locale.s("ds.model_picker.not_found"), hint = locale.s("ds.model_picker.not_found_hint", { where = where, q = q }) }
 		end,
 		on_open = function()
-			tab:set(nil)
+			-- (Nothing chosen, it's already opened out.)
+			tab:set(if current() == nil and any_starred() then STARRED else nil)
 			expanded:set(false)
 			if props.on_accounts_open then
 				props.on_accounts_open()
@@ -741,13 +752,62 @@ return ui.component(function(props: Props): Node
 			return expanded:get() or current() == nil
 		end,
 		on_expand = function()
-			expanded:set(true)
+			ui.batch(function()
+				if tab:peek() == nil and any_starred() then
+					tab:set(STARRED)
+				end
+				expanded:set(true)
+			end)
 		end,
 		keep_open = true,
 		on_choose = function(v: string)
 			props.model:set(v)
 			expanded:set(false)
 			tab:set(nil)
+		end,
+		-- The keys, as Zeron's compact picker has them: folded, ←/→ (and
+		-- Home/End) step the reasoning, a tap each level it lands on; ⌘⇧F
+		-- stars the highlighted model (or takes its star), picking nothing.
+		on_key = function(e: KeyEvent, highlighted: string?): boolean
+			if e.cmd and e.shift and not e.alt and string.lower(e.key) == "f" then
+				local v = highlighted or props.model:peek()
+				if v and by_id:peek()[v] then
+					toggle_star(v)
+					return true
+				end
+				return false
+			end
+			if e.cmd or e.ctrl or e.alt or e.meta or expanded:peek() or current() == nil then
+				return false
+			end
+			local list = levels()
+			local n = #list
+			if n == 0 then
+				return false
+			end
+			local i = 1
+			for at, l in list do
+				if l.value == props.effort:peek() then
+					i = at
+				end
+			end
+			local to
+			if e.key == "ArrowLeft" then
+				to = math.max(1, i - 1)
+			elseif e.key == "ArrowRight" then
+				to = math.min(n, i + 1)
+			elseif e.key == "Home" then
+				to = 1
+			elseif e.key == "End" then
+				to = n
+			else
+				return false
+			end
+			if list[to].value ~= props.effort:peek() then
+				props.effort:set(list[to].value)
+				pcall(ui.invoke, "haptic.step")
+			end
+			return true
 		end,
 		on_escape = function(): boolean
 			if expanded:peek() then
@@ -801,6 +861,8 @@ return ui.component(function(props: Props): Node
 				and ((m.efforts ~= nil and #m.efforts > 0) or (m.fast == true and fast ~= nil) or #ordered(m) > 0 or has_account_row())
 		end,
 		placement = props.placement,
+		fit = props.fit,
+		on_height = props.on_height,
 		bottom_up = bottom_up,
 	}
 end)
