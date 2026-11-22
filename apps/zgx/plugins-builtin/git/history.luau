@@ -2,6 +2,7 @@
 
 local Changes = require("@ds/git_changes")
 local git = require("@ds/git")
+local material = require("@ds/material")
 local toolbar = require("@ds/toolbar")
 local Badge = require("@ds/badge")
 local FadeText = require("@ds/fade_text")
@@ -177,6 +178,16 @@ return function(zeron: any, Repo: any, words: any)
 	end
 
 	local function draw_row(c: any, h: number, row: graph.Row, lanes: number, head: boolean, only: number?, stroke: number, dot: number, g: Geometry, around: Around)
+		-- The head's ring stands clear of its lines: they stop at its edge,
+		-- so whatever is under the row (the card's glass, a hover) shows
+		-- between. One radius lit or not, the lit ring on the one under it.
+		local ringed = head and (g.compact or row.col <= lanes)
+		if ringed then
+			local cx, cy, r = lane_x(row.col, g), h / 2, DOT + 2.5
+			c:clip(
+				ui.path():rect(-1, -1, graph_w(lanes, g) + 2, h + 2):move(cx + r, cy):arc(cx, cy, r, 0, -360):close()
+			)
+		end
 		if g.compact then
 			local x = lane_x(1, g)
 			if g.rail and around.above ~= nil and (only == nil or around.above == only) then
@@ -200,12 +211,14 @@ return function(zeron: any, Repo: any, words: any)
 				end
 			end
 		end
+		if ringed then
+			c:restore()
+		end
 		if (g.compact or row.col <= lanes) and (only == nil or row.color == only) then
 			local cx, cy = lane_x(row.col, g), h / 2
 			local ink = hue(row.color)
 			if head then
-				c:circle(cx, cy, dot + 2.5, "$zeron.settings.card")
-				c:stroke(ui.path():arc(cx, cy, dot + 2, 0, 360), ink, 1)
+				c:stroke(ui.path():arc(cx, cy, DOT + 2, 0, 360), ink, 1)
 			end
 			c:circle(cx, cy, dot, ink)
 		end
@@ -1117,7 +1130,7 @@ return function(zeron: any, Repo: any, words: any)
 				grow = 1,
 				min_h = 0,
 				rounded = git.RADIUS,
-				bg = "$zeron.settings.card",
+				bg = material.card(),
 				border = git.EDGE,
 				border_color = "$zeron.settings.edge",
 				overflow = "hidden",
