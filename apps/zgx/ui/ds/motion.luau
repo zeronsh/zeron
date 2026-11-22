@@ -11,6 +11,25 @@ function M.reduced_now(): boolean
 end
 M.FADE = 120
 
+-- What loops or arrives slowly, past the duration steps: `blink`, a status's
+-- beat; `breathe`, a quiet pulse; `shimmer`, what's on its way; `sweep`, a
+-- bar crossing; `marquee`, words too long for their row; `arrive`, a card
+-- landing (`arrive_delay` after its first; `settle`, its last move);
+-- `scene` and `page`, onboarding's changes.
+M.AMBIENT = {
+	blink = 200,
+	breathe = 700,
+	shimmer = 900,
+	sweep = 1400,
+	marquee = { delay = 700, rest = 1000, least = 900 },
+	arrive = 900,
+	arrive_delay = 120,
+	settle = 820,
+	scene = 1000,
+	page = 420,
+}
+
+-- A movement's duration as motion allows: `ms`, or nothing (reduced).
 function M.ms(ms: number): number
 	return if M.reduced_now() then 0 else ms
 end

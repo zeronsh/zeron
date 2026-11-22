@@ -366,8 +366,8 @@ return ui.component(function(props: Props): Node
 					anime.animate(s, {
 						shaderParam0 = { -0.4, 1.4 },
 						shaderParam1 = 0.45,
-						duration = 900,
-						delay = 120,
+						duration = motion.AMBIENT.arrive,
+						delay = motion.AMBIENT.arrive_delay,
 						ease = "inOutSine",
 					})
 				end
@@ -388,7 +388,7 @@ return ui.component(function(props: Props): Node
 		anime.animate(el, {
 			y = { 36, 0 },
 			opacity = { 0, 1 },
-			duration = 820,
+			duration = motion.AMBIENT.settle,
 			ease = motion.CURVES.enter,
 			onComplete = function()
 				arrived:set(true)

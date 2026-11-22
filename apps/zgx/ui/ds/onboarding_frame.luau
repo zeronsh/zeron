@@ -265,13 +265,13 @@ local ScrollStep = ui.component(function(props: ScrollStepProps): Node
 				y = { from = 0, to = -(TITLE_OUT + DRIFT), ease = "linear" },
 				opacity = { from = 1, to = 0, ease = "inOutSine" },
 				scale = { from = 1, to = 0.98, ease = "linear" },
-				duration = 1000,
+				duration = motion.AMBIENT.scene,
 				autoplay = over(out_el),
 			})
 			local small = anime.animate(small_el, {
 				opacity = { 0, 1 },
 				y = { 4, 0 },
-				duration = 1000,
+				duration = motion.AMBIENT.scene,
 				ease = "inOutSine",
 				autoplay = over(in_el),
 			})

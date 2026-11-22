@@ -241,7 +241,7 @@ function M.Wall(props: Props): Node
 		opacity = if rises then 0 else 1,
 		on_mount = function(el)
 			if rises then
-				anime.animate(el, { opacity = { 0, 1 }, y = { 28, 0 }, duration = 900, ease = motion.CURVES.enter })
+				anime.animate(el, { opacity = { 0, 1 }, y = { 28, 0 }, duration = motion.AMBIENT.arrive, ease = motion.CURVES.enter })
 			end
 		end,
 		ui.div {

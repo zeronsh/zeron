@@ -902,7 +902,7 @@ local function todo_row(t: Todo, row: State<Todo>, live: () -> boolean): Node
 		min_h = STEP_MIN,
 		px = "$space.2",
 		-- (A one-line step as tall as the other trays' rows, its words centred.)
-		py = ui.raw(5, "a step's line centred in the tray's row"),
+		py = ui.raw((STEP_MIN - (ui.theme.get("font.line.md") :: number)) / 2, "a step's line centred in the tray's row"),
 		gap = "$zeron.space.tight",
 		items = "start",
 		role = "listitem",

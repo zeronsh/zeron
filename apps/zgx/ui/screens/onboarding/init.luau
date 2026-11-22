@@ -140,7 +140,7 @@ return function(): Node
 			w_full = true,
 			h_full = true,
 			mode = "wait",
-			enter = motion.transition({ opacity = { 0, 1 }, y = { 12, 0 }, blur = { 8, 0 }, duration = 420, ease = "outExpo" }),
+			enter = motion.transition({ opacity = { 0, 1 }, y = { 12, 0 }, blur = { 8, 0 }, duration = motion.AMBIENT.page, ease = "outExpo" }),
 			exit = motion.transition(motion.timed({ opacity = 0, y = -8 }, "base", "exit")),
 		}),
 	}

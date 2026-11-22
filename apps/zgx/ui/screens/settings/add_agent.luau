@@ -436,7 +436,7 @@ function M.agent_page(id: string, nav: Nav): Node
 				items = "start",
 				px = ds.Settings.inset(),
 				color = "$text.tertiary",
-				ds.Icon { name = "shield-check", size = "sm", mt = 2 },
+				ds.Icon { name = "shield-check", size = "sm", mt = "$zeron.space.hair" },
 				Text {
 					ui.t("settings.providers.add.consent", { name = a.name, device = device }),
 					style = "caption",

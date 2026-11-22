@@ -60,7 +60,9 @@ function M.Row(props: Props): Node
 				top = 0,
 				bottom = 0,
 				px = "$space.4",
-				gap = ui.raw(3, "the field's text on the row's name"),
+				-- (The field's words on the name's: the row's 12 between its
+				-- lead and its name, less the field's 8 of padding and 1 edge.)
+				gap = ui.raw((ui.theme.get("space.3") :: number) - (ui.theme.get("space.2") :: number) - control.HAIRLINE, "the field's text on the row's name"),
 				items = "center",
 				props.lead(),
 				ds.TextField {

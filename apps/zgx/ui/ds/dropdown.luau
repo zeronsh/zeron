@@ -430,9 +430,10 @@ return ui.component(function(props: Props): Node
 			local travel = past + NAMED_FADE
 			run = anime.animate(el, {
 				x = { 0, -travel },
-				duration = math.max(900, travel * 25),
-				delay = 700,
-				loopDelay = 1000,
+				-- (About 40 points a second: read as it passes, not a jump.)
+				duration = math.max(motion.AMBIENT.marquee.least, travel * 25),
+				delay = motion.AMBIENT.marquee.delay,
+				loopDelay = motion.AMBIENT.marquee.rest,
 				loop = true,
 				alternate = true,
 				ease = "inOut(2)",

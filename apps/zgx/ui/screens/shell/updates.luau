@@ -8,6 +8,7 @@ local toast = require("@ds/toast")
 local status = require("@ds/status")
 local route = require("@app/screens/shell/route")
 local Text = require("@ds/text")
+local control = require("@ds/control")
 
 local M = {}
 
@@ -397,7 +398,7 @@ local function row(r: any, close: () -> ()): Node
 		ui.column {
 			grow = 1,
 			min_w = 0,
-			gap = ui.raw(1, "a name and its line, one thing"),
+			gap = ui.raw(control.HAIRLINE, "a name and its line, one thing"),
 			ds.FadeText { name_of(r), style = "caption_strong", literal = true, w_full = true, color = "$text.primary", truncate = true },
 			ds.FadeText {
 				line_of(r),
