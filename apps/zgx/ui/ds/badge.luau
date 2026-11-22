@@ -96,7 +96,7 @@ function M.Badge(props: Props): Node
 		table.insert(children, ui.div { w = control.DOT.md, h = control.DOT.md, shrink = 0, rounded = "$radius.full", bg = fg })
 	end
 	if props.icon then
-		table.insert(children, ui.div { shrink = 0, y = -0.5, Icon { name = props.icon, size = size.icon } })
+		table.insert(children, ui.div { shrink = 0, y = control.NUDGE, Icon { name = props.icon, size = size.icon } })
 	end
 	if text then
 		if props.max_w then
@@ -262,7 +262,7 @@ function M.Tag(props: TagProps): Node
 			return if on() then "$text.primary" else "$text.secondary"
 		end,
 		if props.hue then ui.div { w = control.DOT.lg, h = control.DOT.lg, rounded = "$radius.full", shrink = 0, bg = `$palette.{props.hue}.500` } else nil,
-		if props.icon then ui.div { shrink = 0, y = -0.5, Icon { name = props.icon, size = if sm then "xs" else "sm" } } else nil,
+		if props.icon then ui.div { shrink = 0, y = control.NUDGE, Icon { name = props.icon, size = if sm then "xs" else "sm" } } else nil,
 		table.unpack(inside),
 	}
 end

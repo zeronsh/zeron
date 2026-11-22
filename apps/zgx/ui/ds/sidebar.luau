@@ -1437,8 +1437,8 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 		local function badge(kind: status.Kind): Node
 			return ui.div {
 				absolute = true,
-				right = -3,
-				top = -3,
+				right = control.DOT_OUTSET,
+				top = control.DOT_OUTSET,
 				status.StatusDot { kind = kind, size = 8 },
 			}
 		end

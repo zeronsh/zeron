@@ -172,7 +172,8 @@ return ui.component(function(props: Props): Node
 			children,
 			ui.div {
 				shrink = 0,
-				y = -0.5,
+				y = control.NUDGE,
+				-- (Decoration: the field is named by its label.)
 				aria_hidden = true,
 				color = function()
 					return if focused:get() then "$text.secondary" else "$text.tertiary"

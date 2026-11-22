@@ -397,7 +397,7 @@ function M.Row(props: RowProps): Node
 			-- The chevron's stroke ends at 15/24 of its box (the icon's own
 			-- drawing), so the box is moved out by the rest: its ink, not its
 			-- box, sits on the edge the row's other controls end on.
-			ui.div { y = -0.5, x = CHEVRON * (1 - 15 / 24), Icon { name = "alt-arrow-right", size = CHEVRON } },
+			ui.div { y = control.NUDGE, x = CHEVRON * (1 - 15 / 24), Icon { name = "alt-arrow-right", size = CHEVRON } },
 		}
 	end
 	local function disabled(): boolean
@@ -525,7 +525,7 @@ function M.Nav(props: NavProps): Node
 					props.value:set(item.value)
 				end
 			end,
-			if item.icon then ui.div { shrink = 0, y = -0.5, Icon { name = item.icon, size = "md" } } else nil,
+			if item.icon then ui.div { shrink = 0, y = control.NUDGE, Icon { name = item.icon, size = "md" } } else nil,
 			Text { item.label or "", style = "body", tone = "inherit" },
 		}
 	end

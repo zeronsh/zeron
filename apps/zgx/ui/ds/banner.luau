@@ -134,7 +134,7 @@ function M.Banner(props: Props): Node
 		py = "$space.1",
 		gap = "$space.2",
 		items = "center",
-		ui.div { y = -0.5, glyph(props, 16) },
+		ui.div { y = control.NUDGE, glyph(props, 16) },
 		ui.row {
 			grow = 1,
 			min_w = 0,

@@ -3,6 +3,7 @@
 local ds = require("@ds")
 local route = require("@app/screens/shell/route")
 local Text = require("@ds/text")
+local control = require("@ds/control")
 
 local M = {}
 
@@ -337,7 +338,7 @@ function M.Field(): Node
 				M.at:set(place() or 1)
 				M.open(hit:peek())
 			end,
-			ui.div { shrink = 0, y = -0.5, Icon { name = icon_of(hit:peek().page), size = "md" } },
+			ui.div { shrink = 0, y = control.NUDGE, Icon { name = icon_of(hit:peek().page), size = "md" } },
 			ui.column {
 				grow = 1,
 				min_w = 0,

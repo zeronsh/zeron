@@ -314,7 +314,9 @@ local function Stack(up: () -> boolean): Node
 		enter = motion.transition(motion.timed({ opacity = { 0, 1 }, y = { 16, 0 } }, "slow", "enter")),
 		exit = motion.transition(motion.timed({ opacity = { 1, 0 }, scale = { 1, 0.96 } }, "base", "exit")),
 		absolute = true,
-		right = 16,
+		-- (Insets take points: space.4 off the corner, and up from the
+		-- foot as the host says.)
+		right = ui.theme.get("space.4") :: number,
 		bottom = foot,
 		gap = "$space.2",
 		items = "end",

@@ -43,7 +43,7 @@ return function(props: Props): Node
 			tone = "secondary",
 			size = if sm then "sm" else "md",
 			on_click = a.on_click,
-			if a.icon then ui.div { y = -0.5, Icon { name = a.icon, size = if sm then "sm" else "md" } } else nil,
+			if a.icon then ui.div { y = control.NUDGE, Icon { name = a.icon, size = if sm then "sm" else "md" } } else nil,
 			a.label,
 		})
 	end

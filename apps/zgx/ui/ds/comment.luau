@@ -285,7 +285,7 @@ function M.Location(text: string): Node
 		rounded = "$radius.md",
 		bg = "$zeron.secondary.bg",
 		color = "$text.secondary",
-		ui.div { y = -0.5, shrink = 0, Icon { name = "document", size = "xs" } },
+		ui.div { y = control.NUDGE, shrink = 0, Icon { name = "document", size = "xs" } },
 		ui.row {
 			ref = clip,
 			min_w = 0,
@@ -340,7 +340,7 @@ function M.Thread(props: ThreadProps): Node
 						end
 					end,
 					ui.div {
-						y = -0.5,
+						y = control.NUDGE,
 						Icon {
 							name = function()
 								return if resolved:get() then "check-circle" else "check"
