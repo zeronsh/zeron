@@ -2730,7 +2730,7 @@ local function component(props: Props): Node
 		absolute = true,
 		left = 0,
 		right = 0,
-		top = 24,
+		top = ui.theme.get("space.5") :: number,
 		items = "center",
 		gap = "$space.2",
 		px = "$space.4",
@@ -2803,7 +2803,8 @@ local function component(props: Props): Node
 		absolute = true,
 		left = 0,
 		right = 0,
-		bottom = 8,
+		-- (Insets take points, not spacing tokens.)
+		bottom = ui.theme.get("space.2") :: number,
 		items = "center",
 		pointer_events = "none",
 		ui.presence(function(): string?

@@ -142,14 +142,14 @@ return ui.component(function(props: Props): Node
 				if mark == "" then
 					return ui.div {}
 				end
-				return ui.div { shrink = 0, y = -0.5, color = "$text.secondary", Mark { name = mark, size = control.ICON[size], bare = true } }
+				return ui.div { shrink = 0, y = control.NUDGE, color = "$text.secondary", Mark { name = mark, size = control.ICON[size], bare = true } }
 			end)),
 		ui.show(function(): boolean
 				local o = chosen()
 				return o ~= nil and o.icon ~= nil
 			end, ui.div {
 				shrink = 0,
-				y = -0.5,
+				y = control.NUDGE,
 				color = "$text.secondary",
 				Icon {
 					name = function(): Icon.Name
@@ -188,7 +188,7 @@ return ui.component(function(props: Props): Node
 			w = side,
 			h = side,
 			shrink = 0,
-			y = -0.5,
+			y = control.NUDGE,
 			items = "center",
 			justify = "center",
 			color = ink or "$text.secondary",

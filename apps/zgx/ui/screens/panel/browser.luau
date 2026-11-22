@@ -932,7 +932,7 @@ Page = ui.component(function(props: Props): Node
 		items = "center",
 		color = "$zeron.tone.danger.ink",
 		live = "polite",
-		ui.div { y = -0.5, aria_hidden = true, Icon { name = "danger-triangle", size = "xs" } },
+		ui.div { y = control.NUDGE, aria_hidden = true, Icon { name = "danger-triangle", size = "xs" } },
 		Text {
 			function(): string
 				local why = problem:get()

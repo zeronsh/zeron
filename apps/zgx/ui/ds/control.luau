@@ -31,6 +31,10 @@ M.HAIRLINE = 1
 M.RING = 2
 -- A status's colour laid as a wash under its words.
 M.STATUS_WASH = 0.1
+-- What lifts a glyph or a line of words onto its neighbours' optical middle.
+M.NUDGE = -0.5
+-- How far a status dot hangs past its tile's corner.
+M.DOT_OUTSET = -3
 M.DOT = { xs = 4, sm = 5, md = 6, lg = 8 }
 
 -- A pane of the window (the sidebar, the page, the panel, Settings' list and

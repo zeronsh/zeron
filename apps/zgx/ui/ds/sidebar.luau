@@ -479,8 +479,8 @@ local function group_tile(hue: string | { bg: string, ink: string } | () -> stri
 	local function badge(kind: status.Kind): Node
 		return ui.div {
 			absolute = true,
-			right = -3,
-			top = -3,
+			right = control.DOT_OUTSET,
+			top = control.DOT_OUTSET,
 			status.StatusDot { kind = kind, size = 8 },
 		}
 	end

@@ -127,8 +127,8 @@ return ui.component(function(props: Props): Node
 			ui.div {
 				absolute = true,
 				left = 0,
-				top = 8,
-				bottom = 8,
+				top = ui.theme.get("space.2") :: number,
+				bottom = ui.theme.get("space.2") :: number,
 				w = control.HAIRLINE,
 				bg = function(): string
 					if tone == "primary" then

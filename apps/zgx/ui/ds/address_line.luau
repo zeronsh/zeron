@@ -12,6 +12,7 @@ local progress = require("@self/progress")
 local locale = require("@self/locale")
 local Text = require("@self/text")
 local FadeText = require("@self/fade_text")
+local control = require("@self/control")
 
 -- One more thing it can say, while `status` is `kind`. `bad`: the value is
 -- what's wrong, in the danger's ink.
@@ -42,7 +43,7 @@ return function(props: Props): Node
 	local noted: { Node } = {}
 	for _, n in props.notes or {} do
 		bad[n.kind] = n.bad == true
-		table.insert(noted, show(n.kind, if n.icon then ui.div { y = -0.5, Icon { name = n.icon, size = "xs" } } else nil :: any, n.label, n.ink))
+		table.insert(noted, show(n.kind, if n.icon then ui.div { y = control.NUDGE, Icon { name = n.icon, size = "xs" } } else nil :: any, n.label, n.ink))
 	end
 	return ui.row {
 		w_full = true,
@@ -65,8 +66,8 @@ return function(props: Props): Node
 		ui.row {
 			items = "center",
 			show("checking", progress.ProgressRing { size = 12, tone = "neutral", label = locale.t("ds.address_line.checking_label") }, locale.t("ds.address_line.checking"), "$text.tertiary"),
-			show("free", ui.div { y = -0.5, Icon { name = "check-circle", size = "xs" } }, locale.t("ds.address_line.available"), "$zeron.tone.success.ink"),
-			show("taken", ui.div { y = -0.5, Icon { name = "close-circle", size = "xs" } }, locale.t("ds.address_line.taken"), "$zeron.tone.danger.ink"),
+			show("free", ui.div { y = control.NUDGE, Icon { name = "check-circle", size = "xs" } }, locale.t("ds.address_line.available"), "$zeron.tone.success.ink"),
+			show("taken", ui.div { y = control.NUDGE, Icon { name = "close-circle", size = "xs" } }, locale.t("ds.address_line.taken"), "$zeron.tone.danger.ink"),
 			table.unpack(noted),
 		},
 	}

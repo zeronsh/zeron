@@ -121,7 +121,7 @@ function M.Link(props: LinkProps): Node
 			else nil,
 		if props.icon then Icon { name = props.icon, size = "sm" } else nil,
 		Text { props[1], style = if props.size == "sm" then "caption" else "body", tone = "inherit" },
-		if props.external then ui.div { y = -0.5, Icon { name = "arrow-up-right", size = "xs" } } else nil,
+		if props.external then ui.div { y = control.NUDGE, Icon { name = "arrow-up-right", size = "xs" } } else nil,
 	}
 end
 
@@ -152,7 +152,7 @@ function M.Breadcrumbs(props: BreadcrumbsProps): Node
 			hover = if last then nil else { bg = "$hover", color = "$text.primary" },
 			focus = if last then nil else control.ring,
 			on_click = c.on_click,
-			if c.icon then ui.div { shrink = 0, y = -0.5, Icon { name = c.icon, size = "sm" } } else nil,
+			if c.icon then ui.div { shrink = 0, y = control.NUDGE, Icon { name = c.icon, size = "sm" } } else nil,
 			FadeText { c.label, text_size = size, weight = if last then "$font.weight.medium" else nil },
 		}
 		table.insert(out, crumb)

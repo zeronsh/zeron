@@ -209,7 +209,7 @@ return ui.component(function(props: Props): Node
 		elseif o.icon then
 			lead = ui.div {
 				shrink = 0,
-				y = -0.5,
+				y = control.NUDGE,
 				Icon { name = o.icon, size = if size == "md" or list then "md" else "sm" },
 			}
 		end
@@ -301,8 +301,8 @@ return ui.component(function(props: Props): Node
 					chosen,
 					ui.div {
 						absolute = true,
-						left = 8,
-						right = 8,
+						left = ui.theme.get("space.2") :: number,
+						right = ui.theme.get("space.2") :: number,
 						top = if props.bar_side == "top" then -4 else nil,
 						bottom = if props.bar_side == "top" then nil else -4,
 						h = 2,

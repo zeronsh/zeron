@@ -8,6 +8,7 @@
 
 local Icon = require("@self/icon")
 local Text = require("@self/text")
+local control = require("@self/control")
 
 export type Props = {
 	[number]: string | Message | () -> string,
@@ -28,7 +29,7 @@ return function(props: Props): Node
 		live = "polite",
 		-- Half a point up: an icon beside text sits on its x-height, not
 		-- its box.
-		ui.div { y = -0.5, shrink = 0, Icon { name = "danger-triangle", size = "xs" } },
+		ui.div { y = control.NUDGE, shrink = 0, Icon { name = "danger-triangle", size = "xs" } },
 		Text { props[1], style = "caption", tone = "inherit", wrap = true, literal = props.literal, min_w = 0 },
 	}
 end

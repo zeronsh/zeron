@@ -260,7 +260,8 @@ function M.Corner(props: CornerProps): Node
 				function(): boolean
 					return hovered:get() and jump() == nil
 				end,
-				ui.div { absolute = true, right = -3, top = -3, action }
+				-- (The button 3 points past the corner's 16 either side.)
+				ui.div { absolute = true, right = control.DOT_OUTSET, top = control.DOT_OUTSET, action }
 			)
 			else nil,
 	}
@@ -538,7 +539,7 @@ function M.tile(inside: Node, badge: (() -> status.Kind?)?, hue: string?, src: s
 		Tile { hue = hue, inside = inside, size = 18, src = src, emoji = emoji, project = project },
 		if badge
 			then ui.presence(badge, function(kind: status.Kind): Node
-				return ui.div { absolute = true, right = -3, top = -3, status.StatusDot { kind = kind, size = 8 } }
+				return ui.div { absolute = true, right = control.DOT_OUTSET, top = control.DOT_OUTSET, status.StatusDot { kind = kind, size = 8 } }
 			end)
 			else nil,
 	}
