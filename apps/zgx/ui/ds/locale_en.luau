@@ -93,6 +93,7 @@ return {
 	["ds.file_tree.empty"] = "This folder is empty",
 	["ds.file_tree.actions"] = "Files actions",
 	["ds.file_tree.tools"] = "File tree tools",
+	["ds.file_tree.matches"] = "{n, plural, one {# file} other {# files}}",
 	["ds.session_lanes.open_side"] = "Open side chat {title}",
 	["ds.session_lanes.open_subagent"] = "Open subagent {title}",
 	["ds.session_lanes.show_more"] = "Show {n} more",

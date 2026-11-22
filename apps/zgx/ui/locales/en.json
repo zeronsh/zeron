@@ -107,7 +107,8 @@
       "no_match": "No files match “{q}”",
       "empty": "This folder is empty",
       "actions": "Files actions",
-      "tools": "File tree tools"
+      "tools": "File tree tools",
+      "matches": "{n, plural, one {# file} other {# files}}"
     },
     "session_lanes": {
       "open_side": "Open side chat {title}",

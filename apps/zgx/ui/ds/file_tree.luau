@@ -2564,6 +2564,10 @@ local function component(props: Props): Node
 	}
 
 	local filter_ref = ui.ref()
+	local filter_focused = ui.use_state(false)
+	-- Beside it, the tree's own actions: quiet until touched, a step
+	-- firmer while what they toggle is on.
+	-- (`key`: its name's message; the tooltip a string, read as it's built.)
 	local function tool(key: string, icon: Icon.Name | () -> Icon.Name, on_click: () -> (), on: (() -> boolean)?): Node
 		local button: IconButtonModule.Props = {
 			label = locale.t(key),
@@ -2587,6 +2591,9 @@ local function component(props: Props): Node
 		return if type(l) == "function" then l() else (l or 0)
 	end
 	local as_band = props.head ~= nil
+	local ring = control.ring_when(function(): boolean
+		return filter_focused:get()
+	end)
 	-- (Not a roving toolbar: the filter keeps its arrows; its tools are one.)
 	local field = toolbar.Toolbar {
 		look = if as_band then "bar" else "plain",
@@ -2622,9 +2629,18 @@ local function component(props: Props): Node
 			rounded = if as_band then control.nested(if floating then FLOAT_CORNER else "$radius.xl", 1, BAND_ROOM) else "$radius.md",
 			bg = "$zeron.secondary.bg",
 			color = "$text.tertiary",
+			outline = ring.outline,
+			outline_offset = ring.outline_offset,
+			outline_color = ring.outline_color,
 			Icon { name = "search", size = "sm" },
 			ui.input(bare_input({
 				ref = filter_ref,
+				on_focus = function()
+					filter_focused:set(true)
+				end,
+				on_blur = function()
+					filter_focused:set(false)
+				end,
 				value = filter,
 				label = locale.t("ds.file_tree.filter"),
 				placeholder = locale.t("ds.file_tree.filter"),
@@ -2669,7 +2685,7 @@ local function component(props: Props): Node
 				Text {
 					function(): string
 						local c = match_count:get()
-						return if c == 1 then "1 file" else `{c} files`
+						return locale.s("ds.file_tree.matches", { n = c })
 					end,
 					style = "footnote",
 					tone = "tertiary",
