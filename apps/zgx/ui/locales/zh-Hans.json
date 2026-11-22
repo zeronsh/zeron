@@ -107,7 +107,8 @@
       "no_match": "没有与“{q}”匹配的文件",
       "empty": "此文件夹为空",
       "actions": "文件操作",
-      "tools": "文件树工具"
+      "tools": "文件树工具",
+      "matches": "{n, plural, other {# 个文件}}"
     },
     "session_lanes": {
       "open_side": "打开侧边对话 {title}",
