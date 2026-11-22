@@ -2,6 +2,7 @@ local Button = require("@self/button")
 local Icon = require("@self/icon")
 local Text = require("@self/text")
 local control = require("@self/control")
+local sizes = require("@self/sizes")
 
 export type Action = { label: string | Message | () -> string, on_click: (() -> ())?, icon: Icon.Name? }
 export type Props = {
@@ -61,7 +62,7 @@ return function(props: Props): Node
 		ui.column {
 			items = "center",
 			gap = "$space.1",
-			max_w = 340,
+			max_w = sizes.EMPTY_WORDS,
 			Text {
 				props.title,
 				style = if sm then "body_strong" else "heading",

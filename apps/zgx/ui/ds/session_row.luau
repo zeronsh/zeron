@@ -55,6 +55,7 @@ local Text = require("@self/text")
 local Kbd = require("@self/kbd")
 local Badge = require("@self/badge")
 local control = require("@self/control")
+local sizes = require("@self/sizes")
 
 -- A row's corner, where its time, shortcut or action stands, and regular's
 -- second line.
@@ -277,7 +278,7 @@ function M.subagents(n: () -> number): Node
 		ui.row {
 			shrink = 0,
 			relative = true,
-			h = 16,
+			h = sizes.CHIP_SM,
 			px = "$space.1",
 			gap = "$space.1",
 			items = "center",

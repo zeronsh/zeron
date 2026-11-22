@@ -27,6 +27,7 @@ local Markdown = require("@self/markdown")
 local FadeText = require("@self/fade_text")
 local locale = require("@self/locale")
 local Text = require("@self/text")
+local sizes = require("@self/sizes")
 
 export type Attachment = { kind: "image" | "file" | "chat", name: string, src: string?, meta: string?, icon: string?, chat: string?, mark: string?, appshot: { app: string, title: string?, bundle: string? }? }
 export type Now = { attachments: { Attachment }?, here: boolean? }
@@ -147,8 +148,8 @@ local function chip(a: Attachment, open: ((target: string) -> ())?): Node
 				(open :: (string) -> ())(`zeron-chat:{chat}`)
 			end
 			else nil,
-		h = 56,
-		max_w = 260,
+		h = sizes.ATTACHMENT.h,
+		max_w = sizes.ATTACHMENT.max_w,
 		pl = "$space.3",
 		pr = "$space.4",
 		gap = "$space.3",
@@ -157,8 +158,8 @@ local function chip(a: Attachment, open: ((target: string) -> ())?): Node
 		bg = "$zeron.prose.bubble.bg",
 		label = a.name,
 		ui.row {
-			w = 36,
-			h = 36,
+			w = sizes.ATTACHMENT.thumb,
+			h = sizes.ATTACHMENT.thumb,
 			shrink = 0,
 			items = "center",
 			justify = "center",

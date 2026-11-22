@@ -7,6 +7,7 @@ local locale = require("@self/locale")
 local control = require("@self/control")
 local Text = require("@self/text")
 local motion = require("@self/motion")
+local sizes = require("@self/sizes")
 
 -- The seam between its two halves: the label's ink, this faint.
 local SEAM_OPACITY = 0.25
@@ -142,7 +143,7 @@ return ui.component(function(props: Props): Node
 			open = open,
 			anchor = chevron,
 			placement = { side = "bottom", align = "end", offset = 4 },
-			w = 248,
+			w = sizes.SPLIT_MENU,
 			ui.column { w_full = true, p = "$space.1", gap = "$zeron.list.gap", table.unpack(rows) },
 		}),
 	}

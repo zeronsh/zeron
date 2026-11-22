@@ -12,6 +12,7 @@
 local HoverCard = require("@self/hover_card")
 local Kbd = require("@self/kbd")
 local Text = require("@self/text")
+local sizes = require("@self/sizes")
 
 -- (A message, `ui.t`, too: `tooltip = Tooltip { ui.t(…) }` follows the
 -- locale, where a string tooltip is read once.)
@@ -44,5 +45,5 @@ return function(props: Props): Node
 	else
 		body = Text { props[1], style = "footnote", wrap = true }
 	end
-	return HoverCard.Tip { px = "$space.2", py = "$space.1", max_w = 320, body }
+	return HoverCard.Tip { px = "$space.2", py = "$space.1", max_w = sizes.TOOLTIP, body }
 end

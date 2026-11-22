@@ -18,6 +18,7 @@ local material = require("@self/material")
 local locale = require("@self/locale")
 local bare_input = require("@self/field").bare
 local Tabs = require("@self/tabs")
+local sizes = require("@self/sizes")
 
 -- A loading row's bar, a result's line of details, and how wide what's
 -- said over an empty list runs.
@@ -1414,7 +1415,7 @@ local Body = ui.component(function(props: Props & { recent_state: State<{ string
 	local function tag(text: string): Node
 		return ui.row {
 			shrink = 0,
-			h = 16,
+			h = sizes.CHIP_SM,
 			px = "$space.1",
 			items = "center",
 			rounded = "$radius.sm",
