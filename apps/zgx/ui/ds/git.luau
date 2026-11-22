@@ -162,7 +162,13 @@ end
 
 export type File = { path: string, status: string, add: number, del: number }
 
-function M.file_row(f: File, check: Node?, label: string?, opts: { h: number?, px: any? }?): Node
+-- A changed file, as a list row: its status letter, its path (fading if
+-- long; `label` in its place, a file's own name under its folder's
+-- header), what it adds and takes; `check` puts a staging box before it.
+-- `opts`: its height and side room, when it stands inset in a list (the
+-- Changes list's: a 30-point row, its words on the card's column), and
+-- `before_stat`, what stands just before its counts.
+function M.file_row(f: File, check: Node?, label: string?, opts: { h: number?, px: any?, before_stat: Node? }?): Node
 	return ui.row {
 		w_full = true,
 		h = (opts and opts.h) or 36,
@@ -177,6 +183,7 @@ function M.file_row(f: File, check: Node?, label: string?, opts: { h: number?, p
 			grow = 1,
 			color = if f.status == "deleted" then "$text.tertiary" else "$text.primary",
 		},
+		opts and opts.before_stat,
 		Badge.DiffStat { added = f.add, removed = f.del },
 	}
 end

@@ -230,7 +230,6 @@
       "zoom_in": "Zoom In",
       "zoom_out": "Zoom Out",
       "fit_or_actual": "Fit or actual size",
-      "fit_or_actual_tip": "Fit {fit} · Actual size {actual}",
       "preview_or_source": "Preview or Source",
       "show": "Show",
       "preview": "Preview",
@@ -384,7 +383,6 @@
     },
     "files_pane": {
       "toggle_tree": "Toggle File Tree",
-      "toggle_tree_tip": "Toggle File Tree  {keys}",
       "close_tree": "Close the file tree"
     },
     "code_editor": {
@@ -433,15 +431,6 @@
     },
     "sidebar": {
       "unknown_device": "Unknown device",
-      "pr": {
-        "open": "Open",
-        "merged": "Merged",
-        "closed": "Closed",
-        "draft": "Draft",
-        "tooltip": "{state} · {title}",
-        "tooltip_untitled": "{state} pull request",
-        "label": "Pull request {n}, {state, select, open {open} merged {merged} closed {closed} other {draft}}"
-      },
       "subagents_running": "{n, plural, one {# subagent running} other {# subagents running}}",
       "session_name": "Session name",
       "archive": "Archive",
@@ -568,7 +557,6 @@
       "zoom_out": "Zoom out",
       "zoom_in": "Zoom in",
       "fit_or_own": "Fit, or its own size",
-      "fit_tip": "Fit  {fit}  ·  Actual size  {actual}",
       "copy_image": "Copy image",
       "copy_image_menu": "Copy Image",
       "copy_path": "Copy Path",
@@ -585,27 +573,25 @@
       "access": {
         "label": "Access",
         "supervised": "Supervised",
-        "supervised_hint": "Ask before commands and file changes.",
+        "supervised_hint": "Asks before commands and edits.",
         "edits": "Auto-accept edits",
-        "edits_hint": "Apply edits, ask before other actions.",
+        "edits_hint": "Applies edits, asks for the rest.",
         "auto": "Auto",
-        "auto_hint": "The agent's reviewer approves safe actions; risky ones ask.",
+        "auto_hint": "Asks only for risky actions.",
         "auto_unavailable": "Auto unavailable",
-        "auto_unavailable_hint": "This agent doesn't support Auto. Choose another access mode or agent.",
+        "auto_unavailable_hint": "This agent doesn't support Auto.",
         "full": "Full access",
-        "full_hint": "Run commands and edits without asking."
+        "full_hint": "Runs everything without asking."
       },
       "plan": {
         "mode": "Plan mode",
-        "hint": "Explore and propose a plan before changing anything.",
+        "hint": "Plans before changing anything.",
         "short": "Plan"
       },
       "checkout": {
         "label": "Checkout",
         "local": "Local checkout",
-        "local_hint": "Work in the project's own folder.",
-        "worktree": "Worktree",
-        "worktree_hint": "An isolated copy, on a branch of its own."
+        "worktree": "Worktree"
       },
       "work_in": "Work in",
       "reach": {
@@ -860,7 +846,6 @@
       "send_now_hint": "Send now, interrupting the turn",
       "steer_hint": "Steer: a word to the agent mid-turn",
       "send_next_hint": "Send at the next turn",
-      "hint_last": "{what} · {key}",
       "save_to_queue": "Save to queue",
       "cancel": "Cancel",
       "edit": "Edit",
@@ -906,12 +891,11 @@
       "unstar": "Unstar",
       "fast_mode": "Fast mode",
       "default": "Default",
-      "reasoning": "REASONING",
+      "reasoning": "Reasoning",
       "account": "Account",
       "account_of": "{name} account",
       "no_account": "None",
       "model": "Model",
-      "search_starred": "Search starred models…",
       "search_agent": "Search {agent} models…",
       "search_all": "Search models…",
       "no_starred": "No starred models",
@@ -920,7 +904,6 @@
       "none_to_offer": "{agent} has none to offer",
       "not_found": "No models found",
       "not_found_hint": "Nothing in {where} matches “{q}”",
-      "where_starred": "starred models",
       "where_models": "models",
       "add_key": "Add {name} API key",
       "agents": "Agents"
@@ -1036,7 +1019,6 @@
         "files": "Files",
         "settings": "Settings"
       },
-      "pr": "Pull request {n}, {state, select, open {open} merged {merged} closed {closed} other {draft}}",
       "pinned": "Pinned",
       "recent": "Recent",
       "loading": "Loading…",
@@ -2799,7 +2781,7 @@
       "hide_details": "Hide session details",
       "show_details": "Show session details",
       "panel": "Panel",
-      "panel_tooltip": "Panel  {key}"
+      "panel_tooltip": "Panel"
     },
     "page": {
       "plugin": "Plugin",
@@ -2873,6 +2855,8 @@
       "settings_page": "Settings: {title}",
       "go_to": "Go to",
       "frosted_glass": "Frosted glass",
+      "switch_to_dark": "Switch to dark mode",
+      "switch_to_light": "Switch to light mode",
       "search": "Search sessions, commands and files…",
       "app": "App",
       "reload_zeron": "Reload Zeron",
@@ -3197,7 +3181,8 @@
       "untitled": "Untitled chat"
     },
     "invocations": {
-      "couldnt_list": "Commands couldn't be listed"
+      "couldnt_list": "Commands couldn't be listed",
+      "couldnt_list_skills": "Skills couldn't be listed"
     },
     "reply_images": {
       "couldnt_read": "Couldn't be read"
@@ -3256,6 +3241,7 @@
       "edit_unavailable": "That message can't be edited now",
       "couldnt_stop_task": "Couldn't stop that process",
       "commands_or_skills": "commands or skills",
+      "couldnt_search_files": "Files couldn't be searched",
       "drop_to_mention": "Drop to mention",
       "mention_sections": {
         "files": "Files",
@@ -3391,7 +3377,7 @@
       "terminal": "Terminal {n}",
       "actions": "Tab actions",
       "close": "Close Tab",
-      "close_tooltip": "Close Tab  {key}",
+      "close_tooltip": "Close Tab",
       "close_others": "Close Other Tabs",
       "close_left": "Close Tabs to the Left",
       "close_right": "Close Tabs to the Right",
@@ -3461,7 +3447,7 @@
       "page_controls": "Page",
       "stop": "Stop",
       "annotate": "Annotate",
-      "annotate_tooltip": "Annotate an element  {key}",
+      "annotate_tooltip": "Annotate an element",
       "open_in_browser": "Open in Browser",
       "find": {
         "label": "Find in page"
@@ -3914,8 +3900,6 @@
       "settings_of": "{name} settings",
       "review": "Review",
       "show_folder": "Show folder",
-      "builtin": "{name} is part of Zeron",
-      "remove_named": "Remove {name}",
       "update": "Update",
       "none_yours": "None of yours yet",
       "none": "No plugins yet",
@@ -3948,7 +3932,9 @@
       "install_dialog_title_device": "Install a plugin on {device}",
       "install_dialog_body_device": "Paste a link to a .zeron-plugin file, a GitHub release or a repository, or choose a file on this computer. Zeron checks who signed it, and you allow what it asks before it runs there.",
       "setup_title": "Finish setting up your account",
-      "setup_body": "Your plugins load as soon as you've chosen where you work."
+      "setup_body": "Your plugins load as soon as you've chosen where you work.",
+      "more_for": "More for {name}",
+      "remove": "Remove…"
     },
     "consent": {
       "made_by_you": "Made by you",

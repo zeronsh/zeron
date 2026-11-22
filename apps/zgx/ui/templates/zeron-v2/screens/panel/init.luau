@@ -651,9 +651,9 @@ M.Panel = ui.component(function(props: Props): Node
 				hovered = hovered,
 				close = {
 					label = ui.t("panel.tab.close"),
-					tooltip = function(): string
-						-- zgx-lint: allow(untracked-get)
-						return ui.t("panel.tab.close_tooltip", { key = ui.shortcut_text("cmd+w") }):get()
+					-- (A node of its own each time the button is built.)
+					tooltip = function(): any
+						return ds.Tooltip { ui.t("panel.tab.close_tooltip"), keys = "cmd+w" }
 					end,
 					tooltip_side = "bottom",
 					on_click = function()

@@ -1001,6 +1001,9 @@ return function(zeron: any, Repo: any, words: any)
 					w_full = true,
 					h_full = true,
 					offset = offset,
+					fade = control.edge_fades(offset, function(): number
+						return #keys:get() * ROW - seen:get()
+					end),
 					overscan = 8,
 					heights = function(): { number }
 						local hs: { number } = {}

@@ -13,6 +13,7 @@ local Menu = require("@self/menu")
 local SafeTriangle = require("@self/safe_triangle")
 local Skeleton = require("@self/skeleton")
 local control = require("@self/control")
+local sizes = require("@self/sizes")
 local locale = require("@self/locale")
 local bare_input = require("@self/field").bare
 local text_styles = require("@self/text_styles")
@@ -69,7 +70,10 @@ export type Props = {
 	trail: Node?,
 	roll_in_panel: boolean?,
 	search: (string | Message | boolean | () -> string)?,
-	filter: ((item: Item) -> boolean)?,
+	-- Which items show at all (a tab's), before the search narrows them
+	-- (`q`: what's being searched for, lowercased).
+	filter: ((item: Item, q: string) -> boolean)?,
+	-- Called as the panel opens.
 	on_open: (() -> ())?,
 	open_with: State<number>?,
 	showing: State<boolean>?,
@@ -86,6 +90,11 @@ export type Props = {
 	keep_open: boolean?,
 	on_choose: ((value: string) -> ())?,
 	on_escape: (() -> boolean)?,
+	-- The panel's keys, the caller's first, given the highlighted item (true:
+	-- handled).
+	on_key: ((e: KeyEvent, highlighted: string?) -> boolean)?,
+	-- At the panel's top, above a rule, and under a rule at its foot: the
+	-- caller's own rows.
 	head: Node?,
 	extra: Node?,
 	-- The panel's width: the menus' by default, `"$zeron.menu.panel_width"` for rows
@@ -100,6 +109,15 @@ export type Props = {
 	accent: (() -> boolean)?,
 	label: Label?,
 	placement: { side: string?, align: string?, offset: number? }?,
+	-- Kept to the room on the side it opens on: the panel stops short of the
+	-- window's edge and its list gives up the height, never the rows round
+	-- it. (The composer's menus; `Menu.side` picks that side.)
+	fit: boolean?,
+	-- Told the least the panel stands and still reads, opened out: all of
+	-- a short menu; round a list to search, `Menu.LEAST_ROWS` of its rows.
+	on_height: ((height: number) -> ())?,
+	-- The panel read bottom up (opening above its trigger): the head nearest
+	-- the trigger, the search, then the list.
 	bottom_up: boolean?,
 	-- Out of reach (a value, a state or a function): the trigger dims to
 	-- `$zeron.disabled` and doesn't open.
@@ -129,6 +147,10 @@ end
 -- first row, and the room kept between the highlight and either edge as
 -- the keys move it (a row: what comes next always shows).
 local VIEW, INSET = 220, 4
+-- A fitted panel: the least it stands, and its room from the window's edge.
+local KEPT_LEAST, KEPT_MARGIN = 160, sizes.FRAME.edge + 8
+-- The panel's border, top and bottom.
+local PANEL_EDGES = 2
 -- A model's name, about, while the list loads.
 local NAME_W = 64
 -- Between rows: the theme's list gap (`zeron.list.gap`, read as the list
@@ -471,7 +493,7 @@ return ui.component(function(props: Props): Node
 		for _, raw in items() do
 			if type(raw) == "table" then
 				local item = normalize_item(raw)
-				if (keep == nil or keep(item)) and found(item, q) then
+				if (keep == nil or keep(item, q)) and found(item, q) then
 					local k = key_of(item)
 					if not seen[k] then
 						seen[k] = true
@@ -538,15 +560,23 @@ return ui.component(function(props: Props): Node
 		end
 		return math.min(VIEW, whole:get())
 	end
+	-- The list's window as it stands (a panel kept below may have less).
+	local list_ref = ui.ref()
+	local function list_view(): number
+		return math.min(VIEW, list_ref.height or VIEW)
+	end
+	-- Scroll so row `i` keeps a gutter from either edge.
+	-- (A row with a description where it really is, as tall as it is.)
 	local function reveal(i: number)
 		local list = shown:peek()
 		local top, h = row_at(list, i)
 		local o = offset:peek()
-		local most = math.max(0, extent(list) - VIEW)
+		local view = list_view()
+		local most = math.max(0, extent(list) - view)
 		if top - row_h() < o then
 			offset:set(math.max(0, top - row_h()))
-		elseif top + h + row_h() > o + VIEW then
-			offset:set(math.min(most, top + h + row_h() - VIEW))
+		elseif top + h + row_h() > o + view then
+			offset:set(math.min(most, top + h + row_h() - view))
 		end
 	end
 	local actions: { Action } = props.actions or {}
@@ -802,6 +832,11 @@ return ui.component(function(props: Props): Node
 		end)
 	end
 	local tone = props.tone or "filled"
+	-- In a settings row, as wide as the column says and laid out as a Select
+	-- beside it: its name from the start, its chevron at the end.
+	local row_width: number? = if tone == "filled" and ui.use_context("in_settings_row", false) == true
+		then sizes.SELECT[ui.use_context("select_width", "md") :: sizes.SelectWidth]
+		else nil
 	local function chosen_mark(): Mark.Name?
 		local v = value:get()
 		for _, item in items() do
@@ -924,7 +959,13 @@ return ui.component(function(props: Props): Node
 			RollText { chosen, rolls = rolls, ref = text, shrink = 0, color = TRIGGER[tone].label },
 		}
 	else
-		label_node = FadeText { chosen, roll = true, rolls = rolls, color = TRIGGER[tone].label }
+		label_node = FadeText {
+			chosen,
+			grow = if row_width then 1 else nil,
+			roll = true,
+			rolls = rolls,
+			color = TRIGGER[tone].label,
+		}
 	end
 	if props.loading then
 		label_node = ui.show(props.loading, Skeleton.Bar { w = NAME_W }, label_node)
@@ -1147,6 +1188,7 @@ return ui.component(function(props: Props): Node
 		gap = trigger_props.gap,
 		items = "center",
 		rounded = trigger_props.rounded,
+		w = row_width,
 		min_w = 0,
 		bg = trigger_props.bg,
 		color = trigger_props.color,
@@ -1161,14 +1203,41 @@ return ui.component(function(props: Props): Node
 			else label_node,
 		detail,
 		props.trail,
-		if tone == "filled" then Icon { name = "alt-arrow-down", size = "xs" } else nil,
+		if tone == "filled"
+			then ui.div {
+				shrink = 0,
+				color = if row_width then "$text.tertiary" else nil,
+				Icon { name = "alt-arrow-down", size = if row_width then "sm" else "xs" },
+			}
+			else nil,
 	}))
 
+	-- The menus' glass (frosted: a light tint over the platform's own
+	-- popover material; opaque: a solid panel). No padding of its own: its
+	-- rules run edge to edge; each section insets itself.
+	-- The panel's content, as tall as it stands.
+	local content_ref = ui.ref()
+	-- The room on the side it opens on, read as it opens.
+	local function kept_room(): number
+		open:get()
+		local window = ui.window.size:peek()
+		local el = trigger_ref:peek()
+		if not props.fit or not el or not el.y or not el.height then
+			return window.height
+		end
+		local gap = (props.placement and props.placement.offset) or 6
+		-- (Upward, clear of the top bar.)
+		local room = if up
+			then el.y - gap - sizes.FRAME.top
+			else window.height - (el.y + el.height + gap) - KEPT_MARGIN
+		return math.max(KEPT_LEAST, room)
+	end
 	local panel = Menu.panel {
 		class = "dropdown-panel",
 		open = open,
 		anchor = trigger,
 		placement = props.placement or { side = "bottom", align = "start", offset = 6 },
+		max_h = if props.fit then kept_room else nil,
 		w = props.width or "$zeron.menu.width",
 		build = function()
 			local search_el: any = nil
@@ -1208,6 +1277,9 @@ return ui.component(function(props: Props): Node
 				home = take_keys
 			end
 			local function keys(e): boolean
+				if props.on_key and props.on_key(e, hi:peek()) then
+					return true
+				end
 				local plain = not (e.cmd or e.ctrl or e.alt or e.meta)
 				if folded() then
 					-- Folded, the arrows open it out, and typing does, into
@@ -1323,7 +1395,15 @@ return ui.component(function(props: Props): Node
 						gap = "$space.2",
 						items = "center",
 						color = "$text.tertiary",
-						Icon { name = "search", size = "sm" },
+						-- (In the rows' glyph column, its words on their names'.)
+						ui.div {
+							w = "$zeron.menu.glyph.box",
+							h = "$zeron.menu.glyph.box",
+							shrink = 0,
+							items = "center",
+							justify = "center",
+							Icon { name = "search", size = "md" },
+						},
 						ui.input(bare_input({
 							value = query,
 							label = if named or type(given) ~= "function" then search else locale.t("common.search"),
@@ -1594,16 +1674,14 @@ return ui.component(function(props: Props): Node
 								shader_params = ascii.quiet("$text.tertiary", 0.15, { 100, 20 }),
 								on_mount = ascii.drift,
 							},
-							ui.text {
+							Text {
 								function(): string
 									local s = said()
-									return string.upper(control.text(if s then s.title else nil) or "")
+									return control.text(if s then s.title else nil) or ""
 								end,
 								literal = true,
-								font = "$font.mono",
-								text_size = "$font.size.xs",
-								letter_spacing = text_styles.TRACK.wide,
-								color = "$text.secondary",
+								style = "label",
+								tone = "secondary",
 							},
 							ui.show(function(): boolean
 								local s = said()
@@ -1652,12 +1730,34 @@ return ui.component(function(props: Props): Node
 						})
 					)
 				else
-					local h = if props.expanded then view_h else list_height
+					-- As tall as its rows, up to the view: a short list leaves
+					-- no empty space under it.
+					-- (Folding: the window's height, eased with its scroll.)
+					local natural: any = if props.expanded then view_h else list_height
+					-- Fitted: no taller than leaves what stands round it room in
+					-- the panel, so the panel ends short of the window's edge.
+					local function h(): number
+						local v: number = if type(natural) == "function" then natural() else natural:get()
+						local all, own = content_ref.height, list_ref.height
+						if not props.fit or not all or not own then
+							return v
+						end
+						local around = all - own + PANEL_EDGES
+						if props.on_height and not folded() then
+							local rows = Menu.LEAST_ROWS * step() - gap() + INSET * 2
+							props.on_height(around + (if props.search == false then v else math.min(v, rows)))
+						end
+						return math.min(v, math.max(row_h() * 2, kept_room() - around))
+					end
+					-- Only the rows in view are built (a repository's thousands
+					-- of branches cost what a screenful does), each as tall as
+					-- it lays out.
 					local list = ui.show(
 						function(): boolean
 							return #shown:get() > 0
 						end,
 						ui.list {
+							ref = list_ref,
 							w_full = true,
 							h = h,
 							px = "$space.1",
@@ -1672,7 +1772,7 @@ return ui.component(function(props: Props): Node
 								if folded() then
 									return { 0, 0 }
 								end
-								local most = math.max(0, whole:get() - list_height())
+								local most = math.max(0, whole:get() - list_view())
 								local o = offset:get()
 								return { math.min(o, 12), math.min(math.max(0, most - o), 12) }
 							end,
@@ -1854,6 +1954,9 @@ return ui.component(function(props: Props): Node
 				-- focused as it opens.
 				if controls then
 					return finish {
+						ref = content_ref,
+						-- (Its whole height, past a capped panel: what the list gives up is read from it.)
+						shrink = 0,
 						w_full = true,
 						gap = 0,
 						on_mount = function(el: Element)
@@ -1866,6 +1969,11 @@ return ui.component(function(props: Props): Node
 					}
 				end
 				return finish {
+					ref = content_ref,
+					-- (Its whole height, past a capped panel: what the list gives up is read from it.)
+					shrink = 0,
+					-- The panel's full width, so its rules reach both edges
+					-- (not the width of its widest row).
 					w_full = true,
 					gap = 0,
 					role = "listbox",
@@ -1902,6 +2010,9 @@ return ui.component(function(props: Props): Node
 					end
 				end)
 				return finish {
+					ref = content_ref,
+					-- (Its whole height, past a capped panel: what the list gives up is read from it.)
+					shrink = 0,
 					w_full = true,
 					gap = 0,
 					role = if controls then nil else "listbox",
@@ -1922,6 +2033,9 @@ return ui.component(function(props: Props): Node
 			end
 			local on_escape = props.on_escape
 			return finish {
+				ref = content_ref,
+				-- (Its whole height, past a capped panel: what the list gives up is read from it.)
+				shrink = 0,
 				w_full = true,
 				gap = 0,
 				on_key = if on_escape

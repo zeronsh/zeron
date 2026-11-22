@@ -139,29 +139,28 @@ return function(props: Props): Node
 		return if grouped() then box_of(splits.focused:get()) else splits.WHOLE
 	end)
 	pane.rounded = "$zeron.inset.radius"
-	pane.border = 1
+	-- (Its edge's room; the edge itself is the card's, below.)
+	pane.border = control.PANE.border
 	pane.border_color = "transparent"
 	-- The card's fill and edge, under all it holds (the fill lighter than the
 	-- window, lifting it), faded by a tween zgx runs as a split starts and ends,
 	-- so no script runs and nothing is laid out as it fades. None in a split:
-	-- there the panes are the cards.
-	local card_shown = motion.tween(ui.computed(function(): number
-		return if grouped() then 0 else 1
-	end), motion.sidebar)
-	local page_card = ui.div {
+	-- there the panes are the cards. (Beside the pane, placed as it is: the
+	-- pane clips inside its edge's room, which would cut the hairline.)
+	local page_card: { [any]: any } = {
 		id = "shell-page-card",
-		absolute = true,
-		left = 0,
-		right = 0,
-		top = 0,
-		bottom = 0,
 		pointer_events = "none",
 		bg = "$zeron.inset.bg",
-		border = 1,
-		border_color = "$zeron.inset.edge",
-		rounded = "$zeron.inset.radius",
-		opacity = card_shown,
+		rounded = control.PANE.rounded,
+		border = control.PANE.border,
+		border_color = control.PANE.border_color,
+		opacity = motion.tween(ui.computed(function(): number
+			return if grouped() then 0 else 1
+		end), motion.sidebar),
 	}
+	splits.place(page_card, function(): any
+		return if grouped() then box_of(splits.focused:get()) else splits.WHOLE
+	end)
 	pane.pointer_events = function(): any
 		return if grouped() then "none" else "auto"
 	end
@@ -492,7 +491,9 @@ return function(props: Props): Node
 				absolute = true,
 				left = 0,
 				right = 0,
-				top = TITLE_H - INSET,
+				-- (From the card's top, as Settings' pages and a chat's transcript
+				-- start: the page keeps its own top.)
+				top = 0,
 				bottom = 0,
 				ui.presence(function(): string
 					local c = route.current:get()
@@ -695,6 +696,8 @@ return function(props: Props): Node
 	local held_from: { w: number, vw: number, panel: number }? = nil
 	local base = open_w:peek()
 	local off = ui.use_state(0)
+	-- (The page lands as the step ends: ds/motion `landing`.)
+	motion.glide("panel", off)
 	local easing: any = nil
 	local steps = 0
 	local function owner(peek: boolean): string
@@ -1486,7 +1489,9 @@ return function(props: Props): Node
 					relative = true,
 				}),
 			},
-			page_card,
+			-- (The page's card, placed by its box in a split: there the frame of
+			-- the window's composer alone, over the panes.)
+			ui.div(page_card),
 			ui.column(pane),
 			ui.div {
 				absolute = true,

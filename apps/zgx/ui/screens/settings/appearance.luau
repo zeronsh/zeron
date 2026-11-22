@@ -121,7 +121,7 @@ local function thumbnail(): Node
 		rounded = "$radius.md",
 		overflow = "hidden",
 		border = 1,
-		border_color = "$border",
+		border_color = "$zeron.image_edge",
 		bg = "$zeron.secondary.bg",
 		ui.presence(function(): string
 			local image = appearance.image:get()
@@ -377,6 +377,7 @@ function M.view(): Node
 				row("interface_font", {
 					label = ui.t("settings.appearance.interface_font.label"),
 					description = ui.t("settings.appearance.interface_font.description"),
+					control_width = "md",
 					control = font_picker("interface", ds.look.interface_font, ui.t("settings.appearance.interface_font.label")),
 				}),
 				row("text_size", {
@@ -399,6 +400,7 @@ function M.view(): Node
 				row("code_font", {
 					label = ui.t("settings.appearance.code_font.label"),
 					description = ui.t("settings.appearance.code_font.description"),
+					control_width = "md",
 					control = font_picker("code", ds.look.code_font, ui.t("settings.appearance.code_font.label")),
 				}),
 				row("code_font_size", {

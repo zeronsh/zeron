@@ -3,6 +3,7 @@ local Links = require("@ds/links")
 local Icon = require("@self/icon")
 local Tile = require("@self/tile")
 local control = require("@self/control")
+local sizes = require("@self/sizes")
 local material = require("@self/material")
 local SectionTitle = require("@self/section_title")
 local Hint = require("@self/hint")
@@ -17,6 +18,7 @@ local skeleton = require("@self/skeleton")
 local Text = require("@self/text")
 local motion = require("@self/motion")
 local layout = require("@self/layout")
+local Page = require("@self/page")
 local sizes = require("@self/sizes")
 
 local M = {}
@@ -29,115 +31,15 @@ local CHEVRON = control.ICON.sm
 -- moves it by to stand its ink on the rows' edge.
 local SEARCH_INK = 1.5
 
-M.TEXT_INSET = 17
+-- Where a row's words start: ds/layout's, which every page's words share.
+M.TEXT_INSET = layout.TEXT_INSET
+M.inset = layout.inset
 
-function M.inset(pad: number?): any
-	return ui.raw(M.TEXT_INSET - (pad or 0), "a row's 16 inset, past the card's 1 edge")
-end
-
-export type PageProps = {
-	title: control.Live<string> | Message,
-	description: (control.Live<string> | Message)?,
-	trail: Node?,
-	trail_top: boolean?,
-	aside: Node?,
-	aside_w: number?,
-	aside_top: control.Live<boolean>?,
-	[number]: Child,
-}
-
-local ASIDE = 180
-
-function M.Page(props: PageProps): Node
-	local children: { any } = {}
-	for _, c in ipairs(props :: any) do
-		table.insert(children, c)
-	end
-	local function top(): boolean
-		return control.value(props.aside_top) == true
-	end
-	local groups = ui.column {
-		grow = 1,
-		min_w = 0,
-		w_full = if props.aside then top else true,
-		gap = "$space.6",
-		table.unpack(children),
-	}
-	local body: Node
-	if props.aside then
-		body = ui.div {
-			w_full = true,
-			gap = "$space.6",
-			direction = function(): Direction
-				return if top() then "column_reverse" else "row"
-			end,
-			items = function(): Align
-				return if top() then "stretch" else "start"
-			end,
-			groups,
-			ui.column {
-				shrink = 0,
-				w = function(): number | string
-					return if top() then "100%" else (props.aside_w or ASIDE)
-				end,
-				items = function(): Align
-					return if top() then "center" else "stretch"
-				end,
-				props.aside,
-			},
-		}
-	else
-		body = groups
-	end
-	local under = props.description ~= nil and props.trail ~= nil and props.trail_top == true
-	local function description(): Node
-		return Text { props.description :: any, style = "paragraph", tone = "secondary", wrap = true }
-	end
-	local head = ui.row {
-		-- Inset to the rows' text, as a section's title is: the page's
-		-- words line up down one edge, the cards hang past it.
-		px = M.inset(),
-		gap = "$space.3",
-		items = "end",
-		-- Short of room, what's at its end goes under the title.
-		flex_wrap = true,
-		ui.column {
-			grow = 1,
-			-- (From nothing, at least its least: a long line under the
-			-- title wraps beside what's at its end, which goes under only
-			-- when the words would have less than their least.)
-			basis = 0,
-			min_w = MIN_TEXT,
-			gap = "$space.1",
-			Text { props.title, style = "headline", heading = 1 },
-			if props.description and not under then description() else nil,
-		},
-		if props.trail and props.trail_top
-			then ui.row {
-				-- (Its own top, a title's line high, it in the middle: its
-				-- centre on the title's.)
-				self = "start",
-				min_h = ui.theme.get("font.line.xl") :: number?,
-				items = "center",
-				props.trail,
-			}
-			else props.trail,
-	}
-	return ui.column {
-		w_full = true,
-		max_w = ui.theme.get("zeron.settings.measure") :: number?,
-		gap = "$space.6",
-		if under
-			then ui.column {
-				w_full = true,
-				gap = "$space.1",
-				head,
-				ui.row { w_full = true, px = M.inset(), description() },
-			}
-			else head,
-		body,
-	}
-end
+-- (Each word a component here takes may be a message, `ui.t`: drawn as it
+-- is, or read where only a string will do, so it follows the locale.)
+-- A page: ds/page, for Settings' pages as for a plugin's.
+export type PageProps = Page.Props
+M.Page = Page.Page
 
 export type SectionProps = {
 	title: (string | Message)?,
@@ -349,7 +251,7 @@ function M.EachList(list: State<{ any }>, row: (item: any, i: State<number>, now
 		ui.column {
 			w_full = true,
 			rounded = "$radius.xl",
-			bg = "$zeron.settings.card",
+			bg = material.card(),
 			border = 1,
 			border_color = "$zeron.settings.edge",
 			overflow = "hidden",
@@ -420,12 +322,24 @@ export type RowProps = {
 	truncate: boolean?,
 	private_label: boolean?,
 	private_description: boolean?,
+	-- Who made it, leading the line under the name, before the description
+	-- and in its ink (a plugin's, a template's). Empty, the description has
+	-- the line alone: what's wrong with it is never cut for a name.
 	byline: (string | Message | () -> string)?,
 	detail: (string | Message | () -> string?)?,
 	detail_action: Node?,
 }
 
 function M.Row(props: RowProps): Node
+	-- One line under the name, whichever of the two it has.
+	local line: any = props.description or props.byline
+	if props.byline and props.description then
+		local byline, description = props.byline, props.description
+		line = function(): string
+			local who, what = control.text(byline) or "", control.text(description) or ""
+			return if who == "" then what else `{who} · {what}`
+		end
+	end
 	local text = ui.column {
 		grow = 1,
 		min_w = 0,
@@ -462,22 +376,17 @@ function M.Row(props: RowProps): Node
 				},
 			props.badge,
 		},
-		if props.byline and props.truncate
-			then FadeText { props.byline, style = "caption", min_w = 0, color = "$text.tertiary" }
-			elseif props.byline
-			then Text { props.byline, style = "caption", tone = "tertiary", wrap = true }
-			else nil,
-		if props.description and props.private_description
+		if line and props.private_description
 			then PrivateText {
-				props.description,
+				line,
 				truncate = props.truncate,
 				style = "caption",
 				tone = "tertiary",
 			}
-			elseif props.description and props.truncate
-			then FadeText { props.description, style = "caption", min_w = 0, color = "$text.tertiary" }
-			elseif props.description
-			then Text { props.description, style = "caption", tone = "tertiary", wrap = true }
+			elseif line and props.truncate
+			then FadeText { line, style = "caption", min_w = 0, color = "$text.tertiary" }
+			elseif line
+			then Text { line, style = "caption", tone = "tertiary", wrap = true }
 			else nil,
 		if props.detail
 			then ui.show(function(): boolean
@@ -505,8 +414,8 @@ function M.Row(props: RowProps): Node
 	local lead: Node? = props.lead
 	if not lead and props.icon then
 		lead = ui.row {
-			w = control.SCALE.sm,
-			h = control.SCALE.sm,
+			w = sizes.ROW_LEAD,
+			h = sizes.ROW_LEAD,
 			shrink = 0,
 			items = "center",
 			justify = "center",
@@ -594,7 +503,9 @@ function M.Row(props: RowProps): Node
 				max_w = ui.theme.get("zeron.settings.control") :: number?,
 				items = "center",
 				justify = "end",
-				provide = if props.control_width then { select_width = props.control_width } else nil,
+				-- (What stands here is one column of one height and one fill:
+				-- ds/select reads this.)
+				provide = { select_width = props.control_width, in_settings_row = true },
 				trail,
 			})
 		end
@@ -736,7 +647,7 @@ function M.Nav(props: NavProps): Node
 			w_full = true,
 			grow = 1,
 			min_h = 0,
-			fade = { 12, 12 },
+			fade = { control.SCROLL_FADE, control.SCROLL_FADE },
 			fade_overflow = true,
 			pages(),
 		}
@@ -819,8 +730,8 @@ end
 export type CatalogProps = {
 	title: string | Message,
 	description: (string | Message)?,
-	trail: Node?,
-	trail_top: boolean?,
+	-- On the title's line, as a Page's (which device's).
+	actions: Node?,
 	search: { value: State<string>, placeholder: string | Message },
 	tabs: { value: State<string>, label: string | Message, options: { any } },
 	new: { label: string | Message, on_click: () -> () }?,
@@ -995,8 +906,7 @@ function M.Catalog(props: CatalogProps): Node
 	local page: { any } = {
 		title = props.title,
 		description = props.description,
-		trail = props.trail,
-		trail_top = props.trail_top,
+		actions = props.actions,
 		ui.column(column),
 	}
 	for _, overlay in props.overlays or {} do

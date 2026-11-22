@@ -125,6 +125,8 @@ ui/
     themes/          zeron-dark.json, zeron-light.json (restyle in place as saved)
     palettes.luau    applies chosen light/dark themes over any active template
     text.luau        type styles × tones (ui.variants)
+    page.luau        every page in the page's card (Settings', a catalog's,
+                     a plugin's): one title, column, top and edge (ds.Page)
     button.luau      primary / secondary / ghost / accent × sm / md / lg
     surface.luau     plain / raised / sunken / overlay; interactive; selected
     mark.luau        a harness mark on its tile

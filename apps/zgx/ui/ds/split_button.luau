@@ -100,7 +100,7 @@ return ui.component(function(props: Props): Node
 					Text { item.description, style = "caption", tone = "tertiary", wrap = true },
 				}
 				else FadeText { item.label, style = "body", grow = 1, color = ink },
-			if item.shortcut then Kbd { keys = item.shortcut, look = "plain", size = "md", tone = "quiet" } else nil,
+			if item.shortcut then Kbd { keys = item.shortcut, tone = "quiet" } else nil,
 		}, item.description ~= nil), i, lit, els)))
 	end
 	return ui.row {
@@ -114,7 +114,12 @@ return ui.component(function(props: Props): Node
 			h = SQUARE[size],
 			shrink = 0,
 			relative = true,
-			bg = FILL[tone],
+			-- Behind it, the tone's own fill, so the two halves read as one
+			-- (dimmed with them).
+			-- (A disabled primary wears the quiet fill, as Button does.)
+			bg = function(): string
+				return if tone == "primary" and off() then "$zeron.secondary.bg" else FILL[tone]
+			end,
 			opacity = function()
 				return if off() then 0.4 else 1
 			end,
@@ -124,7 +129,12 @@ return ui.component(function(props: Props): Node
 				top = 8,
 				bottom = 8,
 				w = control.HAIRLINE,
-				bg = if tone == "primary" then "$zeron.primary.text" elseif tone == "accent" then "$accent.text" elseif tone == "danger" then "$zeron.destructive.text" else "$text.primary",
+				bg = function(): string
+					if tone == "primary" then
+						return if off() then "$text.primary" else "$zeron.primary.text"
+					end
+					return if tone == "accent" then "$accent.text" elseif tone == "danger" then "$zeron.destructive.text" else "$text.primary"
+				end,
 				opacity = SEAM_OPACITY,
 			},
 		},

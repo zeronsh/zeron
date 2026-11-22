@@ -80,6 +80,8 @@ function M.setup()
 			tree = "alpha({text.primary}, 0.12)",
 			title = "alpha({text.primary}, 0.85)",
 			edge = "{border.subtle}",
+			-- A picture's edge, whatever it shows: the ink at a tenth, untinted.
+			image_edge = "alpha({text.primary}, 0.1)",
 			highlight = "0 0 0 0 #00000000",
 			lift = "{shadow.sm}",
 			well = { edge = "{border.subtle}", inset = "0 0 0 0 #00000000" },
@@ -326,7 +328,11 @@ function M.setup()
 					limited = "{warning}",
 				},
 			},
-			slider = { track = "{surface.sunken}", tint = 0.14, ring = 0.3 },
+			-- A slider's track: the controls' quiet fill; and how strongly its fill
+			-- takes the level's colour (its tint and its ring), each theme its
+			-- own.
+			slider = { track = "{zeron.secondary.bg}", tint = 0.14, ring = 0.3 },
+			-- A segmented control's thumb.
 			segmented = { thumb = "{zeron.selected.flat.bg}" },
 			switch = {
 				track = "{surface.sunken}",
@@ -419,7 +425,7 @@ function M.setup()
 			lightbox = { inset = 40, foot = 72, island_inset = 16, blur = 24, scrim = "{backdrop}", shadow = "{zeron.dialog.stage}" },
 			settings = {
 				measure = 640,
-				row = 42,
+				row = 52,
 				control = 240,
 				card = "{surface.base}",
 				tint = "{zeron.settings.card}",

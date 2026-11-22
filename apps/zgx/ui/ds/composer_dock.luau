@@ -13,6 +13,7 @@ local locale = require("@self/locale")
 local Grid = require("@self/grid")
 local SelectionMenu = require("@self/selection_menu")
 local Text = require("@self/text")
+local Tooltip = require("@self/tooltip")
 local Tabs = require("@self/tabs")
 local toolbar = require("@self/toolbar")
 
@@ -24,9 +25,9 @@ local GRIP = { w = 14, h = 22 }
 local NUMBER_W = 12
 local THUMB = { w = 40, h = 28 }
 local NAME_MIN = 48
-local STEP_MIN = 26
+local STEP_MIN = 28
 local END_ROOM = "$zeron.space.tight"
-local UNDER_WORDS = 34
+local UNDER_WORDS = 32
 
 local M = {}
 
@@ -138,12 +139,7 @@ local SEEN = ui.state("composer_tray_heights", {} :: { [string]: number })
 
 local FADE_DEPTH = 16
 
-local function edge_fades(offset: State<number>, over: () -> number, depth: number): () -> { number }
-	return function(): { number }
-		local o = offset:get()
-		return { math.min(o, depth), math.min(math.max(0, over() - o), depth) }
-	end
-end
+local edge_fades = control.edge_fades
 
 local function folding(open: () -> boolean, cap: number, body: Node, key: string): Node
 	local inner = ui.ref()
@@ -618,7 +614,7 @@ local function thumbs(items: { cargo.Item }, narrow: () -> boolean): Node?
 				rounded = "$zeron.composer.tray.thumb_radius",
 				overflow = "hidden",
 				border = 1,
-				border_color = "$zeron.composer.chip.edge",
+				border_color = "$zeron.image_edge",
 				border_over = true,
 				bg = "$hover",
 				items = "center",
@@ -680,9 +676,9 @@ local function queue_row(q: Queued, i: () -> number, last: () -> boolean, row: S
 	local function words(): string
 		return locale.s(`ds.composer_dock.{action()}`)
 	end
-	local function hint(): string
+	local function hint(): any
 		local what = locale.s(`ds.composer_dock.{action()}_hint`)
-		return if last() then locale.s("ds.composer_dock.hint_last", { what = what, key = ui.shortcut_text("cmd+enter") }) else what
+		return if last() then Tooltip { what, keys = "cmd+enter" } else what
 	end
 	local function locked(): boolean
 		return now().locked ~= nil
@@ -905,11 +901,12 @@ local function todo_row(t: Todo, row: State<Todo>, live: () -> boolean): Node
 	return ui.row {
 		min_h = STEP_MIN,
 		px = "$space.2",
-		py = "$space.1",
-		gap = "$space.2",
+		-- (A one-line step as tall as the other trays' rows, its words centred.)
+		py = ui.raw(5, "a step's line centred in the tray's row"),
+		gap = "$zeron.space.tight",
 		items = "start",
 		role = "listitem",
-		ui.div { h = "$zeron.menu.glyph.box", shrink = 0, items = "center", glyph },
+		ui.div { w = "$zeron.menu.glyph.box", h = "$zeron.menu.glyph.box", shrink = 0, items = "center", justify = "center", glyph },
 		Text {
 			t.text,
 			literal = true,
@@ -931,7 +928,7 @@ local function fold_row(count: () -> number, later: boolean, on_click: () -> ())
 	return ui.row {
 		h = control.SCALE.xs,
 		px = "$space.2",
-		gap = "$space.2",
+		gap = "$zeron.space.tight",
 		items = "center",
 		cursor = "pointer",
 		rounded = "$zeron.composer.tray.row_radius",
@@ -941,7 +938,7 @@ local function fold_row(count: () -> number, later: boolean, on_click: () -> ())
 			return locale.s("ds.composer_dock.show_steps", { n = count(), later = tostring(later) })
 		end,
 		on_click = on_click,
-		ui.div { w = control.ICON.sm, shrink = 0, items = "center", justify = "center", color = "$text.tertiary", Icon { name = if later then "alt-arrow-down" else "alt-arrow-up", size = "xs" } },
+		ui.div { w = "$zeron.menu.glyph.box", shrink = 0, items = "center", justify = "center", color = "$text.tertiary", Icon { name = if later then "alt-arrow-down" else "alt-arrow-up", size = "xs" } },
 		Text {
 			function()
 				return locale.s("ds.composer_dock.steps", { n = count(), later = tostring(later) })
@@ -1086,7 +1083,7 @@ local function task_row(t: Task, row: State<Task>, now: State<number>, props: Pr
 		h = height,
 		pl = "$space.2",
 		pr = "$space.1",
-		gap = "$space.2",
+		gap = "$zeron.space.tight",
 		items = "center",
 		rounded = "$zeron.composer.tray.row_radius",
 		role = if opens then "button" else "listitem",
@@ -1161,11 +1158,12 @@ local function task_row(t: Task, row: State<Task>, now: State<number>, props: Pr
 					return r.ended == nil and (not agent or r.stops == true)
 				end,
 				IconButton {
-					icon = "stop",
 					label = locale.t("ds.composer_dock.stop_named", { name = t.name }),
 					tooltip = locale.s("ds.composer_dock.stop"),
 					size = "sm",
 					tone = "quiet",
+					-- (A small square: three of them down a list stay quiet.)
+					Icon { name = "stop", size = "micro" },
 					on_click = function()
 						if props.on_stop_task then
 							props.on_stop_task(t.id)
@@ -1241,7 +1239,7 @@ local function alert_row(a: Alert, row: State<Alert>, props: Props, height: numb
 		min_h = height,
 		pl = "$space.2",
 		pr = "$space.1",
-		gap = "$space.2",
+		gap = "$zeron.space.tight",
 		items = "center",
 		rounded = "$zeron.composer.tray.row_radius",
 		role = "listitem",
@@ -1388,7 +1386,7 @@ local function finished_row(count: () -> number, open: () -> boolean, on_click: 
 	return ui.row {
 		h = control.ROW,
 		px = "$space.2",
-		gap = "$space.2",
+		gap = "$zeron.space.tight",
 		items = "center",
 		cursor = "pointer",
 		rounded = "$zeron.composer.tray.row_radius",
@@ -1429,6 +1427,8 @@ local function build(props: Props): ({ Tab }, State<Tray?>, { [string]: number }
 		tab = n("zeron.composer.deck.tab", 30),
 		tab_gap = n("zeron.space.hair", 2),
 		row = n("zeron.composer.tray.row", 32),
+		-- (What's running: the menus' rows, as the plan's and the command tray's.)
+		task = n("zeron.menu.row", 28),
 		body = n("zeron.composer.tray.body", 216),
 	}
 	local open: State<Tray?> = props.open or ui.use_state(nil :: Tray?)
@@ -1831,7 +1831,7 @@ local function build(props: Props): ({ Tab }, State<Tray?>, { [string]: number }
 						end
 						return t
 					end)
-					return task_row(t, row, now, props, geometry.row)
+					return task_row(t, row, now, props, geometry.task)
 				end, {
 					key = function(item: Listed): string
 						return if item.kind == "finished" then "\0finished" else item.task.id

@@ -5,6 +5,16 @@ local Inline = require("@ds/inline_block")
 local Comment = require("@ds/comment")
 local people = require("@ds/people")
 
+-- A key and what it does, over the editor.
+local function hint(keys: string, what: string): Node
+	return ui.row {
+		gap = "$space.1",
+		items = "center",
+		ds.Kbd { keys = keys, tone = "quiet" },
+		ds.Text { what, style = "caption", tone = "tertiary" },
+	}
+end
+
 local LUAU = [[
 --!strict
 -- A tiny event bus: subscribers by topic, each told what was published.
@@ -438,7 +448,14 @@ return {
 					local s = BY_ID[id]
 					return pane(
 						"EDITOR",
-						ds.Text { "⌘F find  ⌃G line  ⌥⌘[ fold  ⇧⌥⌘[ fold all", style = "caption", tone = "tertiary" },
+						ui.row {
+							gap = "$space.3",
+							items = "center",
+							hint("cmd+f", "find"),
+							hint("ctrl+g", "line"),
+							hint("cmd+alt+[", "fold"),
+							hint("cmd+alt+shift+[", "fold all"),
+						},
 						CodeEditor {
 							value = text_of(id),
 							language = s.language,

@@ -3,6 +3,7 @@ local Icon = require("@self/icon")
 local IconButton = require("@self/icon_button").IconButton
 local Lightbox = require("@self/lightbox")
 local locale = require("@self/locale")
+local look = require("@self/look")
 local Text = require("@self/text")
 
 local M = {}
@@ -29,7 +30,7 @@ function M.writing(source: string, code: string): boolean
 end
 
 local function color(token: string): string?
-	local v = ui.theme.get(token)
+	local v = look.worn(token)
 	return if type(v) == "string" then v else nil
 end
 

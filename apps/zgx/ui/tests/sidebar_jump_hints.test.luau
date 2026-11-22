@@ -6,19 +6,21 @@ local function open(): any
 	local app = mount("shell_fixture.luau")
 	app:resize(1200, 900)
 	app:frames(30)
-	mac = app:has(`{SIDE} >> "⌘N"`)
-	expect(mac or app:has(`{SIDE} >> "Ctrl+N"`)).to_be(true)
+	mac = app:has(`{SIDE} >> "Command N"`)
+	expect(mac or app:has(`{SIDE} >> "Ctrl N"`)).to_be(true)
 	return app
 end
 
+-- A jump's keys as they're named (each its own cap): Command 3 on macOS,
+-- Ctrl 3 elsewhere.
 local function keys(n: number): string
-	return if mac then `⌘{n}` else `Ctrl+{n}`
+	return if mac then `Command {n}` else `Ctrl {n}`
 end
 
 local function wears(app: any, title: string): string
 	local row = app:tree(`{SIDE} >> role:button "{title}"`)
 	for n = 1, 9 do
-		if row:find(`text "{keys(n)}" `, 1, true) then
+		if row:find(`"{keys(n)}"`, 1, true) then
 			return keys(n)
 		end
 	end

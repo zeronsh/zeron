@@ -385,8 +385,12 @@ local function row(t: state.Template, _i: number, now: State<any>): Node
 			description = function(): string
 				return about(now:get())
 			end,
+			-- Who made it, leading the line under its name (the line left whole
+			-- to what's wrong, when something is).
 			byline = function(): string
-				return author(now:get())
+				local it = now:get()
+				local wrong = it.status == "broken" or it.status == "errors" or it.status == "out_of_date"
+				return if wrong then "" else author(it)
 			end,
 			lead = preview(t),
 			badge = ui.show(function(): boolean

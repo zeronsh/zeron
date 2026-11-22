@@ -600,7 +600,7 @@ function M.use(opts: Options): { [string]: any }
 				else nil,
 			ui.show(function(): boolean
 				return lit() and not over:get()
-			end, ui.div { aria_hidden = true, ds.Kbd { keys = "enter", tone = "quiet", size = "sm" } }),
+			end, ui.div { aria_hidden = true, ds.Kbd { keys = "enter", tone = "quiet" } }),
 		}
 		return ui.row {
 			id = `browser-suggest-{opts.id}-{r.key}`,

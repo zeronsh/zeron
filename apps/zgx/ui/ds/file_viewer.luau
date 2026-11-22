@@ -63,6 +63,7 @@ local SelectionMenu = require("@self/selection_menu")
 local Motion = require("@self/motion")
 local locale = require("@self/locale")
 local Text = require("@self/text")
+local Tooltip = require("@self/tooltip")
 
 -- How wide a page's message runs, a loading line, the zoom button (wide
 -- enough for "100%") and the menu under More.
@@ -211,9 +212,8 @@ local function lines_in(text: string): number
 	return n
 end
 
-local function tip(key: string, keys: string?, args: { [string]: any }?): string
-	local label = locale.s(key, args)
-	return if keys then `{label}  {ui.shortcut_text(keys)}` else label
+local function tip(key: string, keys: string?, args: { [string]: any }?): any
+	return if keys then Tooltip { locale.t(key, args), keys = keys } else locale.s(key, args)
 end
 local function action(key: string, icon: Icon.Name | () -> Icon.Name, on_click: () -> (), keys: string?, args: { [string]: any }?): Node
 	local button: IconButtonModule.Props = { label = locale.t(key, args), tooltip = tip(key, keys, args), tooltip_side = "bottom", icon = icon, size = "lg", tone = "quiet", on_click = on_click }
@@ -1075,7 +1075,12 @@ local function component(props: Props): Node
 			end, action("ds.file_viewer.zoom_out", "minus", zoom("zoom_out"), "cmd+-")),
 			IconButton {
 				label = locale.t("ds.file_viewer.fit_or_actual"),
-				tooltip = locale.s("ds.file_viewer.fit_or_actual_tip", { fit = ui.shortcut_text("cmd+0"), actual = ui.shortcut_text("cmd+1") }),
+				tooltip = Tooltip {
+					pairs = {
+						{ words = locale.t("ds.file_viewer.fit"), keys = "cmd+0" },
+						{ words = locale.t("ds.file_viewer.actual_size"), keys = "cmd+1" },
+					},
+				},
 				size = "lg",
 				w = ZOOM_W,
 				on_click = zoom("toggle"),
@@ -1136,7 +1141,7 @@ local function component(props: Props): Node
 			if r.checked
 				then ui.show(r.checked, ui.div { color = "$text.secondary", shrink = 0, Icon { name = "check", size = "sm" } })
 				else nil,
-			if r.keys then Kbd { keys = r.keys, look = "plain", size = "md", tone = "quiet" } else nil,
+			if r.keys then Kbd { keys = r.keys, tone = "quiet" } else nil,
 		}), i, menu_lit, menu_els)))
 	end
 	local function narrower(width: number, also: (() -> boolean)?): () -> boolean
@@ -1556,6 +1561,8 @@ local function component(props: Props): Node
 						w_full = true,
 						h_full = true,
 						scrollbar = true,
+						fade = { control.SCROLL_FADE, control.SCROLL_FADE },
+						fade_overflow = true,
 						items = "center",
 						ui.column {
 							w_full = true,

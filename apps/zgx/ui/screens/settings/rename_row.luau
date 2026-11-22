@@ -2,13 +2,14 @@
 
 local ds = require("@ds")
 local control = require("@ds/control")
+local sizes = require("@ds/sizes")
 
 local M = {}
 
 function M.lead(icon: any): Node
 	return ui.row {
-		w = control.SCALE.sm,
-		h = control.SCALE.sm,
+		w = sizes.ROW_LEAD,
+		h = sizes.ROW_LEAD,
 		shrink = 0,
 		items = "center",
 		justify = "center",

@@ -7,8 +7,40 @@ local Text = require("@self/text")
 local motion = require("@self/motion")
 -- (By the alias the shell mounts the menus' host by: one instance per path.)
 local Links = require("@ds/links")
+local sizes = require("@self/sizes")
 
 local M = {}
+
+-- A page in the page's card (Settings' pages, a catalog, a plugin's page, a
+-- pull request), one rule for all of them: `gutter(w)` each side, `$space.6`,
+-- and `$space.4` once the page is under `NARROW` wide (`w` its own width as
+-- laid out, 0 not yet: wide; or whether it's narrow); its first words `TOP`
+-- under the card's top; and `WIDE`, its column when it must be wider than
+-- one that reads (`zeron.settings.measure`): ds/page's `width = "wide"`.
+M.NARROW = 640
+M.WIDE = sizes.PAGE_COLUMN
+M.TOP = "$space.6"
+
+function M.narrow(w: number): boolean
+	return w > 0 and w < M.NARROW
+end
+
+function M.gutter(at: number | boolean): string
+	local narrow = if type(at) == "boolean" then at else M.narrow(at)
+	return if narrow then "$space.4" else "$space.6"
+end
+
+-- Where a row's words start, from a card's outer edge: its 16 inset, past
+-- the card's 1 edge. A page's title, a section's, and whatever else stands
+-- over or under a card (a page's tabs, a hint) start their words here, so
+-- the words line up down one edge and the cards hang past it.
+M.TEXT_INSET = 17
+
+-- That inset as a padding, less `pad` (points of the node's own between its
+-- edge and its words: a tab's label pad), so its ink lands on the edge.
+function M.inset(pad: number?): any
+	return ui.raw(M.TEXT_INSET - (pad or 0), "a row's 16 inset, past the card's 1 edge")
+end
 
 -- A hairline: across, or down (a bar's groups apart). `strong` for the
 -- one rule that divides a whole page. With a label, the word sits in a

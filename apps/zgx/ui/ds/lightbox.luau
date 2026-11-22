@@ -6,6 +6,7 @@ local Motion = require("@self/motion")
 local locale = require("@self/locale")
 local toast = require("@self/toast")
 local Text = require("@self/text")
+local Tooltip = require("@self/tooltip")
 local image_actions = require("@self/image_actions")
 
 -- How wide the name runs in the island, and the zoom button (wide enough
@@ -731,13 +732,12 @@ local StageView = ui.component(function(st: Stage): Node
 			end,
 		},
 	}
-	-- (`key`: the name's message; a tooltip is a string, read as it's built.)
+	-- (`key`: the name's message.)
 	local function button(icon: Icon.Name, key: string, keys: string?, on_click: () -> (), disabled: (() -> boolean)?): Node
-		local label = locale.s(key)
 		return IconButton {
 			icon = icon,
 			label = locale.t(key),
-			tooltip = if keys then `{label}  {ui.shortcut_text(keys)}` else label,
+			tooltip = if keys then Tooltip { locale.t(key), keys = keys } :: any else locale.s(key),
 			tooltip_side = "top",
 			size = "md",
 			on_click = on_click,
@@ -803,7 +803,12 @@ local StageView = ui.component(function(st: Stage): Node
 	end))
 	table.insert(island_props, ui.button {
 		label = locale.t("ds.lightbox.fit_or_own"),
-		tooltip = locale.s("ds.lightbox.fit_tip", { fit = ui.shortcut_text("cmd+0"), actual = ui.shortcut_text("cmd+1") }),
+		tooltip = Tooltip {
+			pairs = {
+				{ words = locale.t("ds.file_viewer.fit"), keys = "cmd+0" },
+				{ words = locale.t("ds.file_viewer.actual_size"), keys = "cmd+1" },
+			},
+		},
 		tooltip_placement = { side = "top", offset = 6 },
 		h = "$zeron.island.control",
 		min_w = ZOOM_MIN,

@@ -26,6 +26,9 @@ M.FIELD = { number = 96, search = 180, text = 220 }
 -- hours" or "13 pt (default)". `md`: a phrase, or a short name with a glyph
 -- ("Default browser"). `lg`: a name of any length (a device, a theme, a model).
 M.SELECT = { sm = 132, md = 168, lg = 240 }
+-- What leads a row of a settings list (a tile, a face, a glyph in its box),
+-- so every list's names start on one edge.
+M.ROW_LEAD = 32
 -- A chosen file's name, before the button that changes it.
 M.PICKED_NAME = 160
 

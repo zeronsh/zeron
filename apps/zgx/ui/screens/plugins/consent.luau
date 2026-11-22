@@ -1,9 +1,11 @@
 --!strict
 
 local motion = require("@ds/motion")
+local InlineError = require("@ds/inline_error")
 local ds = require("@ds")
 local words = require("@screens/plugins/words")
 local Text = require("@ds/text")
+local control = require("@ds/control")
 
 local M = {}
 
@@ -321,6 +323,8 @@ local Sheet = ui.component(function(props: { it: any, elsewhere: string? }): Nod
 						w_full = true,
 						gap = "$space.2",
 						ui.row {
+							-- (Its word starts on the column's edge.)
+							ms = control.PULL.small_button_on_text,
 							ds.Button {
 								id = "consent-details",
 								tone = "ghost",
@@ -390,14 +394,11 @@ local Sheet = ui.component(function(props: { it: any, elsewhere: string? }): Nod
 			pt = "$space.3",
 			ui.show(function(): boolean
 				return consent:get().error ~= nil
-			end, Text {
+			end, InlineError {
 				function(): string
 					local error = consent:get().error
 					return if type(error) == "string" then words.failure(error) else ""
 				end,
-				style = "caption",
-				color = "$zeron.tone.danger.ink",
-				wrap = true,
 			}),
 			ui.switch(function(): string
 				return if claiming:get() then "claim" else "answer"

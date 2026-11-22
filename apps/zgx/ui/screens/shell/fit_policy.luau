@@ -7,7 +7,13 @@ M.FILES_PANEL_MIN, M.FILES_PANEL_DEFAULT, M.FILES_PANEL_MAX = 220, 286, 440
 M.RIGHT_PANE_MIN, M.RIGHT_PANE_DEFAULT = 360, 520
 M.CHAT_PANEL_MIN = 300
 M.PANE_MIN = 288
-M.PAGE_EDGES = 18
+-- What stands round a split's panes beside the sidebar and the panel: the window's
+-- edge each side (`sizes.FRAME.edge`) and the gaps after the sidebar and before
+-- the panel (`zeron.inset.gap`). (Read where there's a theme: the policy alone,
+-- under test, has none.)
+local theme = if ui ~= nil then ui.theme else nil
+local CARD_GAP = (if theme then theme.get("zeron.inset.gap") :: number? else nil) or 4
+M.PAGE_EDGES = 2 * require("@ds/sizes").FRAME.edge + 2 * CARD_GAP
 
 export type Column = { open: boolean, at: number }
 export type Fit = { sidebar: boolean, right: boolean, files: boolean, sidebar_limit: number }

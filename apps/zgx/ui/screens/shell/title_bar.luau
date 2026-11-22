@@ -112,7 +112,7 @@ return function(props: Props): Node
 			end,
 			ds.IconButton {
 				label = ui.t("shell.title_bar.panel"),
-				tooltip = locale.s("shell.title_bar.panel_tooltip", { key = ui.shortcut_text("cmd+r") }),
+				tooltip = ds.Tooltip { ui.t("shell.title_bar.panel"), keys = "cmd+r" } :: any,
 				tooltip_side = "bottom",
 				w = size,
 				h = size,

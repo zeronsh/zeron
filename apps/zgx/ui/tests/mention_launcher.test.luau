@@ -232,7 +232,7 @@ end)
 
 local function open_now(app: any): boolean
 	for line in app:tree():gmatch("[^\n]+") do
-		if line:find("#mention-popover", 1, true) then
+		if line:find("#mention-tray", 1, true) then
 			return not line:find(" hidden", 1, true)
 		end
 	end

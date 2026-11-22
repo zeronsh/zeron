@@ -251,7 +251,7 @@ end
 
 local function page_theme(): { [string]: any }
 	local function colour(name: string): string?
-		local v = ui.theme.get(name)
+		local v = ds.look.worn(name)
 		return if type(v) == "string" and string.sub(v, 1, 1) == "#" then v else nil
 	end
 	local kind = ui.theme.kind()
@@ -900,8 +900,10 @@ Page = ui.component(function(props: Props): Node
 			icon = "cursor",
 			tone = "quiet",
 			label = ui.t("panel.browser.annotate"),
-			-- zgx-lint: allow(untracked-get)
-			tooltip = ui.t("panel.browser.annotate_tooltip", { key = ui.shortcut_text(if shell_keys then shell_keys.combo("panel.annotate") else "cmd+shift+i") }):get(),
+			tooltip = ds.Tooltip {
+				ui.t("panel.browser.annotate_tooltip"),
+				keys = if shell_keys then shell_keys.combo("panel.annotate") else "cmd+shift+i",
+			} :: any,
 			tooltip_side = "bottom",
 			disabled = function(): boolean
 				return not can_leave() or failed()

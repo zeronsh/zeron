@@ -2,6 +2,7 @@
 
 local ds = require("@ds")
 local control = require("@ds/control")
+local sizes = require("@ds/sizes")
 local SessionRow = require("@ds/session_row")
 local Tile = require("@ds/tile")
 local Icon = require("@ds/icon")
@@ -145,8 +146,8 @@ local Row = ui.component(function(props: { now: State<any> }): Node
 		local p = project_of(pid)
 		if not p then
 			return ui.row {
-				w = control.SCALE.sm,
-				h = control.SCALE.sm,
+				w = sizes.ROW_LEAD,
+				h = sizes.ROW_LEAD,
 				shrink = 0,
 				items = "center",
 				justify = "center",
@@ -158,7 +159,7 @@ local Row = ui.component(function(props: { now: State<any> }): Node
 			}
 		end
 		local l = route.look(p.id) or { hue = route.hue(p.id) }
-		return Tile { label = p.name, hue = l.hue, src = l.src, emoji = l.emoji, size = 28, project = p.id }
+		return Tile { label = p.name, hue = l.hue, src = l.src, emoji = l.emoji, size = sizes.ROW_LEAD, project = p.id }
 	end)
 	local function lit(): boolean
 		return over:get()
@@ -247,7 +248,7 @@ local function group(g: Group, _i: number, now: State<any>): Node
 		return (now:get() :: Group).chats
 	end)
 	local row_h = ui.computed(function(): number
-		return ds.Settings.truncated_row_h(28)
+		return ds.Settings.truncated_row_h(sizes.ROW_LEAD)
 	end)
 	return ds.Settings.Section {
 		title = ui.t(`settings.archived.group.{g.key}`),
@@ -362,8 +363,8 @@ function M.view(): Node
 			local n = #all()
 			return if n == 0 then locale.s("settings.archived.description_none") else locale.s("settings.archived.description", { n = n })
 		end,
-		trail = delete_all_button(),
-		trail_top = true,
+		-- (On the title's line, as Plugins' choice of device is.)
+		actions = delete_all_button(),
 		ui.show(
 			function(): boolean
 				return #all() == 0

@@ -574,7 +574,7 @@ export type EndSlotProps = {
 	close: {
 		label: Label,
 		-- (A function: read as the × is made.)
-		tooltip: (string | false | () -> string)?,
+		tooltip: (string | false | () -> any)?,
 		tooltip_side: ("top" | "bottom")?,
 		on_click: () -> (),
 	},

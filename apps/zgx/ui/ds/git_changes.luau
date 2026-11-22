@@ -84,23 +84,34 @@ local function fkey(f: File): string
 	return if f.rev then `{f.path}@{f.rev}` else f.path
 end
 
-local Trailed = ui.component(function(props: { row: Node, trail: Node }): Node
+-- A file row with a control (`trail`) that shows while the pointer is on
+-- the row, just before its counts: it takes no room of its own, so the
+-- counts keep the column the folders' end on.
+local Trailed = ui.component(function(props: { file: File, check: Node?, label: string?, h: number, trail: Node }): Node
 	local over = ui.use_state(false)
-	return ui.row {
+	return ui.div {
 		w_full = true,
-		items = "center",
 		on_hover = function(inside: boolean)
 			over:set(inside)
 		end,
-		ui.div { grow = 1, min_w = 0, props.row },
-		ui.div {
-			shrink = 0,
-			pr = "$space.2",
-			opacity = function(): number
-				return if over:get() then 1 else 0
-			end,
-			props.trail,
-		},
+		git.file_row(props.file, props.check, props.label, {
+			h = props.h,
+			before_stat = ui.div {
+				relative = true,
+				w = 0,
+				h = "$zeron.icon_button.sm",
+				shrink = 0,
+				ui.div {
+					absolute = true,
+					top = 0,
+					right = 0,
+					opacity = function(): number
+						return if over:get() then 1 else 0
+					end,
+					props.trail,
+				},
+			},
+		}),
 	}
 end)
 
@@ -460,11 +471,11 @@ local List = ui.component(function(props: ListProps): Node
 					},
 				}
 			end
-			local row = git.file_row(f, if props.box then props.box(f) else nil, r.label, { h = M.FILE })
+			local check = if props.box then props.box(f) else nil
 			local trail = if props.trail then props.trail(f) else nil
-			if trail then
-				row = Trailed { row = row, trail = trail }
-			end
+			local row = if trail
+				then Trailed { file = f, check = check, label = r.label, h = M.FILE, trail = trail }
+				else git.file_row(f, check, r.label, { h = M.FILE })
 			local function with_menu(node: Node): Node
 				local menu = props.menu
 				if not menu then
@@ -707,6 +718,14 @@ local List = ui.component(function(props: ListProps): Node
 				shrink = 0,
 				h_full = true,
 				offset = offset,
+				-- (Its foot alone: a sticky heading stands at its top edge.)
+				fade = function(): { number }
+					local all = 0
+					for _, h in heights:get() do
+						all += h
+					end
+					return { 0, math.clamp(all - seen:get() - offset:get(), 0, control.SCROLL_FADE) }
+				end,
 				overscan = 6,
 				heights = function(): { number }
 					return heights:get()

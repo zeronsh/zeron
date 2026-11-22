@@ -8,6 +8,8 @@ local plugin_settings = require("@app/screens/plugins/settings")
 local devices_page = require("@app/screens/settings/devices")
 local visits = require("@app/screens/settings/visits")
 local Text = require("@ds/text")
+local Menu = require("@ds/menu")
+local sizes = require("@ds/sizes")
 
 local M = {}
 
@@ -224,6 +226,7 @@ local Control = ui.component(function(props: { now: State<any>, on: string? }): 
 			on:set(want)
 		end
 	end)
+	local menu_open = ui.use_state(false)
 	local function remove()
 		removing:set(now:peek().id)
 		removing_on:set(on_device)
@@ -295,25 +298,41 @@ local Control = ui.component(function(props: { now: State<any>, on: string? }): 
 				}
 				else ui.div {},
 		}),
-		ds.IconButton {
-			icon = "trash-bin-minimalistic",
-			label = function(): string
-				local name = now:get().name
-				return if now:get().builtin
-					then ui.t("plugins.page.builtin", { name = name }):get()
-					else ui.t("plugins.page.remove_named", { name = name }):get()
-			end,
-			size = "sm",
-			tone = "quiet",
-			hook = false,
-			disabled = function(): boolean
-				return now:get().builtin == true
-			end,
-			on_click = function()
-				if not now:peek().builtin then
-					remove()
-				end
-			end,
+		-- Remove, in its ⋯ menu. (Zeron's own are turned off, never removed:
+		-- the menu's room kept, so every row's controls line up.)
+		ui.div {
+			w = "$zeron.icon_button.sm",
+			h = "$zeron.icon_button.sm",
+			shrink = 0,
+			ui.show(function(): boolean
+				return now:get().builtin ~= true
+			end, ui.menu(Menu.more {
+				open = menu_open,
+				anchor = ds.IconButton(Menu.trigger {
+					icon = "more-horizontal",
+					label = function(): string
+						return ui.t("plugins.page.more_for", { name = now:get().name }):get()
+					end,
+					size = "sm",
+					tone = "quiet",
+					hook = false,
+					on_click = function()
+						menu_open:set(not menu_open:peek())
+					end,
+				}),
+				Menu.Group {
+					Menu.Row {
+						icon = "trash-bin-minimalistic",
+						label = ui.t("plugins.page.remove"),
+						role = "menuitem",
+						danger = true,
+						on_click = function()
+							menu_open:set(false)
+							remove()
+						end,
+					},
+				},
+			})),
 		},
 	}
 end)
@@ -358,15 +377,26 @@ local function row(p: state.Item, _i: number, now: State<any>): Node
 			end
 			return words.about(it)
 		end,
+		-- Who made it and which version, leading the line under its name
+		-- (the line left whole to what's wrong, when something is).
 		byline = function(): string
-			return words.author(now:get())
+			local it: any = now:get()
+			local wrong = it.failed ~= nil
+				or it.status == "broken"
+				or (type(it.problem) == "string" and it.problem ~= "" and it.status == "on")
+			return if wrong then "" else `{words.author(it)} · v{it.version}`
 		end,
-		lead = words.tile(p, 32),
+		-- (Its icon from its device: the listing carries it.)
+		lead = words.tile(p, sizes.ROW_LEAD),
+		-- (Zeron's own: what it's allowed, wrapped on a line of its own.)
+		-- (Someone else's: a newer version found where it came from.)
 		detail = function(): string?
 			local it = now:get()
 			return words.grants(it) or words.update(it)
 		end,
 		truncate = true,
+		-- Its controls; before them, Unverified for one whose maker Zeron
+		-- can't vouch for.
 		control = ui.row {
 			gap = "$space.3",
 			items = "center",
@@ -374,13 +404,6 @@ local function row(p: state.Item, _i: number, now: State<any>): Node
 			ui.show(function(): boolean
 				return words.unverified(now:get())
 			end, ds.Badge { ui.t("plugins.words.unverified"), tone = "warning", class = "plugin-unverified" }),
-			ds.Badge {
-				function(): string
-					return now:get().version
-				end,
-				tone = "neutral",
-				tabular = true,
-			},
 			Control { now = now, on = device_now() },
 		},
 	}
@@ -558,8 +581,8 @@ function M.View(): Node
 	return ds.Settings.Catalog {
 		title = ui.t("plugins.page.title"),
 		description = ui.t("plugins.page.description"),
-		trail = devices_page.picker(device, choose),
-		trail_top = true,
+		-- (On the title's line, as Providers' is.)
+		actions = devices_page.picker(device, choose),
 		search = { value = query, placeholder = ui.t("plugins.page.search") },
 		tabs = {
 			value = tab,

@@ -1,6 +1,7 @@
 --!strict
 
 local ds = require("@ds")
+local InlineError = require("@ds/inline_error")
 local control = require("@ds/control")
 local sizes = require("@ds/sizes")
 local locale = require("@ds/locale")
@@ -168,6 +169,7 @@ local function info(sid: string): Node
 		gap = "$zeron.list.gap",
 		PanelHome.Row {
 			id = "panel-home-device",
+			tone = "muted",
 			lead = ui.presence(function(): string
 				return device_icon(device())
 			end, function(name: string): Node
@@ -196,6 +198,7 @@ local function info(sid: string): Node
 			local id = p.id
 			return PanelHome.Row {
 				id = "panel-home-project",
+				tone = "muted",
 				lead = Tile {
 					label = function(): string?
 						local now = project_of(id)
@@ -232,6 +235,7 @@ local function info(sid: string): Node
 			w_full = true,
 			PanelHome.Row {
 				id = "panel-home-branch",
+				tone = "muted",
 				icon = "git-branch",
 				label = branch,
 				tooltip = branch,
@@ -606,15 +610,12 @@ local function actions(props: Props, sid: string): Node
 		ds.Checkbox { value = setup, label = locale.t("panel.home.editor.setup") },
 		ui.show(function(): boolean
 			return problem:get() ~= nil
-		end, Text {
+		end, InlineError {
 			function(): string
 				return problem:get() or ""
 			end,
-			style = "caption",
-			tone = "danger",
 			id = "panel-home-editor-problem",
 			literal = true,
-			wrap = true,
 		}),
 		ui.show(function(): boolean
 			return edit_id:get() ~= nil
@@ -1157,6 +1158,15 @@ M.Page = ui.component(function(props: Props): Node
 		table.insert(parts, lanes(props, sid))
 	end
 
+	-- Where it stands: in the panel's middle, its rows a form's measure
+	-- (`zeron.form.measure`: a row's key stays near its words), each row's
+	-- whole width still its target; and level with a
+	-- new chat's composer, by the composer's own rule (screens/chat/dock:
+	-- a little over the middle of the room under the title bar, read over
+	-- the panel's whole height). What it's in is at least as tall as the
+	-- scroll's window (measured) and centres it, the lift as room under it,
+	-- never more than the room left: taller than the panel, it starts at the
+	-- top and scrolls, nothing pushed out of reach.
 	local view = ui.ref()
 	local block = ui.ref()
 	local room = ui.use_state(0)
@@ -1194,7 +1204,7 @@ M.Page = ui.component(function(props: Props): Node
 				id = "panel-home-block",
 				ref = block,
 				w_full = true,
-				max_w = ui.theme.get("zeron.form.list") :: number?,
+				max_w = ui.theme.get("zeron.form.measure") :: number?,
 				px = "$space.4",
 				py = "$space.6",
 				gap = "$space.5",

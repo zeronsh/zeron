@@ -719,9 +719,9 @@ M.Panel = ui.component(function(props: Props): Node
 				hovered = hovered,
 				close = {
 					label = ui.t("panel.tab.close"),
-					tooltip = function(): string
-						-- zgx-lint: allow(untracked-get)
-						return ui.t("panel.tab.close_tooltip", { key = ui.shortcut_text("cmd+w") }):get()
+					-- (A node of its own each time the button is built.)
+					tooltip = function(): any
+						return ds.Tooltip { ui.t("panel.tab.close_tooltip"), keys = "cmd+w" }
 					end,
 					tooltip_side = "bottom",
 					on_click = function()
@@ -1362,10 +1362,10 @@ M.Panel = ui.component(function(props: Props): Node
 		min_h = 0,
 		relative = true,
 		overflow = "hidden",
-		rounded = "$zeron.inset.radius",
+		rounded = control.PANE.rounded,
 		bg = "$zeron.inset.bg",
 		border = CARD_EDGE,
-		border_color = "$zeron.inset.edge",
+		border_color = control.PANE.border_color,
 		ui.column(inner),
 	}
 	box[#box + 1] = question

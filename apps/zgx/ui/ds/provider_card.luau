@@ -21,6 +21,7 @@ local PrivateText = require("@self/private_text")
 local locale = require("@self/locale")
 local Text = require("@self/text")
 local control = require("@self/control")
+local sizes = require("@self/sizes")
 local layout = require("@self/layout")
 
 -- The disc an agent's mark sits on.
@@ -1274,7 +1275,7 @@ function M.Card(c: CardProps): Node
 			end
 			return if l then locale.s("ds.provider_card.version_available", { v = v, latest = l }) else `v{v}`
 		end,
-		lead = AgentMark { label = provider.name, seed = provider.id, mark = provider.mark, icon = provider.icon, size = 32 },
+		lead = AgentMark { label = provider.name, seed = provider.id, mark = provider.mark, icon = provider.icon, size = sizes.ROW_LEAD },
 		control = ui.row {
 			gap = "$space.3",
 			items = "center",
@@ -1383,7 +1384,7 @@ function M.InstallRow(p: { id: string?, name: string, mark: string?, icon: strin
 	return Settings.Row {
 		label = p.name,
 		description = if p.manual then locale.t("ds.provider_card.manual", { name = p.name }) else nil,
-		lead = AgentMark { label = p.name, seed = p.id, mark = p.mark, icon = p.icon, size = 32 },
+		lead = AgentMark { label = p.name, seed = p.id, mark = p.mark, icon = p.icon, size = sizes.ROW_LEAD },
 		control = control,
 	}
 end

@@ -81,7 +81,7 @@ test("Escape folds the opened-out picker back from the slider and the tabs", fun
 	local app = mount("picker_fixture.luau")
 	opened(app)
 	local folded_h = height(app)
-	for _, target in { 'role:group "REASONING"', 'role:tab "Codex"' } do
+	for _, target in { 'role:group "Reasoning"', 'role:tab "Codex"' } do
 		app:click(".folded")
 		settle(app)
 		app:click(target)
@@ -113,12 +113,17 @@ test("the reasoning thumb follows the pointer, the frame it moves", function()
 	local app = mount("picker_fixture.luau")
 	app:set_state("test_picker_effort", "low")
 	opened(app)
-	local _, _, gw = box(app, 'role:group "REASONING"')
+	-- Where the thumb sits (its left, along the groove) at a fraction of
+	-- the way: the groove's 2-point inset, the thumb 18 wide.
+	local _, _, gw = box(app, 'role:group "Reasoning"')
 	local function at(f: number): number
 		return 2 + math.floor(f * (gw - 4 - 18) + 0.5)
 	end
 	expect(app:state("test_picker_thumb")).to_be(at(0))
-	app:drag('role:group "REASONING"', 'role:group "REASONING"')
+	-- From Low (the groove's start) to its middle, Medium: the thumb there
+	-- the frame it's let go (it sprang after the level, a frame on still
+	-- most of the way back).
+	app:drag('role:group "Reasoning"', 'role:group "Reasoning"')
 	app:frames(1)
 	expect(app:state("test_picker_thumb")).to_be(at(0.5))
 	expect(app:state("test_picker_effort")).to_be("medium")

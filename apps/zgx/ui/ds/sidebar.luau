@@ -22,7 +22,9 @@ local SessionRow = require("@self/session_row")
 local People = require("@self/people")
 local bare_input = require("@self/field").bare
 local Text = require("@self/text")
+local Kbd = require("@self/kbd")
 local control = require("@self/control")
+local sizes = require("@self/sizes")
 
 -- A name being edited in place, and the section menu's width.
 local RENAME_H = 20
@@ -371,13 +373,7 @@ local function placed_in(p: Places): { [string]: string }
 	return at
 end
 
-local function edge_fades(offset: State<number>, over: () -> number, depth: number?): () -> { number }
-	local d = depth or 12
-	return function(): { number }
-		local o = offset:get()
-		return { math.min(o, d), math.min(math.max(0, over() - o), d) }
-	end
-end
+local edge_fades = control.edge_fades
 
 local function fades(props: ContainerProps, shown: () -> boolean): ContainerProps
 	local el: Element? = nil
@@ -642,6 +638,10 @@ return ui.component(function(props: Props): Node
 		local was_folded = collapsed:peek()
 		local base = shown_w:peek()
 		local step = ui.use_state(0)
+		-- (The page beside it lands as the step ends: ds/motion `landing`.)
+		if not props.island then
+			motion.glide("sidebar", step)
+		end
 		ui.effect(function()
 			local to = target()
 			local folded_now = collapsed:get()
@@ -1960,7 +1960,7 @@ return ui.component(function(props: Props): Node
 			lead = Icon { name = "plus", size = "md" },
 			words = line(label(function(): string
 				return locale.s("ds.sidebar.new_chat")
-			end, nil, "$font.weight.medium"), hint(ui.shortcut_text("cmd+n"))),
+			end), Kbd { keys = "cmd+n", tone = "quiet" }),
 			on_click = function()
 				if props.on_new then
 					props.on_new(nil)
@@ -1974,7 +1974,7 @@ return ui.component(function(props: Props): Node
 			lead = Icon { name = "search", size = "md" },
 			words = line(label(function(): string
 				return locale.s("ds.sidebar.search")
-			end), hint(ui.shortcut_text("cmd+k"))),
+			end), Kbd { keys = "cmd+k", tone = "quiet" }),
 			on_click = props.on_search,
 		},
 		if props.pages
@@ -3717,9 +3717,9 @@ fn layer(input:LayerInput)->vec4<f32> {
 							return if t then gutter(t) else 0
 						end,
 						leads = function(): boolean
-							return details.harness:get()
+							return false
 						end,
-						lead = SessionRow.pager_lead(all_shown),
+						lead = ui.div {},
 						words = SessionRow.pager_words(says),
 						on_click = function()
 							fold.set(fold.more(gkey), not all_shown())
@@ -3734,7 +3734,10 @@ fn layer(input:LayerInput)->vec4<f32> {
 					name = function(): string
 						return locale.s("ds.sidebar.show_more", { n = now().n or 0 })
 					end,
-					lead = Icon { name = "alt-arrow-down", size = "sm" },
+					leads = function(): boolean
+						return false
+					end,
+					lead = ui.div {},
 					words = line(label(function(): string
 						return locale.s("ds.sidebar.show_more", { n = now().n or 0 })
 					end)),
@@ -4651,12 +4654,13 @@ fn layer(input:LayerInput)->vec4<f32> {
 					left = 0,
 					right = 0,
 					top = top_prop,
-					bottom = 5,
+					bottom = sizes.FRAME.edge,
 					overflow = "hidden",
-					rounded = "$zeron.inset.radius",
+					rounded = control.PANE.rounded,
+					border = control.PANE.border,
+					border_color = control.PANE.border_color,
+					border_over = true,
 					bg = "$zeron.inset.bg",
-					border = 1,
-					border_color = "$zeron.inset.edge",
 					ui.column(body),
 				}
 				else ui.column(body),
@@ -4723,7 +4727,7 @@ fn layer(input:LayerInput)->vec4<f32> {
 				absolute = true,
 				right = -gap,
 				top = card_top,
-				bottom = 5,
+				bottom = sizes.FRAME.edge,
 				w = gap,
 				rounded = "$radius.full",
 				pointer_events = "none",
@@ -4737,7 +4741,7 @@ fn layer(input:LayerInput)->vec4<f32> {
 					else "$border.strong",
 				opacity = if props.flat then shown_wide else edge_lit,
 			},
-			edge_handle(gap, card_top, 5),
+			edge_handle(gap, card_top, sizes.FRAME.edge),
 		}
 	end
 end)

@@ -83,14 +83,16 @@ local function shape(entries: { any }): { string }
 	return lines
 end
 
-function M.reveal(offset: State<number>, items: { any }, all: boolean, i: number)
+-- Brings row `i` of `items` into the list's view (its `offset`), as the
+-- keys light it (ds/menu `reveal`).
+function M.reveal(offset: State<number>, items: { any }, all: boolean, i: number, standing: number?)
 	if type(items) ~= "table" then
 		return
 	end
 	local entries = arrange(items, all)
 	for n, entry in entries do
 		if entry.i == i then
-			Menu.reveal(offset, shape(entries), n, ROWS, row_h())
+			Menu.reveal(offset, shape(entries), n, ROWS, row_h(), standing)
 			return
 		end
 	end
@@ -106,6 +108,12 @@ export type Props = {
 	counts: () -> { [string]: number },
 	loading: () -> boolean,
 	empty: (scope: string, query: string) -> string,
+	-- Why its list couldn't be had, if it couldn't: said in place of `empty`.
+	failed: (() -> string?)?,
+	-- The most the panel may stand (nil: any): its list scrolls in the rest.
+	room: (() -> number?)?,
+	-- A ref on its list, for `M.reveal` to read how tall it stands.
+	list_ref: any?,
 	choose: (item: any) -> (),
 }
 
@@ -204,17 +212,7 @@ local function tile(item: any): Node
 	else
 		lead = Icon { name = item.icon or "paperclip", size = "sm" }
 	end
-	return ui.div {
-		w = "$zeron.menu.glyph.box",
-		h = "$zeron.menu.glyph.box",
-		shrink = 0,
-		items = "center",
-		justify = "center",
-		rounded = "$radius.md",
-		bg = "$zeron.chip.well",
-		color = "$text.secondary",
-		lead,
-	}
+	return Menu.well(lead)
 end
 
 function M.Panel(props: Props): Node
@@ -300,7 +298,7 @@ function M.Panel(props: Props): Node
 	local scopes = Tabs {
 		look = "pill",
 		size = "xs",
-		rounded = "$radius.lg",
+		rounded = Menu.row_radius(),
 		px = "$space.2",
 		glide = false,
 		focusable = false,
@@ -458,17 +456,23 @@ function M.Panel(props: Props): Node
 		legend(Kbd { keys = "enter" }, locale.s("ds.mention_launcher.insert")),
 		legend(Kbd { keys = "tab" }, locale.s("ds.mention_launcher.switch_tab")),
 	})
-	local function note(words: any, id: string?): Node
+	-- What a scope with nothing in it (or nothing yet) says, a row's line.
+	local function failed(): string?
+		return if props.failed then props.failed() else nil
+	end
+	local function note(words: any, id: string?, tone: any?): Node
 		return ui.row {
 			id = id,
 			h = "$zeron.menu.row",
 			w_full = true,
 			px = "$space.2",
 			items = "center",
-			Text { words, style = "caption", tone = "tertiary" },
+			Text { words, style = "caption", tone = tone or "tertiary" },
 		}
 	end
+	local content_ref, list_ref = ui.ref(), props.list_ref or ui.ref()
 	return ui.column {
+		ref = content_ref,
 		id = "mention-launcher",
 		focus_on_press = false,
 		w_full = true,
@@ -481,13 +485,21 @@ function M.Panel(props: Props): Node
 			before = {
 				ui.show(props.loading, note(locale.t("ds.mention_launcher.loading"))),
 				ui.show(function(): boolean
-					return not props.loading() and #(props.shown:get() or EMPTY_LIST) == 0
+					return not props.loading() and failed() ~= nil
+				end, note(function(): string
+					return failed() or ""
+				end, "mention-failed", "danger")),
+				ui.show(function(): boolean
+					return not props.loading() and #(props.shown:get() or EMPTY_LIST) == 0 and failed() == nil
 				end, note(function(): string
 					return props.empty(props.scope:get(), query())
 				end, "mention-empty")),
 			},
 			lines = rows,
-			h = list_cap,
+			ref = list_ref,
+			h = Menu.fitted(list_cap, content_ref, list_ref, props.room or function(): number?
+				return nil
+			end, row_h() * Menu.LEAST_ROWS),
 			offset = props.offset,
 			role = "listbox",
 			label = locale.t("ds.mention_launcher.results_label"),

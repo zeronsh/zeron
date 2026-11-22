@@ -1,4 +1,43 @@
 --!strict
+-- A session's row, wherever sessions are listed: the left sidebar's
+-- (ds/sidebar) and the panel home's side chats and subagents
+-- (ds/panel_home). One look, from one place: a theme, a template or a
+-- plugin changing it changes both.
+--
+-- What a row is made of (ds/sidebar builds its own frame round them, for
+-- its rail and its drag; any other list takes `Row`, `Header` and `Pager`
+-- whole):
+--
+--   SessionRow.line(text, ...)            a compact row's line: its words and
+--                                         what sits at its end
+--   SessionRow.label(text, strong?)       a title, faded where it's cut
+--   SessionRow.hint(text)                 a quiet note (a time, a count)
+--   SessionRow.mark(cur, strong)          its harness's mark, faint at rest
+--   SessionRow.state(kind)                its state's glyph, in its hue
+--   SessionRow.standing(cur)              its corner: its state, else its time
+--   SessionRow.Corner { cur, hovered, jump?, action? }
+--                                         the corner as a row wears it: its
+--                                         action under the pointer, ⌘N while
+--                                         ⌘ is held, as wide as the wider
+--   SessionRow.pr_badge(pr)               its pull request
+--   SessionRow.subagents(n)               subagents running under it
+--   SessionRow.on_tree(body, tree, lead)  under a group: a branch off the
+--                                         group's trunk
+--   SessionRow.pager_words(says)          and its words
+--   SessionRow.header_words(name, count, folded, trail?)
+--                                         a group header's name, and folded
+--                                         how many it holds
+--   SessionRow.tile(inside, badge?)       a group's tile, a badge for the most
+--                                         pressing while its rows are hidden
+--
+--   SessionRow.Row { … }                  a whole row, for lists outside the
+--   SessionRow.Header { … }               sidebar (the sidebar's frame, at a
+--   SessionRow.Pager { … }                list's own width)
+--   SessionRow.Fold { open, h, body }     a group's rows, opening and closing
+--                                         as the sidebar's do
+--
+-- A row's session (`cur`) is read through a function, so what it shows
+-- follows the session in place and the row keeps its node.
 
 local Icon = require("@self/icon")
 local Mark = require("@self/mark")
@@ -13,6 +52,8 @@ local motion = require("@self/motion")
 local ContextMenu = require("@self/context_menu")
 local locale = require("@self/locale")
 local Text = require("@self/text")
+local Kbd = require("@self/kbd")
+local Badge = require("@self/badge")
 local control = require("@self/control")
 
 -- A row's corner, where its time, shortcut or action stands, and regular's
@@ -205,9 +246,12 @@ function M.Corner(props: CornerProps): Node
 				h = CORNER,
 				justify = "center",
 				pointer_events = "none",
-				M.hint(function(): string
-					return ui.shortcut_text(`cmd+{jump() or ""}`)
-				end),
+				Kbd {
+					keys = function(): string
+						return `cmd+{jump() or ""}`
+					end,
+					tone = "quiet",
+				},
 			}
 		),
 		if action
@@ -222,30 +266,7 @@ function M.Corner(props: CornerProps): Node
 end
 
 function M.pr_badge(pr: { number: number, state: string?, title: string? }): Node
-	local state = pr.state or "open"
-	local hue = `$zeron.pr.{state}`
-	local known = state == "open" or state == "merged" or state == "closed" or state == "draft"
-	local named = locale.s(`ds.sidebar.pr.{if known then state else "open"}`)
-	return ui.row {
-		shrink = 0,
-		relative = true,
-		h = control.HUE_BADGE.h,
-		px = "$space.1",
-		gap = "$zeron.space.hair",
-		items = "center",
-		rounded = "$radius.sm",
-		tooltip = if pr.title
-			then locale.s("ds.sidebar.pr.tooltip", { state = named, title = pr.title })
-			else locale.s("ds.sidebar.pr.tooltip_untitled", { state = named }),
-		label = locale.t("ds.sidebar.pr.label", { n = tostring(pr.number), state = state }),
-		ui.div { absolute = true, left = 0, right = 0, top = 0, bottom = 0, rounded = "$radius.sm", bg = hue, opacity = control.HUE_BADGE.wash },
-		ui.div {
-			color = hue,
-			opacity = control.HUE_BADGE.ink,
-			Icon { name = if state == "draft" then "pull-request-draft" else "pull-request", size = "xxs" },
-		},
-		Text { tostring(pr.number), style = "label", color = hue, tabular = true, opacity = control.HUE_BADGE.ink },
-	}
+	return Badge.PullRequest { state = (pr.state or "open") :: any, number = pr.number, title = pr.title, size = "sm" }
 end
 
 function M.subagents(n: () -> number): Node
@@ -412,16 +433,7 @@ function M.second_line(
 	return ui.row(props)
 end
 
-function M.pager_lead(whole: () -> boolean): Node
-	return ui.div {
-		color = "$text.tertiary",
-		ui.presence(function(): string
-			return if whole() then "alt-arrow-up" else "alt-arrow-down"
-		end, function(name: string): Node
-			return Icon { name = name :: Icon.Name, size = "xs" }
-		end),
-	}
-end
+-- "Show N more" / "Show less": its words quiet, where a row's words stand.
 function M.pager_words(says: () -> string): Node
 	return M.line(FadeText {
 		says,
@@ -840,16 +852,15 @@ export type PagerProps = {
 
 function M.Pager(props: PagerProps): Node
 	local says = M.pager_says(props.whole, props.more)
-	local harness = props.harness or function(): boolean
-		return true
-	end
 	local tree = props.tree
 	local body = M.Frame {
 		id = props.id,
 		class = "group-pager",
 		name = says,
-		leads = harness,
-		lead = M.pager_lead(props.whole),
+		leads = function(): boolean
+			return false
+		end,
+		lead = ui.div {},
 		indent = if tree
 			then function(): number
 				local t = tree()
@@ -861,7 +872,7 @@ function M.Pager(props: PagerProps): Node
 	}
 	if tree then
 		return M.on_tree(body, tree, function(): number
-			return if harness() then (M.SLOT - 14) / 2 else words_inset()
+			return words_inset()
 		end)
 	end
 	return body

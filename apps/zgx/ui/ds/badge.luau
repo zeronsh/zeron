@@ -325,11 +325,11 @@ function M.PullRequest(props: { state: PrState, number: number?, size: Size?, ti
 	local state = if PR[props.state] then props.state else "open"
 	return M.Badge {
 		if props.number then tostring(props.number) else locale.t(s.label),
-		color = `$zeron.pr.{props.state}`,
+		color = `$zeron.pr.{state}`,
 		icon = s.icon,
 		size = props.size,
 		tabular = props.number ~= nil,
-		tooltip = if props.title then locale.s("ds.badge.pr.tooltip", { state = locale.s(s.label), title = props.title }) else nil,
+		tooltip = if props.title then locale.s("ds.badge.pr.tooltip", { state = locale.s(s.label), title = props.title }) else locale.s(s.label),
 		label = if props.number
 			then locale.t("ds.badge.pr.label", { n = tostring(props.number), state = state })
 			else locale.t(s.label),
@@ -432,8 +432,9 @@ function M.DiffStat(props: { added: number, removed: number, bar: boolean?, size
 		gap = "$zeron.space.tight",
 		items = "center",
 		label = locale.t("ds.badge.diff", { added = tostring(props.added), removed = tostring(props.removed) }),
-		ui.text { `+{short(props.added)}`, font = "$font.mono", text_size = text, tabular = true, color = "$zeron.diff.added" },
-		ui.text { `−{short(props.removed)}`, font = "$font.mono", text_size = text, tabular = true, color = "$zeron.diff.removed" },
+		-- (A side with nothing in it steps back: the real change reads first.)
+		ui.text { `+{short(props.added)}`, font = "$font.mono", text_size = text, tabular = true, color = if props.added == 0 then "$text.tertiary" else "$zeron.diff.added" },
+		ui.text { `−{short(props.removed)}`, font = "$font.mono", text_size = text, tabular = true, color = if props.removed == 0 then "$text.tertiary" else "$zeron.diff.removed" },
 		bar,
 	}
 end

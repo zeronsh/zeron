@@ -1,3 +1,37 @@
+-- Zeron's composer, from the design system's parts: a pill holding the
+-- draft, + on the left to attach, the microphone and Send on the right;
+-- under it a footer of chips the same size: the access mode (with plan
+-- mode's switch in its panel) and where it works (a folder or worktree,
+-- the project › the branch, its panel choosing the device and checkout too)
+-- on the left; on the right the model, and a ring for how much of its
+-- context is used (hovered, a card of the numbers). Over a wallpaper (a new
+-- chat's art) the pill's glass continues under the footer as a tray, so
+-- the chips sit on the composer rather than on the art. The
+-- footer keeps to one line: short of room, it folds a step at a time:
+-- "Plan" goes, then the access mode's name (leaving its icon, in the accent
+-- while plan mode is on), then the branch's, leaving its icon at the left. Its geometry is Zeron's
+-- (crates/ui/src/composer.rs): 26-point corners, 28-point round controls,
+-- one 49-point line while the draft fits beside the controls.
+--
+-- Past that (or always, with `expanded`, as a new chat's is) it opens out:
+-- the text on top, growing with it from 76 to 260 points and scrolling past
+-- that, the controls in a row beneath. The pill grows from its bottom edge
+-- (it sits at the foot of a column), the controls stay put, and only the
+-- text moves.
+--
+-- Everything else is in the pill or behind it. In it, over the draft: the
+-- cargo (ds/composer_cargo: what the message carries, as chips), or what
+-- the agent asks (ds/composer_ask: a question's options, an approval), the
+-- draft then being the answer. Over it, the deck (ds/composer_dock: the
+-- alerts, the queue, subagents, what is running, the plan): folded, a pill
+-- floating over it; opened, its own top. A notice (offline, a failed send,
+-- a draft restored) is the first of the alerts, there till it's over.
+-- Mentions (ds/composer_mentions) open over the composer. Dictating, a track
+-- unrolls from the microphone over the controls: a dot, "Listening", the
+-- voice, a clock.
+--
+-- `Composer { value = draft, model = model, models = { … }, on_send = … }`.
+
 local Button = require("@self/button")
 local Icon = require("@self/icon")
 local control = require("@self/control")
@@ -82,6 +116,13 @@ export type Fixed = {
 export type Sizes = { rest: number, target: number, presented: number, active: boolean, ready: boolean, settling: boolean, context: number }
 export type Props = {
 	on_sizes: ((sizes: Sizes) -> ())?,
+	-- How much room the page has for the command tray over the composer, and
+	-- how tall it stands as it opens and folds (a page moving it to fit).
+	tray_room: (() -> number?)?,
+	-- How far the composer's foot stands from the page's top (`over`) and
+	-- foot (`under`): what its footer's menus choose a side by.
+	menu_room: (() -> { over: number, under: number }?)?,
+	on_tray: ((height: number) -> ())?,
 	value: State<string>,
 	placeholder: (string | Message)?,
 	send_with: (() -> string)?,
@@ -160,6 +201,11 @@ export type Props = {
 	on_dismiss_alert: ((id: string) -> ())?,
 	aside: (() -> number?)?,
 	on_pill_width: ((w: number?) -> ())?,
+	-- How much wider (narrower, below zero) it lands than it is now, while a
+	-- column glides beside it: its footer folds once, for where it lands
+	-- (narrowing, at once; widening, as it lands), not at each width on the
+	-- way.
+	landing: (() -> number)?,
 
 	question: State<ask.Question?>?,
 	chosen: State<{ [string]: boolean }>?,
@@ -192,6 +238,8 @@ export type Props = {
 	mention_empty: { [string]: string }?,
 	draft_key: (() -> any)?,
 	mention_sections: { [string]: { { id: string, label: any } } }?,
+	-- Why a trigger's list couldn't be had (ds/composer_mentions' `failed`).
+	mention_failed: ((trigger: string) -> string?)?,
 }
 
 local BRANCH_MIN = 156
@@ -203,6 +251,11 @@ local PLACE_CHEVRON = control.ICON.sm
 -- The footer's chips: one height, one corner (the menus' row corner),
 -- each lead (a glyph's 12) 6 in all round, and as far from its words.
 local CHIP_H, CHIP_RADIUS = 24, "$radius.lg"
+-- A footer menu's step from its chip, and what it keeps from the window's foot.
+local MENU_GAP, MENU_EDGE = 6, 8
+-- Its words lifted a point, as the footer's other chips' are (ds/dropdown's
+-- chip): centred by their capitals, lowercase reads low beside a glyph. (A
+-- margin under them of twice that: their box stays centred, a point up.)
 local LIFT = "$zeron.space.hair"
 type Folded = { level: number, access_at: { [string]: number }, where_icon: number?, model_at: { [string]: number }? }
 local FOOTER_SIDES, FOOTER_GAP = 20, 4
@@ -270,7 +323,7 @@ local function plan_row(plan: State<boolean>): Node
 				wrap = true,
 			},
 		},
-		ui.div { self = "center", Switch { value = plan, label = locale.t("ds.composer.plan.mode") :: any } },
+		ui.div { self = "center", Switch { value = plan, size = "sm", label = locale.t("ds.composer.plan.mode") :: any } },
 	}
 	Menu.look(row, true)
 	return ui.row(row)
@@ -280,14 +333,8 @@ type Choice = Dropdown.Item
 
 local function CHECKOUTS(): { Choice }
 	return {
-	worded({ value = "local", icon = "folder" }, {
-		label = "ds.composer.checkout.local",
-		description = "ds.composer.checkout.local_hint",
-	}),
-	worded({ value = "worktree", icon = "worktree" }, {
-		label = "ds.composer.checkout.worktree",
-		description = "ds.composer.checkout.worktree_hint",
-	}),
+	worded({ value = "local", icon = "folder" }, { label = "ds.composer.checkout.local" }),
+	worded({ value = "worktree", icon = "worktree" }, { label = "ds.composer.checkout.worktree" }),
 	}
 end
 
@@ -413,7 +460,8 @@ local function submenu(
 		actions = actions,
 		label = label :: any,
 		search = search or false,
-		width = 260,
+		-- (Two short names: the menus' own width.)
+		width = if choices == CHECKOUTS then nil else 260,
 		submenu = true,
 		placement = { side = "right", align = "start", offset = 7 },
 		trigger = function(menu: Dropdown.Menu): Node
@@ -1029,13 +1077,18 @@ return ui.component(function(props: Props): Node
 		return running ~= nil and running:get() and not has_text() and not has_cargo() and not asking() and not dictating()
 	end
 
+	-- Mentions, a tray over the composer's frame (the deck and the pill).
+	local frame_ref = ui.ref()
 	local m = mentions.use {
+		over = frame_ref,
+		room = props.tray_room,
 		field = field,
 		value = value,
 		atoms = props.atoms,
 		sources = props.mentions or {},
 		enabled = props.mention_enabled,
 		empty = props.mention_empty,
+		failed = props.mention_failed,
 		on_choose = props.on_mention,
 		key = props.draft_key,
 		sections = props.mention_sections,
@@ -1054,6 +1107,16 @@ return ui.component(function(props: Props): Node
 			end
 		end)
 	end
+	if props.on_tray then
+		local on_tray = props.on_tray
+		ui.effect(function()
+			on_tray(m.tray_h:get())
+		end)
+		ui.on_cleanup(function()
+			on_tray(0)
+		end)
+	end
+	-- Asked to: the keys, the caret at the end.
 	if props.focus then
 		local focus = props.focus
 		ui.effect(function()
@@ -1075,9 +1138,23 @@ return ui.component(function(props: Props): Node
 	end
 
 	local previous_text_expanded = ui.use_state(read(props.expanded) == true)
+	-- The pill's most while a tray is open: as tall as leaves the tray its
+	-- least, the draft scrolling in what's left. (Whole points: it reads
+	-- laid-out heights, which move together as the pill eases.)
+	local function pill_most(): number?
+		if not props.tray_room or not m.open() then
+			return nil
+		end
+		local room, pill_h = props.tray_room(), pill.height
+		if not room or not pill_h then
+			return nil
+		end
+		return math.floor(pill_h + room - m.tray_least() + 0.5)
+	end
 	local function layout_input(): Layout.Input
 		local _ = ui.theme.current:get()
 		return {
+			most_height = pill_most(),
 			width = pill_w:get(),
 			sample = metrics.sample:get(),
 			trailing_width = trailing_seen:get(),
@@ -1114,7 +1191,7 @@ return ui.component(function(props: Props): Node
 			status = if metrics_now.status == "ready" and actual ~= nil
 				and math.abs(actual - target_geometry:get().height) < 0.5 then "ready" else "pending" }
 	end)
-	local transition = ComposerMotion.use(target_geometry, props.snap, settlement)
+	local transition = ComposerMotion.use(target_geometry, props.snap, settlement, pill_w, value)
 	local frame_geometry = transition.frame
 	local editor_height = ui.computed(function(): number
 		return ComposerMotion.editor_height(
@@ -1169,6 +1246,54 @@ return ui.component(function(props: Props): Node
 		local on = if type(below) == "function" then below() else below == true
 		return if on then "bottom" else "top"
 	end
+	-- Each menu's side, from where it would rather open (`side`) and what it
+	-- really holds: the room on either side of the footer against the least
+	-- it reads at (as it last stood; before it's been open, about that). Held
+	-- while it's open: nothing moves it across its chip.
+	local MENU_HEIGHTS = { model = 330, access = 320, place = 260 }
+	local stood: { [string]: number } = {}
+	local function menu_height(name: string): (height: number) -> ()
+		return function(height: number)
+			stood[name] = height
+		end
+	end
+	local function menu_side(name: string, showing: State<boolean>): () -> string
+		local held: string? = nil
+		return function(): string
+			if held and showing:get() then
+				return held
+			end
+			local prefer = side()
+			local room = if props.menu_room then props.menu_room() else nil
+			if not room then
+				held = prefer
+				return prefer
+			end
+			local below = room.under - MENU_GAP - MENU_EDGE
+			local above = room.over - CHIP_H - MENU_GAP - MENU_EDGE
+			held = Menu.side(prefer, below, above, stood[name] or (MENU_HEIGHTS :: any)[name])
+			return held :: string
+		end
+	end
+	-- The footer folds a step at a time as it runs short of room, the
+	-- fullest that fits: 0, all of it; 1, the model without its effort; 2,
+	-- the access mode without "Plan" too; 3, the access mode's icon alone; 4,
+	-- where it works as its icon too; 5, the model's icon alone. Until 4 where
+	-- it works keeps the project's name and BRANCH_KEEP of the branch's
+	-- (`where_min`, fading past it).
+	--
+	-- Its measures: the footer's width, the right group's, and each chip's.
+	-- A chip's width at each of its folds is kept from when it was last at
+	-- that fold; a fold not yet measured is tried, and measured.
+	--
+	-- Kept (`folded`), so one made again (a reload) starts at the fold it
+	-- was at, its measures known, rather than unfolded until its chips are
+	-- measured again.
+	-- What where-it-works keeps before the access mode folds: the project's
+	-- name (to its most) and some of the branch (none without a project).
+	-- Folded to the access mode's icon (2), it may go further: the branch
+	-- to its sliver, the name to its least.
+	-- What a footer's fold makes of the chips on the left, and of the model.
 	local function left_fold(lv: number): number
 		return math.clamp(lv - 1, 0, 3)
 	end
@@ -1196,6 +1321,7 @@ return ui.component(function(props: Props): Node
 		model_at[tonumber(k) :: number] = v
 	end
 	local model_says: string? = nil
+	local access_mode: string? = nil
 	local level = was.level
 	local tried = ui.use_state(0)
 	local retry = false
@@ -1220,6 +1346,15 @@ return ui.component(function(props: Props): Node
 			end
 			model_says = says
 		end
+		-- (Another access mode, or plan mode turned: the access chip's
+		-- folds measure again too.)
+		local access_says = if props.access then `{props.access:get()}/{if props.plan then tostring(props.plan:get()) else ""}` else ""
+		if access_says ~= access_mode then
+			if access_mode ~= nil then
+				table.clear(access_at)
+			end
+			access_mode = access_says
+		end
 		access_at[math.min(left_fold(level), 2)] = a
 		if left_fold(level) >= 3 then
 			where_icon = math.max(where_icon or 0, w)
@@ -1227,6 +1362,12 @@ return ui.component(function(props: Props): Node
 		model_at[model_fold(level)] = m
 		local chips = (if props.branch then 1 else 0) + (if props.access then 1 else 0)
 		local room = f - FOOTER_SIDES - FOOTER_GAP * math.max(chips, 1) - math.max(0, r - m)
+		-- Narrowing to land, the room it lands with; widening, as it is.
+		local ahead = if props.landing then props.landing() else 0
+		if ahead < 0 then
+			room += ahead
+		end
+		-- What fold `lv` takes; nil, not yet measured.
 		local function needs(lv: number): number?
 			local left = left_fold(lv)
 			local access_w = access_at[math.min(left, 2)]
@@ -1254,6 +1395,10 @@ return ui.component(function(props: Props): Node
 			if burst_steps >= 4 and next < level then
 				next = level
 			end
+		end
+		-- (Widening, it unfolds as it lands, once.)
+		if ahead > 0 and next < level then
+			next = level
 		end
 		if next ~= level and needs(next) == nil then
 			retry = true
@@ -1325,7 +1470,8 @@ return ui.component(function(props: Props): Node
 		folded:set { level = now, access_at = at, where_icon = where_icon, model_at = chip_at }
 	end)
 
-	local model = ui.presence(side, function(at: string): Node
+	local model_showing = props.model_open or ui.use_state(false)
+	local model = ui.presence(menu_side("model", model_showing), function(at: string): Node
 		return ModelPicker {
 			model = props.model,
 			effort = props.effort,
@@ -1340,9 +1486,11 @@ return ui.component(function(props: Props): Node
 			account_group = props.account_group,
 			on_account = props.on_account,
 			on_accounts_open = props.on_accounts_open,
-			placement = { side = at, align = "end", offset = 6 },
+			placement = { side = at, align = "end", offset = MENU_GAP },
+			fit = true,
+			on_height = menu_height("model"),
 			open_with = props.open_model,
-			showing = props.model_open,
+			showing = model_showing,
 			fold = function(): number
 				return model_fold(fold:get())
 			end,
@@ -1352,7 +1500,9 @@ return ui.component(function(props: Props): Node
 	local access: Node? = nil
 	if props.access then
 		local plan = props.plan
-		access = Dropdown {
+		local showing = ui.use_state(false)
+		access = ui.presence(menu_side("access", showing), function(at: string): Node
+			return Dropdown {
 			fold = function()
 				return math.min(left_fold(fold:get()), 2)
 			end,
@@ -1369,15 +1519,19 @@ return ui.component(function(props: Props): Node
 			tone = "chip",
 			label = locale.t("ds.composer.access.label") :: any,
 			search = false,
-			width = 300,
+			width = 280,
 			detail = if plan
 				then function()
 					return if plan:get() then locale.s("ds.composer.plan.short") else ""
 				end
 				else nil,
 			extra = if plan then plan_row(plan) else nil,
-			placement = { side = "bottom", align = "start", offset = 6 },
-		}
+			placement = { side = at, align = "start", offset = MENU_GAP },
+			fit = true,
+			on_height = menu_height("access"),
+			showing = showing,
+			}
+		end)
 	end
 	local mic = ui.show(dictating, Button {
 		tone = "accent",
@@ -2181,7 +2335,10 @@ return ui.component(function(props: Props): Node
 					table.unpack(place_line(place)),
 				}
 			end
-			local picker = Dropdown {
+			local place_showing = ui.use_state(false)
+			local place_side = menu_side("place", place_showing)
+			local picker = ui.presence(place_side, function(at: string): Node
+				return Dropdown {
 				value = props.branch,
 				label = locale.t("ds.composer.branch.label") :: any,
 				search = locale.s("ds.composer.branch.search"),
@@ -2191,6 +2348,10 @@ return ui.component(function(props: Props): Node
 				width = 280,
 				corridor = picker_corridor,
 				head = head_node(),
+				placement = { side = at, align = "start", offset = MENU_GAP },
+				fit = true,
+				on_height = menu_height("place"),
+				showing = place_showing,
 				trigger = function(menu: Dropdown.Menu): Node
 					return chip(menu, locale.t("ds.composer.branch.label"), {
 						device = chosen_device,
@@ -2202,7 +2363,11 @@ return ui.component(function(props: Props): Node
 						on_measures = place_measures,
 					})
 				end,
-			}
+				}
+			end, { min_w = 0 })
+			-- An existing chat's: where it works, said; its panel says so too
+			-- (nothing there to change, as a chat can't move), but for what a
+			-- Cloud chat's machine reaches.
 			local fixed_raw = props.branch_fixed
 			local fixed_state = if fixed_raw then ui.computed(fixed_raw) else nil
 			local fixed: (() -> Fixed?)? = if fixed_state
@@ -2212,7 +2377,8 @@ return ui.component(function(props: Props): Node
 				else nil
 			local static_corridor = if fixed then Menu.corridor() else nil
 			local static: Node? = if fixed and static_corridor
-				then Dropdown {
+				then ui.presence(place_side, function(at: string): Node
+					return Dropdown {
 					value = ui.use_state(nil :: string?),
 					label = locale.t("ds.composer.branch.label") :: any,
 					items = {},
@@ -2222,7 +2388,11 @@ return ui.component(function(props: Props): Node
 					end,
 					width = 280,
 					corridor = static_corridor,
-					head = fixed_work_in(static_corridor, fixed, props.on_reach),
+					head = fixed_work_in(static_corridor :: Menu.Corridor, fixed, props.on_reach),
+					placement = { side = at, align = "start", offset = MENU_GAP },
+					fit = true,
+					on_height = menu_height("place"),
+					showing = place_showing,
 					trigger = function(menu: Dropdown.Menu): Node
 						return chip(menu, function(): string
 							local f = fixed()
@@ -2257,7 +2427,8 @@ return ui.component(function(props: Props): Node
 							on_measures = place_measures,
 						})
 					end,
-				}
+					}
+				end, { min_w = 0 })
 				else nil
 			table.insert(
 				left,
@@ -2445,6 +2616,7 @@ return ui.component(function(props: Props): Node
 			exit = motion.timed({ opacity = 0 }, "base"),
 		}),
 		ui.column {
+			ref = frame_ref,
 			w_full = true,
 			shrink = 0,
 			relative = true,
@@ -2452,7 +2624,10 @@ return ui.component(function(props: Props): Node
 				absolute = true,
 				left = 0,
 				right = 0,
-				top = 0,
+				-- (Up round the command tray as it opens, the pill staying put.)
+				top = motion.tween(ui.computed(function(): number
+					return -m.tray_h:get()
+				end), { duration = motion.STEPS.slow, ease = motion.CURVES.enter }),
 				bottom = 0,
 				pointer_events = "none",
 				rounded = "$zeron.composer.radius",
@@ -2462,8 +2637,9 @@ return ui.component(function(props: Props): Node
 				backdrop_blur = material.frosted_blur(),
 				shadow = material.pick("$zeron.composer.rest", "$zeron.composer.shadow"),
 			},
+			m.tray(),
 			ui.column { ref = deck_size, w_full = true, shrink = 0, trays },
-			ui.popover(m.popover(surface)),
+			surface,
 		},
 		ui.column { ref = footer_size, w_full = true, shrink = 0, footer },
 		if tray_pill
@@ -2475,6 +2651,8 @@ return ui.component(function(props: Props): Node
 				top = -(dock.PILL_H + dock.PILL_GAP),
 				h = dock.PILL_H,
 				pointer_events = "none",
+				-- (The command tray stands where it floats.)
+				hidden = m.open,
 				tray_pill,
 			}
 			else nil,
