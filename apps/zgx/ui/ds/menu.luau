@@ -67,7 +67,7 @@ M.glyph_space = empty_glyph
 
 function M.check(on: State<boolean> | () -> boolean): Node
 	return ui.div {
-		w = 14,
+		w = icon_sizes.sm,
 		shrink = 0,
 		items = "center",
 		color = "$text.secondary",

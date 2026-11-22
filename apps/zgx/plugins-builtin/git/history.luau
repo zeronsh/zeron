@@ -1181,7 +1181,7 @@ return function(zeron: any, Repo: any, words: any)
 						return if model.acting:get() == "fetch" then "fetching" else "idle"
 					end, function(key: string): Node
 						if key == "fetching" then
-							return ui.row { w = 24, h = 24, items = "center", justify = "center", progress.ProgressRing { size = 14, tone = "neutral", label = zeron.s("history.fetching") } }
+							return ui.row { w = control.SCALE.xs, h = control.SCALE.xs, items = "center", justify = "center", progress.ProgressRing { size = control.ICON.sm, tone = "neutral", label = zeron.s("history.fetching") } }
 						end
 						return IconButton {
 							icon = "refresh",

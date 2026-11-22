@@ -602,7 +602,7 @@ function M.Nav(props: NavProps): Node
 						hue = if tile.svg then nil else tile.hue,
 						size = 16,
 						inside = if tile.svg
-							then ui.svg { code = tile.svg, w = 10, h = 10, shrink = 0, tint = "$text.primary", aria_hidden = true }
+							then ui.svg { code = tile.svg, w = control.ICON.micro, h = control.ICON.micro, shrink = 0, tint = "$text.primary", aria_hidden = true }
 							else nil,
 					}
 				end
