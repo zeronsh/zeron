@@ -70,7 +70,7 @@ local function miniature(on_dark: boolean, chosen_ink: () -> string): Node
 				p = "$zeron.space.hair",
 				justify = "end",
 				rounded = "$radius.full",
-				border = 1,
+				border = control.HAIRLINE,
 				border_color = "$border",
 				ui.div {
 					w = COMPOSER - 2 * 3,
@@ -114,7 +114,7 @@ local function scheme_card(scheme: State<string>, chosen_ink: () -> string, valu
 		p = ui.raw(INSET, "the card's even inset round its window"),
 		gap = "$space.1",
 		rounded = "$radius.xl",
-		border = 1,
+		border = control.HAIRLINE,
 		bg = "$zeron.option.bg",
 		border_color = "$zeron.option.edge",
 		hover = control.wash(),

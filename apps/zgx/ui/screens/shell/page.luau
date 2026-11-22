@@ -1132,7 +1132,7 @@ return function(props: Props): Node
 				return if focused() then "$zeron.inset.active" else "$zeron.inset.inactive"
 			end,
 			rounded = "$zeron.inset.radius",
-			border = 1,
+			border = control.HAIRLINE,
 			border_color = function(): string
 				return if focused() then "$zeron.inset.focus_edge" else "$zeron.inset.edge"
 			end,

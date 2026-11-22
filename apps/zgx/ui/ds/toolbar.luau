@@ -116,7 +116,7 @@ function M.Toolbar(props: Props): Node
 	end
 	if look == "island" then
 		p.shrink = 0
-		control.contain(p, { radius = "$zeron.island.radius", inset = "$zeron.island.pad", border = 1 })
+		control.contain(p, { radius = "$zeron.island.radius", inset = "$zeron.island.pad", border = control.HAIRLINE })
 	end
 	for k, v in props.box or {} do
 		p[k] = v

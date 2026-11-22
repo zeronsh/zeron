@@ -154,11 +154,13 @@ return function(props: Props): Node
 		w = props.w,
 		items = "center",
 		bg = "$surface.base",
-		border = 1,
+		border = control.HAIRLINE,
 		border_color = "$border.subtle",
 		shrink = 0,
 		table.unpack(kids),
 	}
-	control.contain(box, { radius = if vertical then "$radius.lg" else "$radius.full", inset = "$zeron.space.hair", border = 1 })
+	-- Its pills take their corner from the box: pills in the pill, and in
+	-- the column's rounded box, that corner less the inset.
+	control.contain(box, { radius = if vertical then "$radius.lg" else "$radius.full", inset = "$zeron.space.hair", border = control.HAIRLINE })
 	return if vertical then ui.column(box) else ui.row(box)
 end

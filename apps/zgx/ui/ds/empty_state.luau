@@ -1,6 +1,7 @@
 local Button = require("@self/button")
 local Icon = require("@self/icon")
 local Text = require("@self/text")
+local control = require("@self/control")
 
 export type Action = { label: string | Message | () -> string, on_click: (() -> ())?, icon: Icon.Name? }
 export type Props = {
@@ -28,7 +29,7 @@ return function(props: Props): Node
 			justify = "center",
 			rounded = "$radius.xl",
 			bg = "$zeron.secondary.bg",
-			border = 1,
+			border = control.HAIRLINE,
 			border_color = "$border.subtle",
 			color = "$text.secondary",
 			Icon { name = props.icon, size = if sm then "lg" else "xl" },

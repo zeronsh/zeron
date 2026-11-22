@@ -1661,7 +1661,7 @@ local Body = ui.component(function(props: Props & { recent_state: State<{ string
 					h_full = true,
 					rounded = row_corner,
 					bg = "$zeron.menu.selected",
-					border = 1,
+					border = control.HAIRLINE,
 					border_color = "$border.subtle",
 				}
 			end, { absolute = true, left = 0, right = 0, top = 0, bottom = 0 }),
@@ -1844,7 +1844,7 @@ local Body = ui.component(function(props: Props & { recent_state: State<{ string
 		-- Opaque: a solid card.
 		bg = material.pick("$zeron.palette.tint", "$zeron.palette.solid"),
 		backdrop_blur = material.frosted_blur(),
-		border = 1,
+		border = control.HAIRLINE,
 		border_color = "$border",
 		inset_shadow = "$zeron.highlight",
 		shadow = "$zeron.menu.shadow",

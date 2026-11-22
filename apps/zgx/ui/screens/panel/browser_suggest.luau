@@ -677,7 +677,7 @@ function M.use(opts: Options): { [string]: any }
 				h = motion.tween(target, motion.step("base", "enter")),
 				overflow = "hidden",
 				bg = "$zeron.menu.solid",
-				border = 1,
+				border = control.HAIRLINE,
 				border_sides = { 0, 1, 1, 1 },
 				border_color = "$zeron.field.edge_focus",
 				rounded_tl = 0,

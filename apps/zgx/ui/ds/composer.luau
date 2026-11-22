@@ -2634,7 +2634,7 @@ return ui.component(function(props: Props): Node
 				bottom = 0,
 				pointer_events = "none",
 				rounded = "$zeron.composer.radius",
-				border = 1,
+				border = control.HAIRLINE,
 				border_color = "$zeron.composer.edge",
 				bg = material.pick("$zeron.composer.tint", "$zeron.composer.solid"),
 				backdrop_blur = material.frosted_blur(),

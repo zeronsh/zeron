@@ -444,7 +444,7 @@ local function image_panel(): Node
 			h = VIEW,
 			overflow = "hidden",
 			rounded = ui.raw(corner(VIEW), "the tile's own corner, in proportion at the crop's size"),
-			border = 1,
+			border = control.HAIRLINE,
 			border_color = "$border",
 			placed_picture(VIEW),
 		},
@@ -501,7 +501,7 @@ local function image_panel(): Node
 		bg = function(): string
 			return if dropping:get() then "$hover" else "$surface.sunken"
 		end,
-		border = 1,
+		border = control.HAIRLINE,
 		border_color = function(): string
 			return if dropping:get() then "$accent" else "$zeron.well.edge"
 		end,

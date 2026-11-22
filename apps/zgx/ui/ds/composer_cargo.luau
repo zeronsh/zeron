@@ -227,7 +227,7 @@ local function image_chip(item: Item, row: State<Item>, props: Props): Node
 			h_full = true,
 			rounded = "$zeron.composer.chip.radius",
 			overflow = "hidden",
-			border = 1,
+			border = control.HAIRLINE,
 			border_color = "$zeron.image_edge",
 			border_over = true,
 			ui.image {
@@ -401,7 +401,7 @@ local function row_chip(item: Item, row: State<Item>, props: Props): Node
 				h_full = true,
 				rounded = control.nested("$zeron.composer.chip.radius", (n("zeron.composer.chip.h", 40) - APPSHOT_H) / 2),
 				overflow = "hidden",
-				border = 1,
+				border = control.HAIRLINE,
 				border_color = "$zeron.image_edge",
 				border_over = true,
 				bg = "$hover",

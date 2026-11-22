@@ -10,6 +10,7 @@ local toast = require("@ds/toast")
 local locale = require("@ds/locale")
 local material = require("@ds/material")
 local Text = require("@ds/text")
+local control = require("@ds/control")
 
 local M = {}
 
@@ -311,7 +312,7 @@ function M.view(): Node
 			gap = "$space.1",
 			rounded = "$radius.xl",
 			bg = material.card(),
-			border = 1,
+			border = control.HAIRLINE,
 			border_color = function(): string
 				return if current() then "$zeron.selected.ring" else "$zeron.settings.edge"
 			end,

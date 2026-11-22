@@ -1032,7 +1032,7 @@ local function note(...: Node): Node
 		gap = "$space.1",
 		rounded = "$radius.lg",
 		bg = material.pick("$zeron.settings.note", "$zeron.settings.card"),
-		border = 1,
+		border = control.HAIRLINE,
 		border_color = "$zeron.settings.edge",
 		...,
 	}

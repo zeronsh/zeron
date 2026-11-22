@@ -27,7 +27,7 @@ local function box(on: () -> boolean, mixed: () -> boolean, hovered: () -> boole
 		shrink = 0,
 		relative = true,
 		rounded = "$radius.sm",
-		border = 1,
+		border = control.HAIRLINE,
 		bg = function()
 			return if filled:get() then "$zeron.check.on" else "$zeron.check.bg"
 		end,

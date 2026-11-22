@@ -1971,7 +1971,7 @@ local function component(props: Props): Node
 				text_size = "$font.size.md",
 				rounded = "$radius.sm",
 				bg = "$surface.sunken",
-				border = 1,
+				border = control.HAIRLINE,
 				border_color = function(): string
 					return if rename_error:get() ~= "" then "$danger" else "$focus.ring"
 				end,
@@ -2784,7 +2784,7 @@ local function component(props: Props): Node
 		py = "$space.1",
 		rounded = "$radius.sm",
 		bg = "$zeron.menu.solid",
-		border = 1,
+		border = control.HAIRLINE,
 		border_color = "$danger",
 		shadow = "$shadow.md",
 		pointer_events = "none",

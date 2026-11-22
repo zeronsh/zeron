@@ -85,7 +85,7 @@ return ui.component(function(props: Props): Node
 		gap = "$space.2",
 		w_full = true,
 		rounded = control.RADIUS[size],
-		border = 1,
+		border = control.HAIRLINE,
 		cursor = function(): any
 			return if control.value(props.disabled) then "default" else "pointer"
 		end,

@@ -145,7 +145,7 @@ local function draw_tiled(name: any, size: number, given: (Label | false)?): Nod
 		items = "center",
 		justify = "center",
 		bg = "$zeron.mark.bg",
-		border = 1,
+		border = control.HAIRLINE,
 		border_color = "$zeron.mark.border",
 		shadow = "$shadow.sm",
 		role = if given then "img" else nil,

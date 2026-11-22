@@ -1,3 +1,17 @@
+-- A theme's preview, drawn in its own colours (no picture needed): a
+-- window's shape a row's tile high, one half for each scheme it has, side by
+-- side (light, then dark), or one alone across the whole tile. Each half
+-- wears that scheme's theme (a registered theme's name) and draws its
+-- window, a raised bar, its text's two inks, and its accent and code's
+-- colours as dots. The Templates page's rows (a template's colours) and the
+-- Themes page's (a theme's) both lead with one.
+--
+--   ThemeSwatch { themes = function() return { "light-name", "dark-name" } end, class = "theme-swatch" }
+--
+-- (Each half is `<class>-half`, for a test to count.)
+
+local control = require("@self/control")
+
 local M = {}
 
 M.W = 48
@@ -48,7 +62,7 @@ function M.Swatch(props: Props): Node
 		shrink = 0,
 		rounded = "$radius.md",
 		overflow = "hidden",
-		border = 1,
+		border = control.HAIRLINE,
 		border_color = "$zeron.settings.edge",
 		aria_hidden = true,
 		class = props.class,
