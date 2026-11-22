@@ -34,7 +34,7 @@ local LINE_CHARS = 2000
 local TAB = 8
 local FADE_LINES = 1.5
 local LINE = 20
-local NUM, SIGN = 36, 16
+local NUM, SIGN = 36, control.ICON.md
 
 local BLOBS = ui.state("tool_blobs", {} :: { [string]: Blob })
 local OUTPUT_OPEN = ui.state("tool_output_open", {} :: { [string]: boolean })

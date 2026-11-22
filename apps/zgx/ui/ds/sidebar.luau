@@ -141,7 +141,12 @@ end
 -- How far it resizes (Zeron's: 242 to 400, 256 by default).
 local MIN_W, MAX_W = 242, 400
 local TALL = 46
-local TITLE = 24
+-- A section's title (Pinned, yours, the groups'): a short row over its
+-- sessions.
+local TITLE = control.SCALE.xs
+-- How far an icon beside a name sits from its line's middle (down;
+-- negative, up). An icon is taller than a name's capitals, so centred it
+-- hangs below the baseline and reads low: it sits half a point up.
 local OPTICAL = -0.5
 local FLY_ROW = WIDE - PAD * 2
 local UNKNOWN = "Unknown device"
@@ -3285,7 +3290,10 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 			return if i then s.items[i] else nil
 		end
 		local EMPTY_TILES = 5
-		local EMPTY_TILE, EMPTY_OVERLAP, EMPTY_GAP = 18, 6, 1.5
+		local EMPTY_TILE, EMPTY_OVERLAP, EMPTY_GAP = control.ICON.lg, 6, 1.5
+		-- What the row keeps before the stack, points: its insets, the word
+		-- (an estimate, the longer of its locales'), the space, and the
+		-- count's digits.
 		local EMPTY_FIXED = 8 * 2 + 40 + 8 + 8
 		local EMPTY_DIGIT = 7
 		local NOTCH = ui.layer_shader([[

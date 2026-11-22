@@ -17,7 +17,9 @@ export type Props = {
 }
 
 local DAY = 86400
-local CELL_W, CELL_H = 36, 32
+-- A day's box (its wash): as wide as a weekday's short name needs, as tall
+-- as a compact row.
+local CELL_W, CELL_H = 36, control.SCALE.md
 -- The time select, wide enough for "12:30 PM" and its chevron.
 local TIME_W = 132
 local WEEKS = 6

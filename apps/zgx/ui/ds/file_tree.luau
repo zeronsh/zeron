@@ -51,13 +51,13 @@ local FLOAT_CORNER = "$radius.xl"
 local HEAD_FADE = 12
 local INSET = 4
 local INDENT = 14
-local CHEV = 16
+local CHEV = control.ICON.md
 local ICON = control.ICON.md
 -- The dot for what a folder holds (its ink a little under full), how wide
 -- a drag's name runs, the × in the filter, and the note over the list.
 local HOLDS_INK = 0.9
 local DRAG_NAME_MAX = 220
-local CLEAR_BOX = 18
+local CLEAR_BOX = control.ICON.lg
 local NOTE_H = 22
 -- The elbow's radius (the sidebar's).
 local BEND = 6

@@ -13,7 +13,9 @@ local Text = require("@ds/text")
 local M = {}
 
 local MOST = 8
-local ROW = 32
+local ROW = control.SCALE.md
+-- A row's wash: the joined shape's corner (the field's, a pill's half
+-- height at the small size: 14) less the rows' 4 inset.
 local ROW_RADIUS = 10
 
 export type Row = {

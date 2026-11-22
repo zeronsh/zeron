@@ -7,12 +7,15 @@ local control = require("@self/control")
 local locale = require("@self/locale")
 local Text = require("@self/text")
 local motion = require("@self/motion")
+local sizes = require("@self/sizes")
 
 local M = {}
 
 export type Org = { name: string, detail: (string | Message | () -> string)? }
 
-local MARK = 32
+-- A mark's size: an agent's in Your agents (ds.Mark at 32).
+local MARK = sizes.ROW_LEAD
+-- How far the wash stands in from the row's edges.
 local WASH_INSET = 4
 
 local function mark(name: string): Node

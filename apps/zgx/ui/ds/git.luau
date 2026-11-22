@@ -469,7 +469,11 @@ function M.pairs(lines: { Line }): { Pair }
 	return out
 end
 
-local NUM, SIGN = 36, 16
+-- The gutter: the +'s own slot first (the design system's, so nothing
+-- moves as it shows), the line numbers (36 each, room for four figures)
+-- and the sign (16). Its width is where the code's text starts, and so
+-- where a block under a line starts its words.
+local NUM, SIGN = 36, control.ICON.md
 function M.gutter(narrow: boolean?): number
 	return Inline.SLOT + (if narrow then NUM else NUM * 2) + SIGN
 end
@@ -1008,7 +1012,7 @@ export type Event = {
 
 export type ActivityOpts = { branch: string?, base: string? }
 
-local LEAD = 24
+local LEAD = control.SCALE.xs
 
 local function line(e: Event, what: string | Message, extra: Node?): Node
 	return ui.row {
