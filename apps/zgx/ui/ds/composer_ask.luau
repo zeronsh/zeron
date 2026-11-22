@@ -115,7 +115,7 @@ M.Question = ui.component(function(props: QuestionProps): Node
 				cursor = "pointer",
 				bg = "transparent",
 				-- Chosen: the accent's ring over the row's edge; never a fill.
-				border = 1,
+				border = control.HAIRLINE,
 				border_over = true,
 				border_color = function()
 					return if on() then "$zeron.composer.option.ring" else "transparent"
@@ -222,7 +222,7 @@ M.Approval = ui.component(function(props: ApprovalProps): Node
 					py = "$space.2",
 					rounded = "$zeron.composer.chip.radius",
 					bg = "$zeron.code.wash",
-					border = 1,
+					border = control.HAIRLINE,
 					border_color = "$zeron.prose.code.edge",
 					SelectionMenu { w_full = true, ui.text {
 						a.command,

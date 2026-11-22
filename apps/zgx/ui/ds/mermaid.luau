@@ -202,7 +202,7 @@ M.Diagram = ui.component(function(props: Props): Node
 			min_w = 0,
 			rounded = "$radius.xl",
 			bg = "$zeron.prose.code.bg",
-			border = 1,
+			border = control.HAIRLINE,
 			border_color = "$zeron.prose.code.edge",
 			overflow = "hidden",
 			ui.row {

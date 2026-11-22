@@ -411,7 +411,10 @@ return ui.component(function(props: Props): Node
 		h = H,
 		rounded = "$zeron.card.radius",
 		overflow = "hidden",
-		border = 1,
+		-- No fill of its own: the sky covers it and the paper rises over the
+		-- sky, so each corner is drawn once (a paper fill under the sky, on the
+		-- same curve, showed through its edge as a pale fringe).
+		border = control.HAIRLINE,
 		border_color = "$zeron.card.edge",
 		ref = card_el,
 		perspective = if flat then nil else 900,

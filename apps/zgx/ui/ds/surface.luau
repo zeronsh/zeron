@@ -9,7 +9,7 @@ local control = require("@self/control")
 local recipe = ui.variants {
 	base = {
 		rounded = "$radius.lg",
-		border = 1,
+		border = control.HAIRLINE,
 		border_color = "transparent",
 	},
 	variants = {

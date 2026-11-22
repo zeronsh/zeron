@@ -4,6 +4,7 @@ local RollText = require("@self/roll_text")
 local Text = require("@self/text")
 local prefers = require("@self/prefers")
 local locale = require("@self/locale")
+local control = require("@self/control")
 
 export type Level = { value: string, label: string }
 export type Props = {
@@ -394,7 +395,7 @@ return ui.component(function(props: Props): Node
 					right = 0,
 					bottom = 0,
 					rounded = "$radius.sm",
-					border = 1,
+					border = control.HAIRLINE,
 					opacity = "$zeron.slider.ring",
 					pointer_events = "none",
 					border_color = function()

@@ -13,6 +13,7 @@ local motion = require("@ds/motion")
 local prefers = require("@ds/prefers")
 local themes = require("@app/screens/themes/state")
 local route = require("@app/screens/shell/route")
+local control = require("@ds/control")
 
 local M = {}
 
@@ -102,7 +103,7 @@ local function thumbnail(): Node
 		shrink = 0,
 		rounded = "$radius.md",
 		overflow = "hidden",
-		border = 1,
+		border = control.HAIRLINE,
 		border_color = "$zeron.image_edge",
 		bg = "$zeron.secondary.bg",
 		ui.presence(function(): string

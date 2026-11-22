@@ -150,7 +150,7 @@ function M.frame(props: FrameProps): Node
 		gap = "$space.2",
 		items = "center",
 		rounded = control.RADIUS[size],
-		border = 1,
+		border = control.HAIRLINE,
 		bg = function()
 			if joined() then
 				return "$zeron.menu.solid"

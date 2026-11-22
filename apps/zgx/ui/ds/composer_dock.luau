@@ -613,7 +613,7 @@ local function thumbs(items: { cargo.Item }, narrow: () -> boolean): Node?
 				shrink = 0,
 				rounded = "$zeron.composer.tray.thumb_radius",
 				overflow = "hidden",
-				border = 1,
+				border = control.HAIRLINE,
 				border_color = "$zeron.image_edge",
 				border_over = true,
 				bg = "$hover",

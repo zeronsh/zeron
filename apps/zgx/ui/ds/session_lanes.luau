@@ -259,7 +259,7 @@ return ui.component(function(props: Props): Node
 		p = INSET,
 		gap = "$zeron.list.gap",
 		rounded = CARD_RADIUS,
-		border = 1,
+		border = control.HAIRLINE,
 		border_color = "$zeron.lanes.edge",
 		bg = material.pick("$zeron.menu.tint", "$zeron.lanes.card"),
 		heading(

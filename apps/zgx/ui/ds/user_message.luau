@@ -96,7 +96,7 @@ local function thumb(a: Attachment, source: () -> (string, boolean), group: stri
 			h_full = true,
 			rounded = "$zeron.prose.thumb.radius",
 			overflow = "hidden",
-			border = 1,
+			border = control.HAIRLINE,
 			border_color = "$zeron.image_edge",
 			border_over = true,
 			bg = "$hover",

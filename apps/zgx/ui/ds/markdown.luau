@@ -872,7 +872,7 @@ local TableBlock = ui.component(function(props: { b: any, ctx: Ctx?, veil_id: st
 			w_full = true,
 			wheel_across = true,
 			rounded = "$radius.xl",
-			border = 1,
+			border = control.HAIRLINE,
 			border_color = "$zeron.prose.code.edge",
 			-- Each edge fades as far as there's more past it, up to its width:
 			-- nothing at rest on a table that fits.
@@ -1025,7 +1025,7 @@ local CodeBlock = ui.component(function(props: { lang: string, text: string, cla
 		min_w = 0,
 		rounded = "$radius.xl",
 		bg = "$zeron.prose.code.bg",
-		border = 1,
+		border = control.HAIRLINE,
 		border_color = "$zeron.prose.code.edge",
 		overflow = "hidden",
 		ui.row {

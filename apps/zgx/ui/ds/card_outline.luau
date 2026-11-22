@@ -5,6 +5,7 @@
 
 local card_size = require("@self/card_size")
 local Text = require("@self/text")
+local control = require("@self/control")
 
 return function(props: { zoom: number }): Node
 	return ui.div {
@@ -13,7 +14,7 @@ return function(props: { zoom: number }): Node
 		shrink = 0,
 		p = "$space.3",
 		rounded = "$zeron.card.radius",
-		border = 1,
+		border = control.HAIRLINE,
 		border_dash = { 4, 4 },
 		border_color = "$border.strong",
 		Text { "zeron", style = "label", color = "$text.disabled" },

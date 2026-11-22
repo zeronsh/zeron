@@ -141,7 +141,7 @@ return function(props: Props): Node
 		items = "center",
 		justify = "center",
 		bg = "$zeron.mark.bg",
-		border = 1,
+		border = control.HAIRLINE,
 		border_color = "$zeron.mark.border",
 		shadow = "$shadow.sm",
 		role = if props.label then "img" else nil,

@@ -42,7 +42,7 @@ local function mark(): Node
 		items = "center",
 		justify = "center",
 		bg = "$zeron.mark.bg",
-		border = 1,
+		border = control.HAIRLINE,
 		border_color = "$zeron.mark.border",
 		shadow = "$shadow.sm",
 		color = "$zeron.card.ink",

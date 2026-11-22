@@ -211,7 +211,8 @@ return ui.component(function(props: Props): Node
 		rounded = "$radius.full",
 		bg = "$zeron.switch.knob",
 		shadow = "$zeron.switch.knob_lift",
-		border = 1,
+		-- A hairline, so the white knob holds its edge on a pale window.
+		border = control.HAIRLINE,
 		border_color = "$border.subtle",
 		pointer_events = "none",
 		x = knob_x,

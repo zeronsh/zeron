@@ -499,7 +499,7 @@ local WayInPill = ui.component(function(props: WayIn): Node
 		color = "$zeron.scene.pill.ink",
 		hover = { bg = "$zeron.scene.pill.hover" },
 		active = { bg = "$zeron.scene.pill.active" },
-		border = 1,
+		border = control.HAIRLINE,
 		border_color = "$zeron.scene.pill.edge",
 		focus = FOCUS,
 		scale = motion.spring(pressed, { from = 1, to = 0.98, stiffness = 520, damping = 30 }),

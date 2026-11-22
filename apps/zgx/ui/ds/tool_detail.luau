@@ -330,7 +330,7 @@ local function output_view(id: string, source: () -> Source, tool: () -> Tool): 
 			gap = "$space.1",
 			rounded = "$radius.md",
 			bg = "$zeron.code.wash",
-			border = 1,
+			border = control.HAIRLINE,
 			border_color = function(): string
 				return if failed() then "$zeron.tone.danger.edge" else "transparent"
 			end,

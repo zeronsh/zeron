@@ -217,7 +217,7 @@ function M.Tag(props: TagProps): Node
 		gap = "$space.1",
 		items = "center",
 		rounded = "$radius.md",
-		border = 1,
+		border = control.HAIRLINE,
 		role = if on_click then (props.role or "button") else nil,
 		on_key = if on_click
 			then function(e: any): boolean
