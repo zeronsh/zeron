@@ -23,7 +23,7 @@ export type Props = {
 
 local CELL = 38
 local GLYPH = 24
-local HEAD = 28
+local HEAD = control.SCALE.sm
 local RECENTS = 22
 
 local KINDS: { { id: string, icon: Icon.Name } } = {

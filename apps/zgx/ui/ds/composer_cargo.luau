@@ -42,7 +42,9 @@ export type Props = {
 }
 
 local FOLD_PAST, FOLD_TO = 8, 6
-local SLOT, RING = 18, 18
+-- The glyph's slot, and the ring in it.
+local SLOT, RING = control.ICON.lg, 18
+-- An Appshot's picture in its slot.
 local APPSHOT_W, APPSHOT_H = 36, 26
 local CROSS, CROSS_OUT = 18, 5
 -- How the × comes and goes.

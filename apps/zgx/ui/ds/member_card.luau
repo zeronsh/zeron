@@ -38,10 +38,11 @@ local ds_decode = require("@self/decode")
 local card_seed = require("@self/card_seed")
 local card_scenes = require("@self/card_scenes")
 local prefers = require("@self/prefers")
+local sizes = require("@self/sizes")
 
 local W, H = card_size.W, card_size.H
 -- A badge's pill and its glyph's box, and the pill by the name.
-local BADGE_H = 20
+local BADGE_H = sizes.CHIP
 local BADGE_GLYPH = { w = 10, h = 12 }
 local NAME_PILL = 22
 -- How far it tilts toward the pointer, in degrees at its edge.

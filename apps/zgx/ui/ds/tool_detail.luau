@@ -47,7 +47,7 @@ local FOOTER_HEIGHT = 26
 local HIGHLIGHT_MAX_BYTES = 16384
 local HIGHLIGHT_MAX_LINES = 200
 local LINE = 21
-local NUM, SIGN = 34, 16
+local NUM, SIGN = 34, control.ICON.md
 
 local BLOBS = ui.state("tool_blobs", {} :: { [string]: Blob })
 local WHOLE_OUTPUTS = ui.state("tool_whole_outputs", {} :: { [string]: Blob })

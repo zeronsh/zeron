@@ -69,7 +69,11 @@ local RESCAN, SCAN_SECONDS, SCAN_REST = 240, 0.003, 16
 local OVERSCAN, MARGIN = 40, 12
 local TAIL = 4
 local DRAG_TICK, DRAG_MAX = 16, 48
-local GUTTER_INSET, FOLD_SLOT, NUMBER_GAP = 8, 18, 2
+-- The gutter: the room before the numbers, the fold control's column and the
+-- gap between them. With `on_add_block`, the + has a slot of its own before
+-- the numbers, there whether it shows or not, so nothing moves when it does.
+local GUTTER_INSET, FOLD_SLOT, NUMBER_GAP = 8, control.ICON.lg, 2
+-- A step of undo: how long typing runs together, how many steps are kept.
 local RUN_SECONDS, HISTORY = 1, 2000
 local CHAIN_STEP, CHAIN_SECONDS, CHAIN_REST = 128, 0.002, 16
 

@@ -96,8 +96,8 @@ export type Props = {
 -- `zeron.palette.*`): the search's row, the scopes', the footer's; the inset
 -- at the list's ends; a glyph's slot.
 local typing_paths: { () -> boolean }
-local SEARCH_H, SCOPES_H, FOOT_H = 52, 38, 40
-local INSET, SLOT = 6, 18
+local SEARCH_H, SCOPES_H, FOOT_H = 52, 38, control.SCALE.lg
+local INSET, SLOT = 6, control.ICON.lg
 -- The list's height at most, and an empty one's.
 local VIEW_MAX, NOTE_H = 440, 196
 local TOP = 88

@@ -25,7 +25,7 @@ local GRIP = { w = 14, h = 22 }
 local NUMBER_W = 12
 local THUMB = { w = 40, h = 28 }
 local NAME_MIN = 48
-local STEP_MIN = 28
+local STEP_MIN = control.SCALE.sm
 local END_ROOM = "$zeron.space.tight"
 local UNDER_WORDS = 32
 

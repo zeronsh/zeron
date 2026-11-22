@@ -12,7 +12,11 @@ local control = require("@ds/control")
 
 local M = {}
 
-local BUTTON_H, TILE, GAP_CUT = 28, 20, 2.5
+-- The bar's tab height and its tile, as a session's tab (shell/session_tabs).
+-- The gap between circles is cut out of the one behind, not painted: what's
+-- under the button shows through it, whatever the button's state or the theme.
+local BUTTON_H, TILE, GAP_CUT = control.SCALE.sm, control.ICON.xl, 2.5
+-- How far along each circle stands: enough of the one behind shows to know it.
 local STEP = 15
 local MARK_SIDE = 11
 local MOST = 3
@@ -30,7 +34,7 @@ local EDGE_FADE = 20
 -- The room over the first row with nothing else up there.
 local TOP_ROOM = ui.theme.get("space.2") :: number
 -- Update all's list: its lines, and how tall before it scrolls.
-local REVIEW_ROW_H, REVIEW_MARK = 40, 24
+local REVIEW_ROW_H, REVIEW_MARK = control.SCALE.lg, 24
 local REVIEW_LIST_H = 6 * REVIEW_ROW_H
 local DIALOG_GONE_MS = 150
 

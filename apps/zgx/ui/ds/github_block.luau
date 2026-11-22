@@ -7,6 +7,7 @@ local locale = require("@self/locale")
 local Text = require("@self/text")
 local motion = require("@self/motion")
 local layout = require("@self/layout")
+local sizes = require("@self/sizes")
 local ProgressRing = progress.ProgressRing
 
 export type Phase = "idle" | "starting" | "waiting" | "failed" | "connected"
@@ -31,7 +32,7 @@ export type Props = {
 local ROW = 12 + 18 + 2 + 16 + 12
 local CODE_ROW = 12 + 18 + 2 + 16 + 12 + 28 + 12
 local BLOCK = ROW + CODE_ROW + 1 + 2 + 3
-local MARK = 32
+local MARK = sizes.ROW_LEAD
 
 local function mark(): Node
 	return ui.column {

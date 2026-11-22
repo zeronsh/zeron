@@ -25,7 +25,7 @@ local sizes = require("@self/sizes")
 local layout = require("@self/layout")
 
 -- The disc an agent's mark sits on.
-local DISC = 32
+local DISC = sizes.ROW_LEAD
 
 local M = {}
 
