@@ -17,6 +17,7 @@
 --
 -- `UserMessage { id = "…", text = "…" }`.
 
+local control = require("@self/control")
 local motion = require("@self/motion")
 local Icon = require("@self/icon")
 local Mark = require("@self/mark")
@@ -328,7 +329,8 @@ return ui.component(function(props: Props): Node
 					line_height = "$font.line.md",
 					color = "$text.secondary",
 					hover = { color = "$text.primary", bg = "transparent" },
-					focus = { border = 0 },
+					rounded = "$radius.sm",
+					focus = control.ring_clear,
 					on_click = function()
 						set_open(not is_open())
 					end,

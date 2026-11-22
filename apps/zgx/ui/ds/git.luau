@@ -897,6 +897,9 @@ function M.checks_block(o: ChecksBlock): Node
 	else
 		lead = M.glyph("check-circle", "success")
 	end
+	-- (Its ring on the card's corner, which would clip a square one.)
+	local focus_ring = table.clone(control.ring_inset) :: any
+	focus_ring.rounded = control.nested(M.RADIUS, M.EDGE)
 	local rows: { Node } = {}
 	for _, c in o.list do
 		table.insert(rows, M.rule())
@@ -924,7 +927,7 @@ function M.checks_block(o: ChecksBlock): Node
 		bg = "transparent",
 		hover = control.wash(),
 		active = { bg = "transparent" },
-		focus = { border = 0 },
+		focus = focus_ring,
 		on_click = function()
 			open:set(not open:peek())
 		end,

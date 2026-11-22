@@ -199,6 +199,15 @@ M.ring_inset = {
 	border = 0,
 } :: Styles
 
+-- The same ring round words with no padding of their own (a fold's "Show
+-- more", a group's title): further out, the words staying on their edge.
+M.ring_clear = {
+	outline = "$zeron.focus.width",
+	outline_color = "$zeron.focus.ring",
+	outline_offset = 3,
+	border = 0,
+} :: Styles
+
 -- The same ring on a box whose border is its own (a field-shaped button, a
 -- swatch's chosen edge): the border stays.
 M.ring_over = {
