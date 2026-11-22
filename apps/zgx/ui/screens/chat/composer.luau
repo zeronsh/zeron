@@ -1380,6 +1380,7 @@ local function Composer(props: { panel_on_home: boolean? }?): Node
 				return session_id:get() or ""
 			end,
 			mention_failed = completions.failed,
+			mention_searching = completions.searching,
 		}
 	end
 

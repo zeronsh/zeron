@@ -30,11 +30,9 @@ local Icon = require("@self/icon")
 local FileIcon = require("@self/file_icons")
 local FadeText = require("@self/fade_text")
 local Menu = require("@self/menu")
-local Skeleton = require("@self/skeleton")
 local Launcher = require("@self/mention_launcher")
 local control = require("@self/control")
 local motion = require("@self/motion")
-local InlineError = require("@self/inline_error")
 
 local M = {}
 
@@ -42,7 +40,6 @@ local tokens = require("@self/mention_tokens")
 local ComposerAtoms = require("@self/composer_atoms")
 local Draft = require("@self/draft_text")
 local locale = require("@self/locale")
-local Text = require("@self/text")
 
 -- How wide an item's name may run before its detail.
 local LABEL_MAX = 180
@@ -83,6 +80,9 @@ export type Use = {
 	-- failed, an agent's commands not listed): said over what did come, in
 	-- place of "No … available". Read as the list shows (followed).
 	failed: ((trigger: Trigger) -> string?)?,
+	-- Whether a trigger's search has yet to answer: with nothing to show,
+	-- its list is on its way, and what it counts isn't known.
+	searching: ((trigger: Trigger) -> boolean)?,
 	-- Called with the item taken (after it lands in the draft).
 	-- (And the token it is in the draft: a file's is its shortest name.)
 	on_choose: ((item: Item, trigger: Trigger, token: string) -> ())?,
@@ -205,9 +205,13 @@ function M.use(opts: Use)
 			end
 		end
 	end)
+	local function searching(): boolean
+		local t = token:get()
+		return t ~= nil and opts.searching ~= nil and opts.searching(t.trigger)
+	end
 	local function loading(): boolean
 		local t = token:get()
-		return t ~= nil and sources()[t.trigger] == nil
+		return t ~= nil and (sources()[t.trigger] == nil or (searching() and #shown:get() == 0))
 	end
 	local function live(): boolean
 		if not focused:get() or ui.window.active:get() == false then
@@ -500,10 +504,6 @@ function M.use(opts: Use)
 			end,
 			gap = "$zeron.list.gap",
 		})
-		local skeleton: { Node } = {}
-		for _ = 1, 3 do
-			table.insert(skeleton, Skeleton.Row { lead = 18, line = 0 })
-		end
 		local content = ui.column {
 			id = "mention-tray",
 			ref = tray_ref,
@@ -523,6 +523,7 @@ function M.use(opts: Use)
 				sections = ((opts.sections or {}) :: any)["@"] or {},
 				counts = counts,
 				loading = loading,
+				searching = searching,
 				failed = failed,
 				room = room,
 				list_ref = launcher_list,
@@ -545,27 +546,19 @@ function M.use(opts: Use)
 					id = "mention-list",
 					before = {
 						Menu.Heading { title, first = true },
-						ui.show(loading, ui.column { gap = "$zeron.list.gap", table.unpack(skeleton) }),
+						ui.show(loading, Menu.Loading { label = locale.t("ds.mention_launcher.loading") }),
 						ui.show(function()
 							return not loading() and failed() ~= nil
-						end, ui.row {
-							id = "mention-failed",
-							h = "$zeron.menu.row",
-							px = "$space.2",
-							items = "center",
-							InlineError { function(): string
+						end, Menu.Note {
+							function(): string
 								return failed() or ""
-							end },
+							end,
+							id = "mention-failed",
+							failed = true,
 						}),
 						ui.show(function()
 							return not loading() and #(shown:get() or EMPTY_ITEMS) == 0 and failed() == nil
-						end, ui.row {
-							id = "mention-empty",
-							h = "$zeron.menu.row",
-							px = "$space.2",
-							items = "center",
-							Text { empty, style = "caption", tone = "tertiary" },
-						}),
+						end, Menu.Note { empty, id = "mention-empty" }),
 					},
 					lines = rows,
 					ref = list_ref,
