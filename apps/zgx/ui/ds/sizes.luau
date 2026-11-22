@@ -13,6 +13,10 @@ M.FRAME = { top = 42, edge = 5 }
 -- A small chip on a line of words (a commit's ref, its id), and the line
 -- that holds one.
 M.CHIP = 20
+-- The smallest chip: a count or a state on a row.
+M.CHIP_SM = 16
+-- A breadcrumb's step and its copy button.
+M.CRUMB = 22
 -- A chat's tile in its tab.
 M.TAB_TILE = 20
 -- The band of a window's open chats.
@@ -31,6 +35,17 @@ M.SELECT = { sm = 132, md = 168, lg = 240 }
 M.ROW_LEAD = 32
 -- A chosen file's name, before the button that changes it.
 M.PICKED_NAME = 160
+-- A menu's search field.
+M.MENU_SEARCH = 36
+-- A split button's menu.
+M.SPLIT_MENU = 248
+-- An empty state's words, and a tooltip's, before they wrap.
+M.EMPTY_WORDS = 340
+M.TOOLTIP = 320
+-- The floating find bar.
+M.FIND_BAR = 380
+-- A file attached to a sent message: its card and its picture.
+M.ATTACHMENT = { h = 56, max_w = 260, thumb = 36 }
 
 -- A choice of glyph in a grid (the panel home's editor).
 M.GLYPH_CHOICE = 34

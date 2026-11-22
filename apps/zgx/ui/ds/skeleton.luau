@@ -12,6 +12,9 @@ local M = {}
 
 export type Props = { w: any?, h: number?, w_full: boolean?, grow: number?, rounded: string? }
 
+-- A second line's bar, under a title's.
+M.LINE = 8
+
 function M.Bar(props: Props): Node
 	return ui.div {
 		w = props.w,
@@ -43,7 +46,7 @@ function M.Row(props: { lead: number?, title: number?, line: number?, trail: num
 			min_w = 0,
 			gap = "$zeron.space.hair",
 			ui.div { h = "$font.line.md", justify = "center", M.Bar { w = props.title or 140 } },
-			if props.line ~= 0 then ui.div { h = "$font.line.sm", justify = "center", M.Bar { w = props.line or 240, h = 8 } } else nil,
+			if props.line ~= 0 then ui.div { h = "$font.line.sm", justify = "center", M.Bar { w = props.line or 240, h = M.LINE } } else nil,
 		},
 		if props.trail then M.Bar { w = props.trail, h = control.SCALE.xs, rounded = "$radius.lg" } else nil,
 	}

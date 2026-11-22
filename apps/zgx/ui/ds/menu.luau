@@ -334,7 +334,7 @@ function M.Loading(props: { label: any? }): Node
 					justify = "center",
 					Skeleton.Bar { w = icon_sizes.xs, h = icon_sizes.xs },
 				},
-				ui.row { grow = 1, min_w = 0, overflow = "hidden", items = "center", Skeleton.Bar { w = words, h = 8 } },
+				ui.row { grow = 1, min_w = 0, overflow = "hidden", items = "center", Skeleton.Bar { w = words, h = Skeleton.LINE } },
 			})
 		)
 	end

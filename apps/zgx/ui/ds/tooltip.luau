@@ -13,6 +13,7 @@ local HoverCard = require("@self/hover_card")
 local control = require("@self/control")
 local Kbd = require("@self/kbd")
 local Text = require("@self/text")
+local sizes = require("@self/sizes")
 
 -- (A message, `ui.t`, too: `tooltip = Tooltip { ui.t(…) }` follows the
 -- locale, where a string tooltip is read once. A state, its words as they
@@ -59,7 +60,7 @@ local function build(props: Props): Node
 	else
 		body = Text { words_of(props[1]), literal = true, style = "footnote", wrap = true }
 	end
-	return HoverCard.Tip { px = "$space.2", py = "$space.1", max_w = 320, body }
+	return HoverCard.Tip { px = "$space.2", py = "$space.1", max_w = sizes.TOOLTIP, body }
 end
 
 function M.of(v: any): (string | Node)?

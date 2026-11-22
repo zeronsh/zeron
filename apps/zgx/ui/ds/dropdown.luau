@@ -1390,7 +1390,7 @@ return ui.component(function(props: Props): Node
 						then given
 						else locale.t("ds.dropdown.search_placeholder")
 					local field = ui.row {
-						h = 36,
+						h = sizes.MENU_SEARCH,
 						px = "$space.3",
 						gap = "$space.2",
 						items = "center",

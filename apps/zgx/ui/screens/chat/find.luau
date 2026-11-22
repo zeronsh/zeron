@@ -4,6 +4,7 @@ local ds = require("@ds")
 local MarkdownFind = require("@ds/markdown_find")
 local store = require("@app/screens/chat/store")
 local route = require("@app/screens/shell/route")
+local sizes = require("@ds/sizes")
 
 export type Match = { key: string, block: number, k: number, row: number }
 
@@ -162,7 +163,7 @@ local function bind(name: string, messages: any, can_open: () -> boolean, bar_id
 				on_step = M.step,
 				on_close = M.close,
 				placement = "float",
-				box = { top = 8, right = 16, w = 380 },
+				box = { top = ui.theme.get("space.2") :: number, right = ui.theme.get("space.4") :: number, w = sizes.FIND_BAR },
 			}
 		)
 	end
