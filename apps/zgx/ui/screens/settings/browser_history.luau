@@ -308,21 +308,16 @@ function M.view(): Node
 				py = "$space.4",
 				ds.Hint { ui.t("settings.browser.history_none_match") },
 			}),
-			ui.show(function(): boolean
-				return #visits:get() >= shown:get()
-			end, ui.row {
-				w_full = true,
-				justify = "center",
-				ds.Button {
-					id = "settings-browser-more",
-					tone = "ghost",
-					size = "sm",
-					on_click = function()
-						shown:set(shown:peek() + SHOWN)
-					end,
-					ui.text { ui.t("settings.browser.history_more") },
-				},
-			}),
+			ds.Settings.ShowMore {
+				id = "settings-browser-more",
+				when = function(): boolean
+					return #visits:get() >= shown:get()
+				end,
+				on_click = function()
+					shown:set(shown:peek() + SHOWN)
+				end,
+				ui.text { ui.t("settings.browser.history_more") },
+			},
 		}),
 	}
 end

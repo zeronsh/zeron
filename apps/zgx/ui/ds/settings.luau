@@ -330,6 +330,19 @@ export type RowProps = {
 	detail_action: Node?,
 }
 
+-- A long list's way to its next rows, under it: while `when` says there are
+-- more, one quiet button in the list's middle. `[1]`, what it says.
+function M.ShowMore(props: { [number]: any, id: string?, when: () -> boolean, on_click: () -> () }): Node
+	return ui.show(
+		props.when,
+		ui.row {
+			w_full = true,
+			justify = "center",
+			Button { id = props.id, tone = "ghost", size = "sm", on_click = props.on_click, props[1] },
+		}
+	)
+end
+
 function M.Row(props: RowProps): Node
 	-- One line under the name, whichever of the two it has.
 	local line: any = props.description or props.byline

@@ -1966,7 +1966,7 @@
       "machines": "{n, plural, other {，以及 # 台 Cloud 机器，}}",
       "delete_all_body": "{what}将被永久删除。此操作无法撤销。",
       "couldnt_delete": "{n, plural, other {有 # 个已归档的会话无法删除。请重试。}}",
-      "show_more": "显示更多"
+      "show_more": "再显示 {n} 项"
     },
     "shell": {
       "back": "返回对话",

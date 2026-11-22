@@ -247,7 +247,7 @@ return ui.component(function(props: Props): Node
 						return locale.s("ds.session_lanes.show_more", { n = math.min(total() - shown:get(), PAGE) })
 					end,
 					style = "caption",
-					tone = "secondary",
+					tone = "tertiary",
 				},
 			},
 		})
