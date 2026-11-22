@@ -1964,7 +1964,7 @@
       "machines": "{n, plural, one {, and # Cloud machine,} other {, and # Cloud machines,}}",
       "delete_all_body": "{what} will be permanently deleted. This can’t be undone.",
       "couldnt_delete": "{n, plural, one {Couldn’t delete # archived session. Try again.} other {Couldn’t delete # archived sessions. Try again.}}",
-      "show_more": "Show more"
+      "show_more": "Show {n} more"
     },
     "shell": {
       "back": "Back to chats",

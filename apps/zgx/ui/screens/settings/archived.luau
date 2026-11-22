@@ -411,24 +411,18 @@ function M.view(): Node
 			gap = "$space.6",
 			w_full = true,
 		}),
-		ui.show(
-			function(): boolean
+		ds.Settings.ShowMore {
+			id = "archived-more",
+			when = function(): boolean
 				return #matching:get() > shown:get()
 			end,
-			ui.row {
-				w_full = true,
-				justify = "center",
-				ds.Button {
-					id = "archived-more",
-					tone = "ghost",
-					size = "sm",
-					on_click = function()
-						shown:set(shown:peek() + M.SHOWN)
-					end,
-					ui.t("settings.archived.show_more"),
-				},
-			}
-		),
+			on_click = function()
+				shown:set(shown:peek() + M.SHOWN)
+			end,
+			ui.text(function(): string
+				return locale.s("settings.archived.show_more", { n = math.min(#matching:get() - shown:get(), M.SHOWN) })
+			end),
+		},
 		ds.Dialog {
 			open = delete_open,
 			title = ui.t("shell.sidebar.session.delete_title") :: any,
