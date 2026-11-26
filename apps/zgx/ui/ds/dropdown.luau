@@ -1072,10 +1072,18 @@ return ui.component(function(props: Props): Node
 		stop_close()
 		close_soon()
 	end
+	-- (Below: the pointer opening it.)
+	local open_by_pointer: () -> ()
 	if props.submenu then
 		if corridor then
-			local item = corridor:register(open, show_panel, function()
+			-- Opened as the pointer reaches it (the keys staying where they
+			-- were), and held open while they're in it.
+			local item = corridor:register(open, function()
+				open_by_pointer()
+			end, function()
 				open:set(false)
+			end, function(): boolean
+				return keys_inside
 			end)
 			corridor_item = item
 			ui.on_cleanup(function()
@@ -1110,7 +1118,7 @@ return ui.component(function(props: Props): Node
 		end)
 	end
 	-- The pointer opening it: the keys stay in the panel it opens from.
-	local function open_by_pointer()
+	function open_by_pointer()
 		if open:peek() then
 			return
 		end
@@ -2072,6 +2080,7 @@ return ui.component(function(props: Props): Node
 				on_hover = function(inside: boolean)
 					if corridor and corridor_item then
 						local item = corridor_item :: Menu.CorridorItem
+						over_panel = inside
 						if inside then
 							corridor:enter_panel(item)
 						else
@@ -2088,7 +2097,14 @@ return ui.component(function(props: Props): Node
 				end,
 				on_blur = function()
 					keys_inside = false
-					close_soon()
+					if corridor and corridor_item then
+						-- (The pointer gone meanwhile: it closes as it would have.)
+						if not over_panel then
+							corridor:leave_panel(corridor_item :: Menu.CorridorItem)
+						end
+					else
+						close_soon()
+					end
 				end,
 				build(),
 			}

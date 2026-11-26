@@ -478,15 +478,12 @@ local function submenu(
 				-- open (a hover opened it just before), as a system menu's
 				-- row, and the keys go into it.
 				on_click = function()
-					local was_open = menu.open:peek()
 					if menu.on_click then
 						menu.on_click()
-					elseif not was_open then
+					elseif not menu.open:peek() then
 						menu.toggle()
 					end
-					if was_open then
-						menu.enter()
-					end
+					menu.enter()
 				end,
 				-- The arrow toward it opens it, or goes into it.
 				on_key = function(e: KeyEvent): boolean

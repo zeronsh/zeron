@@ -515,12 +515,15 @@ export type CorridorItem = {
 	open: State<boolean>,
 	show: () -> (),
 	close: () -> (),
+	-- Whether it holds itself open (the keys in its search): the pointer
+	-- leaving doesn't close it then, though another row still takes over.
+	holding: (() -> boolean)?,
 	trigger: Element?,
 	panel: Element?,
 }
 
 export type Corridor = {
-	register: (self: Corridor, open: State<boolean>, show: () -> (), close: () -> ()) -> CorridorItem,
+	register: (self: Corridor, open: State<boolean>, show: () -> (), close: () -> (), holding: (() -> boolean)?) -> CorridorItem,
 	unregister: (self: Corridor, item: CorridorItem) -> (),
 	mount_trigger: (self: Corridor, item: CorridorItem, el: Element) -> (),
 	mount_panel: (self: Corridor, item: CorridorItem, el: Element?) -> (),
@@ -622,18 +625,22 @@ function M.corridor(): Corridor
 		end
 	end
 
+	local function held(item: CorridorItem): boolean
+		return item.holding ~= nil and item.holding()
+	end
+
 	local function schedule_close()
 		if cancel_close or cancel_grace then
 			return
 		end
 		local cur = live_active()
-		if not cur or over_trigger == cur or over_panel == cur then
+		if not cur or over_trigger == cur or over_panel == cur or held(cur) then
 			return
 		end
 		cancel_close = ui.after(CORRIDOR_CLOSE, function()
 			cancel_close = nil
 			local now = live_active()
-			if now and over_trigger ~= now and over_panel ~= now and not cancel_grace then
+			if now and over_trigger ~= now and over_panel ~= now and not cancel_grace and not held(now) then
 				now.close()
 				if active == now then
 					active = nil
@@ -664,7 +671,7 @@ function M.corridor(): Corridor
 			if now and over_trigger ~= now and over_panel ~= now then
 				if over_trigger then
 					activate(over_trigger)
-				else
+				elseif not held(now) then
 					now.close()
 					if active == now then
 						active = nil
@@ -677,11 +684,12 @@ function M.corridor(): Corridor
 
 	local self = {} :: Corridor
 
-	function self:register(open: State<boolean>, show: () -> (), close: () -> ()): CorridorItem
+	function self:register(open: State<boolean>, show: () -> (), close: () -> (), holding: (() -> boolean)?): CorridorItem
 		local item: CorridorItem = {
 			open = open,
 			show = show,
 			close = close,
+			holding = holding,
 			trigger = nil,
 			panel = nil,
 		}
