@@ -1,3 +1,5 @@
+-- message's, the composer's), ⌘C copies the picture, ⌘S saves a diagram
+-- (an item with `svg`), and its controls (a
 local Icon = require("@self/icon")
 local IconButton = require("@self/icon_button").IconButton
 local glass = require("@self/glass")
@@ -15,6 +17,10 @@ export type Item = {
 	w: number?,
 	h: number?,
 	svg: string?,
+	-- A vector picture's own ground (a diagram's fill): with `svg`, it shows
+	-- on a panel of that colour, rounded as Zeron's dialogs, rather than
+	-- loose over the scrim.
+	bg: string?,
 	key: string?,
 }
 
@@ -113,6 +119,32 @@ local function copy_image(item: Item)
 	end
 end
 
+-- A diagram (an item with `svg`) saved where the reader picks, through the
+-- host (`mermaid.save`): SVG for a `.svg` name, else its PNG.
+local function save_image(item: Item)
+	if not item.svg then
+		return
+	end
+	ui.task(function()
+		local file = ui.save_file({
+			title = locale.s("ds.lightbox.save_title"),
+			name = locale.s("ds.lightbox.save_name") .. ".png",
+			filters = { { "PNG", { "png" } }, { "SVG", { "svg" } } },
+		}):await()
+		if not file then
+			return
+		end
+		local ok, promise = pcall(ui.call, "mermaid.save", { to = file.path, plate = item.path or item.src, svg = item.svg })
+		if ok and promise then
+			promise:after(function()
+				toast.show { title = locale.s("ds.lightbox.saved"), tone = "success" }
+			end, function(err: any)
+				toast.show { title = locale.s("ds.lightbox.save_failed"), body = tostring(err), tone = "danger" }
+			end)
+		end
+	end)
+end
+
 local function copy_path(item: Item)
 	ui.clipboard.write(item.path or item.src)
 	toast.show { title = locale.s("ds.lightbox.path_copied"), tone = "success" }
@@ -191,12 +223,30 @@ local StageView = ui.component(function(st: Stage): Node
 		local foot = n("zeron.lightbox.foot", 72)
 		return inset, inset, math.max(1, size.width - inset * 2), math.max(1, size.height - inset - foot)
 	end
+	-- A diagram's panel (an item with `svg`): the room, rounded as a
+	-- dialog's, on the diagram's own fill; the diagram zooms and pans inside
+	-- it, a margin kept round it when fitted. Nil for a picture.
+	local function panel(): Rect?
+		local it = item()
+		if not it or not it.svg then
+			return nil
+		end
+		local x, y, w, h = room()
+		return { x = x, y = y, w = w, h = h }
+	end
+	local function panel_margin(): number
+		return n("zeron.lightbox.panel_margin", 24)
+	end
 	local function fit_scale(): number
 		local nat = natural()
 		if not nat then
 			return 1
 		end
 		local _, _, w, h = room()
+		if panel() then
+			local m = panel_margin()
+			w, h = math.max(1, w - m * 2), math.max(1, h - m * 2)
+		end
 		return math.min(1, w / nat.w, h / nat.h)
 	end
 	local function clamp_view()
@@ -211,6 +261,14 @@ local StageView = ui.component(function(st: Stage): Node
 				return math.clamp(home, extent / 2, span - extent / 2)
 			end
 			return math.clamp(c, span - extent / 2, extent / 2)
+		end
+		local p = panel()
+		if p then
+			-- (A diagram keeps to its panel: its edges never inside the
+			-- panel's once it's larger.)
+			view.cx = p.x + axis(view.cx - p.x, nat.w * view.s, p.w, p.w / 2)
+			view.cy = p.y + axis(view.cy - p.y, nat.h * view.s, p.h, p.h / 2)
+			return
 		end
 		view.cx = axis(view.cx, nat.w * view.s, size.width, x + w / 2)
 		view.cy = axis(view.cy, nat.h * view.s, size.height, y + h / 2)
@@ -519,6 +577,35 @@ local StageView = ui.component(function(st: Stage): Node
 		local lw, lh = nat.w * laid:get(), nat.h * laid:get()
 		local rest = rest_rect() or { x = 0, y = 0, w = lw, h = lh }
 		local settle = st.settle:get()
+		local pan = panel()
+		local radius = n("zeron.dialog.radius", 16)
+		if pan and st.morphing:get() and st.from.rect then
+			-- A diagram from its thumbnail: the clip opens from the
+			-- thumbnail's box to the panel, its corner to a dialog's, while
+			-- the diagram grows from the thumbnail's crop to its fitted size.
+			local t = st.t:get()
+			local a = st.from.rect :: Rect
+			local cx, cy = lerp(a.x, pan.x, t), lerp(a.y, pan.y, t)
+			local cw, ch = math.max(1, lerp(a.w, pan.w, t)), math.max(1, lerp(a.h, pan.h, t))
+			local k0 = math.max(a.w / lw, a.h / lh)
+			local k = lerp(k0, rest.w / lw, t)
+			local px, py = lerp(a.x + a.w / 2, rest.x + rest.w / 2, t), lerp(a.y + a.h / 2, rest.y + rest.h / 2, t)
+			local sw, sh = a.w / k0 * k, a.h / k0 * k
+			return {
+				sn = { x = px - cx - sw / 2, y = py - cy - sh / 2, w = sw, h = sh },
+				cx = cx,
+				cy = cy,
+				cw = cw,
+				ch = ch,
+				r = lerp(st.from.radius, radius, t),
+				lw = lw,
+				lh = lh,
+				x = px - cx - lw / 2,
+				y = py - cy - lh / 2,
+				k = k,
+				d = { x = cx, y = cy, w = cw, h = ch },
+			}
+		end
 		if st.morphing:get() and st.from.rect then
 			local t = st.t:get()
 			local a = st.from.rect :: Rect
@@ -551,6 +638,23 @@ local StageView = ui.component(function(st: Stage): Node
 			local k0 = math.max(a.w / lw, a.h / lh)
 			local sw, sh = a.w / k0 * k, a.h / k0 * k
 			sn = { x = mx - sw / 2, y = my - sh / 2, w = sw, h = sh }
+		end
+		if pan then
+			-- A diagram at rest: clipped to its panel, placed in it.
+			return {
+				sn = { x = sn.x - pan.x, y = sn.y - pan.y, w = sn.w, h = sn.h },
+				cx = pan.x,
+				cy = pan.y,
+				cw = pan.w,
+				ch = pan.h,
+				r = radius,
+				lw = lw,
+				lh = lh,
+				x = mx - pan.x - lw / 2,
+				y = my - pan.y - lh / 2,
+				k = k,
+				d = pan,
+			}
 		end
 		return {
 			sn = sn,
@@ -621,11 +725,16 @@ local StageView = ui.component(function(st: Stage): Node
 	local press: { x: number, y: number, cx: number, cy: number, dragged: boolean, samples: { { number } } }? = nil
 	local last_move: { number }? = nil
 	local function inside(px: number, py: number): boolean
-		local r = rest_rect()
+		-- (A diagram's whole panel is its: a click on its margin keeps it.)
+		local r = panel() or rest_rect()
 		return r ~= nil and px >= r.x and px <= r.x + r.w and py >= r.y and py <= r.y + r.h
 	end
 	local function pannable(): boolean
 		local r = rest_rect()
+		local p = panel()
+		if r and p then
+			return r.w > p.w + 0.5 or r.h > p.h + 0.5
+		end
 		local size = window_size(false)
 		return r ~= nil and (r.w > size.width + 0.5 or r.h > size.height + 0.5)
 	end
@@ -698,6 +807,8 @@ local StageView = ui.component(function(st: Stage): Node
 			zoom_to(1, nil, nil, true)
 		elseif e.cmd and e.key == "c" and it then
 			copy_image(it)
+		elseif e.cmd and e.key == "s" and it and it.svg then
+			save_image(it)
 		elseif e.key == "Escape" then
 			st.close()
 		elseif e.key == " " and not e.editing then
@@ -840,6 +951,16 @@ local StageView = ui.component(function(st: Stage): Node
 			copy_image(it)
 		end
 	end))
+	-- (A diagram's: its vectors or its picture, to a file.)
+	table.insert(island_props, ui.show(function(): boolean
+		local it = item()
+		return it ~= nil and it.svg ~= nil
+	end, button("download", "ds.lightbox.save_image", "cmd+s", function()
+		local it = item()
+		if it then
+			save_image(it)
+		end
+	end)))
 	table.insert(island_props, button("close", "common.close", "escape", function()
 		st.close()
 	end))
@@ -895,6 +1016,15 @@ local StageView = ui.component(function(st: Stage): Node
 					end,
 				},
 			}
+			if it.svg then
+				table.insert(items, ui.menu_item {
+					label = locale.t("ds.lightbox.save_image_menu"),
+					shortcut = "cmd+s",
+					on_click = function()
+						save_image(it)
+					end,
+				})
+			end
 			if it.path then
 				table.insert(items, ui.menu_item {
 					label = locale.t("ds.lightbox.show_in_finder", { platform = locale.platform() }),
@@ -1015,9 +1145,14 @@ local StageView = ui.component(function(st: Stage): Node
 				return math.clamp(st.alpha:get(), 0, 1)
 			end,
 		},
+		-- The picture, in its clip (a diagram's panel, on its own fill).
 		ui.div {
 			ref = stage_ref,
 			absolute = true,
+			bg = function(): string
+				local it = item()
+				return if it and it.svg and it.bg then it.bg else "#00000000"
+			end,
 			left = function(): number
 				return geo().cx
 			end,

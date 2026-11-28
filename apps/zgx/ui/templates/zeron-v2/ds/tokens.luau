@@ -279,7 +279,9 @@ function M.setup()
 				sheet = 400,
 			},
 			toast = { width = 340 },
-			lightbox = { inset = 40, foot = 72, island_inset = 16, blur = 24, scrim = "{backdrop}", shadow = "{zeron.dialog.stage}" },
+			-- inset from the foot; the scrim's blur (its fill is each theme's);
+			-- the margin a fitted diagram keeps inside its panel.
+			lightbox = { inset = 40, foot = 72, island_inset = 16, blur = 24, scrim = "{backdrop}", shadow = "{zeron.dialog.stage}", panel_margin = 24 },
 			settings = {
 				measure = 640,
 				row = 52,
