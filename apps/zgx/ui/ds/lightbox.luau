@@ -28,6 +28,10 @@ type Shown = { items: { Item }, index: number, group: string? }
 type Rect = { x: number, y: number, w: number, h: number }
 
 local OPEN = ui.state("open", nil :: Shown?)
+-- An opening waiting for the harbor to take focus first (`M.open`), and
+-- the hosts that have one.
+local HARBOR = ui.state("harbor", nil :: Shown?)
+local hosts = 0
 local LIFTED = ui.state("lifted", nil :: string?)
 
 local thumbs: { [string]: any } = {}
@@ -104,12 +108,21 @@ function M.open(items: { Item }, index: number, group: string?)
 		return
 	end
 	index = math.clamp(index, 1, #items)
-	local key = key_of(group, index, items)
-	local el = if key then thumbs[key] else nil
-	if el and el.mounted then
-		el:focus()
+	local want = { items = items, index = index, group = group }
+	-- zgx's modal gives focus back, as it closes, to what had it as it
+	-- opened, scrolling to show it: a diagram's Expand or Copy pressed
+	-- earlier and read past since, or the thumbnail itself (taller than
+	-- its view, it can't all show), and closing scrolled the reply there.
+	-- So focus goes first to the host's harbor, off the reply (left where
+	-- it is), and the modal opens once it has it; closing gives it back to
+	-- the harbor, and the thumbnail is given focus without a scroll
+	-- (`leave`). Already open (another of the set), or with no host to
+	-- show it, it opens as it is.
+	if OPEN:peek() ~= nil or hosts == 0 then
+		OPEN:set(want)
+		return
 	end
-	OPEN:set({ items = items, index = index, group = group })
+	HARBOR:set(want)
 end
 
 function M.close()
@@ -1566,14 +1579,20 @@ local HostBody = ui.component(function(): Node
 		local rect, radius = thumb(s)
 		local snappy = Motion.SNAPPY
 		local function done()
+			-- (The thumbnail shows again first, so it can take focus
+			-- below: a hidden node takes none.)
 			ui.batch(function()
 				LIFTED:set(nil)
 			end)
 			up:set(false)
+			-- (The modal gives focus back to the harbor: the thumbnail
+			-- takes it, left where it is, for the keyboard, and the harbor
+			-- goes.)
 			local el = if s then thumbs[key_of(s.group, s.index, s.items) or ""] else nil
 			if el and el.mounted then
-				el:focus()
+				el:focus({ scroll = false })
 			end
+			HARBOR:set(nil)
 			ui.batch(function()
 				shown:set(nil)
 				morphing:set(false)
@@ -1673,8 +1692,38 @@ local HostBody = ui.component(function(): Node
 		end,
 		close = M.close,
 	}
+	hosts += 1
+	ui.on_cleanup(function()
+		hosts -= 1
+	end)
 	return ui.div {
 		theme = { backdrop = "#00000000" },
+		-- The harbor: what holds focus as the modal opens, off the reply,
+		-- so the modal, closing, gives focus back here and scrolls nothing
+		-- (`M.open`). Shown only while an opening waits for it, or the
+		-- lightbox is up: the modal holds focus then, so Tab never finds it.
+		ui.show(
+			function(): boolean
+				return HARBOR:get() ~= nil
+			end,
+			ui.div {
+				absolute = true,
+				left = 0,
+				top = 0,
+				w = 1,
+				h = 1,
+				focusable = true,
+				aria_hidden = true,
+				pointer_events = "none",
+				on_mount = function(el)
+					el:focus({ scroll = false })
+					local want = HARBOR:peek()
+					if want and OPEN:peek() == nil then
+						OPEN:set(want)
+					end
+				end,
+			}
+		),
 		ui.modal {
 			open = function(): boolean
 				return up:get()
@@ -1724,6 +1773,10 @@ function M.source(group: string, id: string | number, radius: number?): { [strin
 		opacity = function(): number
 			return if LIFTED:get() == key then 0 else 1
 		end,
+		-- (A press leaves focus where it is: taking it would scroll a
+		-- thumbnail taller than its view to show it, under the lightbox
+		-- opening, and the modal would scroll back to it as it closed.)
+		focus_on_press = false,
 	}
 end
 
@@ -1774,10 +1827,6 @@ function M.Thumb(props: ThumbProps): Node
 		p[k] = v
 	end
 	p.on_click = function()
-		local el = thumbs[`{props.group}:{if first and first.key then first.key else props.index}`]
-		if el and el.mounted then
-			el:focus()
-		end
 		M.open(items(), props.index, props.group)
 	end
 	return ui.button(p :: any)

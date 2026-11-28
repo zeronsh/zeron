@@ -98,6 +98,76 @@ test("Expand opens the drawn diagram in the lightbox, which offers Save", functi
 	expect(app:error()).to_be_nil()
 end)
 
+test("diagrams taller than the reply's view open and close with the reply left where it is", function()
+	local app = open_reply()
+	app:command("test.all")
+	expect(app:wait('role:button "View diagram"', { timeout_ms = 2000 })).to_be(true)
+	app:frames(20)
+	-- A view shorter than a diagram (as a long diagram shows in a reply).
+	app:resize(900, 240)
+	app:frames(10)
+	local function top(n: number): number
+		local line = app:tree(`role:button "View diagram"[{n}]`):match("[^\n]+") or ""
+		return tonumber(line:match(" %-?[%d.]+,(%-?[%d.]+) ")) :: number
+	end
+	local function offset(): number
+		return top(1)
+	end
+	-- Each diagram in turn, its top above the view, opened and closed by
+	-- the pointer, twice; then the first again: the reply never moves (it
+	-- did, back to the diagram closed before, or to show the one opened).
+	local function round(n: number)
+		app:scroll("role:scroll[1]", top(n) + 120)
+		app:frames(20)
+		local before = offset()
+		expect(top(n) < -60).to_be(true)
+		for _ = 1, 2 do
+			app:click(`role:button "View diagram"[{n}]`)
+			app:frames(90)
+			expect(app:state("ds/lightbox.luau::open")).never.to_be_nil()
+			expect(offset()).to_be(before)
+			app:key("Escape")
+			app:frames(120)
+			expect(app:state("ds/lightbox.luau::open")).to_be_nil()
+			expect(offset()).to_be(before)
+		end
+	end
+	round(1)
+	round(2)
+	round(1)
+	-- Expand pressed on the first (its strip in view: the button takes
+	-- focus), then the second opened and closed: the reply stays on it.
+	app:scroll("role:scroll[1]", top(1) - 20)
+	app:frames(20)
+	app:click('role:button "Expand diagram"[1]')
+	app:frames(90)
+	expect(app:state("ds/lightbox.luau::open")).never.to_be_nil()
+	app:key("Escape")
+	app:frames(120)
+	round(2)
+	-- From the keyboard: Tab to a diagram (which shows it), Enter, Escape:
+	-- focus back on it, and the reply where Tab left it.
+	for _ = 1, 12 do
+		if (app:tree('role:button "View diagram"[1]'):match("[^\n]+") or ""):find("focused") then
+			break
+		end
+		app:key("Tab")
+		app:frames(4)
+	end
+	expect(app:tree('role:button "View diagram"[1]'):match("[^\n]+")).to_contain("focused")
+	app:frames(20)
+	local tabbed = offset()
+	app:key("Enter")
+	app:frames(90)
+	expect(app:state("ds/lightbox.luau::open")).never.to_be_nil()
+	app:key("Escape")
+	app:frames(120)
+	expect(app:state("ds/lightbox.luau::open")).to_be_nil()
+	expect(offset()).to_be(tabbed)
+	expect(app:tree('role:button "View diagram"[1]'):match("[^\n]+")).to_contain("focused")
+	expect(app:error()).to_be_nil()
+end)
+
 test("a fence that can't be drawn stays code, with why under it", function()
 	local app = open_reply()
 	app:command("test.all")
