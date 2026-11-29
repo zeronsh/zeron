@@ -185,7 +185,11 @@ pub fn code_path_candidate(text: &str) -> Option<&str> {
     {
         return None;
     }
+    // Only a name before the dot counts: `.rs` alone is not a file —
+    // dotfiles are the DOTFILES list's business. (Inside a folder the
+    // extension shape is enough: `src/.env` is a path.)
     if let Some(ext) = file_ext(basename)
+        && basename.rfind('.').is_some_and(|dot| dot > 0)
         && CODE_PATH_EXT.contains(&ext.to_lowercase().as_str())
     {
         return Some(trimmed);
@@ -210,11 +214,6 @@ fn trim_ascii(s: &str) -> &str {
 /// `name` ends with `.[A-Za-z0-9_-]+`; the extension, lowercase or not.
 fn file_ext(name: &str) -> Option<&str> {
     let dot = name.rfind('.')?;
-    // A leading dot is the name itself: `.rs` or `.env` has no extension
-    // (dotfiles are the DOTFILES list's business).
-    if dot == 0 {
-        return None;
-    }
     let ext = &name[dot + 1..];
     if ext.is_empty() || !ext.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')) {
         return None;
@@ -400,6 +399,11 @@ mod tests {
             "./a.rs",
             "../b/c.rs",
             "./patches/",
+            // Dotfiles in folders keep the extension shape.
+            "src/.env",
+            "config/.env:3",
+            ".github/.editorconfig",
+            "/Users/me/My Docs/.env",
             // Lowercase `node.js` is a file; only capitalized `X.js` is a
             // framework.
             "node.js",
