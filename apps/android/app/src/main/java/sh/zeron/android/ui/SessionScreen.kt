@@ -1,5 +1,6 @@
 package sh.zeron.android.ui
 
+import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.graphics.BitmapFactory
 import android.net.Uri
@@ -88,8 +89,8 @@ import sh.zeron.android.transcript.Transcript
 import sh.zeron.android.transcript.TranscriptActions
 import sh.zeron.android.transcript.TranscriptState
 import uniffi.zeron_core.ComposerState
-import uniffi.zeron_core.LinkKind
 import uniffi.zeron_core.ConnectivityState
+import uniffi.zeron_core.LinkKind
 import uniffi.zeron_core.SendState
 import uniffi.zeron_core.SessionHandle
 import uniffi.zeron_core.TranscriptLoad
@@ -176,10 +177,15 @@ fun SessionScreen(
         // A validated web target: http(s) in the in-app browser, mailto in
         // the system mail composer; anything else is dead by design.
         val openWeb: (String) -> Unit = { url ->
-            val uri = Uri.parse(url)
+            // normalizeScheme: HTTPS://… is as much a web target as https://….
+            val uri = Uri.parse(url).normalizeScheme()
             when (uri.scheme) {
                 "http", "https" -> CustomTabsIntent.Builder().build().launchUrl(context, uri)
-                "mailto" -> runCatching { context.startActivity(Intent(Intent.ACTION_SENDTO, uri)) }
+                "mailto" -> try {
+                    context.startActivity(Intent(Intent.ACTION_SENDTO, uri))
+                } catch (e: ActivityNotFoundException) {
+                    model.toast("No mail app")
+                }
             }
         }
         TranscriptActions(
