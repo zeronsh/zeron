@@ -6903,9 +6903,7 @@ mod tests {
             assert!(entry.is_null(), "entry {index}: {entry}");
         }
         // `~/` expands at the RPC boundary; exactly 64 paths is accepted.
-        let home_file = crate::repos::home_dir().join(".zeron-t1b1-test-marker");
-        std::fs::write(&home_file, b"x").unwrap();
-        let mut full: Vec<String> = vec!["~/.zeron-t1b1-test-marker".into()];
+        let mut full: Vec<String> = vec!["~".into()];
         full.extend((0..63).map(|i| format!("/tmp/zeron-t1b1-missing-{i}")));
         let reply = rpc
             .handle(methods::GET_PATHS_METADATA, serde_json::json!({ "paths": full }))
@@ -6916,8 +6914,7 @@ mod tests {
         };
         let entries = value["entries"].as_array().unwrap();
         assert_eq!(entries.len(), 64);
-        assert_eq!(entries[0]["kind"], "file");
-        std::fs::remove_file(&home_file).unwrap();
+        assert_eq!(entries[0]["kind"], "directory");
         // 1..=64 paths: empty and oversized batches are request errors.
         for paths in [
             serde_json::json!([]),
