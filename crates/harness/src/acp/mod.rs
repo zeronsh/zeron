@@ -34,6 +34,8 @@
 
 mod antigravity_eligibility;
 mod antigravity_paths;
+#[cfg(target_os = "macos")]
+mod antigravity_proxy;
 mod ccpa_thoughts;
 mod devin_models;
 mod hermes_names;
@@ -2423,7 +2425,7 @@ impl AcpHarness {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        let mut child = crate::process::spawn_agent(&mut cmd).map_err(|e| {
+        let mut child = self.spawn_adapter(&mut cmd).map_err(|e| {
             crate::executable::spawn_error(e, None, || crate::executable::binary_hint(&exe))
         })?;
         let stdin = child.stdin.take();
@@ -2720,7 +2722,7 @@ impl AcpHarness {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        let mut child = crate::process::spawn_agent(&mut cmd).map_err(|e| {
+        let mut child = self.spawn_adapter(&mut cmd).map_err(|e| {
             let home = std::env::var_os("HOME");
             let cwd = home.as_deref().map(std::path::Path::new);
             crate::executable::spawn_error(e, cwd, || crate::executable::binary_hint(&exe))
@@ -2852,7 +2854,7 @@ impl AcpHarness {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        let mut child = crate::process::spawn_agent(&mut cmd).map_err(|e| {
+        let mut child = self.spawn_adapter(&mut cmd).map_err(|e| {
             crate::executable::spawn_error(e, None, || crate::executable::binary_hint(&exe))
         })?;
         if let Some(stderr) = child.stderr.take() {
@@ -3135,7 +3137,7 @@ impl AcpHarness {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true);
-        let mut child = crate::process::spawn_agent(&mut cmd).map_err(|e| {
+        let mut child = self.spawn_adapter(&mut cmd).map_err(|e| {
             crate::executable::spawn_error(e, None, || crate::executable::binary_hint(&exe))
         })?;
         let (client, incoming) = match (child.stdin.take(), child.stdout.take()) {
@@ -3223,7 +3225,7 @@ impl AcpHarness {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        let mut login = crate::process::spawn_agent(&mut cmd).map_err(|e| {
+        let mut login = self.spawn_adapter(&mut cmd).map_err(|e| {
             crate::executable::spawn_error(e, None, || crate::executable::binary_hint(exe))
         })?;
         let mut readers = Vec::new();
@@ -3484,6 +3486,14 @@ impl AcpHarness {
         Ok(cmd)
     }
 
+    fn spawn_adapter(&self, cmd: &mut Command) -> std::io::Result<crate::process::Child> {
+        #[cfg(target_os = "macos")]
+        if self.spec.id == HarnessId::Antigravity {
+            antigravity_proxy::apply(cmd);
+        }
+        crate::process::spawn_agent(cmd)
+    }
+
     fn configure_adapter_environment(&self, cmd: &mut Command, executable: &Path) {
         if self.spec.id == HarnessId::Antigravity
             && let Some(parent) = executable.parent()
@@ -3597,7 +3607,7 @@ impl AcpHarness {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        let child = crate::process::spawn_agent(&mut cmd).map_err(|e| {
+        let child = self.spawn_adapter(&mut cmd).map_err(|e| {
             let cwd = cwd.filter(|c| !c.is_empty()).map(std::path::Path::new);
             crate::executable::spawn_error(e, cwd, || crate::executable::binary_hint(&exe))
         })?;
