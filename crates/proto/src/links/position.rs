@@ -120,7 +120,10 @@ fn suffix(target: &str) -> Frag {
         if !digits(a) || !digits(b) {
             return Frag::Plain(target.to_string());
         }
-        let (start, finish) = (a.parse().unwrap(), b.parse().unwrap());
+        // Overflow past u32: no position, not an invalid link.
+        let (Some(start), Some(finish)) = (a.parse::<u32>().ok(), b.parse::<u32>().ok()) else {
+            return Frag::Plain(target.to_string());
+        };
         if start == 0 || finish < start {
             return Frag::Invalid;
         }
@@ -130,7 +133,9 @@ fn suffix(target: &str) -> Frag {
         );
     }
     if digits(last) {
-        let n: u32 = last.parse().unwrap();
+        let Some(n) = last.parse::<u32>().ok() else {
+            return Frag::Plain(target.to_string());
+        };
         if n == 0 {
             return Frag::Invalid;
         }
@@ -138,7 +143,9 @@ fn suffix(target: &str) -> Frag {
         if let Some(idx2) = before.rfind(':') {
             let mid = &before[idx2 + 1..];
             if digits(mid) {
-                let line: u32 = mid.parse().unwrap();
+                let Some(line) = mid.parse::<u32>().ok() else {
+                    return Frag::At(before.to_string(), Position { line: n, column: None, end_line: None });
+                };
                 if line == 0 {
                     return Frag::Invalid;
                 }
@@ -176,6 +183,15 @@ mod tests {
         assert_eq!(split("a.rs#L12-L20"), Split::At("a.rs".into(), pos(12, None, Some(20))));
         assert_eq!(split("a.rs#L12-L12"), Split::At("a.rs".into(), pos(12, None, None)));
         assert_eq!(split("a.rs#L12C5-L20"), Split::At("a.rs".into(), pos(12, Some(5), Some(20))));
+    }
+
+    #[test]
+    fn overflowing_numbers_are_not_positions() {
+        // `digits` passes but the value does not fit u32: no position, no panic.
+        assert_eq!(split("a.rs:99999999999"), Split::Plain("a.rs:99999999999".into()));
+        assert_eq!(split("a.rs:5:99999999999"), Split::Plain("a.rs:5:99999999999".into()));
+        assert_eq!(split("a.rs:1-99999999999"), Split::Plain("a.rs:1-99999999999".into()));
+        assert_eq!(split("log:20261130123456"), Split::Plain("log:20261130123456".into()));
     }
 
     #[test]

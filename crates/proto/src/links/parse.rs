@@ -17,7 +17,20 @@ pub enum Doc {
     Preview,
 }
 
-/// Render context, built once per transcript / lane / preview (plan §5.1).
+/// Where the target came from — the `source` of a `links.resolve` candidate
+/// (plan §16.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Source {
+    /// A Markdown link's target — always a link, resolved fully.
+    Href,
+    /// Inline code — detected as a path candidate first.
+    Code,
+    /// A tool row's path — exact: never looked up.
+    Tool,
+}
+
+/// Render context, built once per transcript / lane / preview (plan §5.1),
+/// plus the candidate's source.
 #[derive(Debug, Clone, Copy)]
 pub struct ParseContext<'a> {
     /// Absolute cwd of the owning chat — the panel's boundary.
@@ -25,6 +38,7 @@ pub struct ParseContext<'a> {
     /// Folder containing the document; equal to `root` for chat.
     pub base_dir: Option<&'a str>,
     pub doc: Doc,
+    pub source: Source,
 }
 
 /// Parse `target` into a `LinkRef`, or `None` when it is not a file link at
@@ -52,7 +66,10 @@ pub fn parse(target: &str, ctx: &ParseContext) -> Option<LinkRef> {
         if !rest.starts_with('/') || rest.starts_with("//") {
             return None;
         }
-        if rest.bytes().any(|b| b == 0 || b == b'\t' || b == b'\n') || rest.contains('…') {
+        if rest.bytes().any(|b| b == 0 || b == b'\t' || b == b'\n')
+            || rest.contains('…')
+            || rest.split('/').any(|seg| seg == "...")
+        {
             return None;
         }
         body = rest;
@@ -61,6 +78,12 @@ pub fn parse(target: &str, ctx: &ParseContext) -> Option<LinkRef> {
             return None;
         }
         body = rest;
+    }
+
+    // A non-file scheme (`zeron-chat:`, `tel:`, `localhost:`-like) must be
+    // rejected before the position split, or `:12345` reads as a line number.
+    if is_scheme(body) {
+        return None;
     }
 
     let (path, pos) = match position::split(body) {
@@ -102,15 +125,22 @@ pub fn parse(target: &str, ctx: &ParseContext) -> Option<LinkRef> {
         }
         absolute = Some(abs);
     } else {
-        if is_scheme(path) || !clean(path) {
+        if !clean(path) {
             return None;
         }
-        // A bare relative path: rooted at `root` in chat (at `base_dir` for
-        // Markdown links in a preview) — the resolver applies that and may
-        // look it up elsewhere (plan §5.2 rule 4, §5.3).
-        needs_lookup = true;
+        // A bare relative path (plan §5.2 rule 4): rooted at `root` in chat
+        // and for inline code; a Markdown link in a preview is rooted at the
+        // document's folder (`base_dir`), normalized to an absolute path —
+        // rule 5 below then turns it relative to `root`. Tool rows are exact
+        // paths: never looked up.
+        needs_lookup = ctx.source != Source::Tool;
+        if ctx.doc == Doc::Preview && ctx.source == Source::Href {
+            let base = ctx.base_dir.or(ctx.root)?;
+            absolute = Some(join_normalize(base, path));
+        } else {
+            absolute = None;
+        }
         relative = Some(path.to_string());
-        absolute = None;
     }
 
     // Rule 5: an absolute path inside root also gets its relative form
@@ -185,14 +215,19 @@ fn clean(path: &str) -> bool {
     true
 }
 
-/// `path` inside `root`: its relative rest. Compared with any `/private`
-/// prefix removed (macOS `/tmp` ↔ `/private/tmp`).
+/// `path` inside `root`: its relative rest — empty string when the target is
+/// the root itself, so the resolver doesn't take it for an outside path.
+/// Compared with any `/private` prefix removed (macOS `/tmp` ↔ `/private/tmp`).
 fn inside(path: &str, root: &str) -> Option<String> {
     fn deprivate(p: &str) -> &str {
         p.strip_prefix("/private").unwrap_or(p)
     }
     let root = deprivate(root).trim_end_matches('/');
-    deprivate(path).strip_prefix(format!("{root}/").as_str()).map(str::to_string)
+    let path = deprivate(path);
+    if path == root {
+        return Some(String::new());
+    }
+    path.strip_prefix(format!("{root}/").as_str()).map(str::to_string)
 }
 
 /// Home inferred from a root like `/Users/<u>/…` or `/home/<u>/…` (t3code
@@ -236,8 +271,10 @@ fn join_normalize(base: &str, rel: &str) -> String {
     format!("/{}", stack.join("/"))
 }
 
-/// `scheme:` at the start — `vscode:`, `zeron-chat:`, `C:` … (positions have
-/// already been split, so `mod.rs:12` never reaches here as `mod.rs:`).
+/// `xxx:` at the start, `xxx` scheme-like: alpha then alnum/`+`/`-`. Real
+/// schemes don't use `.`, so `mod.rs:12` stays a file while `zeron-chat:12345`,
+/// `tel:123` and `localhost:3000` are not file links (whether `localhost:3000`
+/// is a *web* link is the detector's business, not parse's).
 fn is_scheme(path: &str) -> bool {
     let mut chars = path.chars();
     let Some(first) = chars.next() else {
@@ -250,7 +287,7 @@ fn is_scheme(path: &str) -> bool {
         if c == ':' {
             return true;
         }
-        if !(c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')) {
+        if !(c.is_ascii_alphanumeric() || matches!(c, '+' | '-')) {
             return false;
         }
     }
@@ -308,11 +345,11 @@ mod tests {
     const ROOT: &str = "/Users/me/repo";
 
     fn chat() -> ParseContext<'static> {
-        ParseContext { root: Some(ROOT), base_dir: Some(ROOT), doc: Doc::Chat }
+        ParseContext { root: Some(ROOT), base_dir: Some(ROOT), doc: Doc::Chat, source: Source::Href }
     }
 
     fn preview() -> ParseContext<'static> {
-        ParseContext { root: Some(ROOT), base_dir: Some("/Users/me/repo/docs"), doc: Doc::Preview }
+        ParseContext { root: Some(ROOT), base_dir: Some("/Users/me/repo/docs"), doc: Doc::Preview, source: Source::Href }
     }
 
     #[test]
@@ -324,10 +361,20 @@ mod tests {
         assert!(r.needs_lookup);
         assert_eq!(r.line, Some(12));
         assert!(!r.dir);
-        // Same in a preview: joining (base_dir vs root) is the resolver's.
-        let r = parse("src/a.rs", &preview()).unwrap();
+        // In a preview, a Markdown link joins the document's folder; inline
+        // code joins the root (plan §5.2 rule 4).
+        let r = parse("a.md", &preview()).unwrap();
+        assert_eq!(r.absolute.as_deref(), Some("/Users/me/repo/docs/a.md"));
+        assert_eq!(r.relative.as_deref(), Some("docs/a.md"));
         assert!(r.needs_lookup);
+        let code = ParseContext { source: Source::Code, ..preview() };
+        let r = parse("src/a.rs", &code).unwrap();
+        assert_eq!(r.absolute, None);
         assert_eq!(r.relative.as_deref(), Some("src/a.rs"));
+        assert!(r.needs_lookup);
+        // Tool rows are exact paths: no lookup.
+        let tool = ParseContext { source: Source::Tool, ..chat() };
+        assert!(!parse("src/a.rs", &tool).unwrap().needs_lookup);
         // A folder.
         let r = parse("src/", &chat()).unwrap();
         assert!(r.dir);
@@ -344,7 +391,7 @@ mod tests {
         let r = parse("/Users/me/repo/src/a.rs", &chat()).unwrap();
         assert_eq!(r.relative.as_deref(), Some("src/a.rs"));
         // `/private` prefix compares equal.
-        let ctx = ParseContext { root: Some("/tmp"), base_dir: Some("/tmp"), doc: Doc::Chat };
+        let ctx = ParseContext { root: Some("/tmp"), base_dir: Some("/tmp"), doc: Doc::Chat, source: Source::Href };
         let r = parse("/private/tmp/x.log", &ctx).unwrap();
         assert_eq!(r.relative.as_deref(), Some("x.log"));
         // Not links.
@@ -358,10 +405,10 @@ mod tests {
         assert_eq!(r.absolute.as_deref(), Some("/Users/me/notes.md"));
         assert_eq!(r.relative, None);
         // Linux-style home.
-        let ctx = ParseContext { root: Some("/home/me/repo"), base_dir: None, doc: Doc::Chat };
+        let ctx = ParseContext { root: Some("/home/me/repo"), base_dir: None, doc: Doc::Chat, source: Source::Href };
         assert_eq!(parse("~/n.md", &ctx).unwrap().absolute.as_deref(), Some("/home/me/n.md"));
         // No inferable home → not a link.
-        let ctx = ParseContext { root: Some("/opt/repo"), base_dir: None, doc: Doc::Chat };
+        let ctx = ParseContext { root: Some("/opt/repo"), base_dir: None, doc: Doc::Chat, source: Source::Href };
         assert_eq!(parse("~/n.md", &ctx), None);
         assert_eq!(parse("~other/n.md", &chat()), None);
     }
@@ -378,13 +425,34 @@ mod tests {
         assert_eq!(r.relative.as_deref(), Some("src/a.rs"));
         assert_eq!(r.line, Some(12));
         // Climbing out of root stays absolute.
-        let ctx = ParseContext { root: Some(ROOT), base_dir: Some(ROOT), doc: Doc::Chat };
+        let ctx = ParseContext { root: Some(ROOT), base_dir: Some(ROOT), doc: Doc::Chat, source: Source::Href };
         let r = parse("../elsewhere/b.rs", &ctx).unwrap();
         assert_eq!(r.absolute.as_deref(), Some("/Users/me/elsewhere/b.rs"));
         assert_eq!(r.relative, None);
         // No base at all → not a link.
-        let ctx = ParseContext { root: None, base_dir: None, doc: Doc::Chat };
+        let ctx = ParseContext { root: None, base_dir: None, doc: Doc::Chat, source: Source::Href };
         assert_eq!(parse("./a.rs", &ctx), None);
+    }
+
+    #[test]
+    fn the_root_itself_is_an_empty_relative() {
+        for target in ["./", "/Users/me/repo/", "/Users/me/repo"] {
+            let r = parse(target, &chat()).unwrap();
+            assert_eq!(r.relative.as_deref(), Some(""), "{target}");
+        }
+        assert!(parse("./", &chat()).unwrap().dir);
+    }
+
+    #[test]
+    fn schemes_rejected_before_positions() {
+        // `:12345` must not read as a line number on a scheme-like target.
+        for t in ["zeron-chat:12345", "tel:123", "localhost:3000", "vscode:123"] {
+            assert_eq!(parse(t, &chat()), None, "{t}");
+        }
+        // Real schemes have no `.`: `mod.rs:12` stays a file with a line.
+        let r = parse("mod.rs:12", &chat()).unwrap();
+        assert_eq!(r.written, "mod.rs");
+        assert_eq!(r.line, Some(12));
     }
 
     #[test]
@@ -407,6 +475,7 @@ mod tests {
         assert_eq!(parse("sandbox://host/x", &chat()), None);
         assert_eq!(parse("sandbox:relative/x", &chat()), None);
         assert_eq!(parse("sandbox:/a/…/b.rs", &chat()), None);
+        assert_eq!(parse("sandbox:/a/.../b.rs", &chat()), None);
         assert_eq!(parse("sandbox:/a\tb.rs", &chat()), None);
     }
 

@@ -17,7 +17,7 @@ pub mod position;
 /// `classify_scheme` (plan §7b). Implemented in T1a3.
 pub mod web;
 
-pub use parse::{parse, Doc, ParseContext};
+pub use parse::{parse, Doc, ParseContext, Source};
 
 /// What a link target is (plan §5.2).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,7 +47,8 @@ pub struct LinkRef {
     pub written: String,
     /// Known without lookup (`/…`, `~/…`, `file://`, `sandbox:`, `./`, `../`).
     pub absolute: Option<String>,
-    /// Relative to `root`: `absolute` inside root, or a relative path as written.
+    /// Relative to `root`: `absolute` inside root, or a relative path as
+    /// written. Empty string means the target is the root itself.
     pub relative: Option<String>,
     /// A bare relative path that may be rooted wrong — the resolver tries
     /// literal, stripped, agent dirs, then search (plan §5.3).
