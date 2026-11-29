@@ -14432,7 +14432,9 @@ public func FfiConverterTypeFadeEdge_lower(_ value: FadeEdge) -> RustBuffer {
 public enum LinkKind: Equatable, Hashable {
     
     /**
-     * A validated `https?://` / `mailto:` URL — open in the in-app browser.
+     * A validated web URL. Only `http(s)` opens in the in-app browser;
+     * `mailto:` goes to the system's mail composer (a target the OS can
+     * handle — never a dead link).
      */
     case web(url: String
     )
