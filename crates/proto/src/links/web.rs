@@ -119,6 +119,10 @@ pub fn validate(url: &str) -> bool {
         if host.is_empty() || host.contains('%') {
             return false;
         }
+        // A bracketed host must be real IPv6.
+        if authority.starts_with('[') && host.parse::<std::net::Ipv6Addr>().is_err() {
+            return false;
+        }
         if let Some(port) = port
             && (port.is_empty()
                 || !port.bytes().all(|b| b.is_ascii_digit())
@@ -142,11 +146,13 @@ pub fn loopback_port(url: &str) -> Option<u16> {
     let (host, port) = split_host_port(authority);
     let h = host.trim_end_matches('.').to_ascii_lowercase();
     let loopback = if h.contains(':') {
-        ipv6_groups(&h).is_some_and(ipv6_loopback_or_unspecified)
+        h.parse::<std::net::Ipv6Addr>().is_ok_and(|a| {
+            a.is_loopback()
+                || a.is_unspecified()
+                || a.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback() || v4.is_unspecified())
+        })
     } else {
-        h == "localhost"
-            || h.ends_with(".localhost")
-            || ipv4_loopback_or_unspecified(&h)
+        h == "localhost" || h.ends_with(".localhost") || ipv4_loopback_or_unspecified(&h)
     };
     if !loopback {
         return None;
@@ -170,74 +176,6 @@ fn ipv4_loopback_or_unspecified(h: &str) -> bool {
     h == "0"
         || h == "0.0.0.0"
         || (h.starts_with("127.") && h[4..].bytes().all(|b| b.is_ascii_digit() || b == b'.'))
-}
-
-/// Loopback (`::1`, `0::1`, `::ffff:127.x`) or unspecified (`::`) once parsed.
-fn ipv6_loopback_or_unspecified(g: [u16; 8]) -> bool {
-    if g == [0; 8] || (g[..7] == [0; 7] && g[7] == 1) {
-        return true;
-    }
-    // IPv4-mapped `::ffff:a.b.c.d`: the last two groups are the address.
-    if g[..5] == [0; 5] && g[5] == 0xffff {
-        let a = g[6] >> 8;
-        return a == 127 || (g[6] == 0 && g[7] == 0);
-    }
-    false
-}
-
-/// An IPv6 host as eight groups, `::` expanded, an embedded IPv4 tail in the
-/// last two. `None` when the text is not IPv6.
-fn ipv6_groups(s: &str) -> Option<[u16; 8]> {
-    fn parse_half(part: &str) -> Option<Vec<u16>> {
-        if part.is_empty() {
-            return Some(Vec::new());
-        }
-        let segs: Vec<&str> = part.split(':').collect();
-        let mut out = Vec::new();
-        for (i, seg) in segs.iter().enumerate() {
-            if seg.is_empty() || seg.len() > 4 && !seg.contains('.') {
-                return None;
-            }
-            if seg.contains('.') {
-                if i != segs.len() - 1 {
-                    return None;
-                }
-                let octets: Option<Vec<u8>> = seg.split('.').map(|o| o.parse().ok()).collect();
-                let octets = octets?;
-                if octets.len() != 4 {
-                    return None;
-                }
-                out.push((octets[0] as u16) << 8 | octets[1] as u16);
-                out.push((octets[2] as u16) << 8 | octets[3] as u16);
-            } else {
-                out.push(u16::from_str_radix(seg, 16).ok()?);
-            }
-        }
-        Some(out)
-    }
-    let mut g = [0u16; 8];
-    match s.split_once("::") {
-        Some((a, b)) => {
-            if b.contains("::") {
-                return None;
-            }
-            let head = parse_half(a)?;
-            let tail = parse_half(b)?;
-            if head.len() + tail.len() >= 8 {
-                return None; // `::` must compress at least one group
-            }
-            g[..head.len()].copy_from_slice(&head);
-            g[8 - tail.len()..].copy_from_slice(&tail);
-        }
-        None => {
-            let parts = parse_half(s)?;
-            if parts.len() != 8 {
-                return None;
-            }
-            g.copy_from_slice(&parts);
-        }
-    }
-    Some(g)
 }
 
 /// `(host, port)` of an authority, brackets of `[v6]` removed. Any userinfo
@@ -286,6 +224,8 @@ mod tests {
             "https://ex\u{200E}ample.com",
             "https://example.com/\u{202E}x",
             "https://ex%20ample.com/",
+            "http://[:::]:3/",
+            "http://[1:2:3:4:5:6:7:8:9]:3/",
             "1http://example.com",
             "example.com",
         ] {
