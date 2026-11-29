@@ -3,10 +3,10 @@
 //! No I/O, no filesystem: resolution lives in `apps/zgx/src/links.rs`.
 
 /// `cd` operands of exec tool commands, for agent-directory lookup
-/// (plan §5.5). Implemented in T1a3.
+/// (plan §5.5).
 pub mod cd;
 /// Chat-link targets (`zeron-chat:<id>`, `zeron://open/chat/<id>`):
-/// percent-decoded id + optional workspace (plan §4). Implemented in T1a3.
+/// percent-decoded id + optional workspace (plan §4).
 pub mod chat;
 /// Inline-code path candidate detection (plan §4): `code_path_candidate`,
 /// extension/extensionless/TLD lists, `bare_paths`. Implemented in T1a2.
@@ -14,7 +14,7 @@ pub mod detect;
 pub mod parse;
 pub mod position;
 /// Web link validation and classification: `validate`, `loopback_port`,
-/// `classify_scheme` (plan §7b). Implemented in T1a3.
+/// `classify` (plan §7b).
 pub mod web;
 
 pub use parse::{parse, Doc, ParseContext, Source};
@@ -31,6 +31,9 @@ pub enum LinkKind {
     /// `vscode://file/…`, `cursor://file/…`, `windsurf://file/…` — the file
     /// pipeline with an editor preference (plan §7b).
     EditorFile,
+    /// `zeron://settings/…`, `zeron://notification/…` — routed inside the app
+    /// (plan §7b). `zeron://open/chat/…` is `Chat`, not this.
+    ZeronRoute,
     /// A target that is not a usable link.
     Unknown,
 }
