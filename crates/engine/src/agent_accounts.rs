@@ -4926,13 +4926,6 @@ impl AntigravityLogin {
     }
 }
 
-/// Detect Antigravity's login under `home` without reading any secret: the
-/// method its server saves on every successful sign-in (`settings.json`
-/// `auth.type`), and for Google sign-ins the PRESENCE of the token it stores —
-/// a Keychain item (`gemini` / `antigravity-acp[-business]`, metadata only)
-/// or its file fallback. Key-based methods keep the key in the environment,
-/// so the saved method is all there is. A first run saves no method; its
-/// default is the personal Google sign-in.
 fn antigravity_refresh_token(blob: &serde_json::Value) -> Option<String> {
     blob.get("token")
         .and_then(|t| str_field(t, "refresh_token"))
@@ -5032,27 +5025,54 @@ fn antigravity_file_login(token: &serde_json::Value, email: Option<String>) -> O
     })
 }
 
+/// Detect Antigravity's login under `home` without reading any secret: the
+/// method its CLI saves on every successful sign-in (`settings.json`
+/// `auth.type`), and for Google sign-ins the PRESENCE of the token it stores —
+/// a Keychain item (`gemini` / `antigravity[-business]` for the unified CLI, or
+/// legacy `antigravity-acp[-business]`, metadata only) or its file fallback
+/// (`antigravity-oauth-token`, `acp_token.json`, `acp_business_token.json`).
+/// Key-based methods keep the key in the environment, so the saved method is
+/// all there is. A first run saves no method; its default is the personal
+/// Google sign-in.
 async fn detect_antigravity_login(home: &Path, keychain: bool) -> Option<AntigravityLogin> {
+    detect_antigravity_login_with(home, keychain, antigravity_keychain_item).await
+}
+
+async fn detect_antigravity_login_with<F, Fut>(
+    home: &Path,
+    keychain: bool,
+    mut has_keychain_item: F,
+) -> Option<AntigravityLogin>
+where
+    F: FnMut(&'static str) -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
     let method = zeron_harness::acp::antigravity_saved_auth_method(home)
         .unwrap_or_else(|| "oauth-personal".into());
-    let has_token = match method.as_str() {
-        "oauth-personal" => {
-            zeron_harness::acp::antigravity_oauth_token_file(home).is_file()
-                || zeron_harness::acp::antigravity_token_file(home).is_file()
-                || (keychain && antigravity_keychain_item("antigravity-acp").await)
-        }
-        "oauth-business" => {
-            home.join("antigravity-acp")
-                .join("acp_business_token.json")
-                .is_file()
-                || (keychain && antigravity_keychain_item("antigravity-acp-business").await)
-        }
-        _ => true,
+    let (files, accounts): (&[PathBuf], &[&'static str]) = match method.as_str() {
+        "oauth-personal" => (
+            &[
+                zeron_harness::acp::antigravity_oauth_token_file(home),
+                zeron_harness::acp::antigravity_token_file(home),
+            ],
+            &["antigravity", "antigravity-acp"],
+        ),
+        "oauth-business" => (
+            &[home.join("antigravity-acp").join("acp_business_token.json")],
+            &["antigravity-business", "antigravity-acp-business"],
+        ),
+        _ => return Some(AntigravityLogin { method }),
     };
-    if !has_token {
-        return None;
+    let mut has_token = files.iter().any(|path| path.is_file());
+    if !has_token && keychain {
+        for account in accounts {
+            if has_keychain_item(account).await {
+                has_token = true;
+                break;
+            }
+        }
     }
-    Some(AntigravityLogin { method })
+    has_token.then_some(AntigravityLogin { method })
 }
 
 #[cfg(target_os = "macos")]
@@ -7449,6 +7469,124 @@ mod login_tests {
         );
         std::fs::remove_file(acp.join("acp_token.json")).unwrap();
         assert_eq!(detect_antigravity_login(&home, false).await, None);
+        // Unified CLI file fallback (`antigravity-oauth-token`).
+        write(&acp.join("antigravity-oauth-token"), "{}");
+        let unified = detect_antigravity_login(&home, false).await.unwrap();
+        assert_eq!(unified.method, "oauth-personal");
+        std::fs::remove_file(acp.join("antigravity-oauth-token")).unwrap();
+        assert_eq!(detect_antigravity_login(&home, false).await, None);
+    }
+
+    #[tokio::test]
+    async fn antigravity_login_detects_unified_and_legacy_keychain_accounts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("gemini");
+        let acp = home.join("antigravity-acp");
+
+        // Personal: unified CLI Keychain account ("antigravity") matches first.
+        let mut queried = Vec::new();
+        let login = detect_antigravity_login_with(&home, true, |acct| {
+            queried.push(acct);
+            std::future::ready(acct == "antigravity")
+        })
+        .await
+        .unwrap();
+        assert_eq!(login.method, "oauth-personal");
+        assert_eq!(queried, vec!["antigravity"]);
+
+        // Personal: legacy Keychain account ("antigravity-acp") is still accepted.
+        queried.clear();
+        let login = detect_antigravity_login_with(&home, true, |acct| {
+            queried.push(acct);
+            std::future::ready(acct == "antigravity-acp")
+        })
+        .await
+        .unwrap();
+        assert_eq!(login.method, "oauth-personal");
+        assert_eq!(queried, vec!["antigravity", "antigravity-acp"]);
+
+        // Personal: neither Keychain account present -> None.
+        queried.clear();
+        let none = detect_antigravity_login_with(&home, true, |acct| {
+            queried.push(acct);
+            std::future::ready(false)
+        })
+        .await;
+        assert_eq!(none, None);
+        assert_eq!(queried, vec!["antigravity", "antigravity-acp"]);
+
+        // Keychain disabled -> never queries Keychain even if an item exists.
+        queried.clear();
+        let none = detect_antigravity_login_with(&home, false, |acct| {
+            queried.push(acct);
+            std::future::ready(true)
+        })
+        .await;
+        assert_eq!(none, None);
+        assert!(queried.is_empty());
+
+        // File fallback short-circuits before Keychain.
+        write(&acp.join("antigravity-oauth-token"), "{}");
+        queried.clear();
+        let login = detect_antigravity_login_with(&home, true, |acct| {
+            queried.push(acct);
+            std::future::ready(false)
+        })
+        .await
+        .unwrap();
+        assert_eq!(login.method, "oauth-personal");
+        assert!(queried.is_empty());
+
+        // Business: personal file and personal Keychain do not satisfy oauth-business.
+        write(
+            &acp.join("settings.json"),
+            r#"{"auth": {"type": "oauth-business"}}"#,
+        );
+        queried.clear();
+        let none = detect_antigravity_login_with(&home, true, |acct| {
+            queried.push(acct);
+            std::future::ready(acct == "antigravity" || acct == "antigravity-acp")
+        })
+        .await;
+        assert_eq!(none, None);
+        assert_eq!(queried, vec!["antigravity-business", "antigravity-acp-business"]);
+
+        // Business: unified Keychain account ("antigravity-business") matches first.
+        queried.clear();
+        let business = detect_antigravity_login_with(&home, true, |acct| {
+            queried.push(acct);
+            std::future::ready(acct == "antigravity-business")
+        })
+        .await
+        .unwrap();
+        assert_eq!(business.method, "oauth-business");
+        assert_eq!(queried, vec!["antigravity-business"]);
+
+        // Business: legacy Keychain account ("antigravity-acp-business") still matches.
+        queried.clear();
+        let business = detect_antigravity_login_with(&home, true, |acct| {
+            queried.push(acct);
+            std::future::ready(acct == "antigravity-acp-business")
+        })
+        .await
+        .unwrap();
+        assert_eq!(business.method, "oauth-business");
+        assert_eq!(queried, vec!["antigravity-business", "antigravity-acp-business"]);
+
+        // Key-based method never queries Keychain.
+        write(
+            &acp.join("settings.json"),
+            r#"{"auth": {"type": "gemini-api-key"}}"#,
+        );
+        queried.clear();
+        let key = detect_antigravity_login_with(&home, true, |acct| {
+            queried.push(acct);
+            std::future::ready(false)
+        })
+        .await
+        .unwrap();
+        assert_eq!(key.method, "gemini-api-key");
+        assert!(queried.is_empty());
     }
 
     #[tokio::test]
