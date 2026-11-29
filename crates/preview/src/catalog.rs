@@ -232,6 +232,13 @@ impl Catalog {
         self.publish(&state);
         Ok(())
     }
+    /// Signaling has `device` in the room (it announced itself, even with an
+    /// empty catalog) — as opposed to a device that is offline or was never
+    /// seen. The coordinator forwards every peer's catalog on join and a
+    /// `gone` when it leaves, so presence here is the viewer's online signal.
+    pub fn remote_known(&self, device: &str) -> bool {
+        self.0.state.lock().unwrap().remote.contains_key(device)
+    }
     pub fn remove_remote(&self, device: &str) {
         let mut state = self.0.state.lock().unwrap();
         state.remote.remove(device);

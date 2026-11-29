@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
@@ -73,6 +73,18 @@ pub(crate) struct ClientInner {
     pub(crate) remote_terminals: zeron_term_link::remote::RemoteTerminals,
     pub(crate) terminals_wake: Arc<tokio::sync::Notify>,
     backgrounded_at: Mutex<Option<std::time::Instant>>,
+    /// 127.0.0.1 port of this device's preview HTTP CONNECT proxy; 0 until
+    /// the listener is bound. T4a2 owns the listener and sets this once it
+    /// binds (and back to 0 if it stops); [`crate::preview`] reads it.
+    pub(crate) preview_proxy_port: AtomicU16,
+}
+
+impl ClientInner {
+    /// T4a2's proxy listener announces where it bound (0 = stopped).
+    #[allow(dead_code)] // unused until T4a2 installs the proxy listener
+    pub(crate) fn set_preview_proxy_port(&self, port: u16) {
+        self.preview_proxy_port.store(port, Ordering::Release);
+    }
 }
 
 impl Drop for ClientInner {
@@ -711,6 +723,7 @@ impl Client {
             remote_terminals: Default::default(),
             terminals_wake: Arc::new(tokio::sync::Notify::new()),
             backgrounded_at: Mutex::new(None),
+            preview_proxy_port: AtomicU16::new(0),
             credentials: credentials.clone(),
             config,
         });

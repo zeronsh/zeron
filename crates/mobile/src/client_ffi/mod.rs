@@ -483,6 +483,22 @@ impl CoreClient {
         self.client.warm_direct(&chat_id);
     }
 
+    /// Rewrite a reply's `localhost:<port>` link (plan §16.7) to the preview
+    /// service of the device hosting `chat_id`: the target the in-app preview
+    /// webview loads, proxied by this phone's CONNECT listener. The error
+    /// says why it cannot open (no such service / device offline / no direct
+    /// path or proxy).
+    pub fn preview_target(
+        &self,
+        chat_id: String,
+        url: String,
+    ) -> Result<PreviewTarget, PreviewError> {
+        self.client
+            .preview_target(&chat_id, &url)
+            .map(Into::into)
+            .map_err(Into::into)
+    }
+
     pub fn on_foreground(&self) {
         self.client.on_foreground();
     }

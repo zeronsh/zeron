@@ -633,6 +633,11 @@ void uniffi_zeron_mobile_fn_method_coreclient_place_session(uint64_t ptr, RustBu
 void uniffi_zeron_mobile_fn_method_coreclient_preload_sessions(uint64_t ptr, RustCallStatus *_Nonnull out_status
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_ZERON_MOBILE_FN_METHOD_CORECLIENT_PREVIEW_TARGET
+#define UNIFFI_FFIDEF_UNIFFI_ZERON_MOBILE_FN_METHOD_CORECLIENT_PREVIEW_TARGET
+RustBuffer uniffi_zeron_mobile_fn_method_coreclient_preview_target(uint64_t ptr, RustBuffer chat_id, RustBuffer url, RustCallStatus *_Nonnull out_status
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_ZERON_MOBILE_FN_METHOD_CORECLIENT_PROJECT
 #define UNIFFI_FFIDEF_UNIFFI_ZERON_MOBILE_FN_METHOD_CORECLIENT_PROJECT
 RustBuffer uniffi_zeron_mobile_fn_method_coreclient_project(uint64_t ptr, RustBuffer space_id, RustCallStatus *_Nonnull out_status
@@ -2439,6 +2444,12 @@ uint16_t uniffi_zeron_mobile_checksum_method_coreclient_place_session(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_ZERON_MOBILE_CHECKSUM_METHOD_CORECLIENT_PRELOAD_SESSIONS
 #define UNIFFI_FFIDEF_UNIFFI_ZERON_MOBILE_CHECKSUM_METHOD_CORECLIENT_PRELOAD_SESSIONS
 uint16_t uniffi_zeron_mobile_checksum_method_coreclient_preload_sessions(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_ZERON_MOBILE_CHECKSUM_METHOD_CORECLIENT_PREVIEW_TARGET
+#define UNIFFI_FFIDEF_UNIFFI_ZERON_MOBILE_CHECKSUM_METHOD_CORECLIENT_PREVIEW_TARGET
+uint16_t uniffi_zeron_mobile_checksum_method_coreclient_preview_target(void
     
 );
 #endif

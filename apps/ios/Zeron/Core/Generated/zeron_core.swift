@@ -1086,6 +1086,15 @@ public protocol CoreClientProtocol: AnyObject, Sendable {
     
     func preloadSessions() 
     
+    /**
+     * Rewrite a reply's `localhost:<port>` link (plan §16.7) to the preview
+     * service of the device hosting `chat_id`: the target the in-app preview
+     * webview loads, proxied by this phone's CONNECT listener. The error
+     * says why it cannot open (no such service / device offline / no direct
+     * path or proxy).
+     */
+    func previewTarget(chatId: String, url: String) throws  -> PreviewTarget
+    
     func project(spaceId: String)  -> ProjectView?
     
     func projectlessSessions()  -> [SessionRow]
@@ -1655,6 +1664,24 @@ open func preloadSessions()  {try! rustCall() {
             self.uniffiCloneHandle(),uniffiCallStatus
     )
 }
+}
+    
+    /**
+     * Rewrite a reply's `localhost:<port>` link (plan §16.7) to the preview
+     * service of the device hosting `chat_id`: the target the in-app preview
+     * webview loads, proxied by this phone's CONNECT listener. The error
+     * says why it cannot open (no such service / device offline / no direct
+     * path or proxy).
+     */
+open func previewTarget(chatId: String, url: String)throws  -> PreviewTarget  {
+    return try  FfiConverterTypePreviewTarget_lift(try rustCallWithError(FfiConverterTypePreviewError_lift) {
+        uniffiCallStatus in
+    uniffi_zeron_mobile_fn_method_coreclient_preview_target(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(chatId),
+        FfiConverterString.lower(url),uniffiCallStatus
+    )
+})
 }
     
 open func project(spaceId: String) -> ProjectView?  {
@@ -9542,6 +9569,87 @@ public func FfiConverterTypePendingSend_lower(_ value: PendingSend) -> RustBuffe
 }
 
 
+/**
+ * Where the in-app webview loads a rewritten loopback URL.
+ */
+public struct PreviewTarget: Equatable, Hashable {
+    /**
+     * 127.0.0.1 port of this phone's HTTP CONNECT proxy.
+     */
+    public var proxyPort: UInt16
+    /**
+     * `http://<hostname>:<proxy_port>` plus the original path and query.
+     */
+    public var url: String
+    /**
+     * The service's preview hostname (`<device>.<project>.localhost`); the
+     * webview scopes its proxy configuration to it.
+     */
+    public var hostname: String
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * 127.0.0.1 port of this phone's HTTP CONNECT proxy.
+         */proxyPort: UInt16, 
+        /**
+         * `http://<hostname>:<proxy_port>` plus the original path and query.
+         */url: String, 
+        /**
+         * The service's preview hostname (`<device>.<project>.localhost`); the
+         * webview scopes its proxy configuration to it.
+         */hostname: String) {
+        self.proxyPort = proxyPort
+        self.url = url
+        self.hostname = hostname
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension PreviewTarget: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypePreviewTarget: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> PreviewTarget {
+        return
+            try PreviewTarget(
+                proxyPort: FfiConverterUInt16.read(from: &buf), 
+                url: FfiConverterString.read(from: &buf), 
+                hostname: FfiConverterString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: PreviewTarget, into buf: inout [UInt8]) {
+        FfiConverterUInt16.write(value.proxyPort, into: &buf)
+        FfiConverterString.write(value.url, into: &buf)
+        FfiConverterString.write(value.hostname, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypePreviewTarget_lift(_ buf: RustBuffer) throws -> PreviewTarget {
+    return try FfiConverterTypePreviewTarget.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypePreviewTarget_lower(_ value: PreviewTarget) -> RustBuffer {
+    return FfiConverterTypePreviewTarget.lower(value)
+}
+
+
 public struct ProjectRef: Equatable, Hashable {
     public var id: String
     public var name: String
@@ -14888,6 +14996,101 @@ public func FfiConverterTypePointerPhase_lower(_ value: PointerPhase) -> RustBuf
 
 
 
+/**
+ * Why a loopback URL cannot be rewritten for in-app viewing.
+ */
+public 
+enum PreviewError: Swift.Error, Equatable, Hashable, Foundation.LocalizedError {
+
+    
+    
+    /**
+     * No service of the chat's device listens on the URL's port.
+     */
+    case NoService
+    /**
+     * The device hosting the chat is not in the preview signaling room.
+     */
+    case DeviceOffline
+    /**
+     * Direct connections or the phone's preview proxy are unavailable.
+     */
+    case DirectUnavailable
+
+    
+
+    
+
+    
+    public var errorDescription: String? {
+        String(reflecting: self)
+    }
+    
+}
+
+#if compiler(>=6)
+extension PreviewError: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypePreviewError: FfiConverterRustBuffer {
+    typealias SwiftType = PreviewError
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> PreviewError {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+
+        
+
+        
+        case 1: return .NoService
+        case 2: return .DeviceOffline
+        case 3: return .DirectUnavailable
+
+         default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: PreviewError, into buf: inout [UInt8]) {
+        switch value {
+
+        
+
+        
+        
+        case .NoService:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .DeviceOffline:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .DirectUnavailable:
+            writeInt(&buf, Int32(3))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypePreviewError_lift(_ buf: RustBuffer) throws -> PreviewError {
+    return try FfiConverterTypePreviewError.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypePreviewError_lower(_ value: PreviewError) -> RustBuffer {
+    return FfiConverterTypePreviewError.lower(value)
+}
+
+
 
 public enum PullRequestState: Equatable, Hashable {
     
@@ -20025,6 +20228,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_zeron_mobile_checksum_method_coreclient_preload_sessions() != 56541) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_zeron_mobile_checksum_method_coreclient_preview_target() != 22573) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_zeron_mobile_checksum_method_coreclient_project() != 50153) {
