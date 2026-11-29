@@ -63,8 +63,9 @@ const FRAMEWORK_NAMES: &[&str] = &["node.js", "next.js", "nuxt.js", "vue.js"];
 
 /// Dotfiles that are files even though their "extension" is the whole name.
 const DOTFILES: &[&str] = &[
-    ".env", ".gitignore", ".editorconfig", ".gitattributes", ".gitmodules", ".npmrc", ".nvmrc",
-    ".eslintrc", ".prettierrc", ".dockerignore", ".envrc",
+    ".env", ".env.local", ".env.example", ".gitignore", ".editorconfig", ".gitattributes",
+    ".gitmodules", ".npmrc", ".nvmrc", ".eslintrc", ".prettierrc", ".dockerignore", ".envrc",
+    ".zshrc", ".zshenv", ".zprofile", ".bashrc", ".bash_profile", ".profile", ".vimrc",
 ];
 
 /// Whether inline code reads as a file path (plan §4). Returns the text
@@ -76,8 +77,8 @@ const DOTFILES: &[&str] = &[
 ///
 /// - a clear prefix: `/`, `./`, `../`, `~/`, `file://` (folder links like
 ///   `./patches/` included);
-/// - a folder (`a/b.ext`) whose last segment has a file extension, or is
-///   `EXTENSIONLESS`, or carries a line position;
+/// - a folder (`a/b.ext`) whose last segment has a file extension or is
+///   `EXTENSIONLESS` (a position alone is not enough: `I/W217:220`);
 /// - a bare name with an extension in `CODE_PATH_EXT`, or a position
 ///   (`Cargo.toml:12`), or a known dotfile (`.env`), or `EXTENSIONLESS`.
 ///
@@ -167,23 +168,27 @@ pub fn code_path_candidate(text: &str) -> Option<&str> {
     }
 
     if path.contains('/') {
-        // `a/b.ext`: a file extension, an extensionless name, or a line
-        // position makes it a path (plan §4).
-        if file_ext(basename).is_some() || EXTENSIONLESS.contains(&basename) || has_position {
+        // `a/b.ext`: a file extension or an extensionless name. A `:line`
+        // suffix alone does not make `I/W217:220` a file reference (t3code)
+        // — but a *bare* name with a position (`timeout:30`) is a path (§4).
+        if file_ext(basename).is_some() || EXTENSIONLESS.contains(&basename) {
             return Some(trimmed);
         }
         return None;
     }
 
-    // A bare name: framework blocklist first (`Node.js` is not a file).
+    // A bare name: framework blocklist first — only a capitalized `X.js`
+    // (`Node.js`) is a framework; lowercase `node.js` is a file.
     let lower = basename.to_lowercase();
-    if FRAMEWORK_NAMES.contains(&lower.as_str()) {
+    if basename.chars().next().is_some_and(char::is_uppercase)
+        && FRAMEWORK_NAMES.contains(&lower.as_str())
+    {
         return None;
     }
-    if let Some(ext) = file_ext(basename) {
-        if CODE_PATH_EXT.contains(&ext.to_lowercase().as_str()) {
-            return Some(trimmed);
-        }
+    if let Some(ext) = file_ext(basename)
+        && CODE_PATH_EXT.contains(&ext.to_lowercase().as_str())
+    {
+        return Some(trimmed);
     }
     if DOTFILES.contains(&basename) || EXTENSIONLESS.contains(&basename) || has_position {
         return Some(trimmed);
@@ -205,6 +210,11 @@ fn trim_ascii(s: &str) -> &str {
 /// `name` ends with `.[A-Za-z0-9_-]+`; the extension, lowercase or not.
 fn file_ext(name: &str) -> Option<&str> {
     let dot = name.rfind('.')?;
+    // A leading dot is the name itself: `.rs` or `.env` has no extension
+    // (dotfiles are the DOTFILES list's business).
+    if dot == 0 {
+        return None;
+    }
     let ext = &name[dot + 1..];
     if ext.is_empty() || !ext.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')) {
         return None;
@@ -223,9 +233,8 @@ fn version_shaped(basename: &str) -> bool {
 
 /// `^\d+(\.\d+)+$` — `192.168.1.1` is a host.
 fn numeric_dotted(segment: &str) -> bool {
-    let mut parts = segment.split('.');
     let mut n = 0;
-    while let Some(p) = parts.next() {
+    for p in segment.split('.') {
         if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
             return false;
         }
@@ -322,9 +331,7 @@ fn spaced_body(body: &str) -> bool {
 /// alnum/`+`/`-`) — same shape rule as `parse`.
 fn scheme_name(path: &str) -> Option<&str> {
     let mut chars = path.char_indices();
-    let Some((_, first)) = chars.next() else {
-        return None;
-    };
+    let (_, first) = chars.next()?;
     if !first.is_ascii_alphabetic() {
         return None;
     }
@@ -393,6 +400,12 @@ mod tests {
             "./a.rs",
             "../b/c.rs",
             "./patches/",
+            // Lowercase `node.js` is a file; only capitalized `X.js` is a
+            // framework.
+            "node.js",
+            ".env.local",
+            ".zshrc",
+            "timeout:30",
             "file:///Users/me/x/a.rs:3",
             "sandbox:/Users/me/x/a.rs#L3",
             // Positions of every shape.
@@ -413,6 +426,18 @@ mod tests {
             "Node.js",
             "Next.js",
             "Vue.js",
+            // An extension alone is not a name (the dot is the name).
+            ".rs",
+            ".ts",
+            ".tsx",
+            ".json",
+            ".md",
+            ".lock",
+            ".cc",
+            "./",
+            // Folder + position still needs a file-shaped final segment.
+            "I/W217:220",
+            "origin/main:12",
             // Hostnames and hosts with ports.
             "example.com/a",
             "example.com",
@@ -461,6 +486,9 @@ mod tests {
             code_path_candidate("/Users/me/x\u{00A0}b.md"),
             Some("/Users/me/x\u{00A0}b.md")
         );
+        // But a trailing NBSP breaks the extension shape of a bare/relative
+        // name — stays plain code (as t3code).
+        assert_eq!(code_path_candidate("src/a.rs\u{a0}"), None);
     }
 
     #[test]
