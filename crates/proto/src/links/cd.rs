@@ -76,9 +76,13 @@ fn walk(script: &str, current: Option<String>, seq: &mut Vec<String>) -> Option<
         if matches!(first, b';' | b'&' | b'|' | b'(' | b')' | b'\n') {
             // `&&` is a logical and; a single trailing `&` runs the command
             // in a background subshell — like `( … )`, it never moves the
-            // outer cwd (its directories still count).
-            let background = first == b'&' && toks.peek().is_none_or(|t| t != "&");
-            if first == b'&' && !background {
+            // outer cwd (its directories still count). An `&` of a redirect
+            // (`2>&1`, `>&2`, `&>/dev/null`) is neither.
+            let redirect = (word_open
+                && words.last().is_some_and(|w| w.ends_with('>') || w.ends_with('<')))
+                || toks.peek().is_some_and(|t| t.starts_with('>') || t.starts_with('<'));
+            let background = first == b'&' && !redirect && toks.peek().is_none_or(|t| t != "&");
+            if first == b'&' && !background && !redirect {
                 toks.next(); // the second `&`
             }
             if background {
@@ -387,5 +391,9 @@ mod tests {
         assert_eq!(agent_dirs(&cmds, "/r"), ["/r/b", "/a"]);
         let cmds = vec!["cd /a &".to_string(), "cd b".to_string()];
         assert_eq!(agent_dirs(&cmds, "/r"), ["/r/b", "/a"]);
+        // `&` in a redirect is not background.
+        for script in ["cd /a 2>&1 && cd b", "cd /a >/dev/null 2>&1; cd b", "cd /a &>/dev/null && cd b"] {
+            assert_eq!(agent_dirs(&[script.to_string()], "/r"), ["/a/b", "/a"], "{script}");
+        }
     }
 }
