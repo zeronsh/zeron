@@ -63,11 +63,41 @@ pub fn gpu_thread_costs() -> (u64, u64) {
 }
 
 /// This thread's CPU time, in nanoseconds.
-fn thread_cpu_ns() -> u64 {
+#[cfg(unix)]
+fn thread_cpu_ns() -> Option<u64> {
     let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
     // SAFETY: a valid timespec to write into.
-    unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut t) };
-    t.tv_sec as u64 * 1_000_000_000 + t.tv_nsec as u64
+    let result = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut t) };
+    (result == 0).then(|| t.tv_sec as u64 * 1_000_000_000 + t.tv_nsec as u64)
+}
+
+#[cfg(windows)]
+fn thread_cpu_ns() -> Option<u64> {
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentThread() -> *mut c_void;
+        fn GetThreadTimes(
+            thread: *mut c_void,
+            creation: *mut FileTime,
+            exit: *mut FileTime,
+            kernel: *mut FileTime,
+            user: *mut FileTime,
+        ) -> i32;
+    }
+
+    let [mut creation, mut exit, mut kernel, mut user]: [FileTime; 4] = Default::default();
+    let result = unsafe { GetThreadTimes(GetCurrentThread(), &mut creation, &mut exit, &mut kernel, &mut user) };
+    let ticks = |t: FileTime| (u64::from(t.high) << 32) | u64::from(t.low);
+    (result != 0).then(|| (ticks(kernel) + ticks(user)) * 100)
 }
 
 #[cfg(test)]
@@ -1137,7 +1167,9 @@ fn gpu_thread(jobs: mpsc::Receiver<Job>) {
         if frame {
             use std::sync::atomic::Ordering::Relaxed;
             GPU_NS.fetch_add(start.elapsed().as_nanos() as u64, Relaxed);
-            GPU_CPU_NS.fetch_add(thread_cpu_ns().saturating_sub(cpu), Relaxed);
+            if let (Some(start), Some(end)) = (cpu, thread_cpu_ns()) {
+                GPU_CPU_NS.fetch_add(end.saturating_sub(start), Relaxed);
+            }
             GPU_FRAMES.fetch_add(1, Relaxed);
         }
     }

@@ -21,6 +21,7 @@ A plugin is a folder: `zeron-plugin.json` (its manifest), `init.luau` (its code)
 - `id`: 2 to 40 lowercase letters, digits and dashes. `templates`, `zeron` and `app` are taken.
 - `icon`: an SVG in your plugin's folder (`"icon.svg"`, 32 KB at most). Zeron draws it tinted in the text's colour on a neutral tile where your plugin is listed (Settings → Plugins, and your plugin's settings page), so draw it in one colour (`currentColor`) on a square viewBox. Without one, your plugin gets its initial on a coloured tile. GitHub's is the GitHub mark.
 - `permissions`: only what you use. The person allows them once, in Zeron. Asking for more later asks them again.
+- `optional_permissions`: permissions used on hosts that support them. A host that recognizes one includes it in the plugin's consent. Older hosts can ignore the field.
 - `ui.change`: the selectors you replace, each written exactly as in `zeron.place { at = … }`. Needs `"ui.change"`.
 - `ui.replace`: whole screens you replace (`"@app/screens/…"`; never `@app/screens/plugins` or `@app/screens/shell/settings`). Needs `"ui.replace"`. A screen replacement runs as Zeron's own code; prefer `ui.change`.
 - `tools`: tools agents can call, each `{ "name", "description", "input" }`. `name` is `^[a-z][a-z0-9_]{0,40}$` without `__`, and `input` is a JSON Schema. Needs `"tools"`.
@@ -47,6 +48,7 @@ Your own plugins are signed as yours, and re-signed and reloaded each time you s
 | `pages.add` | add pages of its own to the sidebar |
 | `navigate` | open chats and pages (`zeron.open`) |
 | `compose` | put text in the message box (`zeron.compose`), or a review comment on it (`zeron.compose_comment`); you still send it |
+| `composer.predict` | ask Zeron for a draft suggestion using the selected chat model and relevant context; may use paid tokens or subscription limits |
 | `github`, `github.write` | read (and write) GitHub through Zeron's engine (older calls; prefer `commands` with `gh`) |
 | `network` | the internet: `ui.fetch`, and remote images (`ui.image { src = "https://…" }`) |
 | `clipboard`, `files`, `web`, `windows` | zgx's clipboard, file dialogs, web views, windows |
@@ -55,6 +57,14 @@ Your own plugins are signed as yours, and re-signed and reloaded each time you s
 | `native` | run a program of its own (the manifest's `mcp`) |
 | `commands` | run the programs its manifest's `commands` names, as you, on this Mac (`zeron.run`) |
 | `service` | run its service (the manifest's `service`) on this device, with no window open, for its windows and agents here and on your other devices |
+
+## Composer predictions
+
+`composer.predict` requires explicit approval. This build gives the prediction slot to the `composer-predictions` plugin in Zeron's own v3 composer. The plugin lists the permission in `optional_permissions` so the same package can run in stock Zeron. `zeron.predictions.supported()` detects the native SDK independently of consent. When the native SDK is present, enable predictions on the plugin's Settings page after approval. Stock hosts use local suggestions in Auto mode.
+
+The host checks the current composer and asks the selected model through an isolated adapter. Auto follows the active chat selection. An explicit override affects predictions only. Enter an exact model ID if you select a different provider. This preview supports Local Mock with `mock-1` and `mock-fable-5`. Live providers and remote chats produce no native suggestion. Extra requests through a live provider may use paid tokens or subscription limits.
+
+`zeron.predictions.observe(on_eligible)` calls the plugin with an opaque ticket when the composer can request a suggestion. `zeron.predictions.request(ticket, max_chars, show_hint)` uses the ticket once. The host holds the result, displays it in the original composer while that view is eligible, and clears it when the view changes. The SDK receives no text, context, or provider credentials. Tab inserts the suggestion into the draft. Escape dismisses it. Sending the draft requires a separate action.
 
 ## Placing by selector
 
@@ -450,7 +460,7 @@ A plugin travels as its folder, signed. The person installs it with Settings →
 - **`update_plugin { id }`** installs the newest version from wherever the plugin came from. **`update_plugin { check = true }`** only reports what's new: each update's version and the permissions it adds or removes.
 
 Zeron checks the signature over every file before anything is written, so an unsigned or changed plugin is refused.
-- **Signed by the person's own key:** it turns on at once.
+- **Signed by the person's own key:** Zeron grants sandbox-only permissions at once. Permissions that reach outside the plugin sandbox, including `composer.predict`, wait for approval.
 - **Signed by anyone else:** it waits until the person allows it in Zeron. The reply says `waiting`; you can't allow it for them.
 - **An update:** it must be signed by the same key as the installed version. One that asks for a new permission still installs, but waits for the person to allow just that.
 - **Removing a plugin** (Settings) takes away its folder, what it stored, its pages and its placements.

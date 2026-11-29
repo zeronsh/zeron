@@ -552,10 +552,22 @@ impl Rpc {
         on_item: impl FnMut(Value) + 'static,
         wait: impl Fn(Again) + 'static,
     ) -> SetUpWatch {
+        self.watch_set_up_ending(method, params, on_item, wait, |_| {})
+    }
+
+    pub fn watch_set_up_ending(
+        &self,
+        method: &str,
+        params: Value,
+        on_item: impl FnMut(Value) + 'static,
+        wait: impl Fn(Again) + 'static,
+        on_end: impl Fn(String) + 'static,
+    ) -> SetUpWatch {
         let slot: Rc<RefCell<Option<Watch>>> = Rc::default();
         let on_item: Rc<RefCell<dyn FnMut(Value)>> = Rc::new(RefCell::new(on_item));
         let wait: Rc<dyn Fn(Again)> = Rc::new(wait);
-        let watch = set_up_watch(self.clone(), method.to_string(), params, on_item, wait, Rc::downgrade(&slot));
+        let on_end: Rc<dyn Fn(String)> = Rc::new(on_end);
+        let watch = set_up_watch(self.clone(), method.to_string(), params, on_item, wait, on_end, Rc::downgrade(&slot));
         *slot.borrow_mut() = Some(watch);
         SetUpWatch(slot)
     }
@@ -567,6 +579,7 @@ fn set_up_watch(
     params: Value,
     on_item: Rc<RefCell<dyn FnMut(Value)>>,
     wait: Rc<dyn Fn(Again)>,
+    on_end: Rc<dyn Fn(String)>,
     slot: std::rc::Weak<RefCell<Option<Watch>>>,
 ) -> Watch {
     let heard = on_item.clone();
@@ -577,6 +590,7 @@ fn set_up_watch(
         move |item| (heard.borrow_mut())(item),
         move |why| {
             if !why.contains("setup_incomplete") {
+                on_end(why);
                 return;
             }
             let w = wait.clone();
@@ -586,7 +600,7 @@ fn set_up_watch(
                 if again_rpc.is_closed() {
                     return;
                 }
-                let watch = set_up_watch(again_rpc, again_method, again_params, on_item, w, Rc::downgrade(&held));
+                let watch = set_up_watch(again_rpc, again_method, again_params, on_item, w, on_end, Rc::downgrade(&held));
                 *held.borrow_mut() = Some(watch);
             }));
         },

@@ -199,6 +199,7 @@ struct Open {
     /// and the window's size (either may be missing), for the ring's card.
     context_usage: (Option<f64>, Option<f64>),
     queue: Vec<Json>,
+    queue_heard: bool,
     /// Sent, not yet in the transcript: shown under it meanwhile.
     pending: Vec<Pending>,
     /// The session as last published, to republish the transcript when its
@@ -220,7 +221,21 @@ struct Open {
     built_model: Option<Option<String>>,
 }
 
-pub fn install(_cx: &mut WindowContext, host: &ScriptHost) {
+pub fn install(cx: &mut WindowContext, host: &ScriptHost) {
+    let composing = host.shared("chat.predictions.composing", Value::Bool(false));
+    let root = cx.ui.root();
+    cx.ui.on_document_event(root, move |event| {
+        use zgx::input::InputEvent;
+        match event {
+            InputEvent::ImePreedit { text, .. } => {
+                composing.set(Value::Bool(!text.is_empty()));
+            }
+            InputEvent::ImeCommit(_) => {
+                composing.set(Value::Bool(false));
+            }
+            _ => {}
+        }
+    });
     let chats = CHATS.with(Rc::clone);
     chats.catalog.borrow_mut().push(host.shared("chat.catalog", chats.catalog_value()));
     chats.asks_shared.borrow_mut().push(host.shared("chat.asks", chats.asks_value()));
@@ -245,8 +260,13 @@ pub fn install(_cx: &mut WindowContext, host: &ScriptHost) {
     let weak = Rc::downgrade(&view);
     engine::get().on_connect(move |rpc| {
         if let Some(view) = weak.upgrade() {
+            view.generation.set(view.generation.get() + 1);
+            if let Some(open) = view.open.borrow_mut().as_mut() {
+                open.queue_heard = false;
+            }
             *view.rpc.borrow_mut() = Some(rpc.clone());
             view.subscribe();
+            view.publish_session();
         }
     });
 
@@ -1071,6 +1091,7 @@ impl View {
             {
                 if let Some(open) = view.open.borrow_mut().as_mut() {
                     open.queue = item["items"].as_array().cloned().unwrap_or_default();
+                    open.queue_heard = true;
                 }
                 view.publish_session();
             }
@@ -1084,9 +1105,11 @@ impl View {
     fn resubscribe(self: &Rc<Self>) {
         if let Some(open) = self.open.borrow_mut().as_mut() {
             open.watches.clear();
+            open.queue_heard = false;
         }
         self.generation.set(self.generation.get() + 1);
         self.subscribe();
+        self.publish_session();
     }
 
     fn heard_frame(self: &Rc<Self>, frame: &Json) {
@@ -1243,7 +1266,7 @@ impl View {
             let offline = self.rpc.borrow().as_ref().is_none_or(Rpc::is_closed);
             match open.as_ref() {
                 None => Value::Nil,
-                Some(open) => session_value(&chats, open, offline),
+                Some(open) => session_value(&chats, open, offline, self.generation.get()),
             }
         };
         self.session.set(value);
@@ -1917,6 +1940,47 @@ fn merged_config(config: &Json, args: &Value) -> Json {
         c["modelOptions"][key] = json!(if fast.truthy() { on } else { off });
     }
     c
+}
+
+fn owns_prediction_chat(chats: &Chats, chat: &Json, session: &Json) -> bool {
+    chat["deviceId"].as_str().is_some_and(|device| {
+        chats.here.borrow().as_deref() == Some(device)
+            && session["deviceId"].as_str() == Some(device)
+    })
+}
+
+fn settled_prediction_turn(session: &Json) -> Option<&str> {
+    if session["status"].as_str() != Some("idle")
+        || session["lastTurnOutcome"]["status"].as_str() != Some("completed")
+    {
+        return None;
+    }
+    session["lastCompletedTurn"].as_str()
+}
+
+pub(crate) fn prediction_selection(session_id: &str, completion: &str, picked: &Value) -> Option<Json> {
+    CHATS.with(|chats| {
+        if chats.rpc.borrow().as_ref().is_none_or(Rpc::is_closed) {
+            return None;
+        }
+        let chat = chats.chat(session_id)?;
+        {
+            let sessions = chats.sessions.borrow();
+            let session = sessions.get(session_id)?;
+            if !owns_prediction_chat(chats, &chat, session)
+                || settled_prediction_turn(session) != Some(completion)
+            {
+                return None;
+            }
+        }
+        let config = merged_config(&chat["config"], picked);
+        Some(json!({
+            "harness": config["harness"].as_str()?,
+            "model": config["model"].as_str(),
+            "reasoning": config["reasoning"],
+            "modelOptions": config["modelOptions"].as_object().cloned().unwrap_or_default(),
+        }))
+    })
 }
 
 /// The prompt with its attachments named after it, as the shipping app
@@ -3268,7 +3332,7 @@ fn ask_value(part: &Json, answered: usize) -> Option<Value> {
     ]))
 }
 
-fn session_value(chats: &Chats, open: &Open, offline: bool) -> Value {
+fn session_value(chats: &Chats, open: &Open, offline: bool, generation: u64) -> Value {
     let chat = chats.chat(&open.id);
     // Ready once its transcript has come and the chat itself (its config)
     // is known: the composer takes its model from it.
@@ -3300,6 +3364,7 @@ fn session_value(chats: &Chats, open: &Open, offline: bool) -> Value {
     let ask = asked(&open.entries).and_then(|p| ask_value(p, answered)).unwrap_or(Value::Nil);
     let session = chats.sessions.borrow().get(&open.id).cloned().unwrap_or(Json::Null);
     let live = chats.running(&open.id);
+    let local_prediction = state == "ready" && !offline && owns_prediction_chat(chats, &chat, &session);
     let tasks = background_tasks(&session);
     let queue: Vec<Value> = open
         .queue
@@ -3346,6 +3411,21 @@ fn session_value(chats: &Chats, open: &Open, offline: bool) -> Value {
     ];
     if let Some(branch) = chat["branch"].as_str() {
         fields.push(("branch", Value::from(branch)));
+    }
+    if local_prediction {
+        fields.push(("prediction_generation", Value::Num(generation as f64)));
+        fields.push(("prediction_turn", s(&session["lastCompletedTurn"])));
+        if open.queue_heard
+            && open.pending.is_empty()
+            && let Some(turn) = settled_prediction_turn(&session)
+            && open.entries.last().is_some_and(|entry| {
+                entry["id"].as_str() == Some(turn)
+                    && entry["role"].as_str() == Some("assistant")
+                    && entry["status"].as_str() == Some("complete")
+            })
+        {
+            fields.push(("prediction_completion", Value::from(turn)));
+        }
     }
     Value::record(fields)
 }

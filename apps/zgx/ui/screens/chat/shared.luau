@@ -75,8 +75,8 @@ end
 -- draft shown is put away under the chat left (nothing kept for an empty
 -- one), and `key`'s own is taken out.
 -- The chat whose draft is out ("" for a new chat's).
-function M.showing(): string
-	return here:peek()
+function M.showing(tracked: boolean?): string
+	return if tracked then here:get() else here:peek()
 end
 
 function M.show(key: string)

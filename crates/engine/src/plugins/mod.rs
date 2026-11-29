@@ -1441,6 +1441,18 @@ impl Plugins {
             .cloned()
     }
 
+    pub(crate) fn prediction_allowed(&self, id: &str, hash: &str) -> bool {
+        lock(&self.inner.entries).iter().any(|entry| {
+            entry.item.id == id
+                && entry.item.hash == hash
+                && entry.allows("composer.predict")
+        })
+    }
+
+    pub(crate) fn watch_prediction_grants(&self) -> watch::Receiver<serde_json::Value> {
+        self.inner.list_tx.subscribe()
+    }
+
     fn item(&self, id: &str) -> Result<RpcReply, RpcError> {
         let entry = self
             .entry(id)

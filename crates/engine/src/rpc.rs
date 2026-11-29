@@ -60,6 +60,8 @@
 //! whose checkout always lives on the routed target device.
 
 mod agent_gate;
+mod prediction_context;
+mod predictions;
 mod voice_chat;
 mod voice_remote;
 use async_trait::async_trait;
@@ -846,6 +848,7 @@ pub struct EngineRpc {
     viewport_focus: crate::desktop_notify::ViewportFocus,
     /// The plugins service (absent in bare test assemblies).
     plugins: Option<crate::plugins::Plugins>,
+    predictions: std::sync::Arc<predictions::Predictions>,
     engine_info: EngineInfo,
 }
 
@@ -907,6 +910,7 @@ impl EngineRpc {
             credentials: None,
             viewport_focus: Default::default(),
             plugins: None,
+            predictions: Default::default(),
             engine_info,
         }
     }
@@ -2714,6 +2718,9 @@ impl RpcService for EngineRpc {
     async fn handle(&self, method: &str, params: serde_json::Value) -> Result<RpcReply, RpcError> {
         // An agent's chats: capped at its own access, runs as the chat is
         // set, attributed by Zeron (rpc/agent_gate.rs). Before forwarding.
+        if matches!(method, methods::COMPOSER_PREDICTION | methods::CANCEL_COMPOSER_PREDICTION) {
+            return Box::pin(self.prediction_rpc(method, params)).await;
+        }
         let params = self.agent_gate(method, params)?;
         // Device-addressed routing: forward calls that target another device over its
         // relay. The target compares the id to its own, so forwards cannot loop.
@@ -2781,6 +2788,19 @@ impl RpcService for EngineRpc {
             }
             return self.forward(&target, method, params).await;
         }
+        let _account_change = matches!(
+            method,
+            methods::SIGN_OUT
+                | methods::SELECT_ORG
+                | methods::DELETE_ACCOUNT
+                | methods::COMPLETE_AGENT_LOGIN
+                | methods::POLL_AGENT_LOGIN
+                | methods::ACTIVATE_AGENT_ACCOUNT
+                | methods::FORGET_AGENT_ACCOUNT
+                | methods::SIGN_OUT_ACP_AGENT
+                | methods::SET_ACP_AGENT_KEY
+        )
+        .then(|| self.predictions.account_change());
         if matches!(
             method,
             methods::SIGN_OUT

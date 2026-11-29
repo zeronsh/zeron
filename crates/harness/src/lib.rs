@@ -332,6 +332,20 @@ pub trait Harness: Send + Sync {
         ))
     }
 
+    fn supports_prediction(&self, _model: &str) -> bool {
+        false
+    }
+
+    async fn run_prediction(
+        &self,
+        _request: RunRequest,
+        _controls: RunControls,
+    ) -> Result<BoxStream<'static, Result<AgentEvent, HarnessError>>, HarnessError> {
+        Err(HarnessError::Protocol(
+            "composer prediction is not supported by this harness".into(),
+        ))
+    }
+
     /// Bootstrap without a synthetic user prompt; providers opt in explicitly.
     async fn start_idle(
         &self,
