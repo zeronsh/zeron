@@ -136,13 +136,113 @@ pub struct BoxPrim {
     pub start: Option<u32>,
 }
 
+/// What a link target is (plan §16.6): apps dispatch on this, never on the
+/// URL string, and never hand a target to the OS.
+#[derive(Debug, Clone, PartialEq, uniffi::Enum)]
+pub enum LinkKind {
+    /// A validated `https?://` / `mailto:` URL — open in the in-app browser.
+    Web { url: String },
+    /// Another chat (`zeron-chat:<id>`, `zeron://open/chat/<id>`, a sender
+    /// caption); `workspace` when the link names one.
+    Chat { id: String, workspace: Option<String> },
+    /// A file or folder (`zeron-file:`, `file://`, `sandbox:`, plain paths):
+    /// not openable yet — the app shows it as text, long-press copies `path`.
+    /// `outside`: an absolute path no local root is known for.
+    File { path: String, line: Option<u32>, end_line: Option<u32>, outside: bool },
+    /// A loopback web URL — localhost of the machine running the agent,
+    /// never of the phone (plan §14 M1).
+    Localhost { port: u16, url: String },
+    /// An image chip's upload, opened full size (`zeron-preview://image?ref=`).
+    ImagePreview { reference: String },
+    /// Not a usable link (`zeron://settings/…`, unknown schemes, invalid).
+    Unknown,
+}
+
+/// Classify a link target (plan §16.6) with `zeron_proto::links`. Mobile does
+/// not know the chat's root, so the parse context is empty: a bare relative
+/// path is still a `File` (`outside = false`), an absolute one is `outside`
+/// (no root to contain it).
+pub(crate) fn link_kind(target: &str) -> LinkKind {
+    // Mobile-specific targets, before the shared parse (which reads both as
+    // unknown schemes): an image chip's upload and a sender caption's chat.
+    if let Some(rest) = target.strip_prefix("zeron-preview://image?ref=")
+        && let Some(reference) = percent_decode(rest)
+    {
+        return LinkKind::ImagePreview { reference };
+    }
+    if let Some(id) = target.strip_prefix("zeron-chat://open?").and_then(query_id) {
+        return LinkKind::Chat { id, workspace: None };
+    }
+    let ctx = zeron_proto::links::ParseContext {
+        root: None,
+        base_dir: None,
+        doc: zeron_proto::links::Doc::Chat,
+        source: zeron_proto::links::Source::Href,
+    };
+    let Some(link) = zeron_proto::links::parse(target, &ctx) else {
+        return LinkKind::Unknown;
+    };
+    use zeron_proto::links::LinkKind as K;
+    match link.kind {
+        K::Web => match zeron_proto::links::web::loopback_port(&link.raw) {
+            Some(port) => LinkKind::Localhost { port, url: link.raw },
+            None => LinkKind::Web { url: link.raw },
+        },
+        K::Chat { id, workspace } => LinkKind::Chat { id, workspace },
+        K::Path | K::EditorFile => {
+            let outside = link.absolute.is_some() && link.relative.is_none();
+            LinkKind::File {
+                path: link.absolute.or(link.relative).unwrap_or(link.written),
+                line: link.line,
+                end_line: link.end_line,
+                outside,
+            }
+        }
+        K::ZeronRoute | K::Unknown => LinkKind::Unknown,
+    }
+}
+
+/// The `id` of a sender caption's `zeron-chat://open?id=<id>`.
+fn query_id(query: &str) -> Option<String> {
+    for pair in query.split('&') {
+        if let Some(v) = pair.strip_prefix("id=")
+            && !v.is_empty()
+        {
+            return Some(v.to_string());
+        }
+    }
+    None
+}
+
+/// Strict percent-decoding (the encoding `rows.rs`'s `image_preview_link` writes).
+fn percent_decode(raw: &str) -> Option<String> {
+    let mut out = Vec::with_capacity(raw.len());
+    let b = raw.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' {
+            if i + 3 > b.len() || !b[i + 1].is_ascii_hexdigit() || !b[i + 2].is_ascii_hexdigit() {
+                return None;
+            }
+            out.push(u8::from_str_radix(&raw[i + 1..i + 3], 16).ok()?);
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
 #[derive(Debug, Clone, PartialEq, uniffi::Record)]
 pub struct LinkHit {
     pub x: f32,
     pub y: f32,
     pub w: f32,
     pub h: f32,
+    /// The target as written — kept for compatibility; apps dispatch on `kind`.
     pub url: String,
+    pub kind: LinkKind,
     pub scroller: Option<u32>,
 }
 
@@ -342,5 +442,103 @@ impl DisplayBuilder {
 
     pub fn end_scroller(&mut self) {
         self.scroller = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn link_kind_web() {
+        assert_eq!(
+            link_kind("https://example.com/a?x=1"),
+            LinkKind::Web { url: "https://example.com/a?x=1".into() }
+        );
+        assert_eq!(link_kind("mailto:a@b.c"), LinkKind::Web { url: "mailto:a@b.c".into() });
+    }
+
+    #[test]
+    fn link_kind_localhost() {
+        assert_eq!(
+            link_kind("http://localhost:3000"),
+            LinkKind::Localhost { port: 3000, url: "http://localhost:3000".into() }
+        );
+        assert_eq!(
+            link_kind("http://127.0.0.1:8080/x"),
+            LinkKind::Localhost { port: 8080, url: "http://127.0.0.1:8080/x".into() }
+        );
+        assert_eq!(
+            link_kind("http://[::1]:3000"),
+            LinkKind::Localhost { port: 3000, url: "http://[::1]:3000".into() }
+        );
+    }
+
+    #[test]
+    fn link_kind_chat() {
+        assert_eq!(
+            link_kind("zeron-chat:abc-123"),
+            LinkKind::Chat { id: "abc-123".into(), workspace: None }
+        );
+        assert_eq!(
+            link_kind("zeron://open/chat/abc?workspace=ws%201"),
+            LinkKind::Chat { id: "abc".into(), workspace: Some("ws 1".into()) }
+        );
+        // A sender caption (`rows.rs` `OPEN_CHAT_SCHEME`).
+        assert_eq!(
+            link_kind("zeron-chat://open?id=abc-123"),
+            LinkKind::Chat { id: "abc-123".into(), workspace: None }
+        );
+    }
+
+    #[test]
+    fn link_kind_file() {
+        // Mention: relative, inside the (unknown) root.
+        assert_eq!(
+            link_kind("zeron-file:src/a.rs"),
+            LinkKind::File { path: "src/a.rs".into(), line: None, end_line: None, outside: false }
+        );
+        // Bare relative path is still a file.
+        assert_eq!(
+            link_kind("src/a.rs:12"),
+            LinkKind::File { path: "src/a.rs".into(), line: Some(12), end_line: None, outside: false }
+        );
+        // Absolute paths are outside (no root is known to contain them).
+        assert_eq!(
+            link_kind("/tmp/x.log"),
+            LinkKind::File { path: "/tmp/x.log".into(), line: None, end_line: None, outside: true }
+        );
+        assert_eq!(
+            link_kind("sandbox:/Users/me/x/a.rs#L3"),
+            LinkKind::File { path: "/Users/me/x/a.rs".into(), line: Some(3), end_line: None, outside: true }
+        );
+        assert_eq!(
+            link_kind("file:///tmp/x.rs:12-20"),
+            LinkKind::File { path: "/tmp/x.rs".into(), line: Some(12), end_line: Some(20), outside: true }
+        );
+    }
+
+    #[test]
+    fn link_kind_image_preview() {
+        assert_eq!(
+            link_kind("zeron-preview://image?ref=%2Ftmp%2Fuploads%2Fab12-Image_1.png"),
+            LinkKind::ImagePreview { reference: "/tmp/uploads/ab12-Image_1.png".into() }
+        );
+    }
+
+    #[test]
+    fn link_kind_unknown() {
+        for t in [
+            "zeron://settings/general",
+            "slack://x",
+            "vscode://file",
+            // A web URL failing validation is not a link at all.
+            "https://user:pass@example.com",
+            "zeron-preview://image?ref=%zz",
+        ] {
+            assert_eq!(link_kind(t), LinkKind::Unknown, "{t}");
+        }
+        // An editor-file URL is the file pipeline, not Unknown.
+        assert!(matches!(link_kind("vscode://file/tmp/a.rs:3"), LinkKind::File { .. }));
     }
 }

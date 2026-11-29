@@ -8839,17 +8839,25 @@ public struct LinkHit: Equatable, Hashable {
     public var y: Float
     public var w: Float
     public var h: Float
+    /**
+     * The target as written — kept for compatibility; apps dispatch on `kind`.
+     */
     public var url: String
+    public var kind: LinkKind
     public var scroller: UInt32?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(x: Float, y: Float, w: Float, h: Float, url: String, scroller: UInt32?) {
+    public init(x: Float, y: Float, w: Float, h: Float, 
+        /**
+         * The target as written — kept for compatibility; apps dispatch on `kind`.
+         */url: String, kind: LinkKind, scroller: UInt32?) {
         self.x = x
         self.y = y
         self.w = w
         self.h = h
         self.url = url
+        self.kind = kind
         self.scroller = scroller
     }
 
@@ -8874,6 +8882,7 @@ public struct FfiConverterTypeLinkHit: FfiConverterRustBuffer {
                 w: FfiConverterFloat.read(from: &buf), 
                 h: FfiConverterFloat.read(from: &buf), 
                 url: FfiConverterString.read(from: &buf), 
+                kind: FfiConverterTypeLinkKind.read(from: &buf), 
                 scroller: FfiConverterOptionUInt32.read(from: &buf)
         )
     }
@@ -8884,6 +8893,7 @@ public struct FfiConverterTypeLinkHit: FfiConverterRustBuffer {
         FfiConverterFloat.write(value.w, into: &buf)
         FfiConverterFloat.write(value.h, into: &buf)
         FfiConverterString.write(value.url, into: &buf)
+        FfiConverterTypeLinkKind.write(value.kind, into: &buf)
         FfiConverterOptionUInt32.write(value.scroller, into: &buf)
     }
 }
@@ -14416,6 +14426,146 @@ public func FfiConverterTypeFadeEdge_lower(_ value: FadeEdge) -> RustBuffer {
 
 
 
+ * What a link target is (plan §16.6): apps dispatch on this, never on the
+ * URL string, and never hand a target to the OS.
+
+public enum LinkKind: Equatable, Hashable {
+    
+    /**
+     * A validated `https?://` / `mailto:` URL — open in the in-app browser.
+     */
+    case web(url: String
+    )
+    /**
+     * Another chat (`zeron-chat:<id>`, `zeron://open/chat/<id>`, a sender
+     * caption); `workspace` when the link names one.
+     */
+    case chat(id: String, workspace: String?
+    )
+    /**
+     * A file or folder (`zeron-file:`, `file://`, `sandbox:`, plain paths):
+     * not openable yet — the app shows it as text, long-press copies `path`.
+     * `outside`: an absolute path no local root is known for.
+     */
+    case file(path: String, line: UInt32?, endLine: UInt32?, outside: Bool
+    )
+    /**
+     * A loopback web URL — localhost of the machine running the agent,
+     * never of the phone (plan §14 M1).
+     */
+    case localhost(port: UInt16, url: String
+    )
+    /**
+     * An image chip's upload, opened full size (`zeron-preview://image?ref=`).
+     */
+    case imagePreview(reference: String
+    )
+    /**
+     * Not a usable link (`zeron://settings/…`, unknown schemes, invalid).
+     */
+    case unknown
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension LinkKind: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeLinkKind: FfiConverterRustBuffer {
+    typealias SwiftType = LinkKind
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> LinkKind {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .web(url: try FfiConverterString.read(from: &buf)
+        )
+        
+        case 2: return .chat(id: try FfiConverterString.read(from: &buf), workspace: try FfiConverterOptionString.read(from: &buf)
+        )
+        
+        case 3: return .file(path: try FfiConverterString.read(from: &buf), line: try FfiConverterOptionUInt32.read(from: &buf), endLine: try FfiConverterOptionUInt32.read(from: &buf), outside: try FfiConverterBool.read(from: &buf)
+        )
+        
+        case 4: return .localhost(port: try FfiConverterUInt16.read(from: &buf), url: try FfiConverterString.read(from: &buf)
+        )
+        
+        case 5: return .imagePreview(reference: try FfiConverterString.read(from: &buf)
+        )
+        
+        case 6: return .unknown
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: LinkKind, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case let .web(url):
+            writeInt(&buf, Int32(1))
+            FfiConverterString.write(url, into: &buf)
+            
+        
+        case let .chat(id,workspace):
+            writeInt(&buf, Int32(2))
+            FfiConverterString.write(id, into: &buf)
+            FfiConverterOptionString.write(workspace, into: &buf)
+            
+        
+        case let .file(path,line,endLine,outside):
+            writeInt(&buf, Int32(3))
+            FfiConverterString.write(path, into: &buf)
+            FfiConverterOptionUInt32.write(line, into: &buf)
+            FfiConverterOptionUInt32.write(endLine, into: &buf)
+            FfiConverterBool.write(outside, into: &buf)
+            
+        
+        case let .localhost(port,url):
+            writeInt(&buf, Int32(4))
+            FfiConverterUInt16.write(port, into: &buf)
+            FfiConverterString.write(url, into: &buf)
+            
+        
+        case let .imagePreview(reference):
+            writeInt(&buf, Int32(5))
+            FfiConverterString.write(reference, into: &buf)
+            
+        
+        case .unknown:
+            writeInt(&buf, Int32(6))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeLinkKind_lift(_ buf: RustBuffer) throws -> LinkKind {
+    return try FfiConverterTypeLinkKind.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeLinkKind_lower(_ value: LinkKind) -> RustBuffer {
+    return FfiConverterTypeLinkKind.lower(value)
+}
+
+
+
+/**
+ */
 
 public enum MathFace: Equatable, Hashable {
     
