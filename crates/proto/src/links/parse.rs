@@ -1,13 +1,17 @@
 //! `parse(target, ctx)` (plan §5.2): a link target plus its render context →
 //! `LinkRef`. Pure, no I/O. Covers the file schemes (`zeron-file:`, `file://`,
-//! `sandbox:`) and plain absolute/relative paths; chat/web/editor targets are
-//! classified in `chat.rs`/`web.rs` (T1a3) and yield `None` here for now.
+//! `sandbox:`) and plain absolute/relative paths; chat targets get
+//! `LinkKind::Chat` (via `chat.rs`), validated web/mail targets `LinkKind::Web`,
+//! `vscode|cursor|windsurf://file/<abs>` go through the file pipeline as
+//! `LinkKind::EditorFile` (§7b), and other scheme-like targets `LinkKind::Unknown`
+//! — except a URL that fails `web::validate`, which is not a link at all.
 //!
 //! Ported from `apps/zgx/ui/screens/chat/file_links.luau` `resolve`, with the
 //! plan's changes: `sandbox:`, `~/` home inference, `./`/`../` against
 //! `base_dir`, directory targets (`dir`), and ASCII-only trimming.
 
-use super::{position, LinkKind, LinkRef};
+use super::{chat, detect, position, web, LinkKind, LinkRef};
+use detect::{position_shape, scheme_name, NON_FILE_SCHEMES};
 
 /// Which document the link was written in (plan §5.1): joining rules for
 /// bare relative paths differ (rule 4 — a preview's Markdown links join
@@ -42,9 +46,11 @@ pub struct ParseContext<'a> {
     pub source: Source,
 }
 
-/// Parse `target` into a `LinkRef`, or `None` when it is not a file link at
-/// all (web/mail/other schemes, bad encoding, line 0, a backwards range, a
-/// path with control characters or `.`/`..` segments that climb).
+/// Parse `target` into a `LinkRef`. Non-file schemes yield their `LinkKind`
+/// (`Chat`/`Web`/`EditorFile`/`ZeronRoute`/`Unknown`); `None` only when the
+/// target is unusable outright: a web URL failing `web::validate`, bad
+/// percent-encoding, line 0, a backwards range, control characters, or
+/// `.`/`..` segments that climb.
 pub fn parse(target: &str, ctx: &ParseContext) -> Option<LinkRef> {
     let raw = trim_ascii(target);
     if raw.is_empty() {
@@ -54,15 +60,34 @@ pub fn parse(target: &str, ctx: &ParseContext) -> Option<LinkRef> {
     if let Some(mention) = raw.strip_prefix("zeron-file:") {
         return mention_ref(raw, mention);
     }
-    if raw.starts_with("mailto:") {
-        return None;
-    }
-    if raw.contains("://") && !raw.starts_with("file://") {
-        return None;
+    // Chat links (plan §4): the id is percent-decoded before validation.
+    if let Some((id, workspace)) = chat::chat_id_of(raw) {
+        return Some(non_path(raw, LinkKind::Chat { id: id.clone(), workspace }, id));
     }
 
+    let mut editor_file = false;
     let mut body = raw;
-    if let Some(rest) = raw.strip_prefix("sandbox:") {
+    if let Some(rest) = editor_file_rest(raw) {
+        // `vscode|cursor|windsurf://file/<abs>`: the file pipeline with an
+        // editor preference (plan §7b). No `/…` after `file` ⇒ just unknown.
+        if !rest.starts_with('/') {
+            return Some(non_path(raw, LinkKind::Unknown, raw.to_string()));
+        }
+        editor_file = true;
+        body = rest;
+    } else if scheme_is(raw, "mailto") || scheme_is(raw, "http") || scheme_is(raw, "https") {
+        // A URL that fails validation is not a link at all (plan §7b).
+        return if web::validate(raw) {
+            Some(non_path(raw, LinkKind::Web, raw.to_string()))
+        } else {
+            None
+        };
+    } else if web::is_zeron_route(raw) {
+        // `zeron://settings/…`, `zeron://notification/…`: routed inside the
+        // app (`zeron://open/chat/…` was already classified `Chat` above;
+        // one rejected there is `Unknown`, never routed).
+        return Some(non_path(raw, LinkKind::ZeronRoute, raw.to_string()));
+    } else if let Some(rest) = raw.strip_prefix("sandbox:") {
         // An absolute path on the chat's machine; openable outside root.
         if !rest.starts_with('/') || rest.starts_with("//") {
             return None;
@@ -79,6 +104,8 @@ pub fn parse(target: &str, ctx: &ParseContext) -> Option<LinkRef> {
             return None;
         }
         body = rest;
+    } else if raw.contains("://") {
+        return Some(non_path(raw, LinkKind::Unknown, raw.to_string()));
     }
 
     // A non-file scheme (`zeron-chat:`, `tel:`, `localhost:`-like) must be
@@ -90,7 +117,7 @@ pub fn parse(target: &str, ctx: &ParseContext) -> Option<LinkRef> {
         let rest = &body[name.len() + 1..];
         let position_like = position_shape(rest);
         if !position_like || NON_FILE_SCHEMES.iter().any(|s| name.eq_ignore_ascii_case(s)) {
-            return None;
+            return Some(non_path(raw, LinkKind::Unknown, raw.to_string()));
         }
     }
 
@@ -168,7 +195,7 @@ pub fn parse(target: &str, ctx: &ParseContext) -> Option<LinkRef> {
     };
     Some(LinkRef {
         raw: raw.to_string(),
-        kind: LinkKind::Path,
+        kind: if editor_file { LinkKind::EditorFile } else { LinkKind::Path },
         written: path.to_string(),
         absolute,
         relative,
@@ -178,6 +205,46 @@ pub fn parse(target: &str, ctx: &ParseContext) -> Option<LinkRef> {
         column,
         end_line,
     })
+}
+
+/// A target that is not a file path: `raw` kept, no position, no lookup.
+fn non_path(raw: &str, kind: LinkKind, written: String) -> LinkRef {
+    LinkRef {
+        raw: raw.to_string(),
+        kind,
+        written,
+        absolute: None,
+        relative: None,
+        needs_lookup: false,
+        dir: false,
+        line: None,
+        column: None,
+        end_line: None,
+    }
+}
+
+/// The `/…` after `vscode|cursor|windsurf://file` (scheme case-insensitive),
+/// or `None` when the target is not an editor-file URL.
+fn editor_file_rest(raw: &str) -> Option<&str> {
+    const MARK: &[u8] = b"://file";
+    for scheme in ["vscode", "cursor", "windsurf"] {
+        let prefix = scheme.len() + MARK.len();
+        let b = raw.as_bytes();
+        if b.len() >= prefix
+            && b[..scheme.len()].eq_ignore_ascii_case(scheme.as_bytes())
+            && b[scheme.len()..prefix].eq_ignore_ascii_case(MARK)
+        {
+            return Some(&raw[prefix..]);
+        }
+    }
+    None
+}
+
+/// `raw` starts with scheme `want` followed by `:` (case-insensitive).
+fn scheme_is(raw: &str, want: &str) -> bool {
+    let b = raw.as_bytes();
+    let w = want.as_bytes();
+    b.len() > w.len() && b[w.len()] == b':' && b[..w.len()].eq_ignore_ascii_case(w)
 }
 
 /// A `zeron-file:` mention: strict percent-decoding that must re-encode
@@ -280,46 +347,6 @@ fn join_normalize(base: &str, rel: &str) -> String {
         }
     }
     format!("/{}", stack.join("/"))
-}
-
-/// Schemes that are never a file even with a numeric tail (`localhost:3000`
-/// is a *web* question for the detector, not parse's).
-const NON_FILE_SCHEMES: &[&str] =
-    &["zeron-chat", "zeron", "tel", "sms", "localhost", "mailto", "data", "javascript", "http", "https", "ftp"];
-
-/// The `xxx` of a leading `xxx:`, when `xxx` is scheme-like: alpha then
-/// alnum/`+`/`-`. Real schemes don't use `.`, so `mod.rs:12` never matches.
-fn scheme_name(path: &str) -> Option<&str> {
-    let mut chars = path.char_indices();
-    let Some((_, first)) = chars.next() else {
-        return None;
-    };
-    if !first.is_ascii_alphabetic() {
-        return None;
-    }
-    for (i, c) in chars {
-        if c == ':' {
-            return Some(&path[..i]);
-        }
-        if !(c.is_ascii_alphanumeric() || matches!(c, '+' | '-')) {
-            return None;
-        }
-    }
-    None
-}
-
-/// Exactly a position: `12`, `12:5` or `12-20`.
-fn position_shape(rest: &str) -> bool {
-    fn digits(s: &str) -> bool {
-        !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
-    }
-    if digits(rest) {
-        return true;
-    }
-    match rest.split_once(':').or_else(|| rest.split_once('-')) {
-        Some((a, b)) => digits(a) && digits(b),
-        None => false,
-    }
 }
 
 fn hex(c: u8) -> Option<u8> {
@@ -474,8 +501,14 @@ mod tests {
     #[test]
     fn schemes_rejected_before_positions() {
         // `:12345` must not read as a line number on a scheme-like target.
-        for t in ["zeron-chat:12345", "zeron:12", "tel:123", "localhost:3000", "data:4"] {
-            assert_eq!(parse(t, &chat()), None, "{t}");
+        // A numeric tail is a valid chat id, so `zeron-chat:12345` is a chat.
+        assert_eq!(
+            parse("zeron-chat:12345", &chat()).unwrap().kind,
+            LinkKind::Chat { id: "12345".to_string(), workspace: None }
+        );
+        assert_eq!(parse("zeron:12", &chat()).unwrap().kind, LinkKind::Unknown);
+        for t in ["tel:123", "localhost:3000", "data:4"] {
+            assert_eq!(parse(t, &chat()).unwrap().kind, LinkKind::Unknown, "{t}");
         }
         // Real schemes have no `.`: `mod.rs:12` stays a file with a line.
         let r = parse("mod.rs:12", &chat()).unwrap();
@@ -567,10 +600,59 @@ mod tests {
     }
 
     #[test]
-    fn other_schemes_are_not_file_links() {
-        for t in ["https://example.com/a", "mailto:a@b.c", "vscode://file/x", "zeron-chat:abc", "zeron://open/chat/abc"] {
-            assert_eq!(parse(t, &chat()), None, "{t}");
+    fn non_file_targets_have_their_kind() {
+        assert_eq!(parse("https://example.com/a", &chat()).unwrap().kind, LinkKind::Web);
+        assert_eq!(parse("mailto:a@b.c", &chat()).unwrap().kind, LinkKind::Web);
+        assert_eq!(
+            parse("zeron-chat:abc", &chat()).unwrap().kind,
+            LinkKind::Chat { id: "abc".to_string(), workspace: None }
+        );
+        assert_eq!(
+            parse("zeron://open/chat/abc?workspace=w1", &chat()).unwrap().kind,
+            LinkKind::Chat { id: "abc".to_string(), workspace: Some("w1".to_string()) }
+        );
+        for t in ["zeron://settings/x", "zeron://notification/x"] {
+            assert_eq!(parse(t, &chat()).unwrap().kind, LinkKind::ZeronRoute, "{t}");
         }
+        for t in [
+            "slack://x",
+            "vscode://other/x",
+            "zeron://other",
+            "zeron:",
+            "ZERON://settings/x", // the prefix is case-sensitive
+            "zeron://open/chat/abc?workspace=%zz",
+            "zeron://open/chat/abc?workspace=",
+            "zeron://open/chat/a b",
+        ] {
+            assert_eq!(parse(t, &chat()).unwrap().kind, LinkKind::Unknown, "{t}");
+        }
+        // A URL that fails validation is not a link at all.
+        assert_eq!(parse("https://user:pass@example.com", &chat()), None);
+        assert_eq!(parse("https://ex ample.com", &chat()), None);
+        // A chat-shaped target with a bad id is not a chat.
+        assert_eq!(parse("zeron-chat:a b", &chat()).unwrap().kind, LinkKind::Unknown);
+    }
+
+    #[test]
+    fn editor_file_urls_join_the_file_pipeline() {
+        let r = parse("vscode://file/Users/me/x/a.rs:12", &chat()).unwrap();
+        assert_eq!(r.kind, LinkKind::EditorFile);
+        assert_eq!(r.absolute.as_deref(), Some("/Users/me/x/a.rs"));
+        assert_eq!(r.line, Some(12));
+        let r = parse("cursor://file/Users/me/repo/src/a.rs#L3", &chat()).unwrap();
+        assert_eq!(r.kind, LinkKind::EditorFile);
+        assert_eq!(r.relative.as_deref(), Some("src/a.rs"));
+        assert_eq!(r.line, Some(3));
+        assert_eq!(parse("windsurf://file/x", &chat()).unwrap().kind, LinkKind::EditorFile);
+        // Percent-decoding applies.
+        let r = parse("vscode://file/Users/me/a%20b.rs", &chat()).unwrap();
+        assert_eq!(r.written, "/Users/me/a b.rs");
+        // No path after `file` ⇒ unknown, not a crash into the pipeline.
+        assert_eq!(parse("vscode://file", &chat()).unwrap().kind, LinkKind::Unknown);
+    }
+
+    #[test]
+    fn paths_fail_clean() {
         // Control characters, `?`, `\` and climbing segments fail `clean`.
         assert_eq!(parse("src/a\nb.rs", &chat()), None);
         assert_eq!(parse("src/a?.rs", &chat()), None);

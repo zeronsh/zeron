@@ -52,8 +52,9 @@ pub const COUNTRY_HOSTNAME_TLDS: &[&str] = &[
     "hk", "cc",
 ];
 
-/// Schemes that are never a file even with a numeric tail — kept in sync
-/// with `parse.rs` so `localhost:3000` & friends are not paths anywhere.
+/// Schemes that are never a file even with a numeric tail — the single copy
+/// `parse` and `detect` share, so `localhost:3000` & friends are not paths
+/// anywhere.
 pub const NON_FILE_SCHEMES: &[&str] =
     &["zeron-chat", "zeron", "tel", "sms", "localhost", "mailto", "data", "javascript", "http", "https", "ftp"];
 
@@ -327,8 +328,8 @@ fn spaced_body(body: &str) -> bool {
 }
 
 /// The `xxx` of a leading `xxx:`, when `xxx` is scheme-like (alpha then
-/// alnum/`+`/`-`) — same shape rule as `parse`.
-fn scheme_name(path: &str) -> Option<&str> {
+/// alnum/`+`/`-`). Real schemes don't use `.`, so `mod.rs:12` never matches.
+pub(crate) fn scheme_name(path: &str) -> Option<&str> {
     let mut chars = path.char_indices();
     let (_, first) = chars.next()?;
     if !first.is_ascii_alphabetic() {
@@ -345,8 +346,8 @@ fn scheme_name(path: &str) -> Option<&str> {
     None
 }
 
-/// Exactly a position: `12`, `12:5` or `12-20` — same shape rule as `parse`.
-fn position_shape(rest: &str) -> bool {
+/// Exactly a position: `12`, `12:5` or `12-20`.
+pub(crate) fn position_shape(rest: &str) -> bool {
     fn digits(s: &str) -> bool {
         !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
     }
