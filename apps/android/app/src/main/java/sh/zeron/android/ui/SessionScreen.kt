@@ -88,6 +88,7 @@ import sh.zeron.android.transcript.Transcript
 import sh.zeron.android.transcript.TranscriptActions
 import sh.zeron.android.transcript.TranscriptState
 import uniffi.zeron_core.ComposerState
+import uniffi.zeron_core.LinkKind
 import uniffi.zeron_core.ConnectivityState
 import uniffi.zeron_core.SendState
 import uniffi.zeron_core.SessionHandle
@@ -172,14 +173,44 @@ fun SessionScreen(
             }.getOrNull()
         }
         val open: (String) -> Unit = { ref -> scope.launch { load(ref)?.let { viewing = it } } }
+        // A validated web target: http(s) in the in-app browser, mailto in
+        // the system mail composer; anything else is dead by design.
+        val openWeb: (String) -> Unit = { url ->
+            val uri = Uri.parse(url)
+            when (uri.scheme) {
+                "http", "https" -> CustomTabsIntent.Builder().build().launchUrl(context, uri)
+                "mailto" -> runCatching { context.startActivity(Intent(Intent.ACTION_SENDTO, uri)) }
+            }
+        }
         TranscriptActions(
-            openUrl = { url ->
-                val uri = Uri.parse(url)
-                when (uri.scheme) {
-                    "http", "https" -> CustomTabsIntent.Builder().build().launchUrl(context, uri)
-                    "zeron-preview" -> uri.getQueryParameter("ref")?.let(open)
-                    "zeron-chat" -> uri.getQueryParameter("id")?.takeIf { it != chatId }?.let(onOpenChat)
-                    else -> runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, uri)) }
+            // A visual control's link is a web target.
+            openUrl = openWeb,
+            // Dispatch on the core's classification, never the URL string,
+            // and never hand a target to the OS (plan §14 M1) — mailto is the
+            // one exception: only the system's mail composer can take it.
+            openLink = { hit ->
+                when (val kind = hit.kind) {
+                    is LinkKind.ImagePreview -> open(kind.reference)
+                    is LinkKind.Chat -> {
+                        // A sender caption never re-opens this chat.
+                        if (kind.id != chatId) {
+                            // Only chats of this synced workspace open:
+                            // presence in the snapshot is the client-side
+                            // workspace check (plan §5.1).
+                            if (model.row(kind.id) != null) onOpenChat(kind.id)
+                            else model.toast("That chat isn't in this workspace")
+                        }
+                    }
+                    is LinkKind.Web -> openWeb(kind.url)
+                    is LinkKind.Localhost -> {
+                        // Localhost of the machine running the agent, never of
+                        // the phone; the preview proxy opens it later (T4c).
+                        val device = model.row(chatId)?.deviceId?.let { model.deviceName(it) }
+                        model.toast("localhost:${kind.port} runs on ${device ?: "another device"}")
+                    }
+                    // A file draws as plain text; long-press copies its path.
+                    // Unknown is not a link at all.
+                    is LinkKind.File, LinkKind.Unknown -> {}
                 }
             },
             loadImage = ::load,
