@@ -134,6 +134,9 @@ pub mod methods {
     pub const LIST_WORKSPACE_DIRECTORY: &str = "ListWorkspaceDirectory";
     pub const SEARCH_WORKSPACE_FILES: &str = "SearchWorkspaceFiles";
     pub const WARM_WORKSPACE_SEARCH: &str = "WarmWorkspaceSearch";
+    /// Metadata of absolute host paths, independent of any workspace
+    /// (§16.2 of docs/plans/2026-11-29-transcript-file-links.md).
+    pub const GET_PATHS_METADATA: &str = "GetPathsMetadata";
     pub const SEARCH_WORKSPACE_CONTENT: &str = "SearchWorkspaceContent";
     pub const READ_WORKSPACE_IMAGE: &str = "ReadWorkspaceImage";
     pub const READ_WORKSPACE_FILE: &str = "ReadWorkspaceFile";
