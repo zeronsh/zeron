@@ -140,7 +140,9 @@ pub struct BoxPrim {
 /// URL string, and never hand a target to the OS.
 #[derive(Debug, Clone, PartialEq, uniffi::Enum)]
 pub enum LinkKind {
-    /// A validated `https?://` / `mailto:` URL — open in the in-app browser.
+    /// A validated web URL. Only `http(s)` opens in the in-app browser;
+    /// `mailto:` goes to the system's mail composer (a target the OS can
+    /// handle — never a dead link).
     Web { url: String },
     /// Another chat (`zeron-chat:<id>`, `zeron://open/chat/<id>`, a sender
     /// caption); `workspace` when the link names one.
@@ -170,8 +172,17 @@ pub(crate) fn link_kind(target: &str) -> LinkKind {
     {
         return LinkKind::ImagePreview { reference };
     }
-    if let Some(id) = target.strip_prefix("zeron-chat://open?").and_then(query_id) {
-        return LinkKind::Chat { id, workspace: None };
+    if let Some(v) = target.strip_prefix("zeron-chat://open?").and_then(query_id)
+        // Decode and validate exactly like any other chat link.
+        && let Some((id, workspace)) = zeron_proto::links::chat::chat_id_of(&format!("zeron-chat:{v}"))
+    {
+        return LinkKind::Chat { id, workspace };
+    }
+    // `./x` in a chat is relative to root (base_dir == root there), so strip
+    // the prefix and parse as a bare relative path.
+    let mut stripped = target;
+    while let Some(rest) = stripped.strip_prefix("./") {
+        stripped = rest;
     }
     let ctx = zeron_proto::links::ParseContext {
         root: None,
@@ -179,8 +190,8 @@ pub(crate) fn link_kind(target: &str) -> LinkKind {
         doc: zeron_proto::links::Doc::Chat,
         source: zeron_proto::links::Source::Href,
     };
-    let Some(link) = zeron_proto::links::parse(target, &ctx) else {
-        return LinkKind::Unknown;
+    let Some(link) = zeron_proto::links::parse(stripped, &ctx) else {
+        return outside_file(stripped);
     };
     use zeron_proto::links::LinkKind as K;
     match link.kind {
@@ -199,6 +210,21 @@ pub(crate) fn link_kind(target: &str) -> LinkKind {
             }
         }
         K::ZeronRoute | K::Unknown => LinkKind::Unknown,
+    }
+}
+
+/// `~/x` and `../x` can't be anchored without the chat's root, so the shared
+/// parse rejects them; keep them as outside files (Copy path still works, and
+/// `GetPathsMetadata` accepts `~/`). The position is split off the path.
+fn outside_file(target: &str) -> LinkKind {
+    if !target.starts_with("~/") && !target.starts_with("../") {
+        return LinkKind::Unknown;
+    }
+    use zeron_proto::links::position::Split;
+    match zeron_proto::links::position::split(target) {
+        Split::Invalid => LinkKind::Unknown,
+        Split::Plain(path) => LinkKind::File { path, line: None, end_line: None, outside: true },
+        Split::At(path, pos) => LinkKind::File { path, line: Some(pos.line), end_line: pos.end_line, outside: true },
     }
 }
 
@@ -455,6 +481,8 @@ mod tests {
             link_kind("https://example.com/a?x=1"),
             LinkKind::Web { url: "https://example.com/a?x=1".into() }
         );
+        // `mailto:` stays `Web`; the app must hand it to the system's mail
+        // composer, never to the in-app browser (which would crash).
         assert_eq!(link_kind("mailto:a@b.c"), LinkKind::Web { url: "mailto:a@b.c".into() });
     }
 
@@ -515,6 +543,27 @@ mod tests {
         assert_eq!(
             link_kind("file:///tmp/x.rs:12-20"),
             LinkKind::File { path: "/tmp/x.rs".into(), line: Some(12), end_line: Some(20), outside: true }
+        );
+        // `./x` is relative to root in a chat: the prefix is stripped and the
+        // rest parses as a bare relative path.
+        assert_eq!(
+            link_kind("./src/a.rs:12"),
+            LinkKind::File { path: "src/a.rs".into(), line: Some(12), end_line: None, outside: false }
+        );
+        assert_eq!(
+            link_kind("././b.rs"),
+            LinkKind::File { path: "b.rs".into(), line: None, end_line: None, outside: false }
+        );
+        // `~/x` and `../x` can't be anchored without a root: outside files,
+        // the path kept as written so Copy path works (`GetPathsMetadata`
+        // accepts `~/`).
+        assert_eq!(
+            link_kind("~/notes.md#L4"),
+            LinkKind::File { path: "~/notes.md".into(), line: Some(4), end_line: None, outside: true }
+        );
+        assert_eq!(
+            link_kind("../b/c.rs:12-20"),
+            LinkKind::File { path: "../b/c.rs".into(), line: Some(12), end_line: Some(20), outside: true }
         );
     }
 
