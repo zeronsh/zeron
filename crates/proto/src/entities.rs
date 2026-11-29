@@ -843,6 +843,45 @@ pub struct WarmWorkspaceSearchResult {
     pub state: WorkspaceSearchIndexState,
 }
 
+/// A `GetPathsMetadata` batch never carries more paths than this
+/// (§16.2 of docs/plans/2026-11-29-transcript-file-links.md).
+pub const MAX_GET_PATHS_METADATA: usize = 64;
+
+/// Metadata of absolute host paths (`~/` allowed), independent of any
+/// workspace: transcript file links, `sandbox:` paths (§13 O1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GetPathsMetadataRequest {
+    /// 1..=64 absolute paths.
+    pub paths: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HostPathKind {
+    File,
+    Directory,
+    Other,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostPathMetadata {
+    pub kind: HostPathKind,
+    /// Regular-file length only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GetPathsMetadataResult {
+    /// Same order as the request; `None` = missing, blocked, or a network path.
+    pub entries: Vec<Option<HostPathMetadata>>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReadWorkspaceFileRequest {

@@ -132,6 +132,58 @@ impl HostPathPolicy {
     }
 }
 
+/// `GetPathsMetadata` (§16.2 of the transcript-file-links plan): stat each
+/// written path through the policy, same order; `None` for anything missing,
+/// blocked, or a network path — the batch itself never fails on one bad entry.
+pub fn metadata_of(
+    policy: &HostPathPolicy,
+    written: &str,
+) -> Option<zeron_proto::HostPathMetadata> {
+    let canonical = policy.resolve(written).ok()?;
+    let metadata = std::fs::symlink_metadata(&canonical).ok()?;
+    let kind = if metadata.is_file() {
+        zeron_proto::HostPathKind::File
+    } else if metadata.is_dir() {
+        zeron_proto::HostPathKind::Directory
+    } else {
+        zeron_proto::HostPathKind::Other
+    };
+    let size = metadata.is_file().then_some(metadata.len());
+    let mime = if metadata.is_file() {
+        mime_by_ext(&canonical)
+    } else {
+        None
+    };
+    Some(zeron_proto::HostPathMetadata {
+        kind,
+        size,
+        mime,
+    })
+}
+
+/// MIME for the file kinds a transcript link may preview inline. Not a
+/// blocklist: absent just means the client falls back to extension handling.
+fn mime_by_ext(path: &Path) -> Option<String> {
+    let mime = match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "svg" => "image/svg+xml",
+        "bmp" => "image/bmp",
+        "tif" | "tiff" => "image/tiff",
+        "avif" => "image/avif",
+        "heic" => "image/heic",
+        "ico" => "image/x-icon",
+        "json" => "application/json",
+        "md" | "markdown" => "text/markdown",
+        "pdf" => "application/pdf",
+        "txt" | "log" => "text/plain",
+        _ => return None,
+    };
+    Some(mime.into())
+}
+
 /// `/dev/fd`: reading it would expose the engine's own open descriptors.
 fn is_dev_fd(path: &Path) -> bool {
     let mut components = path.components();
@@ -419,6 +471,35 @@ mod tests {
             policy(dir.path()).resolve(&written),
             Err(HostPathRejection::Internal)
         );
+    }
+
+    #[test]
+    fn metadata_of_reports_kind_size_mime() {
+        let dir = data_dir();
+        let policy = policy(dir.path());
+        let file = dir.path().join("repos/r/note.md");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, b"hello").unwrap();
+        let meta = metadata_of(&policy, &file.to_string_lossy()).unwrap();
+        assert_eq!(meta.kind, zeron_proto::HostPathKind::File);
+        assert_eq!(meta.size, Some(5));
+        assert_eq!(meta.mime.as_deref(), Some("text/markdown"));
+        let dir_meta = metadata_of(&policy, &file.parent().unwrap().to_string_lossy()).unwrap();
+        assert_eq!(dir_meta.kind, zeron_proto::HostPathKind::Directory);
+        assert_eq!(dir_meta.size, None);
+    }
+
+    #[test]
+    fn metadata_of_nulls_missing_blocked_network() {
+        let dir = data_dir();
+        let policy = policy(dir.path());
+        let missing = dir.path().join("repos/r/nope.rs");
+        std::fs::create_dir_all(missing.parent().unwrap()).unwrap();
+        assert!(metadata_of(&policy, &missing.to_string_lossy()).is_none());
+        std::fs::write(dir.path().join("docs.sqlite3"), b"x").unwrap();
+        assert!(metadata_of(&policy, &dir.path().join("docs.sqlite3").to_string_lossy()).is_none());
+        assert!(metadata_of(&policy, "//host/share/x").is_none());
+        assert!(metadata_of(&policy, "/dev/fd/3").is_none());
     }
 
     #[test]

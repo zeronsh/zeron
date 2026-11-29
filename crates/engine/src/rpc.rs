@@ -642,6 +642,22 @@ struct PublishImageParams {
     data: String,
 }
 
+/// Host paths can sit on unresponsive mounts (`/Volumes/…`, NFS/SMB, `/net`):
+/// run the stat/canonicalize work off the tokio worker, bounded like the
+/// workspace-file RPCs. Shared by GetPathsMetadata and ReadHostFile.
+async fn host_path_blocking<T: Send + 'static>(
+    timeout_message: &str,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, RpcError> {
+    tokio::time::timeout(
+        crate::workspace_files::WORKSPACE_FILE_RPC_TIMEOUT,
+        tokio::task::spawn_blocking(work),
+    )
+    .await
+    .map_err(|_| RpcError::Failed(timeout_message.into()))?
+    .map_err(|error| RpcError::Failed(format!("host path task failed: {error}")))
+}
+
 fn no_turn_for_visual() -> RpcError {
     no_turn_for("show_visual")
 }
@@ -2561,6 +2577,7 @@ fn forwardable(method: &str) -> bool {
             | methods::LIST_WORKSPACE_DIRECTORY
             | methods::SEARCH_WORKSPACE_FILES
             | methods::WARM_WORKSPACE_SEARCH
+            | methods::GET_PATHS_METADATA
             | methods::SEARCH_WORKSPACE_CONTENT
             | methods::READ_WORKSPACE_IMAGE
             | methods::READ_WORKSPACE_FILE
@@ -5376,6 +5393,31 @@ impl RpcService for EngineRpc {
                 .map_err(RpcError::from)?;
                 RpcReply::value(&result)
             }
+            methods::GET_PATHS_METADATA => {
+                let request: zeron_proto::GetPathsMetadataRequest = parse_params(params)?;
+                if request.paths.is_empty()
+                    || request.paths.len() > zeron_proto::MAX_GET_PATHS_METADATA
+                {
+                    return Err(RpcError::BadParams(format!(
+                        "paths must hold 1..={} entries",
+                        zeron_proto::MAX_GET_PATHS_METADATA
+                    )));
+                }
+                let repos = self.repos.clone();
+                let result = host_path_blocking("paths metadata timed out", move || {
+                    // Cheap enough to build per request: picks up worktree-root
+                    // setting changes without a restart.
+                    let policy = crate::host_paths::HostPathPolicy::from_repos(&repos);
+                    let entries = request
+                        .paths
+                        .iter()
+                        .map(|path| crate::host_paths::metadata_of(&policy, path))
+                        .collect();
+                    zeron_proto::GetPathsMetadataResult { entries }
+                })
+                .await?;
+                RpcReply::value(&result)
+            }
             methods::READ_WORKSPACE_IMAGE => {
                 let request: zeron_proto::ReadWorkspaceImageRequest = parse_params(params)?;
                 let chunk = tokio::time::timeout(
@@ -6819,6 +6861,80 @@ mod tests {
         ));
     }
 
+    #[tokio::test]
+    async fn get_paths_metadata_keeps_order_and_nulls_bad_entries() {
+        let temp = tempfile::tempdir().unwrap();
+        let core = crate::EngineCore::assemble_with_profile(
+            crate::EngineProfile::local(temp.path()).unwrap(),
+            std::sync::Arc::new(HarnessRegistry::new()),
+            HarnessId::Codex,
+            None,
+        )
+        .unwrap();
+        let rpc = core.rpc_service();
+        let outside = tempfile::tempdir().unwrap();
+        let file = outside.path().join("note.md");
+        std::fs::write(&file, b"hello").unwrap();
+        let sub = outside.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        let state = temp.path().join("docs.sqlite3");
+        std::fs::write(&state, b"x").unwrap();
+        let paths = vec![
+            file.to_string_lossy().into_owned(),
+            sub.to_string_lossy().into_owned(),
+            outside.path().join("missing.rs").to_string_lossy().into_owned(),
+            state.to_string_lossy().into_owned(), // Zeron state: blocked
+            "//host/share/x".into(),               // network path
+            "relative/path.rs".into(),            // not absolute
+        ];
+        let reply = rpc
+            .handle(methods::GET_PATHS_METADATA, serde_json::json!({ "paths": paths }))
+            .await
+            .unwrap();
+        let RpcReply::Value(value) = reply else {
+            panic!("unary reply expected")
+        };
+        let entries = value["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), paths.len());
+        assert_eq!(entries[0]["kind"], "file");
+        assert_eq!(entries[0]["size"], 5);
+        assert_eq!(entries[1]["kind"], "directory");
+        for (index, entry) in entries.iter().enumerate().skip(2) {
+            assert!(entry.is_null(), "entry {index}: {entry}");
+        }
+        // `~/` expands at the RPC boundary; exactly 64 paths is accepted.
+        let home_file = crate::repos::home_dir().join(".zeron-t1b1-test-marker");
+        std::fs::write(&home_file, b"x").unwrap();
+        let mut full: Vec<String> = vec!["~/.zeron-t1b1-test-marker".into()];
+        full.extend((0..63).map(|i| format!("/tmp/zeron-t1b1-missing-{i}")));
+        let reply = rpc
+            .handle(methods::GET_PATHS_METADATA, serde_json::json!({ "paths": full }))
+            .await
+            .unwrap();
+        let RpcReply::Value(value) = reply else {
+            panic!("unary reply expected")
+        };
+        let entries = value["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 64);
+        assert_eq!(entries[0]["kind"], "file");
+        std::fs::remove_file(&home_file).unwrap();
+        // 1..=64 paths: empty and oversized batches are request errors.
+        for paths in [
+            serde_json::json!([]),
+            serde_json::json!(vec!["/tmp/x"; 65]),
+        ] {
+            let error = match rpc
+                .handle(methods::GET_PATHS_METADATA, serde_json::json!({ "paths": paths }))
+                .await
+            {
+                Err(error) => error,
+                Ok(_) => panic!("out-of-range paths accepted"),
+            };
+            assert!(matches!(error, RpcError::BadParams(_)), "{error}");
+        }
+        core.sessions.shutdown().await;
+    }
+
     #[test]
     fn local_device_is_not_forwardable() {
         assert!(!forwardable(methods::LOCAL_DEVICE));
@@ -6857,6 +6973,8 @@ mod tests {
         assert!(!is_stream_method(methods::SEARCH_WORKSPACE_FILES));
         assert!(forwardable(methods::WARM_WORKSPACE_SEARCH));
         assert!(!is_stream_method(methods::WARM_WORKSPACE_SEARCH));
+        assert!(forwardable(methods::GET_PATHS_METADATA));
+        assert!(!is_stream_method(methods::GET_PATHS_METADATA));
         assert!(forwardable(methods::SEARCH_WORKSPACE_CONTENT));
         assert!(!is_stream_method(methods::SEARCH_WORKSPACE_CONTENT));
         assert!(forwardable(methods::SEARCH_HOME_FOLDERS));

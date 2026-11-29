@@ -1576,6 +1576,28 @@ async fn workspace_file_surface_proxies_over_the_relay() {
         .expect("remote search warm-up");
     assert!(matches!(warm["state"].as_str(), Some("building" | "ready")));
 
+    // Workspace-independent metadata forwards the same way: `src/remote.rs`
+    // lives on device B. The answer must be B's, not A's: a host's own
+    // `device-id` state file is blocked on that host but an ordinary file on
+    // the other, so only B answers "file" / null respectively.
+    let remote_file = repo_b.join("src/remote.rs").to_string_lossy().into_owned();
+    let a_state = dirs.path().join("a-files/device-id").to_string_lossy().into_owned();
+    let b_state = dirs.path().join("b-files/device-id").to_string_lossy().into_owned();
+    let metadata = client
+        .call(
+            methods::GET_PATHS_METADATA,
+            serde_json::json!({
+                "paths": [remote_file, "//host/share/x", a_state, b_state],
+                "targetDeviceId": "device-b",
+            }),
+        )
+        .await
+        .expect("remote paths metadata");
+    assert_eq!(metadata["entries"][0]["kind"], "file");
+    assert!(metadata["entries"][1].is_null());
+    assert_eq!(metadata["entries"][2]["kind"], "file");
+    assert!(metadata["entries"][3].is_null());
+
     let content = client
         .call(
             methods::SEARCH_WORKSPACE_CONTENT,
