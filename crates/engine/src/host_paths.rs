@@ -4,21 +4,31 @@
 //!
 //! Like t3code's `serverInternalPaths`: no user-path blocklist — `~/.ssh` or
 //! `.env` are readable after an explicit click — but Zeron's own state is
-//! never served: the engine data dir (credentials under `cloud/`, the
-//! sqlite DBs, device/account state) except the user workspaces it holds
-//! (`repos/`, `scratch/`), plus `/dev/fd`. Network paths (`//host`,
-//! `\\host`) are rejected outright.
+//! never served: everything in the engine data dir (credentials under
+//! `cloud/`, the sqlite DBs, device/account state) except the real user
+//! workspace roots it may hold (`repos/`, `scratch/`, and the effective
+//! worktree root when it resolves inside the data dir). `/proc` of this
+//! process and `/dev/fd` are blocked. Network paths (`//host`, `\\host`,
+//! `/\…`, `\/…`) are rejected outright.
+//!
+//! TOCTOU note for callers (`ReadHostFile`): a dangling symlink resolves
+//! lexically here, so the returned path is not fully canonical in that case.
+//! Readers must open the file first, re-resolve the opened path (e.g. via
+//! `/proc/self/fd` or `fstat`), and refuse anything that is not a regular
+//! file — otherwise `/dev/zero`, `/dev/urandom`, or a FIFO would hang or
+//! stream forever.
 
 use std::path::{Component, Path, PathBuf};
 
-use crate::repos;
+use crate::repos::{self, Repos};
 
 /// Why an absolute host path may not be read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HostPathRejection {
-    /// `//host/share` or `\\host\share`: network shares are never opened.
+    /// `//host/share`, `\\host\share` (any `/`\`\` mix): network shares are
+    /// never opened.
     Network,
-    /// Zeron-internal state/credentials/DB, or `/dev/fd`.
+    /// Zeron-internal state/credentials/DB, this process's `/proc`, `/dev/fd`.
     Internal,
     /// Not an absolute path after `~` expansion (caller contract violation).
     NotAbsolute,
@@ -29,59 +39,139 @@ impl HostPathRejection {
     pub fn code(self) -> &'static str {
         match self {
             Self::Network => "network_path",
-            Self::Internal => "blocked",
-            Self::NotAbsolute => "blocked",
+            Self::Internal | Self::NotAbsolute => "blocked",
         }
     }
 }
 
-/// Folders inside the engine data dir that hold user workspaces rather than
-/// Zeron state, so files under them stay readable.
-const DATA_DIR_USER_ROOTS: &[&str] = &["repos", "scratch"];
+/// Blocking policy for workspace-independent host paths: the engine data dir
+/// plus the real user workspace roots, which may live inside it.
+#[derive(Debug, Clone)]
+pub struct HostPathPolicy {
+    data_dir: PathBuf,
+    user_roots: Vec<PathBuf>,
+}
 
-/// Validate an absolute host path (`~/` allowed) for workspace-independent
-/// reads, returning the canonical path (symlinks resolved when it exists).
-pub fn resolve_host_path(data_dir: &Path, written: &str) -> Result<PathBuf, HostPathRejection> {
-    if written.starts_with("//") || written.starts_with("\\\\") || written.starts_with("\\/") {
-        return Err(HostPathRejection::Network);
+impl HostPathPolicy {
+    /// `user_roots`: folders that hold user workspaces rather than Zeron
+    /// state — pass the real locations, never hardcoded names.
+    pub fn new(data_dir: &Path, user_roots: impl IntoIterator<Item = PathBuf>) -> Self {
+        Self {
+            data_dir: canonicalize_lenient(data_dir),
+            user_roots: user_roots
+                .into_iter()
+                .map(|root| canonicalize_lenient(&root))
+                .collect(),
+        }
     }
-    if written.contains('\0') {
-        return Err(HostPathRejection::Internal);
+
+    /// Policy for this host's engine: clones/created repos, projectless
+    /// scratch folders, and the effective worktree root (custom or default,
+    /// `ZERON_WORKTREES_DIR` override already applied by `Repos`).
+    pub fn from_repos(repos: &Repos) -> Self {
+        let data_dir = repos.data_dir();
+        let worktrees = PathBuf::from(repos.worktree_settings().effective_directory);
+        Self::new(
+            data_dir,
+            [
+                data_dir.join("repos"),
+                repos.scratch_root(),
+                worktrees,
+            ],
+        )
     }
-    let expanded = repos::expand_home(written).map_err(|_| HostPathRejection::NotAbsolute)?;
-    let path = PathBuf::from(&expanded);
-    if !path.is_absolute() {
-        return Err(HostPathRejection::NotAbsolute);
-    }
-    let canonical = canonicalize_lenient(&path);
-    if is_proc_fd(&canonical) {
-        return Err(HostPathRejection::Internal);
-    }
-    let data_dir = canonicalize_lenient(data_dir);
-    if let Ok(rel) = canonical.strip_prefix(&data_dir) {
-        let first = rel.components().next().and_then(|c| match c {
-            Component::Normal(name) => name.to_str(),
-            _ => None,
-        });
-        // Everything in the data dir is Zeron state except cloned/created
-        // user workspaces (`repos/`) and projectless scratch folders.
-        if !first.is_some_and(|name| DATA_DIR_USER_ROOTS.contains(&name)) {
+
+    /// Validate an absolute host path (`~/` allowed) for
+    /// workspace-independent reads, returning the canonical path (symlinks
+    /// resolved when it exists).
+    pub fn resolve(&self, written: &str) -> Result<PathBuf, HostPathRejection> {
+        if written.starts_with("//")
+            || written.starts_with("\\\\")
+            || written.starts_with("\\/")
+            || written.starts_with("/\\")
+        {
+            return Err(HostPathRejection::Network);
+        }
+        if written.contains('\0') {
             return Err(HostPathRejection::Internal);
         }
+        let expanded = repos::expand_home(written).map_err(|_| HostPathRejection::NotAbsolute)?;
+        let path = PathBuf::from(&expanded);
+        if !path.is_absolute() {
+            return Err(HostPathRejection::NotAbsolute);
+        }
+        // Check before canonicalizing too: on Linux `/dev/fd` resolves away.
+        if is_dev_fd(&path) {
+            return Err(HostPathRejection::Internal);
+        }
+        let canonical = canonicalize_lenient(&path);
+        if is_dev_fd(&canonical) || is_self_proc(&canonical) || is_windows_unc(&canonical) {
+            return Err(HostPathRejection::Internal);
+        }
+        if canonical.starts_with(&self.data_dir) {
+            // Everything in the data dir is Zeron state except the real user
+            // workspace roots (repos clones, scratch folders, worktrees).
+            let in_user_root = self
+                .user_roots
+                .iter()
+                .any(|root| canonical.starts_with(root));
+            if !in_user_root {
+                return Err(HostPathRejection::Internal);
+            }
+        }
+        Ok(canonical)
     }
-    Ok(canonical)
 }
 
-/// `std::fs::canonicalize` when the path exists; otherwise a lexical
-/// normalization (`.`, `..`, duplicate separators) of the absolute path, so
-/// missing files still get a stable blocked/not-blocked decision.
+/// `/dev/fd`: reading it would expose the engine's own open descriptors.
+fn is_dev_fd(path: &Path) -> bool {
+    let mut components = path.components();
+    if components.next() != Some(Component::RootDir) {
+        return false;
+    }
+    matches!(
+        components.next(),
+        Some(Component::Normal(name)) if name == "dev"
+    ) && matches!(
+        components.next(),
+        Some(Component::Normal(name)) if name == "fd"
+    )
+}
+
+/// This process's `/proc` (`/proc/self`, `/proc/thread-self`, `/proc/<pid>` —
+/// where `/dev/fd` ends up on Linux): `environ`, `mem`, `maps`, `fd/…` are
+/// all engine-internal.
+fn is_self_proc(path: &Path) -> bool {
+    let mut components = path.components();
+    if components.next() != Some(Component::RootDir) {
+        return false;
+    }
+    if !matches!(components.next(), Some(Component::Normal(name)) if name == "proc") {
+        return false;
+    }
+    let Some(Component::Normal(entry)) = components.next() else {
+        return false;
+    };
+    entry == "self"
+        || entry == "thread-self"
+        || entry == std::process::id().to_string().as_str()
+}
+
+/// Windows canonicalizes UNC shares to `\\?\UNC\host\share`.
+fn is_windows_unc(path: &Path) -> bool {
+    if !cfg!(windows) {
+        return false;
+    }
+    path.to_string_lossy().starts_with(r"\\?\UNC\")
+}
+
+/// `std::fs::canonicalize` when the path exists; otherwise canonicalize the
+/// deepest existing ancestor (so symlinks like `/var` → `/private/var` still
+/// resolve) and re-append the rest with `.`/`..` handled lexically.
 fn canonicalize_lenient(path: &Path) -> PathBuf {
     if let Ok(canonical) = std::fs::canonicalize(path) {
         return canonical;
     }
-    // Missing file: canonicalize the deepest existing ancestor (so symlinks
-    // like `/var` → `/private/var` still resolve) and re-append the rest
-    // with `.`/`..` handled lexically.
     let mut rest = Vec::new();
     let mut cursor = path;
     while let Some(parent) = cursor.parent() {
@@ -104,31 +194,6 @@ fn canonicalize_lenient(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
-/// `/dev/fd` (macOS) and its Linux resolution `/proc/self/fd`: reading them
-/// would expose the engine's own open descriptors.
-fn is_proc_fd(path: &Path) -> bool {
-    let mut components = path.components();
-    if components.next() != Some(Component::RootDir) {
-        return false;
-    }
-    let first = components.next().and_then(|c| match c {
-        Component::Normal(name) => name.to_str(),
-        _ => None,
-    });
-    match first {
-        Some("dev") => components.next() == Some(Component::Normal(std::ffi::OsStr::new("fd"))),
-        Some("proc") => {
-            let second = components.next().and_then(|c| match c {
-                Component::Normal(name) => name.to_str(),
-                _ => None,
-            });
-            second == Some("self")
-                && components.next() == Some(Component::Normal(std::ffi::OsStr::new("fd")))
-        }
-        _ => false,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -137,17 +202,29 @@ mod tests {
         tempfile::tempdir().unwrap()
     }
 
+    fn policy(dir: &Path) -> HostPathPolicy {
+        HostPathPolicy::new(
+            dir,
+            [dir.join("repos"), dir.join("scratch"), dir.join("worktrees")],
+        )
+    }
+
     #[test]
     fn network_paths_rejected() {
         let dir = data_dir();
-        assert_eq!(
-            resolve_host_path(dir.path(), "//host/share/file.txt"),
-            Err(HostPathRejection::Network)
-        );
-        assert_eq!(
-            resolve_host_path(dir.path(), "\\\\host\\share\\file.txt"),
-            Err(HostPathRejection::Network)
-        );
+        let policy = policy(dir.path());
+        for written in [
+            "//host/share/file.txt",
+            "\\\\host\\share\\file.txt",
+            "\\/host/share",
+            "/\\host/share",
+        ] {
+            assert_eq!(
+                policy.resolve(written),
+                Err(HostPathRejection::Network),
+                "{written}"
+            );
+        }
     }
 
     #[test]
@@ -157,6 +234,7 @@ mod tests {
         std::fs::create_dir_all(&cloud).unwrap();
         std::fs::write(dir.path().join("docs.sqlite3"), b"x").unwrap();
         std::fs::write(cloud.join("git-credentials"), b"x").unwrap();
+        let policy = policy(dir.path());
         for path in [
             dir.path().join("docs.sqlite3"),
             dir.path().join("pull-requests.sqlite3-wal"),
@@ -167,7 +245,7 @@ mod tests {
         ] {
             let written = path.to_string_lossy().into_owned();
             assert_eq!(
-                resolve_host_path(dir.path(), &written),
+                policy.resolve(&written),
                 Err(HostPathRejection::Internal),
                 "{written}"
             );
@@ -177,38 +255,89 @@ mod tests {
     #[test]
     fn user_workspaces_in_data_dir_allowed() {
         let dir = data_dir();
-        let file = dir.path().join("repos").join("repo").join("src/a.rs");
+        let policy = policy(dir.path());
+        for file in [
+            dir.path().join("repos").join("repo").join("src/a.rs"),
+            dir.path().join("scratch").join("chat").join("notes.md"),
+            // The default worktree root (~/.zeron/worktrees) sits inside the
+            // default data dir: files there are user workspaces.
+            dir.path().join("worktrees").join("repo").join("wt").join("x.rs"),
+        ] {
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, b"x").unwrap();
+            let written = file.to_string_lossy().into_owned();
+            assert!(policy.resolve(&written).is_ok(), "{written}");
+        }
+    }
+
+    #[test]
+    fn custom_worktree_root_inside_data_dir_allowed() {
+        let dir = data_dir();
+        // A custom worktree location inside the data dir is still a user root.
+        let custom = dir.path().join("custom-wt");
+        let policy = HostPathPolicy::new(
+            dir.path(),
+            [dir.path().join("repos"), dir.path().join("scratch"), custom.clone()],
+        );
+        let file = custom.join("repo").join("wt").join("x.rs");
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         std::fs::write(&file, b"x").unwrap();
-        let written = file.to_string_lossy().into_owned();
-        let resolved = resolve_host_path(dir.path(), &written).unwrap();
-        assert!(resolved.ends_with("src/a.rs"));
+        assert!(policy.resolve(&file.to_string_lossy()).is_ok());
+        // …while its sibling state stays blocked.
+        std::fs::write(dir.path().join("repos.json"), b"[]").unwrap();
+        assert_eq!(
+            policy.resolve(&dir.path().join("repos.json").to_string_lossy()),
+            Err(HostPathRejection::Internal)
+        );
     }
 
     #[test]
     fn ssh_and_env_not_blocked() {
         let dir = data_dir();
+        let policy = policy(dir.path());
         // `~/` expands; `~/.ssh/x` is a user file, never blocked (§13 O2).
-        let resolved = resolve_host_path(dir.path(), "~/.ssh/x").unwrap();
+        let resolved = policy.resolve("~/.ssh/x").unwrap();
         assert!(resolved.ends_with(".ssh/x"), "{}", resolved.display());
         let home = repos::home_dir().join(".env");
-        assert!(resolve_host_path(dir.path(), &home.to_string_lossy()).is_ok());
+        assert!(policy.resolve(&home.to_string_lossy()).is_ok());
     }
 
     #[test]
     fn dev_fd_blocked() {
         let dir = data_dir();
+        let policy = policy(dir.path());
         assert_eq!(
-            resolve_host_path(dir.path(), "/dev/fd/3"),
+            policy.resolve("/dev/fd/3"),
             Err(HostPathRejection::Internal)
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn proc_self_blocked() {
+        let dir = data_dir();
+        let policy = policy(dir.path());
+        let pid = std::process::id().to_string();
+        for written in [
+            "/proc/self/environ".to_string(),
+            "/proc/self/fd/1".to_string(),
+            "/proc/thread-self/maps".to_string(),
+            format!("/proc/{pid}/environ"),
+            format!("/proc/{pid}/mem"),
+        ] {
+            assert_eq!(
+                policy.resolve(&written),
+                Err(HostPathRejection::Internal),
+                "{written}"
+            );
+        }
     }
 
     #[test]
     fn relative_path_rejected() {
         let dir = data_dir();
         assert_eq!(
-            resolve_host_path(dir.path(), "src/a.rs"),
+            policy(dir.path()).resolve("src/a.rs"),
             Err(HostPathRejection::NotAbsolute)
         );
     }
@@ -226,7 +355,7 @@ mod tests {
         std::os::unix::fs::symlink(&cloud, &link).unwrap();
         #[cfg(unix)]
         assert_eq!(
-            resolve_host_path(dir.path(), &link.join("git-credentials").to_string_lossy()),
+            policy(dir.path()).resolve(&link.join("git-credentials").to_string_lossy()),
             Err(HostPathRejection::Internal)
         );
     }
@@ -236,7 +365,7 @@ mod tests {
         let dir = data_dir();
         let written = format!("{}/../docs.sqlite3", dir.path().join("sub").display());
         assert_eq!(
-            resolve_host_path(dir.path(), &written),
+            policy(dir.path()).resolve(&written),
             Err(HostPathRejection::Internal)
         );
     }
@@ -245,5 +374,6 @@ mod tests {
     fn rejection_codes() {
         assert_eq!(HostPathRejection::Network.code(), "network_path");
         assert_eq!(HostPathRejection::Internal.code(), "blocked");
+        assert_eq!(HostPathRejection::NotAbsolute.code(), "blocked");
     }
 }
