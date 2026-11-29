@@ -178,7 +178,9 @@ test("control scroll: a board's column shown in full keeps the place", function(
 	app:frames(30)
 	local start = top(app)
 	local more = "#control-board >> #orch-col-done >> .orch-show-more"
-	expect(app:has(more)).to_be(true)
+	-- (Once the column has laid its cards out: a loaded runner's frames can
+	-- come before it has.)
+	expect(app:wait(more, { timeout_ms = 3000 })).to_be(true)
 	-- (Scrolled down until the button is in the middle of the view.)
 	local line = string.match(app:tree(more), "[^\n]+") or ""
 	local y = tonumber(string.match(line, " %-?[%d%.]+,(%-?[%d%.]+) ")) or 0
