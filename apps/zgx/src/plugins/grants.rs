@@ -75,6 +75,10 @@ pub fn own(id: &str) -> Capability {
     Capability::Named(format!("plugin:{id}"))
 }
 
+pub fn prediction(id: &str) -> Capability {
+    Capability::Named(format!("plugin:{id}:prediction"))
+}
+
 /// Where plugin `id`'s tabs are drawn, as the SDK places them.
 pub fn tab_selector(id: &str) -> String {
     format!(".plugin-tab.plugin-{id}")
@@ -238,6 +242,7 @@ pub fn capabilities(id: &str, permissions: &[String], change: &[String], replace
             "pages.add" => out.push(Capability::Override(page_selector(id))),
             "navigate" => out.push(named("zeron.navigate")),
             "compose" => out.push(named("zeron.compose")),
+            "composer.predict" => out.push(prediction(id)),
             "devices" => out.push(named("zeron.devices")),
             "network" => out.push(Capability::Fetch),
             "clipboard" => out.push(Capability::Clipboard),

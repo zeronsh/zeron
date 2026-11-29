@@ -418,6 +418,17 @@ impl HarnessRegistry {
         }
     }
 
+    pub(crate) fn try_prediction_lease(
+        &self,
+        id: HarnessId,
+    ) -> Option<tokio::sync::OwnedRwLockReadGuard<()>> {
+        if self.update_pending(id) {
+            return None;
+        }
+        let lease = self.gate(id).try_read_owned().ok()?;
+        (!self.update_pending(id)).then_some(lease)
+    }
+
     /// Exclusive lease held from immediately before update mutation through
     /// post-install verification.
     pub async fn update_lease(&self, id: HarnessId) -> tokio::sync::OwnedRwLockWriteGuard<()> {
@@ -527,6 +538,10 @@ impl HarnessRegistry {
             .into_iter()
             .filter(|id| auto_enabled(*id) && !disabled.contains(id) && self.installed_for(*id))
             .collect()
+    }
+
+    pub(crate) fn prediction_enabled(&self, id: HarnessId) -> bool {
+        !self.prefs().disabled.contains(&id) && self.installed_for(id)
     }
 
     /// Whether this device's CLI probe passes for `id` (no spawn, no resolve).

@@ -90,6 +90,9 @@ export type Fixed = { name: string?, worktree: boolean, project: string?, hue: s
 export type Props = {
 	value: State<string>,
 	placeholder: (string | Message)?,
+	prediction: (() -> { text: string, hint: boolean }?)?,
+	on_prediction_dismiss: (() -> ())?,
+	on_prediction_focus: ((on: boolean) -> ())?,
 	-- What sends (the shipping app's setting): "enter", ↩ sends and ⇧↩
 	-- breaks the line; "mod_enter", ⌘↩ sends and ↩ breaks the line. ⌘↩
 	-- sends either way. Enter by default.
@@ -1682,6 +1685,21 @@ return ui.component(function(props: Props): Node
 		return if type(own) == "string" then own else own:get()
 	end
 
+	local function prediction(): { text: string, hint: boolean }?
+		if props.prediction and value:get() == "" and not asking() and not dictating()
+			and not disabled() and not dropping:get() and not has_cargo() and not (running and running:get())
+		then
+			return props.prediction()
+		end
+		return nil
+	end
+
+	local function dismiss_prediction()
+		if props.on_prediction_dismiss then
+			props.on_prediction_dismiss()
+		end
+	end
+
 	local surface = ui.div {
 		ref = pill,
 		on_resize = measure(pill_w, "w"),
@@ -1703,6 +1721,9 @@ return ui.component(function(props: Props): Node
 		end,
 		on_file_hover = function(inside: boolean)
 			dropping:set(inside)
+			if inside then
+				dismiss_prediction()
+			end
 		end,
 		on_file_drop = function(files: { any })
 			dropping:set(false)
@@ -1767,7 +1788,7 @@ return ui.component(function(props: Props): Node
 			-- asked): over the empty draft, taking no pointer.
 			ui.show(
 				function()
-					return value:get() == ""
+					return value:get() == "" and not prediction()
 				end,
 				ui.text {
 					placeholder,
@@ -1783,6 +1804,41 @@ return ui.component(function(props: Props): Node
 					color = "$text.tertiary",
 				}
 			),
+			if props.prediction then ui.show(function(): boolean
+				return prediction() ~= nil
+			end, ui.row {
+				hook = false,
+				absolute = true,
+				left = 0,
+				top = 0,
+				right = 0,
+				gap = "$space.2",
+				pointer_events = "none",
+				ui.text {
+					function(): string
+						local suggestion = prediction()
+						return if suggestion then suggestion.text else ""
+					end,
+					id = "composer-prediction",
+					min_w = 0,
+					truncate = true,
+					text_size = "$zeron.composer.text",
+					line_height = "$zeron.composer.line",
+					color = "$text.tertiary",
+				},
+				ui.show(function(): boolean
+					local suggestion = prediction()
+					return suggestion ~= nil and suggestion.hint
+				end, ui.text {
+					function(): string
+						return locale.s("ds.composer.prediction_hint")
+					end,
+					shrink = 0,
+					text_size = "$font.size.xs",
+					line_height = "$zeron.composer.line",
+					color = "$text.secondary",
+				}),
+			}) else nil,
 			ui.textarea(EditorMenu.on({
 				ref = field,
 				value = value,
@@ -1810,7 +1866,14 @@ return ui.component(function(props: Props): Node
 				highlight = mentions.highlight,
 				active_descendant = m.descendant,
 				on_caret = m.on_caret,
+				on_focus = if props.on_prediction_focus then function()
+					(props.on_prediction_focus :: (boolean) -> ())(true)
+				end else nil,
+				on_blur = if props.on_prediction_focus then function()
+					(props.on_prediction_focus :: (boolean) -> ())(false)
+				end else nil,
 				on_paste = function(e)
+					dismiss_prediction()
 					-- (Files first: a copied file puts its name in `text` too.)
 					if e.files and #e.files > 0 and props.on_files then
 						props.on_files(e.files)
@@ -1855,6 +1918,22 @@ return ui.component(function(props: Props): Node
 								props.on_close_question()
 							end
 							return true
+						end
+					end
+					if (e.key == "Tab" or e.key == "Escape")
+						and not (e.shift or e.cmd or e.ctrl or e.alt or e.meta or e["repeat"])
+					then
+						local suggestion = prediction()
+						if suggestion then
+							if e.key == "Escape" then
+								dismiss_prediction()
+								return true
+							end
+							local el = field:peek()
+							if el and el:replace_selection(suggestion.text) then
+								dismiss_prediction()
+								return true
+							end
 						end
 					end
 					-- A bare Escape: the caller's first (stopping the agent, where

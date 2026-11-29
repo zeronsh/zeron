@@ -39,7 +39,7 @@ const VERSION: u64 = 1;
 /// granted on install, even to your own plugins; always asked. (A
 /// `ui.replace` module runs as the app's own code, every app grant with it:
 /// zgx's `require` of `@app/…` loads the replacement in the app's VM.)
-pub const OUTSIDE_SANDBOX: &[&str] = &["native", "commands", "service", "devices", "ui.replace"];
+pub const OUTSIDE_SANDBOX: &[&str] = &["native", "commands", "service", "devices", "ui.replace", "composer.predict"];
 
 /// The hosts of a plugin with "network" that names none: any public one.
 pub const ANY_HOST: &str = "*";

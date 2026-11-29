@@ -628,6 +628,7 @@
       "always_allow": "Always allow",
       "allow": "Allow",
       "listening": "Listening",
+      "prediction_hint": "Tab to accept",
       "placeholder": {
         "answer_picked": "Type your own answer, or leave this blank to use the selected option",
         "answer": "Type your own answer, or pick an option above",
@@ -3042,6 +3043,10 @@
         "compose": {
           "title": "Put text in the message box",
           "detail": "You still send it."
+        },
+        "composer_predict": {
+          "title": "Request draft suggestions using your current chat model",
+          "detail": "Shares relevant chat context with the selected provider. Extra requests may use paid tokens or subscription limits. You choose whether to accept and send each suggestion."
         },
         "network": {
           "title": "Connect to the internet",

@@ -66,6 +66,9 @@ export type Session = {
 	plan: boolean?,
 	-- A turn is running.
 	running: boolean?,
+	prediction_generation: number?,
+	prediction_turn: string?,
+	prediction_completion: string?,
 	-- How much of the model's context is used, 0 to 1; and what it holds,
 	-- as the agent reports it (tokens in it, the window's size).
 	context: number?,

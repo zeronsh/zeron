@@ -1182,6 +1182,27 @@ return function(id: string): any
 		ui.invoke("zeron.compose.insert", text)
 	end
 
+	M.predictions = {
+		supported = function(): boolean
+			local ok, supported = pcall(function(): boolean
+				return ui.shared(`{prefix}.prediction_sdk`, false):peek() == true
+			end)
+			return ok and supported == true
+		end,
+		observe = function(on_eligible: (string) -> ())
+			local offered = ui.shared(`{prefix}.prediction_ticket`, "")
+			ui.effect(function()
+				local ticket = offered:get()
+				if ticket ~= "" then
+					on_eligible(ticket)
+				end
+			end)
+		end,
+		request = function(ticket: string, max_chars: number, show_hint: boolean)
+			ui.invoke(`{prefix}.prediction_request`, { ticket = ticket, max_chars = max_chars, show_hint = show_hint })
+		end,
+	}
+
 	-- A review comment on a file or a diff, as a chip on a session's draft
 	-- (the one shown without `session`): `file` the project's path, `line`
 	-- (and a range's last, `to`), `side` "L" (the original file's line) or

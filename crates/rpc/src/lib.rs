@@ -75,6 +75,8 @@ pub mod methods {
     pub const ADD_OWN_AGENT: &str = "AddOwnAgent";
     /// Flip a harness's enablement on the target device (Settings → Providers);
     /// replies with the device's fresh `ListHarnesses` catalog.
+    pub const COMPOSER_PREDICTION: &str = "ComposerPrediction";
+    pub const CANCEL_COMPOSER_PREDICTION: &str = "CancelComposerPrediction";
     pub const GET_TITLE_SETTINGS: &str = "GetTitleSettings";
     pub const SET_TITLE_SETTINGS: &str = "SetTitleSettings";
     /// Whether agents' commits on this device credit Zeron
@@ -612,6 +614,8 @@ pub fn local_only(method: &str) -> bool {
         methods::ACCESS_TOKEN
             | methods::STEP_UP
             | methods::DELETE_ACCOUNT
+            | methods::COMPOSER_PREDICTION
+            | methods::CANCEL_COMPOSER_PREDICTION
             | methods::REVIEW_PLUGIN
             | methods::REVIEW_TEMPLATE
             // Plugins: authoring, tools and the window's channel stay this

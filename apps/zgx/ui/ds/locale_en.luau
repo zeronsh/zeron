@@ -493,6 +493,7 @@ return {
 	["ds.composer.always_allow"] = "Always allow",
 	["ds.composer.allow"] = "Allow",
 	["ds.composer.listening"] = "Listening",
+	["ds.composer.prediction_hint"] = "Tab to accept",
 	["ds.composer.placeholder.answer_picked"] = "Type your own answer, or leave this blank to use the selected option",
 	["ds.composer.placeholder.answer"] = "Type your own answer, or pick an option above",
 	["ds.composer.placeholder.instead"] = "Or say what to do instead…",

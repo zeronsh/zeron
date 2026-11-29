@@ -28,6 +28,7 @@ pub const KNOWN_PERMISSIONS: &[&str] = &[
     "notifications",
     "navigate",
     "compose",
+    "composer.predict",
     "network",
     "clipboard",
     "files",
@@ -284,11 +285,23 @@ impl Manifest {
             .get("author")
             .and_then(|v| v.as_str())
             .map(str::to_owned);
-        let permissions =
+        let mut permissions =
             string_list(object.get("permissions"), "permissions").unwrap_or_else(|e| {
                 problems.push(e);
                 Vec::new()
             });
+        match string_list(object.get("optional_permissions"), "optional_permissions") {
+            Ok(optional) => {
+                for permission in optional {
+                    if KNOWN_PERMISSIONS.contains(&permission.as_str())
+                        && !permissions.contains(&permission)
+                    {
+                        permissions.push(permission);
+                    }
+                }
+            }
+            Err(problem) => problems.push(problem),
+        }
         let ui = match object.get("ui") {
             None | Some(serde_json::Value::Null) => UiSpec::default(),
             Some(serde_json::Value::Object(ui)) => UiSpec {

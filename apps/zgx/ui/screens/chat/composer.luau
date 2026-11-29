@@ -35,6 +35,7 @@ local Asks = require("@app/screens/chat/asks")
 local mentions = require("@ds/composer_mentions")
 local Invocations = require("@app/screens/chat/invocations")
 local ZeronCommands = require("@app/screens/chat/zeron_commands")
+local Predictions = require("@app/screens/chat/predictions")
 -- (Loaded with the chat page: captures land on its composer.)
 local Appshots = require("@app/screens/chat/appshots")
 
@@ -83,6 +84,20 @@ local function equal(a: any, b: any): boolean
 	end
 	return a == b
 end
+
+local function apply_pick(req: { [string]: any }, pick: { [string]: any }, catalog: store.Catalog)
+	for k, v in pick do
+		req[k] = v
+	end
+	if pick.model then
+		for _, m in catalog.models do
+			if m.value == pick.model then
+				req.harness = m.harness
+			end
+		end
+	end
+end
+
 -- The tray open behind the composer (its todos, tasks or queue), kept
 -- across a reload.
 local TRAY = ui.state("chat_tray", nil :: ("todos" | "tasks" | "queue")?)
@@ -652,8 +667,41 @@ local function Composer(): Node
 		end
 		shared.show(key)
 	end)
+	local predictions = Predictions.bind(open, function(s: store.Session): Predictions.Selection?
+		local pick = shared.picks:get()[s.id]
+		local current: { [string]: any } = {}
+		for field in DRAFTED do
+			local choice = locals[field]:get()
+			local effective = if pick and pick[field] ~= nil then pick[field] else (s :: any)[field]
+			if not equal(choice, effective) then
+				return nil
+			end
+			current[field] = effective
+		end
+		if not s.harness then
+			return nil
+		end
+		local request = { pending = pick ~= nil } :: { [string]: any }
+		if pick then
+			apply_pick(request, pick, store.catalog:get())
+		end
+		local harness = request.harness or (if request.model then string.match(request.model, "^([^/]+)/") else nil) or s.harness
+		return {
+			model = current.model,
+			harness = harness,
+			effort = current.effort,
+			fast = current.fast,
+			options = current.options,
+			access = access:get(),
+			plan = plan:get(),
+			request = request,
+		}
+	end, function(): boolean
+		return model_open:get() or editing:get() ~= nil or TRAY:get() ~= nil
+	end)
 
 	local function send(text: string)
+		predictions.cancel()
 		-- Editing a queued message: Send saves it.
 		if editing:peek() then
 			end_edit("commit")
@@ -716,16 +764,7 @@ local function Composer(): Node
 			local pick = shared.picks:peek()[id]
 			local req: { [string]: any } = { session = id, text = text_out, attachments = attachments, appshots = Appshots.of_cargo(carried) }
 			if pick and not running:peek() then
-				for k, v in pick do
-					req[k] = v
-				end
-				if pick.model then
-					for _, m in store.catalog:peek().models do
-						if m.value == pick.model then
-							req.harness = m.harness
-						end
-					end
-				end
+				apply_pick(req, pick, store.catalog:peek())
 			end
 			local function deliver(message_id: string?)
 				req.message_id = message_id
@@ -933,6 +972,9 @@ local function Composer(): Node
 			tray = TRAY,
 			value = shared.text,
 			placeholder = ui.t("chat.composer.placeholder"),
+			prediction = predictions.get,
+			on_prediction_dismiss = predictions.cancel,
+			on_prediction_focus = predictions.focus,
 			expanded = shown_new,
 			snap = snap,
 			menus_below = shown_new,
@@ -983,6 +1025,7 @@ local function Composer(): Node
 			cargo = shared.cargo,
 			on_remove_cargo = shared.remove_cargo,
 			on_attach = function()
+				predictions.cancel()
 				ui.open_files({ title = ui.t("chat.composer.attach_files"):get(), multiple = true }):after(function(files: any)
 					if files and #files > 0 then
 						shared.attach_files(files)

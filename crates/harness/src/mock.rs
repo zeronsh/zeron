@@ -211,6 +211,42 @@ impl Harness for MockHarness {
             },
         ])
     }
+    fn supports_prediction(&self, model: &str) -> bool {
+        matches!(model, "mock-1" | "mock-fable-5")
+    }
+
+    async fn run_prediction(
+        &self,
+        request: RunRequest,
+        controls: RunControls,
+    ) -> Result<BoxStream<'static, Result<AgentEvent, HarnessError>>, HarnessError> {
+        let model = request
+            .model
+            .filter(|model| self.supports_prediction(model))
+            .ok_or_else(|| HarnessError::Protocol("unresolved mock model".into()))?;
+        Ok(futures::stream::iter([
+            Ok(AgentEvent::SessionStarted {
+                harness: self.id(),
+                model,
+                tools: Vec::new(),
+                cwd: request.cwd,
+                session_id: String::new(),
+                assistant_message_id: String::new(),
+            }),
+            Ok(AgentEvent::TextDelta {
+                text: r#"{"suggestion":"Rerun the checks and report any failures."}"#.into(),
+            }),
+            Ok(AgentEvent::Done {
+                status: DoneStatus::Completed,
+                result: None,
+                error: None,
+                session_id: None,
+            }),
+        ])
+        .take_until(controls.interrupt.cancelled_owned())
+        .boxed())
+    }
+
     async fn run_title(
         &self,
         request: RunRequest,

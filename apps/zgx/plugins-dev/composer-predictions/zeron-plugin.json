@@ -1,0 +1,55 @@
+{
+  "id": "composer-predictions",
+  "name": "Composer predictions",
+  "version": "0.2.0",
+  "description": "Offers a draft suggestion after an agent finishes. Uses the prediction SDK when present and local suggestions on stock Zeron.",
+  "entry": "init.luau",
+  "permissions": ["ui.add", "sessions.read", "messages.read", "clipboard"],
+  "optional_permissions": ["composer.predict"],
+  "settings_description": "Stock Zeron uses local suggestions in Auto. Native predictions support Local Mock in this preview. Manual selections require the native SDK. Live providers and remote native chats produce no suggestion.",
+  "settings": [
+    {
+      "id": "enabled",
+      "kind": "switch",
+      "label": "Enable composer predictions",
+      "description": "Offer a draft suggestion after an agent finishes a turn.",
+      "default": false
+    },
+    {
+      "id": "provider",
+      "kind": "choice",
+      "label": "Provider",
+      "description": "Auto follows the active chat. An explicit choice applies only to predictions.",
+      "default": "auto",
+      "options": [
+        { "value": "auto", "label": "Auto" },
+        { "value": "mock", "label": "Local Mock", "description": "Uses the local Mock provider on a host with the prediction SDK." }
+      ]
+    },
+    {
+      "id": "model",
+      "kind": "text",
+      "label": "Model",
+      "description": "Clear the field to follow the chat model. Enter an exact model ID if you change provider. Local Mock offers mock-1 and mock-fable-5.",
+      "placeholder": "Auto",
+      "default": ""
+    },
+    {
+      "id": "max_chars",
+      "kind": "number",
+      "label": "Maximum suggestion length",
+      "min": 40,
+      "max": 240,
+      "step": 1,
+      "unit": "characters",
+      "default": 240
+    },
+    {
+      "id": "show_hint",
+      "kind": "switch",
+      "label": "Show the Tab hint",
+      "description": "Show the draft insertion key when the native composer offers a suggestion.",
+      "default": true
+    }
+  ]
+}

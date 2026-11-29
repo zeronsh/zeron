@@ -53,6 +53,7 @@ pub mod preview;
 pub mod host_bar;
 pub mod locales;
 pub mod plugin_menus;
+mod predictions;
 
 use std::{
     cell::{Cell, RefCell},
@@ -279,6 +280,7 @@ pub struct Bridge {
     settings: RefCell<settings::Book>,
     settings_list: Shared,
     settings_own: RefCell<HashMap<String, Shared>>,
+    predictions: predictions::Predictions,
     /// The main window's dialogs (a folder setting's).
     dialogs: zgx_desktop::FileDialogs,
     /// What building each plugin's nodes costs, as its SDK last said.
@@ -323,6 +325,7 @@ pub fn expose_surface(host: &ScriptHost) {
 /// Plugin `id`'s own calls, messages and actions, open to it alone.
 pub fn expose_own(host: &ScriptHost, id: &str) {
     let own = grants::own(id);
+    predictions::expose(host, id);
     for name in grants::OWN_SHARED {
         host.expose_shared_read(format!("plugin.{id}.{name}"), Some(own.clone()));
     }
@@ -339,6 +342,7 @@ pub fn expose_own(host: &ScriptHost, id: &str) {
 /// (`auth::set_up`), on the same connection, so plugins load as setup
 /// finishes, with no relaunch. Settings → Plugins says so meanwhile.
 fn connect(b: &Rc<Bridge>, rpc: &Rpc) {
+    b.predictions.disconnect();
     // Zeron's own plugins, shipped beside the app's scripts: the engine
     // scans them with yours (each connection: an engine started again
     // forgets).
@@ -366,15 +370,22 @@ fn connect(b: &Rc<Bridge>, rpc: &Rpc) {
     };
     let mut watches = Vec::new();
     let me = Rc::downgrade(b);
-    watches.push(rpc.watch_set_up(
+    let ended = me.clone();
+    watches.push(rpc.watch_set_up_ending(
         "WatchPlugins",
         json!({}),
         move |item| {
             if let Some(b) = me.upgrade() {
+                b.predictions.connected();
                 b.heard(&item);
             }
         },
         wait(b),
+        move |_| {
+            if let Some(b) = ended.upgrade() {
+                b.predictions.disconnect();
+            }
+        },
     ));
     let me = Rc::downgrade(b);
     watches.push(rpc.watch_set_up(
@@ -494,6 +505,7 @@ pub fn install(cx: &mut WindowContext, host: &ScriptHost) {
         settings: RefCell::new(settings::Book::new(settings::storage_dir())),
         settings_list: host.shared("plugins.settings", vlist(Vec::new())),
         settings_own: RefCell::default(),
+        predictions: predictions::Predictions::new(host),
         dialogs: cx.dialogs.clone(),
         costs: RefCell::default(),
         rewatch: RefCell::default(),
@@ -507,6 +519,7 @@ pub fn install(cx: &mut WindowContext, host: &ScriptHost) {
     *bridge.me.borrow_mut() = Rc::downgrade(&bridge);
     BRIDGE.with(|b| *b.borrow_mut() = Rc::downgrade(&bridge));
     bridge.actions();
+    bridge.prediction_actions();
 
     // Each plugin's records, as what they're made of changes.
     let weak = Rc::downgrade(&bridge);
@@ -576,6 +589,7 @@ pub fn install(cx: &mut WindowContext, host: &ScriptHost) {
     let keep = RefCell::new(Some(bridge));
     cx.on_closed(move || {
         if let Some(b) = keep.borrow_mut().take() {
+            b.predictions.disconnect();
             b.watches.borrow_mut().clear();
             if let Some(c) = b.consent.borrow_mut().take() {
                 c.close();
@@ -1211,6 +1225,7 @@ impl Bridge {
     /// reloaded when it changes.
     fn apply(&self) {
         let items = self.items.borrow().clone();
+        predictions::publish_sdk(&self.host, &items);
         let want: Vec<Plugin> = items
             .iter()
             .filter(|i| !self.failed_plugins.borrow_mut().holds(i.id(), i.hash()))
@@ -1258,12 +1273,13 @@ impl Bridge {
         self.publish_page();
         let sources = self.sources(false);
         self.publish_records(&sources);
-        if *self.loaded.borrow() == want {
-            return;
+        if *self.loaded.borrow() != want {
+            self.predictions.suspend();
+            *self.loaded.borrow_mut() = want.clone();
+            self.host.set_plugins(want);
+            self.reload();
         }
-        *self.loaded.borrow_mut() = want.clone();
-        self.host.set_plugins(want);
-        self.reload();
+        self.update_prediction_availability();
     }
 
     fn reload(&self) {
@@ -1494,13 +1510,14 @@ impl Bridge {
         }
         self.publish_templates();
         self.publish_page();
-        if changed > 0
-            && template
-            && let Err(error) = self.host.reload()
-        {
-            eprintln!("zeron-zgx: the window didn't reload: {}", recovery::first_line(&error));
-            self.blame_as(&error, true);
+        if changed > 0 && template {
+            self.predictions.suspend();
+            if let Err(error) = self.host.reload() {
+                eprintln!("zeron-zgx: the window didn't reload: {}", recovery::first_line(&error));
+                self.blame_as(&error, true);
+            }
         }
+        self.update_prediction_availability();
     }
 
     /// The watched files looked at again (a switch changes which).
@@ -2387,7 +2404,14 @@ impl Bridge {
         let plugin = asked["plugin"].as_str().unwrap_or_default();
         let id = asked["id"].as_str().unwrap_or_default();
         self.settings.borrow_mut().set(plugin, id, &asked["value"])?;
+        if plugin == predictions::OWNER {
+            self.predictions.clear();
+            self.prediction_status(None);
+        }
         self.publish_settings(true, &[plugin.to_string()]);
+        if plugin == predictions::OWNER {
+            self.update_prediction_availability();
+        }
         Ok(())
     }
 

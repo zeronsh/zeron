@@ -628,6 +628,7 @@
       "always_allow": "始终允许",
       "allow": "允许",
       "listening": "正在听取",
+      "prediction_hint": "按 Tab 接受",
       "placeholder": {
         "answer_picked": "输入自己的回答，或留空以使用所选选项",
         "answer": "输入自己的回答，或选择上方的选项",
@@ -3042,6 +3043,10 @@
         "compose": {
           "title": "在消息输入框中填写文本",
           "detail": "仍由你来发送。"
+        },
+        "composer_predict": {
+          "title": "使用当前聊天模型请求草稿建议",
+          "detail": "向所选服务商提供相关聊天内容。额外请求可能会消耗付费额度或订阅用量。你可以决定是否接受并发送每条建议。"
         },
         "network": {
           "title": "连接互联网",
