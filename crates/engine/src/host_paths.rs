@@ -141,6 +141,11 @@ pub fn metadata_of(
 ) -> Option<zeron_proto::HostPathMetadata> {
     let canonical = policy.resolve(written).ok()?;
     let metadata = std::fs::symlink_metadata(&canonical).ok()?;
+    // A dangling symlink canonicalizes lexically, and a symlink can appear in
+    // the resolve→stat race: never describe the link itself as a file.
+    if metadata.file_type().is_symlink() {
+        return None;
+    }
     let kind = if metadata.is_file() {
         zeron_proto::HostPathKind::File
     } else if metadata.is_dir() {
@@ -500,6 +505,15 @@ mod tests {
         assert!(metadata_of(&policy, &dir.path().join("docs.sqlite3").to_string_lossy()).is_none());
         assert!(metadata_of(&policy, "//host/share/x").is_none());
         assert!(metadata_of(&policy, "/dev/fd/3").is_none());
+        // A dangling symlink is null, never "other".
+        #[cfg(unix)]
+        {
+            let link_dir = dir.path().join("repos/r");
+            std::fs::create_dir_all(&link_dir).unwrap();
+            let link = link_dir.join("dangling");
+            std::os::unix::fs::symlink(link_dir.join("gone"), &link).unwrap();
+            assert!(metadata_of(&policy, &link.to_string_lossy()).is_none());
+        }
     }
 
     #[test]
