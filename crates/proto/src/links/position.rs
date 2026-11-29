@@ -144,7 +144,7 @@ fn suffix(target: &str) -> Frag {
             let mid = &before[idx2 + 1..];
             if digits(mid) {
                 let Some(line) = mid.parse::<u32>().ok() else {
-                    return Frag::At(before.to_string(), Position { line: n, column: None, end_line: None });
+                    return Frag::Plain(target.to_string());
                 };
                 if line == 0 {
                     return Frag::Invalid;
@@ -191,6 +191,7 @@ mod tests {
         assert_eq!(split("a.rs:99999999999"), Split::Plain("a.rs:99999999999".into()));
         assert_eq!(split("a.rs:5:99999999999"), Split::Plain("a.rs:5:99999999999".into()));
         assert_eq!(split("a.rs:1-99999999999"), Split::Plain("a.rs:1-99999999999".into()));
+        assert_eq!(split("a.rs:99999999999:5"), Split::Plain("a.rs:99999999999:5".into()));
         assert_eq!(split("log:20261130123456"), Split::Plain("log:20261130123456".into()));
     }
 
