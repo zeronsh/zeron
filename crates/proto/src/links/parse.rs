@@ -10,7 +10,8 @@
 use super::{position, LinkKind, LinkRef};
 
 /// Which document the link was written in (plan §5.1): joining rules for
-/// bare relative paths differ, applied by the resolver.
+/// bare relative paths differ (rule 4 — a preview's Markdown links join
+/// `base_dir`, chat and inline code join `root`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Doc {
     Chat,
@@ -82,8 +83,15 @@ pub fn parse(target: &str, ctx: &ParseContext) -> Option<LinkRef> {
 
     // A non-file scheme (`zeron-chat:`, `tel:`, `localhost:`-like) must be
     // rejected before the position split, or `:12345` reads as a line number.
-    if is_scheme(body) {
-        return None;
+    // But when what follows the `:` is exactly a position (`Makefile:12`,
+    // `LICENSE:5`), the target is a path with a line — unless the name is a
+    // known non-file scheme.
+    if let Some(name) = scheme_name(body) {
+        let rest = &body[name.len() + 1..];
+        let position_like = position_shape(rest);
+        if !position_like || NON_FILE_SCHEMES.iter().any(|s| name.eq_ignore_ascii_case(s)) {
+            return None;
+        }
     }
 
     let (path, pos) = match position::split(body) {
@@ -137,10 +145,13 @@ pub fn parse(target: &str, ctx: &ParseContext) -> Option<LinkRef> {
         if ctx.doc == Doc::Preview && ctx.source == Source::Href {
             let base = ctx.base_dir.or(ctx.root)?;
             absolute = Some(join_normalize(base, path));
+            // Only rule 5 below sets `relative`: a `base_dir` outside root
+            // means no in-root relative form exists.
+            relative = None;
         } else {
             absolute = None;
+            relative = Some(path.to_string());
         }
-        relative = Some(path.to_string());
     }
 
     // Rule 5: an absolute path inside root also gets its relative form
@@ -271,27 +282,44 @@ fn join_normalize(base: &str, rel: &str) -> String {
     format!("/{}", stack.join("/"))
 }
 
-/// `xxx:` at the start, `xxx` scheme-like: alpha then alnum/`+`/`-`. Real
-/// schemes don't use `.`, so `mod.rs:12` stays a file while `zeron-chat:12345`,
-/// `tel:123` and `localhost:3000` are not file links (whether `localhost:3000`
-/// is a *web* link is the detector's business, not parse's).
-fn is_scheme(path: &str) -> bool {
-    let mut chars = path.chars();
-    let Some(first) = chars.next() else {
-        return false;
+/// Schemes that are never a file even with a numeric tail (`localhost:3000`
+/// is a *web* question for the detector, not parse's).
+const NON_FILE_SCHEMES: &[&str] =
+    &["zeron-chat", "zeron", "tel", "sms", "localhost", "mailto", "data", "javascript", "http", "https", "ftp"];
+
+/// The `xxx` of a leading `xxx:`, when `xxx` is scheme-like: alpha then
+/// alnum/`+`/`-`. Real schemes don't use `.`, so `mod.rs:12` never matches.
+fn scheme_name(path: &str) -> Option<&str> {
+    let mut chars = path.char_indices();
+    let Some((_, first)) = chars.next() else {
+        return None;
     };
     if !first.is_ascii_alphabetic() {
-        return false;
+        return None;
     }
-    for c in chars {
+    for (i, c) in chars {
         if c == ':' {
-            return true;
+            return Some(&path[..i]);
         }
         if !(c.is_ascii_alphanumeric() || matches!(c, '+' | '-')) {
-            return false;
+            return None;
         }
     }
-    false
+    None
+}
+
+/// Exactly a position: `12`, `12:5` or `12-20`.
+fn position_shape(rest: &str) -> bool {
+    fn digits(s: &str) -> bool {
+        !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+    }
+    if digits(rest) {
+        return true;
+    }
+    match rest.split_once(':').or_else(|| rest.split_once('-')) {
+        Some((a, b)) => digits(a) && digits(b),
+        None => false,
+    }
 }
 
 fn hex(c: u8) -> Option<u8> {
@@ -446,13 +474,33 @@ mod tests {
     #[test]
     fn schemes_rejected_before_positions() {
         // `:12345` must not read as a line number on a scheme-like target.
-        for t in ["zeron-chat:12345", "tel:123", "localhost:3000", "vscode:123"] {
+        for t in ["zeron-chat:12345", "zeron:12", "tel:123", "localhost:3000", "data:4"] {
             assert_eq!(parse(t, &chat()), None, "{t}");
         }
         // Real schemes have no `.`: `mod.rs:12` stays a file with a line.
         let r = parse("mod.rs:12", &chat()).unwrap();
         assert_eq!(r.written, "mod.rs");
         assert_eq!(r.line, Some(12));
+        // Extensionless names with a line are paths too (plan §4).
+        for t in ["Makefile:12", "Dockerfile:3", "LICENSE:5"] {
+            let r = parse(t, &chat()).unwrap();
+            assert_eq!(r.written, t.split(':').next().unwrap(), "{t}");
+            assert!(r.line.is_some(), "{t}");
+        }
+    }
+
+    #[test]
+    fn preview_base_dir_outside_root_has_no_relative() {
+        let ctx = ParseContext {
+            root: Some(ROOT),
+            base_dir: Some("/Users/me/other/docs"),
+            doc: Doc::Preview,
+            source: Source::Href,
+        };
+        let r = parse("a.md", &ctx).unwrap();
+        assert_eq!(r.absolute.as_deref(), Some("/Users/me/other/docs/a.md"));
+        assert_eq!(r.relative, None);
+        assert!(r.needs_lookup);
     }
 
     #[test]
