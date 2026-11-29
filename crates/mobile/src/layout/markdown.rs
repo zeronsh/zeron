@@ -791,12 +791,14 @@ pub(crate) fn place_text(t: &PText, x: f32, y: f32, width: f32, out: Option<&mut
                 });
             }
             if let Some(link) = paint.link {
+                let url = t.links[link as usize].clone();
                 out.links.push(super::display::LinkHit {
                     x: x + f.x,
                     y: top,
                     w: f.width,
                     h: line_h,
-                    url: t.links[link as usize].clone(),
+                    kind: super::display::link_kind(&url),
+                    url,
                     scroller: out.scroller,
                 });
             }
