@@ -882,6 +882,16 @@ pub struct GetPathsMetadataResult {
     pub entries: Vec<Option<HostPathMetadata>>,
 }
 
+/// Read one absolute host path (`~/` allowed), independent of any workspace
+/// (§16.2). The reply is a `WorkspaceFileText` that is always read-only;
+/// failures carry the capability codes `not_found` | `too_large` |
+/// `blocked` | `network_path`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReadHostFileRequest {
+    pub path: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReadWorkspaceFileRequest {
