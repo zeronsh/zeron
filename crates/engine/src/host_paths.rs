@@ -54,14 +54,20 @@ pub struct HostPathPolicy {
 
 impl HostPathPolicy {
     /// `user_roots`: folders that hold user workspaces rather than Zeron
-    /// state — pass the real locations, never hardcoded names.
+    /// state — pass the real locations, never hardcoded names. Only roots
+    /// strictly inside the data dir are kept: a root outside it opens
+    /// nothing extra (blocking applies within the data dir only), and one
+    /// equal to or containing it (`~`, `/`, `ZERON_WORKTREES_DIR=$HOME`)
+    /// must never unblock Zeron state.
     pub fn new(data_dir: &Path, user_roots: impl IntoIterator<Item = PathBuf>) -> Self {
+        let data_dir = canonicalize_lenient(data_dir);
         Self {
-            data_dir: canonicalize_lenient(data_dir),
             user_roots: user_roots
                 .into_iter()
                 .map(|root| canonicalize_lenient(&root))
+                .filter(|root| root.starts_with(&data_dir) && *root != data_dir)
                 .collect(),
+            data_dir,
         }
     }
 
@@ -105,8 +111,11 @@ impl HostPathPolicy {
             return Err(HostPathRejection::Internal);
         }
         let canonical = canonicalize_lenient(&path);
-        if is_dev_fd(&canonical) || is_self_proc(&canonical) || is_windows_unc(&canonical) {
+        if is_dev_fd(&canonical) || is_proc_pid(&canonical) {
             return Err(HostPathRejection::Internal);
+        }
+        if let Some(rejection) = windows_device_kind(&canonical) {
+            return Err(rejection);
         }
         if canonical.starts_with(&self.data_dir) {
             // Everything in the data dir is Zeron state except the real user
@@ -138,10 +147,11 @@ fn is_dev_fd(path: &Path) -> bool {
     )
 }
 
-/// This process's `/proc` (`/proc/self`, `/proc/thread-self`, `/proc/<pid>` —
-/// where `/dev/fd` ends up on Linux): `environ`, `mem`, `maps`, `fd/…` are
-/// all engine-internal.
-fn is_self_proc(path: &Path) -> bool {
+/// This host's `/proc` pid entries: `/proc/self`, `/proc/thread-self` (where
+/// `/dev/fd` ends up on Linux), and **any** numeric `/proc/<pid>` — engine
+/// threads have their own tids, and a child agent process's `environ` holds
+/// the same credentials. `environ`, `mem`, `maps`, `fd/…` are all internal.
+fn is_proc_pid(path: &Path) -> bool {
     let mut components = path.components();
     if components.next() != Some(Component::RootDir) {
         return false;
@@ -154,15 +164,24 @@ fn is_self_proc(path: &Path) -> bool {
     };
     entry == "self"
         || entry == "thread-self"
-        || entry == std::process::id().to_string().as_str()
+        || entry.to_str().is_some_and(|e| !e.is_empty() && e.bytes().all(|b| b.is_ascii_digit()))
 }
 
-/// Windows canonicalizes UNC shares to `\\?\UNC\host\share`.
-fn is_windows_unc(path: &Path) -> bool {
+/// On Windows, canonical UNC shares (`\\?\UNC\host\share`) are network
+/// paths; `\\.\` names a local device (blocked as internal); `\\?\C:\…`
+/// is an ordinary local path.
+fn windows_device_kind(path: &Path) -> Option<HostPathRejection> {
     if !cfg!(windows) {
-        return false;
+        return None;
     }
-    path.to_string_lossy().starts_with(r"\\?\UNC\")
+    let text = path.to_string_lossy();
+    if text.starts_with(r"\\?\UNC\") {
+        return Some(HostPathRejection::Network);
+    }
+    if text.starts_with(r"\\.\") {
+        return Some(HostPathRejection::Internal);
+    }
+    None
 }
 
 /// `std::fs::canonicalize` when the path exists; otherwise canonicalize the
@@ -292,6 +311,29 @@ mod tests {
     }
 
     #[test]
+    fn user_root_outside_or_equal_to_data_dir_never_unblocks_state() {
+        let dir = data_dir();
+        let cloud = dir.path().join("cloud");
+        std::fs::create_dir_all(&cloud).unwrap();
+        std::fs::write(cloud.join("git-credentials"), b"x").unwrap();
+        let credentials = cloud.join("git-credentials").to_string_lossy().into_owned();
+        // Misconfigured/edge roots (`~`, `/`, the data dir itself) are dropped.
+        for root in [
+            dir.path().parent().unwrap().to_path_buf(),
+            dir.path().to_path_buf(),
+            PathBuf::from("/"),
+        ] {
+            let policy = HostPathPolicy::new(dir.path(), [root.clone()]);
+            assert_eq!(
+                policy.resolve(&credentials),
+                Err(HostPathRejection::Internal),
+                "root {}",
+                root.display()
+            );
+        }
+    }
+
+    #[test]
     fn ssh_and_env_not_blocked() {
         let dir = data_dir();
         let policy = policy(dir.path());
@@ -318,13 +360,22 @@ mod tests {
         let dir = data_dir();
         let policy = policy(dir.path());
         let pid = std::process::id().to_string();
-        for written in [
+        // An engine thread's own tid must not slip through `/proc/<tid>`.
+        let tid = std::fs::read_link("/proc/thread-self")
+            .ok()
+            .and_then(|target| target.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .unwrap_or_default();
+        let mut blocked = vec![
             "/proc/self/environ".to_string(),
             "/proc/self/fd/1".to_string(),
             "/proc/thread-self/maps".to_string(),
             format!("/proc/{pid}/environ"),
             format!("/proc/{pid}/mem"),
-        ] {
+        ];
+        if !tid.is_empty() {
+            blocked.push(format!("/proc/{tid}/environ"));
+        }
+        for written in blocked {
             assert_eq!(
                 policy.resolve(&written),
                 Err(HostPathRejection::Internal),
