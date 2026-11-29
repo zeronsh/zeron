@@ -2578,6 +2578,7 @@ fn forwardable(method: &str) -> bool {
             | methods::SEARCH_WORKSPACE_FILES
             | methods::WARM_WORKSPACE_SEARCH
             | methods::GET_PATHS_METADATA
+            | methods::READ_HOST_FILE
             | methods::SEARCH_WORKSPACE_CONTENT
             | methods::READ_WORKSPACE_IMAGE
             | methods::READ_WORKSPACE_FILE
@@ -5418,6 +5419,29 @@ impl RpcService for EngineRpc {
                 .await?;
                 RpcReply::value(&result)
             }
+            methods::READ_HOST_FILE => {
+                let request: zeron_proto::ReadHostFileRequest = parse_params(params)?;
+                let repos = self.repos.clone();
+                let result = host_path_blocking("host file read timed out", move || {
+                    // Cheap enough to build per request: picks up worktree-root
+                    // setting changes without a restart.
+                    let policy = crate::host_paths::HostPathPolicy::from_repos(&repos);
+                    crate::host_paths::read_file(&policy, &request.path)
+                })
+                .await?;
+                match result {
+                    Ok(file) => RpcReply::value(&file),
+                    Err(error) => Err(match error.code() {
+                        Some(code) => RpcError::Capability(code.into()),
+                        None => match error {
+                            crate::host_paths::HostFileError::Io(message) => {
+                                RpcError::Failed(message)
+                            }
+                            other => unreachable!("{:?} carries a code", other),
+                        },
+                    }),
+                }
+            }
             methods::READ_WORKSPACE_IMAGE => {
                 let request: zeron_proto::ReadWorkspaceImageRequest = parse_params(params)?;
                 let chunk = tokio::time::timeout(
@@ -6932,6 +6956,123 @@ mod tests {
         core.sessions.shutdown().await;
     }
 
+    #[tokio::test]
+    async fn read_host_file_reads_outside_workspace_read_only() {
+        let temp = tempfile::tempdir().unwrap();
+        let core = crate::EngineCore::assemble_with_profile(
+            crate::EngineProfile::local(temp.path()).unwrap(),
+            std::sync::Arc::new(HarnessRegistry::new()),
+            HarnessId::Codex,
+            None,
+        )
+        .unwrap();
+        let rpc = core.rpc_service();
+        let outside = tempfile::tempdir().unwrap();
+        let file = outside.path().join("note.md");
+        std::fs::write(&file, b"hello\n").unwrap();
+        let reply = rpc
+            .handle(
+                methods::READ_HOST_FILE,
+                serde_json::json!({ "path": file.to_string_lossy() }),
+            )
+            .await
+            .unwrap();
+        let RpcReply::Value(value) = reply else {
+            panic!("unary reply expected")
+        };
+        assert_eq!(value["text"], "hello\n");
+        assert_eq!(value["encoding"], "utf8");
+        // Always read-only: an ordinary file outside any workspace.
+        assert_eq!(value["readOnlyReason"], "outsideWorkspace");
+        assert_eq!(value["checkoutId"], "");
+        // Binary content classifies exactly like a workspace read.
+        let binary = outside.path().join("blob.bin");
+        std::fs::write(&binary, b"a\0b").unwrap();
+        let reply = rpc
+            .handle(
+                methods::READ_HOST_FILE,
+                serde_json::json!({ "path": binary.to_string_lossy() }),
+            )
+            .await
+            .unwrap();
+        let RpcReply::Value(value) = reply else {
+            panic!("unary reply expected")
+        };
+        assert_eq!(value["encoding"], "binary");
+        assert_eq!(value["readOnlyReason"], "binary");
+        assert!(value["text"].is_null());
+
+        async fn expect_capability(
+            rpc: &EngineRpc,
+            path: serde_json::Value,
+            expected: &str,
+        ) {
+            let error = match rpc.handle(methods::READ_HOST_FILE, serde_json::json!({ "path": path })).await {
+                Err(error) => error,
+                Ok(_) => panic!("{path}: read unexpectedly succeeded"),
+            };
+            assert!(
+                matches!(&error, RpcError::Capability(code) if code == expected),
+                "{path}: {error}"
+            );
+        }
+
+        // Missing file.
+        expect_capability(
+            &rpc,
+            outside.path().join("gone.rs").to_string_lossy().into_owned().into(),
+            "not_found",
+        )
+        .await;
+        // Over the 8 MiB ceiling.
+        let large = outside.path().join("large.bin");
+        std::fs::write(&large, vec![b'x'; 8 * 1024 * 1024 + 1]).unwrap();
+        expect_capability(&rpc, large.to_string_lossy().into(), "too_large").await;
+        // Zeron state in the engine data dir is blocked.
+        let state = temp.path().join("docs.sqlite3");
+        std::fs::write(&state, b"x").unwrap();
+        expect_capability(&rpc, state.to_string_lossy().into(), "blocked").await;
+        // Network paths and non-absolute paths.
+        expect_capability(&rpc, "//host/share/x".into(), "network_path").await;
+        expect_capability(&rpc, "relative/path.rs".into(), "blocked").await;
+
+        // A directory, a FIFO and a dangling symlink never hang and are
+        // refused as non-text reads, not read through.
+        let mut fixtures = vec![(outside.path().to_path_buf(), "notRegularFile")];
+        #[cfg(unix)]
+        {
+            let fifo = outside.path().join("fifo");
+            let c_path = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+            // SAFETY: a valid NUL-terminated path.
+            assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+            fixtures.push((fifo, "notRegularFile"));
+            let dangling = outside.path().join("dangling");
+            std::os::unix::fs::symlink(outside.path().join("gone"), &dangling).unwrap();
+            fixtures.push((dangling, "symlink"));
+        }
+        for (path, reason) in fixtures {
+            let started = std::time::Instant::now();
+            let reply = rpc
+                .handle(
+                    methods::READ_HOST_FILE,
+                    serde_json::json!({ "path": path.to_string_lossy() }),
+                )
+                .await
+                .unwrap();
+            let RpcReply::Value(value) = reply else {
+                panic!("unary reply expected")
+            };
+            assert_eq!(value["readOnlyReason"], reason, "{}", path.display());
+            assert!(value["text"].is_null());
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(5),
+                "{} wedged the reader",
+                path.display()
+            );
+        }
+        core.sessions.shutdown().await;
+    }
+
     #[test]
     fn local_device_is_not_forwardable() {
         assert!(!forwardable(methods::LOCAL_DEVICE));
@@ -6972,6 +7113,8 @@ mod tests {
         assert!(!is_stream_method(methods::WARM_WORKSPACE_SEARCH));
         assert!(forwardable(methods::GET_PATHS_METADATA));
         assert!(!is_stream_method(methods::GET_PATHS_METADATA));
+        assert!(forwardable(methods::READ_HOST_FILE));
+        assert!(!is_stream_method(methods::READ_HOST_FILE));
         assert!(forwardable(methods::SEARCH_WORKSPACE_CONTENT));
         assert!(!is_stream_method(methods::SEARCH_WORKSPACE_CONTENT));
         assert!(forwardable(methods::SEARCH_HOME_FOLDERS));

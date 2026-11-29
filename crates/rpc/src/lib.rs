@@ -137,6 +137,9 @@ pub mod methods {
     /// Metadata of absolute host paths, independent of any workspace
     /// (§16.2 of docs/plans/2026-11-29-transcript-file-links.md).
     pub const GET_PATHS_METADATA: &str = "GetPathsMetadata";
+    /// Read one absolute host path read-only, independent of any workspace
+    /// (§16.2 of docs/plans/2026-11-29-transcript-file-links.md).
+    pub const READ_HOST_FILE: &str = "ReadHostFile";
     pub const SEARCH_WORKSPACE_CONTENT: &str = "SearchWorkspaceContent";
     pub const READ_WORKSPACE_IMAGE: &str = "ReadWorkspaceImage";
     pub const READ_WORKSPACE_FILE: &str = "ReadWorkspaceFile";

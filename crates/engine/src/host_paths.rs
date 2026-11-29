@@ -166,6 +166,108 @@ pub fn metadata_of(
     })
 }
 
+/// Why reading a host file failed (§16.2). `code()` is the stable
+/// machine-readable error the wire contract promises; `Io` is an ordinary
+/// failure without one.
+#[derive(Debug)]
+pub enum HostFileError {
+    NotFound,
+    /// Over the 8 MiB preview ceiling (`MAX_PREVIEW_FILE_BYTES`).
+    TooLarge,
+    Rejected(HostPathRejection),
+    Io(String),
+}
+
+impl HostFileError {
+    /// RPC capability code: `not_found` | `too_large` | `blocked` |
+    /// `network_path`.
+    pub fn code(&self) -> Option<&'static str> {
+        match self {
+            Self::NotFound => Some("not_found"),
+            Self::TooLarge => Some("too_large"),
+            Self::Rejected(rejection) => Some(rejection.code()),
+            Self::Io(_) => None,
+        }
+    }
+}
+
+/// `ReadHostFile` (§16.2): read one absolute host path through the policy,
+/// independent of any workspace. Same result shape as `ReadWorkspaceFile`,
+/// always read-only — `OutsideWorkspace` when no more specific reason
+/// applies. TOCTOU-safe per the module note: `bounded_file` proves the
+/// regular-file kind on the open handle (a FIFO or `/dev/zero` swapped in
+/// after the metadata check neither blocks nor streams), and the read is
+/// bounded, so an over-limit file is `too_large`, never a truncated read.
+pub fn read_file(
+    policy: &HostPathPolicy,
+    written: &str,
+) -> Result<zeron_proto::WorkspaceFileText, HostFileError> {
+    use zeron_proto::WorkspaceReadOnlyReason;
+    let canonical = policy.resolve(written).map_err(HostFileError::Rejected)?;
+    let wire_path = canonical.to_string_lossy().into_owned();
+    let before = match std::fs::symlink_metadata(&canonical) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(HostFileError::NotFound);
+        }
+        Err(error) => return Err(HostFileError::Io(error.to_string())),
+    };
+    // A dangling symlink canonicalizes lexically, so the link itself is
+    // still on disk here: never read through it (TOCTOU note).
+    if before.file_type().is_symlink() {
+        return Ok(crate::workspace_files::non_text_file(
+            wire_path,
+            &before,
+            WorkspaceReadOnlyReason::Symlink,
+        ));
+    }
+    if !before.is_file() {
+        return Ok(crate::workspace_files::non_text_file(
+            wire_path,
+            &before,
+            WorkspaceReadOnlyReason::NotRegularFile,
+        ));
+    }
+    if before.len() > crate::workspace_files::MAX_PREVIEW_FILE_BYTES {
+        return Err(HostFileError::TooLarge);
+    }
+    let bytes = match zeron_harness::bounded_file::read(
+        &canonical,
+        crate::workspace_files::MAX_PREVIEW_FILE_BYTES,
+    ) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::FileTooLarge => {
+            return Err(HostFileError::TooLarge);
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(HostFileError::NotFound);
+        }
+        // The path was swapped for a FIFO/device between check and open.
+        Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => {
+            return Ok(crate::workspace_files::non_text_file(
+                wire_path,
+                &before,
+                WorkspaceReadOnlyReason::NotRegularFile,
+            ));
+        }
+        Err(error) => return Err(HostFileError::Io(error.to_string())),
+    };
+    let after = std::fs::symlink_metadata(&canonical)
+        .map_err(|error| HostFileError::Io(error.to_string()))?;
+    if !crate::workspace_files::same_file_revision(&before, &after)
+        || bytes.len() as u64 != after.len()
+    {
+        return Err(HostFileError::Io(
+            "file changed while it was being read; retry".into(),
+        ));
+    }
+    let mut file = crate::workspace_files::classify_file_text(wire_path, bytes, &after);
+    if file.read_only_reason.is_none() {
+        file.read_only_reason = Some(WorkspaceReadOnlyReason::OutsideWorkspace);
+    }
+    Ok(file)
+}
+
 /// MIME for the file kinds a transcript link may preview inline. Not a
 /// blocklist: absent just means the client falls back to extension handling.
 fn mime_by_ext(path: &Path) -> Option<String> {

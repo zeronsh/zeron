@@ -1598,6 +1598,42 @@ async fn workspace_file_surface_proxies_over_the_relay() {
     assert_eq!(metadata["entries"][2]["kind"], "file");
     assert!(metadata["entries"][3].is_null());
 
+    // ReadHostFile forwards the same way. A's own `device-id` state file
+    // proves the routing: it is blocked on A but an ordinary file for B, so
+    // the answers differ by which host served them.
+    let host_read = client
+        .call(
+            methods::READ_HOST_FILE,
+            serde_json::json!({ "path": remote_file, "targetDeviceId": "device-b" }),
+        )
+        .await
+        .expect("remote host file read");
+    assert!(
+        host_read["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("REMOTE"))
+    );
+    assert_eq!(host_read["readOnlyReason"], "outsideWorkspace");
+    let remote_state_read = client
+        .call(
+            methods::READ_HOST_FILE,
+            serde_json::json!({ "path": a_state, "targetDeviceId": "device-b" }),
+        )
+        .await
+        .expect("A's state file is an ordinary file for B");
+    assert!(remote_state_read["text"].as_str().is_some_and(|t| !t.is_empty()));
+    let local_error = client
+        .call(
+            methods::READ_HOST_FILE,
+            serde_json::json!({ "path": a_state }),
+        )
+        .await
+        .expect_err("A's state file is blocked on A itself");
+    assert!(
+        matches!(&local_error, zeron_rpc::RpcError::Capability(code) if code == "blocked"),
+        "{local_error}"
+    );
+
     let content = client
         .call(
             methods::SEARCH_WORKSPACE_CONTENT,
