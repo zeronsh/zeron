@@ -489,6 +489,7 @@ impl DemoHost {
                 updated_at: now,
                 waiting: None,
                 live: Default::default(),
+                blocked_on_wait: false,
             })
         });
     }

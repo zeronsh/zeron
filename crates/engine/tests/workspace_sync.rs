@@ -783,6 +783,7 @@ async fn legacy_workspace_doc_migrates_instantly_on_first_boot() {
                 updated_at: now,
                 waiting: None,
                 live: Default::default(),
+                blocked_on_wait: false,
             })
             .unwrap();
         store

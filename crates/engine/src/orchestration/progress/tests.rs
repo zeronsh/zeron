@@ -40,6 +40,7 @@ fn session(status: SessionStatus) -> Session {
         background_tasks: Vec::new(),
         waiting: None,
         live: Default::default(),
+        blocked_on_wait: false,
     }
 }
 
@@ -48,7 +49,7 @@ fn working() -> Session {
 }
 
 fn finished(status: DoneStatus) -> Session {
-    Session { last_turn_outcome: Some(NativeTurnOutcome { status, finished_at: t0() }), ..session(SessionStatus::Idle) }
+    Session { last_turn_outcome: Some(NativeTurnOutcome { status, finished_at: t0(), resumes: false }), ..session(SessionStatus::Idle) }
 }
 
 fn doing(kind: ActivityKind, label: &str) -> Session {
@@ -496,7 +497,7 @@ async fn the_host_writes_its_chats_rows_and_notes_as_one_clean_line() {
     assert_eq!((row.state, row.device_id.as_str(), row.started_at), (ProgressState::Working, core.device_id.as_str(), Some(now)));
     // The turn ends: an automatic note.
     let ended = Session {
-        last_turn_outcome: Some(NativeTurnOutcome { status: DoneStatus::Completed, finished_at: now }),
+        last_turn_outcome: Some(NativeTurnOutcome { status: DoneStatus::Completed, finished_at: now, resumes: false }),
         ..local(&core, "c1", SessionStatus::Idle)
     };
     assert_eq!(orch.progress().observe(orch, &ended, now), Some(Why::TurnEnded));

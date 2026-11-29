@@ -1339,6 +1339,7 @@ fn idle(chat: &str) -> zeron_proto::Session {
         background_tasks: vec![],
         waiting: None,
         live: Default::default(),
+        blocked_on_wait: false,
     }
 }
 
@@ -3269,7 +3270,7 @@ async fn geese_row(core: &crate::EngineCore, status: zeron_proto::SessionStatus,
     row.updated_at = chrono::Utc::now();
     row.started_at = (status == zeron_proto::SessionStatus::Working).then(chrono::Utc::now);
     row.last_turn_outcome =
-        outcome.map(|status| zeron_proto::NativeTurnOutcome { status, finished_at: chrono::Utc::now() });
+        outcome.map(|status| zeron_proto::NativeTurnOutcome { status, finished_at: chrono::Utc::now(), resumes: false });
     core.orchestration.workspace().record_session(&row);
     // (Its watch publishes it a moment later.)
     let mut rows = core.orchestration.workspace().watch_session_rows();
@@ -3490,6 +3491,7 @@ async fn an_engine_shutdown_with_crew_mid_turn_never_pauses_their_cards() {
     row.last_turn_outcome = Some(zeron_proto::NativeTurnOutcome {
         status: zeron_proto::DoneStatus::Interrupted,
         finished_at: chrono::Utc::now() + chrono::Duration::seconds(1),
+        resumes: false,
     });
     core.orchestration.workspace().record_session(&row);
     let mut rows = core.orchestration.workspace().watch_session_rows();
@@ -3707,11 +3709,11 @@ async fn board_fixture() {
             T::Errored => {
                 row.status = zeron_proto::SessionStatus::Errored;
                 row.last_turn_outcome =
-                    Some(zeron_proto::NativeTurnOutcome { status: zeron_proto::DoneStatus::Errored, finished_at: ago(ended) });
+                    Some(zeron_proto::NativeTurnOutcome { status: zeron_proto::DoneStatus::Errored, finished_at: ago(ended), resumes: false });
             }
             T::Finished => {
                 row.last_turn_outcome =
-                    Some(zeron_proto::NativeTurnOutcome { status: zeron_proto::DoneStatus::Completed, finished_at: ago(ended) });
+                    Some(zeron_proto::NativeTurnOutcome { status: zeron_proto::DoneStatus::Completed, finished_at: ago(ended), resumes: false });
             }
             _ => {}
         }

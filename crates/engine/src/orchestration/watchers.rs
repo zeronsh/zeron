@@ -915,6 +915,7 @@ mod tests {
             background_tasks: vec![],
             waiting: None,
             live: Default::default(),
+            blocked_on_wait: false,
         };
         assert_eq!(task_state(&base), RouteState::Done);
         let half = Session { live: zeron_proto::SessionLive { todo: Some(TodoProgress { done: 1, total: 2, current: None }), ..base.live.clone() }, ..base.clone() };
@@ -1048,6 +1049,7 @@ mod tests {
             background_tasks: vec![],
             waiting: None,
             live: Default::default(),
+            blocked_on_wait: false,
         };
         let working = session(SessionStatus::Working, Some("t0"));
         let done = session(SessionStatus::Idle, Some("t1"));

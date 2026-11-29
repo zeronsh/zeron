@@ -133,12 +133,14 @@ impl SessionsEngine {
                             last_turn_outcome: Some(zeron_proto::NativeTurnOutcome {
                                 status: DoneStatus::Errored,
                                 finished_at: mark.limit.since,
+                                resumes: false,
                             }),
                             terminal_activity: None,
                             running_subagents: 0,
                             background_tasks: Vec::new(),
                             waiting: None,
                             live: zeron_proto::SessionLive { activity: None, todo: None, limited: Some(mark.limit.clone()) },
+                            blocked_on_wait: false,
                         },
                     );
                 }

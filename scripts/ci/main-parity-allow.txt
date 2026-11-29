@@ -67,6 +67,7 @@ crates/client/tests/relay.rs  started_by: None on a Chat literal
 crates/engine/tests/workspace_sync.rs  started_by: None on a Chat literal; live: Default::default() (usage limit); injected on Run
 crates/sync/tests/registry_client.rs  started_by: None on a Chat literal; live: Default::default() (usage limit)
 crates/sync/tests/registry_edge.rs  started_by: None on a Chat literal; live: Default::default() (usage limit)
+crates/engine/tests/delegation.rs  live: Default::default() on a Session literal (usage limit, as above); injected: None on Run/Steer
 
 # zgx integration tests.
 apps/zgx/tests/reload.rs  The reload test's host answers the model picker's catalog_fresh and catalog_retry (Cursor catalog)

@@ -70,6 +70,7 @@ fn session(chat: &str, status: SessionStatus) -> Session {
         background_tasks: vec![],
         waiting: None,
         live: Default::default(),
+        blocked_on_wait: false,
     }
 }
 
@@ -88,7 +89,7 @@ fn limited(chat: &str, since: DateTime<Utc>) -> Session {
         status: SessionStatus::Errored,
         started_at: None,
         updated_at: since,
-        last_turn_outcome: Some(NativeTurnOutcome { status: DoneStatus::Errored, finished_at: since }),
+        last_turn_outcome: Some(NativeTurnOutcome { status: DoneStatus::Errored, finished_at: since, resumes: false }),
         live: zeron_proto::SessionLive { limited: Some(zeron_proto::usage_limit::SessionLimit {
             provider: "claude".into(),
             account_slot: None,

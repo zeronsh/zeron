@@ -229,6 +229,34 @@ local function stop_waiting_entry(chats: { any }): any
 		end,
 	}
 end
+-- Waiting on its subagents: Stop ends them, and it.
+local function stop_delegated_entry(chats: { any }): any
+	local waiting: { string } = {}
+	for _, c in chats do
+		if c.status == "waiting" then
+			for _, w in c.waiting or {} do
+				if w.kind == "chat" then
+					table.insert(waiting, c.id)
+					break
+				end
+			end
+		end
+	end
+	if #waiting == 0 then
+		return false
+	end
+	return {
+		label = locale.s("shell.activity.stop_delegated"),
+		icon = "stop",
+		on_select = function()
+			for _, id in waiting do
+				sessions.stop(id):after(function() end, function()
+					ds.toast.show { title = locale.s("shell.activity.stop_delegated_failed"), tone = "danger" }
+				end)
+			end
+		end,
+	}
+end
 -- Deleting asks once more (Zeron's "Delete session?"), once it knows what
 -- goes with them, to say so.
 local function ask_delete(h: Host, ids: { string })
@@ -303,6 +331,7 @@ function M.entries_of(wanted: { string }, opts: Options?): { any }?
 		},
 		not side and activity.on:peek() and sleep_entry(h, chats),
 		stop_waiting_entry(chats),
+		stop_delegated_entry(chats),
 		-- (A chat of its own, not yet one: it becomes an orchestrator, its
 		-- transcript kept. Orchestrators off: neither of these.)
 		orch ~= nil and not side and not h.is_orchestrator(ids[1]) and {

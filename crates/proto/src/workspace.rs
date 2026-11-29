@@ -74,6 +74,11 @@ pub mod capabilities {
     /// `injected` only from a device that says so.
     pub const INJECTED_MESSAGES_V1: &str = "injected-messages-v1";
 
+    /// This device's agents delegate in the background (Settings → General).
+    /// A device set up later follows the account's others by it; advertised
+    /// only while it's on, so not in [`CURRENT`].
+    pub const ASYNC_DELEGATION_V1: &str = "async-delegation-v1";
+
     pub const CURRENT: &[&str] = &[
         COMPOSER_REFERENCES_V1,
         MESSAGE_QUEUE_V1,

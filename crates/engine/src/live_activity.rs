@@ -263,6 +263,7 @@ mod tests {
             background_tasks: Vec::new(),
             waiting: None,
             live: Default::default(),
+            blocked_on_wait: false,
         };
         settle(&mut row, SessionStatus::Working, Utc::now(), true);
         assert_eq!(row.activity.as_ref().unwrap().kind, ActivityKind::Thinking);

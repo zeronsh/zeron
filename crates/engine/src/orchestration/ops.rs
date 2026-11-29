@@ -1346,7 +1346,7 @@ pub(crate) fn deliver_with(
                 Some(title) => format!("{title} ({short})"),
                 None => short,
             };
-            agent_messages::attributed(Some((from, &label)), chat_id, text)
+            agent_messages::attributed(Some((from, &label)), chat_id, text, false)
         }
         None => text.to_owned(),
     };
