@@ -163,7 +163,11 @@ pub enum LinkKind {
 /// Classify a link target (plan §16.6) with `zeron_proto::links`. Mobile does
 /// not know the chat's root, so the parse context is empty: a bare relative
 /// path is still a `File` (`outside = false`), an absolute one is `outside`
-/// (no root to contain it).
+/// (no root to contain it). `./x` (also `././x`) is relative to root in a
+/// chat (base_dir == root), so the prefix is stripped and the rest parses as
+/// a bare relative path — anything it then parses to that is not a path is
+/// `Unknown`. `~/x` and `../x` can't be anchored without a root; they stay
+/// `File` with the path as written and `outside = true`.
 pub(crate) fn link_kind(target: &str) -> LinkKind {
     // Mobile-specific targets, before the shared parse (which reads both as
     // unknown schemes): an image chip's upload and a sender caption's chat.
@@ -178,8 +182,7 @@ pub(crate) fn link_kind(target: &str) -> LinkKind {
     {
         return LinkKind::Chat { id, workspace };
     }
-    // `./x` in a chat is relative to root (base_dir == root there), so strip
-    // the prefix and parse as a bare relative path.
+    let target = target.trim_matches(|c| matches!(c, ' ' | '\t' | '\r' | '\n'));
     let mut stripped = target;
     while let Some(rest) = stripped.strip_prefix("./") {
         stripped = rest;
@@ -193,6 +196,11 @@ pub(crate) fn link_kind(target: &str) -> LinkKind {
     let Some(link) = zeron_proto::links::parse(stripped, &ctx) else {
         return outside_file(stripped);
     };
+    // A stripped `./` target is only ever a path: `./zeron-chat:abc` or
+    // `./https://x.com` is not a link, whatever the remainder parses to.
+    if stripped.len() != target.len() && link.kind != zeron_proto::links::LinkKind::Path {
+        return LinkKind::Unknown;
+    }
     use zeron_proto::links::LinkKind as K;
     match link.kind {
         K::Web => match zeron_proto::links::web::loopback_port(&link.raw) {
@@ -215,16 +223,38 @@ pub(crate) fn link_kind(target: &str) -> LinkKind {
 
 /// `~/x` and `../x` can't be anchored without the chat's root, so the shared
 /// parse rejects them; keep them as outside files (Copy path still works, and
-/// `GetPathsMetadata` accepts `~/`). The position is split off the path.
+/// `GetPathsMetadata` accepts `~/`). The position is split off the path,
+/// which is percent-decoded; control characters, `\`, `?` and `…`/`...`
+/// segments are rejected like `parse` does.
 fn outside_file(target: &str) -> LinkKind {
     if !target.starts_with("~/") && !target.starts_with("../") {
         return LinkKind::Unknown;
     }
     use zeron_proto::links::position::Split;
-    match zeron_proto::links::position::split(target) {
-        Split::Invalid => LinkKind::Unknown,
-        Split::Plain(path) => LinkKind::File { path, line: None, end_line: None, outside: true },
-        Split::At(path, pos) => LinkKind::File { path, line: Some(pos.line), end_line: pos.end_line, outside: true },
+    let (path, pos) = match zeron_proto::links::position::split(target) {
+        Split::Invalid => return LinkKind::Unknown,
+        Split::Plain(path) => (path, None),
+        Split::At(path, pos) => (path, Some(pos)),
+    };
+    let owned = if path.contains('%') {
+        let Some(decoded) = percent_decode(&path) else { return LinkKind::Unknown };
+        decoded
+    } else {
+        path.to_string()
+    };
+    let path = owned.trim_end_matches('/');
+    if path.is_empty()
+        || path.contains('\\')
+        || path.contains('?')
+        || path.chars().any(char::is_control)
+        || path.contains('…')
+        || path.split('/').any(|seg| seg == "...")
+    {
+        return LinkKind::Unknown;
+    }
+    match pos {
+        None => LinkKind::File { path: path.to_string(), line: None, end_line: None, outside: true },
+        Some(pos) => LinkKind::File { path: path.to_string(), line: Some(pos.line), end_line: pos.end_line, outside: true },
     }
 }
 
@@ -565,6 +595,15 @@ mod tests {
             link_kind("../b/c.rs:12-20"),
             LinkKind::File { path: "../b/c.rs".into(), line: Some(12), end_line: Some(20), outside: true }
         );
+        // `../`/`~/` paths are percent-decoded like any other file target.
+        assert_eq!(
+            link_kind("../a%20b.rs"),
+            LinkKind::File { path: "../a b.rs".into(), line: None, end_line: None, outside: true }
+        );
+        assert_eq!(link_kind("../a%zz.rs"), LinkKind::Unknown);
+        assert_eq!(link_kind("../a\\b.rs"), LinkKind::Unknown);
+        assert_eq!(link_kind("../a?x.rs"), LinkKind::Unknown);
+        assert_eq!(link_kind("~/x/…/b.rs"), LinkKind::Unknown);
     }
 
     #[test]
@@ -589,5 +628,8 @@ mod tests {
         }
         // An editor-file URL is the file pipeline, not Unknown.
         assert!(matches!(link_kind("vscode://file/tmp/a.rs:3"), LinkKind::File { .. }));
+        // A `./`-prefixed target that strips to a non-path is not a link.
+        assert_eq!(link_kind("./zeron-chat:abc"), LinkKind::Unknown);
+        assert_eq!(link_kind("./https://x.com"), LinkKind::Unknown);
     }
 }
