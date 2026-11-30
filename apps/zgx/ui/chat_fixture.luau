@@ -1797,9 +1797,26 @@ ui.command {
 	end,
 }
 local panel_stub: any = (require :: any)("@app/screens/panel")
-panel_stub.open_file = function(session: any, path: string)
-	note(`open_file:{if type(session) == "table" then session.id else session}:{path}`)
+-- (`@12`: the line it goes to, when it says one.)
+local function at_word(at: any): string
+	return if type(at) == "table" and at.line then `@{at.line}` else ""
 end
+panel_stub.open_file = function(session: any, path: string, _project: any, at: any)
+	note(`open_file:{if type(session) == "table" then session.id else session}:{path}{at_word(at)}`)
+end
+-- A file outside the chat's folder, read-only in a tab of the owner's panel
+-- (T1e): `open_host_file:<owner>:<whole path>:<device>@<line>`. The
+-- `no_host_panel` command is a panel without it.
+panel_stub.open_host_file = function(owner: string, absolute: string, device: string?, at: any)
+	note(`open_host_file:{owner}:{absolute}:{device or ""}{at_word(at)}`)
+end
+ui.command {
+	id = "no_host_panel",
+	title = "A panel without the read-only file tab",
+	run = function()
+		panel_stub.open_host_file = nil
+	end,
+}
 ui.command {
 	id = "set_opener",
 	title = "Take web links",
@@ -1837,6 +1854,151 @@ files_stub.reveal = function(target: any, path: string): any
 	note(`reveal:{target.chat}:{target.root}:{path}`)
 	return settled(nil)
 end
+-- What `links.resolve` and `links.open_chat` answer (screens/chat/links/api),
+-- by the words asked: `resolve:<text>` is noted per candidate, `resolve_ctx`
+-- (`owner|device|root|base_dir|doc`) is the context it came with. A text not
+-- here is not a link. `links_hold` keeps the answer back until `links_release`;
+-- `links_offline` is a device that can't be reached.
+local links_api = (require :: any)("@app/screens/chat/links/api")
+local RESOLVED: { [string]: any } = {
+	["./a.rs"] = { kind = "workspace_file", path = "src/a.rs", how = "literal" },
+	["../b/c.rs:7"] = { kind = "outside_file", path = "/work/b/c.rs", line = 7 },
+	["~/notes.md"] = { kind = "outside_file", path = "/Users/me/notes.md" },
+	["sandbox:/Users/me/x/a.rs#L3"] = { kind = "outside_file", path = "/Users/me/x/a.rs", line = 3 },
+	["/work/atlas/src/main.rs:40:5-9"] = { kind = "workspace_file", path = "src/main.rs", line = 40, column = 5, end_line = 9 },
+	["src/nope.rs"] = { kind = "missing" },
+	["src/"] = { kind = "workspace_dir", path = "src" },
+	["zeron-chat:%73%31"] = { kind = "chat", chat = { id = "s1" } },
+	["zeron://settings/providers"] = { kind = "web", url = "zeron://settings/providers" },
+	["src/parse.rs:12"] = { kind = "workspace_file", path = "src/parse.rs", line = 12, how = "literal" },
+	["Cargo.toml"] = { kind = "workspace_file", path = "Cargo.toml", how = "literal" },
+	-- A tool row's paths (ds/activity: a whole one as `file://`).
+	["file:///work/atlas/src/lexer.rs"] = { kind = "workspace_file", path = "src/lexer.rs", how = "literal" },
+	["docs/notes.md"] = { kind = "workspace_file", path = "docs/notes.md", how = "literal" },
+}
+-- What the host makes of the rest, by the rules the page had before it did
+-- (screens/chat/file_links): a path in the folder or outside it, else no link.
+local function by_the_old_rules(text: string, root: string?): any
+	local r = (require :: any)("@app/screens/chat/file_links").resolve(text, root)
+	if not r then
+		return { kind = "not_link" }
+	end
+	return {
+		kind = if r.outside then "outside_file" else "workspace_file",
+		path = r.path,
+		line = r.line,
+		column = r.column,
+		end_line = r.end_line,
+		how = "literal",
+	}
+end
+local resolve_ctx = ui.state("resolve_ctx", "")
+local links_hold = ui.state("links_hold", false)
+local links_offline = ui.state("links_offline", false)
+local held: { () -> () } = {}
+links_api.resolve = function(ctx: any, candidates: { any }): any
+	resolve_ctx:set(`{ctx.owner}|{ctx.device or "-"}|{ctx.root or "-"}|{ctx.base_dir or "-"}|{ctx.doc}`)
+	local answers: { [string]: any } = {}
+	for _, c in candidates do
+		note(`resolve:{c.text}`)
+		answers[c.id] = RESOLVED[c.text] or by_the_old_rules(c.text, ctx.root)
+	end
+	if links_offline:peek() then
+		return {
+			after = function(_: any, _ok: any, err: (any) -> ())
+				err({ message = "offline" })
+			end,
+		}
+	end
+	if links_hold:peek() then
+		return {
+			after = function(_: any, ok: (any) -> ())
+				table.insert(held, function()
+					ok(answers)
+				end)
+			end,
+		}
+	end
+	return settled(answers)
+end
+ui.command {
+	id = "links_release",
+	title = "Let the held link answers through",
+	run = function()
+		links_hold:set(false)
+		local now = held
+		held = {}
+		for _, answer in now do
+			answer()
+		end
+	end,
+}
+-- A chat's link opened by the host: `other` is another workspace, `ghost` a
+-- link that is no chat's; any other opens (the route follows).
+links_api.open_chat = function(url: string): any
+	note(`open_chat:{url}`)
+	local id = string.match(url, "^zeron%-chat:([%w_%-]+)$") or string.match(url, "^zeron://open/chat/([%w_%-]+)") or "s1"
+	if string.find(url, "workspace=other", 1, true) then
+		return settled("other_workspace")
+	elseif id == "ghost" then
+		return settled("unknown")
+	end
+	route.open_session(id)
+	return settled("opened")
+end
+-- This Mac's apps, as a file's ⌘-click and ⌥-click go to them.
+files_stub.open_external = function(target: any, path: string, absolute: boolean?): any
+	note(`open_external:{target.chat}:{path}{if absolute then ":whole" else ""}`)
+	return settled(nil)
+end
+-- A link clicked with a key held (the test driver's click holds none):
+-- `test_link_target` opened by the open session's view with `test_link_mod`
+-- ("cmd" or "alt") down.
+local link_target = ui.state("test_link_target", "")
+local link_mod = ui.state("test_link_mod", "")
+ui.command {
+	id = "open_link_held",
+	title = "Open a link with a key held",
+	run = function()
+		local Links = (require :: any)("@app/screens/chat/links")
+		local view = Links.for_view(function(): any
+			return Links.context.build(store.session:peek())
+		end)
+		view.open(link_target:peek(), { [link_mod:peek()] = true })
+	end,
+}
+-- The user going to another tab of the owner's panel while a link waits.
+ui.command {
+	id = "panel_moves",
+	title = "The owner's panel gets a tab",
+	run = function()
+		(require :: any)("@app/screens/panel/state").open("chat:s2", "files", { path = "other.rs" })
+	end,
+}
+-- A turn linking files and chats as agents write them: each is one of
+-- RESOLVED's, or a chat's own link.
+ui.command {
+	id = "links_turn",
+	title = "A turn with links to resolve",
+	run = function()
+		local s = table.clone(store.session:peek() or {})
+		s.cwd = "/work/atlas"
+		store.session:set(s)
+		local reply = "Go [dot](./a.rs), [up](../b/c.rs:7), [home](~/notes.md), [box](sandbox:/Users/me/x/a.rs#L3), "
+			.. "[main](/work/atlas/src/main.rs:40:5-9), [gone](src/nope.rs), [dir](src/), "
+			.. "[enc](zeron-chat:%73%31), [other](zeron://open/chat/s1?workspace=other), [ghost](zeron-chat:ghost), "
+			.. "[settings](zeron://settings/providers)."
+		store.messages:push {
+			id = "ka1",
+			role = "assistant",
+			text = reply,
+			model = "Opus",
+			at = "Sep 8, 1:53 PM",
+			copy = reply,
+			blocks = { { id = "t", kind = "text", text = reply } },
+		}
+	end,
+}
 ui.command {
 	id = "link_turn",
 	title = "A turn with file links",
