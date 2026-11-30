@@ -1880,6 +1880,15 @@ local RESOLVED: { [string]: any } = {
 	["/work/atlas/src/main.rs:40:5-9"] = { kind = "workspace_file", path = "src/main.rs", line = 40, column = 5, end_line = 9 },
 	["src/nope.rs"] = { kind = "missing" },
 	["src/"] = { kind = "workspace_dir", path = "src" },
+	-- Found where it wasn't written (the tooltip says how), and a name that
+	-- two files share.
+	["b.rs"] = { kind = "workspace_file", path = "crates/b/src/b.rs", how = "search" },
+	["src/chat.rs:3"] = { kind = "workspace_file", path = "apps/zgx/src/chat.rs", line = 3, how = "agent_dir" },
+	["apps/zgx/src/x.rs"] = { kind = "workspace_file", path = "src/x.rs", how = "stripped" },
+	["lane_tab.luau"] = {
+		kind = "ambiguous",
+		candidates = { { path = "ui/screens/chat/lane_tab.luau", outside = false }, { path = "ui/templates/lane_tab.luau", outside = false } },
+	},
 	["zeron-chat:%73%31"] = { kind = "chat", chat = { id = "s1" } },
 	["zeron://settings/providers"] = { kind = "web", url = "zeron://settings/providers" },
 	["src/parse.rs:12"] = { kind = "workspace_file", path = "src/parse.rs", line = 12, how = "literal" },
@@ -1958,6 +1967,91 @@ links_api.open_chat = function(url: string): any
 	route.open_session(id)
 	return settled("opened")
 end
+-- The chats as the sessions list titles them: `rename_s1` renames one,
+-- `drop_s1` takes it out of the list (a chat gone).
+ui.command {
+	id = "rename_s1",
+	title = "Rename the long chat",
+	run = function()
+		local now = table.clone(sessions.now:peek() :: any)
+		now.chats = table.clone(now.chats)
+		for i, c in now.chats do
+			if c.id == "s1" then
+				local renamed = table.clone(c)
+				renamed.title = "Renamed chat"
+				now.chats[i] = renamed
+			end
+		end
+		sessions.now:set(now)
+	end,
+}
+ui.command {
+	id = "drop_s1",
+	title = "The long chat goes from the list",
+	run = function()
+		local now = table.clone(sessions.now:peek() :: any)
+		now.chats = {}
+		for _, c in (sessions.now:peek() :: any).chats do
+			if c.id ~= "s1" then
+				table.insert(now.chats, c)
+			end
+		end
+		sessions.now:set(now)
+	end,
+}
+-- A link's tooltip as the view asks for it (`link_tip` of the open session's
+-- view): `test_tip_target` asked, its text in `tip_text` ("-" for none).
+local tip_target = ui.state("test_tip_target", "")
+local tip_source = ui.state("test_tip_source", "link")
+local tip_text = ui.state("tip_text", "")
+ui.command {
+	id = "ask_tip",
+	title = "Ask a link's tooltip",
+	run = function()
+		local Links = (require :: any)("@app/screens/chat/links")
+		local view = Links.for_view(function(): any
+			return Links.context.build(store.session:peek())
+		end)
+		local ask = if tip_source:peek() == "tool" then view.path_tip else view.link_tip
+		local p = ask(tip_target:peek())
+		if not p then
+			tip_text:set("-")
+			return
+		end
+		p:after(function(text: any)
+			tip_text:set(if text == nil then "-" else tostring(text))
+		end, function(message: any)
+			tip_text:set(`error:{message}`)
+		end)
+	end,
+}
+-- A tool row's path menu as the view makes it (`path_menu` of the open
+-- session's view: source "tool"): `test_tip_target` asked, its entries'
+-- names in `path_menu_text`, joined by "|".
+local path_menu_text = ui.state("path_menu_text", "")
+ui.command {
+	id = "ask_path_menu",
+	title = "Ask a tool row's path menu",
+	run = function()
+		local Links = (require :: any)("@app/screens/chat/links")
+		local view = Links.for_view(function(): any
+			return Links.context.build(store.session:peek())
+		end)
+		local function names(list: any)
+			local out = {}
+			for _, entry in list do
+				table.insert(out, if entry.label then tostring(entry.label:get()) else "-")
+			end
+			path_menu_text:set(table.concat(out, "|"))
+		end
+		local menu = view.path_menu(tip_target:peek())
+		if menu and menu.wait then
+			menu.wait(names)
+		elseif menu then
+			names(menu)
+		end
+	end,
+}
 -- This Mac's apps, as a file's ⌘-click and ⌥-click go to them.
 files_stub.open_external = function(target: any, path: string, absolute: boolean?): any
 	note(`open_external:{target.chat}:{path}{if absolute then ":whole" else ""}`)
@@ -1998,8 +2092,8 @@ ui.command {
 		store.session:set(s)
 		local reply = "Go [dot](./a.rs), [up](../b/c.rs:7), [home](~/notes.md), [box](sandbox:/Users/me/x/a.rs#L3), "
 			.. "[main](/work/atlas/src/main.rs:40:5-9), [gone](src/nope.rs), [dir](src/), "
-			.. "[enc](zeron-chat:%73%31), [other](zeron://open/chat/s1?workspace=other), [ghost](zeron-chat:ghost), "
-			.. "[settings](zeron://settings/providers)."
+			.. "[enc](zeron-chat:%73%31), [other](zeron://open/chat/s3?workspace=other), [ghost](zeron-chat:ghost), "
+			.. "[amb](lane_tab.luau), [settings](zeron://settings/providers)."
 		store.messages:push {
 			id = "ka1",
 			role = "assistant",
