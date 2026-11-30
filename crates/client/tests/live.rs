@@ -525,6 +525,8 @@ struct HostService {
     chunks: Mutex<std::collections::BTreeMap<(String, u64), String>>,
     committed: Mutex<Vec<(String, String, Vec<u8>)>>,
     spaces: Mutex<Vec<String>>,
+    /// Every file RPC this host answered: method and params, in order.
+    file_calls: Mutex<Vec<(String, serde_json::Value)>>,
 }
 
 const HOST_IMAGE: &str = "/Users/dev/.zeron/uploads/host.png";
@@ -611,6 +613,33 @@ impl zeron_rpc::RpcService for HostService {
                     futures::stream::pending(),
                 );
                 return Ok(RpcReply::Stream(Box::pin(stream)));
+            }
+            // A host with the file RPCs but not GetPathsMetadata (shapes: crates/proto
+            // entities.rs, refusals: crates/engine workspace_files.rs / host_paths.rs).
+            m::READ_WORKSPACE_FILE | m::READ_HOST_FILE => {
+                use zeron_rpc::{RpcError, capability_errors as codes};
+                self.file_calls.lock().unwrap().push((method.to_owned(), params.clone()));
+                let path = params["path"].as_str().unwrap_or_default();
+                let text = |text: &str| {
+                    json!({ "checkoutId": "", "path": path, "text": text, "size": text.len(),
+                        "encoding": "utf8", "lineEnding": "lf", "truncated": false,
+                        "readOnlyReason": (method == m::READ_HOST_FILE).then_some("outsideWorkspace") })
+                };
+                match (method, path) {
+                    (m::READ_WORKSPACE_FILE, "src/main.rs") => text("fn main() {}\n"),
+                    (m::READ_WORKSPACE_FILE, "big.bin") => json!({
+                        "checkoutId": "", "path": path, "size": 20_000_000, "encoding": "unsupported",
+                        "readOnlyReason": "tooLarge", "truncated": true }),
+                    (m::READ_WORKSPACE_FILE, "src") => json!({
+                        "checkoutId": "", "path": path, "size": 0, "encoding": "unsupported",
+                        "readOnlyReason": "notRegularFile", "truncated": false }),
+                    (m::READ_WORKSPACE_FILE, _) => return Err(RpcError::Failed("file not found".into())),
+                    (_, "/etc/hosts") => text("127.0.0.1 localhost\n"),
+                    (_, "/huge") => return Err(RpcError::Capability(codes::HOST_FILE_TOO_LARGE.into())),
+                    (_, "/secret") => return Err(RpcError::Capability(codes::HOST_FILE_BLOCKED.into())),
+                    (_, "//share/x") => return Err(RpcError::Capability(codes::HOST_FILE_NETWORK_PATH.into())),
+                    (_, _) => return Err(RpcError::Capability(codes::HOST_FILE_NOT_FOUND.into())),
+                }
             }
             other => return Err(zeron_rpc::RpcError::UnknownMethod(other.to_owned())),
         };
@@ -1206,4 +1235,81 @@ async fn stalled_wakes_yield_delivery_capacity_to_later_chats() {
         "yielding must preserve the stalled obligation"
     );
     client.shutdown();
+}
+
+/// File reads over the real relay: which RPC each path takes, and the host's
+/// refusals — capability codes, the missing-file failure, an unknown method —
+/// reaching the phone as the file errors a viewer shows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn file_rpcs_ride_the_device_relay() {
+    use zeron_client::FileError;
+    let edge = MockEdge::start().await;
+    let _host = HostRegistry::start(&edge).await;
+    let service = Arc::new(HostService::default());
+    let _relay = zeron_rpc::HostRelay::spawn(
+        zeron_rpc::HostRelayConfig::new(
+            edge.edge_url(),
+            HOST,
+            Arc::new(zeron_rpc::StaticToken("t".into())),
+        ),
+        service.clone(),
+        Arc::new(|_| true),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let client = phone(&edge, dir.path());
+    let start = Instant::now();
+    while !(edge.relay_host_connected(HOST)
+        && client.workspace().device(HOST).is_some_and(|d| d.online))
+    {
+        assert!(start.elapsed() < Duration::from_secs(10), "host never reachable");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let read = |path: &'static str, outside: bool| {
+        let client = client.clone();
+        zeron_client::runtime::run(async move {
+            Ok(client.read_file(CHAT, path, outside).await)
+        })
+    };
+
+    // In the root: relative, or absolute inside the chat's folder (/Users/dev/live).
+    let main = read("src/main.rs", false).await.unwrap().unwrap();
+    assert_eq!(main.text.as_deref(), Some("fn main() {}\n"));
+    let same = read("/Users/dev/live/src/main.rs", true).await.unwrap().unwrap();
+    assert_eq!(same, main);
+    // Beyond it: ReadHostFile, with the path as the host should expand it.
+    let hosts = read("/etc/hosts", true).await.unwrap().unwrap();
+    assert_eq!(hosts.text.as_deref(), Some("127.0.0.1 localhost\n"));
+
+    let calls = service.file_calls.lock().unwrap().clone();
+    let routed: Vec<(&str, &str)> = calls
+        .iter()
+        .map(|(method, params)| (method.as_str(), params["path"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        routed,
+        [
+            ("ReadWorkspaceFile", "src/main.rs"),
+            ("ReadWorkspaceFile", "src/main.rs"),
+            ("ReadHostFile", "/etc/hosts"),
+        ]
+    );
+    assert_eq!(calls[0].1["chatId"], CHAT, "a workspace read names the chat, not a root");
+    assert!(calls[0].1.get("spaceId").is_none_or(|v| v.is_null()));
+
+    // The host's refusals.
+    assert_eq!(read("/huge", true).await.unwrap(), Err(FileError::TooLarge));
+    assert_eq!(read("/secret", true).await.unwrap(), Err(FileError::Blocked));
+    assert_eq!(read("//share/x", true).await.unwrap(), Err(FileError::NetworkPath));
+    assert_eq!(read("/nope", true).await.unwrap(), Err(FileError::NotFound));
+    assert_eq!(read("missing.rs", false).await.unwrap(), Err(FileError::NotFound));
+    assert_eq!(read("big.bin", false).await.unwrap(), Err(FileError::TooLarge));
+    assert_eq!(read("src", false).await.unwrap(), Err(FileError::NotAFile));
+
+    // A host without GetPathsMetadata says so (the phone's links stay plain text).
+    let c = client.clone();
+    let paths = vec!["src/main.rs".to_owned()];
+    let listed = zeron_client::runtime::run(async move { Ok(c.paths_metadata(CHAT, &paths).await) })
+        .await
+        .unwrap();
+    assert_eq!(listed, Err(FileError::Unsupported));
 }

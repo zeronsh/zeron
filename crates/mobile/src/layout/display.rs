@@ -147,9 +147,13 @@ pub enum LinkKind {
     /// Another chat (`zeron-chat:<id>`, `zeron://open/chat/<id>`, a sender
     /// caption); `workspace` when the link names one.
     Chat { id: String, workspace: Option<String> },
-    /// A file or folder (`zeron-file:`, `file://`, `sandbox:`, plain paths):
-    /// not openable yet — the app shows it as text, long-press copies `path`.
-    /// `outside`: an absolute path no local root is known for.
+    /// A file or folder (`zeron-file:`, `file://`, `sandbox:`, plain paths),
+    /// `path` as written. It stays text until it is found: ask
+    /// `CoreClient.paths_metadata(chatId, [path])` and, for a `File` entry,
+    /// open the viewer on `CoreClient.read_file(chatId, path, outside)`;
+    /// long-press copies `path`. `outside`: an absolute path, `~/x` or `../x`
+    /// — the layout knows no root; `read_file` anchors the path to the chat's
+    /// folder and reads it there or on the host.
     File { path: String, line: Option<u32>, end_line: Option<u32>, outside: bool },
     /// A loopback web URL — localhost of the machine running the agent,
     /// never of the phone (plan §14 M1).
