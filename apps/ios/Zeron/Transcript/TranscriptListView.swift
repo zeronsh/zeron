@@ -106,10 +106,9 @@ final class TranscriptListView: UIScrollView, RowViewDelegate, UIScrollViewDeleg
     var onFollowChange: ((Bool) -> Void)?
     var onAction: ((String) -> Void)?
     var onSubagent: ((String, String, Bool) -> Void)?
-    /// A chat link was tapped (the chat's id); returns whether it opened —
-    /// only chats of this synced workspace do (the client-side workspace
-    /// check, plan §5.1).
-    var onOpenChat: ((String) -> Bool)?
+    /// A chat link was tapped (the chat's id). The screen opens it or says
+    /// why it can't (`openLinkedChat`); unset ⇒ nothing happens.
+    var onOpenChat: ((String) -> Void)?
     /// The device this transcript's chat runs on, for the localhost notice.
     var transcriptDevice: (() -> String?)?
     var onDistanceFromBottom: ((CGFloat) -> Void)?
@@ -615,9 +614,7 @@ final class TranscriptListView: UIScrollView, RowViewDelegate, UIScrollViewDeleg
                 vc.present(ImageViewer(image: image, source: view), animated: true)
             }
         case .chat(let id, _):
-            if onOpenChat?(id) != true {
-                Toast.show("That chat isn't in this workspace", in: vc.view.window)
-            }
+            onOpenChat?(id)
         case .web(let url):
             openWebURL(url, in: vc)
         case .localhost(let port, _):

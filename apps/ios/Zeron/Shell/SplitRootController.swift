@@ -467,4 +467,23 @@ final class SidebarViewController: UIViewController, UISearchResultsUpdating {
 
 extension UIViewController {
     var router: AppRouter? { view.window?.rootViewController as? AppRouter }
+
+    /// A chat named in a transcript link. Only chats of this synced
+    /// workspace open: presence in the snapshot is the client-side workspace
+    /// check (plan §5.1); any other says so. On the phone the chat pushes
+    /// over this screen, so Back returns here; beside the iPad sidebar it
+    /// takes the detail.
+    func openLinkedChat(_ id: String, app: AppModel) {
+        guard app.row(id) != nil else {
+            return Toast.show("That chat isn't in this workspace", in: view.window)
+        }
+        if mainShell != nil, let nav = navigationController {
+            guard let session = SessionViewController(app: app, chatId: id) else {
+                return Toast.show("Couldn't open session. Try again.", in: view.window)
+            }
+            nav.pushViewController(session, animated: true)
+        } else {
+            router?.openSession(id)
+        }
+    }
 }
