@@ -41,6 +41,8 @@ end
 
 local NOW = os.time()
 local parent_place = { branch = "main", cwd = "/proj" }
+-- A second chat, another folder (`add_chat_2`): what a split's pane reads.
+local with_chat_2 = false
 local children = {
 	{ id = "side-a", parent = "chat-1", title = "Looking at the tests", device = "d", status = "working", updated = NOW - 60, created = NOW - 120, agent = "openai" },
 	{ id = "side-b", parent = "chat-1", title = "New side chat", device = "d", updated = NOW - 600, created = NOW - 700 },
@@ -56,6 +58,7 @@ local function publish()
 		},
 		chats = {
 			{ id = "chat-1", title = "Parent", project = "p1", device = "d", branch = parent_place.branch, cwd = parent_place.cwd, updated = NOW, created = NOW - 3600, running_subagents = 1, side_chats = #children, working_side_chats = 1 },
+			if with_chat_2 then { id = "chat-2", title = "Other", project = "p2", device = "d", branch = "main", cwd = "/zephyr", updated = NOW - 5, created = NOW - 3600 } else nil,
 		},
 		archived = {},
 		children = { ["chat-1"] = table.clone(children) },
@@ -195,6 +198,9 @@ stub_lanes.watch = function(slot: string, id: string?, frozen: boolean?, _chat: 
 	note(`watch:{id or "none"}{if frozen then ":frozen" else ""}`)
 	if id then
 		lanes.view(slot).messages:set({ { id = `{id}-m`, role = "assistant", text = `This is {id}` } })
+		if id == "chat-2" then
+			lanes.view(slot).session:set({ id = id, state = "ready", harness = "codex", model = "codex/gpt-6.1", project = "p2", device = "d", branch = "main", cwd = "/zephyr" })
+		end
 		if id == "side-a" then
 			lanes.view(slot).session:set({ id = id, state = "ready", harness = "codex", model = "codex/gpt-6.1", effort = "medium", access = "edits", project = "p1", device = "d", branch = "feature", cwd = "/proj/.zeron/worktrees/feature", running = false, steers = true, context_tokens = 52000, context_window = 200000 })
 		end
@@ -389,6 +395,92 @@ ui.command { id = "finish", title = "Subagent finishes", run = function()
 	store.messages:set(now)
 end }
 
+-- What a lane's links open (screens/chat/links/lane): the host's answers
+-- (`links.resolve`, by the words asked) and the panel's calls noted. A lane's
+-- slot is `test_link_slot` ("tab1", the first tab opened); `lane_links`
+-- gives it a reply with links and a read and an edit, its tools' paths
+-- inside its folder and outside it.
+local links_api = require("@app/screens/chat/links/api") :: any
+local RESOLVED: { [string]: any } = {
+	["./a.rs"] = { kind = "workspace_file", path = "src/a.rs", line = 3, how = "literal" },
+	["file:///proj/.zeron/worktrees/feature/src/lexer.rs"] = { kind = "workspace_file", path = "src/lexer.rs", how = "literal" },
+	["file:///proj/src/lexer.rs"] = { kind = "workspace_file", path = "src/lexer.rs", how = "literal" },
+	["file:///Users/me/notes.md"] = { kind = "outside_file", path = "/Users/me/notes.md" },
+	["zeron-chat:chat-1"] = { kind = "chat", chat = { id = "chat-1" } },
+}
+local resolve_ctx = ui.state("resolve_ctx", "")
+links_api.resolve = function(ctx: any, candidates: { any }): any
+	resolve_ctx:set(`{ctx.owner}|{ctx.device or "-"}|{ctx.root or "-"}|{ctx.base_dir or "-"}|{ctx.doc}`)
+	local answers: { [string]: any } = {}
+	for _, c in candidates do
+		note(`resolve:{c.source}:{c.text}`)
+		answers[c.id] = RESOLVED[c.text] or { kind = "missing" }
+	end
+	return settled(true, answers)
+end
+links_api.open_chat = function(url: string): any
+	note(`open_chat:{url}`)
+	return settled(true, "opened")
+end
+local function at_word(at: any): string
+	return if type(at) == "table" and at.line then `@{at.line}` else ""
+end
+local panel_stub = Panel :: any
+panel_stub.open_file = function(session: any, path: string, _project: any, at: any)
+	note(`open_file:{if type(session) == "table" then session.id else session}:{path}{at_word(at)}`)
+end
+panel_stub.open_host_file = function(owner: string, absolute: string, device: string?, at: any)
+	note(`open_host_file:{owner}:{absolute}:{device or ""}{at_word(at)}`)
+end
+local link_slot = ui.state("test_link_slot", "tab1")
+ui.command { id = "lane_links", title = "A reply with links in a lane", run = function()
+	local reply = "See [dot](./a.rs) and [parent](zeron-chat:chat-1)."
+	-- (The paths a lane's tools say: the lane's folder, the parent's, and a
+	-- file outside both.)
+	local tools = {
+		{ id = "r1", kind = "read", verb = "Read", target = "lexer.rs", path = "/proj/.zeron/worktrees/feature/src/lexer.rs" },
+		{ id = "r2", kind = "read", verb = "Read", target = "parent lexer.rs", path = "/proj/src/lexer.rs" },
+		{ id = "r3", kind = "read", verb = "Read", target = "notes.md", path = "/Users/me/notes.md" },
+	}
+	lanes.view(link_slot:peek()).messages:push {
+		id = "lane-links",
+		role = "assistant",
+		text = reply,
+		model = "Opus",
+		at = "Sep 8, 1:53 PM",
+		copy = reply,
+		blocks = {
+			{ id = "g:r", kind = "tools", summary = "Read 3 files", live = true, tools = tools },
+			{ id = "t", kind = "text", text = reply },
+		},
+	}
+end }
+-- A split's pane (a chat of its own, in the page's split) beside the panel:
+-- `split_pane` shows chat-2's, in /zephyr.
+local split_on = ui.state("test_split_on", false)
+ui.command { id = "split_pane", title = "A split pane for chat-2", run = function()
+	with_chat_2 = true
+	publish()
+	-- (The page watches a pane's chat, not its tab: its session is set here.)
+	lanes.view("split-slot").session:set({ id = "chat-2", state = "ready", project = "p2", device = "d", branch = "main", cwd = "/zephyr" })
+	split_on:set(true)
+end }
+ui.command { id = "go_chat_1", title = "Back to the parent", run = function()
+	route.open_session("chat-1")
+end }
+ui.command { id = "lane_slot_2", title = "The second lane opened", run = function()
+	link_slot:set("tab2")
+end }
+-- (A chat brought on show: the host would watch it; noted here.)
+route.opening = function(id: string)
+	note(`open:{id}`)
+end
+local route_now = ui.state("route_session", "")
+ui.effect(function()
+	local s = route.session:get()
+	route_now:set(if s and s.id then s.id else "")
+end)
+
 route.open_session("chat-1")
 lanes.enabled:set(true)
 lanes.visible:set(true)
@@ -413,6 +505,15 @@ return ui.row {
 				return { paths = { "src/lib.rs" }, root = "/proj" }
 			end },
 		},
+		ui.show(function(): boolean
+			return split_on:get()
+		end, ui.column {
+			id = "fixture-split",
+			w = 420,
+			h = 360,
+			relative = true,
+			require("@app/screens/chat/lane_tab").Tab { tab = { id = "split-slot", kind = "side_chat", chat = "chat-2", title = "", data = { split = true, focused = function(): boolean return false end } } },
+		}),
 		ui.column {
 			id = "fixture-chips",
 			w = 320,

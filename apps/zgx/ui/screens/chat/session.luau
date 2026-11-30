@@ -266,6 +266,10 @@ local function Session(id: Id?): Node
 							end
 						end,
 						open_link = links.open,
+						-- A tool row's file (ds/activity): its exact path, its menu.
+						open_path = links.open_path,
+						path_menu = links.path_menu,
+						path_tip = links.path_tip,
 						link_chip = links.link_chip,
 						link_menu = links.link_menu,
 						find = Find.marks(),

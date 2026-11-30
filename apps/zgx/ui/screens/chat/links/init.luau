@@ -35,14 +35,17 @@
 -- (a page that follows the session on show: its Ctx is built again only
 -- when what it holds changes, so it is one table meanwhile). `opts.session`:
 -- the session record the old menu and chips read (`harness`, …); without
--- it, one made of the Ctx.
+-- it, one made of the Ctx. `opts.before(ctx, target)`: called as a click
+-- (or a menu's Open) begins, before anything is looked up (a lane brings its
+-- chat on show: links/lane).
 --
 --   Links.for_view(function()
 --     return Context.build(store.session:peek())
 --   end, { session = function() return store.session:peek() end })
 --
 -- Modules beside it: context (what links resolve against), open (a click),
--- cache (what they resolved to), api (the host calls).
+-- cache (what they resolved to), api (the host calls), lane (a side chat's,
+-- a subagent's or a split pane's: whose they are).
 
 local Links = require("@ds/links")
 local Context = require("@app/screens/chat/links/context")
@@ -67,7 +70,9 @@ export type View = {
 	path_tip: (target: string) -> any,
 }
 
-function M.for_view(ctx: Context.Ctx | () -> Context.Ctx?, opts: { session: (() -> any?)? }?): View
+export type ViewOptions = { session: (() -> any?)?, before: ((ctx: Context.Ctx?, target: string) -> ())? }
+
+function M.for_view(ctx: Context.Ctx | () -> Context.Ctx?, opts: ViewOptions?): View
 	local kept: Context.Ctx? = nil
 	local function current(): Context.Ctx?
 		if type(ctx) ~= "function" then
@@ -93,8 +98,20 @@ function M.for_view(ctx: Context.Ctx | () -> Context.Ctx?, opts: { session: (() 
 			end
 			return made
 		end
+	local before = if opts then opts.before else nil
 	local function open(target: string, mods: Open.Mods?)
-		Open.open(target, current(), mods)
+		local c = current()
+		if before then
+			before(c, target)
+		end
+		Open.open(target, c, mods)
+	end
+	local function open_path(target: string, mods: Open.Mods?)
+		local c = current()
+		if before then
+			before(c, target)
+		end
+		Open.open(target, c, mods, "tool")
 	end
 	return {
 		owner = if type(ctx) == "function" then nil else (ctx :: Context.Ctx).owner,
@@ -103,9 +120,7 @@ function M.for_view(ctx: Context.Ctx | () -> Context.Ctx?, opts: { session: (() 
 			return if c then c.owner else nil
 		end,
 		open = open,
-		open_path = function(target: string, mods: Open.Mods?)
-			Open.open(target, current(), mods, "tool")
-		end,
+		open_path = open_path,
 		link_menu = LinkMenu(open, session, current),
 		path_menu = LinkMenu(open, session, current, "tool"),
 		link_chip = LinkChips(session),
