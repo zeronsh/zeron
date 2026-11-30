@@ -12,7 +12,8 @@
 --                                 transcript's `link_owner`; ds/markdown's
 --                                 `owner`): the owner, or the chat a lane
 --                                 is a tab of
---     open(target, mods?),        a click: resolved and opened (open.luau)
+--     open(target, mods?, source?), a click: resolved and opened (open.luau);
+--                                 `source`: "href" (the default), "code" or "tool"
 --     open_path(target, mods?),   the same for a tool row's path (ds/activity;
 --                                 the exact path, no lookup)
 --     link_menu(target),          a link's context menu (screens/chat/link_menu
@@ -94,7 +95,7 @@ export type View = {
 	owner: string?,
 	owner_of: () -> string?,
 	web_owner: () -> string?,
-	open: (target: string, mods: Open.Mods?) -> (),
+	open: (target: string, mods: Open.Mods?, source: string?) -> (),
 	open_path: (target: string, mods: Open.Mods?) -> (),
 	link_menu: (target: string) -> Links.Menu?,
 	path_menu: (target: string) -> Links.Menu?,
@@ -139,12 +140,12 @@ function M.for_view(ctx: Context.Ctx | () -> Context.Ctx?, opts: ViewOptions?): 
 			return made
 		end
 	local before = if opts then opts.before else nil
-	local function open(target: string, mods: Open.Mods?)
+	local function open(target: string, mods: Open.Mods?, source: string?)
 		local c = current()
 		if before then
 			before(c, target)
 		end
-		Open.open(target, c, mods)
+		Open.open(target, c, mods, source)
 	end
 	local function open_path(target: string, mods: Open.Mods?)
 		local c = current()

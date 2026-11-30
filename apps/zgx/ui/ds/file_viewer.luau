@@ -1517,7 +1517,7 @@ local function component(props: Props): Node
 									end
 									else nil,
 								open = if props.on_link
-									then function(target: string, source: any?)
+									then function(target: string, _mods: any?, source: any?)
 										(props.on_link :: any)(doc_.path, target, if type(source) == "string" then source else nil)
 									end
 									else nil,

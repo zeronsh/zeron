@@ -24,7 +24,7 @@ export type LinkMenu = Links.Menu
 export type Code = {
 	links: (texts: { string }) -> any,
 	epoch: (() -> string)?,
-	open: ((target: string) -> ())?,
+	open: ((target: string, mods: Links.Mods?) -> ())?,
 	menu: ((target: string) -> Links.Menu?)?,
 }
 -- What a link is drawn as instead of a link (Props' `link_chip`).
@@ -40,8 +40,10 @@ export type Props = {
 	image_size: ((src: string) -> (number?, number?))?,
 	-- what opens it, or nil to leave it styled only. `mods` are the keys
 	-- the click held, when any that mean something (ds/links `Mods`: ⌘, or a
-	-- middle click; ⌥), else nil.
-	open: ((target: string, mods: Links.Mods?) -> ())?,
+	-- middle click; ⌥), else nil. `source`: what the target was written as,
+	-- when it isn't a link's own: "code" for inline code a page that has no
+	-- `code` (a document's preview) takes for a path, else nil.
+	open: ((target: string, mods: Links.Mods?, source: string?) -> ())?,
 	-- The chat whose panel a web link belongs to (a lane's, a split pane's:
 	-- screens/chat/links `panel_of`), a string or a function giving it as the
 	-- page may change it: handed to the app's opener (ds/links `opener`), which
@@ -354,7 +356,7 @@ end
 type Codes = {
 	links: (texts: { string }) -> any,
 	epoch: (() -> string)?,
-	open: ((target: string) -> ())?,
+	open: ((target: string, mods: Links.Mods?) -> ())?,
 	menu: ((target: string) -> Links.Menu?)?,
 	settled: (() -> boolean)?,
 	found: State<{ [string]: boolean }>,
@@ -369,7 +371,7 @@ type Ctx = {
 	veil_seed: boolean?,
 	image: ((src: string) -> string?)?,
 	image_size: ((src: string) -> (number?, number?))?,
-	open: ((target: string, mods: Links.Mods?) -> ())?,
+	open: ((target: string, mods: Links.Mods?, source: string?) -> ())?,
 	owner: (string | () -> string?)?,
 	link_menu: ((target: string) -> Links.Menu?)?,
 	link_chip: ((target: string, label: string?) -> LinkChip?)?,
@@ -1009,8 +1011,11 @@ local function runs_now(list: { MarkdownRun }, style: { [string]: any }?, ctx: C
 				drawn[target] = true
 				span.underline_offset = 4
 				span.href = target
+				-- (Told it is code where the page doesn't know it by `code`: a
+				-- preview's `open` says so to the host.)
+				local source = if codes then nil else "code"
 				span.on_click = function(e: ClickEvent): boolean
-					act(target, Links.mods(e))
+					(act :: any)(target, Links.mods(e), source)
 					return true
 				end
 				span.context_menu = Links.menu_for(target, function(): { Links.Entry }?
@@ -1019,7 +1024,7 @@ local function runs_now(list: { MarkdownRun }, style: { [string]: any }?, ctx: C
 						return own
 					end
 					return Links.other(target, function()
-						act(target)
+						(act :: any)(target, nil, source)
 					end)
 				end)
 			end
