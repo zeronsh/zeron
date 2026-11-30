@@ -1092,6 +1092,9 @@ M.Tab = ui.component(function(props: { tab: any }): Node
 		end,
 		link_menu = links.link_menu,
 		link_chip = links.link_chip,
+		-- (Its inline code that is a path, a link once found; the busy cursor.)
+		link_code = links.code,
+		link_busy = links.busy,
 		was_at_end = if split then anchor:peek() == nil else nil,
 	}
 	end
