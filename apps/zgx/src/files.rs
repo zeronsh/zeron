@@ -23,6 +23,7 @@ use std::{
 };
 
 use serde_json::{Map, Value as Json, json};
+use zeron_proto::links::resolve::{HostMeta, NameHit, Searched};
 use zgx_desktop::WindowContext;
 use zgx_script::{ScriptHost, Shared, Value};
 
@@ -1124,27 +1125,18 @@ fn file_value(file: &Json, here: bool, asked: Option<&str>) -> Value {
     ])
 }
 
-/// What a path is on its device: `kind` as the scripts say it ("dir", where
-/// the engine says "directory").
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct HostMeta {
-    pub(crate) kind: &'static str,
-    pub(crate) size: Option<u64>,
-    pub(crate) mime: Option<String>,
-}
-
-impl HostMeta {
-    fn from_json(entry: &Json) -> Option<HostMeta> {
-        if entry.is_null() {
-            return None;
-        }
-        let kind = match entry["kind"].as_str() {
-            Some("file") => "file",
-            Some("directory") => "dir",
-            _ => "other",
-        };
-        Some(HostMeta { kind, size: entry["size"].as_u64(), mime: entry["mime"].as_str().map(str::to_owned) })
+/// What `GetPathsMetadata` says of one path, as `HostMeta` (`kind` as the
+/// scripts say it: "dir", where the engine says "directory").
+fn host_meta(entry: &Json) -> Option<HostMeta> {
+    if entry.is_null() {
+        return None;
     }
+    let kind = match entry["kind"].as_str() {
+        Some("file") => "file",
+        Some("directory") => "dir",
+        _ => "other",
+    };
+    Some(HostMeta { kind, size: entry["size"].as_u64(), mime: entry["mime"].as_str().map(str::to_owned) })
 }
 
 fn meta_value(meta: &HostMeta) -> Value {
@@ -1238,7 +1230,7 @@ async fn metadata_entries(
             Ok(reply) => {
                 let got = reply["entries"].as_array();
                 for (k, (i, _)) in chunk.iter().enumerate() {
-                    entries[*i] = got.and_then(|e| e.get(k)).and_then(HostMeta::from_json);
+                    entries[*i] = got.and_then(|e| e.get(k)).and_then(host_meta);
                 }
             }
             Err(error) if error.to_ascii_lowercase().contains("unknown method") => {
@@ -1315,26 +1307,6 @@ async fn legacy_metadata(
             });
     }
     Ok(out)
-}
-
-/// One file or folder a name search found: `path` from the root, `kind` as
-/// `HostMeta`'s ("file" | "dir"; a symlink or anything else isn't offered).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct NameHit {
-    pub(crate) path: String,
-    pub(crate) kind: &'static str,
-}
-
-/// What searching the root for some names found (links.rs L5, §5.3).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct Searched {
-    /// The root's index hadn't finished its first scan when asked: nothing
-    /// was searched (a search would wait out the engine's two seconds for
-    /// it), and "found nothing" is no answer (§13).
-    pub(crate) building: bool,
-    /// Per name asked, in order: what the engine found (at most its 200). A
-    /// name whose search failed has none, like an engine with no search.
-    pub(crate) hits: Vec<Vec<NameHit>>,
 }
 
 /// `names` searched for in the target's root, one search each, together

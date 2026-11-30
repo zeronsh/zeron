@@ -1,6 +1,7 @@
 //! Pure link detection/parsing shared by desktop (zgx) and mobile
 //! (plan `docs/plans/2026-11-29-transcript-file-links.md` §8.1, §14).
-//! No I/O, no filesystem: resolution lives in `apps/zgx/src/links.rs`.
+//! No I/O, no filesystem: `resolve` decides over what the host's asks answer
+//! (`apps/zgx/src/links.rs`, `crates/mobile`).
 
 /// `cd` operands of exec tool commands, for agent-directory lookup
 /// (plan §5.5).
@@ -13,6 +14,9 @@ pub mod chat;
 pub mod detect;
 pub mod parse;
 pub mod position;
+/// The resolver: L0–L6 over two asks (metadata, name search), the same for
+/// desktop and mobile (plan §5.3, §10 step 7).
+pub mod resolve;
 /// Web link validation and classification: `validate`, `loopback_port`,
 /// `classify` (plan §7b).
 pub mod web;
