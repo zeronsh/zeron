@@ -5,9 +5,11 @@
 //! Like t3code's `serverInternalPaths`: no user-path blocklist — `~/.ssh` or
 //! `.env` are readable after an explicit click — but Zeron's own state is
 //! never served: everything in the engine data dir (credentials under
-//! `cloud/`, the sqlite DBs, device/account state) except the real user
-//! workspace roots it may hold (`repos/`, `scratch/`, and the effective
-//! worktree root when it resolves inside the data dir). `/proc` of this
+//! `cloud/`, the sqlite DBs, device/account state, `plugins/`) except the
+//! real user workspace roots it may hold (`repos/`, `scratch/`, and the
+//! effective worktree root when it resolves inside the data dir) and the
+//! templates folder (`templates/`, the Luau interface copies a person
+//! edits and a reply names, read-only after a click). `/proc` of this
 //! process and `/dev/fd` are blocked. Network paths (`//host`, `\\host`,
 //! `/\…`, `\/…`) are rejected outright.
 //!
@@ -74,8 +76,12 @@ impl HostPathPolicy {
     }
 
     /// Policy for this host's engine: clones/created repos, projectless
-    /// scratch folders, and the effective worktree root (custom or default,
-    /// `ZERON_WORKTREES_DIR` override already applied by `Repos`).
+    /// scratch folders, the effective worktree root (custom or default,
+    /// `ZERON_WORKTREES_DIR` override already applied by `Repos`) and the
+    /// templates folder (`<data>/templates`, the plugin manager's own
+    /// `TEMPLATES_DIR`): a person's template files are theirs to read after
+    /// a click. `plugins/` and every other folder in the data dir stay
+    /// blocked.
     pub fn from_repos(repos: &Repos) -> Self {
         let data_dir = repos.data_dir();
         let worktrees = PathBuf::from(repos.worktree_settings().effective_directory);
@@ -85,6 +91,7 @@ impl HostPathPolicy {
                 data_dir.join("repos"),
                 repos.scratch_root(),
                 worktrees,
+                data_dir.join(crate::plugins::TEMPLATES_DIR),
             ],
         )
     }
@@ -552,6 +559,101 @@ mod tests {
             std::fs::write(&file, b"x").unwrap();
             let written = file.to_string_lossy().into_owned();
             assert!(policy.resolve(&written).is_ok(), "{written}");
+        }
+    }
+
+    /// The policy `from_repos` builds: the user roots plus the templates
+    /// folder, named by the plugin manager's constant.
+    fn policy_with_templates(dir: &Path) -> HostPathPolicy {
+        HostPathPolicy::new(
+            dir,
+            [
+                dir.join("repos"),
+                dir.join("scratch"),
+                dir.join("worktrees"),
+                dir.join(crate::plugins::TEMPLATES_DIR),
+            ],
+        )
+    }
+
+    #[test]
+    fn templates_folder_readable_rest_of_state_blocked() {
+        let dir = data_dir();
+        let policy = policy_with_templates(dir.path());
+        let manifest = dir.path().join("templates/zeron-bot/zeron-template.json");
+        std::fs::create_dir_all(manifest.parent().unwrap()).unwrap();
+        std::fs::write(&manifest, b"{}").unwrap();
+        let written = manifest.to_string_lossy().into_owned();
+        assert!(policy.resolve(&written).is_ok(), "{written}");
+        assert!(metadata_of(&policy, &written).is_some());
+        assert!(read_file(&policy, &written).is_ok());
+        // A missing file under templates is not_found, not blocked.
+        let missing = dir.path().join("templates/zeron-bot/app.luau");
+        assert!(policy.resolve(&missing.to_string_lossy()).is_ok());
+
+        let plugin = dir.path().join("plugins/p/plugin.json");
+        std::fs::create_dir_all(plugin.parent().unwrap()).unwrap();
+        std::fs::write(&plugin, b"{}").unwrap();
+        std::fs::create_dir_all(dir.path().join("logs")).unwrap();
+        std::fs::write(dir.path().join("ipc-token"), b"secret").unwrap();
+        std::fs::write(dir.path().join("pull-requests.sqlite3"), b"x").unwrap();
+        std::fs::write(dir.path().join("logs/engine.log"), b"x").unwrap();
+        for path in [
+            plugin,
+            dir.path().join("ipc-token"),
+            dir.path().join("pull-requests.sqlite3"),
+            dir.path().join("logs/engine.log"),
+            dir.path().join("template-exports/x.zeron-template"),
+            dir.path().to_path_buf(),
+        ] {
+            let written = path.to_string_lossy().into_owned();
+            assert_eq!(
+                policy.resolve(&written),
+                Err(HostPathRejection::Internal),
+                "{written}"
+            );
+            assert!(metadata_of(&policy, &written).is_none(), "{written}");
+            assert!(
+                matches!(
+                    read_file(&policy, &written),
+                    Err(HostFileError::Rejected(HostPathRejection::Internal))
+                ),
+                "{written}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_out_of_templates_into_state_blocked() {
+        let dir = data_dir();
+        let policy = policy_with_templates(dir.path());
+        std::fs::write(dir.path().join("ipc-token"), b"secret").unwrap();
+        std::fs::create_dir_all(dir.path().join("cloud")).unwrap();
+        std::fs::write(dir.path().join("cloud/git-credentials"), b"x").unwrap();
+        let templates = dir.path().join("templates");
+        std::fs::create_dir_all(&templates).unwrap();
+        // templates/evil → ../ipc-token, templates/evil-dir → ../cloud
+        std::os::unix::fs::symlink("../ipc-token", templates.join("evil")).unwrap();
+        std::os::unix::fs::symlink("../cloud", templates.join("evil-dir")).unwrap();
+        for path in [
+            templates.join("evil"),
+            templates.join("evil-dir/git-credentials"),
+        ] {
+            let written = path.to_string_lossy().into_owned();
+            assert_eq!(
+                policy.resolve(&written),
+                Err(HostPathRejection::Internal),
+                "{written}"
+            );
+            assert!(metadata_of(&policy, &written).is_none(), "{written}");
+            assert!(
+                matches!(
+                    read_file(&policy, &written),
+                    Err(HostFileError::Rejected(HostPathRejection::Internal))
+                ),
+                "{written}"
+            );
         }
     }
 
