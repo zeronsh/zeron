@@ -4,6 +4,12 @@ local locale = require("@self/locale")
 local M = {}
 
 export type Entry = MenuAt.Entry
+-- Entries that aren't known yet (a file's menu waits for the host to say
+-- what the link names): `wait(done)` calls `done` with them once they are
+-- (at once if they are). A link's menu is opened with one in the meantime
+-- and gets the entries in its place, if it is still the one shown.
+export type Later = { wait: (done: (entries: { Entry }?) -> ()) -> () }
+export type Menu = { Entry } | Later
 
 M.opener = nil :: ((url: string) -> boolean)?
 M.panel = nil :: ((url: string) -> boolean)?
@@ -151,13 +157,62 @@ function M.other(target: string, open: (() -> ())?): { Entry }
 	return out
 end
 
-function M.menu_for(target: string, entries: (() -> { Entry }?)?): (e: PointerEvent) -> { Node }?
+-- Whether `menu` is a `Later`, not a list.
+function M.later(menu: Menu?): boolean
+	return type(menu) == "table" and type((menu :: any).wait) == "function"
+end
+
+-- The entries of a `Later`, once they come: shown in place of the menu
+-- that said "Looking…" meanwhile, unless another menu has been opened since
+-- or this one was closed. The host opens a menu a moment after `show`, so an
+-- answer that comes before it has opened waits for it (a few frames), and
+-- is dropped only if the menu doesn't open: another took its place.
+local OPEN_WAIT = 12
+local function after_looking(e: PointerEvent, later: Later): { Node }?
+	local came, entries = false, nil :: { Entry }?
+	local mine = 0
+	local function replace(list: { Entry }?)
+		MenuAt.show(e, if list and #list > 0 then list else { { label = locale.s("ds.links.nothing"), disabled = true } })
+	end
+	local function settle(list: { Entry }?, tries: number)
+		if MenuAt.serial() ~= mine then
+			return
+		end
+		if MenuAt.is_open() then
+			replace(list)
+		elseif tries < OPEN_WAIT then
+			ui.after(16, function()
+				settle(list, tries + 1)
+			end)
+		end
+	end
+	later.wait(function(list: { Entry }?)
+		came, entries = true, list
+		-- (An answer after the menu was asked to open.)
+		if mine > 0 then
+			settle(list, 0)
+		end
+	end)
+	if came then
+		return MenuAt.show(e, entries)
+	end
+	local shown = MenuAt.show(e, { { label = locale.s("ds.links.looking"), disabled = true } })
+	mine = MenuAt.serial()
+	return shown
+end
+
+-- it opens (a list, or a `Later`), else the web's for a web link; shown by
+-- ds/menu_at.
+function M.menu_for(target: string, entries: (() -> Menu?)?): (e: PointerEvent) -> { Node }?
 	return function(e: PointerEvent): { Node }?
 		local list = if entries then entries() else nil
+		if M.later(list) then
+			return after_looking(e, list :: Later)
+		end
 		if list == nil and M.web(target) then
 			list = M.web_items(target)
 		end
-		return MenuAt.show(e, list)
+		return MenuAt.show(e, list :: { Entry }?)
 	end
 end
 

@@ -1088,7 +1088,9 @@
       "copy_path": "拷贝路径",
       "reveal": "在{platform, select, linux {文件管理器} windows {资源管理器} other {访达}}中显示",
       "copied_link": "已拷贝链接",
-      "link_not_ready": "此聊天的链接尚未就绪"
+      "link_not_ready": "此聊天的链接尚未就绪",
+      "looking": "正在查找…",
+      "nothing": "没有可打开的内容"
     },
     "emoji_picker": {
       "search": "搜索表情",
@@ -3190,7 +3192,23 @@
       "offline": "无法查找 {name}：暂时无法连接到它所在的设备",
       "copy_path": "复制路径",
       "no_host_tab": "{name} 在此对话的文件夹之外，无法在此显示",
-      "folder_here": "{name} 是此对话所在项目中的文件夹"
+      "folder_here": "{name} 是此对话所在项目中的文件夹",
+      "menu": {
+        "open_default": "用默认应用打开",
+        "reveal_in_files": "在文件中显示",
+        "copy_relative": "复制相对路径",
+        "copy_written": "按原文复制"
+      },
+      "tip": {
+        "by_name": "按文件名找到",
+        "agent_dir": "在 {dir} 中，即智能体切换到的文件夹",
+        "stripped": "去掉了重复的文件夹",
+        "outside": "位于此对话的文件夹之外 · 用默认应用打开",
+        "ambiguous": "{n} 个文件匹配 · 点按以选择",
+        "missing": "在 {root} 中未找到",
+        "chat_gone": "此对话已不存在，或无法从当前工作区访问",
+        "outside_remote": "位于此对话的文件夹之外"
+      }
     },
     "invocations": {
       "couldnt_list": "无法列出命令"

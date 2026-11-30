@@ -24,8 +24,12 @@
 --   Open.cancel()                            any click still waiting is dropped
 --   Open.busy:get()                          the target waiting past 300 ms
 --       ("" when none): a view marks its cursor busy by it
---   Open.menu(target, ctx), Open.tip(target, ctx)   a link's context menu
---       and tooltip: T1d4's; nil (none) until then.
+--   Open.menu(target, ctx, source?)   a link's context menu: its entries
+--       (menu.luau) once the link is resolved, from the cache at once, else
+--       a `Links.Later` (the menu says "Looking…" until they come); nil for
+--       what has none
+--   Open.tip(target, ctx, source?)    a link's tooltip: a promise of its
+--       text (tip.luau), nil for no tooltip
 --
 -- A click that waits more than 2 s gives up ("Looking took too long"); one
 -- is dropped too when a newer click comes, or the owner's panel changes
@@ -41,6 +45,8 @@ local PanelState = require("@app/screens/panel/state")
 local ChatLinks = require("@app/screens/chat/chat_links")
 local Cache = require("@app/screens/chat/links/cache")
 local api = require("@app/screens/chat/links/api")
+local Menu = require("@app/screens/chat/links/menu")
+local Tip = require("@app/screens/chat/links/tip")
 
 local M = {}
 
@@ -267,13 +273,59 @@ function M.open(target: string, ctx: any, mods: Mods?, source: string?)
 	end)
 end
 
--- (T1d4: the menu's entries by what the link resolved to, and its tooltip.)
-function M.menu(_target: string, _ctx: any): { Links.Entry }?
-	return nil
+-- A link's context menu. Entries at once when the cache knows what it is
+-- (a link hovered or clicked before), else a `Later` that asks the host.
+function M.menu(target: string, ctx: any, source: string?): Links.Menu?
+	target = string.match(target, "^%s*(.-)%s*$") or target
+	-- (A `#section` of the document, a link with nothing in it: no menu.)
+	if not ctx or target == "" or string.sub(target, 1, 1) == "#" then
+		return nil
+	end
+	local how = source or "href"
+	local function entries(r: api.Resolution): { Links.Entry }
+		return Menu.entries(r, ctx, target, M.act, panel())
+	end
+	local hit = Cache.get(ctx, target, how)
+	if hit then
+		return entries(hit)
+	end
+	return {
+		wait = function(done: ({ Links.Entry }?) -> ())
+			Cache.resolve(ctx, target, how, function(r: api.Resolution)
+				done(entries(r))
+			end, function()
+				-- (The device can't be reached: what is known without it.)
+				done(Menu.entries({ kind = "not_link" }, ctx, target, M.act, panel()))
+			end)
+		end,
+	}
 end
 
-function M.tip(_target: string, _ctx: any): string?
-	return nil
+-- A link's tooltip: a promise (`:after(on_text, on_error)`) of its text, nil
+-- for none. A chat's is its title as the sessions list has it; the rest
+-- wait for the host (the cache first). While it waits a view shows the
+-- link as written.
+function M.tip(target: string, ctx: any, source: string?): any
+	target = string.match(target, "^%s*(.-)%s*$") or target
+	if not ctx or target == "" or string.sub(target, 1, 1) == "#" then
+		return nil
+	end
+	local chat = ChatLinks.chip_id(target)
+	return {
+		after = function(_self: any, ok: (text: string?) -> (), fail: ((message: string) -> ())?)
+			if chat then
+				ok(Tip.chat(chat))
+				return
+			end
+			Cache.resolve(ctx, target, (source or "href") :: string, function(r: api.Resolution)
+				ok(Tip.text(r, ctx, target))
+			end, function(message: string)
+				if fail then
+					fail(message)
+				end
+			end)
+		end,
+	}
 end
 
 return M

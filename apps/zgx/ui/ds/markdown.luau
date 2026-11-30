@@ -13,11 +13,15 @@ local FileIcon = require("@self/file_icons")
 local Math = require("@self/math")
 local Mermaid = require("@self/mermaid")
 local MarkdownFind = require("@self/markdown_find")
+local ChatChipLook = require("@self/chat_chip_look")
 local AttachmentMentions = require("@self/attachment_mentions")
 local locale = require("@self/locale")
 local look = require("@self/look")
 
 export type LinkEntry = Links.Entry
+export type LinkMenu = Links.Menu
+-- What a link is drawn as instead of a link (Props' `link_chip`).
+export type LinkChip = { file: boolean?, skill: string?, chat: { title: string?, unresolved: boolean? }? }
 export type Props = {
 	veil: boolean?,
 	veil_seed: boolean?,
@@ -28,8 +32,18 @@ export type Props = {
 	image: ((src: string) -> string?)?,
 	image_size: ((src: string) -> (number?, number?))?,
 	open: ((target: string) -> ())?,
-	link_menu: ((target: string) -> { Links.Entry }?)?,
-	link_chip: ((target: string) -> { file: boolean?, skill: string? }?)?,
+	link_menu: ((target: string) -> Links.Menu?)?,
+	-- skills (`skill`, its name: the chip a picked skill is), or another
+	-- chat (`chat`: the chip says its `title` as it is now in place of the
+	-- words the link was written with, and is dim, its icon struck, when
+	-- the chat is `unresolved`: not there any more). Nil: a link.
+	link_chip: ((target: string) -> LinkChip?)?,
+	-- A link's tooltip text: a promise (`:after(on_text, on_error)`) of one
+	-- or two lines, the first what the link names, the second a quieter word
+	-- (screens/chat/links `link_tip`). NOT DRAWN YET: the pinned zgx's
+	-- `ui.span` has no tooltip or hover event to hang it on, so nothing here
+	-- reads it; it is declared for the zgx that has them.
+	link_tip: ((target: string) -> any)?,
 	attached: { [string]: { kind: string, icon: string? } }?,
 	task: ((k: number, done: boolean) -> ())?,
 	window: { key: string, view: Ref, offset: State<number>, live: (() -> boolean)?, at_end: State<boolean>?, row: Ref? }?,
@@ -302,8 +316,8 @@ type Ctx = {
 	image: ((src: string) -> string?)?,
 	image_size: ((src: string) -> (number?, number?))?,
 	open: ((target: string) -> ())?,
-	link_menu: ((target: string) -> { Links.Entry }?)?,
-	link_chip: ((target: string) -> { file: boolean?, skill: string? }?)?,
+	link_menu: ((target: string) -> Links.Menu?)?,
+	link_chip: ((target: string) -> LinkChip?)?,
 	attached: { [string]: { kind: string, icon: string? } }?,
 	task: ((k: number, done: boolean) -> ())?,
 	tasks: { [any]: number },
@@ -457,8 +471,13 @@ local function chip_icon(icon: { [string]: any }): { [string]: any }
 	return icon
 end
 
-local function mention_chip(span: { [any]: any }, target: string, name: string)
+local function mention_chip(span: { [any]: any }, target: string, name: string, shown: LinkChip?)
 	local chat = string.match(target, "^zeron%-chat:") ~= nil or string.match(target, "^zeron://open/chat/") ~= nil
+	-- (A chat's chip says its title as it is now, if the page knows it.)
+	local about = if chat and shown then shown.chat else nil
+	if about and about.title then
+		name = about.title
+	end
 	local dir = string.sub(target, -1) == "/"
 	local file = string.match(string.match(target, "^[^#]*") or target, "([^/]+)/?$") or name
 	file = string.match(file, "^(.-):%d") or file
@@ -471,9 +490,14 @@ local function mention_chip(span: { [any]: any }, target: string, name: string)
 	span[1] = name
 	span.padding = chip_padding(span)
 	span.radius = CHIP_RADIUS
-	span.icon = if chat
-		then chip_icon { src = "assets/icons/ui/side-chat.svg", tint = "$zeron.chip.glyph" }
-		else chip_icon { src = `assets/icons/files/{set}/{FileIcon.of(if string.find(file, ".", 1, true) or dir then file else name, dir)}.svg` }
+	if chat then
+		-- (Dim, its glyph struck through, for a chat that isn't there any more.)
+		local look = ChatChipLook(about)
+		span.color = look.color
+		span.icon = chip_icon { src = look.icon, tint = look.tint }
+		return
+	end
+	span.icon = chip_icon { src = `assets/icons/files/{set}/{FileIcon.of(if string.find(file, ".", 1, true) or dir then file else name, dir)}.svg` }
 end
 
 local ATTACHED = "%(attachment: ([^%)\n]+)%)"
@@ -791,7 +815,7 @@ local function runs_now(list: { MarkdownRun }, style: { [string]: any }?, ctx: C
 				end
 				span.context_menu = Links.menu_for(target, function(): { Links.Entry }?
 					local own = if asked then asked(target) else nil
-					if own ~= nil and #own > 0 then
+					if own ~= nil and (Links.later(own) or #(own :: { Links.Entry }) > 0) then
 						return own
 					end
 					return Links.other(target, function()
@@ -828,7 +852,7 @@ local function runs_now(list: { MarkdownRun }, style: { [string]: any }?, ctx: C
 					or string.match(r.a, "^zeron://open/chat/")
 					or (chip and chip.file)
 				then
-					mention_chip(span, r.a, r.x)
+					mention_chip(span, r.a, r.x, chip)
 				end
 				local target = r.a
 				local open = if ctx then ctx.open else nil
@@ -881,7 +905,8 @@ local function runs(list: { MarkdownRun }, style: { [string]: any }?, ctx: Ctx?,
 	end
 	local targets: { string } = {}
 	for _, r in list do
-		if r.a and r.a ~= PENDING_LINK and not opens(r.a) and not string.match(r.a, "^zeron%-") then
+		-- (A chat's chip follows its chat: its title, whether it's listed.)
+		if r.a and r.a ~= PENDING_LINK and not opens(r.a) and (not string.match(r.a, "^zeron%-") or string.match(r.a, "^zeron%-chat:")) then
 			table.insert(targets, r.a)
 		end
 	end
@@ -892,7 +917,7 @@ local function runs(list: { MarkdownRun }, style: { [string]: any }?, ctx: Ctx?,
 		local says: { string } = {}
 		for _, target in targets do
 			local chip = asked(target)
-			table.insert(says, if chip == nil then "-" elseif chip.skill then `s:{chip.skill}` else "f")
+			table.insert(says, if chip == nil then "-" elseif chip.skill then `s:{chip.skill}` elseif chip.chat then `c:{chip.chat.title or ""}:{chip.chat.unresolved == true}` else "f")
 		end
 		return table.concat(says, "|")
 	end, function(): Node

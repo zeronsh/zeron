@@ -11,14 +11,25 @@
 --     open(target, mods?),        a click: resolved and opened (open.luau)
 --     open_path(target, mods?),   the same for a tool row's path (ds/activity;
 --                                 the exact path, no lookup)
---     link_menu(target),          a link's context menu (the chat's own
---                                 screens/chat/link_menu until T1d4)
---     link_chip(target),          a file or skill drawn as a chip
---                                 (screens/chat/link_chips, likewise)
+--     link_menu(target),          a link's context menu (screens/chat/link_menu
+--                                 by Open.menu): its entries, or a
+--                                 `Links.Later` while the host says what
+--                                 the link names
+--     path_menu(target),          the same for a tool row's path (ds/activity),
+--                                 resolved as `open_path` does (source "tool")
+--     link_chip(target),          a file, a skill or a chat drawn as a chip
+--                                 (screens/chat/link_chips)
+--     link_tip(target),           a promise of a link's tooltip text
+--                                 (Open.tip; its first line is what the link
+--                                 names, a second a quieter word on how it
+--                                 was found), nil for none
+--     path_tip(target),           the same for a tool row's path (ds/activity)
 --   }
 --
--- Not yet (their tasks add them here): `code_links` (T1f), `link_tip` and
--- ds/activity's `path_tip` (T1d4).
+-- Not yet (their tasks add them here): `code_links` (T1f). `link_tip` is
+-- not drawn yet: a span of ds/markdown has no tooltip or hover event in the
+-- pinned zgx, so nothing calls it for a Markdown link until zgx has them;
+-- ds/activity's rows (`path_tip`) are nodes and can show it (T1d2).
 --
 -- `ctx`: a Ctx (context.luau) or a function giving one, read at each use
 -- (a page that follows the session on show: its Ctx is built again only
@@ -33,6 +44,7 @@
 -- Modules beside it: context (what links resolve against), open (a click),
 -- cache (what they resolved to), api (the host calls).
 
+local Links = require("@ds/links")
 local Context = require("@app/screens/chat/links/context")
 local Open = require("@app/screens/chat/links/open")
 local LinkMenu = require("@app/screens/chat/link_menu")
@@ -48,8 +60,11 @@ export type View = {
 	owner_of: () -> string?,
 	open: (target: string, mods: Open.Mods?) -> (),
 	open_path: (target: string, mods: Open.Mods?) -> (),
-	link_menu: (target: string) -> { any }?,
-	link_chip: (target: string) -> { file: boolean?, skill: string? }?,
+	link_menu: (target: string) -> Links.Menu?,
+	path_menu: (target: string) -> Links.Menu?,
+	link_chip: (target: string) -> { file: boolean?, skill: string?, chat: { title: string?, unresolved: boolean? }? }?,
+	link_tip: (target: string) -> any,
+	path_tip: (target: string) -> any,
 }
 
 function M.for_view(ctx: Context.Ctx | () -> Context.Ctx?, opts: { session: (() -> any?)? }?): View
@@ -91,8 +106,15 @@ function M.for_view(ctx: Context.Ctx | () -> Context.Ctx?, opts: { session: (() 
 		open_path = function(target: string, mods: Open.Mods?)
 			Open.open(target, current(), mods, "tool")
 		end,
-		link_menu = LinkMenu(open, session),
+		link_menu = LinkMenu(open, session, current),
+		path_menu = LinkMenu(open, session, current, "tool"),
 		link_chip = LinkChips(session),
+		link_tip = function(target: string): any
+			return Open.tip(target, current())
+		end,
+		path_tip = function(target: string): any
+			return Open.tip(target, current(), "tool")
+		end,
 	}
 end
 

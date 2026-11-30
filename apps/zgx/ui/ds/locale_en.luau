@@ -889,6 +889,8 @@ return {
 	["ds.links.reveal"] = "Reveal in {platform, select, linux {File Manager} windows {Explorer} other {Finder}}",
 	["ds.links.copied_link"] = "Link copied",
 	["ds.links.link_not_ready"] = "This chat's link isn't ready yet",
+	["ds.links.looking"] = "Looking…",
+	["ds.links.nothing"] = "Nothing to open",
 	["ds.emoji_picker.search"] = "Search emoji",
 	["ds.emoji_picker.results"] = "Results",
 	["ds.emoji_picker.none"] = "No emoji found",
