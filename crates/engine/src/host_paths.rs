@@ -9,9 +9,11 @@
 //! real user workspace roots it may hold (`repos/`, `scratch/`, and the
 //! effective worktree root when it resolves inside the data dir) and the
 //! templates folder (`templates/`, the Luau interface copies a person
-//! edits and a reply names, read-only after a click). `/proc` of this
-//! process and `/dev/fd` are blocked. Network paths (`//host`, `\\host`,
-//! `/\…`, `\/…`) are rejected outright.
+//! edits and a reply names, read-only after a click). The dot folders under
+//! `templates/` (`.pending/`, `.removed/`, `.updates/`, `.active.by.json`…)
+//! are open on purpose: they hold only signed packages and metadata, no
+//! credentials. `/proc` of this process and `/dev/fd` are blocked. Network
+//! paths (`//host`, `\\host`, `/\…`, `\/…`) are rejected outright.
 //!
 //! TOCTOU note for callers (`ReadHostFile`): a dangling symlink resolves
 //! lexically here, so the returned path is not fully canonical in that case.
