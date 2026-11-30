@@ -258,6 +258,8 @@ do
 			local root = ctx.root .. "/"
 			if not whole then
 				answers[c.id] = { kind = "missing" }
+			elseif whole == ctx.root then
+				answers[c.id] = { kind = "workspace_dir", path = "" }
 			elseif string.sub(whole, 1, #root) ~= root then
 				answers[c.id] = { kind = "outside_file", path = whole }
 			else
@@ -423,9 +425,18 @@ ui.command {
 	title = "A document linking source files",
 	run = function()
 		disk["docs/x.md"] = "# Title\n\nSee [the source](../src/a.rs:12), [the folder](../src/), [the notes](../notes.md#intro), "
-			.. "[deep](../src/deep/), [no such](../src/nope.rs) and [up](#tieu-de).\n\n## Tieu de\n\nAlso `src/a.rs`.\n"
+			.. "[deep](../src/deep/), [root](../), [outside](/tmp/outside/notes.md), [no such](../src/nope.rs) and [up](#tieu-de).\n\n## Tieu de\n\nAlso `src/a.rs`.\n"
 		disk["src/a.rs"] = lines("fn", 30)
 		tell({ { kind = "created", path = "docs/x.md" }, { kind = "created", path = "src/a.rs" } })
+	end,
+}
+-- Another chat's pane built on the same folder after this one (a workspace is
+-- the folder's, shared: its target is the last pane's).
+ui.command {
+	id = "another_chat_pane",
+	title = "Another chat's pane on the folder",
+	run = function()
+		Workspace.get("here:/proj", { chat = "chat-2", root = "/proj" }, "proj")
 	end,
 }
 ui.command {

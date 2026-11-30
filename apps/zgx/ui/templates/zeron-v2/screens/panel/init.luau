@@ -384,13 +384,17 @@ end
 -- shown in `owner`'s Files pane: the files tab in front, else the first,
 -- else a new one, and the panel open. The tree places it (its folders read
 -- as they open), selects it and scrolls to it, out over a file if the pane
--- is narrow; no file is opened, none replaced.
+-- is narrow; no file is opened, none replaced. The folder's own top (`""`,
+-- `.`: a link to `../`) is the pane at its tree's top: shown, nothing placed.
 function M.reveal_dir(owner: any, path: string, project: any?)
 	local k = if type(path) == "string" then state.key(owner, project) else nil
-	-- (A trailing `/`, as a folder is written, is not part of its path.)
-	local dir = if k then string.gsub(path, "/+$", "") else ""
-	if not k or dir == "" then
+	if not k then
 		return
+	end
+	-- (A trailing `/`, as a folder is written, is not part of its path.)
+	local dir = string.gsub(path, "/+$", "")
+	if dir == "." then
+		dir = ""
 	end
 	local s = state.of(k)
 	local active = if s.active then state.find(k, s.active) else nil
@@ -411,7 +415,9 @@ function M.reveal_dir(owner: any, path: string, project: any?)
 	if not shown then
 		shown = state.open(k, "files")
 	end
-	Files.show_dir(shown :: string, dir)
+	if dir ~= "" then
+		Files.show_dir(shown :: string, dir)
+	end
 	local set_files = (if shell_view then shell_view.set_files else nil) :: ((boolean) -> ())?
 	if set_files then
 		set_files(true)

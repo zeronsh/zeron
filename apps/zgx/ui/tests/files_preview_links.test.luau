@@ -36,12 +36,18 @@ local function tab_titles(app: any): string
 end
 
 -- The panel on its Files tab, docs/x.md open in it as a preview.
-local function open_preview(): any
+local function open_preview(session: any?): any
 	local app = mount("panel_fixture.luau")
 	app:resize(900, 640)
 	app:frames(10)
 	expect(app:error()).to_be_nil()
 	expect(app:wait("#panel-empty", { timeout_ms = 15000 })).to_be(true)
+	if session ~= nil then
+		-- (`false`: no chat open, the project's panel alone.)
+		app:set_state("test_panel_session", if session == false then nil else session)
+		app:frames(10)
+		expect(app:wait("#panel-empty", { timeout_ms = 15000 })).to_be(true)
+	end
 	app:command("disk_md_preview")
 	app:click("#panel-open-files")
 	expect(app:wait('role:treeitem "docs"', { timeout_ms = 15000 })).to_be(true)
@@ -130,6 +136,68 @@ test("a link to what isn't there opens nothing and leaves the document as it was
 	expect(app:error()).to_be_nil()
 end)
 
+test("a link from the preview of one chat opens in that chat's panel, whichever pane on the folder was built last", function()
+	local app = open_preview()
+	-- Another chat's pane on the same folder is built after this one's.
+	app:command("another_chat_pane")
+	app:click('"the source"')
+	expect(eventually(app, function(): boolean
+		return has_call(app, "links:href:../src/a.rs:12")
+	end)).to_be(true)
+	expect(app:state("test_links_ctx")).to_be("chat-1|-|/proj|/proj/docs|preview")
+	-- Opened in this chat's panel, the tab the preview is in.
+	expect(app:wait('role:textbox "a.rs"', { timeout_ms = 15000 })).to_be(true)
+	expect(tab_titles(app)).to_be("a.rs")
+	expect(app:error()).to_be_nil()
+end)
+
+test("a link out of the folder opens read-only in the owner's panel, beside the preview", function()
+	local app = open_preview()
+	app:click('"outside"')
+	expect(eventually(app, function(): boolean
+		return has_call(app, "read_host:")
+	end)).to_be(true)
+	expect(app:state("test_links_ctx")).to_be("chat-1|-|/proj|/proj/docs|preview")
+	expect(app:wait('"A note kept elsewhere."', { timeout_ms = 15000 })).to_be(true)
+	expect(tab_titles(app)).to_be("x.md,notes.md")
+	expect(app:error()).to_be_nil()
+end)
+
+test("a link to the folder's own top shows the pane at its tree, opening nothing", function()
+	local app = open_preview()
+	app:click('"root"')
+	expect(eventually(app, function(): boolean
+		return has_call(app, "links:href:../")
+	end)).to_be(true)
+	app:frames(20)
+	expect(has_call(app, "read:notes.md")).to_be(false)
+	expect(tab_titles(app)).to_be("x.md")
+	expect(app:has('"Title"')).to_be(true)
+	expect(app:error()).to_be_nil()
+end)
+
+test("a preview of a chat on another device resolves there: its device goes with the context", function()
+	local app = open_preview({ id = "chat-1", cwd = "/proj", device = "mac-2" })
+	app:click('"the source"')
+	expect(eventually(app, function(): boolean
+		return has_call(app, "links:href:../src/a.rs:12")
+	end)).to_be(true)
+	expect(app:state("test_links_ctx")).to_be("chat-1|mac-2|/proj|/proj/docs|preview")
+	expect(app:error()).to_be_nil()
+end)
+
+test("a pane with no chat of its own follows links to the folder's files by itself, and nothing resolves", function()
+	local app = open_preview(false)
+	app:click('"the notes"')
+	expect(eventually(app, function(): boolean
+		return has_call(app, "read:notes.md")
+	end)).to_be(true)
+	expect(app:wait('"Notes"', { timeout_ms = 15000 })).to_be(true)
+	expect(has_call(app, "links:")).to_be(false)
+	expect(tab_titles(app)).to_be("notes.md")
+	expect(app:error()).to_be_nil()
+end)
+
 test("Panel.reveal_dir shows a folder of the chat in its Files pane: its tab, its way opened, no file opened", function()
 	local app = mount("panel_fixture.luau")
 	app:resize(900, 640)
@@ -190,4 +258,22 @@ end)
 
 test("Panel.reveal_dir puts the tree over a narrow pane's file, and leaves the file open", function()
 	reveal_over_hidden_tree(420)
+end)
+
+test("Panel.reveal_dir with the folder's own top brings the Files pane to the front and places nothing", function()
+	local app = mount("panel_fixture.luau")
+	app:resize(900, 640)
+	app:frames(10)
+	expect(app:wait("#panel-empty", { timeout_ms = 15000 })).to_be(true)
+	app:click("#panel-open-files")
+	expect(app:wait('role:treeitem "long.txt"', { timeout_ms = 15000 })).to_be(true)
+	app:command("test.show_terminal")
+	expect(eventually(app, function(): boolean
+		return tab_titles(app) == "Files,Terminal 1"
+	end)).to_be(true)
+	app:set_state("test_reveal_dir", "")
+	app:command("test.reveal_dir")
+	expect(app:wait('role:treeitem "long.txt"', { timeout_ms = 15000 })).to_be(true)
+	expect(tab_titles(app)).to_be("Files,Terminal 1")
+	expect(app:error()).to_be_nil()
 end)

@@ -178,6 +178,10 @@ local function notice(w: Workspace): Node
 end
 
 local function folder(w: Workspace, v: View, props: Props, here: () -> Where?): Node
+	-- Where this pane's own session is (`here` is shadowed below): the
+	-- workspace is the folder's, shared by every pane on it, and its target
+	-- is whichever pane was built last.
+	local where = here
 	local draft = ui.state(`files_comment:{v.id}`, nil :: { path: string, line: number, editing: string? }?)
 	local draft_text = ui.state(`files_comment_text:{v.id}`, "")
 	-- Narrow with a file open, the tree out over it: kept by the view.
@@ -194,7 +198,9 @@ local function folder(w: Workspace, v: View, props: Props, here: () -> Where?): 
 		end
 	end)
 	-- A folder asked for (a link to one, Panel.reveal_dir): placed in the
-	-- tree and shown there, the tree out if a file or the room hid it.
+	-- tree and shown there. The tree is brought out if it was put away
+	-- (`tree_shown`, Files' one choice for every pane: it stays on), and,
+	-- in a pane too narrow for a file beside it, over the file.
 	ui.effect(function()
 		local want = Workspace.dirs:get()[v.id]
 		if want then
@@ -202,7 +208,9 @@ local function folder(w: Workspace, v: View, props: Props, here: () -> Where?): 
 				Workspace.dirs:set_key(v.id, nil)
 				Workspace.place_dir(w, want)
 				tree_shown:set(true)
-				tree_over:set(true)
+				if FilesPane.narrow(w.pane_room:peek()) then
+					tree_over:set(true)
+				end
 				v.reveal:set(want)
 			end)
 		end
@@ -283,12 +291,15 @@ local function folder(w: Workspace, v: View, props: Props, here: () -> Where?): 
 		Workspace.open_external(w, path)
 	end
 	-- What a link in the document at `document` is resolved against (the chat
-	-- that has this folder, the document's folder): built again only when
-	-- what it holds changes, so it is one table while it doesn't. Nil without
-	-- a chat or a folder to resolve against.
+	-- this pane is of, the document's folder): built again only when what it
+	-- holds changes, so it is one table while it doesn't. Nil without a chat
+	-- or a folder to resolve against.
 	local link_ctx: any = nil
 	local function link_context(document: string): any
-		local t = w.target
+		-- (This pane's session, not the workspace's target: another chat's
+		-- pane on the same folder may have been built since.)
+		local mine = where()
+		local t = if mine and mine.key == w.key then mine.target else w.target
 		local context = chat_links()
 		if not context or not t.chat or not t.root then
 			return nil
