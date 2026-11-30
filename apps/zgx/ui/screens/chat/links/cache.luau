@@ -14,7 +14,15 @@
 --
 -- Key: owner, root, base_dir, raw (the plan's) and, for what they decide,
 -- the document kind and the source: the same words resolve differently as
--- code, as a link and in a preview.
+-- code, as a link and in a preview. And the commands above the reply
+-- (`ctx.agent_key`): after another `cd` the same words are elsewhere.
+--
+-- What isn't known yet isn't kept: a `pending` answer (the host's index of
+-- the folder is still being built, so it can't say a file is missing) is
+-- never put, and `Cache.resolve` asks again once, after RETRY_MS; the next
+-- hover or click asks anew. Still pending then, it is handed on as it is
+-- (`kind = "missing"`, `pending = true`): the caller says the index is
+-- building, not that the file isn't there.
 --
 -- An entry goes stale when its root's folder has a new frame in
 -- `files.events` (the Files pane watches the folder the chat works in; the
@@ -37,6 +45,9 @@ local M = {}
 local FOUND_MS = 60000
 local MISSING_MS = 5000
 local MAX = 1500
+-- How long before a pending answer is asked again: the host's index doesn't
+-- wait for a call (a call at once still finds it building).
+local RETRY_MS = 400
 
 type Entry = { r: api.Resolution, at: number, seen: string, root: string }
 
@@ -44,7 +55,7 @@ local entries: { [string]: Entry } = {}
 local count = 0
 
 local function key(ctx: any, raw: string, source: string): string
-	return `{ctx.owner}\0{ctx.root or ""}\0{ctx.base_dir or ""}\0{ctx.doc}\0{source}\0{raw}`
+	return `{ctx.owner}\0{ctx.root or ""}\0{ctx.base_dir or ""}\0{ctx.doc}\0{source}\0{ctx.agent_key or ""}\0{raw}`
 end
 
 -- The frame counts of every watched folder that is `root`, whichever way
@@ -114,6 +125,10 @@ local function sweep()
 end
 
 function M.put(ctx: any, raw: string, source: string, r: api.Resolution)
+	-- (Not known yet: not kept.)
+	if r.pending then
+		return
+	end
 	local k = key(ctx, raw, source)
 	local root = ctx.root or ""
 	if entries[k] == nil then
@@ -150,12 +165,9 @@ function M.size(): number
 	return count
 end
 
-function M.resolve(ctx: any, raw: string, source: string, ok: (api.Resolution) -> (), fail: ((message: string) -> ())?)
-	local hit = M.get(ctx, raw, source)
-	if hit then
-		ok(hit)
-		return
-	end
+-- The host's answer for one text: `ok(Resolution)` (kept, unless pending),
+-- or `fail(message)`.
+local function ask(ctx: any, raw: string, source: string, ok: (api.Resolution) -> (), fail: ((message: string) -> ())?)
 	api.resolve(ctx, { { id = "1", text = raw, source = source :: any } }):after(function(answers: any)
 		local r: api.Resolution = if type(answers) == "table" and answers["1"] then answers["1"] else { kind = "not_link" }
 		M.put(ctx, raw, source, r)
@@ -165,6 +177,24 @@ function M.resolve(ctx: any, raw: string, source: string, ok: (api.Resolution) -
 			fail(if type(err) == "table" and err.message then tostring(err.message) else tostring(err))
 		end
 	end)
+end
+
+function M.resolve(ctx: any, raw: string, source: string, ok: (api.Resolution) -> (), fail: ((message: string) -> ())?)
+	local hit = M.get(ctx, raw, source)
+	if hit then
+		ok(hit)
+		return
+	end
+	ask(ctx, raw, source, function(r: api.Resolution)
+		if not r.pending then
+			ok(r)
+			return
+		end
+		-- (Its folder's index is being built: once more, a moment on.)
+		ui.after(RETRY_MS, function()
+			ask(ctx, raw, source, ok, fail)
+		end)
+	end, fail)
 end
 
 return M

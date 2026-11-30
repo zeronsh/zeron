@@ -3,9 +3,10 @@
 -- What it names is resolved and opened as its **owner's**: the chat the words
 -- are about, never just the chat whose page happens to be on show.
 --
---   Lane.view { kind, chat, parent?, split?, session }   links.for_view's
---       callbacks (`open`, `open_path`, `link_menu`, `path_menu`, `path_tip`,
---       `link_chip`) for the lane
+--   Lane.view(lane, messages?)   links.for_view's callbacks (`open`,
+--       `open_path`, `link_menu`, `path_menu`, `path_tip`, `link_chip`,
+--       `of_reply`) for the lane; `messages`: its transcript, for the
+--       commands the agent ran above a reply
 --   Lane.owner(lane) -> owner, panel                      who owns them, and
 --       whose panel they open in (session records; panel nil: the owner's)
 --
@@ -100,7 +101,7 @@ function M.owner(lane: Lane): (any, any)
 	return own, on_show
 end
 
-function M.view(lane: Lane): Links.View
+function M.view(lane: Lane, messages: (() -> { any })?): Links.View
 	local function owner(): any
 		return (M.owner(lane))
 	end
@@ -109,6 +110,7 @@ function M.view(lane: Lane): Links.View
 		return Context.build(o, { panel = panel })
 	end, {
 		session = owner,
+		messages = messages,
 		-- (A split's pane: focused first, its panel being the chat's own.)
 		before = if lane.split
 			then function(ctx: Context.Ctx?, target: string)

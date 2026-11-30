@@ -8,6 +8,10 @@
 --                                 the tree of the chat's Files pane (the one
 --                                 in front, else the first, else a new one),
 --                                 selected and scrolled to
+--   Panel.find_in_files(owner, query, project?)  a name to look for, put in
+--                                 the filter of the owner chat's Files pane
+--                                 (the one in front, else the first, else a
+--                                 new one): its tree shows what has it
 local ds = require("@ds")
 local control = require("@ds/control")
 local token = require("@ds/token")
@@ -380,6 +384,23 @@ function M.open_host_file(owner: string, absolute: string, device: string?, at: 
 	end
 end
 
+-- The Files tab of panel `k` to show something in: the one in front, else the
+-- first (brought to the front), else a new one.
+local function files_tab(k: string): string
+	local s = state.of(k)
+	local active = if s.active then state.find(k, s.active) else nil
+	if active and active.kind == "files" then
+		return active.id
+	end
+	for _, t in s.tabs do
+		if t.kind == "files" then
+			state.activate(k, t.id)
+			return t.id
+		end
+	end
+	return state.open(k, "files")
+end
+
 -- Folder `path` (from the top of `owner`'s folder, as the tree's paths are)
 -- shown in `owner`'s Files pane: the files tab in front, else the first,
 -- else a new one, and the panel open. The tree places it (its folders read
@@ -396,28 +417,25 @@ function M.reveal_dir(owner: any, path: string, project: any?)
 	if dir == "." then
 		dir = ""
 	end
-	local s = state.of(k)
-	local active = if s.active then state.find(k, s.active) else nil
-	local shown: string? = nil
-	if active and active.kind == "files" then
-		shown = active.id
-	else
-		for _, t in s.tabs do
-			if t.kind == "files" then
-				shown = t.id
-				break
-			end
-		end
-		if shown then
-			state.activate(k, shown)
-		end
-	end
-	if not shown then
-		shown = state.open(k, "files")
-	end
+	local shown = files_tab(k)
 	if dir ~= "" then
-		Files.show_dir(shown :: string, dir)
+		Files.show_dir(shown, dir)
 	end
+	local set_files = (if shell_view then shell_view.set_files else nil) :: ((boolean) -> ())?
+	if set_files then
+		set_files(true)
+	end
+end
+
+-- `query` (a name) in the filter of `owner`'s Files pane: its tab in front,
+-- the tree out to show what has the name, the panel open. The tree finds it
+-- in folders not read yet, as a typed filter does.
+function M.find_in_files(owner: any, query: string, project: any?)
+	local k = if type(query) == "string" and query ~= "" then state.key(owner, project) else nil
+	if not k then
+		return
+	end
+	Files.show_filter(files_tab(k), query)
 	local set_files = (if shell_view then shell_view.set_files else nil) :: ((boolean) -> ())?
 	if set_files then
 		set_files(true)

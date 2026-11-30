@@ -50,12 +50,21 @@
 --                                 localhost goes for its chat; `label`: the
 --                                 words it is written with
 --     path_tip(target),           the same for a tool row's path (ds/activity)
+--     of_reply(id),               this view for one reply: its context with
+--                                 the commands the agent ran above it
+--                                 (`agent_cmds`, links/agent), so a path it
+--                                 wrote short is looked for where the agent
+--                                 had moved to; ds/transcript's `link_reply`.
+--                                 Without `opts.messages`, the view itself
 --   }
 --
 -- `link_tip` (and `code_tip`) is not drawn yet: a span of ds/markdown has
 -- no tooltip or hover event in the pinned zgx, so nothing calls it for a
 -- Markdown link until zgx has them; ds/activity's rows (`path_tip`) are
 -- nodes and can show it (T1d2).
+--
+-- `opts.messages`: the chat's transcript as the page has it (a function, read
+-- when a reply's commands are asked for), for `of_reply`.
 --
 -- `ctx`: a Ctx (context.luau) or a function giving one, read at each use
 -- (a page that follows the session on show: its Ctx is built again only
@@ -80,6 +89,7 @@ local LinkMenu = require("@app/screens/chat/link_menu")
 local LinkChips = require("@app/screens/chat/link_chips")
 local Cache = require("@app/screens/chat/links/cache")
 local Code = require("@app/screens/chat/links/code")
+local Agent = require("@app/screens/chat/links/agent")
 
 local M = {}
 
@@ -112,9 +122,14 @@ export type View = {
 	link_chip: (target: string, label: string?) -> { file: boolean?, skill: string?, chat: { title: string?, unresolved: boolean? }? }?,
 	link_tip: (target: string, label: string?) -> any,
 	path_tip: (target: string) -> any,
+	of_reply: (reply: string) -> View,
 }
 
-export type ViewOptions = { session: (() -> any?)?, before: ((ctx: Context.Ctx?, target: string) -> ())? }
+export type ViewOptions = {
+	session: (() -> any?)?,
+	before: ((ctx: Context.Ctx?, target: string) -> ())?,
+	messages: (() -> { any })?,
+}
 
 function M.for_view(ctx: Context.Ctx | () -> Context.Ctx?, opts: ViewOptions?): View
 	local kept: Context.Ctx? = nil
@@ -174,7 +189,32 @@ function M.for_view(ctx: Context.Ctx | () -> Context.Ctx?, opts: ViewOptions?): 
 		return if c then `{c.owner}|{c.device or ""}|{c.root or ""}|{Cache.epoch(c)}` else ""
 	end
 	local code_menu = LinkMenu(open_code, session, current, "code")
-	return {
+	local messages = if opts then opts.messages else nil
+	local view: View
+	-- This view for one reply: its Ctx is this one's with the commands above
+	-- the reply (the same table while neither changes).
+	local function of_reply(reply: string): View
+		if not messages then
+			return view
+		end
+		local base: Context.Ctx? = nil
+		local derived: Context.Ctx? = nil
+		local derived_key = ""
+		return M.for_view(function(): Context.Ctx?
+			local c = current()
+			if not c then
+				return nil
+			end
+			local cmds, key = Agent.cmds(c.owner, (messages :: () -> { any })(), reply)
+			if derived and base == c and derived_key == key then
+				return derived
+			end
+			base, derived_key = c, key
+			derived = Context.with(c, cmds, key)
+			return derived
+		end, { session = if opts then opts.session else nil, before = before })
+	end
+	view = {
 		owner = if type(ctx) == "function" then nil else (ctx :: Context.Ctx).owner,
 		owner_of = function(): string?
 			local c = current()
@@ -205,7 +245,9 @@ function M.for_view(ctx: Context.Ctx | () -> Context.Ctx?, opts: ViewOptions?): 
 		path_tip = function(target: string): any
 			return Open.tip(target, current(), "tool")
 		end,
+		of_reply = of_reply,
 	}
+	return view
 end
 
 return M

@@ -388,6 +388,16 @@ ui.command {
 		Panel.reveal_dir(session:peek().id, reveal_dir:peek(), nil)
 	end,
 }
+-- A name to find, put in its owner's Files pane's filter (Panel.find_in_files):
+-- `test_find_query` the name.
+local find_query = ui.state("test_find_query", "")
+ui.command {
+	id = "test.find_in_files",
+	title = "Find In Files",
+	run = function()
+		Panel.find_in_files(session:peek().id, find_query:peek(), nil)
+	end,
+}
 -- A file outside the chat's folder, opened in its owner's panel
 -- (Panel.open_host_file): `test_open_host` its whole path, `test_open_host_device`
 -- the device it's on ("": this Mac), `test_open_host_at` where in it.

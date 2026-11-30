@@ -25,7 +25,7 @@ export type Resolution = {
 	chat: { id: string, workspace: string? }?,
 	url: string?,
 	loopback_port: number?,
-	candidates: { { path: string, outside: boolean } }?,
+	candidates: { { path: string, outside: boolean, dir: boolean? } }?,
 	pending: boolean?,
 }
 
