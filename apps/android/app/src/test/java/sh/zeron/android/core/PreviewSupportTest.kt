@@ -140,7 +140,7 @@ class PreviewSupportTest {
     }
 
     @Test
-    fn urls_are_taken_apart_as_written() {
+    fun urls_are_taken_apart_as_written() {
         val p = urlParts("http://Mac.Proj.localhost:49152/a?b#c")!!
         assertEquals("http", p.scheme)
         assertEquals("mac.proj.localhost", p.host)
