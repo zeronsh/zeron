@@ -9,6 +9,8 @@
 --   bare    an address written bare, owner "lane9"
 --   slack, phone, creds, odd, broken   what isn't a link
 --   editor, route                      links the page's `open` takes
+--   local   a link to localhost: with no gate (ds/links: the app's) it goes
+--           the roads of any web link
 
 ui.theme.strict("warn")
 local ds = require("@ds")
@@ -71,6 +73,8 @@ return ui.column {
 	block("editor", "[editor](vscode://file/work/a.rs:12)", { open = open }),
 	block("route", "[prefs](zeron://settings/providers)", { open = open }),
 	block("path", "[parser](Cargo.toml:12)", { open = open }),
+	-- (No gate in this VM, a plugin's: localhost is a link as any other.)
+	block("local", "[dev](http://localhost:3000/a)", { owner = "lane9" }),
 	ui.button {
 		"Move",
 		id = "move",

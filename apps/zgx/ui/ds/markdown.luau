@@ -78,11 +78,14 @@ export type Props = {
 	-- the paragraph holding that link shows a busy cursor meanwhile.
 	busy: (() -> string)?,
 	-- A link's tooltip text: a promise (`:after(on_text, on_error)`) of one
-	-- or two lines, the first what the link names, the second a quieter word
-	-- (screens/chat/links `link_tip`). NOT DRAWN YET: the pinned zgx's
+	-- or more lines, the first what the link names (a web link's host, for
+	-- bold), the next a quieter word (screens/chat/links `link_tip`; `label`:
+	-- the words the link is written with). NOT DRAWN YET: the pinned zgx's
 	-- `ui.span` has no tooltip or hover event to hang it on, so nothing here
-	-- reads it; it is declared for the zgx that has them.
-	link_tip: ((target: string) -> any)?,
+	-- reads it; it is declared for the zgx that has them. Where a web link
+	-- shows its destination meanwhile: the heading of its context menu
+	-- (ds/links `web_items`, given the words it is written with).
+	link_tip: ((target: string, label: string?) -> any)?,
 	attached: { [string]: { kind: string, icon: string? } }?,
 	task: ((k: number, done: boolean) -> ())?,
 	window: { key: string, view: Ref, offset: State<number>, live: (() -> boolean)?, at_end: State<boolean>?, row: Ref? }?,
@@ -1094,7 +1097,7 @@ local function runs_now(list: { MarkdownRun }, style: { [string]: any }?, ctx: C
 						if own ~= nil then
 							return own
 						elseif opens(target) then
-							return Links.web_items(target, owner_of(ctx))
+							return Links.web_items(target, owner_of(ctx), says[index])
 						end
 						return Links.other(target, if open
 							then function()

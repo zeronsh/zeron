@@ -1090,7 +1090,10 @@
       "copied_link": "Link copied",
       "link_not_ready": "This chat's link isn't ready yet",
       "looking": "Looking…",
-      "nothing": "Nothing to open"
+      "nothing": "Nothing to open",
+      "open_preview": "Open preview",
+      "preview_of": "{host} → preview {name}",
+      "elsewhere": "{host} · on {device}"
     },
     "emoji_picker": {
       "search": "Search emoji",
@@ -3208,8 +3211,12 @@
         "ambiguous": "{n} files match · click to choose",
         "missing": "Not found in {root}",
         "chat_gone": "This chat isn't here any more, or can't be reached from this workspace",
-        "outside_remote": "Outside this chat's folder"
-      }
+        "outside_remote": "Outside this chat's folder",
+        "preview": "→ preview {name}",
+        "elsewhere": "On {device}, not this Mac"
+      },
+      "localhost_elsewhere": "localhost:{port} is on {device}",
+      "another_device": "another device"
     },
     "invocations": {
       "couldnt_list": "Commands couldn't be listed"

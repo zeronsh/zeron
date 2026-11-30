@@ -42,10 +42,13 @@
 --     busy(),                     the target a click is waiting for past 300
 --                                 ms, "" when none (a view marks its cursor
 --                                 busy by it; read as a state)
---     link_tip(target),           a promise of a link's tooltip text
+--     link_tip(target, label?),   a promise of a link's tooltip text
 --                                 (Open.tip; its first line is what the link
 --                                 names, a second a quieter word on how it
---                                 was found), nil for none
+--                                 was found), nil for none. A web link's:
+--                                 its host (bold), its address, and where
+--                                 localhost goes for its chat; `label`: the
+--                                 words it is written with
 --     path_tip(target),           the same for a tool row's path (ds/activity)
 --   }
 --
@@ -107,7 +110,7 @@ export type View = {
 	code: CodeView,
 	busy: () -> string,
 	link_chip: (target: string, label: string?) -> { file: boolean?, skill: string?, chat: { title: string?, unresolved: boolean? }? }?,
-	link_tip: (target: string) -> any,
+	link_tip: (target: string, label: string?) -> any,
 	path_tip: (target: string) -> any,
 }
 
@@ -196,8 +199,8 @@ function M.for_view(ctx: Context.Ctx | () -> Context.Ctx?, opts: ViewOptions?): 
 		link_menu = LinkMenu(open, session, current),
 		path_menu = LinkMenu(open, session, current, "tool"),
 		link_chip = LinkChips(session),
-		link_tip = function(target: string): any
-			return Open.tip(target, current())
+		link_tip = function(target: string, label: string?): any
+			return Open.tip(target, current(), nil, label)
 		end,
 		path_tip = function(target: string): any
 			return Open.tip(target, current(), "tool")
