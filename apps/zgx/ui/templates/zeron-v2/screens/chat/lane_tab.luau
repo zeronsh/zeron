@@ -757,6 +757,12 @@ M.Tab = ui.component(function(props: { tab: any }): Node
 		if s then
 			return { id = s.id, device = s.device, cwd = s.cwd, here = sessions.here:get() }
 		end
+		-- host, read as the parent's are. (Spawned in a side chat's tab: that
+		-- side chat, which the page is never on: the record its tab kept.)
+		local ps = data.parent_session
+		if type(ps) == "table" and type(ps.id) == "string" then
+			return { id = ps.id, device = ps.device, cwd = ps.cwd, here = sessions.here:get() }
+		end
 		local parent = data.parent
 		local open = store.session:get()
 		if not parent or not open or open.id ~= parent or open.state == "missing" then
