@@ -491,14 +491,15 @@ final class PreviewViewController: UIViewController {
     /// A navigation the page asked for that isn't the preview host at the
     /// proxy's port: another localhost address goes back through the core
     /// (the phone's own loopback is never loaded), a web page opens in the
-    /// in-app browser, anything else is dead.
-    private func leave(to url: URL) {
+    /// in-app browser — only for a tap, a script's redirect opens nothing —
+    /// anything else is dead.
+    private func leave(to url: URL, tapped: Bool) {
         switch classifyLink(target: url.absoluteString) {
         case .localhost:
             navigate(to: url.absoluteString)
         case .web:
             let scheme = url.scheme?.lowercased()
-            guard scheme == "http" || scheme == "https" else { return }
+            guard tapped, scheme == "http" || scheme == "https" else { return }
             let safari = SFSafariViewController(url: url)
             safari.preferredControlTintColor = Palette.accent
             present(safari, animated: true)
@@ -508,8 +509,10 @@ final class PreviewViewController: UIViewController {
     }
 
     private func isPreviewURL(_ url: URL) -> Bool {
-        guard url.scheme?.lowercased() == "http", let host = url.host?.lowercased(),
-              hostnames.contains(host), let configuredPort else { return false }
+        // A trailing dot names the same host.
+        guard url.scheme?.lowercased() == "http", var host = url.host?.lowercased(), let configuredPort else { return false }
+        if host.hasSuffix(".") { host.removeLast() }
+        guard hostnames.contains(host) else { return false }
         return (url.port ?? 80) == Int(configuredPort)
     }
 }
@@ -550,7 +553,7 @@ extension PreviewViewController: WKNavigationDelegate, WKUIDelegate {
         if url.scheme?.lowercased() == "about" { return decisionHandler(.allow) }
         if isPreviewURL(url) { return decisionHandler(.allow) }
         decisionHandler(.cancel)
-        leave(to: url)
+        leave(to: url, tapped: navigationAction.navigationType == .linkActivated)
     }
 
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
@@ -585,7 +588,7 @@ extension PreviewViewController: WKNavigationDelegate, WKUIDelegate {
     /// `target=_blank` / `window.open`: the same screen, through the same checks.
     func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration, for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
         if let url = navigationAction.request.url {
-            if isPreviewURL(url) { webView.load(URLRequest(url: url)) } else { leave(to: url) }
+            if isPreviewURL(url) { webView.load(URLRequest(url: url)) } else { leave(to: url, tapped: navigationAction.navigationType == .linkActivated) }
         }
         return nil
     }
