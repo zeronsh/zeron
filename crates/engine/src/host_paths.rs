@@ -216,6 +216,11 @@ const CHANGED_MESSAGE: &str = "file changed while it was being read; retry";
 /// `bounded_file` proves the regular-file kind on the handle and the read
 /// is bounded (an over-limit file is `too_large`, never a truncated read).
 /// A concurrent modification gets one retry, like `read_file_blocking`.
+/// Residual gap (accepted, low risk): an intermediate *directory* raced by
+/// rename exchange can relocate the subtree so the same canonical string
+/// briefly names another file between the final lstat and the client's use
+/// of the bytes — that needs write access to the victim's directories, in
+/// which case the file was already within reach.
 pub fn read_file(
     policy: &HostPathPolicy,
     written: &str,
@@ -267,7 +272,7 @@ fn read_file_once(
     if before.len() > crate::workspace_files::MAX_PREVIEW_FILE_BYTES {
         return Err(HostFileError::TooLarge);
     }
-    let (bytes, _) = match open_matching(&canonical, &before) {
+    let (bytes, opened) = match open_matching(&canonical, &before) {
         Ok(pair) => pair,
         // The path was swapped for a FIFO/device between check and open.
         Err(OpenMatchError::NotRegular) => {
@@ -288,9 +293,17 @@ fn read_file_once(
     }
     // The written path must still resolve to what was read: the inode
     // checks catch a component raced into a symlink and back, and this
-    // re-resolve catches the canonical target itself having moved.
+    // re-resolve catches the canonical target itself having moved. Resolving
+    // to the same string is not enough — confirm it still names the open
+    // handle's inode.
     match policy.resolve(written) {
-        Ok(again) if again == canonical => {}
+        Ok(again) if again == canonical => {
+            let current = std::fs::symlink_metadata(&again)
+                .map_err(|error| HostFileError::Io(error.to_string()))?;
+            if !crate::workspace_files::same_file_revision(&opened, &current) {
+                return Err(HostFileError::Io(CHANGED_MESSAGE.into()));
+            }
+        }
         Ok(_) => return Err(HostFileError::Io(CHANGED_MESSAGE.into())),
         Err(rejection) => return Err(HostFileError::Rejected(rejection)),
     }
@@ -741,7 +754,9 @@ mod tests {
         let before = std::fs::symlink_metadata(&canonical).unwrap();
         // The path is replaced between the caller's lstat and the open: the
         // open handle names a different inode and must not ship its bytes.
-        std::fs::remove_file(&canonical).unwrap();
+        // Rename the old file aside rather than removing it so its inode
+        // cannot be recycled for the replacement (ext4/tmpfs reuse).
+        std::fs::rename(&canonical, file.parent().unwrap().join("aside.md")).unwrap();
         std::fs::write(&canonical, b"two").unwrap();
         let error = open_matching(&canonical, &before).unwrap_err();
         assert!(
