@@ -90,6 +90,14 @@ impl ViewerPeers {
         pick_service(&self.catalog.snapshot().services, device, port, chat)
     }
 
+    /// The service a preview hostname (`<device>.<project>.localhost`) names,
+    /// this device's or a peer's — `None` when unknown or ambiguous between
+    /// peers. A rewritten desktop link carries this name, so it resolves
+    /// directly, without guessing from the port.
+    pub fn service_for_hostname(&self, hostname: &str) -> Option<PreviewService> {
+        self.catalog.by_hostname(hostname)
+    }
+
     /// `device` is in the signaling room (or is this device). A device not
     /// in the room cannot be paired with: it is offline for preview purposes.
     pub fn device_online(&self, device: &str) -> bool {
@@ -241,6 +249,13 @@ mod tests {
         .unwrap();
         let chosen = peers.service_for("laptop", 3000, Some("chat")).unwrap();
         assert_eq!(chosen.hostname, "macbook.my-app-api.localhost");
+        // A rewritten link carrying the preview hostname resolves by name.
+        let by_name = peers
+            .service_for_hostname("macbook.my-app-api.localhost")
+            .unwrap();
+        assert_eq!(by_name.port, 3000);
+        assert_eq!(by_name.chat_id.as_deref(), Some("chat"));
+        assert!(peers.service_for_hostname("macbook.unknown.localhost").is_none());
         // Without a chat preference the first service on the port answers.
         let any = peers.service_for("laptop", 3000, None).unwrap();
         assert_eq!(any.port, 3000);
