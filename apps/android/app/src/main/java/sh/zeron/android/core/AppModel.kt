@@ -112,6 +112,9 @@ class AppModel(private val app: Application) {
         toasts.tryEmit(Toast(message, action, run))
     }
 
+    /** The default network came, went or moved: a preview's direct link may have changed with it. */
+    val networkChanges = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
+
     private val settings = app.getSharedPreferences("settings", 0)
     private val _appearance = MutableStateFlow(
         Appearance(
@@ -469,10 +472,12 @@ class AppModel(private val app: Application) {
         setOnline = {
             Log.i("Zeron", "network: ${if (it) "online" else "no path"}")
             _client.value?.setNetworkOnline(it)
+            networkChanges.tryEmit(Unit)
         },
         pathChanged = {
             Log.i("Zeron", "network: path changed")
             _client.value?.networkPathChanged()
+            networkChanges.tryEmit(Unit)
         },
     )
 

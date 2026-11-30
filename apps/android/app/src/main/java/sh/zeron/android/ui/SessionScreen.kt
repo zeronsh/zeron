@@ -94,6 +94,7 @@ import uniffi.zeron_core.LinkKind
 import uniffi.zeron_core.SendState
 import uniffi.zeron_core.SessionHandle
 import uniffi.zeron_core.TranscriptLoad
+import uniffi.zeron_core.classifyLink
 
 private data class TextSheet(val title: String, val text: String, val mono: Boolean)
 
@@ -108,6 +109,8 @@ fun SessionScreen(
     onOpenSideChat: (String) -> Unit = {},
     onOpenChat: (String) -> Unit = {},
     onOpenTerminal: (chatId: String, terminalId: String?) -> Unit = { _, _ -> },
+    /** A `localhost:<port>` link of this chat: the page its computer serves, in the preview screen. */
+    onOpenPreview: (chatId: String, url: String) -> Unit = { _, _ -> },
     onOpenSubagent: (parentId: String, docId: String, title: String, running: Boolean) -> Unit = { _, _, _, _ -> },
     openCompanion: String? = null,
     sendOnOpen: String? = null,
@@ -189,38 +192,39 @@ fun SessionScreen(
                 }
             }
         }
-        TranscriptActions(
-            // A visual control's link is a web target.
-            openUrl = openWeb,
-            // Dispatch on the core's classification, never the URL string,
-            // and never hand a target to the OS (plan §14 M1) — mailto is the
-            // one exception: only the system's mail composer can take it.
-            openLink = { hit ->
-                when (val kind = hit.kind) {
-                    is LinkKind.ImagePreview -> open(kind.reference)
-                    is LinkKind.Chat -> {
-                        // A sender caption never re-opens this chat.
-                        if (kind.id != chatId) {
-                            // Only chats of this synced workspace open:
-                            // presence in the snapshot is the client-side
-                            // workspace check (plan §5.1).
-                            if (model.row(kind.id) != null) onOpenChat(kind.id)
-                            else model.toast("That chat isn't in this workspace")
-                        }
+        // Dispatch on the core's classification, never the URL string,
+        // and never hand a target to the OS (plan §14 M1) — mailto is the
+        // one exception: only the system's mail composer can take it.
+        val openKind: (LinkKind) -> Unit = { kind ->
+            when (kind) {
+                // An image chip opens its upload full size, as its thumbnail did.
+                is LinkKind.ImagePreview -> open(kind.reference)
+                is LinkKind.Chat -> {
+                    // A sender caption never re-opens this chat.
+                    if (kind.id != chatId) {
+                        // Only chats of this synced workspace open:
+                        // presence in the snapshot is the client-side
+                        // workspace check (plan §5.1).
+                        if (model.row(kind.id) != null) onOpenChat(kind.id)
+                        else model.toast("That chat isn't in this workspace")
                     }
-                    is LinkKind.Web -> openWeb(kind.url)
-                    is LinkKind.Localhost -> {
-                        // Localhost of the machine running the agent, never of
-                        // the phone; the preview proxy opens it later (T4c).
-                        val device = model.row(chatId)?.deviceId?.let { model.deviceName(it) }
-                        model.toast("localhost:${kind.port} runs on ${device ?: "another device"}")
-                    }
-                    // A file opens the read-only viewer (long-press still
-                    // copies its path); unknown is not a link at all.
-                    is LinkKind.File -> viewingFile = kind
-                    LinkKind.Unknown -> {}
                 }
-            },
+                is LinkKind.Web -> openWeb(kind.url)
+                // Localhost of the machine running the agent, never of the
+                // phone: the preview screen loads it through the phone's proxy.
+                is LinkKind.Localhost -> onOpenPreview(chatId, kind.url)
+                // A file opens the read-only viewer (long-press still copies
+                // its path); unknown is not a link at all.
+                is LinkKind.File -> viewingFile = kind
+                LinkKind.Unknown -> {}
+            }
+        }
+        TranscriptActions(
+            // A visual control's link goes through the core's classification
+            // like a tapped Markdown link: its `http://localhost:3000` is the
+            // agent machine's, not the phone's, and never reaches a Custom Tab.
+            openUrl = { url -> openKind(classifyLink(url)) },
+            openLink = { hit -> openKind(hit.kind) },
             loadImage = ::load,
             showText = { title, text, mono -> sheet = TextSheet(title, text, mono) },
             openImage = open,
