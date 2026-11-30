@@ -6895,11 +6895,21 @@ mod tests {
         std::fs::create_dir(&sub).unwrap();
         let state = temp.path().join("docs.sqlite3");
         std::fs::write(&state, b"x").unwrap();
+        // The templates folder is open for reading (`from_repos` adds it);
+        // `plugins/` beside it is Zeron state and stays null.
+        let template = temp.path().join("templates/x/zeron-template.json");
+        std::fs::create_dir_all(template.parent().unwrap()).unwrap();
+        std::fs::write(&template, b"{}").unwrap();
+        let plugin = temp.path().join("plugins/p/plugin.json");
+        std::fs::create_dir_all(plugin.parent().unwrap()).unwrap();
+        std::fs::write(&plugin, b"{}").unwrap();
         let paths = vec![
             file.to_string_lossy().into_owned(),
             sub.to_string_lossy().into_owned(),
+            template.to_string_lossy().into_owned(),
             outside.path().join("missing.rs").to_string_lossy().into_owned(),
             state.to_string_lossy().into_owned(), // Zeron state: blocked
+            plugin.to_string_lossy().into_owned(), // plugins/: blocked
             "//host/share/x".into(),               // network path
             "relative/path.rs".into(),            // not absolute
         ];
@@ -6915,7 +6925,9 @@ mod tests {
         assert_eq!(entries[0]["kind"], "file");
         assert_eq!(entries[0]["size"], 5);
         assert_eq!(entries[1]["kind"], "directory");
-        for (index, entry) in entries.iter().enumerate().skip(2) {
+        assert_eq!(entries[2]["kind"], "file");
+        assert_eq!(entries[2]["size"], 2);
+        for (index, entry) in entries.iter().enumerate().skip(3) {
             assert!(entry.is_null(), "entry {index}: {entry}");
         }
         // `~/` expands at the RPC boundary; exactly 64 paths is accepted.
