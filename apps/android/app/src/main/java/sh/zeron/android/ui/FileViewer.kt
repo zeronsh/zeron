@@ -1,0 +1,297 @@
+package sh.zeron.android.ui
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.text.selection.DisableSelection
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import sh.zeron.android.design.GeistMono
+import sh.zeron.android.design.LocalDarkTheme
+import sh.zeron.android.design.TranscriptPalette
+import sh.zeron.android.design.ZIcon
+import sh.zeron.android.design.ZIcons
+import uniffi.zeron_core.CodeSpan
+import uniffi.zeron_core.ColorRole
+import uniffi.zeron_core.CoreClient
+import uniffi.zeron_core.FileException
+import uniffi.zeron_core.LinkKind
+import uniffi.zeron_core.highlightCode
+
+/** Where a read-only file view stands: reading, showing text, or saying why not. */
+private sealed interface FileLoad {
+    data object Loading : FileLoad
+
+    /** `spans` run parallel to `lines` (empty when there is nothing to colour). */
+    data class Text(val lines: List<String>, val spans: List<List<CodeSpan>>, val truncated: Boolean) : FileLoad
+
+    /** Binary, or not UTF-8: no text to show. */
+    data object Binary : FileLoad
+
+    data class Failed(val notice: FileNotice) : FileLoad
+}
+
+/** What a failed read tells the user; `retry` when asking again can help. */
+internal data class FileNotice(val title: String, val detail: String, val retry: Boolean)
+
+/** The words for a host's refusal (one per `FileError`; the host's own message for `Other`). */
+internal fun fileNotice(error: FileException): FileNotice = when (error) {
+    is FileException.NotFound ->
+        FileNotice("File not found", "It may have been moved or deleted on the chat's computer.", retry = false)
+    is FileException.TooLarge ->
+        FileNotice("File too large to preview", "Files over 8 MiB aren't sent to the phone.", retry = false)
+    is FileException.Blocked ->
+        FileNotice("Can't open this file", "The chat's computer doesn't share it.", retry = false)
+    is FileException.NetworkPath ->
+        FileNotice("Network files aren't opened", "This path is on a network share.", retry = false)
+    is FileException.Offline ->
+        FileNotice("Computer offline", "The chat's computer can't be reached. Try again when it's back online.", retry = true)
+    is FileException.NotAFile ->
+        FileNotice("Not a file", "This is a folder or a special file, so there's nothing to show.", retry = false)
+    is FileException.Unsupported ->
+        FileNotice("Update Zeron on the chat's computer", "Its version is too old to send this file.", retry = false)
+    is FileException.Other ->
+        FileNotice("Couldn't read the file", error.reason.ifBlank { "Something went wrong." }, retry = true)
+}
+
+/** The lines of `text` as shown: split on LF, the empty piece after a final LF dropped. */
+internal fun fileLines(text: String): List<String> {
+    val lines = text.split('\n')
+    return if (lines.size > 1 && lines.last().isEmpty()) lines.dropLast(1) else lines
+}
+
+/**
+ * The 0-based lines a link marks: `line..endLine` (1-based, as `LinkKind.File`
+ * carries them), kept inside a file of `count` lines. `null` when the link
+ * names no line or one the file doesn't have (the file then opens at its top).
+ */
+internal fun markedLines(line: UInt?, endLine: UInt?, count: Int): IntRange? {
+    val first = line?.toLong() ?: return null
+    if (first < 1 || first > count) return null
+    val last = (endLine?.toLong() ?: first).coerceIn(first, count.toLong())
+    return (first - 1).toInt()..(last - 1).toInt()
+}
+
+/** "line 12" / "lines 12–20" for a header, `null` when the link names none. */
+internal fun lineLabel(line: UInt?, endLine: UInt?): String? {
+    if (line == null || line == 0u) return null
+    return if (endLine != null && endLine > line) "lines $line–$endLine" else "line $line"
+}
+
+/** One line of code with the core's spans (UTF-16 offsets into `line`) painted. */
+internal fun styledLine(line: String, spans: List<CodeSpan>?, paint: (ColorRole) -> Color): AnnotatedString {
+    if (spans.isNullOrEmpty()) return AnnotatedString(line)
+    return buildAnnotatedString {
+        append(line)
+        for (span in spans) {
+            val start = span.start.toLong().coerceIn(0L, line.length.toLong()).toInt()
+            val end = span.end.toLong().coerceIn(start.toLong(), line.length.toLong()).toInt()
+            if (end > start) addStyle(SpanStyle(color = paint(span.role)), start, end)
+        }
+    }
+}
+
+/** Read `link` on the chat's computer and colour it; refusals become a notice. */
+private suspend fun readForViewer(core: CoreClient, chatId: String, link: LinkKind.File): FileLoad =
+    try {
+        val read = core.readFile(chatId, link.path, link.outside)
+        val text = read.text
+        if (read.binary || text == null) {
+            FileLoad.Binary
+        } else {
+            // Parsing the whole file is the core's work, off the main thread.
+            withContext(Dispatchers.Default) {
+                FileLoad.Text(fileLines(text), highlightCode(text, read.language), read.truncated)
+            }
+        }
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: FileException) {
+        FileLoad.Failed(fileNotice(e))
+    } catch (e: Exception) {
+        FileLoad.Failed(fileNotice(FileException.Other(e.message ?: "")))
+    }
+
+/** Lines kept above a marked line when the file opens on it. */
+private const val LEAD_LINES = 3
+
+/**
+ * Full-screen, read-only view of a file a reply named (plan §14 M2): read on
+ * the chat's computer, coloured by the core, opened on the line the link
+ * names with `line..endLine` marked. Anything the host refuses is a notice,
+ * never a blank screen.
+ */
+@Composable
+fun FileViewer(core: CoreClient, chatId: String, link: LinkKind.File, onDismiss: () -> Unit) {
+    var attempt by remember { mutableIntStateOf(0) }
+    var load by remember { mutableStateOf<FileLoad>(FileLoad.Loading) }
+    LaunchedEffect(chatId, link.path, link.outside, attempt) {
+        load = FileLoad.Loading
+        load = readForViewer(core, chatId, link)
+    }
+    Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)) {
+        DialogSystemBars()
+        Surface(Modifier.fillMaxSize().testTag("file-viewer"), color = MaterialTheme.colorScheme.background) {
+            Column(Modifier.fillMaxSize().safeDrawingPadding()) {
+                ViewerHeader(link, onClose = onDismiss)
+                when (val state = load) {
+                    FileLoad.Loading -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
+                    is FileLoad.Text -> CodeBody(state, link)
+                    FileLoad.Binary -> ViewerNotice(
+                        FileNotice("No preview for this file", "It isn't text, so there's nothing to show here.", retry = false),
+                        onRetry = {},
+                    )
+                    is FileLoad.Failed -> ViewerNotice(state.notice, onRetry = { attempt++ })
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ViewerHeader(link: LinkKind.File, onClose: () -> Unit) {
+    val clipboard = LocalClipboardManager.current
+    val name = link.path.trimEnd('/').substringAfterLast('/').ifEmpty { link.path }
+    val subtitle = listOfNotNull(link.path.takeIf { it != name }, lineLabel(link.line, link.endLine)).joinToString(" · ")
+    Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+        TonalCircleButton(ZIcons.Close, "Close file", onClick = onClose, container = MaterialTheme.colorScheme.surfaceContainerHighest)
+        Column(Modifier.weight(1f).padding(horizontal = 12.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+            Text(name, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleMedium)
+            if (subtitle.isNotEmpty()) {
+                Text(
+                    subtitle,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+        TonalCircleButton(
+            ZIcons.Copy, "Copy path",
+            onClick = { clipboard.setText(AnnotatedString(link.path)) },
+            container = MaterialTheme.colorScheme.surfaceContainerHighest,
+        )
+    }
+}
+
+@Composable
+private fun CodeBody(doc: FileLoad.Text, link: LinkKind.File) {
+    val dark = LocalDarkTheme.current
+    val scheme = MaterialTheme.colorScheme
+    val palette = remember(scheme, dark) { TranscriptPalette(dark, scheme) }
+    val marked = remember(doc, link.line, link.endLine) { markedLines(link.line, link.endLine, doc.lines.size) }
+    // Opens on the marked line (a little below the top), not scrolled to it afterwards.
+    val listState = rememberLazyListState(initialFirstVisibleItemIndex = marked?.let { maxOf(0, it.first - LEAD_LINES) } ?: 0)
+    val digits = doc.lines.size.toString().length
+    val numberWidth = with(LocalDensity.current) { (digits * 7.5f).sp.toDp() }
+    // Built here, not at class load: the font family needs the app's assets.
+    val style = remember { TextStyle(fontFamily = GeistMono, fontSize = 12.sp, lineHeight = 18.sp) }
+    val numberColor = Color(palette[ColorRole.TEXT_TERTIARY])
+    val codeColor = Color(palette[ColorRole.CODE_TEXT])
+    val markColor = scheme.primary.copy(alpha = 0.16f)
+    Column(Modifier.fillMaxSize()) {
+        if (doc.truncated) {
+            Text(
+                "Showing only the first part of this file",
+                Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        SelectionContainer(Modifier.weight(1f).fillMaxWidth().background(Color(palette[ColorRole.CODE_BACKGROUND]))) {
+            LazyColumn(Modifier.fillMaxSize(), state = listState, contentPadding = PaddingValues(vertical = 8.dp)) {
+                itemsIndexed(doc.lines) { index, line ->
+                    val text = remember(line, doc.spans, palette) {
+                        styledLine(line, doc.spans.getOrNull(index)) { role -> Color(palette[role]) }
+                    }
+                    CodeLine(index + 1, text, marked != null && index in marked, style, numberWidth, numberColor, codeColor, markColor)
+                }
+            }
+        }
+    }
+}
+
+/** One numbered line; long ones wrap under the code column. */
+@Composable
+private fun CodeLine(number: Int, text: AnnotatedString, marked: Boolean, style: TextStyle, numberWidth: Dp, numberColor: Color, codeColor: Color, markColor: Color) {
+    Row(Modifier.fillMaxWidth().then(if (marked) Modifier.background(markColor) else Modifier)) {
+        // The gutter is not part of what a selection copies.
+        DisableSelection {
+            Text(
+                "$number",
+                Modifier.padding(start = 12.dp, end = 10.dp).width(numberWidth),
+                color = numberColor,
+                textAlign = TextAlign.End,
+                style = style,
+            )
+        }
+        Text(text, Modifier.weight(1f).padding(end = 12.dp), color = codeColor, style = style)
+    }
+}
+
+/** Why there is nothing to read: a title, what it means, and Try again when that can help. */
+@Composable
+private fun ViewerNotice(notice: FileNotice, onRetry: () -> Unit) {
+    Column(
+        Modifier.fillMaxSize().padding(32.dp).testTag("file-viewer-notice"),
+        verticalArrangement = Arrangement.Center,
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        ZIcon(ZIcons.Warning, null, Modifier.size(32.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+        Text(notice.title, Modifier.padding(top = 12.dp), style = MaterialTheme.typography.titleMedium, textAlign = TextAlign.Center)
+        Text(
+            notice.detail,
+            Modifier.padding(top = 4.dp),
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            textAlign = TextAlign.Center,
+        )
+        if (notice.retry) {
+            FilledTonalButton(onClick = onRetry, modifier = Modifier.padding(top = 16.dp)) { Text("Try again") }
+        }
+    }
+}

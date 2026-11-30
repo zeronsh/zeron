@@ -165,6 +165,7 @@ fun SessionScreen(
     val scope = rememberCoroutineScope()
     var sheet by remember { mutableStateOf<TextSheet?>(null) }
     var viewing by remember { mutableStateOf<ImageBitmap?>(null) }
+    var viewingFile by remember(chatId) { mutableStateOf<LinkKind.File?>(null) }
     val actions = remember(chatId) {
         suspend fun load(ref: String): ImageBitmap? {
             val device = handle.composer().host.deviceId
@@ -214,9 +215,10 @@ fun SessionScreen(
                         val device = model.row(chatId)?.deviceId?.let { model.deviceName(it) }
                         model.toast("localhost:${kind.port} runs on ${device ?: "another device"}")
                     }
-                    // A file draws as plain text; long-press copies its path.
-                    // Unknown is not a link at all.
-                    is LinkKind.File, LinkKind.Unknown -> {}
+                    // A file opens the read-only viewer (long-press still
+                    // copies its path); unknown is not a link at all.
+                    is LinkKind.File -> viewingFile = kind
+                    LinkKind.Unknown -> {}
                 }
             },
             loadImage = ::load,
@@ -412,6 +414,7 @@ fun SessionScreen(
     }
 
     viewing?.let { ImageViewer(it) { viewing = null } }
+    viewingFile?.let { FileViewer(core, chatId, it) { viewingFile = null } }
 
     if (showCompanions) {
         CompanionsSheet(
