@@ -1,4 +1,4 @@
--- A file of another device saved here (plan §6.3 "Download", §15 T6): read
+-- A file of another device saved here ("Download"): read
 -- through the host as Files reads it — `files.read` for a file of the chat's
 -- folder, `files.read_host` for one outside it, by its whole path — then
 -- written where the reader chooses (`ui.save_file`, the system's save

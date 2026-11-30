@@ -1,7 +1,7 @@
-//! This device's preview HTTP CONNECT proxy (plan §14 "Localhost trên
-//! mobile", T4a2). It listens on 127.0.0.1 only, on a system-picked port, and
-//! its CONNECT tunnels ride direct P2P streams to the device hosting each
-//! preview service — it never connects to a socket of this phone. The
+//! This device's preview HTTP CONNECT proxy (docs/preview-networking.md).
+//! It listens on 127.0.0.1 only, on a system-picked port, and its CONNECT
+//! tunnels ride direct P2P streams to the device hosting each preview
+//! service — it never connects to a socket of this phone. The
 //! protocol is plain HTTP CONNECT (not SOCKS5): iOS `ProxyConfiguration` and
 //! Android `ProxyController` both speak it for their matched domains.
 //!

@@ -2,7 +2,7 @@
 -- on_error)`); tests stub these two functions (ui/chat_fixture.luau).
 --
 --   api.resolve(ctx, candidates)   `{ [id] = Resolution }` for up to 64
---                                  `{ id, text, source }` (plan §16.1);
+--                                  `{ id, text, source }`;
 --                                  rejected "offline" when the owner's
 --                                  device can't be reached
 --   api.open_chat(url)             "opened" | "other_workspace" | "unknown" |

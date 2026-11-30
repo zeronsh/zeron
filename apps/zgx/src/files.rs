@@ -608,7 +608,7 @@ impl Files {
         Ok(file_value(&file, here, None))
     }
 
-    /// What each path is on the target's device (`files.metadata`, §16.3):
+    /// What each path is on the target's device (`files.metadata`):
     /// one entry per path asked, `false` where there's nothing.
     async fn metadata(&self, arg: Value) -> Result<Value, String> {
         let target = arg.field("target").ok_or("no target")?;
@@ -619,7 +619,7 @@ impl Files {
         Ok(metadata_value(&paths_metadata(target, &paths).await?))
     }
 
-    /// A file anywhere on the target's device (`files.read_host`, §16.3),
+    /// A file anywhere on the target's device (`files.read_host`),
     /// read-only, by its whole path: like `read`, plus `absolute`. Its
     /// failures are the stable codes a script toasts by (`not_found`,
     /// `too_large`, `blocked`, `network_path`, `offline`).
@@ -1185,7 +1185,7 @@ fn absolutize(root: Option<&str>, path: &str) -> Option<String> {
 }
 
 /// What `paths` are on the target's device (links.rs asks this to check
-/// existence, §13 O1): one entry per path, `None` where there's nothing.
+/// existence): one entry per path, `None` where there's nothing.
 /// Relative paths go from the target's `root`. Only the device is needed
 /// (`GetPathsMetadata` is no workspace's); a chat or project, when the
 /// target has one, only serves an engine too old for it.
@@ -1310,7 +1310,7 @@ async fn legacy_metadata(
 }
 
 /// `names` searched for in the target's root, one search each, together
-/// (ignored files aren't in the index, §13). Never fails: no workspace to
+/// (ignored files aren't in the index). Never fails: no workspace to
 /// search in, an engine without search or a search that fails find nothing.
 pub(crate) async fn search_names(target: &Value, names: &[String]) -> Searched {
     let files = FILES.with(Rc::clone);

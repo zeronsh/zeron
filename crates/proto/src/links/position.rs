@@ -1,4 +1,4 @@
-//! Line positions at the end of a file target (plan §4): `:12`, `:12:5`,
+//! Line positions at the end of a file target: `:12`, `:12:5`,
 //! `:12-20`, `#L12`, `#L12C5`, `#L12-L20`. A line 0 or a backwards range makes
 //! the whole target not a link (`Split::Invalid`); anything else after `#`
 //! (a heading anchor) or a non-numeric `:` tail stays in the path.

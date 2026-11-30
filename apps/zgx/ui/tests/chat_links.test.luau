@@ -117,7 +117,7 @@ test("a reply's file links and a prompt's mention open in the session's panel", 
 	app:click('role:link "the parser"')
 	app:click('role:link "the host"')
 	app:click('role:link ~"chat.rs"')
-	-- Outside the chat's folder: read-only in a tab of its own (plan §6.1).
+	-- Outside the chat's folder: read-only in a tab of its own.
 	app:click('role:link "this one"')
 	app:frames(5)
 	local calls = app:state("calls")

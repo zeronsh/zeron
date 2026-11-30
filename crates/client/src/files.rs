@@ -1,6 +1,5 @@
 //! Reading what a reply names, from the phone: file metadata and file text
-//! of the device hosting a chat (plan §16.8 of
-//! docs/plans/2026-11-29-transcript-file-links.md).
+//! of the device hosting a chat.
 //!
 //! Three host RPCs, all forwarded to the chat's device like any other:
 //! `GetPathsMetadata` (is it there, and what is it), `ReadWorkspaceFile` (a

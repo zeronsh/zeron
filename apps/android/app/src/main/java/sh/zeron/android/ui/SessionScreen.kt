@@ -193,7 +193,7 @@ fun SessionScreen(
             }
         }
         // Dispatch on the core's classification, never the URL string,
-        // and never hand a target to the OS (plan §14 M1) — mailto is the
+        // and never hand a target to the OS — mailto is the
         // one exception: only the system's mail composer can take it.
         val openKind: (LinkKind) -> Unit = { kind ->
             when (kind) {
@@ -204,7 +204,7 @@ fun SessionScreen(
                     if (kind.id != chatId) {
                         // Only chats of this synced workspace open:
                         // presence in the snapshot is the client-side
-                        // workspace check (plan §5.1).
+                        // workspace check.
                         if (model.row(kind.id) != null) onOpenChat(kind.id)
                         else model.toast("That chat isn't in this workspace")
                     }

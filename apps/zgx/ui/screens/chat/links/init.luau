@@ -1,5 +1,5 @@
 -- One transcript's links, as a view hands them to ds/markdown and ds/activity
--- (plan §16.4): `for_view(ctx)` returns the callbacks, all optional for a
+-- `for_view(ctx)` returns the callbacks, all optional for a
 -- reader of them (a plugin's VM without them keeps the old behaviour).
 --
 --   Links.for_view(ctx, opts?) -> {
@@ -29,7 +29,7 @@
 --                                 `code_links` filled)
 --     code_menu(target)           its context menu, as `link_menu` (source "code")
 --     code_tip(target)            its tooltip, as `link_tip`
---     code_links(texts),          §16.4: a promise of `{ [text] = Resolution }`
+--     code_links(texts),          a promise of `{ [text] = Resolution }`
 --                                 for a reply's inline codes, one
 --                                 `links.resolve` for what the cache doesn't
 --                                 know (code.luau); nil without a chat
@@ -61,7 +61,7 @@
 -- `link_tip` (and `code_tip`) is not drawn yet: a span of ds/markdown has
 -- no tooltip or hover event in the pinned zgx, so nothing calls it for a
 -- Markdown link until zgx has them; ds/activity's rows (`path_tip`) are
--- nodes and can show it (T1d2).
+-- nodes and can show it.
 --
 -- `opts.messages`: the chat's transcript as the page has it (a function, read
 -- when a reply's commands are asked for), for `of_reply`.

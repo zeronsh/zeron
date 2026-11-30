@@ -1,4 +1,4 @@
--- A link's context menu by what it resolved to (plan §6.3), as entries for
+-- A link's context menu by what it resolved to, as entries for
 -- ds/links `menu_for`. Open.menu asks the host (or its cache) what the link
 -- names and calls this with the answer; every item acts through
 -- `Open.act`, so a choice does what a click would (⌘ and ⌥ as its

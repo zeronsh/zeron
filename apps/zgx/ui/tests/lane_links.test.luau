@@ -274,7 +274,7 @@ test("a tool row's file in a lane has the file menu, resolved once for menu, too
 	until_(app, function(): boolean
 		return #menu_rows(app) > 0
 	end)
-	-- (§6.3: a file of the lane's folder, which is this Mac's.)
+	-- (A file of the lane's folder, which is this Mac's.)
 	expect(shows(app, "Open")).to_be(true)
 	expect(shows(app, "Copy path")).to_be(true)
 	app:click('role:menuitem "Open"')

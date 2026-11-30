@@ -1,6 +1,5 @@
-//! Where the files a reply names really are (plan §10 step 7 / §14 M3 of
-//! docs/plans/2026-11-29-transcript-file-links.md, contract §16.1): the
-//! desktop's resolver, asked of the chat's own computer.
+//! Where the files a reply names really are (the design is in
+//! docs/transcript-browser-links.md): the desktop's resolver, asked of the chat's own computer.
 //!
 //! [`CoreClient::resolve_links`] takes what a reply holds — Markdown link
 //! targets, inline code, tool-row paths — and says for each what it is and
@@ -22,7 +21,7 @@ use zeron_proto::links::resolve::{Candidate, How, Kind, Resolution};
 use super::CoreClient;
 use super::files::{FileError, on_files};
 
-/// Where a candidate came from (§16.1): what the resolver may do with it.
+/// Where a candidate came from: what the resolver may do with it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum LinkSource {
     /// The target of a Markdown link: always a link, resolved in full.
@@ -98,7 +97,7 @@ pub struct LinkChat {
     pub workspace: Option<String>,
 }
 
-/// One candidate's answer (§16.1 `Resolution`). Which fields are set depends
+/// One candidate's answer. Which fields are set depends
 /// on `kind`; the position (`line`, `column`, `endLine`) is the link's own,
 /// on a file.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]

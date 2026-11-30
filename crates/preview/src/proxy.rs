@@ -8,7 +8,7 @@
 //! - a viewer (phone) proxy ([`ViewerProxy`]): the in-app webview's CONNECT
 //!   endpoint on 127.0.0.1. It never opens a socket on its own device —
 //!   every tunnel rides a direct P2P stream to the device hosting the
-//!   service (plan §14 "Localhost trên mobile", T4a2).
+//!   service.
 use crate::{
     catalog::Catalog,
     mux::{BoxIo, Io, Mux, Stream},
@@ -224,7 +224,7 @@ async fn forward<I: Io + 'static>(
     Ok(response.map(BodyExt::boxed_unsync))
 }
 
-// ── the viewer device's CONNECT proxy (plan §14, T4a2) ─────────────────────
+// ── the viewer device's CONNECT proxy ──────────────────────────────────────
 
 /// What the viewer proxy opens service streams through: the room's [`Peers`]
 /// in production, a fake in tests.
@@ -359,7 +359,7 @@ impl LinkFailures {
 ///
 /// Failures of the direct path (pairing/connect failures, a link that died
 /// under a stream or tunnel) are counted in `network_failures`: a local-only
-/// diagnostic for the relay/TURN decision (plan §11 — preview has no
+/// diagnostic for the relay/TURN decision (preview has no
 /// fallback today), never sent anywhere. Application failures (service gone
 /// on the host, dev server not answering, the browser leaving) are not
 /// counted.

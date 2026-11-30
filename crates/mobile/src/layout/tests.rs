@@ -1516,7 +1516,7 @@ fn file_links_draw_as_plain_text_and_unknown_targets_are_not_links() {
     let frame = w.pass();
     let d = frame.display(0).unwrap();
     // The file keeps its hit (long-press copies the path); slack:// never
-    // becomes a link (plan §14 M1).
+    // becomes a link.
     assert_eq!(d.links.len(), 2, "{:?}", d.links);
     assert!(matches!(d.links[0].kind, display::LinkKind::File { .. }), "{:?}", d.links[0]);
     assert!(matches!(d.links[1].kind, display::LinkKind::Web { .. }), "{:?}", d.links[1]);

@@ -82,7 +82,7 @@ pub(crate) struct ClientInner {
     pub(crate) preview_proxy_port: AtomicU16,
     /// Direct-path preview failures (P2P pairing/open failures, tunnels cut
     /// mid-stream), counted by the proxy. On-device diagnostics only — input
-    /// to the relay/TURN decision (plan §11); never sent anywhere.
+    /// to the relay/TURN decision; never sent anywhere.
     pub(crate) preview_network_failures: Arc<AtomicU64>,
     /// Wakes the preview proxy's supervisor to check its listener (app back
     /// in the foreground: the OS may have taken the socket).

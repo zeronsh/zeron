@@ -136,7 +136,7 @@ pub struct BoxPrim {
     pub start: Option<u32>,
 }
 
-/// What a link target is (plan §16.6): apps dispatch on this, never on the
+/// What a link target is: apps dispatch on this, never on the
 /// URL string, and never hand a target to the OS.
 #[derive(Debug, Clone, PartialEq, uniffi::Enum)]
 pub enum LinkKind {
@@ -156,7 +156,7 @@ pub enum LinkKind {
     /// folder and reads it there or on the host.
     File { path: String, line: Option<u32>, end_line: Option<u32>, outside: bool },
     /// A loopback web URL — localhost of the machine running the agent,
-    /// never of the phone (plan §14 M1).
+    /// never of the phone.
     Localhost { port: u16, url: String },
     /// An image chip's upload, opened full size (`zeron-preview://image?ref=`).
     ImagePreview { reference: String },
@@ -164,7 +164,7 @@ pub enum LinkKind {
     Unknown,
 }
 
-/// Classify a link target (plan §16.6) with `zeron_proto::links`. Mobile does
+/// Classify a link target with `zeron_proto::links`. Mobile does
 /// not know the chat's root, so the parse context is empty: a bare relative
 /// path is still a `File` (`outside = false`), an absolute one is `outside`
 /// (no root to contain it). `./x` (also `././x`) is relative to root in a
@@ -227,7 +227,7 @@ pub(crate) fn link_kind(target: &str) -> LinkKind {
 
 /// Classify one link target that is not a transcript row's link — a visual
 /// control's, or a navigation inside the preview webview — so the app
-/// dispatches it exactly like a tapped Markdown link (plan §16.6): by this
+/// dispatches it exactly like a tapped Markdown link: by this
 /// kind, never by the URL string.
 #[uniffi::export]
 pub fn classify_link(target: String) -> LinkKind {

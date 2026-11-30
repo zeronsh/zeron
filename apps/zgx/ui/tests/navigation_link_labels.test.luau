@@ -1,5 +1,4 @@
--- What a link says of itself (plan §6.3, §7.1–7.2, §7.4): its context menu
--- by what it resolved to, a chat's chip with the title the chat has now
+-- What a link says of itself: its context menu by what it resolved to, a chat's chip with the title the chat has now
 -- (and dim when it isn't listed), a link's tooltip text, and what a copy of
 -- selected text puts on the clipboard. On ui/chat_fixture.luau's `links_turn`
 -- (the host's answers stubbed there: `RESOLVED`), in a chat whose folder is

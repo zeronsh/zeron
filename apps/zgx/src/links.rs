@@ -1,11 +1,10 @@
 //!   zeron://settings/<page>         a page of Settings (`providers`,
 //!                                   `general`…), as a reply may link it
 //!
-//! The scripts' calls (plan docs/plans/2026-11-29-transcript-file-links.md
-//! §16.1, §16.3):
+//! The scripts' calls (the design is in docs/transcript-browser-links.md):
 //!   links.resolve { ctx, candidates }
 //!       what each link or inline code of a reply is and where it goes
-//!       (§5.3): `{ [id] = Resolution }` — see `resolve`. A name no earlier
+//!       `{ [id] = Resolution }` — see `resolve`. A name no earlier
 //!       step finds is searched for in the root (L5): at most eight searches
 //!       a call, a name wanted twice searched once.
 //!   links.open_chat { url }
@@ -154,7 +153,7 @@ pub(crate) enum UrlRoute {
     /// `zeron://settings/…`, `zeron://notification/…`: inside the app.
     App,
     /// Not a link (credentials, whitespace, `\`, a broken `%`, `https:`,
-    /// another scheme): never reaches the system's opener (plan §7b).
+    /// another scheme): never reaches the system's opener.
     Refused,
 }
 
@@ -214,13 +213,13 @@ fn tell(target: Target) {
     });
 }
 
-// -- links.resolve (plan §5.3, §16.1) ------------------------------------------
+// -- links.resolve ------------------------------------------------------------
 //
 // The resolver itself is `zeron_proto::links::resolve`, shared with mobile;
 // here are the scripts' request, the two asks (`files.rs`) and the answer as
 // scripts' values.
 
-/// A `Resolution` as the scripts get it (§16.1).
+/// A `Resolution` as the scripts get it.
 trait ToValue {
     fn to_value(&self) -> Value;
 }
@@ -611,7 +610,7 @@ mod tests {
         assert!(disk.asked().is_empty());
     }
 
-    /// Inline code is a link only if found (§5.4), outside the root too: asked
+    /// Inline code is a link only if found, outside the root too: asked
     /// with the rest, `missing` when not there.
     #[test]
     fn code_outside_the_root_is_a_link_only_if_it_is_there() {
@@ -719,7 +718,7 @@ mod tests {
         assert_eq!(one(&disk, &ctx("/w/proj"), "self.state", Source::Href), Resolution::of(Kind::Missing));
     }
 
-    /// A chat link written in code is a chat link (plan §4).
+    /// A chat link written in code is a chat link.
     #[test]
     fn chat_links_are_chats() {
         let disk = Disk::new(&[]);
@@ -883,7 +882,7 @@ mod tests {
         assert!(none.asked().is_empty());
     }
 
-    // -- L5, L6: search, ambiguous, pending (§5.3, §13) ---------------------------
+    // -- L5, L6: search, ambiguous, pending ---------------------------------------
 
     fn found_by_search(path: &str) -> Resolution {
         file(path, How::Search)
@@ -895,7 +894,7 @@ mod tests {
         r
     }
 
-    /// §9: `parse.rs` is only one file, found by its name wherever it is.
+    /// `parse.rs` is only one file, found by its name wherever it is.
     #[test]
     fn a_name_only_one_file_has_is_found_by_search() {
         let disk = Disk::indexed(&["crates/proto/src/links/parse.rs", "crates/proto/src/links/reparse.rs", "crates/x/parse.rs.bak"]);
@@ -924,7 +923,7 @@ mod tests {
         assert!(there.searched().is_empty());
     }
 
-    /// §9: `lane_tab.luau` is two files (the app's, the template's): the
+    /// `lane_tab.luau` is two files (the app's, the template's): the
     /// person chooses.
     #[test]
     fn a_name_in_two_places_is_ambiguous() {
@@ -983,7 +982,7 @@ mod tests {
         assert_eq!(one(&disk, &ctx("/w"), "lib.rs", Source::Href), found_by_search("a/lib.rs"));
     }
 
-    /// §9: where the agent `cd`'d comes before the search, and a search is
+    /// Where the agent `cd`'d comes before the search, and a search is
     /// then not made at all.
     #[test]
     fn the_agent_s_directory_comes_before_a_search() {
@@ -1041,7 +1040,7 @@ mod tests {
         assert_eq!(one(&both, &c, "x.rs", Source::Href), file("x.rs", How::Literal));
     }
 
-    /// §13: an index still being built has told only some of what it will:
+    /// An index still being built has told only some of what it will:
     /// it is not searched, and nothing found is not `missing` but `pending`,
     /// whatever the index has (the scripts ask again).
     #[test]
@@ -1119,7 +1118,7 @@ mod tests {
         assert_eq!(answer[0].1, Resolution::of(Kind::Missing));
     }
 
-    /// §5.4, §8.5: eight searches to a call, a name once; a path a tool row
+    /// Eight searches to a call, a name once; a path a tool row
     /// names, a `./` path, and a path found by the metadata cost none.
     #[test]
     fn a_call_makes_at_most_eight_searches_for_distinct_names() {

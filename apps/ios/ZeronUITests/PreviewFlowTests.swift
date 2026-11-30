@@ -1,7 +1,7 @@
 import XCTest
 
 /// A localhost link in a reply opens the preview screen, never the phone's own
-/// localhost and never Safari (plan §14 "Localhost trên mobile"). The demo
+/// localhost and never Safari. The demo
 /// workspace has no direct connections, so its own answer is "can't connect
 /// directly"; a debug build can stand in other answers (`-preview-fake`).
 final class PreviewFlowTests: XCTestCase {

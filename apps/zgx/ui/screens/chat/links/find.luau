@@ -1,4 +1,4 @@
--- "Find in files" for a link nothing was found for (plan §6.1, §6.3): the
+-- "Find in files" for a link nothing was found for: the
 -- name it was written with, put in the filter of the owner's Files pane,
 -- whose tree finds it in folders not read yet.
 --

@@ -6932,7 +6932,7 @@ mod tests {
         }
         // `~/` expands at the RPC boundary; exactly 64 paths is accepted.
         let mut full: Vec<String> = vec!["~".into()];
-        full.extend((0..63).map(|i| format!("/tmp/zeron-t1b1-missing-{i}")));
+        full.extend((0..63).map(|i| format!("/tmp/zeron-missing-{i}")));
         let reply = rpc
             .handle(methods::GET_PATHS_METADATA, serde_json::json!({ "paths": full }))
             .await

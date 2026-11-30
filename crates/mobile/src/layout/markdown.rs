@@ -305,7 +305,7 @@ pub(crate) fn prepare_runs(ctx: &mut Ctx, runs: &[InlineRun], kind: TextKind, mu
             });
             ix as u16
         });
-        // Plan §14 M1: an unknown target is not a link at all; a file draws
+        // An unknown target is not a link at all; a file draws
         // as plain text but keeps its hit so long-press can copy the path.
         let plain_file = link.is_some_and(|ix| matches!(links[ix as usize].1, super::display::LinkKind::File { .. }));
         if link.is_some_and(|ix| matches!(links[ix as usize].1, super::display::LinkKind::Unknown)) {

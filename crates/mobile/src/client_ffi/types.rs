@@ -50,7 +50,7 @@ impl From<zc::ClientError> for CoreError {
 
 pub type CoreResult<T> = Result<T, CoreError>;
 
-// ── localhost preview (plan §16.7) ────────────────────────────────────────
+// ── localhost preview ─────────────────────────────────────────────────────
 /// Where the in-app webview loads a rewritten loopback URL.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct PreviewTarget {

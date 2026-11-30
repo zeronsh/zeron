@@ -1,13 +1,13 @@
-//! Inline-code path candidate detection (plan §4): `code_path_candidate`
+//! Inline-code path candidate detection: `code_path_candidate`
 //! decides whether inline code *reads as* a file path — pure, no I/O; the
 //! resolver later checks existence. Ported from t3code
-//! `inlineCodeFilePathCandidate` (`7fe33cc483`) with the plan's changes:
+//! `inlineCodeFilePathCandidate` (`7fe33cc483`) with these changes:
 //! bare names pass with a known code extension (zgx `CODE_PATH_EXT`), a
 //! position, a known dotfile, or an extensionless name; `<`/`>`, elided
 //! segments, hostnames, versions and framework names stay plain code.
 //!
-//! `bare_paths` (paths written bare in prose, plan §4 S4) is P3 and returns
-//! empty for now.
+//! `bare_paths` (paths written bare in prose) is not implemented yet and
+//! returns empty.
 //!
 //! The shared lists (`CODE_PATH_EXT`, `EXTENSIONLESS`, the hostname TLDs)
 //! live here so `parse.rs`/`web.rs` can use them.
@@ -59,7 +59,7 @@ pub const NON_FILE_SCHEMES: &[&str] =
     &["zeron-chat", "zeron", "tel", "sms", "localhost", "mailto", "data", "javascript", "http", "https", "ftp"];
 
 /// Bare `X.js` names that are frameworks, not files (`Node.js`, `Next.js`,
-/// `Vue.js`) — a small blocklist (plan §4).
+/// `Vue.js`) — a small blocklist.
 const FRAMEWORK_NAMES: &[&str] = &["node.js", "next.js", "nuxt.js", "vue.js"];
 
 /// Dotfiles that are files even though their "extension" is the whole name.
@@ -69,7 +69,7 @@ const DOTFILES: &[&str] = &[
     ".zshrc", ".zshenv", ".zprofile", ".bashrc", ".bash_profile", ".profile", ".vimrc",
 ];
 
-/// Whether inline code reads as a file path (plan §4). Returns the text
+/// Whether inline code reads as a file path. Returns the text
 /// trimmed of ASCII whitespace only — a trailing NBSP is a legitimate part
 /// of a macOS file name (t3code `trimAscii`).
 ///
@@ -171,7 +171,7 @@ pub fn code_path_candidate(text: &str) -> Option<&str> {
     if path.contains('/') {
         // `a/b.ext`: a file extension or an extensionless name. A `:line`
         // suffix alone does not make `I/W217:220` a file reference (t3code)
-        // — but a *bare* name with a position (`timeout:30`) is a path (§4).
+        // — but a *bare* name with a position (`timeout:30`) is a path.
         if file_ext(basename).is_some() || EXTENSIONLESS.contains(&basename) {
             return Some(trimmed);
         }
@@ -201,8 +201,8 @@ pub fn code_path_candidate(text: &str) -> Option<&str> {
     None
 }
 
-/// Bare absolute paths written in prose (plan §4 S4, `/tmp/a.log。` →
-/// `/tmp/a.log`). P3 — not implemented yet, always empty.
+/// Bare absolute paths written in prose (`/tmp/a.log。` →
+/// `/tmp/a.log`). Not implemented yet, always empty.
 pub fn bare_paths(_text: &str) -> Vec<&str> {
     Vec::new()
 }

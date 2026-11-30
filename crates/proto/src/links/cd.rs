@@ -1,4 +1,4 @@
-//! `cd` operands of exec tool commands (plan §5.5), ported from t3code
+//! `cd` operands of exec tool commands, ported from t3code
 //! `workspaceBasenameLookup.ts` `cdOperands` @ `7fe33cc483`: skip operands
 //! with `$`, backticks or globs, support `sh -c "…"` (shells
 //! `sh|bash|zsh|dash|ksh|mksh|ash` with `-c`/`-lc`/`-c --`; without `-c` the
@@ -37,7 +37,7 @@ pub fn cd_operands(script: &str) -> Vec<String> {
 }
 
 /// The directories exec commands (oldest first) changed into, newest first,
-/// unique, at most 8 (plan §5.5). A relative operand joins the directory the
+/// unique, at most 8. A relative operand joins the directory the
 /// previous `cd` landed in, starting from `root`. After a `cd` the shell
 /// expands (`$`, backticks, globs, `~`), a network path, a bare `cd` (home) or
 /// `cd -`, the cwd is unknown until the next absolute `cd` — relative operands

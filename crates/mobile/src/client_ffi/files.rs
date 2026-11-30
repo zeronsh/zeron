@@ -1,5 +1,4 @@
-//! Files a reply names, read on the chat's computer (plan §16.8 of
-//! docs/plans/2026-11-29-transcript-file-links.md): is it there
+//! Files a reply names, read on the chat's computer: is it there
 //! ([`CoreClient::paths_metadata`]), what does it say
 //! ([`CoreClient::read_file`]), and how to colour it ([`highlight_code`]).
 //!

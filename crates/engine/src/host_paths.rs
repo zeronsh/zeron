@@ -1,6 +1,6 @@
 //! Gate for absolute host paths read outside any workspace root
 //! (`GetPathsMetadata`, `ReadHostFile` — see
-//! `docs/plans/2026-11-29-transcript-file-links.md` §13 O2, §8.4).
+//! `docs/transcript-browser-links.md`).
 //!
 //! Like t3code's `serverInternalPaths`: no user-path blocklist — `~/.ssh` or
 //! `.env` are readable after an explicit click — but Zeron's own state is
@@ -143,7 +143,7 @@ impl HostPathPolicy {
     }
 }
 
-/// `GetPathsMetadata` (§16.2 of the transcript-file-links plan): stat each
+/// `GetPathsMetadata`: stat each
 /// written path through the policy, same order; `None` for anything missing,
 /// blocked, or a network path — the batch itself never fails on one bad entry.
 pub fn metadata_of(
@@ -177,7 +177,7 @@ pub fn metadata_of(
     })
 }
 
-/// Why reading a host file failed (§16.2). `code()` is the stable
+/// Why reading a host file failed. `code()` is the stable
 /// machine-readable error the wire contract promises; `Io` is an ordinary
 /// failure without one.
 #[derive(Debug)]
@@ -190,7 +190,7 @@ pub enum HostFileError {
 }
 
 impl From<HostFileError> for zeron_rpc::RpcError {
-    /// The contract cases (§16.2) become stable capability codes; anything
+    /// The contract cases become stable capability codes; anything
     /// else is an ordinary failure.
     fn from(error: HostFileError) -> Self {
         use zeron_rpc::RpcError;
@@ -211,7 +211,7 @@ impl From<HostFileError> for zeron_rpc::RpcError {
 
 const CHANGED_MESSAGE: &str = "file changed while it was being read; retry";
 
-/// `ReadHostFile` (§16.2): read one absolute host path through the policy,
+/// `ReadHostFile`: read one absolute host path through the policy,
 /// independent of any workspace. Same result shape as `ReadWorkspaceFile`,
 /// always read-only — `OutsideWorkspace` when no more specific reason
 /// applies.
@@ -707,7 +707,7 @@ mod tests {
     fn ssh_and_env_not_blocked() {
         let dir = data_dir();
         let policy = policy(dir.path());
-        // `~/` expands; `~/.ssh/x` is a user file, never blocked (§13 O2).
+        // `~/` expands; `~/.ssh/x` is a user file, never blocked.
         let resolved = policy.resolve("~/.ssh/x").unwrap();
         assert!(resolved.ends_with(".ssh/x"), "{}", resolved.display());
         let home = repos::home_dir().join(".env");

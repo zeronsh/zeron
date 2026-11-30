@@ -1,5 +1,5 @@
-//! Where the files a reply names are, from the phone (plan §10 step 7, §14
-//! M3 of docs/plans/2026-11-29-transcript-file-links.md): the desktop's
+//! Where the files a reply names are, from the phone (the design is in
+//! docs/transcript-browser-links.md): the desktop's
 //! resolver (`zeron_proto::links::resolve`, L0–L6: as written, a head that
 //! repeats the root, the directories the agent `cd`'d into, a search of the
 //! root by name) asked of the chat's own computer.
