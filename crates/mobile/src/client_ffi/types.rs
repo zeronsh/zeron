@@ -56,7 +56,8 @@ pub type CoreResult<T> = Result<T, CoreError>;
 pub struct PreviewTarget {
     /// 127.0.0.1 port of this phone's HTTP CONNECT proxy.
     pub proxy_port: u16,
-    /// `http://<hostname>:<proxy_port>` plus the original path and query.
+    /// `http://<hostname>:<proxy_port>` plus the original path, query and
+    /// fragment.
     pub url: String,
     /// The service's preview hostname (`<device>.<project>.localhost`); the
     /// webview scopes its proxy configuration to it.
