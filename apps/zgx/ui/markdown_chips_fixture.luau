@@ -72,7 +72,8 @@ return ui.column {
 				return nil
 			end,
 		},
-	},	ui.column {
+	},
+	ui.column {
 		id = "code_old",
 		w_full = true,
 		Markdown { key = "code_old", text = CODE, open = function() end },
@@ -92,7 +93,7 @@ return ui.column {
 					code_calls:append(`[{table.concat(texts, ",")}]`)
 					return {
 						after = function(_: any, ok: (any) -> ())
-							ok({ ["src/a.rs:12"] = { kind = "workspace_file", path = "src/a.rs" }, ["Cargo.toml"] = { kind = "missing" } })
+							ok({ ["src/a.rs:12"] = { kind = "workspace_file", path = "src/a.rs" }, ["Cargo.toml"] = { kind = "missing" }, ["self.state"] = { kind = "not_link" } })
 						end,
 					}
 				end,

@@ -166,7 +166,8 @@ function M.for_view(ctx: Context.Ctx | () -> Context.Ctx?, opts: ViewOptions?): 
 	end
 	local function code_epoch(): string
 		local c = current()
-		return if c then Cache.epoch(c) else ""
+		-- (Which chat's folder, on which device, and its frames.)
+		return if c then `{c.owner}|{c.device or ""}|{c.root or ""}|{Cache.epoch(c)}` else ""
 	end
 	local code_menu = LinkMenu(open_code, session, current, "code")
 	return {

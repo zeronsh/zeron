@@ -761,10 +761,15 @@ local function codes_flush(codes: Codes)
 		local changed = false
 		for _, text in texts do
 			local r = if type(answers) == "table" then answers[text] else nil
-			local yes = r ~= nil and CODE_LINKS[r.kind] == true
-			if found[text] ~= yes then
-				found[text] = yes
-				changed = true
+			if r == nil then
+				-- (Not answered: asked again when it is built next.)
+				codes.asked[text] = nil
+			else
+				local yes = CODE_LINKS[r.kind] == true
+				if found[text] ~= yes then
+					found[text] = yes
+					changed = true
+				end
 			end
 		end
 		if changed then
@@ -773,7 +778,13 @@ local function codes_flush(codes: Codes)
 				codes.found:set(found)
 			end)
 		end
-	end, function() end)
+	end, function()
+		-- (The host couldn't say: the words stay code, and are asked again when
+		-- the paragraph is next built, a folder change or a scroll back.)
+		for _, text in texts do
+			codes.asked[text] = nil
+		end
+	end)
 end
 
 -- A paragraph's inline code asked about, once the text is written: each
@@ -983,7 +994,9 @@ local function runs_now(list: { MarkdownRun }, style: { [string]: any }?, ctx: C
 				local asked = if codes and codes.menu then codes.menu elseif ctx then ctx.link_menu else nil
 				if codes then
 					-- (Found: a thin dotted underline in the second ink says it
-					-- can be clicked without a sound; solid under the pointer.)
+					-- can be clicked without a sound. Under the pointer it is
+					-- the accent, as a link's: a span's `hover` here has only
+					-- `underline` and `color`, no solid style to switch to.)
 					span.underline = true
 					span.underline_style = "dotted"
 					span.underline_color = "$text.secondary"
