@@ -96,4 +96,57 @@ class FileViewerTest {
         assertEquals("boom", fileNotice(FileException.Other("boom")).detail)
         assertEquals("Something went wrong.", fileNotice(FileException.Other("")).detail)
     }
+
+    @Test
+    fun short_lines_are_one_row_each_empty_ones_too() {
+        assertEquals(listOf(FileRow(0, 0, 3), FileRow(1, 0, 0), FileRow(2, 0, 1)), fileRows(listOf("abc", "", "d"), chunk = 4))
+        // Exactly one chunk long is still one row.
+        assertEquals(listOf(FileRow(0, 0, 4)), fileRows(listOf("abcd"), chunk = 4))
+    }
+
+    @Test
+    fun a_long_line_is_cut_into_rows_that_cover_it_exactly() {
+        val rows = fileRows(listOf("ab", "x".repeat(10), "cd"), chunk = 4)
+        assertEquals(
+            listOf(FileRow(0, 0, 2), FileRow(1, 0, 4), FileRow(1, 4, 8), FileRow(1, 8, 10), FileRow(2, 0, 2)),
+            rows,
+        )
+    }
+
+    @Test
+    fun a_cut_never_splits_a_surrogate_pair() {
+        // "ab" + 😀 (two chars) + "cd": a cut after 3 chars would fall inside the pair.
+        val line = "ab\uD83D\uDE00cd"
+        val rows = fileRows(listOf(line), chunk = 3)
+        assertEquals(listOf(FileRow(0, 0, 2), FileRow(0, 2, 5), FileRow(0, 5, 6)), rows)
+        assertEquals(line, rows.joinToString("") { line.substring(it.from, it.to) })
+    }
+
+    @Test
+    fun a_minified_file_stays_in_rows_the_list_can_lay_out() {
+        val rows = fileRows(listOf("x".repeat(3_000_000)))
+        assertTrue(rows.all { it.to - it.from <= ROW_CHARS })
+        assertEquals(3_000_000, rows.sumOf { it.to - it.from })
+    }
+
+    @Test
+    fun a_marked_line_is_found_at_its_first_row() {
+        val rows = fileRows(listOf("a", "x".repeat(10), "b"), chunk = 4)
+        assertEquals(0, rowIndexOfLine(rows, 0))
+        assertEquals(1, rowIndexOfLine(rows, 1))
+        assertEquals(4, rowIndexOfLine(rows, 2))
+        assertEquals(0, rowIndexOfLine(rows, 9))
+    }
+
+    @Test
+    fun a_row_takes_the_part_of_the_spans_inside_it_shifted_to_its_start() {
+        val paint = { _: ColorRole -> Color.Red }
+        val line = "let value = 1"
+        val spans = listOf(CodeSpan(0u, 3u, ColorRole.SYNTAX_KEYWORD), CodeSpan(4u, 9u, ColorRole.SYNTAX_VARIABLE), CodeSpan(12u, 13u, ColorRole.SYNTAX_NUMBER))
+        val row = styledSlice(line, 2, 10, spans, paint)
+        assertEquals("t value ", row.text)
+        // "let" keeps its last char, "value" sits at 2..7, the number is past the row.
+        assertEquals(listOf(0 to 1, 2 to 7), row.spanStyles.map { it.start to it.end })
+        assertEquals("let value = 1", styledSlice(line, 0, line.length, spans, paint).text)
+    }
 }

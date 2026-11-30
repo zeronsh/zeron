@@ -13,7 +13,7 @@ import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.text.selection.DisableSelection
 import androidx.compose.foundation.text.selection.SelectionContainer
@@ -65,8 +65,17 @@ import uniffi.zeron_core.highlightCode
 private sealed interface FileLoad {
     data object Loading : FileLoad
 
-    /** `spans` run parallel to `lines` (empty when there is nothing to colour). */
-    data class Text(val lines: List<String>, val spans: List<List<CodeSpan>>, val truncated: Boolean) : FileLoad
+    /**
+     * `spans` run parallel to `lines` (empty when there is nothing to colour);
+     * `rows` are what the list shows: each line cut into pieces of at most
+     * [ROW_CHARS] characters.
+     */
+    data class Text(
+        val lines: List<String>,
+        val rows: List<FileRow>,
+        val spans: List<List<CodeSpan>>,
+        val truncated: Boolean,
+    ) : FileLoad
 
     /** Binary, or not UTF-8: no text to show. */
     data object Binary : FileLoad
@@ -121,14 +130,53 @@ internal fun lineLabel(line: UInt?, endLine: UInt?): String? {
     return if (endLine != null && endLine > line) "lines $line–$endLine" else "line $line"
 }
 
+/**
+ * The longest piece of a line one list row lays out. A minified file is a few
+ * lines of millions of characters; one text of that size laid out on the main
+ * thread would freeze the screen, so such a line is shown in rows of this size.
+ */
+internal const val ROW_CHARS = 4096
+
+/** `line[from, to)` of file line `line` (0-based): one row of the list. */
+internal data class FileRow(val line: Int, val from: Int, val to: Int)
+
+/**
+ * The rows for `lines`: a line of up to `chunk` characters is one row (an empty
+ * line too); a longer one is cut into rows of at most `chunk`, never between
+ * the halves of a surrogate pair.
+ */
+internal fun fileRows(lines: List<String>, chunk: Int = ROW_CHARS): List<FileRow> {
+    require(chunk >= 2) { "a row must hold a surrogate pair" }
+    val rows = ArrayList<FileRow>(lines.size)
+    lines.forEachIndexed { index, text ->
+        var from = 0
+        do {
+            var to = minOf(text.length, from + chunk)
+            if (to < text.length && text[to - 1].isHighSurrogate()) to--
+            rows.add(FileRow(index, from, to))
+            from = to
+        } while (from < text.length)
+    }
+    return rows
+}
+
+/** The index of the first row of file line `line` (0-based); 0 when there is none. */
+internal fun rowIndexOfLine(rows: List<FileRow>, line: Int): Int = maxOf(0, rows.indexOfFirst { it.line >= line })
+
 /** One line of code with the core's spans (UTF-16 offsets into `line`) painted. */
-internal fun styledLine(line: String, spans: List<CodeSpan>?, paint: (ColorRole) -> Color): AnnotatedString {
-    if (spans.isNullOrEmpty()) return AnnotatedString(line)
+internal fun styledLine(line: String, spans: List<CodeSpan>?, paint: (ColorRole) -> Color): AnnotatedString =
+    styledSlice(line, 0, line.length, spans, paint)
+
+/** `line[from, to)` with the part of the core's spans (offsets into the whole `line`) that falls in it. */
+internal fun styledSlice(line: String, from: Int, to: Int, spans: List<CodeSpan>?, paint: (ColorRole) -> Color): AnnotatedString {
+    val text = if (from == 0 && to == line.length) line else line.substring(from, to)
+    if (spans.isNullOrEmpty()) return AnnotatedString(text)
     return buildAnnotatedString {
-        append(line)
+        append(text)
         for (span in spans) {
-            val start = span.start.toLong().coerceIn(0L, line.length.toLong()).toInt()
-            val end = span.end.toLong().coerceIn(start.toLong(), line.length.toLong()).toInt()
+            if (span.end.toLong() <= from || span.start.toLong() >= to) continue
+            val start = (span.start.toLong() - from).coerceIn(0L, text.length.toLong()).toInt()
+            val end = (span.end.toLong() - from).coerceIn(start.toLong(), text.length.toLong()).toInt()
             if (end > start) addStyle(SpanStyle(color = paint(span.role)), start, end)
         }
     }
@@ -144,7 +192,8 @@ private suspend fun readForViewer(core: CoreClient, chatId: String, link: LinkKi
         } else {
             // Parsing the whole file is the core's work, off the main thread.
             withContext(Dispatchers.Default) {
-                FileLoad.Text(fileLines(text), highlightCode(text, read.language), read.truncated)
+                val lines = fileLines(text)
+                FileLoad.Text(lines, fileRows(lines), highlightCode(text, read.language), read.truncated)
             }
         }
     } catch (e: CancellationException) {
@@ -176,7 +225,11 @@ fun FileViewer(core: CoreClient, chatId: String, link: LinkKind.File, onDismiss:
         DialogSystemBars()
         Surface(Modifier.fillMaxSize().testTag("file-viewer"), color = MaterialTheme.colorScheme.background) {
             Column(Modifier.fillMaxSize().safeDrawingPadding()) {
-                ViewerHeader(link, onClose = onDismiss)
+                // Which lines, once the file says it has them.
+                val label = (load as? FileLoad.Text)?.let { doc ->
+                    markedLines(link.line, link.endLine, doc.lines.size)?.let { lineLabel((it.first + 1).toUInt(), (it.last + 1).toUInt()) }
+                }
+                ViewerHeader(link, label, onClose = onDismiss)
                 when (val state = load) {
                     FileLoad.Loading -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
                     is FileLoad.Text -> CodeBody(state, link)
@@ -192,10 +245,10 @@ fun FileViewer(core: CoreClient, chatId: String, link: LinkKind.File, onDismiss:
 }
 
 @Composable
-private fun ViewerHeader(link: LinkKind.File, onClose: () -> Unit) {
+private fun ViewerHeader(link: LinkKind.File, lines: String?, onClose: () -> Unit) {
     val clipboard = LocalClipboardManager.current
     val name = link.path.trimEnd('/').substringAfterLast('/').ifEmpty { link.path }
-    val subtitle = listOfNotNull(link.path.takeIf { it != name }, lineLabel(link.line, link.endLine)).joinToString(" · ")
+    val subtitle = listOfNotNull(link.path.takeIf { it != name }, lines).joinToString(" · ")
     Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
         TonalCircleButton(ZIcons.Close, "Close file", onClick = onClose, container = MaterialTheme.colorScheme.surfaceContainerHighest)
         Column(Modifier.weight(1f).padding(horizontal = 12.dp), horizontalAlignment = Alignment.CenterHorizontally) {
@@ -225,7 +278,9 @@ private fun CodeBody(doc: FileLoad.Text, link: LinkKind.File) {
     val palette = remember(scheme, dark) { TranscriptPalette(dark, scheme) }
     val marked = remember(doc, link.line, link.endLine) { markedLines(link.line, link.endLine, doc.lines.size) }
     // Opens on the marked line (a little below the top), not scrolled to it afterwards.
-    val listState = rememberLazyListState(initialFirstVisibleItemIndex = marked?.let { maxOf(0, it.first - LEAD_LINES) } ?: 0)
+    val listState = rememberLazyListState(
+        initialFirstVisibleItemIndex = marked?.let { maxOf(0, rowIndexOfLine(doc.rows, it.first) - LEAD_LINES) } ?: 0,
+    )
     val digits = doc.lines.size.toString().length
     val numberWidth = with(LocalDensity.current) { (digits * 7.5f).sp.toDp() }
     // Built here, not at class load: the font family needs the app's assets.
@@ -244,25 +299,26 @@ private fun CodeBody(doc: FileLoad.Text, link: LinkKind.File) {
         }
         SelectionContainer(Modifier.weight(1f).fillMaxWidth().background(Color(palette[ColorRole.CODE_BACKGROUND]))) {
             LazyColumn(Modifier.fillMaxSize(), state = listState, contentPadding = PaddingValues(vertical = 8.dp)) {
-                itemsIndexed(doc.lines) { index, line ->
-                    val text = remember(line, doc.spans, palette) {
-                        styledLine(line, doc.spans.getOrNull(index)) { role -> Color(palette[role]) }
+                items(doc.rows) { row ->
+                    val text = remember(row, doc.spans, palette) {
+                        styledSlice(doc.lines[row.line], row.from, row.to, doc.spans.getOrNull(row.line)) { role -> Color(palette[role]) }
                     }
-                    CodeLine(index + 1, text, marked != null && index in marked, style, numberWidth, numberColor, codeColor, markColor)
+                    // The number sits on a line's first row only.
+                    CodeLine(if (row.from == 0) "${row.line + 1}" else "", text, marked != null && row.line in marked, style, numberWidth, numberColor, codeColor, markColor)
                 }
             }
         }
     }
 }
 
-/** One numbered line; long ones wrap under the code column. */
+/** One row of a numbered line; text that is too wide wraps under the code column. */
 @Composable
-private fun CodeLine(number: Int, text: AnnotatedString, marked: Boolean, style: TextStyle, numberWidth: Dp, numberColor: Color, codeColor: Color, markColor: Color) {
+private fun CodeLine(number: String, text: AnnotatedString, marked: Boolean, style: TextStyle, numberWidth: Dp, numberColor: Color, codeColor: Color, markColor: Color) {
     Row(Modifier.fillMaxWidth().then(if (marked) Modifier.background(markColor) else Modifier)) {
         // The gutter is not part of what a selection copies.
         DisableSelection {
             Text(
-                "$number",
+                number,
                 Modifier.padding(start = 12.dp, end = 10.dp).width(numberWidth),
                 color = numberColor,
                 textAlign = TextAlign.End,
