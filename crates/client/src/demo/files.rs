@@ -51,6 +51,312 @@ fn web(target: &str) -> Option<String> {
 }
 ";
 
+const LONG_RS: &str = r#"//! Steps, one to a line: longer than a screen, so a link has to scroll.
+
+/// Step 1.
+fn step_1(x: u32) -> u32 {
+    x + 1
+}
+
+/// Step 2.
+fn step_2(x: u32) -> u32 {
+    x + 2
+}
+
+/// Step 3.
+fn step_3(x: u32) -> u32 {
+    x + 3
+}
+
+/// Step 4.
+fn step_4(x: u32) -> u32 {
+    x + 4
+}
+
+/// Step 5.
+fn step_5(x: u32) -> u32 {
+    x + 5
+}
+
+/// Step 6.
+fn step_6(x: u32) -> u32 {
+    x + 6
+}
+
+/// Step 7.
+fn step_7(x: u32) -> u32 {
+    x + 7
+}
+
+/// Step 8.
+fn step_8(x: u32) -> u32 {
+    x + 8
+}
+
+/// Step 9.
+fn step_9(x: u32) -> u32 {
+    x + 9
+}
+
+/// Step 10.
+fn step_10(x: u32) -> u32 {
+    x + 10
+}
+
+/// Step 11.
+fn step_11(x: u32) -> u32 {
+    x + 11
+}
+
+/// Step 12.
+fn step_12(x: u32) -> u32 {
+    x + 12
+}
+
+/// Step 13.
+fn step_13(x: u32) -> u32 {
+    x + 13
+}
+
+/// Step 14.
+fn step_14(x: u32) -> u32 {
+    x + 14
+}
+
+/// Step 15.
+fn step_15(x: u32) -> u32 {
+    x + 15
+}
+
+/// Step 16.
+fn step_16(x: u32) -> u32 {
+    x + 16
+}
+
+/// Step 17.
+fn step_17(x: u32) -> u32 {
+    x + 17
+}
+
+/// Step 18.
+fn step_18(x: u32) -> u32 {
+    x + 18
+}
+
+/// Step 19.
+fn step_19(x: u32) -> u32 {
+    x + 19
+}
+
+/// Step 20.
+fn step_20(x: u32) -> u32 {
+    x + 20
+}
+
+/// Step 21.
+fn step_21(x: u32) -> u32 {
+    x + 21
+}
+
+/// Step 22.
+fn step_22(x: u32) -> u32 {
+    x + 22
+}
+
+/// Step 23.
+fn step_23(x: u32) -> u32 {
+    x + 23
+}
+
+/// Step 24.
+fn step_24(x: u32) -> u32 {
+    x + 24
+}
+
+/// Step 25.
+fn step_25(x: u32) -> u32 {
+    x + 25
+}
+
+/// Step 26.
+fn step_26(x: u32) -> u32 {
+    x + 26
+}
+
+/// Step 27.
+fn step_27(x: u32) -> u32 {
+    x + 27
+}
+
+/// Step 28.
+fn step_28(x: u32) -> u32 {
+    x + 28
+}
+
+/// Step 29.
+fn step_29(x: u32) -> u32 {
+    x + 29
+}
+
+/// Step 30.
+fn step_30(x: u32) -> u32 {
+    x + 30
+}
+
+/// Step 31.
+fn step_31(x: u32) -> u32 {
+    x + 31
+}
+
+/// Step 32.
+fn step_32(x: u32) -> u32 {
+    x + 32
+}
+
+/// Step 33.
+fn step_33(x: u32) -> u32 {
+    x + 33
+}
+
+/// Step 34.
+fn step_34(x: u32) -> u32 {
+    x + 34
+}
+
+/// Step 35.
+fn step_35(x: u32) -> u32 {
+    x + 35
+}
+
+/// Step 36.
+fn step_36(x: u32) -> u32 {
+    x + 36
+}
+
+/// Step 37.
+fn step_37(x: u32) -> u32 {
+    x + 37
+}
+
+/// Step 38.
+fn step_38(x: u32) -> u32 {
+    x + 38
+}
+
+/// Step 39.
+fn step_39(x: u32) -> u32 {
+    x + 39
+}
+
+/// Step 40.
+fn step_40(x: u32) -> u32 {
+    x + 40
+}
+
+/// Step 41.
+fn step_41(x: u32) -> u32 {
+    x + 41
+}
+
+/// Step 42.
+fn step_42(x: u32) -> u32 {
+    x + 42
+}
+
+/// Step 43.
+fn step_43(x: u32) -> u32 {
+    x + 43
+}
+
+/// Step 44.
+fn step_44(x: u32) -> u32 {
+    x + 44
+}
+
+/// Step 45.
+fn step_45(x: u32) -> u32 {
+    x + 45
+}
+
+/// Step 46.
+fn step_46(x: u32) -> u32 {
+    x + 46
+}
+
+/// Step 47.
+fn step_47(x: u32) -> u32 {
+    x + 47
+}
+
+/// Step 48.
+fn step_48(x: u32) -> u32 {
+    x + 48
+}
+
+/// Step 49.
+fn step_49(x: u32) -> u32 {
+    x + 49
+}
+
+/// Step 50.
+fn step_50(x: u32) -> u32 {
+    x + 50
+}
+
+/// Step 51.
+fn step_51(x: u32) -> u32 {
+    x + 51
+}
+
+/// Step 52.
+fn step_52(x: u32) -> u32 {
+    x + 52
+}
+
+/// Step 53.
+fn step_53(x: u32) -> u32 {
+    x + 53
+}
+
+/// Step 54.
+fn step_54(x: u32) -> u32 {
+    x + 54
+}
+
+/// Step 55.
+fn step_55(x: u32) -> u32 {
+    x + 55
+}
+
+/// Step 56.
+fn step_56(x: u32) -> u32 {
+    x + 56
+}
+
+/// Step 57.
+fn step_57(x: u32) -> u32 {
+    x + 57
+}
+
+/// Step 58.
+fn step_58(x: u32) -> u32 {
+    x + 58
+}
+
+/// Step 59.
+fn step_59(x: u32) -> u32 {
+    x + 59
+}
+
+/// Step 60.
+fn step_60(x: u32) -> u32 {
+    x + 60
+}
+"#;
+
+/// Mixed line endings: `\r\n` on most lines, bare `\n` on two.
+const MIXED_RS: &str = "// mixed endings\r\nfn one() -> u32 {\r\n    1\r\n}\nfn two() -> u32 {\n    2\r\n}\r\n";
+
 const FILES: &[(&str, Node)] = &[
     (
         "/Users/dev/zeron/Cargo.toml",
@@ -69,10 +375,8 @@ const FILES: &[(&str, Node)] = &[
         Node::Text("pub mod layout;\n"),
     ),
     // A file longer than a screen, for landing on a line.
-    (
-        "/Users/dev/zeron/crates/client/src/demo/png.rs",
-        Node::Text(include_str!("png.rs")),
-    ),
+    ("/Users/dev/zeron/crates/mobile/src/long.rs", Node::Text(LONG_RS)),
+    ("/Users/dev/zeron/crates/mobile/src/mixed.rs", Node::Text(MIXED_RS)),
     ("/Users/dev/zeron/assets/logo.png", Node::Binary(4096)),
     (
         "/Users/dev/zeron/target/debug/zeron",

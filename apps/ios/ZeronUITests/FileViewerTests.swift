@@ -74,13 +74,28 @@ final class FileViewerTests: XCTestCase {
     /// A file longer than the screen scrolls to the line, not to the top.
     func testLongFileJumpsToTheLine() {
         let app = launch()
-        openLink(app, "crates/client/src/demo/png.rs:80-84")
+        openLink(app, "crates/mobile/src/long.rs:80-84")
         let target = line(app, 80)
         XCTAssertTrue(target.waitForExistence(timeout: 8))
         XCTAssertTrue(target.isHittable, "the line is on screen")
         for n in 80...84 { XCTAssertEqual(line(app, n).value as? String, "Highlighted", "line \(n)") }
         XCTAssertFalse(line(app, 1).isHittable, "the top of the file is scrolled away")
         snapshot(app, "file-viewer-jump")
+        close(app)
+    }
+
+    /// `\r\n` and bare `\n` lines in one file: every `\n` is a line, as the
+    /// core numbers them, and none shows a stray `\r`.
+    func testMixedLineEndingsAreOneLineEach() {
+        let app = launch()
+        openLink(app, "crates/mobile/src/mixed.rs:6")
+        XCTAssertTrue(line(app, 6).waitForExistence(timeout: 8))
+        XCTAssertTrue(marked(app, 6))
+        XCTAssertEqual(line(app, 6).label, "Line 6:     2")
+        XCTAssertFalse(marked(app, 5))
+        XCTAssertEqual(line(app, 1).label, "Line 1: // mixed endings")
+        XCTAssertEqual(line(app, 7).label, "Line 7: }")
+        XCTAssertFalse(line(app, 8).exists, "the trailing newline starts no line")
         close(app)
     }
 

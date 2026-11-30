@@ -145,6 +145,11 @@ final class FileViewerViewController: UIViewController, UITableViewDataSource, U
             notice.leadingAnchor.constraint(greaterThanOrEqualTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 32),
             notice.trailingAnchor.constraint(lessThanOrEqualTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -32),
         ])
+        // Dynamic Type: rows are measured at the font's size.
+        registerForTraitChanges([UITraitPreferredContentSizeCategory.self]) { (self: FileViewerViewController, _) in
+            self.table.estimatedRowHeight = self.font.lineHeight + 2
+            self.table.reloadData()
+        }
         load()
     }
 
@@ -176,21 +181,40 @@ final class FileViewerViewController: UIViewController, UITableViewDataSource, U
         guard !content.binary, let text = content.text else {
             return show(.notText("Binary file", symbol: "doc.zipper", detail: "There's no text to show for \(file.name)."))
         }
-        // A trailing newline ends the last line; it doesn't start another.
-        var lines = text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
-        if lines.count > 1, lines.last == "" { lines.removeLast() }
-        show(.text(Loaded(text: text, lines: lines, truncated: content.truncated)))
-        guard let language = content.language else { return }
-        // The core parses the whole text: off the main thread, once.
+        let truncated = content.truncated
+        let language = content.language
+        highlightTask?.cancel()
         highlightTask = Task { [weak self] in
-            let found = await Task.detached(priority: .userInitiated) {
-                highlightCode(text: text, language: language)
-            }.value
-            guard !Task.isCancelled, let self, !found.isEmpty else { return }
-            self.spans = found
-            for case let cell as CodeLineCell in self.table.visibleCells {
-                if let row = self.table.indexPath(for: cell)?.row { self.configure(cell, row: row) }
-            }
+            // Off the main thread: a big file is a lot of lines.
+            let lines = await Task.detached(priority: .userInitiated) { Self.lines(of: text) }.value
+            guard !Task.isCancelled, let self else { return }
+            self.show(.text(Loaded(text: text, lines: lines, truncated: truncated)))
+            guard let language else { return }
+            await self.colour(text, as: language)
+        }
+    }
+
+    /// The text's lines, split on `\n` exactly where the core does (it
+    /// numbers lines and offsets its colour spans by them): by byte, since
+    /// `"\r\n"` is one `Character` and would fold two lines into one. A
+    /// trailing newline ends the last line; it doesn't start another. A line
+    /// keeps its `\r`; it is dropped when the line is shown.
+    nonisolated private static func lines(of text: String) -> [String] {
+        var lines = text.utf8.split(separator: UInt8(ascii: "\n"), omittingEmptySubsequences: false)
+            .map { String(decoding: $0, as: UTF8.self) }
+        if lines.count > 1, lines.last == "" { lines.removeLast() }
+        return lines
+    }
+
+    private func colour(_ text: String, as language: String) async {
+        // The core parses the whole text: off the main thread, once.
+        let found = await Task.detached(priority: .userInitiated) {
+            highlightCode(text: text, language: language)
+        }.value
+        guard !Task.isCancelled, !found.isEmpty else { return }
+        spans = found
+        for case let cell as CodeLineCell in table.visibleCells {
+            if let row = table.indexPath(for: cell)?.row { configure(cell, row: row) }
         }
     }
 
@@ -345,9 +369,14 @@ final class FileViewerViewController: UIViewController, UITableViewDataSource, U
 
     private func attributed(_ line: String, row: Int) -> NSAttributedString {
         var shown = line
+        if shown.hasSuffix("\r") { shown.removeLast() }
+        // Cut in the unit the length is counted in (UTF-16, as the core's
+        // spans are), not through a character.
         var cut = false
-        if shown.utf16.count > Self.maxLineLength {
-            shown = String(shown.prefix(Self.maxLineLength))
+        let units = shown as NSString
+        if units.length > Self.maxLineLength {
+            let end = units.rangeOfComposedCharacterSequence(at: Self.maxLineLength - 1).upperBound
+            shown = units.substring(to: end)
             cut = true
         }
         let out = NSMutableAttributedString(string: shown, attributes: [
