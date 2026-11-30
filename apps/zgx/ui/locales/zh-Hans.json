@@ -1090,7 +1090,10 @@
       "copied_link": "已拷贝链接",
       "link_not_ready": "此聊天的链接尚未就绪",
       "looking": "正在查找…",
-      "nothing": "没有可打开的内容"
+      "nothing": "没有可打开的内容",
+      "open_preview": "打开预览",
+      "preview_of": "{host} → 预览 {name}",
+      "elsewhere": "{host} · 位于 {device}"
     },
     "emoji_picker": {
       "search": "搜索表情",
@@ -3205,8 +3208,12 @@
         "ambiguous": "{n} 个文件匹配 · 点按以选择",
         "missing": "在 {root} 中未找到",
         "chat_gone": "此对话已不存在，或无法从当前工作区访问",
-        "outside_remote": "位于此对话的文件夹之外"
-      }
+        "outside_remote": "位于此对话的文件夹之外",
+        "preview": "→ 预览 {name}",
+        "elsewhere": "在 {device} 上，不在这台 Mac"
+      },
+      "localhost_elsewhere": "localhost:{port} 在 {device} 上",
+      "another_device": "另一台设备"
     },
     "invocations": {
       "couldnt_list": "无法列出命令"

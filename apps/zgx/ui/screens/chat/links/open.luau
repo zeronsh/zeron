@@ -12,7 +12,12 @@
 --                    chat whose panel the browser tab is) and the keys
 --                    held: ⌘ (or a middle click) the system's browser, ⌥
 --                    the browser tab; a `zeron://settings/…` route is the
---                    host's (`open_url`: Settings' page opens)
+--                    host's (`open_url`: Settings' page opens). A link to
+--                    localhost is the owner's, not this Mac's: ds/links'
+--                    gate (loopback.luau, installed below) takes it by
+--                    every road — its dev server's preview address, the
+--                    link as it is on this Mac, or a toast when it is
+--                    another machine's — and delivers it from there
 --   missing, …       a toast saying what wasn't found
 --
 -- The panel is the **owner's** (`ctx.owner`), never the chat on show; a
@@ -35,8 +40,10 @@
 --       (menu.luau) once the link is resolved, from the cache at once, else
 --       a `Links.Later` (the menu says "Looking…" until they come); nil for
 --       what has none
---   Open.tip(target, ctx, source?)    a link's tooltip: a promise of its
---       text (tip.luau), nil for no tooltip
+--   Open.tip(target, ctx, source?, label?)  a link's tooltip: a promise of
+--       its text (tip.luau), nil for no tooltip; `label`: the words the link
+--       is written with (a web link's tooltip is always there when they
+--       aren't its address)
 --
 -- A click that waits more than 2 s gives up ("Looking took too long"); one
 -- is dropped too when a newer click comes, or the owner's panel changes
@@ -54,8 +61,13 @@ local Cache = require("@app/screens/chat/links/cache")
 local api = require("@app/screens/chat/links/api")
 local Menu = require("@app/screens/chat/links/menu")
 local Tip = require("@app/screens/chat/links/tip")
+local Loopback = require("@app/screens/chat/links/loopback")
 
 local M = {}
+
+-- (Every web link of a localhost address goes through the gate, from here
+-- on: ds/links asks it before any opener.)
+Loopback.install()
 
 export type Mods = { cmd: boolean?, alt: boolean?, shift: boolean?, ctrl: boolean?, meta: boolean? }
 
@@ -336,8 +348,22 @@ end
 -- for none. A chat's is its title as the sessions list has it; the rest
 -- wait for the host (the cache first). While it waits a view shows the
 -- link as written.
-function M.tip(target: string, ctx: any, source: string?): any
+function M.tip(target: string, ctx: any, source: string?, label: string?): any
 	target = string.match(target, "^%s*(.-)%s*$") or target
+	-- (A web link's is made of the link itself, and what is known of where
+	-- its localhost goes: it needs no host.)
+	if Links.web(target) and string.find(target, "^%a[%w+.%-]*://") then
+		local extra = if Links.loopback(target) then Loopback.tip(target, M.web_owner(ctx)) else nil
+		local text = Tip.web(target, label, extra)
+		if not text then
+			return nil
+		end
+		return {
+			after = function(_self: any, ok: (text: string?) -> (), _fail: ((message: string) -> ())?)
+				ok(text)
+			end,
+		}
+	end
 	if not ctx or target == "" or string.sub(target, 1, 1) == "#" then
 		return nil
 	end

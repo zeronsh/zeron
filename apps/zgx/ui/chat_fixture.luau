@@ -2155,6 +2155,7 @@ ui.command {
 -- A link's tooltip as the view asks for it (`link_tip` of the open session's
 -- view): `test_tip_target` asked, its text in `tip_text` ("-" for none).
 local tip_target = ui.state("test_tip_target", "")
+local tip_label = ui.state("test_tip_label", "")
 local tip_source = ui.state("test_tip_source", "link")
 local tip_text = ui.state("tip_text", "")
 ui.command {
@@ -2166,7 +2167,8 @@ ui.command {
 			return Links.context.build(store.session:peek())
 		end)
 		local ask = if tip_source:peek() == "tool" then view.path_tip else view.link_tip
-		local p = ask(tip_target:peek())
+		local label = tip_label:peek()
+		local p = ask(tip_target:peek(), if label ~= "" then label else nil)
 		if not p then
 			tip_text:set("-")
 			return
@@ -2338,6 +2340,94 @@ ui.command {
 			copy = reply,
 			blocks = { { id = "t", kind = "text", text = reply } },
 		}
+	end,
+}
+-- A turn linking a dev server as agents write it: a link, an address
+-- written bare, a link to the preview proxy's own address, and one to the
+-- web whose words aren't its address.
+ui.command {
+	id = "localhost_turn",
+	title = "A turn with links to localhost",
+	run = function()
+		local s = table.clone(store.session:peek() or {})
+		s.cwd = "/work/atlas"
+		store.session:set(s)
+		local reply = "Run [the dev server](http://localhost:3000/app?x=1#top), or http://127.0.0.1:3000/b . "
+			.. "Its preview is [here](http://web.proj.localhost:7400/x) and the docs are [docs](https://evil.example/a)."
+		store.messages:push {
+			id = "lh1",
+			role = "assistant",
+			text = reply,
+			model = "Opus",
+			at = "Sep 8, 1:54 PM",
+			copy = reply,
+			blocks = { { id = "t", kind = "text", text = reply } },
+		}
+	end,
+}
+-- The open session's chat on the box in the sessions' list (where a link's
+-- localhost is looked for: `session_on_box` says it of the session record).
+ui.command {
+	id = "chat_on_box",
+	title = "The chat is listed on the box",
+	run = function()
+		local now = table.clone(sessions.now:peek() :: any)
+		now.chats = table.clone(now.chats)
+		for i, c in now.chats do
+			if c.id == "s2" then
+				local moved = table.clone(c)
+				moved.device = "box"
+				now.chats[i] = moved
+			end
+		end
+		sessions.now:set(now)
+		local s = store.session:peek()
+		if s and s.id then
+			publish(s.id, { device = "box" })
+		end
+	end,
+}
+-- What ds/links says of a link to localhost: `loopback_ports` is each of the
+-- addresses as its port, or `-`.
+local loopback_ports = ui.state("loopback_ports", "")
+ui.command {
+	id = "probe_loopback",
+	title = "Ask ds/links which addresses are localhost",
+	run = function()
+		local Links = require("@ds/links")
+		local out = {}
+		for _, url in {
+			"http://localhost:3000",
+			"https://localhost",
+			"http://localhost/a",
+			"http://LOCALHOST.:3000/x",
+			"http://127.0.0.1:8080/x",
+			"http://127.1:3000",
+			"http://127.0.0.2:3000",
+			"http://[::1]:3000",
+			"http://[0::1]:3000",
+			"http://[0:0:0:0:0:0:0:1]:3000",
+			"http://[::]:3000",
+			"http://[::ffff:127.0.0.1]:3000",
+			"http://[::ffff:8.8.8.8]:3000",
+			"http://[::2]:3000",
+			"http://0.0.0.0:9000",
+			"http://0:3000",
+			"https://app.localhost:5173/x?y#z",
+			"http://web.proj.localhost:7400",
+			"http://127.evil.com:3000",
+			"http://localhost.evil.com:3000",
+			"http://evil.localhost.com/",
+			"https://example.com:3000",
+			"http://localhost:99999",
+			"http://localhost:/x",
+			"ftp://localhost:21",
+			"mailto:a@localhost",
+			"src/a.rs",
+		} do
+			table.insert(out, `{url}={Links.loopback(url) or "-"}`)
+		end
+		loopback_ports:set(table.concat(out, " "))
 	end,
 }
 ui.command {

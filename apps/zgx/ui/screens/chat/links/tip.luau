@@ -17,9 +17,18 @@
 --                    more…" when it isn't listed)
 --   anything else    nil: no tooltip
 --
+-- A web link's (plan §7b) is made from the link alone, with no host to ask:
+-- its destination on the first line (its host and port: a view sets it in
+-- bold), the whole address on the second, and a third where localhost goes
+-- somewhere else for its chat ("→ preview web", "On Build box, not this Mac").
+-- It is always there when the words of the link aren't its address (a
+-- `[docs](https://evil.example)`).
+--
 --   Tip.text(r, ctx, raw) -> string?
 --   Tip.chat(id) -> string
+--   Tip.web(url, label?, extra?) -> string?
 
+local Links = require("@ds/links")
 local ChatLinks = require("@app/screens/chat/chat_links")
 local api = require("@app/screens/chat/links/api")
 
@@ -52,6 +61,25 @@ function M.chat(id: string): string
 		return said("chat.links.tip.chat_gone")
 	end
 	return if found and string.find(found.title, "%S") then ChatLinks.title(found.title) else said("chat.chat_links.untitled")
+end
+
+-- A web link's tooltip: destination, address, what localhost goes to
+-- (`extra`). nil for a link that isn't a web one, and for one whose words
+-- are its address when localhost goes nowhere else.
+function M.web(url: string, label: string?, extra: string?): string?
+	local dest = Links.destination(url)
+	if not dest or not string.find(url, "^%a[%w+.%-]*://") then
+		return nil
+	end
+	local written = if label then string.match(label, "^%s*(.-)%s*$") else nil
+	if extra == nil and written ~= nil and (written == url or written == dest) then
+		return nil
+	end
+	local lines = { dest, url }
+	if extra then
+		table.insert(lines, extra)
+	end
+	return table.concat(lines, "\n")
 end
 
 function M.text(r: api.Resolution, ctx: any, raw: string): string?

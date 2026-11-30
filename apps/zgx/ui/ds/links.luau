@@ -11,6 +11,16 @@
 --
 --   span.on_click = function(e) return Links.take(url, owner, Links.mods(e)) end
 --
+-- A link to **localhost** (`Links.loopback`: localhost, 127.0.0.1, [::1],
+-- 0.0.0.0, *.localhost) is not the opener's to take: it means a port of the
+-- machine its chat runs on, which may not be this one. It goes to
+-- `Links.gate` where the app has one (screens/chat/links/open: the chat's
+-- dev server, `previews.services(owner)`, its address through the preview
+-- proxy; nothing opens on another machine's behalf), by every road: a click,
+-- ⌘, ⌥, a middle click, the menu's entries. The gate hands what it decided
+-- on to `Links.deliver`, the opener's own roads below (it never asks the
+-- gate again). A VM without a gate (a plugin's) keeps the old roads.
+--
 -- What isn't a link (`Links.inert`: a scheme Zeron doesn't open, as
 -- `slack://…` or `tel:…`; a web address that isn't sound: credentials in
 -- it, a space, a `\`, a broken `%`) is drawn as words and has no menu but
@@ -40,6 +50,19 @@ M.panel_ready = nil :: ((owner: string?) -> boolean)?
 M.in_app = nil :: (() -> boolean)?
 M.can_copy = true
 M.system = true
+
+-- What takes a localhost link in the app's place (see the top): `open` takes
+-- the link and its keys (it may wait on the host: the link opens a moment
+-- later, by `Links.deliver`); `where` says what the link's port is for its
+-- owner (`done(nil)` when it can't say): { preview: its service's name when
+-- the owner has one on that port, elsewhere: the device it runs on when it
+-- has none and isn't this one }, for the menu.
+export type Where = { preview: string?, elsewhere: string? }
+export type Gate = {
+	open: (url: string, owner: string?, mods: Mods?) -> (),
+	where: (url: string, owner: string?, done: (found: Where?) -> ()) -> (),
+}
+M.gate = nil :: Gate?
 
 function M.taken(): boolean
 	return M.opener ~= nil
@@ -182,6 +205,126 @@ function M.web(url: string): boolean
 	return sound(url)
 end
 
+-- The 16-bit groups of an IPv6 address (`h`, no brackets, already one:
+-- `ipv6`), `::` and an IPv4 tail expanded.
+local function v6_values(h: string): { number }?
+	local function part(text: string, tail: boolean): { number }?
+		local out: { number } = {}
+		if text == "" then
+			return out
+		end
+		local items = string.split(text, ":")
+		for i, g in items do
+			if tail and i == #items and string.find(g, "^%d+%.%d+%.%d+%.%d+$") then
+				local a, b, c, d = string.match(g, "^(%d+)%.(%d+)%.(%d+)%.(%d+)$")
+				table.insert(out, (tonumber(a) :: number) * 256 + (tonumber(b) :: number))
+				table.insert(out, (tonumber(c) :: number) * 256 + (tonumber(d) :: number))
+			elseif string.find(g, "^%x%x?%x?%x?$") then
+				table.insert(out, tonumber(g, 16) :: number)
+			else
+				return nil
+			end
+		end
+		return out
+	end
+	local left, right = string.match(h, "^(.-)::(.*)$")
+	if left and right then
+		local a, b = part(left, false), part(right, true)
+		if not a or not b or #a + #b > 7 then
+			return nil
+		end
+		local out = table.clone(a)
+		for _ = 1, 8 - #a - #b do
+			table.insert(out, 0)
+		end
+		for _, v in b do
+			table.insert(out, v)
+		end
+		return out
+	end
+	local all = part(h, true)
+	return if all and #all == 8 then all else nil
+end
+
+-- Whether an IPv6 host is the machine's own: `::1`, `::`, or either's
+-- IPv4-mapped form (`::ffff:127.0.0.1`).
+local function v6_loopback(h: string): boolean
+	local g = v6_values(h)
+	if not g then
+		return false
+	end
+	for i = 1, 5 do
+		if g[i] ~= 0 then
+			return false
+		end
+	end
+	if g[6] == 0 then
+		return g[7] == 0 and (g[8] == 0 or g[8] == 1)
+	end
+	return g[6] == 0xffff and ((g[7] >= 0x7f00 and g[7] <= 0x7fff) or (g[7] == 0 and g[8] == 0))
+end
+
+-- The port of a link to localhost: its own, else its scheme's (80, 443);
+-- nil for any other host. `localhost`, `*.localhost`, `127.x.y.z` (dotted
+-- digits only: not `127.evil.com`), `0`, `0.0.0.0`, and IPv6 `::1`/`::` in
+-- brackets, as the host's `loopback_port` takes them (zeron_proto::links::web).
+function M.loopback(url: string): number?
+	local scheme, authority = string.match(url, "^(%a[%w+.%-]*)://([^/?#]*)")
+	if not scheme then
+		return nil
+	end
+	authority = (string.match(authority :: string, "([^@]*)$")) :: string
+	local host, port = authority, nil :: string?
+	if string.sub(authority, 1, 1) == "[" then
+		local inner, rest = string.match(authority, "^%[([^%]]*)%](.*)$")
+		if not inner then
+			return nil
+		end
+		host = inner
+		port = string.match(rest :: string, "^:(.*)$")
+	else
+		local h, p = string.match(authority, "^(.*):([^:]*)$")
+		if h then
+			host, port = h, p
+		end
+	end
+	local h = string.lower((string.gsub(host, "%.+$", "")))
+	local own
+	if string.find(h, ":", 1, true) then
+		own = v6_loopback(h)
+	else
+		own = h == "localhost"
+			or string.sub(h, -10) == ".localhost"
+			or h == "0"
+			or h == "0.0.0.0"
+			or (string.sub(h, 1, 4) == "127." and string.find(string.sub(h, 5), "^[%d.]*$") ~= nil)
+	end
+	if not own then
+		return nil
+	end
+	if port then
+		if not string.find(port, "^%d+$") then
+			return nil
+		end
+		local n = tonumber(port) :: number
+		return if n <= 65535 then n else nil
+	end
+	local lower = string.lower(scheme)
+	return if lower == "http" then 80 elseif lower == "https" then 443 else nil
+end
+
+-- A web link's destination as a reader checks it: its host and port
+-- (`evil.example`, `localhost:3000`), as it is written; a mail link's
+-- address. nil for anything else.
+function M.destination(url: string): string?
+	local authority = string.match(url, "^%a[%w+.%-]*://([^/?#]*)")
+	if authority then
+		return authority
+	end
+	local address = string.match(url, "^[Mm][Aa][Ii][Ll][Tt][Oo]:([^?]*)")
+	return if address and address ~= "" then address else nil
+end
+
 -- Whether `target` is not a link: it has a scheme Zeron doesn't open
 -- (`slack://x`, `tel:1`, `javascript:…`; plan §7b), or is a web or mail
 -- address that isn't sound. A path (`src/a.rs:12`, `Cargo.toml:12`,
@@ -247,6 +390,19 @@ end
 -- host's `open_url`, which asks it sound), ⌥ in the app's browser tab, where
 -- it has one.
 function M.take(url: string, owner: string?, mods: Mods?): boolean
+	-- (Localhost is the gate's, by every road: it decides, and delivers.)
+	local gate = M.gate
+	if gate and is_http(url) and M.loopback(url) then
+		gate.open(url, owner, mods)
+		return true
+	end
+	return M.deliver(url, owner, mods)
+end
+
+-- What `take` does for a link that is not the gate's (or that the gate has
+-- decided on): the roads above. Whoever calls it has made sure the link is
+-- not one to localhost that the gate has not seen.
+function M.deliver(url: string, owner: string?, mods: Mods?): boolean
 	if mods and M.system then
 		if mods.cmd then
 			M.outside(url)
@@ -311,16 +467,50 @@ local function copy_item(into: { Entry }, key: string, text: string)
 	end
 end
 
--- Copy link. A mail link's: Open, Copy address. `owner`: the chat whose
--- panel the link belongs to.
-function M.web_items(url: string, owner: string?): { Entry }
-	local out: { Entry } = { item("ds.links.open", "arrow-up-right", function()
+-- What a web link's menu says first, a heading: where the link really goes
+-- (its host and port, as `Links.destination`; `localhost:3000 → preview web`
+-- for a localhost one the owner serves; the device it is on when that isn't
+-- this one), when the words it is written with are not the address (a
+-- `[docs](https://evil.example)`), or when localhost is what it goes to.
+local function heading(url: string, label: string?, found: Where?): string?
+	local dest = M.destination(url)
+	if not dest then
+		return nil
+	end
+	if found and found.preview then
+		return locale.s("ds.links.preview_of", { host = dest, name = found.preview })
+	elseif found and found.elsewhere then
+		return locale.s("ds.links.elsewhere", { host = dest, device = found.elsewhere })
+	end
+	local written = if label then string.match(label, "^%s*(.-)%s*$") else nil
+	if written == nil or written == "" or written == url or written == dest then
+		return nil
+	end
+	return dest
+end
+
+-- A web link's entries (`found`: what the gate says of a localhost one).
+local function web_entries(url: string, owner: string?, label: string?, found: Where?): { Entry }
+	local out: { Entry } = {}
+	local says = heading(url, label, found)
+	if says then
+		table.insert(out, { heading = says })
+	end
+	-- (A localhost link's every way in is the gate's: the keys it would be
+	-- opened with say which.)
+	local own = M.gate ~= nil and is_http(url) and M.loopback(url) ~= nil
+	table.insert(out, item("ds.links.open", "arrow-up-right", function()
 		M.open(url, owner)
-	end) }
+	end))
 	if string.match(url, "^mailto:") then
 		local address = string.match(url, "^mailto:([^?]*)") or url
 		copy_item(out, "ds.links.copy_address", address)
 		return out
+	end
+	if found and found.preview and M.system then
+		table.insert(out, item("ds.links.open_preview", "global", function()
+			M.open(url, owner, { alt = true })
+		end))
 	end
 	local panel = M.panel
 	if app_first() then
@@ -329,11 +519,17 @@ function M.web_items(url: string, owner: string?): { Entry }
 			return out
 		end
 		table.insert(out, item("ds.links.open_outside", "global", function()
-			M.outside(url)
+			if own then
+				M.open(url, owner, { cmd = true })
+			else
+				M.outside(url)
+			end
 		end))
 	elseif panel and (M.panel_ready == nil or M.panel_ready(owner)) then
 		table.insert(out, item("ds.links.open_in_panel", "split-columns", function()
-			if panel(url, owner) then
+			if own then
+				M.open(url, owner, { alt = true })
+			elseif panel(url, owner) then
 				M.last:set(`app:{url}`)
 			else
 				M.outside(url)
@@ -342,6 +538,25 @@ function M.web_items(url: string, owner: string?): { Entry }
 	end
 	copy_item(out, "ds.links.copy_link", url)
 	return out
+end
+
+-- A web link's menu: Open (where the setting says), the other place, Copy
+-- link; a mail link's: Open, Copy address. `owner`: the chat whose panel the
+-- link belongs to. `label`: the words it is written with. A link to localhost
+-- waits for the gate to say what its port is for the owner (a `Later`), and
+-- adds "Open preview" when the owner serves it.
+function M.web_items(url: string, owner: string?, label: string?): Menu
+	local gate = M.gate
+	if gate and is_http(url) and M.loopback(url) then
+		return {
+			wait = function(done: (entries: { Entry }?) -> ())
+				gate.where(url, owner, function(found: Where?)
+					done(web_entries(url, owner, label, found))
+				end)
+			end,
+		}
+	end
+	return web_entries(url, owner, label, nil)
 end
 
 function M.outside_items(url: string, open: (() -> ())?): { Entry }
@@ -444,11 +659,11 @@ end
 function M.menu_for(target: string, entries: (() -> Menu?)?): (e: PointerEvent) -> { Node }?
 	return function(e: PointerEvent): { Node }?
 		local list = if entries then entries() else nil
-		if M.later(list) then
-			return after_looking(e, list :: Later)
-		end
 		if list == nil and M.web(target) then
 			list = M.web_items(target)
+		end
+		if M.later(list) then
+			return after_looking(e, list :: Later)
 		end
 		return MenuAt.show(e, list :: { Entry }?)
 	end
