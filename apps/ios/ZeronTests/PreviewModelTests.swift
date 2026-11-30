@@ -1,3 +1,4 @@
+import WebKit
 import XCTest
 @testable import Zeron
 
@@ -56,13 +57,58 @@ final class PreviewModelTests: XCTestCase {
     }
 
     func testTheAddressBarShowsTheLinkNotTheProxy() {
+        let ports = ["mac.proj.localhost": UInt16(3000), "api.proj.localhost": 4000]
         let home = URL(string: "http://mac.proj.localhost:49152/a/b?x=1#top")
-        XCTAssertEqual(PreviewModel.display(home, primaryHostname: "mac.proj.localhost", primaryPort: 3000, proxyPort: 49152), "localhost:3000/a/b?x=1#top")
-        XCTAssertEqual(PreviewModel.display(URL(string: "http://mac.proj.localhost:49152/"), primaryHostname: "mac.proj.localhost", primaryPort: 3000, proxyPort: 49152), "localhost:3000")
-        // Another preview host shows by name, without the proxy's port.
-        XCTAssertEqual(PreviewModel.display(URL(string: "http://api.proj.localhost:49152/v1"), primaryHostname: "mac.proj.localhost", primaryPort: 3000, proxyPort: 49152), "api.proj.localhost/v1")
+        XCTAssertEqual(PreviewModel.display(home, ports: ports, proxyPort: 49152), "localhost:3000/a/b?x=1#top")
+        XCTAssertEqual(PreviewModel.display(URL(string: "http://mac.proj.localhost:49152/"), ports: ports, proxyPort: 49152), "localhost:3000")
+        // A second service has its own port.
+        XCTAssertEqual(PreviewModel.display(URL(string: "http://api.proj.localhost:49152/v1"), ports: ports, proxyPort: 49152), "localhost:4000/v1")
+        // A host whose link port is unknown shows by name, without the proxy's port.
+        XCTAssertEqual(PreviewModel.display(URL(string: "http://web.proj.localhost:49152/v1"), ports: ports, proxyPort: 49152), "web.proj.localhost/v1")
         // Before any page: the link as written.
-        XCTAssertEqual(PreviewModel.display(URL(string: "http://localhost:3000/x"), primaryHostname: nil, primaryPort: 3000), "localhost:3000/x")
+        XCTAssertEqual(PreviewModel.display(URL(string: "http://localhost:3000/x"), ports: [:]), "localhost:3000/x")
+    }
+
+    /// Copy Link never writes a link without the port it came from.
+    func testCopiedLinksCarryTheServicePort() {
+        let ports = ["mac.proj.localhost": UInt16(3000), "api.proj.localhost": 4000]
+        XCTAssertEqual(PreviewModel.shareable(URL(string: "http://mac.proj.localhost:49152/a?x=1"), ports: ports), "http://localhost:3000/a?x=1")
+        XCTAssertEqual(PreviewModel.shareable(URL(string: "http://api.proj.localhost.:49152/"), ports: ports), "http://localhost:4000")
+        // Port unknown: the URL as loaded, not a portless link.
+        XCTAssertEqual(PreviewModel.shareable(URL(string: "http://web.proj.localhost:49152/v1"), ports: ports), "http://web.proj.localhost:49152/v1")
+    }
+
+    /// A load that failed to connect, then the core's first ask answers at
+    /// once with the same port: the failure is further along, and the counter
+    /// says whose. A retried ask that now succeeds is a recovery: load again.
+    func testSamePortAfterALoadErrorFailsOnlyForTheFirstAsk() {
+        let load = PreviewStep.load(target)
+        XCTAssertEqual(PreviewModel.afterLoadError(load, attempt: 0, proxyPortUnchanged: true, failuresBefore: 1, failuresNow: 2), .fail(.directBlocked))
+        XCTAssertEqual(PreviewModel.afterLoadError(load, attempt: 0, proxyPortUnchanged: true, failuresBefore: 1, failuresNow: 1), .fail(.serverUnreachable))
+        // The device was "offline" for a few seconds, then came back on the same port.
+        for attempt in 1...4 {
+            XCTAssertEqual(PreviewModel.afterLoadError(load, attempt: attempt, proxyPortUnchanged: true, failuresBefore: 1, failuresNow: 2), load)
+        }
+        // The proxy moved: load on the new port.
+        XCTAssertEqual(PreviewModel.afterLoadError(load, attempt: 0, proxyPortUnchanged: false, failuresBefore: 1, failuresNow: 2), load)
+        // Errors and retries pass through.
+        XCTAssertEqual(PreviewModel.afterLoadError(.retry(after: 1), attempt: 0, proxyPortUnchanged: true, failuresBefore: 0, failuresNow: 0), .retry(after: 1))
+        XCTAssertEqual(PreviewModel.afterLoadError(.fail(.noService), attempt: 0, proxyPortUnchanged: true, failuresBefore: 0, failuresNow: 0), .fail(.noService))
+    }
+
+    /// The rule list that keeps IP-literal loopback addresses out of the page
+    /// is valid for WebKit (it would silently not apply otherwise).
+    func testTheLoopbackBlockListCompiles() {
+        let done = expectation(description: "compiled")
+        WKContentRuleListStore.default().compileContentRuleList(forIdentifier: "zeron-preview-loopback-test", encodedContentRuleList: PreviewModel.loopbackBlockRules) { list, error in
+            XCTAssertNotNil(list, "\(String(describing: error))")
+            done.fulfill()
+        }
+        wait(for: [done], timeout: 10)
+    }
+
+    func testLoopbackNamesGoToTheProxy() {
+        for name in ["localhost", "127.0.0.1", "[::1]", "0.0.0.0"] { XCTAssertTrue(PreviewModel.loopbackNames.contains(name), name) }
     }
 
     func testEveryCauseHasItsOwnWords() {

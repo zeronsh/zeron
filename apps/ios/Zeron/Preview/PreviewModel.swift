@@ -88,22 +88,73 @@ enum PreviewModel {
         return "http://" + trimmed
     }
 
-    /// What the address bar shows for a loaded URL: the preview host stands
-    /// for the link's `localhost:<port>` (the proxy port in the real URL
-    /// changes and means nothing to the reader), other hosts show as written
-    /// (with their port, unless it is the proxy's).
-    static func display(_ url: URL?, primaryHostname: String?, primaryPort: UInt16?, proxyPort: UInt16? = nil) -> String {
+    /// Loopback names that are also sent to the proxy (it refuses every one
+    /// that is not a catalog preview host), so a page's own subresources aimed
+    /// at `127.0.0.1` / `[::1]` / `localhost` never reach this phone's loopback.
+    static let loopbackNames = ["localhost", "127.0.0.1", "[::1]", "::1", "0.0.0.0", "[::]"]
+
+    /// `matchDomains` is by domain name: an address typed as an IP literal
+    /// (`http://127.0.0.1:3000/x` in a page's `<img>`) is not matched and
+    /// would connect to this phone's own loopback. A content rule list in the
+    /// webview blocks every load of one, whatever the frame.
+    static let loopbackBlockRules: String = {
+        let patterns = [
+            #"^https?://127\.[0-9]+\.[0-9]+\.[0-9]+[:/]"#,
+            #"^https?://0\.0\.0\.0[:/]"#,
+            #"^https?://\[::1\][:/]"#,
+            #"^https?://\[::\][:/]"#,
+            #"^https?://\[::ffff:"#,
+        ]
+        let rules = patterns.map { ["trigger": ["url-filter": $0], "action": ["type": "block"]] }
+        let data = try! JSONSerialization.data(withJSONObject: rules)
+        return String(decoding: data, as: UTF8.self)
+    }()
+
+    /// What the address bar shows: a preview host stands for the
+    /// `localhost:<port>` the link named (`ports`, by lowercase hostname; the
+    /// proxy port in the real URL changes and means nothing to the reader).
+    /// A host whose link port is unknown shows by name, without the proxy's
+    /// port; other hosts show as written.
+    static func display(_ url: URL?, ports: [String: UInt16], proxyPort: UInt16? = nil) -> String {
         guard let url, let host = url.host else { return url?.absoluteString ?? "" }
-        var path = url.path
-        if let query = url.query { path += "?" + query }
-        if let fragment = url.fragment { path += "#" + fragment }
-        if path == "/" { path = "" }
-        if let primaryHostname, host.caseInsensitiveCompare(primaryHostname) == .orderedSame, let primaryPort {
-            return "localhost:\(primaryPort)\(path)"
-        }
+        let path = pathAndMore(url)
+        if let port = ports[trimmed(host)] { return "localhost:\(port)\(path)" }
         var authority = host
         if let port = url.port, UInt16(exactly: port) != proxyPort { authority += ":\(port)" }
         return authority + path
+    }
+
+    /// The link to copy for the page on screen: `http://localhost:<port>/…`
+    /// when the link's port is known. Otherwise the URL as loaded (it names
+    /// the proxy's port; better than a link without any port, which points
+    /// nowhere).
+    static func shareable(_ url: URL?, ports: [String: UInt16]) -> String? {
+        guard let url, let host = url.host else { return nil }
+        guard let port = ports[trimmed(host)] else { return url.absoluteString }
+        return "http://localhost:\(port)\(pathAndMore(url))"
+    }
+
+    private static func trimmed(_ host: String) -> String {
+        var host = host.lowercased()
+        if host.hasSuffix(".") { host.removeLast() }
+        return host
+    }
+
+    private static func pathAndMore(_ url: URL) -> String {
+        var path = url.path
+        if let query = url.query { path += "?" + query }
+        if let fragment = url.fragment { path += "#" + fragment }
+        return path == "/" ? "" : path
+    }
+
+    /// An ask that followed a load which failed to connect: the same proxy
+    /// port means the problem is further along (the counter says where), but
+    /// only when the first ask after the failure answers at once. Once an ask
+    /// has been retried (`attempt > 0`) the core's answer had been wrong or
+    /// not final, so the link has just recovered: load again.
+    static func afterLoadError(_ step: PreviewStep, attempt: Int, proxyPortUnchanged: Bool, failuresBefore: UInt64, failuresNow: UInt64) -> PreviewStep {
+        guard case .load = step, attempt == 0, proxyPortUnchanged else { return step }
+        return .fail(loadFailure(networkFailuresBefore: failuresBefore, now: failuresNow))
     }
 
     struct Message: Equatable {

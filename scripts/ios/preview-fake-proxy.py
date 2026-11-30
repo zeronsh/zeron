@@ -40,7 +40,11 @@ def publish(port):
 PAGES = {
     "/": ("Preview home", '<a id="two" href="/two">second page</a> '
           '<a id="other" href="http://localhost:3999/elsewhere">other localhost</a> '
-          '<a id="web" href="https://example.com/">web</a>'),
+          '<a id="web" href="https://example.com/">web</a>'
+          # Subresources aimed at this phone's own loopback: they must reach the
+          # proxy (which refuses them), never the `loopback hit` trap below.
+          '<img src="http://127.0.0.1:3998/a.png"><img src="http://[::1]:3998/b.png">'
+          '<img src="http://localhost:3998/c.png">'),
     "/two": ("Second page", '<a id="home" href="/">home</a>'),
     "/elsewhere": ("Rerouted localhost", "came through the proxy"),
 }
@@ -112,7 +116,25 @@ def listen(port, origin_port):
     return srv
 
 
+def trap(family, host):
+    """Stands in for a service on this phone's own loopback: any connection
+    it sees is a page reaching around the proxy."""
+    srv = socket.socket(family)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    try:
+        srv.bind((host, 3998))
+    except OSError:
+        return
+    srv.listen(8)
+    while True:
+        conn, _ = srv.accept()
+        print(f"loopback hit {host}:3998", flush=True)
+        conn.close()
+
+
 def main():
+    for family, host in ((socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::1")):
+        threading.Thread(target=trap, args=(family, host), daemon=True).start()
     origin = ThreadingHTTPServer(("127.0.0.1", 0), Dev)
     origin_port = origin.server_address[1]
     threading.Thread(target=origin.serve_forever, daemon=True).start()
