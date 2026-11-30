@@ -1236,6 +1236,26 @@ public protocol CoreClientProtocol: AnyObject, Sendable {
     func readFile(chatId: String, path: String, outside: Bool) async throws  -> FileContent
     
     /**
+     * What each of `candidates` (at most 64: a reply's Markdown link
+     * targets, inline code, tool-row paths) is and where it goes, on the
+     * computer hosting `chat_id`; one answer per candidate, in order.
+     *
+     * `agent_cmds` are the commands of the exec tool rows above the reply,
+     * oldest first (`cd apps/zgx && cargo test`): the folders the agent went
+     * into are where a bare `src/chat.rs` is looked for first.
+     *
+     * One call for a whole reply: it costs one metadata ask plus at most
+     * eight searches. A `workspaceFile` or `outsideFile` opens with
+     * [`CoreClient::read_file`]; an `ambiguous` is the person's to choose
+     * from `candidates`; a `missing` with `pending` is asked again later.
+     *
+     * Fails as a whole when the computer is offline or too old to answer
+     * (`Unsupported`), or with more than 64 candidates: treat the links as
+     * plain text.
+     */
+    func resolveLinks(chatId: String, candidates: [LinkCandidate], agentCmds: [String]) async throws  -> [ResolvedLink]
+    
+    /**
      */
     func deviceActivateAccount(deviceId: String, harness: String, accountId: String) async throws  -> [DeviceAccountInfo]
     
@@ -2494,6 +2514,40 @@ open func readFile(chatId: String, path: String, outside: Bool)async throws  -> 
             completeFunc: ffi_zeron_mobile_rust_future_complete_rust_buffer,
             freeFunc: ffi_zeron_mobile_rust_future_free_rust_buffer,
             liftFunc: FfiConverterTypeFileContent_lift,
+            errorHandler: FfiConverterTypeFileError_lift
+        )
+}
+    
+    /**
+     * What each of `candidates` (at most 64: a reply's Markdown link
+     * targets, inline code, tool-row paths) is and where it goes, on the
+     * computer hosting `chat_id`; one answer per candidate, in order.
+     *
+     * `agent_cmds` are the commands of the exec tool rows above the reply,
+     * oldest first (`cd apps/zgx && cargo test`): the folders the agent went
+     * into are where a bare `src/chat.rs` is looked for first.
+     *
+     * One call for a whole reply: it costs one metadata ask plus at most
+     * eight searches. A `workspaceFile` or `outsideFile` opens with
+     * [`CoreClient::read_file`]; an `ambiguous` is the person's to choose
+     * from `candidates`; a `missing` with `pending` is asked again later.
+     *
+     * Fails as a whole when the computer is offline or too old to answer
+     * (`Unsupported`), or with more than 64 candidates: treat the links as
+     * plain text.
+     */
+open func resolveLinks(chatId: String, candidates: [LinkCandidate], agentCmds: [String])async throws  -> [ResolvedLink]  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_zeron_mobile_fn_method_coreclient_resolve_links(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(chatId),FfiConverterSequenceTypeLinkCandidate.lower(candidates),FfiConverterSequenceString.lower(agentCmds)
+                )
+            },
+            pollFunc: ffi_zeron_mobile_rust_future_poll_rust_buffer,
+            completeFunc: ffi_zeron_mobile_rust_future_complete_rust_buffer,
+            freeFunc: ffi_zeron_mobile_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterSequenceTypeResolvedLink.lift,
             errorHandler: FfiConverterTypeFileError_lift
         )
 }
@@ -9126,6 +9180,142 @@ public func FfiConverterTypeKeyModifiers_lower(_ value: KeyModifiers) -> RustBuf
 }
 
 
+ * One thing in a reply that may be a link.
+public struct LinkCandidate: Equatable, Hashable {
+    /**
+     * Echoed back in the answer: the app's own key (a span, a row).
+     */
+    public var id: String
+    /**
+     * The target or the code, as written (`src/a.rs:12`, `[…](…)`'s href).
+     */
+    public var text: String
+    public var source: LinkSource
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * Echoed back in the answer: the app's own key (a span, a row).
+         */id: String, 
+        /**
+         * The target or the code, as written (`src/a.rs:12`, `[…](…)`'s href).
+         */text: String, source: LinkSource) {
+        self.id = id
+        self.text = text
+        self.source = source
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension LinkCandidate: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeLinkCandidate: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> LinkCandidate {
+        return
+            try LinkCandidate(
+                id: FfiConverterString.read(from: &buf), 
+                text: FfiConverterString.read(from: &buf), 
+                source: FfiConverterTypeLinkSource.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: LinkCandidate, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.id, into: &buf)
+        FfiConverterString.write(value.text, into: &buf)
+        FfiConverterTypeLinkSource.write(value.source, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeLinkCandidate_lift(_ buf: RustBuffer) throws -> LinkCandidate {
+    return try FfiConverterTypeLinkCandidate.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeLinkCandidate_lower(_ value: LinkCandidate) -> RustBuffer {
+    return FfiConverterTypeLinkCandidate.lower(value)
+}
+
+
+/**
+ * A chat a link names.
+ */
+public struct LinkChat: Equatable, Hashable {
+    public var id: String
+    /**
+     * The workspace the link says the chat belongs to, if it says.
+     */
+    public var workspace: String?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(id: String, 
+        /**
+         * The workspace the link says the chat belongs to, if it says.
+         */workspace: String?) {
+        self.id = id
+        self.workspace = workspace
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension LinkChat: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeLinkChat: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> LinkChat {
+        return
+            try LinkChat(
+                id: FfiConverterString.read(from: &buf), 
+                workspace: FfiConverterOptionString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: LinkChat, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.id, into: &buf)
+        FfiConverterOptionString.write(value.workspace, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeLinkChat_lift(_ buf: RustBuffer) throws -> LinkChat {
+    return try FfiConverterTypeLinkChat.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeLinkChat_lower(_ value: LinkChat) -> RustBuffer {
+    return FfiConverterTypeLinkChat.lower(value)
+}
+
+
+/**
+ */
 public struct LinkHit: Equatable, Hashable {
     public var x: Float
     public var y: Float
@@ -9203,6 +9393,196 @@ public func FfiConverterTypeLinkHit_lift(_ buf: RustBuffer) throws -> LinkHit {
 #endif
 public func FfiConverterTypeLinkHit_lower(_ value: LinkHit) -> RustBuffer {
     return FfiConverterTypeLinkHit.lower(value)
+}
+
+
+/**
+ * One of an `ambiguous` answer's places.
+ */
+public struct LinkPlace: Equatable, Hashable {
+    /**
+     * Relative to the chat's folder, or whole when `outside`.
+     */
+    public var path: String
+    public var outside: Bool
+    /**
+     * A folder.
+     */
+    public var dir: Bool
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * Relative to the chat's folder, or whole when `outside`.
+         */path: String, outside: Bool, 
+        /**
+         * A folder.
+         */dir: Bool) {
+        self.path = path
+        self.outside = outside
+        self.dir = dir
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension LinkPlace: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeLinkPlace: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> LinkPlace {
+        return
+            try LinkPlace(
+                path: FfiConverterString.read(from: &buf), 
+                outside: FfiConverterBool.read(from: &buf), 
+                dir: FfiConverterBool.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: LinkPlace, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.path, into: &buf)
+        FfiConverterBool.write(value.outside, into: &buf)
+        FfiConverterBool.write(value.dir, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeLinkPlace_lift(_ buf: RustBuffer) throws -> LinkPlace {
+    return try FfiConverterTypeLinkPlace.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeLinkPlace_lower(_ value: LinkPlace) -> RustBuffer {
+    return FfiConverterTypeLinkPlace.lower(value)
+}
+
+
+/**
+ * One candidate's answer (§16.1 `Resolution`). Which fields are set depends
+ * on `kind`; the position (`line`, `column`, `endLine`) is the link's own,
+ * on a file.
+ */
+public struct LinkResolution: Equatable, Hashable {
+    public var kind: LinkResolutionKind
+    public var path: String?
+    public var line: UInt32?
+    public var column: UInt32?
+    public var endLine: UInt32?
+    /**
+     * How a `workspaceFile`/`workspaceDir`/`outsideFile` was found.
+     */
+    public var how: LinkFound?
+    public var chat: LinkChat?
+    public var url: String?
+    public var loopbackPort: UInt16?
+    /**
+     * `ambiguous`: each place it might be, in step order. Empty otherwise.
+     */
+    public var candidates: [LinkPlace]
+    /**
+     * The chat's computer was still building its index of the folder when a
+     * name had to be searched for: not all of it was searched, so a
+     * `missing` is no verdict. Ask again.
+     */
+    public var pending: Bool
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(kind: LinkResolutionKind, path: String?, line: UInt32?, column: UInt32?, endLine: UInt32?, 
+        /**
+         * How a `workspaceFile`/`workspaceDir`/`outsideFile` was found.
+         */how: LinkFound?, chat: LinkChat?, url: String?, loopbackPort: UInt16?, 
+        /**
+         * `ambiguous`: each place it might be, in step order. Empty otherwise.
+         */candidates: [LinkPlace], 
+        /**
+         * The chat's computer was still building its index of the folder when a
+         * name had to be searched for: not all of it was searched, so a
+         * `missing` is no verdict. Ask again.
+         */pending: Bool) {
+        self.kind = kind
+        self.path = path
+        self.line = line
+        self.column = column
+        self.endLine = endLine
+        self.how = how
+        self.chat = chat
+        self.url = url
+        self.loopbackPort = loopbackPort
+        self.candidates = candidates
+        self.pending = pending
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension LinkResolution: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeLinkResolution: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> LinkResolution {
+        return
+            try LinkResolution(
+                kind: FfiConverterTypeLinkResolutionKind.read(from: &buf), 
+                path: FfiConverterOptionString.read(from: &buf), 
+                line: FfiConverterOptionUInt32.read(from: &buf), 
+                column: FfiConverterOptionUInt32.read(from: &buf), 
+                endLine: FfiConverterOptionUInt32.read(from: &buf), 
+                how: FfiConverterOptionTypeLinkFound.read(from: &buf), 
+                chat: FfiConverterOptionTypeLinkChat.read(from: &buf), 
+                url: FfiConverterOptionString.read(from: &buf), 
+                loopbackPort: FfiConverterOptionUInt16.read(from: &buf), 
+                candidates: FfiConverterSequenceTypeLinkPlace.read(from: &buf), 
+                pending: FfiConverterBool.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: LinkResolution, into buf: inout [UInt8]) {
+        FfiConverterTypeLinkResolutionKind.write(value.kind, into: &buf)
+        FfiConverterOptionString.write(value.path, into: &buf)
+        FfiConverterOptionUInt32.write(value.line, into: &buf)
+        FfiConverterOptionUInt32.write(value.column, into: &buf)
+        FfiConverterOptionUInt32.write(value.endLine, into: &buf)
+        FfiConverterOptionTypeLinkFound.write(value.how, into: &buf)
+        FfiConverterOptionTypeLinkChat.write(value.chat, into: &buf)
+        FfiConverterOptionString.write(value.url, into: &buf)
+        FfiConverterOptionUInt16.write(value.loopbackPort, into: &buf)
+        FfiConverterSequenceTypeLinkPlace.write(value.candidates, into: &buf)
+        FfiConverterBool.write(value.pending, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeLinkResolution_lift(_ buf: RustBuffer) throws -> LinkResolution {
+    return try FfiConverterTypeLinkResolution.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeLinkResolution_lower(_ value: LinkResolution) -> RustBuffer {
+    return FfiConverterTypeLinkResolution.lower(value)
 }
 
 
@@ -10607,6 +10987,63 @@ public func FfiConverterTypeRepoRef_lower(_ value: RepoRef) -> RustBuffer {
 }
 
 
+ * A candidate and its answer.
+public struct ResolvedLink: Equatable, Hashable {
+    public var id: String
+    public var resolution: LinkResolution
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(id: String, resolution: LinkResolution) {
+        self.id = id
+        self.resolution = resolution
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension ResolvedLink: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeResolvedLink: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> ResolvedLink {
+        return
+            try ResolvedLink(
+                id: FfiConverterString.read(from: &buf), 
+                resolution: FfiConverterTypeLinkResolution.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: ResolvedLink, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.id, into: &buf)
+        FfiConverterTypeLinkResolution.write(value.resolution, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeResolvedLink_lift(_ buf: RustBuffer) throws -> ResolvedLink {
+    return try FfiConverterTypeResolvedLink.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeResolvedLink_lower(_ value: ResolvedLink) -> RustBuffer {
+    return FfiConverterTypeResolvedLink.lower(value)
+}
+
+
+/**
+ */
 public struct Rgba: Equatable, Hashable {
     public var r: Float
     public var g: Float
@@ -15003,6 +15440,101 @@ public func FfiConverterTypeFileError_lower(_ value: FileError) -> RustBuffer {
 
 
 /**
+ * How a place was found (`LinkResolution.how`).
+ */
+
+public enum LinkFound: Equatable, Hashable {
+    
+    /**
+     * As written, from the chat's folder.
+     */
+    case literal
+    /**
+     * Written with a head that repeats the chat's folder's tail.
+     */
+    case stripped
+    /**
+     * In a folder the agent `cd`'d into.
+     */
+    case agentDir
+    /**
+     * By name, searching the chat's folder.
+     */
+    case search
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension LinkFound: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeLinkFound: FfiConverterRustBuffer {
+    typealias SwiftType = LinkFound
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> LinkFound {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .literal
+        
+        case 2: return .stripped
+        
+        case 3: return .agentDir
+        
+        case 4: return .search
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: LinkFound, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .literal:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .stripped:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .agentDir:
+            writeInt(&buf, Int32(3))
+        
+        
+        case .search:
+            writeInt(&buf, Int32(4))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeLinkFound_lift(_ buf: RustBuffer) throws -> LinkFound {
+    return try FfiConverterTypeLinkFound.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeLinkFound_lower(_ value: LinkFound) -> RustBuffer {
+    return FfiConverterTypeLinkFound.lower(value)
+}
+
+
+
+/**
  * What a link target is (plan §16.6): apps dispatch on this, never on the
  * URL string, and never hand a target to the OS.
 
@@ -15143,6 +15675,229 @@ public func FfiConverterTypeLinkKind_lift(_ buf: RustBuffer) throws -> LinkKind 
 #endif
 public func FfiConverterTypeLinkKind_lower(_ value: LinkKind) -> RustBuffer {
     return FfiConverterTypeLinkKind.lower(value)
+}
+
+
+
+/**
+ * What a candidate turned out to be.
+ */
+
+public enum LinkResolutionKind: Equatable, Hashable {
+    
+    /**
+     * A file in the chat's folder: `path` is relative to it.
+     */
+    case workspaceFile
+    /**
+     * A folder in the chat's folder: `path` is relative to it.
+     */
+    case workspaceDir
+    /**
+     * A file outside the chat's folder: `path` is whole.
+     */
+    case outsideFile
+    /**
+     * Another chat: `chat`.
+     */
+    case chat
+    /**
+     * A web page or an in-app route: `url` (and `loopbackPort` for
+     * localhost).
+     */
+    case web
+    /**
+     * More than one place has it: `candidates`, for the person to choose.
+     */
+    case ambiguous
+    /**
+     * Nowhere. With `pending` the chat's computer was still indexing the
+     * folder, so look again later.
+     */
+    case missing
+    /**
+     * Not a link at all (draw it as it is).
+     */
+    case notLink
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension LinkResolutionKind: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeLinkResolutionKind: FfiConverterRustBuffer {
+    typealias SwiftType = LinkResolutionKind
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> LinkResolutionKind {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .workspaceFile
+        
+        case 2: return .workspaceDir
+        
+        case 3: return .outsideFile
+        
+        case 4: return .chat
+        
+        case 5: return .web
+        
+        case 6: return .ambiguous
+        
+        case 7: return .missing
+        
+        case 8: return .notLink
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: LinkResolutionKind, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .workspaceFile:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .workspaceDir:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .outsideFile:
+            writeInt(&buf, Int32(3))
+        
+        
+        case .chat:
+            writeInt(&buf, Int32(4))
+        
+        
+        case .web:
+            writeInt(&buf, Int32(5))
+        
+        
+        case .ambiguous:
+            writeInt(&buf, Int32(6))
+        
+        
+        case .missing:
+            writeInt(&buf, Int32(7))
+        
+        
+        case .notLink:
+            writeInt(&buf, Int32(8))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeLinkResolutionKind_lift(_ buf: RustBuffer) throws -> LinkResolutionKind {
+    return try FfiConverterTypeLinkResolutionKind.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeLinkResolutionKind_lower(_ value: LinkResolutionKind) -> RustBuffer {
+    return FfiConverterTypeLinkResolutionKind.lower(value)
+}
+
+
+
+/**
+ * Where a candidate came from (§16.1): what the resolver may do with it.
+ */
+
+public enum LinkSource: Equatable, Hashable {
+    
+    /**
+     * The target of a Markdown link: always a link, resolved in full.
+     */
+    case href
+    /**
+     * Inline code: a link only if it is a path that is found (anything
+     * else is `notLink`).
+     */
+    case code
+    /**
+     * The path of a tool row (`Read`, `Edited`): exact, never searched for.
+     */
+    case tool
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension LinkSource: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeLinkSource: FfiConverterRustBuffer {
+    typealias SwiftType = LinkSource
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> LinkSource {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .href
+        
+        case 2: return .code
+        
+        case 3: return .tool
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: LinkSource, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .href:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .code:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .tool:
+            writeInt(&buf, Int32(3))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeLinkSource_lift(_ buf: RustBuffer) throws -> LinkSource {
+    return try FfiConverterTypeLinkSource.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeLinkSource_lower(_ value: LinkSource) -> RustBuffer {
+    return FfiConverterTypeLinkSource.lower(value)
 }
 
 
@@ -18209,6 +18964,30 @@ public func FfiConverterTypeWidgetKind_lower(_ value: WidgetKind) -> RustBuffer 
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionUInt16: FfiConverterRustBuffer {
+    typealias SwiftType = UInt16?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterUInt16.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterUInt16.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionUInt32: FfiConverterRustBuffer {
     typealias SwiftType = UInt32?
 
@@ -18617,6 +19396,30 @@ fileprivate struct FfiConverterOptionTypeInputRequest: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionTypeLinkChat: FfiConverterRustBuffer {
+    typealias SwiftType = LinkChat?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeLinkChat.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeLinkChat.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionTypePathMeta: FfiConverterRustBuffer {
     typealias SwiftType = PathMeta?
 
@@ -18921,6 +19724,30 @@ fileprivate struct FfiConverterOptionTypeAuthCallback: FfiConverterRustBuffer {
         switch try readInt(&buf) as Int8 {
         case 0: return nil
         case 1: return try FfiConverterTypeAuthCallback.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionTypeLinkFound: FfiConverterRustBuffer {
+    typealias SwiftType = LinkFound?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeLinkFound.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeLinkFound.read(from: &buf)
         default: throw UniffiInternalError.unexpectedOptionalTag
         }
     }
@@ -19549,6 +20376,31 @@ fileprivate struct FfiConverterSequenceTypeHarnessInfo: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterSequenceTypeLinkCandidate: FfiConverterRustBuffer {
+    typealias SwiftType = [LinkCandidate]
+
+    public static func write(_ value: [LinkCandidate], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeLinkCandidate.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [LinkCandidate] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [LinkCandidate]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeLinkCandidate.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceTypeLinkHit: FfiConverterRustBuffer {
     typealias SwiftType = [LinkHit]
 
@@ -19566,6 +20418,31 @@ fileprivate struct FfiConverterSequenceTypeLinkHit: FfiConverterRustBuffer {
         seq.reserveCapacity(Int(len))
         for _ in 0 ..< len {
             seq.append(try FfiConverterTypeLinkHit.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeLinkPlace: FfiConverterRustBuffer {
+    typealias SwiftType = [LinkPlace]
+
+    public static func write(_ value: [LinkPlace], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeLinkPlace.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [LinkPlace] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [LinkPlace]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeLinkPlace.read(from: &buf))
         }
         return seq
     }
@@ -19791,6 +20668,31 @@ fileprivate struct FfiConverterSequenceTypeRepoRef: FfiConverterRustBuffer {
         seq.reserveCapacity(Int(len))
         for _ in 0 ..< len {
             seq.append(try FfiConverterTypeRepoRef.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeResolvedLink: FfiConverterRustBuffer {
+    typealias SwiftType = [ResolvedLink]
+
+    public static func write(_ value: [ResolvedLink], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeResolvedLink.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [ResolvedLink] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [ResolvedLink]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeResolvedLink.read(from: &buf))
         }
         return seq
     }
@@ -21093,6 +21995,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_zeron_mobile_checksum_method_coreclient_read_file() != 16917) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_zeron_mobile_checksum_method_coreclient_resolve_links() != 63675) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_zeron_mobile_checksum_method_coreclient_device_activate_account() != 12658) {

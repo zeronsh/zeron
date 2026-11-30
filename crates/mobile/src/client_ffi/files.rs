@@ -121,7 +121,7 @@ fn content(read: zc::FileRead, path: &str) -> FileContent {
 
 /// The calls run on the client's runtime like every other; its own failures
 /// (shut down, panicked) join the file errors.
-async fn on_files<T, F>(fut: F) -> Result<T, FileError>
+pub(super) async fn on_files<T, F>(fut: F) -> Result<T, FileError>
 where
     F: Future<Output = Result<T, zc::FileError>> + Send + 'static,
     T: Send + 'static,
