@@ -461,6 +461,12 @@ pub mod capability_errors {
     pub const PULL_REQUESTS_COMMAND_FAILED: &str = "pull_requests.command_failed";
     pub const TOOL_OUTPUT_UNAVAILABLE: &str = "tool_output.unavailable";
     pub const TOOL_OUTPUT_NOT_FINISHED: &str = "tool_output.not_finished";
+    /// `ReadHostFile` failures. Bare codes by contract (§16.2 of
+    /// docs/plans/2026-11-29-transcript-file-links.md).
+    pub const HOST_FILE_NOT_FOUND: &str = "not_found";
+    pub const HOST_FILE_TOO_LARGE: &str = "too_large";
+    pub const HOST_FILE_BLOCKED: &str = "blocked";
+    pub const HOST_FILE_NETWORK_PATH: &str = "network_path";
 }
 
 #[derive(Debug, thiserror::Error)]

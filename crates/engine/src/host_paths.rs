@@ -38,8 +38,10 @@ impl HostPathRejection {
     /// RPC error code (`ReadHostFile`: `blocked` | `network_path`).
     pub fn code(self) -> &'static str {
         match self {
-            Self::Network => "network_path",
-            Self::Internal | Self::NotAbsolute => "blocked",
+            Self::Network => zeron_rpc::capability_errors::HOST_FILE_NETWORK_PATH,
+            Self::Internal | Self::NotAbsolute => {
+                zeron_rpc::capability_errors::HOST_FILE_BLOCKED
+            }
         }
     }
 }
@@ -178,27 +180,58 @@ pub enum HostFileError {
     Io(String),
 }
 
-impl HostFileError {
-    /// RPC capability code: `not_found` | `too_large` | `blocked` |
-    /// `network_path`.
-    pub fn code(&self) -> Option<&'static str> {
-        match self {
-            Self::NotFound => Some("not_found"),
-            Self::TooLarge => Some("too_large"),
-            Self::Rejected(rejection) => Some(rejection.code()),
-            Self::Io(_) => None,
+impl From<HostFileError> for zeron_rpc::RpcError {
+    /// The contract cases (§16.2) become stable capability codes; anything
+    /// else is an ordinary failure.
+    fn from(error: HostFileError) -> Self {
+        use zeron_rpc::RpcError;
+        match error {
+            HostFileError::NotFound => {
+                RpcError::Capability(zeron_rpc::capability_errors::HOST_FILE_NOT_FOUND.into())
+            }
+            HostFileError::TooLarge => {
+                RpcError::Capability(zeron_rpc::capability_errors::HOST_FILE_TOO_LARGE.into())
+            }
+            HostFileError::Rejected(rejection) => {
+                RpcError::Capability(rejection.code().into())
+            }
+            HostFileError::Io(message) => RpcError::Failed(message),
         }
     }
 }
 
+const CHANGED_MESSAGE: &str = "file changed while it was being read; retry";
+
 /// `ReadHostFile` (§16.2): read one absolute host path through the policy,
 /// independent of any workspace. Same result shape as `ReadWorkspaceFile`,
 /// always read-only — `OutsideWorkspace` when no more specific reason
-/// applies. TOCTOU-safe per the module note: `bounded_file` proves the
-/// regular-file kind on the open handle (a FIFO or `/dev/zero` swapped in
-/// after the metadata check neither blocks nor streams), and the read is
-/// bounded, so an over-limit file is `too_large`, never a truncated read.
+/// applies.
+///
+/// TOCTOU posture (module note): bytes ship only when the *open handle* is
+/// the same file — dev/ino, length, mtime — as the `lstat` before and
+/// after the read, and the written path still resolves to the same
+/// canonical path afterwards. A last component raced into a symlink into
+/// `<data_dir>/cloud/…` and back opens a different inode and is refused; a
+/// FIFO or `/dev/zero` swapped in neither blocks nor streams because
+/// `bounded_file` proves the regular-file kind on the handle and the read
+/// is bounded (an over-limit file is `too_large`, never a truncated read).
+/// A concurrent modification gets one retry, like `read_file_blocking`.
 pub fn read_file(
+    policy: &HostPathPolicy,
+    written: &str,
+) -> Result<zeron_proto::WorkspaceFileText, HostFileError> {
+    for attempt in 0..2 {
+        match read_file_once(policy, written) {
+            Err(HostFileError::Io(message)) if message == CHANGED_MESSAGE && attempt == 0 => {
+                continue;
+            }
+            result => return result,
+        }
+    }
+    unreachable!("read retry loop always returns")
+}
+
+fn read_file_once(
     policy: &HostPathPolicy,
     written: &str,
 ) -> Result<zeron_proto::WorkspaceFileText, HostFileError> {
@@ -207,7 +240,10 @@ pub fn read_file(
     let wire_path = canonical.to_string_lossy().into_owned();
     let before = match std::fs::symlink_metadata(&canonical) {
         Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+        Err(error)
+            if error.kind() == std::io::ErrorKind::NotFound
+                || error.kind() == std::io::ErrorKind::NotADirectory =>
+        {
             return Err(HostFileError::NotFound);
         }
         Err(error) => return Err(HostFileError::Io(error.to_string())),
@@ -231,41 +267,99 @@ pub fn read_file(
     if before.len() > crate::workspace_files::MAX_PREVIEW_FILE_BYTES {
         return Err(HostFileError::TooLarge);
     }
-    let bytes = match zeron_harness::bounded_file::read(
-        &canonical,
-        crate::workspace_files::MAX_PREVIEW_FILE_BYTES,
-    ) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::FileTooLarge => {
-            return Err(HostFileError::TooLarge);
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Err(HostFileError::NotFound);
-        }
+    let (bytes, _) = match open_matching(&canonical, &before) {
+        Ok(pair) => pair,
         // The path was swapped for a FIFO/device between check and open.
-        Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => {
+        Err(OpenMatchError::NotRegular) => {
             return Ok(crate::workspace_files::non_text_file(
                 wire_path,
                 &before,
                 WorkspaceReadOnlyReason::NotRegularFile,
             ));
         }
-        Err(error) => return Err(HostFileError::Io(error.to_string())),
+        Err(OpenMatchError::Read(error)) => return Err(error),
     };
     let after = std::fs::symlink_metadata(&canonical)
         .map_err(|error| HostFileError::Io(error.to_string()))?;
     if !crate::workspace_files::same_file_revision(&before, &after)
         || bytes.len() as u64 != after.len()
     {
-        return Err(HostFileError::Io(
-            "file changed while it was being read; retry".into(),
-        ));
+        return Err(HostFileError::Io(CHANGED_MESSAGE.into()));
+    }
+    // The written path must still resolve to what was read: the inode
+    // checks catch a component raced into a symlink and back, and this
+    // re-resolve catches the canonical target itself having moved.
+    match policy.resolve(written) {
+        Ok(again) if again == canonical => {}
+        Ok(_) => return Err(HostFileError::Io(CHANGED_MESSAGE.into())),
+        Err(rejection) => return Err(HostFileError::Rejected(rejection)),
     }
     let mut file = crate::workspace_files::classify_file_text(wire_path, bytes, &after);
     if file.read_only_reason.is_none() {
         file.read_only_reason = Some(WorkspaceReadOnlyReason::OutsideWorkspace);
     }
     Ok(file)
+}
+
+#[derive(Debug)]
+enum OpenMatchError {
+    /// A FIFO/device/other non-regular file at open time.
+    NotRegular,
+    Read(HostFileError),
+}
+
+/// Open `canonical` and read it, refusing unless the open handle is the
+/// same file `before` described (dev/ino, length, mtime) — the check that
+/// catches a path component raced into a symlink to a credential and back.
+fn open_matching(
+    canonical: &Path,
+    before: &std::fs::Metadata,
+) -> Result<(Vec<u8>, std::fs::Metadata), OpenMatchError> {
+    use std::io::Read;
+    let max = crate::workspace_files::MAX_PREVIEW_FILE_BYTES;
+    let (mut file, _) = match zeron_harness::bounded_file::open(canonical, max) {
+        Ok(pair) => pair,
+        Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => {
+            return Err(OpenMatchError::NotRegular);
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::FileTooLarge => {
+            return Err(OpenMatchError::Read(HostFileError::TooLarge));
+        }
+        Err(error)
+            if error.kind() == std::io::ErrorKind::NotFound
+                || error.kind() == std::io::ErrorKind::NotADirectory =>
+        {
+            return Err(OpenMatchError::Read(HostFileError::NotFound));
+        }
+        Err(error) => {
+            return Err(OpenMatchError::Read(HostFileError::Io(error.to_string())));
+        }
+    };
+    let opened = file
+        .metadata()
+        .map_err(|error| OpenMatchError::Read(HostFileError::Io(error.to_string())))?;
+    if !crate::workspace_files::same_file_revision(before, &opened) {
+        return Err(OpenMatchError::Read(HostFileError::Io(
+            CHANGED_MESSAGE.into(),
+        )));
+    }
+    let mut bytes = Vec::new();
+    (&mut file)
+        .take(max.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|error| OpenMatchError::Read(HostFileError::Io(error.to_string())))?;
+    if bytes.len() as u64 > max {
+        return Err(OpenMatchError::Read(HostFileError::TooLarge));
+    }
+    let handle_after = file
+        .metadata()
+        .map_err(|error| OpenMatchError::Read(HostFileError::Io(error.to_string())))?;
+    if !crate::workspace_files::same_file_revision(&opened, &handle_after) {
+        return Err(OpenMatchError::Read(HostFileError::Io(
+            CHANGED_MESSAGE.into(),
+        )));
+    }
+    Ok((bytes, opened))
 }
 
 /// MIME for the file kinds a transcript link may preview inline. Not a
@@ -620,8 +714,69 @@ mod tests {
 
     #[test]
     fn rejection_codes() {
-        assert_eq!(HostPathRejection::Network.code(), "network_path");
-        assert_eq!(HostPathRejection::Internal.code(), "blocked");
-        assert_eq!(HostPathRejection::NotAbsolute.code(), "blocked");
+        use zeron_rpc::capability_errors;
+        assert_eq!(
+            HostPathRejection::Network.code(),
+            capability_errors::HOST_FILE_NETWORK_PATH
+        );
+        assert_eq!(
+            HostPathRejection::Internal.code(),
+            capability_errors::HOST_FILE_BLOCKED
+        );
+        assert_eq!(
+            HostPathRejection::NotAbsolute.code(),
+            capability_errors::HOST_FILE_BLOCKED
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_refuses_an_inode_swapped_between_lstat_and_open() {
+        let dir = data_dir();
+        let policy = policy(dir.path());
+        let file = dir.path().join("repos/r/note.md");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, b"one").unwrap();
+        let canonical = policy.resolve(&file.to_string_lossy()).unwrap();
+        let before = std::fs::symlink_metadata(&canonical).unwrap();
+        // The path is replaced between the caller's lstat and the open: the
+        // open handle names a different inode and must not ship its bytes.
+        std::fs::remove_file(&canonical).unwrap();
+        std::fs::write(&canonical, b"two").unwrap();
+        let error = open_matching(&canonical, &before).unwrap_err();
+        assert!(
+            matches!(&error, OpenMatchError::Read(HostFileError::Io(message)) if message == CHANGED_MESSAGE),
+            "{error:?}"
+        );
+        // Sanity: without the swap the same file opens and reads.
+        let before = std::fs::symlink_metadata(&canonical).unwrap();
+        let (bytes, _) = open_matching(&canonical, &before).unwrap();
+        assert_eq!(bytes, b"two");
+    }
+
+    #[test]
+    fn read_file_maps_io_shapes() {
+        let dir = data_dir();
+        let policy = policy(dir.path());
+        let file = dir.path().join("repos/r/note.md");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, b"hello").unwrap();
+        let read = read_file(&policy, &file.to_string_lossy()).unwrap();
+        assert_eq!(read.text.as_deref(), Some("hello"));
+        assert_eq!(
+            read.read_only_reason,
+            Some(zeron_proto::WorkspaceReadOnlyReason::OutsideWorkspace)
+        );
+        // A path component that is a file, not a directory: ENOTDIR reads as
+        // `not_found`, and a plain missing file likewise.
+        for written in [
+            format!("{}/inner", file.display()),
+            dir.path().join("repos/r/gone.md").to_string_lossy().into_owned(),
+        ] {
+            assert!(
+                matches!(read_file(&policy, &written), Err(HostFileError::NotFound)),
+                "{written}"
+            );
+        }
     }
 }
