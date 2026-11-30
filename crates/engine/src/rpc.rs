@@ -5431,15 +5431,7 @@ impl RpcService for EngineRpc {
                 .await?;
                 match result {
                     Ok(file) => RpcReply::value(&file),
-                    Err(error) => Err(match error.code() {
-                        Some(code) => RpcError::Capability(code.into()),
-                        None => match error {
-                            crate::host_paths::HostFileError::Io(message) => {
-                                RpcError::Failed(message)
-                            }
-                            other => unreachable!("{:?} carries a code", other),
-                        },
-                    }),
+                    Err(error) => Err(error.into()),
                 }
             }
             methods::READ_WORKSPACE_IMAGE => {
@@ -7002,6 +6994,7 @@ mod tests {
         assert_eq!(value["readOnlyReason"], "binary");
         assert!(value["text"].is_null());
 
+        use zeron_rpc::capability_errors;
         async fn expect_capability(
             rpc: &EngineRpc,
             path: serde_json::Value,
@@ -7017,24 +7010,30 @@ mod tests {
             );
         }
 
-        // Missing file.
+        // Missing file, and a path walking through a file (ENOTDIR).
         expect_capability(
             &rpc,
             outside.path().join("gone.rs").to_string_lossy().into_owned().into(),
-            "not_found",
+            capability_errors::HOST_FILE_NOT_FOUND,
+        )
+        .await;
+        expect_capability(
+            &rpc,
+            format!("{}/inner", file.display()).into(),
+            capability_errors::HOST_FILE_NOT_FOUND,
         )
         .await;
         // Over the 8 MiB ceiling.
         let large = outside.path().join("large.bin");
         std::fs::write(&large, vec![b'x'; 8 * 1024 * 1024 + 1]).unwrap();
-        expect_capability(&rpc, large.to_string_lossy().into(), "too_large").await;
+        expect_capability(&rpc, large.to_string_lossy().into(), capability_errors::HOST_FILE_TOO_LARGE).await;
         // Zeron state in the engine data dir is blocked.
         let state = temp.path().join("docs.sqlite3");
         std::fs::write(&state, b"x").unwrap();
-        expect_capability(&rpc, state.to_string_lossy().into(), "blocked").await;
+        expect_capability(&rpc, state.to_string_lossy().into(), capability_errors::HOST_FILE_BLOCKED).await;
         // Network paths and non-absolute paths.
-        expect_capability(&rpc, "//host/share/x".into(), "network_path").await;
-        expect_capability(&rpc, "relative/path.rs".into(), "blocked").await;
+        expect_capability(&rpc, "//host/share/x".into(), capability_errors::HOST_FILE_NETWORK_PATH).await;
+        expect_capability(&rpc, "relative/path.rs".into(), capability_errors::HOST_FILE_BLOCKED).await;
 
         // A directory, a FIFO and a dangling symlink never hang and are
         // refused as non-text reads, not read through.

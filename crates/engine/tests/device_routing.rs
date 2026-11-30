@@ -1630,8 +1630,23 @@ async fn workspace_file_surface_proxies_over_the_relay() {
         .await
         .expect_err("A's state file is blocked on A itself");
     assert!(
-        matches!(&local_error, zeron_rpc::RpcError::Capability(code) if code == "blocked"),
+        matches!(&local_error, zeron_rpc::RpcError::Capability(code) if code == zeron_rpc::capability_errors::HOST_FILE_BLOCKED),
         "{local_error}"
+    );
+    // Capability codes survive the relay unchanged.
+    let missing_error = client
+        .call(
+            methods::READ_HOST_FILE,
+            serde_json::json!({
+                "path": repo_b.join("src/gone.rs").to_string_lossy(),
+                "targetDeviceId": "device-b",
+            }),
+        )
+        .await
+        .expect_err("missing file on B");
+    assert!(
+        matches!(&missing_error, zeron_rpc::RpcError::Capability(code) if code == zeron_rpc::capability_errors::HOST_FILE_NOT_FOUND),
+        "{missing_error}"
     );
 
     let content = client
