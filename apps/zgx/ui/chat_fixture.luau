@@ -1822,6 +1822,18 @@ ui.command {
 		end
 	end,
 }
+-- A panel that can put a name in its Files pane's filter (the real one can),
+-- noting `find_in_files:<owner>:<query>`.
+panel_stub.find_in_files = nil
+ui.command {
+	id = "panel_finds_files",
+	title = "A panel that finds a name in its Files pane",
+	run = function()
+		panel_stub.find_in_files = function(owner: any, query: string, _project: any)
+			note(`find_in_files:{if type(owner) == "table" then owner.id else owner}:{query}`)
+		end
+	end,
+}
 ui.command {
 	id = "no_host_panel",
 	title = "A panel without the read-only file tab",
@@ -1870,8 +1882,9 @@ files_stub.reveal = function(target: any, path: string): any
 end
 -- What `links.resolve` and `links.open_chat` answer (screens/chat/links/api),
 -- by the words asked: `resolve:<text>` is noted per candidate, `resolve_ctx`
--- (`owner|device|root|base_dir|doc`) is the context it came with. A text not
--- here is not a link. `links_hold` keeps the answer back until `links_release`;
+-- (`owner|device|root|base_dir|doc`) is the context it came with, and
+-- `resolve_cmds` its `agent_cmds` (joined by `|`). A text not here is not a
+-- link. `links_hold` keeps the answer back until `links_release`;
 -- `links_offline` is a device that can't be reached.
 local links_api = (require :: any)("@app/screens/chat/links/api")
 local RESOLVED: { [string]: any } = {
@@ -1890,6 +1903,16 @@ local RESOLVED: { [string]: any } = {
 	["lane_tab.luau"] = {
 		kind = "ambiguous",
 		candidates = { { path = "ui/screens/chat/lane_tab.luau", outside = false }, { path = "ui/templates/lane_tab.luau", outside = false } },
+	},
+	-- A name two folders and a file share: the candidates a folder (inside
+	-- the chat's, outside it) and a file.
+	["util"] = {
+		kind = "ambiguous",
+		candidates = {
+			{ path = "ui/util", outside = false, dir = true },
+			{ path = "/work/other/util", outside = true, dir = true },
+			{ path = "tools/util.rs", outside = false },
+		},
 	},
 	["zeron-chat:%73%31"] = { kind = "chat", chat = { id = "s1" } },
 	["zeron://settings/providers"] = { kind = "web", url = "zeron://settings/providers" },
@@ -1931,11 +1954,34 @@ local function by_the_old_rules(text: string, root: string?): any
 	}
 end
 local resolve_ctx = ui.state("resolve_ctx", "")
+local resolve_cmds = ui.state("resolve_cmds", "")
+-- Whether the host's index of the folder is still being built (`pending`).
+local index_building = ui.state("index_building", false)
+-- What the host says by what the agent ran above the reply (`agent_cmds`) or
+-- by its index: `src/chat.rs:9` is in apps/zgx once the agent moved there,
+-- else nowhere; `src/idx.rs` is found, or not judged while the index builds.
+local function by_the_state(text: string, ctx: any): any
+	if text == "src/chat.rs:9" then
+		for _, cmd in ctx.agent_cmds or {} do
+			if string.find(cmd, "cd apps/zgx", 1, true) then
+				return { kind = "workspace_file", path = "apps/zgx/src/chat.rs", line = 9, how = "agent_dir" }
+			end
+		end
+		return { kind = "missing" }
+	elseif text == "src/idx.rs" then
+		if index_building:peek() then
+			return { kind = "missing", pending = true }
+		end
+		return { kind = "workspace_file", path = "src/idx.rs", how = "search" }
+	end
+	return nil
+end
 local links_hold = ui.state("links_hold", false)
 local links_offline = ui.state("links_offline", false)
 local held: { () -> () } = {}
 links_api.resolve = function(ctx: any, candidates: { any }): any
 	resolve_ctx:set(`{ctx.owner}|{ctx.device or "-"}|{ctx.root or "-"}|{ctx.base_dir or "-"}|{ctx.doc}`)
+	resolve_cmds:set(table.concat(ctx.agent_cmds or {}, "|"))
 	local answers: { [string]: any } = {}
 	-- (One per call, with how many candidates it carried.)
 	note(`resolve_call:{#candidates}`)
@@ -1943,9 +1989,10 @@ links_api.resolve = function(ctx: any, candidates: { any }): any
 		note(`resolve:{c.text}`)
 		-- (How it was asked: a tool row's path is "tool", a reply's link "href".)
 		note(`source:{c.source}:{c.text}`)
-		local found = if c.source == "code"
-			then CODE_RESOLVED[c.text] or RESOLVED[c.text] or { kind = "not_link" }
-			else RESOLVED[c.text] or by_the_old_rules(c.text, ctx.root)
+		local found = by_the_state(c.text, ctx)
+			or (if c.source == "code"
+				then CODE_RESOLVED[c.text] or RESOLVED[c.text] or { kind = "not_link" }
+				else RESOLVED[c.text] or by_the_old_rules(c.text, ctx.root))
 		-- (Outside the folder of a chat on another device: that device's.)
 		if ctx.device ~= nil and found.kind == "outside_file" then
 			found = table.clone(found)
@@ -2316,6 +2363,113 @@ ui.command {
 			copy = reply,
 			blocks = { { id = "t", kind = "text", text = reply } },
 		}
+	end,
+}
+-- A turn after the agent moved to another folder: an early reply (its commands
+-- moved it nowhere) and a later one, whose tools `cd apps/zgx`, link the same
+-- `src/chat.rs:9`, and a name two folders and a file share, a name the index
+-- can't judge yet, and one nothing has.
+ui.command {
+	id = "agent_turn",
+	title = "A turn after the agent moved to another folder",
+	run = function()
+		local s = table.clone(store.session:peek() or {})
+		s.cwd = "/work/atlas"
+		store.session:set(s)
+		local early = "Early on, [early](src/chat.rs:9) and `src/chat.rs:9`."
+		store.messages:push {
+			id = "ag0",
+			role = "assistant",
+			text = early,
+			model = "Opus",
+			at = "Sep 8, 1:55 PM",
+			copy = early,
+			blocks = {
+				{ id = "g:a0", kind = "tools", summary = "Ran 1 command", tools = {
+					{ id = "a0", kind = "exec", verb = "Ran", target = "ls src" },
+				} },
+				{ id = "t", kind = "text", text = early },
+			},
+		}
+		local later = "Then, [now](src/chat.rs:9), [idx](src/idx.rs), [gone](src/nope.rs), [amb](lane_tab.luau), "
+			.. "[dirs](util), `src/chat.rs:9`, `lane_tab.luau` and `src/idx.rs`."
+		store.messages:push {
+			id = "ag1",
+			role = "assistant",
+			text = later,
+			model = "Opus",
+			at = "Sep 8, 1:56 PM",
+			copy = later,
+			blocks = {
+				{ id = "g:a1", kind = "tools", summary = "Ran 2 commands", tools = {
+					{ id = "a1", kind = "exec", verb = "Ran", target = "cd apps/zgx && cargo test" },
+					{ id = "a2", kind = "exec", verb = "Used", target = "github.search" },
+				} },
+				{ id = "t", kind = "text", text = later },
+			},
+		}
+	end,
+}
+-- A long thread whose one reply the host has set aside (more than 48 blocks:
+-- its row keeps `runs`, not `blocks` or `tools`, and asks the host for them):
+-- its first tools `cd apps/zgx`; a short reply follows, linking a path
+-- written short. (A chat, s7, opened with `go_s7`; this fixture's host has no
+-- replies set aside, so `Agent.reply_blocks` is answered here, and noted.)
+local ASIDE_BLOCKS: { any } = {
+	{ id = "g:cd", kind = "tools", summary = "Ran 1 command", tools = {
+		{ id = "cd1", kind = "exec", verb = "Ran", target = "cd apps/zgx && cargo build" },
+	} },
+}
+for n = 1, 60 do
+	table.insert(ASIDE_BLOCKS, { id = `t{n}`, kind = "text", text = `Step {n}.` })
+end
+local agent_cmds_aside = ui.state("agent_cmds_aside", "")
+ui.command {
+	id = "long_agent_thread",
+	title = "A long reply that moved the agent, then a short one",
+	run = function()
+		(require :: any)("@app/screens/chat/links/agent").reply_blocks = function(id: string): any
+			note(`reply_blocks:{id}`)
+			return if id == "lg1" then ASIDE_BLOCKS else nil
+		end
+		TRANSCRIPTS.s7 = {
+			{ id = "lg0", role = "user", text = "Build it" },
+			{
+				id = "lg1",
+				role = "assistant",
+				text = "Step 1. Step 2.",
+				model = "Opus",
+				at = "Sep 8, 1:57 PM",
+				copy = "Step 1.",
+				streaming = false,
+				runs = { { key = "t1", n = #ASIDE_BLOCKS, guess = 1000, sum = "a1" } },
+			},
+			{ id = "lg2", role = "user", text = "And?" },
+			{
+				id = "lg3",
+				role = "assistant",
+				text = "Also [after](src/chat.rs:9).",
+				model = "Opus",
+				at = "Sep 8, 1:58 PM",
+				copy = "Also [after](src/chat.rs:9).",
+				blocks = { { id = "t", kind = "text", text = "Also [after](src/chat.rs:9)." } },
+			},
+		}
+		if store.session:peek() and (store.session:peek() :: any).id == "s7" then
+			store.messages:set(TRANSCRIPTS.s7)
+		end
+	end,
+}
+-- What the commands above `lg1` itself (a set-aside reply, whose own tools
+-- are the host's) and above `lg3` are, as words.
+ui.command {
+	id = "ask_agent_cmds_aside",
+	title = "Ask for the commands above the long reply and the short one",
+	run = function()
+		local Agent = (require :: any)("@app/screens/chat/links/agent")
+		local own = Agent.cmds("s7", TRANSCRIPTS.s7, "lg1")
+		local below = Agent.cmds("s7", TRANSCRIPTS.s7, "lg3")
+		agent_cmds_aside:set(`{table.concat(own, "|")};{table.concat(below, "|")}`)
 	end,
 }
 -- A turn linking the web as agents write it, and the links that aren't:

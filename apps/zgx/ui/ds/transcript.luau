@@ -91,6 +91,14 @@ export type Props = {
 	-- its turn is over.
 	link_code: Markdown.Code?,
 	link_busy: (() -> string)?,
+	-- A reply's own links, by its id: what `open_link`, `link_menu`,
+	-- `link_chip`, `link_code`, `link_busy`, `open_path`, `path_menu`,
+	-- `path_tip` and `link_owner` are for that reply, as screens/chat/links'
+	-- `of_reply` gives them (`open`, `link_menu`, `link_chip`, `code`,
+	-- `busy`, `open_path`, `path_menu`, `path_tip`, `web_owner`): a view
+	-- that knows the commands the agent ran above it. A reply it gives
+	-- nothing for (nil) has the props above, as without it.
+	link_reply: ((reply: string) -> any?)?,
 	find: TranscriptFind?,
 	on_open_subagent: ((sub: { ref: string, title: string?, status: string? }) -> ())?,
 }
@@ -598,6 +606,27 @@ type View = {
 	open_chat: ((chat: string, title: string) -> ())?,
 	find: ((key: string) -> any)?,
 }
+
+-- The links a reply is built with: its own (Props' `link_reply`: a view that
+-- knows the commands the agent ran above it), else the props' (`open_link`,
+-- …), under the names a link view has them.
+local function reply_links(props: Props, id: string): any
+	local own = if props.link_reply then props.link_reply(id) else nil
+	if own then
+		return own
+	end
+	return {
+		open = props.open_link,
+		web_owner = props.link_owner,
+		link_menu = props.link_menu,
+		link_chip = props.link_chip,
+		code = props.link_code,
+		busy = props.link_busy,
+		open_path = props.open_path,
+		path_menu = props.path_menu,
+		path_tip = props.path_tip,
+	}
+end
 
 local function thought_of(m: Message, now: () -> Message, draft: State<Draft>?): Activity.Writing
 	return {
@@ -2202,6 +2231,8 @@ local function Transcript(props: Props): Node
 		ui.on_cleanup(function()
 			runways[m.id] = nil
 		end)
+		-- (A reply's links are its own: the commands the agent ran above it.)
+		local own = if m.role == "user" or m.role == "switch" or m.role == "wake" then nil else reply_links(props, m.id)
 		return ui.row {
 			ref = outer,
 			on_wheel = wheeled,
@@ -2282,7 +2313,7 @@ local function Transcript(props: Props): Node
 						strip(m, state, hovered),
 						waiting_line(state, props.on_retry, props.turn_state),
 					}
-					else reply(m, state, props.draft, hovered, props.compact, { turn_state = props.turn_state, view = list, offset = offset, at_end = at_end, row = outer, pictures = props.pictures, shown_pictures = props.sent_pictures, open = props.open_link, owner = props.link_owner, link_menu = props.link_menu, link_chip = props.link_chip, code = props.link_code, busy = props.link_busy, open_path = props.open_path, path_menu = props.path_menu, path_tip = props.path_tip, open_subagent = props.on_open_subagent, chat_of = props.chat_of, open_chat = props.open_sender, find = find_for }),
+					else reply(m, state, props.draft, hovered, props.compact, { turn_state = props.turn_state, view = list, offset = offset, at_end = at_end, row = outer, pictures = props.pictures, shown_pictures = props.sent_pictures, open = own.open, owner = own.web_owner, link_menu = own.link_menu, link_chip = own.link_chip, code = own.code, busy = own.busy, open_path = own.open_path, path_menu = own.path_menu, path_tip = own.path_tip, open_subagent = props.on_open_subagent, chat_of = props.chat_of, open_chat = props.open_sender, find = find_for }),
 			},
 		}
 	end

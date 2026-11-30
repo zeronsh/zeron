@@ -12,7 +12,9 @@
 --                    (on another device: only that it is outside)
 --   remote_outside   the whole path, "Outside this chat's folder"
 --   ambiguous        "N files match · click to choose"
---   missing          "Not found in <the folder's name>"
+--   missing          "Not found in <the folder's name>" ("Looking through
+--                    <the folder's name>…" while the host's index of it is
+--                    being built: it can't say yet)
 --   chat             its title as it is now ("This chat isn't here any
 --                    more…" when it isn't listed)
 --   anything else    nil: no tooltip
@@ -106,7 +108,7 @@ function M.text(r: api.Resolution, ctx: any, raw: string): string?
 	elseif kind == "missing" then
 		local root = ctx.root
 		local name = if root and root ~= "" then string.match(root, "([^/]+)/*$") or root else raw
-		return said("chat.links.tip.missing", { root = name })
+		return said(if r.pending then "chat.links.tip.indexing" else "chat.links.tip.missing", { root = name })
 	elseif kind == "chat" and r.chat then
 		return M.chat(r.chat.id)
 	end

@@ -18,7 +18,15 @@
 --                    every road — its dev server's preview address, the
 --                    link as it is on this Mac, or a toast when it is
 --                    another machine's — and delivers it from there
---   missing, …       a toast saying what wasn't found
+--   ambiguous        a menu of what it may be, at the pointer: each file
+--                    opens as above, a folder is shown in the Files tree
+--   missing          a toast saying what wasn't found, with Find in files
+--                    (the Files pane's filter set to its name: find.luau)
+--   pending          a missing one the host's index couldn't judge yet
+--                    (cache.luau asked again once): a toast that the index
+--                    is being built, not that it isn't there, with Find in
+--                    files too
+--   anything else    a toast that it can't be opened
 --
 -- The panel is the **owner's** (`ctx.owner`), never the chat on show; a
 -- lane that has none (a side chat's or subagent's tab lives in its parent's
@@ -57,7 +65,9 @@ local route = require("@app/screens/shell/route")
 local boundary = require("@app/screens/shell/boundary")
 local PanelState = require("@app/screens/panel/state")
 local ChatLinks = require("@app/screens/chat/chat_links")
+local MenuAt = require("@ds/menu_at")
 local Cache = require("@app/screens/chat/links/cache")
+local Find = require("@app/screens/chat/links/find")
 local api = require("@app/screens/chat/links/api")
 local Menu = require("@app/screens/chat/links/menu")
 local Tip = require("@app/screens/chat/links/tip")
@@ -223,8 +233,15 @@ function M.act(r: api.Resolution, ctx: any, mods: Mods?, raw: string?)
 		else
 			Links.open(r.url, M.web_owner(ctx), mods)
 		end
+	elseif kind == "ambiguous" then
+		-- (Which of them is the reader's to say: at the link, as its menu.)
+		MenuAt.show_at_pointer(Menu.entries(r, ctx, raw or "", M.act, panel()))
+	elseif kind == "missing" and r.pending then
+		local name = base_name(ctx.root or "")
+		-- (Find in files too: its own search may be ready.)
+		Find.missing(ctx, raw or path or "", panel(), ui.t("chat.links.indexing", { root = if name ~= "" then name else raw or "" }))
 	elseif kind == "missing" then
-		say(ui.t("chat.links.not_found", { name = raw or path or "" }), "warning")
+		Find.missing(ctx, raw or path or "", panel())
 	else
 		say(ui.t("chat.links.not_link"), "warning")
 	end

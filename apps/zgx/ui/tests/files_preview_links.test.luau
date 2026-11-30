@@ -260,6 +260,57 @@ test("Panel.reveal_dir puts the tree over a narrow pane's file, and leaves the f
 	reveal_over_hidden_tree(420)
 end)
 
+test("Panel.find_in_files puts a name in the Files pane's filter: its tab, the tree filtered by it", function()
+	local app = mount("panel_fixture.luau")
+	app:resize(900, 640)
+	app:frames(10)
+	expect(app:wait("#panel-empty", { timeout_ms = 15000 })).to_be(true)
+	-- No Files tab yet: one is made, its tree filtered by the name (which
+	-- nothing in the folder has, so no row stays).
+	app:set_state("test_find_query", "zzz")
+	app:command("test.find_in_files")
+	expect(eventually(app, function(): boolean
+		return app:has("#file-tree") and app:text("role:textbox") == "zzz"
+	end)).to_be(true)
+	expect(tab_titles(app)).to_be("Files")
+	expect(eventually(app, function(): boolean
+		return not app:has('role:treeitem "long.txt"')
+	end)).to_be(true)
+	-- Another name, the same tab: what has it is shown.
+	app:set_state("test_find_query", "long")
+	app:command("test.find_in_files")
+	expect(app:wait('role:treeitem "long.txt"', { timeout_ms = 15000 })).to_be(true)
+	expect(app:text("role:textbox")).to_be("long")
+	expect(tab_titles(app)).to_be("Files")
+	expect(app:error()).to_be_nil()
+end)
+
+test("Panel.find_in_files over a pane whose tree is put away brings it back", function()
+	local app = mount("panel_fixture.luau")
+	app:resize(900, 640)
+	app:frames(10)
+	expect(app:wait("#panel-empty", { timeout_ms = 15000 })).to_be(true)
+	app:click("#panel-open-files")
+	expect(app:wait('role:treeitem "long.txt"', { timeout_ms = 15000 })).to_be(true)
+	app:click('role:treeitem "long.txt"')
+	expect(app:wait('role:textbox "long.txt"', { timeout_ms = 15000 })).to_be(true)
+	app:frames(60)
+	if tree_shows(app) > 1 then
+		app:click('role:button "Toggle File Tree"')
+	end
+	expect(eventually(app, function(): boolean
+		return tree_shows(app) <= 1
+	end)).to_be(true)
+	app:set_state("test_find_query", "long")
+	app:command("test.find_in_files")
+	expect(eventually(app, function(): boolean
+		return tree_shows(app) > 1
+	end)).to_be(true)
+	-- The file is the one in the tab, as it was.
+	expect(tab_titles(app)).to_be("long.txt")
+	expect(app:error()).to_be_nil()
+end)
+
 test("Panel.reveal_dir with the folder's own top brings the Files pane to the front and places nothing", function()
 	local app = mount("panel_fixture.luau")
 	app:resize(900, 640)

@@ -3192,6 +3192,8 @@
       "not_found": "找不到 {name}",
       "not_link": "无法打开此链接",
       "too_slow": "查找时间过长",
+      "find": "在文件中查找",
+      "indexing": "仍在为 {root} 建立索引 — 请稍后再试",
       "offline": "无法查找 {name}：暂时无法连接到它所在的设备",
       "copy_path": "复制路径",
       "no_host_tab": "{name} 在此对话的文件夹之外，无法在此显示",
@@ -3201,6 +3203,7 @@
         "reveal_in_files": "在文件中显示",
         "copy_relative": "复制相对路径",
         "copy_written": "按原文复制",
+        "find": "在文件中查找",
         "download": "下载…"
       },
       "tip": {
@@ -3210,6 +3213,7 @@
         "outside": "位于此对话的文件夹之外 · 用默认应用打开",
         "ambiguous": "{n} 个文件匹配 · 点按以选择",
         "missing": "在 {root} 中未找到",
+        "indexing": "仍在为 {root} 建立索引…",
         "chat_gone": "此对话已不存在，或无法从当前工作区访问",
         "outside_remote": "位于此对话的文件夹之外",
         "preview": "→ 预览 {name}",

@@ -14,15 +14,19 @@
 --              whole; a chat's is its root (the default), a preview's the
 --              folder of its file
 --   agent_cmds the commands of the exec rows above the reply, oldest first
---              (left empty until the host reads them: T3b)
+--              (links/agent: a reply's own, `Context.with`; a Ctx for the
+--              whole transcript has none)
 --   panel      the session record of the chat whose panel the words open in,
 --              when that isn't the owner: a side chat's tab, and a subagent
 --              lane's, live in their parent's panel (the lane has none of
 --              its own: only a chat the page can be on has one). Without it,
 --              the owner's own.
 --
--- Ctx: { owner, device?, here, root?, base_dir?, doc, agent_cmds?, panel?,
--- in_panel }.
+-- Ctx: { owner, device?, here, root?, base_dir?, doc, agent_cmds?, agent_key,
+-- panel?, in_panel }.
+-- `agent_key` is a word that is the same for the same `agent_cmds` ("" for
+-- none): what a cache keys by besides the folder, as the same words
+-- resolve differently after another `cd`.
 -- `device` is nil for this Mac (its id never goes out for it); `here` says
 -- so, for what only this Mac can do (open in the default app, Reveal).
 -- `panel` is the chat whose panel it is (nil: the owner); `in_panel`, whether
@@ -32,6 +36,7 @@
 -- tree.
 
 local sessions = require("@account/sessions")
+local Agent = require("@app/screens/chat/links/agent")
 
 local M = {}
 
@@ -43,6 +48,7 @@ export type Ctx = {
 	base_dir: string?,
 	doc: "chat" | "preview",
 	agent_cmds: { string }?,
+	agent_key: string,
 	panel: string?,
 	in_panel: boolean,
 }
@@ -76,9 +82,24 @@ function M.build(owner: any, opts: Options?): Ctx?
 		base_dir = o.base_dir or (if doc == "chat" then root else nil),
 		doc = doc,
 		agent_cmds = o.agent_cmds,
+		agent_key = if o.agent_cmds and #o.agent_cmds > 0 then Agent.key_of(o.agent_cmds) else "",
 		panel = panel,
 		in_panel = in_panel,
 	}
+end
+
+-- `ctx` for one reply: the same, with the commands above it (`key`: their
+-- word, if known: `Agent.cmds` gives both).
+function M.with(ctx: Ctx, cmds: { string }, key: string?): Ctx
+	local c = table.clone(ctx)
+	if #cmds == 0 then
+		c.agent_cmds = nil
+		c.agent_key = ""
+	else
+		c.agent_cmds = cmds
+		c.agent_key = key or Agent.key_of(cmds)
+	end
+	return c
 end
 
 function M.same(a: Ctx?, b: Ctx?): boolean
@@ -94,21 +115,8 @@ function M.same(a: Ctx?, b: Ctx?): boolean
 	if a.panel ~= b.panel or a.in_panel ~= b.in_panel then
 		return false
 	end
-	local x, y = a.agent_cmds, b.agent_cmds
-	if (x == nil) ~= (y == nil) then
-		return false
-	end
-	if x and y then
-		if #x ~= #y then
-			return false
-		end
-		for i, c in x do
-			if y[i] ~= c then
-				return false
-			end
-		end
-	end
-	return true
+	-- (The same commands: by the word that says so, not one by one.)
+	return a.agent_key == b.agent_key
 end
 
 return M

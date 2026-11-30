@@ -20,6 +20,12 @@
 --
 -- What it resolves is the cache's, by the same key as a click on the code
 -- (open.luau, source "code"), so a click on code found here asks nothing.
+--
+-- Words the host couldn't judge yet (`pending`: the folder's index is being
+-- built) are asked once more after RETRY_MS, before the batch answers; one
+-- still pending stays code (it is never kept: cache.luau), until the
+-- folder's frames change (the epoch: ds/markdown asks its code again) or its
+-- paragraph is built again (scrolled back to).
 
 local Cache = require("@app/screens/chat/links/cache")
 local api = require("@app/screens/chat/links/api")
@@ -28,6 +34,8 @@ local M = {}
 
 -- The most candidates one `links.resolve` takes (§16.1).
 local BATCH = 64
+-- How long before a word the host couldn't judge yet is asked again.
+local RETRY_MS = 400
 
 type Waiter = {
 	-- Each of its words by what is asked (its trimmed text).
@@ -84,6 +92,40 @@ local function deliver(batch: Batch, w: Waiter)
 	w.ok(w.answers)
 end
 
+-- One `links.resolve` of `raws` (each source "code"): `done()` once all
+-- are in `batch.results`. The ones still pending after the first ask are
+-- asked again once, after RETRY_MS.
+local function call(batch: Batch, raws: { string }, retry: boolean, done: () -> ())
+	local candidates: { api.Candidate } = {}
+	for i, raw in raws do
+		table.insert(candidates, { id = tostring(i), text = raw, source = "code" })
+	end
+	api.resolve(batch.ctx, candidates):after(function(got: any)
+		local again: { string } = {}
+		for i, raw in raws do
+			local r: api.Resolution = if type(got) == "table" and got[tostring(i)] then got[tostring(i)] else { kind = "not_link" }
+			Cache.put(batch.ctx, raw, "code", r)
+			batch.results[raw] = r
+			if r.pending then
+				table.insert(again, raw)
+			end
+		end
+		if #again > 0 and not retry then
+			ui.after(RETRY_MS, function()
+				call(batch, again, true, done)
+			end)
+			return
+		end
+		done()
+	end, function(err: any)
+		for _, raw in raws do
+			batch.results[raw] = false
+		end
+		batch.message = if type(err) == "table" and err.message then tostring(err.message) else tostring(err)
+		done()
+	end)
+end
+
 local function send(batch: Batch)
 	if open[batch.key] == batch then
 		open[batch.key] = nil
@@ -101,32 +143,17 @@ local function send(batch: Batch)
 		end
 	end
 	for n = 1, calls do
-		local candidates: { api.Candidate } = {}
 		local raws: { string } = {}
 		for i = (n - 1) * BATCH + 1, math.min(n * BATCH, #batch.raws) do
-			local raw = batch.raws[i]
-			table.insert(raws, raw)
-			table.insert(candidates, { id = tostring(#candidates + 1), text = raw, source = "code" })
+			table.insert(raws, batch.raws[i])
 		end
-		api.resolve(batch.ctx, candidates):after(function(got: any)
-			for i, raw in raws do
-				local r: api.Resolution = if type(got) == "table" and got[tostring(i)] then got[tostring(i)] else { kind = "not_link" }
-				Cache.put(batch.ctx, raw, "code", r)
-				batch.results[raw] = r
-			end
-			finished()
-		end, function(err: any)
-			for _, raw in raws do
-				batch.results[raw] = false
-			end
-			batch.message = if type(err) == "table" and err.message then tostring(err.message) else tostring(err)
-			finished()
-		end)
+		call(batch, raws, false, finished)
 	end
 end
 
 local function batch_of(ctx: any): Batch
-	local key = `{ctx.owner}\0{ctx.device or ""}\0{ctx.root or ""}\0{ctx.base_dir or ""}\0{ctx.doc}`
+	-- (The commands above a reply too: its words are asked with them.)
+	local key = `{ctx.owner}\0{ctx.device or ""}\0{ctx.root or ""}\0{ctx.base_dir or ""}\0{ctx.doc}\0{ctx.agent_key or ""}`
 	local batch = open[key]
 	if batch then
 		return batch

@@ -407,11 +407,15 @@ local RESOLVED: { [string]: any } = {
 	["file:///proj/src/lexer.rs"] = { kind = "workspace_file", path = "src/lexer.rs", how = "literal" },
 	["file:///Users/me/notes.md"] = { kind = "outside_file", path = "/Users/me/notes.md" },
 	["zeron-chat:chat-1"] = { kind = "chat", chat = { id = "chat-1" } },
+	-- Where the agent moved to (the lane's own commands above the reply).
+	["src/moved.rs:5"] = { kind = "workspace_file", path = "lib/src/moved.rs", line = 5, how = "agent_dir" },
 }
 local resolve_ctx = ui.state("resolve_ctx", "")
 links_api.resolve = function(ctx: any, candidates: { any }): any
 	resolve_ctx:set(`{ctx.owner}|{ctx.device or "-"}|{ctx.root or "-"}|{ctx.base_dir or "-"}|{ctx.doc}`)
 	local answers: { [string]: any } = {}
+	-- (What the agent ran above the reply, as the host is told it.)
+	note(`cmds:{table.concat(ctx.agent_cmds or {}, "|")}`)
 	for _, c in candidates do
 		note(`resolve:{c.source}:{c.text}`)
 		answers[c.id] = RESOLVED[c.text] or { kind = "missing" }
@@ -464,6 +468,25 @@ ui.command { id = "lane_links", title = "A reply with links in a lane", run = fu
 		copy = reply,
 		blocks = {
 			{ id = "g:r", kind = "tools", summary = "Read 3 files", live = true, tools = tools },
+			{ id = "t", kind = "text", text = reply },
+		},
+	}
+end }
+-- A lane's reply after its agent moved: the tools `cd lib`, then a link to a
+-- path written short, which the host finds there.
+ui.command { id = "lane_cd", title = "A lane's reply after a cd", run = function()
+	local reply = "Now [moved](src/moved.rs:5)."
+	lanes.view(link_slot:peek()).messages:push {
+		id = "lane-cd",
+		role = "assistant",
+		text = reply,
+		model = "Opus",
+		at = "Sep 8, 1:56 PM",
+		copy = reply,
+		blocks = {
+			{ id = "g:c", kind = "tools", summary = "Ran 1 command", tools = {
+				{ id = "c1", kind = "exec", verb = "Ran", target = "cd lib && make" },
+			} },
 			{ id = "t", kind = "text", text = reply },
 		},
 	}

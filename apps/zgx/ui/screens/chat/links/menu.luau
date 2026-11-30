@@ -12,8 +12,9 @@
 --   outside_file     Open (the read-only tab, a panel that has one) · Open
 --                    in default app · Reveal in Finder (this Mac) · Copy path
 --   remote_outside   Open (likewise) · Download · Copy path
---   ambiguous        each candidate · Copy as written
---   missing          Copy as written
+--   ambiguous        each candidate (a file: as an open file, outside the
+--                    folder or not; a folder: revealed) · Copy as written
+--   missing          Find in files (a panel that can) · Copy as written
 --   chat             Open · Copy link (its Zeron link; `Menu.chat`)
 --   web              Open · Copy link (a `zeron://settings/…` route)
 --   not_link         Copy as written
@@ -22,8 +23,7 @@
 -- saves it here through `screens/files/download`, not through `act`: a click
 -- on the link has no such meaning.
 --
--- Not yet (their tasks bring them): "Find in files" for a missing one (T3b),
--- "Open in ▸ editor" (zgx has no list of the editors installed).
+-- Not yet: "Open in ▸ editor" (zgx has no list of the editors installed).
 --
 --   Menu.entries(r, ctx, raw, act, host) -> { Entry }
 --     r        the Resolution
@@ -37,6 +37,7 @@ local ds = require("@ds")
 local Links = require("@ds/links")
 local sessions = require("@account/sessions")
 local api = require("@app/screens/chat/links/api")
+local Find = require("@app/screens/chat/links/find")
 local Download = require("@app/screens/files/download")
 
 local M = {}
@@ -138,18 +139,42 @@ function M.entries(r: api.Resolution, ctx: any, raw: string, act: (r: api.Resolu
 	elseif kind == "ambiguous" then
 		for _, c in r.candidates or {} do
 			local candidate: api.Resolution = {
-				kind = if c.outside then "outside_file" else "workspace_file",
+				kind = if c.dir then "workspace_dir" elseif c.outside then "outside_file" else "workspace_file",
 				path = c.path,
 				line = r.line,
 				column = r.column,
 				end_line = r.end_line,
 			}
-			table.insert(out, item(with_line(c.path, r), "document", function()
-				act(candidate, ctx, nil, raw)
-			end))
+			if c.dir and c.outside then
+				-- (A folder outside the chat's: shown in Finder on this Mac, else
+				-- where it is said.)
+				table.insert(out, item(`{(string.gsub(c.path, "/+$", ""))}/`, "folder", function()
+					if here then
+						act({ kind = "outside_file", path = c.path }, ctx, { alt = true }, raw)
+					else
+						ds.toast.show { title = ui.t("chat.links.folder_here", { name = c.path }), tone = "neutral" }
+					end
+				end))
+			elseif c.dir then
+				table.insert(out, item(`{(string.gsub(c.path, "/+$", ""))}/`, "folder", function()
+					act(candidate, ctx, nil, raw)
+				end))
+			else
+				table.insert(out, item(with_line(c.path, r), "document", function()
+					act(candidate, ctx, nil, raw)
+				end))
+			end
 		end
 		if #out > 0 then
 			table.insert(out, { separator = true })
+		end
+		copy(out, "chat.links.menu.copy_written", raw)
+	elseif kind == "missing" then
+		-- (A name to look for in the Files pane, if the panel can.)
+		if Find.available(ctx, host) and Find.query(raw) ~= "" then
+			table.insert(out, item(ui.t("chat.links.menu.find"), "search", function()
+				Find.run(ctx, raw, host)
+			end))
 		end
 		copy(out, "chat.links.menu.copy_written", raw)
 	elseif kind == "chat" and r.chat then

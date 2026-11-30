@@ -787,7 +787,9 @@ M.Tab = ui.component(function(props: { tab: any }): Node
 			return view.session:peek()
 		end,
 	}
-	local links = LaneLinks.view(lane)
+	local links = LaneLinks.view(lane, function(): { any }
+		return view.messages:peek()
+	end)
 	local draft = ui.state(`chat_lane_draft_{chat}`, "")
 	local quotes = ui.state(`chat_lane_quotes_{chat}`, {} :: { [string]: string })
 	local function quote(q: any)
@@ -861,6 +863,7 @@ M.Tab = ui.component(function(props: { tab: any }): Node
 		-- (Its inline code that is a path, a link once found; the busy cursor.)
 		link_code = links.code,
 		link_busy = links.busy,
+		link_reply = links.of_reply,
 	}
 	if tab.kind == "subagent" then
 		return ui.column { id = `lane-{slot}`, class = "lane-tab subagent-tab", provide = { session = chat }, grow = 1, w_full = true, min_h = 0, relative = true, transcript, find.Bar() }

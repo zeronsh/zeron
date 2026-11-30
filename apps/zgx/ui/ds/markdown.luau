@@ -8,6 +8,8 @@ local ToggleButton = require("@self/toggle_button")
 local Syntax = require("@self/syntax")
 local Motion = require("@self/motion")
 local Links = require("@ds/links")
+-- (Where the pointer was over a link: a menu a click opens goes there.)
+local MenuAt = require("@ds/menu_at")
 local Rail = require("@self/rail")
 local FileIcon = require("@self/file_icons")
 local Math = require("@self/math")
@@ -1122,6 +1124,11 @@ local function runs_now(list: { MarkdownRun }, style: { [string]: any }?, ctx: C
 		if waiting ~= "" and drawn[waiting] then
 			props.cursor = "progress"
 		end
+	end
+	-- (Where the pointer is over its links, for the menu a click on one that
+	-- is several things opens.)
+	if next(drawn) ~= nil then
+		props.on_pointer_move = MenuAt.track
 	end
 	return ui.rich(props)
 end

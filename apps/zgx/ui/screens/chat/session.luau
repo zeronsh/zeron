@@ -89,6 +89,10 @@ local function Session(id: Id?): Node
 		session = function(): any
 			return store.session:peek()
 		end,
+		-- (A reply's links know the commands the agent ran above it.)
+		messages = function(): { any }
+			return store.messages:peek()
+		end,
 	})
 	ui.effect(function()
 		store.open(which())
@@ -277,6 +281,7 @@ local function Session(id: Id?): Node
 						-- busy cursor of a link waiting for the host.
 						link_code = links.code,
 						link_busy = links.busy,
+						link_reply = links.of_reply,
 						find = Find.marks(),
 					},
 					Find.Bar(),
