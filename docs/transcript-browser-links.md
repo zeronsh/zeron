@@ -40,7 +40,9 @@ app does.
 
 ### What counts as a path
 
-Inline code is a path candidate when it has no spaces and either an explicit
+Inline code is a path candidate when it has no spaces (one exception: an
+absolute path under a user's folder whose every word is a plain name, as
+`/Users/me/My Docs/a.md`; a flag or a `bin` folder makes it a command) and either an explicit
 prefix (`/`, `./`, `../`, `~/`, `file://`), or a folder and a file name with an
 extension (`src/app.rs:42`, `./a/b.ts#L12`), or a bare name that is a known code
 extension, a known dotfile (`.env`, `.gitignore`), an extensionless name
@@ -115,11 +117,12 @@ folder.
 ### Where a link shows up
 
 - **Inline code** that is a path found on disk: kept as code (background,
-  monospace) with a thin dotted underline in the second ink, solid and accented
-  on hover. Until the reply has finished streaming, and until the host has
-  answered, it is plain code; one reply is one `links.resolve` call however
-  many codes it holds (≤ 64 per call), made when its paragraphs are built, after
-  the text is written. A name found in two places is a link too: it asks which.
+  monospace), with only its ink turning accented on hover (the pinned zgx's
+  span hover has no underline of its own to switch; the underline stays dotted).
+  Until the reply has finished streaming, and until the host has
+  answered, it is plain code; a reply's codes are one `links.resolve` call
+  (more than 64 codes take more calls), made when its paragraphs are built,
+  after the text is written. A name found in two places is a link too: it asks which.
   Code that isn't found stays code.
 - **A tool row's file** (Read, Edited, Wrote): its exact path (no lookup) opens
   the file it touched; the row's own click still opens its detail. Outside the
@@ -197,11 +200,11 @@ these in zgx:
 ### On the phone (iOS, Android)
 
 The phone's core uses the same `zeron_proto::links`; `LinkHit.kind` says what a
-tapped link is and the app only dispatches: web ⇒ in-app browser (iOS: `mailto:` the
-mail composer); a chat ⇒ opens that chat; a localhost link ⇒ the in-app
+tapped link is and the app only dispatches: web ⇒ in-app browser (`mailto:` ⇒ the
+system's mail app, on iOS and Android); a chat ⇒ opens that chat; a localhost link ⇒ the in-app
 **preview screen**; a file, `sandbox:` or `zeron-file:` path ⇒ the read-only
-**file viewer** (long-press: Copy path); anything else is not a link. Nothing
-is ever handed to the OS to open.
+**file viewer** (long-press: Copy path); anything else is not a link. `mailto:`
+is the only target handed to the OS; nothing else ever is.
 
 - **Localhost.** `localhost:<port>` is rewritten to the chat's machine's preview
   host and loaded in a webview of its own, whose traffic goes through the
@@ -222,6 +225,9 @@ is ever handed to the OS to open.
 
 ### Known limits
 
+- **The phone apps don't call `resolveLinks` yet** (the FFI is there): inline
+  code and tool rows are not links on iOS or Android, and a path is opened as
+  written.
 - **No hover tooltip in prose on zgx desktop.** The pinned zgx
   (`b9e744d`) has no tooltip or hover event on a text span. The tooltip logic
   exists (`link_tip`, `code_tip`, `path_tip`, `screens/chat/links/tip.luau`) and
