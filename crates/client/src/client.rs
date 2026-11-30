@@ -84,6 +84,9 @@ pub(crate) struct ClientInner {
     /// mid-stream), counted by the proxy. On-device diagnostics only — input
     /// to the relay/TURN decision (plan §11); never sent anywhere.
     pub(crate) preview_network_failures: Arc<AtomicU64>,
+    /// Wakes the preview proxy's supervisor to check its listener (app back
+    /// in the foreground: the OS may have taken the socket).
+    pub(crate) preview_proxy_recheck: Arc<tokio::sync::Notify>,
 }
 
 impl ClientInner {
@@ -731,6 +734,7 @@ impl Client {
             backgrounded_at: Mutex::new(None),
             preview_proxy_port: AtomicU16::new(0),
             preview_network_failures: Arc::new(AtomicU64::new(0)),
+            preview_proxy_recheck: Arc::new(tokio::sync::Notify::new()),
             credentials: credentials.clone(),
             config,
         });
@@ -1766,6 +1770,7 @@ impl Client {
 
     pub fn on_foreground(&self) {
         self.inner.foreground.store(true, Ordering::Release);
+        self.inner.preview_proxy_recheck.notify_one();
         if !self.inner.is_demo() {
             zeron_sync::wake::set_resting(false);
         }

@@ -12,6 +12,16 @@
 //! real port — a lazily bound proxy would fail the first rewrite with
 //! `DirectUnavailable` for no reason.
 //!
+//! A supervisor keeps it alive. The OS can take a backgrounded app's
+//! listening socket (iOS does), and an accept loop can give up after
+//! persistent errors: when the listener ends, the published port goes back to
+//! 0 (`preview_target` answers `DirectUnavailable`) and it rebinds, on a *new*
+//! port, after a growing delay. [`crate::Client::on_foreground`] wakes the
+//! supervisor, which checks that the listener still answers (it connects to
+//! its own port — the one socket of this device this module ever opens) and
+//! rebinds at once if not. A webview configured with the old port must
+//! re-run `preview_target` and reconfigure.
+//!
 //! The port lives in `ClientInner::preview_proxy_port`. There are two
 //! different "preview proxy ports", do not confuse them: this one is the
 //! phone's own CONNECT listener; `Catalog::proxy_port` /
@@ -20,30 +30,215 @@
 //! daemon's port.
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
+use tokio::sync::Notify;
+use tokio_util::sync::CancellationToken;
+use zeron_preview::proxy::ViewerProxy;
 use zeron_preview::viewer::ViewerPeers;
 
 use crate::client::ClientInner;
 
+/// First delay before rebinding a dead listener; doubles up to [`RETRY_MAX`].
+const RETRY_BASE: Duration = Duration::from_secs(1);
+const RETRY_MAX: Duration = Duration::from_secs(30);
+/// A listener that lived this long resets the rebind delay.
+const HEALTHY_FOR: Duration = Duration::from_secs(60);
+
 pub(crate) fn start(inner: &Arc<ClientInner>, viewer: &ViewerPeers) {
-    let proxy = viewer.proxy(
-        inner.cancel.child_token(),
-        inner.preview_network_failures.clone(),
-    );
-    let cancel = inner.cancel.clone();
+    let viewer = viewer.clone();
+    let failures = inner.preview_network_failures.clone();
     let weak = Arc::downgrade(inner);
-    crate::runtime::shared().spawn(async move {
-        match proxy.serve().await {
-            Ok(port) => {
-                if let Some(inner) = weak.upgrade() {
-                    inner.set_preview_proxy_port(port);
+    let recheck = inner.preview_proxy_recheck.clone();
+    let cancel = inner.cancel.clone();
+    crate::runtime::shared().spawn(supervise(
+        move |stop| viewer.proxy(stop, failures.clone()),
+        move |port| {
+            if let Some(inner) = weak.upgrade() {
+                inner.set_preview_proxy_port(port);
+            }
+        },
+        recheck,
+        cancel,
+        RETRY_BASE,
+    ));
+}
+
+/// Keep a [`ViewerProxy`] listening: publish its port while it runs, 0 while
+/// it doesn't, rebind (new port) with backoff when it ends or stops
+/// answering a `recheck`.
+async fn supervise(
+    make: impl Fn(CancellationToken) -> ViewerProxy,
+    publish: impl Fn(u16),
+    recheck: Arc<Notify>,
+    cancel: CancellationToken,
+    retry_base: Duration,
+) {
+    let mut retry = retry_base;
+    loop {
+        if cancel.is_cancelled() {
+            return;
+        }
+        let run = cancel.child_token();
+        let started = Instant::now();
+        match make(run.clone()).serve().await {
+            Ok((port, ended)) => {
+                publish(port);
+                loop {
+                    tokio::select! {
+                        _ = cancel.cancelled() => {
+                            run.cancel();
+                            publish(0);
+                            return;
+                        }
+                        _ = ended.cancelled() => break,
+                        _ = recheck.notified() => {
+                            if !listening(port).await {
+                                tracing::warn!(port, "preview proxy stopped answering; rebinding");
+                                break;
+                            }
+                        }
+                    }
                 }
-                cancel.cancelled().await;
-                if let Some(inner) = weak.upgrade() {
-                    inner.set_preview_proxy_port(0);
+                run.cancel();
+                publish(0);
+                if started.elapsed() >= HEALTHY_FOR {
+                    retry = retry_base;
                 }
             }
             Err(error) => tracing::warn!(%error, "preview proxy unavailable"),
         }
-    });
+        tokio::select! {
+            _ = cancel.cancelled() => return,
+            _ = recheck.notified() => {}
+            _ = tokio::time::sleep(retry) => {}
+        }
+        retry = (retry * 2).min(RETRY_MAX);
+    }
+}
+
+/// Something is accepting on `port`.
+async fn listening(port: u16) -> bool {
+    matches!(
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)),
+        )
+        .await,
+        Ok(Ok(_))
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
+
+    use zeron_preview::catalog::Catalog;
+    use zeron_preview::proxy::{OpenError, Opened, ServiceOpener};
+
+    use super::*;
+
+    struct NeverOpened;
+    #[async_trait::async_trait]
+    impl ServiceOpener for NeverOpened {
+        async fn open(&self, _: &str, _: &str, _: bool) -> Result<Opened, OpenError> {
+            Err(OpenError {
+                network: false,
+                error: anyhow::anyhow!("not under test"),
+            })
+        }
+    }
+
+    struct Harness {
+        port: Arc<AtomicU16>,
+        /// The running proxy's stop token: cancelling it kills its listener
+        /// as a dead accept loop would.
+        listener_stop: Arc<Mutex<Option<CancellationToken>>>,
+        recheck: Arc<Notify>,
+        cancel: CancellationToken,
+        _dir: tempfile::TempDir,
+    }
+
+    fn harness() -> Harness {
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = Catalog::open(
+            dir.path().join("direct-peers.json"),
+            "phone".into(),
+            "iPhone".into(),
+        )
+        .unwrap();
+        let port = Arc::new(AtomicU16::new(0));
+        let listener_stop = Arc::new(Mutex::new(None::<CancellationToken>));
+        let recheck = Arc::new(Notify::new());
+        let cancel = CancellationToken::new();
+        let stops = listener_stop.clone();
+        let published = port.clone();
+        tokio::spawn(supervise(
+            move |stop| {
+                *stops.lock().unwrap() = Some(stop.clone());
+                ViewerProxy::new(
+                    catalog.clone(),
+                    Arc::new(NeverOpened),
+                    stop,
+                    Arc::new(AtomicU64::new(0)),
+                )
+            },
+            move |p| published.store(p, Ordering::Release),
+            recheck.clone(),
+            cancel.clone(),
+            Duration::from_millis(10),
+        ));
+        Harness {
+            port,
+            listener_stop,
+            recheck,
+            cancel,
+            _dir: dir,
+        }
+    }
+
+    async fn until(what: &str, mut ready: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !ready() {
+            assert!(Instant::now() < deadline, "timed out: {what}");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_dead_listener_clears_the_port_and_rebinds_on_a_new_one() {
+        let h = harness();
+        until("first bind", || h.port.load(Ordering::Acquire) != 0).await;
+        let first = h.port.load(Ordering::Acquire);
+        assert!(listening(first).await);
+
+        // The listener dies (the OS took the socket, accept gave up).
+        h.listener_stop.lock().unwrap().take().unwrap().cancel();
+        until("rebound", || {
+            let now = h.port.load(Ordering::Acquire);
+            now != 0 && now != first
+        })
+        .await;
+        let second = h.port.load(Ordering::Acquire);
+        assert!(listening(second).await);
+        assert!(!listening(first).await, "the old listener is gone");
+        h.cancel.cancel();
+        until("port cleared on shutdown", || {
+            h.port.load(Ordering::Acquire) == 0
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_recheck_leaves_a_healthy_listener_alone() {
+        let h = harness();
+        until("bind", || h.port.load(Ordering::Acquire) != 0).await;
+        let port = h.port.load(Ordering::Acquire);
+        h.recheck.notify_one();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(h.port.load(Ordering::Acquire), port);
+        assert!(listening(port).await);
+        h.cancel.cancel();
+    }
 }
