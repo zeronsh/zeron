@@ -21,7 +21,7 @@ pub(super) const NAMES: [&str; 6] = [LIST_THEMES, GET_THEME, CREATE_THEME, UPDAT
 /// A palette's fields, said once for every tool that takes one.
 macro_rules! palette_said {
     () => {
-        "A palette is one scheme's colours, each \"#rrggbb\" (or \"#rrggbbaa\"): background (the window), raised (chips, selected rows), text, muted, faint (three text inks), accent, danger, warning, success, and syntax: 12 code colours in this order: comment, keyword, string, number, type, function, property, variable, punctuation, tag, attribute, invalid. Optional: shell (sidebar and title bar), card, terminal (its background) and ansi (16 terminal colours). Example dark palette: {\"background\":\"#14181f\",\"raised\":\"#232a35\",\"text\":\"#d8dee9\",\"muted\":\"#a3acb9\",\"faint\":\"#7c8594\",\"accent\":\"#7aa2f7\",\"danger\":\"#f7768e\",\"warning\":\"#e0af68\",\"success\":\"#9ece6a\",\"syntax\":[\"#5c6773\",\"#c792ea\",\"#c3e88d\",\"#f78c6c\",\"#ffcb6b\",\"#82aaff\",\"#d8dee9\",\"#d8dee9\",\"#a3acb9\",\"#f7768e\",\"#ffcb6b\",\"#f7768e\"]}. The window keeps text and code readable: `adjusted` in the reply lists any colour it wears darker or lighter than given."
+        "Palette colours are \"#rrggbb\" (or \"#rrggbbaa\"); syntax is 12 code colours in this order: comment, keyword, string, number, type, function, property, variable, punctuation, tag, attribute, invalid. Optional: shell, card, terminal, ansi (16). Example: {\"background\":\"#14181f\",...}. Low-contrast colours are adjusted (listed in `adjusted`)."
     };
 }
 
@@ -29,7 +29,7 @@ macro_rules! palette_said {
 fn palette_schema(scheme: &str) -> Value {
     json!({
         "type": ["object", "null"],
-        "description": format!("The {scheme} palette (see the tool's description). In update_theme, null takes the {scheme} version away."),
+        "description": format!("{scheme} palette (null removes in update_theme)."),
         "properties": {
             "background": { "type": "string" }, "raised": { "type": "string" },
             "text": { "type": "string" }, "muted": { "type": "string" }, "faint": { "type": "string" },
@@ -46,41 +46,41 @@ pub(super) fn catalog() -> Vec<ToolDef> {
     vec![
         ToolDef {
             name: LIST_THEMES,
-            description: "Every theme Zeron's window can wear on this device: built in, a template's own, and yours (imported or made with create_theme). Each has its id, name, source (\"built in\", \"a template's\" or \"yours\"), whether you can change it (editable: yours only), its variant for each scheme (variants: {light?, dark?}) and the schemes it's worn for now (in_use). `wearing` says what light and dark wear now; `guide` is the full reference (docs/themes.md).",
+            description: "List themes on this device (built-in, template, yours) with editable flag, variants, and active `wearing` schemes. Reply links `guide`.",
             input_schema: json!({ "type": "object", "properties": {} }),
         },
         ToolDef {
             name: GET_THEME,
-            description: "A theme's colours: a palette for each scheme it has (light, dark), in the shape create_theme and update_theme take, so you can read one, change it and save it back. Built-in and template themes are read-only: to change one, call create_theme with its colours and a new name. `adjusted` lists what the window wears instead of a colour too faint to read.",
-            input_schema: json!({ "type": "object", "properties": { "id": id("A theme's id, from list_themes.") }, "required": ["id"] }),
+            description: "Read a theme's light/dark palettes (same shape as create_theme/update_theme) and `adjusted` colours.",
+            input_schema: json!({ "type": "object", "properties": { "id": id("Theme id (list_themes).") }, "required": ["id"] }),
         },
         ToolDef {
             name: CREATE_THEME,
             description: concat!(
-                "Make a theme of yours on this device, from palettes (`light`, `dark`: one at least) or from a VS Code colour theme (`vscode`: its JSON, with colors and tokenColors). Returns its id, its variant ids and `adjusted`. To wear it, call use_theme. ",
+                "Create a theme from `light`/`dark` palettes or VS Code JSON (`vscode`). Call use_theme to wear. ",
                 palette_said!()
             ),
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "name": { "type": "string", "description": "What it's called (one line, at most 80 characters). With `vscode`, the theme's own name by default." },
+                    "name": { "type": "string", "description": "Theme name (<=80 chars)." },
                     "light": palette_schema("light"),
                     "dark": palette_schema("dark"),
-                    "vscode": { "type": ["object", "string"], "description": "Instead of palettes: a VS Code colour theme's JSON (as an object or as text), with no `include`." }
+                    "vscode": { "type": ["object", "string"], "description": "VS Code theme JSON (object or string, no `include`)." }
                 }
             }),
         },
         ToolDef {
             name: UPDATE_THEME,
             description: concat!(
-                "Change one of your themes (list_themes: editable): rename it, give a scheme a new palette, or take a scheme away with null. Its ids stay, so while it's worn the window restyles at once. To change a built-in or template theme, make a copy with create_theme instead. ",
+                "Update an editable theme's name or palettes (null removes a scheme). ",
                 palette_said!()
             ),
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "id": id("One of your themes' ids, from list_themes (editable: true)."),
-                    "name": { "type": "string", "description": "A new name." },
+                    "id": id("Editable theme id (list_themes)."),
+                    "name": { "type": "string", "description": "New name." },
                     "light": palette_schema("light"),
                     "dark": palette_schema("dark")
                 },
@@ -89,17 +89,17 @@ pub(super) fn catalog() -> Vec<ToolDef> {
         },
         ToolDef {
             name: DELETE_THEME,
-            description: "Delete one of your themes from this device (built-in and template themes can't be deleted). A scheme it was worn for goes back to the template's theme, or to Zeron's.",
-            input_schema: json!({ "type": "object", "properties": { "id": id("One of your themes' ids, from list_themes.") }, "required": ["id"] }),
+            description: "Delete one of your themes (active slots revert to template/Zeron default).",
+            input_schema: json!({ "type": "object", "properties": { "id": id("Theme id (list_themes).") }, "required": ["id"] }),
         },
         ToolDef {
             name: USE_THEME,
-            description: "Wear a theme: any theme from list_themes, or a variant of one. The window changes at once. `slot` is \"light\", \"dark\" or \"both\" (the default: each scheme the theme has). A theme with only a dark version can't be worn for light.",
+            description: "Wear a theme or variant live for `slot` (light, dark, or both).",
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "id": id("A theme's id (or one of its variants'), from list_themes."),
-                    "slot": { "type": "string", "enum": ["light", "dark", "both"], "description": "Which scheme wears it (default both)." }
+                    "id": id("Theme or variant id (list_themes)."),
+                    "slot": { "type": "string", "enum": ["light", "dark", "both"], "description": "Target scheme (default both)." }
                 },
                 "required": ["id"]
             }),

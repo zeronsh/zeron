@@ -28,33 +28,26 @@ pub(super) fn catalog() -> Vec<ToolDef> {
     vec![
         ToolDef {
             name: LIST_MCP_SERVERS,
-            description: "The person's MCP servers in Zeron (Settings → MCP): each with its id, name, account (when a service is connected more than once), `agentName` (what agents see it as: their tools are mcp__<agentName>__…), status (connected, needsAuth, reauthRequired, error, disabled), whether it's on, and where it's kept (the vault syncs it to their devices and Cloud). `presets`: services that can be added by id (request_mcp_change). `requests`: changes asked for and how they were answered. No secret is listed.",
+            description: "List configured MCP servers (status, agentName, storage), available `presets`, and pending `requests`. No secrets.",
             input_schema: json!({ "type": "object", "properties": {} }),
         },
         ToolDef {
             name: REQUEST_MCP_CHANGE,
-            description: concat!(
-                "Ask to change the person's MCP servers: add one (a preset by id, a remote server by https URL that signs in with OAuth or needs nothing, or a command run on this device), remove one, or turn one on or off (by id or agentName, from list_mcp_servers). ",
-                "Nothing changes until the person allows it in Zeron's window, which shows them what you asked and why: you can't allow it for them. ",
-                "Once allowed, a server that signs in opens its sign-in in their browser. ",
-                "A server that takes an API key can't be asked for (it would carry the key): ask the person to add it in Settings → MCP. ",
-                "With wait_secs, waits up to that long for their answer (and, for a sign-in, for them to finish it) and says how it went; otherwise returns at once with the request's id: call again with the same change to see it, or list_mcp_servers. ",
-                "New servers reach agents in chats started after they're connected."
-            ),
+            description: "Request adding (preset, https url, or stdio command), removing, enabling, or disabling an MCP server. User must approve in Zeron; API-key servers must be added in Settings → MCP. New servers apply to new chats.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "action": { "type": "string", "enum": ["add", "remove", "enable", "disable"] },
-                    "preset": { "type": "string", "description": "add: a preset's id (list_mcp_servers' presets), e.g. linear." },
-                    "url": { "type": "string", "description": "add: a remote MCP server's https URL." },
-                    "auth": { "type": "string", "enum": ["oauth", "none"], "description": "add with url: how it signs in (default oauth)." },
-                    "command": { "type": "string", "description": "add: a command that runs a stdio MCP server on this device, e.g. npx." },
-                    "args": { "type": "array", "items": { "type": "string" }, "description": "add with command: its arguments." },
-                    "name": { "type": "string", "description": "add: its name (a preset's own when omitted)." },
-                    "account": { "type": "string", "description": "add: a name for the account (Work, Personal), for a service connected more than once." },
-                    "server": { "type": "string", "description": "remove / enable / disable: the server's id or agentName." },
-                    "reason": { "type": "string", "description": "Why, in a sentence, shown to the person." },
-                    "wait_secs": { "type": "integer", "minimum": 0, "maximum": 600, "description": "Wait up to this long for the person's answer (default 0: return at once)." }
+                    "preset": { "type": "string", "description": "add: preset id (list_mcp_servers)." },
+                    "url": { "type": "string", "description": "add: remote https URL." },
+                    "auth": { "type": "string", "enum": ["oauth", "none"], "description": "add url auth (default oauth)." },
+                    "command": { "type": "string", "description": "add: local stdio command." },
+                    "args": { "type": "array", "items": { "type": "string" }, "description": "add: command args." },
+                    "name": { "type": "string", "description": "add: server name." },
+                    "account": { "type": "string", "description": "add: account label." },
+                    "server": { "type": "string", "description": "remove/enable/disable: id or agentName." },
+                    "reason": { "type": "string", "description": "Reason shown to user." },
+                    "wait_secs": { "type": "integer", "minimum": 0, "maximum": 600, "description": "Wait for user response (default 0)." }
                 },
                 "required": ["action"]
             }),

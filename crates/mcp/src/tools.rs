@@ -97,36 +97,36 @@ fn catalog() -> Vec<ToolDef> {
     let mut tools = vec![
         ToolDef {
             name: "whoami",
-            description: "Which chat and device this server speaks for, plus the engine's workspace mode. Call this first when you need to know your own chat id.",
+            description: "Current chat, device, and workspace mode. Call first to get your chat id.",
             input_schema: json!({ "type": "object", "properties": {} }),
         },
         ToolDef {
             name: "list_devices",
-            description: "Devices in this workspace (the local engine's device is flagged). Chats and projects are hosted on a device. `online`: seen in the last 70 s (always true for this one); run_command reaches any online device.",
+            description: "Workspace devices (local flagged). `online`: seen within 70 s; run_command reaches any online device.",
             input_schema: json!({ "type": "object", "properties": {} }),
         },
         ToolDef {
             name: DEVICE_STATS,
-            description: "One device's machine stats, asked live of that device (local when omitted): OS (name, version, kernel, architecture), CPU (model, physical and logical cores), memory (total and available bytes), storage (the volumes holding Zeron's data and the home folder, plus every local volume: mount point, filesystem, total/available/used bytes), GPU names where the platform says them cheaply, uptime, load average (Unix), battery, and the Zeron engine version. Any field is null when that machine can't say. Another device answers within about 5 s, or the error says it's offline (with when it was last seen) or its Zeron is too old. Reports are cached for 5 s.",
+            description: "Live machine stats for a device (default local): OS, CPU, memory, storage volumes, GPUs, uptime, load, battery, engine version. Null if unavailable; 5 s cache.",
             input_schema: json!({ "type": "object", "properties": { "device": device_schema() } }),
         },
         ToolDef {
             name: "list_projects",
-            description: "Projects: folders on specific devices. Filter by device (id or name); omit for all projects. Use ids when names or paths repeat.",
+            description: "Projects on devices. Optional device filter (id or name).",
             input_schema: json!({ "type": "object", "properties": { "device": device_schema() } }),
         },
         ToolDef {
             name: "list_harnesses",
-            description: "Agent harnesses (claude-code, codex, cursor, …) on the chosen device (local when omitted). `connected` = installed, enabled and not known to be signed out: those are the providers you can delegate to, whichever provider you are. `signedIn` is null when the login state is unknown.",
+            description: "Agent harnesses on a device (default local). `connected`: usable for delegation. `signedIn` may be null.",
             input_schema: json!({ "type": "object", "properties": { "device": device_schema() } }),
         },
         ToolDef {
             name: "list_models",
-            description: "Models a harness offers on the chosen device (local engine when omitted). Model ids are harness-specific strings; pass one to create_chat.",
+            description: "Models for a harness on a device (default local). Pass model id to create_chat.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "harness": { "type": "string", "description": "Harness id, e.g. claude-code or codex." },
+                    "harness": { "type": "string", "description": "Harness id, e.g. claude-code." },
                     "device": device_schema()
                 },
                 "required": ["harness"]
@@ -134,62 +134,62 @@ fn catalog() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "list_chats",
-            description: "Chats with project, device, harness/model, sidebar status, and last activity. Status is working, waiting (its turn ended into waiting on work that wakes it: waitingOn says what), awaitingInput (needs input), completed (unseen result), errored, or idle. statusStale marks expired live reports; terminalActivity explains OSC 7501 reports. sessionStatus is native execution state. Newest activity first.",
+            description: "List chats (newest first) with project, device, harness/model, status (working, waiting, awaitingInput, completed, errored, idle), and sessionStatus.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "project": { "type": "string", "description": "Only chats in this project (id, path, or name)." },
-                    "device": { "type": "string", "description": "Only chats hosted on this device (id or name)." },
+                    "project": { "type": "string", "description": "Filter by project (id, path, name)." },
+                    "device": { "type": "string", "description": "Filter by device (id, name)." },
                     "include_archived": { "type": "boolean", "default": false },
-                    "parent": { "type": "string", "description": "Only chats created by this chat (id, prefix, or title) — e.g. your own id to list the chats you spawned." },
+                    "parent": { "type": "string", "description": "Filter by parent chat (id, prefix, title)." },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 500, "default": 50 }
                 }
             }),
         },
         ToolDef {
             name: "get_chat",
-            description: "One chat's metadata, live status, and any question its agent is currently blocked on.",
+            description: "Chat metadata, live status, and pending input question.",
             input_schema: chat_key_schema(json!({})),
         },
         ToolDef {
             name: "create_chat",
-            description: "Create a child chat (kind subagent default with parent/origin), side chat (kind side), or standalone chat (kind chat, no parent). Any connected harness works (list_harnesses); delegation is one level deep. Optionally send a prompt and wait. For parallel delegation use create_chats.",
+            description: "Create a subagent (default with parent), side, or standalone chat on any connected harness (one level deep). Optionally send prompt and wait. Use create_chats for parallel creation.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "kind": { "type": "string", "enum": ["subagent", "side", "chat"], "description": "subagent (default with parent/origin), side (needs parent/origin), or chat (standalone, no parent)." },
-                    "project": { "type": "string", "description": "Project id, path, or name (optional; scoped to device when set)." },
-                    "device": { "type": "string", "description": "Host device id or name (default: local engine)." },
-                    "parent": { "type": "string", "description": "Parent chat id, prefix, or title (default: current chat)." },
-                    "harness": { "type": "string", "description": "Harness id (list_harnesses; default: connected, claude-code first)." },
-                    "model": { "type": "string", "description": "Model id (list_models; omit for default)." },
-                    "reasoning": { "type": "string", "description": "Reasoning level (e.g. low, medium, high, max)." },
-                    "sandbox": { "type": "string", "enum": ["read-only", "workspace-write", "danger-full-access"], "default": "workspace-write", "description": "Capped to caller's sandbox (accessCapped)." },
-                    "access": { "type": "string", "enum": ["supervised", "auto-accept-edits", "auto", "full-access"], "description": "Harness accessMode (list_harnesses); defaults to and capped at caller's access (accessCapped)." },
-                    "plan": { "type": "boolean", "default": false, "description": "Plan mode (harnesses with supportsPlan)." },
-                    "title": { "type": "string", "description": "Sidebar title (auto-titled if omitted)." },
+                    "kind": { "type": "string", "enum": ["subagent", "side", "chat"], "description": "subagent|side|chat." },
+                    "project": { "type": "string", "description": "Project id, path, or name." },
+                    "device": { "type": "string", "description": "Host device (default local)." },
+                    "parent": { "type": "string", "description": "Parent chat (default current)." },
+                    "harness": { "type": "string", "description": "Harness id (list_harnesses)." },
+                    "model": { "type": "string", "description": "Model id (list_models)." },
+                    "reasoning": { "type": "string", "description": "Reasoning level." },
+                    "sandbox": { "type": "string", "enum": ["read-only", "workspace-write", "danger-full-access"], "default": "workspace-write", "description": "Capped to caller." },
+                    "access": { "type": "string", "enum": ["supervised", "auto-accept-edits", "auto", "full-access"], "description": "Capped to caller." },
+                    "plan": { "type": "boolean", "default": false, "description": "Plan mode." },
+                    "title": { "type": "string", "description": "Sidebar title." },
                     "branch": { "type": "string", "description": "Branch label." },
-                    "cwd": { "type": "string", "description": "Working directory override (default: project folder)." },
-                    "cloud": { "type": "boolean", "default": false, "description": "Run on its own Cloud machine cloning the project's GitHub repo." },
-                    "prompt": { "type": "string", "description": "First message to send." },
-                    "wait": { "type": "boolean", "default": false, "description": "With prompt: wait for first turn reply." },
+                    "cwd": { "type": "string", "description": "Working directory." },
+                    "cloud": { "type": "boolean", "default": false, "description": "Run on Cloud machine." },
+                    "prompt": { "type": "string", "description": "Initial prompt." },
+                    "wait": { "type": "boolean", "default": false, "description": "Wait for first turn." },
                     "timeout_secs": { "type": "integer", "minimum": 1, "maximum": 3600, "default": 600 }
                 }
             }),
         },
         ToolDef {
             name: "read_chat",
-            description: "Read a chat's transcript as plain messages (newest window by default). Tool calls are summarized one per line.",
+            description: "Read a chat's transcript (newest first; tool calls summarized).",
             input_schema: chat_key_schema(json!({
-                "limit": { "type": "integer", "minimum": 1, "maximum": 500, "default": 40, "description": "How many messages, counted from the newest." },
-                "offset": { "type": "integer", "minimum": 0, "default": 0, "description": "Skip this many newest messages (paging backwards)." },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 500, "default": 40, "description": "Messages from newest." },
+                "offset": { "type": "integer", "minimum": 0, "default": 0, "description": "Skip newest messages." },
                 "include_reasoning": { "type": "boolean", "default": false },
                 "include_tools": { "type": "boolean", "default": true }
             })),
         },
         ToolDef {
             name: "send_message",
-            description: "Send a message to a chat. Messages are attributed to your chat. mode 'auto' starts a turn when the chat is idle, steers a running turn through its live mailbox (at the next supported input boundary without interrupting the agent). Use mode 'queue' only to explicitly hold a message for later. With wait=true, blocks until the turn finishes and returns the assistant's reply. For parallel work use send_messages, or send to all chats with wait=false before waiting.",
+            description: "Send a message to a chat. mode 'auto' starts idle or steers running; 'queue' holds for later. wait=true blocks for reply. Use send_messages for parallel sends.",
             input_schema: chat_key_schema(json!({
                 "text": { "type": "string" },
                 "mode": { "type": "string", "enum": ["auto", "run", "steer", "queue"], "default": "auto" },
@@ -199,7 +199,7 @@ fn catalog() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "wait_for_turn",
-            description: "Wait for completed, awaitingInput, interrupted, errored, or timedOut. Native pendingInput can be answered with respond_to_input; terminalActivity input must be handled in its terminal. Stale/offline activity is not completion. Returns assistant replies when available.",
+            description: "Wait for completed, awaitingInput, interrupted, errored, or timedOut. Returns assistant replies when available.",
             input_schema: chat_key_schema(json!({
                 "timeout_secs": { "type": "integer", "minimum": 1, "maximum": 3600, "default": 600 }
             })),
@@ -211,9 +211,9 @@ fn catalog() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "respond_to_input",
-            description: "Answer a question the chat's agent is blocked on (see get_chat / wait_for_turn pendingInput). Labels are the option strings, or free text for open questions.",
+            description: "Answer a blocked chat's pendingInput question. Labels are option strings or free text.",
             input_schema: chat_key_schema(json!({
-                "request_id": { "type": "string", "description": "The pending request id. Defaults to the chat's current pending question." },
+                "request_id": { "type": "string", "description": "Pending request id (default current)." },
                 "answers": {
                     "type": "array",
                     "items": {
@@ -229,7 +229,7 @@ fn catalog() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "archive_chat",
-            description: "Archive a chat (hide it from the active sidebar list); pass archived=false to restore. Use it to tidy up chats you created.",
+            description: "Archive a chat (archived=false restores).",
             input_schema: chat_key_schema(json!({
                 "archived": { "type": "boolean", "default": true }
             })),
@@ -239,12 +239,12 @@ fn catalog() -> Vec<ToolDef> {
         (
             "create_chats",
             "create_chat",
-            "Create multiple chats concurrently (each request takes create_chat args; wait defaults to false). Results preserve request order with per-request errors; successful requests are not rolled back.",
+            "Create multiple chats concurrently (create_chat args per item; wait defaults false). Preserves order with per-item errors.",
         ),
         (
             "send_messages",
             "send_message",
-            "Send messages to multiple independent chats concurrently. Prefer this to delegate parallel work to existing chats. Each request has send_message arguments; wait defaults to false. If wait=true, requests still run concurrently. Results preserve request order and include per-request errors; successful sends are not rolled back. Do not include dependent messages to the same chat.",
+            "Send messages to independent chats concurrently (send_message args per item; wait defaults false). Preserves order with per-item errors.",
         ),
     ] {
         let item_schema = tools
@@ -336,22 +336,12 @@ const SHOW_IMAGE: &str = "show_image";
 const WAIT_ON_BACKGROUND: &str = "wait_on_background";
 
 const WAIT_ON_BACKGROUND_DESCRIPTION: &str = "\
-Say that you'll wait on background work you started, so this chat reads as waiting (not finished) \
-after your turn ends, until that work ends and you're woken to carry on. Pass the ids your tools \
-gave the background tasks (a background command says the id it runs under). Use it for work you'll \
-come back to: a test run, a build, a long check. Never for something you leave running on purpose \
-(a dev server, a file watcher): nothing is coming, and the chat would look busy. Background agents \
-you started are waited on already. `waiting: false` takes a mark back. It doesn't stop or change \
-the work. Refused where your runtime doesn't wake you when background work ends: wait for the work \
-inside your turn instead.";
+Mark background task ids this chat will wait on after its turn ends until they finish and wake it. \
+Use for finite tasks (builds, tests), never daemons. `waiting: false` clears marks.";
 
 const SHOW_IMAGE_DESCRIPTION: &str = "\
-Show an image file (a screenshot, a rendered chart or diagram, a photo) inline in this chat, above \
-your final text reply; call it before writing that reply, once per image, in the order they should \
-appear. PNG, JPEG, WebP, or GIF, at most 10 MB and 4096 pixels on a side. Zeron copies the file \
-into the chat, so it stays visible after the file changes or is deleted. The reader \
-already sees the image, so the reply should not announce or describe it: add only what the image \
-doesn't show.";
+Show an image file inline above your final reply (PNG/JPEG/WebP/GIF, <=10 MB, <=4096 px). \
+Zeron copies the file; don't restate what the image shows.";
 
 const SHOW_VISUAL_DESCRIPTION: &str = "\
 Show an interactive visual (chart, table, dashboard, diagram, simulation, 3D view) inline in this \
@@ -4182,6 +4172,23 @@ mod tests {
             "timeout_secs",
         ];
 
+        let mut total_excl_show_visual = 0usize;
+        for def in &list {
+            let wire = serde_json::to_string(&json!({
+                "name": def.name,
+                "description": def.description,
+                "inputSchema": def.input_schema,
+            }))
+            .unwrap();
+            if def.name != SHOW_VISUAL {
+                total_excl_show_visual += wire.len();
+            }
+        }
+        assert!(
+            total_excl_show_visual <= 29000,
+            "core catalog excl show_visual is {total_excl_show_visual} bytes (limit 29000)"
+        );
+
         for name in ["create_chat", "create_chats"] {
             let def = list.iter().find(|t| t.name == name).unwrap();
             let wire = serde_json::to_string(&json!({
@@ -4191,8 +4198,8 @@ mod tests {
             }))
             .unwrap();
             assert!(
-                wire.len() <= 2500,
-                "{name} wire schema is {} bytes (limit 2500)",
+                wire.len() <= 1800,
+                "{name} wire schema is {} bytes (limit 1800)",
                 wire.len()
             );
 
