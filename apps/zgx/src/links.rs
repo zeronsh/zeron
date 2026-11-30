@@ -5,7 +5,9 @@
 //! §16.1, §16.3):
 //!   links.resolve { ctx, candidates }
 //!       what each link or inline code of a reply is and where it goes
-//!       (§5.3): `{ [id] = Resolution }` — see `resolve`.
+//!       (§5.3): `{ [id] = Resolution }` — see `resolve`. A name no earlier
+//!       step finds is searched for in the root (L5): at most eight searches
+//!       a call, a name wanted twice searched once.
 //!   links.open_chat { url }
 //!       a chat's link opened, in this workspace only:
 //!       "opened" | "other_workspace" | "unknown" | "not_ready".
@@ -18,7 +20,7 @@ use zeron_proto::links::{
 };
 use zgx_script::{ScriptHost, Shared, Value};
 
-use crate::files::HostMeta;
+use crate::files::{HostMeta, NameHit, Searched};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Target {
@@ -223,6 +225,12 @@ fn tell(target: Target) {
 const MAX_CANDIDATES: usize = 64;
 /// The agent's directories tried for a bare path (§5.3 L4), newest first.
 const MAX_AGENT_DIRS: usize = 4;
+/// The most searches one call makes (§5.4, §8.5), a name wanted by several
+/// candidates counted once. A candidate past them is searched for no more
+/// than an old engine's: nothing found.
+const MAX_SEARCHES: usize = 8;
+/// The most places a search offers for one link (§5.3 L5).
+const MAX_SEARCH_PLACES: usize = 25;
 
 /// What a reply's links are resolved against (§5.1), as `links.resolve` gets
 /// it.
@@ -252,6 +260,7 @@ enum Kind {
     RemoteOutside,
     Chat,
     Web,
+    Ambiguous,
     Missing,
     NotLink,
 }
@@ -265,6 +274,7 @@ impl Kind {
             Kind::RemoteOutside => "remote_outside",
             Kind::Chat => "chat",
             Kind::Web => "web",
+            Kind::Ambiguous => "ambiguous",
             Kind::Missing => "missing",
             Kind::NotLink => "not_link",
         }
@@ -277,6 +287,7 @@ enum How {
     Literal,
     Stripped,
     AgentDir,
+    Search,
 }
 
 impl How {
@@ -285,12 +296,12 @@ impl How {
             How::Literal => "literal",
             How::Stripped => "stripped",
             How::AgentDir => "agent_dir",
+            How::Search => "search",
         }
     }
 }
 
-/// One link's answer (§16.1 `Resolution`; `ambiguous`/`pending` come with
-/// the search step).
+/// One link's answer (§16.1 `Resolution`).
 #[derive(Debug, Clone, PartialEq)]
 struct Resolution {
     kind: Kind,
@@ -305,6 +316,12 @@ struct Resolution {
     /// `web`: the validated URL.
     url: Option<String>,
     loopback_port: Option<u16>,
+    /// `ambiguous`: each place it might be, as `(path, outside the root)`,
+    /// in step order.
+    candidates: Option<Vec<(String, bool)>>,
+    /// The root's index was still being built when a search was needed: not
+    /// all of it was searched, so a `missing` is no verdict (§13).
+    pending: bool,
 }
 
 impl Resolution {
@@ -319,6 +336,8 @@ impl Resolution {
             chat: None,
             url: None,
             loopback_port: None,
+            candidates: None,
+            pending: false,
         }
     }
 
@@ -358,6 +377,16 @@ impl Resolution {
         }
         if let Some(port) = self.loopback_port {
             fields.push(("loopback_port", Value::Num(f64::from(port))));
+        }
+        if let Some(candidates) = &self.candidates {
+            let items = candidates
+                .iter()
+                .map(|(path, outside)| Value::record([("path", Value::from(path.as_str())), ("outside", Value::Bool(*outside))]))
+                .collect::<Vec<_>>();
+            fields.push(("candidates", Value::List(items.into())));
+        }
+        if self.pending {
+            fields.push(("pending", Value::Bool(true)));
         }
         Value::record(fields)
     }
@@ -426,8 +455,7 @@ fn text_of(candidate: &Candidate) -> Option<&str> {
 }
 
 /// Steps L0–L2 for one candidate, and the places L1/L3/L4 would look for
-/// the rest. (L5, the search, goes after `tries` fail, before L6: the
-/// `Done(missing)` in `conclude`.)
+/// the rest. (L5, the search, goes after `tries` find nothing: `resolve`.)
 fn plan(ctx: &Ctx, agent_dirs: &[String], candidate: &Candidate) -> Plan {
     let Some(text) = text_of(candidate) else {
         return Plan::Done(Resolution::not_link());
@@ -549,21 +577,99 @@ fn found_places(ctx: &Ctx, lookup: &Lookup, found: &HashMap<&str, &HostMeta>) ->
     places
 }
 
-/// L6: one place ⇒ it; none ⇒ `missing`. (More than one is `ambiguous`
-/// once the search step exists: for now the first, the newest directory the
-/// agent was in, wins.)
-fn conclude(mut places: Vec<Resolution>) -> Resolution {
-    if places.is_empty() { Resolution::of(Kind::Missing) } else { places.swap_remove(0) }
+/// The last name of `written` (what the index is searched by).
+fn basename(written: &str) -> &str {
+    written.rsplit('/').next().unwrap_or(written)
+}
+
+/// Whether `path` (from the root) ends with `written` as a whole run of
+/// names, or is it.
+fn ends_with_path(path: &str, written: &str, ignoring_case: bool) -> bool {
+    let (path, written) = if ignoring_case { (path.to_lowercase(), written.to_lowercase()) } else { (path.to_string(), written.to_string()) };
+    path == written || path.strip_suffix(written.as_str()).is_some_and(|head| head.ends_with('/'))
+}
+
+/// L5: the places among a search's `hits` that end with what was written
+/// (`/<written>`; a bare name is a name exactly): those that match as
+/// written, else those that match ignoring case; a folder only for a link to
+/// one. At most `MAX_SEARCH_PLACES`, in the order the engine ranked them.
+fn search_places(link: &LinkRef, hits: &[NameHit]) -> Vec<Resolution> {
+    let fits = |hit: &&NameHit| !link.dir || hit.kind == "dir";
+    let pick = |ignoring_case: bool| -> Vec<&NameHit> {
+        hits.iter().filter(fits).filter(|hit| ends_with_path(&hit.path, &link.written, ignoring_case)).collect()
+    };
+    let mut matched = pick(false);
+    if matched.is_empty() {
+        matched = pick(true);
+    }
+    matched
+        .into_iter()
+        .take(MAX_SEARCH_PLACES)
+        .map(|hit| {
+            let mut place = Resolution::of(if hit.kind == "dir" { Kind::WorkspaceDir } else { Kind::WorkspaceFile });
+            place.path = Some(hit.path.clone());
+            place.how = Some(How::Search);
+            if place.kind == Kind::WorkspaceFile { place.at(link) } else { place }
+        })
+        .collect()
+}
+
+/// L6, over what the steps found (in step order): the first step that found
+/// anything decides. One place ⇒ it. More than one ⇒ `ambiguous`, for the
+/// person to choose — the newest directory the agent was in is not taken
+/// over the others (§11: only a single one is chosen for them). None ⇒
+/// `missing`.
+fn conclude(link: &LinkRef, places: Vec<Resolution>) -> Resolution {
+    let Some(step) = places.first().map(|p| p.how) else { return Resolution::of(Kind::Missing) };
+    let mut places: Vec<Resolution> = places.into_iter().filter(|p| p.how == step).collect();
+    // The same place reached twice (a directory spelled two ways).
+    let mut seen: Vec<(Kind, Option<String>)> = Vec::new();
+    places.retain(|p| {
+        let key = (p.kind, p.path.clone());
+        let new = !seen.contains(&key);
+        seen.push(key);
+        new
+    });
+    if places.len() == 1 {
+        return places.swap_remove(0);
+    }
+    let mut ambiguous = Resolution::of(Kind::Ambiguous).at(link);
+    ambiguous.candidates = Some(
+        places
+            .into_iter()
+            .map(|p| (p.path.unwrap_or_default(), matches!(p.kind, Kind::OutsideFile | Kind::RemoteOutside)))
+            .collect(),
+    );
+    ambiguous
+}
+
+/// A link once the metadata has answered.
+enum Settled {
+    Done(Resolution),
+    /// Found by L1–L4, so not searched for.
+    Found(Lookup, Vec<Resolution>),
+    /// Found by none of them, and the kind of link a search may find.
+    Search(Lookup),
 }
 
 /// Resolve `candidates` (§5.3): parse and plan each, ask `metadata` once for
-/// every path any of them needs, then settle each in step order. `metadata`
-/// is the filesystem (`files::paths_metadata`), one entry per path asked, in
-/// order; its failure, as `"offline"`, fails the whole call.
-async fn resolve<F, Fut>(ctx: &Ctx, candidates: &[Candidate], metadata: F) -> Result<Vec<(String, Resolution)>, String>
+/// every path any of them needs, then settle each in step order; those no
+/// step found are searched for (`search`, once, with at most `MAX_SEARCHES`
+/// names), as inline code or a link may be (a tool row's path is exact).
+/// `metadata` is the filesystem (`files::paths_metadata`), one entry per path
+/// asked, in order; its failure, as `"offline"`, fails the whole call. A
+/// search never fails the call (`files::search_names`).
+async fn resolve<F, Fut, S, SFut>(
+    ctx: &Ctx,
+    candidates: &[Candidate],
+    metadata: F,
+    search: S,
+) -> Result<Vec<(String, Resolution)>, String>
 where
     F: FnOnce(Vec<String>) -> Fut,
     Fut: Future<Output = Result<Vec<Option<HostMeta>>, String>>,
+    S: FnOnce(Vec<String>) -> SFut,
+    SFut: Future<Output = Searched>,
 {
     if candidates.len() > MAX_CANDIDATES {
         return Err(format!("at most {MAX_CANDIDATES} candidates"));
@@ -592,13 +698,57 @@ where
     let found: HashMap<&str, &HostMeta> =
         asked.iter().zip(&metas).filter_map(|(path, meta)| meta.as_ref().map(|m| (path.as_str(), m))).collect();
 
-    // (L5 would go here: the lookups still without a place, searched.)
-    Ok(plans
+    let settled: Vec<(&Candidate, Settled)> = plans
         .into_iter()
         .map(|(candidate, plan)| {
-            let resolution = match plan {
-                Plan::Done(done) => done,
-                Plan::Lookup(lookup) => conclude(found_places(ctx, &lookup, &found)),
+            let settled = match plan {
+                Plan::Done(done) => Settled::Done(done),
+                Plan::Lookup(lookup) => {
+                    let places = found_places(ctx, &lookup, &found);
+                    // L5: a link to a place no step found, which wasn't
+                    // written whole (a bare or partial name may be anywhere
+                    // in the root), and isn't a tool row's exact path.
+                    if places.is_empty() && lookup.link.needs_lookup && candidate.source != Source::Tool && !basename(&lookup.link.written).is_empty() {
+                        Settled::Search(lookup)
+                    } else {
+                        Settled::Found(lookup, places)
+                    }
+                }
+            };
+            (candidate, settled)
+        })
+        .collect();
+
+    // The names to search for: each once, the first MAX_SEARCHES in the
+    // order the candidates came.
+    let mut names: Vec<String> = Vec::new();
+    for (_, settled) in &settled {
+        if let Settled::Search(lookup) = settled {
+            let name = basename(&lookup.link.written);
+            if names.len() < MAX_SEARCHES && !names.iter().any(|n| n == name) {
+                names.push(name.to_string());
+            }
+        }
+    }
+    let searched = if names.is_empty() { Searched::default() } else { search(names.clone()).await };
+
+    Ok(settled
+        .into_iter()
+        .map(|(candidate, settled)| {
+            let resolution = match settled {
+                Settled::Done(done) => done,
+                Settled::Found(lookup, places) => conclude(&lookup.link, places),
+                Settled::Search(lookup) => {
+                    let hits = names
+                        .iter()
+                        .position(|n| n == basename(&lookup.link.written))
+                        .and_then(|i| searched.hits.get(i));
+                    let mut resolution = conclude(&lookup.link, hits.map(|h| search_places(&lookup.link, h)).unwrap_or_default());
+                    // An index still being built has told only some of what
+                    // it will: not final, whatever was found (§13).
+                    resolution.pending = hits.is_some() && searched.building;
+                    resolution
+                }
             };
             (candidate.id.clone(), resolution)
         })
@@ -655,7 +805,13 @@ async fn resolve_action(arg: Value) -> Result<Value, String> {
     let (mut ctx, device, target, candidates) = read_request(&arg)?;
     ctx.remote = crate::files::route_to(device).await.is_some();
     let target_ref = &target;
-    let answers = resolve(&ctx, &candidates, |paths| async move { crate::files::paths_metadata(target_ref, &paths).await }).await?;
+    let answers = resolve(
+        &ctx,
+        &candidates,
+        |paths| async move { crate::files::paths_metadata(target_ref, &paths).await },
+        |names| async move { crate::files::search_names(target_ref, &names).await },
+    )
+    .await?;
     Ok(Value::record(answers.into_iter().map(|(id, resolution)| (id, resolution.to_value()))))
 }
 
@@ -756,11 +912,44 @@ mod tests {
     struct Disk {
         has: Vec<(&'static str, &'static str)>,
         asks: Rc<RefCell<Vec<Vec<String>>>>,
+        /// What the root's index has (path from the root, kind), searched by
+        /// name as fff does, a name anywhere in a file's: "a.rs" finds
+        /// "ba.rs" too, any case.
+        index: Vec<(&'static str, &'static str)>,
+        building: bool,
+        /// A search that fails: nothing found, no word of the index.
+        broken: bool,
+        searches: Rc<RefCell<Vec<Vec<String>>>>,
     }
 
     impl Disk {
         fn new(has: &[(&'static str, &'static str)]) -> Disk {
-            Disk { has: has.to_vec(), asks: Rc::default() }
+            Disk { has: has.to_vec(), asks: Rc::default(), index: vec![], building: false, broken: false, searches: Rc::default() }
+        }
+
+        /// A disk whose files are also in the index (as `file`s).
+        fn indexed(files: &[&'static str]) -> Disk {
+            let mut disk = Disk::new(&[]);
+            disk.index = files.iter().map(|p| (*p, "file")).collect();
+            disk
+        }
+
+        fn building(mut self) -> Disk {
+            self.building = true;
+            self
+        }
+
+        fn searched(&self) -> Vec<Vec<String>> {
+            self.searches.borrow().clone()
+        }
+
+        fn find(&self, name: &str) -> Vec<NameHit> {
+            let name = name.to_lowercase();
+            self.index
+                .iter()
+                .filter(|(path, _)| basename(path).to_lowercase().contains(&name))
+                .map(|(path, kind)| NameHit { path: path.to_string(), kind })
+                .collect()
         }
 
         fn meta(&self, path: &str) -> Option<HostMeta> {
@@ -776,17 +965,31 @@ mod tests {
                 .map(|(id, text, source)| Candidate { id: id.to_string(), text: text.to_string(), source: *source })
                 .collect();
             let asks = self.asks.clone();
-            let answer = block_on(resolve(ctx, &candidates, |paths| {
-                let out = paths.iter().map(|p| self.meta(p)).collect();
-                asks.borrow_mut().push(paths);
-                std::future::ready(Ok(out))
-            }))?;
+            let answer = block_on(resolve(
+                ctx,
+                &candidates,
+                |paths| {
+                    let out = paths.iter().map(|p| self.meta(p)).collect();
+                    asks.borrow_mut().push(paths);
+                    std::future::ready(Ok(out))
+                },
+                |names| {
+                    let hits = names.iter().map(|n| if self.broken { Vec::new() } else { self.find(n) }).collect();
+                    self.searches.borrow_mut().push(names);
+                    std::future::ready(Searched { building: self.building && !self.broken, hits })
+                },
+            ))?;
             Ok(answer.into_iter().collect())
         }
 
         fn asked(&self) -> Vec<Vec<String>> {
             self.asks.borrow().clone()
         }
+    }
+
+    /// A search that finds nothing, the index ready.
+    fn no_search(names: Vec<String>) -> std::future::Ready<Searched> {
+        std::future::ready(Searched { building: false, hits: vec![Vec::new(); names.len()] })
     }
 
     fn ctx(root: &str) -> Ctx {
@@ -1156,10 +1359,276 @@ mod tests {
         assert!(none.asked().is_empty());
     }
 
+    // -- L5, L6: search, ambiguous, pending (§5.3, §13) ---------------------------
+
+    fn found_by_search(path: &str) -> Resolution {
+        file(path, How::Search)
+    }
+
+    fn ambiguous(places: &[(&str, bool)]) -> Resolution {
+        let mut r = Resolution::of(Kind::Ambiguous);
+        r.candidates = Some(places.iter().map(|(p, outside)| (p.to_string(), *outside)).collect());
+        r
+    }
+
+    /// §9: `parse.rs` is only one file, found by its name wherever it is.
+    #[test]
+    fn a_name_only_one_file_has_is_found_by_search() {
+        let disk = Disk::indexed(&["crates/proto/src/links/parse.rs", "crates/proto/src/links/reparse.rs", "crates/x/parse.rs.bak"]);
+        for source in [Source::Href, Source::Code] {
+            assert_eq!(
+                one(&disk, &ctx("/w"), "parse.rs", source),
+                found_by_search("crates/proto/src/links/parse.rs"),
+                "{source:?}"
+            );
+        }
+        // A position goes along.
+        let mut at = found_by_search("crates/proto/src/links/parse.rs");
+        at.line = Some(42);
+        at.column = Some(7);
+        assert_eq!(one(&disk, &ctx("/w"), "parse.rs:42:7", Source::Code), at);
+        // The folder it was written with has to match, whole names from its end.
+        assert_eq!(
+            one(&disk, &ctx("/w"), "links/parse.rs", Source::Code),
+            found_by_search("crates/proto/src/links/parse.rs")
+        );
+        assert_eq!(one(&disk, &ctx("/w"), "inks/parse.rs", Source::Href), Resolution::of(Kind::Missing));
+        assert_eq!(one(&disk, &ctx("/w"), "proto/parse.rs", Source::Href), Resolution::of(Kind::Missing));
+        // The metadata is asked first, the search only for what it didn't find.
+        let there = Disk::new(&[("/w/parse.rs", "file")]);
+        assert_eq!(one(&there, &ctx("/w"), "parse.rs", Source::Code), file("parse.rs", How::Literal));
+        assert!(there.searched().is_empty());
+    }
+
+    /// §9: `lane_tab.luau` is two files (the app's, the template's): the
+    /// person chooses.
+    #[test]
+    fn a_name_in_two_places_is_ambiguous() {
+        let disk = Disk::indexed(&[
+            "apps/zgx/ui/screens/chat/lane_tab.luau",
+            "apps/zgx/templates/zeron-v2/screens/chat/lane_tab.luau",
+            "apps/zgx/ui/screens/chat/lane_tab_test.luau",
+        ]);
+        let expected = ambiguous(&[
+            ("apps/zgx/ui/screens/chat/lane_tab.luau", false),
+            ("apps/zgx/templates/zeron-v2/screens/chat/lane_tab.luau", false),
+        ]);
+        assert_eq!(one(&disk, &ctx("/w"), "lane_tab.luau", Source::Code), expected);
+        // The position is the link's, for whichever is chosen.
+        let mut at = expected.clone();
+        at.line = Some(9);
+        assert_eq!(one(&disk, &ctx("/w"), "lane_tab.luau:9", Source::Href), at);
+        // The folder narrows it to one.
+        assert_eq!(
+            one(&disk, &ctx("/w"), "templates/zeron-v2/screens/chat/lane_tab.luau", Source::Href),
+            found_by_search("apps/zgx/templates/zeron-v2/screens/chat/lane_tab.luau")
+        );
+        // A name searched once serves two links to it.
+        let answers = disk.run(&ctx("/w"), &[("1", "lane_tab.luau", Source::Code), ("2", "chat/lane_tab.luau", Source::Code)]).unwrap();
+        assert_eq!(answers["1"].kind, Kind::Ambiguous);
+        assert_eq!(answers["2"].kind, Kind::Ambiguous);
+        assert_eq!(disk.searched().last().unwrap(), &vec!["lane_tab.luau".to_string()]);
+        // Not one of the answers is a `missing`, and the scripts are told so.
+        assert!(!expected.pending);
+    }
+
+    /// Exact names first; only when none matches, ignoring the case.
+    #[test]
+    fn the_name_as_written_wins_over_the_name_in_another_case() {
+        let disk = Disk::indexed(&["docs/readme.md", "README.md", "sub/Readme.MD"]);
+        assert_eq!(one(&disk, &ctx("/w"), "README.md", Source::Href), found_by_search("README.md"));
+        let only_other_case = Disk::indexed(&["docs/readme.md"]);
+        assert_eq!(one(&only_other_case, &ctx("/w"), "README.md", Source::Href), found_by_search("docs/readme.md"));
+        let two = Disk::indexed(&["docs/readme.md", "sub/Readme.md"]);
+        assert_eq!(
+            one(&two, &ctx("/w"), "README.md", Source::Href),
+            ambiguous(&[("docs/readme.md", false), ("sub/Readme.md", false)])
+        );
+    }
+
+    /// A link to a folder is only offered folders.
+    #[test]
+    fn a_folder_link_is_searched_among_folders() {
+        let mut disk = Disk::indexed(&["a/lib.rs"]);
+        disk.index.push(("crates/lib", "dir"));
+        let mut dir = Resolution::of(Kind::WorkspaceDir);
+        dir.path = Some("crates/lib".into());
+        dir.how = Some(How::Search);
+        assert_eq!(one(&disk, &ctx("/w"), "lib/", Source::Href), dir);
+        // Without the slash a name may be either; a file's name has a file.
+        assert_eq!(one(&disk, &ctx("/w"), "lib.rs", Source::Href), found_by_search("a/lib.rs"));
+    }
+
+    /// §9: where the agent `cd`'d comes before the search, and a search is
+    /// then not made at all.
+    #[test]
+    fn the_agent_s_directory_comes_before_a_search() {
+        let mut disk = Disk::new(&[("/w/apps/zgx/src/chat.rs", "file")]);
+        disk.index = vec![("apps/zgx/src/chat.rs", "file"), ("crates/ui/src/chat.rs", "file")];
+        let mut c = ctx("/w");
+        c.agent_cmds = vec!["cd apps/zgx && cargo test".into()];
+        assert_eq!(one(&disk, &c, "src/chat.rs", Source::Code), file("apps/zgx/src/chat.rs", How::AgentDir));
+        assert!(disk.searched().is_empty());
+        // Without the `cd`, the search finds both: it can't tell.
+        assert_eq!(
+            one(&disk, &ctx("/w"), "src/chat.rs", Source::Code),
+            ambiguous(&[("apps/zgx/src/chat.rs", false), ("crates/ui/src/chat.rs", false)])
+        );
+        // A `cd` that doesn't have it leaves it to the search.
+        c.agent_cmds = vec!["cd crates".into()];
+        let elsewhere = Disk::indexed(&["crates/ui/src/chat.rs"]);
+        assert_eq!(one(&elsewhere, &c, "ui/src/chat.rs", Source::Code), file("crates/ui/src/chat.rs", How::Search));
+    }
+
+    /// Two of the agent's directories having the name is two places, not
+    /// the newest of them; one spelled two ways is one.
+    #[test]
+    fn two_agent_directories_with_it_are_ambiguous() {
+        let disk = Disk::new(&[("/w/a/x.rs", "file"), ("/w/b/x.rs", "file")]);
+        let mut c = ctx("/w");
+        c.agent_cmds = vec!["cd /w/a".into(), "cd /w/b".into()];
+        // Newest first.
+        assert_eq!(one(&disk, &c, "x.rs", Source::Href), ambiguous(&[("b/x.rs", false), ("a/x.rs", false)]));
+        // Outside the root: said so.
+        let away = Disk::new(&[("/o1/x.rs", "file"), ("/o2/x.rs", "file")]);
+        c.agent_cmds = vec!["cd /o1".into(), "cd /o2".into()];
+        assert_eq!(one(&away, &c, "x.rs", Source::Href), ambiguous(&[("/o2/x.rs", true), ("/o1/x.rs", true)]));
+        // The same directory as `/private/…` is the same place.
+        let private = Disk::new(&[("/var/p/sub/x.rs", "file"), ("/private/var/p/sub/x.rs", "file")]);
+        let mut c = ctx("/var/p");
+        c.agent_cmds = vec!["cd /var/p/sub".into(), "cd /private/var/p/sub".into()];
+        assert_eq!(one(&private, &c, "x.rs", Source::Href), file("sub/x.rs", How::AgentDir));
+        // A file in the literal place wins over a second in an agent's.
+        let both = Disk::new(&[("/w/x.rs", "file"), ("/w/a/x.rs", "file")]);
+        c = ctx("/w");
+        c.agent_cmds = vec!["cd /w/a".into()];
+        assert_eq!(one(&both, &c, "x.rs", Source::Href), file("x.rs", How::Literal));
+    }
+
+    /// §13: an index still being built has told only some of what it will:
+    /// nothing found is not `missing`; what's found is not final either.
+    #[test]
+    fn a_building_index_is_pending_not_missing() {
+        let building = Disk::indexed(&["src/other.rs", "deep/parse.rs"]).building();
+        let mut pending = Resolution::of(Kind::Missing);
+        pending.pending = true;
+        assert_eq!(one(&building, &ctx("/w"), "nope.rs", Source::Code), pending);
+        let mut found = found_by_search("deep/parse.rs");
+        found.pending = true;
+        assert_eq!(one(&building, &ctx("/w"), "parse.rs", Source::Code), found);
+        // Once it is ready, the same names have their answers.
+        let ready = Disk::indexed(&["src/other.rs", "deep/parse.rs"]);
+        assert_eq!(one(&ready, &ctx("/w"), "nope.rs", Source::Code), Resolution::of(Kind::Missing));
+        assert_eq!(one(&ready, &ctx("/w"), "parse.rs", Source::Code), found_by_search("deep/parse.rs"));
+        // What no search was needed for is no one's pending.
+        let there = Disk::new(&[("/w/a.rs", "file")]).building();
+        assert_eq!(one(&there, &ctx("/w"), "a.rs", Source::Code), file("a.rs", How::Literal));
+        assert_eq!(one(&there, &ctx("/w"), "/tmp/x", Source::Href), outside("/tmp/x"));
+        assert!(there.searched().is_empty());
+        // Said to the scripts as `pending = true`, and only then.
+        assert!(matches!(pending.to_value().field("pending"), Some(Value::Bool(true))));
+        assert!(Resolution::of(Kind::Missing).to_value().field("pending").is_none());
+    }
+
+    /// An engine with no search, or one that fails: nothing found, the
+    /// links that were found already stay found.
+    #[test]
+    fn a_search_that_fails_finds_nothing() {
+        let mut disk = Disk::indexed(&["deep/parse.rs"]);
+        disk.broken = true;
+        disk.has = vec![("/w/a.rs", "file")];
+        let answers = disk
+            .run(&ctx("/w"), &[("1", "a.rs", Source::Code), ("2", "parse.rs", Source::Code), ("3", "parse.rs", Source::Href)])
+            .unwrap();
+        assert_eq!(answers["1"], file("a.rs", How::Literal));
+        assert_eq!(answers["2"], Resolution::of(Kind::Missing));
+        assert_eq!(answers["3"], Resolution::of(Kind::Missing));
+        // A search that answers for none of the names (nothing at all).
+        let candidates = [Candidate { id: "a".into(), text: "parse.rs".into(), source: Source::Code }];
+        let answer = block_on(resolve(
+            &ctx("/w"),
+            &candidates,
+            |p| std::future::ready(Ok(vec![None; p.len()])),
+            |_| std::future::ready(Searched::default()),
+        ))
+        .unwrap();
+        assert_eq!(answer[0].1, Resolution::of(Kind::Missing));
+    }
+
+    /// §5.4, §8.5: eight searches to a call, a name once; a path a tool row
+    /// names, a `./` path, and a path found by the metadata cost none.
+    #[test]
+    fn a_call_makes_at_most_eight_searches_for_distinct_names() {
+        let mut disk = Disk::indexed(&["n0.rs", "d/n1.rs", "d/n8.rs", "d/n9.rs"]);
+        disk.has = vec![("/w/here.rs", "file")];
+        let mut candidates: Vec<(String, String, Source)> = (0..10).map(|n| (format!("c{n}"), format!("n{n}.rs"), Source::Code)).collect();
+        candidates.push(("twice".into(), "d/n1.rs".into(), Source::Href));
+        candidates.push(("again".into(), "n0.rs:3".into(), Source::Code));
+        candidates.push(("tool".into(), "n2.rs".into(), Source::Tool));
+        candidates.push(("dot".into(), "./n3.rs".into(), Source::Href));
+        candidates.push(("here".into(), "here.rs".into(), Source::Code));
+        let refs: Vec<(&str, &str, Source)> = candidates.iter().map(|(a, b, c)| (a.as_str(), b.as_str(), *c)).collect();
+        let answers = disk.run(&ctx("/w"), &refs).unwrap();
+        // One ask for the lot, with the eight first names, each once.
+        assert_eq!(disk.searched().len(), 1);
+        assert_eq!(disk.searched()[0], (0..8).map(|n| format!("n{n}.rs")).collect::<Vec<_>>());
+        assert_eq!(answers["c0"], found_by_search("n0.rs"));
+        assert_eq!(answers["c1"], found_by_search("d/n1.rs"));
+        assert_eq!(answers["twice"], found_by_search("d/n1.rs"));
+        let mut at = found_by_search("n0.rs");
+        at.line = Some(3);
+        assert_eq!(answers["again"], at);
+        // Past the eighth name: not searched, so not found — and not
+        // pending either (the index isn't what stopped it).
+        assert_eq!(answers["c8"], Resolution::of(Kind::Missing));
+        assert_eq!(answers["c9"], Resolution::of(Kind::Missing));
+        assert_eq!(answers["tool"], Resolution::of(Kind::Missing));
+        assert_eq!(answers["dot"], Resolution::of(Kind::Missing));
+        assert_eq!(answers["here"], file("here.rs", How::Literal));
+        // Only candidates that need none: no search.
+        let quiet = Disk::indexed(&["a.rs"]);
+        quiet.run(&ctx("/w"), &[("a", "a.rs", Source::Tool), ("b", "./a.rs", Source::Href), ("c", "/tmp/a.rs", Source::Href), ("d", "self.state", Source::Code)]).unwrap();
+        assert!(quiet.searched().is_empty());
+        // No root, nowhere to search.
+        let mut rootless = ctx("");
+        rootless.root = None;
+        assert_eq!(one(&quiet, &rootless, "a.rs", Source::Href), Resolution::of(Kind::Missing));
+        assert!(quiet.searched().is_empty());
+    }
+
+    /// A name with many places offers the first twenty-five of them.
+    #[test]
+    fn a_search_offers_twenty_five_places_at_most() {
+        let paths: Vec<&'static str> = (0..40).map(|n| &*Box::leak(format!("d{n}/mod.rs").into_boxed_str())).collect();
+        let disk = Disk::indexed(&paths);
+        let answer = one(&disk, &ctx("/w"), "mod.rs", Source::Href);
+        assert_eq!(answer.kind, Kind::Ambiguous);
+        let places = answer.candidates.unwrap();
+        assert_eq!(places.len(), 25);
+        assert_eq!(places[0].0, "d0/mod.rs");
+        assert_eq!(places[24].0, "d24/mod.rs");
+    }
+
+    #[test]
+    fn an_ambiguous_answer_goes_to_the_scripts_with_its_places() {
+        let mut r = ambiguous(&[("a/x.rs", false), ("/o/x.rs", true)]);
+        r.line = Some(4);
+        let v = r.to_value();
+        assert_eq!(field_text(&v, "kind").as_deref(), Some("ambiguous"));
+        assert!(matches!(v.field("line"), Some(Value::Num(n)) if *n == 4.0));
+        assert!(v.field("path").is_none() && v.field("pending").is_none());
+        let Some(Value::List(places)) = v.field("candidates") else { panic!("no candidates") };
+        assert_eq!(places.len(), 2);
+        assert_eq!(field_text(&places[0], "path").as_deref(), Some("a/x.rs"));
+        assert!(matches!(places[0].field("outside"), Some(Value::Bool(false))));
+        assert!(matches!(places[1].field("outside"), Some(Value::Bool(true))));
+        assert_eq!(field_text(&found_by_search("a.rs").to_value(), "how").as_deref(), Some("search"));
+    }
+
     #[test]
     fn offline_fails_the_whole_call() {
         let candidates = [Candidate { id: "a".into(), text: "src/a.rs".into(), source: Source::Code }];
-        let answer = block_on(resolve(&ctx("/w"), &candidates, |_| std::future::ready(Err("offline".to_string()))));
+        let answer = block_on(resolve(&ctx("/w"), &candidates, |_| std::future::ready(Err("offline".to_string())), no_search));
         assert_eq!(answer.err().as_deref(), Some("offline"));
     }
 
@@ -1167,9 +1636,9 @@ mod tests {
     fn sixty_five_candidates_are_too_many() {
         let candidates: Vec<Candidate> =
             (0..65).map(|n| Candidate { id: n.to_string(), text: "a.rs".into(), source: Source::Href }).collect();
-        let answer = block_on(resolve(&ctx("/w"), &candidates, |_| std::future::ready(Ok(vec![]))));
+        let answer = block_on(resolve(&ctx("/w"), &candidates, |_| std::future::ready(Ok(vec![])), no_search));
         assert!(answer.is_err());
-        let answer = block_on(resolve(&ctx("/w"), &candidates[..64], |p| std::future::ready(Ok(vec![None; p.len()]))));
+        let answer = block_on(resolve(&ctx("/w"), &candidates[..64], |p| std::future::ready(Ok(vec![None; p.len()])), no_search));
         assert_eq!(answer.unwrap().len(), 64);
     }
 
