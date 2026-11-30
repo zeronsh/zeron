@@ -2457,6 +2457,34 @@ ui.command {
 		events:set(now)
 	end,
 }
+-- A finished reply of text, a tool and text again, each text with code: one
+-- reply, two Markdown texts asking about theirs.
+ui.command {
+	id = "code_blocks_turn",
+	title = "A finished turn of two texts and a tool, each with inline code",
+	run = function()
+		local s = table.clone(store.session:peek() or {})
+		s.cwd = "/work/atlas"
+		store.session:set(s)
+		local first = "First `src/parse.rs:12` and `self.state`."
+		local second = "Then `Cargo.toml` and `Node.js`, and `src/parse.rs:12` again."
+		store.messages:push {
+			id = "cb1",
+			role = "assistant",
+			text = first .. "\n\n" .. second,
+			model = "Opus",
+			at = "Sep 8, 1:55 PM",
+			copy = first .. "\n\n" .. second,
+			blocks = {
+				{ id = "t1", kind = "text", text = first },
+				{ id = "g:c1", kind = "tools", summary = "Read 1 file", tools = {
+					{ id = "c1", kind = "read", verb = "Read", target = "lexer.rs", path = "/work/atlas/src/lexer.rs" },
+				} },
+				{ id = "t2", kind = "text", text = second },
+			},
+		}
+	end,
+}
 -- A reply (its turn over) with code, and links whose labels say a path or
 -- say words.
 ui.command {
