@@ -12,6 +12,15 @@
 --       is on <device>" and Copy link; nothing is opened (this Mac's own
 --       localhost is not what was meant)
 --
+-- The services are the owner's machine's alone (the engine keeps those of the
+-- device its chat runs on), so a service is taken by its port, not by a device's
+-- name. A service whose address isn't the preview proxy's (a bare
+-- `localhost`) is none.
+--
+-- The host watches one chat's previews at a time: while one that isn't the
+-- watched is asked for, the panel's Ports show that chat's (the watch goes
+-- back after) — a flicker of up to `WAIT_MS` that a click accepts.
+--
 -- A link already to a preview address (`web.proj.localhost:7400`, one of the
 -- owner's services' own) is left as it is.
 --
@@ -122,31 +131,26 @@ local function called(sv: any): string
 	return authority(tostring(sv.url or "")) or tostring(sv.port)
 end
 
--- The service of the owner that serves `port`, as the owner's machine has
--- it (`mine`: that device's name, when it is known): not one of another
--- device's (a port two machines share is two services), the owner's own
--- preferred.
-local function service_on(list: { any }, port: number, mine: string?): any?
-	local found: any = nil
-	for _, sv in list do
-		if tonumber(sv.port) == port and type(sv.url) == "string" and sv.url ~= "" then
-			local device = if type(sv.device) == "string" and sv.device ~= "" then sv.device else nil
-			local other = device ~= nil and mine ~= nil and device ~= mine
-			if not other and (found == nil or (device ~= nil and device == mine)) then
-				found = sv
-			end
-		end
+-- Whether a service's address is one of the preview proxy's (a `*.localhost`
+-- host of its own): a bare `localhost:3000` (what zgx makes of a service when
+-- the proxy isn't up) is no preview, here or on another machine.
+local function preview_address(url: any): boolean
+	if type(url) ~= "string" then
+		return false
 	end
-	return found
+	local at = authority(url)
+	local host = if at then string.match(at, "^([^:]*)") else nil
+	return host ~= nil and string.sub(host, -10) == ".localhost"
 end
 
--- The name of this Mac, as the services say it (the devices' own).
-local function mac_name(): string?
-	local now: any = sessions.now:peek()
-	local devices: { any } = if type(now) == "table" and type(now.devices) == "table" then now.devices else {}
-	for _, d in devices do
-		if d.here then
-			return d.name
+-- The service of the owner that serves `port`. The host's list is the
+-- owner's machine's alone (the engine keeps the services of the device the
+-- chat runs on), so its device's name is not asked: an account's names for
+-- devices and the catalog's are two sources, and a device can be renamed.
+local function service_on(list: { any }, port: number): any?
+	for _, sv in list do
+		if tonumber(sv.port) == port and preview_address(sv.url) then
+			return sv
 		end
 	end
 	return nil
@@ -158,12 +162,12 @@ function M.decide(owner: string, url: string, list: { any }?): any
 	local port = Links.loopback(url) :: number
 	local at = authority(url)
 	for _, sv in list or {} do
-		if type(sv.url) == "string" and authority(sv.url) == at then
+		if preview_address(sv.url) and authority(sv.url) == at then
 			return { kind = "preview_link" }
 		end
 	end
 	local where = M.where_is(owner)
-	local sv = service_on(list or {}, port, if where.here then mac_name() else where.name)
+	local sv = service_on(list or {}, port)
 	if sv then
 		-- (The service's address, with the link's own path, query and fragment.)
 		local rest = string.match(url, "^%a[%w+.%-]*://[^/?#]*(.*)$") or ""

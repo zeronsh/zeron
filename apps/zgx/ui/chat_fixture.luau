@@ -2245,8 +2245,8 @@ ui.command {
 	end,
 }
 -- What ds/links reads of a click's keys (the span's `on_click` event) and of a
--- target: `mods_probe` is each of them as a word.
-local mods_probe = ui.state("mods_probe", "")
+-- target: `mods_said` is each of them as a word.
+local mods_said = ui.state("mods_said", "")
 ui.command {
 	id = "probe_links",
 	title = "Ask ds/links what a click's keys and a target are",
@@ -2283,7 +2283,7 @@ ui.command {
 		} do
 			table.insert(inert, `{target}={if Links.inert(target) then "inert" else "link"}`)
 		end
-		mods_probe:set(table.concat(says, ",") .. ";" .. table.concat(inert, " "))
+		mods_said:set(table.concat(says, ",") .. ";" .. table.concat(inert, " "))
 	end,
 }
 -- The user going to another tab of the owner's panel while a link waits.
