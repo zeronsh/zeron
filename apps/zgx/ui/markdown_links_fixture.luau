@@ -7,6 +7,8 @@
 --   lane    `owner = "lane9"`, `open` noting what it's given
 --   follow  `owner` a function: `who` says which chat now
 --   bare    an address written bare, owner "lane9"
+--   spaced, spaced_run   a link that didn't take (a space in its address)
+--   sentence, bracketed  an address bare in a sentence, in brackets
 --   slack, phone, creds, odd, broken   what isn't a link
 --   editor, route                      links the page's `open` takes
 --   local   a link to localhost: with no gate (ds/links: the app's) it goes
@@ -73,6 +75,13 @@ return ui.column {
 	block("editor", "[editor](vscode://file/work/a.rs:12)", { open = open }),
 	block("route", "[prefs](zeron://settings/providers)", { open = open }),
 	block("path", "[parser](Cargo.toml:12)", { open = open }),
+	-- (A link CommonMark doesn't take, its address having a space: its words
+	-- as written, the address in them no link.)
+	block("spaced", "[hỏng](https://exa mple.com) and [ok](https://example.com)", { open = open }),
+	block("spaced_run", "**[hỏng]**(https://exa mple.com) and [**ok**](https://example.com)", { open = open }),
+	-- (An address written bare keeps being a link: a sentence's end, brackets.)
+	block("sentence", "xem https://github.com.", { open = open }),
+	block("bracketed", "(https://a.com)", { open = open }),
 	-- (No gate in this VM, a plugin's: localhost is a link as any other.)
 	block("local", "[dev](http://localhost:3000/a)", { owner = "lane9" }),
 	ui.button {
