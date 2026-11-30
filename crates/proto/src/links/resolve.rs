@@ -186,7 +186,7 @@ pub struct Place {
 
 /// Where a place to look is, for the answer it gives.
 #[derive(Debug, Clone, PartialEq)]
-pub enum Spot {
+enum Spot {
     /// In the root, as this path from it ("" the root itself).
     Root(String),
     /// Outside it, by this whole path (an agent's directory elsewhere).
@@ -195,28 +195,28 @@ pub enum Spot {
 
 /// One place a link might be (an L1, L3 or L4 step).
 #[derive(Debug, Clone)]
-pub struct Try {
+struct Try {
     /// None for a whole path written outside the root (L2): no step found it.
-    pub how: Option<How>,
-    pub spot: Spot,
+    how: Option<How>,
+    spot: Spot,
     /// The whole path the metadata is asked for.
-    pub whole: String,
+    whole: String,
 }
 
 /// A link waiting for the filesystem: its places to look, in order.
 #[derive(Debug, Clone)]
-pub struct Lookup {
-    pub link: LinkRef,
-    pub tries: Vec<Try>,
+struct Lookup {
+    link: LinkRef,
+    tries: Vec<Try>,
 }
 
-pub enum Plan {
+enum Plan {
     Done(Resolution),
     Lookup(Lookup),
 }
 
 /// `rest` joined onto `root` as a whole path ("" is the root).
-pub fn join(root: &str, rest: &str) -> String {
+fn join(root: &str, rest: &str) -> String {
     let root = root.trim_end_matches('/');
     if rest.is_empty() { root.to_string() } else { format!("{root}/{rest}") }
 }
@@ -224,6 +224,7 @@ pub fn join(root: &str, rest: &str) -> String {
 /// L3: `written` without the head that repeats the root's tail
 /// (`apps/zgx/src/x.rs` in `/w/apps/zgx` is `src/x.rs`); the longest such
 /// overlap, and only when something is left.
+#[doc(hidden)]
 pub fn strip_root_tail(root: &str, written: &str) -> Option<String> {
     let root: Vec<&str> = root.split('/').filter(|s| !s.is_empty()).collect();
     let words: Vec<&str> = written.split('/').collect();
@@ -236,7 +237,7 @@ pub fn strip_root_tail(root: &str, written: &str) -> Option<String> {
 /// A candidate's text and what its source allows: `code` is detected as a
 /// path first (a chat link written as code still counts, §4); nothing to
 /// resolve ⇒ `None`.
-pub fn text_of(candidate: &Candidate) -> Option<&str> {
+fn text_of(candidate: &Candidate) -> Option<&str> {
     if candidate.source != Source::Code {
         return Some(candidate.text.as_str());
     }
@@ -248,7 +249,7 @@ pub fn text_of(candidate: &Candidate) -> Option<&str> {
 
 /// Steps L0–L2 for one candidate, and the places L1/L3/L4 would look for
 /// the rest. (L5, the search, goes after `tries` find nothing: `resolve`.)
-pub fn plan(ctx: &Ctx, agent_dirs: &[String], candidate: &Candidate) -> Plan {
+fn plan(ctx: &Ctx, agent_dirs: &[String], candidate: &Candidate) -> Plan {
     let Some(text) = text_of(candidate) else {
         return Plan::Done(Resolution::not_link());
     };
@@ -282,7 +283,7 @@ pub fn plan(ctx: &Ctx, agent_dirs: &[String], candidate: &Candidate) -> Plan {
     }
 }
 
-pub fn plan_path(ctx: &Ctx, agent_dirs: &[String], link: LinkRef, source: Source) -> Plan {
+fn plan_path(ctx: &Ctx, agent_dirs: &[String], link: LinkRef, source: Source) -> Plan {
     // L2: whole and outside the root (or there is no root): where it is, no
     // lookup — except inline code, which is a link only if it is found
     // (§5.4): asked with the rest, `missing` when it isn't there.
@@ -336,13 +337,13 @@ pub fn plan_path(ctx: &Ctx, agent_dirs: &[String], link: LinkRef, source: Source
 
 /// What the try found, if a file or folder is there (anything else — a
 /// socket, nothing — isn't a place to open).
-pub fn hit<'a>(found: &HashMap<&str, &'a HostMeta>, attempt: &Try) -> Option<&'a HostMeta> {
+fn hit<'a>(found: &HashMap<&str, &'a HostMeta>, attempt: &Try) -> Option<&'a HostMeta> {
     found.get(attempt.whole.as_str()).copied().filter(|m| m.kind == "file" || m.kind == "dir")
 }
 
 /// L1–L4's answers for one link, from the metadata: every try that found
 /// something, in step order.
-pub fn found_places(ctx: &Ctx, lookup: &Lookup, found: &HashMap<&str, &HostMeta>) -> Vec<Resolution> {
+fn found_places(ctx: &Ctx, lookup: &Lookup, found: &HashMap<&str, &HostMeta>) -> Vec<Resolution> {
     let mut places = Vec::new();
     for attempt in &lookup.tries {
         let Some(meta) = hit(found, attempt) else { continue };
@@ -370,13 +371,14 @@ pub fn found_places(ctx: &Ctx, lookup: &Lookup, found: &HashMap<&str, &HostMeta>
 }
 
 /// The last name of `written` (what the index is searched by).
+#[doc(hidden)]
 pub fn basename(written: &str) -> &str {
     written.rsplit('/').next().unwrap_or(written)
 }
 
 /// Whether `path` (from the root) ends with `written` as a whole run of
 /// names, or is it.
-pub fn ends_with_path(path: &str, written: &str, ignoring_case: bool) -> bool {
+fn ends_with_path(path: &str, written: &str, ignoring_case: bool) -> bool {
     let (path, written) = if ignoring_case { (path.to_lowercase(), written.to_lowercase()) } else { (path.to_string(), written.to_string()) };
     path == written || path.strip_suffix(written.as_str()).is_some_and(|head| head.ends_with('/'))
 }
@@ -385,7 +387,7 @@ pub fn ends_with_path(path: &str, written: &str, ignoring_case: bool) -> bool {
 /// (`/<written>`; a bare name is a name exactly): those that match as
 /// written, else those that match ignoring case; a folder only for a link to
 /// one. At most `MAX_SEARCH_PLACES`, in the order the engine ranked them.
-pub fn search_places(link: &LinkRef, hits: &[NameHit]) -> Vec<Resolution> {
+fn search_places(link: &LinkRef, hits: &[NameHit]) -> Vec<Resolution> {
     let fits = |hit: &&NameHit| !link.dir || hit.kind == "dir";
     let pick = |ignoring_case: bool| -> Vec<&NameHit> {
         hits.iter().filter(fits).filter(|hit| ends_with_path(&hit.path, &link.written, ignoring_case)).collect()
@@ -411,7 +413,7 @@ pub fn search_places(link: &LinkRef, hits: &[NameHit]) -> Vec<Resolution> {
 /// person to choose — the newest directory the agent was in is not taken
 /// over the others (§11: only a single one is chosen for them). None ⇒
 /// `missing`.
-pub fn conclude(link: &LinkRef, places: Vec<Resolution>) -> Resolution {
+fn conclude(link: &LinkRef, places: Vec<Resolution>) -> Resolution {
     let Some(step) = places.first().map(|p| p.how) else { return Resolution::of(Kind::Missing) };
     let mut places: Vec<Resolution> = places.into_iter().filter(|p| p.how == step).collect();
     // The same place reached twice (a directory spelled two ways, one of them
@@ -442,7 +444,7 @@ pub fn conclude(link: &LinkRef, places: Vec<Resolution>) -> Resolution {
 }
 
 /// A link once the metadata has answered.
-pub enum Settled {
+enum Settled {
     Done(Resolution),
     /// Found by L1–L4, so not searched for.
     Found(Lookup, Vec<Resolution>),
@@ -717,5 +719,19 @@ mod tests {
             |names| std::future::ready(Searched { building: false, hits: vec![Vec::new(); names.len()] }),
         ));
         assert!(out.is_err());
+    }
+
+    #[test]
+    fn a_search_offers_twenty_five_places_at_most() {
+        let disk: Vec<(&'static str, &'static str)> =
+            (0..30).map(|i| (&*Box::leak(format!("/w/p/d{i}/x.rs").into_boxed_str()), "file")).collect();
+        let host = Host::new("/w/p", &disk);
+        let r = host.run(&[], &[("x.rs", Source::Href)]);
+        assert_eq!(r[0].kind, Kind::Ambiguous);
+        let places = r[0].candidates.as_ref().unwrap();
+        assert_eq!(places.len(), MAX_SEARCH_PLACES);
+        // The first ones the index gave, in its order.
+        assert_eq!(places[0].path, "d0/x.rs");
+        assert_eq!(places[24].path, "d24/x.rs");
     }
 }
