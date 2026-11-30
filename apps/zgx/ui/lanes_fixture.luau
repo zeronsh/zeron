@@ -468,6 +468,22 @@ end }
 ui.command { id = "go_chat_1", title = "Back to the parent", run = function()
 	route.open_session("chat-1")
 end }
+-- A side chat's reply that spawned a subagent (its chip opens the subagent's
+-- tab, as a transcript's does).
+ui.command { id = "lane_spawns", title = "A lane's reply spawned a subagent", run = function()
+	lanes.view(link_slot:peek()).messages:push {
+		id = "lane-spawn",
+		role = "assistant",
+		text = "",
+		model = "Opus",
+		at = "Sep 8, 1:54 PM",
+		blocks = {
+			{ id = "g:s", kind = "tools", summary = "Ran a subagent", live = true, tools = {
+				{ id = "sp1", kind = "agent", verb = "Ran a subagent", subagent = { ref = "side-a--sub--1", title = "inner scan", status = "running" } },
+			} },
+		},
+	}
+end }
 ui.command { id = "lane_slot_2", title = "The second lane opened", run = function()
 	link_slot:set("tab2")
 end }
