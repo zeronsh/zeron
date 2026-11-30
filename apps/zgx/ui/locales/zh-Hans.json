@@ -3178,6 +3178,17 @@
     "chat_links": {
       "untitled": "未命名对话"
     },
+    "links": {
+      "other_workspace": "此对话属于另一个工作区",
+      "chat_unavailable": "无法打开此对话",
+      "not_found": "找不到 {name}",
+      "not_link": "无法打开此链接",
+      "too_slow": "查找时间过长",
+      "offline": "无法查找 {name}：暂时无法连接到它所在的设备",
+      "copy_path": "复制路径",
+      "no_host_tab": "{name} 在此对话的文件夹之外，无法在此显示",
+      "folder_here": "{name} 是此对话所在项目中的文件夹"
+    },
     "invocations": {
       "couldnt_list": "无法列出命令"
     },
