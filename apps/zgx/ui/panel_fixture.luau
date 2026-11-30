@@ -378,6 +378,20 @@ ui.command {
 		Panel.open_file(session:peek(), open_path:peek(), nil, open_at:peek())
 	end,
 }
+-- A file outside the chat's folder, opened in its owner's panel
+-- (Panel.open_host_file): `test_open_host` its whole path, `test_open_host_device`
+-- the device it's on ("": this Mac), `test_open_host_at` where in it.
+local open_host = ui.state("test_open_host", "")
+local open_host_device = ui.state("test_open_host_device", "")
+local open_host_at = ui.state("test_open_host_at", nil :: any)
+ui.command {
+	id = "test.open_host_file",
+	title = "Open Outside File",
+	run = function()
+		local device = open_host_device:peek()
+		Panel.open_host_file(session:peek().id, open_host:peek(), if device == "" then nil else device, open_host_at:peek())
+	end,
+}
 ui.command {
 	id = "test.open_git",
 	title = "Open Git's Changes",

@@ -212,14 +212,68 @@ stub.create = function(target: api.Target, path: string, dir: boolean, _checkout
 	end
 	return settle({ status = "applied" })
 end
-stub.reveal = function(_target: api.Target, path: string): any
-	note(`reveal:{path}`)
+stub.reveal = function(_target: api.Target, path: string, absolute: boolean?): any
+	note(`{if absolute then "reveal_abs" else "reveal"}:{path}`)
 	return settle(nil)
 end
-stub.open_external = function(_target: api.Target, path: string): any
-	note(`open_external:{path}`)
+stub.open_external = function(_target: api.Target, path: string, absolute: boolean?): any
+	note(`{if absolute then "open_external_abs" else "open_external"}:{path}`)
 	return settle(nil)
 end
+
+-- Files outside any folder, by whole path (`files.read_host`): what the host
+-- reads of them, on this Mac or (a `target.device`) on another. A path under
+-- /tmp is reported by its canonical name, /private/tmp, as macOS's is; one
+-- that isn't here is `not_found`; the rest are the host's other answers.
+local outside: { [string]: string } = {
+	["/tmp/outside/notes.md"] = "# Outside\n\nA note kept elsewhere.\n",
+	["/tmp/outside/build.log"] = lines("build", 300),
+	["/tmp/outside/other.log"] = "other\n",
+}
+local function canonical(path: string): string
+	return (string.gsub(path, "^/tmp/", "/private/tmp/"))
+end
+stub.read_host = function(target: api.Target, path: string): any
+	note(`read_host:{target.device or "here"}:{path}`)
+	if target.device == "off" then
+		return settle(nil, "offline")
+	elseif path == "/tmp/outside/huge.log" then
+		return settle(nil, "too_large")
+	elseif path == "/etc/zeron/secret" then
+		return settle(nil, "blocked")
+	elseif path == "//share/x.txt" then
+		return settle(nil, "network_path")
+	end
+	local here = target.device == nil
+	local common = { checkout = nil, path = canonical(path), absolute = canonical(path), here = here, truncated = false }
+	local function file(extra: { [string]: any }): any
+		local f = table.clone(common)
+		for k, v in extra do
+			f[k] = v
+		end
+		return settle(f)
+	end
+	if path == "/tmp/outside/dir" then
+		return file({ readonly = "notRegularFile" })
+	elseif path == "/tmp/outside/blob.bin" then
+		return file({ encoding = "binary", size = 4096 })
+	elseif path == "/tmp/outside/shot.png" then
+		-- (Where it is, a picture of the app's own, as `image`'s.)
+		return file({ encoding = "binary", size = 1, absolute = if here then "assets/favicons/zgx.png" else nil })
+	end
+	local text = outside[path]
+	if not text then
+		return settle(nil, "not_found")
+	end
+	return file({ text = text, hash = hash(text), size = #text, encoding = "utf8", line_ending = "lf" })
+end
+ui.command {
+	id = "outside_gone",
+	title = "/tmp/outside/build.log removed",
+	run = function()
+		outside["/tmp/outside/build.log"] = nil
+	end,
+}
 stub.search = function(_target: api.Target, query: string): any
 	note(`search:{query}`)
 	local found: { { path: string, dir: boolean } } = {}

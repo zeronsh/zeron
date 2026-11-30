@@ -256,7 +256,8 @@
       },
       "large": {
         "title": "{name} 太大，无法在此显示",
-        "body": "文件大小为 {size}。此处可打开不超过 {limit} 的文件；请改用编辑器打开。"
+        "body": "文件大小为 {size}。此处可打开不超过 {limit} 的文件；请改用编辑器打开。",
+        "body_unknown": "{limit} 以内的文件可在此打开；请改用编辑器打开。"
       },
       "gone": {
         "title": "{name} 已删除",
@@ -3573,6 +3574,14 @@
       "port_copied": "网址已复制",
       "port_closed": "已关闭",
       "previews_unavailable": "本地预览暂时不可用"
+    },
+    "host_file": {
+      "outside": "不在聊天文件夹内",
+      "other_device": "在另一台设备上",
+      "not_found": "该文件已不存在。",
+      "blocked": "这是 Zeron 自己的文件，因此不予显示。",
+      "network_path": "这是网络路径，Zeron 不会打开。",
+      "not_file": "它不是普通文件，没有可读的内容。"
     }
   },
   "files": {
