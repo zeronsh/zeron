@@ -187,9 +187,12 @@ these in zgx:
   whole paths, `~/` allowed, order kept, `null` for missing or blocked) and
   `ReadHostFile` (one whole path, read-only, ≤ 8 MiB; `not_found`, `too_large`,
   `blocked`, `network_path`). There is no list of paths a person may not read:
-  only Zeron's own state (the engine's data directory with its credentials and
-  databases, this process's `/proc`, `/dev/fd`) and network paths (`//host`,
-  `\\host`) are refused (`crates/engine/src/host_paths.rs`). A file outside the
+  only Zeron's own state (the engine's data directory with its credentials,
+  databases and plugins, this process's `/proc`, `/dev/fd`) and network paths
+  (`//host`, `\\host`) are refused (`crates/engine/src/host_paths.rs`). Inside
+  the data directory only the places a person works in are open: `repos/`,
+  `scratch/`, the worktree root and `templates/` (their template files, read-only);
+  a link out of `templates/` into the rest of the state is still refused. A file outside the
   folder is read only after a click, never when a reply renders.
 - zgx host actions: `links.resolve`, `links.open_chat` (`"opened"`,
   `"other_workspace"`, `"unknown"`, `"not_ready"`), `files.metadata`,
