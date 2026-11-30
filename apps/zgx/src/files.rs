@@ -1,3 +1,19 @@
+//!   files.metadata { target, paths }
+//!                                  what each path is on its device
+//!                                  (GetPathsMetadata, any whole path;
+//!                                  relative ones go from `target.root`):
+//!                                  { { kind = "file"|"dir"|"other", size?,
+//!                                  mime? } | false } (false: not there)
+//!   files.read_host { target, path }
+//!                                  a file anywhere on its device, read-only,
+//!                                  by its whole path (ReadHostFile): like
+//!                                  files.read, plus `absolute`; errors are
+//!                                  the stable codes not_found | too_large |
+//!                                  blocked | network_path | offline
+//!                                  opened in its app: on this Mac only. With
+//!                                  `absolute = true` the path is a whole one
+//!                                  on this Mac, even outside the root — only
+//!                                  ever from someone's click, never render.
 use std::{
     cell::{Cell, RefCell},
     collections::{HashMap, VecDeque},
@@ -120,6 +136,16 @@ pub fn install(cx: &mut WindowContext, host: &ScriptHost) {
     host.async_action("files.delete", move |arg| {
         let f = f.clone();
         { let allowed = crate::plugins::preview::refuse("files.delete"); async move { allowed?; f.delete(arg).await } }
+    });
+    let f = files.clone();
+    host.async_action("files.metadata", move |arg| {
+        let f = f.clone();
+        async move { f.metadata(arg).await }
+    });
+    let f = files.clone();
+    host.async_action("files.read_host", move |arg| {
+        let f = f.clone();
+        async move { f.read_host(arg).await }
     });
     let f = files.clone();
     host.async_action("files.search", move |arg| {
@@ -578,18 +604,42 @@ impl Files {
             Some(target) => self.is_local(target).await,
             None => false,
         };
-        Ok(Value::record([
-            ("here", Value::Bool(here)),
-            ("checkout", json_text(&file, "checkoutId")),
-            ("path", json_text(&file, "path")),
-            ("text", json_text(&file, "text")),
-            ("hash", json_text(&file, "contentHash")),
-            ("size", num(file["size"].as_u64())),
-            ("encoding", json_text(&file, "encoding")),
-            ("line_ending", json_text(&file, "lineEnding")),
-            ("readonly", json_text(&file, "readOnlyReason")),
-            ("truncated", Value::Bool(file["truncated"].as_bool().unwrap_or(false))),
-        ]))
+        Ok(file_value(&file, here, None))
+    }
+
+    /// What each path is on the target's device (`files.metadata`, §16.3):
+    /// one entry per path asked, `false` where there's nothing.
+    async fn metadata(&self, arg: Value) -> Result<Value, String> {
+        let target = arg.field("target").ok_or("no target")?;
+        let paths: Vec<String> = match arg.field("paths") {
+            Some(Value::List(items)) => items.iter().map(|v| crate::auth::text(v)).collect(),
+            _ => return Err("no paths".into()),
+        };
+        let entries = paths_metadata(target, &paths).await?;
+        Ok(list(entries
+            .iter()
+            .map(|entry| entry.as_ref().map_or(Value::Bool(false), meta_value))
+            .collect()))
+    }
+
+    /// A file anywhere on the target's device (`files.read_host`, §16.3),
+    /// read-only, by its whole path: like `read`, plus `absolute`. Its
+    /// failures are the stable codes a script toasts by (`not_found`,
+    /// `too_large`, `blocked`, `network_path`, `offline`).
+    async fn read_host(&self, arg: Value) -> Result<Value, String> {
+        let target = arg.field("target").ok_or("no target")?;
+        let path = text(arg.field("path"));
+        if !host_absolute(&path) && !path.starts_with("~/") {
+            return Err("That isn't a whole path on its device.".into());
+        }
+        let mut params = self.params(Some(target)).await?;
+        params.insert("path".into(), Json::String(path.clone()));
+        let file = engine::get()
+            .call("ReadHostFile", Json::Object(params))
+            .await
+            .map_err(|e| host_file_error(&e))?;
+        let here = self.is_local(target).await;
+        Ok(file_value(&file, here, Some(&path)))
     }
 
     async fn image(&self, arg: Value) -> Result<Value, String> {
@@ -853,14 +903,24 @@ impl Files {
         }
     }
 
+    /// With `absolute` the path is a whole one on this Mac — outside the
+    /// root too — which only a click ever asks for, never render.
     async fn show(&self, arg: Value, reveal: bool) -> Result<Value, String> {
         let target = arg.field("target").ok_or("no target")?;
         if !self.is_local(target).await {
             return Err("That file is on another device".into());
         }
-        let root = opt_text(target.field("root")).ok_or("This session's folder isn't known")?;
-        let path = inside(Path::new(&root), &text(arg.field("path")))?;
-        let opened = if reveal { reveal_in_finder(&path) } else { open::that_detached(&path) };
+        let path = text(arg.field("path"));
+        let full = if arg.field("absolute").is_some_and(Value::truthy) {
+            if !host_absolute(&path) {
+                return Err("That isn't a whole path on this Mac".into());
+            }
+            PathBuf::from(&path)
+        } else {
+            let root = opt_text(target.field("root")).ok_or("This session's folder isn't known")?;
+            inside(Path::new(&root), &path)?
+        };
+        let opened = if reveal { reveal_in_finder(&full) } else { open::that_detached(&full) };
         opened.map_err(|error| error.to_string())?;
         Ok(Value::Nil)
     }
@@ -1024,6 +1084,185 @@ fn inside(root: &Path, relative: &str) -> Result<PathBuf, String> {
     Ok(path)
 }
 
+/// A file read reply (ReadWorkspaceFile / ReadHostFile) as the scripts read
+/// it; `absolute` set when it went by its whole path (`files.read_host`).
+fn file_value(file: &Json, here: bool, absolute: Option<&str>) -> Value {
+    Value::record([
+        ("here", Value::Bool(here)),
+        ("checkout", json_text(file, "checkoutId")),
+        ("path", json_text(file, "path")),
+        ("absolute", absolute.map_or(Value::Nil, Value::from)),
+        ("text", json_text(file, "text")),
+        ("hash", json_text(file, "contentHash")),
+        ("size", num(file["size"].as_u64())),
+        ("encoding", json_text(file, "encoding")),
+        ("line_ending", json_text(file, "lineEnding")),
+        ("readonly", json_text(file, "readOnlyReason")),
+        ("truncated", Value::Bool(file["truncated"].as_bool().unwrap_or(false))),
+    ])
+}
+
+/// What a path is on its device: `kind` as the scripts say it ("dir", where
+/// the engine says "directory").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct HostMeta {
+    pub(crate) kind: &'static str,
+    pub(crate) size: Option<u64>,
+    pub(crate) mime: Option<String>,
+}
+
+impl HostMeta {
+    fn from_json(entry: &Json) -> Option<HostMeta> {
+        if entry.is_null() {
+            return None;
+        }
+        let kind = match entry["kind"].as_str() {
+            Some("file") => "file",
+            Some("directory") => "dir",
+            _ => "other",
+        };
+        Some(HostMeta { kind, size: entry["size"].as_u64(), mime: entry["mime"].as_str().map(str::to_owned) })
+    }
+}
+
+fn meta_value(meta: &HostMeta) -> Value {
+    let mut fields = vec![("kind", Value::from(meta.kind))];
+    if let Some(size) = meta.size {
+        fields.push(("size", Value::Num(size as f64)));
+    }
+    if let Some(mime) = &meta.mime {
+        fields.push(("mime", Value::from(mime.as_str())));
+    }
+    Value::record(fields)
+}
+
+/// A ReadHostFile failure as its stable code (`not_found` | `too_large` |
+/// `blocked` | `network_path` | `offline`: the engine's is "capability
+/// error: <code>"), so a script toasts the right words; anything else as
+/// said.
+fn host_file_error(error: &str) -> String {
+    if engine::outcome(error) == "offline" {
+        return "offline".into();
+    }
+    if let Some(code) = error.strip_prefix("capability error: ") {
+        return code.trim().to_string();
+    }
+    said(error.to_string())
+}
+
+/// `path` as a whole path on its device: whole already (`/…`, `~\…`, a
+/// Windows drive or share), else joined onto the target's root.
+fn absolutize(root: Option<&str>, path: &str) -> String {
+    if host_absolute(path) || path.starts_with("~/") {
+        return path.to_string();
+    }
+    match root.filter(|r| !r.is_empty()) {
+        Some(root) => format!("{}/{path}", root.trim_end_matches('/')),
+        None => path.to_string(),
+    }
+}
+
+/// What `paths` are on the target's device (links.rs asks this to check
+/// existence, §13 O1): one entry per path, `None` where there's nothing.
+/// Relative paths go from the target's root.
+pub(crate) async fn paths_metadata(target: &Value, paths: &[String]) -> Result<Vec<Option<HostMeta>>, String> {
+    let files = FILES.with(Rc::clone);
+    let workspace = files.params(Some(target)).await?;
+    let root = opt_text(target.field("root"));
+    let engine = engine::get();
+    let call = move |method: &str, params: Json| {
+        let engine = engine.clone();
+        let method = method.to_owned();
+        Box::pin(async move { engine.call(&method, params).await })
+            as std::pin::Pin<Box<dyn std::future::Future<Output = Result<Json, String>>>>
+    };
+    metadata_entries(&call, &workspace, root.as_deref(), paths).await
+}
+
+/// `paths_metadata` with the engine's call handed in (a test's fake): the
+/// engine asked in batches of at most 64 (`GetPathsMetadata`); an engine
+/// from before it asked by name through `SearchWorkspaceFiles`, inside the
+/// root only (a path outside it is `None`).
+async fn metadata_entries(
+    call: &dyn Fn(&str, Json) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Json, String>>>>,
+    workspace: &Map<String, Json>,
+    root: Option<&str>,
+    paths: &[String],
+) -> Result<Vec<Option<HostMeta>>, String> {
+    let absolute: Vec<String> = paths.iter().map(|p| absolutize(root, p)).collect();
+    let mut entries: Vec<Option<HostMeta>> = Vec::with_capacity(paths.len());
+    for chunk in absolute.chunks(zeron_proto::MAX_GET_PATHS_METADATA) {
+        let mut params = Map::new();
+        if let Some(device) = workspace.get("targetDeviceId") {
+            params.insert("targetDeviceId".into(), device.clone());
+        }
+        params.insert("paths".into(), Json::Array(chunk.iter().map(|p| Json::String(p.clone())).collect()));
+        match call("GetPathsMetadata", Json::Object(params)).await {
+            Ok(reply) => {
+                let got = reply["entries"].as_array();
+                for i in 0..chunk.len() {
+                    entries.push(got.and_then(|e| e.get(i)).and_then(HostMeta::from_json));
+                }
+            }
+            Err(error) if error.to_ascii_lowercase().contains("unknown method") => {
+                return legacy_metadata(call, workspace, root, &absolute).await;
+            }
+            Err(error) => return Err(said(error)),
+        }
+    }
+    Ok(entries)
+}
+
+/// Metadata from an engine too old for `GetPathsMetadata`: each path inside
+/// the root searched by name (`SearchWorkspaceFiles`) and matched by its
+/// exact relative path; a path outside the root is `None` without asking.
+async fn legacy_metadata(
+    call: &dyn Fn(&str, Json) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Json, String>>>>,
+    workspace: &Map<String, Json>,
+    root: Option<&str>,
+    absolute: &[String],
+) -> Result<Vec<Option<HostMeta>>, String> {
+    let mut out = Vec::with_capacity(absolute.len());
+    for path in absolute {
+        let Some(root) = root.filter(|r| !r.is_empty()).map(|r| r.trim_end_matches('/')) else {
+            out.push(None);
+            continue;
+        };
+        let Some(rest) = path.strip_prefix(root) else {
+            out.push(None);
+            continue;
+        };
+        if rest.is_empty() {
+            // The root itself: a directory.
+            out.push(Some(HostMeta { kind: "dir", size: None, mime: None }));
+            continue;
+        }
+        let Some(relative) = rest.strip_prefix('/') else {
+            // "/a/bc" isn't inside the root "/a/b".
+            out.push(None);
+            continue;
+        };
+        let name = relative.rsplit('/').next().unwrap_or(relative);
+        let mut params = workspace.clone();
+        params.insert("query".into(), Json::String(name.into()));
+        params.insert("includeIgnored".into(), Json::Bool(false));
+        params.insert("limit".into(), json!(200));
+        let found = call("SearchWorkspaceFiles", Json::Object(params)).await.map_err(said)?;
+        let meta = found
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|m| m["path"].as_str() == Some(relative))
+            .map(|m| HostMeta {
+                kind: if m["kind"].as_str() == Some("directory") { "dir" } else { "file" },
+                size: None,
+                mime: None,
+            });
+        out.push(meta);
+    }
+    Ok(out)
+}
+
 #[cfg(target_os = "macos")]
 fn reveal_in_finder(path: &Path) -> std::io::Result<()> {
     spawn_reaped(std::process::Command::new("/usr/bin/open").arg("-R").arg(path)).map(|_| ())
@@ -1080,6 +1319,206 @@ fn make(root: &Path, relative: &str, dir: bool) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::make;
+
+    use serde_json::{json, Value as Json};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    /// An engine fake for metadata: records each call, answers from
+    /// `handler`.
+    #[derive(Clone)]
+    struct Fake {
+        calls: Rc<RefCell<Vec<(String, Json)>>>,
+        handler: Rc<dyn Fn(&str, &Json) -> Result<Json, String>>,
+    }
+
+    impl Fake {
+        fn of(handler: impl Fn(&str, &Json) -> Result<Json, String> + 'static) -> Fake {
+            Fake { calls: Rc::default(), handler: Rc::new(handler) }
+        }
+        fn handle(&self, method: &str, params: &Json) -> Result<Json, String> {
+            self.calls.borrow_mut().push((method.to_string(), params.clone()));
+            (self.handler)(method, params)
+        }
+        /// `metadata_entries`'s boxed call.
+        fn caller(&self) -> impl Fn(&str, Json) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Json, String>>>> {
+            let fake = self.clone();
+            move |method, params| {
+                let answer = fake.handle(method, &params);
+                Box::pin(std::future::ready(answer))
+            }
+        }
+    }
+
+    fn workspace() -> serde_json::Map<String, Json> {
+        let mut map = serde_json::Map::new();
+        map.insert("chatId".into(), Json::String("c1".into()));
+        map.insert("targetDeviceId".into(), Json::String("d2".into()));
+        map
+    }
+
+    fn block_on<F: std::future::Future>(future: F) -> F::Output {
+        use std::sync::mpsc;
+        use std::task::{Context, Poll, Waker};
+        // (Same-thread futures: a noop waker and a poll loop.)
+        fn noop_waker() -> Waker {
+            use std::task::{RawWaker, RawWakerVTable};
+            const VT: RawWakerVTable = RawWakerVTable::new(|_| RawWaker::new(std::ptr::null(), &VT), |_| {}, |_| {}, |_| {});
+            unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VT)) }
+        }
+        let waker = noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        let mut pinned = Box::pin(future);
+        loop {
+            match pinned.as_mut().poll(&mut cx) {
+                Poll::Ready(out) => return out,
+                Poll::Pending => {
+                    let (_tx, rx) = mpsc::channel::<()>();
+                    let _ = rx.recv_timeout(std::time::Duration::from_millis(1));
+                }
+            }
+        }
+    }
+
+    /// Entries as the engine sends them, order kept, `directory` read as
+    /// `dir`, null as nothing (Luau's `false`).
+    #[test]
+    fn metadata_reads_shapes_order_and_kinds() {
+        let fake = Fake::of(|_, _| {
+            Ok(json!({ "entries": [
+                { "kind": "file", "size": 10, "mime": "text/plain" },
+                { "kind": "directory" },
+                { "kind": "other" },
+                null,
+            ] }))
+        });
+        let call = fake.caller();
+        let paths = vec!["a.rs".to_string(), "src".to_string(), "/dev/null".to_string(), "missing.rs".to_string()];
+        let out = block_on(super::metadata_entries(&call, &workspace(), Some("/work"), &paths)).unwrap();
+        assert_eq!(
+            out,
+            vec![
+                Some(super::HostMeta { kind: "file", size: Some(10), mime: Some("text/plain".into()) }),
+                Some(super::HostMeta { kind: "dir", size: None, mime: None }),
+                Some(super::HostMeta { kind: "other", size: None, mime: None }),
+                None,
+            ]
+        );
+        let (method, params) = &fake.calls.borrow()[0];
+        assert_eq!(method, "GetPathsMetadata");
+        // Relative paths went from the root; whole ones stayed.
+        assert_eq!(params["paths"], json!(["/work/a.rs", "/work/src", "/dev/null", "/work/missing.rs"]));
+        assert_eq!(params["targetDeviceId"], json!("d2"), "routed to its device");
+    }
+
+    /// Past 64 paths the engine is asked in batches, each within its cap.
+    #[test]
+    fn metadata_over_sixty_four_paths_goes_in_batches() {
+        let fake = Fake::of(|_, params| {
+            let n = params["paths"].as_array().unwrap().len();
+            Ok(json!({ "entries": vec![serde_json::Value::Null; n] }))
+        });
+        let call = fake.caller();
+        let paths: Vec<String> = (0..150).map(|i| format!("f{i}.rs")).collect();
+        let out = block_on(super::metadata_entries(&call, &workspace(), Some("/w"), &paths)).unwrap();
+        assert_eq!(out.len(), 150);
+        let counts: Vec<usize> = fake.calls.borrow().iter().map(|(_, p)| p["paths"].as_array().unwrap().len()).collect();
+        assert_eq!(counts, vec![64, 64, 22]);
+    }
+
+    /// An engine too old for GetPathsMetadata: paths inside the root are
+    /// searched by name and matched exactly; outside the root, nothing.
+    #[test]
+    fn an_old_engine_falls_back_to_search_inside_the_root_only() {
+        let fake = Fake::of(|method, params| {
+            if method == "GetPathsMetadata" {
+                return Err("unknown method: GetPathsMetadata".into());
+            }
+            assert_eq!(method, "SearchWorkspaceFiles");
+            match params["query"].as_str().unwrap() {
+                "a.rs" => Ok(json!([{ "path": "src/a.rs", "kind": "file" }])),
+                "src" => Ok(json!([{ "path": "src", "kind": "directory" }])),
+                _ => Ok(json!([])),
+            }
+        });
+        let call = fake.caller();
+        let paths = vec![
+            "src/a.rs".to_string(),
+            "src".to_string(),
+            "/etc/hosts".to_string(),
+            "missing.rs".to_string(),
+        ];
+        let out = block_on(super::metadata_entries(&call, &workspace(), Some("/w"), &paths)).unwrap();
+        assert_eq!(out[0].as_ref().map(|m| m.kind), Some("file"));
+        assert_eq!(out[1].as_ref().map(|m| m.kind), Some("dir"));
+        assert_eq!(out[2], None, "outside the root is never searched");
+        assert_eq!(out[3], None, "not found");
+        // Outside the root asked nothing.
+        let queries: Vec<String> = fake
+            .calls
+            .borrow()
+            .iter()
+            .filter(|(m, _)| m == "SearchWorkspaceFiles")
+            .map(|(_, p)| p["query"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(queries, vec!["a.rs", "src", "missing.rs"]);
+    }
+
+    /// The root itself is a directory; a sibling sharing its prefix isn't
+    /// inside it.
+    #[test]
+    fn the_root_itself_is_a_directory_and_its_prefix_twins_are_outside() {
+        let fake = Fake::of(|method, _| {
+            if method == "GetPathsMetadata" {
+                return Err("unknown method: GetPathsMetadata".into());
+            }
+            Ok(json!([]))
+        });
+        let call = fake.caller();
+        let paths = vec!["/w".to_string(), "/w2/a.rs".to_string()];
+        let out = block_on(super::metadata_entries(&call, &workspace(), Some("/w"), &paths)).unwrap();
+        assert_eq!(out[0].as_ref().map(|m| m.kind), Some("dir"));
+        assert_eq!(out[1], None);
+    }
+
+    /// The engine unreachable: `offline`, as every files call says it.
+    #[test]
+    fn metadata_offline_is_said_offline() {
+        let fake = Fake::of(|_, _| Err("offline".into()));
+        let call = fake.caller();
+        let paths = vec!["a.rs".to_string()];
+        assert_eq!(block_on(super::metadata_entries(&call, &workspace(), Some("/w"), &paths)).err().as_deref(), Some("offline"));
+    }
+
+    /// ReadHostFile failures keep their stable codes for the toast.
+    #[test]
+    fn host_file_errors_keep_their_codes() {
+        for (error, code) in [
+            ("capability error: not_found", "not_found"),
+            ("capability error: too_large", "too_large"),
+            ("capability error: blocked", "blocked"),
+            ("capability error: network_path", "network_path"),
+            ("offline", "offline"),
+            ("relay: device unreachable", "offline"),
+        ] {
+            assert_eq!(super::host_file_error(error), code, "{error}");
+        }
+    }
+
+    /// `files.read_host` refuses what isn't a whole path; `files.reveal` /
+    /// `files.open_external` with `absolute` open a whole path outside the
+    /// root, still refuse a relative one — and both stay on this Mac.
+    #[test]
+    fn whole_paths_and_roots() {
+        use super::absolutize;
+        assert_eq!(absolutize(Some("/w"), "src/a.rs"), "/w/src/a.rs");
+        assert_eq!(absolutize(Some("/w/"), "a.rs"), "/w/a.rs");
+        assert_eq!(absolutize(Some("/w"), "/tmp/x"), "/tmp/x");
+        assert_eq!(absolutize(Some("/w"), "~/notes.md"), "~/notes.md");
+        assert_eq!(absolutize(None, "a.rs"), "a.rs");
+        assert!(super::host_absolute("/tmp/x"));
+        assert!(!super::host_absolute("src/a.rs"));
+    }
 
     #[test]
     fn host_absolute_takes_every_devices_whole_paths() {
