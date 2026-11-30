@@ -47,9 +47,10 @@ pub struct PreviewTarget {
 }
 
 impl Client {
-    /// Direct-path preview failures counted on this device: no P2P
-    /// connection could be made, or the link died under a stream or tunnel
-    /// (not a service that is gone or a dev server that hangs up). A local-only
+    /// Direct-path preview failures counted on this device: a P2P connection
+    /// that could not be made, or a link that died under open streams or
+    /// tunnels (once per dead link, not per stream; not a service that is
+    /// gone or a dev server that hangs up). A local-only
     /// diagnostic for the relay/TURN decision (plan §11) — never sent
     /// anywhere.
     pub fn preview_network_failures(&self) -> u64 {

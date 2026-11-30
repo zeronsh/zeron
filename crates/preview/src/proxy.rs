@@ -238,18 +238,28 @@ pub trait ServiceOpener: Send + Sync + 'static {
 /// failure from the service on the far end simply not answering.
 pub type LinkProbe = Arc<dyn Fn() -> bool + Send + Sync>;
 
-/// An opened service stream, with the probe of the link it rides.
+/// The direct link (one mux) a stream rides: a process-unique, increasing
+/// `id` and a probe of whether it is down.
+#[derive(Clone)]
+pub struct Link {
+    pub id: u64,
+    pub down: LinkProbe,
+}
+
+/// An opened service stream, with the link it rides.
 pub struct Opened {
     pub io: BoxIo,
-    pub link_down: LinkProbe,
+    pub link: Link,
 }
 
 /// Why a stream could not be opened. `network` is set when the direct path
 /// could not be established or died (pairing/connect failure, mux closed);
 /// it is clear when the far device answered that the service is gone or the
-/// open timed out on a healthy link.
+/// open timed out on a healthy link. `link` is the dead link when there was
+/// one to blame (a failed connect has none).
 pub struct OpenError {
     pub network: bool,
+    pub link: Option<u64>,
     pub error: anyhow::Error,
 }
 
@@ -265,37 +275,66 @@ impl ServiceOpener for Peers {
             .await
             .map_err(|error| OpenError {
                 network: true,
+                link: None,
                 error,
             })?;
         match mux.open(service, websocket).await {
             Ok(stream) => {
-                let link = mux.clone();
+                let probe = mux.clone();
                 Ok(Opened {
                     io: Box::new(stream),
-                    link_down: Arc::new(move || link.is_closed()),
+                    link: Link {
+                        id: mux.id(),
+                        down: Arc::new(move || probe.is_closed()),
+                    },
                 })
             }
             Err(error) => Err(OpenError {
                 network: mux.is_closed(),
+                link: Some(mux.id()),
                 error,
             }),
         }
     }
 }
 
-/// Counts failures of the direct path. `note` is called when a stream or
-/// tunnel ends badly; it counts only when the link underneath is down, so a
-/// dev server hanging up or a browser leaving never counts as network.
+/// The network-failure count. A failure is counted once per dead link
+/// (mux), however many streams or tunnels it took down with it; a failed
+/// connect, which has no link, is counted each time.
+struct Ledger {
+    counter: Arc<AtomicU64>,
+    /// Newest dead link already counted, per device (ids only increase).
+    counted: std::sync::Mutex<std::collections::HashMap<String, u64>>,
+}
+
+impl Ledger {
+    fn connect_failed(&self) {
+        self.counter.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn link_died(&self, device: &str, link: u64) {
+        let mut counted = self.counted.lock().unwrap();
+        if counted.get(device).is_none_or(|last| link > *last) {
+            counted.insert(device.to_owned(), link);
+            self.counter.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Noted when a stream or tunnel ends badly: counts only if the link under
+/// it is down, so a dev server hanging up or a browser leaving never counts
+/// as network.
 #[derive(Clone)]
 struct LinkFailures {
-    counter: Arc<AtomicU64>,
-    link_down: LinkProbe,
+    ledger: Arc<Ledger>,
+    device: String,
+    link: Link,
 }
 
 impl LinkFailures {
     fn note(&self) {
-        if (self.link_down)() {
-            self.counter.fetch_add(1, Ordering::Relaxed);
+        if (self.link.down)() {
+            self.ledger.link_died(&self.device, self.link.id);
         }
     }
 }
@@ -331,7 +370,7 @@ struct ViewerInner {
     catalog: Catalog,
     opener: Arc<dyn ServiceOpener>,
     stop: CancellationToken,
-    network_failures: Arc<AtomicU64>,
+    ledger: Arc<Ledger>,
     /// The bound port; 0 until [`ViewerProxy::serve`] binds.
     port: AtomicU16,
 }
@@ -347,7 +386,10 @@ impl ViewerProxy {
             catalog,
             opener,
             stop,
-            network_failures,
+            ledger: Arc::new(Ledger {
+                counter: network_failures,
+                counted: Default::default(),
+            }),
             port: AtomicU16::new(0),
         }))
     }
@@ -426,9 +468,7 @@ impl ViewerProxy {
             return self.connect(request).await;
         }
         if request.uri().scheme_str() != Some("http") || request.uri().authority().is_none() {
-            return Ok(bad_request(
-                "preview proxy takes CONNECT or absolute-form requests only",
-            ));
+            return Ok(bad_request(REFUSED_TEXT));
         }
         let authority = request.uri().authority().expect("checked above");
         // Rebuilt from host and port alone: no userinfo reaches Host or the
@@ -542,7 +582,10 @@ impl ViewerProxy {
             Ok(opened) => opened,
             Err(failure) => {
                 if failure.network {
-                    self.0.network_failures.fetch_add(1, Ordering::Relaxed);
+                    match failure.link {
+                        Some(link) => self.0.ledger.link_died(&service.device_id, link),
+                        None => self.0.ledger.connect_failed(),
+                    }
                 }
                 return Err(failure.error);
             }
@@ -555,8 +598,9 @@ impl ViewerProxy {
             opened.io,
             self.0.stop.clone().cancelled_owned(),
             Some(LinkFailures {
-                counter: self.0.network_failures.clone(),
-                link_down: opened.link_down,
+                ledger: self.0.ledger.clone(),
+                device: service.device_id.clone(),
+                link: opened.link,
             }),
         )
         .await
@@ -568,6 +612,10 @@ impl ViewerProxy {
 fn accept_backoff(failures: u32) -> Option<Duration> {
     (failures <= 8).then(|| Duration::from_millis(25 << failures.min(6)))
 }
+
+/// The 400 body for a request the listener won't take (origin-form); also
+/// how the owner recognises this proxy answering on its port.
+pub const REFUSED_TEXT: &str = "preview proxy takes CONNECT or absolute-form requests only";
 
 fn bad_request(message: &'static str) -> Response<Body> {
     let mut response = Response::new(
@@ -839,7 +887,10 @@ mod tests {
             });
             Ok(Opened {
                 io: Box::new(phone_side),
-                link_down: Arc::new(|| false),
+                link: Link {
+                    id: 1,
+                    down: Arc::new(|| false),
+                },
             })
         }
     }
@@ -853,6 +904,7 @@ mod tests {
         async fn open(&self, _: &str, _: &str, _: bool) -> Result<Opened, OpenError> {
             Err(OpenError {
                 network: self.network,
+                link: None,
                 error: anyhow::anyhow!("open failed"),
             })
         }
@@ -862,6 +914,8 @@ mod tests {
     /// whether the direct link died with it or the far end just hung up.
     struct DroppedUpstream {
         link_down: bool,
+        /// The id of the link the next streams ride.
+        link: Arc<AtomicU64>,
     }
     #[async_trait::async_trait]
     impl ServiceOpener for DroppedUpstream {
@@ -871,7 +925,10 @@ mod tests {
             let link_down = self.link_down;
             Ok(Opened {
                 io: Box::new(phone_side),
-                link_down: Arc::new(move || link_down),
+                link: Link {
+                    id: self.link.load(Ordering::Relaxed),
+                    down: Arc::new(move || link_down),
+                },
             })
         }
     }
@@ -1108,8 +1165,10 @@ mod tests {
 
     #[tokio::test]
     async fn a_stream_that_dies_before_the_response_counts_as_a_network_failure() {
-        let (proxy, failures, _catalog, _temp) =
-            proxy(Arc::new(DroppedUpstream { link_down: true }));
+        let (proxy, failures, _catalog, _temp) = proxy(Arc::new(DroppedUpstream {
+            link_down: true,
+            link: Arc::new(AtomicU64::new(7)),
+        }));
         let (port, _ended) = proxy.serve().await.unwrap();
         let authority = format!("macbook.my-app.localhost:{port}");
         let mut socket = connect_tunnel(port, &authority).await;
@@ -1268,8 +1327,13 @@ mod tests {
         assert_eq!(failures.load(Ordering::Relaxed), 0);
 
         // The dev server hangs up without answering; the link is healthy.
-        let (proxy, failures, _catalog, _temp) =
-            proxy_for_service_on(Arc::new(DroppedUpstream { link_down: false }), 3000);
+        let (proxy, failures, _catalog, _temp) = proxy_for_service_on(
+            Arc::new(DroppedUpstream {
+                link_down: false,
+                link: Arc::new(AtomicU64::new(7)),
+            }),
+            3000,
+        );
         let (port, _ended) = proxy.serve().await.unwrap();
         let authority = format!("macbook.my-app.localhost:{port}");
         let mut socket = connect_tunnel(port, &authority).await;
@@ -1304,5 +1368,48 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(2), ended.cancelled())
             .await
             .expect("the loop reports its end");
+    }
+
+    #[tokio::test]
+    async fn one_dead_link_counts_once_however_many_requests_it_took_down() {
+        let link = Arc::new(AtomicU64::new(7));
+        let (proxy, failures, _catalog, _temp) = proxy(Arc::new(DroppedUpstream {
+            link_down: true,
+            link: link.clone(),
+        }));
+        let (port, _ended) = proxy.serve().await.unwrap();
+        let authority = format!("macbook.my-app.localhost:{port}");
+        let mut socket = connect_tunnel(port, &authority).await;
+        read_head(&mut socket).await;
+        // Several requests on separate streams, all on the one dead link.
+        for _ in 0..5 {
+            let mut tunnel = connect_tunnel(port, &authority).await;
+            read_head(&mut tunnel).await;
+            tunnel
+                .write_all(
+                    format!("GET / HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n")
+                        .as_bytes(),
+                )
+                .await
+                .unwrap();
+            let mut body = String::new();
+            tunnel.read_to_string(&mut body).await.unwrap();
+            assert!(body.starts_with("HTTP/1.1 502"), "{body}");
+        }
+        assert_eq!(failures.load(Ordering::Relaxed), 1);
+        // The device reconnects (a new link) and that one dies too.
+        link.store(8, Ordering::Relaxed);
+        let mut tunnel = connect_tunnel(port, &authority).await;
+        read_head(&mut tunnel).await;
+        tunnel
+            .write_all(
+                format!("GET / HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n")
+                    .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut body = String::new();
+        tunnel.read_to_string(&mut body).await.unwrap();
+        assert_eq!(failures.load(Ordering::Relaxed), 2);
     }
 }
