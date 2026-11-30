@@ -155,6 +155,38 @@ final class SessionFlowTests: XCTestCase {
         snapshot(app, "link-opened")
     }
 
+    /// A file link never leaves the app: the tap does nothing and a
+    /// long-press offers Copy Path (plan §14 M1).
+    func testFileLinkNeverLeavesTheApp() {
+        let app = launch(["-route", "chat:chat-cjk"])
+        XCTAssertTrue(app.scrollViews["transcript"].waitForExistence(timeout: 10))
+        let link = app.descendants(matching: .any).matching(NSPredicate(format: "identifier == 'transcript-link' AND value CONTAINS 'zeron-file'")).firstMatch
+        XCTAssertTrue(link.waitForExistence(timeout: 10), "file link exposed")
+        for _ in 0..<4 where !link.isHittable { app.scrollViews["transcript"].swipeUp() }
+        link.tap()
+        // No in-app browser, no handoff: nothing opens.
+        XCTAssertFalse(app.buttons["Done"].waitForExistence(timeout: 2), "a file link must not open a browser")
+        link.press(forDuration: 1.0)
+        XCTAssertTrue(app.buttons["Copy Path"].waitForExistence(timeout: 5), "Copy Path in the link's menu")
+        snapshot(app, "file-link-menu")
+        app.tap()
+    }
+
+    /// A localhost link is the machine running the agent's, never the
+    /// phone's: tapping it says whose it is instead of opening (plan §14 M1).
+    func testLocalhostLinkSaysWhoseItIs() {
+        let app = launch(["-route", "chat:chat-cjk"])
+        XCTAssertTrue(app.scrollViews["transcript"].waitForExistence(timeout: 10))
+        let link = app.descendants(matching: .any).matching(NSPredicate(format: "identifier == 'transcript-link' AND value CONTAINS 'localhost:3000'")).firstMatch
+        XCTAssertTrue(link.waitForExistence(timeout: 10), "localhost link exposed")
+        for _ in 0..<4 where !link.isHittable { app.scrollViews["transcript"].swipeUp() }
+        link.tap()
+        let toast = app.staticTexts.matching(NSPredicate(format: "label CONTAINS 'localhost:3000 runs on'")).firstMatch
+        XCTAssertTrue(toast.waitForExistence(timeout: 5), "localhost notice")
+        XCTAssertFalse(app.buttons["Done"].waitForExistence(timeout: 1), "localhost must not open a browser")
+        snapshot(app, "localhost-notice")
+    }
+
     func testNotificationTapOpensSession() throws {
         try XCTSkipUnless(FileManager.default.fileExists(atPath: "/tmp/zeron-push-host"), "no host push sender")
         let ready = "/tmp/zeron-push-ready"
