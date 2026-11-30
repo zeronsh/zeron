@@ -3197,7 +3197,8 @@
         "open_default": "Open in default app",
         "reveal_in_files": "Reveal in files",
         "copy_relative": "Copy relative path",
-        "copy_written": "Copy as written"
+        "copy_written": "Copy as written",
+        "download": "Download…"
       },
       "tip": {
         "by_name": "Found by its name",
@@ -3613,7 +3614,8 @@
       "not_found": "That file isn't there any more.",
       "blocked": "That's one of Zeron's own files, so it isn't shown.",
       "network_path": "That's a network path, which Zeron doesn't open.",
-      "not_file": "It isn't a regular file, so there's nothing here to read."
+      "not_file": "It isn't a regular file, so there's nothing here to read.",
+      "download": "Download"
     }
   },
   "files": {
@@ -3661,6 +3663,13 @@
       "not_deleted": "{name} couldn't be deleted",
       "not_revealed": "{name} couldn't be shown in {platform, select, linux {File Manager} windows {Explorer} other {Finder}}",
       "not_opened": "{name} couldn't be opened"
+    },
+    "download": {
+      "title": "Save file",
+      "saved": "Saved {name}",
+      "failed": "Couldn't download {name}",
+      "not_text": "It isn't a text file: only a file's text can be downloaded from another device for now.",
+      "too_large": "It's too big to download from another device (the limit is 8 MB)."
     }
   },
   "engine": {

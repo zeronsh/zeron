@@ -3197,7 +3197,8 @@
         "open_default": "用默认应用打开",
         "reveal_in_files": "在文件中显示",
         "copy_relative": "复制相对路径",
-        "copy_written": "按原文复制"
+        "copy_written": "按原文复制",
+        "download": "下载…"
       },
       "tip": {
         "by_name": "按文件名找到",
@@ -3613,7 +3614,8 @@
       "not_found": "该文件已不存在。",
       "blocked": "这是 Zeron 自己的文件，因此不予显示。",
       "network_path": "这是网络路径，Zeron 不会打开。",
-      "not_file": "它不是普通文件，没有可读的内容。"
+      "not_file": "它不是普通文件，没有可读的内容。",
+      "download": "下载"
     }
   },
   "files": {
@@ -3661,6 +3663,13 @@
       "not_deleted": "无法删除 {name}",
       "not_revealed": "无法在{platform, select, linux {文件管理器} windows {资源管理器} other {访达}}中显示 {name}",
       "not_opened": "无法打开 {name}"
+    },
+    "download": {
+      "title": "保存文件",
+      "saved": "已保存 {name}",
+      "failed": "无法下载 {name}",
+      "not_text": "它不是文本文件：目前只能从其他设备下载文本文件。",
+      "too_large": "文件太大，无法从其他设备下载（上限为 8 MB）。"
     }
   },
   "engine": {
