@@ -680,6 +680,19 @@ local function next_url(text: string, at: number): (number?, number?)
 	end
 	return s, e
 end
+-- Whether the address at `at` in `text` is the target of a Markdown link
+-- that didn't take (`[label](https://exa mple.com)`, its space ending it for
+-- CommonMark, which leaves the whole as words): that address is never a
+-- link, whatever of it a bare address would make. It is told by the `](`
+-- right before it: in the run's own words, or split across the run before
+-- (`**[label]**(https://exa mple.com)`, whose `]` ends the bold run) when
+-- that one is plain words. A link that did take is no words here at all.
+local function link_target(prev: MarkdownRun?, text: string, at: number): boolean
+	local tail = if prev and not prev.a and not prev.c and not prev.img and type(prev.x) == "string"
+		then string.sub(prev.x, -2)
+		else ""
+	return string.sub(tail .. string.sub(text, 1, at - 1), -2) == "]("
+end
 local function autolinked(list: { MarkdownRun }): { MarkdownRun }
 	local out: { MarkdownRun }? = nil
 	for i, r in list do
@@ -693,7 +706,11 @@ local function autolinked(list: { MarkdownRun }): { MarkdownRun }
 					break
 				end
 				local url = trimmed(string.sub(r.x, s, e :: number))
-				if #url > #"https://" and (string.sub(url, 1, 8) ~= "zeron://" or #url > #"zeron://open/chat/") then
+				if
+					#url > #"https://"
+					and (string.sub(url, 1, 8) ~= "zeron://" or #url > #"zeron://open/chat/")
+					and not link_target(list[i - 1], r.x, s)
+				then
 					if s > copied then
 						local before = table.clone(r)
 						before.x = string.sub(r.x, copied, s - 1)

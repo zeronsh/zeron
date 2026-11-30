@@ -143,6 +143,27 @@ test("a scheme Zeron doesn't open, an address that isn't sound: words, with Copy
 	expect(app:error()).to_be(nil)
 end)
 
+test("the address of a link that didn't take is never a link, however bare it reads", function()
+	local app = blocks()
+	-- (A space in `[hỏng](https://exa mple.com)`: CommonMark leaves it as
+	-- words, and `https://exa` in them is no link, whether the `](` is in
+	-- the run's words or split from them by a bold label.)
+	for _, id in { "spaced", "spaced_run" } do
+		expect(app:has(`#{id} >> "[hỏng](https://exa mple.com) and ok"`)).to_be(true)
+		expect(app:has(`#{id} >> role:link "https://exa"`)).to_be(false)
+		-- (`ok` beside it still is one.)
+		expect(app:has(`#{id} >> role:link "ok"`)).to_be(true)
+	end
+	app:click('#spaced >> role:link "ok"')
+	app:frames(3)
+	expect(told(app)).to_be("opener:-:https://example.com\n")
+	-- (Bare addresses are links as ever: the sentence's end is out of it,
+	-- brackets that were not the address's own too.)
+	expect(app:has('#sentence >> role:link "https://github.com"')).to_be(true)
+	expect(app:has('#bracketed >> role:link "https://a.com"')).to_be(true)
+	expect(app:error()).to_be(nil)
+end)
+
 test("a link the page's `open` takes is told no keys when none are held", function()
 	local app = blocks()
 	app:click('#editor >> role:link "editor"')
