@@ -87,17 +87,8 @@ final class SessionViewController: UIViewController, UIGestureRecognizerDelegate
             self.presentCompanion(SubagentViewController(app: self.app, parentId: self.chatId, docId: doc, title: title, running: running))
         }
         list.onOpenChat = { [weak self] id in
-            guard let self, id != self.chatId else { return true }
-            // Only chats of this synced workspace open: presence in the
-            // snapshot is the client-side workspace check (plan §5.1).
-            guard self.app.row(id) != nil else { return false }
-            if self.mainShell != nil, let nav = self.navigationController {
-                guard let session = SessionViewController(app: self.app, chatId: id) else { return false }
-                nav.pushViewController(session, animated: true)
-            } else {
-                self.router?.openSession(id)
-            }
-            return true
+            guard let self, id != self.chatId else { return }
+            self.openLinkedChat(id, app: self.app)
         }
         list.transcriptDevice = { [weak self] in
             guard let self else { return nil }

@@ -62,14 +62,21 @@ final class RowView: UIView {
     private func rebuildLinkElements(_ d: RowDisplay) {
         linkElements = d.links.map { l in
             let e = UIAccessibilityElement(accessibilityContainer: self)
+            e.accessibilityTraits = .link
             switch l.kind {
             case .chat: e.accessibilityLabel = "Open chat"
             // A file draws as plain text; its path is what Copy path copies.
-            case .file(let path, _, _, _): e.accessibilityLabel = path
+            case .file(let path, _, _, _):
+                e.accessibilityLabel = path
+                e.accessibilityTraits = .staticText
+                e.accessibilityCustomActions = [UIAccessibilityCustomAction(name: "Copy Path") { [weak self] _ in
+                    UIPasteboard.general.string = path
+                    Toast.show("Path copied", in: self?.window)
+                    return true
+                }]
             default: e.accessibilityLabel = URL(string: l.url)?.host() ?? l.url
             }
             e.accessibilityValue = l.url
-            e.accessibilityTraits = .link
             e.accessibilityIdentifier = "transcript-link"
             return (e, l)
         }
