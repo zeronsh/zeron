@@ -1802,6 +1802,11 @@ RustBuffer uniffi_zeron_mobile_fn_func_layout_fixture_markdown(RustCallStatus *_
     
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_ZERON_MOBILE_FN_FUNC_CLASSIFY_LINK
+#define UNIFFI_FFIDEF_UNIFFI_ZERON_MOBILE_FN_FUNC_CLASSIFY_LINK
+RustBuffer uniffi_zeron_mobile_fn_func_classify_link(RustBuffer target, RustCallStatus *_Nonnull out_status
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_ZERON_MOBILE_FN_FUNC_MATH_FONT_DATA
 #define UNIFFI_FFIDEF_UNIFFI_ZERON_MOBILE_FN_FUNC_MATH_FONT_DATA
 RustBuffer uniffi_zeron_mobile_fn_func_math_font_data(uint8_t index, RustCallStatus *_Nonnull out_status
@@ -2230,6 +2235,12 @@ uint16_t uniffi_zeron_mobile_checksum_func_debug_line_starts(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_ZERON_MOBILE_CHECKSUM_FUNC_LAYOUT_FIXTURE_MARKDOWN
 #define UNIFFI_FFIDEF_UNIFFI_ZERON_MOBILE_CHECKSUM_FUNC_LAYOUT_FIXTURE_MARKDOWN
 uint16_t uniffi_zeron_mobile_checksum_func_layout_fixture_markdown(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_ZERON_MOBILE_CHECKSUM_FUNC_CLASSIFY_LINK
+#define UNIFFI_FFIDEF_UNIFFI_ZERON_MOBILE_CHECKSUM_FUNC_CLASSIFY_LINK
+uint16_t uniffi_zeron_mobile_checksum_func_classify_link(void
     
 );
 #endif

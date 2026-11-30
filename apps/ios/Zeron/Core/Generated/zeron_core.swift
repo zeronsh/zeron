@@ -20652,6 +20652,20 @@ public func layoutFixtureMarkdown() -> String  {
     )
 })
 }
+ * Classify one link target that is not a transcript row's link — a visual
+ * control's, or a navigation inside the preview webview — so the app
+ * dispatches it exactly like a tapped Markdown link (plan §16.6): by this
+ * kind, never by the URL string.
+public func classifyLink(target: String) -> LinkKind  {
+    return try!  FfiConverterTypeLinkKind_lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_zeron_mobile_fn_func_classify_link(
+        FfiConverterString.lower(target),uniffiCallStatus
+    )
+})
+}
+/**
+ */
 public func mathFontData(index: UInt8) -> Data  {
     return try!  FfiConverterData.lift(try! rustCall() {
         uniffiCallStatus in
@@ -20779,6 +20793,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_zeron_mobile_checksum_func_layout_fixture_markdown() != 43451) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_zeron_mobile_checksum_func_classify_link() != 59056) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_zeron_mobile_checksum_func_math_font_data() != 25253) {
