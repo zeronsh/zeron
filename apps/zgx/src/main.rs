@@ -629,17 +629,24 @@ fn script_host_at(cx: &mut WindowContext, path: PathBuf, entry: &str) -> ScriptH
         windows.open(onboarding_window(), move |cx| open(cx, "app.luau", false));
         window.close();
     });
+    // `mailto:` in the mail app: what a link's `href` opens, if it is a
+    // sound URL (links.rs `url_route`: no credentials, whitespace, `\` or
+    // broken `%`); a `zeron://` route goes to the app. Anything else is
+    // refused, never handed to the system.
     host.action("open_url", |url| {
         if plugins::preview::current().is_some() {
             plugins::host_bar::links_need_keeping();
             return;
         }
-        if let Value::Str(url) = url
-            && (url.starts_with("https://") || url.starts_with("http://") || url.starts_with("mailto:"))
-            && !url.chars().any(char::is_control)
-            && let Err(error) = open::that_detached(&*url)
-        {
-            eprintln!("zeron-zgx: the browser didn't open: {error}");
+        let Value::Str(url) = url else { return };
+        match links::url_route(&url) {
+            links::UrlRoute::Browser => {
+                if let Err(error) = open::that_detached(&*url) {
+                    eprintln!("zeron-zgx: the browser didn't open: {error}");
+                }
+            }
+            links::UrlRoute::App => links::open(&url),
+            links::UrlRoute::Refused => eprintln!("zeron-zgx: not opened, not a link: {url:?}"),
         }
     });
     let selection = host.shared("selection", Value::Nil);
