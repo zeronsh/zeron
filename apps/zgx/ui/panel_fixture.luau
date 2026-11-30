@@ -392,6 +392,15 @@ ui.command {
 		Panel.open_host_file(session:peek().id, open_host:peek(), if device == "" then nil else device, open_host_at:peek())
 	end,
 }
+-- This Mac's id, as the account says it (`sessions.here`): `test_here`.
+local here_id = ui.state("test_here", "")
+ui.command {
+	id = "test.set_here",
+	title = "This Mac's Id",
+	run = function()
+		(require("@account/sessions") :: any).now:set_key("here", here_id:peek())
+	end,
+}
 ui.command {
 	id = "test.open_git",
 	title = "Open Git's Changes",

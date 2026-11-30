@@ -310,3 +310,48 @@ test("outside file: closing the tab lets it go; the panel's other tabs are as th
 	end)).to_be(true)
 	expect(app:error()).to_be(nil)
 end)
+
+test("outside file: this Mac's own id is no other device, so the file is one tab; a path that isn't whole opens none", function()
+	local app = open_panel()
+	app:set_state("test_here", "mac-1")
+	app:command("test.set_here")
+	open(app, "/tmp/outside/build.log")
+	expect(app:wait('role:textbox "build.log"', { timeout_ms = 15000 })).to_be(true)
+	-- By this Mac's own id: the same file, so the same tab (and read here).
+	open(app, "/tmp/outside/build.log", "mac-1")
+	app:frames(10)
+	expect(#tabs_of(app, "chat-1")).to_be(1)
+	expect(tabs_of(app, "chat-1")[1].device).to_be(nil)
+	-- Another device's id is another file.
+	open(app, "/tmp/outside/build.log", "mac-2")
+	expect(eventually(app, function(): boolean
+		return #tabs_of(app, "chat-1") == 2
+	end)).to_be(true)
+	-- Opened first by its id, then by none: still one.
+	open(app, "/tmp/outside/other.log", "mac-1")
+	expect(eventually(app, function(): boolean
+		return #tabs_of(app, "chat-1") == 3
+	end)).to_be(true)
+	expect(tabs_of(app, "chat-1")[3].device).to_be(nil)
+	open(app, "/tmp/outside/other.log")
+	app:frames(10)
+	expect(#tabs_of(app, "chat-1")).to_be(3)
+	-- Not a whole path: nothing opens (nothing to read by).
+	open(app, "~/notes.md")
+	open(app, "outside/notes.md")
+	open(app, "")
+	app:frames(10)
+	expect(#tabs_of(app, "chat-1")).to_be(3)
+end)
+
+test("outside file: too big and no canonical path to open by: neither Open nor Reveal", function()
+	local app = open_panel()
+	-- (A tab as an older run kept it: `~/…`, which no link makes any more.)
+	app:set_state("panel_sessions", {
+		["chat:chat-1"] = { tabs = { { id = "t1", kind = "file", path = "~/huge.log" } }, active = "t1", visited = { "t1" } },
+	})
+	expect(app:wait('"huge.log is too big to show here"', { timeout_ms = 15000 })).to_be(true)
+	app:frames(10)
+	expect(app:has('#host-file-bar >> role:button "Open in Default App"')).to_be(false)
+	expect(app:has('#host-file-bar >> role:button "Reveal in Finder"')).to_be(false)
+end)

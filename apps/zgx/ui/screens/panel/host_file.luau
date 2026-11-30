@@ -58,6 +58,13 @@ local function message(err: any): string
 	return if type(err) == "table" and err.message then tostring(err.message) else tostring(err)
 end
 
+-- Whether `path` is a whole path on its device (a Mac's or Linux's `/…`,
+-- Windows' `C:\…` or a share's): not `~/…`, not a relative one. Only a whole
+-- path is read or opened.
+function M.whole(path: string): boolean
+	return string.sub(path, 1, 1) == "/" or string.sub(path, 1, 2) == "\\\\" or string.match(path, "^%a:[\\/]") ~= nil
+end
+
 -- The words for each code `read_host` fails with (the host says them bare:
 -- src/files.rs `host_file_error`); anything else is the host's own line.
 local WORDS = {
@@ -67,13 +74,14 @@ local WORDS = {
 	offline = "files.workspace.offline",
 }
 
--- Whether the file is where Open and Reveal apply: there, and not what Zeron
--- keeps to itself.
+-- A file that couldn't be read: what the viewer shows, and whether Open and
+-- Reveal apply (it's there, only too big; and `path` is a whole one: nothing
+-- canonical came back to open by).
 local function error_doc(path: string, err: any): (Doc, boolean)
 	local code = message(err)
 	if code == "too_large" then
 		-- (Its size isn't known: it wasn't read.)
-		return { path = path, state = "large", absolute = path }, true
+		return { path = path, state = "large", absolute = path }, M.whole(path)
 	end
 	local key = WORDS[code]
 	return {
@@ -128,18 +136,24 @@ do
 	end
 end
 
--- Whether a file on `device` (nil: where the chat's app runs) is on this Mac,
--- before it's been read to say so.
-local function on_this_mac(device: string?): boolean
+-- A device as a tab keeps it: nil for this Mac (none given, or the id of this
+-- one), else its id. Two links to one file, one by this Mac's own id and one
+-- by none, are one tab.
+function M.device(device: string?): string?
 	if device == nil or device == "" then
-		return true
+		return nil
 	end
 	local here = if sessions and sessions.here then sessions.here:peek() else nil
-	return here ~= nil and here == device
+	return if here ~= nil and here == device then nil else device
+end
+
+-- Whether a file on `device` is on this Mac, before it's been read to say so.
+local function on_this_mac(device: string?): boolean
+	return M.device(device) == nil
 end
 
 M.Tab = ui.component(function(props: { tab: string, path: string, device: string?, project: any?, session: any?, escape_hint: string? }): Node
-	local id, path, device = props.tab, props.path, props.device
+	local id, path, device = props.tab, props.path, M.device(props.device)
 	local chat = paths.target_of(props.project, props.session)
 	-- (Only the device says where: the whole path stands alone.)
 	local target: api.Target = { chat = if chat then chat.chat else nil, device = device }
@@ -176,7 +190,7 @@ M.Tab = ui.component(function(props: { tab: string, path: string, device: string
 			ui.batch(function()
 				here:set(f.here == true)
 				absolute:set(d.absolute or path)
-				can_open:set(open and f.here == true)
+				can_open:set(open and f.here == true and M.whole(d.absolute or path))
 				doc:set(d)
 			end)
 		end, function(err: any)
