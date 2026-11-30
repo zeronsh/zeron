@@ -68,6 +68,11 @@ const FILES: &[(&str, Node)] = &[
         "/Users/dev/zeron/crates/mobile/src/lib.rs",
         Node::Text("pub mod layout;\n"),
     ),
+    // A file longer than a screen, for landing on a line.
+    (
+        "/Users/dev/zeron/crates/client/src/demo/png.rs",
+        Node::Text(include_str!("png.rs")),
+    ),
     ("/Users/dev/zeron/assets/logo.png", Node::Binary(4096)),
     (
         "/Users/dev/zeron/target/debug/zeron",

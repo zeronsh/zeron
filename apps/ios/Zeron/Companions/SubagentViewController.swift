@@ -52,6 +52,11 @@ final class SubagentViewController: UIViewController {
             guard let self, id != self.rootChatId else { return }
             self.openLinkedChat(id, app: self.app)
         }
+        // A file in a subagent's reply is on the root chat's computer.
+        list.onOpenFile = { [weak self] file in
+            guard let self else { return }
+            self.presentFile(file, chatId: self.rootChatId, app: self.app)
+        }
         list.transcriptDevice = { [weak self] in
             guard let self else { return nil }
             return self.app.row(self.rootChatId)?.deviceName
