@@ -904,7 +904,7 @@ fn oklch(host: &str, now: i64) -> Vec<SessionMessageEntry> {
                 "t0",
                 "Gamma encode matches now. The fix is in [classify](crates/mobile/src/layout/markdown.rs:6), \
 and [the web check](crates/mobile/src/layout/markdown.rs:13-15) is untouched. \
-Further down, [the chunk calls](crates/client/src/demo/png.rs:80-84) wants a look.\n\n\
+Further down, [the step helpers](crates/mobile/src/long.rs:80-84) want a look, and so does [mixed.rs](crates/mobile/src/mixed.rs:6).\n\n\
 - In the folder: [lib.rs](crates/mobile/src/lib.rs) and [Cargo.toml](Cargo.toml)\n\
 - Through a symlink: [CLAUDE.md](CLAUDE.md)\n\
 - Outside the folder: [build.log](/tmp/build.log:2) and [todo](~/notes/todo.md)\n\
