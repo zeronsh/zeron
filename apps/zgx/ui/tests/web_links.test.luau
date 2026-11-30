@@ -285,7 +285,7 @@ end)
 test("ds/links reads a click's keys and says what isn't a link", function()
 	local app = mount("chat_fixture.luau")
 	app:command("probe_links")
-	local says = app:state("mods_probe") :: string
+	local says = app:state("mods_said") :: string
 	local keys, targets = string.match(says, "^([^;]*);(.*)$")
 	-- (⌘ or the platform's command key, ⌥; a middle click comes as ⌘.)
 	expect(keys).to_be("-,cmd,cmd,cmd,alt,cmdalt,-,-")
