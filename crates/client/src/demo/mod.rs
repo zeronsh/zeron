@@ -1,3 +1,4 @@
+mod files;
 mod fixtures;
 mod png;
 mod terminal;
@@ -905,6 +906,9 @@ impl DemoHost {
         use zeron_rpc::methods as m;
         let terminal = || params["terminalId"].as_str().unwrap_or_default().to_owned();
         let ok = serde_json::json!({ "ok": true });
+        if let Some(reply) = files::serve(client, method, params)? {
+            return Ok(Some(reply));
+        }
         Ok(Some(match method {
             m::OPEN_TERMINAL => {
                 let chat_id = params["chatId"].as_str().unwrap_or_default();

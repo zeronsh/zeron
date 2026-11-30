@@ -1213,6 +1213,29 @@ public protocol CoreClientProtocol: AnyObject, Sendable {
     
     func forkSideChat(sourceId: String) async throws  -> String
     
+     * What each of `paths` is on the computer hosting `chat_id`, in order:
+     * `nil` for one that is missing, blocked, a network share or — a
+     * relative path of a chat with no known folder — can't be anchored.
+     * Paths are as `LinkKind::File` carries them (relative to the chat's
+     * folder, absolute, `~/x`, `../x`). A link is openable when its entry
+     * is a `File`.
+     *
+     * Any number of paths (the host takes 64 per call; this batches). Fails
+     * as a whole when the computer is offline or too old for the call
+     * (`Unsupported`): treat the links as plain text.
+    func pathsMetadata(chatId: String, paths: [String]) async throws  -> [PathMeta?]
+    
+    /**
+     * The text of `path` on the computer hosting `chat_id`, read-only: a
+     * `LinkKind::File`'s `path` and `outside`. A path inside the chat's
+     * folder is read there — written relative or absolute — anything else
+     * (outside the folder, `~/x`, `../x`) is read as a plain host file; the
+     * apps need not tell the two apart.
+     */
+    func readFile(chatId: String, path: String, outside: Bool) async throws  -> FileContent
+    
+    /**
+     */
     func deviceActivateAccount(deviceId: String, harness: String, accountId: String) async throws  -> [DeviceAccountInfo]
     
     func deviceAgentAccounts(deviceId: String) async throws  -> [DeviceAccountInfo]
@@ -2424,6 +2447,57 @@ open func forkSideChat(sourceId: String)async throws  -> String  {
         )
 }
     
+     * What each of `paths` is on the computer hosting `chat_id`, in order:
+     * `nil` for one that is missing, blocked, a network share or — a
+     * relative path of a chat with no known folder — can't be anchored.
+     * Paths are as `LinkKind::File` carries them (relative to the chat's
+     * folder, absolute, `~/x`, `../x`). A link is openable when its entry
+     * is a `File`.
+     *
+     * Any number of paths (the host takes 64 per call; this batches). Fails
+     * as a whole when the computer is offline or too old for the call
+     * (`Unsupported`): treat the links as plain text.
+open func pathsMetadata(chatId: String, paths: [String])async throws  -> [PathMeta?]  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_zeron_mobile_fn_method_coreclient_paths_metadata(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(chatId),FfiConverterSequenceString.lower(paths)
+                )
+            },
+            pollFunc: ffi_zeron_mobile_rust_future_poll_rust_buffer,
+            completeFunc: ffi_zeron_mobile_rust_future_complete_rust_buffer,
+            freeFunc: ffi_zeron_mobile_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterSequenceOptionTypePathMeta.lift,
+            errorHandler: FfiConverterTypeFileError_lift
+        )
+}
+    
+    /**
+     * The text of `path` on the computer hosting `chat_id`, read-only: a
+     * `LinkKind::File`'s `path` and `outside`. A path inside the chat's
+     * folder is read there — written relative or absolute — anything else
+     * (outside the folder, `~/x`, `../x`) is read as a plain host file; the
+     * apps need not tell the two apart.
+     */
+open func readFile(chatId: String, path: String, outside: Bool)async throws  -> FileContent  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_zeron_mobile_fn_method_coreclient_read_file(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(chatId),FfiConverterString.lower(path),FfiConverterBool.lower(outside)
+                )
+            },
+            pollFunc: ffi_zeron_mobile_rust_future_poll_rust_buffer,
+            completeFunc: ffi_zeron_mobile_rust_future_complete_rust_buffer,
+            freeFunc: ffi_zeron_mobile_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeFileContent_lift,
+            errorHandler: FfiConverterTypeFileError_lift
+        )
+}
+    
+    /**
+     */
 open func deviceActivateAccount(deviceId: String, harness: String, accountId: String)async throws  -> [DeviceAccountInfo]  {
     return
         try  await uniffiRustCallAsync(
@@ -7144,6 +7218,77 @@ public func FfiConverterTypeCloudUsageInfo_lower(_ value: CloudUsageInfo) -> Rus
 }
 
 
+ * A coloured stretch of one line of code. Roles are the transcript's own
+ * code colours (`SyntaxKeyword`, `SyntaxString`, …): the viewer paints
+ * them with the same palette as a fenced code block.
+public struct CodeSpan: Equatable, Hashable {
+    /**
+     * UTF-16 code units from the start of the line (what `NSRange` and
+     * Kotlin's `String` index by), `end` exclusive.
+     */
+    public var start: UInt32
+    public var end: UInt32
+    public var role: ColorRole
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * UTF-16 code units from the start of the line (what `NSRange` and
+         * Kotlin's `String` index by), `end` exclusive.
+         */start: UInt32, end: UInt32, role: ColorRole) {
+        self.start = start
+        self.end = end
+        self.role = role
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension CodeSpan: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeCodeSpan: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> CodeSpan {
+        return
+            try CodeSpan(
+                start: FfiConverterUInt32.read(from: &buf), 
+                end: FfiConverterUInt32.read(from: &buf), 
+                role: FfiConverterTypeColorRole.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: CodeSpan, into buf: inout [UInt8]) {
+        FfiConverterUInt32.write(value.start, into: &buf)
+        FfiConverterUInt32.write(value.end, into: &buf)
+        FfiConverterTypeColorRole.write(value.role, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeCodeSpan_lift(_ buf: RustBuffer) throws -> CodeSpan {
+    return try FfiConverterTypeCodeSpan.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeCodeSpan_lower(_ value: CodeSpan) -> RustBuffer {
+    return FfiConverterTypeCodeSpan.lower(value)
+}
+
+
+/**
+ */
 public struct ComposerState: Equatable, Hashable {
     public var chatId: String
     public var revision: UInt64
@@ -7988,6 +8133,101 @@ public func FfiConverterTypeFade_lower(_ value: Fade) -> RustBuffer {
 }
 
 
+ * A file the chat's computer read, for the read-only viewer.
+public struct FileContent: Equatable, Hashable {
+    /**
+     * The text, LF line endings. `nil` when `binary`.
+     */
+    public var text: String?
+    /**
+     * Binary, or not UTF-8: there is no text to show.
+     */
+    public var binary: Bool
+    /**
+     * The host cut the text short (today it refuses what it can't send whole:
+     * see `FileError.tooLarge`).
+     */
+    public var truncated: Bool
+    /**
+     * How to colour `text`: a name `highlightCode` takes (`rust`, `toml`,
+     * `markdown`, …), from the path or a shebang. `nil` for plain text and
+     * languages the core has no grammar for.
+     */
+    public var language: String?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * The text, LF line endings. `nil` when `binary`.
+         */text: String?, 
+        /**
+         * Binary, or not UTF-8: there is no text to show.
+         */binary: Bool, 
+        /**
+         * The host cut the text short (today it refuses what it can't send whole:
+         * see `FileError.tooLarge`).
+         */truncated: Bool, 
+        /**
+         * How to colour `text`: a name `highlightCode` takes (`rust`, `toml`,
+         * `markdown`, …), from the path or a shebang. `nil` for plain text and
+         * languages the core has no grammar for.
+         */language: String?) {
+        self.text = text
+        self.binary = binary
+        self.truncated = truncated
+        self.language = language
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FileContent: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFileContent: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FileContent {
+        return
+            try FileContent(
+                text: FfiConverterOptionString.read(from: &buf), 
+                binary: FfiConverterBool.read(from: &buf), 
+                truncated: FfiConverterBool.read(from: &buf), 
+                language: FfiConverterOptionString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FileContent, into buf: inout [UInt8]) {
+        FfiConverterOptionString.write(value.text, into: &buf)
+        FfiConverterBool.write(value.binary, into: &buf)
+        FfiConverterBool.write(value.truncated, into: &buf)
+        FfiConverterOptionString.write(value.language, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFileContent_lift(_ buf: RustBuffer) throws -> FileContent {
+    return try FfiConverterTypeFileContent.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFileContent_lower(_ value: FileContent) -> RustBuffer {
+    return FfiConverterTypeFileContent.lower(value)
+}
+
+
+/**
+ */
 public struct FileMatch: Equatable, Hashable {
     public var path: String
     public var isDir: Bool
@@ -9511,6 +9751,70 @@ public func FfiConverterTypeParsedUserMessage_lift(_ buf: RustBuffer) throws -> 
 #endif
 public func FfiConverterTypeParsedUserMessage_lower(_ value: ParsedUserMessage) -> RustBuffer {
     return FfiConverterTypeParsedUserMessage.lower(value)
+}
+
+
+/**
+ * A path that exists on the chat's computer. A path that does not is `nil`
+ * where `CoreClient.pathsMetadata` lists it.
+ */
+public struct PathMeta: Equatable, Hashable {
+    public var kind: PathKind
+    /**
+     * Length of a regular file.
+     */
+    public var size: UInt64?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(kind: PathKind, 
+        /**
+         * Length of a regular file.
+         */size: UInt64?) {
+        self.kind = kind
+        self.size = size
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension PathMeta: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypePathMeta: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> PathMeta {
+        return
+            try PathMeta(
+                kind: FfiConverterTypePathKind.read(from: &buf), 
+                size: FfiConverterOptionUInt64.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: PathMeta, into buf: inout [UInt8]) {
+        FfiConverterTypePathKind.write(value.kind, into: &buf)
+        FfiConverterOptionUInt64.write(value.size, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypePathMeta_lift(_ buf: RustBuffer) throws -> PathMeta {
+    return try FfiConverterTypePathMeta.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypePathMeta_lower(_ value: PathMeta) -> RustBuffer {
+    return FfiConverterTypePathMeta.lower(value)
 }
 
 
@@ -14559,6 +14863,144 @@ public func FfiConverterTypeFadeEdge_lower(_ value: FadeEdge) -> RustBuffer {
 
 
 
+ * Why a file could not be read or described.
+ */
+public 
+enum FileError: Swift.Error, Equatable, Hashable, Foundation.LocalizedError {
+
+    
+    
+    case NotFound
+    /**
+     * Over the host's 8 MiB preview ceiling.
+     */
+    case TooLarge
+    /**
+     * The host won't serve it (Zeron's own state, or what its OS refuses).
+     */
+    case Blocked
+    /**
+     * A network share.
+     */
+    case NetworkPath
+    /**
+     * The chat's computer can't be reached.
+     */
+    case Offline
+    /**
+     * A folder, FIFO, device or dangling symlink.
+     */
+    case NotAFile
+    /**
+     * The chat's computer predates the call and needs a newer Zeron.
+     */
+    case Unsupported
+    case Other(message: String
+    )
+
+    
+
+    
+
+    
+    public var errorDescription: String? {
+        String(reflecting: self)
+    }
+    
+}
+
+#if compiler(>=6)
+extension FileError: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFileError: FfiConverterRustBuffer {
+    typealias SwiftType = FileError
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FileError {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+
+        
+
+        
+        case 1: return .NotFound
+        case 2: return .TooLarge
+        case 3: return .Blocked
+        case 4: return .NetworkPath
+        case 5: return .Offline
+        case 6: return .NotAFile
+        case 7: return .Unsupported
+        case 8: return .Other(
+            message: try FfiConverterString.read(from: &buf)
+            )
+
+         default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: FileError, into buf: inout [UInt8]) {
+        switch value {
+
+        
+
+        
+        
+        case .NotFound:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .TooLarge:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .Blocked:
+            writeInt(&buf, Int32(3))
+        
+        
+        case .NetworkPath:
+            writeInt(&buf, Int32(4))
+        
+        
+        case .Offline:
+            writeInt(&buf, Int32(5))
+        
+        
+        case .NotAFile:
+            writeInt(&buf, Int32(6))
+        
+        
+        case .Unsupported:
+            writeInt(&buf, Int32(7))
+        
+        
+        case let .Other(message):
+            writeInt(&buf, Int32(8))
+            FfiConverterString.write(message, into: &buf)
+            
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFileError_lift(_ buf: RustBuffer) throws -> FileError {
+    return try FfiConverterTypeFileError.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFileError_lower(_ value: FileError) -> RustBuffer {
+    return FfiConverterTypeFileError.lower(value)
+}
+
+
+/**
  * What a link target is (plan §16.6): apps dispatch on this, never on the
  * URL string, and never hand a target to the OS.
 
@@ -14578,9 +15020,13 @@ public enum LinkKind: Equatable, Hashable {
     case chat(id: String, workspace: String?
     )
     /**
-     * A file or folder (`zeron-file:`, `file://`, `sandbox:`, plain paths):
-     * not openable yet — the app shows it as text, long-press copies `path`.
-     * `outside`: an absolute path no local root is known for.
+     * A file or folder (`zeron-file:`, `file://`, `sandbox:`, plain paths),
+     * `path` as written. It stays text until it is found: ask
+     * `CoreClient.paths_metadata(chatId, [path])` and, for a `File` entry,
+     * open the viewer on `CoreClient.read_file(chatId, path, outside)`;
+     * long-press copies `path`. `outside`: an absolute path, `~/x` or `../x`
+     * — the layout knows no root; `read_file` anchors the path to the chat's
+     * folder and reads it there or on the host.
      */
     case file(path: String, line: UInt32?, endLine: UInt32?, outside: Bool
     )
@@ -14871,6 +15317,85 @@ public func FfiConverterTypeOrbPreset_lift(_ buf: RustBuffer) throws -> OrbPrese
 #endif
 public func FfiConverterTypeOrbPreset_lower(_ value: OrbPreset) -> RustBuffer {
     return FfiConverterTypeOrbPreset.lower(value)
+}
+
+
+
+/**
+ * What a path is on the chat's computer.
+ */
+
+public enum PathKind: Equatable, Hashable {
+    
+    case file
+    case directory
+    /**
+     * A socket, FIFO, device, …: there, not viewable.
+     */
+    case other
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension PathKind: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypePathKind: FfiConverterRustBuffer {
+    typealias SwiftType = PathKind
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> PathKind {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .file
+        
+        case 2: return .directory
+        
+        case 3: return .other
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: PathKind, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .file:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .directory:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .other:
+            writeInt(&buf, Int32(3))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypePathKind_lift(_ buf: RustBuffer) throws -> PathKind {
+    return try FfiConverterTypePathKind.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypePathKind_lower(_ value: PathKind) -> RustBuffer {
+    return FfiConverterTypePathKind.lower(value)
 }
 
 
@@ -18090,6 +18615,30 @@ fileprivate struct FfiConverterOptionTypeInputRequest: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionTypePathMeta: FfiConverterRustBuffer {
+    typealias SwiftType = PathMeta?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypePathMeta.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypePathMeta.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionTypeProjectRef: FfiConverterRustBuffer {
     typealias SwiftType = ProjectRef?
 
@@ -18715,6 +19264,31 @@ fileprivate struct FfiConverterSequenceTypeCloudSessionInfo: FfiConverterRustBuf
         seq.reserveCapacity(Int(len))
         for _ in 0 ..< len {
             seq.append(try FfiConverterTypeCloudSessionInfo.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeCodeSpan: FfiConverterRustBuffer {
+    typealias SwiftType = [CodeSpan]
+
+    public static func write(_ value: [CodeSpan], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeCodeSpan.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [CodeSpan] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [CodeSpan]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeCodeSpan.read(from: &buf))
         }
         return seq
     }
@@ -19723,6 +20297,56 @@ fileprivate struct FfiConverterSequenceTypeVisualShape: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterSequenceOptionTypePathMeta: FfiConverterRustBuffer {
+    typealias SwiftType = [PathMeta?]
+
+    public static func write(_ value: [PathMeta?], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterOptionTypePathMeta.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [PathMeta?] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [PathMeta?]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterOptionTypePathMeta.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceSequenceTypeCodeSpan: FfiConverterRustBuffer {
+    typealias SwiftType = [[CodeSpan]]
+
+    public static func write(_ value: [[CodeSpan]], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterSequenceTypeCodeSpan.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [[CodeSpan]] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [[CodeSpan]]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterSequenceTypeCodeSpan.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterDictionaryStringString: FfiConverterRustBuffer {
     public static func write(_ value: [String: String], into buf: inout [UInt8]) {
         let len = Int32(value.count)
@@ -19959,6 +20583,23 @@ public func workosAuthorizeUrl(state: String) -> String  {
     )
 })
 }
+ * Colour `text` as `language` (a `FileContent.language`): one list of
+ * spans per line, split on `\n`; text outside any span is plain code text.
+ * Empty when there is nothing to colour — no language, no grammar, or a
+ * source over 1 MiB — and a line past the end has none either.
+ *
+ * Parses the whole text: call it off the main thread, once per file.
+public func highlightCode(text: String, language: String?) -> [[CodeSpan]]  {
+    return try!  FfiConverterSequenceSequenceTypeCodeSpan.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_zeron_mobile_fn_func_highlight_code(
+        FfiConverterString.lower(text),
+        FfiConverterOptionString.lower(language),uniffiCallStatus
+    )
+})
+}
+/**
+ */
 public func agentLoginRules(harness: String) -> AgentLoginRules  {
     return try!  FfiConverterTypeAgentLoginRules_lift(try! rustCall() {
         uniffiCallStatus in
@@ -20115,6 +20756,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_zeron_mobile_checksum_func_workos_authorize_url() != 62433) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_zeron_mobile_checksum_func_highlight_code() != 40732) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_zeron_mobile_checksum_func_agent_login_rules() != 61529) {
@@ -20424,6 +21068,12 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_zeron_mobile_checksum_method_coreclient_fork_side_chat() != 15979) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_zeron_mobile_checksum_method_coreclient_paths_metadata() != 56054) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_zeron_mobile_checksum_method_coreclient_read_file() != 45445) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_zeron_mobile_checksum_method_coreclient_device_activate_account() != 12658) {

@@ -30,4 +30,22 @@ impl From<zeron_doc::DocError> for ClientError {
     }
 }
 
+impl ClientError {
+    /// A host's own failure of `method` (`Failed`, `BadParams` or a stable
+    /// `Capability` code): what the relay (and the demo host) report as
+    /// [`ClientError::HostError`]. One format, so a caller that needs the
+    /// host's words back ([`Self::host_failure_of`]) can rely on it.
+    pub(crate) fn host_failure(method: &str, message: &str) -> Self {
+        ClientError::HostError(format!("{method}: {message}"))
+    }
+
+    /// The host's message when this is [`Self::host_failure`] of `method`.
+    pub(crate) fn host_failure_of(&self, method: &str) -> Option<&str> {
+        match self {
+            ClientError::HostError(text) => text.strip_prefix(method)?.strip_prefix(": "),
+            _ => None,
+        }
+    }
+}
+
 pub type Result<T, E = ClientError> = std::result::Result<T, E>;
