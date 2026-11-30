@@ -79,9 +79,12 @@ local function Session(id: Id?): Node
 	local which = resolve(id :: any)
 	-- What a reply links or a prompt mentions, opened where it is (a file in
 	-- the session's panel, a chat, the web: screens/chat/links/open). Its
-	-- context is the session on show, built again only when it changes.
+	-- context is the page's session (`which()`, its folder and device from the
+	-- session on show once that is it), built again only when it changes.
 	local links = Links.for_view(function(): any
-		return Links.context.build(store.session:peek())
+		local id = which()
+		local s = store.session:peek()
+		return Links.context.build(if s and s.id == id then s else if id then { id = id } else nil)
 	end, {
 		session = function(): any
 			return store.session:peek()

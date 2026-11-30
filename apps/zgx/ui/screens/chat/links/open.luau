@@ -238,7 +238,8 @@ function M.open(target: string, ctx: any, mods: Mods?, source: string?)
 			return
 		end
 		finish()
-		if intent == mine then
+		-- (Not said to a reader who has moved on.)
+		if current() then
 			say(ui.t("chat.links.too_slow"), "warning")
 		end
 	end)
