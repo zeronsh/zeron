@@ -499,8 +499,9 @@ impl CoreClient {
             .map_err(Into::into)
     }
 
-    /// Direct-path preview failures counted on this phone (no P2P connection
-    /// could be made, or the link died under a stream or tunnel) — input to the relay/TURN decision
+    /// Direct-path preview failures counted on this phone: a P2P connection
+    /// that could not be made, or a link that died under open streams or
+    /// tunnels (counted once per dead link, not once per stream) — input to the relay/TURN decision
     /// (plan §11). On-device only; nothing is sent anywhere.
     pub fn preview_network_failures(&self) -> u64 {
         self.client.preview_network_failures()

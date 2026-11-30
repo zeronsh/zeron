@@ -87,14 +87,16 @@ The listener is supervised: when it ends (the OS took the socket, or accept
 failed persistently after backoff over transient errors such as EMFILE) the
 published port returns to 0 and `preview_target` answers `DirectUnavailable`
 until it rebinds, on a new port, after a growing delay. `on_foreground` checks
-that the listener still answers and rebinds at once if not. The webview must
+that the listener still answers (it sends the port an origin-form request and
+expects this proxy's own `400` text, so another app that took a freed port
+doesn't pass) and rebinds at once if not. The webview must
 re-run `preview_target` and reconfigure its proxy when the port changes.
 
 The proxy counts failures of the direct path in a local counter,
 `Client::preview_network_failures`, as input to a later relay decision; the
 counter is never sent anywhere. It counts only network failures: the P2P
-connection could not be established, or the link died under an open stream or
-tunnel. A service that is gone on the host, a dev server that hangs up, or the
+connection could not be established, or the link died under open streams or
+tunnels (once per dead link, not once per stream). A service that is gone on the host, a dev server that hangs up, or the
 browser leaving is not counted. This proxy port is the phone's own and is not
 `PreviewSnapshot.proxy_port`, which is the desktop daemon's proxy.
 

@@ -17,8 +17,9 @@
 //! persistent errors: when the listener ends, the published port goes back to
 //! 0 (`preview_target` answers `DirectUnavailable`) and it rebinds, on a *new*
 //! port, after a growing delay. [`crate::Client::on_foreground`] wakes the
-//! supervisor, which checks that the listener still answers (it connects to
-//! its own port — the one socket of this device this module ever opens) and
+//! supervisor, which checks that the listener still answers (it sends its own
+//! port an origin-form request and expects the proxy's own 400 — the one
+//! socket of this device this module ever opens) and
 //! rebinds at once if not. A webview configured with the old port must
 //! re-run `preview_target` and reconfigure.
 //!
@@ -117,16 +118,28 @@ async fn supervise(
     }
 }
 
-/// Something is accepting on `port`.
+/// This proxy, and not just something, answers on `port`: an origin-form
+/// request, which only this proxy refuses with its own 400 text. (Another
+/// app that took the freed port would answer differently or not at all.)
 async fn listening(port: u16) -> bool {
-    matches!(
-        tokio::time::timeout(
-            Duration::from_secs(1),
-            tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)),
-        )
-        .await,
-        Ok(Ok(_))
-    )
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let probe = async {
+        let mut socket =
+            tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)).await?;
+        socket
+            .write_all(b"GET / HTTP/1.1\r\nHost: probe.localhost\r\nConnection: close\r\n\r\n")
+            .await?;
+        let mut reply = Vec::new();
+        socket.take(4096).read_to_end(&mut reply).await?;
+        std::io::Result::Ok(reply)
+    };
+    match tokio::time::timeout(Duration::from_secs(2), probe).await {
+        Ok(Ok(reply)) => {
+            let reply = String::from_utf8_lossy(&reply);
+            reply.starts_with("HTTP/1.1 400") && reply.contains(zeron_preview::proxy::REFUSED_TEXT)
+        }
+        _ => false,
+    }
 }
 
 #[cfg(test)]
@@ -145,6 +158,7 @@ mod tests {
         async fn open(&self, _: &str, _: &str, _: bool) -> Result<Opened, OpenError> {
             Err(OpenError {
                 network: false,
+                link: None,
                 error: anyhow::anyhow!("not under test"),
             })
         }
@@ -240,5 +254,31 @@ mod tests {
         assert_eq!(h.port.load(Ordering::Acquire), port);
         assert!(listening(port).await);
         h.cancel.cancel();
+    }
+
+    #[tokio::test]
+    async fn only_this_proxy_passes_the_health_check() {
+        use tokio::io::AsyncWriteExt;
+        // Something else that took the port, and answers 400 too.
+        let other = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let port = other.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = other.accept().await {
+                let _ = socket
+                    .write_all(b"HTTP/1.1 400 Bad Request\r\ncontent-length: 5\r\n\r\nother")
+                    .await;
+            }
+        });
+        assert!(!listening(port).await);
+        // And a port nothing listens on.
+        let closed = {
+            let l = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+                .await
+                .unwrap();
+            l.local_addr().unwrap().port()
+        };
+        assert!(!listening(closed).await);
     }
 }

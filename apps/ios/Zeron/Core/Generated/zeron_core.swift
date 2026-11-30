@@ -1087,8 +1087,9 @@ public protocol CoreClientProtocol: AnyObject, Sendable {
     func preloadSessions() 
     
     /**
-     * Direct-path preview failures counted on this phone (no P2P connection
-     * could be made, or the link died under a stream or tunnel) — input to the relay/TURN decision
+     * Direct-path preview failures counted on this phone: a P2P connection
+     * that could not be made, or a link that died under open streams or
+     * tunnels (counted once per dead link, not once per stream) — input to the relay/TURN decision
      * (plan §11). On-device only; nothing is sent anywhere.
      */
     func previewNetworkFailures()  -> UInt64
@@ -1674,8 +1675,9 @@ open func preloadSessions()  {try! rustCall() {
 }
     
     /**
-     * Direct-path preview failures counted on this phone (no P2P connection
-     * could be made, or the link died under a stream or tunnel) — input to the relay/TURN decision
+     * Direct-path preview failures counted on this phone: a P2P connection
+     * that could not be made, or a link that died under open streams or
+     * tunnels (counted once per dead link, not once per stream) — input to the relay/TURN decision
      * (plan §11). On-device only; nothing is sent anywhere.
      */
 open func previewNetworkFailures() -> UInt64  {
@@ -20253,7 +20255,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_zeron_mobile_checksum_method_coreclient_preload_sessions() != 56541) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_coreclient_preview_network_failures() != 28220) {
+    if (uniffi_zeron_mobile_checksum_method_coreclient_preview_network_failures() != 923) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_zeron_mobile_checksum_method_coreclient_preview_target() != 22573) {
