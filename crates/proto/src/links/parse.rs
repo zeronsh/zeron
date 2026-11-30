@@ -296,7 +296,7 @@ fn clean(path: &str) -> bool {
 /// `path` inside `root`: its relative rest — empty string when the target is
 /// the root itself, so the resolver doesn't take it for an outside path.
 /// Compared with any `/private` prefix removed (macOS `/tmp` ↔ `/private/tmp`).
-fn inside(path: &str, root: &str) -> Option<String> {
+pub fn inside(path: &str, root: &str) -> Option<String> {
     fn deprivate(p: &str) -> &str {
         p.strip_prefix("/private").unwrap_or(p)
     }

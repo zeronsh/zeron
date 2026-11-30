@@ -17,7 +17,7 @@ pub mod position;
 /// `classify` (plan §7b).
 pub mod web;
 
-pub use parse::{parse, Doc, ParseContext, Source};
+pub use parse::{inside, parse, Doc, ParseContext, Source};
 
 /// What a link target is (plan §5.2).
 #[derive(Debug, Clone, PartialEq, Eq)]
