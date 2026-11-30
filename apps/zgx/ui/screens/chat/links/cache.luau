@@ -32,9 +32,9 @@
 -- isn't a link at all (`not_link`: decided by its words alone, as `self.state`
 -- in code is) lives as long as a found one.
 --
--- Every inline code of every reply seen lands here (as source "code"), so it holds at most MAX entries: past that, a put drops what is
--- stale (its folder has had frames, or its time is out), then the oldest
--- quarter.
+-- Every inline code of every reply seen lands here (as source "code"), so
+-- it holds at most MAX entries: past that, a put drops what is stale (its
+-- folder has had frames, or its time is out), then the oldest quarter.
 
 local api = require("@app/screens/chat/links/api")
 local files = require("@app/screens/files/api")

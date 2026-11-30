@@ -1,8 +1,8 @@
--- What a link says of itself: its context menu by what it resolved to, a chat's chip with the title the chat has now
--- (and dim when it isn't listed), a link's tooltip text, and what a copy of
--- selected text puts on the clipboard. On ui/chat_fixture.luau's `links_turn`
--- (the host's answers stubbed there: `RESOLVED`), in a chat whose folder is
--- /work/atlas.
+-- What a link says of itself: its context menu by what it resolved to, a
+-- chat's chip with the title the chat has now (and dim when it isn't
+-- listed), a link's tooltip text, and what a copy of selected text puts on
+-- the clipboard. On ui/chat_fixture.luau's `links_turn` (the host's answers
+-- stubbed there: `RESOLVED`), in a chat whose folder is /work/atlas.
 
 local function setup(): any
 	local app = mount("chat_fixture.luau")

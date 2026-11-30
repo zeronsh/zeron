@@ -1,8 +1,9 @@
--- A path written short is looked for, not guessed at: the
--- commands the agent ran above a reply go with its links (so `src/chat.rs`
--- after `cd apps/zgx` is `apps/zgx/src/chat.rs`), a name two places have
--- asks which is meant, a name nowhere offers to look in the Files pane, and
--- one the host's index couldn't judge yet is asked again once. On ui/chat_fixture.luau's `agent_turn`, in a chat whose folder is
+-- A path written short is looked for, not guessed at: the commands the
+-- agent ran above a reply go with its links (so `src/chat.rs` after
+-- `cd apps/zgx` is `apps/zgx/src/chat.rs`), a name two places have asks
+-- which is meant, a name nowhere offers to look in the Files pane, and one
+-- the host's index couldn't judge yet is asked again once. On
+-- ui/chat_fixture.luau's `agent_turn`, in a chat whose folder is
 -- /work/atlas: an early reply, then one whose tools `cd apps/zgx`.
 
 local function setup(): any

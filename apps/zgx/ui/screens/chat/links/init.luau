@@ -1,4 +1,4 @@
--- One transcript's links, as a view hands them to ds/markdown and ds/activity
+-- One transcript's links, as a view hands them to ds/markdown and ds/activity:
 -- `for_view(ctx)` returns the callbacks, all optional for a
 -- reader of them (a plugin's VM without them keeps the old behaviour).
 --

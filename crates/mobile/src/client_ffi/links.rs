@@ -1,5 +1,6 @@
 //! Where the files a reply names really are (the design is in
-//! docs/transcript-browser-links.md): the desktop's resolver, asked of the chat's own computer.
+//! docs/transcript-browser-links.md): the desktop's resolver, asked of the
+//! chat's own computer.
 //!
 //! [`CoreClient::resolve_links`] takes what a reply holds — Markdown link
 //! targets, inline code, tool-row paths — and says for each what it is and
