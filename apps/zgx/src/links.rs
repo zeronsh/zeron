@@ -357,7 +357,8 @@ enum Spot {
 /// One place a link might be (an L1, L3 or L4 step).
 #[derive(Debug, Clone)]
 struct Try {
-    how: How,
+    /// None for a whole path written outside the root (L2): no step found it.
+    how: Option<How>,
     spot: Spot,
     /// The whole path the metadata is asked for.
     whole: String,
@@ -445,14 +446,20 @@ fn plan(ctx: &Ctx, agent_dirs: &[String], candidate: &Candidate) -> Plan {
             Plan::Done(done)
         }
         LinkKind::Unknown => Plan::Done(Resolution::not_link()),
-        LinkKind::Path | LinkKind::EditorFile => plan_path(ctx, agent_dirs, link),
+        LinkKind::Path | LinkKind::EditorFile => plan_path(ctx, agent_dirs, link, candidate.source),
     }
 }
 
-fn plan_path(ctx: &Ctx, agent_dirs: &[String], link: LinkRef) -> Plan {
+fn plan_path(ctx: &Ctx, agent_dirs: &[String], link: LinkRef, source: Source) -> Plan {
     // L2: whole and outside the root (or there is no root): where it is, no
-    // lookup.
+    // lookup — except inline code, which is a link only if it is found
+    // (§5.4): asked with the rest, `missing` when it isn't there.
     if let (Some(absolute), None) = (&link.absolute, &link.relative) {
+        if source == Source::Code {
+            let whole = absolute.clone();
+            let attempt = Try { how: None, spot: Spot::Outside(whole.clone()), whole };
+            return Plan::Lookup(Lookup { link, tries: vec![attempt] });
+        }
         let kind = if ctx.remote { Kind::RemoteOutside } else { Kind::OutsideFile };
         let mut done = Resolution::of(kind).at(&link);
         done.path = Some(absolute.clone());
@@ -463,7 +470,7 @@ fn plan_path(ctx: &Ctx, agent_dirs: &[String], link: LinkRef) -> Plan {
         return Plan::Done(Resolution::of(Kind::Missing));
     };
     let mut tries: Vec<Try> = Vec::new();
-    let mut add = |how: How, spot: Spot| {
+    let mut add = |how: Option<How>, spot: Spot| {
         let whole = match &spot {
             Spot::Root(rest) => join(root, rest),
             Spot::Outside(whole) => whole.clone(),
@@ -474,21 +481,21 @@ fn plan_path(ctx: &Ctx, agent_dirs: &[String], link: LinkRef) -> Plan {
     };
     // L1: as written, from the root.
     if let Some(relative) = &link.relative {
-        add(How::Literal, Spot::Root(relative.clone()));
+        add(Some(How::Literal), Spot::Root(relative.clone()));
     }
     if link.needs_lookup {
         // L3: a head that repeats the root's tail.
         if link.written.contains('/')
             && let Some(rest) = strip_root_tail(root, &link.written)
         {
-            add(How::Stripped, Spot::Root(rest));
+            add(Some(How::Stripped), Spot::Root(rest));
         }
         // L4: the directories the agent `cd`'d into.
         for dir in agent_dirs {
             let whole = join(dir, &link.written);
             match within(root, &whole) {
-                Some(rest) => add(How::AgentDir, Spot::Root(rest)),
-                None => add(How::AgentDir, Spot::Outside(whole)),
+                Some(rest) => add(Some(How::AgentDir), Spot::Root(rest)),
+                None => add(Some(How::AgentDir), Spot::Outside(whole)),
             }
         }
     }
@@ -521,7 +528,7 @@ fn found_places(ctx: &Ctx, lookup: &Lookup, found: &HashMap<&str, &HostMeta>) ->
                 r
             }
         };
-        place.how = Some(attempt.how);
+        place.how = attempt.how;
         if place.kind != Kind::WorkspaceDir {
             place = place.at(&lookup.link);
         }
@@ -817,10 +824,11 @@ mod tests {
     #[test]
     fn outside_the_root_it_is_where_it_is_with_no_lookup() {
         let disk = Disk::new(&[]);
-        assert_eq!(one(&disk, &ctx("/Users/me/proj"), "/tmp/x.log", Source::Href), outside("/tmp/x.log"));
-        assert_eq!(one(&disk, &ctx("/Users/me/proj"), "~/notes.md", Source::Href), outside("/Users/me/notes.md"));
-        assert_eq!(one(&disk, &ctx("/Users/me/proj"), "/tmp/x.log", Source::Code), outside("/tmp/x.log"));
-        assert!(disk.asked().is_empty(), "L2 asks the disk nothing");
+        for source in [Source::Href, Source::Tool] {
+            assert_eq!(one(&disk, &ctx("/Users/me/proj"), "/tmp/x.log", source), outside("/tmp/x.log"));
+            assert_eq!(one(&disk, &ctx("/Users/me/proj"), "~/notes.md", source), outside("/Users/me/notes.md"));
+        }
+        assert!(disk.asked().is_empty(), "L2 asks the disk nothing for a link or a tool row");
         // The chat on another machine: the same, said so.
         let mut remote = ctx("/home/dev/proj");
         remote.remote = true;
@@ -832,6 +840,55 @@ mod tests {
         rootless.root = None;
         assert_eq!(one(&disk, &rootless, "/tmp/x.log", Source::Href), outside("/tmp/x.log"));
         assert_eq!(one(&disk, &rootless, "src/a.rs", Source::Href), Resolution::of(Kind::Missing));
+        assert!(disk.asked().is_empty());
+    }
+
+    /// Inline code is a link only if found (§5.4), outside the root too: asked
+    /// with the rest, `missing` when not there.
+    #[test]
+    fn code_outside_the_root_is_a_link_only_if_it_is_there() {
+        let disk = Disk::new(&[
+            ("/tmp/x.log", "file"),
+            ("/Users/me/notes.md", "file"),
+            ("/Users/me/x/a.rs", "file"),
+            ("/tmp/dir", "dir"),
+        ]);
+        let c = ctx("/Users/me/proj");
+        assert_eq!(one(&disk, &c, "/tmp/x.log", Source::Code), outside("/tmp/x.log"));
+        assert_eq!(one(&disk, &c, "~/notes.md", Source::Code), outside("/Users/me/notes.md"));
+        let mut line3 = outside("/Users/me/x/a.rs");
+        line3.line = Some(3);
+        assert_eq!(one(&disk, &c, "sandbox:/Users/me/x/a.rs#L3", Source::Code), line3);
+        assert_eq!(one(&disk, &c, "/tmp/nope.log", Source::Code), Resolution::of(Kind::Missing));
+        // A folder outside the root has no kind to be: missing.
+        assert_eq!(one(&disk, &c, "/tmp/dir", Source::Code), Resolution::of(Kind::Missing));
+        // Another machine's.
+        let mut remote = c.clone();
+        remote.remote = true;
+        let mut expected = Resolution::of(Kind::RemoteOutside);
+        expected.path = Some("/tmp/x.log".into());
+        assert_eq!(one(&disk, &remote, "/tmp/x.log", Source::Code), expected);
+        assert_eq!(one(&disk, &remote, "/tmp/nope.log", Source::Code), Resolution::of(Kind::Missing));
+        // No root: still asked, not assumed.
+        let mut rootless = c.clone();
+        rootless.root = None;
+        assert_eq!(one(&disk, &rootless, "/tmp/x.log", Source::Code), outside("/tmp/x.log"));
+        assert_eq!(one(&disk, &rootless, "/tmp/nope.log", Source::Code), Resolution::of(Kind::Missing));
+        // Still one ask for a reply, with the in-root and the outside paths.
+        let reply = Disk::new(&[("/tmp/x.log", "file"), ("/Users/me/proj/a.rs", "file")]);
+        let answers = reply
+            .run(
+                &c,
+                &[("1", "a.rs", Source::Code), ("2", "/tmp/x.log", Source::Code), ("3", "/tmp/x.log", Source::Href), ("4", "/tmp/y", Source::Code)],
+            )
+            .unwrap();
+        assert_eq!(reply.asked().len(), 1);
+        assert_eq!(answers["1"].kind, Kind::WorkspaceFile);
+        assert_eq!(answers["2"], outside("/tmp/x.log"));
+        assert_eq!(answers["3"], outside("/tmp/x.log"));
+        assert_eq!(answers["4"].kind, Kind::Missing);
+        let asked = &reply.asked()[0];
+        assert_eq!(asked.iter().filter(|p| *p == "/tmp/x.log").count(), 1, "{asked:?}");
     }
 
     #[test]
