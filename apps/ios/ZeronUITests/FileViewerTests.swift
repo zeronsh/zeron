@@ -1,0 +1,118 @@
+import XCTest
+
+/// A file link in a reply opens the read-only viewer on the chat's computer
+/// (the demo host's disk: crates/client/src/demo/files.rs), at its line, with
+/// its range highlighted (plan §14 M2).
+final class FileViewerTests: XCTestCase {
+    override func setUp() {
+        continueAfterFailure = false
+    }
+
+    private func launch() -> XCUIApplication {
+        let app = XCUIApplication()
+        app.launchArguments = ["-demo", "-fast", "-route", "chat:chat-oklch"]
+        app.launch()
+        return app
+    }
+
+    private func snapshot(_ app: XCUIApplication, _ name: String) {
+        let shot = XCTAttachment(screenshot: app.screenshot())
+        shot.name = name
+        shot.lifetime = .keepAlways
+        add(shot)
+    }
+
+    /// Tap the reply's link whose target contains `target`.
+    private func openLink(_ app: XCUIApplication, _ target: String) {
+        XCTAssertTrue(app.scrollViews["transcript"].waitForExistence(timeout: 10))
+        let link = app.descendants(matching: .any)
+            .matching(NSPredicate(format: "identifier == 'transcript-link' AND value == %@", target)).firstMatch
+        XCTAssertTrue(link.waitForExistence(timeout: 10), "\(target) exposed")
+        for _ in 0..<4 where !link.isHittable { app.scrollViews["transcript"].swipeUp() }
+        link.tap()
+    }
+
+    private func line(_ app: XCUIApplication, _ number: Int) -> XCUIElement {
+        app.cells["file-line-\(number)"]
+    }
+
+    private func marked(_ app: XCUIApplication, _ number: Int) -> Bool {
+        line(app, number).value as? String == "Highlighted"
+    }
+
+    private func close(_ app: XCUIApplication) {
+        app.buttons["file-viewer-done"].tap()
+        XCTAssertTrue(app.scrollViews["transcript"].waitForExistence(timeout: 5))
+    }
+
+    private func notice(_ app: XCUIApplication, is title: String, file: StaticString = #filePath, line: UInt = #line) {
+        let heading = app.staticTexts["file-viewer-title"]
+        XCTAssertTrue(heading.waitForExistence(timeout: 8), file: file, line: line)
+        XCTAssertEqual(heading.label, title, file: file, line: line)
+    }
+
+    func testLinkOpensOnItsLine() {
+        let app = launch()
+        openLink(app, "crates/mobile/src/layout/markdown.rs:6")
+        XCTAssertTrue(line(app, 6).waitForExistence(timeout: 8), "the file's text shows")
+        XCTAssertEqual(line(app, 6).value as? String, "Highlighted")
+        XCTAssertFalse(marked(app, 7), "only the linked line")
+        XCTAssertTrue(line(app, 6).label.contains("pub fn classify"), line(app, 6).label)
+        snapshot(app, "file-viewer-line")
+        close(app)
+    }
+
+    func testRangeHighlightsEveryLineOfIt() {
+        let app = launch()
+        openLink(app, "crates/mobile/src/layout/markdown.rs:13-15")
+        XCTAssertTrue(line(app, 13).waitForExistence(timeout: 8))
+        for n in 13...15 { XCTAssertEqual(line(app, n).value as? String, "Highlighted", "line \(n)") }
+        XCTAssertFalse(marked(app, 12))
+        close(app)
+    }
+
+    /// A file longer than the screen scrolls to the line, not to the top.
+    func testLongFileJumpsToTheLine() {
+        let app = launch()
+        openLink(app, "crates/client/src/demo/png.rs:80-84")
+        let target = line(app, 80)
+        XCTAssertTrue(target.waitForExistence(timeout: 8))
+        XCTAssertTrue(target.isHittable, "the line is on screen")
+        for n in 80...84 { XCTAssertEqual(line(app, n).value as? String, "Highlighted", "line \(n)") }
+        XCTAssertFalse(line(app, 1).isHittable, "the top of the file is scrolled away")
+        snapshot(app, "file-viewer-jump")
+        close(app)
+    }
+
+    func testSymlinkReadsAsItsTarget() {
+        let app = launch()
+        openLink(app, "CLAUDE.md")
+        XCTAssertTrue(line(app, 1).waitForExistence(timeout: 8))
+        XCTAssertTrue(line(app, 1).label.contains("# Zeron"), line(app, 1).label)
+        close(app)
+    }
+
+    func testFileOutsideTheFolderOpens() {
+        let app = launch()
+        openLink(app, "/tmp/build.log:2")
+        XCTAssertTrue(line(app, 2).waitForExistence(timeout: 8))
+        XCTAssertEqual(line(app, 2).value as? String, "Highlighted")
+        XCTAssertTrue(line(app, 2).label.contains("error[E0308]"), line(app, 2).label)
+        close(app)
+    }
+
+    func testFilesThatCannotBeShownSayWhy() {
+        let app = launch()
+        for (target, title) in [
+            ("src/missing.rs", "File not found"),
+            ("assets/logo.png", "Binary file"),
+            ("target/debug/zeron", "Too large to preview"),
+            ("docs/latest", "Not a file"),
+        ] {
+            openLink(app, target)
+            notice(app, is: title)
+            snapshot(app, "file-viewer-\(title)")
+            close(app)
+        }
+    }
+}

@@ -155,8 +155,9 @@ final class SessionFlowTests: XCTestCase {
         snapshot(app, "link-opened")
     }
 
-    /// A file link never leaves the app: the tap does nothing and a
-    /// long-press offers Copy Path (plan §14 M1).
+    /// A file link never leaves the app: the tap opens the read-only viewer
+    /// (here the chat's folder doesn't hold the file, so it says so) and a
+    /// long-press still offers Copy Path (plan §14 M1, M2).
     func testFileLinkNeverLeavesTheApp() {
         let app = launch(["-route", "chat:chat-cjk"])
         XCTAssertTrue(app.scrollViews["transcript"].waitForExistence(timeout: 10))
@@ -164,8 +165,11 @@ final class SessionFlowTests: XCTestCase {
         XCTAssertTrue(link.waitForExistence(timeout: 10), "file link exposed")
         for _ in 0..<4 where !link.isHittable { app.scrollViews["transcript"].swipeUp() }
         link.tap()
-        // No in-app browser, no handoff: nothing opens.
-        XCTAssertFalse(app.buttons["Done"].waitForExistence(timeout: 2), "a file link must not open a browser")
+        // No in-app browser, no handoff: the viewer opens on the missing file.
+        XCTAssertTrue(app.staticTexts["file-viewer-title"].waitForExistence(timeout: 8), "the viewer says why")
+        XCTAssertEqual(app.staticTexts["file-viewer-title"].label, "File not found")
+        app.buttons["file-viewer-done"].tap()
+        XCTAssertTrue(link.waitForExistence(timeout: 5))
         link.press(forDuration: 1.0)
         XCTAssertTrue(app.buttons["Copy Path"].waitForExistence(timeout: 5), "Copy Path in the link's menu")
         snapshot(app, "file-link-menu")

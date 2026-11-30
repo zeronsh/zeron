@@ -109,6 +109,9 @@ final class TranscriptListView: UIScrollView, RowViewDelegate, UIScrollViewDeleg
     /// A chat link was tapped (the chat's id). The screen opens it or says
     /// why it can't (`openLinkedChat`); unset ⇒ nothing happens.
     var onOpenChat: ((String) -> Void)?
+    /// A file link was tapped. The screen opens the viewer on its chat's
+    /// computer (`presentFile`); unset ⇒ nothing happens.
+    var onOpenFile: ((FileLink) -> Void)?
     /// The device this transcript's chat runs on, for the localhost notice.
     var transcriptDevice: (() -> String?)?
     var onDistanceFromBottom: ((CGFloat) -> Void)?
@@ -622,9 +625,9 @@ final class TranscriptListView: UIScrollView, RowViewDelegate, UIScrollViewDeleg
             // phone; the preview proxy opens it in a later phase (T4b).
             let device = transcriptDevice?()
             Toast.show("localhost:\(port) runs on \(device ?? "another device")", in: vc.view.window)
-        case .file:
-            // Drawn as plain text; long-press copies the path.
-            break
+        case .file(let path, let line, let endLine, let outside):
+            // Opens in the read-only viewer; long-press still copies the path.
+            onOpenFile?(FileLink(path: path, line: line, endLine: endLine, outside: outside))
         case .unknown:
             break
         }
