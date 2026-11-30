@@ -390,16 +390,26 @@ fun PreviewScreen(
     val scope = rememberCoroutineScope()
     val ctrl = remember(chatId, url) { PreviewController(core, chatId, url, scope) }
     var web by remember { mutableStateOf<WebView?>(null) }
+    // The newest WebView, destroyed by the effect below when the screen goes — not
+    // when Compose releases its node, which may come first and leave nothing to clear.
+    val holder = remember { PreviewWebHolder() }
     val device = model.row(chatId)?.deviceId?.let { model.deviceName(it) } ?: "its computer"
 
     // The proxy override is the process's, not this view's: set while a preview is open.
     DisposableEffect(Unit) {
         PreviewProxyOverride.acquire()
         onDispose {
-            // The last preview to close keeps nothing: cookies and storage are the
-            // process's, shared by every preview open at once, and the app has no
-            // other WebView to share them with.
-            if (PreviewProxyOverride.release(context)) {
+            // The last preview to close keeps nothing: cookies, storage and the
+            // HTTP cache are the process's, shared by every preview open at once,
+            // and the app has no other WebView to share them with. The WebView is
+            // still alive here: it is destroyed here, or by the factory that replaces it.
+            val last = PreviewProxyOverride.release(context)
+            holder.view?.let {
+                if (last) it.clearCache(true)
+                it.destroy()
+            }
+            holder.view = null
+            if (last) {
                 CookieManager.getInstance().removeAllCookies(null)
                 WebStorage.getInstance().deleteAllData()
             }
@@ -451,14 +461,17 @@ fun PreviewScreen(
                         }
                     }
                     AndroidView(
-                        factory = { ctx -> newPreviewWebView(ctx, ctrl, externalLink).also { web = it } },
+                        factory = { ctx ->
+                            newPreviewWebView(ctx, ctrl, externalLink).also {
+                                // One whose renderer died is replaced, and destroyed now.
+                                holder.view?.destroy()
+                                holder.view = it
+                                web = it
+                            }
+                        },
                         // A WebView that isn't showing the page takes no touches.
                         update = { it.visibility = if (live) android.view.View.VISIBLE else android.view.View.INVISIBLE },
-                        onRelease = {
-                            if (web === it) web = null
-                            it.clearCache(true)
-                            it.destroy()
-                        },
+                        onRelease = { if (web === it) web = null },
                         modifier = Modifier.fillMaxSize(),
                     )
                 }
@@ -489,6 +502,11 @@ fun PreviewScreen(
             )
         }
     }
+}
+
+/** The preview's current WebView, outside Compose's state. */
+private class PreviewWebHolder {
+    var view: WebView? = null
 }
 
 /** The WebView of a preview: scripts and storage on, nothing else of the device reachable from the page. */

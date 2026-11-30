@@ -74,8 +74,9 @@ object PreviewProxyOverride {
         if (WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE_REVERSE_BYPASS)) {
             // Reversed: only what the bypass list names goes to the proxy. The
             // service's own host, and every other loopback name — which the
-            // proxy then refuses, so a page of the computer can't reach a
-            // server on this phone's own loopback.
+            // proxy then refuses. (A DNS name that only resolves to loopback,
+            // `ip6-localhost` or `127.0.0.1.nip.io`, is no loopback name here and
+            // connects directly, as in any browser.)
             builder.setReverseBypassEnabled(true)
             if (isPreviewHostname(hostname)) builder.addBypassRule(hostname)
             for (rule in LOOPBACK) builder.addBypassRule(rule)

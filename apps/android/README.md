@@ -126,8 +126,10 @@ no relay, no TURN.
   is open. The app has no other WebView (web links use Custom Tabs, which run
   in the browser's process). The rules route only loopback names through the
   proxy (`PROXY_OVERRIDE_REVERSE_BYPASS`; without it, everything of the
-  process does and other hosts fail), so a page of the computer can never reach
-  a server on the phone's own loopback.
+  process does and other hosts fail): the proxy refuses every loopback name it
+  doesn't know. Limit: a DNS name that merely resolves to loopback
+  (`ip6-localhost`, `127.0.0.1.nip.io`) is not a loopback name to the WebView
+  and connects directly, as it does in any browser.
 - `res/xml/network_security_config.xml` allows cleartext for `localhost` and its
   subdomains only (the preview is plain `http://`).
 - The proxy's port is only what `previewTarget` says and can change. The
