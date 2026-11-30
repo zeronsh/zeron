@@ -11,15 +11,65 @@
 
 use std::path::PathBuf;
 
-use zgx::scene::Rect;
+use zgx::scene::{NodeKind, Rect};
 use zgx_gpu::GpuRenderer;
-use zgx_script::{ScriptHost, testing::TestApp};
+use zgx_script::{ScriptHost, Value, testing::TestApp};
 
 const W: u32 = 960;
 const H: u32 = 700;
 
 fn ui() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("ui")
+}
+
+#[test]
+fn the_selection_pill_has_a_shadow_only_with_frosted_glass() {
+    let mut app = TestApp::new(|runtime| {
+        let host = ScriptHost::new(runtime, ui().join("chat_fixture.luau"));
+        host.shared("selection", Value::Nil);
+        host.action("read_selection", |_| {});
+        host
+    });
+    app.ui.scene.borrow_mut().resize(W as f32, H as f32);
+    assert!(app.host.run_command("go_s6"));
+    app.frames(30);
+    let text = app.bounds("~\"Done. The table is in the release notes.\"");
+    let y = text.y + text.height / 2.;
+    let line = Value::record([
+        ("x", Value::Num(f64::from(text.x))),
+        ("y", Value::Num(f64::from(text.y))),
+        ("w", Value::Num(90.)),
+        ("h", Value::Num(f64::from(text.height))),
+    ]);
+    app.host
+        .set_state(
+            "selection",
+            Value::record([
+                ("text", Value::from("Done. The table")),
+                ("top", line.clone()),
+                ("bottom", line),
+            ]),
+        )
+        .unwrap();
+    zgx_script::driver::drag_between(&mut app.ui, (text.x + 2., y), (text.x + 90., y));
+    app.frames(20);
+
+    for frosted in [true, false, true] {
+        app.host.set_state("frosted", frosted.into()).unwrap();
+        app.frames(10);
+        let mention = app
+            .find("role:button \"Mention the selection in the draft\"")
+            .expect("Mention in the selection pill");
+        let scene = app.ui.scene.borrow();
+        let pill = scene.parent(mention).expect("the selection pill");
+        let (NodeKind::Quad(quad) | NodeKind::Panel { quad, .. }) = scene.kind(pill) else {
+            panic!("the selection pill must paint a box");
+        };
+        assert_eq!(
+            quad.shadows().iter().any(|shadow| shadow.color.3 > 0),
+            frosted
+        );
+    }
 }
 
 /// Two copies of the same app driven alike: one drawn as a window draws it

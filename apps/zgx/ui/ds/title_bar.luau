@@ -306,6 +306,12 @@ local function middle(tracked: boolean?): number
 	return MIDDLE
 end
 
+-- The shell's cards start below the inset title bar. On macOS the native
+-- lights and the controls alongside them sit halfway down that strip.
+local function top_bar_height(): number
+	return if on_macos() then 2 * LIGHTS_LINE else 42
+end
+
 -- A bar control: the design system's icon button at the island's size,
 -- a quiet glyph, a wash under the pointer; when it can't (nothing to go
 -- back or forward to), muted and still. Its tooltip hangs below it: above
@@ -594,6 +600,7 @@ local M = setmetatable({
 	window_buttons_right = window_buttons_right,
 	actions_right = actions_right,
 	middle = middle,
+	top_bar_height = top_bar_height,
 	-- What lies beside the controls follows them: `follow(ref, { prop =
 	-- function(full) … end }, settle?)`, with `controls_end(full)`, its
 	-- prop's own style a plain number to start from (`full_screen_now()`).

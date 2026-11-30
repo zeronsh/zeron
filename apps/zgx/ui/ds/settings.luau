@@ -47,9 +47,8 @@ local CHEVRON = 14
 local SEARCH_INK = 1.5
 
 -- Where a row's words start, from a card's outer edge: its 16 inset, past
--- the card's 1 edge. A page's title, a section's, and whatever else stands
--- over or under a card (a page's tabs, a hint) start their words here, so
--- the words line up down one edge and the cards hang past it.
+-- the card's 1 edge. Section titles, tabs and hints use the same inset
+-- so their words line up with the rows.
 M.TEXT_INSET = 17
 
 -- That inset as a padding, less `pad` (points of the node's own between its
@@ -135,11 +134,12 @@ function M.Page(props: PageProps): Node
 		w_full = true,
 		-- (A theme number, read as it is built: max_w takes points.)
 		max_w = ui.theme.get("zeron.settings.measure") :: number?,
-		gap = "$space.6",
+		gap = "$space.5",
 		ui.row {
-			-- Inset to the rows' text, as a section's title is: the page's
-			-- words line up down one edge, the cards hang past it.
-			px = M.inset(),
+			-- The title and description start at the cards' edge. Use some
+			-- of the gap below the header to give it room above.
+			pt = "$space.2",
+			pr = M.inset(),
 			gap = "$space.3",
 			items = "end",
 			-- Short of room, what's at its end goes under the title.
@@ -243,6 +243,7 @@ function M.Group(props: GroupProps): Node
 		n += 1
 	end
 	return ui.column {
+		class = "settings-group",
 		w_full = true,
 		rounded = "$radius.xl",
 		bg = material.pick("$zeron.settings.tint", "$zeron.settings.card"),

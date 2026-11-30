@@ -2799,6 +2799,7 @@ return ui.component(function(props: Props): Node
 			-- a backdrop blur on the column took in its children too, blurring
 			-- the draft and its controls.)
 			ui.div {
+				class = "composer-frame",
 				absolute = true,
 				left = 0,
 				right = 0,
@@ -2815,7 +2816,7 @@ return ui.component(function(props: Props): Node
 					return if material.see_through() then 16 else 0
 				end,
 				shadow = function()
-					return if material.see_through() then "$zeron.composer.rest" else "$zeron.composer.shadow"
+					return if material.see_through() then "$zeron.composer.rest" else false
 				end,
 			},
 			ui.column { ref = deck_size, w_full = true, shrink = 0, trays },

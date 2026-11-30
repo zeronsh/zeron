@@ -1464,6 +1464,7 @@ TRANSCRIPTS.s6 = {
 					call = "**Reading the frame**\n\nLayout runs twice a frame. Paint is cheap by comparison, and present is a fixed cost whatever the scene holds, so the frame's shape is set by layout alone.\n\n**Where the time goes**\n\nThe second layout pass comes from the sidebar measuring itself after the transcript has settled, so every frame pays for two trees. Moving the sidebar's measure ahead of the transcript's would take one pass out, and the paint cost follows the layout's size, so it would fall too.\n\nI'll profile the present step next, in case the swap chain is waiting on the compositor.",
 					prose = true,
 				},
+				tool_of("fr-tool", "exec", "Ran", "cargo test"),
 			} },
 			{ id = "ft", kind = "text", text = "Layout is 61% of the frame and paint 22%. The rest is present and input." },
 		},
@@ -2266,6 +2267,15 @@ ui.command {
 			{ n, "blocks", 1, "tools", 1, "call" },
 			"Weighing the parser first.\n\n**The parser**\n\nIt reads the whole file on every keystroke, and the file is the transcript, so the cost grows with the chat. A cursor into the last block would read only what changed, which is what the host already keeps.\n\n**The host**\n\nIt sends each block whole as it grows, so the parser's input is the bottleneck twice over. The last line is the freshest thought."
 		)
+	end,
+}
+ui.command {
+	id = "thought_calls_tool",
+	title = "A tool joins a thought's group",
+	run = function()
+		local n = store.messages:len()
+		store.messages:set_key({ n, "blocks", 1, "tools", 1, "live" }, false)
+		store.messages:set_key({ n, "blocks", 1, "tools", 2 }, tool_of("th-tool", "exec", "Checked", "cargo check"))
 	end,
 }
 -- More of it, as the host streams one: the draft's words alone, its row's

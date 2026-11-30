@@ -1,4 +1,5 @@
 //! Pure geometry rules run in Luau, where the production calculation lives.
+use zgx::scene::NodeKind;
 use zgx_script::{ScriptHost, Value, testing::TestApp};
 
 #[test]
@@ -12,6 +13,34 @@ fn composer_geometry_rules_have_boundary_header_and_purity_coverage() {
     .expect("geometry tests load");
     assert_eq!(report.outcomes.len(), 11, "all geometry cases must run");
     assert_eq!(report.failed(), 0, "{report:?}");
+}
+
+#[test]
+fn composer_frame_has_no_shadow_when_opaque() {
+    let path =
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("ui/composer_place_fixture.luau");
+    let mut app = TestApp::new(|runtime| ScriptHost::new(runtime, path));
+    app.ui.scene.borrow_mut().resize(900., 360.);
+    app.frames(30);
+
+    for dark in [true, false] {
+        app.host.set_state("test_place_dark", dark.into()).unwrap();
+        for frosted in [false, true] {
+            app.host.set_state("frosted", frosted.into()).unwrap();
+            app.frames(10);
+            assert_eq!(app.error(), None);
+            let frame = app.find(".composer-frame").expect("composer frame");
+            let scene = app.ui.scene.borrow();
+            let (NodeKind::Quad(quad) | NodeKind::Panel { quad, .. }) = scene.kind(frame) else {
+                panic!("the composer frame must paint a box");
+            };
+            if frosted {
+                assert!(quad.shadows().iter().all(|shadow| shadow.color.3 == 0));
+            } else {
+                assert!(quad.shadows().is_empty());
+            }
+        }
+    }
 }
 
 #[test]

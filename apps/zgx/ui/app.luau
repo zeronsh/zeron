@@ -15,6 +15,18 @@ end
 ui.theme.strict("warn")
 local ds = require("@ds")
 ds.setup()
+
+-- Keep each text style's nominal weight while drawing the default Geist
+-- families with lighter outlines. The bundled static faces cover startup.
+ui.task(function()
+	local sans = ui.load_font("assets/fonts/ZeronGeist.ttf"):await()
+	local italic = ui.load_font("assets/fonts/ZeronGeist-Italic.ttf"):await()
+	local mono = ui.load_font("assets/fonts/ZeronGeistMono.ttf"):await()
+	if sans and italic and mono then
+		ui.theme.tokens { zeron = { font = { sans = sans[1], mono = mono[1] } } }
+	end
+end)
+
 -- The language chosen (Settings → General), before any screen builds.
 require("@app/screens/language")
 

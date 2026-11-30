@@ -47,7 +47,7 @@ export type Props = {
 local TITLE_H = 38
 -- The top bar over the cards: a tab on the bar's line, the window's gap over
 -- and under it.
-local TOP_BAR = 42
+local TOP_BAR = ds.TitleBar.top_bar_height()
 local WINDOW_EDGE = 5
 -- The window's gap before the sidebar's card, part of the sidebar's move
 -- (screens/shell/sidebar `before`).

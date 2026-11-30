@@ -204,6 +204,10 @@ fn beside_the_traffic_lights_nothing_moves() {
         app.click("#shell-sidebar >> role:button \"Fix the build\"");
         app.frames(30);
         on_line(&mut app, MAC_LINE, when);
+        let page = app.bounds("#shell-page-card");
+        let sidebar = app.bounds("#sidebar-drag");
+        assert_eq!(page.y, 2. * MAC_LINE, "{when}: header midpoint");
+        assert_eq!(sidebar.y + sidebar.height, page.y, "{when}: header bottom edge");
         app.click(TOGGLE);
         app.frames(40);
         let (tab, forward) = (app.bounds(TAB), app.bounds(FORWARD));

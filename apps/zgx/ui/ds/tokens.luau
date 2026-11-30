@@ -28,6 +28,7 @@ function M.setup()
 	end)
 	ui.theme.tokens {
 		zeron = {
+			font = { sans = "Geist", mono = "Geist Mono" },
 			-- Half-steps of the spacing scale (space.1 to 8: 4, 8, 12, 16, 24,
 			-- 32, 48, 64), for controls: a thumb's inset in its track, a chip's
 			-- padding and gap, a small button's padding.
