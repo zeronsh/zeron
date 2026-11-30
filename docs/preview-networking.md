@@ -103,7 +103,14 @@ browser leaving is not counted. This proxy port is the phone's own and is not
 The iOS preview screen (`apps/ios/Zeron/Preview`) is that webview. It has a
 non-persistent data store and one `ProxyConfiguration`
 (`httpCONNECTProxy` to `127.0.0.1:<PreviewTarget.proxy_port>`, `matchDomains` =
-the preview hostnames, `allowFailover = false`); Info.plist exempts `localhost`
+the preview hostnames plus the loopback names `localhost`, `127.0.0.1`,
+`[::1]`, … so the proxy refuses what a page aims at them, `allowFailover =
+false`). `matchDomains` is by name and does not match IP literals (checked on the
+simulator: an `<img src="http://127.0.0.1:…">` bypassed it and reached the
+phone's loopback), so a content rule list in the webview also blocks every
+`http(s)` load of `127.x.x.x`, `0.0.0.0`, `[::1]`, `[::]` and `[::ffff:…]`.
+Other hosts (a CDN the page uses) load directly, as in any browser; the store
+keeps nothing. Info.plist exempts `localhost`
 (subdomains included) from ATS so the plain-HTTP preview URL loads. Navigations
 the page starts to anything but a preview host at the proxy's port never load
 in the webview: another loopback address goes back through `preview_target`, a
