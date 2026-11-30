@@ -1,6 +1,6 @@
 import UIKit
 
-/// A file a transcript names (the core's `LinkKind.file`, plan §16.6): the
+/// A file a transcript names (the core's `LinkKind.file`): the
 /// path as written, the lines to land on, and whether the core thinks it is
 /// outside the chat's folder (a hint — the core anchors the path itself).
 struct FileLink: Equatable {

@@ -104,7 +104,7 @@ sealed interface PreviewStatus {
 class PreviewLoad(val url: String, val token: Int)
 
 /**
- * The state behind the preview screen (plan §14 "Localhost trên mobile" 3–4):
+ * The state behind the preview screen:
  * which target the WebView's proxy points at, what it should load, and why it
  * cannot when it cannot.
  *

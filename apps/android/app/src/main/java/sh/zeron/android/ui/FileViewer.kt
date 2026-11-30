@@ -208,7 +208,7 @@ private suspend fun readForViewer(core: CoreClient, chatId: String, link: LinkKi
 private const val LEAD_LINES = 3
 
 /**
- * Full-screen, read-only view of a file a reply named (plan §14 M2): read on
+ * Full-screen, read-only view of a file a reply named: read on
  * the chat's computer, coloured by the core, opened on the line the link
  * names with `line..endLine` marked. Anything the host refuses is a notice,
  * never a blank screen.

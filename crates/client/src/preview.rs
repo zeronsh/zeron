@@ -1,6 +1,6 @@
 //! A `localhost:<port>` link in a reply means the loopback of the device
-//! hosting the chat — never this device's own (docs/preview-networking.md,
-//! plan §16.7). [`Client::preview_target`] rewrites such a URL to the owning
+//! hosting the chat — never this device's own (docs/preview-networking.md).
+//! [`Client::preview_target`] rewrites such a URL to the owning
 //! device's preview service: the same `<device>.<project>.localhost` name the
 //! desktop uses, loaded through the HTTP CONNECT proxy this device runs on
 //! 127.0.0.1 ([`crate::preview_proxy`], announced via `preview_proxy_port`).
@@ -26,8 +26,8 @@ pub enum PreviewError {
     #[error("the device hosting the chat is offline")]
     DeviceOffline,
     /// Direct connections did not start on this device, or it runs no preview
-    /// proxy yet. Until T4a2 installs the listener this is the answer for any
-    /// otherwise resolvable target.
+    /// proxy. While no listener is bound this is the answer for any otherwise
+    /// resolvable target.
     #[error("the direct path or the local preview proxy is unavailable")]
     DirectUnavailable,
 }
@@ -51,7 +51,7 @@ impl Client {
     /// that could not be made, or a link that died under open streams or
     /// tunnels (once per dead link, not per stream; not a service that is
     /// gone or a dev server that hangs up). A local-only
-    /// diagnostic for the relay/TURN decision (plan §11) — never sent
+    /// diagnostic for the relay/TURN decision — never sent
     /// anywhere.
     pub fn preview_network_failures(&self) -> u64 {
         self.inner.preview_network_failures.load(Ordering::Relaxed)

@@ -4,8 +4,8 @@ import uniffi.zeron_core.PreviewException
 import uniffi.zeron_core.PreviewTarget
 
 /**
- * Why a localhost preview cannot be shown, by cause (plan §14 "Localhost trên
- * mobile" 4, §11): each has its own words and its own remedy.
+ * Why a localhost preview cannot be shown, by cause: each has its own words
+ * and its own remedy.
  */
 enum class PreviewFailure {
     /** The computer running the chat is not reachable at all. */

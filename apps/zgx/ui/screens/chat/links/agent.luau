@@ -1,4 +1,4 @@
--- The commands an agent ran above a reply (plan §5.1 `agent_cmds`, §5.5): the
+-- The commands an agent ran above a reply (`agent_cmds`): the
 -- host reads them for the folders the agent moved to (`cd apps/zgx`), where
 -- a path written short (`src/chat.rs`) most likely is. Luau only hands them
 -- over, oldest first: the `exec` rows of every message above the reply and

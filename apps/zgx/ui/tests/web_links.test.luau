@@ -145,11 +145,11 @@ end)
 
 test("the address of a link that didn't take is never a link, however bare it reads", function()
 	local app = blocks()
-	-- (A space in `[hỏng](https://exa mple.com)`: CommonMark leaves it as
+	-- (A space in `[broken](https://exa mple.com)`: CommonMark leaves it as
 	-- words, and `https://exa` in them is no link, whether the `](` is in
 	-- the run's words or split from them by a bold label.)
 	for _, id in { "spaced", "spaced_run" } do
-		expect(app:has(`#{id} >> "[hỏng](https://exa mple.com) and ok"`)).to_be(true)
+		expect(app:has(`#{id} >> "[broken](https://exa mple.com) and ok"`)).to_be(true)
 		expect(app:has(`#{id} >> role:link "https://exa"`)).to_be(false)
 		-- (`ok` beside it still is one.)
 		expect(app:has(`#{id} >> role:link "ok"`)).to_be(true)

@@ -10,7 +10,7 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 
 /**
  * Points the app's WebViews at this phone's preview proxy (`ViewerProxy`, the
- * HTTP CONNECT listener on 127.0.0.1 — plan §14 "Localhost trên mobile").
+ * HTTP CONNECT listener on 127.0.0.1).
  *
  * **`ProxyController` is process-wide.** One override serves every WebView in
  * the app, there is no per-WebView proxy on Android (iOS scopes it to one

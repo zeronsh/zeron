@@ -77,8 +77,8 @@ return ui.column {
 	block("path", "[parser](Cargo.toml:12)", { open = open }),
 	-- (A link CommonMark doesn't take, its address having a space: its words
 	-- as written, the address in them no link.)
-	block("spaced", "[hỏng](https://exa mple.com) and [ok](https://example.com)", { open = open }),
-	block("spaced_run", "**[hỏng]**(https://exa mple.com) and [**ok**](https://example.com)", { open = open }),
+	block("spaced", "[broken](https://exa mple.com) and [ok](https://example.com)", { open = open }),
+	block("spaced_run", "**[broken]**(https://exa mple.com) and [**ok**](https://example.com)", { open = open }),
 	-- (An address written bare keeps being a link: a sentence's end, brackets.)
 	block("sentence", "xem https://github.com.", { open = open }),
 	block("bracketed", "(https://a.com)", { open = open }),

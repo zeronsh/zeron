@@ -20,9 +20,7 @@ Everything above describes the shipping app (`crates/ui`). In the zgx desktop
 app (`apps/zgx`) every link in a conversation goes through one pipeline —
 **parse → resolve → open** — whether it is a Markdown link, inline code, a tool
 row's path, a chat's link, a link in a subagent or side chat, or a link in a
-Markdown file previewed in the Files pane. The design and its decisions are in
-[the plan](plans/2026-11-29-transcript-file-links.md); this section is what the
-app does.
+Markdown file previewed in the Files pane.
 
 - **Parse and resolve are Rust**, shared with the phone: `zeron_proto::links`
   (`crates/proto/src/links/`: `position`, `parse`, `detect`, `web`, `chat`, `cd`,

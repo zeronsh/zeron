@@ -1,20 +1,20 @@
-//! `parse(target, ctx)` (plan §5.2): a link target plus its render context →
+//! `parse(target, ctx)`: a link target plus its render context →
 //! `LinkRef`. Pure, no I/O. Covers the file schemes (`zeron-file:`, `file://`,
 //! `sandbox:`) and plain absolute/relative paths; chat targets get
 //! `LinkKind::Chat` (via `chat.rs`), validated web/mail targets `LinkKind::Web`,
 //! `vscode|cursor|windsurf://file/<abs>` go through the file pipeline as
-//! `LinkKind::EditorFile` (§7b), and other scheme-like targets `LinkKind::Unknown`
+//! `LinkKind::EditorFile`, and other scheme-like targets `LinkKind::Unknown`
 //! — except a URL that fails `web::validate`, which is not a link at all.
 //!
-//! Ported from `apps/zgx/ui/screens/chat/file_links.luau` `resolve`, with the
-//! plan's changes: `sandbox:`, `~/` home inference, `./`/`../` against
+//! Ported from `apps/zgx/ui/screens/chat/file_links.luau` `resolve`, with these
+//! changes: `sandbox:`, `~/` home inference, `./`/`../` against
 //! `base_dir`, directory targets (`dir`), and ASCII-only trimming.
 
 use super::{chat, detect, position, web, LinkKind, LinkRef};
 use detect::{position_shape, scheme_name, NON_FILE_SCHEMES};
 
-/// Which document the link was written in (plan §5.1): joining rules for
-/// bare relative paths differ (rule 4 — a preview's Markdown links join
+/// Which document the link was written in: joining rules for
+/// bare relative paths differ (a preview's Markdown links join
 /// `base_dir`, chat and inline code join `root`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Doc {
@@ -22,8 +22,7 @@ pub enum Doc {
     Preview,
 }
 
-/// Where the target came from — the `source` of a `links.resolve` candidate
-/// (plan §16.1).
+/// Where the target came from — the `source` of a `links.resolve` candidate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Source {
     /// A Markdown link's target — always a link, resolved fully.
@@ -34,7 +33,7 @@ pub enum Source {
     Tool,
 }
 
-/// Render context, built once per transcript / lane / preview (plan §5.1),
+/// Render context, built once per transcript / lane / preview,
 /// plus the candidate's source.
 #[derive(Debug, Clone, Copy)]
 pub struct ParseContext<'a> {
@@ -60,7 +59,7 @@ pub fn parse(target: &str, ctx: &ParseContext) -> Option<LinkRef> {
     if let Some(mention) = raw.strip_prefix("zeron-file:") {
         return mention_ref(raw, mention);
     }
-    // Chat links (plan §4): the id is percent-decoded before validation.
+    // Chat links: the id is percent-decoded before validation.
     if let Some((id, workspace)) = chat::chat_id_of(raw) {
         return Some(non_path(raw, LinkKind::Chat { id: id.clone(), workspace }, id));
     }
@@ -69,14 +68,14 @@ pub fn parse(target: &str, ctx: &ParseContext) -> Option<LinkRef> {
     let mut body = raw;
     if let Some(rest) = editor_file_rest(raw) {
         // `vscode|cursor|windsurf://file/<abs>`: the file pipeline with an
-        // editor preference (plan §7b). No `/…` after `file` ⇒ just unknown.
+        // editor preference. No `/…` after `file` ⇒ just unknown.
         if !rest.starts_with('/') {
             return Some(non_path(raw, LinkKind::Unknown, raw.to_string()));
         }
         editor_file = true;
         body = rest;
     } else if scheme_is(raw, "mailto") || scheme_is(raw, "http") || scheme_is(raw, "https") {
-        // A URL that fails validation is not a link at all (plan §7b).
+        // A URL that fails validation is not a link at all.
         return if web::validate(raw) {
             Some(non_path(raw, LinkKind::Web, raw.to_string()))
         } else {
@@ -152,7 +151,7 @@ pub fn parse(target: &str, ctx: &ParseContext) -> Option<LinkRef> {
         absolute = Some(abs);
     } else if path.starts_with("./") || path.starts_with("../") || path == "." || path == ".." {
         // `./x`, `../x`: the writer named the root — join `base_dir`,
-        // normalize, never look up (plan §5.2 rule 3).
+        // normalize, never look up.
         let base = ctx.base_dir.or(ctx.root)?;
         let abs = join_normalize(base, path);
         if !clean(&abs) {
@@ -163,7 +162,7 @@ pub fn parse(target: &str, ctx: &ParseContext) -> Option<LinkRef> {
         if !clean(path) {
             return None;
         }
-        // A bare relative path (plan §5.2 rule 4): rooted at `root` in chat
+        // A bare relative path: rooted at `root` in chat
         // and for inline code; a Markdown link in a preview is rooted at the
         // document's folder (`base_dir`), normalized to an absolute path —
         // rule 5 below then turns it relative to `root`. Tool rows are exact
@@ -436,7 +435,7 @@ mod tests {
         assert_eq!(r.line, Some(12));
         assert!(!r.dir);
         // In a preview, a Markdown link joins the document's folder; inline
-        // code joins the root (plan §5.2 rule 4).
+        // code joins the root.
         let r = parse("a.md", &preview()).unwrap();
         assert_eq!(r.absolute.as_deref(), Some("/Users/me/repo/docs/a.md"));
         assert_eq!(r.relative.as_deref(), Some("docs/a.md"));
@@ -533,7 +532,7 @@ mod tests {
         let r = parse("mod.rs:12", &chat()).unwrap();
         assert_eq!(r.written, "mod.rs");
         assert_eq!(r.line, Some(12));
-        // Extensionless names with a line are paths too (plan §4).
+        // Extensionless names with a line are paths too.
         for t in ["Makefile:12", "Dockerfile:3", "LICENSE:5"] {
             let r = parse(t, &chat()).unwrap();
             assert_eq!(r.written, t.split(':').next().unwrap(), "{t}");

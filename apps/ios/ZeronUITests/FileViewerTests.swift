@@ -2,7 +2,7 @@ import XCTest
 
 /// A file link in a reply opens the read-only viewer on the chat's computer
 /// (the demo host's disk: crates/client/src/demo/files.rs), at its line, with
-/// its range highlighted (plan §14 M2).
+/// its range highlighted.
 final class FileViewerTests: XCTestCase {
     override func setUp() {
         continueAfterFailure = false

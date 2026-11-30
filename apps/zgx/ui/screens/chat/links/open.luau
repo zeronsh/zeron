@@ -1,11 +1,11 @@
--- A link clicked, opened where it is (plan §6.1–6.2, §7.3): what it names is
+-- A link clicked, opened where it is: what it names is
 -- resolved by the host (`links.resolve`, one candidate, cached), then
 --
 --   workspace_file   the owner's panel, at its line, the line washed
 --   workspace_dir    the owner's Files pane, the folder shown (needs
 --                    `Panel.reveal_dir`; without it a toast with the path)
 --   outside_file     read-only in a `file` tab of the owner's panel
---   remote_outside   (`Panel.open_host_file`, T1e; without it a toast and
+--   remote_outside   (`Panel.open_host_file`; without it a toast and
 --                    Copy path)
 --   chat             `links.open_chat` (the host compares workspaces)
 --   web              ds/links `open` with the owner (`Open.web_owner`: the

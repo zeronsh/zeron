@@ -1,4 +1,4 @@
-//! The resolver behind a reply's links (plan §5.3, §5.5, §13, §16.1): what
+//! The resolver behind a reply's links: what
 //! each link or inline code of a reply is and where it goes, as far as the
 //! filesystem says. Pure but for the two asks it is handed — the metadata
 //! of paths and a search of the root by name — so desktop (`apps/zgx`, asking
@@ -31,31 +31,30 @@ pub struct NameHit {
     pub kind: &'static str,
 }
 
-/// What searching the root for some names found (L5, §5.3).
+/// What searching the root for some names found (L5).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Searched {
     /// The root's index hadn't finished its first scan when asked: nothing
     /// was searched (a search would wait out the engine's two seconds for
-    /// it), and "found nothing" is no answer (§13).
+    /// it), and "found nothing" is no answer.
     pub building: bool,
     /// Per name asked, in order: what the engine found (at most its 200). A
     /// name whose search failed has none, like an engine with no search.
     pub hits: Vec<Vec<NameHit>>,
 }
 
-/// The most candidates one call takes (§16.1).
+/// The most candidates one call takes.
 pub const MAX_CANDIDATES: usize = 64;
-/// The agent's directories tried for a bare path (§5.3 L4), newest first.
+/// The agent's directories tried for a bare path (L4), newest first.
 pub const MAX_AGENT_DIRS: usize = 4;
-/// The most searches one call makes (§5.4, §8.5), a name wanted by several
+/// The most searches one call makes, a name wanted by several
 /// candidates counted once. A candidate past them is searched for no more
 /// than an old engine's: nothing found.
 pub const MAX_SEARCHES: usize = 8;
-/// The most places a search offers for one link (§5.3 L5).
+/// The most places a search offers for one link (L5).
 pub const MAX_SEARCH_PLACES: usize = 25;
 
-/// What a reply's links are resolved against (§5.1), as `links.resolve` gets
-/// it.
+/// What a reply's links are resolved against, as `links.resolve` gets it.
 #[derive(Debug, Clone)]
 pub struct Ctx {
     pub root: Option<String>,
@@ -103,7 +102,7 @@ impl Kind {
     }
 }
 
-/// How a target was found (§5.3's `how`).
+/// How a target was found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum How {
     Literal,
@@ -123,7 +122,7 @@ impl How {
     }
 }
 
-/// One link's answer (§16.1 `Resolution`).
+/// One link's answer.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Resolution {
     pub kind: Kind,
@@ -141,7 +140,7 @@ pub struct Resolution {
     /// `ambiguous`: each place it might be, in step order.
     pub candidates: Option<Vec<Place>>,
     /// The root's index was still being built when a search was needed: not
-    /// all of it was searched, so a `missing` is no verdict (§13).
+    /// all of it was searched, so a `missing` is no verdict.
     pub pending: bool,
 }
 
@@ -235,7 +234,7 @@ pub fn strip_root_tail(root: &str, written: &str) -> Option<String> {
 }
 
 /// A candidate's text and what its source allows: `code` is detected as a
-/// path first (a chat link written as code still counts, §4); nothing to
+/// path first (a chat link written as code still counts); nothing to
 /// resolve ⇒ `None`.
 fn text_of(candidate: &Candidate) -> Option<&str> {
     if candidate.source != Source::Code {
@@ -285,8 +284,8 @@ fn plan(ctx: &Ctx, agent_dirs: &[String], candidate: &Candidate) -> Plan {
 
 fn plan_path(ctx: &Ctx, agent_dirs: &[String], link: LinkRef, source: Source) -> Plan {
     // L2: whole and outside the root (or there is no root): where it is, no
-    // lookup — except inline code, which is a link only if it is found
-    // (§5.4): asked with the rest, `missing` when it isn't there.
+    // lookup — except inline code, which is a link only if it is found:
+    // asked with the rest, `missing` when it isn't there.
     if let (Some(absolute), None) = (&link.absolute, &link.relative) {
         if source == Source::Code {
             let whole = absolute.clone();
@@ -411,7 +410,7 @@ fn search_places(link: &LinkRef, hits: &[NameHit]) -> Vec<Resolution> {
 /// L6, over what the steps found (in step order): the first step that found
 /// anything decides. One place ⇒ it. More than one ⇒ `ambiguous`, for the
 /// person to choose — the newest directory the agent was in is not taken
-/// over the others (§11: only a single one is chosen for them). None ⇒
+/// over the others. None ⇒
 /// `missing`.
 fn conclude(link: &LinkRef, places: Vec<Resolution>) -> Resolution {
     let Some(step) = places.first().map(|p| p.how) else { return Resolution::of(Kind::Missing) };
@@ -452,7 +451,7 @@ enum Settled {
     Search(Lookup),
 }
 
-/// Resolve `candidates` (§5.3): parse and plan each, ask `metadata` once for
+/// Resolve `candidates`: parse and plan each, ask `metadata` once for
 /// every path any of them needs, then settle each in step order; those no
 /// step found are searched for (`search`, once, with at most `MAX_SEARCHES`
 /// names), as inline code or a link may be (a tool row's path is exact).
@@ -555,7 +554,7 @@ where
                         .and_then(|i| searched.hits.get(i));
                     let mut resolution = conclude(&lookup.link, hits.map(|h| search_places(&lookup.link, h)).unwrap_or_default());
                     // An index still being built has told only some of what
-                    // it will: not final, whatever was found (§13).
+                    // it will: not final, whatever was found.
                     resolution.pending = hits.is_some() && searched.building;
                     resolution
                 }

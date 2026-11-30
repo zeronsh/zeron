@@ -1804,8 +1804,8 @@ end
 panel_stub.open_file = function(session: any, path: string, _project: any, at: any)
 	note(`open_file:{if type(session) == "table" then session.id else session}:{path}{at_word(at)}`)
 end
--- A file outside the chat's folder, read-only in a tab of the owner's panel
--- (T1e): `open_host_file:<owner>:<whole path>:<device>@<line>`. The
+-- A file outside the chat's folder, read-only in a tab of the owner's panel:
+-- `open_host_file:<owner>:<whole path>:<device>@<line>`. The
 -- `no_host_panel` command is a panel without it.
 panel_stub.open_host_file = function(owner: string, absolute: string, device: string?, at: any)
 	note(`open_host_file:{owner}:{absolute}:{device or ""}{at_word(at)}`)
@@ -2018,7 +2018,7 @@ links_api.resolve = function(ctx: any, candidates: { any }): any
 	end
 	return settled(answers)
 end
--- What a tool row's tooltip says once asked (`Open.tip`, T1d4's, nothing
+-- What a tool row's tooltip says once asked (`Open.tip`, nothing
 -- until it is filled in): `tip_for_tools` has it say where the file is.
 ui.command {
 	id = "tip_for_tools",

@@ -1,4 +1,4 @@
--- What a link's tooltip says (plan §7.2), from what it resolved to. One or
+-- What a link's tooltip says, from what it resolved to. One or
 -- two lines in a string: the first is what the link names, the second (after
 -- a line break) a quieter word on how it was found, for a view that dims it.
 --
@@ -19,7 +19,7 @@
 --                    more…" when it isn't listed)
 --   anything else    nil: no tooltip
 --
--- A web link's (plan §7b) is made from the link alone, with no host to ask:
+-- A web link's is made from the link alone, with no host to ask:
 -- its destination on the first line (its host and port: a view sets it in
 -- bold), the whole address on the second, and a third where localhost goes
 -- somewhere else for its chat ("→ preview web", "On Build box, not this Mac").

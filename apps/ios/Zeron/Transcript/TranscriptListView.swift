@@ -607,7 +607,7 @@ final class TranscriptListView: UIScrollView, RowViewDelegate, UIScrollViewDeleg
     }
 
     /// Dispatch on the core's classification, never the URL string, and
-    /// never hand a target to the OS (plan §14 M1) — `mailto:` is the one
+    /// never hand a target to the OS — `mailto:` is the one
     /// exception: only the system's mail composer can take it.
     func rowView(_ view: RowView, open hit: LinkHit) {
         guard let vc = findViewController() else { return }
@@ -683,7 +683,7 @@ extension TranscriptListView: UIContextMenuInteractionDelegate {
         else { return nil }
         let block = model.display.copyText
         // A file link under the finger: plain text whose long-press copies
-        // the path (plan §14 M1).
+        // the path.
         let filePath = row.link(at: row.convert(location, from: self)).flatMap { hit -> String? in
             guard case .file(let path, _, _, _) = hit.kind else { return nil }
             return path

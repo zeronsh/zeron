@@ -4,7 +4,7 @@ import UIKit
 import WebKit
 
 /// A `localhost` page of the computer running the chat, in an in-app
-/// browser (plan §14 "Localhost trên mobile").
+/// browser.
 ///
 /// The page is never loaded from the phone's own loopback. The core rewrites
 /// the link to the owning device's preview service

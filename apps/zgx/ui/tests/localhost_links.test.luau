@@ -1,8 +1,8 @@
 -- A web link says where it goes, and a link to localhost goes where its
--- chat's machine has it (plan §7b, routing 3): the dev server of the chat's
--- project through the preview proxy, the address as written on this Mac, a
--- toast and no browser for a port of another machine. By every road: a click,
--- ⌘, ⌥, a middle click, the menu's entries. On ui/chat_fixture.luau
+-- chat's machine has it: the dev server of the chat's project through the
+-- preview proxy, the address as written on this Mac, a
+-- toast and no browser for a port of another machine. By every road: a
+-- click, ⌘, ⌥, a middle click, the menu's entries. On ui/chat_fixture.luau
 -- (`localhost_turn`: a chat whose folder is /work/atlas, on this Mac, the
 -- box with `chat_on_box`) and ui/markdown_links_fixture.luau (a VM with no
 -- gate).

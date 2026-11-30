@@ -1,4 +1,4 @@
--- A lane's links (plan §1, §6.1): a side chat's or a subagent's transcript, in
+-- A lane's links: a side chat's or a subagent's transcript, in
 -- a tab of a chat's panel (screens/chat/lane_tab), or a pane of a split.
 -- What it names is resolved and opened as its **owner's**: the chat the words
 -- are about, never just the chat whose page happens to be on show.
@@ -42,7 +42,7 @@
 --                      panel it is a tab of
 --
 -- A split's pane is focused before a link in it is looked up, not after
--- (§6.1: "focus the pane, then open"): its panel is the chat's own, which
+-- ("focus the pane, then open"): its panel is the chat's own, which
 -- shows only as it is the chat on show, and what is looked up for the link
 -- is the chat's, whichever pane was clicked.
 

@@ -75,7 +75,7 @@ impl ViewerPeers {
     }
 
     /// Every service the room knows — this device's and its peers' — as last
-    /// announced (plan §16.7: the catalog snapshot the mobile core reads).
+    /// announced (the catalog snapshot the mobile core reads).
     pub fn snapshot(&self) -> PreviewSnapshot {
         self.catalog.snapshot()
     }
@@ -107,11 +107,11 @@ impl ViewerPeers {
     }
 
     /// This device's loopback HTTP CONNECT proxy for the in-app preview
-    /// webview (T4a2): it validates CONNECT targets against this catalog and
+    /// webview: it validates CONNECT targets against this catalog and
     /// tunnels them over these peers, never to a socket of this device.
     /// `stop` ends it; `network_failures` counts failures of the direct path
     /// (no connection could be made, or the link died under a stream) — a
-    /// local-only diagnostic for the relay/TURN decision (plan §11).
+    /// local-only diagnostic for the relay/TURN decision.
     pub fn proxy(
         &self,
         stop: CancellationToken,

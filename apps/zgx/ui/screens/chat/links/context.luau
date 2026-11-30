@@ -1,4 +1,4 @@
--- What a transcript's links are resolved against (plan §5.1), built once
+-- What a transcript's links are resolved against, built once
 -- for a transcript, a lane or a preview — not per link — and sent with
 -- every `links.resolve`:
 --

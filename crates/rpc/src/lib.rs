@@ -134,11 +134,9 @@ pub mod methods {
     pub const LIST_WORKSPACE_DIRECTORY: &str = "ListWorkspaceDirectory";
     pub const SEARCH_WORKSPACE_FILES: &str = "SearchWorkspaceFiles";
     pub const WARM_WORKSPACE_SEARCH: &str = "WarmWorkspaceSearch";
-    /// Metadata of absolute host paths, independent of any workspace
-    /// (§16.2 of docs/plans/2026-11-29-transcript-file-links.md).
+    /// Metadata of absolute host paths, independent of any workspace.
     pub const GET_PATHS_METADATA: &str = "GetPathsMetadata";
-    /// Read one absolute host path read-only, independent of any workspace
-    /// (§16.2 of docs/plans/2026-11-29-transcript-file-links.md).
+    /// Read one absolute host path read-only, independent of any workspace.
     pub const READ_HOST_FILE: &str = "ReadHostFile";
     pub const SEARCH_WORKSPACE_CONTENT: &str = "SearchWorkspaceContent";
     pub const READ_WORKSPACE_IMAGE: &str = "ReadWorkspaceImage";
@@ -461,8 +459,7 @@ pub mod capability_errors {
     pub const PULL_REQUESTS_COMMAND_FAILED: &str = "pull_requests.command_failed";
     pub const TOOL_OUTPUT_UNAVAILABLE: &str = "tool_output.unavailable";
     pub const TOOL_OUTPUT_NOT_FINISHED: &str = "tool_output.not_finished";
-    /// `ReadHostFile` failures. Bare codes by contract (§16.2 of
-    /// docs/plans/2026-11-29-transcript-file-links.md).
+    /// `ReadHostFile` failures. Bare codes by contract.
     pub const HOST_FILE_NOT_FOUND: &str = "not_found";
     pub const HOST_FILE_TOO_LARGE: &str = "too_large";
     pub const HOST_FILE_BLOCKED: &str = "blocked";

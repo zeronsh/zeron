@@ -326,7 +326,7 @@ function M.destination(url: string): string?
 end
 
 -- Whether `target` is not a link: it has a scheme Zeron doesn't open
--- (`slack://x`, `tel:1`, `javascript:…`; plan §7b), or is a web or mail
+-- (`slack://x`, `tel:1`, `javascript:…`), or is a web or mail
 -- address that isn't sound. A path (`src/a.rs:12`, `Cargo.toml:12`,
 -- `C:\x`) and a document's own (`#a`) have no scheme, so they are not this.
 -- The schemes Zeron knows are its own (`zeron…`, `sandbox:`, `file:`), the

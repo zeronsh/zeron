@@ -887,7 +887,7 @@ mod files {
 }
 
 /// Where a reply's files really are, asked of the demo host: the desktop's
-/// resolver (L0–L6) from the phone — the rows of plan §9 that need more than
+/// resolver (L0–L6) from the phone — the cases that need more than
 /// the path as written (agent `cd`, a name alone, a name in two places, an
 /// index still being built, a home folder).
 mod links {

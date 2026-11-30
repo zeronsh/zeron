@@ -1,5 +1,5 @@
--- A link to localhost, opened for the chat it was written in (plan §7b,
--- routing 3): `localhost:3000` in a reply means port 3000 of the machine its
+-- A link to localhost, opened for the chat it was written in:
+-- `localhost:3000` in a reply means port 3000 of the machine its
 -- chat runs on, not of this one. So it is never handed to a browser as it is
 -- written:
 --

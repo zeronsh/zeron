@@ -843,12 +843,11 @@ pub struct WarmWorkspaceSearchResult {
     pub state: WorkspaceSearchIndexState,
 }
 
-/// A `GetPathsMetadata` batch never carries more paths than this
-/// (§16.2 of docs/plans/2026-11-29-transcript-file-links.md).
+/// A `GetPathsMetadata` batch never carries more paths than this.
 pub const MAX_GET_PATHS_METADATA: usize = 64;
 
 /// Metadata of absolute host paths (`~/` allowed), independent of any
-/// workspace: transcript file links, `sandbox:` paths (§13 O1).
+/// workspace: transcript file links, `sandbox:` paths.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GetPathsMetadataRequest {
@@ -882,8 +881,8 @@ pub struct GetPathsMetadataResult {
     pub entries: Vec<Option<HostPathMetadata>>,
 }
 
-/// Read one absolute host path (`~/` allowed), independent of any workspace
-/// (§16.2). The reply is a `WorkspaceFileText` that is always read-only;
+/// Read one absolute host path (`~/` allowed), independent of any workspace.
+/// The reply is a `WorkspaceFileText` that is always read-only;
 /// failures carry the capability codes `not_found` | `too_large` |
 /// `blocked` | `network_path`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

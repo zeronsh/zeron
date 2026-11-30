@@ -1,12 +1,12 @@
 import Foundation
 
 /// What the in-app localhost preview decides, apart from any UI so it can be
-/// tested (plan §14 "Localhost trên mobile"). The core owns the facts — which
+/// tested. The core owns the facts — which
 /// device hosts the chat, which service listens, where the phone's own proxy
 /// is — and `previewTarget` answers; this file only turns answers and load
 /// errors into "load it", "try again shortly" or "say why not".
 
-/// Why a page can't be shown, by cause. P2P only (plan §11): no relay, so a
+/// Why a page can't be shown, by cause. Peer-to-peer only: no relay, so a
 /// network that blocks direct connections is its own cause.
 enum PreviewFailure: Equatable {
     /// The computer running the chat isn't reachable right now.

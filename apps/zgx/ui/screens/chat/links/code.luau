@@ -1,4 +1,4 @@
--- Inline code that may be a path (plan §5.4, §16.4 `code_links`): a reply's
+-- Inline code that may be a path (`code_links`): a reply's
 -- inline codes are asked of the host in one batch, and only those it finds
 -- are drawn as links (`self.state`, a file that isn't there, stay code).
 --
@@ -32,7 +32,7 @@ local api = require("@app/screens/chat/links/api")
 
 local M = {}
 
--- The most candidates one `links.resolve` takes (§16.1).
+-- The most candidates one `links.resolve` takes.
 local BATCH = 64
 -- How long before a word the host couldn't judge yet is asked again.
 local RETRY_MS = 400

@@ -1,5 +1,5 @@
 -- What links resolved to, kept so that a link clicked again (or an inline
--- code seen again on scrolling back) isn't looked up again (plan §5.3).
+-- code seen again on scrolling back) isn't looked up again.
 --
 --   Cache.get(ctx, raw, source)          Resolution, or nil
 --   Cache.put(ctx, raw, source, r)
@@ -12,7 +12,7 @@
 --                                        ctx's folder do (read as a state: a
 --                                        view reads it to build again)
 --
--- Key: owner, root, base_dir, raw (the plan's) and, for what they decide,
+-- Key: owner, root, base_dir, raw (as written) and, for what they decide,
 -- the document kind and the source: the same words resolve differently as
 -- code, as a link and in a preview. And the commands above the reply
 -- (`ctx.agent_key`): after another `cd` the same words are elsewhere.
@@ -32,8 +32,7 @@
 -- isn't a link at all (`not_link`: decided by its words alone, as `self.state`
 -- in code is) lives as long as a found one.
 --
--- Every inline code of every reply seen lands here (as source "code", plan
--- §5.4), so it holds at most MAX entries: past that, a put drops what is
+-- Every inline code of every reply seen lands here (as source "code"), so it holds at most MAX entries: past that, a put drops what is
 -- stale (its folder has had frames, or its time is out), then the oldest
 -- quarter.
 

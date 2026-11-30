@@ -157,7 +157,7 @@ final class SessionFlowTests: XCTestCase {
 
     /// A file link never leaves the app: the tap opens the read-only viewer
     /// (here the chat's folder doesn't hold the file, so it says so) and a
-    /// long-press still offers Copy Path (plan §14 M1, M2).
+    /// long-press still offers Copy Path.
     func testFileLinkNeverLeavesTheApp() {
         let app = launch(["-route", "chat:chat-cjk"])
         XCTAssertTrue(app.scrollViews["transcript"].waitForExistence(timeout: 10))

@@ -1,4 +1,4 @@
-//! Web link validation and classification (plan §7b): `validate` (no
+//! Web link validation and classification: `validate` (no
 //! credentials, whitespace, `\`, control characters or bad `%XX`; a non-empty
 //! host when there is an authority), `loopback_port` (localhost, 127.0.0.1,
 //! `[::1]`, 0.0.0.0, `*.localhost`), `classify` (web / mail / editor-file /
@@ -11,7 +11,7 @@ pub(crate) fn is_zeron_route(url: &str) -> bool {
     url.starts_with("zeron://settings/") || url.starts_with("zeron://notification/")
 }
 
-/// What a URL-shaped target is (plan §7b nhận diện). `Chat` is not a variant:
+/// What a URL-shaped target is. `Chat` is not a variant:
 /// chat targets are classified by `chat::chat_id_of` before web ever runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WebClass {
@@ -56,7 +56,7 @@ pub fn classify(url: &str) -> WebClass {
     }
 }
 
-/// Parity with the shipping app (plan §7b): reject credentials
+/// Parity with the shipping app: reject credentials
 /// (`user:pass@`), whitespace, `\`, control characters and bad `%XX`; a
 /// `scheme://` URL needs a non-empty host. A target that fails is not a link
 /// at all — it must never fall through to the system opener.
@@ -135,7 +135,7 @@ pub fn validate(url: &str) -> bool {
     true
 }
 
-/// The port a loopback URL points at (plan §7b routing 3): `localhost`,
+/// The port a loopback URL points at: `localhost`,
 /// `127.0.0.1`, `[::1]`, `0.0.0.0`, `*.localhost`. The explicit port, else the
 /// scheme default for `http`/`https`; `None` for non-loopback targets.
 pub fn loopback_port(url: &str) -> Option<u16> {
