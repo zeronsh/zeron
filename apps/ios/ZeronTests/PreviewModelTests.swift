@@ -107,6 +107,20 @@ final class PreviewModelTests: XCTestCase {
         wait(for: [done], timeout: 10)
     }
 
+    /// Only a real loopback address names a service's port; a preview host
+    /// at the proxy's (or the desktop's) port does not.
+    func testOnlyARealLoopbackHostNamesAServicePort() {
+        XCTAssertEqual(PreviewModel.serviceport(of: "http://localhost:3000/x", classified: 3000), 3000)
+        XCTAssertEqual(PreviewModel.serviceport(of: "http://LOCALHOST.:3000", classified: 3000), 3000)
+        XCTAssertEqual(PreviewModel.serviceport(of: "http://127.0.0.1:8080", classified: 8080), 8080)
+        XCTAssertEqual(PreviewModel.serviceport(of: "http://[::1]:5173/", classified: 5173), 5173)
+        XCTAssertEqual(PreviewModel.serviceport(of: "http://0.0.0.0:4000", classified: 4000), 4000)
+        XCTAssertNil(PreviewModel.serviceport(of: "http://mac.proj.localhost:49152/a", classified: 49152))
+        XCTAssertNil(PreviewModel.serviceport(of: "http://app.localhost:7331", classified: 7331))
+        XCTAssertNil(PreviewModel.serviceport(of: "http://127.0.0.1.evil.localhost:80", classified: 80))
+        XCTAssertFalse(PreviewModel.isLoopbackHost("127.0.0.1.example.com"))
+    }
+
     func testLoopbackNamesGoToTheProxy() {
         for name in ["localhost", "127.0.0.1", "[::1]", "0.0.0.0"] { XCTAssertTrue(PreviewModel.loopbackNames.contains(name), name) }
     }

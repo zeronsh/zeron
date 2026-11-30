@@ -108,7 +108,7 @@ the preview hostnames plus the loopback names `localhost`, `127.0.0.1`,
 false`). `matchDomains` is by name and does not match IP literals (checked on the
 simulator: an `<img src="http://127.0.0.1:…">` bypassed it and reached the
 phone's loopback), so a content rule list in the webview also blocks every
-`http(s)` load of `127.x.x.x`, `0.0.0.0`, `[::1]`, `[::]` and `[::ffff:…]`.
+`http(s)` and `ws(s)` load of `127.x.x.x`, `0.0.0.0`, `[::1]`, `[::]` and `[::ffff:…]`.
 Other hosts (a CDN the page uses) load directly, as in any browser; the store
 keeps nothing. Info.plist exempts `localhost`
 (subdomains included) from ATS so the plain-HTTP preview URL loads. Navigations
