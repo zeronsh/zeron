@@ -316,9 +316,8 @@ struct Resolution {
     /// `web`: the validated URL.
     url: Option<String>,
     loopback_port: Option<u16>,
-    /// `ambiguous`: each place it might be, as `(path, outside the root)`,
-    /// in step order.
-    candidates: Option<Vec<(String, bool)>>,
+    /// `ambiguous`: each place it might be, in step order.
+    candidates: Option<Vec<Place>>,
     /// The root's index was still being built when a search was needed: not
     /// all of it was searched, so a `missing` is no verdict (§13).
     pending: bool,
@@ -381,7 +380,13 @@ impl Resolution {
         if let Some(candidates) = &self.candidates {
             let items = candidates
                 .iter()
-                .map(|(path, outside)| Value::record([("path", Value::from(path.as_str())), ("outside", Value::Bool(*outside))]))
+                .map(|place| {
+                    let mut fields = vec![("path", Value::from(place.path.as_str())), ("outside", Value::Bool(place.outside))];
+                    if place.dir {
+                        fields.push(("dir", Value::Bool(true)));
+                    }
+                    Value::record(fields)
+                })
                 .collect::<Vec<_>>();
             fields.push(("candidates", Value::List(items.into())));
         }
@@ -390,6 +395,16 @@ impl Resolution {
         }
         Value::record(fields)
     }
+}
+
+/// One of an `ambiguous` answer's places.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Place {
+    path: String,
+    /// Outside the root (`path` is then whole).
+    outside: bool,
+    /// A folder.
+    dir: bool,
 }
 
 /// Where a place to look is, for the answer it gives.
@@ -622,10 +637,12 @@ fn search_places(link: &LinkRef, hits: &[NameHit]) -> Vec<Resolution> {
 fn conclude(link: &LinkRef, places: Vec<Resolution>) -> Resolution {
     let Some(step) = places.first().map(|p| p.how) else { return Resolution::of(Kind::Missing) };
     let mut places: Vec<Resolution> = places.into_iter().filter(|p| p.how == step).collect();
-    // The same place reached twice (a directory spelled two ways).
-    let mut seen: Vec<(Kind, Option<String>)> = Vec::new();
+    // The same place reached twice (a directory spelled two ways, one of them
+    // `/private/…`, inside the root or out of it).
+    let mut seen: Vec<(Kind, String)> = Vec::new();
     places.retain(|p| {
-        let key = (p.kind, p.path.clone());
+        let path = p.path.as_deref().unwrap_or_default();
+        let key = (p.kind, path.strip_prefix("/private").filter(|rest| rest.starts_with('/')).unwrap_or(path).to_string());
         let new = !seen.contains(&key);
         seen.push(key);
         new
@@ -637,7 +654,11 @@ fn conclude(link: &LinkRef, places: Vec<Resolution>) -> Resolution {
     ambiguous.candidates = Some(
         places
             .into_iter()
-            .map(|p| (p.path.unwrap_or_default(), matches!(p.kind, Kind::OutsideFile | Kind::RemoteOutside)))
+            .map(|p| Place {
+                outside: matches!(p.kind, Kind::OutsideFile | Kind::RemoteOutside),
+                dir: p.kind == Kind::WorkspaceDir,
+                path: p.path.unwrap_or_default(),
+            })
             .collect(),
     );
     ambiguous
@@ -707,8 +728,18 @@ where
                     let places = found_places(ctx, &lookup, &found);
                     // L5: a link to a place no step found, which wasn't
                     // written whole (a bare or partial name may be anywhere
-                    // in the root), and isn't a tool row's exact path.
-                    if places.is_empty() && lookup.link.needs_lookup && candidate.source != Source::Tool && !basename(&lookup.link.written).is_empty() {
+                    // in the root), and isn't a tool row's exact path. Not
+                    // in a home folder (a chat with no folder of its own):
+                    // walking that for a name reaches the Desktop, Documents,
+                    // Downloads, which macOS asks the person's leave for,
+                    // and merely for reading a reply. As if nothing were
+                    // found, like an engine with no search.
+                    if places.is_empty()
+                        && lookup.link.needs_lookup
+                        && candidate.source != Source::Tool
+                        && !basename(&lookup.link.written).is_empty()
+                        && !ctx.root.as_deref().is_some_and(proto::is_home)
+                    {
                         Settled::Search(lookup)
                     } else {
                         Settled::Found(lookup, places)
@@ -974,7 +1005,8 @@ mod tests {
                     std::future::ready(Ok(out))
                 },
                 |names| {
-                    let hits = names.iter().map(|n| if self.broken { Vec::new() } else { self.find(n) }).collect();
+                    // A building index is answered at once, with nothing.
+                    let hits = names.iter().map(|n| if self.broken || self.building { Vec::new() } else { self.find(n) }).collect();
                     self.searches.borrow_mut().push(names);
                     std::future::ready(Searched { building: self.building && !self.broken, hits })
                 },
@@ -1367,7 +1399,7 @@ mod tests {
 
     fn ambiguous(places: &[(&str, bool)]) -> Resolution {
         let mut r = Resolution::of(Kind::Ambiguous);
-        r.candidates = Some(places.iter().map(|(p, outside)| (p.to_string(), *outside)).collect());
+        r.candidates = Some(places.iter().map(|(p, outside)| Place { path: p.to_string(), outside: *outside, dir: false }).collect());
         r
     }
 
@@ -1498,24 +1530,35 @@ mod tests {
         let mut c = ctx("/var/p");
         c.agent_cmds = vec!["cd /var/p/sub".into(), "cd /private/var/p/sub".into()];
         assert_eq!(one(&private, &c, "x.rs", Source::Href), file("sub/x.rs", How::AgentDir));
+        // Outside the root, the same: one directory as `/tmp` and as
+        // `/private/tmp`, in either order, is one place.
+        let tmp = Disk::new(&[("/tmp/q/x.rs", "file"), ("/private/tmp/q/x.rs", "file")]);
+        let mut c = ctx("/w");
+        c.agent_cmds = vec!["cd /tmp/q".into(), "cd /private/tmp/q".into()];
+        let mut expected = outside("/private/tmp/q/x.rs");
+        expected.how = Some(How::AgentDir);
+        assert_eq!(one(&tmp, &c, "x.rs", Source::Href), expected, "the newest spelling");
+        // …but `/private` as a name of its own isn't one to strip.
+        let own = Disk::new(&[("/privateer/x.rs", "file"), ("/er/x.rs", "file")]);
+        c.agent_cmds = vec!["cd /privateer".into(), "cd /er".into()];
+        assert_eq!(one(&own, &c, "x.rs", Source::Href), ambiguous(&[("/er/x.rs", true), ("/privateer/x.rs", true)]));
         // A file in the literal place wins over a second in an agent's.
         let both = Disk::new(&[("/w/x.rs", "file"), ("/w/a/x.rs", "file")]);
-        c = ctx("/w");
+        let mut c = ctx("/w");
         c.agent_cmds = vec!["cd /w/a".into()];
         assert_eq!(one(&both, &c, "x.rs", Source::Href), file("x.rs", How::Literal));
     }
 
     /// §13: an index still being built has told only some of what it will:
-    /// nothing found is not `missing`; what's found is not final either.
+    /// it is not searched, and nothing found is not `missing` but `pending`,
+    /// whatever the index has (the scripts ask again).
     #[test]
     fn a_building_index_is_pending_not_missing() {
         let building = Disk::indexed(&["src/other.rs", "deep/parse.rs"]).building();
         let mut pending = Resolution::of(Kind::Missing);
         pending.pending = true;
         assert_eq!(one(&building, &ctx("/w"), "nope.rs", Source::Code), pending);
-        let mut found = found_by_search("deep/parse.rs");
-        found.pending = true;
-        assert_eq!(one(&building, &ctx("/w"), "parse.rs", Source::Code), found);
+        assert_eq!(one(&building, &ctx("/w"), "parse.rs", Source::Code), pending);
         // Once it is ready, the same names have their answers.
         let ready = Disk::indexed(&["src/other.rs", "deep/parse.rs"]);
         assert_eq!(one(&ready, &ctx("/w"), "nope.rs", Source::Code), Resolution::of(Kind::Missing));
@@ -1525,9 +1568,38 @@ mod tests {
         assert_eq!(one(&there, &ctx("/w"), "a.rs", Source::Code), file("a.rs", How::Literal));
         assert_eq!(one(&there, &ctx("/w"), "/tmp/x", Source::Href), outside("/tmp/x"));
         assert!(there.searched().is_empty());
+        // The metadata's finds stand while it builds.
+        let mixed = Disk::new(&[("/w/a.rs", "file")]).building();
+        let answers = mixed.run(&ctx("/w"), &[("1", "a.rs", Source::Code), ("2", "b.rs", Source::Code)]).unwrap();
+        assert_eq!(answers["1"], file("a.rs", How::Literal));
+        assert_eq!(answers["2"], pending);
         // Said to the scripts as `pending = true`, and only then.
         assert!(matches!(pending.to_value().field("pending"), Some(Value::Bool(true))));
         assert!(Resolution::of(Kind::Missing).to_value().field("pending").is_none());
+    }
+
+    /// A chat with no folder of its own works in the home folder: walking
+    /// it for a name would reach the Desktop, Documents and Downloads, which
+    /// macOS asks leave for. Nothing is searched there; as found nothing.
+    #[test]
+    fn a_home_folder_is_never_searched() {
+        for home in ["/Users/me", "/Users/me/", "/home/dev", "~"] {
+            let disk = Disk::indexed(&["Documents/parse.rs"]);
+            assert_eq!(one(&disk, &ctx(home), "parse.rs", Source::Code), Resolution::of(Kind::Missing), "{home}");
+            assert_eq!(one(&disk, &ctx(home), "Documents/parse.rs", Source::Href), Resolution::of(Kind::Missing), "{home}");
+            assert!(disk.searched().is_empty(), "{home}");
+        }
+        // What the metadata finds there is found, as ever.
+        let there = Disk::new(&[("/Users/me/a.rs", "file")]);
+        assert_eq!(one(&there, &ctx("/Users/me"), "a.rs", Source::Code), file("a.rs", How::Literal));
+        // A folder inside home is a root like any.
+        let disk = Disk::indexed(&["sub/parse.rs"]);
+        assert_eq!(one(&disk, &ctx("/Users/me/proj"), "parse.rs", Source::Code), found_by_search("sub/parse.rs"));
+        // One home's candidates don't spend the call's searches on the rest.
+        let both = Disk::indexed(&["x/b.rs"]);
+        let answers = both.run(&ctx("/Users/me"), &[("1", "a.rs", Source::Code), ("2", "b.rs", Source::Code)]).unwrap();
+        assert_eq!(answers["2"], Resolution::of(Kind::Missing));
+        assert!(both.searched().is_empty());
     }
 
     /// An engine with no search, or one that fails: nothing found, the
@@ -1605,8 +1677,31 @@ mod tests {
         assert_eq!(answer.kind, Kind::Ambiguous);
         let places = answer.candidates.unwrap();
         assert_eq!(places.len(), 25);
-        assert_eq!(places[0].0, "d0/mod.rs");
-        assert_eq!(places[24].0, "d24/mod.rs");
+        assert_eq!(places[0].path, "d0/mod.rs");
+        assert_eq!(places[24].path, "d24/mod.rs");
+    }
+
+    /// Folders among the places say so, for a menu that opens a folder
+    /// and a file differently.
+    #[test]
+    fn a_folder_among_the_places_says_so() {
+        let mut disk = Disk::indexed(&[]);
+        disk.index = vec![("crates/lib", "dir"), ("apps/lib", "dir"), ("lib", "file")];
+        let answer = one(&disk, &ctx("/w"), "lib", Source::Href);
+        assert_eq!(answer.kind, Kind::Ambiguous);
+        let places = answer.candidates.clone().unwrap();
+        assert_eq!(
+            places,
+            vec![
+                Place { path: "crates/lib".into(), outside: false, dir: true },
+                Place { path: "apps/lib".into(), outside: false, dir: true },
+                Place { path: "lib".into(), outside: false, dir: false },
+            ]
+        );
+        let v = answer.to_value();
+        let Some(Value::List(items)) = v.field("candidates") else { panic!("no candidates") };
+        assert!(matches!(items[0].field("dir"), Some(Value::Bool(true))));
+        assert!(items[2].field("dir").is_none(), "only said when it is one");
     }
 
     #[test]

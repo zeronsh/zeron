@@ -308,6 +308,15 @@ pub fn inside(path: &str, root: &str) -> Option<String> {
     path.strip_prefix(format!("{root}/").as_str()).map(str::to_string)
 }
 
+/// Whether `root` is a home folder itself: `~`, or `/Users/<u>` /
+/// `/home/<u>` (the rule `parse` infers home by), a trailing `/` allowed. A
+/// chat with no folder of its own works there, and nothing should walk it
+/// for a name (its Desktop, Documents, Downloads ask the person's leave).
+pub fn is_home(root: &str) -> bool {
+    let root = root.trim_end_matches('/');
+    root == "~" || infer_home(root).is_some_and(|home| home == root)
+}
+
 /// Home inferred from a root like `/Users/<u>/…` or `/home/<u>/…` (t3code
 /// `inferHomeFromCwd`).
 fn infer_home(root: &str) -> Option<&str> {
@@ -398,6 +407,16 @@ mod tests {
     use super::*;
 
     const ROOT: &str = "/Users/me/repo";
+
+    #[test]
+    fn a_home_folder_is_a_home() {
+        for home in ["~", "/Users/me", "/Users/me/", "/home/dev", "~/"] {
+            assert!(is_home(home), "{home}");
+        }
+        for not in ["/Users/me/repo", "/home/dev/proj", "/Users", "/home", "/", "", "/work/Users/me", "/tmp", "/Users/me/~"] {
+            assert!(!is_home(not), "{not}");
+        }
+    }
 
     fn chat() -> ParseContext<'static> {
         ParseContext { root: Some(ROOT), base_dir: Some(ROOT), doc: Doc::Chat, source: Source::Href }
