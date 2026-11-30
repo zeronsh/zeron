@@ -1810,6 +1810,18 @@ end
 panel_stub.open_host_file = function(owner: string, absolute: string, device: string?, at: any)
 	note(`open_host_file:{owner}:{absolute}:{device or ""}{at_word(at)}`)
 end
+-- A folder of the chat's shown in the owner's Files pane: `reveal_dir:<owner>:<path>`.
+-- The `no_reveal_panel` command is a panel without it.
+panel_stub.reveal_dir = function(owner: any, path: string, _project: any)
+	note(`reveal_dir:{if type(owner) == "table" then owner.id else owner}:{path}`)
+end
+ui.command {
+	id = "no_reveal_panel",
+	title = "A panel that can't show a folder",
+	run = function()
+		panel_stub.reveal_dir = nil
+	end,
+}
 ui.command {
 	id = "no_host_panel",
 	title = "A panel without the read-only file tab",
