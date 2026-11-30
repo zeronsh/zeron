@@ -23,6 +23,24 @@
 --                                 resolved as `open_path` does (source "tool")
 --     link_chip(target),          a file, a skill or a chat drawn as a chip
 --                                 (screens/chat/link_chips)
+--     open_code(target, mods?),   the same for an inline code the host found
+--                                 to be a path (source "code": the cache
+--                                 `code_links` filled)
+--     code_menu(target)           its context menu, as `link_menu` (source "code")
+--     code_tip(target)            its tooltip, as `link_tip`
+--     code_links(texts),          §16.4: a promise of `{ [text] = Resolution }`
+--                                 for a reply's inline codes, one
+--                                 `links.resolve` for what the cache doesn't
+--                                 know (code.luau); nil without a chat
+--     code_epoch(),               a word that changes when the owner's folder
+--                                 does (read as a state): what `code_links`
+--                                 said may then be asked again
+--     code,                       `code_links`, `code_epoch`, `open_code` and
+--                                 `code_menu` as one table (`links`, `epoch`,
+--                                 `open`, `menu`: ds/markdown's `code`)
+--     busy(),                     the target a click is waiting for past 300
+--                                 ms, "" when none (a view marks its cursor
+--                                 busy by it; read as a state)
 --     link_tip(target),           a promise of a link's tooltip text
 --                                 (Open.tip; its first line is what the link
 --                                 names, a second a quieter word on how it
@@ -30,10 +48,10 @@
 --     path_tip(target),           the same for a tool row's path (ds/activity)
 --   }
 --
--- Not yet (their tasks add them here): `code_links` (T1f). `link_tip` is
--- not drawn yet: a span of ds/markdown has no tooltip or hover event in the
--- pinned zgx, so nothing calls it for a Markdown link until zgx has them;
--- ds/activity's rows (`path_tip`) are nodes and can show it (T1d2).
+-- `link_tip` (and `code_tip`) is not drawn yet: a span of ds/markdown has
+-- no tooltip or hover event in the pinned zgx, so nothing calls it for a
+-- Markdown link until zgx has them; ds/activity's rows (`path_tip`) are
+-- nodes and can show it (T1d2).
 --
 -- `ctx`: a Ctx (context.luau) or a function giving one, read at each use
 -- (a page that follows the session on show: its Ctx is built again only
@@ -56,11 +74,21 @@ local Context = require("@app/screens/chat/links/context")
 local Open = require("@app/screens/chat/links/open")
 local LinkMenu = require("@app/screens/chat/link_menu")
 local LinkChips = require("@app/screens/chat/link_chips")
+local Cache = require("@app/screens/chat/links/cache")
+local Code = require("@app/screens/chat/links/code")
 
 local M = {}
 
 M.context = Context
 M.open = Open
+
+-- What ds/markdown draws inline code as links by (its `code`).
+export type CodeView = {
+	links: (texts: { string }) -> any,
+	epoch: () -> string,
+	open: (target: string, mods: Open.Mods?) -> (),
+	menu: (target: string) -> Links.Menu?,
+}
 
 export type View = {
 	owner: string?,
@@ -70,7 +98,14 @@ export type View = {
 	open_path: (target: string, mods: Open.Mods?) -> (),
 	link_menu: (target: string) -> Links.Menu?,
 	path_menu: (target: string) -> Links.Menu?,
-	link_chip: (target: string) -> { file: boolean?, skill: string?, chat: { title: string?, unresolved: boolean? }? }?,
+	open_code: (target: string, mods: Open.Mods?) -> (),
+	code_menu: (target: string) -> Links.Menu?,
+	code_tip: (target: string) -> any,
+	code_links: (texts: { string }) -> any,
+	code_epoch: () -> string,
+	code: CodeView,
+	busy: () -> string,
+	link_chip: (target: string, label: string?) -> { file: boolean?, skill: string?, chat: { title: string?, unresolved: boolean? }? }?,
 	link_tip: (target: string) -> any,
 	path_tip: (target: string) -> any,
 }
@@ -118,6 +153,22 @@ function M.for_view(ctx: Context.Ctx | () -> Context.Ctx?, opts: ViewOptions?): 
 		end
 		Open.open(target, c, mods, "tool")
 	end
+	local function open_code(target: string, mods: Open.Mods?)
+		local c = current()
+		if before then
+			before(c, target)
+		end
+		Open.open(target, c, mods, "code")
+	end
+	local function code_links(texts: { string }): any
+		local c = current()
+		return if c then Code.links(c, texts) else nil
+	end
+	local function code_epoch(): string
+		local c = current()
+		return if c then Cache.epoch(c) else ""
+	end
+	local code_menu = LinkMenu(open_code, session, current, "code")
 	return {
 		owner = if type(ctx) == "function" then nil else (ctx :: Context.Ctx).owner,
 		owner_of = function(): string?
@@ -129,6 +180,17 @@ function M.for_view(ctx: Context.Ctx | () -> Context.Ctx?, opts: ViewOptions?): 
 		end,
 		open = open,
 		open_path = open_path,
+		open_code = open_code,
+		code_menu = code_menu,
+		code_tip = function(target: string): any
+			return Open.tip(target, current(), "code")
+		end,
+		code_links = code_links,
+		code_epoch = code_epoch,
+		code = { links = code_links, epoch = code_epoch, open = open_code, menu = code_menu },
+		busy = function(): string
+			return Open.busy:get()
+		end,
 		link_menu = LinkMenu(open, session, current),
 		path_menu = LinkMenu(open, session, current, "tool"),
 		link_chip = LinkChips(session),

@@ -1897,10 +1897,18 @@ local RESOLVED: { [string]: any } = {
 	["vscode://file/work/atlas/src/parse.rs:12"] = { kind = "workspace_file", path = "src/parse.rs", line = 12, how = "literal" },
 	["cursor://file/Users/me/x/a.rs:3"] = { kind = "outside_file", path = "/Users/me/x/a.rs", line = 3 },
 	["src/parse.rs:12"] = { kind = "workspace_file", path = "src/parse.rs", line = 12, how = "literal" },
-	["Cargo.toml"] = { kind = "workspace_file", path = "Cargo.toml", how = "literal" },
 	-- A tool row's paths (ds/activity: a whole one as `file://`).
 	["file:///work/atlas/src/lexer.rs"] = { kind = "workspace_file", path = "src/lexer.rs", how = "literal" },
 	["docs/notes.md"] = { kind = "workspace_file", path = "docs/notes.md", how = "literal" },
+}
+-- What the host says of inline code (source "code": it detects first, so a
+-- word that is no path is `not_link`; one that is a path is a file or not
+-- there): a real file with its line, a name nothing in the folder has, and
+-- the chat a bare chat link names. The rest of the code is no path.
+local CODE_RESOLVED: { [string]: any } = {
+	["src/parse.rs:12"] = { kind = "workspace_file", path = "src/parse.rs", line = 12, how = "literal" },
+	["Cargo.toml"] = { kind = "missing" },
+	["zeron://open/chat/s1?workspace=abc"] = { kind = "chat", chat = { id = "s1", workspace = "abc" } },
 }
 -- What the host makes of the rest, by the rules the page had before it did
 -- (screens/chat/file_links): a path in the folder or outside it, else no link.
@@ -1929,11 +1937,15 @@ local held: { () -> () } = {}
 links_api.resolve = function(ctx: any, candidates: { any }): any
 	resolve_ctx:set(`{ctx.owner}|{ctx.device or "-"}|{ctx.root or "-"}|{ctx.base_dir or "-"}|{ctx.doc}`)
 	local answers: { [string]: any } = {}
+	-- (One per call, with how many candidates it carried.)
+	note(`resolve_call:{#candidates}`)
 	for _, c in candidates do
 		note(`resolve:{c.text}`)
 		-- (How it was asked: a tool row's path is "tool", a reply's link "href".)
 		note(`source:{c.source}:{c.text}`)
-		local found = RESOLVED[c.text] or by_the_old_rules(c.text, ctx.root)
+		local found = if c.source == "code"
+			then CODE_RESOLVED[c.text] or RESOLVED[c.text] or { kind = "not_link" }
+			else RESOLVED[c.text] or by_the_old_rules(c.text, ctx.root)
 		-- (Outside the folder of a chat on another device: that device's.)
 		if ctx.device ~= nil and found.kind == "outside_file" then
 			found = table.clone(found)
@@ -2385,6 +2397,88 @@ ui.command {
 				} },
 				{ id = "t", kind = "text", text = reply },
 			},
+		}
+	end,
+}
+-- The turn over (what a reply's inline code waits for): the last message
+-- no longer streams.
+ui.command {
+	id = "nav_end",
+	title = "The reply's turn is over",
+	run = function()
+		local n = store.messages:len()
+		if n > 0 then
+			store.messages:set_key({ n, "streaming" }, false)
+		end
+	end,
+}
+-- A file appearing in the folder, as the engine's frames say it: what the
+-- host finds for `Cargo.toml` changes, and the folder has a new frame
+-- (`files.events`, as the Files pane's watch brings it).
+ui.command {
+	id = "cargo_appears",
+	title = "Cargo.toml is made in the folder",
+	run = function()
+		CODE_RESOLVED["Cargo.toml"] = { kind = "workspace_file", path = "Cargo.toml", how = "literal" }
+		local events = (require :: any)("@app/screens/files/api").events
+		local now = table.clone(events:peek())
+		now["here:/work/atlas"] = (now["here:/work/atlas"] or 0) + 1
+		events:set(now)
+	end,
+}
+-- The resolution cache filled past its cap (screens/chat/links/cache): what
+-- it holds after, and whether the first and the last put are still there.
+local cache_held = ui.state("cache_held", "")
+ui.command {
+	id = "cache_fill",
+	title = "The links cache gets 3000 words",
+	run = function()
+		local Cache = (require :: any)("@app/screens/chat/links/cache")
+		local ctx = { owner = "s2", root = "/work/atlas", base_dir = "/work/atlas", doc = "chat" }
+		Cache.clear()
+		for i = 1, 3000 do
+			Cache.put(ctx, `a{i}.rs`, "code", { kind = "not_link" })
+		end
+		local first, last = Cache.get(ctx, "a1.rs", "code") ~= nil, Cache.get(ctx, "a3000.rs", "code") ~= nil
+		local size = Cache.size()
+		Cache.clear("/work/atlas")
+		cache_held:set(`{size}|{first}|{last}|{Cache.size()}`)
+	end,
+}
+-- (And the file gone again.)
+ui.command {
+	id = "cargo_goes",
+	title = "Cargo.toml is removed from the folder",
+	run = function()
+		CODE_RESOLVED["Cargo.toml"] = { kind = "missing" }
+		local events = (require :: any)("@app/screens/files/api").events
+		local now = table.clone(events:peek())
+		now["here:/work/atlas"] = (now["here:/work/atlas"] or 0) + 1
+		events:set(now)
+	end,
+}
+-- A reply (its turn over) with code, and links whose labels say a path or
+-- say words.
+ui.command {
+	id = "code_turn",
+	title = "A finished turn with inline code and labelled file links",
+	run = function()
+		local s = table.clone(store.session:peek() or {})
+		s.cwd = "/work/atlas"
+		store.session:set(s)
+		local reply = "Code: `src/parse.rs:12`, `Cargo.toml`, `self.state`, `Node.js`.\n\n"
+			.. "[src/parse.rs:12](src/parse.rs#L12) says its path.\n\n"
+			.. "[the parser's way](src/parse.rs) says words.\n\n"
+			.. "[parse.rs](src/parse.rs:3) says its file's name.\n\n"
+			.. "[other.rs](src/parse.rs) says another's."
+		store.messages:push {
+			id = "cd1",
+			role = "assistant",
+			text = reply,
+			model = "Opus",
+			at = "Sep 8, 1:54 PM",
+			copy = reply,
+			blocks = { { id = "t", kind = "text", text = reply } },
 		}
 	end,
 }

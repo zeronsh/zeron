@@ -83,7 +83,14 @@ export type Props = {
 	chat_of: ((id: string) -> { title: string, mark: Mark.Name?, status: string?, detail: string? }?)?,
 	open_sender: ((chat: string, title: string) -> ())?,
 	link_menu: ((target: string) -> Markdown.LinkMenu?)?,
-	link_chip: ((target: string) -> Markdown.LinkChip?)?,
+	link_chip: ((target: string, label: string?) -> Markdown.LinkChip?)?,
+	-- A reply's inline code that is a path, a link once the host has found
+	-- what it names (ds/markdown `code`: `links`, `epoch`, `open`, `menu`),
+	-- and the target a click is waiting for ("" when none), whose paragraph
+	-- shows a busy cursor (ds/markdown `busy`). Only a reply's code, once
+	-- its turn is over.
+	link_code: Markdown.Code?,
+	link_busy: (() -> string)?,
 	find: TranscriptFind?,
 	on_open_subagent: ((sub: { ref: string, title: string?, status: string? }) -> ())?,
 }
@@ -579,6 +586,9 @@ type View = {
 	open: ((target: string) -> ())?,
 	owner: (string | () -> string?)?,
 	link_menu: ((target: string) -> Markdown.LinkMenu?)?,
+	link_chip: ((target: string, label: string?) -> Markdown.LinkChip?)?,
+	code: Markdown.Code?,
+	busy: (() -> string)?,
 	-- (A tool row's file: Props' `open_path`, `path_menu`, `path_tip`.)
 	open_path: ((target: string) -> ())?,
 	path_menu: ((target: string) -> Markdown.LinkMenu?)?,
@@ -801,6 +811,12 @@ local function blocks_of(list: () -> { Block }, m: Message, now: () -> Message, 
 			owner = if view then view.owner else nil,
 			link_menu = if view then view.link_menu else nil,
 			link_chip = if view then view.link_chip else nil,
+			-- (Its code asked about once the whole turn is over.)
+			code = if view then view.code else nil,
+			settled = function(): boolean
+				return now().streaming ~= true
+			end,
+			busy = if view then view.busy else nil,
 			find = if view and view.find then view.find(`{m.id}:{b.id}`) else nil,
 			group = `reply:{m.id}`,
 		}
@@ -1174,6 +1190,11 @@ local function reply(
 			owner = if view then view.owner else nil,
 			link_menu = if view then view.link_menu else nil,
 			link_chip = if view then view.link_chip else nil,
+			code = if view then view.code else nil,
+			settled = function(): boolean
+				return row:get().streaming ~= true
+			end,
+			busy = if view then view.busy else nil,
 			find = if view and view.find then view.find(`{m.id}:r`) else nil,
 			group = `reply:{m.id}`,
 			track = track(m.id),
@@ -2261,7 +2282,7 @@ local function Transcript(props: Props): Node
 						strip(m, state, hovered),
 						waiting_line(state, props.on_retry, props.turn_state),
 					}
-					else reply(m, state, props.draft, hovered, props.compact, { turn_state = props.turn_state, view = list, offset = offset, at_end = at_end, row = outer, pictures = props.pictures, shown_pictures = props.sent_pictures, open = props.open_link, owner = props.link_owner, link_menu = props.link_menu, link_chip = props.link_chip, open_path = props.open_path, path_menu = props.path_menu, path_tip = props.path_tip, open_subagent = props.on_open_subagent, chat_of = props.chat_of, open_chat = props.open_sender, find = find_for }),
+					else reply(m, state, props.draft, hovered, props.compact, { turn_state = props.turn_state, view = list, offset = offset, at_end = at_end, row = outer, pictures = props.pictures, shown_pictures = props.sent_pictures, open = props.open_link, owner = props.link_owner, link_menu = props.link_menu, link_chip = props.link_chip, code = props.link_code, busy = props.link_busy, open_path = props.open_path, path_menu = props.path_menu, path_tip = props.path_tip, open_subagent = props.on_open_subagent, chat_of = props.chat_of, open_chat = props.open_sender, find = find_for }),
 			},
 		}
 	end

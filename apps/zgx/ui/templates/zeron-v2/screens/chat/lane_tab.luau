@@ -858,6 +858,9 @@ M.Tab = ui.component(function(props: { tab: any }): Node
 		end,
 		link_menu = links.link_menu,
 		link_chip = links.link_chip,
+		-- (Its inline code that is a path, a link once found; the busy cursor.)
+		link_code = links.code,
+		link_busy = links.busy,
 	}
 	if tab.kind == "subagent" then
 		return ui.column { id = `lane-{slot}`, class = "lane-tab subagent-tab", provide = { session = chat }, grow = 1, w_full = true, min_h = 0, relative = true, transcript, find.Bar() }

@@ -20,6 +20,13 @@ local look = require("@self/look")
 
 export type LinkEntry = Links.Entry
 export type LinkMenu = Links.Menu
+-- What a text's inline code is drawn as links by (Props' `code`).
+export type Code = {
+	links: (texts: { string }) -> any,
+	epoch: (() -> string)?,
+	open: ((target: string) -> ())?,
+	menu: ((target: string) -> Links.Menu?)?,
+}
 -- What a link is drawn as instead of a link (Props' `link_chip`).
 export type LinkChip = { file: boolean?, skill: string?, chat: { title: string?, unresolved: boolean? }? }
 export type Props = {
@@ -46,7 +53,28 @@ export type Props = {
 	-- chat (`chat`: the chip says its `title` as it is now in place of the
 	-- words the link was written with, and is dim, its icon struck, when
 	-- the chat is `unresolved`: not there any more). Nil: a link.
-	link_chip: ((target: string) -> LinkChip?)?,
+	-- (`label`: what the link says, in whole: words that aren't the file's
+	-- path leave it a link, not a file's chip.)
+	link_chip: ((target: string, label: string?) -> LinkChip?)?,
+	-- Inline code that may be a path, drawn as a link only once the page
+	-- has found what it names (screens/chat/links `code`): `links(texts)` a
+	-- promise (`:after(on_answers, on_error)`) of `{ [text] = Resolution }`
+	-- (its `kind` says: a file, a folder, a chat… is a link; `missing` and
+	-- `not_link` are code), asked once for the code of what is built, a
+	-- frame after it is, and only once `settled` says the text is done being
+	-- written; `epoch()` a word that changes when what it said may be out of
+	-- date (the folder changed: asked again, the old answer drawn meanwhile);
+	-- `open(target)` and `menu(target)` a click's and a context menu's for
+	-- it, as `open` and `link_menu` are for a link's. Until it answers, code
+	-- is code. Without `code`, code that reads as a file's path is a link
+	-- (as a plugin's text has always been).
+	code: Code?,
+	-- Whether the text is done being written (a reply's turn is over): what
+	-- `code` waits for. Without it, a text is.
+	settled: (() -> boolean)?,
+	-- The target a click is waiting for the host to resolve ("" when none):
+	-- the paragraph holding that link shows a busy cursor meanwhile.
+	busy: (() -> string)?,
 	-- A link's tooltip text: a promise (`:after(on_text, on_error)`) of one
 	-- or two lines, the first what the link names, the second a quieter word
 	-- (screens/chat/links `link_tip`). NOT DRAWN YET: the pinned zgx's
@@ -319,6 +347,23 @@ local function veil_pieces(fading: { VeilChunk }, from: number, to: number, piec
 	end
 end
 
+-- A text's inline code the host is asked about (Props' `code`): which words
+-- it said are links (`found`: a state, so a paragraph builds again as it
+-- answers), which were asked (`asked`, per `epoch`), and those waiting for
+-- the frame's one call (`queue`).
+type Codes = {
+	links: (texts: { string }) -> any,
+	epoch: (() -> string)?,
+	open: ((target: string) -> ())?,
+	menu: ((target: string) -> Links.Menu?)?,
+	settled: (() -> boolean)?,
+	found: State<{ [string]: boolean }>,
+	asked: { [string]: boolean },
+	queue: { string },
+	queued: boolean,
+	epoch_seen: string,
+}
+
 type Ctx = {
 	veil: Veil?,
 	veil_seed: boolean?,
@@ -327,7 +372,9 @@ type Ctx = {
 	open: ((target: string, mods: Links.Mods?) -> ())?,
 	owner: (string | () -> string?)?,
 	link_menu: ((target: string) -> Links.Menu?)?,
-	link_chip: ((target: string) -> LinkChip?)?,
+	link_chip: ((target: string, label: string?) -> LinkChip?)?,
+	codes: Codes?,
+	busy: (() -> string)?,
 	attached: { [string]: { kind: string, icon: string? } }?,
 	task: ((k: number, done: boolean) -> ())?,
 	tasks: { [any]: number },
@@ -679,6 +726,106 @@ end
 
 local PENDING_LINK = "zgx:pending-link"
 
+-- What the host may say an inline code is that makes it a link: a file, a
+-- folder, a chat; `missing`, `not_link` (and what isn't known) leave it code.
+local CODE_LINKS: { [string]: boolean } = {
+	workspace_file = true,
+	workspace_dir = true,
+	outside_file = true,
+	remote_outside = true,
+	chat = true,
+	ambiguous = true,
+}
+
+-- Whether the text is done being written, so its code can be asked about.
+local function codes_ready(codes: Codes): boolean
+	local settled = codes.settled
+	return settled == nil or settled()
+end
+
+-- The one call a frame's code makes (its words queued by `codes_want`): what
+-- the host says is a link is kept in `found`.
+local function codes_flush(codes: Codes)
+	codes.queued = false
+	local texts = codes.queue
+	codes.queue = {}
+	if #texts == 0 then
+		return
+	end
+	local ok, promise = pcall(codes.links, texts)
+	if not ok or promise == nil then
+		return
+	end
+	promise:after(function(answers: any)
+		local found = table.clone(codes.found:peek())
+		local changed = false
+		for _, text in texts do
+			local r = if type(answers) == "table" then answers[text] else nil
+			local yes = r ~= nil and CODE_LINKS[r.kind] == true
+			if found[text] ~= yes then
+				found[text] = yes
+				changed = true
+			end
+		end
+		if changed then
+			-- (The text may be gone by the time it answers.)
+			pcall(function()
+				codes.found:set(found)
+			end)
+		end
+	end, function() end)
+end
+
+-- A paragraph's inline code asked about, once the text is written: each
+-- word once per `epoch`, the frame's words in one call.
+local function codes_want(codes: Codes, texts: { string })
+	if not codes_ready(codes) then
+		return
+	end
+	local epoch = if codes.epoch then codes.epoch() else ""
+	if epoch ~= codes.epoch_seen then
+		codes.epoch_seen = epoch
+		table.clear(codes.asked)
+	end
+	for _, text in texts do
+		if not codes.asked[text] then
+			codes.asked[text] = true
+			table.insert(codes.queue, text)
+		end
+	end
+	if #codes.queue > 0 and not codes.queued then
+		codes.queued = true
+		ui.after(0, function()
+			codes_flush(codes)
+		end)
+	end
+end
+
+-- What each link in `list` says in whole (its runs, the words of one link
+-- being several runs when it is styled in part), by run.
+local function link_labels(list: { MarkdownRun }): { [number]: string }
+	local says: { [number]: string } = {}
+	local i = 1
+	while i <= #list do
+		local a = list[i].a
+		if a then
+			local j, words = i, {}
+			while j <= #list and list[j].a == a do
+				table.insert(words, list[j].x)
+				j += 1
+			end
+			local whole = table.concat(words)
+			for k = i, j - 1 do
+				says[k] = whole
+			end
+			i = j
+		else
+			i += 1
+		end
+	end
+	return says
+end
+
 local function runs_now(list: { MarkdownRun }, style: { [string]: any }?, ctx: Ctx?, veil_id: string?): Node
 	list = attached_runs(autolinked(list), ctx)
 	local size, line = size_of(ctx)
@@ -702,6 +849,11 @@ local function runs_now(list: { MarkdownRun }, style: { [string]: any }?, ctx: C
 		f.n += #marks
 	end
 	local pos = 0
+	-- The words of the links drawn as links here (a busy cursor goes to the
+	-- paragraph holding the one a click waits for).
+	local drawn: { [string]: boolean } = {}
+	local says = if ctx and ctx.link_chip then link_labels(list) else {}
+	local codes = if ctx then ctx.codes else nil
 	local veil = if ctx then ctx.veil else nil
 	local fading: { VeilChunk } = {}
 	if veil and veil_id then
@@ -787,7 +939,7 @@ local function runs_now(list: { MarkdownRun }, style: { [string]: any }?, ctx: C
 			table.insert(props, ui.span(rest))
 		end
 	end
-	for _, run in list do
+	for index, run in list do
 		local r = run
 		-- A chat's link written bare (its address its words): its chip says
 		-- "Chat", not the address.
@@ -820,17 +972,32 @@ local function runs_now(list: { MarkdownRun }, style: { [string]: any }?, ctx: C
 			-- A file's path written as code (`src/app.rs:42`, as agents most
 			-- often name one): it opens as a link to it would, its menu a
 			-- file's. The page says whether it is one of the chat's (its
-			-- `open` resolves it against the chat's folder).
+			-- `open` resolves it against the chat's folder). With `code`, it is
+			-- a link once the host has found what it names, and only then;
+			-- without, when its words read as a path.
 			local open = if ctx then ctx.open else nil
-			if open and not r.a and code_path(r.x) then
+			local act = if codes then (codes.open or open) else open
+			local is_path = if codes then codes.found:peek()[r.x] == true else (open ~= nil and not r.a and code_path(r.x))
+			if act and not r.a and is_path then
 				local target = r.x
-				local asked = if ctx then ctx.link_menu else nil
-				span.underline = false
-				span.hover = { underline = true }
+				local asked = if codes and codes.menu then codes.menu elseif ctx then ctx.link_menu else nil
+				if codes then
+					-- (Found: a thin dotted underline in the second ink says it
+					-- can be clicked without a sound; solid under the pointer.)
+					span.underline = true
+					span.underline_style = "dotted"
+					span.underline_color = "$text.secondary"
+					span.underline_thickness = 1
+					span.hover = { underline = true, color = "$accent" }
+				else
+					span.underline = false
+					span.hover = { underline = true }
+				end
+				drawn[target] = true
 				span.underline_offset = 4
 				span.href = target
 				span.on_click = function(e: ClickEvent): boolean
-					open(target, Links.mods(e))
+					act(target, Links.mods(e))
 					return true
 				end
 				span.context_menu = Links.menu_for(target, function(): { Links.Entry }?
@@ -839,13 +1006,13 @@ local function runs_now(list: { MarkdownRun }, style: { [string]: any }?, ctx: C
 						return own
 					end
 					return Links.other(target, function()
-						open(target)
+						act(target)
 					end)
 				end)
 			end
 		end
 		local pending = r.a == PENDING_LINK
-		local chip = if r.a and not pending and ctx and ctx.link_chip and not opens(r.a) then ctx.link_chip(r.a) else nil
+		local chip = if r.a and not pending and ctx and ctx.link_chip and not opens(r.a) then ctx.link_chip(r.a, says[index]) else nil
 		local named = (r :: any).attached
 		if named and ctx and ctx.attached and ctx.attached[named] then
 			attachment_chip(span, named, ctx.attached[named])
@@ -896,6 +1063,7 @@ local function runs_now(list: { MarkdownRun }, style: { [string]: any }?, ctx: C
 						return Links.take(target, owner_of(ctx), Links.mods(e))
 					end
 				elseif open then
+					drawn[target] = true
 					span.href = target
 					span.on_click = function(e: ClickEvent): boolean
 						open(target, Links.mods(e))
@@ -926,6 +1094,14 @@ local function runs_now(list: { MarkdownRun }, style: { [string]: any }?, ctx: C
 			emit(span, r.x)
 		end
 	end
+	-- A click is waiting on a link here: the paragraph's cursor says so.
+	local busy = if ctx then ctx.busy else nil
+	if busy and next(drawn) ~= nil then
+		local waiting = busy()
+		if waiting ~= "" and drawn[waiting] then
+			props.cursor = "progress"
+		end
+	end
 	return ui.rich(props)
 end
 
@@ -935,27 +1111,72 @@ local TABLE_SHARE = 40
 
 local function runs(list: { MarkdownRun }, style: { [string]: any }?, ctx: Ctx?, veil_id: string?): Node
 	local asked = if ctx then ctx.link_chip else nil
-	if not asked then
+	local codes = if ctx then ctx.codes else nil
+	local busy = if ctx then ctx.busy else nil
+	if not asked and not codes and not busy then
 		return runs_now(list, style, ctx, veil_id)
 	end
-	local targets: { string } = {}
-	for _, r in list do
+	local labels = if asked then link_labels(list) else {}
+	local targets: { { string } } = {}
+	-- Inline code the host may say is a link, and the words a busy cursor
+	-- could mark in this paragraph.
+	local texts: { string } = {}
+	local seen: { [string]: boolean } = {}
+	local watch: { [string]: boolean } = {}
+	for i, r in list do
 		-- (A chat's chip follows its chat: its title, whether it's listed.)
-		if r.a and r.a ~= PENDING_LINK and not opens(r.a) and (not string.match(r.a, "^zeron%-") or string.match(r.a, "^zeron%-chat:")) then
-			table.insert(targets, r.a)
+		if asked and r.a and r.a ~= PENDING_LINK and not opens(r.a) and (not string.match(r.a, "^zeron%-") or string.match(r.a, "^zeron%-chat:")) then
+			table.insert(targets, { r.a, labels[i] })
+		end
+		if r.c and not r.a and not seen[r.x] then
+			seen[r.x] = true
+			table.insert(texts, r.x)
+		end
+		if busy and r.a and r.a ~= PENDING_LINK and not opens(r.a) then
+			watch[r.a] = true
 		end
 	end
-	if #targets == 0 then
+	if not codes then
+		texts = {}
+	elseif busy then
+		for _, text in texts do
+			watch[text] = true
+		end
+	end
+	if #targets == 0 and #texts == 0 and next(watch) == nil then
 		return runs_now(list, style, ctx, veil_id)
 	end
 	return ui.presence(function(): string
 		local says: { string } = {}
-		for _, target in targets do
-			local chip = asked(target)
+		for _, t in targets do
+			local chip = (asked :: any)(t[1], t[2])
 			table.insert(says, if chip == nil then "-" elseif chip.skill then `s:{chip.skill}` elseif chip.chat then `c:{chip.chat.title or ""}:{chip.chat.unresolved == true}` else "f")
+		end
+		if codes and #texts > 0 then
+			-- (Whether the words may be asked about yet, which folder they
+			-- were, and what the host said of each.)
+			local found = codes.found:get()
+			local ready = codes_ready(codes)
+			local out = { if ready then "r" else "w", if codes.epoch then codes.epoch() else "" }
+			for _, text in texts do
+				local yes = found[text]
+				table.insert(out, if yes == nil then "-" elseif yes then "1" else "0")
+			end
+			table.insert(says, table.concat(out, ","))
+		end
+		if busy then
+			local waiting = busy()
+			if waiting ~= "" and watch[waiting] then
+				table.insert(says, "busy")
+			end
 		end
 		return table.concat(says, "|")
 	end, function(): Node
+		-- (The code in it is asked about as it is built, once its text is
+		-- written.)
+		if codes and #texts > 0 then
+			codes_want(codes, texts)
+		end
 		return runs_now(list, style, ctx, veil_id)
 	end)
 end
@@ -1792,11 +2013,45 @@ local function own_list(): State<{ any }>
 	return list
 end
 
+-- What was found of a text's inline code: a component's state, or, built at
+-- a script's top level (where there is none), the script's under a name of
+-- its own, emptied as it's made (as `own_list`).
+local top_found = 0
+local function own_found(): State<{ [string]: boolean }>
+	local ok, made = pcall(function(): State<{ [string]: boolean }>
+		return ui.use_state({} :: { [string]: boolean })
+	end)
+	if ok then
+		return made
+	end
+	top_found += 1
+	local found = ui.state(`markdown_code_found_{top_found}`, {} :: { [string]: boolean })
+	found:set({})
+	return found
+end
+
 return function(props: Props): Node
 	local text = props.text
 	local opts: MarkdownOptions = { key = props.key, breaks = props.breaks }
-	local ctx: Ctx? = if props.image or props.open or props.owner or props.link_menu or props.link_chip or props.attached or props.task or props.pictures or props.small
-		then { image = props.image, image_size = props.image_size, open = props.open, owner = props.owner, link_menu = props.link_menu, link_chip = props.link_chip, attached = props.attached, task = props.task, tasks = {}, pictures = props.pictures, group = props.group, small = props.small }
+	-- Its inline code, asked of the host once it is written (`code`).
+	local codes: Codes? = nil
+	local code = props.code
+	if code and code.links then
+		codes = {
+			links = code.links,
+			epoch = code.epoch,
+			open = code.open,
+			menu = code.menu,
+			settled = props.settled,
+			found = own_found(),
+			asked = {},
+			queue = {},
+			queued = false,
+			epoch_seen = "",
+		}
+	end
+	local ctx: Ctx? = if props.image or props.open or props.owner or props.link_menu or props.link_chip or codes or props.busy or props.attached or props.task or props.pictures or props.small
+		then { image = props.image, image_size = props.image_size, open = props.open, owner = props.owner, link_menu = props.link_menu, link_chip = props.link_chip, codes = codes, busy = props.busy, attached = props.attached, task = props.task, tasks = {}, pictures = props.pictures, group = props.group, small = props.small }
 		else nil
 	if type(text) == "function" then
 		ctx = ctx or { tasks = {} }
