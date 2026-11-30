@@ -874,7 +874,9 @@ fn cjk(host: &str, now: i64) -> Vec<SessionMessageEntry> {
 | 日本語 | 吾輩は猫である |
 | 中文 | 我思故我在 |
 | 한국어 | 안녕하세요 |
-| emoji | 🎉🚀✨🧪 |"#,
+| emoji | 🎉🚀✨🧪 |
+
+Open [transcript.rs](zeron-file:crates/ui/src/transcript.rs) or the [dev server](http://localhost:3000/)."#,
             )],
         ),
     ]
