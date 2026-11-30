@@ -3,7 +3,7 @@
 //! plan §16.7). [`Client::preview_target`] rewrites such a URL to the owning
 //! device's preview service: the same `<device>.<project>.localhost` name the
 //! desktop uses, loaded through the HTTP CONNECT proxy this device runs on
-//! 127.0.0.1 (the proxy listener itself is T4a2; see `preview_proxy_port`).
+//! 127.0.0.1 ([`crate::preview_proxy`], announced via `preview_proxy_port`).
 
 use std::sync::atomic::Ordering;
 
@@ -47,6 +47,14 @@ pub struct PreviewTarget {
 }
 
 impl Client {
+    /// Direct-path preview failures counted on this device: P2P pairing or
+    /// stream-open failures and tunnels cut mid-stream. A local-only
+    /// diagnostic for the relay/TURN decision (plan §11) — never sent
+    /// anywhere.
+    pub fn preview_network_failures(&self) -> u64 {
+        self.inner.preview_network_failures.load(Ordering::Relaxed)
+    }
+
     /// Rewrite `url` (`http://localhost:<port>/…`, or an already-rewritten
     /// `<device>.<project>.localhost` link) to the preview service of the
     /// device hosting `chat_id`, for the in-app preview webview.

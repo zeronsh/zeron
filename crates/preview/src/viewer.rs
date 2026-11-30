@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 use std::time::Duration;
 
 use tokio::sync::{Notify, watch};
@@ -10,6 +11,7 @@ use zeron_proto::{PreviewService, PreviewSnapshot};
 use crate::catalog::Catalog;
 use crate::mux::{BoxIo, Connector, Stream};
 use crate::peer::Peers;
+use crate::proxy;
 use crate::signaling;
 
 const SUSPENSION_SURVIVES: Duration = Duration::from_secs(8);
@@ -102,6 +104,25 @@ impl ViewerPeers {
     /// in the room cannot be paired with: it is offline for preview purposes.
     pub fn device_online(&self, device: &str) -> bool {
         device == self.catalog.device_id() || self.catalog.remote_known(device)
+    }
+
+    /// This device's loopback HTTP CONNECT proxy for the in-app preview
+    /// webview (T4a2): it validates CONNECT targets against this catalog and
+    /// tunnels them over these peers, never to a socket of this device.
+    /// `stop` ends it; `network_failures` counts direct-path failures
+    /// (pairing/open failures, tunnels cut mid-stream) — a local-only
+    /// diagnostic for the relay/TURN decision (plan §11).
+    pub fn proxy(
+        &self,
+        stop: CancellationToken,
+        network_failures: Arc<AtomicU64>,
+    ) -> proxy::ViewerProxy {
+        proxy::ViewerProxy::new(
+            self.catalog.clone(),
+            Arc::new(self.peers.clone()),
+            stop,
+            network_failures,
+        )
     }
 
     pub async fn ready(&self, device: &str) -> bool {

@@ -56,6 +56,23 @@ The CONNECT endpoint admits only known preview names at the proxy port, and its
 tunnels share bounded limits and account cancellation. Other website traffic
 retains normal routing.
 
+### Phone viewer proxy
+
+The mobile app runs its own HTTP CONNECT proxy (`ViewerProxy`, started with the
+client's direct connections) for its in-app preview webview. It binds
+`127.0.0.1` only, on a random port, and speaks plain HTTP CONNECT, not SOCKS5.
+The webview is configured to use it for preview hostnames alone. Each CONNECT
+target must be a catalog preview hostname at this proxy's own port, otherwise it
+is answered `502` and nothing is opened. Tunneled HTTP requests (WebSocket/HMR
+included) each ride a direct P2P stream to the hosting device; no code path in
+the proxy connects to a socket of the phone. An absolute-form request sent to
+the listener is accepted under the same rules. There is no TURN or relay
+fallback. The proxy counts direct-path failures (pairing or stream-open
+failures, streams cut before a response or mid-tunnel) in a local counter,
+`Client::preview_network_failures`, as input to a later relay decision; the
+counter is never sent anywhere. This proxy port is the phone's own and is not
+`PreviewSnapshot.proxy_port`, which is the desktop daemon's proxy.
+
 The loopback proxy validates the Host against its catalog, then opens an opaque
 service ID through a transport-independent multiplexer. Locally, framed streams
 travel over a socket pair. Remotely, the identical frames travel over one ordered,

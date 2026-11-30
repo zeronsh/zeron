@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
@@ -74,14 +74,20 @@ pub(crate) struct ClientInner {
     pub(crate) terminals_wake: Arc<tokio::sync::Notify>,
     backgrounded_at: Mutex<Option<std::time::Instant>>,
     /// 127.0.0.1 port of this device's preview HTTP CONNECT proxy; 0 until
-    /// the listener is bound. T4a2 owns the listener and sets this once it
-    /// binds (and back to 0 if it stops); [`crate::preview`] reads it.
+    /// the listener is bound. [`crate::preview_proxy`] owns the listener and
+    /// sets this once it binds (and back to 0 when it stops);
+    /// [`crate::preview`] reads it. Not to be confused with the desktop
+    /// daemon's preview proxy port (`Catalog::proxy_port` /
+    /// `PreviewSnapshot.proxy_port`) — a different proxy on another machine.
     pub(crate) preview_proxy_port: AtomicU16,
+    /// Direct-path preview failures (P2P pairing/open failures, tunnels cut
+    /// mid-stream), counted by the proxy. On-device diagnostics only — input
+    /// to the relay/TURN decision (plan §11); never sent anywhere.
+    pub(crate) preview_network_failures: Arc<AtomicU64>,
 }
 
 impl ClientInner {
-    /// T4a2's proxy listener announces where it bound (0 = stopped).
-    #[allow(dead_code)] // unused until T4a2 installs the proxy listener
+    /// The proxy listener announces where it bound (0 = stopped).
     pub(crate) fn set_preview_proxy_port(&self, port: u16) {
         self.preview_proxy_port.store(port, Ordering::Release);
     }
@@ -724,6 +730,7 @@ impl Client {
             terminals_wake: Arc::new(tokio::sync::Notify::new()),
             backgrounded_at: Mutex::new(None),
             preview_proxy_port: AtomicU16::new(0),
+            preview_network_failures: Arc::new(AtomicU64::new(0)),
             credentials: credentials.clone(),
             config,
         });

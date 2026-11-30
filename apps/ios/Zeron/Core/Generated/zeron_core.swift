@@ -1087,6 +1087,13 @@ public protocol CoreClientProtocol: AnyObject, Sendable {
     func preloadSessions() 
     
     /**
+     * Direct-path preview failures counted on this phone (P2P pairing/open
+     * failures, tunnels cut mid-stream) — input to the relay/TURN decision
+     * (plan §11). On-device only; nothing is sent anywhere.
+     */
+    func previewNetworkFailures()  -> UInt64
+    
+    /**
      * Rewrite a reply's `localhost:<port>` link (plan §16.7) to the preview
      * service of the device hosting `chat_id`: the target the in-app preview
      * webview loads, proxied by this phone's CONNECT listener. The error
@@ -1664,6 +1671,20 @@ open func preloadSessions()  {try! rustCall() {
             self.uniffiCloneHandle(),uniffiCallStatus
     )
 }
+}
+    
+    /**
+     * Direct-path preview failures counted on this phone (P2P pairing/open
+     * failures, tunnels cut mid-stream) — input to the relay/TURN decision
+     * (plan §11). On-device only; nothing is sent anywhere.
+     */
+open func previewNetworkFailures() -> UInt64  {
+    return try!  FfiConverterUInt64.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_zeron_mobile_fn_method_coreclient_preview_network_failures(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+})
 }
     
     /**
@@ -20230,6 +20251,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_zeron_mobile_checksum_method_coreclient_preload_sessions() != 56541) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_zeron_mobile_checksum_method_coreclient_preview_network_failures() != 47055) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_zeron_mobile_checksum_method_coreclient_preview_target() != 22573) {
