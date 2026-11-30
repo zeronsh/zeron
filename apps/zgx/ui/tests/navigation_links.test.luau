@@ -223,6 +223,17 @@ test("a link waiting is dropped when the reader moves the panel on", function()
 	expect(app:error()).to_be(nil)
 end)
 
+-- Frames until `ok()`, at most `n`: time moves with them.
+local function until_(app: any, n: number, ok: () -> boolean): boolean
+	for _ = 1, n do
+		if ok() then
+			return true
+		end
+		app:frames(1)
+	end
+	return ok()
+end
+
 test("a link waiting past 300 ms shows busy, and past 2 s gives up", function()
 	local app = mount("chat_fixture.luau")
 	links(app)
@@ -230,9 +241,28 @@ test("a link waiting past 300 ms shows busy, and past 2 s gives up", function()
 	app:click('#transcript >> role:link "dot"')
 	app:frames(5)
 	expect(app:state("chat_links_busy")).to_be("")
+	-- Past 300 ms: the link it waits for is the busy one.
+	expect(until_(app, 120, function(): boolean
+		return app:state("chat_links_busy") == "./a.rs"
+	end)).to_be(true)
+	-- Past 2 s: given up, the busy mark gone, and said.
 	expect(app:wait('"Looking took too long"', { timeout_ms = 3000 })).to_be(true)
 	expect(app:state("chat_links_busy")).to_be("")
 	-- (Its answer coming late changes nothing.)
+	app:command("links_release")
+	app:frames(5)
+	expect(calls(app)).never.to_contain("open_file:")
+	expect(app:error()).to_be(nil)
+end)
+
+test("a link that waited too long says nothing to a reader who moved the panel on", function()
+	local app = mount("chat_fixture.luau")
+	links(app)
+	app:set_state("links_hold", true)
+	app:click('#transcript >> role:link "dot"')
+	app:frames(5)
+	app:command("panel_moves")
+	expect(app:wait('"Looking took too long"', { timeout_ms = 2600 })).to_be(false)
 	app:command("links_release")
 	app:frames(5)
 	expect(calls(app)).never.to_contain("open_file:")
