@@ -13,7 +13,9 @@ export type Props = {
 	attachments: { Attachment }?,
 	now: (() -> Now?)?,
 	id: string?,
-	open: ((target: string) -> ())?,
+	open: ((target: string, mods: any?) -> ())?,
+	-- The chat whose panel its web links belong to (ds/markdown's `owner`).
+	owner: (string | () -> string?)?,
 	link_menu: ((target: string) -> Markdown.LinkMenu?)?,
 	-- What a link is drawn as (ds/markdown's `link_chip`): a chat linked is a
 	-- chip with its title now.
@@ -287,7 +289,7 @@ return ui.component(function(props: Props): Node
 					ref = body,
 					w_full = true,
 					shrink = 0,
-					Markdown { text = props.text, breaks = true, open = props.open, link_menu = props.link_menu, link_chip = props.link_chip, find = props.find, attached = attached_by_name(props.attachments) },
+					Markdown { text = props.text, breaks = true, open = props.open, owner = props.owner, link_menu = props.link_menu, link_chip = props.link_chip, find = props.find, attached = attached_by_name(props.attachments) },
 				},
 			},
 			ui.show(

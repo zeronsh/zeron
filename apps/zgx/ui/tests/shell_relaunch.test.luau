@@ -135,3 +135,23 @@ test("a first launch, nothing saved, opens the most recent", function()
 	expect(app:state("shell_route_path")).to_be("/session/a4")
 	expect(history(app).entries).to_equal({ "/session/a4" })
 end)
+
+-- A `zeron://settings/<page>` link a reply wrote (the host's `open_url` sets
+-- it as `app.link`, `settings` a page's id, "" for none).
+test("a Settings link opens its page, or Settings as it was left", function()
+	local app = open()
+	app:set_state("app.link", { seq = 1, settings = "providers" })
+	app:frames(5)
+	expect(app:state("shell_route_path")).to_be("/settings/providers")
+	-- No page named: where Settings is, it stays.
+	app:set_state("app.link", { seq = 2, settings = "" })
+	app:frames(5)
+	expect(app:state("shell_route_path")).to_be("/settings/providers")
+	-- From the chats, with none named: the page it was last on (the next launch's).
+	local next_launch = open()
+	next_launch:set_state("app.link", { seq = 1, settings = "" })
+	next_launch:frames(5)
+	expect(next_launch:state("shell_route_path")).to_be("/settings/providers")
+	expect(app:error()).to_be(nil)
+	expect(next_launch:error()).to_be(nil)
+end)

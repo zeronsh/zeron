@@ -8,8 +8,11 @@
 --   remote_outside   (`Panel.open_host_file`, T1e; without it a toast and
 --                    Copy path)
 --   chat             `links.open_chat` (the host compares workspaces)
---   web              ds/links `open` (the shell's opener; the owner of a
---                    web link is T1w1's)
+--   web              ds/links `open` with the owner (`Open.web_owner`: the
+--                    chat whose panel the browser tab is) and the keys
+--                    held: ⌘ (or a middle click) the system's browser, ⌥
+--                    the browser tab; a `zeron://settings/…` route is the
+--                    host's (`open_url`: Settings' page opens)
 --   missing, …       a toast saying what wasn't found
 --
 -- The panel is the **owner's** (`ctx.owner`), never the chat on show; a
@@ -101,6 +104,11 @@ end
 -- a tab of.
 local function panel_of(ctx: any): string
 	return ctx.panel or ctx.owner
+end
+
+-- The same for a web link's browser tab (nil without a chat).
+function M.web_owner(ctx: any): string?
+	return if ctx then panel_of(ctx) else nil
 end
 
 -- A path of the owner's folder, whole (for the panel of another folder).
@@ -197,7 +205,12 @@ function M.act(r: api.Resolution, ctx: any, mods: Mods?, raw: string?)
 	elseif kind == "chat" and raw then
 		open_chat(raw)
 	elseif kind == "web" and r.url then
-		Links.open(r.url)
+		if string.match(r.url, "^zeron://") then
+			-- (A route inside the app: not the web's to open.)
+			Links.route(r.url)
+		else
+			Links.open(r.url, M.web_owner(ctx), mods)
+		end
 	elseif kind == "missing" then
 		say(ui.t("chat.links.not_found", { name = raw or path or "" }), "warning")
 	else
