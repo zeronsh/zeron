@@ -1438,6 +1438,10 @@ local function component(props: Props): Node
 					return locale.s("ds.file_viewer.large.title", { name = name })
 				end,
 				function(): string
+					-- (A file too big to be read says nothing of its size.)
+					if not doc_.size then
+						return locale.s("ds.file_viewer.large.body_unknown", { limit = bytes(props.limit or 8 * 1024 * 1024) })
+					end
 					return locale.s("ds.file_viewer.large.body", { size = bytes(doc_.size), limit = bytes(props.limit or 8 * 1024 * 1024) })
 				end,
 				{

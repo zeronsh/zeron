@@ -1,0 +1,296 @@
+-- A file outside the chat's folder, in a tab of its chat's panel: a path
+-- someone wrote in a reply that no folder of the chat holds (`/tmp/x.log`,
+-- another repository's file), on this device or on the one the chat is on.
+-- Read-only: the file is read by its whole path through the host
+-- (screens/files/api `read_host`, never written), and shows in the design
+-- system's file viewer as the Files pane's files do (code with its lines,
+-- Markdown set for reading, an image; too big, not text, not a file: why,
+-- as Files says it). Nothing is typed into it.
+--
+-- Over the viewer, a bar says what this is: "Outside the chat's folder" (and
+-- "On another device" when it is), and, when the file is on this Mac, Open
+-- in Default App and Reveal in Finder (the host opens a whole path only
+-- from a click: screens/files/api's `absolute`).
+--
+--   HostFile.Tab { tab = tab.id, path = tab.path, device = tab.device?,
+--                  project = …, session = …, escape_hint = string? }
+--   HostFile.show_line(id, at)    once the file shows in tab `id`, its editor
+--                                 goes to `at` (a line, or `{ line, column?,
+--                                 end_line? }`), the line washed
+--   HostFile.close(id)            a tab closed: what's kept for it let go
+--
+-- A tab is `{ kind = "file", path = <whole path>, device = <id?> }`, kept
+-- with the panel's tabs like a files tab (screens/panel/state), so it comes
+-- back with a reload and with the chat. Its file is read as it shows, every
+-- time: what was read isn't kept. A file that's gone or can't be reached is
+-- the viewer's error, with Try Again.
+
+local ds = require("@ds")
+local FileViewer = require("@ds/file_viewer")
+local api = require("@app/screens/files/api")
+local paths = require("@app/screens/files/paths")
+
+type Doc = FileViewer.Doc
+
+local M = {}
+
+-- How big a file opens (the host's limit for ReadHostFile, as Files').
+local LIMIT = 8 * 1024 * 1024
+local BAR_H = 36
+local IMAGE = { png = true, jpg = true, jpeg = true, gif = true, webp = true }
+
+-- Lines asked for, by tab: once its file shows, its editor goes there.
+M.lines = ui.state("host_file_lines", {} :: { [string]: any })
+
+function M.show_line(id: string, at: any)
+	M.lines:set_key(id, at)
+end
+
+function M.close(id: string)
+	M.lines:set_key(id, nil)
+end
+
+local function ext(path: string): string
+	return string.lower(string.match(path, "%.([^%./]+)$") or "")
+end
+
+local function message(err: any): string
+	return if type(err) == "table" and err.message then tostring(err.message) else tostring(err)
+end
+
+-- The words for each code `read_host` fails with (the host says them bare:
+-- src/files.rs `host_file_error`); anything else is the host's own line.
+local WORDS = {
+	not_found = "panel.host_file.not_found",
+	blocked = "panel.host_file.blocked",
+	network_path = "panel.host_file.network_path",
+	offline = "files.workspace.offline",
+}
+
+-- Whether the file is where Open and Reveal apply: there, and not what Zeron
+-- keeps to itself.
+local function error_doc(path: string, err: any): (Doc, boolean)
+	local code = message(err)
+	if code == "too_large" then
+		-- (Its size isn't known: it wasn't read.)
+		return { path = path, state = "large", absolute = path }, true
+	end
+	local key = WORDS[code]
+	return {
+		path = path,
+		state = "error",
+		absolute = path,
+		error = if key then ui.t(key):get() else code,
+	}, false
+end
+
+-- A file as read: what the viewer shows of it, and whether it's a thing Open
+-- and Reveal can take (any file that's there).
+local function doc_of(path: string, f: api.File): (Doc, boolean)
+	local absolute = f.absolute or path
+	local d: Doc = { path = path, state = "ready", size = f.size, absolute = absolute }
+	local why = f.readonly
+	if f.text == nil and (why == "notRegularFile" or why == "symlink") then
+		-- (A folder, a pipe, a link to nothing: the reply says what, not an error.)
+		d.state = "error"
+		d.error = ui.t("panel.host_file.not_file"):get()
+		return d, true
+	end
+	if IMAGE[ext(path)] then
+		if f.here == true then
+			d.image = absolute
+		else
+			-- (Its bytes aren't read through the engine from outside the folder;
+			-- Download, for another device's file, comes later.)
+			d.state = "binary"
+		end
+	elseif f.encoding == "binary" then
+		d.state = "binary"
+	elseif why == "tooLarge" or f.truncated then
+		d.state = "large"
+	elseif f.text == nil then
+		d.state = "error"
+		d.error = ui.t("files.workspace.unreadable_text"):get()
+	else
+		d.text = f.text
+	end
+	return d, true
+end
+
+-- The device this Mac is, if the account says (a fixture mounts without it).
+local sessions: any = nil
+do
+	local ok, found = pcall(function()
+		return (require :: any)("@account/sessions")
+	end)
+	if ok then
+		sessions = found
+	end
+end
+
+-- Whether a file on `device` (nil: where the chat's app runs) is on this Mac,
+-- before it's been read to say so.
+local function on_this_mac(device: string?): boolean
+	if device == nil or device == "" then
+		return true
+	end
+	local here = if sessions and sessions.here then sessions.here:peek() else nil
+	return here ~= nil and here == device
+end
+
+M.Tab = ui.component(function(props: { tab: string, path: string, device: string?, project: any?, session: any?, escape_hint: string? }): Node
+	local id, path, device = props.tab, props.path, props.device
+	local chat = paths.target_of(props.project, props.session)
+	-- (Only the device says where: the whole path stands alone.)
+	local target: api.Target = { chat = if chat then chat.chat else nil, device = device }
+
+	local doc = ui.use_state(nil :: Doc?)
+	-- Whether it's on this Mac; whether Open and Reveal apply to what's there.
+	local here = ui.use_state(on_this_mac(device))
+	local can_open = ui.use_state(false)
+	-- Its path as the engine names it: what Open and Reveal go by.
+	local absolute = ui.use_state(path)
+	-- What went wrong with Open or Reveal: the words' key, and the host's own.
+	local trouble = ui.use_state(nil :: { what: string, why: string }?)
+	local reveal_line = ui.use_state(nil :: any)
+
+	-- Reads of the file never overlap: the latest one's answer is the one shown
+	-- (a tab let go answers to nobody).
+	local generation = 0
+	ui.on_cleanup(function()
+		generation += 1
+	end)
+	local function load()
+		generation += 1
+		local mine = generation
+		ui.batch(function()
+			trouble:set(nil)
+			can_open:set(false)
+			doc:set({ path = path, state = "loading", absolute = path })
+		end)
+		api.read_host(target, path):after(function(f: api.File)
+			if mine ~= generation then
+				return
+			end
+			local d, open = doc_of(path, f)
+			ui.batch(function()
+				here:set(f.here == true)
+				absolute:set(d.absolute or path)
+				can_open:set(open and f.here == true)
+				doc:set(d)
+			end)
+		end, function(err: any)
+			if mine ~= generation then
+				return
+			end
+			local d, open = error_doc(path, err)
+			ui.batch(function()
+				can_open:set(open and on_this_mac(device))
+				doc:set(d)
+			end)
+		end)
+	end
+	-- (A beat after it's built, so a build begun again starts it again.)
+	ui.after(0, load)
+
+	-- A line asked for (a link to `path:12`), handed to the editor once the
+	-- file shows: the editor goes there and washes it.
+	ui.effect(function()
+		local want = M.lines:get()[id]
+		local d = doc:get()
+		if want ~= nil and d and d.state == "ready" then
+			ui.batch(function()
+				M.lines:set_key(id, nil)
+				reveal_line:set(want)
+			end)
+		end
+	end)
+
+	local function show(call: (api.Target, string, boolean?) -> any, what: string)
+		call(target, absolute:peek(), true):after(function() end, function(err: any)
+			trouble:set({ what = what, why = message(err) })
+		end)
+	end
+	local function openable(): boolean
+		return here:get() and can_open:get()
+	end
+	local name = string.match(path, "[^/]+$") or path
+
+	local bar = ui.row {
+		id = "host-file-bar",
+		w_full = true,
+		h = BAR_H,
+		shrink = 0,
+		px = "$space.3",
+		gap = "$space.2",
+		items = "center",
+		border_sides = { 0, 0, 1, 0 },
+		border_color = "$border.subtle",
+		ds.Badge { ui.t("panel.host_file.outside"), size = "sm" },
+		ui.show(function(): boolean
+			return not here:get()
+		end, ds.Badge { ui.t("panel.host_file.other_device"), size = "sm" }),
+		ui.div { grow = 1 },
+		ui.show(openable, ds.Button {
+			ui.t("ds.file_viewer.reveal"),
+			tone = "ghost",
+			size = "sm",
+			on_click = function()
+				show(api.reveal, "files.workspace.not_revealed")
+			end,
+		}),
+		ui.show(openable, ds.Button {
+			ui.t("ds.file_viewer.binary.open_default"),
+			tone = "secondary",
+			size = "sm",
+			on_click = function()
+				show(api.open_external, "files.workspace.not_opened")
+			end,
+		}),
+	}
+
+	local notice = ui.show(function(): boolean
+		return trouble:get() ~= nil
+	end, ds.Banner {
+		edge = true,
+		tone = "warning",
+		title = function(): string
+			local t = trouble:get()
+			return if t then ui.t(t.what, { name = name }):get() else ""
+		end,
+		body = function(): string
+			local t = trouble:get()
+			return if t then t.why else ""
+		end,
+		on_dismiss = function()
+			trouble:set(nil)
+		end,
+	})
+
+	return ui.column {
+		id = "host-file",
+		w_full = true,
+		h_full = true,
+		min_h = 0,
+		bar,
+		notice,
+		FileViewer {
+			id = "host-file-viewer",
+			doc = doc,
+			readonly = true,
+			-- (The whole path, in the code's face: there's no folder to be in.)
+			head = "path",
+			limit = LIMIT,
+			reveal_line = reveal_line,
+			escape_hint = props.escape_hint,
+			on_retry = function()
+				load()
+			end,
+			w_full = true,
+			grow = 1,
+			min_h = 0,
+		},
+	}
+end)
+
+return M

@@ -1,3 +1,8 @@
+--   Panel.open_host_file(owner, absolute, device?, at?)  a file outside the
+--                                 chat's folder (`/tmp/x.log`), read-only, in
+--                                 a `file` tab of the owner chat's panel
+--                                 (screens/panel/host_file): its tab if open
+--                                 already (never twice)
 local ds = require("@ds")
 local control = require("@ds/control")
 local token = require("@ds/token")
@@ -10,6 +15,7 @@ local IconButton = require("@ds/icon_button").IconButton
 local state = require("@app/screens/panel/state")
 require("@app/screens/panel/lanes_seen")
 local Files = require("@app/screens/files")
+local HostFile = require("@app/screens/panel/host_file")
 local FilePaths = require("@app/screens/files/paths")
 local shell_view: any = nil
 do
@@ -335,6 +341,37 @@ function M.open_file(session: any, path: string, project: any?, at: any?)
 	end
 end
 
+-- A file outside `owner`'s folder (`absolute`: its whole path, on `device`,
+-- nil for this one) in the owner chat's panel, read-only: the `file` tab
+-- already showing it (the same path on the same device), else a new one, and
+-- the panel open. `at` (`{ line, column?, end_line? }`, or a number): its
+-- editor goes there once it shows, the line washed.
+function M.open_host_file(owner: string, absolute: string, device: string?, at: any?)
+	local k = if type(owner) == "string" and type(absolute) == "string" and absolute ~= "" then state.key(owner, nil) else nil
+	if not k then
+		return
+	end
+	local shown: string? = nil
+	for _, t in state.of(k).tabs do
+		if t.kind == "file" and t.path == absolute and t.device == device then
+			shown = t.id
+			break
+		end
+	end
+	if shown then
+		state.activate(k, shown)
+	else
+		shown = state.open(k, "file", { path = absolute, device = device })
+	end
+	if at ~= nil then
+		HostFile.show_line(shown :: string, at)
+	end
+	local set_files = (if shell_view then shell_view.set_files else nil) :: ((boolean) -> ())?
+	if set_files then
+		set_files(true)
+	end
+end
+
 function M.open_url(session: any, url: string?, project: any?, page: any?): boolean
 	local k = state.key(session, project, page)
 	if not k then
@@ -442,6 +479,10 @@ local function title_of(tab: Tab): (string, boolean)
 		local path, dirty = Files.tab_file(tab.id)
 		return if path then base_name(path) else ui.t("panel.tab.files"):get(), dirty
 	end
+	if tab.kind == "file" then
+		-- (Read-only: never unsaved.)
+		return base_name(tab.path or ""), false
+	end
 	if tab.title and tab.title ~= "" then
 		return tab.title, false
 	end
@@ -521,6 +562,8 @@ M.Panel = ui.component(function(props: Props): Node
 			lanes_card.watch(tab.id, nil)
 		elseif tab and tab.kind == "files" then
 			Files.close_tab(id)
+		elseif tab and tab.kind == "file" then
+			HostFile.close(id)
 		end
 		local close_with_last = require("@app/screens/settings/prefs").close_panel_with_last_tab:peek() == true
 		if tab and close_with_last and #state.of(k).tabs == 0 then
@@ -1084,6 +1127,17 @@ M.Panel = ui.component(function(props: Props): Node
 				fill = true,
 				title = ui.t("panel.broken.browser.title") :: any,
 				body = ui.t("panel.broken.browser.body") :: any,
+			}
+		end
+		if tab.kind == "file" then
+			return HostFile.Tab {
+				tab = tab.id,
+				path = tab.path or "",
+				device = tab.device,
+				project = project,
+				session = session,
+				-- (A string, read as the tab is made.)
+				escape_hint = ui.t("panel.escape_hint"):get(),
 			}
 		end
 		if tab.kind == "files" then

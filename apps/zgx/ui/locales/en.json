@@ -256,7 +256,8 @@
       },
       "large": {
         "title": "{name} is too big to show here",
-        "body": "It's {size}. Files up to {limit} open here; open it in an editor instead."
+        "body": "It's {size}. Files up to {limit} open here; open it in an editor instead.",
+        "body_unknown": "Files up to {limit} open here; open it in an editor instead."
       },
       "gone": {
         "title": "{name} was deleted",
@@ -3576,6 +3577,14 @@
       "port_copied": "URL copied",
       "port_closed": "Closed",
       "previews_unavailable": "Local previews aren't available right now"
+    },
+    "host_file": {
+      "outside": "Outside the chat's folder",
+      "other_device": "On another device",
+      "not_found": "That file isn't there any more.",
+      "blocked": "That's one of Zeron's own files, so it isn't shown.",
+      "network_path": "That's a network path, which Zeron doesn't open.",
+      "not_file": "It isn't a regular file, so there's nothing here to read."
     }
   },
   "files": {

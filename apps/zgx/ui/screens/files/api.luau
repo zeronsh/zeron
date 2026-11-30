@@ -27,6 +27,8 @@ export type File = {
 	readonly: string?,
 	truncated: boolean?,
 	here: boolean?,
+	-- `read_host`'s: the file's whole path on its device.
+	absolute: string?,
 }
 
 export type Change = { kind: string, path: string, old_path: string? }
@@ -55,6 +57,12 @@ end
 
 function M.read(target: Target, path: string): any
 	return ui.call("files.read", { target = target, path = path })
+end
+
+-- A file by its whole path on the target's device, whatever folder it's in
+-- (`target.device`; the chat and folder don't matter). Read-only.
+function M.read_host(target: Target, path: string): any
+	return ui.call("files.read_host", { target = target, path = path })
 end
 
 export type Write = { path: string, text: string, hash: string, checkout: string, encoding: string?, line_ending: string? }
@@ -90,12 +98,12 @@ function M.image(target: Target, path: string, checkout: string): any
 	return ui.call("files.image", { target = target, path = path, checkout = checkout })
 end
 
-function M.reveal(target: Target, path: string): any
-	return ui.call("files.reveal", { target = target, path = path })
+function M.reveal(target: Target, path: string, absolute: boolean?): any
+	return ui.call("files.reveal", { target = target, path = path, absolute = absolute })
 end
 
-function M.open_external(target: Target, path: string): any
-	return ui.call("files.open_external", { target = target, path = path })
+function M.open_external(target: Target, path: string, absolute: boolean?): any
+	return ui.call("files.open_external", { target = target, path = path, absolute = absolute })
 end
 
 function M.watch(key: string, target: Target): any
