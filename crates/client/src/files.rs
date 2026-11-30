@@ -19,6 +19,9 @@
 //! - absolute **inside** the chat's folder ⇒ also `ReadWorkspaceFile`, as the
 //!   path relative to it. More exact than `outside` (it *is* in the root), and
 //!   the only read that works on a host older than `ReadHostFile`;
+//! - a path the workspace read refuses because of a symlink (the file, or a
+//!   folder on the way, is one) is read again by its absolute path with
+//!   `ReadHostFile`, which resolves it;
 //! - anything else (absolute elsewhere, `~/x`, `../x`) ⇒ `ReadHostFile`, with
 //!   `../x` and bare relatives made absolute against the folder first.
 //!
@@ -180,7 +183,7 @@ impl Client {
         outside: bool,
     ) -> Result<FileRead, FileError> {
         let (device, cwd) = self.chat_files_host(chat_id)?;
-        let file: WorkspaceFileText = match anchor(cwd.as_deref(), path, outside)? {
+        match anchor(cwd.as_deref(), path, outside)? {
             Anchor::Workspace(relative) => {
                 let request = ReadWorkspaceFileRequest {
                     target: WorkspaceTarget {
@@ -190,15 +193,37 @@ impl Client {
                     },
                     path: relative,
                 };
-                self.files_call(&device, methods::READ_WORKSPACE_FILE, &request)
-                    .await?
+                let read: Result<WorkspaceFileText, ClientError> = self
+                    .host_call(&device, methods::READ_WORKSPACE_FILE, &request)
+                    .await;
+                let through_a_link = match &read {
+                    Ok(file) => file.read_only_reason == Some(WorkspaceReadOnlyReason::Symlink),
+                    Err(error) => {
+                        error.host_failure_of(methods::READ_WORKSPACE_FILE)
+                            == Some(TRAVERSES_SYMLINK)
+                    }
+                };
+                // A workspace read refuses a symlink (the last component, or
+                // one on the way) and says so; the host's own read resolves
+                // it. Only the absolute path can ask that, so a path we
+                // can't make absolute keeps the workspace answer.
+                if through_a_link && let Ok(resolved) = resolve(cwd.as_deref(), path) {
+                    return self.read_host(&device, resolved.absolute).await;
+                }
+                match read {
+                    Ok(file) => classify(file),
+                    Err(error) => Err(FileError::of(methods::READ_WORKSPACE_FILE, error)),
+                }
             }
-            Anchor::Host(absolute) => {
-                let request = ReadHostFileRequest { path: absolute };
-                self.files_call(&device, methods::READ_HOST_FILE, &request)
-                    .await?
-            }
-        };
+            Anchor::Host(absolute) => self.read_host(&device, absolute).await,
+        }
+    }
+
+    async fn read_host(&self, device: &str, absolute: String) -> Result<FileRead, FileError> {
+        let request = ReadHostFileRequest { path: absolute };
+        let file: WorkspaceFileText = self
+            .files_call(device, methods::READ_HOST_FILE, &request)
+            .await?;
         classify(file)
     }
 
@@ -209,7 +234,10 @@ impl Client {
             .workspace
             .chat(chat_id)
             .ok_or_else(|| FileError::Other(format!("unknown chat {chat_id}")))?;
-        Ok((chat.device_id, chat.cwd))
+        Ok((
+            chat.device_id,
+            chat_folder(chat.cwd, chat.space_id.is_some()),
+        ))
     }
 
     async fn files_call<T: DeserializeOwned>(
@@ -218,15 +246,33 @@ impl Client {
         method: &str,
         request: &impl serde::Serialize,
     ) -> Result<T, FileError> {
-        let params = serde_json::to_value(request).map_err(|e| FileError::Other(e.to_string()))?;
-        let reply = self
-            .inner
-            .host_rpc(device, method, params)
+        self.host_call(device, method, request)
             .await
-            .map_err(|error| FileError::of(method, error))?;
-        serde_json::from_value(reply)
-            .map_err(|e| FileError::Other(format!("{method}: unreadable reply: {e}")))
+            .map_err(|error| FileError::of(method, error))
     }
+
+    async fn host_call<T: DeserializeOwned>(
+        &self,
+        device: &str,
+        method: &str,
+        request: &impl serde::Serialize,
+    ) -> Result<T, ClientError> {
+        let params =
+            serde_json::to_value(request).map_err(|e| ClientError::Internal(e.to_string()))?;
+        let reply = self.inner.host_rpc(device, method, params).await?;
+        serde_json::from_value(reply)
+            .map_err(|e| ClientError::host_failure(method, &format!("unreadable reply: {e}")))
+    }
+}
+
+/// `ReadWorkspaceFile`'s failure for a path with a symlink before its last
+/// component (the engine gives it no code).
+const TRAVERSES_SYMLINK: &str = "path traverses a symlink";
+
+/// The folder a chat works in, as the engine reads it: a chat with no project
+/// and no folder works in the host's home (`resolve_chat_cwd`'s `~`).
+fn chat_folder(cwd: Option<String>, has_project: bool) -> Option<String> {
+    cwd.or_else(|| (!has_project).then(|| "~".to_owned()))
 }
 
 /// What the host's reply means for a viewer: text, "no text", or why not.
@@ -267,6 +313,14 @@ struct Resolved {
 }
 
 /// Choose the RPC and the path it takes. See the module note.
+///
+/// Not handled (the phone can't know): a projectless chat's scratch folder
+/// `~/.zeron/scratch/<name>` when the host keeps its data elsewhere
+/// (`ZERON_DATA_DIR`) — such a folder reads as the home-relative path it
+/// names, so a path inside it goes to the host read rather than the root
+/// read, which still works — and Windows paths (`C:\…`), which are neither
+/// absolute nor relative here and reach the workspace read as a relative
+/// name the host refuses.
 fn anchor(cwd: Option<&str>, path: &str, outside: bool) -> Result<Anchor, FileError> {
     if !outside && let Some(relative) = bare_relative(path) {
         return Ok(Anchor::Workspace(relative));
@@ -633,5 +687,19 @@ mod tests {
             call(ClientError::host_failure("Other", "not_found")),
             FileError::Other("host error: Other: not_found".into())
         );
+    }
+
+    #[test]
+    fn a_chat_without_project_or_folder_works_in_the_home() {
+        assert_eq!(chat_folder(None, false).as_deref(), Some("~"));
+        assert_eq!(chat_folder(None, true), None);
+        assert_eq!(chat_folder(Some("/a".into()), false).as_deref(), Some("/a"));
+        // …so its relative paths anchor to the host's home.
+        let home = chat_folder(None, false);
+        assert_eq!(
+            resolve(home.as_deref(), "notes/a.md").map(|r| r.absolute),
+            Ok("~/notes/a.md".into())
+        );
+        assert_eq!(anchor(home.as_deref(), "~/a.md", true), Ok(ws("a.md")));
     }
 }

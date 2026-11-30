@@ -160,7 +160,8 @@ impl CoreClient {
     /// `LinkKind::File`'s `path` and `outside`. A path inside the chat's
     /// folder is read there — written relative or absolute — anything else
     /// (outside the folder, `~/x`, `../x`) is read as a plain host file; the
-    /// apps need not tell the two apart.
+    /// apps need not tell the two apart. A symlink is followed; one that
+    /// leads nowhere is `NotAFile`.
     pub async fn read_file(
         &self,
         chat_id: String,

@@ -29,6 +29,8 @@ enum Node {
     Huge(u64),
     /// Points at nothing.
     DanglingLink,
+    /// Points at an absolute path on the disk.
+    Link(&'static str),
 }
 
 const MARKDOWN_RS: &str = "\
@@ -72,6 +74,15 @@ const FILES: &[(&str, Node)] = &[
         Node::Huge(12 * 1024 * 1024),
     ),
     ("/Users/dev/zeron/docs/latest", Node::DanglingLink),
+    // A live link to a file, and one to a folder: `CLAUDE.md` -> `README.md`.
+    (
+        "/Users/dev/zeron/CLAUDE.md",
+        Node::Link("/Users/dev/zeron/README.md"),
+    ),
+    (
+        "/Users/dev/zeron/mobile",
+        Node::Link("/Users/dev/zeron/crates/mobile"),
+    ),
     (
         "/Users/dev/zeron-ios/README.md",
         Node::Text("# Zeron iOS\n"),
@@ -110,6 +121,52 @@ fn entry_at(path: &str) -> Option<Entry> {
         .then_some(Entry::Folder)
 }
 
+/// A path with its links followed (the engine canonicalizes before it reads).
+enum Canonical {
+    Path(String),
+    /// A link on the way (or at the end) leads nowhere.
+    Dangling,
+}
+
+fn node_at(path: &str) -> Option<&'static Node> {
+    FILES
+        .iter()
+        .find(|(file, _)| *file == path)
+        .map(|(_, node)| node)
+}
+
+fn canonical(path: &str) -> Canonical {
+    let mut current = String::new();
+    for segment in path.split('/').filter(|s| !s.is_empty()) {
+        current.push('/');
+        current.push_str(segment);
+        match node_at(&current) {
+            Some(Node::Link(target)) => match canonical(target) {
+                Canonical::Path(resolved) => current = resolved,
+                Canonical::Dangling => return Canonical::Dangling,
+            },
+            Some(Node::DanglingLink) => return Canonical::Dangling,
+            _ => {}
+        }
+    }
+    Canonical::Path(current)
+}
+
+/// The first link on `path` (the whole path counts), and whether it is the
+/// last component.
+fn link_on(path: &str) -> Option<bool> {
+    let mut current = String::new();
+    let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    for (at, segment) in segments.iter().enumerate() {
+        current.push('/');
+        current.push_str(segment);
+        if matches!(node_at(&current), Some(Node::Link(_) | Node::DanglingLink)) {
+            return Some(at + 1 == segments.len());
+        }
+    }
+    None
+}
+
 fn is_internal(path: &str) -> bool {
     path == "/Users/dev/.zeron" || path.starts_with("/Users/dev/.zeron/")
 }
@@ -118,7 +175,7 @@ fn size_of(node: &Node) -> u64 {
     match node {
         Node::Text(text) => text.len() as u64,
         Node::Binary(size) | Node::Huge(size) => *size,
-        Node::DanglingLink => 0,
+        Node::DanglingLink | Node::Link(_) => 0,
     }
 }
 
@@ -203,7 +260,7 @@ fn reply(path: &str, node: &Node, outside: bool) -> WorkspaceFileText {
             None,
             true,
         ),
-        Node::DanglingLink => base(
+        Node::DanglingLink | Node::Link(_) => base(
             WorkspaceTextEncoding::Unsupported,
             Some(WorkspaceReadOnlyReason::Symlink),
             None,
@@ -273,10 +330,20 @@ pub(super) fn serve(
             let path = join_workspace(&cwd, &request.path).map_err(|message| {
                 ClientError::host_failure(method, &format!("bad params: {message}"))
             })?;
-            let file = match entry_at(&path) {
-                None => return Err(ClientError::host_failure(method, "file not found")),
-                Some(Entry::Folder) => not_a_file(&request.path),
-                Some(Entry::File(node)) => reply(&request.path, node, false),
+            let file = match link_on(&path) {
+                // A link at the end is answered, one on the way refused.
+                Some(true) => reply(&request.path, &Node::DanglingLink, false),
+                Some(false) => {
+                    return Err(ClientError::host_failure(
+                        method,
+                        "path traverses a symlink",
+                    ));
+                }
+                None => match entry_at(&path) {
+                    None => return Err(ClientError::host_failure(method, "file not found")),
+                    Some(Entry::Folder) => not_a_file(&request.path),
+                    Some(Entry::File(node)) => reply(&request.path, node, false),
+                },
             };
             json(&file)?
         }
@@ -289,7 +356,13 @@ fn metadata_of(written: &str) -> Option<HostPathMetadata> {
         return None;
     }
     let path = expand_home(written);
-    if !path.starts_with('/') || is_internal(&path) {
+    if !path.starts_with('/') {
+        return None;
+    }
+    let Canonical::Path(path) = canonical(&path) else {
+        return None;
+    };
+    if is_internal(&path) {
         return None;
     }
     Some(match entry_at(&path)? {
@@ -299,7 +372,7 @@ fn metadata_of(written: &str) -> Option<HostPathMetadata> {
             mime: None,
         },
         // A link is never described as a file.
-        Entry::File(Node::DanglingLink) => return None,
+        Entry::File(Node::DanglingLink | Node::Link(_)) => return None,
         Entry::File(node) => HostPathMetadata {
             kind: HostPathKind::File,
             size: Some(size_of(node)),
@@ -315,6 +388,13 @@ fn read_host(method: &str, written: &str) -> Result<WorkspaceFileText> {
     }
     let path = expand_home(written);
     if !path.starts_with('/') || is_internal(&path) {
+        return Err(refuse(codes::HOST_FILE_BLOCKED));
+    }
+    let path = match canonical(&path) {
+        Canonical::Path(resolved) => resolved,
+        Canonical::Dangling => return Ok(reply(&path, &Node::DanglingLink, true)),
+    };
+    if is_internal(&path) {
         return Err(refuse(codes::HOST_FILE_BLOCKED));
     }
     match entry_at(&path) {

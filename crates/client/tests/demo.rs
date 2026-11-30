@@ -752,6 +752,32 @@ mod files {
     }
 
     #[test]
+    fn a_live_symlink_in_the_root_reads_as_its_target() {
+        let (client, _dir) = demo(fast());
+        // `CLAUDE.md` -> `README.md`: the workspace read refuses a link, the
+        // host's read resolves it — by relative path and by absolute path.
+        let readme = text(read(&client, "chat-veil", "README.md", false));
+        assert_eq!(text(read(&client, "chat-veil", "CLAUDE.md", false)), readme);
+        assert_eq!(text(read(&client, "chat-veil", "./CLAUDE.md", false)), readme);
+        assert_eq!(text(read(&client, "chat-veil", "/Users/dev/zeron/CLAUDE.md", true)), readme);
+        // A link to a folder on the way to the file.
+        let lib = text(read(&client, "chat-veil", "crates/mobile/src/lib.rs", false));
+        assert_eq!(text(read(&client, "chat-veil", "mobile/src/lib.rs", false)), lib);
+        assert_eq!(text(read(&client, "chat-veil", "/Users/dev/zeron/mobile/src/lib.rs", true)), lib);
+        // The link to a folder is a folder; a link to nothing is not a file.
+        assert_eq!(read(&client, "chat-veil", "mobile", false), Err(FileError::NotAFile));
+        assert_eq!(read(&client, "chat-veil", "docs/latest", false), Err(FileError::NotAFile));
+        assert_eq!(read(&client, "chat-veil", "/Users/dev/zeron/docs/latest", true), Err(FileError::NotAFile));
+        // Metadata says what the read finds.
+        let found = meta(&client, "chat-veil", &["CLAUDE.md", "mobile/src/lib.rs", "mobile", "docs/latest"]).unwrap();
+        assert_eq!(found[0].as_ref().map(|m| m.kind), Some(PathKind::File));
+        assert_eq!(found[0].as_ref().and_then(|m| m.size), Some(readme.len() as u64));
+        assert_eq!(found[1].as_ref().map(|m| m.kind), Some(PathKind::File));
+        assert_eq!(found[2].as_ref().map(|m| m.kind), Some(PathKind::Directory));
+        assert_eq!(found[3], None);
+    }
+
+    #[test]
     fn a_file_beyond_the_root_reads_on_the_host() {
         let (client, _dir) = demo(fast());
         let todo = text(read(&client, "chat-veil", "/Users/dev/notes/todo.md", true));
