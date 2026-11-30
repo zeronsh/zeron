@@ -94,9 +94,9 @@ final class SessionViewController: UIViewController, UIGestureRecognizerDelegate
             guard let self else { return }
             self.presentFile(file, chatId: self.chatId, app: self.app)
         }
-        list.transcriptDevice = { [weak self] in
-            guard let self else { return nil }
-            return self.app.row(self.chatId)?.deviceName
+        list.onOpenLocalhost = { [weak self] port, url in
+            guard let self else { return }
+            self.presentLocalhostPreview(chatId: self.chatId, url: url, port: port, app: self.app)
         }
         list.onDistanceFromBottom = { [weak self] d in
             guard let self else { return }

@@ -112,8 +112,10 @@ final class TranscriptListView: UIScrollView, RowViewDelegate, UIScrollViewDeleg
     /// A file link was tapped. The screen opens the viewer on its chat's
     /// computer (`presentFile`); unset ⇒ nothing happens.
     var onOpenFile: ((FileLink) -> Void)?
-    /// The device this transcript's chat runs on, for the localhost notice.
-    var transcriptDevice: (() -> String?)?
+    /// A localhost link was tapped (its port, the URL as written): the page
+    /// of the computer running this transcript's chat, opened in the preview
+    /// screen. Unset ⇒ nothing happens; never the phone's own localhost.
+    var onOpenLocalhost: ((UInt16, String) -> Void)?
     var onDistanceFromBottom: ((CGFloat) -> Void)?
     var imageLoader: ((String, UIImageView) -> Void)?
     var imageFetcher: ((String) async -> UIImage?)?
@@ -620,11 +622,8 @@ final class TranscriptListView: UIScrollView, RowViewDelegate, UIScrollViewDeleg
             onOpenChat?(id)
         case .web(let url):
             openWebURL(url, in: vc)
-        case .localhost(let port, _):
-            // Localhost of the machine running the agent, never of the
-            // phone; the preview proxy opens it in a later phase (T4b).
-            let device = transcriptDevice?()
-            Toast.show("localhost:\(port) runs on \(device ?? "another device")", in: vc.view.window)
+        case .localhost(let port, let url):
+            onOpenLocalhost?(port, url)
         case .file(let path, let line, let endLine, let outside):
             // Opens in the read-only viewer; long-press still copies the path.
             onOpenFile?(FileLink(path: path, line: line, endLine: endLine, outside: outside))
@@ -657,9 +656,16 @@ final class TranscriptListView: UIScrollView, RowViewDelegate, UIScrollViewDeleg
         guard let session = engine.visual(id: id) else { return nil }
         let live = VisualView(session: session, scale: traitCollection.displayScale)
         live.openURL = { [weak self] url in
-            // A visual's link is a web target; nothing here falls to the OS.
+            // A visual's link is classified like a reply's: a localhost one
+            // is the chat computer's, never the phone's (it must not reach
+            // the in-app browser); the rest is a web target. Nothing here
+            // falls to the OS.
             guard let self, let vc = self.findViewController() else { return }
-            self.openWebURL(url.absoluteString, in: vc)
+            if case .localhost(let port, let target) = classifyLink(target: url.absoluteString) {
+                self.onOpenLocalhost?(port, target)
+            } else {
+                self.openWebURL(url.absoluteString, in: vc)
+            }
         }
         visuals[id] = live
         return live

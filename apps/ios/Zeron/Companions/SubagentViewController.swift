@@ -57,9 +57,9 @@ final class SubagentViewController: UIViewController {
             guard let self else { return }
             self.presentFile(file, chatId: self.rootChatId, app: self.app)
         }
-        list.transcriptDevice = { [weak self] in
-            guard let self else { return nil }
-            return self.app.row(self.rootChatId)?.deviceName
+        list.onOpenLocalhost = { [weak self] port, url in
+            guard let self else { return }
+            self.presentLocalhostPreview(chatId: self.rootChatId, url: url, port: port, app: self.app)
         }
         list.alpha = 0
         view.addSubview(list)

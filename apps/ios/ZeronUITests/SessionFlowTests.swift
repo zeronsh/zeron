@@ -176,21 +176,6 @@ final class SessionFlowTests: XCTestCase {
         app.tap()
     }
 
-    /// A localhost link is the machine running the agent's, never the
-    /// phone's: tapping it says whose it is instead of opening (plan §14 M1).
-    func testLocalhostLinkSaysWhoseItIs() {
-        let app = launch(["-route", "chat:chat-cjk"])
-        XCTAssertTrue(app.scrollViews["transcript"].waitForExistence(timeout: 10))
-        let link = app.descendants(matching: .any).matching(NSPredicate(format: "identifier == 'transcript-link' AND value CONTAINS 'localhost:3000'")).firstMatch
-        XCTAssertTrue(link.waitForExistence(timeout: 10), "localhost link exposed")
-        for _ in 0..<4 where !link.isHittable { app.scrollViews["transcript"].swipeUp() }
-        link.tap()
-        let toast = app.staticTexts.matching(NSPredicate(format: "label CONTAINS 'localhost:3000 runs on'")).firstMatch
-        XCTAssertTrue(toast.waitForExistence(timeout: 5), "localhost notice")
-        XCTAssertFalse(app.buttons["Done"].waitForExistence(timeout: 1), "localhost must not open a browser")
-        snapshot(app, "localhost-notice")
-    }
-
     func testNotificationTapOpensSession() throws {
         try XCTSkipUnless(FileManager.default.fileExists(atPath: "/tmp/zeron-push-host"), "no host push sender")
         let ready = "/tmp/zeron-push-ready"

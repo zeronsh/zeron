@@ -119,6 +119,16 @@ final class AppModel {
     var isSignedIn: Bool { client != nil }
     var isDemo: Bool { client?.isDemo() ?? false }
 
+    /// What the localhost preview asks for its target and proxy port. The
+    /// demo workspace has no direct connections; a debug build can stand one
+    /// in (`-preview-fake`) to drive the screen.
+    var previewResolver: PreviewResolver? {
+        #if DEBUG
+        if isDemo, let fake = PreviewResolver.fake(arguments: ProcessInfo.processInfo.arguments) { return fake }
+        #endif
+        return client.map(PreviewResolver.core)
+    }
+
     init() {
         path.pathUpdateHandler = { [weak self] p in
             let shape = p.status == .satisfied
