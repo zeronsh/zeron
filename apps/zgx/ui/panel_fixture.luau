@@ -378,6 +378,16 @@ ui.command {
 		Panel.open_file(session:peek(), open_path:peek(), nil, open_at:peek())
 	end,
 }
+-- A folder of the chat's, shown in its owner's Files pane (Panel.reveal_dir):
+-- `test_reveal_dir` its path from the folder.
+local reveal_dir = ui.state("test_reveal_dir", "")
+ui.command {
+	id = "test.reveal_dir",
+	title = "Reveal Folder",
+	run = function()
+		Panel.reveal_dir(session:peek().id, reveal_dir:peek(), nil)
+	end,
+}
 -- A file outside the chat's folder, opened in its owner's panel
 -- (Panel.open_host_file): `test_open_host` its whole path, `test_open_host_device`
 -- the device it's on ("": this Mac), `test_open_host_at` where in it.

@@ -53,8 +53,12 @@ export type Props = {
 	code_size: (() -> number?)?,
 	reveal_line: State<any>?,
 	escape_hint: string?,
+	-- link that isn't the web's, followed (`target` as written, `#anchor`
+	-- and `:line` too; `source`, when the Markdown says what the target was
+	-- written as: "code" for inline code, else nil). Without them, pictures
+	-- are their alt text and such links only styled.
 	picture: ((path: string, src: string) -> string?)?,
-	on_link: ((path: string, target: string) -> ())?,
+	on_link: ((path: string, target: string, source: string?) -> ())?,
 	readonly: boolean?,
 	blocks: any?,
 	block_view: CodeEditor.BlockView?,
@@ -1513,8 +1517,8 @@ local function component(props: Props): Node
 									end
 									else nil,
 								open = if props.on_link
-									then function(target: string)
-										(props.on_link :: any)(doc_.path, target)
+									then function(target: string, source: any?)
+										(props.on_link :: any)(doc_.path, target, if type(source) == "string" then source else nil)
 									end
 									else nil,
 								task = if readonly
