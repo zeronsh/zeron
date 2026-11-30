@@ -221,6 +221,72 @@ stub.open_external = function(_target: api.Target, path: string, absolute: boole
 	return settle(nil)
 end
 
+-- `links.resolve`, as the host answers it for a document's links
+-- (screens/chat/links/api): a link in a preview is written against the
+-- document's folder (`base_dir`), inline code with a folder against the
+-- chat's (`root`); what's in the folder is the disk above. Noted per
+-- candidate (`links:<source>:<text>`), the context as `test_links_ctx`
+-- (`owner|device|root|base_dir|doc`).
+do
+	local links_api = (require :: any)("@app/screens/chat/links/api")
+	local links_ctx = ui.state("test_links_ctx", "")
+	local function whole_of(base: string, written: string): string?
+		local parts = string.split(base, "/")
+		for _, part in string.split(written, "/") do
+			if part == ".." then
+				if #parts <= 1 then
+					return nil
+				end
+				table.remove(parts)
+			elseif part ~= "" and part ~= "." then
+				table.insert(parts, part)
+			end
+		end
+		return table.concat(parts, "/")
+	end
+	links_api.resolve = function(ctx: any, candidates: { any }): any
+		links_ctx:set(`{ctx.owner}|{ctx.device or "-"}|{ctx.root or "-"}|{ctx.base_dir or "-"}|{ctx.doc}`)
+		local answers: { [string]: any } = {}
+		for _, c in candidates do
+			note(`links:{c.source}:{c.text}`)
+			local written = string.gsub(c.text, "#.*$", "")
+			local line = string.match(written, ":(%d+)$")
+			written = string.gsub(written, ":%d+$", "")
+			local explicit = string.match(written, "^%.%.?/") ~= nil
+			local base = if c.source == "code" and not explicit then ctx.root else ctx.base_dir
+			local whole = if string.sub(written, 1, 1) == "/" then written else whole_of(base or ctx.root, written)
+			local root = ctx.root .. "/"
+			if not whole then
+				answers[c.id] = { kind = "missing" }
+			elseif string.sub(whole, 1, #root) ~= root then
+				answers[c.id] = { kind = "outside_file", path = whole }
+			else
+				local rel = string.sub(whole, #root + 1)
+				local dir = string.sub(rel, -1) == "/"
+				rel = string.gsub(rel, "/+$", "")
+				local is_dir = dir
+				if not is_dir and not disk[rel] then
+					local under = rel .. "/"
+					for path in disk do
+						if string.sub(path, 1, #under) == under then
+							is_dir = true
+							break
+						end
+					end
+				end
+				if is_dir then
+					answers[c.id] = { kind = "workspace_dir", path = rel }
+				elseif disk[rel] then
+					answers[c.id] = { kind = "workspace_file", path = rel, line = tonumber(line), how = "literal" }
+				else
+					answers[c.id] = { kind = "missing" }
+				end
+			end
+		end
+		return settle(answers)
+	end
+end
+
 -- Files outside any folder, by whole path (`files.read_host`): what the host
 -- reads of them, on this Mac or (a `target.device`) on another. A path under
 -- /tmp is reported by its canonical name, /private/tmp, as macOS's is; one
@@ -347,6 +413,19 @@ ui.command {
 		disk["docs/guide.md"] = "# Guide\n\n- [ ] Write it\n- [x] Plan it\n\n```\n- [ ] not a task\n```\n\n![shot](../shot.png)\n\nSee [the notes](../notes.md).\n"
 		disk["shot.png"] = "png"
 		tell({ { kind = "created", path = "docs/guide.md" }, { kind = "created", path = "shot.png" } })
+	end,
+}
+-- A document in docs/ linking a source file at a line, a folder, a note
+-- with an anchor and its own heading, and naming a path in code; the files
+-- it points at.
+ui.command {
+	id = "disk_md_preview",
+	title = "A document linking source files",
+	run = function()
+		disk["docs/x.md"] = "# Title\n\nSee [the source](../src/a.rs:12), [the folder](../src/), [the notes](../notes.md#intro), "
+			.. "[deep](../src/deep/), [no such](../src/nope.rs) and [up](#tieu-de).\n\n## Tieu de\n\nAlso `src/a.rs`.\n"
+		disk["src/a.rs"] = lines("fn", 30)
+		tell({ { kind = "created", path = "docs/x.md" }, { kind = "created", path = "src/a.rs" } })
 	end,
 }
 ui.command {

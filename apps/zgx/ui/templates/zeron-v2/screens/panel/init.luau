@@ -3,6 +3,11 @@
 --                                 a `file` tab of the owner chat's panel
 --                                 (screens/panel/host_file): its tab if open
 --                                 already (never twice)
+--   Panel.reveal_dir(owner, path, project?)  a folder of the owner chat's
+--                                 project (`path` from its top), shown in
+--                                 the tree of the chat's Files pane (the one
+--                                 in front, else the first, else a new one),
+--                                 selected and scrolled to
 local ds = require("@ds")
 local control = require("@ds/control")
 local token = require("@ds/token")
@@ -369,6 +374,44 @@ function M.open_host_file(owner: string, absolute: string, device: string?, at: 
 	if at ~= nil then
 		HostFile.show_line(shown :: string, at)
 	end
+	local set_files = (if shell_view then shell_view.set_files else nil) :: ((boolean) -> ())?
+	if set_files then
+		set_files(true)
+	end
+end
+
+-- Folder `path` (from the top of `owner`'s folder, as the tree's paths are)
+-- shown in `owner`'s Files pane: the files tab in front, else the first,
+-- else a new one, and the panel open. The tree places it (its folders read
+-- as they open), selects it and scrolls to it, out over a file if the pane
+-- is narrow; no file is opened, none replaced.
+function M.reveal_dir(owner: any, path: string, project: any?)
+	local k = if type(path) == "string" then state.key(owner, project) else nil
+	-- (A trailing `/`, as a folder is written, is not part of its path.)
+	local dir = if k then string.gsub(path, "/+$", "") else ""
+	if not k or dir == "" then
+		return
+	end
+	local s = state.of(k)
+	local active = if s.active then state.find(k, s.active) else nil
+	local shown: string? = nil
+	if active and active.kind == "files" then
+		shown = active.id
+	else
+		for _, t in s.tabs do
+			if t.kind == "files" then
+				shown = t.id
+				break
+			end
+		end
+		if shown then
+			state.activate(k, shown)
+		end
+	end
+	if not shown then
+		shown = state.open(k, "files")
+	end
+	Files.show_dir(shown :: string, dir)
 	local set_files = (if shell_view then shell_view.set_files else nil) :: ((boolean) -> ())?
 	if set_files then
 		set_files(true)
