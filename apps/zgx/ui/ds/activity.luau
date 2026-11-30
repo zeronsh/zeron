@@ -55,9 +55,13 @@ export type Props = {
 	-- Where a file a tool read, wrote or edited opens (its `path`, as a
 	-- link: ds/transcript's `open_link`, the chat's panel), and its line's
 	-- menu (`link_menu`: Open, Reveal, Copy path). Without it, the line is
-	-- only words.
+	-- only words. `path_tip`: what its tooltip says once the pointer is on it
+	-- (the owner knows where the file is: its folder-relative path, that it
+	-- is outside the chat's folder), as a string or a promise of one
+	-- (`:after`); nothing, or without it, the line says its whole path.
 	open_path: ((target: string) -> ())?,
 	path_menu: ((target: string) -> Links.Menu?)?,
+	path_tip: ((target: string) -> any?)?,
 	pictures: ReplyPicture.Pictures?,
 	thought: Writing?,
 	window: Window?,
@@ -212,7 +216,35 @@ local function path_link(path: string): string
 	return if string.sub(path, 1, 1) == "/" then "file://" .. path else path
 end
 
-local function target_line(now: () -> Tool, open_path: ((target: string) -> ())?, path_menu: ((target: string) -> Links.Menu?)?): Node
+-- The tooltip `path_tip` gave for the line the pointer is on (by its tool's
+-- id): one at a time, asked as the pointer comes and cleared as the next
+-- comes, so a line never shows another's.
+local PATH_TIP = ui.state("activity_path_tip", { id = "", text = nil :: string? })
+
+local function ask_tip(id: string, target: string, path_tip: (target: string) -> any?)
+	local function said(text: any)
+		if type(text) == "string" and text ~= "" then
+			PATH_TIP:set({ id = id, text = text })
+		end
+	end
+	PATH_TIP:set({ id = "", text = nil })
+	local ok, got = pcall(path_tip, target)
+	if not ok then
+		return
+	end
+	if type(got) == "table" and type((got :: any).after) == "function" then
+		(got :: any):after(said, function() end)
+	else
+		said(got)
+	end
+end
+
+local function target_line(
+	now: () -> Tool,
+	open_path: ((target: string) -> ())?,
+	path_menu: ((target: string) -> Links.Menu?)?,
+	path_tip: ((target: string) -> any?)?
+): Node
 	local clip, text = ui.ref(), ui.ref()
 	-- A file's line opens the file (the innermost click: the row's own,
 	-- which opens its detail, is left to the rest of the row).
@@ -240,8 +272,26 @@ local function target_line(now: () -> Tool, open_path: ((target: string) -> ())?
 			cursor = if opens_file then "pointer" else nil,
 			hover = if opens_file then { underline = true, color = "$accent" } else nil,
 			underline_offset = if opens_file then 3 else nil,
-			-- (Its whole path: the line says only its name.)
-			tooltip = if opens_file then now().path else nil,
+			-- (Its whole path: the line says only its name; or what its owner
+			-- says of it, once it has looked.)
+			tooltip = if not opens_file
+				then nil
+				elseif path_tip then Tooltip {
+					function(): string
+						local said = PATH_TIP:get()
+						local t = now()
+						return if said.id == t.id and said.text then said.text else (t.path or "")
+					end,
+				}
+				else now().path,
+			on_hover = if opens_file and path_tip
+				then function(inside: boolean)
+					local t = now()
+					if inside and t.path then
+						ask_tip(t.id, path_link(t.path), path_tip)
+					end
+				end
+				else nil,
 			on_click = if opens_file
 				then function()
 					local path = now().path
@@ -581,7 +631,8 @@ local function row(
 	settled: boolean?,
 	pictures: ReplyPicture.Pictures?,
 	open_path: ((target: string) -> ())?,
-	path_menu: ((target: string) -> Links.Menu?)?
+	path_menu: ((target: string) -> Links.Menu?)?,
+	path_tip: ((target: string) -> any?)?
 ): Node
 	local t = now()
 	if t.kind == "thought" then
@@ -714,7 +765,7 @@ local function row(
 					color = "$text.secondary",
 				},
 				if t.target
-					then target_line(now, open_path, path_menu)
+					then target_line(now, open_path, path_menu, path_tip)
 					else ui.show(
 					function(): boolean
 						return now().target ~= nil
@@ -1252,7 +1303,7 @@ return ui.component(function(props: Props): Node
 					return place() < last_branch:get()
 				end, function(): boolean
 					return live() and place() == count:get()
-				end, props.open_subagent, props.thought, props.key, resized, place() < count:peek(), props.pictures, props.open_path, props.path_menu)
+				end, props.open_subagent, props.thought, props.key, resized, place() < count:peek(), props.pictures, props.open_path, props.path_menu, props.path_tip)
 			end
 			if arriving[id] then
 				arriving[id] = nil

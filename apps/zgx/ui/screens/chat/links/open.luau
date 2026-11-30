@@ -12,7 +12,11 @@
 --                    web link is T1w1's)
 --   missing, …       a toast saying what wasn't found
 --
--- The panel is the **owner's** (`ctx.owner`), never the chat on show.
+-- The panel is the **owner's** (`ctx.owner`), never the chat on show; a
+-- lane that has none (a side chat's or subagent's tab lives in its parent's
+-- panel: `ctx.panel`) opens in that one, and its folder's files, when that
+-- panel's Files read another folder (`not ctx.in_panel`), as a read-only
+-- `file` tab by their whole path.
 --
 --   Open.open(target, ctx, mods?, source?)   a click. `mods`: the keys held
 --       (a ClickEvent's `cmd`, `alt`): ⌘ opens a file of this Mac in its
@@ -93,10 +97,21 @@ local function target_of(ctx: any): files.Target
 	return { chat = ctx.owner, device = ctx.device, root = ctx.root }
 end
 
+-- The chat whose panel the words open in: the owner's, or the one a lane is
+-- a tab of.
+local function panel_of(ctx: any): string
+	return ctx.panel or ctx.owner
+end
+
+-- A path of the owner's folder, whole (for the panel of another folder).
+local function whole(ctx: any, path: string): string
+	return `{(string.gsub(ctx.root or "", "/+$", ""))}/{path}`
+end
+
 -- What the owner's panel shows, as a word: it differs once the reader has
 -- gone to another tab or opened another file in it.
 local function stamp(ctx: any): string
-	local k = PanelState.key(ctx.owner, nil)
+	local k = PanelState.key(panel_of(ctx), nil)
 	if not k then
 		return ""
 	end
@@ -127,8 +142,8 @@ local function outside_app(ctx: any, path: string, whole: boolean, reveal: boole
 	end)
 end
 
-local function open_host_file(ctx: any, r: api.Resolution)
-	local path = r.path :: string
+local function open_host_file(ctx: any, r: api.Resolution, path_in: string?)
+	local path = path_in or r.path :: string
 	local host: any = panel()
 	local open = if host then host.open_host_file else nil
 	if not open then
@@ -137,7 +152,7 @@ local function open_host_file(ctx: any, r: api.Resolution)
 		return
 	end
 	-- (This Mac as nil, never its id; `path` whole, `~` expanded: the host's.)
-	open(ctx.owner, path, ctx.device, at_of(r))
+	open(panel_of(ctx), path, ctx.device, at_of(r))
 end
 
 local function open_chat(url: string)
@@ -162,17 +177,20 @@ function M.act(r: api.Resolution, ctx: any, mods: Mods?, raw: string?)
 		outside_app(ctx, path, kind == "outside_file", false)
 	elseif (kind == "workspace_file" or kind == "workspace_dir" or kind == "outside_file") and path and here and m.alt then
 		outside_app(ctx, path, kind == "outside_file", true)
+	elseif kind == "workspace_file" and path and ctx.in_panel == false then
+		-- (The panel's Files read another folder: this one as it is, read-only.)
+		open_host_file(ctx, r, whole(ctx, path))
 	elseif kind == "workspace_file" and path then
 		local host: any = panel()
 		if host and host.open_file then
-			(host.open_file :: any)(ctx.owner, path, route.project:peek(), at_of(r))
+			(host.open_file :: any)(panel_of(ctx), path, route.project:peek(), at_of(r))
 		end
 	elseif kind == "workspace_dir" and path then
 		local host: any = panel()
-		if host and host.reveal_dir then
-			(host.reveal_dir :: any)(ctx.owner, path, route.project:peek())
+		if host and host.reveal_dir and ctx.in_panel ~= false then
+			(host.reveal_dir :: any)(panel_of(ctx), path, route.project:peek())
 		else
-			say(ui.t("chat.links.folder_here", { name = base_name(path) }), "neutral", path)
+			say(ui.t("chat.links.folder_here", { name = base_name(path) }), "neutral", if ctx.in_panel == false then whole(ctx, path) else path)
 		end
 	elseif (kind == "outside_file" or kind == "remote_outside") and path then
 		open_host_file(ctx, r)

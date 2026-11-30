@@ -1922,6 +1922,8 @@ links_api.resolve = function(ctx: any, candidates: { any }): any
 	local answers: { [string]: any } = {}
 	for _, c in candidates do
 		note(`resolve:{c.text}`)
+		-- (How it was asked: a tool row's path is "tool", a reply's link "href".)
+		note(`source:{c.source}:{c.text}`)
 		answers[c.id] = RESOLVED[c.text] or by_the_old_rules(c.text, ctx.root)
 	end
 	if links_offline:peek() then
@@ -1942,6 +1944,31 @@ links_api.resolve = function(ctx: any, candidates: { any }): any
 	end
 	return settled(answers)
 end
+-- What a tool row's tooltip says once asked (`Open.tip`, T1d4's, nothing
+-- until it is filled in): `tip_for_tools` has it say where the file is.
+ui.command {
+	id = "tip_for_tools",
+	title = "Tool rows' tooltips are the owner's",
+	run = function()
+		local open = (require :: any)("@app/screens/chat/links/open")
+		open.tip = function(target: string, ctx: any): string?
+			note(`tip:{ctx.owner}:{target}`)
+			return `Here: {target}`
+		end
+	end,
+}
+-- (Or as a promise, the host's way: `Open.tip` after a lookup.)
+ui.command {
+	id = "tip_promised",
+	title = "Tool rows' tooltips come after a lookup",
+	run = function()
+		local open = (require :: any)("@app/screens/chat/links/open")
+		open.tip = function(target: string, ctx: any): any
+			note(`tip:{ctx.owner}:{target}`)
+			return settled(`Later: {target}`)
+		end
+	end,
+}
 ui.command {
 	id = "links_release",
 	title = "Let the held link answers through",
