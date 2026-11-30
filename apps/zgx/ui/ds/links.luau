@@ -1,3 +1,20 @@
+-- makes a link; the shell sets it. `opener(url, owner)` answers true when it
+-- took the link, false to let it open outside. `owner` is the chat whose
+-- panel the link belongs to (a lane's, a split pane's: not always the chat
+-- on show); nil where the words have none (a plugin's), and the chat on
+-- show is it.
+--   Links.opener = function(url, owner) return panel.open_url(owner or session, url) end
+--   Links.panel = function(url, owner) … end   the browser tab, whatever the setting
+-- A click's keys (`Links.mods`: ds/markdown reads them from the span's
+-- event; a middle click comes as ⌘-click): ⌘ opens a web link in the
+-- system's browser whatever the setting, ⌥ in the app's browser tab.
+--
+--   span.on_click = function(e) return Links.take(url, owner, Links.mods(e)) end
+--
+-- What isn't a link (`Links.inert`: a scheme Zeron doesn't open, as
+-- `slack://…` or `tel:…`; a web address that isn't sound: credentials in
+-- it, a space, a `\`, a broken `%`) is drawn as words and has no menu but
+-- Copy link (`Links.other(target)`); it never reaches an opener.
 local MenuAt = require("@ds/menu_at")
 local locale = require("@self/locale")
 
@@ -11,9 +28,15 @@ export type Entry = MenuAt.Entry
 export type Later = { wait: (done: (entries: { Entry }?) -> ()) -> () }
 export type Menu = { Entry } | Later
 
-M.opener = nil :: ((url: string) -> boolean)?
-M.panel = nil :: ((url: string) -> boolean)?
-M.panel_ready = nil :: (() -> boolean)?
+export type Mods = { cmd: boolean?, alt: boolean? }
+
+M.opener = nil :: ((url: string, owner: string?) -> boolean)?
+-- The app's browser tab beside what shows (or of `owner`'s panel), whatever
+-- "Open links in" says: true when it took the link (nil: the app has none).
+M.panel = nil :: ((url: string, owner: string?) -> boolean)?
+-- Whether that tab can take one now (a chat or a page open, or `owner`);
+-- without it, whenever there's `panel`.
+M.panel_ready = nil :: ((owner: string?) -> boolean)?
 M.in_app = nil :: (() -> boolean)?
 M.can_copy = true
 M.system = true
@@ -32,13 +55,110 @@ end
 
 M.last = ui.state("links_last", "")
 
-function M.web(url: string): boolean
-	return string.match(url, "^https?://") ~= nil or string.match(url, "^mailto:") ~= nil
+-- Whether a web or mail address is one to open: no credentials
+-- (`user:pass@`), no space, control character or `\`, every `%` followed
+-- by two hex digits, a host for a web one and an address for a mail one
+-- (the host's `open_url` asks the same: zeron_proto::links::web).
+local function sound(url: string): boolean
+	if string.find(url, "[%c%s\\]") then
+		return false
+	end
+	for at in string.gmatch(url, "()%%") do
+		if not string.find(url, "^%x%x", at + 1) then
+			return false
+		end
+	end
+	local rest = string.match(url, "^https?://(.*)$")
+	if rest then
+		local authority = string.match(rest, "^[^/?#]*") :: string
+		return authority ~= "" and not string.find(authority, "@", 1, true)
+	end
+	return #url > #"mailto:"
 end
 
-function M.take(url: string): boolean
+function M.web(url: string): boolean
+	if string.match(url, "^https?://") == nil and string.match(url, "^mailto:") == nil then
+		return false
+	end
+	return sound(url)
+end
+
+-- Whether `target` is not a link: it has a scheme Zeron doesn't open
+-- (`slack://x`, `tel:1`, `javascript:…`; plan §7b), or is a web or mail
+-- address that isn't sound. A path (`src/a.rs:12`, `Cargo.toml:12`,
+-- `C:\x`) and a document's own (`#a`) have no scheme, so they are not this.
+-- The schemes Zeron knows are its own (`zeron…`, `sandbox:`, `file:`), the
+-- web's, and an editor's `vscode|cursor|windsurf://file/…`.
+local EDITORS = { vscode = true, cursor = true, windsurf = true }
+local ZERON_ROUTES = { "^//open/chat/", "^//settings/", "^//notification/" }
+function M.inert(target: string): boolean
+	local written, rest = string.match(target, "^(%a[%w+.%-]*):(.*)$")
+	-- (One letter is a drive: a path.)
+	if not written or #written == 1 then
+		return false
+	end
+	local scheme = string.lower(written)
+	if scheme == "http" or scheme == "https" or scheme == "mailto" then
+		return not sound(target) or (scheme ~= "mailto" and not string.find(rest :: string, "^//"))
+	elseif EDITORS[scheme] then
+		local after = string.lower(rest :: string)
+		return string.find(after, "^//file[/?#]") == nil and after ~= "//file"
+	elseif scheme == "zeron" then
+		for _, route in ZERON_ROUTES do
+			if string.find(rest :: string, route) then
+				return false
+			end
+		end
+		return true
+	elseif scheme == "sandbox" or scheme == "file" or string.find(scheme, "^zeron%-") then
+		return false
+	end
+	-- Another scheme (`slack://x`, `tel:1`), unless it is a path with a place
+	-- in it: `Cargo.toml:12`, `Makefile:3` (a dot, or a capital, as no scheme
+	-- is written), or `Foo::bar`.
+	if string.find(rest :: string, "^:") then
+		return false
+	elseif string.find(rest :: string, "^%d") and (string.find(written, "%.") or string.find(written, "%u")) then
+		return false
+	end
+	return true
+end
+
+-- The keys a click held, as a span's `on_click` is told them (`cmd` the
+-- platform's command key, Control off a Mac: a middle click comes as one).
+-- nil when it held none that mean anything to a link.
+function M.mods(e: any): Mods?
+	if type(e) ~= "table" then
+		return nil
+	end
+	local cmd = if type(e.cmd) == "boolean" then e.cmd else e.meta == true
+	local alt = e.alt == true
+	if not cmd and not alt then
+		return nil
+	end
+	return { cmd = cmd, alt = alt }
+end
+
+-- before the shell reaches its browser fallback. `owner`: the chat whose
+-- panel it belongs to. `mods`: ⌘ (or a middle click) opens it in the
+-- system's browser whatever the setting (true: handled here, through the
+-- host's `open_url`, which asks it sound), ⌥ in the app's browser tab, where
+-- it has one.
+function M.take(url: string, owner: string?, mods: Mods?): boolean
+	if mods and M.system then
+		if mods.cmd then
+			M.outside(url)
+			return true
+		elseif mods.alt then
+			local panel = M.panel
+			if panel and (M.panel_ready == nil or M.panel_ready(owner)) and panel(url, owner) then
+				M.last:set(`app:{url}`)
+				return true
+			end
+		end
+	end
 	local opener = M.opener
-	if opener and app_first() and opener(url) then
+	if opener and app_first() and opener(url, owner) then
 		M.last:set(`app:{url}`)
 		return true
 	end
@@ -51,8 +171,15 @@ function M.outside(url: string)
 	pcall(ui.invoke, "open_url", url)
 end
 
-function M.open(url: string)
-	if not M.take(url) then
+-- Opens a route inside the app (`zeron://settings/…`, `zeron://notification/…`):
+-- the host's `open_url` takes it (Settings' page opens), as no browser's.
+function M.route(url: string)
+	M.last:set(`route:{url}`)
+	pcall(ui.invoke, "open_url", url)
+end
+
+function M.open(url: string, owner: string?, mods: Mods?)
+	if not M.take(url, owner, mods) then
 		pcall(ui.invoke, "open_url", url)
 	end
 end
@@ -75,9 +202,11 @@ local function copy_item(into: { Entry }, key: string, text: string)
 	end
 end
 
-function M.web_items(url: string): { Entry }
+-- Copy link. A mail link's: Open, Copy address. `owner`: the chat whose
+-- panel the link belongs to.
+function M.web_items(url: string, owner: string?): { Entry }
 	local out: { Entry } = { item("ds.links.open", "arrow-up-right", function()
-		M.open(url)
+		M.open(url, owner)
 	end) }
 	if string.match(url, "^mailto:") then
 		local address = string.match(url, "^mailto:([^?]*)") or url
@@ -93,9 +222,9 @@ function M.web_items(url: string): { Entry }
 		table.insert(out, item("ds.links.open_outside", "global", function()
 			M.outside(url)
 		end))
-	elseif panel and (M.panel_ready == nil or M.panel_ready()) then
+	elseif panel and (M.panel_ready == nil or M.panel_ready(owner)) then
 		table.insert(out, item("ds.links.open_in_panel", "split-columns", function()
-			if panel(url) then
+			if panel(url, owner) then
 				M.last:set(`app:{url}`)
 			else
 				M.outside(url)

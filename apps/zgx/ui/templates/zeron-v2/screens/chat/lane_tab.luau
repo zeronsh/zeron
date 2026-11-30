@@ -845,6 +845,8 @@ M.Tab = ui.component(function(props: { tab: any }): Node
 		open_path = links.open_path,
 		path_menu = links.path_menu,
 		path_tip = links.path_tip,
+		-- (A web link opens the browser tab of the panel this lane is in.)
+		link_owner = links.web_owner,
 		chat_of = Shared.chat_of,
 		open_sender = function(chat: string, title: string)
 			local home = home_session()

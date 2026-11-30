@@ -8,6 +8,10 @@
 --                                 one Ctx; nil for a function (its owner can
 --                                 change: ask `owner_of()`)
 --     owner_of(),                 the owner now
+--     web_owner(),                the chat whose panel a web link opens in (a
+--                                 transcript's `link_owner`; ds/markdown's
+--                                 `owner`): the owner, or the chat a lane
+--                                 is a tab of
 --     open(target, mods?),        a click: resolved and opened (open.luau)
 --     open_path(target, mods?),   the same for a tool row's path (ds/activity;
 --                                 the exact path, no lookup)
@@ -61,6 +65,7 @@ M.open = Open
 export type View = {
 	owner: string?,
 	owner_of: () -> string?,
+	web_owner: () -> string?,
 	open: (target: string, mods: Open.Mods?) -> (),
 	open_path: (target: string, mods: Open.Mods?) -> (),
 	link_menu: (target: string) -> Links.Menu?,
@@ -118,6 +123,9 @@ function M.for_view(ctx: Context.Ctx | () -> Context.Ctx?, opts: ViewOptions?): 
 		owner_of = function(): string?
 			local c = current()
 			return if c then c.owner else nil
+		end,
+		web_owner = function(): string?
+			return Open.web_owner(current())
 		end,
 		open = open,
 		open_path = open_path,

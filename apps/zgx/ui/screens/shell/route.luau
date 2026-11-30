@@ -525,6 +525,8 @@ function M.settings(page: string?)
 	go("settings", { page = to })
 end
 
+-- link, a reply's `zeron://settings/<page>`), read by the host (src/links.rs):
+-- `{ seq, chat?, settings? }` (`settings` a page's id, "" for none), `seq`
 local link = ui.shared("app.link", { seq = 0 } :: { seq: number, chat: string?, settings: string? })
 local followed = ui.state("shell_link_followed", 0)
 ui.effect(function()
@@ -536,7 +538,8 @@ ui.effect(function()
 	if l.chat then
 		M.open_session(l.chat)
 	elseif l.settings then
-		M.settings(l.settings)
+		-- (A link naming no page: Settings as it was left.)
+		M.settings(if l.settings ~= "" then l.settings else nil)
 	end
 end)
 

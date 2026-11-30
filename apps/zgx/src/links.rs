@@ -1,3 +1,5 @@
+//!   zeron://settings/<page>         a page of Settings (`providers`,
+//!                                   `general`…), as a reply may link it
 //!
 //! The scripts' calls (plan docs/plans/2026-11-29-transcript-file-links.md
 //! §16.1, §16.3):
@@ -21,16 +23,32 @@ use crate::files::HostMeta;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Target {
     Chat(String),
-    Settings(&'static str),
+    /// A page of Settings by its id; empty for Settings as it was left.
+    Settings(String),
+}
+
+/// The Settings page `zeron://settings/<page>[/…][?…][#…]` names: its first
+/// segment, if that is an id (`providers`, `general`; letters, digits, `-`,
+/// `_`), else empty. A page the app doesn't have shows Settings' first one.
+fn settings_page(rest: &str) -> String {
+    let page = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if !page.is_empty() && page.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')) {
+        page.to_ascii_lowercase()
+    } else {
+        String::new()
+    }
 }
 
 pub fn parse(url: &str) -> Option<(Target, Option<String>)> {
     if let Some(target) = zeron_notify::link_target(url) {
         return Some(if target == zeron_notify::AGENT_UPDATES_TARGET {
-            (Target::Settings("providers"), None)
+            (Target::Settings("providers".into()), None)
         } else {
             (Target::Chat(target.to_owned()), None)
         });
+    }
+    if let Some(rest) = url.strip_prefix("zeron://settings/") {
+        return Some((Target::Settings(settings_page(rest)), None));
     }
     let link = zeron_notify::links::parse_conversation_link(url).ok()?;
     Some((Target::Chat(link.chat_id), Some(link.workspace)))
@@ -188,7 +206,7 @@ fn tell(target: Target) {
     let mut fields = vec![("seq", Value::from(seq as f64))];
     match target {
         Target::Chat(id) => fields.push(("chat", Value::from(id.as_str()))),
-        Target::Settings(page) => fields.push(("settings", Value::from(page))),
+        Target::Settings(page) => fields.push(("settings", Value::from(page.as_str()))),
     }
     let value = Value::record(fields);
     LAST.with(|l| *l.borrow_mut() = value.clone());
@@ -674,12 +692,41 @@ mod tests {
         assert_eq!(last(), (None, Some("providers".into())));
     }
 
+    /// A reply's `zeron://settings/<page>` link (it reaches `open` by
+    /// `open_url`) opens that page of Settings.
+    #[test]
+    fn a_settings_link_opens_its_page() {
+        for (url, page) in [
+            ("zeron://settings/providers", "providers"),
+            ("zeron://settings/Providers/anthropic?x=1#y", "providers"),
+            ("zeron://settings/general/", "general"),
+            ("zeron://settings/dev-tools_2#top", "dev-tools_2"),
+            // No page, or one that isn't an id: Settings as it was left.
+            ("zeron://settings/", ""),
+            ("zeron://settings//x", ""),
+            ("zeron://settings/a%20b", ""),
+            ("zeron://settings/a.b", ""),
+        ] {
+            assert_eq!(parse(url), Some((Target::Settings(page.into()), None)), "{url}");
+        }
+        assert_eq!(parse("zeron://settings"), None, "not a route without its slash");
+        assert_eq!(parse("zeron://settings-x/a"), None);
+        // Never taken for a chat's link.
+        assert_eq!(chat_target("zeron://settings/providers"), None);
+        open("zeron://settings/providers");
+        assert_eq!(last(), (None, Some("providers".into())));
+        open("zeron://settings/");
+        assert_eq!(last(), (None, Some(String::new())));
+        open(&zeron_notify::link("chat-9"));
+        assert_eq!(last(), (Some("chat-9".into()), None));
+    }
+
     #[test]
     fn banners_and_chat_links_open_where_zeron_s_do() {
         assert_eq!(parse(&zeron_notify::link("chat-1")), Some((Target::Chat("chat-1".into()), None)));
         assert_eq!(
             parse(&zeron_notify::link(zeron_notify::AGENT_UPDATES_TARGET)),
-            Some((Target::Settings("providers"), None))
+            Some((Target::Settings("providers".into()), None))
         );
         let link = zeron_notify::links::conversation_link("c 1", "abc");
         assert_eq!(parse(&link), Some((Target::Chat("c 1".into()), Some("abc".into()))));

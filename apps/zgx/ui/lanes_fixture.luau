@@ -432,9 +432,22 @@ end
 panel_stub.open_host_file = function(owner: string, absolute: string, device: string?, at: any)
 	note(`open_host_file:{owner}:{absolute}:{device or ""}{at_word(at)}`)
 end
+-- The app's browser tab, as a web link in a lane reaches it (ds/links): whose
+-- panel it was asked for is noted.
+local DsLinks = require("@ds/links")
+DsLinks.in_app = function(): boolean
+	return true
+end
+DsLinks.panel = function(url: string, owner: string?): boolean
+	note(`panel_for:{owner or "-"}:{url}`)
+	return true
+end
+DsLinks.opener = function(url: string, owner: string?): boolean
+	return (DsLinks.panel :: any)(url, owner)
+end
 local link_slot = ui.state("test_link_slot", "tab1")
 ui.command { id = "lane_links", title = "A reply with links in a lane", run = function()
-	local reply = "See [dot](./a.rs) and [parent](zeron-chat:chat-1)."
+	local reply = "See [dot](./a.rs), [parent](zeron-chat:chat-1) and [docs](https://example.com/a.rs)."
 	-- (The paths a lane's tools say: the lane's folder, the parent's, and a
 	-- file outside both.)
 	local tools = {

@@ -37,6 +37,17 @@ test("a side chat in another folder is resolved where it works, opened read-only
 	expect(app:error()).to_be(nil)
 end)
 
+test("a web link in a side chat opens the browser tab of the panel it is a tab of, not the chat on show's by chance", function()
+	local app = open_side()
+	app:click('.side-chat-tab >> role:link "docs"')
+	app:frames(10)
+	-- (The side chat has no panel: the one it is a tab of, chat-1's.)
+	expect(calls(app)).to_contain("panel_for:chat-1:https://example.com/a.rs")
+	expect(calls(app)).never.to_contain("panel_for:side-a")
+	expect(app:state("route_session")).to_be("chat-1")
+	expect(app:error()).to_be(nil)
+end)
+
 test("a tool row of a side chat in another folder opens its file there, as a tool's path", function()
 	local app = open_side()
 	app:click('.side-chat-tab >> "lexer.rs"')

@@ -1834,8 +1834,9 @@ ui.command {
 	title = "Take web links",
 	run = function()
 		local Links = require("@ds/links")
-		Links.opener = function(url: string): boolean
+		Links.opener = function(url: string, owner: string?): boolean
 			note(`opener:{url}`)
+			note(`opener_for:{owner or "-"}:{url}`)
 			return true
 		end
 	end,
@@ -1846,15 +1847,16 @@ ui.command {
 	title = "Links as the shell sets them",
 	run = function()
 		local Links = require("@ds/links")
-		Links.panel = function(url: string): boolean
+		Links.panel = function(url: string, owner: string?): boolean
 			note(`panel:{url}`)
+			note(`panel_for:{owner or "-"}:{url}`)
 			return true
 		end
 		Links.in_app = function(): boolean
 			return open_links:peek() == "zeron"
 		end
-		Links.opener = function(url: string): boolean
-			return open_links:peek() == "zeron" and (Links.panel :: any)(url)
+		Links.opener = function(url: string, owner: string?): boolean
+			return open_links:peek() == "zeron" and (Links.panel :: any)(url, owner)
 		end
 	end,
 }
@@ -1891,6 +1893,9 @@ local RESOLVED: { [string]: any } = {
 	},
 	["zeron-chat:%73%31"] = { kind = "chat", chat = { id = "s1" } },
 	["zeron://settings/providers"] = { kind = "web", url = "zeron://settings/providers" },
+	-- An editor's link is the file pipeline (the host maps it as a path).
+	["vscode://file/work/atlas/src/parse.rs:12"] = { kind = "workspace_file", path = "src/parse.rs", line = 12, how = "literal" },
+	["cursor://file/Users/me/x/a.rs:3"] = { kind = "outside_file", path = "/Users/me/x/a.rs", line = 3 },
 	["src/parse.rs:12"] = { kind = "workspace_file", path = "src/parse.rs", line = 12, how = "literal" },
 	["Cargo.toml"] = { kind = "workspace_file", path = "Cargo.toml", how = "literal" },
 	-- A tool row's paths (ds/activity: a whole one as `file://`).
@@ -1900,6 +1905,10 @@ local RESOLVED: { [string]: any } = {
 -- What the host makes of the rest, by the rules the page had before it did
 -- (screens/chat/file_links): a path in the folder or outside it, else no link.
 local function by_the_old_rules(text: string, root: string?): any
+	-- (A web address: the host answers it as itself, validated.)
+	if string.match(text, "^https?://") then
+		return { kind = "web", url = text }
+	end
 	local r = (require :: any)("@app/screens/chat/file_links").resolve(text, root)
 	if not r then
 		return { kind = "not_link" }
@@ -2205,6 +2214,58 @@ ui.command {
 		view.open(link_target:peek(), { [link_mod:peek()] = true })
 	end,
 }
+-- A link opened by the view of a chat other than the one on show (a lane's,
+-- a split pane's): `test_link_owner` is its owner, `test_link_target` the
+-- link, `test_link_mod` the key held ("" for none).
+local link_owner = ui.state("test_link_owner", "lane9")
+ui.command {
+	id = "open_link_in_lane",
+	title = "Open a link as another chat's view",
+	run = function()
+		local Links = (require :: any)("@app/screens/chat/links")
+		local view = Links.for_view(function(): any
+			return Links.context.build({ id = link_owner:peek(), cwd = "/work/lane" })
+		end)
+		local mod = link_mod:peek()
+		view.open(link_target:peek(), if mod ~= "" then { [mod] = true } else nil)
+	end,
+}
+-- What ds/links reads of a click's keys (the span's `on_click` event) and of a
+-- target: `mods_probe` is each of them as a word.
+local mods_probe = ui.state("mods_probe", "")
+ui.command {
+	id = "probe_links",
+	title = "Ask ds/links what a click's keys and a target are",
+	run = function()
+		local Links = require("@ds/links")
+		local function word(m: any): string
+			return if m then `{if m.cmd then "cmd" else ""}{if m.alt then "alt" else ""}` else "-"
+		end
+		local says = {
+			word(Links.mods({ shift = false, ctrl = false, alt = false, meta = false, cmd = false })),
+			word(Links.mods({ meta = true, cmd = true })),
+			word(Links.mods({ meta = true })),
+			word(Links.mods({ ctrl = true, cmd = true })),
+			word(Links.mods({ alt = true })),
+			word(Links.mods({ cmd = true, alt = true })),
+			word(Links.mods({ shift = true })),
+			word(Links.mods(nil)),
+		}
+		local inert = {}
+		for _, target in {
+			"https://example.com/a?b=c%20d", "http://localhost:3000", "mailto:a@b.co", "https://user:pw@evil.example/",
+			"https://exa mple.com", "https://a.com/%zz", "https://a.com/x\\y", "https:///x", "https://", "mailto:",
+			"slack://x", "tel:123", "javascript:alert(1)", "data:text/plain,hi", "ftp://x/y", "vscode://other/x",
+			"zeron://other/x", "src/a.rs:12", "Cargo.toml:12", "C:\\x\\y", "./a.rs", "#sec", "a.rs",
+			"vscode://file/Users/me/a.rs:12", "cursor://file/x", "windsurf://FILE/x", "zeron://settings/providers",
+			"zeron://open/chat/s1", "zeron-chat:s1", "zeron-file:src/a.rs", "sandbox:/x/a.rs", "file:///x/a.rs",
+			"zeron-invoke:x", "Foo::bar",
+		} do
+			table.insert(inert, `{target}={if Links.inert(target) then "inert" else "link"}`)
+		end
+		mods_probe:set(table.concat(says, ",") .. ";" .. table.concat(inert, " "))
+	end,
+}
 -- The user going to another tab of the owner's panel while a link waits.
 ui.command {
 	id = "panel_moves",
@@ -2232,6 +2293,30 @@ ui.command {
 			text = reply,
 			model = "Opus",
 			at = "Sep 8, 1:53 PM",
+			copy = reply,
+			blocks = { { id = "t", kind = "text", text = reply } },
+		}
+	end,
+}
+-- A turn linking the web as agents write it, and the links that aren't:
+-- an address, a scheme Zeron doesn't open, one with credentials, an editor's
+-- link to a file, Settings'.
+ui.command {
+	id = "web_turn",
+	title = "A turn with web links, and what isn't one",
+	run = function()
+		local s = table.clone(store.session:peek() or {})
+		s.cwd = "/work/atlas"
+		store.session:set(s)
+		local reply = "See [docs](https://example.com/a.rs), [slack](slack://x), [phone](tel:123), "
+			.. "[creds](https://user:pw@evil.example/), [code](vscode://file/work/atlas/src/parse.rs:12), "
+			.. "[cur](cursor://file/Users/me/x/a.rs:3), [prefs](zeron://settings/providers)."
+		store.messages:push {
+			id = "wa1",
+			role = "assistant",
+			text = reply,
+			model = "Opus",
+			at = "Sep 8, 1:54 PM",
 			copy = reply,
 			blocks = { { id = "t", kind = "text", text = reply } },
 		}
