@@ -100,6 +100,23 @@ tunnels (once per dead link, not once per stream). A service that is gone on the
 browser leaving is not counted. This proxy port is the phone's own and is not
 `PreviewSnapshot.proxy_port`, which is the desktop daemon's proxy.
 
+The iOS preview screen (`apps/ios/Zeron/Preview`) is that webview. It has a
+non-persistent data store and one `ProxyConfiguration`
+(`httpCONNECTProxy` to `127.0.0.1:<PreviewTarget.proxy_port>`, `matchDomains` =
+the preview hostnames, `allowFailover = false`); Info.plist exempts `localhost`
+(subdomains included) from ATS so the plain-HTTP preview URL loads. Navigations
+the page starts to anything but a preview host at the proxy's port never load
+in the webview: another loopback address goes back through `preview_target`, a
+web page opens in the in-app browser, anything else is dropped. The screen asks
+`preview_target` again when the app returns to the foreground, when the network
+path changes, every two seconds while open (a moved port reloads the page on
+the new one; a failed ask is retried silently), and when a load fails to
+connect. `DeviceOffline` and `DirectUnavailable` are retried for about ten
+seconds before they are shown. Causes shown: device offline (`DeviceOffline`),
+port gone (`NoService`), network blocks P2P (`DirectUnavailable`, or a failed
+load while `previewNetworkFailures` grew), dev server did not answer (a failed
+load with the counter unchanged).
+
 The loopback proxy validates the Host against its catalog, then opens an opaque
 service ID through a transport-independent multiplexer. Locally, framed streams
 travel over a socket pair. Remotely, the identical frames travel over one ordered,
