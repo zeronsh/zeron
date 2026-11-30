@@ -6,21 +6,24 @@
 --
 --   workspace_file   Open · Reveal in Finder (the chat on this Mac) ·
 --                    Copy path · Copy relative path
---                    (on another device: Open · Copy path)
+--                    (on another device: Open · Download · Copy path)
 --   workspace_dir    Reveal in files (a panel that can) · Reveal in Finder
 --                    (this Mac) · Copy path
 --   outside_file     Open (the read-only tab, a panel that has one) · Open
 --                    in default app · Reveal in Finder (this Mac) · Copy path
---   remote_outside   Open (likewise) · Copy path
+--   remote_outside   Open (likewise) · Download · Copy path
 --   ambiguous        each candidate · Copy as written
 --   missing          Copy as written
 --   chat             Open · Copy link (its Zeron link; `Menu.chat`)
 --   web              Open · Copy link (a `zeron://settings/…` route)
 --   not_link         Copy as written
 --
--- Not yet (their tasks bring them): Download for a file on another device
--- (T6), "Find in files" for a missing one (T3b), "Open in ▸ editor" (zgx has
--- no list of the editors installed).
+-- Download (a file on another device, never a folder: the kind says which)
+-- saves it here through `screens/files/download`, not through `act`: a click
+-- on the link has no such meaning.
+--
+-- Not yet (their tasks bring them): "Find in files" for a missing one (T3b),
+-- "Open in ▸ editor" (zgx has no list of the editors installed).
 --
 --   Menu.entries(r, ctx, raw, act, host) -> { Entry }
 --     r        the Resolution
@@ -34,6 +37,7 @@ local ds = require("@ds")
 local Links = require("@ds/links")
 local sessions = require("@account/sessions")
 local api = require("@app/screens/chat/links/api")
+local Download = require("@app/screens/files/download")
 
 local M = {}
 
@@ -58,6 +62,14 @@ local function copy(into: { Entry }, label: string, text: string)
 			Links.copy(text)
 		end))
 	end
+end
+
+-- Download: the file saved here, read from its device (`path` is the
+-- folder's, or whole when it's outside it).
+local function download(into: { Entry }, ctx: any, path: string, whole_path: boolean)
+	table.insert(into, item(ui.t("chat.links.menu.download"), "download", function()
+		Download.run({ chat = ctx.owner, device = ctx.device, root = ctx.root }, path, whole_path)
+	end))
 end
 
 local function with_line(path: string, r: api.Resolution): string
@@ -94,6 +106,8 @@ function M.entries(r: api.Resolution, ctx: any, raw: string, act: (r: api.Resolu
 		table.insert(out, item(ui.t("ds.links.open"), "document", do_(nil)))
 		if here then
 			table.insert(out, item(ui.t("ds.links.reveal"), "folder", do_({ alt = true })))
+		else
+			download(out, ctx, path, false)
 		end
 		copy(out, "ds.links.copy_path", whole(ctx, path))
 		if here then
@@ -116,6 +130,9 @@ function M.entries(r: api.Resolution, ctx: any, raw: string, act: (r: api.Resolu
 		if here and kind == "outside_file" then
 			table.insert(out, item(ui.t("chat.links.menu.open_default"), "arrow-up-right", do_({ cmd = true })))
 			table.insert(out, item(ui.t("ds.links.reveal"), "folder", do_({ alt = true })))
+		elseif not here then
+			-- (On the device it's on, by its whole path.)
+			download(out, ctx, path, true)
 		end
 		copy(out, "ds.links.copy_path", path)
 	elseif kind == "ambiguous" then

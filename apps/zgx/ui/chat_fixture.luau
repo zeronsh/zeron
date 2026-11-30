@@ -1924,7 +1924,13 @@ links_api.resolve = function(ctx: any, candidates: { any }): any
 		note(`resolve:{c.text}`)
 		-- (How it was asked: a tool row's path is "tool", a reply's link "href".)
 		note(`source:{c.source}:{c.text}`)
-		answers[c.id] = RESOLVED[c.text] or by_the_old_rules(c.text, ctx.root)
+		local found = RESOLVED[c.text] or by_the_old_rules(c.text, ctx.root)
+		-- (Outside the folder of a chat on another device: that device's.)
+		if ctx.device ~= nil and found.kind == "outside_file" then
+			found = table.clone(found)
+			found.kind = "remote_outside"
+		end
+		answers[c.id] = found
 	end
 	if links_offline:peek() then
 		return {
@@ -2010,6 +2016,73 @@ ui.command {
 		for _, answer in now do
 			answer()
 		end
+	end,
+}
+-- What `files.read` (a file of the chat's folder) and `files.read_host` (one
+-- by its whole path) bring, for Download (screens/files/download): the host
+-- noted as `read:<device>:<path>` / `read_host:<device>:<path>`. Each file as
+-- the engine reads it: text with CRLF as LF and a BOM off (and which they
+-- were), a binary file with no text, a text too big with none, a folder.
+-- `read_offline` is a device that can't be reached.
+local READ: { [string]: any } = {
+	["src/parse.rs"] = { text = "fn parse() {}\n", encoding = "utf8", line_ending = "lf" },
+	["docs/crlf.txt"] = { text = "one\ntwo\n", encoding = "utf8", line_ending = "crlf" },
+	["docs/bom.txt"] = { text = "héllo\n", encoding = "utf8Bom", line_ending = "lf" },
+	["assets/logo.png"] = { encoding = "binary", size = 4096 },
+	["docs/big.txt"] = { truncated = true, readonly = "tooLarge", encoding = "unsupported", size = 9000000 },
+	["/var/log/build.log"] = { text = "build ok\n", encoding = "utf8", line_ending = "lf" },
+	["/var/log/blob.bin"] = { encoding = "binary", size = 64 },
+}
+local read_offline = ui.state("read_offline", false)
+local function read_answer(called: string, device: string?, path: string, whole: boolean): any
+	note(`{called}:{device or "here"}:{path}`)
+	if read_offline:peek() then
+		return { after = function(_: any, _ok: any, err: (any) -> ()) err({ message = "offline" }) end }
+	end
+	local f = READ[path]
+	if not f or (whole and string.sub(path, 1, 1) ~= "/") then
+		return { after = function(_: any, _ok: any, err: (any) -> ()) err({ message = if whole then "not_found" else "file not found" }) end }
+	end
+	local file = table.clone(f)
+	file.path = path
+	file.here = device == nil
+	file.absolute = if whole then path else nil
+	return settled(file)
+end
+files_stub.read = function(target: any, path: string): any
+	return read_answer("read", target.device, path, false)
+end
+files_stub.read_host = function(target: any, path: string): any
+	return read_answer("read_host", target.device, path, true)
+end
+ui.command {
+	id = "read_offline",
+	title = "The device can't be reached for a read",
+	run = function()
+		read_offline:set(true)
+	end,
+}
+-- A turn linking what Download is for, in a chat whose folder is /work/atlas:
+-- a text file, one with CRLF, one with a BOM, a picture, a file too big, a
+-- folder, and (outside the folder) a text file and a binary one.
+ui.command {
+	id = "download_turn",
+	title = "A turn linking files to download",
+	run = function()
+		local s = table.clone(store.session:peek() or {})
+		s.cwd = "/work/atlas"
+		store.session:set(s)
+		local reply = "Take [text](src/parse.rs), [crlf](docs/crlf.txt), [bom](docs/bom.txt), [picture](assets/logo.png), "
+			.. "[big](docs/big.txt) and [the folder](src/); outside it [log](/var/log/build.log) and [blob](/var/log/blob.bin)."
+		store.messages:push {
+			id = "dl1",
+			role = "assistant",
+			text = reply,
+			model = "Opus",
+			at = "Sep 8, 1:54 PM",
+			copy = reply,
+			blocks = { { id = "t", kind = "text", text = reply } },
+		}
 	end,
 }
 -- A chat's link opened by the host: `other` is another workspace, `ghost` a

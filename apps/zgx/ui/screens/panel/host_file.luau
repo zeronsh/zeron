@@ -10,7 +10,10 @@
 -- Over the viewer, a bar says what this is: "Outside the chat's folder" (and
 -- "On another device" when it is), and, when the file is on this Mac, Open
 -- in Default App and Reveal in Finder (the host opens a whole path only
--- from a click: screens/files/api's `absolute`).
+-- from a click: screens/files/api's `absolute`); when it's on another
+-- device and was read as text, Download (screens/files/download: where to
+-- save it, then its text as the file held it). A picture or a binary file of
+-- another device has no bytes to give: no button.
 --
 --   HostFile.Tab { tab = tab.id, path = tab.path, device = tab.device?,
 --                  project = …, session = …, escape_hint = string? }
@@ -29,6 +32,7 @@ local ds = require("@ds")
 local FileViewer = require("@ds/file_viewer")
 local api = require("@app/screens/files/api")
 local paths = require("@app/screens/files/paths")
+local Download = require("@app/screens/files/download")
 
 type Doc = FileViewer.Doc
 
@@ -167,6 +171,8 @@ M.Tab = ui.component(function(props: { tab: string, path: string, device: string
 	-- What went wrong with Open or Reveal: the words' key, and the host's own.
 	local trouble = ui.use_state(nil :: { what: string, why: string }?)
 	local reveal_line = ui.use_state(nil :: any)
+	-- The file as read, what Download saves: set while it shows as text.
+	local read = ui.use_state(nil :: api.File?)
 
 	-- Reads of the file never overlap: the latest one's answer is the one shown
 	-- (a tab let go answers to nobody).
@@ -180,6 +186,7 @@ M.Tab = ui.component(function(props: { tab: string, path: string, device: string
 		ui.batch(function()
 			trouble:set(nil)
 			can_open:set(false)
+			read:set(nil)
 			doc:set({ path = path, state = "loading", absolute = path })
 		end)
 		api.read_host(target, path):after(function(f: api.File)
@@ -191,6 +198,7 @@ M.Tab = ui.component(function(props: { tab: string, path: string, device: string
 				here:set(f.here == true)
 				absolute:set(d.absolute or path)
 				can_open:set(open and f.here == true and M.whole(d.absolute or path))
+				read:set(if d.state == "ready" then f else nil)
 				doc:set(d)
 			end)
 		end, function(err: any)
@@ -251,6 +259,21 @@ M.Tab = ui.component(function(props: { tab: string, path: string, device: string
 			size = "sm",
 			on_click = function()
 				show(api.reveal, "files.workspace.not_revealed")
+			end,
+		}),
+		ui.show(function(): boolean
+			local f = read:get()
+			return not here:get() and f ~= nil and Download.downloadable(f)
+		end, ds.Button {
+			ui.t("panel.host_file.download"),
+			id = "host-file-download",
+			tone = "secondary",
+			size = "sm",
+			on_click = function()
+				local f = read:peek()
+				if f then
+					Download.save(f, absolute:peek())
+				end
 			end,
 		}),
 		ui.show(openable, ds.Button {
