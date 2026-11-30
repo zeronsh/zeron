@@ -3666,7 +3666,8 @@
       "saved": "已保存 {name}",
       "failed": "无法下载 {name}",
       "not_text": "它不是文本文件：目前只能从其他设备下载文本文件。",
-      "too_large": "文件太大，无法从其他设备下载（上限为 8 MB）。"
+      "too_large": "文件太大，无法从其他设备下载（上限为 8 MB）。",
+      "unsupported_encoding": "其文本的编码 Zeron 无法读取（仅支持 UTF-8），因此无法从其他设备下载。"
     }
   },
   "engine": {

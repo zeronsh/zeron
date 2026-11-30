@@ -164,9 +164,9 @@ test("Download writes the file as it was: CRLF line endings and a BOM put back",
 	expect(app:error()).to_be(nil)
 end)
 
-test("Download of a picture, a binary file or one too big says so and writes nothing", function()
+test("Download of a picture, a binary file, one too big or in an encoding Zeron can't read says so and writes nothing", function()
 	local app = setup("box")
-	for _, case in { { "picture", "logo.png", "isn't a text file" }, { "blob", "blob.bin", "isn't a text file" }, { "big", "big.txt", "too big" } } do
+	for _, case in { { "picture", "logo.png", "isn't a text file" }, { "blob", "blob.bin", "isn't a text file" }, { "big", "big.txt", "too big" }, { "latin", "latin.txt", "encoding Zeron can" } } do
 		expect(download(app, case[1], case[2])).to_be(nil)
 		expect(app:wait(`"Couldn't download {case[2]}"`, { timeout_ms = 3000 })).to_be(true)
 		expect(app:wait(`~"{case[3]}"`, { timeout_ms = 3000 })).to_be(true)
@@ -252,4 +252,25 @@ test("the tab of a picture, a binary file, one too big or one that's gone has no
 		app:frames(20)
 		expect(bar_has(app, "Download")).to_be(false)
 	end
+end)
+
+test("the tab of a text between 1 and 8 MiB (too big to show) has Download, and it saves all of it", function()
+	local app = open_tab("/tmp/outside/mid.log", "mac-2")
+	expect(app:wait('"mid.log is too big to show here"', { timeout_ms = 15000 })).to_be(true)
+	expect(app:wait('#host-file-bar >> role:button "Download"', { timeout_ms = 3000 })).to_be(true)
+	app:save_to("mid.log")
+	app:click('#host-file-bar >> role:button "Download"')
+	local text: string? = nil
+	for _ = 1, 40 do
+		local ok, read = pcall(function(): string
+			return app:read_file("mid.log")
+		end)
+		if ok then
+			text = read
+			break
+		end
+		app:wait("#no-such-node", { timeout_ms = 50 })
+	end
+	expect(text).to_be("mid line 1\nmid line 2\nmid line 3\nmid line 4\nmid line 5\n")
+	expect(app:error()).to_be(nil)
 end)
