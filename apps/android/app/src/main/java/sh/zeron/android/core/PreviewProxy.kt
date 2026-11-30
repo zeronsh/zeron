@@ -37,11 +37,17 @@ object PreviewProxyOverride {
         holders++
     }
 
-    /** A preview screen closed; the last one clears the override. */
-    fun release(context: Context) {
+    /**
+     * A preview screen closed; the last one clears the override. True when it
+     * was the last (nothing of the process's WebView state is in use then).
+     */
+    fun release(context: Context): Boolean {
         holders = maxOf(0, holders - 1)
-        if (holders > 0 || !WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) return
-        ProxyController.getInstance().clearProxyOverride(ContextCompat.getMainExecutor(context)) {}
+        if (holders > 0) return false
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
+            ProxyController.getInstance().clearProxyOverride(ContextCompat.getMainExecutor(context)) {}
+        }
+        return true
     }
 
     /**
@@ -77,5 +83,8 @@ object PreviewProxyOverride {
         return builder.build()
     }
 
-    private val LOOPBACK = listOf("localhost", "*.localhost", "127.0.0.1/8", "[::1]", "0.0.0.0")
+    private val LOOPBACK = listOf(
+        "localhost", "*.localhost", "localhost.", "*.localhost.", // a trailing dot names the same host
+        "127.0.0.1/8", "[::1]", "[::]", "0.0.0.0",
+    )
 }

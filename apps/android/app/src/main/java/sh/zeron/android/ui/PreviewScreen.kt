@@ -16,7 +16,6 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.activity.compose.BackHandler
 import androidx.browser.customtabs.CustomTabsIntent
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
@@ -176,8 +175,15 @@ class PreviewController(
         connect(currentOrOriginal(), quiet = status == PreviewStatus.Live)
     }
 
-    fun unsupported() {
-        status = PreviewStatus.Failed(PreviewFailure.WEBVIEW_UNSUPPORTED)
+    fun unsupported() = fail(PreviewFailure.WEBVIEW_UNSUPPORTED)
+
+    // Calls rather than assignments: they stand as the branch of a `when` in any position.
+    private fun fail(failure: PreviewFailure) {
+        status = PreviewStatus.Failed(failure)
+    }
+
+    private fun live() {
+        status = PreviewStatus.Live
     }
 
     /** The WebView refused the proxy rules. */
@@ -207,7 +213,7 @@ class PreviewController(
                     portSwitches = 0
                     show(r.target, url, r.target.url, reload = true)
                 }
-                is PreviewResolution.Failed -> status = PreviewStatus.Failed(r.error.failure())
+                is PreviewResolution.Failed -> fail(r.error.failure())
             }
         }
     }
@@ -242,7 +248,7 @@ class PreviewController(
         errored = true
         // A connection that couldn't be made: find out why. Anything else
         // (a redirect loop, a bad URL) is the page's own.
-        if (isConnectionError(code)) diagnose(hard = true) else if (status !is PreviewStatus.Failed) status = PreviewStatus.Failed(PreviewFailure.NOT_ANSWERING)
+        if (isConnectionError(code)) diagnose(hard = true) else if (status !is PreviewStatus.Failed) fail(PreviewFailure.NOT_ANSWERING)
     }
 
     /**
@@ -280,7 +286,7 @@ class PreviewController(
         job = scope.launch {
             when (val r = resolve(url, PREVIEW_GRACE_MS)) {
                 is PreviewResolution.Target -> show(r.target, url, null, reload = true)
-                is PreviewResolution.Failed -> status = PreviewStatus.Failed(r.error.failure())
+                is PreviewResolution.Failed -> fail(r.error.failure())
             }
         }
     }
@@ -316,16 +322,16 @@ class PreviewController(
         job = scope.launch {
             try {
                 when (val r = resolve(asked, PREVIEW_DIAGNOSE_GRACE_MS)) {
-                    is PreviewResolution.Failed -> status = PreviewStatus.Failed(r.error.failure())
+                    is PreviewResolution.Failed -> fail(r.error.failure())
                     is PreviewResolution.Target -> {
                         val next = r.target
                         val moved = next.proxyPort != shown.proxyPort || next.hostname != shown.hostname
                         val network = core.previewNetworkFailures() > before
                         when {
                             moved && portSwitches++ < MAX_PORT_SWITCHES -> show(next, asked, null, reload = true)
-                            network -> status = PreviewStatus.Failed(PreviewFailure.DIRECT_BLOCKED)
-                            hard -> status = PreviewStatus.Failed(PreviewFailure.NOT_ANSWERING)
-                            else -> status = PreviewStatus.Live
+                            network -> fail(PreviewFailure.DIRECT_BLOCKED)
+                            hard -> fail(PreviewFailure.NOT_ANSWERING)
+                            else -> live()
                         }
                     }
                 }
@@ -360,9 +366,13 @@ class PreviewController(
 
 /**
  * A `localhost:<port>` link of a chat, seen on this phone: the page the chat's
- * computer serves, in a WebView of its own whose traffic goes through the
- * phone's preview proxy — only the proxy, so only the service's own host is
- * reachable, directly between this phone and that computer. Back, forward,
+ * computer serves, in a WebView of its own. Its loopback names (the service's
+ * preview host, `localhost`, …) go through the phone's preview proxy, which
+ * carries only catalog preview hosts, over a direct connection between this
+ * phone and that computer; a loopback name it doesn't know is refused, never
+ * connected on this phone. Hosts that aren't loopback (a CDN a page loads from)
+ * load directly, as they would anywhere (or fail, where the WebView can't
+ * limit the proxy: see [PreviewProxyOverride]). Back, forward,
  * reload; failures say which of the computer, the port, or the network is the
  * cause. Links to other sites open in a Custom Tab, never in this view.
  */
@@ -386,10 +396,13 @@ fun PreviewScreen(
     DisposableEffect(Unit) {
         PreviewProxyOverride.acquire()
         onDispose {
-            PreviewProxyOverride.release(context)
-            // A preview keeps nothing: the app has no other WebView to share it with.
-            CookieManager.getInstance().removeAllCookies(null)
-            WebStorage.getInstance().deleteAllData()
+            // The last preview to close keeps nothing: cookies and storage are the
+            // process's, shared by every preview open at once, and the app has no
+            // other WebView to share them with.
+            if (PreviewProxyOverride.release(context)) {
+                CookieManager.getInstance().removeAllCookies(null)
+                WebStorage.getInstance().deleteAllData()
+            }
         }
     }
     LaunchedEffect(ctrl) {
@@ -443,6 +456,7 @@ fun PreviewScreen(
                         update = { it.visibility = if (live) android.view.View.VISIBLE else android.view.View.INVISIBLE },
                         onRelease = {
                             if (web === it) web = null
+                            it.clearCache(true)
                             it.destroy()
                         },
                         modifier = Modifier.fillMaxSize(),
@@ -452,7 +466,8 @@ fun PreviewScreen(
             if (live && ctrl.progress in 1..99) {
                 LinearProgressIndicator(progress = { ctrl.progress / 100f }, modifier = Modifier.fillMaxWidth().height(2.dp))
             }
-            AnimatedVisibility(!live, enter = fadeIn(), exit = fadeOut()) {
+            // Fully qualified: the Box and the Column both are layout scopes.
+            androidx.compose.animation.AnimatedVisibility(!live, enter = fadeIn(), exit = fadeOut()) {
                 PreviewNotice(ctrl.status, device, ctrl.label, onRetry = ctrl::retry)
             }
         }
@@ -511,7 +526,10 @@ private class PreviewWebClient(
         val url = request.url.toString()
         return when (val kind = classifyLink(url)) {
             is LinkKind.Localhost -> if (ctrl.isCurrentOrigin(kind.url)) false else true.also { ctrl.navigate(kind.url) }
-            is LinkKind.Web -> true.also { if (kind.url.startsWith("http://") || kind.url.startsWith("https://")) openExternal(request.url) }
+            // Only a tap leaves for the browser: a script's redirect doesn't open one.
+            is LinkKind.Web -> true.also {
+                if (request.hasGesture() && (kind.url.startsWith("http://") || kind.url.startsWith("https://"))) openExternal(request.url)
+            }
             else -> true
         }
     }
