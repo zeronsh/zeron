@@ -8,7 +8,7 @@
 //!       a chat's link opened, in this workspace only:
 //!       "opened" | "other_workspace" | "unknown" | "not_ready".
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 
 use zeron_proto::links::{
@@ -382,15 +382,6 @@ fn join(root: &str, rest: &str) -> String {
     if rest.is_empty() { root.to_string() } else { format!("{root}/{rest}") }
 }
 
-/// `path` from `root`, if it is inside it ("" for the root itself).
-fn within(root: &str, path: &str) -> Option<String> {
-    let root = root.trim_end_matches('/');
-    if path == root {
-        return Some(String::new());
-    }
-    path.strip_prefix(root).and_then(|rest| rest.strip_prefix('/')).map(str::to_string)
-}
-
 /// L3: `written` without the head that repeats the root's tail
 /// (`apps/zgx/src/x.rs` in `/w/apps/zgx` is `src/x.rs`); the longest such
 /// overlap, and only when something is left.
@@ -439,6 +430,9 @@ fn plan(ctx: &Ctx, agent_dirs: &[String], candidate: &Candidate) -> Plan {
             done.chat = Some((id.clone(), workspace.clone()));
             Plan::Done(done)
         }
+        // An app route is `open_url`'s to run: only if it passes what
+        // `open_url` asks (`parse` has not validated these).
+        LinkKind::ZeronRoute if !web::validate(&link.raw) => Plan::Done(Resolution::not_link()),
         LinkKind::Web | LinkKind::ZeronRoute => {
             let mut done = Resolution::of(Kind::Web);
             done.loopback_port = web::loopback_port(&link.raw);
@@ -493,7 +487,7 @@ fn plan_path(ctx: &Ctx, agent_dirs: &[String], link: LinkRef, source: Source) ->
         // L4: the directories the agent `cd`'d into.
         for dir in agent_dirs {
             let whole = join(dir, &link.written);
-            match within(root, &whole) {
+            match proto::inside(&whole, root) {
                 Some(rest) => add(Some(How::AgentDir), Spot::Root(rest)),
                 None => add(Some(How::AgentDir), Spot::Outside(whole)),
             }
@@ -558,7 +552,7 @@ where
     }
     let agent_dirs: Vec<String> = match ctx.root.as_deref().filter(|r| !r.is_empty()) {
         Some(root) if !ctx.agent_cmds.is_empty() => {
-            cd::agent_dirs(&ctx.agent_cmds, root).into_iter().filter(|d| d.trim_end_matches('/') != root.trim_end_matches('/')).take(MAX_AGENT_DIRS).collect()
+            cd::agent_dirs(&ctx.agent_cmds, root).into_iter().filter(|d| proto::inside(d, root).as_deref() != Some("")).take(MAX_AGENT_DIRS).collect()
         }
         _ => Vec::new(),
     };
@@ -566,11 +560,11 @@ where
 
     // One ask for all of it, a path wanted twice asked once.
     let mut asked: Vec<String> = Vec::new();
-    let mut seen: HashMap<&str, ()> = HashMap::new();
+    let mut seen: HashSet<&str> = HashSet::new();
     for (_, plan) in &plans {
         if let Plan::Lookup(lookup) = plan {
             for attempt in &lookup.tries {
-                if seen.insert(attempt.whole.as_str(), ()).is_none() {
+                if seen.insert(attempt.whole.as_str()) {
                     asked.push(attempt.whole.clone());
                 }
             }
@@ -980,7 +974,16 @@ mod tests {
         let mut route = Resolution::of(Kind::Web);
         route.url = Some("zeron://settings/providers".into());
         assert_eq!(web_of("zeron://settings/providers"), route);
-        for bad in ["https://user:pw@example.com/", "https://exa mple.com", "slack://open", "tel:123", "https://a.com/%zz"] {
+        for bad in [
+            "https://user:pw@example.com/",
+            "https://exa mple.com",
+            "slack://open",
+            "tel:123",
+            "https://a.com/%zz",
+            "zeron://settings/a%zz",
+            "zeron://settings/a b",
+            "zeron://notification/a\\b",
+        ] {
             assert_eq!(web_of(bad), Resolution::not_link(), "{bad}");
         }
         assert!(disk.asked().is_empty());
@@ -1013,6 +1016,26 @@ mod tests {
                 "/w/apps/zgx/apps/zgx/src/a.rs".to_string()
             ]]
         );
+    }
+
+    /// macOS `/var` is `/private/var`: the agent's directory spelled that way
+    /// is still inside the root.
+    #[test]
+    fn an_agent_directory_inside_the_root_under_its_private_name() {
+        let disk = Disk::new(&[("/var/x/proj/sub/a.rs", "file")]);
+        let mut c = ctx("/var/x/proj");
+        c.agent_cmds = vec!["cd /private/var/x/proj/sub".into()];
+        assert_eq!(one(&disk, &c, "a.rs", Source::Href), file("sub/a.rs", How::AgentDir));
+        // The root itself under that name adds no second path to ask.
+        c.agent_cmds = vec!["cd /private/var/x/proj".into()];
+        let asked = Disk::new(&[]);
+        one(&asked, &c, "a.rs", Source::Href);
+        assert_eq!(asked.asked(), vec![vec!["/var/x/proj/a.rs".to_string()]]);
+        // The other way round: the root as `/private/…`.
+        let disk = Disk::new(&[("/private/var/x/proj/sub/a.rs", "file")]);
+        let mut c = ctx("/private/var/x/proj");
+        c.agent_cmds = vec!["cd /var/x/proj/sub".into()];
+        assert_eq!(one(&disk, &c, "a.rs", Source::Href), file("sub/a.rs", How::AgentDir));
     }
 
     /// Only the four newest directories are tried; the newest that has it wins.
