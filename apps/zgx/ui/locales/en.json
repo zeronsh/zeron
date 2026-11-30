@@ -3669,7 +3669,8 @@
       "saved": "Saved {name}",
       "failed": "Couldn't download {name}",
       "not_text": "It isn't a text file: only a file's text can be downloaded from another device for now.",
-      "too_large": "It's too big to download from another device (the limit is 8 MB)."
+      "too_large": "It's too big to download from another device (the limit is 8 MB).",
+      "unsupported_encoding": "Its text isn't in an encoding Zeron can read (UTF-8), so it can't be downloaded from another device."
     }
   },
   "engine": {

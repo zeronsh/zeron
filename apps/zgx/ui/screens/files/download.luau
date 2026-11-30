@@ -77,6 +77,8 @@ local function nothing_to_save(file: api.File): string
 	local why = file.readonly
 	if file.text == nil and (why == "notRegularFile" or why == "symlink") then
 		return ui.t("panel.host_file.not_file"):get()
+	elseif why == "unsupportedEncoding" then
+		return ui.t("files.download.unsupported_encoding"):get()
 	elseif file.truncated == true or why == "tooLarge" then
 		-- (Over what the host reads: no text, its encoding unknown.)
 		return ui.t("files.download.too_large"):get()

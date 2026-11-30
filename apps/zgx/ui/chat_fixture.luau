@@ -2029,6 +2029,7 @@ local READ: { [string]: any } = {
 	["docs/crlf.txt"] = { text = "one\ntwo\n", encoding = "utf8", line_ending = "crlf" },
 	["docs/bom.txt"] = { text = "héllo\n", encoding = "utf8Bom", line_ending = "lf" },
 	["assets/logo.png"] = { encoding = "binary", size = 4096 },
+	["docs/latin.txt"] = { encoding = "unsupported", readonly = "unsupportedEncoding", size = 12 },
 	["docs/big.txt"] = { truncated = true, readonly = "tooLarge", encoding = "unsupported", size = 9000000 },
 	["/var/log/build.log"] = { text = "build ok\n", encoding = "utf8", line_ending = "lf" },
 	["/var/log/blob.bin"] = { encoding = "binary", size = 64 },
@@ -2073,7 +2074,7 @@ ui.command {
 		s.cwd = "/work/atlas"
 		store.session:set(s)
 		local reply = "Take [text](src/parse.rs), [crlf](docs/crlf.txt), [bom](docs/bom.txt), [picture](assets/logo.png), "
-			.. "[big](docs/big.txt) and [the folder](src/); outside it [log](/var/log/build.log) and [blob](/var/log/blob.bin)."
+			.. "[big](docs/big.txt), [latin](docs/latin.txt) and [the folder](src/); outside it [log](/var/log/build.log) and [blob](/var/log/blob.bin)."
 		store.messages:push {
 			id = "dl1",
 			role = "assistant",

@@ -323,6 +323,11 @@ stub.read_host = function(target: api.Target, path: string): any
 	end
 	if path == "/tmp/outside/dir" then
 		return file({ readonly = "notRegularFile" })
+	elseif path == "/tmp/outside/mid.log" then
+		-- (Between the editable 1 MiB and the 8 MiB read: whole, but read-only
+		-- and "too big to show".)
+		local mid = lines("mid", 5)
+		return file({ text = mid, hash = hash(mid), size = 2 * 1024 * 1024, encoding = "utf8", line_ending = "lf", readonly = "tooLarge" })
 	elseif path == "/tmp/outside/blob.bin" then
 		return file({ encoding = "binary", size = 4096 })
 	elseif path == "/tmp/outside/shot.png" then
