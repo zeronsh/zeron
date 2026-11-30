@@ -119,11 +119,13 @@ test("a web link keeps its href: the app takes the click, else zgx opens it", fu
 	app:frames(5)
 	expect(app:state("calls")).to_contain("panel:https://example.com/a.rs")
 	expect(#app:opened()).to_be(0)
+	-- With links in the default browser, the host's `open_url` opens it (which
+	-- asks it sound), not the href: nothing opened by zgx itself.
 	app:set_state("test_open_links", "external")
 	app:frames(5)
 	app:click('role:link "the docs"')
 	app:frames(5)
-	expect(app:opened()[1]).to_be("https://example.com/a.rs")
+	expect(#app:opened()).to_be(0)
 	expect(app:state("links_last")).to_be("system:https://example.com/a.rs")
 end)
 
@@ -138,7 +140,7 @@ test("external links bypass an internal opener, including pull requests", functi
 
 	app:click(target)
 	app:frames(5)
-	expect(app:opened()[1]).to_be(url)
+	expect(#app:opened()).to_be(0)
 	expect(app:state("calls")).to_be(before)
 	expect(app:state("links_last")).to_be(`system:{url}`)
 
@@ -158,7 +160,8 @@ test("external links bypass an internal opener, including pull requests", functi
 	app:click(target)
 	app:frames(5)
 	expect(app:state("calls")).to_contain(`opener:{url}`)
-	expect(#app:opened()).to_be(1)
+	expect(app:state("links_last")).to_be(`app:{url}`)
+	expect(#app:opened()).to_be(0)
 	expect(app:error()).to_be(nil)
 end)
 

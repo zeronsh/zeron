@@ -198,10 +198,18 @@ test("a link in a lane or a split pane opens the tab of the chat it belongs to, 
 	held(app, "", URL, "lane9")
 	expect(calls(app)).to_contain(`panel_for:lane9:{URL}`)
 	expect(calls(app)).never.to_contain("panel_for:s2")
-	-- (Its menu's "Open in browser panel" too: in the default browser.)
+	expect(app:error()).to_be(nil)
+end)
+
+test("⌥ in a lane opens its owner's tab even when links open in the default browser", function()
+	local app = chat()
 	app:set_state("test_open_links", "external")
 	held(app, "alt", URL, "lane9")
+	expect(calls(app)).to_contain(`panel_for:lane9:{URL}`)
 	expect(calls(app)).never.to_contain("panel_for:s2")
+	-- (A mail address has no tab: ⌥ is no different there.)
+	held(app, "alt", "mailto:a@b.co", "lane9")
+	expect(calls(app)).never.to_contain("panel_for:lane9:mailto")
 	expect(app:error()).to_be(nil)
 end)
 
@@ -224,12 +232,13 @@ test("⌥ opens the browser tab even when links open in the default browser", fu
 	held(app, "alt", URL)
 	expect(calls(app)).to_contain(`panel_for:s2:{URL}`)
 	expect(app:state("links_last")).to_be(`app:{URL}`)
-	-- Not held, the setting wins: zgx opens the href.
+	-- Not held, the setting wins: the system's browser, by the host's
+	-- `open_url` (which asks the address sound), never zgx's own href.
 	app:set_state("links_last", "")
 	app:click('#transcript >> role:link "docs"')
 	app:frames(5)
 	expect(app:state("links_last")).to_be(`system:{URL}`)
-	expect(app:opened()[1]).to_be(URL)
+	expect(#app:opened()).to_be(0)
 	expect(app:error()).to_be(nil)
 end)
 
@@ -291,6 +300,33 @@ test("ds/links reads a click's keys and says what isn't a link", function()
 		"https:///x=inert",
 		"https://=inert",
 		"mailto:=inert",
+		"https://a.com/x\u{A0}y=inert",
+		"https://a.com/\u{202E}x=inert",
+		"https://a.com/x\u{2028}y=inert",
+		"https://a.com/\u{200F}x=inert",
+		"https://a.com/x\u{2066}y=inert",
+		"https://a.com\u{3000}/x=inert",
+		"https://a.com:99999/=inert",
+		"https://a.com:0/=inert",
+		"https://a.com:abc/=inert",
+		"https://a.com:/x=inert",
+		"https://:80/=inert",
+		"https://a%41.com/=inert",
+		"HTTPS://u:p@x=inert",
+		"HTTPS://example.com/a=link",
+		"https://a.com:65535/x=link",
+		"https://[::1]:8080/x=link",
+		"https://[::1/x=inert",
+		"https://[zz::1]/=inert",
+		"https://[1:2:3:4:5:6:7:8]/=link",
+		"https://[1:2:3:4:5:6:7]/=inert",
+		"https://[::ffff:1.2.3.4]/=link",
+		"https://[::1]x/=inert",
+		"main:12=inert",
+		"lib:3=inert",
+		"README:3=link",
+		"Makefile:3=link",
+		"a.b:12=link",
 		"slack://x=inert",
 		"tel:123=inert",
 		"javascript:alert(1)=inert",

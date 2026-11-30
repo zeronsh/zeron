@@ -55,29 +55,128 @@ end
 
 M.last = ui.state("links_last", "")
 
--- Whether a web or mail address is one to open: no credentials
--- (`user:pass@`), no space, control character or `\`, every `%` followed
--- by two hex digits, a host for a web one and an address for a mail one
--- (the host's `open_url` asks the same: zeron_proto::links::web).
-local function sound(url: string): boolean
-	if string.find(url, "[%c%s\\]") then
+-- What a web address never holds: control characters, a space (Unicode's
+-- too: no-break, line and paragraph separators), `\`, a direction mark
+-- (bidi controls, which spoof where a link goes). The host refuses the same
+-- (zeron_proto::links::web `validate`), as UTF-8 bytes here.
+local UNSOUND = {
+	"[%c%s\\]",
+	"\xC2[\x80-\x9F\xA0]",
+	"\xE1\x9A\x80",
+	"\xE2\x80[\x80-\x8A\x8E\x8F\xA8-\xAF]",
+	"\xE2\x81[\x9F\xA6-\xA9]",
+	"\xE3\x80\x80",
+}
+
+-- `n` groups of an IPv6 address's part (`last`: it may end in an IPv4 tail,
+-- two groups), nil if a group is not one.
+local function groups(part: string, last: boolean): number?
+	if part == "" then
+		return 0
+	end
+	local n = 0
+	local items = string.split(part, ":")
+	for i, g in items do
+		if string.find(g, "^%x%x?%x?%x?$") then
+			n += 1
+		elseif last and i == #items and string.find(g, "^%d+%.%d+%.%d+%.%d+$") then
+			for octet in string.gmatch(g, "%d+") do
+				if #octet > 3 or (tonumber(octet) :: number) > 255 then
+					return nil
+				end
+			end
+			n += 2
+		else
+			return nil
+		end
+	end
+	return n
+end
+
+local function ipv6(host: string): boolean
+	if not string.find(host, "^[%x:.]+$") then
 		return false
+	end
+	local left, right = string.match(host, "^(.-)::(.*)$")
+	if left and right then
+		if string.find(right, "::", 1, true) then
+			return false
+		end
+		local a, b = groups(left, false), groups(right, true)
+		return a ~= nil and b ~= nil and a + b <= 7
+	end
+	return groups(host, true) == 8
+end
+
+-- Whether a web address's authority (`host[:port]`, `[v6][:port]`) is one:
+-- no credentials, a host that isn't empty and holds no `%`, a real IPv6 in
+-- brackets, a port of 1 to 65535.
+local function authority_ok(authority: string): boolean
+	if authority == "" or string.find(authority, "@", 1, true) then
+		return false
+	end
+	local host, port = authority, nil :: string?
+	if string.sub(authority, 1, 1) == "[" then
+		local inner, rest = string.match(authority, "^%[([^%]]*)%](.*)$")
+		if not inner or not ipv6(inner) then
+			return false
+		end
+		host = inner
+		if rest ~= "" then
+			port = string.match(rest :: string, "^:(.*)$")
+			if not port then
+				return false
+			end
+		end
+	else
+		local h, p = string.match(authority, "^(.*):([^:]*)$")
+		if h then
+			host, port = h, p
+		end
+	end
+	if host == "" or string.find(host, "%", 1, true) then
+		return false
+	end
+	if port then
+		if not string.find(port, "^%d+$") or #port > 5 then
+			return false
+		end
+		local n = tonumber(port) :: number
+		if n < 1 or n > 65535 then
+			return false
+		end
+	end
+	return true
+end
+
+-- Whether a web or mail address is one to open: nothing in it unsound
+-- (above), every `%` followed by two hex digits, a good authority for a web
+-- one and an address for a mail one. The scheme in any case.
+local function sound(url: string): boolean
+	for _, bad in UNSOUND do
+		if string.find(url, bad) then
+			return false
+		end
 	end
 	for at in string.gmatch(url, "()%%") do
 		if not string.find(url, "^%x%x", at + 1) then
 			return false
 		end
 	end
-	local rest = string.match(url, "^https?://(.*)$")
+	local rest = string.match(url, "^[Hh][Tt][Tt][Pp][Ss]?://(.*)$")
 	if rest then
-		local authority = string.match(rest, "^[^/?#]*") :: string
-		return authority ~= "" and not string.find(authority, "@", 1, true)
+		return authority_ok(string.match(rest, "^[^/?#]*") :: string)
 	end
 	return #url > #"mailto:"
 end
 
+-- Whether `url` is an `http:` or `https:` one, as written in any case.
+local function is_http(url: string): boolean
+	return string.find(url, "^[Hh][Tt][Tt][Pp][Ss]?://") ~= nil
+end
+
 function M.web(url: string): boolean
-	if string.match(url, "^https?://") == nil and string.match(url, "^mailto:") == nil then
+	if not is_http(url) and string.find(url, "^[Mm][Aa][Ii][Ll][Tt][Oo]:") == nil then
 		return false
 	end
 	return sound(url)
@@ -99,7 +198,7 @@ function M.inert(target: string): boolean
 	end
 	local scheme = string.lower(written)
 	if scheme == "http" or scheme == "https" or scheme == "mailto" then
-		return not sound(target) or (scheme ~= "mailto" and not string.find(rest :: string, "^//"))
+		return not sound(target) or (scheme ~= "mailto" and not is_http(target))
 	elseif EDITORS[scheme] then
 		local after = string.lower(rest :: string)
 		return string.find(after, "^//file[/?#]") == nil and after ~= "//file"
@@ -139,6 +238,9 @@ function M.mods(e: any): Mods?
 	return { cmd = cmd, alt = alt }
 end
 
+-- its href stays shut), else the system's browser through `open_url`
+-- (true too; a VM that may not open outside, a plugin's: false, and zgx opens
+-- the href). Check the preference before the opener: a plugin can claim a link
 -- before the shell reaches its browser fallback. `owner`: the chat whose
 -- panel it belongs to. `mods`: ⌘ (or a middle click) opens it in the
 -- system's browser whatever the setting (true: handled here, through the
@@ -149,7 +251,7 @@ function M.take(url: string, owner: string?, mods: Mods?): boolean
 		if mods.cmd then
 			M.outside(url)
 			return true
-		elseif mods.alt then
+		elseif mods.alt and is_http(url) then
 			local panel = M.panel
 			if panel and (M.panel_ready == nil or M.panel_ready(owner)) and panel(url, owner) then
 				M.last:set(`app:{url}`)
@@ -160,6 +262,13 @@ function M.take(url: string, owner: string?, mods: Mods?): boolean
 	local opener = M.opener
 	if opener and app_first() and opener(url, owner) then
 		M.last:set(`app:{url}`)
+		return true
+	end
+	-- No opener of the app's took it: the system's browser, through the host's
+	-- `open_url` (which asks it sound), not zgx's own `href`, which doesn't.
+	-- (A plugin's VM may not open outside: zgx's `href` it is.)
+	if M.system then
+		M.outside(url)
 		return true
 	end
 	M.last:set(`system:{url}`)

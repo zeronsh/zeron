@@ -2255,6 +2255,12 @@ ui.command {
 		for _, target in {
 			"https://example.com/a?b=c%20d", "http://localhost:3000", "mailto:a@b.co", "https://user:pw@evil.example/",
 			"https://exa mple.com", "https://a.com/%zz", "https://a.com/x\\y", "https:///x", "https://", "mailto:",
+			"https://a.com/x\u{A0}y", "https://a.com/\u{202E}x", "https://a.com/x\u{2028}y", "https://a.com/\u{200F}x",
+			"https://a.com/x\u{2066}y", "https://a.com\u{3000}/x", "https://a.com:99999/", "https://a.com:0/",
+			"https://a.com:abc/", "https://a.com:/x", "https://:80/", "https://a%41.com/", "HTTPS://u:p@x",
+			"HTTPS://example.com/a", "https://a.com:65535/x", "https://[::1]:8080/x", "https://[::1/x",
+			"https://[zz::1]/", "https://[1:2:3:4:5:6:7:8]/", "https://[1:2:3:4:5:6:7]/", "https://[::ffff:1.2.3.4]/",
+			"https://[::1]x/", "main:12", "lib:3", "README:3", "Makefile:3", "a.b:12",
 			"slack://x", "tel:123", "javascript:alert(1)", "data:text/plain,hi", "ftp://x/y", "vscode://other/x",
 			"zeron://other/x", "src/a.rs:12", "Cargo.toml:12", "C:\\x\\y", "./a.rs", "#sec", "a.rs",
 			"vscode://file/Users/me/a.rs:12", "cursor://file/x", "windsurf://FILE/x", "zeron://settings/providers",

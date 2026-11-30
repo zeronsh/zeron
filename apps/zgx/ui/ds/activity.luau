@@ -59,7 +59,7 @@ export type Props = {
 	-- (the owner knows where the file is: its folder-relative path, that it
 	-- is outside the chat's folder), as a string or a promise of one
 	-- (`:after`); nothing, or without it, the line says its whole path.
-	open_path: ((target: string) -> ())?,
+	open_path: ((target: string, mods: Links.Mods?) -> ())?,
 	path_menu: ((target: string) -> Links.Menu?)?,
 	path_tip: ((target: string) -> any?)?,
 	pictures: ReplyPicture.Pictures?,
@@ -257,7 +257,7 @@ end
 
 local function target_line(
 	now: () -> Tool,
-	open_path: ((target: string) -> ())?,
+	open_path: ((target: string, mods: Links.Mods?) -> ())?,
 	path_menu: ((target: string) -> Links.Menu?)?,
 	path_tip: ((target: string) -> any?)?
 ): Node
@@ -311,10 +311,11 @@ local function target_line(
 				end
 				else nil,
 			on_click = if opens_file
-				then function()
+				then function(e: ClickEvent)
 					local path = now().path
 					if path and open_path then
-						open_path(path_link(path))
+						-- (⌘ opens it in its default app, ⌥ shows it in Finder.)
+						open_path(path_link(path), Links.mods(e))
 					end
 				end
 				else nil,
@@ -648,7 +649,7 @@ local function row(
 	resized: ((size: { w: number, h: number }) -> ())?,
 	settled: boolean?,
 	pictures: ReplyPicture.Pictures?,
-	open_path: ((target: string) -> ())?,
+	open_path: ((target: string, mods: Links.Mods?) -> ())?,
 	path_menu: ((target: string) -> Links.Menu?)?,
 	path_tip: ((target: string) -> any?)?
 ): Node
