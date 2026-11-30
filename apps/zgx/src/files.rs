@@ -1328,8 +1328,9 @@ pub(crate) struct NameHit {
 /// What searching the root for some names found (links.rs L5, §5.3).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Searched {
-    /// The root's index hadn't finished its first scan when asked: what it
-    /// found is not all there is (§13), so "found nothing" is no answer.
+    /// The root's index hadn't finished its first scan when asked: nothing
+    /// was searched (a search would wait out the engine's two seconds for
+    /// it), and "found nothing" is no answer (§13).
     pub(crate) building: bool,
     /// Per name asked, in order: what the engine found (at most its 200). A
     /// name whose search failed has none, like an engine with no search.
@@ -1352,63 +1353,48 @@ pub(crate) async fn search_names(target: &Value, names: &[String]) -> Searched {
 }
 
 /// `search_names` with the engine's call handed in (a test's fake). The
-/// index is asked about first (`WarmWorkspaceSearch`, which doesn't wait):
-/// the name search can't say it answered from a half-built index, and one
-/// started after a "ready" is complete. An engine that doesn't know the
-/// call is taken as ready.
+/// index is asked about (`WarmWorkspaceSearch`, which doesn't wait) in
+/// the same breath as the searches, for a search can't say it answered from
+/// a half-built index: if it says `building`, the answer is that, at once,
+/// and the searches (which would wait for the scan) are let go; if it says
+/// ready, or an engine doesn't know the call, the searches' answers are
+/// the answer.
 async fn search_entries(
     call: &dyn Fn(&str, Json) -> EngineCall,
     workspace: Option<&Map<String, Json>>,
     names: &[String],
 ) -> Searched {
+    use std::task::Poll;
     let Some(workspace) = workspace else {
         return Searched { building: false, hits: vec![Vec::new(); names.len()] };
     };
-    let building = match call("WarmWorkspaceSearch", Json::Object(workspace.clone())).await {
-        Ok(reply) => reply["state"].as_str() == Some("building"),
-        Err(_) => false,
-    };
-    let searches = names
+    let mut warm = call("WarmWorkspaceSearch", Json::Object(workspace.clone()));
+    let mut searches: Vec<EngineCall> = names
         .iter()
         .map(|name| {
             let mut params = workspace.clone();
             params.insert("query".into(), Json::String(name.clone()));
             params.insert("includeIgnored".into(), Json::Bool(false));
             params.insert("limit".into(), json!(200));
-            let reply = call("SearchWorkspaceFiles", Json::Object(params));
-            Box::pin(async move {
-                let Ok(found) = reply.await else { return Vec::new() };
-                found
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|m| {
-                        let kind = match m["kind"].as_str() {
-                            Some("file") => "file",
-                            Some("directory") => "dir",
-                            _ => return None,
-                        };
-                        Some(NameHit { path: m["path"].as_str()?.to_string(), kind })
-                    })
-                    .collect::<Vec<_>>()
-            }) as std::pin::Pin<Box<dyn std::future::Future<Output = Vec<NameHit>>>>
+            call("SearchWorkspaceFiles", Json::Object(params))
         })
         .collect();
-    Searched { building, hits: join_all(searches).await }
-}
-
-/// Each of `futures` run to its end, together (a search of a building index
-/// waits for its scan: eight of them one after another would wait eight
-/// times), their outputs in order.
-async fn join_all<T>(mut futures: Vec<std::pin::Pin<Box<dyn std::future::Future<Output = T>>>>) -> Vec<T> {
-    use std::task::Poll;
-    let mut done: Vec<Option<T>> = futures.iter().map(|_| None).collect();
+    let mut building: Option<bool> = None;
+    let mut found: Vec<Option<Result<Json, String>>> = names.iter().map(|_| None).collect();
     std::future::poll_fn(|cx| {
-        let mut all = true;
-        for (future, slot) in futures.iter_mut().zip(done.iter_mut()) {
+        if building.is_none()
+            && let Poll::Ready(reply) = warm.as_mut().poll(cx)
+        {
+            building = Some(reply.is_ok_and(|r| r["state"].as_str() == Some("building")));
+        }
+        if building == Some(true) {
+            return Poll::Ready(());
+        }
+        let mut all = building.is_some();
+        for (search, slot) in searches.iter_mut().zip(found.iter_mut()) {
             if slot.is_none() {
-                match future.as_mut().poll(cx) {
-                    Poll::Ready(out) => *slot = Some(out),
+                match search.as_mut().poll(cx) {
+                    Poll::Ready(reply) => *slot = Some(reply),
                     Poll::Pending => all = false,
                 }
             }
@@ -1416,7 +1402,29 @@ async fn join_all<T>(mut futures: Vec<std::pin::Pin<Box<dyn std::future::Future<
         if all { Poll::Ready(()) } else { Poll::Pending }
     })
     .await;
-    done.into_iter().flatten().collect()
+    if building == Some(true) {
+        return Searched { building: true, hits: vec![Vec::new(); names.len()] };
+    }
+    let hits = found
+        .into_iter()
+        .map(|reply| {
+            let Some(Ok(found)) = reply else { return Vec::new() };
+            found
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|m| {
+                    let kind = match m["kind"].as_str() {
+                        Some("file") => "file",
+                        Some("directory") => "dir",
+                        _ => return None,
+                    };
+                    Some(NameHit { path: m["path"].as_str()?.to_string(), kind })
+                })
+                .collect()
+        })
+        .collect();
+    Searched { building: false, hits }
 }
 
 #[cfg(target_os = "macos")]
@@ -1732,13 +1740,14 @@ mod tests {
         assert!(block_on(super::metadata_entries(&call, None, None, Some("/w"), &[])).unwrap().is_empty());
     }
 
-    /// A name search for links (L5): the index asked about first, then each
-    /// name searched with the engine's cap, ignored files left out, routed
-    /// to the device; files and folders kept, a symlink dropped.
+    /// A name search for links (L5): the index asked about with each name
+    /// searched with the engine's cap, ignored files left out, routed to the
+    /// device; files and folders kept, a symlink dropped, a failed search
+    /// nothing.
     #[test]
-    fn a_name_search_asks_the_index_then_each_name() {
+    fn a_name_search_asks_the_index_and_each_name() {
         let fake = Fake::of(|method, params| match method {
-            "WarmWorkspaceSearch" => Ok(json!({ "state": "building" })),
+            "WarmWorkspaceSearch" => Ok(json!({ "state": "ready" })),
             "SearchWorkspaceFiles" => match params["query"].as_str().unwrap() {
                 "a.rs" => Ok(json!([
                     { "path": "src/a.rs", "name": "a.rs", "kind": "file", "score": 9 },
@@ -1753,7 +1762,7 @@ mod tests {
         let call = fake.caller();
         let names = vec!["a.rs".to_string(), "bad.rs".to_string(), "c.rs".to_string()];
         let out = block_on(super::search_entries(&call, Some(&workspace()), &names));
-        assert!(out.building);
+        assert!(!out.building);
         assert_eq!(
             out.hits,
             vec![
@@ -1766,8 +1775,9 @@ mod tests {
             ]
         );
         let calls = fake.calls.borrow();
-        assert_eq!(calls[0].0, "WarmWorkspaceSearch", "the index first: a search can't say it was half-built");
         assert_eq!(calls.len(), 4);
+        assert_eq!(calls[0].0, "WarmWorkspaceSearch");
+        assert_eq!(calls[0].1["chatId"], json!("c1"));
         for (method, params) in &calls[1..] {
             assert_eq!(method, "SearchWorkspaceFiles");
             assert_eq!(params["includeIgnored"], json!(false));
@@ -1776,6 +1786,33 @@ mod tests {
             assert_eq!(params["targetDeviceId"], json!("d2"));
         }
         assert_eq!(calls.iter().skip(1).map(|(_, p)| p["query"].as_str().unwrap()).collect::<Vec<_>>(), ["a.rs", "bad.rs", "c.rs"]);
+    }
+
+    /// An index still building is the whole answer, given at once: the
+    /// searches (which would wait for the scan, two seconds each) are not
+    /// waited for, and what they might have said isn't used.
+    #[test]
+    fn a_building_index_answers_without_waiting_for_the_searches() {
+        let call = |method: &str, _params: Json| -> super::EngineCall {
+            if method == "WarmWorkspaceSearch" {
+                Box::pin(std::future::ready(Ok(json!({ "state": "building" }))))
+            } else {
+                Box::pin(std::future::pending())
+            }
+        };
+        let names = vec!["a.rs".to_string(), "b.rs".to_string()];
+        let out = block_on(super::search_entries(&call, Some(&workspace()), &names));
+        assert_eq!(out, super::Searched { building: true, hits: vec![vec![], vec![]] });
+        // Answered meanwhile or not, building wins.
+        let quick = |method: &str, _params: Json| -> super::EngineCall {
+            if method == "WarmWorkspaceSearch" {
+                Box::pin(std::future::ready(Ok(json!({ "state": "building" }))))
+            } else {
+                Box::pin(std::future::ready(Ok(json!([{ "path": "a.rs", "kind": "file" }]))))
+            }
+        };
+        let out = block_on(super::search_entries(&quick, Some(&workspace()), &names));
+        assert_eq!(out, super::Searched { building: true, hits: vec![vec![], vec![]] });
     }
 
     /// An engine that doesn't know the index's call is taken as ready; no
@@ -1791,37 +1828,10 @@ mod tests {
         assert!(!out.building);
         assert_eq!(out.hits, vec![vec![super::NameHit { path: "a.rs".into(), kind: "file" }]]);
 
-        let ready = Fake::of(|method, _| match method {
-            "WarmWorkspaceSearch" => Ok(json!({ "state": "ready" })),
-            _ => Ok(json!([])),
-        });
-        let call = ready.caller();
-        assert!(!block_on(super::search_entries(&call, Some(&workspace()), &["a.rs".to_string()])).building);
-
         let none = Fake::of(|_, _| panic!("no workspace to search in"));
         let call = none.caller();
         let out = block_on(super::search_entries(&call, None, &["a.rs".to_string(), "b.rs".to_string()]));
         assert_eq!((out.building, out.hits), (false, vec![vec![], vec![]]));
-    }
-
-    /// Searches that wait on a scan are waited for together.
-    #[test]
-    fn joined_futures_come_back_in_order() {
-        use std::{future::Future, pin::Pin};
-        let futures: Vec<Pin<Box<dyn Future<Output = u32>>>> = (0..3u32)
-            .map(|n| {
-                let mut polls = 3 - n;
-                Box::pin(std::future::poll_fn(move |cx| {
-                    if polls == 0 {
-                        return std::task::Poll::Ready(n);
-                    }
-                    polls -= 1;
-                    cx.waker().wake_by_ref();
-                    std::task::Poll::Pending
-                })) as Pin<Box<dyn Future<Output = u32>>>
-            })
-            .collect();
-        assert_eq!(block_on(super::join_all(futures)), vec![0, 1, 2]);
     }
 
     /// `files.metadata`'s list as Luau reads it: `false` in an array for
