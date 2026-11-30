@@ -499,6 +499,13 @@ impl CoreClient {
             .map_err(Into::into)
     }
 
+    /// Direct-path preview failures counted on this phone (P2P pairing/open
+    /// failures, tunnels cut mid-stream) — input to the relay/TURN decision
+    /// (plan §11). On-device only; nothing is sent anywhere.
+    pub fn preview_network_failures(&self) -> u64 {
+        self.client.preview_network_failures()
+    }
+
     pub fn on_foreground(&self) {
         self.client.on_foreground();
     }
