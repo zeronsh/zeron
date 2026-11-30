@@ -217,26 +217,42 @@ local function path_link(path: string): string
 end
 
 -- The tooltip `path_tip` gave for the line the pointer is on (by its tool's
--- id): one at a time, asked as the pointer comes and cleared as the next
--- comes, so a line never shows another's.
+-- id): one at a time, asked once the pointer has rested (as a link's tip is,
+-- 250 ms) and cleared as the next comes, so a line never shows another's.
+-- `tip_turn` counts the pointer's comings and goings: an answer that arrives
+-- for an earlier one (a promise that took long) is let go.
 local PATH_TIP = ui.state("activity_path_tip", { id = "", text = nil :: string? })
+local TIP_DELAY = 250
+local tip_turn = 0
 
 local function ask_tip(id: string, target: string, path_tip: (target: string) -> any?)
+	tip_turn += 1
+	local mine = tip_turn
+	PATH_TIP:set({ id = "", text = nil })
 	local function said(text: any)
-		if type(text) == "string" and text ~= "" then
+		if mine == tip_turn and type(text) == "string" and text ~= "" then
 			PATH_TIP:set({ id = id, text = text })
 		end
 	end
-	PATH_TIP:set({ id = "", text = nil })
-	local ok, got = pcall(path_tip, target)
-	if not ok then
-		return
-	end
-	if type(got) == "table" and type((got :: any).after) == "function" then
-		(got :: any):after(said, function() end)
-	else
-		said(got)
-	end
+	ui.after(TIP_DELAY, function()
+		if mine ~= tip_turn then
+			return
+		end
+		local ok, got = pcall(path_tip, target)
+		if not ok then
+			return
+		end
+		if type(got) == "table" and type((got :: any).after) == "function" then
+			(got :: any):after(said, function() end)
+		else
+			said(got)
+		end
+	end)
+end
+
+-- The pointer left a line: what was asked for it is let go.
+local function drop_tip()
+	tip_turn += 1
 end
 
 local function target_line(
@@ -289,6 +305,8 @@ local function target_line(
 					local t = now()
 					if inside and t.path then
 						ask_tip(t.id, path_link(t.path), path_tip)
+					elseif not inside then
+						drop_tip()
 					end
 				end
 				else nil,

@@ -980,15 +980,17 @@ M.Tab = ui.component(function(props: { tab: any }): Node
 	-- What the lane's replies link and its tool rows read or edited, opened
 	-- as its owner's (screens/chat/links/lane: the lane's own chat, or the one
 	-- it is a tab of): a file in the owner's panel, never just the page's.
-	local links = LaneLinks.view {
+	local lane: LaneLinks.Lane = {
 		kind = tab.kind,
 		chat = chat,
 		parent = data.parent,
+		parent_session = data.parent_session,
 		split = split,
 		session = function(): any
 			return view.session:peek()
 		end,
 	}
+	local links = LaneLinks.view(lane)
 	local draft = ui.state(`chat_lane_draft_{chat}`, "")
 	local quotes = ui.state(`chat_lane_quotes_{chat}`, {} :: { [string]: string })
 	local function quote(q: any)
@@ -1063,7 +1065,8 @@ M.Tab = ui.component(function(props: { tab: any }): Node
 		on_open_subagent = function(sub: any)
 			local home = home_session()
 			if home then
-				lanes.open_subagent(home, sub)
+				-- (Its links are this lane's chat's, a side chat's among them.)
+				lanes.open_subagent(home, sub, (LaneLinks.owner(lane)))
 			end
 		end,
 		open_link = links.open,

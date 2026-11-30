@@ -70,6 +70,17 @@ test("a tool's file row opens the file it read or edited", function()
 	expect(app:error()).to_be(nil)
 end)
 
+-- Frames until `ok()`, at most `n`: time moves with them.
+local function until_(app: any, n: number, ok: () -> boolean): boolean
+	for _ = 1, n do
+		if ok() then
+			return true
+		end
+		app:frames(1)
+	end
+	return ok()
+end
+
 test("a tool's row asks the host for its exact path, as a tool's", function()
 	local app = mount("chat_fixture.luau")
 	open(app)
@@ -102,6 +113,38 @@ test("a tool's row tooltip may come as a promise", function()
 	open(app)
 	app:hover('#transcript >> "lexer.rs"')
 	expect(app:wait('"Later: file:///work/atlas/src/lexer.rs"', { timeout_ms = 5000 })).to_be(true)
+	expect(app:error()).to_be(nil)
+end)
+
+test("a tooltip's late answer for a row the pointer left is let go, the new row's kept", function()
+	local app = mount("chat_fixture.luau")
+	app:command("tip_held")
+	open(app)
+	app:hover('#transcript >> "lexer.rs"')
+	expect(until_(app, 120, function(): boolean
+		return string.find(app:state("calls") :: string, "tip:s2:file:///work/atlas/src/lexer.rs", 1, true) ~= nil
+	end)).to_be(true)
+	app:hover('#transcript >> "notes.md"')
+	expect(until_(app, 120, function(): boolean
+		return string.find(app:state("calls") :: string, "tip:s2:docs/notes.md", 1, true) ~= nil
+	end)).to_be(true)
+	-- (The first row's answer arrives last, late.)
+	app:command("tip_release")
+	expect(app:wait('"Held: docs/notes.md"', { timeout_ms = 5000 })).to_be(true)
+	expect(app:has('"Held: file:///work/atlas/src/lexer.rs"')).to_be(false)
+	expect(app:error()).to_be(nil)
+end)
+
+test("a tooltip is asked for once the pointer has rested, not as it passes", function()
+	local app = mount("chat_fixture.luau")
+	app:command("tip_for_tools")
+	open(app)
+	app:hover('#transcript >> "lexer.rs"')
+	app:hover('#transcript >> "notes.md"')
+	-- (Moved on at once: only where it rested is asked.)
+	app:frames(40)
+	expect(app:wait('"Here: docs/notes.md"', { timeout_ms = 5000 })).to_be(true)
+	expect(app:state("calls")).never.to_contain("tip:s2:file:///work/atlas/src/lexer.rs")
 	expect(app:error()).to_be(nil)
 end)
 
@@ -271,17 +314,6 @@ test("a link waiting is dropped when the reader moves the panel on", function()
 	expect(calls(app)).never.to_contain("open_file:")
 	expect(app:error()).to_be(nil)
 end)
-
--- Frames until `ok()`, at most `n`: time moves with them.
-local function until_(app: any, n: number, ok: () -> boolean): boolean
-	for _ = 1, n do
-		if ok() then
-			return true
-		end
-		app:frames(1)
-	end
-	return ok()
-end
 
 test("a link waiting past 300 ms shows busy, and past 2 s gives up", function()
 	local app = mount("chat_fixture.luau")

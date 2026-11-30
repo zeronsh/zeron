@@ -1969,6 +1969,37 @@ ui.command {
 		end
 	end,
 }
+-- (Or a promise held until `tip_release`, answers coming newest first: the
+-- oldest, a row the pointer left, last.)
+local tips_held: { () -> () } = {}
+ui.command {
+	id = "tip_held",
+	title = "Tool rows' tooltips wait for the host",
+	run = function()
+		local open = (require :: any)("@app/screens/chat/links/open")
+		open.tip = function(target: string, ctx: any): any
+			note(`tip:{ctx.owner}:{target}`)
+			return {
+				after = function(_: any, ok: (any) -> ())
+					table.insert(tips_held, function()
+						ok(`Held: {target}`)
+					end)
+				end,
+			}
+		end
+	end,
+}
+ui.command {
+	id = "tip_release",
+	title = "Let the held tooltips through",
+	run = function()
+		local now = tips_held
+		tips_held = {}
+		for i = #now, 1, -1 do
+			now[i]()
+		end
+	end,
+}
 ui.command {
 	id = "links_release",
 	title = "Let the held link answers through",
