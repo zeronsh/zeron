@@ -633,7 +633,14 @@ impl zeron_rpc::RpcService for HostService {
                     (m::READ_WORKSPACE_FILE, "src") => json!({
                         "checkoutId": "", "path": path, "size": 0, "encoding": "unsupported",
                         "readOnlyReason": "notRegularFile", "truncated": false }),
+                    (m::READ_WORKSPACE_FILE, "link.md") => json!({
+                        "checkoutId": "", "path": path, "size": 0, "encoding": "unsupported",
+                        "readOnlyReason": "symlink", "truncated": false }),
+                    (m::READ_WORKSPACE_FILE, "linked/x.md") => {
+                        return Err(RpcError::Failed("path traverses a symlink".into()));
+                    }
                     (m::READ_WORKSPACE_FILE, _) => return Err(RpcError::Failed("file not found".into())),
+                    (_, "/Users/dev/live/link.md" | "/Users/dev/live/linked/x.md") => text("target\n"),
                     (_, "/etc/hosts") => text("127.0.0.1 localhost\n"),
                     (_, "/huge") => return Err(RpcError::Capability(codes::HOST_FILE_TOO_LARGE.into())),
                     (_, "/secret") => return Err(RpcError::Capability(codes::HOST_FILE_BLOCKED.into())),
@@ -1304,6 +1311,28 @@ async fn file_rpcs_ride_the_device_relay() {
     assert_eq!(read("missing.rs", false).await.unwrap(), Err(FileError::NotFound));
     assert_eq!(read("big.bin", false).await.unwrap(), Err(FileError::TooLarge));
     assert_eq!(read("src", false).await.unwrap(), Err(FileError::NotAFile));
+
+    // A live symlink: the workspace read refuses it, and the phone asks again
+    // for the absolute path, which the host resolves.
+    service.file_calls.lock().unwrap().clear();
+    for path in ["link.md", "linked/x.md"] {
+        let linked = read(path, false).await.unwrap().unwrap();
+        assert_eq!(linked.text.as_deref(), Some("target\n"), "{path}");
+    }
+    let calls = service.file_calls.lock().unwrap().clone();
+    let routed: Vec<(&str, &str)> = calls
+        .iter()
+        .map(|(method, params)| (method.as_str(), params["path"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        routed,
+        [
+            ("ReadWorkspaceFile", "link.md"),
+            ("ReadHostFile", "/Users/dev/live/link.md"),
+            ("ReadWorkspaceFile", "linked/x.md"),
+            ("ReadHostFile", "/Users/dev/live/linked/x.md"),
+        ]
+    );
 
     // A host without GetPathsMetadata says so (the phone's links stay plain text).
     let c = client.clone();
