@@ -225,6 +225,15 @@ pub(crate) fn link_kind(target: &str) -> LinkKind {
     }
 }
 
+/// Classify one link target that is not a transcript row's link — a visual
+/// control's, or a navigation inside the preview webview — so the app
+/// dispatches it exactly like a tapped Markdown link (plan §16.6): by this
+/// kind, never by the URL string.
+#[uniffi::export]
+pub fn classify_link(target: String) -> LinkKind {
+    link_kind(&target)
+}
+
 /// `~/x` and `../x` can't be anchored without the chat's root, so the shared
 /// parse rejects them; keep them as outside files (Copy path still works, and
 /// `GetPathsMetadata` accepts `~/`). The position is split off the path,
@@ -518,6 +527,26 @@ mod tests {
         // `mailto:` stays `Web`; the app must hand it to the system's mail
         // composer, never to the in-app browser (which would crash).
         assert_eq!(link_kind("mailto:a@b.c"), LinkKind::Web { url: "mailto:a@b.c".into() });
+    }
+
+    #[test]
+    fn classify_link_is_link_kind() {
+        // A visual control's `http://localhost:3000` is the agent machine's
+        // loopback, never the phone's: the app opens the preview for it.
+        assert_eq!(
+            classify_link("http://localhost:3000".into()),
+            LinkKind::Localhost { port: 3000, url: "http://localhost:3000".into() }
+        );
+        // So is a preview host at the phone's proxy port (a page's own link).
+        assert_eq!(
+            classify_link("http://mac.proj.localhost:49152/a?b=1".into()),
+            LinkKind::Localhost { port: 49152, url: "http://mac.proj.localhost:49152/a?b=1".into() }
+        );
+        assert_eq!(
+            classify_link("https://example.com/".into()),
+            LinkKind::Web { url: "https://example.com/".into() }
+        );
+        assert_eq!(classify_link("slack://x".into()), LinkKind::Unknown);
     }
 
     #[test]
