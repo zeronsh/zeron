@@ -382,19 +382,22 @@ function M.open_file(session: any, path: string, project: any?, at: any?)
 	end
 end
 
--- A file outside `owner`'s folder (`absolute`: its whole path, on `device`,
--- nil for this one) in the owner chat's panel, read-only: the `file` tab
--- already showing it (the same path on the same device), else a new one, and
--- the panel open. `at` (`{ line, column?, end_line? }`, or a number): its
--- editor goes there once it shows, the line washed.
+-- A file outside `owner`'s folder (`absolute`: its whole path, a real one:
+-- never `~/…` or a relative one, which the caller has made whole; `device`:
+-- the one it's on, nil for this Mac, as is this Mac's own id) in the owner
+-- chat's panel, read-only: the `file` tab already showing it (the same path
+-- on the same device), else a new one, and the panel open. `at` (`{ line,
+-- column?, end_line? }`, or a number): its editor goes there once it shows,
+-- the line washed.
 function M.open_host_file(owner: string, absolute: string, device: string?, at: any?)
-	local k = if type(owner) == "string" and type(absolute) == "string" and absolute ~= "" then state.key(owner, nil) else nil
+	local k = if type(owner) == "string" and type(absolute) == "string" and HostFile.whole(absolute) then state.key(owner, nil) else nil
 	if not k then
 		return
 	end
+	device = HostFile.device(device)
 	local shown: string? = nil
 	for _, t in state.of(k).tabs do
-		if t.kind == "file" and t.path == absolute and t.device == device then
+		if t.kind == "file" and t.path == absolute and HostFile.device(t.device) == device then
 			shown = t.id
 			break
 		end

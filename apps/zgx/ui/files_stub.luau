@@ -237,7 +237,7 @@ stub.read_host = function(target: api.Target, path: string): any
 	note(`read_host:{target.device or "here"}:{path}`)
 	if target.device == "off" then
 		return settle(nil, "offline")
-	elseif path == "/tmp/outside/huge.log" then
+	elseif path == "/tmp/outside/huge.log" or path == "~/huge.log" then
 		return settle(nil, "too_large")
 	elseif path == "/etc/zeron/secret" then
 		return settle(nil, "blocked")
