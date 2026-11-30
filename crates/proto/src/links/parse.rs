@@ -165,13 +165,13 @@ pub fn parse(target: &str, ctx: &ParseContext) -> Option<LinkRef> {
         // A bare relative path: rooted at `root` in chat
         // and for inline code; a Markdown link in a preview is rooted at the
         // document's folder (`base_dir`), normalized to an absolute path —
-        // rule 5 below then turns it relative to `root`. Tool rows are exact
-        // paths: never looked up.
+        // the inside-root step below then turns it relative to `root`. Tool
+        // rows are exact paths: never looked up.
         needs_lookup = ctx.source != Source::Tool;
         if ctx.doc == Doc::Preview && ctx.source == Source::Href {
             let base = ctx.base_dir.or(ctx.root)?;
             absolute = Some(join_normalize(base, path));
-            // Only rule 5 below sets `relative`: a `base_dir` outside root
+            // Only the inside-root step below sets `relative`: a `base_dir` outside root
             // means no in-root relative form exists.
             relative = None;
         } else {
@@ -180,7 +180,7 @@ pub fn parse(target: &str, ctx: &ParseContext) -> Option<LinkRef> {
         }
     }
 
-    // Rule 5: an absolute path inside root also gets its relative form
+    // Inside root: an absolute path inside root also gets its relative form
     // (comparing with any `/private` prefix and extra `/` removed).
     if let (Some(abs), Some(root)) = (&absolute, ctx.root) {
         if let Some(rel) = inside(abs, root) {

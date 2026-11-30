@@ -2,8 +2,9 @@
 -- code until the turn is over and the answer is in, one `links.resolve` for
 -- the reply's code, a thin dotted underline for what is found, code again
 -- for what isn't, asked again when the folder changes; and a Markdown link
--- is a file's chip only when its label says the path. On ui/chat_fixture.luau (`nav_turn`, `code_turn`), in a chat whose
--- folder is /work/atlas; the host's answers are its `CODE_RESOLVED`.
+-- is a file's chip only when its label says the path. On ui/chat_fixture.luau
+-- (`nav_turn`, `code_turn`), in a chat whose folder is /work/atlas; the
+-- host's answers are its `CODE_RESOLVED`.
 
 local function chat(app: any, turn: string)
 	app:resize(900, 760)

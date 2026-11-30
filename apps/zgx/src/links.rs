@@ -3,7 +3,7 @@
 //!
 //! The scripts' calls (the design is in docs/transcript-browser-links.md):
 //!   links.resolve { ctx, candidates }
-//!       what each link or inline code of a reply is and where it goes
+//!       what each link or inline code of a reply is and where it goes:
 //!       `{ [id] = Resolution }` — see `resolve`. A name no earlier
 //!       step finds is searched for in the root (L5): at most eight searches
 //!       a call, a name wanted twice searched once.
