@@ -103,7 +103,7 @@ end)
 
 test("a chat's link in a lane goes to the host as any chat's, the lane's chat not brought on show", function()
 	local app = open_side()
-	app:click('.side-chat-tab >> role:link "parent"')
+	app:click('.side-chat-tab >> role:link "Parent"')
 	app:frames(10)
 	expect(calls(app)).to_contain("open_chat:zeron-chat:chat-1")
 	expect(app:state("route_session")).to_be("chat-1")
@@ -147,7 +147,7 @@ test("a split pane's links are its own chat's, its own panel brought on show fir
 	app:command("go_chat_1")
 	app:frames(10)
 	expect(app:state("route_session")).to_be("chat-1")
-	app:click('#fixture-split >> role:link "parent"')
+	app:click('#fixture-split >> role:link "Parent"')
 	app:frames(10)
 	expect(calls(app)).to_contain("open_chat:zeron-chat:chat-1")
 	expect(app:state("route_session")).to_be("chat-1")
@@ -204,5 +204,65 @@ test("a subagent of the chat on show shows its tools' pictures as it did", funct
 	app:click('.subagent-tab >> role:button "Read shot.png"')
 	app:frames(30)
 	expect(app:has('.subagent-tab >> "Open shot.png"')).to_be(true)
+	expect(app:error()).to_be(nil)
+end)
+
+-- The window's one menu host: its rows drawn now (a closed menu's are `hidden`).
+local function menu_rows(app: any): { string }
+	local out = {}
+	local text = app:tree()
+	if app:has("role:menu") then
+		text ..= "\n" .. app:tree("role:menu")
+	end
+	for line in string.gmatch(text, "[^\n]+") do
+		if string.find(line, " menuitem ", 1, true) and not string.find(line, "hidden", 1, true) then
+			table.insert(out, line)
+		end
+	end
+	return out
+end
+
+local function shows(app: any, name: string): boolean
+	for _, line in menu_rows(app) do
+		if string.find(line, `menuitem "{name}" `, 1, true) then
+			return true
+		end
+	end
+	return false
+end
+
+local function until_(app: any, done: () -> boolean)
+	for _ = 1, 40 do
+		if done() then
+			return
+		end
+		app:wait("#no-such-node", { timeout_ms = 50 })
+	end
+end
+
+test("a tool row's file in a lane has the file menu, resolved once for menu, tooltip and click alike", function()
+	local app = open_side()
+	app:right_click('.side-chat-tab >> "lexer.rs"')
+	until_(app, function(): boolean
+		return #menu_rows(app) > 0
+	end)
+	-- (§6.3: a file of the lane's folder, which is this Mac's.)
+	expect(shows(app, "Open")).to_be(true)
+	expect(shows(app, "Copy path")).to_be(true)
+	app:click('role:menuitem "Open"')
+	until_(app, function(): boolean
+		return #menu_rows(app) == 0
+	end)
+	app:frames(5)
+	-- (Open in the menu is the click's: the panel the lane is a tab of.)
+	expect(calls(app)).to_contain("open_host_file:chat-1:/proj/.zeron/worktrees/feature/src/lexer.rs:")
+	-- (The pointer resting on it asks the tooltip, from the same answer.)
+	app:hover('.side-chat-tab >> "lexer.rs"')
+	app:frames(40)
+	app:click('.side-chat-tab >> "lexer.rs"')
+	app:frames(5)
+	local _, asked = string.gsub(calls(app), "resolve:tool:file:///proj/%.zeron/worktrees/feature/src/lexer%.rs", "")
+	expect(asked).to_be(1)
+	expect(calls(app)).never.to_contain("resolve:href:file:///proj/.zeron/worktrees/feature/src/lexer.rs")
 	expect(app:error()).to_be(nil)
 end)
