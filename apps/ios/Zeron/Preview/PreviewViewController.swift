@@ -87,7 +87,7 @@ final class PreviewViewController: UIViewController {
         self.chatId = chatId
         self.logicalURL = url
         self.primaryPort = port
-        self.askedPort = port
+        self.askedPort = PreviewModel.serviceport(of: url, classified: port)
         self.resolver = resolver
         self.delays = PreviewModel.delays(fast: ProcessInfo.processInfo.arguments.contains("-fast"))
         let config = WKWebViewConfiguration()
@@ -354,10 +354,10 @@ final class PreviewViewController: UIViewController {
     /// round of asking (the previous round's pending retries are dropped).
     private func navigate(to url: String) {
         logicalURL = url
-        // A `localhost:<port>` is a service's port; a preview host at the
-        // proxy's port (a page's own link) says nothing about it.
-        if case .localhost(let port, _) = classifyLink(target: url), port != configuredPort {
-            askedPort = port
+        // A `localhost:<port>` is a service's port; a preview host (a page's
+        // own link, at the proxy's port) says nothing about it.
+        if case .localhost(let port, _) = classifyLink(target: url) {
+            askedPort = PreviewModel.serviceport(of: url, classified: port)
         } else {
             askedPort = nil
         }

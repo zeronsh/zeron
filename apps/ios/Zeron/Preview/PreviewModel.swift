@@ -98,17 +98,40 @@ enum PreviewModel {
     /// would connect to this phone's own loopback. A content rule list in the
     /// webview blocks every load of one, whatever the frame.
     static let loopbackBlockRules: String = {
-        let patterns = [
-            #"^https?://127\.[0-9]+\.[0-9]+\.[0-9]+[:/]"#,
-            #"^https?://0\.0\.0\.0[:/]"#,
-            #"^https?://\[::1\][:/]"#,
-            #"^https?://\[::\][:/]"#,
-            #"^https?://\[::ffff:"#,
+        // One rule per scheme family: WebSocket loads (`ws(s)://`) are a
+        // separate trigger from page loads, and went around the proxy too.
+        let addresses = [
+            #"127\.[0-9]+\.[0-9]+\.[0-9]+[:/]"#,
+            #"0\.0\.0\.0[:/]"#,
+            #"\[::1\][:/]"#,
+            #"\[::\][:/]"#,
+            #"\[::ffff:"#,
         ]
+        let patterns = ["^https?://", "^wss?://"].flatMap { scheme in addresses.map { scheme + $0 } }
         let rules = patterns.map { ["trigger": ["url-filter": $0], "action": ["type": "block"]] }
         let data = try! JSONSerialization.data(withJSONObject: rules)
         return String(decoding: data, as: UTF8.self)
     }()
+
+    /// Whether `host` (a URL's host, brackets optional) is a real loopback
+    /// address — `localhost` or an IP literal — as opposed to a preview name
+    /// (`<device>.<project>.localhost`).
+    static func isLoopbackHost(_ host: String) -> Bool {
+        var host = host.lowercased()
+        if host.hasSuffix(".") { host.removeLast() }
+        if host.hasPrefix("["), host.hasSuffix("]") { host = String(host.dropFirst().dropLast()) }
+        if host == "localhost" || host == "::1" || host == "::" || host == "0.0.0.0" || host.hasPrefix("::ffff:") { return true }
+        let parts = host.split(separator: ".", omittingEmptySubsequences: false)
+        return parts.count == 4 && parts[0] == "127" && parts.allSatisfy { UInt8($0) != nil }
+    }
+
+    /// The service port a link names: `classified` (the core's port for the
+    /// URL) only when the URL's host is a real loopback address. A preview
+    /// host's port is the proxy's (or the desktop's), not a service's.
+    static func serviceport(of url: String, classified port: UInt16) -> UInt16? {
+        guard let host = URL(string: url)?.host, isLoopbackHost(host) else { return nil }
+        return port
+    }
 
     /// What the address bar shows: a preview host stands for the
     /// `localhost:<port>` the link named (`ports`, by lowercase hostname; the

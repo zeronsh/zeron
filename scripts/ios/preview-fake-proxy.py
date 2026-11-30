@@ -44,7 +44,10 @@ PAGES = {
           # Subresources aimed at this phone's own loopback: they must reach the
           # proxy (which refuses them), never the `loopback hit` trap below.
           '<img src="http://127.0.0.1:3998/a.png"><img src="http://[::1]:3998/b.png">'
-          '<img src="http://localhost:3998/c.png">'),
+          '<img src="http://localhost:3998/c.png">'
+          # ...and WebSockets to it.
+          '<script>for (const u of ["ws://127.0.0.1:3998/", "ws://[::1]:3998/", "ws://0.0.0.0:3998/", "ws://localhost:3998/"]) '
+          'try { new WebSocket(u) } catch (e) {}</script>'),
     "/two": ("Second page", '<a id="home" href="/">home</a>'),
     "/elsewhere": ("Rerouted localhost", "came through the proxy"),
 }
