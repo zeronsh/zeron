@@ -484,6 +484,22 @@ ui.command { id = "lane_spawns", title = "A lane's reply spawned a subagent", ru
 		},
 	}
 end }
+-- A read in a lane whose result kept a picture (its path an app asset, so it
+-- loads where a file of the chat's would).
+ui.command { id = "lane_picture", title = "A lane's read kept a picture", run = function()
+	lanes.view(link_slot:peek()).messages:push {
+		id = "lane-picture",
+		role = "assistant",
+		text = "",
+		model = "Opus",
+		at = "Sep 8, 1:55 PM",
+		blocks = {
+			{ id = "g:p", kind = "tools", summary = "Read 1 file", live = true, tools = {
+				{ id = "pic1", kind = "read", verb = "Read", target = "shot.png", pictures = { { path = "assets/composer/shell.png", name = "shot.png" } } },
+			} },
+		},
+	}
+end }
 ui.command { id = "lane_slot_2", title = "The second lane opened", run = function()
 	link_slot:set("tab2")
 end }
