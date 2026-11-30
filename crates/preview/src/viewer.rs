@@ -109,9 +109,9 @@ impl ViewerPeers {
     /// This device's loopback HTTP CONNECT proxy for the in-app preview
     /// webview (T4a2): it validates CONNECT targets against this catalog and
     /// tunnels them over these peers, never to a socket of this device.
-    /// `stop` ends it; `network_failures` counts direct-path failures
-    /// (pairing/open failures, tunnels cut mid-stream) — a local-only
-    /// diagnostic for the relay/TURN decision (plan §11).
+    /// `stop` ends it; `network_failures` counts failures of the direct path
+    /// (no connection could be made, or the link died under a stream) — a
+    /// local-only diagnostic for the relay/TURN decision (plan §11).
     pub fn proxy(
         &self,
         stop: CancellationToken,
