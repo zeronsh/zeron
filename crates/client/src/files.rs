@@ -228,7 +228,7 @@ impl Client {
     }
 
     /// The device hosting `chat_id` and the folder it works in.
-    fn chat_files_host(&self, chat_id: &str) -> Result<(String, Option<String>), FileError> {
+    pub(crate) fn chat_files_host(&self, chat_id: &str) -> Result<(String, Option<String>), FileError> {
         let chat = self
             .inner
             .workspace
@@ -240,7 +240,7 @@ impl Client {
         ))
     }
 
-    async fn files_call<T: DeserializeOwned>(
+    pub(crate) async fn files_call<T: DeserializeOwned>(
         &self,
         device: &str,
         method: &str,
@@ -251,7 +251,7 @@ impl Client {
             .map_err(|error| FileError::of(method, error))
     }
 
-    async fn host_call<T: DeserializeOwned>(
+    pub(crate) async fn host_call<T: DeserializeOwned>(
         &self,
         device: &str,
         method: &str,

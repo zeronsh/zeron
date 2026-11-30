@@ -885,3 +885,174 @@ mod files {
         assert!(matches!(meta(&client, "no-such-chat", &["a.rs"]), Err(FileError::Other(_))));
     }
 }
+
+/// Where a reply's files really are, asked of the demo host: the desktop's
+/// resolver (L0–L6) from the phone — the rows of plan §9 that need more than
+/// the path as written (agent `cd`, a name alone, a name in two places, an
+/// index still being built, a home folder).
+mod links {
+    use super::*;
+    use zeron_client::FileError;
+    use zeron_proto::links::Source;
+    use zeron_proto::links::resolve::{Candidate, How, Kind, Place, Resolution};
+
+    fn ask(
+        client: &Client,
+        chat: &str,
+        cmds: &[&str],
+        candidates: &[(&str, &str, Source)],
+    ) -> Result<Vec<(String, Resolution)>, FileError> {
+        let candidates: Vec<Candidate> = candidates
+            .iter()
+            .map(|(id, text, source)| Candidate {
+                id: (*id).to_owned(),
+                text: (*text).to_owned(),
+                source: *source,
+            })
+            .collect();
+        let cmds: Vec<String> = cmds.iter().map(|c| (*c).to_owned()).collect();
+        zeron_client::runtime::shared().block_on(client.resolve_links(chat, &candidates, &cmds))
+    }
+
+    /// One candidate's answer.
+    fn one(client: &Client, chat: &str, cmds: &[&str], text: &str, source: Source) -> Resolution {
+        let mut answers = ask(client, chat, cmds, &[("x", text, source)]).unwrap();
+        assert_eq!(answers.len(), 1);
+        answers.remove(0).1
+    }
+
+    fn place(path: &str) -> Place {
+        Place { path: path.into(), outside: false, dir: false }
+    }
+
+    #[test]
+    fn a_path_in_the_root_is_found_as_written() {
+        let (client, _dir) = demo(fast());
+        for source in [Source::Href, Source::Code, Source::Tool] {
+            let r = one(&client, "chat-veil", &[], "crates/mobile/src/lib.rs:7", source);
+            assert_eq!(r.kind, Kind::WorkspaceFile, "{source:?}");
+            assert_eq!(r.path.as_deref(), Some("crates/mobile/src/lib.rs"));
+            assert_eq!((r.how, r.line), (Some(How::Literal), Some(7)));
+        }
+        // Written whole, but inside the root.
+        let r = one(&client, "chat-veil", &[], "/Users/dev/zeron/README.md", Source::Href);
+        assert_eq!((r.kind, r.path.as_deref()), (Kind::WorkspaceFile, Some("README.md")));
+    }
+
+    #[test]
+    fn a_bare_path_is_looked_for_where_the_agent_went() {
+        let (client, _dir) = demo(fast());
+        // `src/lib.rs` is not at the root; the agent `cd`'d into crates/mobile.
+        let cmds = ["cargo build", "cd crates/mobile && cargo test"];
+        for source in [Source::Href, Source::Code] {
+            let r = one(&client, "chat-veil", &cmds, "src/lib.rs", source);
+            assert_eq!(r.kind, Kind::WorkspaceFile, "{source:?}");
+            assert_eq!(r.path.as_deref(), Some("crates/mobile/src/lib.rs"));
+            assert_eq!(r.how, Some(How::AgentDir));
+        }
+        // It takes the folder before a search, which would have found two.
+        let none = one(&client, "chat-veil", &[], "src/lib.rs", Source::Href);
+        assert_eq!(none.kind, Kind::Ambiguous);
+    }
+
+    #[test]
+    fn a_name_in_two_places_is_ambiguous_and_one_place_is_taken() {
+        let (client, _dir) = demo(fast());
+        let r = one(&client, "chat-veil", &[], "lib.rs:3", Source::Href);
+        assert_eq!(r.kind, Kind::Ambiguous);
+        assert_eq!(
+            r.candidates,
+            Some(vec![place("crates/mobile/src/lib.rs"), place("crates/client/src/lib.rs")])
+        );
+        assert_eq!(r.line, Some(3), "the position is the link's, whichever is chosen");
+        assert!(!r.pending);
+        // A name only one file has: found by search, taken for the person.
+        let r = one(&client, "chat-veil", &[], "markdown.rs:12", Source::Code);
+        assert_eq!(r.kind, Kind::WorkspaceFile);
+        assert_eq!(r.path.as_deref(), Some("crates/mobile/src/layout/markdown.rs"));
+        assert_eq!((r.how, r.line), (Some(How::Search), Some(12)));
+        // The index leaves out what is ignored: `target/debug/zeron` isn't a place.
+        assert_eq!(one(&client, "chat-veil", &[], "zeron", Source::Href).kind, Kind::Missing);
+        // A name nowhere.
+        let r = one(&client, "chat-veil", &[], "nope.rs", Source::Href);
+        assert_eq!((r.kind, r.pending), (Kind::Missing, false));
+        // A tool row's path is exact: never searched for.
+        assert_eq!(one(&client, "chat-veil", &[], "markdown.rs", Source::Tool).kind, Kind::Missing);
+    }
+
+    #[test]
+    fn an_index_still_being_built_is_pending_not_missing() {
+        let (client, _dir) = demo(fast());
+        // chat-ios-scroll works in /Users/dev/zeron-ios, which never finishes its scan.
+        let r = one(&client, "chat-ios-scroll", &[], "lib.rs", Source::Href);
+        assert_eq!((r.kind, r.pending), (Kind::Missing, true));
+        // What the filesystem knows needs no index.
+        let r = one(&client, "chat-ios-scroll", &[], "README.md", Source::Href);
+        assert_eq!((r.kind, r.path.as_deref(), r.pending), (Kind::WorkspaceFile, Some("README.md"), false));
+    }
+
+    #[test]
+    fn a_home_folder_is_never_searched() {
+        let (client, _dir) = demo(fast());
+        // chat-home has no folder of its own: it works in the home folder, where
+        // `todo.md` (in notes/) is — a search would find it.
+        let r = one(&client, "chat-home", &[], "todo.md", Source::Href);
+        assert_eq!((r.kind, r.pending), (Kind::Missing, false));
+        let r = one(&client, "chat-home", &[], "notes/todo.md", Source::Href);
+        assert_eq!((r.kind, r.path.as_deref(), r.how), (Kind::WorkspaceFile, Some("notes/todo.md"), Some(How::Literal)));
+    }
+
+    #[test]
+    fn a_reply_is_answered_whole_in_order() {
+        let (client, _dir) = demo(fast());
+        let answers = ask(
+            &client,
+            "chat-veil",
+            &[],
+            &[
+                ("a", "/tmp/build.log", Source::Href),
+                ("b", "/tmp/nope.log", Source::Code),
+                ("c", "zeron-chat:chat-side", Source::Href),
+                ("d", "https://example.com/x", Source::Href),
+                ("e", "self.state", Source::Code),
+                ("f", "~/notes/todo.md:2", Source::Href),
+                ("g", "Cargo.toml", Source::Code),
+            ],
+        )
+        .unwrap();
+        let ids: Vec<&str> = answers.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(ids, ["a", "b", "c", "d", "e", "f", "g"]);
+        let kinds: Vec<Kind> = answers.iter().map(|(_, r)| r.kind).collect();
+        assert_eq!(
+            kinds,
+            [
+                Kind::OutsideFile,
+                Kind::Missing,
+                Kind::Chat,
+                Kind::Web,
+                Kind::NotLink,
+                Kind::OutsideFile,
+                Kind::WorkspaceFile,
+            ]
+        );
+        assert_eq!(answers[0].1.path.as_deref(), Some("/tmp/build.log"));
+        assert_eq!(answers[5].1.path.as_deref(), Some("/Users/dev/notes/todo.md"));
+        assert_eq!(answers[5].1.line, Some(2));
+    }
+
+    #[test]
+    fn the_whole_call_fails_as_a_file_read_does() {
+        let (client, _dir) = demo(fast());
+        let c = [("x", "a.rs", Source::Href)];
+        // The chat's computer is away; the chat isn't one.
+        assert_eq!(ask(&client, "chat-blog", &[], &c).unwrap_err(), FileError::Offline);
+        assert!(matches!(ask(&client, "no-such-chat", &[], &c), Err(FileError::Other(_))));
+        // More than a reply's worth.
+        let many: Vec<(String, &str, Source)> =
+            (0..65).map(|i| (format!("c{i}"), "README.md", Source::Href)).collect();
+        let many: Vec<(&str, &str, Source)> = many.iter().map(|(i, t, s)| (i.as_str(), *t, *s)).collect();
+        assert!(matches!(ask(&client, "chat-veil", &[], &many), Err(FileError::Other(_))));
+        assert_eq!(ask(&client, "chat-veil", &[], &many[..64]).unwrap().len(), 64);
+        assert_eq!(ask(&client, "chat-veil", &[], &[]).unwrap(), []);
+    }
+}

@@ -1,16 +1,25 @@
-//! The demo host's files: a small fixed disk answering the three file RPCs
-//! (`GetPathsMetadata`, `ReadWorkspaceFile`, `ReadHostFile`) with the engine's
-//! reply shapes and refusals (crates/engine/src/{workspace_files,host_paths}.rs),
-//! so a transcript's file links open offline.
+//! The demo host's files: a small fixed disk answering the file RPCs
+//! (`GetPathsMetadata`, `ReadWorkspaceFile`, `ReadHostFile`, and the name
+//! search `WarmWorkspaceSearch` / `SearchWorkspaceFiles` a link is looked for
+//! by) with the engine's reply shapes and refusals
+//! (crates/engine/src/{workspace_files,host_paths}.rs), so a transcript's
+//! file links open offline.
 //!
+//! The search index is the disk under the chat's root, as the engine's is:
+//! no links, nothing ignored (`target/`) or hidden (`.zeron/`), a folder
+//! implied by a file's path a place of its own. The root
+//! [`BUILDING_ROOT`] never finishes its first scan, for a link to show its
+//! "still looking" state.
 //! One disk for every demo host, since a phone only ever asks the chat's own
 //! device. Folders are whatever the files' parents imply. The home folder is
 //! `/Users/dev`; `~/.zeron/` is Zeron's own state, never served by path.
 
 use zeron_proto::{
     GetPathsMetadataRequest, GetPathsMetadataResult, HostPathKind, HostPathMetadata,
-    MAX_GET_PATHS_METADATA, ReadHostFileRequest, ReadWorkspaceFileRequest, WorkspaceFileText,
-    WorkspaceLineEnding, WorkspaceReadOnlyReason, WorkspaceTextEncoding,
+    MAX_GET_PATHS_METADATA, ReadHostFileRequest, ReadWorkspaceFileRequest,
+    SearchWorkspaceFilesRequest, WarmWorkspaceSearchRequest, WarmWorkspaceSearchResult,
+    WorkspaceEntryKind, WorkspaceFileSearchMatch, WorkspaceFileText, WorkspaceLineEnding,
+    WorkspaceReadOnlyReason, WorkspaceSearchIndexState, WorkspaceTextEncoding,
 };
 use zeron_rpc::{capability_errors as codes, methods};
 
@@ -18,6 +27,8 @@ use crate::client::ClientInner;
 use crate::error::{ClientError, Result};
 
 const HOME: &str = "/Users/dev";
+/// A chat working here has an index still being built (never done).
+const BUILDING_ROOT: &str = "/Users/dev/zeron-ios";
 /// The engine's preview ceiling.
 const MAX_PREVIEW_BYTES: u64 = 8 * 1024 * 1024;
 
@@ -374,6 +385,11 @@ const FILES: &[(&str, Node)] = &[
         "/Users/dev/zeron/crates/mobile/src/lib.rs",
         Node::Text("pub mod layout;\n"),
     ),
+    // A second `lib.rs`, so a name alone names two files.
+    (
+        "/Users/dev/zeron/crates/client/src/lib.rs",
+        Node::Text("pub mod files;\n"),
+    ),
     // A file longer than a screen, for landing on a line.
     ("/Users/dev/zeron/crates/mobile/src/long.rs", Node::Text(LONG_RS)),
     ("/Users/dev/zeron/crates/mobile/src/mixed.rs", Node::Text(MIXED_RS)),
@@ -656,8 +672,74 @@ pub(super) fn serve(
             };
             json(&file)?
         }
+        methods::WARM_WORKSPACE_SEARCH => {
+            let request: WarmWorkspaceSearchRequest = params(method, value)?;
+            let root = root_of(client, method, &request.target.chat_id)?;
+            json(&WarmWorkspaceSearchResult {
+                state: if root == BUILDING_ROOT {
+                    WorkspaceSearchIndexState::Building
+                } else {
+                    WorkspaceSearchIndexState::Ready
+                },
+            })?
+        }
+        methods::SEARCH_WORKSPACE_FILES => {
+            let request: SearchWorkspaceFilesRequest = params(method, value)?;
+            let root = root_of(client, method, &request.target.chat_id)?;
+            json(&search_index(&root, &request.query, request.limit))?
+        }
         _ => return Ok(None),
     }))
+}
+
+/// The folder the chat works in, as the engine reads it.
+fn root_of(client: &ClientInner, method: &str, chat_id: &Option<String>) -> Result<String> {
+    let chat = chat_id
+        .as_deref()
+        .and_then(|id| client.workspace.chat(id))
+        .ok_or_else(|| ClientError::host_failure(method, "chat not found"))?;
+    Ok(expand_home(chat.cwd.as_deref().unwrap_or("~")).trim_end_matches('/').to_owned())
+}
+
+/// What the root's index finds for `query`: the files and folders under it
+/// whose name holds it (any case), by path. An index still being built has
+/// nothing yet.
+fn search_index(root: &str, query: &str, limit: Option<u16>) -> Vec<WorkspaceFileSearchMatch> {
+    if root == BUILDING_ROOT {
+        return Vec::new();
+    }
+    let prefix = format!("{root}/");
+    let query = query.to_lowercase();
+    let mut found: Vec<WorkspaceFileSearchMatch> = Vec::new();
+    for (whole, node) in FILES {
+        let Some(path) = whole.strip_prefix(&prefix) else { continue };
+        if matches!(node, Node::DanglingLink | Node::Link(_)) {
+            continue;
+        }
+        let names: Vec<&str> = path.split('/').collect();
+        if names.iter().any(|n| *n == "target" || n.starts_with('.')) {
+            continue;
+        }
+        for depth in 1..=names.len() {
+            let kind = if depth == names.len() {
+                WorkspaceEntryKind::File
+            } else {
+                WorkspaceEntryKind::Directory
+            };
+            let path = names[..depth].join("/");
+            let name = names[depth - 1];
+            if name.to_lowercase().contains(&query) && !found.iter().any(|m| m.path == path) {
+                found.push(WorkspaceFileSearchMatch {
+                    path,
+                    name: name.to_owned(),
+                    kind,
+                    score: 0,
+                });
+            }
+        }
+    }
+    found.truncate(limit.map_or(usize::MAX, usize::from));
+    found
 }
 
 fn metadata_of(written: &str) -> Option<HostPathMetadata> {
