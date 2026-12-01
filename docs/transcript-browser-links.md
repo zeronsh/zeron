@@ -109,13 +109,15 @@ The tab for a file outside the folder is saved with the panel's tabs and read
 again when it shows; a file that has gone is the viewer's error with Try Again.
 Nothing can be typed into it. A picture on another device shows as a picture:
 the tab reads its bytes once as it opens (`files.read_bytes`, the engine's
-`ReadHostFileChunk`, at most 10 MiB, kept as a file in the app's picture cache);
-a binary file that isn't a picture, or one on a device from before that call,
-keeps its "isn't text" notice. Download saves a file of another device
+`ReadHostFileChunk`, at most 10 MiB, kept as a file in the app's picture cache),
+a picture over the host's 8 MiB included; a binary file that isn't a picture, or
+one on a device from before that call, keeps its "isn't text" notice, and one
+beyond 10 MiB stays "too big to show". Download saves a file of another device
 (`files.read` inside the folder, `files.read_host` outside) where the person
 chooses: a text with its original line endings and BOM, anything else
 (a binary file, a picture, a text over the host's 8 MiB) byte for byte through
-`files.read_bytes`; beyond 10 MiB a toast says it is too big. A device from
+`files.read_bytes` (a picture the tab shows is saved from its cached copy,
+without asking the device again); beyond 10 MiB a toast says it is too big. A device from
 before the bytes call can still download text, and says why for the rest. It is
 not offered for a folder.
 

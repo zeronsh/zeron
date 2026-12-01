@@ -100,6 +100,12 @@ function M.read_bytes(target: Target, path: string, data: boolean?): any
 	return ui.call("files.read_bytes", { target = target, path = path, data = data })
 end
 
+-- A picture kept here by `read_bytes` (its `src`), whole: `{ base64 }`; an error
+-- when it's gone from the cache.
+function M.read_cached(src: string): any
+	return ui.call("files.read_cached", { src = src })
+end
+
 function M.image(target: Target, path: string, checkout: string): any
 	return ui.call("files.image", { target = target, path = path, checkout = checkout })
 end

@@ -312,7 +312,27 @@ local BYTES_OF: { [string]: string } = {
 	["/tmp/outside/swapped.png"] = "not_a_file",
 	["/tmp/outside/mega.bin"] = "too_large",
 	["/tmp/outside/odd.png"] = "the device said something odd",
+	["/tmp/outside/changing.png"] = "changed",
+	["/tmp/outside/gone-cache.png"] = "picture",
 }
+-- Over the 8 MiB the host reads as a file (`read_host` says too_large), what
+-- their bytes (to 10 MiB) bring: a picture, not one, or "too_large" again.
+local BIG: { [string]: string } = {
+	["/tmp/outside/nine.png"] = "picture",
+	["/tmp/outside/nine.bin"] = "binary",
+	["/tmp/outside/twenty.png"] = "too_large",
+	["/tmp/outside/huge.log"] = "too_large",
+}
+local PICTURES: { [string]: boolean } = {
+	["/tmp/outside/shot.png"] = true,
+	["/tmp/outside/nine.png"] = true,
+	["/tmp/outside/gone-cache.png"] = true,
+}
+-- (A picture kept here, as `read_bytes` gives it: flint.png stands for one that's
+-- gone from the cache by the time it's wanted again.)
+local function kept_of(path: string): string
+	return if path == "/tmp/outside/gone-cache.png" then "assets/favicons/flint.png" else "assets/favicons/zgx.png"
+end
 -- A binary file's bytes, as `data = true` brings them in base64.
 local BINARY_BASE64 = "AFBLAwQNChoKw6kAAQ=="
 stub.read_bytes = function(target: api.Target, path: string, data: boolean?): any
@@ -320,11 +340,11 @@ stub.read_bytes = function(target: api.Target, path: string, data: boolean?): an
 	if target.device == "off" then
 		return settle(nil, "offline")
 	end
-	local failed = BYTES_OF[path]
-	if failed and failed ~= "binary" then
+	local failed = BYTES_OF[path] or BIG[path]
+	if failed and failed ~= "binary" and failed ~= "picture" then
 		return settle(nil, failed)
 	end
-	local image = path == "/tmp/outside/shot.png"
+	local image = PICTURES[path] == true
 	local file: { [string]: any } = {
 		name = string.match(path, "[^/]+$"),
 		mime = if image then "image/png" else "application/octet-stream",
@@ -335,15 +355,23 @@ stub.read_bytes = function(target: api.Target, path: string, data: boolean?): an
 		file.base64 = BINARY_BASE64
 	elseif image then
 		-- (A picture of the app's own, as a file kept here would be.)
-		file.src = "assets/favicons/zgx.png"
+		file.src = kept_of(path)
 	end
 	return settle(file)
+end
+-- A picture kept here, read back for Download (`files.read_cached`).
+stub.read_cached = function(src: string): any
+	note(`read_cached:{src}`)
+	if src == "assets/favicons/flint.png" then
+		return settle(nil, "gone")
+	end
+	return settle({ base64 = BINARY_BASE64 })
 end
 stub.read_host = function(target: api.Target, path: string): any
 	note(`read_host:{target.device or "here"}:{path}`)
 	if target.device == "off" then
 		return settle(nil, "offline")
-	elseif path == "/tmp/outside/huge.log" or path == "~/huge.log" then
+	elseif path == "/tmp/outside/huge.log" or path == "~/huge.log" or BIG[path] then
 		return settle(nil, "too_large")
 	elseif path == "/etc/zeron/secret" then
 		return settle(nil, "blocked")
