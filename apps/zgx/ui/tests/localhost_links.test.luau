@@ -217,6 +217,19 @@ test("no service, the chat on this Mac: the address as it is written, in the tab
 	expect(app:error()).to_be(nil)
 end)
 
+test("the localhost toast writes the port as it is: 3000 and 12345, never 3,000", function()
+	local app = chat()
+	app:command("chat_on_box")
+	serving(app, "s2", {})
+	for _, port in { "3000", "8080", "12345" } do
+		app:set_state("links_last", "")
+		held(app, "", `http://localhost:{port}/x`)
+		expect(app:has(`"localhost:{port} is on Build box"`)).to_be(true)
+		expect(app:has('"localhost:3,000 is on Build box"')).to_be(false)
+		expect(app:state("links_last")).to_be("")
+	end
+end)
+
 test("no service, the chat on another machine: a toast with Copy link, and nothing opens", function()
 	local app = chat()
 	app:command("chat_on_box")

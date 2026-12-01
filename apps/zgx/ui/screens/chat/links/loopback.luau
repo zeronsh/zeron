@@ -186,7 +186,9 @@ end
 
 -- The toast for a link to a port of another machine: not opened.
 local function elsewhere(url: string, device: string?)
-	local port = Links.loopback(url) :: number
+	-- (The port goes in as text: a number would be written as a number is,
+	-- "3,000", where a port is an address.)
+	local port = tostring(Links.loopback(url) :: number)
 	ds.toast.show {
 		title = ui.t("chat.links.localhost_elsewhere", { port = port, device = device or ui.t("chat.links.another_device"):get() }),
 		tone = "warning",
