@@ -1,3 +1,8 @@
+//!   link followed),
+//!   `ReadHostFileChunk {path, offset}` → `{name, mimeType, data, size,
+//!   revision, nextOffset, done}`: the bytes of one absolute host path in
+//!   384 KiB chunks, at most 10 MiB, through `ReadHostFile`'s path gate
+//!   (`not_found` | `too_large` | `blocked` | `network_path` | `not_a_file`).
 mod agent_gate;
 mod device_stats;
 mod remote_plugins;
@@ -2579,6 +2584,7 @@ fn forwardable(method: &str) -> bool {
             | methods::WARM_WORKSPACE_SEARCH
             | methods::GET_PATHS_METADATA
             | methods::READ_HOST_FILE
+            | methods::READ_HOST_FILE_CHUNK
             | methods::SEARCH_WORKSPACE_CONTENT
             | methods::READ_WORKSPACE_IMAGE
             | methods::READ_WORKSPACE_FILE
@@ -5434,6 +5440,19 @@ impl RpcService for EngineRpc {
                     Err(error) => Err(error.into()),
                 }
             }
+            methods::READ_HOST_FILE_CHUNK => {
+                let request: zeron_proto::ReadHostFileChunkRequest = parse_params(params)?;
+                let repos = self.repos.clone();
+                let result = host_path_blocking("host file read timed out", move || {
+                    let policy = crate::host_paths::HostPathPolicy::from_repos(&repos);
+                    crate::host_paths::read_file_chunk(&policy, &request.path, request.offset)
+                })
+                .await?;
+                match result {
+                    Ok(chunk) => RpcReply::value(&chunk),
+                    Err(error) => Err(error.into()),
+                }
+            }
             methods::READ_WORKSPACE_IMAGE => {
                 let request: zeron_proto::ReadWorkspaceImageRequest = parse_params(params)?;
                 let chunk = tokio::time::timeout(
@@ -7084,6 +7103,107 @@ mod tests {
         core.sessions.shutdown().await;
     }
 
+    #[tokio::test]
+    async fn read_host_file_chunk_serves_bytes_through_the_path_gate() {
+        use base64::Engine as _;
+        use zeron_rpc::capability_errors;
+        let temp = tempfile::tempdir().unwrap();
+        let core = crate::EngineCore::assemble_with_profile(
+            crate::EngineProfile::local(temp.path()).unwrap(),
+            std::sync::Arc::new(HarnessRegistry::new()),
+            HarnessId::Codex,
+            None,
+        )
+        .unwrap();
+        let rpc = core.rpc_service();
+        let outside = tempfile::tempdir().unwrap();
+        let png = outside.path().join("shot.png");
+        let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+        bytes.extend(vec![7u8; zeron_proto::HOST_FILE_CHUNK_BYTES]);
+        std::fs::write(&png, &bytes).unwrap();
+        let chunk = |path: serde_json::Value, offset: u64| {
+            let rpc = &rpc;
+            async move {
+                match rpc
+                    .handle(
+                        methods::READ_HOST_FILE_CHUNK,
+                        serde_json::json!({ "path": path, "offset": offset }),
+                    )
+                    .await
+                {
+                    Ok(RpcReply::Value(value)) => Ok(value),
+                    Ok(_) => panic!("unary reply expected"),
+                    Err(error) => Err(error),
+                }
+            }
+        };
+        let first = chunk(png.to_string_lossy().into(), 0).await.unwrap();
+        assert_eq!(first["name"], "shot.png");
+        assert_eq!(first["mimeType"], "image/png");
+        assert_eq!(first["size"], bytes.len());
+        assert_eq!(first["done"], false);
+        assert_eq!(first["nextOffset"], zeron_proto::HOST_FILE_CHUNK_BYTES);
+        let next = first["nextOffset"].as_u64().unwrap();
+        let second = chunk(png.to_string_lossy().into(), next).await.unwrap();
+        assert_eq!(second["done"], true);
+        assert_eq!(second["revision"], first["revision"]);
+        let mut joined = Vec::new();
+        for part in [&first, &second] {
+            joined.extend(
+                base64::engine::general_purpose::STANDARD
+                    .decode(part["data"].as_str().unwrap())
+                    .unwrap(),
+            );
+        }
+        assert_eq!(joined, bytes);
+        // `offset` is optional: the first chunk.
+        let omitted = rpc
+            .handle(
+                methods::READ_HOST_FILE_CHUNK,
+                serde_json::json!({ "path": png.to_string_lossy() }),
+            )
+            .await
+            .unwrap();
+        let RpcReply::Value(omitted) = omitted else {
+            panic!("unary reply expected")
+        };
+        assert_eq!(omitted["data"], first["data"]);
+
+        // The refusals are `ReadHostFile`'s codes, and nothing is sent.
+        let state = temp.path().join("docs.sqlite3");
+        std::fs::write(&state, b"secret").unwrap();
+        let large = outside.path().join("large.bin");
+        std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&large)
+            .unwrap()
+            .set_len(zeron_proto::HOST_FILE_BYTES_MAX as u64 + 1)
+            .unwrap();
+        for (path, code) in [
+            (state.to_string_lossy().into_owned(), capability_errors::HOST_FILE_BLOCKED),
+            ("//host/share/x".to_owned(), capability_errors::HOST_FILE_NETWORK_PATH),
+            ("relative.png".to_owned(), capability_errors::HOST_FILE_BLOCKED),
+            (
+                outside.path().join("gone.png").to_string_lossy().into_owned(),
+                capability_errors::HOST_FILE_NOT_FOUND,
+            ),
+            (large.to_string_lossy().into_owned(), capability_errors::HOST_FILE_TOO_LARGE),
+            (
+                outside.path().to_string_lossy().into_owned(),
+                capability_errors::HOST_FILE_NOT_A_FILE,
+            ),
+        ] {
+            let error = chunk(path.clone().into(), 0).await.unwrap_err();
+            assert!(
+                matches!(&error, RpcError::Capability(got) if got == code),
+                "{path}: {error}"
+            );
+        }
+        core.sessions.shutdown().await;
+    }
+
     #[test]
     fn local_device_is_not_forwardable() {
         assert!(!forwardable(methods::LOCAL_DEVICE));
@@ -7126,6 +7246,8 @@ mod tests {
         assert!(!is_stream_method(methods::GET_PATHS_METADATA));
         assert!(forwardable(methods::READ_HOST_FILE));
         assert!(!is_stream_method(methods::READ_HOST_FILE));
+        assert!(forwardable(methods::READ_HOST_FILE_CHUNK));
+        assert!(!is_stream_method(methods::READ_HOST_FILE_CHUNK));
         assert!(forwardable(methods::SEARCH_WORKSPACE_CONTENT));
         assert!(!is_stream_method(methods::SEARCH_WORKSPACE_CONTENT));
         assert!(forwardable(methods::SEARCH_HOME_FOLDERS));

@@ -1633,6 +1633,44 @@ async fn workspace_file_surface_proxies_over_the_relay() {
         matches!(&local_error, zeron_rpc::RpcError::Capability(code) if code == zeron_rpc::capability_errors::HOST_FILE_BLOCKED),
         "{local_error}"
     );
+    // ReadHostFileChunk forwards too, with the same split: A's state file
+    // is B's ordinary one, and its bytes come back whole from B.
+    let chunk = client
+        .call(
+            methods::READ_HOST_FILE_CHUNK,
+            serde_json::json!({ "path": remote_file, "offset": 0, "targetDeviceId": "device-b" }),
+        )
+        .await
+        .expect("remote host file chunk");
+    assert_eq!(chunk["name"], "remote.rs");
+    assert_eq!(chunk["done"], true);
+    let remote_bytes = std::fs::read(&remote_file).unwrap();
+    assert_eq!(chunk["size"], remote_bytes.len());
+    {
+        use base64::Engine as _;
+        let data = base64::engine::general_purpose::STANDARD
+            .decode(chunk["data"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(data, remote_bytes);
+    }
+    client
+        .call(
+            methods::READ_HOST_FILE_CHUNK,
+            serde_json::json!({ "path": a_state, "targetDeviceId": "device-b" }),
+        )
+        .await
+        .expect("A's state file is an ordinary file for B");
+    let local_chunk_error = client
+        .call(
+            methods::READ_HOST_FILE_CHUNK,
+            serde_json::json!({ "path": a_state }),
+        )
+        .await
+        .expect_err("A's state file is blocked on A itself");
+    assert!(
+        matches!(&local_chunk_error, zeron_rpc::RpcError::Capability(code) if code == zeron_rpc::capability_errors::HOST_FILE_BLOCKED),
+        "{local_chunk_error}"
+    );
     // Capability codes survive the relay unchanged.
     let missing_error = client
         .call(
