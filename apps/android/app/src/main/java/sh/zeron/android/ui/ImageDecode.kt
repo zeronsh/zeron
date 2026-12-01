@@ -48,9 +48,12 @@ internal fun exifTransform(orientation: Int): ExifTransform = when (orientation)
     else -> ExifTransform(0f, false)
 }
 
+/** Whether a picture of this `mime` can carry an EXIF orientation: JPEG, and WebP (read by `ExifInterface` from API 29, the app's minSdk). */
+internal fun hasExifOrientation(mime: String): Boolean = mime == "image/jpeg" || mime == "image/webp"
+
 /** A camera's JPEG is stored sideways and says so in EXIF; `BitmapFactory` ignores that. */
 private fun exifOrientation(bytes: ByteArray, mime: String): Int {
-    if (mime != "image/jpeg") return ExifInterface.ORIENTATION_NORMAL
+    if (!hasExifOrientation(mime)) return ExifInterface.ORIENTATION_NORMAL
     return try {
         ExifInterface(ByteArrayInputStream(bytes))
             .getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
@@ -77,18 +80,35 @@ private fun Bitmap.upright(transform: ExifTransform): Bitmap {
  * The picture in `bytes`, at most `maxSide` on its longest side, or `null`
  * when `BitmapFactory` can't read it (damaged, or not what `mime` says), or when
  * there is not the memory for it. Decodes: call it off the main thread.
+ *
+ * A decode can't be interrupted, so `checkpoint` is called between its steps
+ * (before the bounds, the pixels and the turn); it throws to stop, as
+ * `CoroutineScope.ensureActive` does, and what it throws is not caught here.
  */
-internal fun decodeImage(bytes: ByteArray, mime: String, maxSide: Int = IMAGE_MAX_SIDE): ImageBitmap? {
+internal fun decodeImage(bytes: ByteArray, mime: String, maxSide: Int = IMAGE_MAX_SIDE, checkpoint: () -> Unit = {}): ImageBitmap? {
+    checkpoint()
     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
     BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
     if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
     val options = BitmapFactory.Options().apply {
         inSampleSize = imageSampleSize(bounds.outWidth, bounds.outHeight, maxSide)
     }
-    return try {
+    checkpoint()
+    val decoded = try {
         BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
-            ?.upright(exifTransform(exifOrientation(bytes, mime)))
-            ?.asImageBitmap()
+    } catch (e: OutOfMemoryError) {
+        null
+    } ?: return null
+    // Read here, not inside the memory guard below: a stop must reach the caller.
+    val transform = exifTransform(exifOrientation(bytes, mime))
+    try {
+        checkpoint()
+    } catch (e: Throwable) {
+        decoded.recycle()
+        throw e
+    }
+    return try {
+        decoded.upright(transform).asImageBitmap()
     } catch (e: OutOfMemoryError) {
         null
     }

@@ -195,6 +195,46 @@ class FileViewerTest {
         assertEquals(ExifTransform(-90f, false), exifTransform(ExifInterface.ORIENTATION_ROTATE_270))
         assertEquals(ExifTransform(0f, true), exifTransform(ExifInterface.ORIENTATION_FLIP_HORIZONTAL))
         assertEquals(ExifTransform(180f, true), exifTransform(ExifInterface.ORIENTATION_FLIP_VERTICAL))
+        // The two that turn and mirror: rotate 90 either way, then mirror (as Glide does).
+        assertEquals(ExifTransform(90f, true), exifTransform(ExifInterface.ORIENTATION_TRANSPOSE))
+        assertEquals(ExifTransform(-90f, true), exifTransform(ExifInterface.ORIENTATION_TRANSVERSE))
+    }
+
+    @Test
+    fun a_jpeg_and_a_webp_may_carry_an_exif_orientation_other_pictures_do_not() {
+        assertTrue(hasExifOrientation("image/jpeg"))
+        assertTrue(hasExifOrientation("image/webp"))
+        assertFalse(hasExifOrientation("image/png"))
+        assertFalse(hasExifOrientation("image/gif"))
+        assertFalse(hasExifOrientation("application/octet-stream"))
+    }
+
+    @Test
+    fun a_too_large_picture_by_name_gets_the_bytes_call_anything_else_keeps_its_refusal() {
+        assertTrue(shouldTryBytes(FileException.TooLarge(), "/Users/me/DCIM/IMG_0001.JPG"))
+        assertTrue(shouldTryBytes(FileException.TooLarge(), "a.png"))
+        assertTrue(shouldTryBytes(FileException.TooLarge(), "a.b.jpeg"))
+        assertTrue(shouldTryBytes(FileException.TooLarge(), "a.gif"))
+        assertTrue(shouldTryBytes(FileException.TooLarge(), "a.WebP"))
+        // Not a picture by its name: a large log or binary stays "too large".
+        assertFalse(shouldTryBytes(FileException.TooLarge(), "target/debug/zeron"))
+        assertFalse(shouldTryBytes(FileException.TooLarge(), "big.log"))
+        assertFalse(shouldTryBytes(FileException.TooLarge(), "png"))
+        assertFalse(shouldTryBytes(FileException.TooLarge(), "photo.png.bak"))
+        assertFalse(shouldTryBytes(FileException.TooLarge(), "photo.svg"))
+        // Only "too large" turns to the bytes call; every other refusal is final.
+        assertFalse(shouldTryBytes(FileException.NotFound(), "a.png"))
+        assertFalse(shouldTryBytes(FileException.Blocked(), "a.png"))
+        assertFalse(shouldTryBytes(FileException.Offline(), "a.png"))
+        assertFalse(shouldTryBytes(FileException.Other("boom"), "a.png"))
+    }
+
+    @Test
+    fun a_picture_too_large_for_the_bytes_call_names_its_own_limit() {
+        assertTrue(fileNotice(FileException.TooLarge()).detail.contains("8 MiB"))
+        assertTrue(fileNotice(FileException.TooLarge(), fromBytes = true).detail.contains("10 MiB"))
+        assertEquals(fileNotice(FileException.TooLarge()).title, fileNotice(FileException.TooLarge(), fromBytes = true).title)
+        assertFalse(fileNotice(FileException.TooLarge(), fromBytes = true).retry)
     }
 
     private val screen = Size(1000f, 2000f)
