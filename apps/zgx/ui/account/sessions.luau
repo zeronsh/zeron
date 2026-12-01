@@ -256,7 +256,7 @@ function M.ran_on(c: { [string]: any }): string?
 			break
 		end
 	end
-	return if #said > 0 then table.concat(said, " · ") else nil
+	return if #said > 0 then table.concat(said, " on ") else nil
 end
 
 function M.archive(id: string)

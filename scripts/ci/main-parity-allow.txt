@@ -71,3 +71,5 @@ crates/engine/tests/delegation.rs  live: Default::default() on a Session literal
 
 # zgx integration tests.
 apps/zgx/tests/reload.rs  The reload test's host answers the model picker's catalog_fresh and catalog_retry (Cursor catalog)
+apps/zgx/ui/tests/voice_models.test.luau  no typed separators in UI text: a voice model's size, languages and download read with ordinary punctuation
+apps/zgx/ui/tests/chat_tasks.test.luau  no typed separators in UI text: a delegated child's agent and device, and the delegation line, read with ordinary punctuation

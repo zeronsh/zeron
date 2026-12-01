@@ -78,7 +78,7 @@ function M.waiting_on(c: sessions.Chat, names: { [string]: string }): string
 	if not first then
 		-- (Mid-turn, blocked on another chat: what is its tool call's to say.)
 		table.insert(parts, locale.s("shell.activity.waiting_on_chat"))
-		return table.concat(parts, " · ")
+		return table.concat(parts, ", ")
 	end
 	if first.kind == "chat" then
 		if first.harness_name then
@@ -89,7 +89,7 @@ function M.waiting_on(c: sessions.Chat, names: { [string]: string }): string
 		end
 	end
 	table.insert(parts, first.label)
-	local line = table.concat(parts, " · ")
+	local line = table.concat(parts, ", ")
 	local more = #(c.waiting :: { any }) - 1
 	return if more > 0 then locale.s("shell.activity.waiting_more", { first = line, n = more }) else line
 end

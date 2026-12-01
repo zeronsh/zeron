@@ -26,8 +26,8 @@ end
 test("each model says its size and languages, the one in use marked", function()
 	local app = voice()
 	expect(shows(app, "Parakeet Ultra")).to_be(true)
-	expect(shows(app, "740 MB · 25 languages")).to_be(true)
-	expect(shows(app, "1.8 GB · 14 languages · Slower on this computer")).to_be(true)
+	expect(shows(app, "740 MB, 25 languages")).to_be(true)
+	expect(shows(app, "1.8 GB, 14 languages, slower on this computer")).to_be(true)
 	expect(shows(app, "In use")).to_be(true)
 	expect(app:has(`{PAGE} >> role:button "Download"`)).to_be(true)
 	-- How long it stays ready, 5 minutes unless chosen, and what that holds.
@@ -75,7 +75,7 @@ test("a second model downloads on its own row, the switch left as it is", functi
 	app:click(`{PAGE} >> role:button "Download"`)
 	app:set_state("dictation", { phase = "downloading", bytes = 900000000, total = 1796963840 })
 	app:frames(5)
-	expect(shows(app, "Downloading · 900 MB of 1.8 GB")).to_be(true)
+	expect(shows(app, "Downloading 900 MB of 1.8 GB")).to_be(true)
 	expect(app:has(`{PAGE} >> role:button "Cancel"`)).to_be(true)
 	expect(app:state("settings_voice_on")).to_be(true)
 	-- It stops: the switch still says dictation is on (Ultra in use).
