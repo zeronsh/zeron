@@ -227,12 +227,20 @@ is the only target handed to the OS; nothing else ever is.
   text with the core's highlighter and lands on the link's line, highlighting its
   range; a binary, too large or missing file says why. The core can also read a
   file's bytes (`CoreClient.readFileBytes`, `isImage` for a PNG, JPEG, GIF or
-  WebP), when `readFile` says binary. **Android draws a picture** (decoded to at
-  most 3072 px on a side, pinch or double tap to zoom, drag to move; one named
-  `.png`, `.jpg`, `.jpeg`, `.gif` or `.webp` is drawn up to 10 MiB, though text
-  stops at 8 MiB; a file that is not a picture, or that the core can't read as
-  bytes, still reads "No preview for this file"); **the iOS viewer doesn't yet**: a picture still reads
-  "Binary file" there.
+  WebP), when `readFile` says binary. **Both phone viewers draw a picture.**
+  - **Android:** decoded to at most 3072 px on a side, pinch or double tap to
+    zoom, drag to move; one named `.png`, `.jpg`, `.jpeg`, `.gif` or `.webp` is
+    drawn up to 10 MiB, though text stops at 8 MiB; a file that is not a picture,
+    or that the core can't read as bytes, still reads "No preview for this file".
+  - **iOS:** one `readFileBytes` call per open, off the main thread, a spinner
+    meanwhile; the picture is fitted to the screen with pinch-zoom, pan and
+    double-tap, and a caption gives its size in pixels, type and bytes (a huge
+    photo is decoded down to 4096 px). A binary that isn't a picture, an older
+    computer (`Unsupported`), an unknown folder (`Other`) or bytes that don't
+    decode still read "Binary file". A picture between 8 and 10 MiB, which the
+    text read refuses as too large, is tried through the bytes call by its
+    extension (png, jpg, jpeg, gif, webp); over 10 MiB it is "Too large".
+  - An animated GIF or WebP shows its first frame.
 - **Finding files.** The core has the resolver of the desktop
   (`CoreClient.resolveLinks`: as written, repeated head, the agent's `cd`
   folders, a search by name, a name in two places is `ambiguous`; no

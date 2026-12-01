@@ -116,6 +116,36 @@ final class FileViewerTests: XCTestCase {
         close(app)
     }
 
+    /// A picture is drawn, not described: fitted, captioned, and zoomable
+    /// with a double-tap. (The demo host's `assets/screenshot.png` is a real
+    /// 96×64 PNG; `assets/logo.png` is zeros and stays "Binary file".)
+    func testPictureOpensAsImage() {
+        let app = launch()
+        openLink(app, "assets/screenshot.png")
+        let image = app.images["file-viewer-image"]
+        XCTAssertTrue(image.waitForExistence(timeout: 10), "the picture shows")
+        XCTAssertEqual(image.label, "screenshot.png")
+        XCTAssertFalse(app.staticTexts["file-viewer-title"].exists, "no \"Binary file\" notice")
+        let caption = app.staticTexts["file-viewer-caption"]
+        XCTAssertTrue(caption.waitForExistence(timeout: 5))
+        XCTAssertTrue(caption.label.contains("96 × 64"), caption.label)
+        XCTAssertTrue(caption.label.contains("PNG"), caption.label)
+        snapshot(app, "file-viewer-image")
+
+        // Fitted to the screen's width (a 96×64 picture is scaled up), and a
+        // double-tap zooms in on it.
+        let fitted = image.frame.width
+        XCTAssertGreaterThan(fitted, 200, "fitted to the screen, not left at 96 points")
+        image.doubleTap()
+        let zoomed = NSPredicate { _, _ in image.frame.width > fitted * 1.5 }
+        wait(for: [expectation(for: zoomed, evaluatedWith: nil)], timeout: 5)
+        snapshot(app, "file-viewer-image-zoomed")
+        image.doubleTap()
+        let back = NSPredicate { _, _ in abs(image.frame.width - fitted) < 2 }
+        wait(for: [expectation(for: back, evaluatedWith: nil)], timeout: 5)
+        close(app)
+    }
+
     func testFilesThatCannotBeShownSayWhy() {
         let app = launch()
         for (target, title) in [
