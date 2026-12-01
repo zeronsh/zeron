@@ -227,7 +227,10 @@ is the only target handed to the OS; nothing else ever is.
   text with the core's highlighter and lands on the link's line, highlighting its
   range; a binary, too large or missing file says why. The core can also read a
   file's bytes (`CoreClient.readFileBytes`, `isImage` for a PNG, JPEG, GIF or
-  WebP) — **the viewers don't draw pictures yet**: a picture still reads
+  WebP), when `readFile` says binary. **Android draws a picture** (decoded to at
+  most 3072 px on a side, pinch or double tap to zoom, drag to move; a file that
+  is not a picture, or that the core can't read as bytes, still reads "No preview
+  for this file"); **the iOS viewer doesn't yet**: a picture still reads
   "Binary file" there.
 - **Finding files.** The core has the resolver of the desktop
   (`CoreClient.resolveLinks`: as written, repeated head, the agent's `cd`
@@ -260,7 +263,8 @@ is the only target handed to the OS; nothing else ever is.
   (`target/`, `dist/`) is a link only by steps L1–L4, not by search.
 - **A split pane's menu *Open*** opens the file in that pane's panel without
   focusing the pane first (a click does).
-- **Android has not been built here** (no SDK on this machine): its code is
+- **Android has not been built here** (no SDK on this machine; the picture
+  viewer is not built or run by this PR's checks either): its code is
   written to the same contract and untested on a device. The iOS preview
   screen and file viewer still need checking by hand on a device.
 - **Not done:** a path written bare in prose (`see /Users/me/x/a.rs:10`), terminal-style
