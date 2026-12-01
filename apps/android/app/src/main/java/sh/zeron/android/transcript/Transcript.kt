@@ -237,6 +237,8 @@ private fun RowHost(
 
     var menuAt by remember { mutableStateOf<Offset?>(null) }
     val haptics = LocalHapticFeedback.current
+    // One scroll state per scrolling viewport (wide tables, code blocks): the link taps need how far each is scrolled.
+    val scrolls = model.display.scrollers.indices.map { rememberScrollState() }
 
     Box(
         Modifier
@@ -246,13 +248,13 @@ private fun RowHost(
                 clock.longValue // redraw on every veil frame
                 drawIntoCanvas { c -> veil.draw(c.nativeCanvas, model, d, fonts, palette, System.nanoTime()) }
             }
-            .pointerTaps(model, d, actions, onLongPress = {
+            .pointerTaps(model, d, actions, scrolls, onLongPress = {
                 haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                 menuAt = it
             }),
     ) {
         model.display.scrollers.forEachIndexed { i, s ->
-            val scroll = rememberScrollState()
+            val scroll = scrolls[i]
             Box(
                 Modifier
                     .offset(s.x.dp, s.y.dp)
@@ -274,15 +276,14 @@ private fun RowHost(
 }
 
 /** Link taps (row coordinates) and the long-press menu. */
-private fun Modifier.pointerTaps(model: RowModel, d: Float, actions: TranscriptActions, onLongPress: (Offset) -> Unit) =
+private fun Modifier.pointerTaps(model: RowModel, d: Float, actions: TranscriptActions, scrolls: List<androidx.compose.foundation.ScrollState>, onLongPress: (Offset) -> Unit) =
     pointerInput(model) {
         detectTapGestures(
             onTap = { pos ->
                 val x = pos.x / d
                 val y = pos.y / d
-                model.display.links.firstOrNull { l ->
-                    l.scroller == null && x >= l.x - 4 && x <= l.x + l.w + 4 && y >= l.y - 2 && y <= l.y + l.h + 2
-                }?.let { actions.openUrl(it.url) }
+                // Links in a table cell are in its scroller's content coordinates: LinkHits moves the tap into them.
+                LinkHits.urlAt(model.display.links, model.display.scrollers, scrolls.map { it.value / d }, x, y)?.let { actions.openUrl(it) }
             },
             onLongPress = onLongPress,
         )
