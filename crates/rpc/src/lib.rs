@@ -138,6 +138,9 @@ pub mod methods {
     pub const GET_PATHS_METADATA: &str = "GetPathsMetadata";
     /// Read one absolute host path read-only, independent of any workspace.
     pub const READ_HOST_FILE: &str = "ReadHostFile";
+    /// The bytes of one absolute host path, a chunk at a time (an image, a
+    /// file that is not text), through the same path gate as `ReadHostFile`.
+    pub const READ_HOST_FILE_CHUNK: &str = "ReadHostFileChunk";
     pub const SEARCH_WORKSPACE_CONTENT: &str = "SearchWorkspaceContent";
     pub const READ_WORKSPACE_IMAGE: &str = "ReadWorkspaceImage";
     pub const READ_WORKSPACE_FILE: &str = "ReadWorkspaceFile";
@@ -464,6 +467,8 @@ pub mod capability_errors {
     pub const HOST_FILE_TOO_LARGE: &str = "too_large";
     pub const HOST_FILE_BLOCKED: &str = "blocked";
     pub const HOST_FILE_NETWORK_PATH: &str = "network_path";
+    /// `ReadHostFileChunk` only: a folder, FIFO, device or dangling link.
+    pub const HOST_FILE_NOT_A_FILE: &str = "not_a_file";
 }
 
 #[derive(Debug, thiserror::Error)]

@@ -183,8 +183,12 @@ pub fn metadata_of(
 #[derive(Debug)]
 pub enum HostFileError {
     NotFound,
-    /// Over the 8 MiB preview ceiling (`MAX_PREVIEW_FILE_BYTES`).
+    /// Over the 8 MiB preview ceiling (`MAX_PREVIEW_FILE_BYTES`), or, for
+    /// `ReadHostFileChunk`, the 10 MiB bytes ceiling.
     TooLarge,
+    /// A folder, FIFO, device or symlink where `ReadHostFileChunk` needs a
+    /// regular file (`ReadHostFile` answers these in its reply instead).
+    NotAFile,
     Rejected(HostPathRejection),
     Io(String),
 }
@@ -200,6 +204,9 @@ impl From<HostFileError> for zeron_rpc::RpcError {
             }
             HostFileError::TooLarge => {
                 RpcError::Capability(zeron_rpc::capability_errors::HOST_FILE_TOO_LARGE.into())
+            }
+            HostFileError::NotAFile => {
+                RpcError::Capability(zeron_rpc::capability_errors::HOST_FILE_NOT_A_FILE.into())
             }
             HostFileError::Rejected(rejection) => {
                 RpcError::Capability(rejection.code().into())
@@ -321,6 +328,191 @@ fn read_file_once(
         file.read_only_reason = Some(WorkspaceReadOnlyReason::OutsideWorkspace);
     }
     Ok(file)
+}
+
+/// `ReadHostFileChunk`: one chunk of a host file's bytes
+/// ([`zeron_proto::HOST_FILE_CHUNK_BYTES`] from `offset`), through the same
+/// path gate and the same open-handle checks as [`read_file`]. Stateless:
+/// every chunk resolves, opens and verifies the file again, so a file that
+/// changes between chunks shows as a different `revision` (and one that is
+/// swapped mid-chunk is refused, as `read_file` refuses it).
+///
+/// A regular file only (`not_a_file` for a folder, FIFO, device or
+/// symlink), at most [`zeron_proto::HOST_FILE_BYTES_MAX`] (`too_large`
+/// above it, from the first chunk on). `offset` past the end gives an empty
+/// last chunk.
+pub fn read_file_chunk(
+    policy: &HostPathPolicy,
+    written: &str,
+    offset: u64,
+) -> Result<zeron_proto::HostFileChunk, HostFileError> {
+    for attempt in 0..2 {
+        match read_file_chunk_once(policy, written, offset) {
+            Err(HostFileError::Io(message)) if message == CHANGED_MESSAGE && attempt == 0 => {
+                continue;
+            }
+            result => return result,
+        }
+    }
+    unreachable!("read retry loop always returns")
+}
+
+fn read_file_chunk_once(
+    policy: &HostPathPolicy,
+    written: &str,
+    offset: u64,
+) -> Result<zeron_proto::HostFileChunk, HostFileError> {
+    use base64::Engine as _;
+    use std::io::{Read, Seek, SeekFrom};
+    let max = zeron_proto::HOST_FILE_BYTES_MAX as u64;
+    let changed = || HostFileError::Io(CHANGED_MESSAGE.into());
+    let io = |error: std::io::Error| HostFileError::Io(error.to_string());
+    let canonical = policy.resolve(written).map_err(HostFileError::Rejected)?;
+    let before = match std::fs::symlink_metadata(&canonical) {
+        Ok(metadata) => metadata,
+        Err(error)
+            if error.kind() == std::io::ErrorKind::NotFound
+                || error.kind() == std::io::ErrorKind::NotADirectory =>
+        {
+            return Err(HostFileError::NotFound);
+        }
+        Err(error) => return Err(io(error)),
+    };
+    // A dangling symlink canonicalizes lexically (module note): the link
+    // itself is on disk here, and is never read through.
+    if before.file_type().is_symlink() || !before.is_file() {
+        return Err(HostFileError::NotAFile);
+    }
+    if before.len() > max {
+        return Err(HostFileError::TooLarge);
+    }
+    let (mut file, opened) = open_verified(&canonical, &before, max)?;
+    let size = opened.len();
+    // The first bytes say what a picture is, wherever the chunk starts.
+    let mut head = Vec::with_capacity(12);
+    (&mut file).take(12).read_to_end(&mut head).map_err(io)?;
+    let start = offset.min(size);
+    let end = start
+        .saturating_add(zeron_proto::HOST_FILE_CHUNK_BYTES as u64)
+        .min(size);
+    file.seek(SeekFrom::Start(start)).map_err(io)?;
+    let mut bytes = Vec::with_capacity((end - start) as usize);
+    (&mut file)
+        .take(end - start)
+        .read_to_end(&mut bytes)
+        .map_err(io)?;
+    if bytes.len() as u64 != end - start {
+        return Err(changed());
+    }
+    let handle_after = file.metadata().map_err(io)?;
+    let after = std::fs::symlink_metadata(&canonical).map_err(io)?;
+    if !crate::workspace_files::same_file_revision(&opened, &handle_after)
+        || !crate::workspace_files::same_file_revision(&opened, &after)
+    {
+        return Err(changed());
+    }
+    // As `read_file_once`: the written path must still resolve to the file
+    // that was read, and still be allowed to.
+    match policy.resolve(written) {
+        Ok(again) if again == canonical => {
+            let current = std::fs::symlink_metadata(&again).map_err(io)?;
+            if !crate::workspace_files::same_file_revision(&opened, &current) {
+                return Err(changed());
+            }
+        }
+        Ok(_) => return Err(changed()),
+        Err(rejection) => return Err(HostFileError::Rejected(rejection)),
+    }
+    Ok(zeron_proto::HostFileChunk {
+        name: canonical
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        mime_type: bytes_mime(&canonical, &head),
+        data: base64::engine::general_purpose::STANDARD.encode(&bytes),
+        size,
+        revision: revision_of(&opened),
+        next_offset: end,
+        done: end >= size,
+    })
+}
+
+/// Open `canonical` for a chunked read, refusing unless the open handle is
+/// the file `before` (an `lstat`) described: a regular file, within `max`,
+/// same dev/ino, length and mtime. The handle is what the chunk is read
+/// from, so a path component raced into a symlink to a credential after the
+/// `lstat` opens a different inode and is refused.
+fn open_verified(
+    canonical: &Path,
+    before: &std::fs::Metadata,
+    max: u64,
+) -> Result<(std::fs::File, std::fs::Metadata), HostFileError> {
+    let file = match zeron_harness::bounded_file::open(canonical, max) {
+        Ok((file, _)) => file,
+        // Swapped for a FIFO/device between check and open.
+        Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => {
+            return Err(HostFileError::NotAFile);
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::FileTooLarge => {
+            return Err(HostFileError::TooLarge);
+        }
+        Err(error)
+            if error.kind() == std::io::ErrorKind::NotFound
+                || error.kind() == std::io::ErrorKind::NotADirectory =>
+        {
+            return Err(HostFileError::NotFound);
+        }
+        Err(error) => return Err(HostFileError::Io(error.to_string())),
+    };
+    let opened = file
+        .metadata()
+        .map_err(|error| HostFileError::Io(error.to_string()))?;
+    if !crate::workspace_files::same_file_revision(before, &opened) {
+        return Err(HostFileError::Io(CHANGED_MESSAGE.into()));
+    }
+    Ok((file, opened))
+}
+
+/// The opaque `revision` of a file's chunks: a hash of what
+/// `same_file_revision` compares — device and inode where there are any,
+/// length and modification time. A different file of the same length and
+/// time (`cp -p`, `touch -r`, an atomic rename) is another revision, so a
+/// reader restarts instead of joining two files.
+fn revision_of(metadata: &std::fs::Metadata) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    metadata.len().hash(&mut hasher);
+    metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|since| since.as_nanos())
+        .hash(&mut hasher);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        (metadata.dev(), metadata.ino()).hash(&mut hasher);
+    }
+    format!("{}-{:016x}", metadata.len(), hasher.finish())
+}
+
+/// A file's MIME as served with its bytes. A PNG, JPEG, GIF or WebP is
+/// known by its first bytes, whatever it is called; a name that claims one
+/// of those and is not (`logo.png` of zeros) is `application/octet-stream`,
+/// so nobody tries to draw it. Every other type is the extension's, if it
+/// has a known one.
+fn bytes_mime(path: &Path, head: &[u8]) -> String {
+    const OPAQUE: &str = "application/octet-stream";
+    if let Some((_, mime)) = crate::uploads::raster_signature(head) {
+        return mime.into();
+    }
+    match mime_by_ext(path) {
+        Some(mime) if matches!(mime.as_str(), "image/png" | "image/jpeg" | "image/gif" | "image/webp") => {
+            OPAQUE.into()
+        }
+        Some(mime) => mime,
+        None => OPAQUE.into(),
+    }
 }
 
 #[derive(Debug)]
@@ -896,6 +1088,303 @@ mod tests {
                 matches!(read_file(&policy, &written), Err(HostFileError::NotFound)),
                 "{written}"
             );
+        }
+    }
+
+    fn chunk_policy_and_file(bytes: &[u8]) -> (tempfile::TempDir, HostPathPolicy, PathBuf) {
+        let dir = data_dir();
+        let policy = policy(dir.path());
+        let file = dir.path().join("repos/r/pic.bin");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, bytes).unwrap();
+        (dir, policy, file)
+    }
+
+    fn decoded(chunk: &zeron_proto::HostFileChunk) -> Vec<u8> {
+        use base64::Engine as _;
+        base64::engine::general_purpose::STANDARD
+            .decode(&chunk.data)
+            .unwrap()
+    }
+
+    const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR";
+
+    #[test]
+    fn a_file_comes_in_chunks_that_join_to_its_bytes() {
+        let chunk_bytes = zeron_proto::HOST_FILE_CHUNK_BYTES;
+        let mut bytes = PNG.to_vec();
+        bytes.extend((0..chunk_bytes * 2 + 17).map(|at| (at % 251) as u8));
+        let (_dir, policy, file) = chunk_policy_and_file(&bytes);
+        let written = file.to_string_lossy();
+        let mut joined = Vec::new();
+        let mut offset = 0;
+        let mut calls = 0;
+        let revision = loop {
+            let chunk = read_file_chunk(&policy, &written, offset).unwrap();
+            calls += 1;
+            assert_eq!(chunk.size, bytes.len() as u64);
+            assert_eq!(chunk.name, "pic.bin");
+            // The first bytes decide, not the name, on every chunk.
+            assert_eq!(chunk.mime_type, "image/png");
+            assert!(decoded(&chunk).len() <= chunk_bytes);
+            joined.extend(decoded(&chunk));
+            assert_eq!(chunk.next_offset, joined.len() as u64);
+            if chunk.done {
+                break chunk.revision;
+            }
+            offset = chunk.next_offset;
+        };
+        assert_eq!(joined, bytes);
+        assert_eq!(calls, 3);
+        // The same file has the same revision whichever chunk is asked.
+        assert_eq!(
+            read_file_chunk(&policy, &written, 0).unwrap().revision,
+            revision
+        );
+        // Another offset reads from there: a chunk may be asked again.
+        let middle = read_file_chunk(&policy, &written, 5).unwrap();
+        assert_eq!(decoded(&middle), bytes[5..5 + chunk_bytes]);
+        // Past the end: an empty last chunk, never an error.
+        let past = read_file_chunk(&policy, &written, u64::MAX).unwrap();
+        assert!(past.done && past.data.is_empty());
+        assert_eq!(past.next_offset, bytes.len() as u64);
+        // A file that changed has another revision.
+        std::fs::write(&file, b"short").unwrap();
+        let changed = read_file_chunk(&policy, &written, 0).unwrap();
+        assert_ne!(changed.revision, revision);
+        assert_eq!(decoded(&changed), b"short");
+        assert!(changed.done);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn another_file_of_the_same_size_and_time_is_another_revision() {
+        let (dir, policy, file) = chunk_policy_and_file(b"one");
+        let written = file.to_string_lossy();
+        let first = read_file_chunk(&policy, &written, 0).unwrap().revision;
+        // `cp -p` / `touch -r` and an atomic rename: same length, same mtime.
+        let other = dir.path().join("repos/r/other.bin");
+        std::fs::write(&other, b"two").unwrap();
+        let mtime = std::fs::metadata(&file).unwrap().modified().unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&other)
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
+        std::fs::rename(&other, &file).unwrap();
+        let second = read_file_chunk(&policy, &written, 0).unwrap();
+        assert_eq!(decoded(&second), b"two");
+        assert_ne!(second.revision, first);
+        // And the same file keeps its revision.
+        assert_eq!(read_file_chunk(&policy, &written, 0).unwrap().revision, second.revision);
+    }
+
+    #[test]
+    fn an_empty_file_is_one_empty_chunk() {
+        let (_dir, policy, file) = chunk_policy_and_file(b"");
+        let chunk = read_file_chunk(&policy, &file.to_string_lossy(), 0).unwrap();
+        assert!(chunk.done && chunk.data.is_empty() && chunk.size == 0);
+        assert_eq!(chunk.mime_type, "application/octet-stream");
+    }
+
+    #[test]
+    fn the_cap_is_the_picture_ceiling_and_refuses_from_the_first_chunk() {
+        let (_dir, policy, file) = chunk_policy_and_file(b"");
+        let max = zeron_proto::HOST_FILE_BYTES_MAX as u64;
+        assert_eq!(max, zeron_proto::IMAGE_MAX_BYTES as u64);
+        // Exactly at the cap is served; one more byte is not (sparse files:
+        // no disk is written).
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_len(max)
+            .unwrap();
+        let last = read_file_chunk(&policy, &file.to_string_lossy(), max - 1).unwrap();
+        assert!(last.done);
+        assert_eq!(last.size, max);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_len(max + 1)
+            .unwrap();
+        for offset in [0, max] {
+            let error = read_file_chunk(&policy, &file.to_string_lossy(), offset).unwrap_err();
+            assert!(matches!(error, HostFileError::TooLarge), "{error:?}");
+        }
+        let rpc: zeron_rpc::RpcError = HostFileError::TooLarge.into();
+        assert!(matches!(rpc, zeron_rpc::RpcError::Capability(code) if code == "too_large"));
+    }
+
+    #[test]
+    fn the_mime_is_the_bytes_for_pictures_and_the_extension_for_the_rest() {
+        let dir = data_dir();
+        let policy = policy(dir.path());
+        let mime_of = |name: &str, bytes: &[u8]| {
+            let file = dir.path().join("repos/r").join(name);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, bytes).unwrap();
+            read_file_chunk(&policy, &file.to_string_lossy(), 0)
+                .unwrap()
+                .mime_type
+        };
+        let jpeg: &[u8] = b"\xff\xd8\xff\xe0\0\x10JFIF";
+        let gif: &[u8] = b"GIF89a\x01\0\x01\0";
+        let webp: &[u8] = b"RIFF\x04\0\0\0WEBPVP8 ";
+        assert_eq!(mime_of("a.png", PNG), "image/png");
+        assert_eq!(mime_of("a.jpg", jpeg), "image/jpeg");
+        assert_eq!(mime_of("a.gif", gif), "image/gif");
+        assert_eq!(mime_of("a.webp", webp), "image/webp");
+        // No extension, or the wrong one: the bytes say.
+        assert_eq!(mime_of("noext", PNG), "image/png");
+        assert_eq!(mime_of("a.png", jpeg), "image/jpeg");
+        // A name that claims a picture the bytes are not.
+        assert_eq!(mime_of("logo.png", &[0; 64]), "application/octet-stream");
+        assert_eq!(mime_of("a.JPEG", b"not a jpeg"), "application/octet-stream");
+        // Types with no signature here keep their extension's.
+        assert_eq!(mime_of("a.svg", b"<svg/>"), "image/svg+xml");
+        assert_eq!(mime_of("a.pdf", b"%PDF-1.7"), "application/pdf");
+        assert_eq!(mime_of("a.txt", b"hi"), "text/plain");
+        assert_eq!(mime_of("a.weird", b"hi"), "application/octet-stream");
+    }
+
+    #[test]
+    fn a_chunk_goes_through_the_path_gate() {
+        let dir = data_dir();
+        let policy = policy(dir.path());
+        let state = dir.path().join("cloud/credentials.json");
+        std::fs::create_dir_all(state.parent().unwrap()).unwrap();
+        std::fs::write(&state, b"{\"token\":\"secret\"}").unwrap();
+        let rejected = |written: &str| match read_file_chunk(&policy, written, 0) {
+            Err(HostFileError::Rejected(rejection)) => rejection,
+            other => panic!("{written}: {other:?}"),
+        };
+        assert_eq!(rejected(&state.to_string_lossy()), HostPathRejection::Internal);
+        assert_eq!(rejected("//host/share/x"), HostPathRejection::Network);
+        assert_eq!(rejected("\\\\host\\share\\x"), HostPathRejection::Network);
+        assert_eq!(rejected("relative/pic.png"), HostPathRejection::NotAbsolute);
+        assert_eq!(rejected("/dev/fd/0"), HostPathRejection::Internal);
+        // The wire codes are `ReadHostFile`'s.
+        for (error, code) in [
+            (HostFileError::Rejected(HostPathRejection::Internal), "blocked"),
+            (HostFileError::Rejected(HostPathRejection::Network), "network_path"),
+            (HostFileError::NotFound, "not_found"),
+            (HostFileError::NotAFile, "not_a_file"),
+        ] {
+            let rpc: zeron_rpc::RpcError = error.into();
+            assert!(matches!(&rpc, zeron_rpc::RpcError::Capability(c) if c == code), "{rpc}");
+        }
+        // A user's workspace inside the data dir is open, as for `ReadHostFile`.
+        let open = dir.path().join("repos/r/a.png");
+        std::fs::create_dir_all(open.parent().unwrap()).unwrap();
+        std::fs::write(&open, PNG).unwrap();
+        assert!(read_file_chunk(&policy, &open.to_string_lossy(), 0).is_ok());
+        // Missing, and a path through a file.
+        assert!(matches!(
+            read_file_chunk(&policy, &dir.path().join("repos/r/gone.png").to_string_lossy(), 0),
+            Err(HostFileError::NotFound)
+        ));
+        assert!(matches!(
+            read_file_chunk(&policy, &format!("{}/inner", open.display()), 0),
+            Err(HostFileError::NotFound)
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_chunk_never_reads_through_a_link_into_zerons_state() {
+        let dir = data_dir();
+        let policy = policy(dir.path());
+        let state = dir.path().join("cloud/credentials.json");
+        std::fs::create_dir_all(state.parent().unwrap()).unwrap();
+        std::fs::write(&state, b"secret").unwrap();
+        std::fs::create_dir_all(dir.path().join("repos/r")).unwrap();
+        // The file is a link to the state; so is a folder on the way.
+        let file_link = dir.path().join("repos/r/pic.png");
+        std::os::unix::fs::symlink(&state, &file_link).unwrap();
+        let folder_link = dir.path().join("repos/r/dir");
+        std::os::unix::fs::symlink(state.parent().unwrap(), &folder_link).unwrap();
+        for written in [
+            file_link.to_string_lossy().into_owned(),
+            folder_link.join("credentials.json").to_string_lossy().into_owned(),
+        ] {
+            assert!(
+                matches!(
+                    read_file_chunk(&policy, &written, 0),
+                    Err(HostFileError::Rejected(HostPathRejection::Internal))
+                ),
+                "{written}"
+            );
+        }
+        // A link to an ordinary file elsewhere resolves and reads.
+        let elsewhere = tempfile::tempdir().unwrap();
+        let target = elsewhere.path().join("t.png");
+        std::fs::write(&target, PNG).unwrap();
+        let link = dir.path().join("repos/r/ok.png");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let chunk = read_file_chunk(&policy, &link.to_string_lossy(), 0).unwrap();
+        assert_eq!(chunk.name, "t.png");
+        assert_eq!(decoded(&chunk), PNG);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_chunk_refuses_an_inode_swapped_between_lstat_and_open() {
+        let dir = data_dir();
+        let policy = policy(dir.path());
+        let file = dir.path().join("repos/r/pic.png");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, b"one").unwrap();
+        let canonical = policy.resolve(&file.to_string_lossy()).unwrap();
+        let before = std::fs::symlink_metadata(&canonical).unwrap();
+        let max = zeron_proto::HOST_FILE_BYTES_MAX as u64;
+        // Sanity: without the swap the handle opens.
+        assert!(open_verified(&canonical, &before, max).is_ok());
+        // Replaced after the lstat (the old file renamed aside so its inode
+        // is not recycled): the handle names another inode, so nothing is
+        // read from it.
+        std::fs::rename(&canonical, file.parent().unwrap().join("aside.png")).unwrap();
+        std::fs::write(&canonical, b"two").unwrap();
+        let error = open_verified(&canonical, &before, max).unwrap_err();
+        assert!(
+            matches!(&error, HostFileError::Io(message) if message == CHANGED_MESSAGE),
+            "{error:?}"
+        );
+        // Swapped for a link to Zeron's state: opens the state's inode, which
+        // is not `before`'s, so it is refused as well.
+        let state = dir.path().join("cloud/credentials.json");
+        std::fs::create_dir_all(state.parent().unwrap()).unwrap();
+        std::fs::write(&state, b"secret").unwrap();
+        let before = std::fs::symlink_metadata(&canonical).unwrap();
+        std::fs::remove_file(&canonical).unwrap();
+        std::os::unix::fs::symlink(&state, &canonical).unwrap();
+        let error = open_verified(&canonical, &before, max).unwrap_err();
+        assert!(
+            matches!(&error, HostFileError::Io(message) if message == CHANGED_MESSAGE),
+            "{error:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_a_fifo_and_a_dangling_link_are_not_files_and_never_hang() {
+        let dir = data_dir();
+        let policy = policy(dir.path());
+        let root = dir.path().join("repos/r");
+        std::fs::create_dir_all(&root).unwrap();
+        let fifo = root.join("fifo");
+        let c_path = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: a valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        let dangling = root.join("dangling");
+        std::os::unix::fs::symlink(root.join("gone"), &dangling).unwrap();
+        for path in [root.clone(), fifo, dangling] {
+            let started = std::time::Instant::now();
+            let error = read_file_chunk(&policy, &path.to_string_lossy(), 0).unwrap_err();
+            assert!(matches!(error, HostFileError::NotAFile), "{}: {error:?}", path.display());
+            assert!(started.elapsed() < std::time::Duration::from_secs(5));
         }
     }
 }
