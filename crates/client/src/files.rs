@@ -1,10 +1,11 @@
 //! Reading what a reply names, from the phone: file metadata and file text
 //! of the device hosting a chat.
 //!
-//! Three host RPCs, all forwarded to the chat's device like any other:
+//! Four host RPCs, all forwarded to the chat's device like any other:
 //! `GetPathsMetadata` (is it there, and what is it), `ReadWorkspaceFile` (a
-//! file inside the chat's root) and `ReadHostFile` (an absolute path, read
-//! only, independent of any workspace).
+//! file inside the chat's root), `ReadHostFile` (an absolute path, read
+//! only, independent of any workspace) and `ReadHostFileChunk` (the same
+//! path gate, the file's bytes: [`Client::read_file_bytes`]).
 //!
 //! # Anchoring
 //!
@@ -28,11 +29,12 @@
 //! through a symlink makes an in-root absolute path read `outside`, which is
 //! harmless — `ReadHostFile` serves it all the same.
 
+use base64::Engine as _;
 use serde::de::DeserializeOwned;
 use zeron_proto::{
-    GetPathsMetadataRequest, GetPathsMetadataResult, HostPathKind, MAX_GET_PATHS_METADATA,
-    ReadHostFileRequest, ReadWorkspaceFileRequest, WorkspaceFileText, WorkspaceReadOnlyReason,
-    WorkspaceTarget,
+    GetPathsMetadataRequest, GetPathsMetadataResult, HOST_FILE_BYTES_MAX, HostFileChunk,
+    HostPathKind, MAX_GET_PATHS_METADATA, ReadHostFileChunkRequest, ReadHostFileRequest,
+    ReadWorkspaceFileRequest, WorkspaceFileText, WorkspaceReadOnlyReason, WorkspaceTarget,
 };
 use zeron_rpc::capability_errors as codes;
 use zeron_rpc::methods;
@@ -71,13 +73,51 @@ pub struct FileRead {
     pub truncated: bool,
 }
 
+/// A file's bytes, read whole ([`Client::read_file_bytes`]).
+#[derive(Clone, PartialEq, Eq)]
+pub struct FileBytes {
+    pub bytes: Vec<u8>,
+    /// `type/subtype`, as the host says it: a PNG, JPEG, GIF or WebP by its
+    /// first bytes (so a `logo.png` of zeros is not an image), anything else
+    /// by its name, `application/octet-stream` when neither knows.
+    pub mime: String,
+    /// The file's own name (the last part of its resolved path).
+    pub name: String,
+    /// Length of the file; always `bytes.len()`.
+    pub size: u64,
+}
+
+impl std::fmt::Debug for FileBytes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FileBytes")
+            .field("bytes", &format_args!("{} bytes", self.bytes.len()))
+            .field("mime", &self.mime)
+            .field("name", &self.name)
+            .field("size", &self.size)
+            .finish()
+    }
+}
+
+impl FileBytes {
+    /// Whether the viewer can draw it: a PNG, JPEG, GIF or WebP (the host
+    /// has checked the bytes, not just the name).
+    pub fn is_image(&self) -> bool {
+        is_image_mime(&self.mime)
+    }
+}
+
+/// The picture types the host names from a file's first bytes.
+pub fn is_image_mime(mime: &str) -> bool {
+    matches!(mime, "image/png" | "image/jpeg" | "image/gif" | "image/webp")
+}
+
 /// Why a file could not be read or described.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum FileError {
     /// No such file (or the chat's folder is gone).
     #[error("no such file")]
     NotFound,
-    /// Over the host's 8 MiB preview ceiling.
+    /// Over the host's ceiling: 8 MiB for text, 10 MiB for bytes.
     #[error("the file is too large to preview")]
     TooLarge,
     /// The host refuses to serve it: Zeron's own state, or a file its
@@ -107,13 +147,24 @@ impl FileError {
     /// missing file (the engine gives that error no code).
     fn of(method: &str, error: ClientError) -> Self {
         if let Some(code) = error.host_failure_of(method) {
-            let known = match (method, code) {
-                (methods::READ_HOST_FILE, codes::HOST_FILE_NOT_FOUND)
-                | (methods::READ_WORKSPACE_FILE, "file not found") => Some(Self::NotFound),
-                (methods::READ_HOST_FILE, codes::HOST_FILE_TOO_LARGE) => Some(Self::TooLarge),
-                (methods::READ_HOST_FILE, codes::HOST_FILE_BLOCKED)
-                | (methods::READ_WORKSPACE_FILE, "file escaped workspace") => Some(Self::Blocked),
-                (methods::READ_HOST_FILE, codes::HOST_FILE_NETWORK_PATH) => Some(Self::NetworkPath),
+            let by_path = matches!(
+                method,
+                methods::READ_HOST_FILE | methods::READ_HOST_FILE_CHUNK
+            );
+            let known = match code {
+                codes::HOST_FILE_NOT_FOUND if by_path => Some(Self::NotFound),
+                "file not found" if method == methods::READ_WORKSPACE_FILE => {
+                    Some(Self::NotFound)
+                }
+                codes::HOST_FILE_TOO_LARGE if by_path => Some(Self::TooLarge),
+                codes::HOST_FILE_BLOCKED if by_path => Some(Self::Blocked),
+                "file escaped workspace" if method == methods::READ_WORKSPACE_FILE => {
+                    Some(Self::Blocked)
+                }
+                codes::HOST_FILE_NETWORK_PATH if by_path => Some(Self::NetworkPath),
+                codes::HOST_FILE_NOT_A_FILE if method == methods::READ_HOST_FILE_CHUNK => {
+                    Some(Self::NotAFile)
+                }
                 _ => None,
             };
             return known.unwrap_or_else(|| Self::Other(code.to_owned()));
@@ -218,6 +269,89 @@ impl Client {
         }
     }
 
+    /// The bytes of `path` (as a link wrote it) on the device hosting
+    /// `chat_id`, whole, at most 10 MiB — for an image to draw or a file to
+    /// save. `path` and `outside` are `read_file`'s, and the path is anchored
+    /// the same way; only the read differs: always the host's own
+    /// (`ReadHostFileChunk`, by the absolute path, a symlink followed), so a
+    /// relative path needs the chat's folder (`FileError::Other` when it is
+    /// not known). Errors are `read_file`'s kinds: `NotFound`, `TooLarge`
+    /// (over 10 MiB), `Blocked`, `NetworkPath`, `Offline`, `NotAFile` (a
+    /// folder, FIFO, device, dangling link), `Unsupported` (a host older
+    /// than the call).
+    ///
+    /// Chunks of about 384 KiB, one call each. A file that changes while it
+    /// is read is read again from the start, once.
+    pub async fn read_file_bytes(
+        &self,
+        chat_id: &str,
+        path: &str,
+        _outside: bool,
+    ) -> Result<FileBytes, FileError> {
+        let (device, cwd) = self.chat_files_host(chat_id)?;
+        // Anchored as `read_file` does; the host read takes the whole path.
+        let absolute = resolve(cwd.as_deref(), path)?.absolute;
+        for attempt in 0..2 {
+            match self.read_chunks(&device, &absolute).await {
+                Err(FileError::Other(message)) if message == CHANGED && attempt == 0 => {}
+                result => return result,
+            }
+        }
+        Err(FileError::Other(CHANGED.into()))
+    }
+
+    async fn read_chunks(&self, device: &str, absolute: &str) -> Result<FileBytes, FileError> {
+        let bad = |what: &str| FileError::Other(format!("the host sent a bad chunk: {what}"));
+        let mut bytes: Vec<u8> = Vec::new();
+        let mut first: Option<HostFileChunk> = None;
+        // Whole file at the biggest chunk, plus the empty one past the end.
+        let most = HOST_FILE_BYTES_MAX / zeron_proto::HOST_FILE_CHUNK_BYTES + 2;
+        for _ in 0..most {
+            let request = ReadHostFileChunkRequest {
+                path: absolute.to_owned(),
+                offset: bytes.len() as u64,
+            };
+            let chunk: HostFileChunk = self
+                .files_call(device, methods::READ_HOST_FILE_CHUNK, &request)
+                .await?;
+            if chunk.size > HOST_FILE_BYTES_MAX as u64 {
+                return Err(FileError::TooLarge);
+            }
+            if let Some(first) = &first
+                && (first.revision != chunk.revision || first.size != chunk.size)
+            {
+                return Err(FileError::Other(CHANGED.into()));
+            }
+            let data = base64::engine::general_purpose::STANDARD
+                .decode(&chunk.data)
+                .map_err(|_| bad("not base64"))?;
+            if chunk.next_offset != bytes.len() as u64 + data.len() as u64 {
+                return Err(bad("it does not continue where the last ended"));
+            }
+            if data.is_empty() && !chunk.done {
+                return Err(bad("empty, and not the last"));
+            }
+            bytes.extend_from_slice(&data);
+            if bytes.len() as u64 > chunk.size {
+                return Err(bad("more than the file's size"));
+            }
+            let done = chunk.done;
+            let first = first.get_or_insert(chunk);
+            if done {
+                if bytes.len() as u64 != first.size {
+                    return Err(FileError::Other(CHANGED.into()));
+                }
+                return Ok(FileBytes {
+                    size: first.size,
+                    mime: std::mem::take(&mut first.mime_type),
+                    name: std::mem::take(&mut first.name),
+                    bytes,
+                });
+            }
+        }
+        Err(bad("it never ends"))
+    }
+
     async fn read_host(&self, device: &str, absolute: String) -> Result<FileRead, FileError> {
         let request = ReadHostFileRequest { path: absolute };
         let file: WorkspaceFileText = self
@@ -263,6 +397,9 @@ impl Client {
             .map_err(|e| ClientError::host_failure(method, &format!("unreadable reply: {e}")))
     }
 }
+
+/// What a chunked read says when the file changed under it.
+const CHANGED: &str = "the file changed while it was being read";
 
 /// `ReadWorkspaceFile`'s failure for a path with a symlink before its last
 /// component (the engine gives it no code).
@@ -659,6 +796,25 @@ mod tests {
             fail(workspace, "file escaped workspace"),
             FileError::Blocked
         );
+        // The bytes call has the same codes, and one more.
+        let chunk = methods::READ_HOST_FILE_CHUNK;
+        assert_eq!(fail(chunk, "not_found"), FileError::NotFound);
+        assert_eq!(fail(chunk, "too_large"), FileError::TooLarge);
+        assert_eq!(fail(chunk, "blocked"), FileError::Blocked);
+        assert_eq!(fail(chunk, "network_path"), FileError::NetworkPath);
+        assert_eq!(fail(chunk, "not_a_file"), FileError::NotAFile);
+        assert_eq!(fail(host, "not_a_file"), FileError::Other("not_a_file".into()));
+        assert_eq!(
+            FileError::of(
+                chunk,
+                ClientError::Unsupported("ReadHostFileChunk on dev-mac".into())
+            ),
+            FileError::Unsupported
+        );
+        assert_eq!(
+            FileError::of(chunk, ClientError::HostUnavailable("dev-mac".into())),
+            FileError::Offline
+        );
         // A code is read for its own method only.
         assert_eq!(
             fail(workspace, "not_found"),
@@ -686,6 +842,17 @@ mod tests {
             call(ClientError::host_failure("Other", "not_found")),
             FileError::Other("host error: Other: not_found".into())
         );
+    }
+
+    #[test]
+    fn only_the_four_pictures_the_host_names_from_bytes_are_images() {
+        for mime in ["image/png", "image/jpeg", "image/gif", "image/webp"] {
+            assert!(is_image_mime(mime), "{mime}");
+        }
+        // Named by extension only, or no picture at all.
+        for mime in ["image/svg+xml", "image/bmp", "image/heic", "application/octet-stream", "text/plain", ""] {
+            assert!(!is_image_mime(mime), "{mime}");
+        }
     }
 
     #[test]

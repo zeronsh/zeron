@@ -1,5 +1,6 @@
 //! The demo host's files: a small fixed disk answering the file RPCs
-//! (`GetPathsMetadata`, `ReadWorkspaceFile`, `ReadHostFile`, and the name
+//! (`GetPathsMetadata`, `ReadWorkspaceFile`, `ReadHostFile`,
+//! `ReadHostFileChunk` (a file's bytes), and the name
 //! search `WarmWorkspaceSearch` / `SearchWorkspaceFiles` a link is looked for
 //! by) with the engine's reply shapes and refusals
 //! (crates/engine/src/{workspace_files,host_paths}.rs), so a transcript's
@@ -16,7 +17,8 @@
 
 use zeron_proto::{
     GetPathsMetadataRequest, GetPathsMetadataResult, HostPathKind, HostPathMetadata,
-    MAX_GET_PATHS_METADATA, ReadHostFileRequest, ReadWorkspaceFileRequest,
+    HOST_FILE_BYTES_MAX, HOST_FILE_CHUNK_BYTES, HostFileChunk, MAX_GET_PATHS_METADATA,
+    ReadHostFileChunkRequest, ReadHostFileRequest, ReadWorkspaceFileRequest,
     SearchWorkspaceFilesRequest, WarmWorkspaceSearchRequest, WarmWorkspaceSearchResult,
     WorkspaceEntryKind, WorkspaceFileSearchMatch, WorkspaceFileText, WorkspaceLineEnding,
     WorkspaceReadOnlyReason, WorkspaceSearchIndexState, WorkspaceTextEncoding,
@@ -34,8 +36,10 @@ const MAX_PREVIEW_BYTES: u64 = 8 * 1024 * 1024;
 
 enum Node {
     Text(&'static str),
-    /// Holds a NUL: shown as binary.
+    /// Holds a NUL: shown as binary (its bytes are zeros, and no picture).
     Binary(u64),
+    /// A real PNG ([`screenshot_png`]): binary as text, a picture as bytes.
+    Image,
     /// Bigger than the preview ceiling (never allocated).
     Huge(u64),
     /// Points at nothing.
@@ -394,6 +398,8 @@ const FILES: &[(&str, Node)] = &[
     ("/Users/dev/zeron/crates/mobile/src/long.rs", Node::Text(LONG_RS)),
     ("/Users/dev/zeron/crates/mobile/src/mixed.rs", Node::Text(MIXED_RS)),
     ("/Users/dev/zeron/assets/logo.png", Node::Binary(4096)),
+    // A real picture, for the viewers to draw (`logo.png` stays no image).
+    ("/Users/dev/zeron/assets/screenshot.png", Node::Image),
     (
         "/Users/dev/zeron/target/debug/zeron",
         Node::Huge(12 * 1024 * 1024),
@@ -500,8 +506,15 @@ fn size_of(node: &Node) -> u64 {
     match node {
         Node::Text(text) => text.len() as u64,
         Node::Binary(size) | Node::Huge(size) => *size,
+        Node::Image => screenshot_png().len() as u64,
         Node::DanglingLink | Node::Link(_) => 0,
     }
+}
+
+/// The demo picture: a 96 × 64 PNG, a few KB.
+pub(crate) fn screenshot_png() -> &'static [u8] {
+    static PNG: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    PNG.get_or_init(|| super::png::gradient(96, 64, 0))
 }
 
 fn mime_of(path: &str) -> Option<&'static str> {
@@ -573,7 +586,7 @@ fn reply(path: &str, node: &Node, outside: bool) -> WorkspaceFileText {
             Some((*text).to_owned()),
             false,
         ),
-        Node::Binary(_) => base(
+        Node::Binary(_) | Node::Image => base(
             WorkspaceTextEncoding::Binary,
             Some(WorkspaceReadOnlyReason::Binary),
             None,
@@ -620,7 +633,7 @@ fn params<T: serde::de::DeserializeOwned>(method: &str, value: &serde_json::Valu
         .map_err(|e| ClientError::host_failure(method, &format!("bad params: {e}")))
 }
 
-/// Answer one of the three file RPCs; `None` for any other method.
+/// Answer one of the file RPCs; `None` for any other method.
 pub(super) fn serve(
     client: &ClientInner,
     method: &str,
@@ -642,6 +655,10 @@ pub(super) fn serve(
         methods::READ_HOST_FILE => {
             let request: ReadHostFileRequest = params(method, value)?;
             json(&read_host(method, &request.path)?)?
+        }
+        methods::READ_HOST_FILE_CHUNK => {
+            let request: ReadHostFileChunkRequest = params(method, value)?;
+            json(&read_chunk(method, &request.path, request.offset)?)?
         }
         methods::READ_WORKSPACE_FILE => {
             let request: ReadWorkspaceFileRequest = params(method, value)?;
@@ -796,4 +813,58 @@ fn read_host(method: &str, written: &str) -> Result<WorkspaceFileText> {
         }
         Some(Entry::File(node)) => Ok(reply(&path, node, true)),
     }
+}
+
+/// `ReadHostFileChunk`: the engine's read of a file's bytes, on the demo
+/// disk. The same refusals as [`read_host`] (a link on the way is followed),
+/// `not_a_file` for what is not a file, `too_large` over the bytes ceiling;
+/// then the engine's chunking from `offset`. The bytes of a text file are
+/// its text, of a binary one zeros, of an image the PNG.
+fn read_chunk(method: &str, written: &str, offset: u64) -> Result<HostFileChunk> {
+    use base64::Engine as _;
+    let refuse = |code: &str| ClientError::host_failure(method, code);
+    if written.starts_with("//") || written.starts_with("\\\\") {
+        return Err(refuse(codes::HOST_FILE_NETWORK_PATH));
+    }
+    let path = expand_home(written);
+    if !path.starts_with('/') || is_internal(&path) {
+        return Err(refuse(codes::HOST_FILE_BLOCKED));
+    }
+    let Canonical::Path(path) = canonical(&path) else {
+        return Err(refuse(codes::HOST_FILE_NOT_A_FILE));
+    };
+    if is_internal(&path) {
+        return Err(refuse(codes::HOST_FILE_BLOCKED));
+    }
+    let node = match entry_at(&path) {
+        None => return Err(refuse(codes::HOST_FILE_NOT_FOUND)),
+        Some(Entry::Folder) => return Err(refuse(codes::HOST_FILE_NOT_A_FILE)),
+        Some(Entry::File(node)) => node,
+    };
+    if size_of(node) > HOST_FILE_BYTES_MAX as u64 {
+        return Err(refuse(codes::HOST_FILE_TOO_LARGE));
+    }
+    let (bytes, mime): (std::borrow::Cow<[u8]>, &str) = match node {
+        Node::Text(text) => (
+            text.as_bytes().into(),
+            mime_of(&path).unwrap_or("application/octet-stream"),
+        ),
+        Node::Binary(size) => (vec![0; *size as usize].into(), "application/octet-stream"),
+        Node::Image => (screenshot_png().into(), "image/png"),
+        Node::Huge(_) | Node::DanglingLink | Node::Link(_) => {
+            return Err(refuse(codes::HOST_FILE_NOT_A_FILE));
+        }
+    };
+    let size = bytes.len() as u64;
+    let start = offset.min(size);
+    let end = (start + HOST_FILE_CHUNK_BYTES as u64).min(size);
+    Ok(HostFileChunk {
+        name: path.rsplit('/').next().unwrap_or_default().to_owned(),
+        mime_type: mime.to_owned(),
+        data: base64::engine::general_purpose::STANDARD.encode(&bytes[start as usize..end as usize]),
+        size,
+        revision: format!("{size}-demo"),
+        next_offset: end,
+        done: end >= size,
+    })
 }
