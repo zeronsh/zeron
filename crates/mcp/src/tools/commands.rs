@@ -49,32 +49,32 @@ pub(super) fn catalog() -> Vec<ToolDef> {
     vec![
         ToolDef {
             name: RUN_COMMAND,
-            description: "Run a shell command on this device or on any other of the person's online devices (see list_devices; a Cloud machine must be awake), exactly as you would with your own shell tool: builds, tests, git, package managers, scripts, servers. It runs in the user's shell there (PowerShell on Windows) with the PATH and variables their login shell sets, and no input or terminal. The working directory carries over between commands on the same device (`cd` sticks; environment variables don't); the first command on a device starts in `cwd`, or your chat's folder on its own device, or home. Returns `output` (stdout and stderr together; long output keeps its start and end), `exitCode`, and `timedOut`: a command still running at `timeout_secs` (default 120, at most 600) is killed with everything it started, and anything a command leaves running (`server &`) ends with it. For something that keeps running — a dev server, a watcher, a long build — pass `background: true`: it returns an `id` at once; read what it prints with command_output and stop it with stop_command. Background commands stop on their own when this chat is archived or deleted. Only a chat with full access may use this.",
+            description: "Run a shell command on this or another online device (full access required). Working dir persists per device. Returns output, exitCode, timedOut; background=true returns id for command_output/stop_command.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "command": { "type": "string", "description": "The command, as you'd type it in a terminal there." },
+                    "command": { "type": "string", "description": "Shell command." },
                     "device": device_schema(),
-                    "cwd": { "type": "string", "description": "Folder on that device to run it in (sets where later commands there start, too)." },
+                    "cwd": { "type": "string", "description": "Working directory on device." },
                     "timeout_secs": { "type": "integer", "minimum": 1, "maximum": MAX_TIMEOUT_SECS, "default": DEFAULT_TIMEOUT_SECS },
-                    "background": { "type": "boolean", "default": false, "description": "Leave it running and return its id at once." }
+                    "background": { "type": "boolean", "default": false, "description": "Run in background and return id." }
                 },
                 "required": ["command"]
             }),
         },
         ToolDef {
             name: COMMAND_OUTPUT,
-            description: "What a background command printed since you last asked (its newest 48 KiB; `omittedBytes` counts what's gone), and whether it's `running`, `exited` (with `exitCode`) or `stopped`. To wait for something (a server to be ready), run_command `sleep 2` and ask again.",
+            description: "Read new output (up to 48 KiB) and status (running, exited, stopped) of a background command.",
             input_schema: json!({ "type": "object", "properties": { "id": id_schema() }, "required": ["id"] }),
         },
         ToolDef {
             name: STOP_COMMAND,
-            description: "Stop a background command and everything it started; returns what it printed since you last asked.",
+            description: "Stop a background command and its children; returns unread output.",
             input_schema: json!({ "type": "object", "properties": { "id": id_schema() }, "required": ["id"] }),
         },
         ToolDef {
             name: LIST_COMMANDS,
-            description: "The background commands this chat started on a device (this one when omitted): each one's id, command, folder, status and how long it ran. Ended ones are listed for an hour.",
+            description: "List background commands started by this chat on a device (default local).",
             input_schema: json!({ "type": "object", "properties": { "device": device_schema() } }),
         },
     ]
