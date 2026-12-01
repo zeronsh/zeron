@@ -301,6 +301,44 @@ local outside: { [string]: string } = {
 local function canonical(path: string): string
 	return (string.gsub(path, "^/tmp/", "/private/tmp/"))
 end
+-- Binary files on another device and what their bytes call brings
+-- (`files.read_bytes`): "image" (a picture, shown), "binary" (is not one: as
+-- a binary file, though named .png or not), or the error it fails with.
+local BYTES_OF: { [string]: string } = {
+	["/tmp/outside/fake.png"] = "binary",
+	["/tmp/outside/old.png"] = "unsupported",
+	["/tmp/outside/old.bin"] = "unsupported",
+	["/tmp/outside/vanished.png"] = "not_found",
+	["/tmp/outside/swapped.png"] = "not_a_file",
+	["/tmp/outside/mega.bin"] = "too_large",
+	["/tmp/outside/odd.png"] = "the device said something odd",
+}
+-- A binary file's bytes, as `data = true` brings them in base64.
+local BINARY_BASE64 = "AFBLAwQNChoKw6kAAQ=="
+stub.read_bytes = function(target: api.Target, path: string, data: boolean?): any
+	note(`read_bytes:{target.device or "here"}:{path}:{if data then "data" else "image"}`)
+	if target.device == "off" then
+		return settle(nil, "offline")
+	end
+	local failed = BYTES_OF[path]
+	if failed and failed ~= "binary" then
+		return settle(nil, failed)
+	end
+	local image = path == "/tmp/outside/shot.png"
+	local file: { [string]: any } = {
+		name = string.match(path, "[^/]+$"),
+		mime = if image then "image/png" else "application/octet-stream",
+		size = 14,
+		image = image,
+	}
+	if data then
+		file.base64 = BINARY_BASE64
+	elseif image then
+		-- (A picture of the app's own, as a file kept here would be.)
+		file.src = "assets/favicons/zgx.png"
+	end
+	return settle(file)
+end
 stub.read_host = function(target: api.Target, path: string): any
 	note(`read_host:{target.device or "here"}:{path}`)
 	if target.device == "off" then
@@ -333,6 +371,9 @@ stub.read_host = function(target: api.Target, path: string): any
 	elseif path == "/tmp/outside/shot.png" then
 		-- (Where it is, a picture of the app's own, as `image`'s.)
 		return file({ encoding = "binary", size = 1, absolute = if here then "assets/favicons/zgx.png" else nil })
+	elseif BYTES_OF[path] ~= nil then
+		-- (Binary files whose bytes say more: see `read_bytes`.)
+		return file({ encoding = "binary", size = 14 })
 	end
 	local text = outside[path]
 	if not text then

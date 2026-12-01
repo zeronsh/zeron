@@ -107,10 +107,17 @@ copies the words as the agent wrote them, not the resolved path.
 
 The tab for a file outside the folder is saved with the panel's tabs and read
 again when it shows; a file that has gone is the viewer's error with Try Again.
-Nothing can be typed into it. Download saves the text of a file of another
-device (`files.read` inside the folder, `files.read_host` outside) where the
-person chooses, with its original line endings and BOM; it is not offered for a
-folder.
+Nothing can be typed into it. A picture on another device shows as a picture:
+the tab reads its bytes once as it opens (`files.read_bytes`, the engine's
+`ReadHostFileChunk`, at most 10 MiB, kept as a file in the app's picture cache);
+a binary file that isn't a picture, or one on a device from before that call,
+keeps its "isn't text" notice. Download saves a file of another device
+(`files.read` inside the folder, `files.read_host` outside) where the person
+chooses: a text with its original line endings and BOM, anything else
+(a binary file, a picture, a text over the host's 8 MiB) byte for byte through
+`files.read_bytes`; beyond 10 MiB a toast says it is too big. A device from
+before the bytes call can still download text, and says why for the rest. It is
+not offered for a folder.
 
 ### Where a link shows up
 
@@ -262,10 +269,6 @@ is the only target handed to the OS; nothing else ever is.
   wrote.
 - **⌘-click on `vscode://file/…`** opens the file in the default app, not in the
   editor the link names; the menu has no *Open in ▸ editor* either.
-- **Download is text only:** the engine can now give a file's bytes
-  (`ReadHostFileChunk`), but the desktop doesn't use it yet: a binary file or a
-  picture of another device has no bytes to give (nothing is written), and a
-  picture outside the chat's folder on another device reads as "isn't text".
 - **`#heading` in a Files preview** does not scroll to the heading (the document's own
   anchors are left to the document).
 - **A home folder is not searched by name**, and a file in an ignored folder

@@ -283,10 +283,74 @@ test("outside file: Markdown is set for reading and a picture shows, read-only",
 	expect(app:has('role:button "Save"')).to_be(false)
 	open(app, "/tmp/outside/shot.png")
 	expect(app:wait('role:img "shot.png"', { timeout_ms = 15000 })).to_be(true)
-	-- On another device its bytes aren't read from outside the folder: said
-	-- as a file that isn't text.
+	-- (On this Mac, from its path: the engine's bytes aren't asked for.)
+	expect(calls(app)).never.to_contain("read_bytes:")
+end)
+
+test("outside file: a picture on another device shows as one, its bytes read once as the tab opens", function()
+	local app = open_panel()
 	open(app, "/tmp/outside/shot.png", "mac-2")
-	expect(app:wait('"shot.png isn\'t text"', { timeout_ms = 15000 })).to_be(true)
+	expect(app:wait('role:img "shot.png"', { timeout_ms = 15000 })).to_be(true)
+	app:frames(20)
+	expect(app:has('"shot.png isn\'t text"')).to_be(false)
+	-- Read from there by its whole path, as a picture, once.
+	expect(count(app, "read_host:mac%-2:/tmp/outside/shot.png")).to_be(1)
+	expect(count(app, "read_bytes:mac%-2:/tmp/outside/shot.png:image")).to_be(1)
+	expect(calls(app)).never.to_contain(":data")
+	-- Read-only, said to be on another device, nothing to open or reveal; Download is.
+	expect(app:has('#host-file-bar >> "On another device"')).to_be(true)
+	expect(app:has('#host-file-bar >> role:button "Open in Default App"')).to_be(false)
+	expect(app:has('#host-file-bar >> role:button "Download"')).to_be(true)
+	expect(app:error()).to_be(nil)
+end)
+
+test("outside file: a binary file on another device that isn't a picture says it isn't text, even one named .png", function()
+	local app = open_panel()
+	for _, name in { "blob.bin", "fake.png" } do
+		open(app, `/tmp/outside/{name}`, "mac-2")
+		expect(app:wait(`"{name} isn't text"`, { timeout_ms = 15000 })).to_be(true)
+		expect(count(app, `read_bytes:mac%-2:/tmp/outside/{name}:image`)).to_be(1)
+		expect(app:has(`role:img "{name}"`)).to_be(false)
+	end
+	-- (On this Mac a binary file stays one without asking for its bytes.)
+	local asked = count(app, "read_bytes:")
+	open(app, "/tmp/outside/blob.bin")
+	expect(app:wait('#host-file-bar >> role:button "Open in Default App"', { timeout_ms = 15000 })).to_be(true)
+	expect(count(app, "read_bytes:")).to_be(asked)
+end)
+
+test("outside file: a device from before the bytes call, or one that says something odd, keeps its binary file", function()
+	local app = open_panel()
+	for _, name in { "old.png", "old.bin", "odd.png" } do
+		open(app, `/tmp/outside/{name}`, "mac-2")
+		expect(app:wait(`"{name} isn't text"`, { timeout_ms = 15000 })).to_be(true)
+		expect(app:has("#panel-strip")).to_be(true)
+	end
+	-- (Not an error: no Try again, no words of the host's.)
+	expect(app:has('role:button "Try again"')).to_be(false)
+	-- The older device has no bytes to save; the other may have.
+	open(app, "/tmp/outside/old.png", "mac-2")
+	expect(app:wait('"old.png isn\'t text"', { timeout_ms = 15000 })).to_be(true)
+	app:frames(20)
+	expect(app:has('#host-file-bar >> role:button "Download"')).to_be(false)
+	open(app, "/tmp/outside/odd.png", "mac-2")
+	expect(app:wait('"odd.png isn\'t text"', { timeout_ms = 15000 })).to_be(true)
+	app:frames(20)
+	expect(app:has('#host-file-bar >> role:button "Download"')).to_be(true)
+	expect(app:error()).to_be(nil)
+end)
+
+test("outside file: bytes that can't be read say why as a read does: gone, not a file, too big, out of reach", function()
+	local app = open_panel()
+	open(app, "/tmp/outside/vanished.png", "mac-2")
+	expect(app:wait('"That file isn\'t there any more."', { timeout_ms = 15000 })).to_be(true)
+	expect(app:has('role:button "Try again"')).to_be(true)
+	open(app, "/tmp/outside/swapped.png", "mac-2")
+	expect(app:wait('"It isn\'t a regular file, so there\'s nothing here to read."', { timeout_ms = 15000 })).to_be(true)
+	open(app, "/tmp/outside/mega.bin", "mac-2")
+	expect(app:wait('"mega.bin is too big to show here"', { timeout_ms = 15000 })).to_be(true)
+	expect(app:has('#host-file-bar >> role:button "Download"')).to_be(false)
+	expect(app:error()).to_be(nil)
 end)
 
 test("outside file: closing the tab lets it go; the panel's other tabs are as they were", function()

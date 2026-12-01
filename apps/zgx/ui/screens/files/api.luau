@@ -94,6 +94,12 @@ function M.create(target: Target, path: string, dir: boolean, checkout: string):
 	return ui.call("files.create", { target = target, path = path, dir = dir, checkout = checkout })
 end
 
+-- A file's bytes on its device (src/files.rs `files.read_bytes`): a picture
+-- as `src`, a file I want whole (`data`) as `base64`.
+function M.read_bytes(target: Target, path: string, data: boolean?): any
+	return ui.call("files.read_bytes", { target = target, path = path, data = data })
+end
+
 function M.image(target: Target, path: string, checkout: string): any
 	return ui.call("files.image", { target = target, path = path, checkout = checkout })
 end
