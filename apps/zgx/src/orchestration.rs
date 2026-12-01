@@ -348,9 +348,11 @@ pub(crate) fn actions(host: &ScriptHost, window: u64) {
     let o = ORCHESTRATION.with(Rc::clone);
     host.async_action("orchestration.op", move |op| {
         let mut params = crate::plugins::value_json(&op);
+        // (Decided at the call, never as the future is first polled: a
+        // switch in the same turn mustn't let it through.)
+        let allowed = crate::orchestrators::refuse().and_then(|()| crate::plugins::preview::refuse("orchestration.op"));
         async move {
-            crate::orchestrators::refuse()?;
-            crate::plugins::preview::refuse("orchestration.op")?;
+            allowed?;
             person_op(&params)?;
             if params["op"] == "dump" {
                 carry_dump(&op, &mut params).await?;
@@ -361,9 +363,11 @@ pub(crate) fn actions(host: &ScriptHost, window: u64) {
     });
     host.async_action("orchestration.answer_ask", move |args| {
         let params = answer_params(&args);
+        // (Decided at the call, never as the future is first polled: a
+        // switch in the same turn mustn't let it through.)
+        let allowed = crate::orchestrators::refuse().and_then(|()| crate::plugins::preview::refuse("orchestration.answer_ask"));
         async move {
-            crate::orchestrators::refuse()?;
-            crate::plugins::preview::refuse("orchestration.answer_ask")?;
+            allowed?;
             let params = params?;
             let reply = engine::get().call("Orchestrate", params).await?;
             Ok(if reply.is_null() { Value::Nil } else { crate::plugins::json_value(&reply) })
@@ -371,9 +375,11 @@ pub(crate) fn actions(host: &ScriptHost, window: u64) {
     });
     host.async_action("orchestration.defer_ask", move |args| {
         let params = defer_params(&args);
+        // (Decided at the call, never as the future is first polled: a
+        // switch in the same turn mustn't let it through.)
+        let allowed = crate::orchestrators::refuse().and_then(|()| crate::plugins::preview::refuse("orchestration.defer_ask"));
         async move {
-            crate::orchestrators::refuse()?;
-            crate::plugins::preview::refuse("orchestration.defer_ask")?;
+            allowed?;
             let params = params?;
             let reply = engine::get().call("Orchestrate", params).await?;
             Ok(if reply.is_null() { Value::Nil } else { crate::plugins::json_value(&reply) })
@@ -385,9 +391,11 @@ pub(crate) fn actions(host: &ScriptHost, window: u64) {
             Some(Value::Num(ms)) if *ms >= 0.0 => *ms as u64,
             _ => 0,
         };
+        // (Decided at the call, never as the future is first polled: a
+        // switch in the same turn mustn't let it through.)
+        let allowed = crate::orchestrators::refuse().and_then(|()| crate::plugins::preview::refuse("orchestration.remove_later"));
         async move {
-            crate::orchestrators::refuse()?;
-            crate::plugins::preview::refuse("orchestration.remove_later")?;
+            allowed?;
             let id = id.ok_or("a card id")?;
             let wait = Duration::from_millis(ms).min(REMOVE_WAIT_MAX);
             let turn = remove_later(&id);

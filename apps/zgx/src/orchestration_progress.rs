@@ -113,9 +113,11 @@ pub(crate) fn close() {
 pub(crate) fn actions(host: &ScriptHost) {
     host.async_action("orchestration.progress_check", move |chat| {
         let chat = crate::auth::text(&chat);
+        // (Decided at the call, never as the future is first polled: a
+        // switch in the same turn mustn't let it through.)
+        let allowed = crate::orchestrators::refuse().and_then(|()| crate::plugins::preview::refuse("orchestration.progress_check"));
         async move {
-            crate::orchestrators::refuse()?;
-            crate::plugins::preview::refuse("orchestration.progress_check")?;
+            allowed?;
             if chat.is_empty() {
                 return Err("invalid".to_string());
             }

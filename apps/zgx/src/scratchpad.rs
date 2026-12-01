@@ -128,26 +128,32 @@ pub(crate) fn close() {
 pub(crate) fn actions(host: &ScriptHost) {
     host.async_action("scratchpad.set_text", move |text| {
         let text = crate::auth::text(&text);
+        // (Decided at the call, never as the future is first polled: a
+        // switch in the same turn mustn't let it through.)
+        let allowed = crate::orchestrators::refuse().and_then(|()| crate::plugins::preview::refuse("scratchpad.set_text"));
         async move {
-            crate::orchestrators::refuse()?;
-            crate::plugins::preview::refuse("scratchpad.set_text")?;
+            allowed?;
             rev_of(engine::get().call("Scratchpad", json!({ "op": "setText", "text": text })).await?)
         }
     });
     host.async_action("scratchpad.set_shapes", move |shapes| {
         let shapes = shapes_json(&shapes);
+        // (Decided at the call, never as the future is first polled: a
+        // switch in the same turn mustn't let it through.)
+        let allowed = crate::orchestrators::refuse().and_then(|()| crate::plugins::preview::refuse("scratchpad.set_shapes"));
         async move {
-            crate::orchestrators::refuse()?;
-            crate::plugins::preview::refuse("scratchpad.set_shapes")?;
+            allowed?;
             let shapes = shapes?;
             rev_of(engine::get().call("Scratchpad", json!({ "op": "setShapes", "shapes": shapes })).await?)
         }
     });
     host.async_action("scratchpad.restore", move |id| {
         let id = crate::auth::text(&id);
+        // (Decided at the call, never as the future is first polled: a
+        // switch in the same turn mustn't let it through.)
+        let allowed = crate::orchestrators::refuse().and_then(|()| crate::plugins::preview::refuse("scratchpad.restore"));
         async move {
-            crate::orchestrators::refuse()?;
-            crate::plugins::preview::refuse("scratchpad.restore")?;
+            allowed?;
             if id.is_empty() {
                 return Err("invalid".to_string());
             }
@@ -157,8 +163,10 @@ pub(crate) fn actions(host: &ScriptHost) {
     host.async_action("scratchpad.revision", move |id| {
         let id = crate::auth::text(&id);
         // (Read, not written: a preview's as much as the watch is.)
+        // (Off decided at the call, as the writes' refusals are.)
+        let allowed = crate::orchestrators::refuse();
         async move {
-            crate::orchestrators::refuse()?;
+            allowed?;
             if id.is_empty() {
                 return Err("invalid".to_string());
             }
