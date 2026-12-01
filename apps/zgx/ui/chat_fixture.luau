@@ -1546,6 +1546,17 @@ do
 			end
 		end,
 	}
+	-- `tall_reply`: a short chat whose one reply is very tall (ui/tall_reply_fixture).
+	ui.command {
+		id = "tall_reply",
+		title = "A short chat with one very tall reply",
+		run = function()
+			TRANSCRIPTS.s7 = (require("./tall_reply_fixture") :: any).chat()
+			if store.session:peek() and (store.session:peek() :: any).id == "s7" then
+				store.messages:set(TRANSCRIPTS.s7)
+			end
+		end,
+	}
 	-- (table_fixture's `status`.)
 	local STATUS_TABLE = [[
 Beta.5 is almost out. Here's where everything stands:
