@@ -527,6 +527,16 @@ struct HostService {
     spaces: Mutex<Vec<String>>,
     /// Every file RPC this host answered: method and params, in order.
     file_calls: Mutex<Vec<(String, serde_json::Value)>>,
+    /// `ReadHostFileChunk` calls on `/Users/dev/live/changing.bin`.
+    changing_calls: std::sync::atomic::AtomicUsize,
+}
+
+/// The bytes `ReadHostFileChunk` serves for the live host's pictures: two
+/// chunks long.
+fn host_picture() -> Vec<u8> {
+    let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+    bytes.extend((0..zeron_proto::HOST_FILE_CHUNK_BYTES as u32 + 1_000).map(|i| (i * 13 % 251) as u8));
+    bytes
 }
 
 const HOST_IMAGE: &str = "/Users/dev/.zeron/uploads/host.png";
@@ -647,6 +657,39 @@ impl zeron_rpc::RpcService for HostService {
                     (_, "//share/x") => return Err(RpcError::Capability(codes::HOST_FILE_NETWORK_PATH.into())),
                     (_, _) => return Err(RpcError::Capability(codes::HOST_FILE_NOT_FOUND.into())),
                 }
+            }
+            // A host with the bytes call (shapes: crates/proto entities.rs).
+            m::READ_HOST_FILE_CHUNK => {
+                use zeron_rpc::{RpcError, capability_errors as codes};
+                self.file_calls.lock().unwrap().push((method.to_owned(), params.clone()));
+                let path = params["path"].as_str().unwrap_or_default();
+                let offset = params["offset"].as_u64().unwrap_or(0) as usize;
+                let changing = path == "/Users/dev/live/changing.bin";
+                let bytes = match path {
+                    "/Users/dev/live/src/pic.png" | "/Users/dev/live/changing.bin" => host_picture(),
+                    "/etc/hosts" => b"127.0.0.1 localhost\n".to_vec(),
+                    "/huge" => return Err(RpcError::Capability(codes::HOST_FILE_TOO_LARGE.into())),
+                    "/secret" => return Err(RpcError::Capability(codes::HOST_FILE_BLOCKED.into())),
+                    "//share/x" => return Err(RpcError::Capability(codes::HOST_FILE_NETWORK_PATH.into())),
+                    "/Users/dev/live/src" => {
+                        return Err(RpcError::Capability(codes::HOST_FILE_NOT_A_FILE.into()));
+                    }
+                    "/old" => return Err(RpcError::UnknownMethod(method.to_owned())),
+                    _ => return Err(RpcError::Capability(codes::HOST_FILE_NOT_FOUND.into())),
+                };
+                // The first read of `changing.bin` changes under the reader.
+                let revision = if changing {
+                    let call = self.changing_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if call < 2 { format!("r{call}") } else { "stable".into() }
+                } else {
+                    "r".into()
+                };
+                let start = offset.min(bytes.len());
+                let end = (start + zeron_proto::HOST_FILE_CHUNK_BYTES).min(bytes.len());
+                let name = path.rsplit('/').next().unwrap_or_default();
+                json!({ "name": name, "mimeType": if name.ends_with(".png") { "image/png" } else { "text/plain" },
+                        "data": b64(&bytes[start..end]), "size": bytes.len(), "revision": revision,
+                        "nextOffset": end, "done": end == bytes.len() })
             }
             other => return Err(zeron_rpc::RpcError::UnknownMethod(other.to_owned())),
         };
@@ -1333,6 +1376,53 @@ async fn file_rpcs_ride_the_device_relay() {
             ("ReadHostFile", "/Users/dev/live/linked/x.md"),
         ]
     );
+
+    // Bytes: a file of two chunks comes whole, a relative path from the chat's folder.
+    service.file_calls.lock().unwrap().clear();
+    let bytes = |path: &'static str, outside: bool| {
+        let client = client.clone();
+        zeron_client::runtime::run(async move {
+            Ok(client.read_file_bytes(CHAT, path, outside).await)
+        })
+    };
+    let picture = bytes("src/pic.png", false).await.unwrap().unwrap();
+    assert_eq!(picture.bytes, host_picture());
+    assert_eq!(picture.size, host_picture().len() as u64);
+    assert_eq!((picture.name.as_str(), picture.mime.as_str()), ("pic.png", "image/png"));
+    assert!(picture.is_image());
+    let routed: Vec<(String, u64)> = service
+        .file_calls
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(method, params)| {
+            assert_eq!(method, "ReadHostFileChunk");
+            (params["path"].as_str().unwrap().to_owned(), params["offset"].as_u64().unwrap())
+        })
+        .collect();
+    assert_eq!(
+        routed,
+        [
+            ("/Users/dev/live/src/pic.png".to_owned(), 0),
+            ("/Users/dev/live/src/pic.png".to_owned(), zeron_proto::HOST_FILE_CHUNK_BYTES as u64),
+        ]
+    );
+    let hosts = bytes("/etc/hosts", true).await.unwrap().unwrap();
+    assert_eq!(hosts.bytes, b"127.0.0.1 localhost\n");
+    assert!(!hosts.is_image());
+    // A file that changes between chunks is read again from the start.
+    let changing = bytes("/Users/dev/live/changing.bin", true).await.unwrap().unwrap();
+    assert_eq!(changing.bytes, host_picture());
+    assert_eq!(service.changing_calls.load(std::sync::atomic::Ordering::SeqCst), 4);
+    // The host's refusals are the file errors; an older host is `Unsupported`.
+    assert_eq!(bytes("/huge", true).await.unwrap(), Err(FileError::TooLarge));
+    assert_eq!(bytes("/secret", true).await.unwrap(), Err(FileError::Blocked));
+    assert_eq!(bytes("//share/x", true).await.unwrap(), Err(FileError::NetworkPath));
+    assert_eq!(bytes("/nope", true).await.unwrap(), Err(FileError::NotFound));
+    assert_eq!(bytes("src", false).await.unwrap(), Err(FileError::NotAFile));
+    assert_eq!(bytes("/old", true).await.unwrap(), Err(FileError::Unsupported));
+    // `..` out of the chat's folder is a host read of the parent.
+    assert!(matches!(bytes("../x", false).await.unwrap(), Err(FileError::NotFound)));
 
     // A host without GetPathsMetadata says so (the phone's links stay plain text).
     let c = client.clone();

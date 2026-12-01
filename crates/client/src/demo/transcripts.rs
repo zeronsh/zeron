@@ -908,6 +908,7 @@ Further down, [the step helpers](crates/mobile/src/long.rs:80-84) want a look, a
 - In the folder: [lib.rs](crates/mobile/src/lib.rs) and [Cargo.toml](Cargo.toml)\n\
 - Through a symlink: [CLAUDE.md](CLAUDE.md)\n\
 - Outside the folder: [build.log](/tmp/build.log:2) and [todo](~/notes/todo.md)\n\
+- A picture: [screenshot](assets/screenshot.png)\n\
 - Not viewable: [logo](assets/logo.png), [binary](target/debug/zeron), [latest](docs/latest), \
 [gone](src/missing.rs)",
             )],

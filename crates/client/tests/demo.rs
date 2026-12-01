@@ -825,6 +825,85 @@ mod files {
         assert!(text(read(&client, "chat-veil", "../zeron-ios/README.md", false)).contains("Zeron iOS"));
     }
 
+    fn bytes(
+        client: &Client,
+        chat: &str,
+        path: &str,
+        outside: bool,
+    ) -> Result<zeron_client::FileBytes, FileError> {
+        zeron_client::runtime::shared().block_on(client.read_file_bytes(chat, path, outside))
+    }
+
+    #[test]
+    fn a_picture_comes_as_bytes_and_a_binary_that_is_none_says_so() {
+        let (client, _dir) = demo(fast());
+        // The same picture however it is written.
+        let shot = bytes(&client, "chat-veil", "assets/screenshot.png", false).unwrap();
+        for (path, outside) in [
+            ("/Users/dev/zeron/assets/screenshot.png", true),
+            ("./assets/screenshot.png", false),
+            ("~/../dev/zeron/assets/screenshot.png", true),
+            ("../zeron/assets/screenshot.png", true),
+        ] {
+            let same = bytes(&client, "chat-veil", path, outside);
+            if path.starts_with("~/..") {
+                // `~/..` leaves the home folder: no such path.
+                assert!(matches!(same, Err(FileError::Other(_))), "{path}");
+            } else {
+                assert_eq!(same.as_ref(), Ok(&shot), "{path}");
+            }
+        }
+        assert_eq!((shot.name.as_str(), shot.mime.as_str()), ("screenshot.png", "image/png"));
+        assert!(shot.is_image());
+        assert_eq!(shot.size, shot.bytes.len() as u64);
+        // A real PNG: signature, IHDR of 96 × 64, and IEND.
+        assert_eq!(&shot.bytes[..8], b"\x89PNG\r\n\x1a\n");
+        assert_eq!(&shot.bytes[12..16], b"IHDR");
+        assert_eq!(u32::from_be_bytes(shot.bytes[16..20].try_into().unwrap()), 96);
+        assert_eq!(u32::from_be_bytes(shot.bytes[20..24].try_into().unwrap()), 64);
+        assert_eq!(&shot.bytes[shot.bytes.len() - 8..shot.bytes.len() - 4], b"IEND");
+        // Its metadata and its text read agree it is a file with no text.
+        let found = meta(&client, "chat-veil", &["assets/screenshot.png"]).unwrap();
+        assert_eq!(
+            found,
+            [Some(PathMeta { kind: PathKind::File, size: Some(shot.size) })]
+        );
+        assert!(read(&client, "chat-veil", "assets/screenshot.png", false).unwrap().binary);
+
+        // `logo.png` is bytes, but no picture.
+        let logo = bytes(&client, "chat-veil", "assets/logo.png", false).unwrap();
+        assert_eq!(logo.bytes, vec![0; 4096]);
+        assert_eq!(logo.mime, "application/octet-stream");
+        assert!(!logo.is_image());
+        // Text is its bytes too, with its name's type; through a link as well.
+        let readme = bytes(&client, "chat-veil", "README.md", false).unwrap();
+        assert_eq!((readme.mime.as_str(), readme.name.as_str()), ("text/markdown", "README.md"));
+        assert!(readme.bytes.starts_with(b"# Zeron"));
+        assert_eq!(bytes(&client, "chat-veil", "CLAUDE.md", false).unwrap().bytes, readme.bytes);
+        assert_eq!(bytes(&client, "chat-veil", "/tmp/build.log", true).unwrap().mime, "text/plain");
+        assert!(!bytes(&client, "chat-veil", "~/notes/todo.md", true).unwrap().bytes.is_empty());
+    }
+
+    #[test]
+    fn what_has_no_bytes_to_show_says_why() {
+        let (client, _dir) = demo(fast());
+        let refused = |chat, path, outside| bytes(&client, chat, path, outside).unwrap_err();
+        assert_eq!(refused("chat-veil", "assets/nope.png", false), FileError::NotFound);
+        assert_eq!(refused("chat-veil", "/tmp/nope.png", true), FileError::NotFound);
+        // Over the host's ceiling (here the 12 MiB binary).
+        assert_eq!(refused("chat-veil", "target/debug/zeron", false), FileError::TooLarge);
+        // Folders, and a link that leads nowhere, are not files.
+        assert_eq!(refused("chat-veil", "crates/mobile", false), FileError::NotAFile);
+        assert_eq!(refused("chat-veil", "/tmp", true), FileError::NotAFile);
+        assert_eq!(refused("chat-veil", "docs/latest", false), FileError::NotAFile);
+        // Zeron's own state and network shares are never served.
+        assert_eq!(refused("chat-veil", "~/.zeron/cloud/credentials.json", true), FileError::Blocked);
+        assert_eq!(refused("chat-veil", "//server/share/a.png", true), FileError::NetworkPath);
+        // Away, or no such chat.
+        assert_eq!(refused("chat-blog", "draft.md", false), FileError::Offline);
+        assert!(matches!(refused("no-such-chat", "a.png", false), FileError::Other(_)));
+    }
+
     #[test]
     fn metadata_answers_in_order_with_null_for_what_is_not_there() {
         let (client, _dir) = demo(fast());

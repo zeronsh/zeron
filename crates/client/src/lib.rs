@@ -33,7 +33,7 @@ pub use config::{
 pub use connectivity::{Connectivity, ConnectivityState, SendState};
 pub use error::ClientError;
 pub use events::{ClientEvent, ClientListener};
-pub use files::{FileError, FileRead, PathKind, PathMeta};
+pub use files::{FileBytes, FileError, FileRead, PathKind, PathMeta, is_image_mime};
 pub use preview::{PreviewError, PreviewTarget};
 pub use provider_login::{LoginProvider, ProviderLoginStart};
 pub use session::{
