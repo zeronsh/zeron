@@ -1236,6 +1236,22 @@ public protocol CoreClientProtocol: AnyObject, Sendable {
     func readFile(chatId: String, path: String, outside: Bool) async throws  -> FileContent
     
     /**
+     * The bytes of `path` on the computer hosting `chat_id`, whole, for what
+     * `readFile` can't show as text — a picture above all (`isImage`). Takes
+     * `readFile`'s `path` and `outside` and anchors the path the same way, so
+     * the viewer can ask with what the link carried; it fails with
+     * `readFile`'s errors: `NotFound`, `TooLarge` (over 10 MiB), `Blocked`,
+     * `NetworkPath`, `Offline`, `NotAFile`, `Unsupported` (a computer older
+     * than the call: say it can't be shown, as for any binary file), and
+     * `Other` (a relative path in a chat whose folder is not known, a file
+     * that kept changing while it was read).
+     *
+     * Reads in chunks of about 384 KiB, one round trip each: ask once per
+     * opening, off the main thread.
+     */
+    func readFileBytes(chatId: String, path: String, outside: Bool) async throws  -> FileBytes
+    
+    /**
      * What each of `candidates` (at most 64: a reply's Markdown link
      * targets, inline code, tool-row paths) is and where it goes, on the
      * computer hosting `chat_id`; one answer per candidate, in order.
@@ -2514,6 +2530,36 @@ open func readFile(chatId: String, path: String, outside: Bool)async throws  -> 
             completeFunc: ffi_zeron_mobile_rust_future_complete_rust_buffer,
             freeFunc: ffi_zeron_mobile_rust_future_free_rust_buffer,
             liftFunc: FfiConverterTypeFileContent_lift,
+            errorHandler: FfiConverterTypeFileError_lift
+        )
+}
+    
+    /**
+     * The bytes of `path` on the computer hosting `chat_id`, whole, for what
+     * `readFile` can't show as text — a picture above all (`isImage`). Takes
+     * `readFile`'s `path` and `outside` and anchors the path the same way, so
+     * the viewer can ask with what the link carried; it fails with
+     * `readFile`'s errors: `NotFound`, `TooLarge` (over 10 MiB), `Blocked`,
+     * `NetworkPath`, `Offline`, `NotAFile`, `Unsupported` (a computer older
+     * than the call: say it can't be shown, as for any binary file), and
+     * `Other` (a relative path in a chat whose folder is not known, a file
+     * that kept changing while it was read).
+     *
+     * Reads in chunks of about 384 KiB, one round trip each: ask once per
+     * opening, off the main thread.
+     */
+open func readFileBytes(chatId: String, path: String, outside: Bool)async throws  -> FileBytes  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_zeron_mobile_fn_method_coreclient_read_file_bytes(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(chatId),FfiConverterString.lower(path),FfiConverterBool.lower(outside)
+                )
+            },
+            pollFunc: ffi_zeron_mobile_rust_future_poll_rust_buffer,
+            completeFunc: ffi_zeron_mobile_rust_future_complete_rust_buffer,
+            freeFunc: ffi_zeron_mobile_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeFileBytes_lift,
             errorHandler: FfiConverterTypeFileError_lift
         )
 }
@@ -8189,6 +8235,105 @@ public func FfiConverterTypeFade_lower(_ value: Fade) -> RustBuffer {
 }
 
 
+ * A file's bytes, read whole from the chat's computer (at most 10 MiB).
+ */
+public struct FileBytes: Equatable, Hashable {
+    public var bytes: Data
+    /**
+     * `type/subtype` as the chat's computer says it: `image/png`,
+     * `image/jpeg`, `image/gif` or `image/webp` only when the *bytes* are
+     * one (a `logo.png` of zeros is `application/octet-stream`); other
+     * types by the file's name; `application/octet-stream` when unknown.
+     */
+    public var mime: String
+    /**
+     * The file's own name.
+     */
+    public var name: String
+    /**
+     * Length of the file, `bytes.len()`.
+     */
+    public var size: UInt64
+    /**
+     * `mime` is a PNG, JPEG, GIF or WebP: a picture to draw.
+     */
+    public var isImage: Bool
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(bytes: Data, 
+        /**
+         * `type/subtype` as the chat's computer says it: `image/png`,
+         * `image/jpeg`, `image/gif` or `image/webp` only when the *bytes* are
+         * one (a `logo.png` of zeros is `application/octet-stream`); other
+         * types by the file's name; `application/octet-stream` when unknown.
+         */mime: String, 
+        /**
+         * The file's own name.
+         */name: String, 
+        /**
+         * Length of the file, `bytes.len()`.
+         */size: UInt64, 
+        /**
+         * `mime` is a PNG, JPEG, GIF or WebP: a picture to draw.
+         */isImage: Bool) {
+        self.bytes = bytes
+        self.mime = mime
+        self.name = name
+        self.size = size
+        self.isImage = isImage
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FileBytes: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFileBytes: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FileBytes {
+        return
+            try FileBytes(
+                bytes: FfiConverterData.read(from: &buf), 
+                mime: FfiConverterString.read(from: &buf), 
+                name: FfiConverterString.read(from: &buf), 
+                size: FfiConverterUInt64.read(from: &buf), 
+                isImage: FfiConverterBool.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FileBytes, into buf: inout [UInt8]) {
+        FfiConverterData.write(value.bytes, into: &buf)
+        FfiConverterString.write(value.mime, into: &buf)
+        FfiConverterString.write(value.name, into: &buf)
+        FfiConverterUInt64.write(value.size, into: &buf)
+        FfiConverterBool.write(value.isImage, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFileBytes_lift(_ buf: RustBuffer) throws -> FileBytes {
+    return try FfiConverterTypeFileBytes.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFileBytes_lower(_ value: FileBytes) -> RustBuffer {
+    return FfiConverterTypeFileBytes.lower(value)
+}
+
+
+/**
  * A file the chat's computer read, for the read-only viewer.
 public struct FileContent: Equatable, Hashable {
     /**
@@ -15311,7 +15456,7 @@ enum FileError: Swift.Error, Equatable, Hashable, Foundation.LocalizedError {
     
     case NotFound
     /**
-     * Over the host's 8 MiB preview ceiling.
+     * Over the host's ceiling: 8 MiB for text, 10 MiB for bytes.
      */
     case TooLarge
     /**
@@ -21995,6 +22140,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_zeron_mobile_checksum_method_coreclient_read_file() != 16917) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_zeron_mobile_checksum_method_coreclient_read_file_bytes() != 10360) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_zeron_mobile_checksum_method_coreclient_resolve_links() != 63675) {

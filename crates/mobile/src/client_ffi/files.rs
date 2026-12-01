@@ -2,7 +2,9 @@
 //! ([`CoreClient::paths_metadata`]), what does it say
 //! ([`CoreClient::read_file`]), and how to colour it ([`highlight_code`]).
 //!
-//! Both calls take the path exactly as a `LinkKind::File` carries it. How a
+//! Its bytes, for what is no text ([`CoreClient::read_file_bytes`]).
+//!
+//! The calls take the path exactly as a `LinkKind::File` carries it. How a
 //! path is anchored to the chat's folder, and which host call reads it, is
 //! `zeron_client::files`' business.
 
@@ -47,12 +49,53 @@ pub struct FileContent {
     pub language: Option<String>,
 }
 
+/// A file's bytes, read whole from the chat's computer (at most 10 MiB).
+#[derive(Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FileBytes {
+    pub bytes: Vec<u8>,
+    /// `type/subtype` as the chat's computer says it: `image/png`,
+    /// `image/jpeg`, `image/gif` or `image/webp` only when the *bytes* are
+    /// one (a `logo.png` of zeros is `application/octet-stream`); other
+    /// types by the file's name; `application/octet-stream` when unknown.
+    pub mime: String,
+    /// The file's own name.
+    pub name: String,
+    /// Length of the file, `bytes.len()`.
+    pub size: u64,
+    /// `mime` is a PNG, JPEG, GIF or WebP: a picture to draw.
+    pub is_image: bool,
+}
+
+impl std::fmt::Debug for FileBytes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FileBytes")
+            .field("bytes", &format_args!("{} bytes", self.bytes.len()))
+            .field("mime", &self.mime)
+            .field("name", &self.name)
+            .field("size", &self.size)
+            .field("is_image", &self.is_image)
+            .finish()
+    }
+}
+
+impl From<zc::FileBytes> for FileBytes {
+    fn from(file: zc::FileBytes) -> Self {
+        Self {
+            is_image: file.is_image(),
+            bytes: file.bytes,
+            mime: file.mime,
+            name: file.name,
+            size: file.size,
+        }
+    }
+}
+
 /// Why a file could not be read or described.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, uniffi::Error)]
 pub enum FileError {
     #[error("no such file")]
     NotFound,
-    /// Over the host's 8 MiB preview ceiling.
+    /// Over the host's ceiling: 8 MiB for text, 10 MiB for bytes.
     #[error("the file is too large to preview")]
     TooLarge,
     /// The host won't serve it (Zeron's own state, or what its OS refuses).
@@ -172,6 +215,30 @@ impl CoreClient {
         let read =
             on_files(async move { client.read_file(&chat_id, &path, outside).await }).await?;
         Ok(content(read, &written))
+    }
+
+    /// The bytes of `path` on the computer hosting `chat_id`, whole, for what
+    /// `readFile` can't show as text — a picture above all (`isImage`). Takes
+    /// `readFile`'s `path` and `outside` and anchors the path the same way, so
+    /// the viewer can ask with what the link carried; it fails with
+    /// `readFile`'s errors: `NotFound`, `TooLarge` (over 10 MiB), `Blocked`,
+    /// `NetworkPath`, `Offline`, `NotAFile`, `Unsupported` (a computer older
+    /// than the call: say it can't be shown, as for any binary file), and
+    /// `Other` (a relative path in a chat whose folder is not known, a file
+    /// that kept changing while it was read).
+    ///
+    /// Reads in chunks of about 384 KiB, one round trip each: ask once per
+    /// opening, off the main thread.
+    pub async fn read_file_bytes(
+        &self,
+        chat_id: String,
+        path: String,
+        outside: bool,
+    ) -> Result<FileBytes, FileError> {
+        let client = self.client.clone();
+        let file =
+            on_files(async move { client.read_file_bytes(&chat_id, &path, outside).await }).await?;
+        Ok(file.into())
     }
 }
 
@@ -492,6 +559,48 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(log.language, None);
+
+        // A picture is bytes, and `logo.png` is bytes but no picture.
+        let shot = client
+            .read_file_bytes(chat(), "assets/screenshot.png".into(), false)
+            .await
+            .unwrap();
+        assert!(shot.is_image && shot.mime == "image/png" && shot.name == "screenshot.png");
+        assert_eq!(shot.size, shot.bytes.len() as u64);
+        assert_eq!(&shot.bytes[1..4], b"PNG");
+        let same = client
+            .read_file_bytes(
+                chat(),
+                "/Users/dev/zeron/assets/screenshot.png".into(),
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(same, shot);
+        let logo = client
+            .read_file_bytes(chat(), "assets/logo.png".into(), false)
+            .await
+            .unwrap();
+        assert!(!logo.is_image && logo.mime == "application/octet-stream");
+        assert_eq!(logo.bytes.len(), 4096);
+        // The bytes' refusals are the text's, by the same names.
+        for (path, outside, error) in [
+            ("nope.png", false, FileError::NotFound),
+            ("target/debug/zeron", false, FileError::TooLarge),
+            ("crates", false, FileError::NotAFile),
+            ("~/.zeron/cloud/credentials.json", true, FileError::Blocked),
+            ("//server/share/a.png", true, FileError::NetworkPath),
+        ] {
+            let got = client
+                .read_file_bytes(chat(), path.into(), outside)
+                .await
+                .unwrap_err();
+            assert_eq!(got, error, "{path}");
+        }
+        let away = client
+            .read_file_bytes("chat-blog".into(), "draft.md".into(), false)
+            .await;
+        assert_eq!(away.unwrap_err(), FileError::Offline);
 
         // What can't be shown.
         let png = client
