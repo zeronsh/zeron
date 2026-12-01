@@ -1018,6 +1018,17 @@ local function is_number(text: string): boolean
 	return #unit <= 4
 end
 
+-- The width each table was last laid out at, by what it says: one built
+-- again (its run of a long reply coming back into view) lays its first
+-- frame out at that width, wrapped as it was, rather than at its widest
+-- with nothing wrapped and a frame later at its height. (That frame's
+-- shorter reply took the transcript's end down past the view, and the view
+-- went to the end: Nov 25, "I can't scroll up, it keeps scrolling me
+-- down".) Forgotten wholesale past `TABLE_WIDTHS_MAX` tables.
+local TABLE_WIDTHS_MAX = 256
+local table_widths: { [string]: number } = {}
+local table_widths_n = 0
+
 local TableBlock = ui.component(function(props: { b: any, ctx: Ctx?, veil_id: string? }): Node
 	local b, ctx, veil_id = props.b, props.ctx, props.veil_id
 	local count = #b.head
@@ -1025,8 +1036,14 @@ local TableBlock = ui.component(function(props: { b: any, ctx: Ctx?, veil_id: st
 	local aligns: { string } = {}
 	local any_long = false
 	local long: { boolean } = {}
+	-- Keyed by header texts (one entry per column, fixed once body rows
+	-- stream in) so building the key does no per-cell work and does not
+	-- churn `table_widths` while a table streams.
+	local heads: { string } = {}
 	for c, head in b.head do
-		local longest = #cell_text(head)
+		local htext = cell_text(head)
+		heads[c] = htext
+		local longest = #htext
 		local numbers, filled = true, 0
 		for _, row in b.rows do
 			local text = cell_text(row[c] or {})
@@ -1050,6 +1067,7 @@ local TableBlock = ui.component(function(props: { b: any, ctx: Ctx?, veil_id: st
 			any_long = true
 		end
 	end
+	local key = table.concat(heads, "\31")
 	-- All short: the last takes what's left, so the hairlines reach the edge.
 	if not any_long then
 		tracks[count] = "minmax(max-content, 1fr)"
@@ -1122,8 +1140,22 @@ local TableBlock = ui.component(function(props: { b: any, ctx: Ctx?, veil_id: st
 				ref = content,
 				grid = true,
 				cols = function(): string
-					-- (Inside its border. Before it's been laid out, its widest.)
+					-- (Inside its border. Before it's been laid out, the width
+					-- it had when it was last built; never built, its widest.)
 					local width = box.width
+					if width and width > 2 then
+						if table_widths[key] ~= width then
+							if table_widths[key] == nil then
+								if table_widths_n >= TABLE_WIDTHS_MAX then
+									table_widths, table_widths_n = {}, 0
+								end
+								table_widths_n += 1
+							end
+							table_widths[key] = width
+						end
+					else
+						width = table_widths[key]
+					end
 					return if width and width > 2 then `minmax(min-content, {width - 2})` else "max-content"
 				end,
 				ui.div {
