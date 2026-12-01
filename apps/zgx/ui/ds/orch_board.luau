@@ -212,6 +212,9 @@ local OrchBoard = ui.component(function(props: Props): Node
 					h = 26,
 					items = "center",
 					justify = "center",
+					-- (A press shows more where the page is: focused, the button
+					-- would be brought clear of the view's foot, nudging the page.)
+					focus_on_press = false,
 					rounded = "$radius.md",
 					bg = "#00000000",
 					hover = { bg = "$hover" },

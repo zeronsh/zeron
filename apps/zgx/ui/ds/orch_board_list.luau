@@ -730,6 +730,7 @@ M.Sections = ui.component(function(props: SectionsProps): Node
 					w_full = true,
 					h = 26,
 					px = "$space.2",
+					focus_on_press = false,
 					items = "center",
 					rounded = "$radius.md",
 					bg = "#00000000",
