@@ -9,7 +9,19 @@
 //!                                  by its whole path (ReadHostFile): like
 //!                                  files.read, plus `absolute`; errors are
 //!                                  the stable codes not_found | too_large |
-//!                                  blocked | network_path | offline
+//!                                  blocked | network_path | not_a_file | offline
+//!   files.read_bytes { target, path, data? }
+//!                                  a file's bytes on its device (the engine's
+//!                                  ReadHostFileChunk, a chunk at a time, at
+//!                                  most 10 MiB; one that changes under the
+//!                                  read is read again once): { name, mime,
+//!                                  size, image, src? (a picture, kept here
+//!                                  like files.image's), base64? (with `data`,
+//!                                  any file whole) }. Without `data` it stops
+//!                                  at the first chunk of a file that isn't a
+//!                                  picture. A relative `path` goes from
+//!                                  `target.root`. Errors are read_host's codes
+//!                                  and `unsupported` (a device from before it)
 //!                                  opened in its app: on this Mac only. With
 //!                                  `absolute = true` the path is a whole one
 //!                                  on this Mac, even outside the root — only
@@ -147,6 +159,11 @@ pub fn install(cx: &mut WindowContext, host: &ScriptHost) {
     host.async_action("files.read_host", move |arg| {
         let f = f.clone();
         async move { f.read_host(arg).await }
+    });
+    let f = files.clone();
+    host.async_action("files.read_bytes", move |arg| {
+        let f = f.clone();
+        async move { f.read_bytes(arg).await }
     });
     let f = files.clone();
     host.async_action("files.search", move |arg| {
@@ -326,6 +343,125 @@ impl PictureRead {
         }
         self.offset = next;
         Ok(false)
+    }
+}
+
+/// A name for `bytes` of a picture kept here: a hash of them and their length.
+fn bytes_hash(bytes: &[u8]) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    bytes.hash(&mut hasher);
+    format!("r{:016x}{:x}", hasher.finish(), bytes.len())
+}
+
+/// The kinds of picture `ui.image` draws (what the engine says a file is
+/// from its first bytes).
+fn is_image_mime(mime: &str) -> bool {
+    matches!(mime, "image/png" | "image/jpeg" | "image/webp" | "image/gif")
+}
+
+/// A file on its device as `ReadHostFileChunk` brought it.
+#[derive(Debug, Default, PartialEq)]
+struct HostBytes {
+    /// The file's bytes; only its first chunk's when it was asked to stop at
+    /// one that isn't a picture (`size` still says how big the file is).
+    bytes: Vec<u8>,
+    mime: String,
+    name: String,
+    size: u64,
+}
+
+/// Why one pass over a file's chunks stopped.
+enum Pass {
+    /// The file changed while it was read (a chunk of another revision or size).
+    Changed,
+    Failed(String),
+}
+
+const CHANGED: &str = "The file changed while it was being read.";
+
+/// An engine failure of `ReadHostFileChunk` as the stable code a script
+/// toasts by: as `host_file_error`'s, and `unsupported` for a device from
+/// before the call (it keeps what it did, which is to say it's not text).
+fn host_bytes_error(error: &str) -> String {
+    if error.to_ascii_lowercase().contains("unknown method") {
+        return "unsupported".into();
+    }
+    host_file_error(error)
+}
+
+/// A file's bytes from `device` (this one when none) a chunk at a time,
+/// every chunk of one revision and size, the whole at most
+/// `HOST_FILE_BYTES_MAX`: a file that changes under the read is read again
+/// once, then fails. With `images_only` it stops at the first chunk of a file
+/// that isn't a picture, having asked no more of the device than that.
+async fn read_host_bytes(
+    call: &dyn Fn(&str, Json) -> EngineCall,
+    device: Option<&str>,
+    path: &str,
+    images_only: bool,
+) -> Result<HostBytes, String> {
+    for attempt in 0..2 {
+        match read_host_bytes_once(call, device, path, images_only).await {
+            Ok(file) => return Ok(file),
+            Err(Pass::Failed(error)) => return Err(error),
+            Err(Pass::Changed) if attempt == 1 => return Err(CHANGED.into()),
+            Err(Pass::Changed) => {}
+        }
+    }
+    Err(CHANGED.into())
+}
+
+async fn read_host_bytes_once(
+    call: &dyn Fn(&str, Json) -> EngineCall,
+    device: Option<&str>,
+    path: &str,
+    images_only: bool,
+) -> Result<HostBytes, Pass> {
+    use base64::Engine as _;
+    let mut file = HostBytes::default();
+    let mut revision: Option<String> = None;
+    loop {
+        let mut params = json!({ "path": path, "offset": file.bytes.len() });
+        if let Some(device) = device {
+            params["targetDeviceId"] = json!(device);
+        }
+        let chunk = call("ReadHostFileChunk", params).await.map_err(|e| Pass::Failed(host_bytes_error(&e)))?;
+        let this_revision = chunk["revision"].as_str().unwrap_or("");
+        let size = chunk["size"].as_u64().unwrap_or(0);
+        let mime = chunk["mimeType"].as_str().unwrap_or("");
+        if size > zeron_proto::HOST_FILE_BYTES_MAX as u64 {
+            return Err(Pass::Failed("too_large".into()));
+        }
+        if let Some(first) = &revision
+            && (first != this_revision || size != file.size || mime != file.mime)
+        {
+            return Err(Pass::Changed);
+        }
+        let data = base64::engine::general_purpose::STANDARD
+            .decode(chunk["data"].as_str().unwrap_or(""))
+            .ok()
+            .filter(|d| d.len() <= zeron_proto::HOST_FILE_CHUNK_BYTES)
+            .ok_or_else(|| Pass::Failed("The file came back garbled.".into()))?;
+        file.bytes.extend_from_slice(&data);
+        if file.bytes.len() as u64 > size {
+            return Err(Pass::Changed);
+        }
+        revision = Some(this_revision.to_owned());
+        file.size = size;
+        mime.clone_into(&mut file.mime);
+        chunk["name"].as_str().unwrap_or("").clone_into(&mut file.name);
+        if images_only && !is_image_mime(mime) {
+            return Ok(file);
+        }
+        if chunk["done"].as_bool().unwrap_or(false) {
+            return if file.bytes.len() as u64 == size { Ok(file) } else { Err(Pass::Changed) };
+        }
+        // (A chunk that brings nothing, or doesn't pick up where this one
+        // ends, would never end.)
+        if data.is_empty() || chunk["nextOffset"].as_u64() != Some(file.bytes.len() as u64) {
+            return Err(Pass::Changed);
+        }
     }
 }
 
@@ -644,6 +780,43 @@ impl Files {
         Ok(file_value(&file, here, Some(&path)))
     }
 
+    /// A file's bytes on its device (`files.read_bytes`, `ReadHostFileChunk`),
+    /// by its whole path (or, with `target.root`, one of the folder's): an
+    /// image is kept as a file here (`src`, which `ui.image` shows); with
+    /// `data = true` any file comes whole as `base64`. Failures are the stable
+    /// codes of `read_host`, plus `not_a_file` and `unsupported` (a device
+    /// from before the call).
+    async fn read_bytes(&self, arg: Value) -> Result<Value, String> {
+        use base64::Engine as _;
+        let target = arg.field("target").ok_or("no target")?;
+        let root = opt_text(target.field("root"));
+        let path = absolutize(root.as_deref(), &text(arg.field("path")))
+            .ok_or_else(|| "That isn't a whole path on its device.".to_string())?;
+        let device = route_to(opt_text(target.field("device"))).await;
+        let data = matches!(arg.field("data"), Some(Value::Bool(true)));
+        let engine = engine::get();
+        let call = move |method: &str, params: Json| {
+            let engine = engine.clone();
+            let method = method.to_owned();
+            Box::pin(async move { engine.call(&method, params).await }) as EngineCall
+        };
+        let file = read_host_bytes(&call, device.as_deref(), &path, !data).await?;
+        let mut fields = vec![
+            ("name", Value::from(file.name.as_str())),
+            ("mime", Value::from(file.mime.as_str())),
+            ("size", num(Some(file.size))),
+            ("image", Value::Bool(is_image_mime(&file.mime))),
+        ];
+        if data {
+            let encoded = base64::engine::general_purpose::STANDARD.encode(&file.bytes);
+            fields.push(("base64", Value::from(encoded.as_str())));
+        } else if is_image_mime(&file.mime) {
+            let kept = keep_image(&bytes_hash(&file.bytes), &file.mime, &file.bytes)?;
+            fields.push(("src", Value::from(kept.to_string_lossy().as_ref())));
+        }
+        Ok(Value::record(fields))
+    }
+
     async fn image(&self, arg: Value) -> Result<Value, String> {
         use base64::Engine as _;
         let mut params = self.params(arg.field("target")).await?;
@@ -742,7 +915,6 @@ impl Files {
     }
 
     async fn picture(&self, arg: Value, method: &str) -> Result<Value, String> {
-        use std::hash::{Hash, Hasher};
         let mut params = self.params(arg.field("target")).await?;
         if !params.contains_key("chatId") {
             return Err("no chat".into());
@@ -763,10 +935,7 @@ impl Files {
                 break;
             }
         }
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        read.bytes.hash(&mut hasher);
-        let hash = format!("r{:016x}{:x}", hasher.finish(), read.bytes.len());
-        let file = keep_image(&hash, &read.mime, &read.bytes)?;
+        let file = keep_image(&bytes_hash(&read.bytes), &read.mime, &read.bytes)?;
         Ok(Value::record([
             ("src", Value::from(file.to_string_lossy().as_ref())),
             ("size", num(Some(read.bytes.len() as u64))),
@@ -1156,10 +1325,10 @@ fn metadata_value(entries: &[Option<HostMeta>]) -> Value {
     list(entries.iter().map(|entry| entry.as_ref().map_or(Value::Bool(false), meta_value)).collect())
 }
 
-/// A ReadHostFile failure as its stable code (`not_found` | `too_large` |
-/// `blocked` | `network_path` | `offline`: the engine's is "capability
-/// error: <code>"), so a script toasts the right words; anything else as
-/// said.
+/// A ReadHostFile (or ReadHostFileChunk) failure as its stable code
+/// (`not_found` | `too_large` | `blocked` | `network_path` | `not_a_file` |
+/// `offline`: the engine's is "capability error: <code>"), so a script
+/// toasts the right words; anything else as said.
 fn host_file_error(error: &str) -> String {
     if engine::outcome(error) == "offline" {
         return "offline".into();
@@ -1660,6 +1829,208 @@ mod tests {
         assert_eq!(block_on(super::metadata_entries(&call, Some("d2"), Some(&workspace()), Some("/w"), &paths)).err().as_deref(), Some("offline"));
     }
 
+    /// A device serving `bytes` in chunks of `step` as ReadHostFileChunk
+    /// does: `revision` on every chunk, `mime` from the first bytes.
+    fn chunk_of(bytes: &[u8], mime: &str, revision: &str, step: usize, offset: u64) -> Json {
+        use base64::Engine as _;
+        let from = (offset as usize).min(bytes.len());
+        let to = (from + step).min(bytes.len());
+        json!({
+            "name": "shot.png",
+            "mimeType": mime,
+            "data": base64::engine::general_purpose::STANDARD.encode(&bytes[from..to]),
+            "size": bytes.len(),
+            "revision": revision,
+            "nextOffset": to,
+            "done": to == bytes.len(),
+        })
+    }
+
+    fn bytes_fake(bytes: Vec<u8>, mime: &'static str, step: usize) -> Fake {
+        Fake::of(move |method, params| {
+            assert_eq!(method, "ReadHostFileChunk");
+            Ok(chunk_of(&bytes, mime, "7-abc", step, params["offset"].as_u64().unwrap_or(0)))
+        })
+    }
+
+    fn read_bytes(fake: &Fake, device: Option<&str>, images_only: bool) -> Result<super::HostBytes, String> {
+        block_on(super::read_host_bytes(&fake.caller(), device, "/tmp/shot.png", images_only))
+    }
+
+    #[test]
+    fn a_files_bytes_come_in_chunks_to_the_device_asked() {
+        let bytes: Vec<u8> = (0..1000u32).map(|n| (n % 251) as u8).collect();
+        let fake = bytes_fake(bytes.clone(), "image/png", 300);
+        let got = read_bytes(&fake, Some("d2"), true).unwrap();
+        assert_eq!(got.bytes, bytes);
+        assert_eq!((got.mime.as_str(), got.name.as_str(), got.size), ("image/png", "shot.png", 1000));
+        let calls = fake.calls.borrow();
+        let offsets: Vec<u64> = calls.iter().map(|(_, p)| p["offset"].as_u64().unwrap()).collect();
+        assert_eq!(offsets, [0, 300, 600, 900]);
+        assert!(calls.iter().all(|(_, p)| p["targetDeviceId"] == "d2" && p["path"] == "/tmp/shot.png"));
+        // (This Mac's own engine: no device to route to.)
+        let fake = bytes_fake(bytes, "image/png", 1000);
+        read_bytes(&fake, None, true).unwrap();
+        assert!(fake.calls.borrow()[0].1.get("targetDeviceId").is_none());
+    }
+
+    #[test]
+    fn an_empty_file_is_one_empty_chunk() {
+        let fake = bytes_fake(Vec::new(), "application/octet-stream", 100);
+        let got = read_bytes(&fake, None, false).unwrap();
+        assert!(got.bytes.is_empty());
+        assert_eq!(fake.calls.borrow().len(), 1);
+    }
+
+    /// Only a picture is read whole when that is all that's wanted: a file
+    /// that isn't one costs the device its first chunk and no more.
+    #[test]
+    fn a_file_that_is_not_a_picture_stops_at_its_first_chunk_when_only_pictures_are_wanted() {
+        let bytes = vec![0u8; 1000];
+        let fake = bytes_fake(bytes.clone(), "application/octet-stream", 300);
+        let got = read_bytes(&fake, None, true).unwrap();
+        assert_eq!((got.mime.as_str(), got.size, got.bytes.len()), ("application/octet-stream", 1000, 300));
+        assert_eq!(fake.calls.borrow().len(), 1);
+        // (Wanted whole, as a download is: every chunk.)
+        let fake = bytes_fake(bytes.clone(), "application/octet-stream", 300);
+        assert_eq!(read_bytes(&fake, None, false).unwrap().bytes, bytes);
+        assert_eq!(fake.calls.borrow().len(), 4);
+    }
+
+    /// A file swapped between chunks (another revision, or another size) is
+    /// read from the start once; swapped again, it fails.
+    #[test]
+    fn a_file_that_changes_while_it_is_read_is_read_again_once() {
+        let first: Vec<u8> = vec![1; 500];
+        let second: Vec<u8> = vec![2; 500];
+        let reads = Rc::new(RefCell::new(0));
+        let n = reads.clone();
+        let (a, b) = (first.clone(), second.clone());
+        let fake = Fake::of(move |_, params| {
+            let offset = params["offset"].as_u64().unwrap_or(0);
+            *n.borrow_mut() += 1;
+            // (The first chunk of the first pass is the old file's; every
+            // later one the new file's.)
+            let (bytes, revision) = if *n.borrow() == 1 { (&a, "1-a") } else { (&b, "1-b") };
+            Ok(chunk_of(bytes, "image/png", revision, 300, offset))
+        });
+        let got = read_bytes(&fake, None, true).unwrap();
+        assert_eq!(got.bytes, second, "the second pass is whole and of one revision");
+        let offsets: Vec<u64> = fake.calls.borrow().iter().map(|(_, p)| p["offset"].as_u64().unwrap()).collect();
+        assert_eq!(offsets, [0, 300, 0, 300]);
+
+        // Changing on every call: two passes, then it says so.
+        let n = Rc::new(RefCell::new(0));
+        let fake = Fake::of({
+            let n = n.clone();
+            move |_, params| {
+                *n.borrow_mut() += 1;
+                let revision = format!("r{}", *n.borrow());
+                Ok(chunk_of(&[9; 500], "image/png", &revision, 300, params["offset"].as_u64().unwrap_or(0)))
+            }
+        });
+        assert_eq!(read_bytes(&fake, None, true).err().as_deref(), Some(super::CHANGED));
+        assert_eq!(fake.calls.borrow().len(), 4, "two chunks, twice: never a third pass");
+    }
+
+    #[test]
+    fn a_file_that_grows_or_shrinks_under_the_read_is_a_change() {
+        // Another size with the same revision, mid-read.
+        let n = Rc::new(RefCell::new(0));
+        let fake = Fake::of({
+            let n = n.clone();
+            move |_, params| {
+                *n.borrow_mut() += 1;
+                let len = if *n.borrow() % 2 == 1 { 500 } else { 400 };
+                Ok(chunk_of(&vec![3; len], "image/png", "same", 300, params["offset"].as_u64().unwrap_or(0)))
+            }
+        });
+        assert_eq!(read_bytes(&fake, None, true).err().as_deref(), Some(super::CHANGED));
+        // Done before the bytes the size promised.
+        let fake = Fake::of(|_, _| {
+            let mut chunk = chunk_of(&[1; 100], "image/png", "r", 100, 0);
+            chunk["size"] = json!(500);
+            Ok(chunk)
+        });
+        assert_eq!(read_bytes(&fake, None, true).err().as_deref(), Some(super::CHANGED));
+    }
+
+    /// A device that sends nothing, or the same bytes again, never gets read forever.
+    #[test]
+    fn chunks_that_do_not_move_on_end_the_read() {
+        let stuck = Fake::of(|_, _| {
+            let mut chunk = chunk_of(&[1; 600], "image/png", "r", 300, 0);
+            chunk["nextOffset"] = json!(0);
+            Ok(chunk)
+        });
+        assert_eq!(read_bytes(&stuck, None, true).err().as_deref(), Some(super::CHANGED));
+        let empty = Fake::of(|_, _| {
+            let mut chunk = chunk_of(&[1; 600], "image/png", "r", 300, 0);
+            chunk["data"] = json!("");
+            Ok(chunk)
+        });
+        assert_eq!(read_bytes(&empty, None, true).err().as_deref(), Some(super::CHANGED));
+    }
+
+    #[test]
+    fn a_file_over_the_cap_is_too_large_from_its_first_chunk() {
+        let over = zeron_proto::HOST_FILE_BYTES_MAX as u64 + 1;
+        let fake = Fake::of(move |_, _| {
+            let mut chunk = chunk_of(&[1; 100], "image/png", "r", 100, 0);
+            chunk["size"] = json!(over);
+            chunk["done"] = json!(false);
+            Ok(chunk)
+        });
+        assert_eq!(read_bytes(&fake, None, true).err().as_deref(), Some("too_large"));
+        assert_eq!(fake.calls.borrow().len(), 1);
+        // (At the cap exactly, it's read: 10 MiB in the engine's chunks.)
+        let cap = zeron_proto::HOST_FILE_BYTES_MAX;
+        let fake = bytes_fake(vec![7; cap], "image/png", zeron_proto::HOST_FILE_CHUNK_BYTES);
+        assert_eq!(read_bytes(&fake, None, true).unwrap().bytes.len(), cap);
+    }
+
+    #[test]
+    fn a_chunk_bigger_than_the_engine_sends_or_not_base64_is_refused() {
+        let big = zeron_proto::HOST_FILE_CHUNK_BYTES + 3;
+        let fake = bytes_fake(vec![1; big], "image/png", big);
+        assert_eq!(read_bytes(&fake, None, true).err().as_deref(), Some("The file came back garbled."));
+        let fake = Fake::of(|_, _| {
+            let mut chunk = chunk_of(&[1; 10], "image/png", "r", 10, 0);
+            chunk["data"] = json!("not base64!");
+            Ok(chunk)
+        });
+        assert_eq!(read_bytes(&fake, None, true).err().as_deref(), Some("The file came back garbled."));
+    }
+
+    #[test]
+    fn the_bytes_of_a_file_fail_by_stable_codes() {
+        for (error, code) in [
+            ("capability error: not_found", "not_found"),
+            ("capability error: too_large", "too_large"),
+            ("capability error: blocked", "blocked"),
+            ("capability error: network_path", "network_path"),
+            ("capability error: not_a_file", "not_a_file"),
+            ("offline", "offline"),
+            ("relay: device unreachable", "offline"),
+            // (A device from before the call: what it showed then goes on.)
+            ("unknown method: ReadHostFileChunk", "unsupported"),
+            ("Unknown method ReadHostFileChunk", "unsupported"),
+        ] {
+            let fake = Fake::of(move |_, _| Err(error.to_string()));
+            assert_eq!(read_bytes(&fake, Some("d2"), true).err().as_deref(), Some(code), "{error}");
+            assert_eq!(fake.calls.borrow().len(), 1, "{error}: asked once, never again");
+        }
+    }
+
+    #[test]
+    fn a_picture_kept_here_is_named_by_its_bytes() {
+        let a = super::bytes_hash(&[1, 2, 3]);
+        assert_eq!(a, super::bytes_hash(&[1, 2, 3]));
+        assert_ne!(a, super::bytes_hash(&[1, 2, 4]));
+        assert!(super::is_image_mime("image/png") && super::is_image_mime("image/webp"));
+        assert!(!super::is_image_mime("image/svg+xml") && !super::is_image_mime("application/octet-stream"));
+    }
+
     /// ReadHostFile failures keep their stable codes for the toast.
     #[test]
     fn host_file_errors_keep_their_codes() {
@@ -1668,6 +2039,7 @@ mod tests {
             ("capability error: too_large", "too_large"),
             ("capability error: blocked", "blocked"),
             ("capability error: network_path", "network_path"),
+            ("capability error: not_a_file", "not_a_file"),
             ("offline", "offline"),
             ("relay: device unreachable", "offline"),
         ] {
