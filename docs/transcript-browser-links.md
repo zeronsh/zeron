@@ -182,9 +182,18 @@ these in zgx:
 ### Host and engine
 
 - Engine RPCs, forwardable to the chat's device: `GetPathsMetadata` (1–64
-  whole paths, `~/` allowed, order kept, `null` for missing or blocked) and
+  whole paths, `~/` allowed, order kept, `null` for missing or blocked),
   `ReadHostFile` (one whole path, read-only, ≤ 8 MiB; `not_found`, `too_large`,
-  `blocked`, `network_path`). There is no list of paths a person may not read:
+  `blocked`, `network_path`) and `ReadHostFileChunk` (the bytes of one whole
+  path, for a picture or any file that is not text: `{path, offset}` →
+  `{name, mimeType, data, size, revision, nextOffset, done}`, 384 KiB of bytes
+  (about 512 KiB of base64) a call, ≤ 10 MiB in all; the same refusals as
+  `ReadHostFile`, plus `not_a_file` for a folder, FIFO, device or link that
+  leads nowhere). Its path goes through the same gate and the same open-handle checks as `ReadHostFile`.
+  A PNG, JPEG, GIF or WebP is known by its first bytes (`mimeType`), not its
+  name: a `logo.png` of zeros is `application/octet-stream`. A host older than
+  the call answers `UnknownMethod`; the client says *unsupported*. The client's
+  `read_file_bytes` and the phone core's `readFileBytes` read it whole. There is no list of paths a person may not read:
   only Zeron's own state (the engine's data directory with its credentials,
   databases and plugins, this process's `/proc`, `/dev/fd`) and network paths
   (`//host`, `\\host`) are refused (`crates/engine/src/host_paths.rs`). Inside
@@ -216,7 +225,10 @@ is the only target handed to the OS; nothing else ever is.
 - **Files.** The viewer reads through `CoreClient.pathsMetadata` / `readFile`
   (`ReadWorkspaceFile` inside the chat's folder, `ReadHostFile` outside), colours
   text with the core's highlighter and lands on the link's line, highlighting its
-  range; a binary, too large or missing file says why.
+  range; a binary, too large or missing file says why. The core can also read a
+  file's bytes (`CoreClient.readFileBytes`, `isImage` for a PNG, JPEG, GIF or
+  WebP) — **the viewers don't draw pictures yet**: a picture still reads
+  "Binary file" there.
 - **Finding files.** The core has the resolver of the desktop
   (`CoreClient.resolveLinks`: as written, repeated head, the agent's `cd`
   folders, a search by name, a name in two places is `ambiguous`; no
@@ -238,9 +250,10 @@ is the only target handed to the OS; nothing else ever is.
   wrote.
 - **⌘-click on `vscode://file/…`** opens the file in the default app, not in the
   editor the link names; the menu has no *Open in ▸ editor* either.
-- **Download is text only:** a binary file or a picture of another device has no
-  bytes to give (nothing is written). A picture outside the chat's folder on
-  another device reads as "isn't text".
+- **Download is text only:** the engine can now give a file's bytes
+  (`ReadHostFileChunk`), but the desktop doesn't use it yet: a binary file or a
+  picture of another device has no bytes to give (nothing is written), and a
+  picture outside the chat's folder on another device reads as "isn't text".
 - **`#heading` in a Files preview** does not scroll to the heading (the document's own
   anchors are left to the document).
 - **A home folder is not searched by name**, and a file in an ignored folder
