@@ -928,6 +928,11 @@ uint64_t uniffi_zeron_mobile_fn_method_coreclient_paths_metadata(uint64_t ptr, R
 uint64_t uniffi_zeron_mobile_fn_method_coreclient_read_file(uint64_t ptr, RustBuffer chat_id, RustBuffer path, int8_t outside
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_ZERON_MOBILE_FN_METHOD_CORECLIENT_READ_FILE_BYTES
+#define UNIFFI_FFIDEF_UNIFFI_ZERON_MOBILE_FN_METHOD_CORECLIENT_READ_FILE_BYTES
+uint64_t uniffi_zeron_mobile_fn_method_coreclient_read_file_bytes(uint64_t ptr, RustBuffer chat_id, RustBuffer path, int8_t outside
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_ZERON_MOBILE_FN_METHOD_CORECLIENT_RESOLVE_LINKS
 #define UNIFFI_FFIDEF_UNIFFI_ZERON_MOBILE_FN_METHOD_CORECLIENT_RESOLVE_LINKS
 uint64_t uniffi_zeron_mobile_fn_method_coreclient_resolve_links(uint64_t ptr, RustBuffer chat_id, RustBuffer candidates, RustBuffer agent_cmds
@@ -2840,6 +2845,12 @@ uint16_t uniffi_zeron_mobile_checksum_method_coreclient_paths_metadata(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_ZERON_MOBILE_CHECKSUM_METHOD_CORECLIENT_READ_FILE
 #define UNIFFI_FFIDEF_UNIFFI_ZERON_MOBILE_CHECKSUM_METHOD_CORECLIENT_READ_FILE
 uint16_t uniffi_zeron_mobile_checksum_method_coreclient_read_file(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_ZERON_MOBILE_CHECKSUM_METHOD_CORECLIENT_READ_FILE_BYTES
+#define UNIFFI_FFIDEF_UNIFFI_ZERON_MOBILE_CHECKSUM_METHOD_CORECLIENT_READ_FILE_BYTES
+uint16_t uniffi_zeron_mobile_checksum_method_coreclient_read_file_bytes(void
     
 );
 #endif
