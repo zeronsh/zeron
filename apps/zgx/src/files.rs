@@ -21,7 +21,12 @@
 //!                                  at the first chunk of a file that isn't a
 //!                                  picture. A relative `path` goes from
 //!                                  `target.root`. Errors are read_host's codes
-//!                                  and `unsupported` (a device from before it)
+//!                                  and `unsupported` (a device from before
+//!                                  it), `changed`, `garbled`, `no_root`
+//!   files.read_cached { src }      the bytes of a picture kept here by
+//!                                  `files.read_bytes` (`src` as it gave it,
+//!                                  only a file of the picture cache): { base64 };
+//!                                  an error when it's gone
 //!                                  opened in its app: on this Mac only. With
 //!                                  `absolute = true` the path is a whole one
 //!                                  on this Mac, even outside the root — only
@@ -164,6 +169,11 @@ pub fn install(cx: &mut WindowContext, host: &ScriptHost) {
     host.async_action("files.read_bytes", move |arg| {
         let f = f.clone();
         async move { f.read_bytes(arg).await }
+    });
+    let f = files.clone();
+    host.async_action("files.read_cached", move |arg| {
+        let f = f.clone();
+        async move { f.read_cached(arg).await }
     });
     let f = files.clone();
     host.async_action("files.search", move |arg| {
@@ -378,7 +388,8 @@ enum Pass {
     Failed(String),
 }
 
-const CHANGED: &str = "The file changed while it was being read.";
+/// (A code, as `host_file_error`'s: the screens say it in words.)
+const CHANGED: &str = "changed";
 
 /// An engine failure of `ReadHostFileChunk` as the stable code a script
 /// toasts by: as `host_file_error`'s, and `unsupported` for a device from
@@ -442,7 +453,7 @@ async fn read_host_bytes_once(
             .decode(chunk["data"].as_str().unwrap_or(""))
             .ok()
             .filter(|d| d.len() <= zeron_proto::HOST_FILE_CHUNK_BYTES)
-            .ok_or_else(|| Pass::Failed("The file came back garbled.".into()))?;
+            .ok_or_else(|| Pass::Failed("garbled".into()))?;
         file.bytes.extend_from_slice(&data);
         if file.bytes.len() as u64 > size {
             return Err(Pass::Changed);
@@ -463,6 +474,23 @@ async fn read_host_bytes_once(
             return Err(Pass::Changed);
         }
     }
+}
+
+/// What `src` holds, a file directly in the picture cache `dir` (a path that
+/// leads anywhere else, through `..` or a link, is gone as far as a script
+/// can tell); `gone` when it can't be read.
+fn cached_bytes(dir: &Path, src: &str) -> Result<Vec<u8>, String> {
+    let gone = || "gone".to_string();
+    let dir = dir.canonicalize().map_err(|_| gone())?;
+    let file = PathBuf::from(src).canonicalize().map_err(|_| gone())?;
+    if file.parent() != Some(dir.as_path()) || std::fs::metadata(&file).map_or(true, |m| !m.is_file()) {
+        return Err(gone());
+    }
+    let bytes = std::fs::read(&file).map_err(|_| gone())?;
+    if bytes.len() > zeron_proto::HOST_FILE_BYTES_MAX {
+        return Err(gone());
+    }
+    Ok(bytes)
 }
 
 fn keep_image(hash: &str, mime: &str, bytes: &[u8]) -> Result<std::path::PathBuf, String> {
@@ -784,14 +812,15 @@ impl Files {
     /// by its whole path (or, with `target.root`, one of the folder's): an
     /// image is kept as a file here (`src`, which `ui.image` shows); with
     /// `data = true` any file comes whole as `base64`. Failures are the stable
-    /// codes of `read_host`, plus `not_a_file` and `unsupported` (a device
-    /// from before the call).
+    /// codes of `read_host`, plus `not_a_file`, `unsupported` (a device from
+    /// before the call), `changed` (it kept changing while it was read),
+    /// `garbled` and `no_root` (a relative path with no folder to go from).
     async fn read_bytes(&self, arg: Value) -> Result<Value, String> {
         use base64::Engine as _;
         let target = arg.field("target").ok_or("no target")?;
         let root = opt_text(target.field("root"));
         let path = absolutize(root.as_deref(), &text(arg.field("path")))
-            .ok_or_else(|| "That isn't a whole path on its device.".to_string())?;
+            .ok_or_else(|| "no_root".to_string())?;
         let device = route_to(opt_text(target.field("device"))).await;
         let data = matches!(arg.field("data"), Some(Value::Bool(true)));
         let engine = engine::get();
@@ -815,6 +844,16 @@ impl Files {
             fields.push(("src", Value::from(kept.to_string_lossy().as_ref())));
         }
         Ok(Value::record(fields))
+    }
+
+    /// A picture kept here (`src` of `read_bytes`), whole in base64: what a
+    /// download saves without asking its device again. Only a file directly
+    /// in the picture cache is read, whatever `src` says.
+    async fn read_cached(&self, arg: Value) -> Result<Value, String> {
+        use base64::Engine as _;
+        let bytes = cached_bytes(&image_dir()?, &text(arg.field("src")))?;
+        let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+        Ok(Value::record([("base64", Value::from(encoded.as_str()))]))
     }
 
     async fn image(&self, arg: Value) -> Result<Value, String> {
@@ -1993,13 +2032,13 @@ mod tests {
     fn a_chunk_bigger_than_the_engine_sends_or_not_base64_is_refused() {
         let big = zeron_proto::HOST_FILE_CHUNK_BYTES + 3;
         let fake = bytes_fake(vec![1; big], "image/png", big);
-        assert_eq!(read_bytes(&fake, None, true).err().as_deref(), Some("The file came back garbled."));
+        assert_eq!(read_bytes(&fake, None, true).err().as_deref(), Some("garbled"));
         let fake = Fake::of(|_, _| {
             let mut chunk = chunk_of(&[1; 10], "image/png", "r", 10, 0);
             chunk["data"] = json!("not base64!");
             Ok(chunk)
         });
-        assert_eq!(read_bytes(&fake, None, true).err().as_deref(), Some("The file came back garbled."));
+        assert_eq!(read_bytes(&fake, None, true).err().as_deref(), Some("garbled"));
     }
 
     #[test]
@@ -2020,6 +2059,28 @@ mod tests {
             assert_eq!(read_bytes(&fake, Some("d2"), true).err().as_deref(), Some(code), "{error}");
             assert_eq!(fake.calls.borrow().len(), 1, "{error}: asked once, never again");
         }
+    }
+
+    /// A download reads back only what the picture cache holds.
+    #[test]
+    fn only_a_file_of_the_picture_cache_is_read_back() {
+        let root = std::env::temp_dir().join(format!("zgx-cached-{}", std::process::id()));
+        let cache = root.join("picture-cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::write(cache.join("a.png"), [1, 2, 3]).unwrap();
+        std::fs::write(root.join("secret.txt"), "no").unwrap();
+        let src = |p: std::path::PathBuf| p.to_string_lossy().into_owned();
+        assert_eq!(super::cached_bytes(&cache, &src(cache.join("a.png"))), Ok(vec![1, 2, 3]));
+        // Outside it, up through `..`, a folder, a file that isn't there.
+        for other in [root.join("secret.txt"), cache.join("../secret.txt"), cache.clone(), cache.join("b.png")] {
+            assert_eq!(super::cached_bytes(&cache, &src(other.clone())), Err("gone".into()), "{other:?}");
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(root.join("secret.txt"), cache.join("link.png")).unwrap();
+            assert_eq!(super::cached_bytes(&cache, &src(cache.join("link.png"))), Err("gone".into()));
+        }
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

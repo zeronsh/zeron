@@ -14,8 +14,9 @@
 -- device, Download (screens/files/download: where to save it, then its text
 -- as the file held it, or its bytes as they are). A picture on another
 -- device is read as its bytes (screens/files/api `read_bytes`, once, as the
--- tab opens) and shows as an image; a binary file that isn't one keeps its
--- "not text" notice, and so does one on a device from before that call.
+-- tab opens; one over the host's 8 MiB as text too, up to 10 MiB) and shows as
+-- an image; a binary file that isn't one keeps its "not text" notice, and so
+-- does one on a device from before that call.
 --
 --   HostFile.Tab { tab = tab.id, path = tab.path, device = tab.device?,
 --                  project = …, session = …, escape_hint = string? }
@@ -78,6 +79,9 @@ local WORDS = {
 	blocked = "panel.host_file.blocked",
 	network_path = "panel.host_file.network_path",
 	not_a_file = "panel.host_file.not_file",
+	changed = "panel.host_file.changed",
+	garbled = "panel.host_file.garbled",
+	no_root = "panel.host_file.no_root",
 	offline = "files.workspace.offline",
 }
 
@@ -176,6 +180,9 @@ M.Tab = ui.component(function(props: { tab: string, path: string, device: string
 	-- Whether Download saves its bytes (a binary file or a picture on another
 	-- device, which brought no text), not the text above.
 	local raw = ui.use_state(false)
+	-- The picture of another device kept here (a file of the app's cache), which
+	-- Download saves without asking the device again.
+	local kept = ui.use_state(nil :: string?)
 
 	-- Reads of the file never overlap: the latest one's answer is the one shown
 	-- (a tab let go answers to nobody).
@@ -191,46 +198,52 @@ M.Tab = ui.component(function(props: { tab: string, path: string, device: string
 			can_open:set(false)
 			read:set(nil)
 			raw:set(false)
+			kept:set(nil)
 			doc:set({ path = path, state = "loading", absolute = path })
 		end)
-		api.read_host(target, path):after(function(f: api.File)
-			if mine ~= generation then
-				return
-			end
-			local d, open, binary = doc_of(path, f)
-			local function show(bytes: boolean)
-				ui.batch(function()
-					here:set(f.here == true)
-					absolute:set(d.absolute or path)
-					can_open:set(open and f.here == true and M.whole(d.absolute or path))
-					-- (Not only when it shows: a text between 1 and 8 MiB is "large" here, and whole.)
-					read:set(if Download.downloadable(f) then f else nil)
-					raw:set(bytes)
-					doc:set(d)
-				end)
-			end
-			if not binary then
-				show(false)
-				return
-			end
-			-- A binary file on another device: its bytes, once, say if it's a
-			-- picture. (The tab stays loading until they do.)
+		-- What the tab shows once it's settled: `f` is the read, nil when
+		-- it failed (so, on another device); `bytes` whether Download
+		-- saves the file's bytes; `src` the picture kept here, if one is.
+		local function show(d: Doc, f: api.File?, open: boolean, bytes: boolean, src: string?)
+			local mac = f ~= nil and f.here == true
+			ui.batch(function()
+				here:set(mac)
+				absolute:set(d.absolute or path)
+				can_open:set(open and mac and M.whole(d.absolute or path))
+				-- (Not only when it shows: a text between 1 and 8 MiB is "large" here, and whole.)
+				read:set(if f ~= nil and Download.downloadable(f) then f else nil)
+				raw:set(bytes)
+				kept:set(src)
+				doc:set(d)
+			end)
+		end
+		-- A file on another device that isn't text there (binary, or over
+		-- the 8 MiB the host reads as text): its bytes, once, say if it's a
+		-- picture (at most 10 MiB). The tab stays loading until they do.
+		-- `d` is what shows if it isn't one, `f` the read, nil when it
+		-- was too big to read.
+		local function ask_bytes(d: Doc, f: api.File?, open: boolean)
 			api.read_bytes(target, path):after(function(b: any)
 				if mine ~= generation then
 					return
 				end
+				local src: string? = nil
 				if type(b) == "table" and b.image == true and type(b.src) == "string" then
+					src = b.src
 					d.state = "ready"
 					d.image = b.src
 					d.size = if type(b.size) == "number" then b.size else d.size
 				end
-				show(true)
+				show(d, f, open, true, src)
 			end, function(err: any)
 				if mine ~= generation then
 					return
 				end
 				local code = message(err)
-				if WORDS[code] or code == "too_large" then
+				if code == "too_large" and f == nil then
+					-- (Past what's sent too: as it was, nothing to save.)
+					show(d, f, open, false, nil)
+				elseif WORDS[code] or code == "too_large" then
 					-- (It went away, or can't be reached now: as a read says it.)
 					local ed, eopen = error_doc(path, err)
 					ui.batch(function()
@@ -239,15 +252,30 @@ M.Tab = ui.component(function(props: { tab: string, path: string, device: string
 					end)
 				else
 					-- (A device from before the call, or one that can't say: what
-					-- there was, a binary file. Download tries again and says why.)
-					show(code ~= "unsupported")
+					-- there was. Download tries again and says why.)
+					show(d, f, open, code ~= "unsupported", nil)
 				end
 			end)
+		end
+		api.read_host(target, path):after(function(f: api.File)
+			if mine ~= generation then
+				return
+			end
+			local d, open, binary = doc_of(path, f)
+			if binary then
+				ask_bytes(d, f, open)
+			else
+				show(d, f, open, false, nil)
+			end
 		end, function(err: any)
 			if mine ~= generation then
 				return
 			end
 			local d, open = error_doc(path, err)
+			if message(err) == "too_large" and not on_this_mac(device) then
+				ask_bytes(d, nil, open)
+				return
+			end
 			ui.batch(function()
 				can_open:set(open and on_this_mac(device))
 				doc:set(d)
@@ -317,7 +345,12 @@ M.Tab = ui.component(function(props: { tab: string, path: string, device: string
 					Download.save(f, absolute:peek())
 				elseif raw:peek() then
 					-- (By the path asked: the engine's own is one of its device.)
-					Download.save_bytes(target, path)
+					local src = kept:peek()
+					if src then
+						Download.save_cached(src, target, path)
+					else
+						Download.save_bytes(target, path)
+					end
 				end
 			end,
 		}),

@@ -3623,6 +3623,9 @@
       "blocked": "That's one of Zeron's own files, so it isn't shown.",
       "network_path": "That's a network path, which Zeron doesn't open.",
       "not_file": "It isn't a regular file, so there's nothing here to read.",
+      "changed": "The file kept changing while it was being read. Try again.",
+      "garbled": "The file came back garbled.",
+      "no_root": "This chat's folder isn't known, so that file can't be found.",
       "download": "Download"
     }
   },

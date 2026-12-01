@@ -27,6 +27,9 @@
 --       (the path's last part by default).
 --   Download.save(file, path)        the same from a file already read: where
 --       to save it, the write, the toast (a viewer's header has read it)
+--   Download.save_cached(src, target, path, name?)
+--       the same from the picture kept here (`src`); read again from the
+--       device if it's gone from there
 --   Download.save_bytes(target, path, name?)
 --       the bytes of a file of another device (a whole path, or the folder's
 --       from `target.root`), read, then where to save it and the write
@@ -45,6 +48,9 @@ local WORDS = {
 	blocked = "panel.host_file.blocked",
 	network_path = "panel.host_file.network_path",
 	not_a_file = "panel.host_file.not_file",
+	changed = "panel.host_file.changed",
+	garbled = "panel.host_file.garbled",
+	no_root = "panel.host_file.no_root",
 	too_large = "files.download.too_large",
 	offline = "files.workspace.offline",
 }
@@ -153,6 +159,17 @@ end
 
 function M.save_bytes(target: api.Target, path: string, name: string?)
 	save_bytes(target, path, name, nil)
+end
+
+-- A picture the tab shows, from the file kept here (`src`, the `read_bytes` of
+-- its opening): no round trip, and it works with the device off. Gone from
+-- the cache (a day old), it's read from the device again.
+function M.save_cached(src: string, target: api.Target, path: string, name: string?)
+	api.read_cached(src):after(function(file: any)
+		write(base_name(name or path), { base64 = file.base64 or "" })
+	end, function()
+		save_bytes(target, path, name, nil)
+	end)
 end
 
 function M.run(target: api.Target, path: string, host: boolean, name: string?)
