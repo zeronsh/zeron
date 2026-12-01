@@ -57,6 +57,10 @@ pub const SHARED_READ: &[(&str, Option<&str>)] = &[
     // the design system lent to plugins reads it (ds/material), so a plugin's
     // components tint as the app's do.
     ("window.blur", None),
+    // Which OS this window runs on ("macos", "linux", "windows", src/main.rs):
+    // the design system lent to plugins reads it (ds/locale, ds/title_bar), so
+    // labels like "Reveal in File Manager" match the platform.
+    ("platform", None),
 ];
 
 /// What plugins may change of the app's own shared state, and the grant

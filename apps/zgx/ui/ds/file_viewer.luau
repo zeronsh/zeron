@@ -256,12 +256,12 @@ end
 -- (the two heads share the band); its keys in its tooltip, under it
 -- (above is the pane's edge).
 -- (`key`: the name's message; a tooltip is a string, read as it's built.)
-local function tip(key: string, keys: string?): string
-	local label = locale.s(key)
+local function tip(key: string, keys: string?, args: { [string]: any }?): string
+	local label = locale.s(key, args)
 	return if keys then `{label}  {ui.shortcut_text(keys)}` else label
 end
-local function action(key: string, icon: Icon.Name | () -> Icon.Name, on_click: () -> (), keys: string?): Node
-	local button: IconButtonModule.Props = { label = locale.t(key), tooltip = tip(key, keys), tooltip_side = "bottom", icon = icon, size = "lg", tone = "quiet", on_click = on_click }
+local function action(key: string, icon: Icon.Name | () -> Icon.Name, on_click: () -> (), keys: string?, args: { [string]: any }?): Node
+	local button: IconButtonModule.Props = { label = locale.t(key, args), tooltip = tip(key, keys, args), tooltip_side = "bottom", icon = icon, size = "lg", tone = "quiet", on_click = on_click }
 	return IconButton(button)
 end
 -- A header's toggle (find, wrap): the same, holding the selection's wash
@@ -1240,6 +1240,7 @@ local function component(props: Props): Node
 	-- (`label`: its name's message key, read as it's drawn.)
 	type Row = {
 		label: string,
+		args: { [string]: any }?,
 		icon: Icon.Name?,
 		keys: string?,
 		when: () -> boolean,
@@ -1249,11 +1250,11 @@ local function component(props: Props): Node
 	local function row(r: Row)
 		local i = #menu_rows + 1
 		menu_rows[i] = ui.show(r.when, ui.menu_item(Menu.lights(Menu.look({
-			label = locale.t(r.label),
+			label = locale.t(r.label, r.args),
 			on_click = r.on_click,
 			if r.icon then Menu.glyph(r.icon) else Menu.glyph("check", "#00000000"),
 			FadeText { function(): string
-				return locale.s(r.label)
+				return locale.s(r.label, r.args)
 			end, grow = 1, text_size = "$font.size.md", color = "$text.primary" },
 			if r.checked
 				then ui.show(r.checked, ui.div { color = "$text.secondary", shrink = 0, Icon { name = "check", size = 14 } })
@@ -1320,7 +1321,7 @@ local function component(props: Props): Node
 	row { label = "ds.file_viewer.actual_size", keys = "cmd+1", when = shows({ "image" }), on_click = zoom("actual") }
 	row { label = "ds.file_viewer.copy_path", icon = "copy", keys = "alt+cmd+c", when = narrower(ROOM_ALL, has_file), on_click = copy_path }
 	if reveal_file then
-		row { label = "ds.file_viewer.reveal", icon = "folder", keys = "alt+cmd+r", when = and_openable(narrower(ROOM_ALL, has_file)), on_click = reveal_file }
+		row { label = "ds.file_viewer.reveal", args = { platform = locale.platform() }, icon = "folder", keys = "alt+cmd+r", when = and_openable(narrower(ROOM_ALL, has_file)), on_click = reveal_file }
 	end
 	if open_file then
 		row { label = "ds.file_viewer.open_in_editor", icon = "arrow-up-right", when = and_openable(narrower(ROOM_ALL, has_file)), on_click = open_file }
@@ -1466,7 +1467,7 @@ local function component(props: Props): Node
 					copy_path,
 					"alt+cmd+c"
 				),
-				if reveal_file then ui.show(openable, action("ds.file_viewer.reveal", "folder", reveal_file, "alt+cmd+r")) else nil,
+				if reveal_file then ui.show(openable, action("ds.file_viewer.reveal", "folder", reveal_file, "alt+cmd+r", { platform = locale.platform() })) else nil,
 				if open_file then ui.show(openable, action("ds.file_viewer.open_in_editor", "arrow-up-right", open_file)) else nil,
 			}),
 			-- (The menu places its anchor, the ⋯ button.)
@@ -1632,7 +1633,7 @@ local function component(props: Props): Node
 						end }
 						else nil :: any,
 					if props.on_reveal and openable()
-						then { label = locale.t("ds.file_viewer.reveal"), on_click = function()
+						then { label = locale.t("ds.file_viewer.reveal", { platform = locale.platform() }), on_click = function()
 							(props.on_reveal :: (string) -> ())(doc_.absolute or doc_.path)
 						end }
 						else nil :: any,

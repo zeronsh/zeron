@@ -94,24 +94,13 @@ local function read(state: State<any>?, tracked: boolean): any
 	return if tracked then state:get() else state:peek()
 end
 
--- Whether the window is on macOS, as the host says (src/main.rs
--- `platform`): its buttons the traffic lights at the bar's left. Asked once.
-local platform: string? = nil
-local function platform_now(): string
-	if platform == nil then
-		local ok, name = pcall(function(): any
-			return ui.shared("platform", ""):peek()
-		end)
-		platform = if ok and type(name) == "string" then name else ""
-	end
-	return platform :: string
-end
+-- Whether the window is on macOS (its buttons the traffic lights at the bar's
+-- left) or Windows (zgx's caption buttons, at the right).
 local function on_macos(): boolean
-	return platform_now() == "macos"
+	return locale.platform() == "macos"
 end
--- Whether it's on Windows (its buttons zgx's caption buttons, at the right).
 local function on_windows(): boolean
-	return platform_now() == "windows"
+	return locale.platform() == "windows"
 end
 
 -- Whether the window is in full screen (tracked).

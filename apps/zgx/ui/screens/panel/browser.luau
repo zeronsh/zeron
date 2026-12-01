@@ -1375,7 +1375,7 @@ Page = ui.component(function(props: Props): Node
 						pcall(ui.call, "image.reveal", { path = path })
 					end
 				end,
-				ui.text { ui.t("panel.browser.download.show") },
+				ui.text { ui.t("panel.browser.download.show", { platform = ds.Locale.platform() }) },
 			}),
 			ui.show(function(): boolean
 				return phase() ~= "asking" and phase() ~= "saving"

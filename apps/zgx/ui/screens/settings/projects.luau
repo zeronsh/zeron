@@ -506,7 +506,7 @@ local function project_row(_p: Row, _i: number, p: State<Row>): Node
 				end,
 				Menu.Row {
 					icon = "folder",
-					label = locale.s("settings.projects.show"),
+					label = locale.s("settings.projects.show", { platform = locale.platform() }),
 					on_click = function()
 						menu_open:set(false)
 						local now = p:peek()
