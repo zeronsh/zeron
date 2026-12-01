@@ -1,3 +1,4 @@
+import ImageIO
 import UIKit
 
 /// A file a transcript names (the core's `LinkKind.file`): the
@@ -47,11 +48,14 @@ extension UIViewController {
 
 /// Read-only text of a file on the chat's computer: coloured by the core
 /// (`highlightCode`, the transcript's code palette), opened on the link's
-/// line with its range highlighted. A file that can't be shown says why.
+/// line with its range highlighted. A picture (PNG, JPEG, GIF, WebP) is drawn
+/// instead, fitted to the screen and zoomable. A file that can't be shown says
+/// why.
 final class FileViewerViewController: UIViewController, UITableViewDataSource, UITableViewDelegate {
     private enum State {
         case loading
         case text(Loaded)
+        case image(Picture)
         case notText(String, symbol: String, detail: String)
         case failed(FileError)
     }
@@ -61,6 +65,18 @@ final class FileViewerViewController: UIViewController, UITableViewDataSource, U
         let text: String
         let lines: [String]
         let truncated: Bool
+    }
+
+    /// A decoded picture and the line under it.
+    private struct Picture {
+        let image: UIImage
+        let caption: String
+    }
+
+    /// The picture, decoded off the main thread.
+    private struct Decoded: @unchecked Sendable {
+        let image: UIImage
+        let pixels: CGSize
     }
 
     private let client: CoreClient
@@ -73,10 +89,15 @@ final class FileViewerViewController: UIViewController, UITableViewDataSource, U
     /// Colour spans per line, once the core has parsed the file.
     private var spans: [[CodeSpan]] = []
     private var didLand = false
+    /// Whether the failure on screen came from the bytes call (its cap is not
+    /// the text read's).
+    private var readBytes = false
+    private var zoom: ZoomableImageView?
 
     private let table = UITableView(frame: .zero, style: .plain)
     private let spinner = UIActivityIndicatorView(style: .medium)
     private let notice = UIStackView()
+    private let caption = UILabel()
 
     private var font: UIFont { Fonts.ui(.mono, UIFontMetrics(forTextStyle: .body).scaledValue(for: 13)) }
 
@@ -137,7 +158,20 @@ final class FileViewerViewController: UIViewController, UITableViewDataSource, U
         notice.accessibilityIdentifier = "file-viewer-notice"
         view.addSubview(notice)
 
+        caption.font = Fonts.ui(.sans, UIFontMetrics(forTextStyle: .footnote).scaledValue(for: 12))
+        caption.textColor = Palette.secondary
+        caption.textAlignment = .center
+        caption.numberOfLines = 0
+        caption.adjustsFontForContentSizeCategory = true
+        caption.translatesAutoresizingMaskIntoConstraints = false
+        caption.isHidden = true
+        caption.accessibilityIdentifier = "file-viewer-caption"
+        view.addSubview(caption)
+
         NSLayoutConstraint.activate([
+            caption.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 16),
+            caption.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -16),
+            caption.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -8),
             spinner.centerXAnchor.constraint(equalTo: view.centerXAnchor),
             spinner.centerYAnchor.constraint(equalTo: view.safeAreaLayoutGuide.centerYAnchor),
             notice.centerXAnchor.constraint(equalTo: view.centerXAnchor),
@@ -160,16 +194,35 @@ final class FileViewerViewController: UIViewController, UITableViewDataSource, U
         highlightTask?.cancel()
         spans = []
         didLand = false
+        readBytes = false
         show(.loading)
         let (client, chatId, file) = (client, chatId, file)
+        // Nothing in here holds `self` across an await: a dismissed viewer is
+        // freed (its `deinit` cancels this task) and the bytes call and the
+        // decode stop with it.
         loadTask = Task { [weak self] in
             do {
                 let content = try await client.readFile(chatId: chatId, path: file.path, outside: file.outside)
                 guard !Task.isCancelled else { return }
-                self?.loaded(content)
+                if content.binary {
+                    // Not text: a picture is drawn, anything else says so.
+                    let outcome = await Self.readPicture(client: client, chatId: chatId, file: file)
+                    guard !Task.isCancelled else { return }
+                    self?.show(outcome, tooLarge: nil)
+                } else {
+                    self?.loaded(content)
+                }
             } catch let error as FileError {
                 guard !Task.isCancelled else { return }
-                self?.show(.failed(error))
+                if case .TooLarge = error, Self.hasPictureExtension(file.name) {
+                    // The text read stops at 8 MB, the bytes call at 10 MiB: a
+                    // picture in between can still be drawn.
+                    let outcome = await Self.readPicture(client: client, chatId: chatId, file: file)
+                    guard !Task.isCancelled else { return }
+                    self?.show(outcome, tooLarge: error)
+                } else {
+                    self?.show(.failed(error))
+                }
             } catch {
                 guard !Task.isCancelled else { return }
                 self?.show(.failed(.Other(message: error.localizedDescription)))
@@ -177,10 +230,100 @@ final class FileViewerViewController: UIViewController, UITableViewDataSource, U
         }
     }
 
-    private func loaded(_ content: FileContent) {
-        guard !content.binary, let text = content.text else {
-            return show(.notText("Binary file", symbol: "doc.zipper", detail: "There's no text to show for \(file.name)."))
+    private func notBinaryText() {
+        show(.notText("Binary file", symbol: "doc.zipper", detail: "There's no text to show for \(file.name)."))
+    }
+
+    /// What reading a binary file's bytes came to.
+    private enum PictureOutcome: Sendable {
+        case picture(Decoded, mime: String, size: UInt64)
+        case notPicture
+        /// The computer can't say (`Unsupported`, `Other`).
+        case unknown
+        case failed(FileError)
+    }
+
+    /// Show the outcome. `tooLarge` is the text read's refusal this was a second
+    /// try after: an answer that isn't a picture or a failure keeps it.
+    private func show(_ outcome: PictureOutcome, tooLarge: FileError?) {
+        readBytes = true
+        switch outcome {
+        case .picture(let decoded, let mime, let size):
+            readBytes = false
+            show(.image(Picture(image: decoded.image, caption: Self.caption(pixels: decoded.pixels, mime: mime, size: size))))
+        case .notPicture:
+            notBinaryText()
+        case .unknown:
+            if let tooLarge {
+                readBytes = false
+                show(.failed(tooLarge))
+            } else {
+                notBinaryText()
+            }
+        case .failed(let error):
+            show(.failed(error))
         }
+    }
+
+    /// Ask the computer for a binary file's bytes once and decode them if they
+    /// are a picture. An older computer (`Unsupported`) or a folder the core
+    /// can't anchor (`Other`) can't tell. Off the main thread, and free of the
+    /// viewer: it only returns what to show.
+    nonisolated private static func readPicture(client: CoreClient, chatId: String, file: FileLink) async -> PictureOutcome {
+        do {
+            let bytes = try await client.readFileBytes(chatId: chatId, path: file.path, outside: file.outside)
+            guard !Task.isCancelled, bytes.isImage else { return .notPicture }
+            let (data, mime, size) = (bytes.bytes, bytes.mime, bytes.size)
+            let decoded = await Task.detached(priority: .userInitiated) { decode(data) }.value
+            guard let decoded else { return .notPicture }
+            return .picture(decoded, mime: mime, size: size)
+        } catch let error as FileError {
+            switch error {
+            case .Unsupported, .Other: return .unknown
+            default: return .failed(error)
+            }
+        } catch {
+            return .unknown
+        }
+    }
+
+    /// A name the bytes call may draw (its own list: PNG, JPEG, GIF, WebP).
+    nonisolated private static func hasPictureExtension(_ name: String) -> Bool {
+        ["png", "jpg", "jpeg", "gif", "webp"].contains((name as NSString).pathExtension.lowercased())
+    }
+
+    /// A screen-sized bitmap of the picture, and its real size in pixels (a
+    /// huge photo is cut down to what a phone can show, not decoded whole).
+    nonisolated private static func decode(_ data: Data) -> Decoded? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil), CGImageSourceGetCount(source) > 0 else { return nil }
+        let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
+        var width = (properties?[kCGImagePropertyPixelWidth] as? Int) ?? 0
+        var height = (properties?[kCGImagePropertyPixelHeight] as? Int) ?? 0
+        // EXIF orientations 5-8 lay the picture on its side.
+        if let orientation = properties?[kCGImagePropertyOrientation] as? Int, (5...8).contains(orientation) {
+            swap(&width, &height)
+        }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: 4096,
+        ]
+        guard let cg = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { return nil }
+        let pixels = width > 0 && height > 0 ? CGSize(width: width, height: height) : CGSize(width: cg.width, height: cg.height)
+        return Decoded(image: UIImage(cgImage: cg, scale: 1, orientation: .up), pixels: pixels)
+    }
+
+    /// `96 × 64 · PNG · 1.2 KB`.
+    private static func caption(pixels: CGSize, mime: String, size: UInt64) -> String {
+        let kind = mime.split(separator: "/").last.map { $0.uppercased() }
+        let bytes = ByteCountFormatter.string(fromByteCount: Int64(clamping: size), countStyle: .file)
+        let parts = ["\(Int(pixels.width)) × \(Int(pixels.height))", kind, bytes].compactMap { $0 }
+        return parts.joined(separator: " · ")
+    }
+
+    private func loaded(_ content: FileContent) {
+        guard !content.binary, let text = content.text else { return notBinaryText() }
         let truncated = content.truncated
         let language = content.language
         highlightTask?.cancel()
@@ -223,6 +366,9 @@ final class FileViewerViewController: UIViewController, UITableViewDataSource, U
         notice.arrangedSubviews.forEach { $0.removeFromSuperview() }
         spinner.stopAnimating()
         table.isHidden = true
+        caption.isHidden = true
+        zoom?.removeFromSuperview()
+        zoom = nil
         switch new {
         case .loading:
             spinner.startAnimating()
@@ -231,6 +377,8 @@ final class FileViewerViewController: UIViewController, UITableViewDataSource, U
             table.reloadData()
             table.tableFooterView = loaded.truncated ? footer("The file was cut short.") : nil
             land()
+        case .image(let picture):
+            showPicture(picture)
         case .notText(let title, let symbol, let detail):
             showNotice(symbol: symbol, title: title, detail: detail, retry: false)
         case .failed(let error):
@@ -248,7 +396,8 @@ final class FileViewerViewController: UIViewController, UITableViewDataSource, U
         case .NotFound:
             return ("doc.questionmark", "File not found", "\(file.path) isn't on \(device).", false)
         case .TooLarge:
-            return ("doc.badge.ellipsis", "Too large to preview", "Files over 8 MB aren't sent to your phone.", false)
+            // The bytes call caps at 10 MiB, the text read at 8 MB.
+            return ("doc.badge.ellipsis", "Too large to preview", "Files over \(readBytes ? "10" : "8") MB aren't sent to your phone.", false)
         case .Blocked:
             return ("lock", "Can't open this file", "\(device) won't share it.", false)
         case .NetworkPath:
@@ -262,6 +411,27 @@ final class FileViewerViewController: UIViewController, UITableViewDataSource, U
         case .Other(let message):
             return ("exclamationmark.triangle", "Couldn't read the file", message, true)
         }
+    }
+
+    private func showPicture(_ picture: Picture) {
+        let zoom = ZoomableImageView(image: picture.image)
+        zoom.translatesAutoresizingMaskIntoConstraints = false
+        zoom.accessibilityIdentifier = "file-viewer-image-scroll"
+        let image = zoom.picture
+        image.isAccessibilityElement = true
+        image.accessibilityLabel = file.name
+        image.accessibilityTraits = .image
+        image.accessibilityIdentifier = "file-viewer-image"
+        view.insertSubview(zoom, belowSubview: caption)
+        caption.text = picture.caption
+        caption.isHidden = false
+        NSLayoutConstraint.activate([
+            zoom.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            zoom.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            zoom.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
+            zoom.bottomAnchor.constraint(equalTo: caption.topAnchor, constant: -8),
+        ])
+        self.zoom = zoom
     }
 
     private func showNotice(symbol: String, title: String, detail: String, retry: Bool) {
