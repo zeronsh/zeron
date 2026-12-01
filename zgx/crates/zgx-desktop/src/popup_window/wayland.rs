@@ -280,14 +280,77 @@ pub(crate) fn pointer_over_popup() -> bool {
     })
 }
 
-/// A popup shown.
-struct Shown {
-    // Dropped first: its surface goes before the wl_surface it draws to.
-    renderer: GpuRenderer,
+/// Wayland protocol objects owned by a popup (whether pending its initial
+/// configure or shown). Dropping `wayland-client` proxies does not send
+/// protocol `.destroy()` requests, so every path that discards a popup must
+/// call [`PopupObjects::destroy`] to avoid leaking child popups on its parent
+/// `xdg_surface` (which makes closing the parent trigger fatal
+/// `xdg_wm_base::error::not_the_topmost_popup`).
+struct PopupObjects {
     popup: XdgPopup,
     xdg: XdgSurface,
     viewport: Option<WpViewport>,
     surface: WlSurface,
+}
+impl PopupObjects {
+    fn destroy(self, client: &mut Client) {
+        let surface_id = self.surface.id();
+        let xdg_id = self.xdg.id();
+        let popup_id = self.popup.id();
+        client.state.targets.remove(&surface_id);
+        client.state.framing.remove(&surface_id);
+        if client
+            .state
+            .over
+            .as_ref()
+            .is_some_and(|(over, _)| *over == surface_id)
+        {
+            client.state.over = None;
+        }
+        client.state.configured.remove(&xdg_id);
+        client.state.live.remove(&xdg_id);
+        client.state.placed.remove(&popup_id);
+        client.state.repositioned.remove(&popup_id);
+        client.state.done.retain(|id| *id != popup_id);
+        self.popup.destroy();
+        self.xdg.destroy();
+        if let Some(viewport) = self.viewport {
+            viewport.destroy();
+        }
+        self.surface.destroy();
+    }
+}
+
+/// A popup created and committed, waiting for the compositor's initial
+/// `xdg_surface.configure` before its renderer is made and its first frame
+/// drawn. Keeping it here across frames instead of discarding and recreating
+/// it prevents stacking leaked `xdg_popup`s on its parent `xdg_surface` when
+/// a compositor delivers `configure` asynchronously (Mutter).
+struct Pending {
+    objects: PopupObjects,
+    rect: Rect,
+    rules: Rules,
+    panel: Rect,
+    surface_size: (i32, i32),
+    geometry: (i32, i32, i32, i32),
+    asked: Rect,
+    trigger: Option<Rect>,
+    parent: Option<NodeId>,
+    scale: f32,
+    zoom: f32,
+}
+impl Pending {
+    fn destroy(self, client: &mut Client) {
+        self.objects.destroy(client);
+        let _ = client.connection.flush();
+    }
+}
+
+/// A popup shown.
+struct Shown {
+    // Dropped first: its surface goes before the wl_surface it draws to.
+    renderer: GpuRenderer,
+    objects: PopupObjects,
     rect: Rect,
     /// Its positioner's rules as last asked: its panel's size (whole
     /// points), its place against its trigger.
@@ -313,42 +376,21 @@ struct Shown {
     parent: Option<NodeId>,
     /// Its input region as last set (`input_rect`), once set.
     input: Option<Option<Rect>>,
+    /// The content scale (`display * zoom`) its renderer and buffer scale use.
+    scale: f32,
 }
 impl Shown {
     fn destroy(self, client: &mut Client) {
         let Shown {
-            renderer,
-            popup,
-            xdg,
-            viewport,
-            surface,
-            ..
+            renderer, objects, ..
         } = self;
         drop(renderer);
-        client.state.targets.remove(&surface.id());
-        client.state.framing.remove(&surface.id());
-        if client
-            .state
-            .over
-            .as_ref()
-            .is_some_and(|(over, _)| *over == surface.id())
-        {
-            client.state.over = None;
-        }
-        client.state.live.remove(&xdg.id());
-        client.state.placed.remove(&popup.id());
-        client.state.repositioned.remove(&popup.id());
-        popup.destroy();
-        xdg.destroy();
-        if let Some(viewport) = viewport {
-            viewport.destroy();
-        }
-        surface.destroy();
+        objects.destroy(client);
         let _ = client.connection.flush();
     }
     /// Whether it can be moved and resized in place (`xdg_popup` v3).
     fn movable(&self) -> bool {
-        self.popup.version() >= 3
+        self.objects.popup.version() >= 3
     }
     /// Move and resize it in place to `rect` (the scene's), by `rules`
     /// (`xdg_popup.reposition`): the same surface, so no compositor fades
@@ -370,7 +412,7 @@ impl Shown {
         let positioner = rules.positioner(&wm_base, &qh);
         client.state.token = client.state.token.wrapping_add(1);
         let token = client.state.token;
-        self.popup.reposition(&positioner, token);
+        self.objects.popup.reposition(&positioner, token);
         positioner.destroy();
         // Its surface round its panel, and the panel on it (its window
         // geometry), in the surfaces' coordinates.
@@ -379,18 +421,19 @@ impl Shown {
             surface_and_geometry(zoomed(rect), zoomed(panel), rules.size);
         if geometry != self.geometry {
             let (x, y, width, height) = geometry;
-            self.xdg.set_window_geometry(x, y, width, height);
+            self.objects.xdg.set_window_geometry(x, y, width, height);
             self.geometry = geometry;
         }
         if surface_size != self.surface_size {
-            if let Some(viewport) = &self.viewport {
+            if let Some(viewport) = &self.objects.viewport {
                 viewport.set_destination(surface_size.0, surface_size.1);
             }
             self.surface_size = surface_size;
         }
-        let id = self.popup.id();
+        let id = self.objects.popup.id();
         for _ in 0..2 {
-            if client.state.repositioned.get(&id) == Some(&token) {
+            if client.state.repositioned.get(&id) == Some(&token) || client.state.done.contains(&id)
+            {
                 break;
             }
             if client.queue.roundtrip(&mut client.state).is_err() {
@@ -444,8 +487,8 @@ impl Rules {
             anchor_rect: (
                 anchor_rect.x as i32,
                 anchor_rect.y as i32,
-                anchor_rect.width as i32,
-                anchor_rect.height as i32,
+                (anchor_rect.width as i32).max(1),
+                (anchor_rect.height as i32).max(1),
             ),
             anchor,
             gravity,
@@ -480,9 +523,153 @@ fn origin_of(parent: &Window, holder: Option<Rect>, zoom: f32) -> Option<(i32, i
     }
 }
 
+/// Collect every node in `all` (`(root, parent)`) that is in `initial` or
+/// descends transitively from one in `initial`.
+fn collect_descendants(initial: &[NodeId], all: &[(NodeId, Option<NodeId>)]) -> Vec<NodeId> {
+    let mut going = initial.to_vec();
+    loop {
+        let mut added = false;
+        for &(root, parent) in all {
+            if !going.contains(&root) && parent.is_some_and(|p| going.contains(&p)) {
+                going.push(root);
+                added = true;
+            }
+        }
+        if !added {
+            break;
+        }
+    }
+    going
+}
+
+/// Order `entries` (`(root, parent)`) strictly leaf-first so every child
+/// `xdg_popup` is destroyed before its parent (`not_the_topmost_popup`).
+fn leaf_first_order(entries: &[(NodeId, Option<NodeId>)]) -> Vec<NodeId> {
+    let mut remaining: Vec<(NodeId, Option<NodeId>)> = entries.to_vec();
+    let mut order = Vec::with_capacity(remaining.len());
+    while !remaining.is_empty() {
+        let next = remaining
+            .iter()
+            .rposition(|(root, _)| !remaining.iter().any(|(_, parent)| *parent == Some(*root)))
+            .unwrap_or(remaining.len() - 1);
+        order.push(remaining.remove(next).0);
+    }
+    order
+}
+
+/// Order `entries` (`(root, parent)`) parent-first so parent popups are shown
+/// before any child submenu anchored inside them.
+fn parent_first_order(entries: &[(NodeId, Option<NodeId>)]) -> Vec<NodeId> {
+    let mut remaining: Vec<(NodeId, Option<NodeId>)> = entries.to_vec();
+    let mut order = Vec::with_capacity(remaining.len());
+    while !remaining.is_empty() {
+        let next = remaining
+            .iter()
+            .position(|(_, parent)| {
+                parent.is_none_or(|p| !remaining.iter().any(|(other, _)| *other == p))
+            })
+            .unwrap_or(0);
+        order.push(remaining.remove(next).0);
+    }
+    order
+}
+
+/// Destroy every popup in `kept` and `pending` whose root is in `initial` (or
+/// descends from one), strictly leaf-first across both lists.
+fn destroy_going(
+    client: &mut Client,
+    kept: &mut Vec<(NodeId, Shown)>,
+    pending: &mut Vec<(NodeId, Pending)>,
+    initial: &[NodeId],
+) -> Vec<NodeId> {
+    if initial.is_empty() {
+        return Vec::new();
+    }
+    let all: Vec<(NodeId, Option<NodeId>)> = kept
+        .iter()
+        .map(|(root, popup)| (*root, popup.parent))
+        .chain(pending.iter().map(|(root, popup)| (*root, popup.parent)))
+        .collect();
+    let going = collect_descendants(initial, &all);
+    let entries: Vec<(NodeId, Option<NodeId>)> = all
+        .into_iter()
+        .filter(|(root, _)| going.contains(root))
+        .collect();
+    for root in leaf_first_order(&entries) {
+        if let Some(index) = pending.iter().position(|(p, _)| *p == root) {
+            let (root, popup) = pending.remove(index);
+            zgx_gpu::present_log::log(|| format!("popup hide pending {root:?}"));
+            popup.destroy(client);
+        }
+        if let Some(index) = kept.iter().position(|(s, _)| *s == root) {
+            let (root, popup) = kept.remove(index);
+            zgx_gpu::present_log::log(|| format!("popup hide {root:?}"));
+            popup.destroy(client);
+        }
+    }
+    going
+}
+
+/// Destroy every shown and pending popup in strict leaf-first order.
+fn destroy_all(
+    client: &mut Client,
+    shown: &mut Vec<(NodeId, Shown)>,
+    pending: &mut Vec<(NodeId, Pending)>,
+) {
+    let roots: Vec<NodeId> = shown
+        .iter()
+        .map(|(root, _)| *root)
+        .chain(pending.iter().map(|(root, _)| *root))
+        .collect();
+    destroy_going(client, shown, pending, &roots);
+}
+
+/// Immediately destroy any popup (and its descendants) that the compositor
+/// dismissed (`popup_done`), record them in `dismissed` so they are not
+/// re-opened before the host processes `PopupInput::Dismiss`, and notify the
+/// host.
+fn drain_dismissed(
+    client: &mut Client,
+    kept: &mut Vec<(NodeId, Shown)>,
+    pending: &mut Vec<(NodeId, Pending)>,
+    dismissed: &mut Vec<NodeId>,
+    send: &Sink,
+) {
+    if client.state.done.is_empty() {
+        return;
+    }
+    let done = std::mem::take(&mut client.state.done);
+    let initial: Vec<NodeId> = kept
+        .iter()
+        .filter(|(_, popup)| done.contains(&popup.objects.popup.id()))
+        .map(|(root, _)| *root)
+        .chain(
+            pending
+                .iter()
+                .filter(|(_, popup)| done.contains(&popup.objects.popup.id()))
+                .map(|(root, _)| *root),
+        )
+        .collect();
+    if initial.is_empty() {
+        return;
+    }
+    let gone = destroy_going(client, kept, pending, &initial);
+    for root in gone {
+        if !dismissed.contains(&root) {
+            dismissed.push(root);
+        }
+    }
+    (send)(PopupInput::Dismiss);
+}
+
 /// A window's popups on Wayland.
 pub(super) struct Popups {
     shown: Vec<(NodeId, Shown)>,
+    /// Popups committed and waiting for their initial `xdg_surface.configure`.
+    pending: Vec<(NodeId, Pending)>,
+    /// Popups dismissed by the compositor (`popup_done`), held off from
+    /// re-opening until the host closes them in the scene.
+    dismissed: Vec<NodeId>,
     /// Popups the compositor cut to its room, and the size it gave them
     /// (`Ui::set_popup_limit`), until they close.
     limited: Vec<(NodeId, (i32, i32))>,
@@ -498,6 +685,8 @@ impl Popups {
     pub fn new(send: Sink) -> Self {
         Self {
             shown: Vec::new(),
+            pending: Vec::new(),
+            dismissed: Vec::new(),
             limited: Vec::new(),
             flipped: Vec::new(),
             send,
@@ -505,7 +694,7 @@ impl Popups {
         }
     }
     pub fn showing(&self) -> bool {
-        !self.shown.is_empty()
+        !self.shown.is_empty() || !self.pending.is_empty()
     }
     /// When the loop must turn for a popup's frame left waiting on its last
     /// (`update`): drawn as its frame callback comes, which wakes the loop,
@@ -534,34 +723,57 @@ impl Popups {
         damage: &[Rect],
     ) -> Result<(), GpuError> {
         self.wake = None;
-        if self.shown.is_empty() && scene.popups().is_empty() {
+        if self.shown.is_empty() && self.pending.is_empty() && scene.popups().is_empty() {
             return Ok(());
         }
         // Its window's zoom: the scene's points are the window's (and its
         // popups' surfaces') divided by it.
         let zoom = super::zoom_of(parent.id()) as f32;
-        let wanted: Vec<(NodeId, Rect)> = scene
+        let mut wanted: Vec<(NodeId, Rect, Option<NodeId>)> = scene
             .popups()
             .iter()
             .filter_map(|root| {
                 scene
                     .popup_bounds(*root)
-                    .map(|bounds| (*root, whole_points(bounds, zoom)))
+                    .map(|bounds| (*root, whole_points(bounds, zoom), None))
             })
             .collect();
+        // When multiple popups are open (e.g. menu + submenu), link each
+        // child to its parent popup and order parent-before-child.
+        if wanted.len() > 1 {
+            let roots: Vec<NodeId> = wanted.iter().map(|(root, ..)| *root).collect();
+            let mut links = Vec::with_capacity(wanted.len());
+            for (root, _, holder) in &mut wanted {
+                *holder = scene.popup_anchor(*root).and_then(|anchor| {
+                    roots.iter().copied().find(|other| {
+                        *other != *root && scene.ancestors(anchor).any(|n| n == *other)
+                    })
+                });
+                links.push((*root, *holder));
+            }
+            let ordered = parent_first_order(&links);
+            wanted.sort_by_key(|(root, ..)| {
+                ordered
+                    .iter()
+                    .position(|id| id == root)
+                    .unwrap_or(usize::MAX)
+            });
+        }
         let shown = std::mem::take(&mut self.shown);
+        let pending_in = std::mem::take(&mut self.pending);
+        let dismissed = &mut self.dismissed;
         let limited = &mut self.limited;
         let flipped = &mut self.flipped;
         let send = self.send.clone();
         let wake = &mut self.wake;
         with_client(parent, |client| {
-            // Frame callbacks read off the socket since the loop dispatched
-            // (by the window's present, say).
+            // Frame callbacks, configures and dismissals read off the socket
+            // since the loop dispatched (by the window's present, say).
             let _ = client.queue.dispatch_pending(&mut client.state);
             let qh = client.queue.handle();
-            // Closed: no longer cut to the room it had.
+            // Closed: no longer cut, flipped, or held dismissed.
             limited.retain(|(root, _)| {
-                let open = wanted.iter().any(|(wanted, _)| wanted == root);
+                let open = wanted.iter().any(|(wanted, ..)| wanted == root);
                 if !open {
                     (send)(PopupInput::Limit {
                         root: *root,
@@ -571,7 +783,7 @@ impl Popups {
                 open
             });
             flipped.retain(|root| {
-                let open = wanted.iter().any(|(wanted, _)| wanted == root);
+                let open = wanted.iter().any(|(wanted, ..)| wanted == root);
                 if !open {
                     (send)(PopupInput::Flip {
                         root: *root,
@@ -580,127 +792,177 @@ impl Popups {
                 }
                 open
             });
-            // Dismissed by the compositor: its host closes it.
-            for done in client.state.done.drain(..) {
-                if shown.iter().any(|(_, popup)| popup.popup.id() == done) {
-                    (send)(PopupInput::Dismiss);
-                }
-            }
+            dismissed.retain(|root| wanted.iter().any(|(wanted, ..)| wanted == root));
+            let mut kept = shown;
+            let mut pending = pending_in;
+            // Dismissed by the compositor: destroy immediately (children
+            // before parents) so nothing reuses a dismissed parent or commits
+            // to it before the host processes `PopupInput::Dismiss`.
+            drain_dismissed(client, &mut kept, &mut pending, dismissed, &send);
             // What goes: popups no longer wanted, or moved or resized where
             // the compositor cannot do that in place (`xdg_popup` before v3:
-            // to show anew), and the popups of those (a parent goes after
-            // its children, as the protocol has it).
-            let mut kept = shown;
-            let mut going: Vec<NodeId> = kept
-                .iter()
-                .filter(|(root, popup)| {
-                    !wanted.iter().any(|(wanted, bounds)| {
-                        wanted == root
-                            && (popup.movable()
-                                || rects_match(*bounds, popup.rect)
-                                    && rects_match(panel_of(scene, *root, *bounds), popup.panel))
-                    })
-                })
-                .map(|(root, _)| *root)
-                .collect();
+            // to show anew), and the popups of those (children strictly before
+            // their parents across both shown and pending popups).
+            let mut going: Vec<NodeId> = Vec::new();
+            for (root, popup) in &kept {
+                let stay = wanted.iter().any(|(wanted, bounds, _)| {
+                    wanted == root
+                        && (popup.movable()
+                            || rects_match(*bounds, popup.rect)
+                                && rects_match(panel_of(scene, *root, *bounds), popup.panel))
+                });
+                if !stay {
+                    going.push(*root);
+                }
+            }
+            for (root, _) in &pending {
+                if !wanted.iter().any(|(wanted, ..)| wanted == root) {
+                    going.push(*root);
+                }
+            }
+            if !going.is_empty() {
+                destroy_going(client, &mut kept, &mut pending, &going);
+            }
+            // Promote any pending popups whose initial `xdg_surface.configure`
+            // has arrived since they were created.
             loop {
-                let children: Vec<NodeId> = kept
+                let ready = pending
                     .iter()
-                    .filter(|(root, popup)| {
-                        !going.contains(root) && popup.parent.is_some_and(|p| going.contains(&p))
-                    })
-                    .map(|(root, _)| *root)
-                    .collect();
-                if children.is_empty() {
+                    .position(|(_, p)| client.state.configured.contains_key(&p.objects.xdg.id()));
+                let Some(idx) = ready else {
                     break;
+                };
+                let (root, p) = pending.remove(idx);
+                let xdg_id = p.objects.xdg.id();
+                let Some(serial) = client.state.configured.remove(&xdg_id) else {
+                    p.destroy(client);
+                    continue;
+                };
+                if let Some(shown) = finish_show(client, p, serial, root, context) {
+                    kept.push((root, shown));
                 }
-                going.extend(children);
             }
-            // The newest first: children before their parents.
-            for index in (0..kept.len()).rev() {
-                if going.contains(&kept[index].0) {
-                    let (root, popup) = kept.remove(index);
-                    zgx_gpu::present_log::log(|| format!("popup hide {root:?}"));
-                    popup.destroy(client);
+            for &(root, bounds, wanted_holder) in &wanted {
+                if dismissed.contains(&root) {
+                    continue;
                 }
-            }
-            for (root, bounds) in &wanted {
-                let index = match kept.iter().position(|(shown, _)| shown == root) {
-                    // Moved or resized, or its trigger or the popup it opens
-                    // from moved: moved and resized in place.
-                    Some(index) if kept[index].1.movable() => {
-                        let trigger = scene.popup_anchor(*root).map(|anchor| scene.bounds(anchor));
-                        // A submenu opens against its menu's panel.
-                        let holder = kept[index].1.parent.and_then(|holder| {
-                            kept.iter()
-                                .find(|(shown, _)| *shown == holder)
-                                .map(|(_, popup)| popup.panel)
-                        });
-                        let zoomed = |r: Rect| super::window_rect(r, zoom);
-                        if let Some(origin) = origin_of(parent, holder, zoom) {
-                            let panel = panel_of(scene, *root, *bounds);
-                            let wants = Rules::of(zoomed(panel), trigger.map(zoomed), origin);
+                if pending.iter().any(|(p, _)| *p == root) {
+                    continue;
+                }
+                match kept.iter().position(|(shown, _)| *shown == root) {
+                    Some(index) => {
+                        let display = scale / zoom;
+                        if (kept[index].1.scale - scale).abs() > 1e-4 {
                             let popup = &mut kept[index].1;
-                            if wants.0 != popup.rules
-                                || !rects_match(*bounds, popup.rect)
-                                || !rects_match(panel, popup.panel)
-                            {
-                                zgx_gpu::present_log::log(|| {
-                                    format!("popup reposition {root:?} to {bounds:?}")
-                                });
-                                popup.reposition(client, (*bounds, panel), zoom, wants);
+                            popup.scale = scale;
+                            popup.renderer.set_scale_factor(scale);
+                            if popup.objects.viewport.is_none() {
+                                popup
+                                    .objects
+                                    .surface
+                                    .set_buffer_scale(display.round().max(1.) as i32);
+                            }
+                            popup.revision = None;
+                        }
+                        if kept[index].1.movable() {
+                            let trigger =
+                                scene.popup_anchor(root).map(|anchor| scene.bounds(anchor));
+                            // A submenu opens against its menu's panel.
+                            let holder = kept[index].1.parent.and_then(|holder| {
+                                kept.iter()
+                                    .find(|(shown, _)| *shown == holder)
+                                    .map(|(_, popup)| popup.panel)
+                            });
+                            let zoomed = |r: Rect| super::window_rect(r, zoom);
+                            if let Some(origin) = origin_of(parent, holder, zoom) {
+                                let panel = panel_of(scene, root, bounds);
+                                let wants = Rules::of(zoomed(panel), trigger.map(zoomed), origin);
+                                let popup = &mut kept[index].1;
+                                if wants.0 != popup.rules
+                                    || !rects_match(bounds, popup.rect)
+                                    || !rects_match(panel, popup.panel)
+                                {
+                                    zgx_gpu::present_log::log(|| {
+                                        format!("popup reposition {root:?} to {bounds:?}")
+                                    });
+                                    popup.reposition(client, (bounds, panel), zoom, wants);
+                                    drain_dismissed(
+                                        client,
+                                        &mut kept,
+                                        &mut pending,
+                                        dismissed,
+                                        &send,
+                                    );
+                                }
                             }
                         }
-                        index
                     }
-                    Some(index) => index,
                     None => {
-                        let anchor = scene.popup_anchor(*root);
+                        let anchor = scene.popup_anchor(root);
                         let trigger = anchor.map(|anchor| scene.bounds(anchor));
                         // A submenu is a popup of the menu holding its item,
                         // placed against that menu's surface, wherever the
-                        // compositor put it.
-                        let holder = anchor.and_then(|anchor| {
-                            kept.iter().find(|(shown, _)| {
-                                scene.ancestors(anchor).any(|node| node == *shown)
-                            })
-                        });
-                        let of =
-                            holder.map(|(holder, popup)| (*holder, popup.xdg.clone(), popup.panel));
-                        let panel = panel_of(scene, *root, *bounds);
-                        let Some(popup) = show(
-                            client,
-                            parent,
-                            of,
-                            *root,
-                            (*bounds, panel),
-                            trigger,
-                            scale,
-                            zoom,
-                            context,
-                        ) else {
+                        // compositor put it. If its parent popup is still
+                        // pending configure, wait rather than parenting it
+                        // onto the toplevel window.
+                        let of = match wanted_holder {
+                            Some(holder_root) => {
+                                let Some((_, holder_popup)) =
+                                    kept.iter().find(|(shown, _)| *shown == holder_root)
+                                else {
+                                    continue;
+                                };
+                                Some((
+                                    holder_root,
+                                    holder_popup.objects.xdg.clone(),
+                                    holder_popup.panel,
+                                ))
+                            }
+                            None => None,
+                        };
+                        let panel = panel_of(scene, root, bounds);
+                        let Some(p) =
+                            begin_show(client, parent, of, (bounds, panel), trigger, scale, zoom)
+                        else {
                             continue;
                         };
-                        kept.push((*root, popup));
-                        kept.len() - 1
+                        pending.push((root, p));
+                        drain_dismissed(client, &mut kept, &mut pending, dismissed, &send);
+                        let Some(p_idx) = pending.iter().position(|(r, _)| *r == root) else {
+                            continue;
+                        };
+                        let xdg_id = pending[p_idx].1.objects.xdg.id();
+                        let Some(serial) = client.state.configured.remove(&xdg_id) else {
+                            // Configure will arrive asynchronously; keep the
+                            // single pending xdg_popup instead of leaking it.
+                            continue;
+                        };
+                        let (_, p) = pending.remove(p_idx);
+                        let Some(popup) = finish_show(client, p, serial, root, context) else {
+                            continue;
+                        };
+                        kept.push((root, popup));
                     }
+                }
+                let Some(index) = kept.iter().position(|(shown, _)| *shown == root) else {
+                    continue;
                 };
                 let popup = &mut kept[index].1;
                 // Cut by the compositor to the room on its output: the scene
                 // lays it out no bigger, and it takes that size.
-                let placed = client.state.placed.get(&popup.popup.id()).copied();
+                let placed = client.state.placed.get(&popup.objects.popup.id()).copied();
                 if let Some((_, _, width, height)) = placed
                     && width > 0
                     && height > 0
                     && (width < popup.rules.size.0 || height < popup.rules.size.1)
-                    && !limited.contains(&(*root, (width, height)))
+                    && !limited.contains(&(root, (width, height)))
                 {
-                    limited.retain(|(limited, _)| limited != root);
-                    limited.push((*root, (width, height)));
+                    limited.retain(|(limited, _)| *limited != root);
+                    limited.push((root, (width, height)));
                     zgx_gpu::present_log::log(|| format!("popup cut {root:?} to {width}x{height}"));
                     // In the scene's points: the surface's over the zoom.
                     (send)(PopupInput::Limit {
-                        root: *root,
+                        root,
                         size: Some((width as f32 / zoom, height as f32 / zoom)),
                     });
                 }
@@ -708,29 +970,29 @@ impl Popups {
                 // scene places it there, and it moves there.
                 if let Some((x, y, width, height)) = placed
                     && let Some(trigger) = popup.trigger
-                    && !flipped.contains(root)
+                    && !flipped.contains(&root)
                 {
                     let got = Rect::new(x as f32, y as f32, width as f32, height as f32);
                     let turned = sides_turned(popup.asked, got, trigger);
                     if turned != (false, false) {
-                        flipped.push(*root);
+                        flipped.push(root);
                         zgx_gpu::present_log::log(|| format!("popup flipped {root:?} {turned:?}"));
                         (send)(PopupInput::Flip {
-                            root: *root,
+                            root,
                             flipped: turned,
                         });
                     }
                 }
-                let revision = scene.layer_revision(*root);
+                let revision = scene.layer_revision(root);
                 if popup.revision != Some(revision) {
-                    popup.glass = super::blurs(scene, *root);
+                    popup.glass = super::blurs(scene, root);
                 }
                 let due = full
                     || popup.revision != Some(revision)
-                    || (popup.glass && damage.iter().any(|at| at.intersection(*bounds).is_some()));
+                    || (popup.glass && damage.iter().any(|at| at.intersection(bounds).is_some()));
                 // The compositor yet to take its last frame: this one waits
                 // for it (its frame callback wakes the loop), drawn then.
-                let surface = popup.surface.id();
+                let surface = popup.objects.surface.id();
                 let waiting = waits(client.state.framing.get(&surface).copied(), Instant::now())
                     .filter(|_| due);
                 let draw = due && waiting.is_none();
@@ -740,25 +1002,25 @@ impl Popups {
                 // changed): a walk of all it holds, not for every frame.
                 let mut input_changed = false;
                 if draw || popup.input.is_none() {
-                    let input = input_rect(scene, *root, *bounds, takes);
+                    let input = input_rect(scene, root, bounds, takes);
                     if popup.input != Some(input) {
-                        set_input(client, &popup.surface, input, zoom);
+                        set_input(client, &popup.objects.surface, input, zoom);
                         popup.input = Some(input);
                         input_changed = true;
                     }
                 }
                 if input_changed && !draw {
-                    popup.surface.commit();
+                    popup.objects.surface.commit();
                 }
                 if let Some(until) = waiting {
                     popup.revision = None;
                     *wake = Some(wake.map_or(until, |wake| wake.min(until)));
                 } else if draw {
                     popup.revision = Some(revision);
-                    popup.renderer.set_popup(*root, *bounds);
+                    popup.renderer.set_popup(root, bounds);
                     popup.renderer.set_backdrop(popup.glass.then_some(under));
                     let renderer = &mut popup.renderer;
-                    let (wl_surface, framing) = (&popup.surface, &mut client.state.framing);
+                    let (wl_surface, framing) = (&popup.objects.surface, &mut client.state.framing);
                     let started = Instant::now();
                     let status = crate::contain::run_frame(
                         &mut popup.fault,
@@ -787,7 +1049,7 @@ impl Popups {
                     });
                 }
                 client.state.targets.insert(
-                    popup.surface.id(),
+                    popup.objects.surface.id(),
                     Target {
                         origin: (popup.rect.x, popup.rect.y),
                         scale: scale as f64,
@@ -798,6 +1060,7 @@ impl Popups {
             }
             let _ = client.connection.flush();
             self.shown = kept;
+            self.pending = pending;
             Some(())
         });
         Ok(())
@@ -808,13 +1071,29 @@ impl Popups {
     }
     pub fn hide_all(&mut self, parent: &Window) {
         self.wake = None;
-        let shown = std::mem::take(&mut self.shown);
+        self.dismissed.clear();
+        let mut shown = std::mem::take(&mut self.shown);
+        let mut pending = std::mem::take(&mut self.pending);
+        if shown.is_empty() && pending.is_empty() {
+            return;
+        }
         with_client(parent, |client| {
-            // The newest first: children before their parents.
-            for (_, popup) in shown.into_iter().rev() {
-                popup.destroy(client);
-            }
+            destroy_all(client, &mut shown, &mut pending);
             Some(())
+        });
+    }
+}
+impl Drop for Popups {
+    fn drop(&mut self) {
+        if self.shown.is_empty() && self.pending.is_empty() {
+            return;
+        }
+        CLIENT.with(|client| {
+            if let Ok(mut client) = client.try_borrow_mut()
+                && let Some(client) = client.as_deref_mut()
+            {
+                destroy_all(client, &mut self.shown, &mut self.pending);
+            }
         });
     }
 }
@@ -1002,9 +1281,17 @@ fn position(
     );
     // The gap from the trigger widens the anchor rectangle on both sides,
     // rather than going in the offset, which a flip keeps as it is
-    // (wlroots): flipped, it opens as far from the other side.
-    let tall = |gap: f32| Rect::new(t.x, t.y - gap, t.width, t.height + 2. * gap);
-    let wide = |gap: f32| Rect::new(t.x - gap, t.y, t.width + 2. * gap, t.height);
+    // (wlroots): flipped, it opens as far from the other side. Clamped to
+    // >= 0 so a -0.5 rounding edge on a 1px trigger never yields a zero or
+    // negative anchor rectangle (fatal `xdg_positioner::invalid_input`).
+    let tall = |gap: f32| {
+        let gap = gap.max(0.);
+        Rect::new(t.x, t.y - gap, t.width, t.height + 2. * gap)
+    };
+    let wide = |gap: f32| {
+        let gap = gap.max(0.);
+        Rect::new(t.x - gap, t.y, t.width + 2. * gap, t.height)
+    };
     if rect.y >= bottom - 0.5 {
         let anchor = tall((rect.y - bottom).round());
         let at = offset(rect.x - t.x, 0.);
@@ -1026,27 +1313,25 @@ fn position(
     }
 }
 
-/// Show popup `root` at `rect` (`parent`'s points), opened against
-/// `trigger` if it has one, in an `xdg_popup` of `parent`'s, or of popup `of`
-/// (its root, `xdg_surface` and box) where it opens from one, configured and
-/// ready to draw.
+/// Create popup objects for `rect`/`panel` (in `parent`'s scene points) and
+/// perform the bufferless initial commit so the compositor sends
+/// `xdg_surface.configure`. Does one quick roundtrip so synchronous
+/// compositors configure on the same frame; if configure arrives later
+/// (Mutter), the caller keeps the returned [`Pending`] rather than discarding
+/// and leaking it.
 #[allow(clippy::too_many_arguments)]
-fn show(
+fn begin_show(
     client: &mut Client,
     parent: &Window,
     of: Option<(NodeId, XdgSurface, Rect)>,
-    root: NodeId,
     (rect, panel): (Rect, Rect),
     trigger: Option<Rect>,
     scale: f32,
     zoom: f32,
-    context: &GpuContext,
-) -> Option<Shown> {
+) -> Option<Pending> {
     // The protocol's coordinates are the surfaces', the scene's at the
     // window's zoom: what is asked, and what the compositor reports back.
     let zoomed = |r: Rect| super::window_rect(r, zoom);
-    // `scale` is the window's content scale: its output's times its zoom.
-    let display = scale / zoom;
     let (scene_rect, scene_panel) = (rect, panel);
     let (rect, panel, trigger) = (zoomed(rect), zoomed(panel), trigger.map(zoomed));
     let qh = client.queue.handle();
@@ -1055,7 +1340,7 @@ fn show(
         client.state.wm_base.clone()?,
     );
     // Positions relative to the parent's window geometry: a popup's is its
-    // surface, which shows its box from the box's top-left.
+    // panel (`panel_of`), its shadow outside it.
     let (parent_xdg, (gx, gy)) = match &of {
         Some((_, xdg, rect)) => {
             let rect = zoomed(*rect);
@@ -1075,7 +1360,7 @@ fn show(
     };
     // Asked by its panel (its window geometry), the surface round it.
     let (rules, asked, trigger) = Rules::of(panel, trigger, (gx, gy));
-    let ((width, height), geometry) = surface_and_geometry(rect, panel, rules.size);
+    let (surface_size, geometry) = surface_and_geometry(rect, panel, rules.size);
     let surface = compositor.create_surface(&qh, ());
     let viewport = client
         .state
@@ -1086,32 +1371,75 @@ fn show(
     let positioner = rules.positioner(&wm_base, &qh);
     let popup = xdg.get_popup(Some(&parent_xdg), &positioner, &qh, ());
     positioner.destroy();
-    xdg.set_window_geometry(geometry.0, geometry.1, geometry.2, geometry.3);
-    // The surface's size in the output's pixels: what its renderer draws.
-    let physical = zgx_gpu::plane_size(scene_rect, scale);
-    match &viewport {
-        Some(viewport) => viewport.set_destination(width, height),
-        None => surface.set_buffer_scale(display.round().max(1.) as i32),
-    }
+    // Initial bufferless commit alone: `set_window_geometry` and viewport
+    // destination are applied after `ack_configure` (with the first buffer)
+    // because Mutter discards `set_window_geometry` committed before a buffer
+    // is attached, shifting popups by their shadow margin, and wlroots warns
+    // on an empty-extent geometry.
     surface.commit();
-    // Configured before its first frame, as the protocol asks.
-    let xdg_id = xdg.id();
-    for _ in 0..4 {
-        if client.state.configured.contains_key(&xdg_id) {
-            break;
-        }
-        client.queue.roundtrip(&mut client.state).ok()?;
+    let objects = PopupObjects {
+        popup,
+        xdg,
+        viewport,
+        surface,
+    };
+    if client.queue.roundtrip(&mut client.state).is_err() {
+        objects.destroy(client);
+        let _ = client.connection.flush();
+        return None;
     }
-    let serial = client.state.configured.remove(&xdg_id)?;
-    xdg.ack_configure(serial);
+    Some(Pending {
+        objects,
+        rect: scene_rect,
+        rules,
+        panel: scene_panel,
+        surface_size,
+        geometry,
+        asked,
+        trigger,
+        parent: of.map(|(holder, ..)| holder),
+        scale,
+        zoom,
+    })
+}
+
+/// Complete a configured [`Pending`] popup: ack its configure serial, stage
+/// its window geometry and viewport/buffer scale for the first buffer commit,
+/// and create its renderer. Destroys the protocol objects on any error.
+fn finish_show(
+    client: &mut Client,
+    pending: Pending,
+    serial: u32,
+    root: NodeId,
+    context: &GpuContext,
+) -> Option<Shown> {
+    let xdg_id = pending.objects.xdg.id();
+    pending.objects.xdg.ack_configure(serial);
+    let (gx, gy, gw, gh) = pending.geometry;
+    pending.objects.xdg.set_window_geometry(gx, gy, gw, gh);
+    // `scale` is the window's content scale: its output's times its zoom.
+    let display = pending.scale / pending.zoom;
+    match &pending.objects.viewport {
+        Some(viewport) => viewport.set_destination(pending.surface_size.0, pending.surface_size.1),
+        None => pending
+            .objects
+            .surface
+            .set_buffer_scale(display.round().max(1.) as i32),
+    }
     client.state.live.insert(xdg_id);
-    let window = RawWindowHandle::Wayland(WaylandWindowHandle::new(std::ptr::NonNull::new(
-        surface.id().as_ptr().cast(),
-    )?));
+    let Some(surface_ptr) = std::ptr::NonNull::new(pending.objects.surface.id().as_ptr().cast())
+    else {
+        pending.destroy(client);
+        return None;
+    };
+    let window = RawWindowHandle::Wayland(WaylandWindowHandle::new(surface_ptr));
+    // The surface's size in the output's pixels: what its renderer draws.
+    let physical = zgx_gpu::plane_size(pending.rect, pending.scale);
+    let zoomed_rect = super::window_rect(pending.rect, pending.zoom);
     zgx_gpu::present_log::log(|| {
         format!(
-            "popup show {root:?} at {rect:?} buffer {}x{} scale {scale}",
-            physical.0, physical.1
+            "popup show {root:?} at {zoomed_rect:?} buffer {}x{} scale {}",
+            physical.0, physical.1, pending.scale
         )
     });
     // SAFETY: the display outlives the popup: a `Shown` goes with its
@@ -1126,40 +1454,33 @@ fn show(
             physical.0,
             physical.1,
             // Pixels per scene point.
-            scale,
+            pending.scale,
             context,
         )
     };
     let renderer = match renderer {
         Ok(renderer) => renderer,
         Err(_) => {
-            popup.destroy();
-            xdg.destroy();
-            if let Some(viewport) = viewport {
-                viewport.destroy();
-            }
-            surface.destroy();
+            pending.destroy(client);
             return None;
         }
     };
     Some(Shown {
         renderer,
-        popup,
-        xdg,
-        viewport,
-        surface,
-        rect: scene_rect,
-        rules,
-        panel: scene_panel,
-        surface_size: (width, height),
-        geometry,
-        asked,
-        trigger,
+        objects: pending.objects,
+        rect: pending.rect,
+        rules: pending.rules,
+        panel: pending.panel,
+        surface_size: pending.surface_size,
+        geometry: pending.geometry,
+        asked: pending.asked,
+        trigger: pending.trigger,
         revision: None,
         glass: false,
         fault: None,
-        parent: of.map(|(holder, ..)| holder),
+        parent: pending.parent,
         input: None,
+        scale: pending.scale,
     })
 }
 
@@ -1656,5 +1977,67 @@ mod tests {
         let right = Rect::new(140., 396., 160., 80.);
         let left = Rect::new(-148., 396., 160., 80.);
         assert_eq!(sides_turned(right, left, trigger), (true, false));
+    }
+
+    #[test]
+    fn a_small_trigger_near_half_pixel_overlap_keeps_positive_anchor_rect() {
+        // A 1x1 click anchor (context menu) with rect overlapping by 0.5pt:
+        // previously `(rect.y - bottom).round()` was -1, shrinking height to -1
+        // and triggering fatal `xdg_positioner::invalid_input`.
+        let trigger = Rect::new(100., 200., 1., 1.);
+        for panel in [
+            Rect::new(100., 200.5, 200., 150.), // below (-0.5 gap)
+            Rect::new(100., 50.5, 200., 150.),  // above (-0.5 gap)
+            Rect::new(100.5, 200., 200., 150.), // right (-0.5 gap)
+            Rect::new(-99.5, 200., 200., 150.), // left (-0.5 gap)
+        ] {
+            let (rules, _, _) = Rules::of(panel, Some(trigger), (0, 0));
+            assert!(
+                rules.anchor_rect.2 >= 1 && rules.anchor_rect.3 >= 1,
+                "invalid anchor_rect {:?} for panel {:?}",
+                rules.anchor_rect,
+                panel
+            );
+        }
+    }
+
+    #[test]
+    fn popup_destruction_orders_children_strictly_before_parents() {
+        use zgx::{compose::prelude::*, widgets::Ui};
+        let mut ui = Ui::new(200., 200.);
+        let view = ui.mount(
+            column()
+                .child(div().id("menu"))
+                .child(div().id("sub1"))
+                .child(div().id("sub2"))
+                .child(div().id("leaf")),
+        );
+        ui.prepare_frame();
+        let menu = view.find("menu").unwrap();
+        let sub1 = view.find("sub1").unwrap();
+        let sub2 = view.find("sub2").unwrap();
+        let leaf = view.find("leaf").unwrap();
+
+        // Intentionally out of insertion order: children listed before parent.
+        let entries = vec![
+            (leaf, Some(sub1)),
+            (sub1, Some(menu)),
+            (menu, None),
+            (sub2, Some(menu)),
+        ];
+        let descendants = collect_descendants(&[menu], &entries);
+        assert_eq!(descendants.len(), 4);
+
+        let destroy = leaf_first_order(&entries);
+        let pos = |id| destroy.iter().position(|x| *x == id).unwrap();
+        assert!(pos(leaf) < pos(sub1));
+        assert!(pos(sub1) < pos(menu));
+        assert!(pos(sub2) < pos(menu));
+
+        let open = parent_first_order(&entries);
+        let open_pos = |id| open.iter().position(|x| *x == id).unwrap();
+        assert!(open_pos(menu) < open_pos(sub1));
+        assert!(open_pos(menu) < open_pos(sub2));
+        assert!(open_pos(sub1) < open_pos(leaf));
     }
 }

@@ -5470,8 +5470,8 @@ impl Host {
         self.context.window_info.ready.set(false);
         self.context.dialogs.attach(None);
         if let Some(window) = &self.window {
-            window.set_visible(false);
             self.popups.hide_all(window);
+            window.set_visible(false);
         }
         self.deactivate();
         self.native_cursor = None;
@@ -7745,7 +7745,10 @@ impl Drop for Host {
         self.context.dialogs.attach(None);
         // A pending native dialog may retain the native parent until its worker
         // completes. Closing the logical window must still remove it visually.
+        // Popups must be destroyed before their parent window goes (Wayland
+        // raises `not_the_topmost_popup` if a parent unmaps with live children).
         if let Some(window) = &self.window {
+            self.popups.hide_all(window);
             window.set_visible(false);
         }
         self.pending.borrow_mut().clear();

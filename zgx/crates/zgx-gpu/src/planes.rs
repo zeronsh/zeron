@@ -354,10 +354,12 @@ impl GpuRenderer {
             (right - left) / scale,
             (bottom - top) / scale,
         );
+        let (width, height) = ((right - left) as u32, (bottom - top) as u32);
         let Some(state) = &mut self.plane else {
             return;
         };
-        if state.rect == Some(snapped) {
+        if state.rect == Some(snapped) && (self.width, self.height) == (width.max(1), height.max(1))
+        {
             return;
         }
         let moved = state
@@ -365,7 +367,7 @@ impl GpuRenderer {
             .is_none_or(|old| (old.x, old.y) != (snapped.x, snapped.y));
         state.rect = Some(snapped);
         self.layer_origin = (snapped.x, snapped.y);
-        self.resize((right - left) as u32, (bottom - top) as u32);
+        self.resize(width, height);
         if moved {
             self.fresh = true;
         }
@@ -479,4 +481,27 @@ fn window_span(start: i64, size: u32, whole: u32) -> (u32, u32, u32) {
     let to = (whole - start).clamp(from + 1, size);
     let at = (start + from).clamp(0, whole - 1);
     (from as u32, (to.min(from + whole - at)) as u32, at as u32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn set_plane_rect_resizes_after_scale_factor_change() {
+        let Ok(mut renderer) = GpuRenderer::new(100, 100) else {
+            return;
+        };
+        let scene = Scene::new(400., 300.);
+        let root = scene.root();
+        let rect = Rect::new(10., 20., 120., 80.);
+        renderer.set_scale_factor(1.);
+        renderer.set_popup(root, rect);
+        assert_eq!((renderer.width, renderer.height), (120, 80));
+
+        // Same logical rect at 2x must resize the backing target to 240x160.
+        renderer.set_scale_factor(2.);
+        renderer.set_popup(root, rect);
+        assert_eq!((renderer.width, renderer.height), (240, 160));
+    }
 }
