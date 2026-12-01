@@ -228,9 +228,10 @@ is the only target handed to the OS; nothing else ever is.
   range; a binary, too large or missing file says why. The core can also read a
   file's bytes (`CoreClient.readFileBytes`, `isImage` for a PNG, JPEG, GIF or
   WebP), when `readFile` says binary. **Android draws a picture** (decoded to at
-  most 3072 px on a side, pinch or double tap to zoom, drag to move; a file that
-  is not a picture, or that the core can't read as bytes, still reads "No preview
-  for this file"); **the iOS viewer doesn't yet**: a picture still reads
+  most 3072 px on a side, pinch or double tap to zoom, drag to move; one named
+  `.png`, `.jpg`, `.jpeg`, `.gif` or `.webp` is drawn up to 10 MiB, though text
+  stops at 8 MiB; a file that is not a picture, or that the core can't read as
+  bytes, still reads "No preview for this file"); **the iOS viewer doesn't yet**: a picture still reads
   "Binary file" there.
 - **Finding files.** The core has the resolver of the desktop
   (`CoreClient.resolveLinks`: as written, repeated head, the agent's `cd`

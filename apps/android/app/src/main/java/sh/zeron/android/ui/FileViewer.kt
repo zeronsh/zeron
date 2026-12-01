@@ -50,6 +50,7 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import sh.zeron.android.R
 import sh.zeron.android.design.GeistMono
@@ -92,12 +93,20 @@ private sealed interface FileLoad {
 /** What a failed read tells the user; `retry` when asking again can help. */
 internal data class FileNotice(val title: String, val detail: String, val retry: Boolean)
 
-/** The words for a host's refusal (one per `FileError`; the host's own message for `Other`). */
-internal fun fileNotice(error: FileException): FileNotice = when (error) {
+/**
+ * The words for a host's refusal (one per `FileError`; the host's own message for `Other`).
+ * `fromBytes` says the refusal came from the bytes call, which allows 10 MiB where
+ * the text call stops at 8 MiB.
+ */
+internal fun fileNotice(error: FileException, fromBytes: Boolean = false): FileNotice = when (error) {
     is FileException.NotFound ->
         FileNotice("File not found", "It may have been moved or deleted on the chat's computer.", retry = false)
     is FileException.TooLarge ->
-        FileNotice("File too large to preview", "Files over 8 MiB aren't sent to the phone.", retry = false)
+        FileNotice(
+            "File too large to preview",
+            if (fromBytes) "Files over 10 MiB aren't sent to the phone." else "Files over 8 MiB aren't sent to the phone.",
+            retry = false,
+        )
     is FileException.Blocked ->
         FileNotice("Can't open this file", "The chat's computer doesn't share it.", retry = false)
     is FileException.NetworkPath ->
@@ -197,9 +206,28 @@ internal fun styledSlice(line: String, from: Int, to: Int, spans: List<CodeSpan>
 internal fun isBinaryNotice(error: FileException): Boolean =
     error is FileException.Unsupported || error is FileException.Other
 
+/** Extensions of the pictures the phone can draw; they decide whether a file over 8 MiB is worth the bytes call. */
+private val PICTURE_EXTENSIONS = setOf("png", "jpg", "jpeg", "gif", "webp")
+
+/** Whether `name` ends in the extension of a picture the phone can draw (case aside). */
+internal fun hasPictureExtension(name: String): Boolean =
+    name.substringAfterLast('.', "").lowercase() in PICTURE_EXTENSIONS
+
 /**
- * `readFile` said `link` is binary: a picture is drawn, anything else stays a
- * binary file. One request, and the decode, off the main thread.
+ * Whether `readFile` failing with `error` on `name` should be answered by the
+ * bytes call instead: the text call refuses a file over 8 MiB, the bytes call
+ * takes up to 10 MiB, so a picture of 8 to 10 MiB is only reachable there. The
+ * name decides, since the bytes are not known yet; the bytes call then says
+ * whether it is a picture at all.
+ */
+internal fun shouldTryBytes(error: FileException, name: String): Boolean =
+    error is FileException.TooLarge && hasPictureExtension(name)
+
+/**
+ * `link` is binary (or too large as text, but named like a picture): a picture is
+ * drawn, anything else stays a binary file. One request, and the decode, off the
+ * main thread. A refusal that is no "binary file" becomes a notice here, not an
+ * exception, so that a too-large picture is worded for the bytes call's 10 MiB.
  */
 private suspend fun readBinaryForViewer(core: CoreClient, chatId: String, link: LinkKind.File): FileLoad =
     try {
@@ -208,19 +236,28 @@ private suspend fun readBinaryForViewer(core: CoreClient, chatId: String, link: 
             FileLoad.Binary
         } else {
             withContext(Dispatchers.Default) {
-                decodeImage(file.bytes, file.mime)?.let { FileLoad.Image(it, file.name) } ?: FileLoad.Binary
+                // Leaving the screen cancels this; the decode itself can't be interrupted, so look
+                // between its steps (and withContext drops the result of a cancelled block).
+                ensureActive()
+                decodeImage(file.bytes, file.mime, checkpoint = { ensureActive() })?.let { FileLoad.Image(it, file.name) } ?: FileLoad.Binary
             }
         }
     } catch (e: FileException) {
-        if (isBinaryNotice(e)) FileLoad.Binary else throw e
+        if (isBinaryNotice(e)) FileLoad.Binary else FileLoad.Failed(fileNotice(e, fromBytes = true))
     }
 
 /** Read `link` on the chat's computer and colour it; refusals become a notice. */
 private suspend fun readForViewer(core: CoreClient, chatId: String, link: LinkKind.File): FileLoad =
     try {
-        val read = core.readFile(chatId, link.path, link.outside)
-        val text = read.text
-        if (read.binary || text == null) {
+        val read = try {
+            core.readFile(chatId, link.path, link.outside)
+        } catch (e: FileException) {
+            // A picture of 8 to 10 MiB: the text call refuses it, the bytes call allows it.
+            if (!shouldTryBytes(e, link.path)) throw e
+            null
+        }
+        val text = read?.text
+        if (read == null || read.binary || text == null) {
             readBinaryForViewer(core, chatId, link)
         } else {
             // Parsing the whole file is the core's work, off the main thread.
