@@ -2101,7 +2101,21 @@ local READ: { [string]: any } = {
 	["docs/big.txt"] = { truncated = true, readonly = "tooLarge", encoding = "unsupported", size = 9000000 },
 	["/var/log/build.log"] = { text = "build ok\n", encoding = "utf8", line_ending = "lf" },
 	["/var/log/blob.bin"] = { encoding = "binary", size = 64 },
+	-- (Over what the host reads as text, and over what it sends as bytes.)
+	["docs/huge.dat"] = { truncated = true, readonly = "tooLarge", encoding = "unsupported", size = 20000000 },
 }
+-- What `files.read_bytes` brings (src/files.rs), by the path it's asked
+-- (the folder's, relative, or a whole one): base64 of each file's bytes, which
+-- are not text: NULs, a CR LF, a SUB and a multi-byte character (a test reads
+-- a file back as UTF-8).
+-- Noted `read_bytes:<device>:<root>:<path>`. `bytes_old` is a device from
+-- before the call.
+local BYTES: { [string]: string } = {
+	["assets/logo.png"] = "AFBLAwQNChoKw6kAAQ==",
+	["/var/log/blob.bin"] = "AAECA38ADQrigqwA",
+	["docs/big.txt"] = "eHh4eA==",
+}
+local bytes_old = ui.state("bytes_old", false)
 local read_offline = ui.state("read_offline", false)
 local function read_answer(called: string, device: string?, path: string, whole: boolean): any
 	note(`{called}:{device or "here"}:{path}`)
@@ -2124,6 +2138,29 @@ end
 files_stub.read_host = function(target: any, path: string): any
 	return read_answer("read_host", target.device, path, true)
 end
+files_stub.read_bytes = function(target: any, path: string, data: boolean?): any
+	note(`read_bytes:{target.device or "here"}:{target.root or "-"}:{path}:{if data then "data" else "image"}`)
+	local function fails(message: string): any
+		return { after = function(_: any, _ok: any, err: (any) -> ()) err({ message = message }) end }
+	end
+	if read_offline:peek() then
+		return fails("offline")
+	elseif bytes_old:peek() then
+		return fails("unsupported")
+	end
+	local base64 = BYTES[path]
+	if not base64 then
+		return fails(if path == "docs/huge.dat" then "too_large" else "not_found")
+	end
+	return settled({ name = string.match(path, "[^/]+$"), mime = "application/octet-stream", size = 1, image = false, base64 = base64 })
+end
+ui.command {
+	id = "bytes_old",
+	title = "The device is from before the bytes call",
+	run = function()
+		bytes_old:set(true)
+	end,
+}
 ui.command {
 	id = "read_offline",
 	title = "The device can't be reached for a read",
@@ -2142,7 +2179,7 @@ ui.command {
 		s.cwd = "/work/atlas"
 		store.session:set(s)
 		local reply = "Take [text](src/parse.rs), [crlf](docs/crlf.txt), [bom](docs/bom.txt), [picture](assets/logo.png), "
-			.. "[big](docs/big.txt), [latin](docs/latin.txt) and [the folder](src/); outside it [log](/var/log/build.log) and [blob](/var/log/blob.bin)."
+			.. "[big](docs/big.txt), [huge](docs/huge.dat), [latin](docs/latin.txt) and [the folder](src/); outside it [log](/var/log/build.log) and [blob](/var/log/blob.bin)."
 		store.messages:push {
 			id = "dl1",
 			role = "assistant",
