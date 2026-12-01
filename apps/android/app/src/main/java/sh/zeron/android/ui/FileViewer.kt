@@ -32,9 +32,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
@@ -49,6 +51,7 @@ import androidx.compose.ui.window.DialogProperties
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import sh.zeron.android.R
 import sh.zeron.android.design.GeistMono
 import sh.zeron.android.design.LocalDarkTheme
 import sh.zeron.android.design.TranscriptPalette
@@ -61,7 +64,7 @@ import uniffi.zeron_core.FileException
 import uniffi.zeron_core.LinkKind
 import uniffi.zeron_core.highlightCode
 
-/** Where a read-only file view stands: reading, showing text, or saying why not. */
+/** Where a read-only file view stands: reading, showing text or a picture, or saying why not. */
 private sealed interface FileLoad {
     data object Loading : FileLoad
 
@@ -77,7 +80,10 @@ private sealed interface FileLoad {
         val truncated: Boolean,
     ) : FileLoad
 
-    /** Binary, or not UTF-8: no text to show. */
+    /** A picture (PNG, JPEG, GIF or WebP), decoded to fit in memory. */
+    data class Image(val bitmap: ImageBitmap, val name: String) : FileLoad
+
+    /** Binary, or not UTF-8, and not a picture the phone can draw: nothing to show. */
     data object Binary : FileLoad
 
     data class Failed(val notice: FileNotice) : FileLoad
@@ -182,13 +188,40 @@ internal fun styledSlice(line: String, from: Int, to: Int, spans: List<CodeSpan>
     }
 }
 
+/**
+ * Whether a refusal of the bytes call means "no picture to show" rather than a
+ * failure: a computer too old to have the call (`Unsupported`), and a path or
+ * file the core could not read as bytes though `readFile` could tell it was
+ * binary (`Other`). Both read as a binary file, as before the call existed.
+ */
+internal fun isBinaryNotice(error: FileException): Boolean =
+    error is FileException.Unsupported || error is FileException.Other
+
+/**
+ * `readFile` said `link` is binary: a picture is drawn, anything else stays a
+ * binary file. One request, and the decode, off the main thread.
+ */
+private suspend fun readBinaryForViewer(core: CoreClient, chatId: String, link: LinkKind.File): FileLoad =
+    try {
+        val file = core.readFileBytes(chatId, link.path, link.outside)
+        if (!file.isImage) {
+            FileLoad.Binary
+        } else {
+            withContext(Dispatchers.Default) {
+                decodeImage(file.bytes, file.mime)?.let { FileLoad.Image(it, file.name) } ?: FileLoad.Binary
+            }
+        }
+    } catch (e: FileException) {
+        if (isBinaryNotice(e)) FileLoad.Binary else throw e
+    }
+
 /** Read `link` on the chat's computer and colour it; refusals become a notice. */
 private suspend fun readForViewer(core: CoreClient, chatId: String, link: LinkKind.File): FileLoad =
     try {
         val read = core.readFile(chatId, link.path, link.outside)
         val text = read.text
         if (read.binary || text == null) {
-            FileLoad.Binary
+            readBinaryForViewer(core, chatId, link)
         } else {
             // Parsing the whole file is the core's work, off the main thread.
             withContext(Dispatchers.Default) {
@@ -210,8 +243,8 @@ private const val LEAD_LINES = 3
 /**
  * Full-screen, read-only view of a file a reply named: read on
  * the chat's computer, coloured by the core, opened on the line the link
- * names with `line..endLine` marked. Anything the host refuses is a notice,
- * never a blank screen.
+ * names with `line..endLine` marked; a picture is drawn, to pinch and drag.
+ * Anything the host refuses is a notice, never a blank screen.
  */
 @Composable
 fun FileViewer(core: CoreClient, chatId: String, link: LinkKind.File, onDismiss: () -> Unit) {
@@ -233,6 +266,11 @@ fun FileViewer(core: CoreClient, chatId: String, link: LinkKind.File, onDismiss:
                 when (val state = load) {
                     FileLoad.Loading -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
                     is FileLoad.Text -> CodeBody(state, link)
+                    is FileLoad.Image -> ZoomableImage(
+                        state.bitmap,
+                        stringResource(R.string.file_viewer_image, state.name),
+                        Modifier.testTag("file-viewer-image"),
+                    )
                     FileLoad.Binary -> ViewerNotice(
                         FileNotice("No preview for this file", "It isn't text, so there's nothing to show here.", retry = false),
                         onRetry = {},
