@@ -482,6 +482,66 @@ struct Reply {
     body: Box<dyn BufRead + Send>,
 }
 
+/// Parse an HTTP/1.x status line strictly per RFC 9112 §4:
+/// `status-line = ("HTTP/1.0" / "HTTP/1.1") SP 3DIGIT [ SP *( HTAB / SP / VCHAR / obs-text ) ]`
+/// Rejects malformed versions, non-SP delimiters, non-3-digit codes, stray CR,
+/// or garbage tokens that could otherwise spoof a 2xx handshake reply.
+fn parse_http1_status_line(raw_line: &str) -> std::io::Result<u16> {
+    let trimmed = raw_line
+        .strip_suffix('\n')
+        .map(|s| s.strip_suffix('\r').unwrap_or(s))
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "truncated HTTP response status line",
+            )
+        })?;
+    let rest = trimmed
+        .strip_prefix("HTTP/1.1 ")
+        .or_else(|| trimmed.strip_prefix("HTTP/1.0 "))
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("malformed HTTP/1.x status line: {raw_line:?}"),
+            )
+        })?;
+    let bytes = rest.as_bytes();
+    if bytes.len() < 3 || !bytes[..3].iter().all(u8::is_ascii_digit) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("malformed HTTP status code: {raw_line:?}"),
+        ));
+    }
+    let status: u16 = ((bytes[0] - b'0') as u16) * 100
+        + ((bytes[1] - b'0') as u16) * 10
+        + ((bytes[2] - b'0') as u16);
+    if !(100..=599).contains(&status) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("HTTP status code out of range: {status}"),
+        ));
+    }
+    if bytes.len() > 3 {
+        if bytes[3] != b' ' {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("malformed delimiter after HTTP status code: {raw_line:?}"),
+            ));
+        }
+        // RFC 9112 §4 reason-phrase = 1*( HTAB / SP / VCHAR / obs-text )
+        if !bytes[4..]
+            .iter()
+            .all(|&b| b == b'\t' || b == b' ' || (0x21..=0x7e).contains(&b) || b >= 0x80)
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("invalid character in HTTP reason phrase: {raw_line:?}"),
+            ));
+        }
+    }
+    Ok(status)
+}
+
 fn read_reply<R: Read + Send + 'static>(stream: R) -> std::io::Result<Reply> {
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
@@ -492,11 +552,7 @@ fn read_reply<R: Read + Send + 'static>(stream: R) -> std::io::Result<Reply> {
             "truncated HTTP response status line",
         ));
     }
-    let status = line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|code| code.parse().ok())
-        .ok_or_else(|| std::io::Error::other(format!("bad status line: {line:?}")))?;
+    let status = parse_http1_status_line(&line)?;
     let mut length: Option<u64> = None;
     let mut chunked = false;
     let mut event_stream = false;
@@ -1699,6 +1755,17 @@ mod tests {
             "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n",
             "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 0\r\n\r\n",
             "HTTP/1.1 200 OK\r\nBrokenHeaderWithoutColon\r\n\r\n",
+            // Finding #10 (Round 6): strict HTTP/1.x status-line grammar.
+            "GARBAGE 200 OK\r\nContent-Length: 0\r\n\r\n",
+            "HTTP/2 200 OK\r\nContent-Length: 0\r\n\r\n",
+            " HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
+            "HTTP/1.1\t200 OK\r\nContent-Length: 0\r\n\r\n",
+            "HTTP/1.1 0200 OK\r\nContent-Length: 0\r\n\r\n",
+            "HTTP/1.1 +200 OK\r\nContent-Length: 0\r\n\r\n",
+            "HTTP/1.1 20 OK\r\nContent-Length: 0\r\n\r\n",
+            "HTTP/1.1 999 OK\r\nContent-Length: 0\r\n\r\n",
+            "HTTP/1.1 200OK\r\nContent-Length: 0\r\n\r\n",
+            "HTTP/1.1 200 OK\rExtra\r\nContent-Length: 0\r\n\r\n",
         ] {
             let err = read_reply(std::io::Cursor::new(bad_headers.as_bytes().to_vec()))
                 .err()
@@ -1708,6 +1775,15 @@ mod tests {
                 std::io::ErrorKind::InvalidData,
                 "expected InvalidData for {bad_headers:?}"
             );
+        }
+        // Valid HTTP/1.0 and bare HTTP/1.1 status lines still parse cleanly.
+        for valid in [
+            "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
+            "HTTP/1.1 202\r\nContent-Length: 0\r\n\r\n",
+            "HTTP/1.0 200 OK\r\nContent-Length: 0\r\n\r\n",
+        ] {
+            let reply = read_reply(std::io::Cursor::new(valid.as_bytes().to_vec())).unwrap();
+            assert!((200..300).contains(&reply.status));
         }
 
         // 7. Finding #8 (Round 5): public startup path (`run_stdio`) MUST reject

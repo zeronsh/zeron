@@ -539,13 +539,21 @@ pub fn fold_event_into_parts(out: &mut Vec<MessagePart>, event: &AgentEvent) {
                 ToolCall::Exec { command }
                     if zeron_proto::delegation::contains_zeron_cli_invocation(command)
             );
-            if let Some((existing, suppressed)) = out.iter_mut().find_map(|p| match p {
+            // Update an open (unresolved) part in place for live adapter
+            // refreshes, and always update the singleton live plan chip in
+            // place. If an earlier part with the same provider-local `id` has
+            // already resolved, push a NEW part so reused IDs within one
+            // segment never overwrite a completed execution or share its key.
+            if let Some((existing, suppressed)) = out.iter_mut().rev().find_map(|p| match p {
                 MessagePart::Tool {
                     id: pid,
                     call: c,
+                    resolved,
                     privacy_suppressed,
                     ..
-                } if pid == id => Some((c, privacy_suppressed)),
+                } if pid == id && (!*resolved || id == zeron_proto::LIVE_PLAN_TOOL_ID) => {
+                    Some((c, privacy_suppressed))
+                }
                 _ => None,
             }) {
                 // Once authenticated CLI privacy suppression has stamped or
@@ -612,16 +620,12 @@ pub fn fold_event_into_parts(out: &mut Vec<MessagePart>, event: &AgentEvent) {
         AgentEvent::ToolReviewed { id, review } => {
             // (A review names a call already shown; one for a call that
             // isn't, a network check with no call, has nowhere to go.)
-            for p in out.iter_mut() {
-                if let MessagePart::Tool {
-                    id: pid,
-                    review: slot,
-                    ..
-                } = p
-                    && pid == id
-                {
-                    *slot = Some(review.clone());
-                }
+            if let Some(MessagePart::Tool { review: slot, .. }) = out
+                .iter_mut()
+                .rev()
+                .find(|p| matches!(p, MessagePart::Tool { id: pid, .. } if pid == id))
+            {
+                *slot = Some(review.clone());
             }
         }
         AgentEvent::ToolResult {
@@ -633,9 +637,28 @@ pub fn fold_event_into_parts(out: &mut Vec<MessagePart>, event: &AgentEvent) {
             exit_code,
             ..
         } => {
-            for p in out.iter_mut() {
-                if let MessagePart::Tool {
-                    id: pid,
+            // Route to the newest unresolved part matching `id` (or fall back
+            // to the newest matching part on a duplicate result update) so
+            // reusing a completed provider-local ID never overwrites the
+            // earlier finished execution.
+            let target_idx = out
+                .iter()
+                .rposition(|p| {
+                    matches!(
+                        p,
+                        MessagePart::Tool {
+                            id: pid,
+                            resolved: false,
+                            ..
+                        } if pid == id
+                    )
+                })
+                .or_else(|| {
+                    out.iter()
+                        .rposition(|p| matches!(p, MessagePart::Tool { id: pid, .. } if pid == id))
+                });
+            if let Some(idx) = target_idx
+                && let MessagePart::Tool {
                     call,
                     is_error: e,
                     resolved,
@@ -650,9 +673,8 @@ pub fn fold_event_into_parts(out: &mut Vec<MessagePart>, event: &AgentEvent) {
                     chats,
                     privacy_suppressed,
                     ..
-                } = p
-                    && pid == id
-                {
+                } = &mut out[idx]
+            {
                     // Which chats it started or sent to is all of a Zeron
                     // call's result the doc keeps: what a viewer opens. (Said
                     // as it went, [`AgentEvent::Handed`]; from the result
@@ -725,7 +747,6 @@ pub fn fold_event_into_parts(out: &mut Vec<MessagePart>, event: &AgentEvent) {
                     if !preview_paths.is_empty() {
                         *stored = preview_paths.clone();
                     }
-                }
             }
         }
         AgentEvent::InputRequested {
@@ -1397,6 +1418,81 @@ mod tests {
             }
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    #[test]
+    fn reusing_completed_tool_id_within_segment_creates_distinct_part() {
+        let mut parts = Vec::new();
+        fold_event_into_parts(
+            &mut parts,
+            &AgentEvent::ToolCall {
+                id: "t1".into(),
+                call: ToolCall::Exec {
+                    command: "echo first".into(),
+                },
+            },
+        );
+        if let MessagePart::Tool { execution_key, .. } = &mut parts[0] {
+            *execution_key = Some("exec-key-1".into());
+        }
+        fold_event_into_parts(
+            &mut parts,
+            &AgentEvent::ToolResult {
+                id: "t1".into(),
+                is_error: false,
+                output: Some("OUT_ONE".into()),
+                diff: None,
+                preview_paths: Vec::new(),
+                image_payloads: Vec::new(),
+                exit_code: Some(0),
+            },
+        );
+        // Reusing completed ID "t1" in the same segment MUST push a second part
+        // without overwriting the first part or reusing its execution_key.
+        fold_event_into_parts(
+            &mut parts,
+            &AgentEvent::ToolCall {
+                id: "t1".into(),
+                call: ToolCall::Exec {
+                    command: "echo second".into(),
+                },
+            },
+        );
+        assert_eq!(parts.len(), 2);
+        if let MessagePart::Tool { execution_key, .. } = &mut parts[1] {
+            assert!(execution_key.is_none());
+            *execution_key = Some("exec-key-2".into());
+        }
+        fold_event_into_parts(
+            &mut parts,
+            &AgentEvent::ToolResult {
+                id: "t1".into(),
+                is_error: false,
+                output: Some("OUT_TWO".into()),
+                diff: None,
+                preview_paths: Vec::new(),
+                image_payloads: Vec::new(),
+                exit_code: Some(0),
+            },
+        );
+        assert!(matches!(
+            &parts[0],
+            MessagePart::Tool {
+                call: ToolCall::Exec { command },
+                output: Some(out),
+                execution_key: Some(k),
+                ..
+            } if command == "echo first" && out.contains("OUT_ONE") && k == "exec-key-1"
+        ));
+        assert!(matches!(
+            &parts[1],
+            MessagePart::Tool {
+                call: ToolCall::Exec { command },
+                output: Some(out),
+                execution_key: Some(k),
+                ..
+            } if command == "echo second" && out.contains("OUT_TWO") && k == "exec-key-2"
+        ));
     }
 
     #[test]

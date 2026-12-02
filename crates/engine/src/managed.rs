@@ -308,6 +308,8 @@ fn install_cli_shim_for(data_dir: &Path, exe: &Path) -> Option<PathBuf> {
         use std::io::Write;
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
+        let _install_lock = acquire_shim_install_lock(&bin_dir)?;
+
         let exe_str = exe.to_str()?;
         if exe_str.contains('\0') {
             tracing::warn!("refusing to install Zeron CLI shim for path containing NUL");
@@ -399,37 +401,142 @@ fn install_cli_shim_for(data_dir: &Path, exe: &Path) -> Option<PathBuf> {
     Some(bin_dir)
 }
 
+/// Acquire an exclusive OS lock file (`{bin_dir}/.zeron-shim.lock`) to
+/// serialize concurrent Zeron CLI shim installers across processes/threads.
+fn acquire_shim_install_lock(bin_dir: &Path) -> Option<std::fs::File> {
+    let lock_path = bin_dir.join(".zeron-shim.lock");
+    match std::fs::symlink_metadata(&lock_path) {
+        Ok(meta) if !meta.file_type().is_file() => {
+            tracing::warn!(
+                path = %lock_path.display(),
+                "refusing to lock non-regular Zeron CLI shim lock path"
+            );
+            return None;
+        }
+        Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
+            tracing::warn!(path = %lock_path.display(), error = %err, "could not inspect Zeron CLI shim lock");
+            return None;
+        }
+        _ => {}
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(libc::O_NOFOLLOW).mode(0o600);
+    }
+    let file = match opts.open(&lock_path) {
+        Ok(f) => f,
+        Err(err) => {
+            tracing::warn!(path = %lock_path.display(), error = %err, "could not open Zeron CLI shim lock");
+            return None;
+        }
+    };
+    if let Err(err) = file.lock() {
+        tracing::warn!(path = %lock_path.display(), error = %err, "could not acquire Zeron CLI shim lock");
+        return None;
+    }
+    Some(file)
+}
+
 #[cfg(any(windows, test))]
-enum ExistingWindowsDestination {
+enum ExistingWindowsExe {
     Missing,
-    Managed(String),
+    Managed {
+        file: std::fs::File,
+        sha256: String,
+        already_current: bool,
+    },
     Unrecognized,
 }
 
 #[cfg(any(windows, test))]
-fn inspect_windows_cmd_shim(cmd_shim: &Path) -> ExistingWindowsDestination {
-    match std::fs::symlink_metadata(cmd_shim) {
-        Ok(meta) if meta.file_type().is_file() => match std::fs::read_to_string(cmd_shim) {
-            Ok(s) if s.starts_with(WINDOWS_CMD_HEADER) => ExistingWindowsDestination::Managed(s),
-            _ => ExistingWindowsDestination::Unrecognized,
-        },
-        Ok(_) => ExistingWindowsDestination::Unrecognized,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            ExistingWindowsDestination::Missing
+enum ExistingWindowsCmd {
+    Missing,
+    Managed {
+        file: std::fs::File,
+        content: String,
+    },
+    Unrecognized,
+}
+
+/// Open a regular (non-symlink) file for live verification and optional
+/// handle-based mutation without allowing concurrent writers on Windows.
+#[cfg(any(windows, test))]
+fn open_regular_for_verify(path: &Path, for_delete: bool) -> std::io::Result<std::fs::File> {
+    let meta = std::fs::symlink_metadata(path)?;
+    if !meta.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "destination is not a regular file",
+        ));
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let _ = for_delete;
+        opts.read(true).custom_flags(libc::O_NOFOLLOW);
+        let file = opts.open(path)?;
+        if !file.metadata()?.file_type().is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "opened handle is not a regular file",
+            ));
         }
-        Err(_) => ExistingWindowsDestination::Unrecognized,
+        Ok(file)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        const FILE_READ_DATA: u32 = 0x0001;
+        const FILE_READ_ATTRIBUTES: u32 = 0x0080;
+        const DELETE: u32 = 0x0001_0000;
+        const FILE_SHARE_READ: u32 = 0x0000_0001;
+        const FILE_SHARE_DELETE: u32 = 0x0000_0004;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0010;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+        let access = if for_delete {
+            FILE_READ_DATA | FILE_READ_ATTRIBUTES | DELETE
+        } else {
+            FILE_READ_DATA | FILE_READ_ATTRIBUTES
+        };
+        // Omit `FILE_SHARE_WRITE` so no concurrent writer can mutate the file
+        // while we verify and operate on this handle; `FILE_FLAG_OPEN_REPARSE_POINT`
+        // prevents silently traversing a symlink/junction.
+        opts.access_mode(access)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        let file = opts.open(path)?;
+        let attrs = win_file_basic_attributes(&file).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "could not query file attributes",
+            )
+        })?;
+        if (attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "opened handle is a directory or reparse point",
+            ));
+        }
+        Ok(file)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = for_delete;
+        opts.read(true).open(path)
     }
 }
 
 #[cfg(any(windows, test))]
-fn file_sha256_hex(path: &Path) -> Option<String> {
+fn hash_open_file_sha256_hex(file: &mut std::fs::File) -> Option<String> {
     use std::fmt::Write as _;
-    use std::io::Read as _;
-    let meta = std::fs::symlink_metadata(path).ok()?;
-    if !meta.file_type().is_file() {
-        return None;
-    }
-    let mut file = std::fs::File::open(path).ok()?;
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    file.seek(SeekFrom::Start(0)).ok()?;
     let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
     let mut buf = [0u8; 64 * 1024];
     loop {
@@ -448,43 +555,235 @@ fn file_sha256_hex(path: &Path) -> Option<String> {
 }
 
 #[cfg(any(windows, test))]
+fn inspect_windows_cmd_shim(cmd_shim: &Path) -> ExistingWindowsCmd {
+    use std::io::Read as _;
+    let mut file = match open_regular_for_verify(cmd_shim, true) {
+        Ok(f) => f,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return ExistingWindowsCmd::Missing;
+        }
+        Err(_) => return ExistingWindowsCmd::Unrecognized,
+    };
+    let mut content = String::new();
+    match file.read_to_string(&mut content) {
+        Ok(_) if content.starts_with(WINDOWS_CMD_HEADER) => {
+            ExistingWindowsCmd::Managed { file, content }
+        }
+        _ => ExistingWindowsCmd::Unrecognized,
+    }
+}
+
+#[cfg(any(windows, test))]
+fn file_sha256_hex(path: &Path) -> Option<String> {
+    let mut file = open_regular_for_verify(path, false).ok()?;
+    hash_open_file_sha256_hex(&mut file)
+}
+
+#[cfg(any(windows, test))]
 enum WindowsExeMarker {
     V2 {
         sha256: String,
         previous_sha256: Option<String>,
-        target: String,
     },
     V1 {
         target: String,
     },
 }
 
-/// True iff `a` and `b` are both regular (non-symlink) files referring to the
-/// exact same underlying file on disk. Both handles are kept open
-/// simultaneously while querying file identity so neither inode nor file ID can
-/// be recycled between opening `a` and `b`.
-///
-/// On Windows, uses `GetFileInformationByHandleEx(FileIdInfo)` to compare the
-/// volume serial number and full 128-bit `FILE_ID_128` (required on ReFS as
-/// well as NTFS), declining migration (`false`) on filesystems where reliable
-/// 128-bit file identity is unavailable.
-#[cfg(any(windows, test))]
-fn same_file_identity(a: &Path, b: &Path) -> bool {
-    let Ok(link_a) = std::fs::symlink_metadata(a) else {
-        return false;
-    };
-    let Ok(link_b) = std::fs::symlink_metadata(b) else {
-        return false;
-    };
-    if !link_a.file_type().is_file() || !link_b.file_type().is_file() {
-        return false;
+#[cfg(windows)]
+mod win_handle_ops {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt as _;
+    use std::os::windows::io::AsRawHandle as _;
+    use std::path::Path;
+
+    // Win32 `FILE_INFO_BY_HANDLE_CLASS` values.
+    const FILE_BASIC_INFO_CLASS: u32 = 0;
+    const FILE_RENAME_INFO_CLASS: u32 = 3;
+    const FILE_DISPOSITION_INFO_CLASS: u32 = 4;
+    const FILE_ID_INFO_CLASS: u32 = 18;
+    const FILE_DISPOSITION_INFO_EX_CLASS: u32 = 21;
+
+    const FILE_DISPOSITION_DELETE: u32 = 0x0000_0001;
+    const FILE_DISPOSITION_POSIX_SEMANTICS: u32 = 0x0000_0002;
+
+    #[repr(C)]
+    struct FileBasicInfo {
+        creation_time: i64,
+        last_access_time: i64,
+        last_write_time: i64,
+        change_time: i64,
+        file_attributes: u32,
+        _pad: u32,
     }
-    let Ok(file_a) = std::fs::File::open(a) else {
-        return false;
-    };
-    let Ok(file_b) = std::fs::File::open(b) else {
-        return false;
-    };
+    const _: () = assert!(std::mem::size_of::<FileBasicInfo>() == 40);
+
+    #[repr(C)]
+    struct FileIdInfo {
+        volume_serial_number: u64,
+        file_id: [u8; 16],
+    }
+    const _: () = assert!(std::mem::size_of::<FileIdInfo>() == 24);
+
+    #[repr(C)]
+    struct FileDispositionInfo {
+        delete_file: u8,
+    }
+
+    #[repr(C)]
+    struct FileDispositionInfoEx {
+        flags: u32,
+    }
+
+    #[repr(C)]
+    struct FileRenameInfoHeader {
+        flags: u32,
+        root_directory: *mut c_void,
+        file_name_length: u32,
+        file_name: [u16; 1],
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFileInformationByHandleEx(
+            h_file: *mut c_void,
+            file_information_class: u32,
+            lp_file_information: *mut c_void,
+            dw_buffer_size: u32,
+        ) -> i32;
+        fn SetFileInformationByHandle(
+            h_file: *mut c_void,
+            file_information_class: u32,
+            lp_file_information: *mut c_void,
+            dw_buffer_size: u32,
+        ) -> i32;
+    }
+
+    pub(super) fn file_basic_attributes(file: &std::fs::File) -> Option<u32> {
+        let mut info = FileBasicInfo {
+            creation_time: 0,
+            last_access_time: 0,
+            last_write_time: 0,
+            change_time: 0,
+            file_attributes: 0,
+            _pad: 0,
+        };
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                file.as_raw_handle(),
+                FILE_BASIC_INFO_CLASS,
+                (&mut info as *mut FileBasicInfo).cast::<c_void>(),
+                std::mem::size_of::<FileBasicInfo>() as u32,
+            )
+        };
+        (ok != 0).then_some(info.file_attributes)
+    }
+
+    pub(super) fn file_id_128(file: &std::fs::File) -> Option<(u64, [u8; 16])> {
+        let mut info = FileIdInfo {
+            volume_serial_number: 0,
+            file_id: [0u8; 16],
+        };
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                file.as_raw_handle(),
+                FILE_ID_INFO_CLASS,
+                (&mut info as *mut FileIdInfo).cast::<c_void>(),
+                std::mem::size_of::<FileIdInfo>() as u32,
+            )
+        };
+        if ok == 0 || info.volume_serial_number == 0 || info.file_id == [0u8; 16] {
+            return None;
+        }
+        Some((info.volume_serial_number, info.file_id))
+    }
+
+    /// Mark an already-verified open handle for deletion on close without
+    /// looking up its pathname again. Uses POSIX-unlink semantics when
+    /// supported so the directory entry disappears immediately upon close.
+    pub(super) fn dispose_open_handle(file: std::fs::File) -> bool {
+        let mut ex = FileDispositionInfoEx {
+            flags: FILE_DISPOSITION_DELETE | FILE_DISPOSITION_POSIX_SEMANTICS,
+        };
+        let ok = unsafe {
+            SetFileInformationByHandle(
+                file.as_raw_handle(),
+                FILE_DISPOSITION_INFO_EX_CLASS,
+                (&mut ex as *mut FileDispositionInfoEx).cast::<c_void>(),
+                std::mem::size_of::<FileDispositionInfoEx>() as u32,
+            )
+        };
+        if ok != 0 {
+            drop(file);
+            return true;
+        }
+        let mut legacy = FileDispositionInfo { delete_file: 1 };
+        let ok = unsafe {
+            SetFileInformationByHandle(
+                file.as_raw_handle(),
+                FILE_DISPOSITION_INFO_CLASS,
+                (&mut legacy as *mut FileDispositionInfo).cast::<c_void>(),
+                std::mem::size_of::<FileDispositionInfo>() as u32,
+            )
+        };
+        drop(file);
+        ok != 0
+    }
+
+    /// Rename an already-verified open handle to `target` with
+    /// `ReplaceIfExists = FALSE` so no unrelated file at `target` can ever be
+    /// overwritten.
+    pub(super) fn rename_open_handle_no_replace(file: &std::fs::File, target: &Path) -> bool {
+        let wide: Vec<u16> = target.as_os_str().encode_wide().collect();
+        if wide.is_empty() {
+            return false;
+        }
+        let name_offset = std::mem::offset_of!(FileRenameInfoHeader, file_name);
+        let Some(name_bytes) = wide.len().checked_mul(std::mem::size_of::<u16>()) else {
+            return false;
+        };
+        let Some(total_bytes) = name_offset
+            .checked_add(name_bytes)
+            .and_then(|n| n.checked_add(std::mem::size_of::<u16>()))
+        else {
+            return false;
+        };
+        let Ok(name_len_u32) = u32::try_from(name_bytes) else {
+            return false;
+        };
+        let Ok(buf_size_u32) = u32::try_from(total_bytes) else {
+            return false;
+        };
+        let words = total_bytes.div_ceil(std::mem::size_of::<usize>());
+        let mut storage = vec![0usize; words];
+        let base_ptr = storage.as_mut_ptr().cast::<u8>();
+        unsafe {
+            let hdr = base_ptr.cast::<FileRenameInfoHeader>();
+            (*hdr).flags = 0; // ReplaceIfExists = FALSE
+            (*hdr).root_directory = std::ptr::null_mut();
+            (*hdr).file_name_length = name_len_u32;
+            let dst_name = base_ptr.add(name_offset).cast::<u16>();
+            std::ptr::copy_nonoverlapping(wide.as_ptr(), dst_name, wide.len());
+            *dst_name.add(wide.len()) = 0;
+            SetFileInformationByHandle(
+                file.as_raw_handle(),
+                FILE_RENAME_INFO_CLASS,
+                base_ptr.cast::<c_void>(),
+                buf_size_u32,
+            ) != 0
+        }
+    }
+}
+
+#[cfg(windows)]
+fn win_file_basic_attributes(file: &std::fs::File) -> Option<u32> {
+    win_handle_ops::file_basic_attributes(file)
+}
+
+/// True iff two ALREADY-OPEN handles refer to the exact same underlying file on
+/// disk (keeping both handles live simultaneously across the comparison).
+#[cfg(any(windows, test))]
+fn same_open_file_identity(file_a: &std::fs::File, file_b: &std::fs::File) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt as _;
@@ -494,68 +793,137 @@ fn same_file_identity(a: &Path, b: &Path) -> bool {
         let Ok(meta_b) = file_b.metadata() else {
             return false;
         };
-        let same = meta_a.file_type().is_file()
+        meta_a.file_type().is_file()
             && meta_b.file_type().is_file()
             && meta_a.dev() == meta_b.dev()
-            && meta_a.ino() == meta_b.ino();
-        drop((file_a, file_b));
-        same
+            && meta_a.ino() == meta_b.ino()
     }
     #[cfg(windows)]
     {
-        use std::os::windows::io::AsRawHandle as _;
-
-        // Win32 `FILE_INFO_BY_HANDLE_CLASS::FileIdInfo` (Windows 8 / Server 2012+).
-        const FILE_ID_INFO_CLASS: u32 = 18;
-
-        #[repr(C)]
-        struct FileIdInfo {
-            volume_serial_number: u64,
-            file_id: [u8; 16],
-        }
-        const _: () = assert!(std::mem::size_of::<FileIdInfo>() == 24);
-
-        #[link(name = "kernel32")]
-        unsafe extern "system" {
-            fn GetFileInformationByHandleEx(
-                h_file: *mut std::ffi::c_void,
-                file_information_class: u32,
-                lp_file_information: *mut std::ffi::c_void,
-                dw_buffer_size: u32,
-            ) -> i32;
-        }
-
-        fn file_id_128(file: &std::fs::File) -> Option<(u64, [u8; 16])> {
-            let mut info = FileIdInfo {
-                volume_serial_number: 0,
-                file_id: [0u8; 16],
-            };
-            let ok = unsafe {
-                GetFileInformationByHandleEx(
-                    file.as_raw_handle(),
-                    FILE_ID_INFO_CLASS,
-                    (&mut info as *mut FileIdInfo).cast::<std::ffi::c_void>(),
-                    std::mem::size_of::<FileIdInfo>() as u32,
-                )
-            };
-            if ok == 0 || info.volume_serial_number == 0 || info.file_id == [0u8; 16] {
-                return None;
-            }
-            Some((info.volume_serial_number, info.file_id))
-        }
-
-        let same = match (file_id_128(&file_a), file_id_128(&file_b)) {
+        match (
+            win_handle_ops::file_id_128(file_a),
+            win_handle_ops::file_id_128(file_b),
+        ) {
             (Some(id_a), Some(id_b)) => id_a == id_b,
             _ => false,
-        };
-        drop((file_a, file_b));
-        same
+        }
     }
     #[cfg(not(any(unix, windows)))]
     {
-        drop((file_a, file_b));
+        let _ = (file_a, file_b);
         false
     }
+}
+
+/// True iff `a` and `b` are both regular (non-symlink) files referring to the
+/// exact same underlying file on disk. Both handles are kept open
+/// simultaneously while querying file identity so neither inode nor file ID can
+/// be recycled between opening `a` and `b`.
+#[cfg(any(windows, test))]
+fn same_file_identity(a: &Path, b: &Path) -> bool {
+    let Ok(file_a) = open_regular_for_verify(a, false) else {
+        return false;
+    };
+    let Ok(file_b) = open_regular_for_verify(b, false) else {
+        return false;
+    };
+    let same = same_open_file_identity(&file_a, &file_b);
+    drop((file_a, file_b));
+    same
+}
+
+/// Remove an already-verified open handle without pathname TOCTOU.
+#[cfg(any(windows, test))]
+fn remove_verified_handle(file: std::fs::File, expected_path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let _ = expected_path;
+        win_handle_ops::dispose_open_handle(file)
+    }
+    #[cfg(not(windows))]
+    {
+        let Ok(current) = open_regular_for_verify(expected_path, false) else {
+            return false;
+        };
+        if !same_open_file_identity(&file, &current) {
+            return false;
+        }
+        drop((file, current));
+        std::fs::remove_file(expected_path).is_ok()
+    }
+}
+
+/// Replace an already-verified managed `zeron.exe` handle with a hardlink to
+/// `new_exe` without ever deleting or overwriting a concurrently swapped file.
+#[cfg(any(windows, test))]
+fn replace_verified_windows_exe(
+    bin_dir: &Path,
+    verified_old: std::fs::File,
+    new_exe: &Path,
+    exe_shim: &Path,
+) -> bool {
+    #[cfg(windows)]
+    {
+        let nonce = uuid::Uuid::new_v4().simple();
+        let aside = bin_dir.join(format!(".zeron-old-{}-{nonce}.tmp", std::process::id()));
+        // 1. Move ONLY the verified open handle aside (no-replace).
+        if !win_handle_ops::rename_open_handle_no_replace(&verified_old, &aside) {
+            return false;
+        }
+        // 2. Publish the new hardlink with no-replace semantics (fails if
+        //    anything raced into `exe_shim`).
+        if std::fs::hard_link(new_exe, exe_shim).is_ok() {
+            let _ = win_handle_ops::dispose_open_handle(verified_old);
+            return true;
+        }
+        // 3. Roll back the verified handle if hard_link failed.
+        let _ = win_handle_ops::rename_open_handle_no_replace(&verified_old, exe_shim);
+        false
+    }
+    #[cfg(not(windows))]
+    {
+        let nonce = uuid::Uuid::new_v4().simple();
+        let tmp = bin_dir.join(format!(".zeron-exe-{}-{nonce}.tmp", std::process::id()));
+        if std::fs::hard_link(new_exe, &tmp).is_err() {
+            return false;
+        }
+        let still_same = open_regular_for_verify(exe_shim, false)
+            .is_ok_and(|cur| same_open_file_identity(&verified_old, &cur));
+        if !still_same {
+            let _ = std::fs::remove_file(&tmp);
+            return false;
+        }
+        let ok = std::fs::rename(&tmp, exe_shim).is_ok();
+        if !ok {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        drop(verified_old);
+        ok
+    }
+}
+
+#[cfg(any(windows, test))]
+fn write_atomic_no_replace(bin_dir: &Path, prefix: &str, dest: &Path, content: &[u8]) -> bool {
+    use std::io::Write;
+    let nonce = uuid::Uuid::new_v4().simple();
+    let tmp = bin_dir.join(format!("{prefix}-{}-{nonce}.tmp", std::process::id()));
+    let mut file = match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+    {
+        Ok(f) => f,
+        Err(_) => return false,
+    };
+    if file.write_all(content).and_then(|()| file.sync_all()).is_err() {
+        drop(file);
+        let _ = std::fs::remove_file(&tmp);
+        return false;
+    }
+    drop(file);
+    let ok = std::fs::hard_link(&tmp, dest).is_ok();
+    let _ = std::fs::remove_file(&tmp);
+    ok
 }
 
 #[cfg(any(windows, test))]
@@ -589,10 +957,10 @@ fn inspect_windows_exe_marker(marker: &Path) -> Option<WindowsExeMarker> {
                 }
             }
         }
+        let _target = target?;
         return Some(WindowsExeMarker::V2 {
             sha256: sha256?,
             previous_sha256,
-            target: target?,
         });
     }
     if let Some(rest) = body.strip_prefix(WINDOWS_EXE_MARKER_V1_HEADER) {
@@ -611,49 +979,57 @@ fn inspect_windows_exe_shim(
     exe_shim: &Path,
     marker: &Path,
     current_exe: &Path,
-) -> ExistingWindowsDestination {
-    match std::fs::symlink_metadata(exe_shim) {
-        Ok(meta) if meta.file_type().is_file() => {
-            // Self-heal an interrupted install where `zeron.exe` was already
-            // renamed into place as a hardlink to `current_exe` before marker
-            // publication succeeded: kernel file-identity proves ownership.
-            if same_file_identity(exe_shim, current_exe) {
-                return ExistingWindowsDestination::Managed(
-                    current_exe.to_string_lossy().into_owned(),
-                );
-            }
-            match inspect_windows_exe_marker(marker) {
-                Some(WindowsExeMarker::V2 {
-                    sha256,
-                    previous_sha256,
-                    target,
-                }) => match file_sha256_hex(exe_shim) {
-                    Some(actual)
-                        if actual == sha256
-                            || previous_sha256.as_deref() == Some(actual.as_str()) =>
-                    {
-                        ExistingWindowsDestination::Managed(target)
-                    }
-                    _ => ExistingWindowsDestination::Unrecognized,
-                },
-                // Upgrade legitimate v1 shims ONLY when kernel file-identity
-                // independently proves `exe_shim` is still a hardlink to the
-                // recorded v1 target binary (rejecting any foreign binary).
-                Some(WindowsExeMarker::V1 { target }) => {
-                    if same_file_identity(exe_shim, Path::new(&target)) {
-                        ExistingWindowsDestination::Managed(target)
-                    } else {
-                        ExistingWindowsDestination::Unrecognized
-                    }
-                }
-                None => ExistingWindowsDestination::Unrecognized,
-            }
-        }
-        Ok(_) => ExistingWindowsDestination::Unrecognized,
+) -> ExistingWindowsExe {
+    let mut file = match open_regular_for_verify(exe_shim, true) {
+        Ok(f) => f,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            ExistingWindowsDestination::Missing
+            return ExistingWindowsExe::Missing;
         }
-        Err(_) => ExistingWindowsDestination::Unrecognized,
+        Err(_) => return ExistingWindowsExe::Unrecognized,
+    };
+    let Some(actual_sha256) = hash_open_file_sha256_hex(&mut file) else {
+        return ExistingWindowsExe::Unrecognized;
+    };
+    // Self-heal an interrupted install where `zeron.exe` is already a hardlink
+    // to `current_exe`: compare both ALREADY-OPEN handles simultaneously.
+    if let Ok(cur_file) = open_regular_for_verify(current_exe, false)
+        && same_open_file_identity(&file, &cur_file)
+    {
+        return ExistingWindowsExe::Managed {
+            file,
+            sha256: actual_sha256,
+            already_current: true,
+        };
+    }
+    match inspect_windows_exe_marker(marker) {
+        Some(WindowsExeMarker::V2 {
+            sha256,
+            previous_sha256,
+            ..
+        }) if actual_sha256 == sha256 || previous_sha256.as_deref() == Some(actual_sha256.as_str()) => {
+            ExistingWindowsExe::Managed {
+                file,
+                sha256: actual_sha256,
+                already_current: false,
+            }
+        }
+        // Upgrade legitimate v1 shims ONLY when kernel file-identity across two
+        // simultaneously open handles proves `exe_shim` is still a hardlink to
+        // the recorded v1 target binary (rejecting any foreign binary).
+        Some(WindowsExeMarker::V1 { target }) => {
+            if let Ok(target_file) = open_regular_for_verify(Path::new(&target), false)
+                && same_open_file_identity(&file, &target_file)
+            {
+                ExistingWindowsExe::Managed {
+                    file,
+                    sha256: actual_sha256,
+                    already_current: false,
+                }
+            } else {
+                ExistingWindowsExe::Unrecognized
+            }
+        }
+        _ => ExistingWindowsExe::Unrecognized,
     }
 }
 
@@ -689,11 +1065,15 @@ fn write_atomic_regular_file(bin_dir: &Path, prefix: &str, dest: &Path, content:
 }
 
 /// Install a Zeron-owned Windows CLI shim (`zeron.exe` hardlink preferred,
-/// else atomic `zeron.cmd`) while verifying ownership of both destinations and
-/// the marker. Refuses to overwrite or delete unrecognized files and declines
-/// CLI-only if an unrecognized `zeron.exe` would shadow `zeron.cmd`.
+/// else atomic `zeron.cmd`) serialized under `.zeron-shim.lock`, verifying
+/// ownership through open non-write-shared handles, using handle-based
+/// mutation / no-replace publication, and declining CLI-only if an unrecognized
+/// `zeron.exe` would shadow `zeron.cmd`.
 #[cfg(any(windows, test))]
 fn install_windows_cli_shim(bin_dir: &Path, exe: &Path, is_real_zeron_exe: bool) -> bool {
+    let Some(_install_lock) = acquire_shim_install_lock(bin_dir) else {
+        return false;
+    };
     let exe_shim = bin_dir.join("zeron.exe");
     let cmd_shim = bin_dir.join("zeron.cmd");
     let marker = bin_dir.join(".zeron-managed-exe");
@@ -702,7 +1082,7 @@ fn install_windows_cli_shim(bin_dir: &Path, exe: &Path, is_real_zeron_exe: bool)
     // On Windows PATHEXT resolves `.exe` ahead of `.cmd`. An unrecognized
     // `zeron.exe` (or symlink/dir or missing/untrusted marker) cannot be
     // replaced and would shadow any fallback `zeron.cmd` -> decline CLI-only.
-    if matches!(exe_state, ExistingWindowsDestination::Unrecognized) {
+    if matches!(exe_state, ExistingWindowsExe::Unrecognized) {
         tracing::warn!(
             path = %exe_shim.display(),
             "refusing to install Zeron CLI shim: unrecognized zeron.exe would shadow CLI lookup"
@@ -720,80 +1100,156 @@ fn install_windows_cli_shim(bin_dir: &Path, exe: &Path, is_real_zeron_exe: bool)
         if marker_safe
             && let Some(exe_sha256) = file_sha256_hex(exe)
         {
-            // Crash-safe write-ahead marker publication: when replacing an
-            // already-verified managed `zeron.exe`, record BOTH the incoming
-            // `sha256` and `previous_sha256` atomically BEFORE renaming
-            // `tmp -> zeron.exe`, then finalize to the clean v2 marker after
-            // rename. That eliminates any failure/crash window where
-            // `zeron.exe` and `.zeron-managed-exe` disagree on disk, even if a
-            // third Zeron version launches next.
-            let previous_sha256 = matches!(exe_state, ExistingWindowsDestination::Managed(_))
-                .then(|| file_sha256_hex(&exe_shim))
-                .flatten();
             let final_marker_body = format!(
                 "{WINDOWS_EXE_MARKER_HEADER}sha256={exe_sha256}\ntarget={}\n",
                 exe.to_string_lossy()
             );
-            let staging_marker_body = match previous_sha256 {
-                Some(ref prev) if prev != &exe_sha256 => format!(
-                    "{WINDOWS_EXE_MARKER_HEADER}sha256={exe_sha256}\nprevious_sha256={prev}\ntarget={}\n",
-                    exe.to_string_lossy()
-                ),
-                _ => final_marker_body.clone(),
-            };
-            let nonce = uuid::Uuid::new_v4().simple();
-            let tmp = bin_dir.join(format!(".zeron-exe-{}-{nonce}.tmp", std::process::id()));
-            if std::fs::hard_link(exe, &tmp).is_ok() {
-                if !write_atomic_regular_file(
-                    bin_dir,
-                    ".zeron-marker",
-                    &marker,
-                    staging_marker_body.as_bytes(),
-                ) {
-                    let _ = std::fs::remove_file(&tmp);
-                    tracing::warn!(
-                        path = %marker.display(),
-                        "could not write Zeron CLI exe identity marker before installing hardlink"
-                    );
-                    return false;
-                }
-                if std::fs::rename(&tmp, &exe_shim).is_ok() {
-                    if staging_marker_body != final_marker_body {
-                        // Best-effort cleanup of `previous_sha256`; the staging
-                        // marker ALREADY validates `exe_sha256` durably.
-                        let _ = write_atomic_regular_file(
-                            bin_dir,
-                            ".zeron-marker",
-                            &marker,
-                            final_marker_body.as_bytes(),
-                        );
-                    }
-                    // Only remove `zeron.cmd` if we verified its managed header;
-                    // never delete an unrelated user-owned `zeron.cmd`.
-                    if matches!(
-                        inspect_windows_cmd_shim(&cmd_shim),
-                        ExistingWindowsDestination::Managed(_)
+            match exe_state {
+                ExistingWindowsExe::Managed {
+                    file,
+                    already_current: true,
+                    ..
+                } => {
+                    // Already hardlinked to `exe` (verified via simultaneous open handles);
+                    // just ensure the clean v2 marker is published without mutating `zeron.exe`.
+                    drop(file);
+                    if !write_atomic_regular_file(
+                        bin_dir,
+                        ".zeron-marker",
+                        &marker,
+                        final_marker_body.as_bytes(),
                     ) {
-                        let _ = std::fs::remove_file(&cmd_shim);
+                        return false;
+                    }
+                    if let ExistingWindowsCmd::Managed { file: cmd_file, .. } =
+                        inspect_windows_cmd_shim(&cmd_shim)
+                    {
+                        let _ = remove_verified_handle(cmd_file, &cmd_shim);
                     }
                     return true;
                 }
-                let _ = std::fs::remove_file(&tmp);
+                ExistingWindowsExe::Missing => {
+                    // Publish v2 marker first, then create `zeron.exe` with
+                    // no-replace `hard_link` so a concurrent foreign file can
+                    // never be overwritten.
+                    if !write_atomic_regular_file(
+                        bin_dir,
+                        ".zeron-marker",
+                        &marker,
+                        final_marker_body.as_bytes(),
+                    ) {
+                        tracing::warn!(
+                            path = %marker.display(),
+                            "could not write Zeron CLI exe identity marker before installing hardlink"
+                        );
+                        return false;
+                    }
+                    if std::fs::hard_link(exe, &exe_shim).is_ok() {
+                        if let ExistingWindowsCmd::Managed { file: cmd_file, .. } =
+                            inspect_windows_cmd_shim(&cmd_shim)
+                        {
+                            let _ = remove_verified_handle(cmd_file, &cmd_shim);
+                        }
+                        return true;
+                    }
+                    let _ = std::fs::remove_file(&marker);
+                    // Fall through to `.cmd` ONLY if `zeron.exe` still doesn't exist
+                    // (e.g. cross-volume hardlink unsupported); if a foreign file
+                    // appeared (`AlreadyExists`), refuse immediately.
+                    if std::fs::symlink_metadata(&exe_shim).is_ok() {
+                        return false;
+                    }
+                }
+                ExistingWindowsExe::Managed {
+                    file: verified_old,
+                    sha256: previous_sha256,
+                    already_current: false,
+                } => {
+                    // Crash-safe write-ahead marker publication using the SHA-256
+                    // already computed from `verified_old` (NEVER re-hashed by
+                    // pathname), followed by verified-handle replacement.
+                    let staging_marker_body = if previous_sha256 != exe_sha256 {
+                        format!(
+                            "{WINDOWS_EXE_MARKER_HEADER}sha256={exe_sha256}\nprevious_sha256={previous_sha256}\ntarget={}\n",
+                            exe.to_string_lossy()
+                        )
+                    } else {
+                        final_marker_body.clone()
+                    };
+                    if !write_atomic_regular_file(
+                        bin_dir,
+                        ".zeron-marker",
+                        &marker,
+                        staging_marker_body.as_bytes(),
+                    ) {
+                        tracing::warn!(
+                            path = %marker.display(),
+                            "could not write Zeron CLI exe identity marker before replacing hardlink"
+                        );
+                        return false;
+                    }
+                    if replace_verified_windows_exe(bin_dir, verified_old, exe, &exe_shim) {
+                        if staging_marker_body != final_marker_body {
+                            let _ = write_atomic_regular_file(
+                                bin_dir,
+                                ".zeron-marker",
+                                &marker,
+                                final_marker_body.as_bytes(),
+                            );
+                        }
+                        if let ExistingWindowsCmd::Managed { file: cmd_file, .. } =
+                            inspect_windows_cmd_shim(&cmd_shim)
+                        {
+                            let _ = remove_verified_handle(cmd_file, &cmd_shim);
+                        }
+                        return true;
+                    }
+                    // Replacement failed (e.g. cross-volume hardlink unsupported):
+                    // re-inspect before deciding whether `.cmd` fallback is safe.
+                    let retry_state = inspect_windows_exe_shim(&exe_shim, &marker, exe);
+                    return install_windows_cmd_fallback(bin_dir, exe, &exe_shim, &cmd_shim, &marker, retry_state);
+                }
+                ExistingWindowsExe::Unrecognized => return false,
             }
+            return install_windows_cmd_fallback(
+                bin_dir,
+                exe,
+                &exe_shim,
+                &cmd_shim,
+                &marker,
+                ExistingWindowsExe::Missing,
+            );
         }
     }
 
+    install_windows_cmd_fallback(bin_dir, exe, &exe_shim, &cmd_shim, &marker, exe_state)
+}
+
+#[cfg(any(windows, test))]
+fn install_windows_cmd_fallback(
+    bin_dir: &Path,
+    exe: &Path,
+    exe_shim: &Path,
+    cmd_shim: &Path,
+    marker: &Path,
+    exe_state: ExistingWindowsExe,
+) -> bool {
     // Fallback to managed `zeron.cmd`. If a previously managed `zeron.exe`
-    // exists, remove it first so it cannot shadow the new `zeron.cmd`!
-    if matches!(exe_state, ExistingWindowsDestination::Managed(_)) {
-        if std::fs::remove_file(&exe_shim).is_err() {
-            tracing::warn!(
-                path = %exe_shim.display(),
-                "could not remove stale managed zeron.exe before .cmd fallback; declining CLI-only"
-            );
-            return false;
+    // exists, remove THAT EXACT verified handle first so it cannot shadow
+    // `zeron.cmd` and cannot unlink an unrelated file.
+    match exe_state {
+        ExistingWindowsExe::Unrecognized => return false,
+        ExistingWindowsExe::Managed { file, .. } => {
+            if !remove_verified_handle(file, exe_shim) {
+                tracing::warn!(
+                    path = %exe_shim.display(),
+                    "could not remove verified managed zeron.exe before .cmd fallback; declining CLI-only"
+                );
+                return false;
+            }
+            let _ = std::fs::remove_file(marker);
         }
-        let _ = std::fs::remove_file(&marker);
+        ExistingWindowsExe::Missing => {}
     }
 
     let Some(exe_str) = exe.to_str() else {
@@ -804,21 +1260,25 @@ fn install_windows_cli_shim(bin_dir: &Path, exe: &Path, is_real_zeron_exe: bool)
         return false;
     }
     let content = format!("{WINDOWS_CMD_HEADER}\"{exe_str}\" %*\r\n");
-    match inspect_windows_cmd_shim(&cmd_shim) {
-        ExistingWindowsDestination::Unrecognized => {
+    match inspect_windows_cmd_shim(cmd_shim) {
+        ExistingWindowsCmd::Unrecognized => {
             tracing::warn!(
                 path = %cmd_shim.display(),
                 "refusing to overwrite unrecognized file at Zeron CLI shim path"
             );
-            return false;
+            false
         }
-        ExistingWindowsDestination::Managed(existing) if existing == content => {
-            return true;
+        ExistingWindowsCmd::Managed { content: existing, .. } if existing == content => true,
+        ExistingWindowsCmd::Missing => {
+            write_atomic_no_replace(bin_dir, ".zeron-shim", cmd_shim, content.as_bytes())
         }
-        ExistingWindowsDestination::Missing | ExistingWindowsDestination::Managed(_) => {}
+        ExistingWindowsCmd::Managed { file: old_cmd, .. } => {
+            if !remove_verified_handle(old_cmd, cmd_shim) {
+                return false;
+            }
+            write_atomic_no_replace(bin_dir, ".zeron-shim", cmd_shim, content.as_bytes())
+        }
     }
-
-    write_atomic_regular_file(bin_dir, ".zeron-shim", &cmd_shim, content.as_bytes())
 }
 
 /// The app was moved to the Trash or uninstalled: once nothing is running,
@@ -1772,5 +2232,26 @@ mod tests {
             "foreign executable beside staging marker must be refused"
         );
         assert_eq!(std::fs::read(&exe_shim).unwrap(), b"MZ-foreign-beside-staging");
+
+        // 9. Finding #8 (Round 6): verified handle refuses removal/replacement
+        //    if the file at `exe_shim` was concurrently swapped after inspection,
+        //    and concurrent installers serialize cleanly under `.zeron-shim.lock`.
+        std::fs::remove_file(&exe_shim).unwrap();
+        std::fs::remove_file(&marker).unwrap();
+        assert!(install_windows_cli_shim(&bin_dir, &v3_exe, true));
+        let verified_handle = open_regular_for_verify(&exe_shim, true).unwrap();
+        // Swap `exe_shim` to a foreign file while holding the old verified handle.
+        let foreign_tmp = dir.path().join("foreign-swap.exe");
+        std::fs::write(&foreign_tmp, b"MZ-swapped-foreign").unwrap();
+        std::fs::rename(&foreign_tmp, &exe_shim).unwrap();
+        assert!(
+            !remove_verified_handle(verified_handle, &exe_shim),
+            "verified-handle removal must refuse to unlink a swapped foreign file"
+        );
+        assert_eq!(
+            std::fs::read(&exe_shim).unwrap(),
+            b"MZ-swapped-foreign",
+            "swapped foreign file must remain untouched"
+        );
     }
 }

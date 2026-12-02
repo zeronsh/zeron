@@ -413,26 +413,15 @@ impl LocalImporter {
             )?;
         }
 
-        let mut copied = false;
         let src_files = journal_paths(source_journals, &chat.id)?;
         let dst_files = journal_paths(&self.inner.target_journals, &chat.id)?;
-        if src_files.events.is_file() && !dst_files.events.exists() {
-            std::fs::create_dir_all(&self.inner.target_journals)?;
-            std::fs::copy(&src_files.events, &dst_files.events)?;
-            copied = true;
-        }
-        if src_files.resume.is_file() && !dst_files.resume.exists() {
-            std::fs::create_dir_all(&self.inner.target_journals)?;
-            std::fs::copy(&src_files.resume, &dst_files.resume)?;
-        }
-        // Carry over persisted tool-output release decisions alongside the
-        // journal BEFORE publishing the imported row so post-upgrade chats keep
-        // approved command output readable while legacy chats without a policy
-        // file stay fail-closed.
-        if src_files.tool_policy.is_file() && !dst_files.tool_policy.exists() {
-            std::fs::create_dir_all(&self.inner.target_journals)?;
-            std::fs::copy(&src_files.tool_policy, &dst_files.tool_policy)?;
-        }
+        // Copy journal, resume, and tool-output policy sidecars atomically via
+        // temporary sibling files BEFORE publishing the chat row so an
+        // interrupted/failed copy can never leave a partial file at the final
+        // destination that a retry would skip.
+        let copied = copy_file_atomically(&src_files.events, &dst_files.events)?;
+        copy_file_atomically(&src_files.resume, &dst_files.resume)?;
+        copy_file_atomically(&src_files.tool_policy, &dst_files.tool_policy)?;
 
         // Row last: once it appears in watchers the chat is clickable, and by
         // then its doc + journal are already in place. Chat2 lineage is
@@ -442,6 +431,65 @@ impl LocalImporter {
         row.room_gen = Some(CHAT2_DOC_EPOCH);
         self.inner.workspace.import_chat_row(&row)?;
         Ok(copied)
+    }
+}
+
+/// Atomically copy `src` to `dst` without ever exposing a partial destination
+/// file or clobbering an already-published destination.
+///
+/// Writes into a short temporary sibling file in `dst`'s parent directory,
+/// `sync_all()`s it, and publishes via `hard_link` + `remove_file` (falling
+/// back to `rename` only if hardlinks are unsupported and `dst` does not exist).
+/// Returns `Ok(true)` if a new file was published, `Ok(false)` if `src` does
+/// not exist or `dst` was already published.
+fn copy_file_atomically(src: &Path, dst: &Path) -> std::io::Result<bool> {
+    if !src.is_file() || dst.exists() {
+        return Ok(false);
+    }
+    let Some(parent) = dst.parent() else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "destination path has no parent directory",
+        ));
+    };
+    std::fs::create_dir_all(parent)?;
+    // Short temp filename (independent of `chat_id` length) so even 243-byte
+    // chat IDs stay well under the 255-byte filesystem component limit.
+    let tmp = parent.join(format!(".imp-{}.tmp", uuid::Uuid::new_v4().simple()));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut reader = std::fs::File::open(src)?;
+        let mut writer = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        std::io::copy(&mut reader, &mut writer)?;
+        writer.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    match std::fs::hard_link(&tmp, dst) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&tmp);
+            Ok(true)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            let _ = std::fs::remove_file(&tmp);
+            Ok(false)
+        }
+        Err(_) => {
+            if dst.exists() {
+                let _ = std::fs::remove_file(&tmp);
+                return Ok(false);
+            }
+            if let Err(err) = std::fs::rename(&tmp, dst) {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(err);
+            }
+            Ok(true)
+        }
     }
 }
 

@@ -151,3 +151,69 @@ export const handleAttachmentBlob = async (
       return json({ error: "method_not_allowed" }, 405);
   }
 };
+
+const BLOB_REV_RE = /^[1-9][0-9]{0,19}$/;
+const MAX_TOOL_BLOB_CAS_ATTEMPTS = 4;
+
+/**
+ * R2 tool-output sidecar route (`/blob/:chatId/:partId`) with atomic
+ * monotonic revision enforcement (`X-Zeron-Blob-Rev`) via R2 conditional
+ * `onlyIf` compare-and-swap so an earlier upload can never overwrite a newer
+ * privacy-redaction revision even across concurrent workers.
+ */
+export const handleToolSidecarBlob = async (
+  request: Request,
+  env: Env,
+  auth: Verified,
+  chatId: string,
+  partId: string,
+  maxBytes: number
+): Promise<Response> => {
+  const admission = await runnerChatGate(env, auth, chatId);
+  if (admission.refused) return admission.refused;
+  const key = `blob/${auth.userId}/${chatId}/${partId}`;
+  if (request.method === "PUT") {
+    const revHeader = request.headers.get("x-zeron-blob-rev");
+    let incomingRev: bigint | undefined;
+    if (revHeader !== null) {
+      if (!BLOB_REV_RE.test(revHeader)) {
+        return json({ error: "bad blob revision" }, 400);
+      }
+      incomingRev = BigInt(revHeader);
+    }
+    const body = await request.arrayBuffer();
+    if (body.byteLength > maxBytes) return json({ error: "too_large" }, 413);
+    const contentType = request.headers.get("content-type") ?? "text/plain; charset=utf-8";
+    const customMetadata = incomingRev !== undefined ? { rev: incomingRev.toString() } : undefined;
+    for (let attempt = 0; attempt < MAX_TOOL_BLOB_CAS_ATTEMPTS; attempt++) {
+      const existing = await env.BLOBS.head(key);
+      const existingRevRaw = existing?.customMetadata?.rev;
+      const existingRev = existingRevRaw && BLOB_REV_RE.test(existingRevRaw) ? BigInt(existingRevRaw) : undefined;
+      if (existingRev !== undefined && (incomingRev === undefined || incomingRev <= existingRev)) {
+        return json({ ok: false, stale: true, currentRev: existingRevRaw }, 409);
+      }
+      const onlyIf: R2Conditional = existing ? { etagMatches: existing.etag } : { etagDoesNotMatch: "*" };
+      const stored = await env.BLOBS.put(key, body, {
+        httpMetadata: { contentType },
+        ...(customMetadata ? { customMetadata } : {}),
+        onlyIf
+      });
+      if (stored !== null) {
+        return json({ ok: true, bytes: body.byteLength, ...(customMetadata ? { rev: customMetadata.rev } : {}) });
+      }
+    }
+    return json({ error: "concurrent_conflict" }, 409);
+  }
+  if (request.method === "GET" || request.method === "HEAD") {
+    const object = request.method === "GET" ? await env.BLOBS.get(key) : await env.BLOBS.head(key);
+    if (!object) return json({ error: "not_found" }, 404);
+    const headers = new Headers();
+    object.writeHttpMetadata(headers);
+    headers.set("etag", object.httpEtag);
+    // Re-resolved tool parts overwrite their key, so short-lived caching only.
+    headers.set("cache-control", "private, max-age=300");
+    const body = request.method === "GET" && "body" in object ? (object as R2ObjectBody).body : null;
+    return new Response(body, { headers });
+  }
+  return json({ error: "method_not_allowed" }, 405);
+};

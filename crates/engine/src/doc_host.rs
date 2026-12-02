@@ -284,6 +284,30 @@ pub struct DocHostConfig {
     pub edge: Option<EdgeConfig>,
 }
 
+struct QueuedSidecarUpload {
+    url: String,
+    content_type: String,
+    rev: u64,
+    body: Vec<u8>,
+    durable: bool,
+}
+
+struct SidecarUploadSlot {
+    running: bool,
+    pending: Option<QueuedSidecarUpload>,
+    wake: Arc<tokio::sync::Notify>,
+}
+
+impl Default for SidecarUploadSlot {
+    fn default() -> Self {
+        Self {
+            running: false,
+            pending: None,
+            wake: Arc::new(tokio::sync::Notify::new()),
+        }
+    }
+}
+
 struct DocHostInner {
     /// Opens direct links to other devices. Set only with the relay layer on.
     store: Arc<DocsStore>,
@@ -347,6 +371,9 @@ struct DocHostInner {
     /// deferred on in-transit attachment bytes re-checks on a cadence, and
     /// each deferral must not stack another timer.
     drain_waiting: Mutex<HashSet<String>>,
+    /// Per-blob serialized R2 sidecar upload queues so an earlier PUT can never
+    /// race with or overwrite a newer privacy-redaction revision.
+    sidecar_queue: Mutex<HashMap<String, SidecarUploadSlot>>,
     /// Uploads store (engine assembly) — resolves `pending://` attachment
     /// refs and jails transfer reads to the uploads dir.
     uploads: OnceLock<crate::uploads::Uploads>,
@@ -1394,6 +1421,7 @@ impl DocHost {
                 seeding: Mutex::new(HashSet::new()),
                 seed_waiting: Mutex::new(HashSet::new()),
                 drain_waiting: Mutex::new(HashSet::new()),
+                sidecar_queue: Mutex::new(HashMap::new()),
                 uploads: OnceLock::new(),
                 connectivity: OnceLock::new(),
                 connectivity_started: AtomicBool::new(false),
@@ -1420,6 +1448,7 @@ impl DocHost {
         if tokio::runtime::Handle::try_current().is_ok() {
             host.spawn_sync_scheduler();
             host.spawn_remote_wake_delivery();
+            host.resume_pending_sidecar_corrections();
         }
         host
     }
@@ -6162,55 +6191,251 @@ impl DocHost {
 
     /// Upload a tool result's full output/diff to the R2 sidecar
     /// (`PUT {edge}/blob/{chatId}/{partId}[.diff]`, docs/chat2-sync.md A2).
-    /// Fire-and-forget: the doc already carries the summary, so a lost upload
-    /// degrades to "full output unavailable" — it must never block or fail
-    /// the run. Offline/edge-less engines skip silently.
+    /// Serialized per blob key with strictly monotonically increasing
+    /// `X-Zeron-Blob-Rev` headers so an earlier upload can never race with or
+    /// overwrite a newer privacy-redaction revision. Best-effort for routine
+    /// sidecars; offline/edge-less engines skip silently.
     pub fn upload_tool_sidecar(&self, chat_id: &str, payload: zeron_doc::SidecarPayload) {
+        self.enqueue_tool_sidecar(chat_id, payload, false);
+    }
+
+    /// Durably upload a privacy-redaction or finalization sidecar replacement:
+    /// persists the pending correction in [`DocsStore`] BEFORE spawning the
+    /// serialized upload worker, retries with bounded exponential backoff until
+    /// acknowledged (`2xx`) or superseded (`409`), and resumes across restarts.
+    pub fn upload_tool_sidecar_durable(&self, chat_id: &str, payload: zeron_doc::SidecarPayload) {
+        self.enqueue_tool_sidecar(chat_id, payload, true);
+    }
+
+    fn enqueue_tool_sidecar(
+        &self,
+        chat_id: &str,
+        payload: zeron_doc::SidecarPayload,
+        durable: bool,
+    ) {
+        let Some(edge) = self.inner.config.edge.clone() else {
+            return;
+        };
+        let mut items: Vec<(String, String, &'static str, Vec<u8>)> = Vec::new();
+        if let Some(output) = payload.output {
+            items.push((
+                format!("{chat_id}/{}", payload.part_id),
+                payload.part_id.clone(),
+                "text/plain; charset=utf-8",
+                output.into_bytes(),
+            ));
+        }
+        if let Some(diff) = &payload.diff
+            && let Ok(json) = serde_json::to_vec(diff)
+        {
+            let diff_part = format!("{}.diff", payload.part_id);
+            items.push((
+                format!("{chat_id}/{diff_part}"),
+                diff_part,
+                "application/json",
+                json,
+            ));
+        }
+        for (blob_key, part_id, content_type, body) in items {
+            let rev = match self.inner.store.next_sidecar_rev(
+                &blob_key,
+                chat_id,
+                &part_id,
+                content_type,
+                durable.then_some(body.as_slice()),
+            ) {
+                Ok(rev) => rev,
+                Err(err) => {
+                    tracing::warn!(blob_key, error = %err, "failed to persist sidecar revision");
+                    continue;
+                }
+            };
+            let url = format!(
+                "{}/blob/{}/{}",
+                edge.url.trim_end_matches('/'),
+                chat_id,
+                encode_part_segment(&part_id)
+            );
+            self.enqueue_sidecar_item(
+                blob_key,
+                QueuedSidecarUpload {
+                    url,
+                    content_type: content_type.to_owned(),
+                    rev,
+                    body,
+                    durable,
+                },
+            );
+        }
+    }
+
+    /// Resume any unacknowledged durable sidecar privacy corrections left in
+    /// [`DocsStore`] before a crash or shutdown. Spawns zero tasks when empty.
+    fn resume_pending_sidecar_corrections(&self) {
+        let Some(edge) = self.inner.config.edge.clone() else {
+            return;
+        };
+        let pending = match self.inner.store.list_pending_sidecar_corrections() {
+            Ok(rows) if !rows.is_empty() => rows,
+            Ok(_) => return,
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to load pending sidecar corrections");
+                return;
+            }
+        };
+        for row in pending {
+            let url = format!(
+                "{}/blob/{}/{}",
+                edge.url.trim_end_matches('/'),
+                row.chat_id,
+                encode_part_segment(&row.part_id)
+            );
+            self.enqueue_sidecar_item(
+                row.blob_key,
+                QueuedSidecarUpload {
+                    url,
+                    content_type: row.content_type,
+                    rev: row.rev,
+                    body: row.body,
+                    durable: true,
+                },
+            );
+        }
+    }
+
+    fn enqueue_sidecar_item(&self, blob_key: String, item: QueuedSidecarUpload) {
         let Some(edge) = self.inner.config.edge.clone() else {
             return;
         };
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return; // bare sync callers (unit tests) skip rather than panic
         };
-        let http = self.inner.http.clone();
-        let base = format!(
-            "{}/blob/{}/{}",
-            edge.url.trim_end_matches('/'),
-            chat_id,
-            encode_part_segment(&payload.part_id)
-        );
+        let (should_spawn, wake) = {
+            let mut queues = lock(&self.inner.sidecar_queue);
+            let slot = queues.entry(blob_key.clone()).or_default();
+            let replace = slot
+                .pending
+                .as_ref()
+                .is_none_or(|cur| item.rev > cur.rev || (item.rev == cur.rev && item.durable));
+            if replace {
+                slot.pending = Some(item);
+            }
+            let wake = slot.wake.clone();
+            if slot.running {
+                (false, wake)
+            } else {
+                slot.running = true;
+                (true, wake)
+            }
+        };
+        wake.notify_one();
+        if !should_spawn {
+            return;
+        }
+        let inner = self.inner.clone();
         self.spawn_worker_on(&runtime, async move {
-            let Ok(bearer) = edge.bearer().await else {
-                return; // token unavailable; serve the local summary
-            };
-            let mut puts: Vec<(String, &'static str, Vec<u8>)> = Vec::new();
-            if let Some(output) = &payload.output {
-                puts.push((
-                    base.clone(),
-                    "text/plain; charset=utf-8",
-                    output.clone().into_bytes(),
-                ));
-            }
-            if let Some(diff) = &payload.diff
-                && let Ok(json) = serde_json::to_vec(diff)
-            {
-                puts.push((format!("{base}.diff"), "application/json", json));
-            }
-            for (url, content_type, body) in puts {
-                let sent = http
-                    .put(&url)
-                    .bearer_auth(&bearer)
-                    .header("content-type", content_type)
-                    .body(body)
-                    .send()
-                    .await;
-                match sent {
-                    Ok(res) if res.status().is_success() => {}
-                    Ok(res) => tracing::warn!(url, status = res.status().as_u16(),
-                        "tool sidecar upload rejected"),
-                    Err(err) => {
-                        let err = describe_http_error(err);
-                        tracing::warn!(url, error = %err, "tool sidecar upload failed (best-effort)")
+            let mut current: Option<QueuedSidecarUpload> = None;
+            let mut backoff = std::time::Duration::from_millis(100);
+            loop {
+                let next = {
+                    let mut queues = lock(&inner.sidecar_queue);
+                    let newer = queues.get_mut(&blob_key).and_then(|slot| {
+                        let take = match (&current, &slot.pending) {
+                            (Some(cur), Some(pend)) => pend.rev > cur.rev,
+                            (None, Some(_)) => true,
+                            _ => false,
+                        };
+                        if take { slot.pending.take() } else { None }
+                    });
+                    if let Some(item) = newer {
+                        backoff = std::time::Duration::from_millis(100);
+                        item
+                    } else if let Some(retry) = current.take() {
+                        retry
+                    } else {
+                        if let Some(slot) = queues.get_mut(&blob_key) {
+                            slot.running = false;
+                            if slot.pending.is_none() {
+                                queues.remove(&blob_key);
+                            }
+                        }
+                        break;
+                    }
+                };
+
+                let sent_ok = match edge.bearer().await {
+                    Ok(bearer) => {
+                        let sent = inner
+                            .http
+                            .put(&next.url)
+                            .bearer_auth(&bearer)
+                            .header("content-type", &next.content_type)
+                            .header("x-zeron-blob-rev", next.rev.to_string())
+                            .body(next.body.clone())
+                            .send()
+                            .await;
+                        match sent {
+                            Ok(res)
+                                if res.status().is_success()
+                                    || res.status() == reqwest::StatusCode::CONFLICT =>
+                            {
+                                true
+                            }
+                            Ok(res) => {
+                                tracing::warn!(
+                                    url = %next.url,
+                                    rev = next.rev,
+                                    status = res.status().as_u16(),
+                                    durable = next.durable,
+                                    "tool sidecar upload rejected"
+                                );
+                                false
+                            }
+                            Err(err) => {
+                                let err = describe_http_error(err);
+                                tracing::warn!(
+                                    url = %next.url,
+                                    rev = next.rev,
+                                    error = %err,
+                                    durable = next.durable,
+                                    "tool sidecar upload failed"
+                                );
+                                false
+                            }
+                        }
+                    }
+                    Err(_) => false,
+                };
+
+                if sent_ok {
+                    if next.durable {
+                        let _ = inner.store.ack_sidecar_correction(&blob_key, next.rev);
+                    }
+                    backoff = std::time::Duration::from_millis(100);
+                    continue;
+                }
+                if !next.durable {
+                    continue;
+                }
+                // Durable privacy correction failed transiently: keep it in
+                // DocsStore and retry with bounded exponential backoff, waking
+                // immediately on shutdown or a superseding newer revision.
+                current = Some(next);
+                tokio::select! {
+                    biased;
+                    _ = inner.shutdown.cancelled() => {
+                        let mut queues = lock(&inner.sidecar_queue);
+                        if let Some(slot) = queues.get_mut(&blob_key) {
+                            slot.running = false;
+                            if slot.pending.is_none() {
+                                queues.remove(&blob_key);
+                            }
+                        }
+                        break;
+                    }
+                    _ = wake.notified() => {}
+                    _ = tokio::time::sleep(backoff) => {
+                        backoff = (backoff * 2).min(std::time::Duration::from_secs(30));
                     }
                 }
             }
@@ -8588,6 +8813,192 @@ mod publication_eviction_tests {
         assert_eq!(store.pending_chat_updates("evicted").unwrap(), before);
         drop(reopened);
         host.shutdown_workers().await;
+    }
+
+    #[tokio::test]
+    async fn sidecar_privacy_correction_serializes_monotonically_retries_and_survives_restart() {
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        #[derive(Default)]
+        struct ServerState {
+            puts: Vec<(u64, String)>,
+            fail_next_revs: std::collections::VecDeque<u64>,
+            delay_first_rev: bool,
+        }
+        let state = Arc::new(Mutex::new(ServerState {
+            puts: Vec::new(),
+            fail_next_revs: std::collections::VecDeque::from([2, 3]),
+            delay_first_rev: true,
+        }));
+        let rev1_in_flight = Arc::new(tokio::sync::Notify::new());
+        let rev1_in_flight_srv = rev1_in_flight.clone();
+        let srv_state = state.clone();
+        let srv_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let srv_state = srv_state.clone();
+                let rev1_in_flight_srv = rev1_in_flight_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let header_end;
+                    loop {
+                        let n = stream.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = pos + 4;
+                            break;
+                        }
+                    }
+                    let header_text = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+                    let mut content_len = 0usize;
+                    let mut rev = 0u64;
+                    for line in header_text.lines().skip(1) {
+                        if let Some((k, v)) = line.split_once(':') {
+                            if k.eq_ignore_ascii_case("content-length") {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            } else if k.eq_ignore_ascii_case("x-zeron-blob-rev") {
+                                rev = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    while buf.len() < header_end + content_len {
+                        let n = stream.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                    }
+                    let body =
+                        String::from_utf8_lossy(&buf[header_end..header_end + content_len])
+                            .into_owned();
+                    let (delay, fail) = {
+                        let mut st = lock(&srv_state);
+                        let delay = st.delay_first_rev && rev == 1;
+                        if delay {
+                            st.delay_first_rev = false;
+                        }
+                        let fail = st.fail_next_revs.front() == Some(&rev);
+                        if fail {
+                            st.fail_next_revs.pop_front();
+                        }
+                        (delay, fail)
+                    };
+                    if delay {
+                        rev1_in_flight_srv.notify_one();
+                        tokio::time::sleep(Duration::from_millis(80)).await;
+                    }
+                    if fail {
+                        let _ = stream
+                            .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                        return;
+                    }
+                    lock(&srv_state).puts.push((rev, body));
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                        .await;
+                });
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(DocsStore::open(dir.path()).unwrap());
+        let cfg = DocHostConfig {
+            device_id: "host".into(),
+            default_harness: HarnessId::Codex,
+            edge: Some(EdgeConfig::with_static_token(
+                format!("http://{addr}"),
+                "test-token",
+            )),
+        };
+        let host = DocHost::new(store.clone(), cfg.clone());
+
+        // 1. Fire initial upload (rev 1, delayed while in flight on the server),
+        //    wait until rev 1 is actively in flight, then enqueue a durable
+        //    privacy correction (rev 2, fails first attempt with 503 then succeeds).
+        host.upload_tool_sidecar(
+            "c1",
+            zeron_doc::SidecarPayload {
+                part_id: "c1--sub--t1".into(),
+                output: Some("initial-withheld".into()),
+                diff: None,
+            },
+        );
+        tokio::time::timeout(Duration::from_secs(5), rev1_in_flight.notified())
+            .await
+            .unwrap();
+        host.upload_tool_sidecar_durable(
+            "c1",
+            zeron_doc::SidecarPayload {
+                part_id: "c1--sub--t1".into(),
+                output: Some("redacted-v2".into()),
+                diff: None,
+            },
+        );
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if lock(&state).puts.len() >= 2
+                    && store.list_pending_sidecar_corrections().unwrap().is_empty()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            lock(&state).puts,
+            vec![
+                (1, "initial-withheld".to_owned()),
+                (2, "redacted-v2".to_owned()),
+            ],
+            "initial PUT must complete before durable correction PUT, never overwriting it"
+        );
+
+        // 2. Simulate crash/restart before rev 3 is acknowledged: persist rev 3
+        //    directly, construct a fresh DocHost over the same DocsStore, and
+        //    assert it automatically resumes and delivers rev 3 (retrying past 503).
+        host.shutdown_workers().await;
+        let rev3 = store
+            .next_sidecar_rev(
+                "c1/c1--sub--t1",
+                "c1",
+                "c1--sub--t1",
+                "text/plain; charset=utf-8",
+                Some(b"redacted-v3-after-restart"),
+            )
+            .unwrap();
+        assert_eq!(rev3, 3);
+        let restarted = DocHost::new(store.clone(), cfg);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if lock(&state).puts.len() >= 3
+                    && store.list_pending_sidecar_corrections().unwrap().is_empty()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            lock(&state).puts.last(),
+            Some(&(3, "redacted-v3-after-restart".to_owned()))
+        );
+        restarted.shutdown_workers().await;
+        srv_task.abort();
     }
 }
 

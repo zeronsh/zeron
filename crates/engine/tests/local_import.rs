@@ -497,3 +497,82 @@ async fn later_local_work_imports_as_a_delta() {
     assert_eq!(skipped_chats, 2);
     synced.shutdown().await;
 }
+
+/// Finding #7 (Round 6): If copying the tool-policy sidecar fails (e.g., an
+/// unreadable source or interrupted copy), NO partial `.tool-policy` file may
+/// appear at the final destination and the chat row must remain unpublished;
+/// once the transient error clears, retry publishes the complete policy file
+/// and row cleanly.
+#[cfg(unix)]
+#[tokio::test]
+async fn interrupted_tool_policy_copy_never_publishes_partial_file_and_recovers_on_retry() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (_device, chat_doc, _chat_bare) = seed_local(dir.path()).await;
+
+    let src_policy = dir
+        .path()
+        .join("profiles")
+        .join("local")
+        .join("journals")
+        .join(format!("{chat_doc}.tool-policy"));
+    let dst_journals = dir
+        .path()
+        .join("orgs")
+        .join("org1")
+        .join("user1")
+        .join("journals");
+    let dst_policy = dst_journals.join(format!("{chat_doc}.tool-policy"));
+    assert!(src_policy.is_file());
+
+    // Inject failure specifically when reading `src_policy` (events journal
+    // succeeds, then policy copy fails!).
+    std::fs::set_permissions(&src_policy, std::fs::Permissions::from_mode(0o000))
+        .expect("revoke read permission on source policy");
+
+    let synced = assemble(EngineProfile::synced(dir.path(), "org1", "user1"));
+    let events = run_import(&synced);
+    let (_imported, _skipped, errors) = raw_summary(&events);
+    assert!(
+        errors.iter().any(|e| e.contains(&chat_doc)),
+        "policy copy failure must surface as an import error for {chat_doc}: {errors:?}"
+    );
+    assert!(
+        !dst_policy.exists(),
+        "failed policy copy must NEVER leave a partial file at final destination"
+    );
+    assert!(
+        synced.workspace.chat(&chat_doc).expect("chat lookup").is_none(),
+        "failed policy copy must leave the chat row unpublished and retryable"
+    );
+    // No leaked temp files left behind either.
+    let leftover_tmps: Vec<_> = std::fs::read_dir(&dst_journals)
+        .expect("read dst_journals")
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().starts_with(".imp-"))
+        .collect();
+    assert!(
+        leftover_tmps.is_empty(),
+        "failed atomic copy must clean up its temporary sibling file: {leftover_tmps:?}"
+    );
+
+    // Clear the transient failure and retry: complete policy and row publish cleanly!
+    std::fs::set_permissions(&src_policy, std::fs::Permissions::from_mode(0o600))
+        .expect("restore read permission on source policy");
+    let retry = run_import(&synced);
+    let (retry_imported, _retry_skipped, retry_errors) = raw_summary(&retry);
+    assert!(retry_errors.is_empty(), "retry must succeed cleanly: {retry_errors:?}");
+    assert_eq!(retry_imported, 1);
+    assert!(dst_policy.is_file());
+    assert!(synced.workspace.chat(&chat_doc).expect("chat lookup").is_some());
+
+    let imported_journal = zeron_engine::RunJournal::open(&dst_journals).expect("open journal");
+    assert_eq!(
+        imported_journal
+            .tool_output_decision(&chat_doc, "ek-1")
+            .expect("read imported policy"),
+        Some(zeron_engine::run_journal::ToolOutputDecision::Allowed)
+    );
+    synced.shutdown().await;
+}

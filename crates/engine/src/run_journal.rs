@@ -958,13 +958,27 @@ pub struct JournalFilePaths {
     pub tool_policy: PathBuf,
 }
 
+/// Longest filesystem component byte limit across supported hosts (POSIX /
+/// APFS / ext4 `NAME_MAX = 255`).
+const MAX_JOURNAL_FILENAME_BYTES: usize = 255;
+
+/// Longest sidecar extension appended after `{chat_id}.`.
+const LONGEST_JOURNAL_EXT: &str = "tool-policy";
+
+/// Maximum admitted `chat_id` byte length so EVERY per-chat file (`.jsonl`,
+/// `.resume`, `.shutdown`, `.stopped`, `.tool-policy`) fits within 255 bytes.
+const MAX_JOURNAL_CHAT_ID_BYTES: usize = MAX_JOURNAL_FILENAME_BYTES - 1 - LONGEST_JOURNAL_EXT.len();
+
 /// Validate `chat_id` as a single strictly confined filename stem (non-empty
-/// ASCII `[A-Za-z0-9_-]`, ≤ 256 bytes, no path separators or `.`/`..` segments)
-/// and construct `{dir}/{chat_id}.{ext}`. Rejects invalid IDs at admission so
-/// neither event journals nor policy sidecars can ever escape `dir` or alias.
+/// ASCII `[A-Za-z0-9_-]`, complete filename `<= 255` bytes across all journal
+/// and policy suffixes, no path separators or `.`/`..` segments) and construct
+/// `{dir}/{chat_id}.{ext}`. Rejects invalid or overlong IDs at admission so
+/// neither event journals nor policy sidecars can escape `dir`, alias, or
+/// succeed for `.jsonl` while failing `ENAMETOOLONG` on `.tool-policy`.
 fn validated_journal_path(dir: &Path, chat_id: &str, ext: &str) -> Result<PathBuf, JournalError> {
     if chat_id.is_empty()
-        || chat_id.len() > 256
+        || chat_id.len() > MAX_JOURNAL_CHAT_ID_BYTES
+        || chat_id.len().saturating_add(1).saturating_add(ext.len()) > MAX_JOURNAL_FILENAME_BYTES
         || !chat_id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
@@ -1404,6 +1418,33 @@ mod tests {
                 matches!(journal_paths(&dir, bad), Err(JournalError::InvalidChatId(_))),
                 "journal_paths must reject invalid id: {bad:?}"
             );
+        }
+        // Finding #9 (Round 6): 243-byte chat IDs fit all suffixes (`<= 255`
+        // bytes including `.tool-policy`), while 244/245-byte IDs are rejected
+        // uniformly at admission so `.jsonl` can never succeed where `.tool-policy`
+        // would exceed NAME_MAX (255 bytes).
+        let max_valid_id = "a".repeat(MAX_JOURNAL_CHAT_ID_BYTES);
+        let max_files = journal_paths(&dir, &max_valid_id).unwrap();
+        assert_eq!(
+            max_files.tool_policy.file_name().unwrap().len(),
+            MAX_JOURNAL_FILENAME_BYTES
+        );
+        for overlong in [
+            "a".repeat(MAX_JOURNAL_CHAT_ID_BYTES + 1),
+            "a".repeat(245),
+        ] {
+            assert!(matches!(
+                journal.append(&overlong, &text("x")),
+                Err(JournalError::InvalidChatId(_))
+            ));
+            assert!(matches!(
+                journal.record_tool_output_decision(&overlong, "ek-1", ToolOutputDecision::Allowed),
+                Err(JournalError::InvalidChatId(_))
+            ));
+            assert!(matches!(
+                journal_paths(&dir, &overlong),
+                Err(JournalError::InvalidChatId(_))
+            ));
         }
         assert!(
             !outer.path().join("escape.tool-policy").exists(),

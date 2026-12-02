@@ -85,11 +85,15 @@ pub struct AuthenticatedToolDispatch {
     pub peer_pid: Option<u32>,
     /// Authenticated per-run grant identifier, isolating dispatches across runs.
     pub grant_id: Option<u64>,
-    /// Host-authenticated per-execution identifier when the grant was minted
-    /// for a single specific shell `Exec` invocation (never taken from an
-    /// untrusted client header). `None` on run-level grants where provenance
-    /// across multiple `Exec`s in the run is ambiguous.
-    pub exec_id: Option<String>,
+    /// Host-authenticated per-execution document ID (`chat_id` or subagent
+    /// doc ID) when the grant was minted for a single specific shell `Exec`
+    /// invocation (never taken from an untrusted client header). `None` on
+    /// run-level grants where provenance across multiple `Exec`s is ambiguous.
+    pub exec_doc_id: Option<String>,
+    /// Host-authenticated unique execution key minted by the engine for that
+    /// exact `Exec` invocation (distinguishes sibling subagents and reused
+    /// provider-local tool IDs). `None` on run-level grants.
+    pub execution_key: Option<String>,
 }
 
 /// Callback invoked when an authenticated MCP/CLI tool dispatches for a chat.
@@ -133,7 +137,7 @@ pub struct Tools {
     pool: Option<Arc<dyn crate::pool::ExternalMcpPool>>,
     revocation: std::sync::OnceLock<Arc<crate::pool::GrantRevocation>>,
     grant_id: std::sync::OnceLock<u64>,
-    exec_id: std::sync::OnceLock<String>,
+    exec_target: std::sync::OnceLock<(String, String)>,
     wait_observer: Option<BlockingWaitObserver>,
     dispatch_observer: Option<ToolDispatchObserver>,
     // Remember successful sends on this MCP connection so wait_for_turn after
@@ -1050,7 +1054,7 @@ impl Tools {
             pool,
             revocation: std::sync::OnceLock::new(),
             grant_id: std::sync::OnceLock::new(),
-            exec_id: std::sync::OnceLock::new(),
+            exec_target: std::sync::OnceLock::new(),
             wait_observer: None,
             dispatch_observer: None,
             pending_turns: Default::default(),
@@ -1067,8 +1071,8 @@ impl Tools {
         let _ = self.grant_id.set(id);
     }
 
-    pub(crate) fn attach_exec_id(&self, exec_id: String) {
-        let _ = self.exec_id.set(exec_id);
+    pub(crate) fn attach_exec_target(&self, doc_id: String, execution_key: String) {
+        let _ = self.exec_target.set((doc_id, execution_key));
     }
 
     pub(crate) fn session_scope(&self) -> crate::pool::SessionScope {
@@ -1101,6 +1105,10 @@ impl Tools {
         if let Some(chat_id) = self.zeron.origin().chat_id.as_deref()
             && let Some(obs) = &self.dispatch_observer
         {
+            let (exec_doc_id, execution_key) = match self.exec_target.get() {
+                Some((doc_id, key)) => (Some(doc_id.clone()), Some(key.clone())),
+                None => (None, None),
+            };
             obs(
                 chat_id,
                 AuthenticatedToolDispatch {
@@ -1110,7 +1118,8 @@ impl Tools {
                     from_cli,
                     peer_pid,
                     grant_id: self.grant_id.get().copied(),
-                    exec_id: self.exec_id.get().cloned(),
+                    exec_doc_id,
+                    execution_key,
                 },
             );
         }

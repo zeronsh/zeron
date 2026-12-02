@@ -155,6 +155,18 @@ const MIGRATIONS: &[&str] = &[
         seq INTEGER NOT NULL
      ) STRICT;
      CREATE INDEX IF NOT EXISTS row_deltas_doc ON row_deltas(doc_id,ordinal);",
+    // Monotonic R2 tool-sidecar revision counter and durable privacy-redaction
+    // correction outbox (persisted until acknowledged by the edge so a late
+    // correction survives transient failures/restarts and can never lose a race
+    // to an earlier upload).
+    "CREATE TABLE IF NOT EXISTS sidecar_blobs (
+        blob_key     TEXT PRIMARY KEY,
+        chat_id      TEXT NOT NULL,
+        part_id      TEXT NOT NULL,
+        content_type TEXT NOT NULL,
+        rev          INTEGER NOT NULL,
+        pending_body BLOB
+     ) STRICT;",
 ];
 
 const STORE_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -1256,6 +1268,88 @@ impl DocsStore {
         });
     }
 
+    /// Allocate the next strictly monotonically increasing revision for an R2
+    /// tool sidecar (`blob_key = "{chat_id}/{part_id}"` or `"...diff"`).
+    ///
+    /// When `durable_body` is `Some(bytes)`, the body is atomically persisted
+    /// as a pending privacy/finalization correction until acknowledged via
+    /// [`Self::ack_sidecar_correction`]. A non-durable (`None`) call bumps the
+    /// revision without ever clearing an already-persisted unacknowledged
+    /// correction.
+    pub fn next_sidecar_rev(
+        &self,
+        blob_key: &str,
+        chat_id: &str,
+        part_id: &str,
+        content_type: &str,
+        durable_body: Option<&[u8]>,
+    ) -> Result<u64, StoreError> {
+        let conn = self.conn();
+        let rev: i64 = conn.query_row(
+            "INSERT INTO sidecar_blobs (blob_key, chat_id, part_id, content_type, rev, pending_body)
+             VALUES (?1, ?2, ?3, ?4, 1, ?5)
+             ON CONFLICT(blob_key) DO UPDATE SET
+                chat_id = excluded.chat_id,
+                part_id = excluded.part_id,
+                content_type = CASE
+                    WHEN excluded.pending_body IS NOT NULL THEN excluded.content_type
+                    ELSE sidecar_blobs.content_type
+                END,
+                rev = sidecar_blobs.rev + 1,
+                pending_body = CASE
+                    WHEN excluded.pending_body IS NOT NULL THEN excluded.pending_body
+                    ELSE sidecar_blobs.pending_body
+                END
+             RETURNING rev",
+            params![blob_key, chat_id, part_id, content_type, durable_body],
+            |row| row.get(0),
+        )?;
+        Ok(rev as u64)
+    }
+
+    /// Clear a persisted durable sidecar correction once the edge acknowledges
+    /// `acked_rev` (or reports a newer revision already landed). Refuses to
+    /// clear if a still-newer revision (`rev > acked_rev`) has been persisted.
+    pub fn ack_sidecar_correction(
+        &self,
+        blob_key: &str,
+        acked_rev: u64,
+    ) -> Result<(), StoreError> {
+        let conn = self.conn();
+        conn.execute(
+            "UPDATE sidecar_blobs SET pending_body = NULL WHERE blob_key = ?1 AND rev <= ?2",
+            params![blob_key, acked_rev as i64],
+        )?;
+        Ok(())
+    }
+
+    /// Return all unacknowledged durable sidecar corrections persisted before
+    /// shutdown/crash so [`DocHost`] resumes delivering them at startup.
+    pub fn list_pending_sidecar_corrections(
+        &self,
+    ) -> Result<Vec<PendingSidecarCorrection>, StoreError> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT blob_key, chat_id, part_id, content_type, rev, pending_body
+             FROM sidecar_blobs
+             WHERE pending_body IS NOT NULL
+             ORDER BY rev ASC",
+        )?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(PendingSidecarCorrection {
+                    blob_key: row.get(0)?,
+                    chat_id: row.get(1)?,
+                    part_id: row.get(2)?,
+                    content_type: row.get(3)?,
+                    rev: row.get::<_, i64>(4)? as u64,
+                    body: row.get(5)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
     fn snap_conn(&self) -> MutexGuard<'_, Connection> {
         self.snap_conn.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -1265,6 +1359,17 @@ impl DocsStore {
         // connection itself is still usable.
         self.conn.lock().unwrap_or_else(PoisonError::into_inner)
     }
+}
+
+/// A persisted durable R2 sidecar upload waiting for edge acknowledgement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingSidecarCorrection {
+    pub blob_key: String,
+    pub chat_id: String,
+    pub part_id: String,
+    pub content_type: String,
+    pub rev: u64,
+    pub body: Vec<u8>,
 }
 
 /// One saved delta row.
@@ -2361,5 +2466,61 @@ mod maintenance_tests {
             store.reclaim_free_space();
             assert_eq!(pragma(&store.conn(), "freelist_count"), 0, "{lock}");
         }
+    }
+
+    #[test]
+    fn sidecar_revs_are_monotonic_across_restarts_and_ack_guards_newer_corrections() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = DocsStore::open(dir.path()).unwrap();
+        let key = "chat1/chat1--sub--t1";
+        let r1 = store
+            .next_sidecar_rev(key, "chat1", "chat1--sub--t1", "text/plain; charset=utf-8", None)
+            .unwrap();
+        assert_eq!(r1, 1);
+        assert!(store.list_pending_sidecar_corrections().unwrap().is_empty());
+
+        let r2 = store
+            .next_sidecar_rev(
+                key,
+                "chat1",
+                "chat1--sub--t1",
+                "text/plain; charset=utf-8",
+                Some(b"redacted-v2"),
+            )
+            .unwrap();
+        assert_eq!(r2, 2);
+
+        // Reopen across simulated restart: rev continues monotonically and pending body survives.
+        drop(store);
+        let store = DocsStore::open(dir.path()).unwrap();
+        let pending = store.list_pending_sidecar_corrections().unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].rev, 2);
+        assert_eq!(pending[0].body, b"redacted-v2");
+
+        // A newer durable correction (rev 3) must NOT be cleared by an older ack (rev 2).
+        let r3 = store
+            .next_sidecar_rev(
+                key,
+                "chat1",
+                "chat1--sub--t1",
+                "text/plain; charset=utf-8",
+                Some(b"redacted-v3"),
+            )
+            .unwrap();
+        assert_eq!(r3, 3);
+        store.ack_sidecar_correction(key, r2).unwrap();
+        let still_pending = store.list_pending_sidecar_corrections().unwrap();
+        assert_eq!(still_pending.len(), 1);
+        assert_eq!(still_pending[0].rev, 3);
+        assert_eq!(still_pending[0].body, b"redacted-v3");
+
+        // Acknowledging rev 3 clears the pending body while preserving the monotonic counter.
+        store.ack_sidecar_correction(key, r3).unwrap();
+        assert!(store.list_pending_sidecar_corrections().unwrap().is_empty());
+        let r4 = store
+            .next_sidecar_rev(key, "chat1", "chat1--sub--t1", "text/plain; charset=utf-8", None)
+            .unwrap();
+        assert_eq!(r4, 4);
     }
 }

@@ -187,6 +187,37 @@ describe("attachment bytes", () => {
     await stored.body?.cancel();
     const read = await call("GET", `/blob/${chat}/part1`, user);
     expect(await read.text()).toBe("output");
+    // Monotonic revision enforcement: a higher rev overwrites; an older or equal rev is rejected with 409.
+    const rev2 = await SELF.fetch(`https://edge.test/blob/${chat}/part1`, {
+      method: "PUT",
+      headers: { authorization: user, "content-type": "text/plain", "x-zeron-blob-rev": "2" },
+      body: "redacted-v2"
+    });
+    expect(rev2.status).toBe(200);
+    await rev2.body?.cancel();
+    const staleRev1 = await SELF.fetch(`https://edge.test/blob/${chat}/part1`, {
+      method: "PUT",
+      headers: { authorization: user, "content-type": "text/plain", "x-zeron-blob-rev": "1" },
+      body: "stale-unredacted"
+    });
+    expect(staleRev1.status).toBe(409);
+    await staleRev1.body?.cancel();
+    const dupRev2 = await SELF.fetch(`https://edge.test/blob/${chat}/part1`, {
+      method: "PUT",
+      headers: { authorization: user, "content-type": "text/plain", "x-zeron-blob-rev": "2" },
+      body: "duplicate-v2"
+    });
+    expect(dupRev2.status).toBe(409);
+    await dupRev2.body?.cancel();
+    const badRev = await SELF.fetch(`https://edge.test/blob/${chat}/part1`, {
+      method: "PUT",
+      headers: { authorization: user, "content-type": "text/plain", "x-zeron-blob-rev": "0" },
+      body: "invalid"
+    });
+    expect(badRev.status).toBe(400);
+    await badRev.body?.cancel();
+    const afterStale = await call("GET", `/blob/${chat}/part1`, user);
+    expect(await afterStale.text()).toBe("redacted-v2");
     // Malformed ids under the new route never reach R2.
     const bad = await call("GET", `/blob/${chat}/attachments/a.b`, user);
     expect(bad.status).toBe(404);

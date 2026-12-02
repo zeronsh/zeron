@@ -175,9 +175,10 @@ struct GrantState {
     token: String,
     origin: Origin,
     scope: GrantScope,
-    /// Optional host-authenticated per-execution ID bound at child-grant
-    /// creation when a grant is scoped to one exact `Exec` invocation.
-    exec_id: Option<String>,
+    /// Optional host-authenticated per-execution `(doc_id, execution_key)`
+    /// bound at child-grant creation when a grant is scoped to one exact `Exec`
+    /// invocation (never a provider-local tool ID that sibling subagents can reuse).
+    exec_target: Option<(String, String)>,
     /// Live child per-exec grants bound to this parent run grant; revoking or
     /// dropping the parent immediately revokes every child.
     children: Mutex<Vec<Weak<GrantState>>>,
@@ -185,7 +186,10 @@ struct GrantState {
     revoked: AtomicBool,
     revoked_notify: Arc<tokio::sync::Notify>,
     revocation: Arc<crate::pool::GrantRevocation>,
-    uds_only: AtomicBool,
+    /// Monotonic UDS-only peer-identity policy shared directly across a parent
+    /// run grant and every child grant derived from it (zero race window when
+    /// `require_uds_peer_identity` races with `child_for_exec`).
+    uds_only: Arc<AtomicBool>,
     in_flight: Mutex<HashMap<String, InFlightCall>>,
     next_call_seq: std::sync::atomic::AtomicU64,
     listens: Mutex<HashMap<u64, tokio::task::AbortHandle>>,
@@ -985,32 +989,45 @@ impl Grant {
         self.state.run_grant_id
     }
 
-    /// Host-authenticated per-execution ID if this grant was derived via
-    /// [`Self::child_for_exec`].
-    pub fn exec_id(&self) -> Option<&str> {
-        self.state.exec_id.as_deref()
+    /// Host-authenticated per-execution document ID if this grant was derived
+    /// via [`Self::child_for_exec`].
+    pub fn exec_doc_id(&self) -> Option<&str> {
+        self.state.exec_target.as_ref().map(|(d, _)| d.as_str())
+    }
+
+    /// Host-authenticated per-execution unique host key if this grant was
+    /// derived via [`Self::child_for_exec`].
+    pub fn execution_key(&self) -> Option<&str> {
+        self.state.exec_target.as_ref().map(|(_, k)| k.as_str())
     }
 
     /// Mint a child per-execution grant bound to this parent run grant and ONE
-    /// specific host-launched `exec_id`.
+    /// specific host-minted `(doc_id, execution_key)`.
     ///
-    /// - Inherits the parent's `origin`, `run_grant_id`, and `uds_only` policy
-    ///   so dispatches authenticate BOTH the active run (`grant_id == parent.run_grant_id()`)
-    ///   and the exact originating execution (`exec_id == Some(exec_id)`).
+    /// - Inherits the parent's `origin`, `run_grant_id`, and shared atomic
+    ///   `uds_only` restriction so dispatches authenticate BOTH the active run
+    ///   (`grant_id == parent.run_grant_id()`) and the exact originating
+    ///   execution `(doc_id, execution_key)` without provider-local ID collisions.
     /// - Dropping/revoking the parent run grant immediately revokes this child.
-    /// - Refuses external-server grants, empty `exec_id`, or revoked parents.
-    pub fn child_for_exec(&self, exec_id: impl Into<String>) -> std::io::Result<Grant> {
-        if self.state.scope != GrantScope::Run || self.state.exec_id.is_some() {
+    /// - Refuses external-server grants, nested child grants, empty identifiers,
+    ///   or revoked parents.
+    pub fn child_for_exec(
+        &self,
+        doc_id: impl Into<String>,
+        execution_key: impl Into<String>,
+    ) -> std::io::Result<Grant> {
+        if self.state.scope != GrantScope::Run || self.state.exec_target.is_some() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
                 "per-execution child grants require a root parent run grant",
             ));
         }
-        let exec_id = exec_id.into();
-        if exec_id.is_empty() {
+        let doc_id = doc_id.into();
+        let execution_key = execution_key.into();
+        if doc_id.is_empty() || execution_key.is_empty() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
-                "exec_id must be non-empty",
+                "doc_id and execution_key must be non-empty",
             ));
         }
         let inner = self
@@ -1030,13 +1047,15 @@ impl Grant {
             token,
             origin: self.state.origin.clone(),
             scope: GrantScope::Run,
-            exec_id: Some(exec_id),
+            exec_target: Some((doc_id, execution_key)),
             children: Mutex::new(Vec::new()),
             tools: std::sync::OnceLock::new(),
             revoked: AtomicBool::new(false),
             revoked_notify: Arc::new(tokio::sync::Notify::new()),
             revocation: crate::pool::GrantRevocation::new(),
-            uds_only: AtomicBool::new(self.state.uds_only.load(Ordering::Acquire)),
+            // Share the parent's atomic restriction directly so any concurrent
+            // or later `require_uds_peer_identity()` applies instantaneously.
+            uds_only: Arc::clone(&self.state.uds_only),
             in_flight: Mutex::new(HashMap::new()),
             next_call_seq: std::sync::atomic::AtomicU64::new(1),
             listens: Mutex::new(HashMap::new()),
@@ -1104,13 +1123,9 @@ impl Grant {
                 "peer-authenticated local MCP transport is unavailable",
             ));
         }
+        // Shared `Arc<AtomicBool>` applies instantaneously to this grant and
+        // every past, concurrent, or future child grant with zero race window.
         self.state.uds_only.store(true, Ordering::Release);
-        for child in lock(&self.state.children)
-            .iter()
-            .filter_map(Weak::upgrade)
-        {
-            child.uds_only.store(true, Ordering::Release);
-        }
         Ok(())
     }
 
@@ -1423,13 +1438,13 @@ impl McpHttpServer {
             token,
             origin,
             scope,
-            exec_id: None,
+            exec_target: None,
             children: Mutex::new(Vec::new()),
             tools: std::sync::OnceLock::new(),
             revoked: AtomicBool::new(false),
             revoked_notify: Arc::new(tokio::sync::Notify::new()),
             revocation: crate::pool::GrantRevocation::new(),
-            uds_only: AtomicBool::new(false),
+            uds_only: Arc::new(AtomicBool::new(false)),
             in_flight: Mutex::new(HashMap::new()),
             next_call_seq: std::sync::atomic::AtomicU64::new(1),
             listens: Mutex::new(HashMap::new()),
@@ -2033,8 +2048,8 @@ fn tools_for(inner: &Inner, grant: &GrantState) -> Arc<Tools> {
             let tools = (inner.factory)(&grant.origin);
             tools.attach_revocation(grant.revocation.clone());
             tools.attach_grant_id(grant.run_grant_id);
-            if let Some(exec_id) = &grant.exec_id {
-                tools.attach_exec_id(exec_id.clone());
+            if let Some((doc_id, execution_key)) = &grant.exec_target {
+                tools.attach_exec_target(doc_id.clone(), execution_key.clone());
             }
             tools
         })

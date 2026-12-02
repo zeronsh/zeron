@@ -1205,3 +1205,32 @@ fn sweep_dead_token_dirs_removes_stale_pids_and_preserves_live_ones() {
     assert_eq!(target_mode, 0o755, "symlink target permissions must never be modified");
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn child_grant_shares_parent_uds_only_restriction_immediately() {
+    let server = server(Arc::default()).await;
+    let parent = server.grant(origin("chat-uds-child")).unwrap();
+    // Mint child BEFORE enabling UDS-only on parent.
+    let child_before = parent.child_for_exec("chat-uds-child--sub--a", "key-a").unwrap();
+    assert_eq!(child_before.exec_doc_id(), Some("chat-uds-child--sub--a"));
+    assert_eq!(child_before.execution_key(), Some("key-a"));
+    // Enabling UDS-only on parent immediately applies to already-minted children
+    // AND newly minted children via the shared atomic restriction.
+    parent.require_uds_peer_identity().unwrap();
+    let child_after = parent.child_for_exec("chat-uds-child--sub--b", "key-b").unwrap();
+
+    let port = server.port();
+    let ping = json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" }).to_string();
+    for (label, tok) in [
+        ("child minted before require_uds_peer_identity", child_before.token()),
+        ("child minted after require_uds_peer_identity", child_after.token()),
+    ] {
+        let (status, _, body) = exchange(port, "POST", &[accept(), bearer(tok)], &ping).await;
+        assert_eq!(
+            status,
+            403,
+            "{label} must reject TCP replay with 403: {body}"
+        );
+    }
+}
+
