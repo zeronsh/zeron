@@ -174,7 +174,7 @@ try {
             $_.FullName.Substring($uiRoot.Length + 1).Replace('\', '/')
         } | Sort-Object)
         $builtinsMap = [ordered]@{}
-        foreach ($dir in Get-ChildItem -Directory -LiteralPath (Join-Path $files 'plugins-builtin') | Sort-Object Name) {
+        foreach ($dir in Get-ChildItem -Directory -Force -LiteralPath (Join-Path $files 'plugins-builtin') | Sort-Object Name) {
             $pluginRoot = $dir.FullName.TrimEnd('\', '/')
             $pluginFiles = @(Get-ChildItem -File -Force -Recurse -LiteralPath $pluginRoot | ForEach-Object {
                 $_.FullName.Substring($pluginRoot.Length + 1).Replace('\', '/')
@@ -188,7 +188,62 @@ try {
         } | ConvertTo-Json -Depth 4 | Set-Content -Encoding utf8NoBOM -LiteralPath (Join-Path $files 'package-manifest.json')
         Copy-Item -Path 'apps/zgx/fonts/*-OFL.txt' -Destination $licenses
     }
-    Compress-Archive -Path "$stage/*" -DestinationPath "$stage.zip" -Force
+    # Build the portable ZIP with .NET ZipFile rather than Compress-Archive:
+    # Compress-Archive omits hidden files/directories, which would diverge from
+    # package-manifest.json (`Get-ChildItem -Force`) and fail exact inventory
+    # verification after extraction.
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $zipPath = "$stage.zip"
+    if (Test-Path -LiteralPath $zipPath) { Remove-Item -LiteralPath $zipPath -Force }
+    [IO.Compression.ZipFile]::CreateFromDirectory(
+        $stage,
+        $zipPath,
+        [IO.Compression.CompressionLevel]::Optimal,
+        $false
+    )
+    if ($ZgxVersion) {
+        $verifyDir = Join-Path $out ".verify-zip-$version-$arch"
+        if (Test-Path -LiteralPath $verifyDir) { Remove-Item -LiteralPath $verifyDir -Recurse -Force }
+        try {
+            [IO.Compression.ZipFile]::ExtractToDirectory($zipPath, $verifyDir)
+            $extractedRoot = Join-Path $verifyDir "beta/$version"
+            $manifestPath = Join-Path $extractedRoot 'package-manifest.json'
+            if (-not (Test-Path -LiteralPath (Join-Path $verifyDir 'zeron.exe') -PathType Leaf)) { throw 'ZIP missing zeron.exe' }
+            if (-not (Test-Path -LiteralPath (Join-Path $verifyDir 'zeron-update.json') -PathType Leaf)) { throw 'ZIP missing zeron-update.json' }
+            if (-not (Test-Path -LiteralPath (Join-Path $extractedRoot 'engine/zeron.exe') -PathType Leaf)) { throw 'ZIP missing engine/zeron.exe' }
+            if (-not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) { throw 'ZIP missing package-manifest.json' }
+            $manifest = Get-Content -Raw -LiteralPath $manifestPath | ConvertFrom-Json
+            $extUiRoot = ((Resolve-Path -LiteralPath (Join-Path $extractedRoot 'ui')).Path).TrimEnd('\', '/')
+            $extUi = @(Get-ChildItem -File -Force -Recurse -LiteralPath $extUiRoot | ForEach-Object {
+                $_.FullName.Substring($extUiRoot.Length + 1).Replace('\', '/')
+            } | Sort-Object)
+            $wantUi = @($manifest.ui | Sort-Object)
+            if (@(Compare-Object $wantUi $extUi -CaseSensitive).Count -ne 0) {
+                throw 'Extracted ZIP ui/ files do not match package-manifest.json'
+            }
+            $extPluginsRoot = Join-Path $extractedRoot 'plugins-builtin'
+            if (@(Get-ChildItem -File -Force -LiteralPath $extPluginsRoot).Count -ne 0) {
+                throw 'Extracted ZIP plugins-builtin/ contains unexpected stray files'
+            }
+            $extPluginNames = @(Get-ChildItem -Directory -Force -LiteralPath $extPluginsRoot | ForEach-Object { $_.Name } | Sort-Object)
+            $wantPluginNames = @($manifest.builtins.PSObject.Properties.Name | Sort-Object)
+            if (@(Compare-Object $wantPluginNames $extPluginNames -CaseSensitive).Count -ne 0) {
+                throw 'Extracted ZIP plugins-builtin/ folders do not match package-manifest.json'
+            }
+            foreach ($prop in $manifest.builtins.PSObject.Properties) {
+                $pRoot = ((Resolve-Path -LiteralPath (Join-Path $extPluginsRoot $prop.Name)).Path).TrimEnd('\', '/')
+                $extFiles = @(Get-ChildItem -File -Force -Recurse -LiteralPath $pRoot | ForEach-Object {
+                    $_.FullName.Substring($pRoot.Length + 1).Replace('\', '/')
+                } | Sort-Object)
+                $wantFiles = @($prop.Value | Sort-Object)
+                if (@(Compare-Object $wantFiles $extFiles -CaseSensitive).Count -ne 0) {
+                    throw "Extracted ZIP plugins-builtin/$($prop.Name) files do not match package-manifest.json"
+                }
+            }
+        } finally {
+            if (Test-Path -LiteralPath $verifyDir) { Remove-Item -LiteralPath $verifyDir -Recurse -Force }
+        }
+    }
     if (-not $beta) {
         Copy-Item -LiteralPath $built -Destination "$stage.exe"
     }

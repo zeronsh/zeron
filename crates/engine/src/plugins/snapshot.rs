@@ -11,17 +11,157 @@
 //! `.loaded` → `<id>` → temp/target) without ever following a link or junction
 //! out of `.loaded` (R25).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use sha2::Digest as _;
+
+use super::files::{MAX_BYTES as MAX_SNAPSHOT_BYTES, MAX_FILES as MAX_SNAPSHOT_FILES};
 use super::manifest::{MANIFEST_FILE, Manifest};
-use super::signing::{FileHashes, content_hash, sha256_hex};
+use super::signing::{FileHashes, content_hash, hex, sha256_hex};
 
 pub const LOADED_DIR: &str = ".loaded";
 /// How long a superseded snapshot stays for an app that's still reloading.
 pub const KEEP_PREVIOUS: Duration = Duration::from_secs(60);
-const MAX_SNAPSHOT_FILES: usize = 20_000;
+const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
+
+/// Platform-specific filesystem identity of an already-open real directory
+/// handle, used to confirm that a published snapshot or registered built-in
+/// root is still the exact same directory object (not swapped out by pathname).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DirIdentity {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(windows)]
+    volume_serial: u32,
+    #[cfg(windows)]
+    index_high: u32,
+    #[cfg(windows)]
+    index_low: u32,
+}
+
+/// Open `path` strictly as a real directory (never following a trailing symlink
+/// or Windows junction) and return its OS directory identity.
+pub fn dir_identity_nofollow(path: &Path) -> std::io::Result<DirIdentity> {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsFd as _;
+        let fd = unix_nofollow::open_dir_nofollow(path)?;
+        unix_nofollow::fd_identity(fd.as_fd())
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsHandle as _;
+        let h = win_nofollow::open_dir_nofollow(path)?;
+        win_nofollow::handle_identity(h.as_handle())
+    }
+}
+
+/// A verified plugin snapshot anchored to its open directory handle and the
+/// exact relative file hashes that hashed to the approved content hash.
+///
+/// Reading any `.luau` file through [`Self::read_luau`] opens strictly relative
+/// to the held directory handle without following symlinks/junctions AND
+/// re-verifies the bytes' SHA-256 against the verified hash table before
+/// returning them to the VM, eliminating verification-to-load TOCTOU.
+pub struct VerifiedSnapshot {
+    #[cfg(unix)]
+    dir: std::os::fd::OwnedFd,
+    #[cfg(windows)]
+    dir: std::os::windows::io::OwnedHandle,
+    files: FileHashes,
+}
+
+impl VerifiedSnapshot {
+    /// Read a verified UTF-8 `.luau` source file relative to this snapshot's
+    /// held directory handle, enforcing `max_bytes` while reading and checking
+    /// that its SHA-256 matches the verified snapshot inventory.
+    pub fn read_luau(&self, rel: &str, max_bytes: usize) -> Result<String, String> {
+        let expected = self
+            .files
+            .get(rel)
+            .ok_or_else(|| format!("{rel} isn't in the plugin"))?;
+        let (dirs, file_name) = split_rel_parts(rel)?;
+        #[cfg(unix)]
+        let bytes = {
+            use std::os::fd::AsFd as _;
+            unix_nofollow::read_rel_file_bounded_nofollow(
+                self.dir.as_fd(),
+                &dirs,
+                file_name,
+                max_bytes,
+                &format!("{rel} is over {} bytes", max_bytes),
+            )?
+        };
+        #[cfg(windows)]
+        let bytes = {
+            use std::os::windows::io::AsHandle as _;
+            win_nofollow::read_rel_file_bounded_nofollow(
+                self.dir.as_handle(),
+                &dirs,
+                file_name,
+                max_bytes,
+                &format!("{rel} is over {} bytes", max_bytes),
+            )?
+        };
+        if &sha256_hex(&bytes) != expected {
+            return Err(format!("{rel} changed after verification"));
+        }
+        String::from_utf8(bytes).map_err(|_| format!("{rel} isn't UTF-8 text"))
+    }
+}
+
+#[derive(Default)]
+struct WalkedSnapshot {
+    manifest: Option<Vec<u8>>,
+    files: FileHashes,
+    total_bytes: u64,
+}
+
+fn read_bounded(
+    file: &mut std::fs::File,
+    limit: usize,
+    too_big_msg: &str,
+) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 16 * 1024];
+    loop {
+        let n = file.read(&mut chunk).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        if out.len().saturating_add(n) > limit {
+            return Err(too_big_msg.to_owned());
+        }
+        out.extend_from_slice(&chunk[..n]);
+    }
+    Ok(out)
+}
+
+fn hash_file_bounded(
+    file: &mut std::fs::File,
+    total: &mut u64,
+    limit: u64,
+) -> Result<String, String> {
+    let mut hasher = sha2::Sha256::new();
+    let mut chunk = [0u8; 16 * 1024];
+    loop {
+        let n = file.read(&mut chunk).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        *total = total.saturating_add(n as u64);
+        if *total > limit {
+            return Err("snapshot exceeds size limit".into());
+        }
+        hasher.update(&chunk[..n]);
+    }
+    Ok(hex(&hasher.finalize()))
+}
 
 pub fn snapshot_dir(plugins_dir: &Path, id: &str, hash: &str) -> PathBuf {
     plugins_dir
@@ -57,43 +197,85 @@ fn split_rel_parts(rel: &str) -> Result<(Vec<&str>, &str), String> {
     Ok((parts, file))
 }
 
-fn check_verified_map(
-    mut found: BTreeMap<String, Vec<u8>>,
+fn check_verified_walk(
+    walked: WalkedSnapshot,
     manifest_bytes: &[u8],
     files: &FileHashes,
 ) -> Result<(), String> {
-    let manifest = found.remove(MANIFEST_FILE).ok_or("its manifest is missing")?;
+    let manifest = walked.manifest.ok_or("its manifest is missing")?;
     if manifest != manifest_bytes {
         return Err("its manifest changed".into());
     }
-    if found.len() != files.len() {
+    if walked.files.len() != files.len() {
         return Err("its files aren't the signed ones".into());
     }
-    for (rel, bytes) in &found {
+    for (rel, digest) in &walked.files {
         let expected = files
             .get(rel)
             .ok_or_else(|| format!("{rel} isn't one of its signed files"))?;
-        if &sha256_hex(bytes) != expected {
+        if digest != expected {
             return Err(format!("{rel} changed"));
         }
     }
     Ok(())
 }
 
-fn check_verified_hash_map(
-    mut found: BTreeMap<String, Vec<u8>>,
-    hash: &str,
-) -> Result<(), String> {
-    let manifest_bytes = found.remove(MANIFEST_FILE).ok_or("its manifest is missing")?;
+fn check_verified_hash_walk(walked: WalkedSnapshot, hash: &str) -> Result<FileHashes, String> {
+    let manifest_bytes = walked.manifest.ok_or("its manifest is missing")?;
     let manifest = Manifest::parse(&manifest_bytes)?;
-    let mut files = FileHashes::new();
-    for (rel, bytes) in found {
-        files.insert(rel, sha256_hex(&bytes));
-    }
-    if content_hash(&manifest, &files) != hash {
+    if content_hash(&manifest, &walked.files) != hash {
         return Err("its files aren't the version allowed".into());
     }
-    Ok(())
+    Ok(walked.files)
+}
+
+/// Atomically write a private file (`0o600` on Unix) directly inside an
+/// ALREADY-EXISTING real directory `dir` without ever calling `create_dir_all`
+/// or following symlinks/junctions.
+pub fn write_private_in_existing_dir(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), String> {
+    validate_component(name, "file name")?;
+    let temp_name = format!(".{name}.tmp-{}", crate::new_id());
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsFd as _;
+        let dir_fd = unix_nofollow::open_dir_nofollow(dir).map_err(|e| e.to_string())?;
+        let temp_cstr = unix_nofollow::cstr_name(std::ffi::OsStr::new(&temp_name))
+            .map_err(|e| e.to_string())?;
+        let name_cstr =
+            unix_nofollow::cstr_name(std::ffi::OsStr::new(name)).map_err(|e| e.to_string())?;
+        let res = (|| -> std::io::Result<()> {
+            unix_nofollow::create_file_mode_at(dir_fd.as_fd(), &temp_cstr, bytes, 0o600, true)?;
+            unix_nofollow::rename_at(dir_fd.as_fd(), &temp_cstr, &name_cstr)
+        })();
+        if res.is_err() {
+            let _ = unix_nofollow::unlink_non_dir_at(dir_fd.as_fd(), &temp_cstr);
+        }
+        res.map_err(|e| e.to_string())
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsHandle as _;
+        let dir_h = win_nofollow::open_dir_nofollow(dir).map_err(|e| e.to_string())?;
+        let temp_u16 = win_nofollow::encode_name(std::ffi::OsStr::new(&temp_name));
+        let name_u16 = win_nofollow::encode_name(std::ffi::OsStr::new(name));
+        let res = (|| -> std::io::Result<()> {
+            let file_h = win_nofollow::create_private_file_for_rename(
+                dir_h.as_handle(),
+                &temp_u16,
+                bytes,
+            )?;
+            win_nofollow::rename_open_handle(
+                file_h.as_handle(),
+                dir_h.as_handle(),
+                &name_u16,
+                true,
+            )
+        })();
+        if res.is_err() {
+            let _ = win_nofollow::delete_child_non_dir_or_reparse(dir_h.as_handle(), &temp_u16);
+        }
+        res.map_err(|e| e.to_string())
+    }
 }
 
 /// Make `<id>/<hash16>/` from the plugin's folder unless it's already there.
@@ -162,10 +344,19 @@ pub fn ensure(
             unix_nofollow::mkdir_at(id_fd.as_fd(), &temp_cstr).map_err(|e| e.to_string())?;
             let temp_fd = unix_nofollow::openat_dir_nofollow(id_fd.as_fd(), &temp_cstr)
                 .map_err(|e| e.to_string())?;
+            let mut copied_bytes = 0u64;
             for (rel, expected) in files {
                 let _ = zeron_plugin_guard::path::join(source, rel)?;
                 let (dirs, file_name) = split_rel_parts(rel)?;
-                let bytes = unix_nofollow::read_rel_file_nofollow(source_fd.as_fd(), &dirs, file_name)?;
+                let remaining = MAX_SNAPSHOT_BYTES.saturating_sub(copied_bytes);
+                let bytes = unix_nofollow::read_rel_file_bounded_nofollow(
+                    source_fd.as_fd(),
+                    &dirs,
+                    file_name,
+                    remaining.min(usize::MAX as u64) as usize,
+                    "snapshot exceeds size limit",
+                )?;
+                copied_bytes = copied_bytes.saturating_add(bytes.len() as u64);
                 if &sha256_hex(&bytes) != expected {
                     return Err(format!("{rel} changed while it was copied"));
                 }
@@ -181,24 +372,49 @@ pub fn ensure(
                         .map_err(|e| e.to_string())?;
                 }
             }
+            if manifest_bytes.len() > MAX_MANIFEST_BYTES {
+                return Err("manifest exceeds size limit".into());
+            }
             unix_nofollow::create_file_readonly_at(temp_fd.as_fd(), &manifest_cstr, manifest_bytes)
                 .map_err(|e| e.to_string())?;
-            // Verify the exact staged directory handle before publishing it.
+            // Verify the exact staged directory handle before publishing it, and
+            // hold `temp_fd` open through publication so we can verify that the
+            // published `<hash16>` entry has the exact same `(dev, ino)` identity.
             unix_nofollow::verify_fd(temp_fd.as_fd(), manifest_bytes, files)?;
-            drop(temp_fd);
+            let temp_id = unix_nofollow::fd_identity(temp_fd.as_fd()).map_err(|e| e.to_string())?;
+            if unix_nofollow::lstat_identity(id_fd.as_fd(), &temp_cstr)
+                .map_err(|e| e.to_string())?
+                != temp_id
+            {
+                return Err("staged snapshot directory changed before publish".into());
+            }
             match unix_nofollow::rename_at(id_fd.as_fd(), &temp_cstr, &hash_cstr) {
-                Ok(()) => Ok(()),
+                Ok(()) => {
+                    let published_fd = unix_nofollow::openat_dir_nofollow(id_fd.as_fd(), &hash_cstr)
+                        .map_err(|e| e.to_string())?;
+                    let published_id = unix_nofollow::fd_identity(published_fd.as_fd())
+                        .map_err(|e| e.to_string())?;
+                    drop(temp_fd);
+                    if published_id != temp_id {
+                        return Err("published snapshot identity changed".into());
+                    }
+                    Ok(())
+                }
                 // Another rescan made it first (and it's a real dir under `id_fd`
                 // holding exactly the signed files).
-                Err(_) => match unix_nofollow::openat_dir_nofollow_classified(id_fd.as_fd(), &hash_cstr) {
-                    Ok(unix_nofollow::OpenChildDir::RealDir(existing))
-                        if unix_nofollow::verify_fd(existing.as_fd(), manifest_bytes, files).is_ok() =>
-                    {
-                        let _ = unix_nofollow::remove_at_nofollow(id_fd.as_fd(), &temp_cstr);
-                        Ok(())
+                Err(_) => {
+                    drop(temp_fd);
+                    match unix_nofollow::openat_dir_nofollow_classified(id_fd.as_fd(), &hash_cstr) {
+                        Ok(unix_nofollow::OpenChildDir::RealDir(existing))
+                            if unix_nofollow::verify_fd(existing.as_fd(), manifest_bytes, files)
+                                .is_ok() =>
+                        {
+                            let _ = unix_nofollow::remove_at_nofollow(id_fd.as_fd(), &temp_cstr);
+                            Ok(())
+                        }
+                        _ => Err("couldn't publish snapshot".into()),
                     }
-                    _ => Err("couldn't publish snapshot".into()),
-                },
+                }
             }
         })();
         if result.is_err() {
@@ -252,14 +468,19 @@ pub fn ensure(
                 &temp_u16,
             )
             .map_err(|e| e.to_string())?;
+            let mut copied_bytes = 0u64;
             for (rel, expected) in files {
                 let _ = zeron_plugin_guard::path::join(source, rel)?;
                 let (dirs, file_name) = split_rel_parts(rel)?;
-                let bytes = win_nofollow::read_rel_file_nofollow(
+                let remaining = MAX_SNAPSHOT_BYTES.saturating_sub(copied_bytes);
+                let bytes = win_nofollow::read_rel_file_bounded_nofollow(
                     source_dir_h.as_handle(),
                     &dirs,
                     file_name,
+                    remaining.min(usize::MAX as u64) as usize,
+                    "snapshot exceeds size limit",
                 )?;
+                copied_bytes = copied_bytes.saturating_add(bytes.len() as u64);
                 if &sha256_hex(&bytes) != expected {
                     return Err(format!("{rel} changed while it was copied"));
                 }
@@ -278,6 +499,9 @@ pub fn ensure(
                         .map_err(|e| e.to_string())?;
                 }
             }
+            if manifest_bytes.len() > MAX_MANIFEST_BYTES {
+                return Err("manifest exceeds size limit".into());
+            }
             win_nofollow::create_file_readonly_child(
                 temp_dir_h.as_handle(),
                 &manifest_u16,
@@ -286,13 +510,34 @@ pub fn ensure(
             .map_err(|e| e.to_string())?;
             // Verify the exact staged directory handle before publishing it.
             win_nofollow::verify_handle(temp_dir_h.as_handle(), manifest_bytes, files)?;
-            // Publish THAT SAME open directory handle relative to `id_dir_h`.
-            match win_nofollow::rename_open_dir_handle(
+            let temp_id =
+                win_nofollow::handle_identity(temp_dir_h.as_handle()).map_err(|e| e.to_string())?;
+            // Publish THAT SAME open directory handle relative to `id_dir_h` and
+            // confirm the published entry resolves to the exact same file index.
+            match win_nofollow::rename_open_handle(
                 temp_dir_h.as_handle(),
                 id_dir_h.as_handle(),
                 &hash_u16,
+                false,
             ) {
-                Ok(()) => Ok(()),
+                Ok(()) => {
+                    let published = match win_nofollow::open_child_dir_nofollow_classified(
+                        id_dir_h.as_handle(),
+                        &hash_u16,
+                    )
+                    .map_err(|e| e.to_string())?
+                    {
+                        win_nofollow::OpenChildDir::RealDir(h) => h,
+                        _ => return Err("published snapshot isn't a real folder".into()),
+                    };
+                    let published_id = win_nofollow::handle_identity(published.as_handle())
+                        .map_err(|e| e.to_string())?;
+                    drop(temp_dir_h);
+                    if published_id != temp_id {
+                        return Err("published snapshot identity changed".into());
+                    }
+                    Ok(())
+                }
                 // Another rescan made it first (and it's a real dir under `id_dir_h`
                 // holding exactly the signed files).
                 Err(_) => {
@@ -325,110 +570,97 @@ pub fn ensure(
     }
 }
 
-/// Whether the snapshot at `dir` holds exactly `files` (each its hash)
-/// and `manifest_bytes`, with no link or dot entry anywhere in it.
+/// Parse `<plugins_dir>/.loaded/<id>/<hash16>` and validate each component so
+/// even standalone `verify`/`verify_hash` descend strictly handle-by-handle
+/// from `plugins_dir` → `.loaded` → `<id>` → `<hash16>` without following any
+/// symlink or junction at `.loaded`, `<id>`, or `<hash16>`.
+fn split_snapshot_path(dir: &Path) -> Result<(&Path, &str, &str), String> {
+    let hash_dir = dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| "snapshot path has no valid hash folder".to_string())?;
+    let id_path = dir
+        .parent()
+        .ok_or_else(|| "snapshot path has no plugin folder".to_string())?;
+    let id = id_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| "snapshot path has no valid plugin id".to_string())?;
+    let loaded_path = id_path
+        .parent()
+        .ok_or_else(|| "snapshot path has no .loaded parent".to_string())?;
+    if loaded_path.file_name().and_then(|n| n.to_str()) != Some(LOADED_DIR) {
+        return Err("snapshot path isn't inside .loaded".into());
+    }
+    let plugins_dir = loaded_path
+        .parent()
+        .ok_or_else(|| "snapshot path has no plugins root".to_string())?;
+    validate_component(id, "plugin id")?;
+    validate_component(hash_dir, "snapshot hash")?;
+    Ok((plugins_dir, id, hash_dir))
+}
+
+/// Whether the snapshot at `dir` (`<plugins>/.loaded/<id>/<hash16>`) holds
+/// exactly `files` (each its hash) and `manifest_bytes`, with no link or dot
+/// entry anywhere in `.loaded`, `<id>`, `<hash16>`, or its contents.
 pub fn verify(dir: &Path, manifest_bytes: &[u8], files: &FileHashes) -> Result<(), String> {
+    let (plugins_dir, id, hash_dir) = split_snapshot_path(dir)?;
     #[cfg(unix)]
     {
         use std::os::fd::AsFd as _;
-        let fd = unix_nofollow::open_dir_nofollow(dir).map_err(|e| e.to_string())?;
-        unix_nofollow::verify_fd(fd.as_fd(), manifest_bytes, files)
+        let snap_fd = unix_nofollow::open_snapshot_under(plugins_dir, id, hash_dir)?;
+        unix_nofollow::verify_fd(snap_fd.as_fd(), manifest_bytes, files)
     }
     #[cfg(windows)]
     {
         use std::os::windows::io::AsHandle as _;
-        let h = win_nofollow::open_dir_nofollow(dir).map_err(|e| e.to_string())?;
-        win_nofollow::verify_handle(h.as_handle(), manifest_bytes, files)
+        let snap_h = win_nofollow::open_snapshot_under(plugins_dir, id, hash_dir)?;
+        win_nofollow::verify_handle(snap_h.as_handle(), manifest_bytes, files)
     }
 }
 
-/// Whether the snapshot at `dir` is still the version whose content hash
-/// is `hash` (its manifest and every file, nothing more): what a load
-/// checks, knowing only the hash.
-pub fn verify_hash(dir: &Path, hash: &str) -> Result<(), String> {
-    #[cfg(unix)]
-    {
-        use std::os::fd::AsFd as _;
-        let fd = unix_nofollow::open_dir_nofollow(dir).map_err(|e| e.to_string())?;
-        let mut found = BTreeMap::new();
-        unix_nofollow::walk_fd(fd.as_fd(), "", &mut found)?;
-        check_verified_hash_map(found, hash)
+/// Whether the snapshot at `dir` (`<plugins>/.loaded/<id>/<hash16>`) is still
+/// the version whose content hash is `hash`, returning an anchored
+/// [`VerifiedSnapshot`] handle.
+pub fn verify_hash(dir: &Path, hash: &str) -> Result<VerifiedSnapshot, String> {
+    let (plugins_dir, id, hash_dir) = split_snapshot_path(dir)?;
+    if hash_dir != &hash[..hash.len().min(16)] {
+        return Err("snapshot folder doesn't match hash".into());
     }
-    #[cfg(windows)]
-    {
-        use std::os::windows::io::AsHandle as _;
-        let h = win_nofollow::open_dir_nofollow(dir).map_err(|e| e.to_string())?;
-        let mut found = BTreeMap::new();
-        win_nofollow::walk_handle(h.as_handle(), "", &mut found)?;
-        check_verified_hash_map(found, hash)
-    }
+    verify_hash_under(plugins_dir, id, hash)
 }
 
-/// Like [`verify_hash`], descending handle-by-handle from `plugins_dir` →
-/// `.loaded` → `<id>` → `<hash16>` without following any symlink or Windows
-/// junction at `.loaded`, `<id>`, `<hash16>`, or inside the snapshot (R25).
-pub fn verify_hash_under(plugins_dir: &Path, id: &str, hash: &str) -> Result<(), String> {
+/// Descend handle-by-handle from `plugins_dir` → `.loaded` → `<id>` →
+/// `<hash16>` without following any symlink or Windows junction at `.loaded`,
+/// `<id>`, `<hash16>`, or inside the snapshot (R25), incrementally hash every
+/// file within the plugin size/count budget, verify `content_hash == hash`,
+/// and return an anchored [`VerifiedSnapshot`] whose held handle and verified
+/// per-file hashes bind every subsequent `.luau` load.
+pub fn verify_hash_under(
+    plugins_dir: &Path,
+    id: &str,
+    hash: &str,
+) -> Result<VerifiedSnapshot, String> {
     let hash_dir = &hash[..hash.len().min(16)];
     validate_component(id, "plugin id")?;
     validate_component(hash_dir, "snapshot hash")?;
     #[cfg(unix)]
     {
         use std::os::fd::AsFd as _;
-        let loaded_cstr = unix_nofollow::cstr_name(std::ffi::OsStr::new(LOADED_DIR))
-            .map_err(|e| e.to_string())?;
-        let id_cstr = unix_nofollow::cstr_name(std::ffi::OsStr::new(id))
-            .map_err(|e| e.to_string())?;
-        let hash_cstr = unix_nofollow::cstr_name(std::ffi::OsStr::new(hash_dir))
-            .map_err(|e| e.to_string())?;
-        let plugins_fd = unix_nofollow::open_dir_nofollow(plugins_dir).map_err(|e| e.to_string())?;
-        let loaded_fd =
-            unix_nofollow::openat_dir_nofollow(plugins_fd.as_fd(), &loaded_cstr)
-                .map_err(|e| e.to_string())?;
-        let id_fd = unix_nofollow::openat_dir_nofollow(loaded_fd.as_fd(), &id_cstr)
-            .map_err(|e| e.to_string())?;
-        let snap_fd = unix_nofollow::openat_dir_nofollow(id_fd.as_fd(), &hash_cstr)
-            .map_err(|e| e.to_string())?;
-        let mut found = BTreeMap::new();
-        unix_nofollow::walk_fd(snap_fd.as_fd(), "", &mut found)?;
-        check_verified_hash_map(found, hash)
+        let snap_fd = unix_nofollow::open_snapshot_under(plugins_dir, id, hash_dir)?;
+        let mut walked = WalkedSnapshot::default();
+        unix_nofollow::walk_fd(snap_fd.as_fd(), "", &mut walked)?;
+        let files = check_verified_hash_walk(walked, hash)?;
+        Ok(VerifiedSnapshot { dir: snap_fd, files })
     }
     #[cfg(windows)]
     {
         use std::os::windows::io::AsHandle as _;
-        let loaded_u16 = win_nofollow::encode_name(std::ffi::OsStr::new(LOADED_DIR));
-        let id_u16 = win_nofollow::encode_name(std::ffi::OsStr::new(id));
-        let hash_u16 = win_nofollow::encode_name(std::ffi::OsStr::new(hash_dir));
-        let plugins_h = win_nofollow::open_dir_nofollow(plugins_dir).map_err(|e| e.to_string())?;
-        let loaded_h = match win_nofollow::open_child_dir_nofollow_classified(
-            plugins_h.as_handle(),
-            &loaded_u16,
-        )
-        .map_err(|e| e.to_string())?
-        {
-            win_nofollow::OpenChildDir::RealDir(h) => h,
-            _ => return Err("snapshot root isn't a real folder".into()),
-        };
-        let id_h = match win_nofollow::open_child_dir_nofollow_classified(
-            loaded_h.as_handle(),
-            &id_u16,
-        )
-        .map_err(|e| e.to_string())?
-        {
-            win_nofollow::OpenChildDir::RealDir(h) => h,
-            _ => return Err("plugin snapshot folder isn't a real folder".into()),
-        };
-        let snap_h = match win_nofollow::open_child_dir_nofollow_classified(
-            id_h.as_handle(),
-            &hash_u16,
-        )
-        .map_err(|e| e.to_string())?
-        {
-            win_nofollow::OpenChildDir::RealDir(h) => h,
-            _ => return Err("snapshot isn't a real folder".into()),
-        };
-        let mut found = BTreeMap::new();
-        win_nofollow::walk_handle(snap_h.as_handle(), "", &mut found)?;
-        check_verified_hash_map(found, hash)
+        let snap_h = win_nofollow::open_snapshot_under(plugins_dir, id, hash_dir)?;
+        let mut walked = WalkedSnapshot::default();
+        win_nofollow::walk_handle(snap_h.as_handle(), "", &mut walked)?;
+        let files = check_verified_hash_walk(walked, hash)?;
+        Ok(VerifiedSnapshot { dir: snap_h, files })
     }
 }
 
@@ -493,34 +725,103 @@ pub fn remove_under(plugins_dir: &Path, id: &str, hash: &str) {
 
 #[cfg(unix)]
 mod unix_nofollow {
-    use std::collections::BTreeMap;
     use std::ffi::{CStr, CString, OsStr};
-    use std::io::{self, Read as _, Write as _};
+    use std::io::{self, Write as _};
     use std::os::fd::{AsFd as _, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
     use std::os::unix::ffi::OsStrExt;
     use std::path::Path;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-    use super::{FileHashes, MAX_SNAPSHOT_FILES, check_verified_map};
+    use super::{
+        DirIdentity, FileHashes, LOADED_DIR, MANIFEST_FILE, MAX_MANIFEST_BYTES,
+        MAX_SNAPSHOT_BYTES, MAX_SNAPSHOT_FILES, WalkedSnapshot, check_verified_walk,
+        hash_file_bounded, read_bounded,
+    };
 
     fn clear_errno() {
         #[cfg(any(
             target_os = "macos",
             target_os = "ios",
-            target_os = "freebsd",
-            target_os = "openbsd",
-            target_os = "netbsd",
-            target_os = "dragonfly"
+            target_os = "tvos",
+            target_os = "watchos",
+            target_os = "visionos",
+            target_os = "freebsd"
         ))]
         // SAFETY: returns this thread's `errno` location.
         unsafe {
             *libc::__error() = 0;
         }
-        #[cfg(any(target_os = "linux", target_os = "android"))]
+        #[cfg(any(target_os = "netbsd", target_os = "openbsd", target_os = "android"))]
+        // SAFETY: returns this thread's `errno` location.
+        unsafe {
+            *libc::__errno() = 0;
+        }
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "dragonfly",
+            target_os = "emscripten",
+            target_os = "hurd",
+            target_os = "redox"
+        ))]
         // SAFETY: returns this thread's `errno` location.
         unsafe {
             *libc::__errno_location() = 0;
         }
+        #[cfg(not(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "tvos",
+            target_os = "watchos",
+            target_os = "visionos",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "openbsd",
+            target_os = "android",
+            target_os = "linux",
+            target_os = "dragonfly",
+            target_os = "emscripten",
+            target_os = "hurd",
+            target_os = "redox"
+        )))]
+        compile_error!("unsupported Unix target for clear_errno");
+    }
+
+    pub(super) fn fd_identity(fd: BorrowedFd<'_>) -> io::Result<DirIdentity> {
+        let mut st = std::mem::MaybeUninit::<libc::stat>::zeroed();
+        // SAFETY: `fd` is valid and `st` is writable.
+        if unsafe { libc::fstat(fd.as_raw_fd(), st.as_mut_ptr()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `fstat` initialized `st` on success.
+        let st = unsafe { st.assume_init() };
+        Ok(DirIdentity {
+            dev: st.st_dev as u64,
+            ino: st.st_ino as u64,
+        })
+    }
+
+    pub(super) fn lstat_identity(dir_fd: BorrowedFd<'_>, name: &CStr) -> io::Result<DirIdentity> {
+        let st = lstat_at(dir_fd, name)?;
+        Ok(DirIdentity {
+            dev: st.st_dev as u64,
+            ino: st.st_ino as u64,
+        })
+    }
+
+    pub(super) fn open_snapshot_under(
+        plugins_dir: &Path,
+        id: &str,
+        hash_dir: &str,
+    ) -> Result<OwnedFd, String> {
+        let loaded_cstr = cstr_name(OsStr::new(LOADED_DIR)).map_err(|e| e.to_string())?;
+        let id_cstr = cstr_name(OsStr::new(id)).map_err(|e| e.to_string())?;
+        let hash_cstr = cstr_name(OsStr::new(hash_dir)).map_err(|e| e.to_string())?;
+        let plugins_fd = open_dir_nofollow(plugins_dir).map_err(|e| e.to_string())?;
+        let loaded_fd = openat_dir_nofollow(plugins_fd.as_fd(), &loaded_cstr)
+            .map_err(|e| e.to_string())?;
+        let id_fd = openat_dir_nofollow(loaded_fd.as_fd(), &id_cstr)
+            .map_err(|e| e.to_string())?;
+        openat_dir_nofollow(id_fd.as_fd(), &hash_cstr).map_err(|e| e.to_string())
     }
 
     fn cstr_path(path: &Path) -> io::Result<CString> {
@@ -584,7 +885,9 @@ mod unix_nofollow {
     }
 
     fn openat_file_nofollow(dir_fd: BorrowedFd<'_>, name: &CStr) -> io::Result<std::fs::File> {
-        let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        // `O_NONBLOCK` prevents blocking forever if a snapshot file was
+        // replaced by a FIFO/named pipe before `fstat` rejects non-regular files.
+        let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK;
         // SAFETY: `dir_fd` is valid and `name` is NUL-terminated.
         let fd = unsafe { libc::openat(dir_fd.as_raw_fd(), name.as_ptr(), flags) };
         if fd < 0 {
@@ -602,17 +905,26 @@ mod unix_nofollow {
         if (st.st_mode as u32 & libc::S_IFMT as u32) != libc::S_IFREG as u32 {
             return Err(io::Error::other("not a regular file"));
         }
+        // SAFETY: clear `O_NONBLOCK` now that we know `owned` is a regular file.
+        unsafe {
+            let cur = libc::fcntl(owned.as_raw_fd(), libc::F_GETFL);
+            if cur >= 0 {
+                let _ = libc::fcntl(owned.as_raw_fd(), libc::F_SETFL, cur & !libc::O_NONBLOCK);
+            }
+        }
         Ok(std::fs::File::from(owned))
     }
 
-    pub(super) fn create_file_readonly_at(
+    pub(super) fn create_file_mode_at(
         dir_fd: BorrowedFd<'_>,
         name: &CStr,
         bytes: &[u8],
+        mode: libc::mode_t,
+        sync: bool,
     ) -> io::Result<()> {
         let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
         // SAFETY: `dir_fd` is valid and `name` is NUL-terminated.
-        let fd = unsafe { libc::openat(dir_fd.as_raw_fd(), name.as_ptr(), flags, 0o444 as libc::c_uint) };
+        let fd = unsafe { libc::openat(dir_fd.as_raw_fd(), name.as_ptr(), flags, mode as libc::c_uint) };
         if fd < 0 {
             return Err(io::Error::last_os_error());
         }
@@ -620,9 +932,20 @@ mod unix_nofollow {
         let owned = unsafe { OwnedFd::from_raw_fd(fd) };
         let mut file = std::fs::File::from(owned);
         file.write_all(bytes)?;
-        // SAFETY: enforce read-only bits on the created fd regardless of umask.
-        let _ = unsafe { libc::fchmod(file.as_raw_fd(), 0o444) };
+        if sync {
+            file.sync_all()?;
+        }
+        // SAFETY: enforce mode bits on the created fd regardless of umask.
+        let _ = unsafe { libc::fchmod(file.as_raw_fd(), mode) };
         Ok(())
+    }
+
+    pub(super) fn create_file_readonly_at(
+        dir_fd: BorrowedFd<'_>,
+        name: &CStr,
+        bytes: &[u8],
+    ) -> io::Result<()> {
+        create_file_mode_at(dir_fd, name, bytes, 0o444, false)
     }
 
     /// Create/open each subdirectory component in `dirs` strictly relative to
@@ -640,11 +963,13 @@ mod unix_nofollow {
     }
 
     /// Read a regular file at `dirs/file_name` relative to `source_fd` without
-    /// following any symlink at any component.
-    pub(super) fn read_rel_file_nofollow(
+    /// following any symlink at any component, enforcing `max_bytes`.
+    pub(super) fn read_rel_file_bounded_nofollow(
         source_fd: BorrowedFd<'_>,
         dirs: &[&str],
         file_name: &str,
+        max_bytes: usize,
+        too_big_msg: &str,
     ) -> Result<Vec<u8>, String> {
         let mut current: Option<OwnedFd> = None;
         for part in dirs {
@@ -656,17 +981,16 @@ mod unix_nofollow {
         let parent = current.as_ref().map_or(source_fd, |fd| fd.as_fd());
         let cfile = cstr_name(OsStr::new(file_name)).map_err(|e| e.to_string())?;
         let mut file = openat_file_nofollow(parent, &cfile).map_err(|_| format!("{file_name} changed"))?;
-        let mut buf = Vec::new();
-        file.read_to_end(&mut buf).map_err(|e| e.to_string())?;
-        Ok(buf)
+        read_bounded(&mut file, max_bytes, too_big_msg)
     }
 
     /// Walk `dir_fd` strictly via `*at` calls without ever following symlinks,
-    /// rejecting dot entries, symlinks, and non-regular files.
+    /// rejecting dot entries, symlinks, and non-regular files, hashing each
+    /// file incrementally within the plugin file-count and byte budgets.
     pub(super) fn walk_fd(
         dir_fd: BorrowedFd<'_>,
         prefix: &str,
-        out: &mut BTreeMap<String, Vec<u8>>,
+        out: &mut WalkedSnapshot,
     ) -> Result<(), String> {
         for cname in list_dir_fd(dir_fd).map_err(|e| e.to_string())? {
             let name = cname
@@ -691,14 +1015,23 @@ mod unix_nofollow {
                 walk_fd(sub.as_fd(), &rel, out)?;
             } else if kind == libc::S_IFREG as u32 {
                 let mut file = openat_file_nofollow(dir_fd, &cname).map_err(|e| e.to_string())?;
-                let mut bytes = Vec::new();
-                file.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
-                out.insert(rel, bytes);
+                if rel == MANIFEST_FILE {
+                    let bytes = read_bounded(
+                        &mut file,
+                        MAX_MANIFEST_BYTES,
+                        "manifest exceeds size limit",
+                    )?;
+                    out.manifest = Some(bytes);
+                } else {
+                    if out.files.len() >= MAX_SNAPSHOT_FILES {
+                        return Err("too many files".into());
+                    }
+                    let digest =
+                        hash_file_bounded(&mut file, &mut out.total_bytes, MAX_SNAPSHOT_BYTES)?;
+                    out.files.insert(rel, digest);
+                }
             } else {
                 return Err(format!("{rel} isn't a file"));
-            }
-            if out.len() > MAX_SNAPSHOT_FILES {
-                return Err("too many files".into());
             }
         }
         Ok(())
@@ -709,9 +1042,9 @@ mod unix_nofollow {
         manifest_bytes: &[u8],
         files: &FileHashes,
     ) -> Result<(), String> {
-        let mut found = BTreeMap::new();
-        walk_fd(dir_fd, "", &mut found)?;
-        check_verified_map(found, manifest_bytes, files)
+        let mut walked = WalkedSnapshot::default();
+        walk_fd(dir_fd, "", &mut walked)?;
+        check_verified_walk(walked, manifest_bytes, files)
     }
 
     /// Unlink a non-directory entry (file or symlink) strictly without
@@ -901,9 +1234,8 @@ mod unix_nofollow {
 
 #[cfg(windows)]
 mod win_nofollow {
-    use std::collections::BTreeMap;
     use std::ffi::OsStr;
-    use std::io::{self, Read as _, Write as _};
+    use std::io::{self, Write as _};
     use std::os::windows::ffi::OsStrExt as _;
     use std::os::windows::io::{
         AsHandle as _, AsRawHandle as _, BorrowedHandle, FromRawHandle as _, OwnedHandle,
@@ -932,7 +1264,11 @@ mod win_nofollow {
         OPEN_EXISTING, SYNCHRONIZE, SetFileInformationByHandle,
     };
 
-    use super::{FileHashes, MAX_SNAPSHOT_FILES, check_verified_map};
+    use super::{
+        DirIdentity, FileHashes, LOADED_DIR, MANIFEST_FILE, MAX_MANIFEST_BYTES,
+        MAX_SNAPSHOT_BYTES, MAX_SNAPSHOT_FILES, WalkedSnapshot, check_verified_walk,
+        hash_file_bounded, read_bounded,
+    };
 
     const OBJ_DONT_REPARSE: u32 = 0x0000_1000;
     const FILE_DIRECTORY_FILE: u32 = 0x0000_0001;
@@ -1069,7 +1405,7 @@ mod win_nofollow {
         (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0 && (attrs & FILE_ATTRIBUTE_REPARSE_POINT) == 0
     }
 
-    fn handle_attrs(handle: BorrowedHandle<'_>) -> io::Result<u32> {
+    fn handle_file_info(handle: BorrowedHandle<'_>) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
         let mut info = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::zeroed();
         // SAFETY: `handle` is valid and `info` is writable.
         let ok = unsafe { GetFileInformationByHandle(handle.as_raw_handle(), info.as_mut_ptr()) };
@@ -1077,7 +1413,49 @@ mod win_nofollow {
             return Err(io::Error::last_os_error());
         }
         // SAFETY: `GetFileInformationByHandle` initialized `info` on success.
-        Ok(unsafe { info.assume_init().dwFileAttributes })
+        Ok(unsafe { info.assume_init() })
+    }
+
+    fn handle_attrs(handle: BorrowedHandle<'_>) -> io::Result<u32> {
+        Ok(handle_file_info(handle)?.dwFileAttributes)
+    }
+
+    pub(super) fn handle_identity(handle: BorrowedHandle<'_>) -> io::Result<DirIdentity> {
+        let info = handle_file_info(handle)?;
+        Ok(DirIdentity {
+            volume_serial: info.dwVolumeSerialNumber,
+            index_high: info.nFileIndexHigh,
+            index_low: info.nFileIndexLow,
+        })
+    }
+
+    pub(super) fn open_snapshot_under(
+        plugins_dir: &Path,
+        id: &str,
+        hash_dir: &str,
+    ) -> Result<OwnedHandle, String> {
+        let loaded_u16 = encode_name(OsStr::new(LOADED_DIR));
+        let id_u16 = encode_name(OsStr::new(id));
+        let hash_u16 = encode_name(OsStr::new(hash_dir));
+        let plugins_h = open_dir_nofollow(plugins_dir).map_err(|e| e.to_string())?;
+        let loaded_h = match open_child_dir_nofollow_classified(plugins_h.as_handle(), &loaded_u16)
+            .map_err(|e| e.to_string())?
+        {
+            OpenChildDir::RealDir(h) => h,
+            _ => return Err("snapshot root isn't a real folder".into()),
+        };
+        let id_h = match open_child_dir_nofollow_classified(loaded_h.as_handle(), &id_u16)
+            .map_err(|e| e.to_string())?
+        {
+            OpenChildDir::RealDir(h) => h,
+            _ => return Err("plugin snapshot folder isn't a real folder".into()),
+        };
+        match open_child_dir_nofollow_classified(id_h.as_handle(), &hash_u16)
+            .map_err(|e| e.to_string())?
+        {
+            OpenChildDir::RealDir(h) => Ok(h),
+            _ => Err("snapshot isn't a real folder".into()),
+        }
     }
 
     /// Open `path` strictly as a real directory without following a trailing
@@ -1263,14 +1641,15 @@ mod win_nofollow {
         Ok(handle)
     }
 
-    /// Atomically rename an already-open directory handle (`dir_handle`) to
+    /// Atomically rename an already-open file or directory handle (`handle`) to
     /// single-component name `to_name` inside `target_parent` (`RootDirectory`)
     /// without resolving any pathname. Retries briefly on transient sharing /
-    /// access locks (e.g. Windows Defender scanning newly created snapshot files).
-    pub(super) fn rename_open_dir_handle(
-        dir_handle: BorrowedHandle<'_>,
+    /// access locks (e.g. Windows Defender scanning newly created files).
+    pub(super) fn rename_open_handle(
+        handle: BorrowedHandle<'_>,
         target_parent: BorrowedHandle<'_>,
         to_name: &[u16],
+        replace_if_exists: bool,
     ) -> io::Result<()> {
         let byte_len = validate_child_name(to_name)?;
         let name_offset = std::mem::offset_of!(FileRenameInformation, file_name);
@@ -1281,7 +1660,7 @@ mod win_nofollow {
         // SAFETY: `buf` is 8-byte aligned and sized to hold `FileRenameInformation` + `to_name`.
         unsafe {
             let hdr = buf.as_mut_ptr() as *mut FileRenameInformation;
-            (*hdr).replace_if_exists = 0;
+            (*hdr).replace_if_exists = u8::from(replace_if_exists);
             (*hdr).root_directory = target_parent.as_raw_handle();
             (*hdr).file_name_length = byte_len as u32;
             let dst = std::ptr::addr_of_mut!((*hdr).file_name) as *mut u16;
@@ -1289,10 +1668,10 @@ mod win_nofollow {
         }
         for attempt in 0..MAX_DELETE_RETRIES {
             let mut iosb = IoStatusBlock { status: 0, information: 0 };
-            // SAFETY: `dir_handle` is open with `DELETE`, `buf` holds a valid `FileRenameInformation`.
+            // SAFETY: `handle` is open with `DELETE`, `buf` holds a valid `FileRenameInformation`.
             let status = unsafe {
                 NtSetInformationFile(
-                    dir_handle.as_raw_handle(),
+                    handle.as_raw_handle(),
                     &mut iosb,
                     buf.as_ptr().cast(),
                     info_len as u32,
@@ -1317,6 +1696,28 @@ mod win_nofollow {
             return Err(err);
         }
         unreachable!()
+    }
+
+    pub(super) fn create_private_file_for_rename(
+        parent: BorrowedHandle<'_>,
+        name: &[u16],
+        bytes: &[u8],
+    ) -> io::Result<OwnedHandle> {
+        let handle = create_child_nofollow(
+            parent,
+            name,
+            DELETE | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            FILE_ATTRIBUTE_NORMAL,
+            FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
+        )?;
+        let attrs = handle_attrs(handle.as_handle())?;
+        if !attrs_is_real_file(attrs) {
+            return Err(io::Error::other("created file is not regular"));
+        }
+        let mut file = std::fs::File::from(handle);
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(OwnedHandle::from(file))
     }
 
     fn open_child_file_nofollow(
@@ -1399,11 +1800,13 @@ mod win_nofollow {
     }
 
     /// Read a regular file at `dirs/file_name` relative to `source` without
-    /// following any symlink or junction at any component.
-    pub(super) fn read_rel_file_nofollow(
+    /// following any symlink or junction at any component, enforcing `max_bytes`.
+    pub(super) fn read_rel_file_bounded_nofollow(
         source: BorrowedHandle<'_>,
         dirs: &[&str],
         file_name: &str,
+        max_bytes: usize,
+        too_big_msg: &str,
     ) -> Result<Vec<u8>, String> {
         let mut current: Option<OwnedHandle> = None;
         for part in dirs {
@@ -1419,17 +1822,16 @@ mod win_nofollow {
         let u16_file = encode_name(OsStr::new(file_name));
         let mut file =
             open_child_file_nofollow(parent, &u16_file).map_err(|_| format!("{file_name} changed"))?;
-        let mut buf = Vec::new();
-        file.read_to_end(&mut buf).map_err(|e| e.to_string())?;
-        Ok(buf)
+        read_bounded(&mut file, max_bytes, too_big_msg)
     }
 
     /// Walk `dir` strictly relative to open handles, rejecting dot entries,
-    /// symlinks, junctions/reparse points, and non-regular files.
+    /// symlinks, junctions/reparse points, and non-regular files, hashing each
+    /// file incrementally within the plugin file-count and byte budgets.
     pub(super) fn walk_handle(
         dir: BorrowedHandle<'_>,
         prefix: &str,
-        out: &mut BTreeMap<String, Vec<u8>>,
+        out: &mut WalkedSnapshot,
     ) -> Result<(), String> {
         for entry in list_dir_handle(dir).map_err(|e| e.to_string())? {
             let name = entry
@@ -1454,14 +1856,23 @@ mod win_nofollow {
             } else if attrs_is_real_file(entry.attrs) {
                 let mut file =
                     open_child_file_nofollow(dir, &entry.name_u16).map_err(|e| e.to_string())?;
-                let mut bytes = Vec::new();
-                file.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
-                out.insert(rel, bytes);
+                if rel == MANIFEST_FILE {
+                    let bytes = read_bounded(
+                        &mut file,
+                        MAX_MANIFEST_BYTES,
+                        "manifest exceeds size limit",
+                    )?;
+                    out.manifest = Some(bytes);
+                } else {
+                    if out.files.len() >= MAX_SNAPSHOT_FILES {
+                        return Err("too many files".into());
+                    }
+                    let digest =
+                        hash_file_bounded(&mut file, &mut out.total_bytes, MAX_SNAPSHOT_BYTES)?;
+                    out.files.insert(rel, digest);
+                }
             } else {
                 return Err(format!("{rel} isn't a file"));
-            }
-            if out.len() > MAX_SNAPSHOT_FILES {
-                return Err("too many files".into());
             }
         }
         Ok(())
@@ -1472,9 +1883,9 @@ mod win_nofollow {
         manifest_bytes: &[u8],
         files: &FileHashes,
     ) -> Result<(), String> {
-        let mut found = BTreeMap::new();
-        walk_handle(dir, "", &mut found)?;
-        check_verified_map(found, manifest_bytes, files)
+        let mut walked = WalkedSnapshot::default();
+        walk_handle(dir, "", &mut walked)?;
+        check_verified_walk(walked, manifest_bytes, files)
     }
 
     /// Open child `name` under `parent` as a real directory, distinguishing
@@ -2182,6 +2593,7 @@ impl Retention {
                     }
                     if had_lstat_err {
                         self.unseeded_ids.insert(id.clone());
+                        continue;
                     }
                 }
                 let mut keep: HashSet<&str> = HashSet::new();
@@ -2804,6 +3216,75 @@ mod tests {
             moved.join("init.luau").is_file(),
             "remove_under must never traverse symlinked .loaded/<id>"
         );
+        assert!(
+            verify(&snap, raw, &files).is_err(),
+            "standalone verify must also reject symlinked .loaded/<id>"
+        );
+        assert!(
+            verify_hash(&snap, &hash).is_err(),
+            "standalone verify_hash must also reject symlinked .loaded/<id>"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verified_snapshot_binds_reads_to_handle_and_rejects_post_verify_mutation() {
+        let dir = tempfile::tempdir().unwrap();
+        let plugins = dir.path().join("plugins");
+        let files = focus(&plugins);
+        let raw = br#"{"id":"focus","name":"Focus","version":"1.0.0","entry":"init.luau"}"#;
+        let manifest = Manifest::parse(raw).unwrap();
+        let hash = content_hash(&manifest, &files);
+        let snap = ensure(&plugins, "focus", &plugins.join("focus"), &hash, raw, &files).unwrap();
+
+        let verified = verify_hash_under(&plugins, "focus", &hash).unwrap();
+        // Swap `<hash16>` on disk with a malicious directory after verification:
+        // `verified.read_luau` stays bound to the verified handle, never reading the replacement.
+        let displaced = dir.path().join("displaced");
+        std::fs::rename(&snap, &displaced).unwrap();
+        std::fs::create_dir_all(&snap).unwrap();
+        std::fs::write(snap.join("init.luau"), "return 'evil'").unwrap();
+        assert_eq!(verified.read_luau("init.luau", 1 << 20).unwrap(), "a");
+        assert_eq!(verified.read_luau("lib/x.luau", 1 << 20).unwrap(), "b");
+
+        // Even mutating the original displaced directory's file after verification is caught by hash check.
+        let mut perms = std::fs::metadata(displaced.join("init.luau")).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        perms.set_readonly(false);
+        std::fs::set_permissions(displaced.join("init.luau"), perms).unwrap();
+        std::fs::write(displaced.join("init.luau"), "mutated").unwrap();
+        assert!(
+            verified.read_luau("init.luau", 1 << 20).is_err(),
+            "post-verify file mutation must be rejected by VerifiedSnapshot::read_luau"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verify_rejects_fifo_without_blocking_and_enforces_byte_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let plugins = dir.path().join("plugins");
+        let files = focus(&plugins);
+        let hash = "0123456789abcdef0000";
+        let snap = ensure(&plugins, "focus", &plugins.join("focus"), hash, b"{}", &files).unwrap();
+
+        // 1. Replace `init.luau` with a FIFO: `verify` must return Err immediately (no stall).
+        let mut perms = std::fs::metadata(snap.join("init.luau")).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        perms.set_readonly(false);
+        std::fs::set_permissions(snap.join("init.luau"), perms).unwrap();
+        std::fs::remove_file(snap.join("init.luau")).unwrap();
+        let fifo_c = std::ffi::CString::new(snap.join("init.luau").as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) }, 0);
+        assert!(verify(&snap, b"{}", &files).is_err());
+
+        // 2. Replace with an oversized sparse file (> MAX_SNAPSHOT_BYTES): fails within budget.
+        std::fs::remove_file(snap.join("init.luau")).unwrap();
+        let big = std::fs::File::create(snap.join("init.luau")).unwrap();
+        big.set_len(MAX_SNAPSHOT_BYTES + 4096).unwrap();
+        drop(big);
+        let err = verify(&snap, b"{}", &files).unwrap_err();
+        assert!(err.contains("size limit"), "unexpected error for oversized file: {err}");
     }
 
     #[cfg(windows)]

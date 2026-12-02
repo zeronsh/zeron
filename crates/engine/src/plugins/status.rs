@@ -81,6 +81,15 @@ impl State {
             .map_err(|_| "Couldn't save your plugin choices".to_string())
     }
 
+    /// Persist state strictly inside an ALREADY-EXISTING real `plugins_dir`
+    /// without ever calling `create_dir_all` (used by `prune_state_with` so
+    /// pruning can never recreate a temporarily missing user root empty).
+    pub fn save_in_existing_dir(&self, plugins_dir: &Path) -> Result<(), String> {
+        let bytes = serde_json::to_vec_pretty(self).unwrap_or_default();
+        super::snapshot::write_private_in_existing_dir(plugins_dir, STATE_FILE, &bytes)
+            .map_err(|_| "Couldn't save your plugin choices".to_string())
+    }
+
     /// Forget own ids and decisions whose plugin is gone (`present`: the
     /// ids with a folder, yours and Zeron's). A stale own id would make a
     /// stranger's package of that name yours. Whether anything went.

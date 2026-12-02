@@ -192,6 +192,10 @@ pub struct RescanPromotion {
 #[derive(Default)]
 pub struct MissingSnapshots {
     pending: HashMap<String, PathBuf>,
+    /// Pairs whose in-flight `ListPlugins` rescan was superseded by an engine
+    /// reconnect (`connect()`), waiting for the new connection's first list to
+    /// either confirm the file is back on disk or reissue a fresh rescan.
+    reconnect_reissue: HashMap<String, PathBuf>,
     verified_reload: HashMap<String, PathBuf>,
     exhausted: HashSet<(String, PathBuf)>,
 }
@@ -205,9 +209,48 @@ impl MissingSnapshots {
         if self.exhausted.contains(&(id.to_owned(), entry.clone())) {
             return MissingDisposition::Exhausted;
         }
+        self.reconnect_reissue.remove(id);
         self.verified_reload.remove(id);
         self.pending.insert(id.to_owned(), entry);
         MissingDisposition::RequestRescan
+    }
+
+    /// Called when the desktop bridge opens a new engine connection: any
+    /// in-flight `pending` rescans from the previous connection are moved into
+    /// `reconnect_reissue` so their abandoned tasks cannot strand the plugin in
+    /// `PendingRescan`, and the new connection reissues unresolved pairs once
+    /// its first plugin list arrives.
+    pub fn on_reconnect(&mut self) {
+        for (id, entry) in self.pending.drain() {
+            self.reconnect_reissue.insert(id, entry);
+        }
+    }
+
+    /// Drain any `reconnect_reissue` pairs whose plugin is in `ready_want`
+    /// (i.e. its root has reported ready on the new connection, and it was not
+    /// already restored on disk by `take_verified_reload`) and re-register them
+    /// as `pending` for a fresh rescan on the active connection. Pairs whose
+    /// root is still unready stay queued in `reconnect_reissue` until that root
+    /// becomes ready.
+    pub fn take_reconnect_reissues(&mut self, ready_want: &[Plugin]) -> Vec<(String, PathBuf)> {
+        let mut reissue = Vec::new();
+        let ready_ids: Vec<(String, PathBuf)> = self
+            .reconnect_reissue
+            .iter()
+            .filter(|(id, entry)| ready_want.iter().any(|p| p.name == **id && p.entry == **entry))
+            .map(|(id, entry)| (id.clone(), entry.clone()))
+            .collect();
+        for (id, entry) in ready_ids {
+            self.reconnect_reissue.remove(&id);
+            if !self.pending.contains_key(&id)
+                && !self.verified_reload.contains_key(&id)
+                && !self.exhausted.contains(&(id.clone(), entry.clone()))
+            {
+                self.pending.insert(id.clone(), entry.clone());
+                reissue.push((id, entry));
+            }
+        }
+        reissue
     }
 
     /// Promote exact `(id, entry)` pairs in `requested` that are still the
@@ -250,12 +293,22 @@ impl MissingSnapshots {
             {
                 self.verified_reload.remove(&plugin.name);
                 restored = true;
+            } else if let Some(missing_entry) = self.reconnect_reissue.get(&plugin.name)
+                && missing_entry == &plugin.entry
+                && exists(&plugin.entry)
+            {
+                self.reconnect_reissue.remove(&plugin.name);
+                self.exhausted
+                    .insert((plugin.name.clone(), plugin.entry.clone()));
+                restored = true;
             }
         }
         let matches_want = |id: &String, entry: &PathBuf| {
             want.iter().any(|p| p.name == *id && &p.entry == entry)
         };
         self.pending.retain(|id, entry| matches_want(id, entry));
+        self.reconnect_reissue
+            .retain(|id, entry| matches_want(id, entry));
         self.verified_reload.retain(|id, entry| matches_want(id, entry));
         self.exhausted.retain(|(id, entry)| matches_want(id, entry));
         restored
@@ -577,5 +630,38 @@ mod tests {
         );
         assert!(two.take_verified_reload_with(&want_b2, |p| p == a_v1));
         assert!(two.drain_unresolved_for(&req_ab).is_empty());
+
+        // Reconnect while rescan is in flight must NEVER strand the plugin in PendingRescan.
+        let mut recon = MissingSnapshots::default();
+        assert_eq!(recon.note_missing("alpha", a_v1.clone()), MissingDisposition::RequestRescan);
+        recon.on_reconnect();
+        // Old gen-1 completion is ignored (conn_gen mismatch); on gen-2 list:
+        // Case A: while the plugin's root is still unready (`ready_want` empty), it stays
+        // queued; once its root reports ready and the file is still missing -> reissued on gen 2!
+        let want_a1 = vec![Plugin { name: "alpha".into(), entry: a_v1.clone(), grants: vec![] }];
+        assert!(!recon.take_verified_reload_with(&want_a1, |_| false));
+        assert!(recon.take_reconnect_reissues(&[]).is_empty());
+        let reissued = recon.take_reconnect_reissues(&want_a1);
+        assert_eq!(reissued, vec![("alpha".to_string(), a_v1.clone())]);
+        // Now gen-2 rescan succeeds and restores alpha.
+        assert_eq!(
+            recon.rescan_succeeded(&reissued),
+            RescanPromotion { promoted_any: true, all_current: true }
+        );
+        assert!(recon.take_verified_reload_with(&want_a1, |p| p == a_v1));
+
+        // Case B: file is already restored on disk when gen-2 list arrives -> reloads directly!
+        let mut recon2 = MissingSnapshots::default();
+        assert_eq!(recon2.note_missing("alpha", a_v1.clone()), MissingDisposition::RequestRescan);
+        recon2.on_reconnect();
+        assert!(recon2.take_verified_reload_with(&want_a1, |p| p == a_v1));
+        assert!(recon2.take_reconnect_reissues(&want_a1).is_empty());
+
+        // Case C: another error fires before gen-2 list arrives -> requests fresh rescan (never PendingRescan).
+        let mut recon3 = MissingSnapshots::default();
+        assert_eq!(recon3.note_missing("alpha", a_v1.clone()), MissingDisposition::RequestRescan);
+        recon3.on_reconnect();
+        assert_eq!(recon3.note_missing("alpha", a_v1.clone()), MissingDisposition::RequestRescan);
+        assert!(recon3.take_reconnect_reissues(&want_a1).is_empty());
     }
 }

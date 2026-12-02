@@ -127,9 +127,20 @@ pub trait Hooks: Send + Sync + 'static {
         Vec::new()
     }
     /// Whether `plan`'s snapshot is still what was allowed, checked before
-    /// each load (a changed one is never run).
-    fn verify(&self, _plan: &Plan) -> Result<(), String> {
-        Ok(())
+    /// each load (a changed one is never run). Returns a handle-anchored
+    /// verified snapshot whose bytes bind entry loading and `require()`.
+    fn verify(
+        &self,
+        _plan: &Plan,
+    ) -> Result<Option<Arc<crate::plugins::snapshot::VerifiedSnapshot>>, String> {
+        #[cfg(test)]
+        {
+            Ok(None)
+        }
+        #[cfg(not(test))]
+        {
+            Err("snapshot verification not configured".into())
+        }
     }
     /// `zeron.usage`, `zeron.switch_account`, `zeron.set_model`, …: asked
     /// of the engine for `plugin`, which checks what this device allowed it
@@ -413,10 +424,13 @@ impl Services {
         let Some(hooks) = self.hooks() else {
             return Err(Refusal::new(reason::NOT_LOADED, "Plugin services aren't ready yet"));
         };
-        if let Err(why) = hooks.verify(plan) {
-            slot.note(format!("not loaded: {why}"));
-            return Err(not_loaded(&why));
-        }
+        let verified = match hooks.verify(plan) {
+            Ok(verified) => verified,
+            Err(why) => {
+                slot.note(format!("not loaded: {why}"));
+                return Err(not_loaded(&why));
+            }
+        };
         let ops = Arc::new(PluginOps {
             plan: plan.clone(),
             hooks: hooks.clone(),
@@ -430,6 +444,7 @@ impl Services {
         let spec = Spec {
             plugin: plan.plugin.clone(),
             dir: plan.dir.clone(),
+            verified,
             entry: plan.entry.clone(),
             device: hooks.device(),
             store: Some(Self::store_path(&self.inner.store_dir, &plan.plugin)),

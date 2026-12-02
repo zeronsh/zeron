@@ -61,8 +61,16 @@ if [[ -n "$ZGX_VERSION" ]]; then
     { echo "the engine predates the shared command line" >&2; exit 1; }
   if command -v timeout >/dev/null 2>&1; then
     ENGINE_VERSION="$(timeout 10 "$ENGINE_BIN" --version | sed -n 's/^zeron-engine //p')"
+  elif command -v gtimeout >/dev/null 2>&1; then
+    ENGINE_VERSION="$(gtimeout 10 "$ENGINE_BIN" --version | sed -n 's/^zeron-engine //p')"
+  elif command -v python3 >/dev/null 2>&1; then
+    ENGINE_VERSION="$(python3 -c 'import subprocess, sys
+r = subprocess.run(sys.argv[1:], capture_output=True, text=True, timeout=10)
+sys.stdout.write(r.stdout)
+sys.exit(r.returncode)' "$ENGINE_BIN" --version | sed -n 's/^zeron-engine //p')"
   else
-    ENGINE_VERSION="$("$ENGINE_BIN" --version | sed -n 's/^zeron-engine //p')"
+    echo "timeout, gtimeout, or python3 is required to probe $ENGINE_BIN --version safely" >&2
+    exit 1
   fi
   [[ "$ENGINE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-(beta|dev)\.[0-9]+)?$ ]] ||
     { echo "$ENGINE_BIN didn't say its version" >&2; exit 1; }

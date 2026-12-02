@@ -2339,7 +2339,7 @@ async fn plugins_set_builtin_enforces_packaged_verification_and_gates_dev_roots(
     )
     .unwrap();
     assert_eq!(
-        legacy_res.allowlist.as_ref().map(|s| s.len()),
+        legacy_res.packaged.as_ref().map(|p| p.allowlist.len()),
         Some(zeron_update::REQUIRED_BUILTIN_PLUGINS.len()),
         "pre-manifest packaged registration must enforce legacy built-in allowlist"
     );
@@ -2372,7 +2372,7 @@ async fn plugins_switching_builtin_root_does_not_preserve_removed_builtins_on_en
     std::fs::create_dir_all(&root_c).unwrap();
     *lock(&f.plugins.inner.builtin_root) = Some(super::BuiltinRoot {
         dir: root_c.clone(),
-        allowlist: Some(["git".to_string()].into_iter().collect()),
+        packaged: None,
     });
     std::fs::remove_dir_all(&root_c).unwrap();
     f.plugins.rescan().await;
@@ -2443,4 +2443,161 @@ async fn plugins_temporarily_missing_user_root_marks_unready_and_preserves_grant
     assert_eq!(back["roots"]["user"], true);
     assert_eq!(item(&f.plugins, "focus").await["status"], "on");
     assert!(item(&f.plugins, "focus").await["snapshot"].as_str().is_some());
+}
+
+#[tokio::test]
+async fn plugins_packaged_builtin_integrity_is_rechecked_on_every_rescan() {
+    let f = fixture();
+    let cur = zeron_update::current_version();
+
+    let pkg = match std::env::consts::OS {
+        "macos" => {
+            let app = f.data.join("Recheck.app");
+            std::fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
+            std::fs::write(app.join("Contents/MacOS/zeron"), "").unwrap();
+            std::fs::write(
+                app.join("Contents/Info.plist"),
+                format!(
+                    "<plist><dict><key>ZeronEngineVersion</key><string>{cur}</string></dict></plist>"
+                ),
+            )
+            .unwrap();
+            let res = app.join("Contents/Resources");
+            write_packaged_desktop_resources(&res, Some(cur));
+            res
+        }
+        "windows" => {
+            let install = f.data.join("RecheckWin");
+            let res = install.join("beta").join(cur);
+            std::fs::create_dir_all(res.join("engine")).unwrap();
+            std::fs::write(install.join("zeron.exe"), "").unwrap();
+            std::fs::write(install.join("zeron-update.json"), "{}").unwrap();
+            std::fs::write(res.join("engine/zeron.exe"), "").unwrap();
+            write_packaged_desktop_resources(&res, Some(cur));
+            res
+        }
+        _ => {
+            let res = f.data.join("recheck-linux");
+            std::fs::create_dir_all(&res).unwrap();
+            std::fs::write(res.join("zeron"), "").unwrap();
+            std::fs::write(res.join("zeron.desktop"), "").unwrap();
+            std::fs::write(res.join("zeron-engine"), "").unwrap();
+            write_packaged_desktop_resources(&res, Some(cur));
+            res
+        }
+    };
+    let builtins = pkg.join("plugins-builtin");
+    for id in zeron_update::REQUIRED_BUILTIN_PLUGINS {
+        write_plugin(&builtins, id, serde_json::json!({ "name": id, "permissions": ["ui.add"] }), None);
+    }
+
+    let ok_list = call(&f.plugins, methods::SET_BUILTIN_PLUGINS, serde_json::json!({ "dir": builtins }))
+        .await
+        .unwrap();
+    assert_eq!(ok_list["roots"]["builtin"], true);
+    assert_eq!(ok_list["plugins"].as_array().unwrap().len(), 3);
+
+    // 1. Adding an unlisted file inside an existing built-in invalidates the packaged root on rescan.
+    std::fs::write(builtins.join("git/unlisted.luau"), "return 'evil'").unwrap();
+    f.plugins.rescan().await;
+    let tampered = call(&f.plugins, methods::LIST_PLUGINS, serde_json::json!({})).await.unwrap();
+    assert_eq!(tampered["roots"]["builtin"], false, "unlisted file must invalidate packaged root: {tampered}");
+    assert!(
+        tampered["plugins"].as_array().unwrap().is_empty(),
+        "tampered packaged built-ins must NOT be trusted as Author::Zeron: {tampered}"
+    );
+
+    // Removing the unlisted file lets the original verified root recover cleanly.
+    std::fs::remove_file(builtins.join("git/unlisted.luau")).unwrap();
+    f.plugins.rescan().await;
+    let recovered = call(&f.plugins, methods::LIST_PLUGINS, serde_json::json!({})).await.unwrap();
+    assert_eq!(recovered["roots"]["builtin"], true);
+    assert_eq!(recovered["plugins"].as_array().unwrap().len(), 3);
+
+    // 2. Replacing `plugins-builtin` with a symlink to a moved copy invalidates it on rescan.
+    #[cfg(unix)]
+    {
+        let elsewhere = f.data.join("elsewhere-builtins");
+        std::fs::rename(&builtins, &elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &builtins).unwrap();
+        f.plugins.rescan().await;
+        let linked = call(&f.plugins, methods::LIST_PLUGINS, serde_json::json!({})).await.unwrap();
+        assert_eq!(linked["roots"]["builtin"], false, "symlinked plugins-builtin must fail integrity check: {linked}");
+        assert!(
+            linked["plugins"].as_array().unwrap().is_empty(),
+            "symlinked plugins-builtin must NOT emit Author::Zeron entries: {linked}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn plugins_builtin_prune_while_user_root_missing_does_not_recreate_user_root() {
+    let f = fixture();
+    let shipped = f.data.join("shipped-prune");
+    std::fs::create_dir_all(&shipped).unwrap();
+    write_plugin(&shipped, "git", serde_json::json!({ "name": "Git", "permissions": ["ui.add"] }), None);
+    write_plugin(&shipped, "github", serde_json::json!({ "name": "GitHub", "permissions": ["ui.add"] }), None);
+    write_plugin(
+        f.plugins.plugins_dir(),
+        "focus",
+        serde_json::json!({ "name": "Focus", "permissions": ["ui.add"] }),
+        None,
+    );
+    call(&f.plugins, methods::SET_BUILTIN_PLUGINS, serde_json::json!({ "dir": shipped, "dev": true }))
+        .await
+        .unwrap();
+    // Approve user plugin `focus` and turn built-in `github` off.
+    let hash = item(&f.plugins, "focus").await["hash"].as_str().unwrap().to_string();
+    let review = call(
+        &f.plugins,
+        methods::REVIEW_PLUGIN,
+        serde_json::json!({ "id": "focus", "hash": hash }),
+    )
+    .await
+    .unwrap()["review"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    call(
+        &f.plugins,
+        methods::DECIDE_PLUGIN,
+        serde_json::json!({ "id": "focus", "allow": true, "hash": hash, "review": review }),
+    )
+    .await
+    .unwrap();
+    call(&f.plugins, methods::SET_PLUGIN_OFF, serde_json::json!({ "id": "github", "off": true }))
+        .await
+        .unwrap();
+    assert!(lock(&f.plugins.inner.state).builtin_off.contains("github"));
+
+    // Move `<data>/plugins` away AND remove `github` from the built-in root so
+    // `prune_state_with` mutates `state.builtin_off` while `user_present` is None.
+    let away = f.data.join("plugins-away-prune");
+    std::fs::rename(f.plugins.plugins_dir(), &away).unwrap();
+    std::fs::remove_dir_all(shipped.join("github")).unwrap();
+
+    // Two consecutive rescans must NOT recreate `<data>/plugins` or prune `focus`'s grant!
+    f.plugins.rescan().await;
+    f.plugins.rescan().await;
+    assert!(
+        !f.plugins.plugins_dir().exists(),
+        "pruning builtin_off while user root is missing must NOT recreate <data>/plugins"
+    );
+    let during = call(&f.plugins, methods::LIST_PLUGINS, serde_json::json!({})).await.unwrap();
+    assert_eq!(during["roots"]["user"], false);
+    assert!(
+        lock(&f.plugins.inner.state).decisions.contains_key("focus"),
+        "user grants must survive built-in pruning while user root is missing"
+    );
+
+    // Move `<data>/plugins` back: deferred state flushes to disk and `focus` remains on.
+    std::fs::rename(&away, f.plugins.plugins_dir()).unwrap();
+    f.plugins.rescan().await;
+    assert_eq!(item(&f.plugins, "focus").await["status"], "on");
+    let on_disk = super::status::State::load(f.plugins.plugins_dir());
+    assert!(on_disk.decisions.contains_key("focus"));
+    assert!(
+        !on_disk.builtin_off.contains("github"),
+        "deferred builtin_off prune must flush to disk once user root returns"
+    );
 }

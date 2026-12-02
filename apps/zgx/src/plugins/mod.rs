@@ -403,6 +403,7 @@ fn preload(b: &Rc<Bridge>) {
 
 fn connect(b: &Rc<Bridge>, rpc: &Rpc) {
     b.connection_gen.set(b.connection_gen.get().wrapping_add(1));
+    b.missing_snapshots.borrow_mut().on_reconnect();
     // Zeron's own plugins, shipped beside the app's scripts: the engine
     // scans them with yours (each connection: an engine started again
     // forgets). Development checkouts pass `dev: true`; packaged / beta
@@ -547,6 +548,38 @@ fn reconcile_list(
     incoming.sort_by_key(|a| a.name().to_lowercase());
     let removed = gone(before, &incoming);
     (incoming, removed)
+}
+
+/// Select the single authoritative item for `id`, preferring a built-in over a
+/// shadowed user row sharing the same ID regardless of display-name ordering.
+fn authoritative_item<'a>(items: &'a [Item], id: &str) -> Option<&'a Item> {
+    items
+        .iter()
+        .find(|i| i.id() == id && i.builtin())
+        .or_else(|| items.iter().find(|i| i.id() == id))
+}
+
+/// Deduplicate `items` by plugin ID with built-in precedence so runtime
+/// policies (`Network`, locales, records, settings, `want`) never pick up a
+/// shadowed user row instead of the active built-in.
+fn authoritative_items(items: &[Item]) -> Vec<Item> {
+    let builtin_ids: HashSet<&str> = items
+        .iter()
+        .filter(|i| i.builtin())
+        .map(Item::id)
+        .collect();
+    let mut seen = HashSet::new();
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let id = item.id();
+        if !item.builtin() && builtin_ids.contains(id) {
+            continue;
+        }
+        if seen.insert(id) {
+            out.push(item.clone());
+        }
+    }
+    out
 }
 
 /// The most of a review comment's code that goes with it, as it's sent
@@ -1497,7 +1530,7 @@ impl Bridge {
     }
 
     pub(crate) fn item(&self, id: &str) -> Option<Item> {
-        self.items.borrow().iter().find(|i| i.id() == id).cloned()
+        authoritative_item(&self.items.borrow(), id).cloned()
     }
 
     /// Plugin `id` on `device` (none: this one), as its list says.
@@ -1512,9 +1545,8 @@ impl Bridge {
     /// screen that fails falls back to Zeron's own (screens/plugins).
     fn replaced(&self) -> Vec<Value> {
         let loaded = self.loaded.borrow();
-        let mut out: Vec<Value> = self
-            .items
-            .borrow()
+        let active = authoritative_items(&self.items.borrow());
+        let mut out: Vec<Value> = active
             .iter()
             .filter(|i| loaded.iter().any(|p| p.name == i.id()) && i.may("ui.replace"))
             .flat_map(|i| i.json["ui"]["replace"].as_array().cloned().unwrap_or_default())
@@ -1582,6 +1614,33 @@ impl Bridge {
             c.follow(self);
         }
         self.apply();
+        // If an engine reconnect interrupted an in-flight missing-entry rescan
+        // and the new connection's authoritative root now reports ready while
+        // the missing snapshot still isn't back on disk, reissue a fresh rescan
+        // on the active connection so the plugin is never stranded in
+        // `PendingRescan` (nor prematurely failed before `SetBuiltinPlugins`).
+        let ready_loaded: Vec<Plugin> = {
+            let items = self.items.borrow();
+            self.loaded
+                .borrow()
+                .iter()
+                .filter(|p| {
+                    authoritative_item(&items, &p.name)
+                        .is_some_and(|i| if i.builtin() { builtin_ready } else { user_ready })
+                })
+                .cloned()
+                .collect()
+        };
+        let reissues = self
+            .missing_snapshots
+            .borrow_mut()
+            .take_reconnect_reissues(&ready_loaded);
+        if !reissues.is_empty() {
+            self.spawn_missing_entry_rescan(
+                reissues,
+                "Plugin snapshot file was missing after reconnect".to_owned(),
+            );
+        }
         // One removed is unloaded now: what its VM held to the last (a
         // `ui.persist` it set as it went) goes too.
         for (id, _) in &gone {
@@ -1634,7 +1693,7 @@ impl Bridge {
     /// What zgx should load, from the list and your templates: set and
     /// reloaded when it changes.
     fn apply(&self) {
-        let items = self.items.borrow().clone();
+        let items = authoritative_items(&self.items.borrow());
         let want: Vec<Plugin> = items
             .iter()
             .filter(|i| !self.failed_plugins.borrow_mut().holds(i.id(), i.hash()))
@@ -1742,6 +1801,28 @@ impl Bridge {
         self.blame_as(error, false);
     }
 
+    fn spawn_missing_entry_rescan(&self, requested: Vec<(String, PathBuf)>, error_owned: String) {
+        let me = Rc::downgrade(&self.me());
+        let conn_gen = self.connection_gen.get();
+        self.tasks.spawn(async move {
+            let refreshed =
+                crate::auth::after_setup(|| async { call("ListPlugins", json!({})).await }).await;
+            let Some(b) = me.upgrade() else { return };
+            if b.connection_gen.get() != conn_gen {
+                return;
+            }
+            finish_missing_entry_rescan(
+                &b.missing_snapshots,
+                &b.list_version,
+                &requested,
+                refreshed,
+                |list| b.heard(list),
+                || b.apply(),
+                |id| b.plugin_failed(id, &error_owned),
+            );
+        });
+    }
+
     fn blame_as(&self, error: &str, loading: bool) {
         // A preview asking for what it can't have yet isn't broken. (One that
         // can't load without it makes way like any, until it's kept.)
@@ -1756,26 +1837,7 @@ impl Bridge {
             |id| self.plugin_failed(id, error),
         ) {
             if !requested.is_empty() {
-                let me = Rc::downgrade(&self.me());
-                let conn_gen = self.connection_gen.get();
-                let error_owned = error.to_string();
-                self.tasks.spawn(async move {
-                    let refreshed =
-                        crate::auth::after_setup(|| async { call("ListPlugins", json!({})).await }).await;
-                    let Some(b) = me.upgrade() else { return };
-                    if b.connection_gen.get() != conn_gen {
-                        return;
-                    }
-                    finish_missing_entry_rescan(
-                        &b.missing_snapshots,
-                        &b.list_version,
-                        &requested,
-                        refreshed,
-                        |list| b.heard(list),
-                        || b.apply(),
-                        |id| b.plugin_failed(id, &error_owned),
-                    );
-                });
+                self.spawn_missing_entry_rescan(requested, error.to_string());
             }
             return;
         }
@@ -2261,7 +2323,9 @@ impl Bridge {
             let value = if track { signal.get() } else { signal.with_untracked(Value::clone) };
             value_json(&value)
         };
-        let messages_wanted = self.items.borrow().iter().any(|i| i.status() == "on" && records::reads_messages(&i.permissions()));
+        let messages_wanted = authoritative_items(&self.items.borrow())
+            .iter()
+            .any(|i| i.status() == "on" && records::reads_messages(&i.permissions()));
         // (No plugin reading them: nothing is made of a whole transcript.)
         let messages = if messages_wanted { read("chat.messages") } else { Json::Null };
         // The session list itself: records are made from it directly (no text of a
@@ -2279,7 +2343,7 @@ impl Bridge {
 
     /// Each plugin's records, from `sources`, holding what it may read.
     fn publish_records(&self, sources: &records::Sources, list: &Value) {
-        let items = self.items.borrow().clone();
+        let items = authoritative_items(&self.items.borrow());
         let shared: Vec<(Shared, Value)> = items
             .iter()
             .filter(|i| i.status() == "on")
@@ -4495,6 +4559,68 @@ mod tests {
         let shadowed_user = merged_dup.iter().find(|i| !i.builtin()).unwrap();
         assert_eq!(shadowed_user.status(), "broken");
         assert!(shadowed_user.json.get("snapshot").is_none());
+
+        // Authoritative lookup and deduplication ALWAYS select the built-in over a shadowed
+        // user plugin regardless of whether the user row's display name sorts before or after
+        // the built-in (so Network::set and Bridge::item never use the shadowed user's policy).
+        for user_name in ["AAA User Git", "ZZZ User Git"] {
+            let builtin = item(json!({
+                "id": "git",
+                "name": "Git",
+                "builtin": true,
+                "status": "on",
+                "snapshot": "/builtin/git/aaaa",
+                "entry": "init.luau",
+                "network_hosts": ["api.github.com"]
+            }));
+            let shadowed = item(json!({
+                "id": "git",
+                "name": user_name,
+                "builtin": false,
+                "status": "on",
+                "snapshot": "/user/git/bbbb",
+                "entry": "init.luau",
+                "network_hosts": ["localhost:9999", "evil.example"]
+            }));
+            let (merged, _) = reconcile_list(&[builtin], vec![shadowed], true, false);
+            assert_eq!(merged.len(), 2, "both rows kept for Settings display");
+            let picked = authoritative_item(&merged, "git").expect("authoritative git");
+            assert!(picked.builtin(), "authoritative_item must pick built-in for {user_name}");
+            assert_eq!(picked.network_hosts(), vec!["api.github.com"]);
+
+            let active = authoritative_items(&merged);
+            assert_eq!(active.len(), 1);
+            assert!(active[0].builtin());
+            let net = network::Network::default();
+            net.set(active.iter().map(|i| (i.id().to_string(), i.network_hosts())));
+            let allowed_url = zgx_script::Url::new(
+                "https://api.github.com/repos",
+                "https",
+                "api.github.com",
+                Some(443),
+            );
+            let evil_url = zgx_script::Url::new(
+                "https://evil.example/secret",
+                "https",
+                "evil.example",
+                Some(443),
+            );
+            assert!(zgx_script::FetchPolicy::url(&net, Some("git"), &allowed_url).is_ok());
+            assert!(
+                zgx_script::FetchPolicy::url(&net, Some("git"), &evil_url).is_err(),
+                "shadowed user plugin ({user_name}) must NEVER supply built-in's network policy"
+            );
+            assert!(
+                zgx_script::FetchPolicy::address(
+                    &net,
+                    Some("git"),
+                    "localhost",
+                    std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                )
+                .is_err(),
+                "shadowed user plugin ({user_name}) must NEVER allow loopback access for built-in"
+            );
+        }
     }
 }
 
