@@ -107,6 +107,8 @@ import { handleOnboardingRoute } from "./onboarding-routes";
 import { handlePluginKeyRoute } from "./plugin-keys";
 import { handleVaultRoute } from "./vault-routes";
 import { handleUserDirectoryRoute, UserDirectory } from "./user-directory";
+import { handleAdminDashboard, isAdminHost } from "./admin-ui";
+import { captureWorkerError, handleErrorIngest, runErrorRetentionCron } from "./errors";
 import installSh from "./install.sh";
 
 export { SessionRoom, DeviceRoom, RegistryRoom, ChatRoom, PreviewRoom, CloudAccount, CloudIndex, UserDirectory };
@@ -133,9 +135,14 @@ const json = (value: unknown, status = 200): Response =>
     headers: { "content-type": "application/json" }
   });
 
-export default {
-  async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
-    const url = new URL(request.url);
+const routeFetch = async (request: Request, env: Env, ctx: ExecutionContext, url: URL): Promise<Response> => {
+    // Dedicated admin dashboard origin (`admin.zeron.sh`, `admin-staging.zeron.sh`,
+    // `admin.localhost`): host-isolated so admin session cookies never share an
+    // origin with user sync/relay routes.
+    if (isAdminHost(url)) {
+      return handleAdminDashboard(request, env, url);
+    }
+
     const parts = url.pathname.split("/").filter(Boolean);
 
     if (url.pathname === "/health") {
@@ -156,6 +163,10 @@ export default {
     if (release) return release;
     const modelList = await modelListRoute(request, env, url);
     if (modelList) return modelList;
+
+    // ── error & crash telemetry ingest (optional WorkOS bearer, IP rate-limited)
+    const errorIngest = await handleErrorIngest(request, env, url);
+    if (errorIngest) return errorIngest;
 
     // ── WorkOS auth routes (pre-bearer: exchange/refresh/callback have no
     //    access token yet; the org routes verify the bearer themselves) ─────
@@ -465,11 +476,42 @@ export default {
     }
 
     return json({ error: "not_found" }, 404);
+};
+
+export default {
+  async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+    const url = new URL(request.url);
+    try {
+      return await routeFetch(request, env, ctx, url);
+    } catch (err) {
+      console.error("edge: unhandled fetch exception", request.method, url.pathname, String(err));
+      ctx.waitUntil(
+        captureWorkerError(env, err, {
+          handler: "fetch",
+          method: request.method,
+          path: url.pathname,
+          host: url.hostname
+        })
+      );
+      return json({ error: "internal_error" }, 500);
+    }
   },
 
   /** Hourly (`17 * * * *`): Cloud usage reconcile backstop, daily orphan
-   * scan, closed-month exports (cloud/billing.ts). */
+   * scan, closed-month exports (cloud/billing.ts), and daily D1 error event
+   * retention pruning (errors.ts). */
   scheduled(controller: ScheduledController, env: Env, ctx: ExecutionContext): void {
-    ctx.waitUntil(runCloudCron(env, controller.scheduledTime));
+    ctx.waitUntil(
+      Promise.all([
+        runCloudCron(env, controller.scheduledTime).catch((err) => {
+          console.error("edge: cloud cron failed", String(err));
+          return captureWorkerError(env, err, { handler: "scheduled", path: "cron:cloud" });
+        }),
+        runErrorRetentionCron(env, controller.scheduledTime).catch((err) => {
+          console.error("edge: error retention cron failed", String(err));
+          return captureWorkerError(env, err, { handler: "scheduled", path: "cron:error-retention" });
+        })
+      ])
+    );
   }
 } satisfies ExportedHandler<Env>;

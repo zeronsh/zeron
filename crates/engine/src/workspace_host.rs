@@ -842,6 +842,18 @@ impl WorkspaceHost {
         Ok(self.read(|doc| doc.read_sessions())?)
     }
 
+    /// How the person runs `harness` on Cloud (Settings → Providers, Cloud):
+    /// the account's choices, which every Cloud machine follows.
+    pub fn cloud_agent_choices(&self, harness: HarnessId) -> zeron_doc::CloudAgentChoices {
+        self.read(|doc| doc.cloud_agent_choices(harness.as_str()))
+    }
+
+    /// Make one of `harness`'s choices on Cloud, for every Cloud machine (a
+    /// person's device's to make: the room refuses a Cloud runner's).
+    pub fn set_cloud_agent_choice(&self, harness: HarnessId, choice: zeron_doc::CloudAgentChoice, on: bool) {
+        self.mutate(|doc| doc.set_cloud_agent_choice(harness.as_str(), choice, on));
+    }
+
     pub fn change_sidebar_pin(
         &self,
         change: &zeron_proto::SidebarPinChange,
@@ -895,6 +907,15 @@ impl WorkspaceHost {
         let doc = lock(&self.inner.reg);
         self.inner.publish_sidebar_preferences(&doc, synced);
         self.inner.sidebar_preferences_tx.borrow().clone()
+    }
+
+    /// [`Self::merged_sessions_watch`], as it stands.
+    pub fn merged_sessions(&self, local: &watch::Receiver<Vec<Session>>) -> Vec<Session> {
+        merge_sessions(
+            &self.inner.config.device_id,
+            &self.inner.sessions_tx.borrow(),
+            &local.borrow(),
+        )
     }
 
     /// WatchSessions source: remote devices' rows from the registry merged with
@@ -2537,6 +2558,7 @@ mod tests {
             started_at: None,
             updated_at: Utc::now(),
             waiting: None,
+            blocked_on_wait: false,
         };
         for i in 0..300 {
             let id = format!("chat-{i:03}");
@@ -2870,6 +2892,7 @@ mod tests {
             running_subagents: 0,
             background_tasks: Vec::new(),
             waiting: None,
+            blocked_on_wait: false,
         }
     }
 

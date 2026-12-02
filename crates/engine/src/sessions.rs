@@ -216,6 +216,14 @@ struct RunHandle {
     /// session whose setting has since flipped is replaced before its next
     /// turn.
     code_mode: bool,
+    /// Launched with only Zeron's MCP servers (Settings → Providers): its
+    /// MCP servers are fixed at launch, so a parked session whose setting
+    /// has since flipped is replaced before its next turn.
+    zeron_mcp_only: bool,
+    /// How it was told to delegate (Settings → General): its tools and what
+    /// they say are fixed at launch, so a parked session whose setting has
+    /// since flipped is replaced before its next turn.
+    delegation: zeron_mcp::Delegation,
 }
 
 /// Which CLI binary a run of `harness` launches now: its real path, size and
@@ -292,6 +300,9 @@ struct Inner {
     /// Rung as the port is recorded: what a run revived on boot, while the
     /// engine is still being assembled, waits on ([`SessionsEngine::ipc_port_ready`]).
     ipc_ready: tokio::sync::Notify,
+    /// This engine will serve one ([`expect_ipc_port`]): every run started
+    /// before it does waits for it, not only one revived on boot.
+    ipc_expected: std::sync::atomic::AtomicBool,
     /// Set when this engine will serve no port at all
     /// ([`SessionsEngine::set_no_ipc_port`]): that wait ends at once.
     ipc_none: std::sync::atomic::AtomicBool,
@@ -347,11 +358,36 @@ struct Inner {
     turn_listener: OnceLock<TurnListener>,
     /// Plugins whose native MCP servers local runs get (absent in bare tests).
     plugins: OnceLock<crate::plugins::Plugins>,
+    /// Managed external MCP servers (Vault + local) stamped into runs and served
+    /// through the loopback MCP Gateway (absent in bare tests).
+    mcp_servers: OnceLock<Arc<crate::mcp_servers::McpServers>>,
     /// New chats' warm starts, by the id the chat will be created with
     /// ([`warm_start`]).
     warm: Mutex<HashMap<String, warm_start::WarmStart>>,
     /// Their leases (open, typed) when a test sets them.
     warm_leases: Mutex<Option<(std::time::Duration, std::time::Duration)>>,
+    /// What its chats delegated to their children ([`crate::delegation`];
+    /// absent in bare tests), and whether they do so in the background.
+    delegations: OnceLock<crate::delegation::Delegations>,
+    async_delegation: OnceLock<Arc<crate::orchestration::AsyncDelegation>>,
+    /// Ends held back while a chat waits on what it delegated: the marker and
+    /// outcome its turn would have marked, and when it ended. A turn starting
+    /// supersedes one; the last result reaching nobody releases it.
+    held_ends: Mutex<HashMap<String, HeldEnd>>,
+    /// Chats whose turn this engine's stop cut off (or the last one's did)
+    /// and a start picks back up: their rows' outcome says so
+    /// ([`zeron_proto::NativeTurnOutcome::resumes`]).
+    resuming: Mutex<std::collections::HashSet<String>>,
+    /// What each chat's own runtime waits on ([`ParkedWait`]), which its row
+    /// shows together with what it delegated.
+    runtime_waits: Mutex<HashMap<String, zeron_proto::SessionWaiting>>,
+}
+
+/// See [`Inner::held_ends`].
+struct HeldEnd {
+    since: chrono::DateTime<Utc>,
+    completed_turn: Option<String>,
+    outcome: Option<DoneStatus>,
 }
 
 /// How long a runtime parked between turns with nothing pending keeps its
@@ -471,6 +507,18 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Whether engines made from here on serve an IPC port ([`expect_ipc_port`]).
+static IPC_EXPECTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// This process's engine serves an IPC port, once it's assembled
+/// ([`SessionsEngine::set_ipc_port`]): runs started before then wait for it.
+/// Said before assembly, which may start one. Never by an embedder that
+/// serves none (an in-process engine), whose runs go on without.
+#[doc(hidden)]
+pub fn expect_ipc_port(expected: bool) {
+    IPC_EXPECTED.store(expected, std::sync::atomic::Ordering::Release);
+}
+
 #[derive(Clone)]
 pub struct SessionsEngine {
     inner: Arc<Inner>,
@@ -496,6 +544,9 @@ impl SessionsEngine {
                 cancelled_sends: Mutex::new(HashMap::new()),
                 user_stops: Mutex::new(HashMap::new()),
                 ipc_port: std::sync::atomic::AtomicU16::new(0),
+                ipc_expected: std::sync::atomic::AtomicBool::new(
+                    IPC_EXPECTED.load(std::sync::atomic::Ordering::Acquire),
+                ),
                 ipc_ready: tokio::sync::Notify::new(),
                 ipc_none: std::sync::atomic::AtomicBool::new(false),
                 ipc_token_file: Mutex::new(None),
@@ -519,10 +570,83 @@ impl SessionsEngine {
                 scratch_root: OnceLock::new(),
                 turn_listener: OnceLock::new(),
                 plugins: OnceLock::new(),
+                mcp_servers: OnceLock::new(),
                 warm: Mutex::new(HashMap::new()),
                 warm_leases: Mutex::new(None),
+                delegations: OnceLock::new(),
+                async_delegation: OnceLock::new(),
+                held_ends: Mutex::new(HashMap::new()),
+                resuming: Mutex::default(),
+                runtime_waits: Mutex::new(HashMap::new()),
             }),
         }
+    }
+
+    pub(crate) fn set_delegations(&self, delegations: crate::delegation::Delegations) {
+        let _ = self.inner.delegations.set(delegations);
+    }
+
+    pub fn delegations(&self) -> crate::delegation::Delegations {
+        self.inner
+            .delegations
+            .get()
+            .expect("delegations are set as the engine is assembled")
+            .clone()
+    }
+
+    pub(crate) fn set_async_delegation(&self, setting: Arc<crate::orchestration::AsyncDelegation>) {
+        let _ = self.inner.async_delegation.set(setting);
+    }
+
+    pub fn async_delegation(&self) -> Arc<crate::orchestration::AsyncDelegation> {
+        self.inner
+            .async_delegation
+            .get()
+            .expect("the setting is set as the engine is assembled")
+            .clone()
+    }
+
+    /// Which chat a request of the Zeron call its agent makes became
+    /// ([`AgentEvent::Handed`]), for the call's row to open. False with no
+    /// turn to show it in.
+    pub(crate) fn note_handed(&self, chat_id: &str, handed: AgentEvent) -> bool {
+        self.turn_in_flight(chat_id) && self.inject_event(chat_id, handed)
+    }
+
+    /// What `chat_id` delegated changed: its row shows what it waits on, and
+    /// an end held back is marked once nothing is.
+    pub(crate) fn refresh_delegated(&self, chat_id: &str) {
+        self.inner.refresh_delegated(chat_id);
+    }
+
+    /// The person's Stop: nothing `chat_id` delegated wakes it again, and an
+    /// end held back for it is dropped. The children that still ran, for the
+    /// caller to stop.
+    pub(crate) fn stop_delegated(&self, chat_id: &str) -> Vec<String> {
+        let Some(delegations) = self.inner.delegations.get() else {
+            return Vec::new();
+        };
+        let turn = self
+            .turn_in_flight(chat_id)
+            .then(|| self.inner.doc_host())
+            .flatten()
+            .map(|host| crate::delegation::current_turn(&host, chat_id));
+        let held = delegations.waiting_on(chat_id).is_some();
+        let stopped = delegations.stop_parent(chat_id, turn.as_deref());
+        if held {
+            lock(&self.inner.held_ends).remove(chat_id);
+            if turn.is_none() && !self.turn_in_flight(chat_id) {
+                // Stopped, not finished.
+                self.inner.set_status_with_completion(
+                    chat_id,
+                    SessionStatus::Idle,
+                    false,
+                    None,
+                    Some(DoneStatus::Interrupted),
+                );
+            }
+        }
+        stopped.into_iter().map(|task| task.child_chat_id).collect()
     }
 
     pub(crate) fn voice_manager(&self) -> crate::voice::VoiceManager {
@@ -555,28 +679,7 @@ impl SessionsEngine {
     /// revived run went out with no Zeron tools (its agent read them as gone,
     /// and a parent woken by its children's reports couldn't answer them).
     async fn ipc_port_ready(&self, limit: std::time::Duration) {
-        let deadline = tokio::time::Instant::now() + limit;
-        loop {
-            // (Made before the check: `notify_waiters` reaches a `Notified`
-            // from its making, polled or not.)
-            let rung = self.inner.ipc_ready.notified();
-            // (Acquire: the bearer, recorded before the port, is seen too.)
-            let port = self
-                .inner
-                .ipc_port
-                .load(std::sync::atomic::Ordering::Acquire);
-            if port != 0
-                || self
-                    .inner
-                    .ipc_none
-                    .load(std::sync::atomic::Ordering::Acquire)
-            {
-                return;
-            }
-            if tokio::time::timeout_at(deadline, rung).await.is_err() {
-                return;
-            }
-        }
+        self.inner.ipc_port_ready(limit).await;
     }
 
     /// Record where the served port's bearer lives (`{data_dir}/ipc-token`).
@@ -596,6 +699,22 @@ impl SessionsEngine {
         &self,
         service: Arc<dyn zeron_rpc::RpcService>,
     ) -> std::io::Result<()> {
+        let external = self
+            .inner
+            .mcp_servers
+            .get()
+            .map(crate::mcp_servers::McpServers::gateway);
+        self.serve_mcp_endpoint_with_external(service, external)
+            .await
+    }
+
+    /// Like [`Self::serve_mcp_endpoint`], with an explicit external MCP proxy
+    /// override.
+    pub async fn serve_mcp_endpoint_with_external(
+        &self,
+        service: Arc<dyn zeron_rpc::RpcService>,
+        external: Option<Arc<dyn zeron_mcp::http::ExternalMcpProxy>>,
+    ) -> std::io::Result<()> {
         let factory: zeron_mcp::http::ToolsFactory = Arc::new(move |origin: &zeron_mcp::Origin| {
             let chat = origin.chat_id.clone().unwrap_or_default();
             Arc::new(zeron_mcp::Tools::new(Arc::new(zeron_mcp::Zeron::with_client(
@@ -603,7 +722,7 @@ impl SessionsEngine {
                 origin.clone(),
             ))))
         });
-        let endpoint = zeron_mcp::http::McpHttpServer::bind(factory).await?;
+        let endpoint = zeron_mcp::http::McpHttpServer::bind_with_external(factory, external).await?;
         *lock(&self.inner.mcp_endpoint) = Some(Arc::new(endpoint));
         Ok(())
     }
@@ -626,6 +745,12 @@ impl SessionsEngine {
     /// Wire the plugins service: local runs get its native MCP servers.
     pub fn set_plugins(&self, plugins: crate::plugins::Plugins) {
         let _ = self.inner.plugins.set(plugins);
+    }
+
+    /// Wire the managed external MCP servers service: runs get enabled remote
+    /// (gateway) and stdio servers stamped into `extra_mcp`.
+    pub fn set_mcp_servers(&self, mcp_servers: Arc<crate::mcp_servers::McpServers>) {
+        let _ = self.inner.mcp_servers.set(mcp_servers);
     }
 
     /// Wire the doc host (called once at engine assembly; the two services are mutually
@@ -940,7 +1065,12 @@ impl SessionsEngine {
         crate::runner::RunCounts {
             active,
             waiting,
-            background: self.background_count(),
+            background: self.background_count()
+                + self
+                    .inner
+                    .delegations
+                    .get()
+                    .map_or(0, |d| d.parents_expecting(Utc::now())),
         }
     }
 
@@ -1266,6 +1396,7 @@ impl SessionsEngine {
         // `drive_run`; normalize here so parked-session routing and mid-turn
         // guards go through `code_mode_changed`.
         request.code_mode = false;
+        request.zeron_mcp_only = false;
         let routed = lock(&self.inner.runs).get(chat_id).map(|h| {
             (
                 h.run_id.clone(),
@@ -1280,6 +1411,8 @@ impl SessionsEngine {
                 h.runtime_config.harness.clone(),
                 h.side_chats_only,
                 h.code_mode,
+                h.zeron_mcp_only,
+                h.delegation,
             )
         });
         if let Some((
@@ -1295,6 +1428,8 @@ impl SessionsEngine {
             live_harness,
             side_chats_only,
             code_mode,
+            zeron_mcp_only,
+            delegation,
         )) = routed
         {
             if idle {
@@ -1317,6 +1452,8 @@ impl SessionsEngine {
                     .await
                 || self.native_subagents_changed(chat_id, harness_id, side_chats_only)
                 || self.code_mode_changed(chat_id, harness_id, code_mode)
+                || self.zeron_mcp_only_changed(chat_id, harness_id, zeron_mcp_only)
+                || self.delegation_changed(chat_id, delegation)
             {
                 None
             } else {
@@ -1475,6 +1612,8 @@ impl SessionsEngine {
         };
         let side_chats_only = self.inner.side_chats_only(chat_id, harness_id);
         let code_mode = self.inner.registry.code_mode(harness_id);
+        let zeron_mcp_only = self.inner.zeron_mcp_only(harness_id);
+        let delegation = self.inner.delegation(chat_id);
 
         // Engine-owned resume (zeron sessions.ts:736 — every dispatch read the
         // chat's stored harness session): callers always send `resume: None`;
@@ -1638,6 +1777,8 @@ impl SessionsEngine {
                 binary,
                 side_chats_only,
                 code_mode,
+                zeron_mcp_only,
+                delegation,
             },
         );
         drop(runs);
@@ -1700,6 +1841,7 @@ impl SessionsEngine {
             turn,
             side_chats_only,
             code_mode,
+            zeron_mcp_only,
             title,
         ));
         Ok(run_id)
@@ -1784,6 +1926,20 @@ impl SessionsEngine {
         true
     }
 
+    /// Whether a session parked between turns was told to delegate otherwise
+    /// than a run would be now (Settings → General). Same guards as
+    /// [`Self::credential_changed`].
+    fn delegation_changed(&self, chat_id: &str, started: zeron_mcp::Delegation) -> bool {
+        if started == self.inner.delegation(chat_id)
+            || self.turn_in_flight(chat_id)
+            || self.holds_background_work(chat_id)
+        {
+            return false;
+        }
+        tracing::info!(chat = %chat_id, "background delegation switched; replacing the parked session");
+        true
+    }
+
     /// Whether a session parked between turns launched with Code Mode
     /// otherwise than a run would launch now (Settings → Providers). Same
     /// guards as [`Self::credential_changed`].
@@ -1802,6 +1958,26 @@ impl SessionsEngine {
         }
         tracing::info!(chat = %chat_id, harness = ?harness_id,
             "code mode switched; replacing the parked session");
+        true
+    }
+
+    /// Whether a session parked between turns launched with "Only Zeron's
+    /// MCP servers" otherwise than a run would launch now (Settings →
+    /// Providers). Same guards as [`Self::code_mode_changed`].
+    fn zeron_mcp_only_changed(
+        &self,
+        chat_id: &str,
+        harness_id: HarnessId,
+        started: bool,
+    ) -> bool {
+        if started == self.inner.zeron_mcp_only(harness_id)
+            || self.turn_in_flight(chat_id)
+            || self.holds_background_work(chat_id)
+        {
+            return false;
+        }
+        tracing::info!(chat = %chat_id, harness = ?harness_id,
+            "MCP servers switched; replacing the parked session");
         true
     }
 
@@ -2436,6 +2612,9 @@ impl SessionsEngine {
                     handle.note_turn_failure(&last.id, &note)?;
                 }
             }
+            if pickup == Pickup::Resume {
+                lock(&self.inner.resuming).insert(chat_id.clone());
+            }
             self.inner.set_status_with_completion(
                 &chat_id,
                 SessionStatus::Idle,
@@ -2527,6 +2706,16 @@ impl SessionsEngine {
                         if let Err(err) = handle.note_turn_failure(&user_id, &note) {
                             tracing::warn!(chat = %chat_id, error = %err, "noting a failed resume failed");
                         }
+                        // It's over after all.
+                        if lock(&sessions.inner.resuming).remove(&chat_id) {
+                            sessions.inner.set_status_with_completion(
+                                &chat_id,
+                                SessionStatus::Idle,
+                                false,
+                                None,
+                                Some(DoneStatus::Interrupted),
+                            );
+                        }
                     }
                 }
                 // Whatever waited behind this revival: a turn it started holds it
@@ -2561,6 +2750,7 @@ impl SessionsEngine {
                     access: Default::default(),
                     plan: false,
                     code_mode: false,
+                    zeron_mcp_only: false,
                     attachments: Vec::new(),
                     resume: None,
                     worktree: None,
@@ -3050,6 +3240,39 @@ impl Inner {
         outcome: Option<DoneStatus>,
     ) {
         let now = Utc::now();
+        // While it waits on what it delegated, its turn's end isn't its own
+        // (whatever harness ran it): the mark it would leave is held back.
+        // (Looked up first: what changes meanwhile refreshes the row.)
+        let delegated = self.delegated_waits(chat_id);
+        let resumes = {
+            let mut resuming = lock(&self.resuming);
+            if status == SessionStatus::Working {
+                resuming.remove(chat_id);
+            }
+            resuming.contains(chat_id)
+        };
+        let (mut completed_turn, mut outcome) = (completed_turn, outcome);
+        if status == SessionStatus::Idle && delegated.is_some() {
+            let mut held = lock(&self.held_ends);
+            let end = held.entry(chat_id.to_owned()).or_insert_with(|| HeldEnd {
+                since: now,
+                completed_turn: None,
+                outcome: None,
+            });
+            end.completed_turn = completed_turn.take().or(end.completed_turn.take());
+            end.outcome = outcome.take().or(end.outcome.take());
+        } else if let Some(end) = lock(&self.held_ends).remove(chat_id)
+            && status == SessionStatus::Idle
+        {
+            completed_turn = completed_turn.or(end.completed_turn);
+            outcome = outcome.or(end.outcome);
+        }
+        if status != SessionStatus::Idle {
+            lock(&self.runtime_waits).remove(chat_id);
+        }
+        let waiting = (status == SessionStatus::Idle)
+            .then(|| self.compose_waiting(chat_id, delegated))
+            .flatten();
         let session = {
             let mut statuses = lock(&self.statuses);
             let entry = statuses
@@ -3066,6 +3289,7 @@ impl Inner {
                     running_subagents: 0,
                     background_tasks: Vec::new(),
                     waiting: None,
+                    blocked_on_wait: false,
                 });
             // `started_at` is the elapsed-timer base and must only ever mean
             // "this turn". Entering Working from a settled state always
@@ -3080,8 +3304,9 @@ impl Inner {
             let was = entry.status;
             // A wait is a parked turn's alone: any turn starting, asking or
             // failing ends it.
-            if status != SessionStatus::Idle {
-                entry.waiting = None;
+            entry.waiting = waiting;
+            if status != SessionStatus::Working || !was_active {
+                entry.blocked_on_wait = false;
             }
             if let Some(turn) = completed_turn {
                 entry.last_completed_turn = Some(turn);
@@ -3091,11 +3316,13 @@ impl Inner {
                 entry.last_turn_outcome = Some(zeron_proto::NativeTurnOutcome {
                     status: outcome,
                     finished_at: now,
+                    resumes: resumes && outcome == DoneStatus::Interrupted,
                 });
             } else if status == SessionStatus::Errored {
                 entry.last_turn_outcome = Some(zeron_proto::NativeTurnOutcome {
                     status: DoneStatus::Errored,
                     finished_at: now,
+                    resumes: false,
                 });
             } else if status == SessionStatus::Working && (fresh_start || !was_active) {
                 entry.last_turn_outcome = None;
@@ -3143,15 +3370,117 @@ impl Inner {
     /// no wait), mirrored like [`Self::set_background_tasks`]; the live
     /// heartbeat keeps the row fresh while the wait holds.
     fn set_waiting(&self, chat_id: &str, waiting: Option<zeron_proto::SessionWaiting>) {
+        {
+            let mut waits = lock(&self.runtime_waits);
+            match waiting {
+                Some(waiting) => waits.insert(chat_id.to_owned(), waiting),
+                None => waits.remove(chat_id),
+            };
+        }
+        self.publish_waiting(chat_id);
+    }
+
+    /// What `chat_id` delegated and hasn't been told of, when that holds it.
+    fn delegated_waits(&self, chat_id: &str) -> Option<Vec<zeron_proto::WaitingOn>> {
+        self.delegations.get()?.waiting_on(chat_id)
+    }
+
+    /// What a settled chat waits on: its runtime's background work, then the
+    /// children it delegated to.
+    fn compose_waiting(
+        &self,
+        chat_id: &str,
+        delegated: Option<Vec<zeron_proto::WaitingOn>>,
+    ) -> Option<zeron_proto::SessionWaiting> {
+        let runtime = lock(&self.runtime_waits).get(chat_id).cloned();
+        let Some(delegated) = delegated else {
+            return runtime;
+        };
+        let mut waiting = runtime.unwrap_or_else(|| zeron_proto::SessionWaiting {
+            since: lock(&self.held_ends).get(chat_id).map_or_else(Utc::now, |end| end.since),
+            on: Vec::new(),
+        });
+        waiting.on.extend(delegated);
+        Some(waiting)
+    }
+
+    /// See [`SessionsEngine::refresh_delegated`].
+    fn refresh_delegated(&self, chat_id: &str) {
+        let delegated = self.delegated_waits(chat_id);
+        let row = lock(&self.statuses).get(chat_id).map(|s| (s.status, s.waiting.is_some()));
+        match (row, delegated) {
+            // This engine started into the wait: the chat's row is its own to
+            // refresh from here on, with the marks its last one left.
+            (None, Some(_)) => {
+                if let Some(old) = self
+                    .workspace()
+                    .and_then(|ws| ws.read_sessions().ok())
+                    .into_iter()
+                    .flatten()
+                    .find(|s| s.chat_id == chat_id && s.device_id == self.device_id)
+                {
+                    lock(&self.statuses).insert(
+                        chat_id.to_owned(),
+                        Session {
+                            status: SessionStatus::Idle,
+                            started_at: None,
+                            running_subagents: 0,
+                            background_tasks: Vec::new(),
+                            terminal_activity: None,
+                            waiting: None,
+                            blocked_on_wait: false,
+                            ..old
+                        },
+                    );
+                }
+                self.set_status(chat_id, SessionStatus::Idle, false);
+            }
+            // Nothing more is coming: the end stands.
+            (Some((SessionStatus::Idle, _)), None) if lock(&self.held_ends).contains_key(chat_id) => {
+                self.set_status(chat_id, SessionStatus::Idle, false);
+            }
+            (Some((SessionStatus::Idle, _)), _) => self.publish_waiting(chat_id),
+            _ => {}
+        }
+    }
+
+    /// The turn in flight does nothing but block on another chat (see
+    /// [`Session::blocked_on_wait`]).
+    fn set_blocked_on_wait(&self, chat_id: &str, blocked: bool) {
+        self.change_row(chat_id, |row| {
+            let changed = row.blocked_on_wait != blocked;
+            row.blocked_on_wait = blocked;
+            changed
+        });
+    }
+
+    fn publish_waiting(&self, chat_id: &str) {
+        let waiting = self.compose_waiting(chat_id, self.delegated_waits(chat_id));
+        self.change_row(chat_id, |row| {
+            let waiting = waiting.filter(|_| row.status == SessionStatus::Idle).map(|mut waiting| {
+                // (A wait that only changed what it's on began when it began.)
+                if let Some(old) = &row.waiting {
+                    waiting.since = waiting.since.min(old.since);
+                }
+                waiting
+            });
+            let changed = row.waiting != waiting;
+            row.waiting = waiting;
+            changed
+        });
+    }
+
+    /// Change a status row in place, publishing and mirroring it when
+    /// `change` says it changed.
+    fn change_row(&self, chat_id: &str, change: impl FnOnce(&mut Session) -> bool) {
         let session = {
             let mut statuses = lock(&self.statuses);
             let Some(entry) = statuses.get_mut(chat_id) else {
                 return;
             };
-            if entry.waiting == waiting {
+            if !change(entry) {
                 return;
             }
-            entry.waiting = waiting;
             entry.updated_at = Utc::now();
             let session = entry.clone();
             let mut list: Vec<Session> = statuses.values().cloned().collect();
@@ -3179,6 +3508,12 @@ impl Inner {
             .is_some_and(|handle| handle.continues_with_sent_message())
     }
 
+    /// Whether a run of `harness_id` gets only Zeron's MCP servers, its own
+    /// hidden: the person's choice in Settings → Providers (off until then).
+    pub(super) fn zeron_mcp_only(&self, harness_id: HarnessId) -> bool {
+        self.registry.zeron_mcp_only(harness_id)
+    }
+
     /// Whether a run of `chat_id` launches without its provider's own
     /// subagents (Settings → Providers), delegating through side chats
     /// instead. Never for a chat that has a parent: delegation is one level
@@ -3194,6 +3529,42 @@ impl Inner {
                         .flatten()
                         .is_some_and(|chat| chat.parent_chat_id.is_some())
             })
+    }
+
+    /// How a run of `chat_id` is told to delegate (Settings → General).
+    pub(super) fn delegation(&self, chat_id: &str) -> zeron_mcp::Delegation {
+        if !self.async_delegation.get().is_some_and(|setting| setting.enabled())
+            || zeron_proto::voice::is_orchestrator_chat(chat_id)
+        {
+            return zeron_mcp::Delegation::Off;
+        }
+        match self.workspace().and_then(|ws| ws.chat(chat_id).ok().flatten()) {
+            Some(chat) if chat.child_kind == Some(zeron_proto::ChildKind::Subagent) => {
+                zeron_mcp::Delegation::Child
+            }
+            // A side chat is the person's conversation, and delegates to no one.
+            Some(chat) if chat.parent_chat_id.is_some() => zeron_mcp::Delegation::Off,
+            _ => zeron_mcp::Delegation::Parent,
+        }
+    }
+
+    /// [`SessionsEngine::ipc_port_ready`].
+    async fn ipc_port_ready(&self, limit: std::time::Duration) {
+        let deadline = tokio::time::Instant::now() + limit;
+        loop {
+            // (Made before the check: `notify_waiters` reaches a `Notified`
+            // from its making, polled or not.)
+            let rung = self.ipc_ready.notified();
+            // (Acquire: the bearer, recorded before the port, is seen too.)
+            if self.ipc_port.load(std::sync::atomic::Ordering::Acquire) != 0
+                || self.ipc_none.load(std::sync::atomic::Ordering::Acquire)
+            {
+                return;
+            }
+            if tokio::time::timeout_at(deadline, rung).await.is_err() {
+                return;
+            }
+        }
     }
 
     /// Zeron's own MCP server for a run of `chat_id`, stamped with the
@@ -3245,6 +3616,13 @@ impl Inner {
                 "1".to_owned(),
             );
         }
+        let delegation = self.delegation(chat_id);
+        if let Some(value) = delegation.env_value() {
+            env.insert(
+                zeron_proto::McpServer::ASYNC_DELEGATION_ENV.to_owned(),
+                value.to_owned(),
+            );
+        }
         let endpoint = lock(&self.mcp_endpoint).clone();
         if let Some(endpoint) = endpoint {
             let origin = zeron_mcp::Origin {
@@ -3252,6 +3630,7 @@ impl Inner {
                 device_id: Some(self.device_id.clone()),
                 side_chats_only,
                 waits_on_background: waits,
+                delegation,
             };
             match endpoint.grant(origin) {
                 Ok(grant) => {
@@ -3309,13 +3688,53 @@ impl Inner {
         ))
     }
 
+    /// Before a run's servers are collected: the vault's MCP connections
+    /// listed again when stale, so one added on another device is there.
+    pub(super) async fn refresh_mcp_servers_for_run(&self) {
+        if let Some(mcp_servers) = self.mcp_servers.get() {
+            mcp_servers.refresh_for_run().await;
+        }
+    }
+
+    /// Collect all extra MCP servers stamped onto an agent run: allowed
+    /// plugins' native MCP servers plus managed external MCP servers (remote
+    /// servers routed via the loopback MCP Gateway + local stdio servers).
+    /// Names are deduplicated and `"zeron"` is always reserved.
+    pub(super) fn extra_mcp_servers(
+        &self,
+        grant: Option<&zeron_mcp::http::Grant>,
+    ) -> Vec<zeron_proto::McpServer> {
+        let mut out = self
+            .plugins
+            .get()
+            .map(crate::plugins::Plugins::native_mcp_servers)
+            .unwrap_or_default();
+        let mut seen: std::collections::HashSet<String> = out
+            .iter()
+            .map(|s| s.name.clone())
+            .collect();
+        seen.insert("zeron".to_owned());
+
+        if let Some(mcp_servers) = self.mcp_servers.get() {
+            let endpoint = lock(&self.mcp_endpoint).clone();
+            let token = grant.map(zeron_mcp::http::Grant::token);
+            for server in mcp_servers.extra_mcp_servers(endpoint.as_deref(), token) {
+                if seen.insert(server.name.clone()) {
+                    out.push(server);
+                }
+            }
+        }
+        out
+    }
+
     fn workspace(&self) -> Option<crate::workspace_host::WorkspaceHost> {
         self.doc_host().and_then(|host| host.workspace().cloned())
     }
 
     /// Sidebar freshness: push a message-persist preview into the chat's workspace row.
     fn note_message(&self, chat_id: &str, text: &str) {
-        if text.is_empty() {
+        // (A wake is Zeron's, not a message anyone reads in a preview.)
+        if text.is_empty() || zeron_proto::delegation::wake_notice(text).is_some() {
             return;
         }
         if let Some(ws) = self.workspace() {
@@ -3575,6 +3994,7 @@ impl Inner {
             });
         if cut {
             self.journal.note_shutdown_interrupt(chat_id, now_ms());
+            lock(&self.resuming).insert(chat_id.to_owned());
         }
         cut
     }
@@ -4456,6 +4876,7 @@ fn render_parts(parts: &[MessagePart]) -> Vec<MessagePart> {
                 output_truncated,
                 output_lines,
                 review,
+                chats,
             } => MessagePart::Tool {
                 id: id.clone(),
                 call: sanitize_tool_call(call),
@@ -4485,6 +4906,7 @@ fn render_parts(parts: &[MessagePart]) -> Vec<MessagePart> {
                     reason: r.reason.as_deref().map(|why| cap_review_text(why, 600)),
                     ..r.clone()
                 }),
+                chats: chats.clone(),
             },
             other => other.clone(),
         })
@@ -4687,6 +5109,7 @@ async fn drive_run(
     turn: TurnControl,
     side_chats_only: bool,
     code_mode: bool,
+    zeron_mcp_only: bool,
     mut title: Option<crate::titles::TitleAfterFirstOutput>,
 ) {
     let device_id = inner.device_id.clone();
@@ -4730,8 +5153,12 @@ async fn drive_run(
     if let Some(reason) = warm.as_ref().and_then(|taken| {
         if taken.parked.side_chats_only != side_chats_only {
             Some("native subagents switched")
+        } else if taken.parked.delegation != inner.delegation(&chat_id) {
+            Some("background delegation switched")
         } else if taken.parked.code_mode != code_mode {
             Some("code mode switched")
+        } else if taken.parked.zeron_mcp_only != zeron_mcp_only {
+            Some("MCP servers switched")
         } else {
             None
         }
@@ -4747,6 +5174,17 @@ async fn drive_run(
         request.mcp = taken.parked.mcp.take();
         _mcp_grant = taken.parked.grant.take();
     }
+    // A message that waited out a restart (an update's, on a Cloud machine it
+    // woke) starts its run while the engine is still being assembled: the run
+    // waits for the tools it's about to serve. Without them it went out with
+    // no Zeron tools and no MCP servers, and its session kept running so.
+    if request.mcp.is_none() && inner.ipc_expected.load(std::sync::atomic::Ordering::Acquire) {
+        tokio::select! {
+            biased;
+            _ = controls.interrupt.cancelled() => {}
+            () = inner.ipc_port_ready(std::time::Duration::from_secs(10)) => {}
+        }
+    }
     if request.mcp.is_none()
         && let Some((server, grant)) =
             inner.zeron_mcp(&chat_id, side_chats_only, harness.wakes_on_background())
@@ -4754,14 +5192,12 @@ async fn drive_run(
         request.mcp = Some(server);
         _mcp_grant = grant;
     }
-    // Plugins' native MCP servers come from this host's own allowed plugins,
-    // run from their verified snapshots — never from what a sender put here.
-    request.extra_mcp = inner
-        .plugins
-        .get()
-        .map(crate::plugins::Plugins::native_mcp_servers)
-        .unwrap_or_default();
+    // Plugins' native MCP servers and managed external MCP servers come from
+    // this host's own configuration — never from what a sender put here.
+    inner.refresh_mcp_servers_for_run().await;
+    request.extra_mcp = inner.extra_mcp_servers(_mcp_grant.as_ref());
     request.code_mode = code_mode;
+    request.zeron_mcp_only = zeron_mcp_only;
     // The MCP servers the agent starts from this run's config: the only
     // children it may hold when stopped idle (see the reaper).
     let mut known_servers: Vec<zeron_harness::process::KnownServer> = request
@@ -4848,6 +5284,10 @@ async fn drive_run(
     let publish_open = |open: &std::collections::HashSet<String>| {
         open_count.store(open.len(), std::sync::atomic::Ordering::Release);
     };
+    // Those of them that only block on another chat (a call's arguments may
+    // come after it opens, so each refresh is read again).
+    let mut open_waits: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut blocked_on_wait = false;
     let mut seen_images = std::collections::HashSet::new();
     for entry in doc_ref.read_entries().unwrap_or_default() {
         for part in entry.parts {
@@ -6183,21 +6623,35 @@ async fn drive_run(
                 if open_tools.insert(id.clone()) {
                     publish_open(&open_tools);
                 }
+                if let AgentEvent::ToolCall { call, .. } = &event {
+                    if zeron_proto::delegation::is_blocking_wait(call) {
+                        open_waits.insert(id.clone());
+                    } else {
+                        open_waits.remove(id);
+                    }
+                }
             }
             AgentEvent::ToolResult { id, .. } => {
                 closed_tools.insert(id.clone());
+                open_waits.remove(id);
                 if open_tools.remove(id) {
                     publish_open(&open_tools);
                 }
             }
             AgentEvent::Done { .. } => {
                 closed_tools.clear();
+                open_waits.clear();
                 if !open_tools.is_empty() {
                     open_tools.clear();
                     publish_open(&open_tools);
                 }
             }
             _ => {}
+        }
+        let blocked = !open_waits.is_empty() && open_waits.len() == open_tools.len();
+        if blocked != blocked_on_wait {
+            blocked_on_wait = blocked;
+            inner.set_blocked_on_wait(&chat_id, blocked);
         }
 
         // Startup-crash retry: a run that dies before ever starting (errored
@@ -6714,6 +7168,7 @@ mod tests {
             last_turn_outcome: None,
             terminal_activity: None,
             waiting: None,
+            blocked_on_wait: false,
         }
     }
 
@@ -7299,6 +7754,7 @@ mod tests {
             access: Default::default(),
             plan: false,
             code_mode: false,
+            zeron_mcp_only: false,
             resume: None,
             attachments: Vec::new(),
             worktree: None,
@@ -8138,11 +8594,7 @@ mod tests {
     }
 
     fn waiting_agent(id: &str) -> zeron_proto::WaitingOn {
-        zeron_proto::WaitingOn {
-            id: id.into(),
-            kind: zeron_proto::WaitingKind::Agent,
-            label: format!("agent {id}"),
-        }
+        zeron_proto::WaitingOn::runtime(id, zeron_proto::WaitingKind::Agent, format!("agent {id}"))
     }
 
     fn bg_process(id: &str) -> zeron_proto::BackgroundTask {
