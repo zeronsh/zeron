@@ -35,6 +35,9 @@ local binding: any = nil
 local bindings: { any } = {}
 local pending: any = nil
 local send_pressed = false
+-- The microphone pressed this tick: the focus it takes from the draft is no
+-- reason to stop (hands free, the press that ends the recording).
+local mic_pressed = false
 
 local function valid(p: any): boolean
 	if binding == nil or p.binding ~= binding or binding.key() ~= p.key or binding.blocked() then return false end
@@ -98,9 +101,15 @@ local chord_key: string? = nil
 local function chord_part(e: any): boolean
 	return chord_key ~= nil and type(e.key) == "string" and string.lower(e.key) == chord_key
 end
+-- Hands free (Settings → Voice): a press starts, the next one stops; letting
+-- go does nothing.
+local function toggling(): boolean
+	return prefs.dictation_mode:peek() == "toggle"
+end
 local function finish()
 	held = false
 	from_shortcut:set(false)
+	if toggling() then return end
 	if starting or M.active:peek() then
 		local tap = ui.now() - since < TAP
 		op(if tap then "cancel" else "stop")
@@ -109,6 +118,17 @@ local function finish()
 end
 local function start(combo: string?, target: string?)
 	if not prefs.dictation:peek() then route.settings("voice") return end
+	-- Hands free, pressed again while recording: the words come.
+	if toggling() and M.active:peek() then
+		if M.state:peek().phase == "starting" or M.state:peek().phase == "listening" then op("stop") end
+		-- (Back to the draft, where the words land.)
+		local p = pending
+		ui.after(0, function()
+			local el = p and p.binding.editor:peek()
+			if el and pending == p then el:focus() end
+		end)
+		return
+	end
 	if starting or M.active:peek() then return end
 	starting, held, since = true, true, ui.now()
 	local chord = combo ~= nil and string.find(combo, "+", 1, true) ~= nil
@@ -118,7 +138,8 @@ local function start(combo: string?, target: string?)
 	ui.call("dictation.call", { op = "start", device = if device == "system" then nil else device, model = prefs.dictation_model:peek(), hold = combo, target = target }):after(function(r: any)
 		starting = false
 		M.begin(r.serial, target)
-		if not held then op(if ui.now() - since < TAP then "cancel" else "stop") end
+		-- (Let go already: held, it ends now; hands free, it records on.)
+		if not held and not toggling() then op(if ui.now() - since < TAP then "cancel" else "stop") end
 	end, function(err: any)
 		starting, held = false, false
 		from_shortcut:set(false)
@@ -150,8 +171,16 @@ ui.command {
 local function Mic(target: string): Node
 	local released = -1000
 	return Button {
-		id = "dictation-microphone", label = ui.t("chat.dictation.hold"), tone = "ghost", shape = "pill", size = "sm", icon = true,
-		on_press = function() start(nil, target) end,
+		id = "dictation-microphone", tone = "ghost", shape = "pill", size = "sm", icon = true,
+		label = function(): string
+			if prefs.dictation_mode:get() ~= "toggle" then return ui.t("chat.dictation.hold"):get() end
+			return ui.t(if M.active:get() then "chat.dictation.toggle_stop" else "chat.dictation.toggle"):get()
+		end,
+		on_press = function()
+			mic_pressed = true
+			ui.after(0, function() mic_pressed = false end)
+			start(nil, target)
+		end,
 		on_release = function() released = ui.now(); finish() end,
 		on_key = function(e)
 			if e.key == "Escape" then M.cancel(); return true end
@@ -164,7 +193,7 @@ local function Mic(target: string): Node
 		end,
 		on_click = function()
 			if ui.now() - released < 100 then return end
-			if M.active:peek() then op("stop") else start(nil, target) end
+			if toggling() or not M.active:peek() then start(nil, target) else op("stop") end
 		end,
 		Icon { name = "microphone", size = 18 },
 	}
@@ -183,7 +212,7 @@ function M.bind(value: any, key: () -> string, blocked: () -> boolean, id: strin
 		cancel = M.cancel,
 		on_change = function() if pending and not valid(pending) then M.cancel() end end,
 		on_caret = function() if pending and not valid(pending) then M.cancel() end end,
-		on_blur = function() if not send_pressed and pending then M.cancel() end end,
+		on_blur = function() if not send_pressed and not mic_pressed and pending then M.cancel() end end,
 		on_send_press = function()
 			send_pressed = true
 			ui.after(0, function() send_pressed = false end)
