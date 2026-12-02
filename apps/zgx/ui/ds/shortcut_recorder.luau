@@ -1,8 +1,8 @@
 --!strict
 -- A key combination's recorder, as a settings row's control: a button
 -- showing the keys ("⌃⌥Space"); pressed, it listens for a new combination
--- (a letter, a digit, Space, Tab, Enter, an arrow, Home/End/Page or F1–F20,
--- with Control, Option or Command held, as the shipping app takes them).
+-- (a letter, a digit, a punctuation key such as ` or /, Space, Tab, Enter,
+-- an arrow, Home/End/Page or F1–F20, with Control, Option or Command held).
 -- Escape, or leaving it, puts it back as it was; Delete takes it off where
 -- the setting may have none (`clearable`). Combinations are written as
 -- Zeron writes them: `ctrl+alt+space`, "" for none.
@@ -42,6 +42,22 @@ local NAMED: { [string]: string } = {
 	PageUp = "pageup",
 	PageDown = "pagedown",
 }
+-- The punctuation keys, by the physical key (`e.code`): the character a US
+-- layout puts there, unshifted, so ⌃⇧` is `ctrl+shift+``, not `~`. (`+`
+-- never: it's the combination's separator; that key is `=`.)
+local PUNCTUATION: { [string]: string } = {
+	Backquote = "`",
+	Minus = "-",
+	Equal = "=",
+	BracketLeft = "[",
+	BracketRight = "]",
+	Backslash = "\\",
+	Semicolon = ";",
+	Quote = "'",
+	Comma = ",",
+	Period = ".",
+	Slash = "/",
+}
 
 local M = {}
 
@@ -58,10 +74,14 @@ function M.combo_of(e: KeyEvent): string?
 	if not key and e.code then
 		-- (The physical key, so ⌥ doesn't turn a letter into a symbol.)
 		local letter = string.match(e.code, "^Key(%a)$") or string.match(e.code, "^Digit(%d)$")
-		key = if letter then string.lower(letter) else nil
+		key = if letter then string.lower(letter) else PUNCTUATION[e.code]
 	end
 	if not key and string.match(e.key, "^%w$") then
 		key = string.lower(e.key)
+	end
+	-- (No physical key given: a punctuation character as typed.)
+	if not key and not e.code and string.match(e.key, "^%p$") and e.key ~= "+" then
+		key = e.key
 	end
 	if not key then
 		return nil

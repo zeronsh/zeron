@@ -762,6 +762,24 @@ fn a_recorder_shows_the_modifiers_held_and_records_control_and_option() {
     w.app.keys(option_k);
     w.app.frames(10);
     assert_eq!(published(&w, "shell.toggle_terminal").as_deref(), Some(option_k));
+
+    // A punctuation key: ⌃` records, and then runs the command.
+    let grave = if mac { "ctrl+`" } else { "meta+`" };
+    w.app.click(recorder);
+    w.app.frames(5);
+    w.app.keys(grave);
+    w.app.frames(10);
+    assert_eq!(published(&w, "shell.toggle_terminal").as_deref(), Some(grave), "a punctuation key records");
+    // The menu bar takes it as a shortcut, and pressed it runs the command.
+    // (`mount` binds the menus' keys once; the app's menu bar follows the
+    // published commands, so the new key is bound here as it binds it.)
+    let accelerator = crate::menu_bar::accelerator(grave).expect("the menu bar takes ⌃`");
+    let root = w.app.ui.scene.borrow().root();
+    let _rebound = w.app.ui.input.bind_keys(
+        root,
+        Keymap::new().bind(KeyBinding::new([accelerator.0], Action::new(MenuAction("shell.toggle_terminal".into()))).expect("a shortcut")),
+    );
+    assert_eq!(w.press(grave).as_deref(), Some("shell.toggle_terminal"), "and runs its command");
     assert_eq!(w.app.error(), None);
 }
 
