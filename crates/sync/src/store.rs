@@ -1144,6 +1144,30 @@ impl DocsStore {
         Ok(hit.is_some())
     }
 
+    /// `(doc_id, saved_at, max_delta_ordinal)` for every snapshot row, newest
+    /// first — metadata only, no snapshot blobs read.
+    pub fn list_snapshot_revisions(&self) -> Result<Vec<(String, i64, i64)>, StoreError> {
+        store_blocking(|| self.list_snapshot_revisions_blocking())
+    }
+
+    fn list_snapshot_revisions_blocking(&self) -> Result<Vec<(String, i64, i64)>, StoreError> {
+        let conn = self.snap_conn();
+        let mut stmt = conn.prepare(
+            "SELECT s.doc_id, s.saved_at, COALESCE(d.max_ord, 0)
+             FROM snapshots s
+             LEFT JOIN (
+                 SELECT doc_id, MAX(ordinal) AS max_ord
+                 FROM snapshot_deltas
+                 GROUP BY doc_id
+             ) d ON d.doc_id = s.doc_id
+             ORDER BY s.saved_at DESC",
+        )?;
+        let rows = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
     /// The full command ledger — profile-import reads the source's claims so
     /// imported pending commands can never re-execute under the new profile.
     pub fn processed_commands(&self) -> Result<Vec<(String, i64)>, StoreError> {
