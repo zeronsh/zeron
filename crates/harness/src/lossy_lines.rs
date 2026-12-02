@@ -46,6 +46,10 @@ impl<R: AsyncRead + Unpin> LossyLines<R> {
             Err(error) => String::from_utf8_lossy(error.as_bytes()).into_owned(),
         }))
     }
+
+    pub(crate) fn has_buffered_line(&self) -> bool {
+        self.reader.buffer().contains(&b'\n')
+    }
 }
 
 pub(crate) fn lossy_lines<R: AsyncRead + Unpin>(reader: R) -> LossyLines<R> {

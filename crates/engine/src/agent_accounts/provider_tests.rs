@@ -1417,6 +1417,129 @@ async fn antigravity_unified_cli_paste_login_switches_accounts_and_refreshes_usa
     server_task.abort();
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn antigravity_unified_cli_forces_file_storage_when_ssh_alone_uses_keyring() {
+    let google_and_ccpa = MockServer::start(|_method, path, _body| match path {
+        "/google/userinfo" => (
+            200,
+            serde_json::json!({ "email": "uni-1516@gmail.com" }).to_string(),
+        ),
+        "/v1internal:loadCodeAssist" => (
+            200,
+            serde_json::json!({
+                "cloudaicompanionProject": "proj-1516",
+                "paidTier": { "id": "g1-pro-tier", "name": "Google AI Pro" }
+            })
+            .to_string(),
+        ),
+        "/v1internal:retrieveUserQuotaSummary" => (
+            200,
+            serde_json::json!({
+                "groups": [
+                    {
+                        "displayName": "Gemini models",
+                        "buckets": [
+                            {
+                                "window": "5h",
+                                "remainingFraction": 0.8,
+                                "resetTime": "2026-12-01T00:00:00Z"
+                            }
+                        ]
+                    }
+                ]
+            })
+            .to_string(),
+        ),
+        _ => (404, String::new()),
+    })
+    .await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let (accounts, config) = accounts_with(tmp.path(), mocked(&google_and_ccpa.base));
+    let gemini = config.antigravity_home.clone().unwrap();
+
+    let bin_dir = tmp.path().join("cli-1516");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let cli = script(
+        &bin_dir,
+        "antigravity",
+        r#"#!/bin/sh
+gemini_dir=""
+is_login=0
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "--gemini-dir" ]; then
+    gemini_dir="$arg"
+    prev=""
+    continue
+  fi
+  case "$arg" in
+    --gemini-dir) prev="--gemini-dir" ;;
+    --login) is_login=1 ;;
+  esac
+done
+[ -n "$gemini_dir" ] || gemini_dir="$GEMINI_HOME"
+[ "$AGY_CLI_DISABLE_AUTO_UPDATE" = "1" ] || exit 11
+case "$AGY_CLI_FORCE_FILE_TOKEN_STORAGE" in
+  1|true) force_file=1 ;;
+  *) force_file=0 ;;
+esac
+if [ "$is_login" = "1" ]; then
+  printf 'Open this link in a browser to log in with Google:\n\n  https://accounts.google.com/o/oauth2/auth?client_id=cid&redirect_uri=https%%3A%%2F%%2Fantigravity.google%%2Foauth-callback\n\nThen paste the authorization code:\n'
+  read -r pasted
+  [ -n "$pasted" ] || exit 13
+  if [ "$force_file" = "1" ]; then
+    mkdir -p "$gemini_dir/antigravity-acp"
+    printf '{"token":{"access_token":"ya29.fresh-1516","token_type":"Bearer","refresh_token":"1//uni-1516-rt","expiry":"2020-01-01T00:00:00Z"},"auth_method":"consumer"}\n' > "$gemini_dir/antigravity-acp/antigravity-oauth-token"
+  else
+    printf 'Saved OAuth token to macOS Keychain (SSH_CONNECTION ignored)\n'
+  fi
+  exit 0
+fi
+while read -r line; do
+  id=$(printf '%s' "$line" | sed 's/.*"id":\([0-9]*\).*/\1/')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentInfo":{"name":"antigravity"}}}\n' "$id" ;;
+    *'"method":"session/new"'*)
+      if [ "$force_file" = "1" ] && [ -f "$gemini_dir/antigravity-acp/antigravity-oauth-token" ]; then
+        mkdir -p "$gemini_dir/antigravity-acp"
+        printf '{"token":{"access_token":"ya29.refreshed-1516","token_type":"Bearer","refresh_token":"1//uni-1516-rt","expiry":"2099-01-01T00:00:00Z"},"auth_method":"consumer"}\n' > "$gemini_dir/antigravity-acp/antigravity-oauth-token"
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"sess-refresh-1516"}}\n' "$id"
+      else
+        printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"no token in macOS Keychain"}}\n' "$id"
+      fi ;;
+    *'"id":'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id" ;;
+  esac
+done
+"#,
+    );
+    accounts.override_cli(HarnessId::Antigravity, cli);
+
+    let start = accounts.start_login(HarnessId::Antigravity).await.unwrap();
+    assert_eq!(start.mode, AgentLoginMode::PasteCode);
+
+    let snap = accounts
+        .complete_login(&start.login_id, "4/0A-code-1516")
+        .await
+        .expect("paste-code login must force file token storage when SSH_CONNECTION alone uses keyring");
+    let listed = rows(&snap, HarnessId::Antigravity);
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].email.as_deref(), Some("uni-1516@gmail.com"));
+    assert!(zeron_harness::acp::antigravity_oauth_token_file(&gemini).is_file());
+
+    let with_usage = rows(&accounts.list(true).await.unwrap(), HarnessId::Antigravity);
+    assert_eq!(with_usage.len(), 1);
+    assert_eq!(with_usage[0].plan_label.as_deref(), Some("Google AI Pro"));
+    assert!(
+        with_usage[0].usage_error.is_none(),
+        "expired-token usage refresh must force file storage: {:?}",
+        with_usage[0].usage_error
+    );
+}
+
 // ── OpenCode / Pi ───────────────────────────────────────────────────────────
 
 fn openai_entry(email: &str, account: &str) -> serde_json::Value {

@@ -101,6 +101,9 @@ local function card(row: State<agents.Agent>): Node
 		foot = function()
 			return row:get().login
 		end,
+		login_note = function(): string?
+			return row:get().login_note
+		end,
 		enabled = on,
 		active = function()
 			for _, acc in row:get().accounts do

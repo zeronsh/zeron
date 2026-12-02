@@ -141,14 +141,18 @@ pub async fn print_discovered(harness: &str) -> anyhow::Result<()> {
 pub fn home_env(harness: HarnessId, home: &Path) -> Vec<(String, OsString)> {
     let at = |path: PathBuf| path.into_os_string();
     match harness {
-        HarnessId::Antigravity => vec![
-            ("GEMINI_HOME".into(), at(home.to_path_buf())),
-            ("AGY_ACP_FORCE_FILE_STORAGE".into(), "1".into()),
-            (
-                "SSH_CONNECTION".into(),
-                zeron_harness::acp::ANTIGRAVITY_SSH_FILE_STORAGE_VALUE.into(),
-            ),
-        ],
+        HarnessId::Antigravity => {
+            let mut env = vec![
+                ("GEMINI_HOME".into(), at(home.to_path_buf())),
+                ("AGY_ACP_FORCE_FILE_STORAGE".into(), "1".into()),
+            ];
+            env.extend(
+                zeron_harness::acp::ANTIGRAVITY_FILE_STORAGE_ENV
+                    .iter()
+                    .map(|&(key, value)| (key.into(), value.into())),
+            );
+            env
+        }
         HarnessId::Grok => vec![("GROK_HOME".into(), at(home.to_path_buf()))],
         HarnessId::Devin => vec![
             ("XDG_DATA_HOME".into(), at(home.join("data"))),
@@ -212,5 +216,30 @@ mod tests {
         assert!(discover_with(&script("fails", "exit 1"), HarnessId::Grok, env.clone()).await.is_none());
         assert!(discover_with(&script("empty", "echo '[]'"), HarnessId::Grok, env.clone()).await.is_none());
         assert!(discover_with(&script("junk", "echo nope"), HarnessId::Grok, env).await.is_none());
+    }
+
+    #[test]
+    fn antigravity_home_env_includes_file_token_storage_env() {
+        let env = home_env(HarnessId::Antigravity, Path::new("/tmp/gemini"));
+        let map: std::collections::BTreeMap<&str, &std::ffi::OsStr> =
+            env.iter().map(|(k, v)| (k.as_str(), v.as_os_str())).collect();
+        assert_eq!(
+            map.get("GEMINI_HOME").copied(),
+            Some(std::ffi::OsStr::new("/tmp/gemini"))
+        );
+        assert_eq!(
+            map.get("AGY_ACP_FORCE_FILE_STORAGE").copied(),
+            Some(std::ffi::OsStr::new("1"))
+        );
+        assert_eq!(
+            map.get("AGY_CLI_FORCE_FILE_TOKEN_STORAGE").copied(),
+            Some(std::ffi::OsStr::new("1"))
+        );
+        assert_eq!(
+            map.get("SSH_CONNECTION").copied(),
+            Some(std::ffi::OsStr::new(
+                zeron_harness::acp::ANTIGRAVITY_SSH_FILE_STORAGE_VALUE
+            ))
+        );
     }
 }

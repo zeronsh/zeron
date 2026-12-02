@@ -1069,9 +1069,12 @@ impl CredentialBroker {
                                 .env
                                 .insert(antigravity_proxy::CLOUD_CODE_URL_ENV.into(), proxy_url);
                         }
-                        request.env.entry("SSH_CONNECTION".into()).or_insert_with(|| {
-                            zeron_harness::acp::ANTIGRAVITY_SSH_FILE_STORAGE_VALUE.into()
-                        });
+                        for &(key, value) in zeron_harness::acp::ANTIGRAVITY_FILE_STORAGE_ENV {
+                            request
+                                .env
+                                .entry(key.into())
+                                .or_insert_with(|| value.into());
+                        }
                     }
                     self.write_agent_file(harness, credential.vault, grant)
                         .await;

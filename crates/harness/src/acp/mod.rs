@@ -1426,10 +1426,19 @@ fn signs_in_to(env: &[(String, std::ffi::OsString)], live: Option<&Path>) -> Opt
         .or_else(|| live.map(Path::to_path_buf))
 }
 
-/// Value set on `SSH_CONNECTION` so the unified Antigravity CLI stores and
-/// reads OAuth tokens from `<gemini-dir>/antigravity-acp/antigravity-oauth-token`
+/// Value set on `SSH_CONNECTION` so older unified Antigravity CLI builds store
+/// and read OAuth tokens from `<gemini-dir>/antigravity-acp/antigravity-oauth-token`
 /// instead of the OS keyring.
 pub const ANTIGRAVITY_SSH_FILE_STORAGE_VALUE: &str = "127.0.0.1 0 127.0.0.1 0";
+
+/// Environment variables that force Google's unified Antigravity CLI to store
+/// and read OAuth tokens in `<gemini-dir>/antigravity-acp/antigravity-oauth-token`
+/// instead of the OS keyring (`AGY_CLI_FORCE_FILE_TOKEN_STORAGE` since 1.5.16+,
+/// `SSH_CONNECTION` for earlier builds).
+pub const ANTIGRAVITY_FILE_STORAGE_ENV: &[(&str, &str)] = &[
+    ("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1"),
+    ("SSH_CONNECTION", ANTIGRAVITY_SSH_FILE_STORAGE_VALUE),
+];
 
 /// The Google OAuth token file Google's unified Antigravity CLI keeps under
 /// `home` when using file-backed credential storage.
@@ -2223,6 +2232,7 @@ pub struct AntigravityPasteLogin {
     child: crate::process::Child,
     stdin: Option<ChildStdin>,
     url: String,
+    stdout_tail: crate::StderrTail,
     stderr_tail: crate::StderrTail,
     kill_grace: Duration,
 }
@@ -2242,37 +2252,57 @@ impl AntigravityPasteLogin {
             self.cancel().await;
             return Err(HarnessError::Protocol("authorization code is empty".into()));
         }
-        if let Some(mut stdin) = self.stdin.take() {
-            stdin
-                .write_all(format!("{trimmed}\n").as_bytes())
-                .await
-                .map_err(|e| {
-                    HarnessError::Protocol(format!("failed sending authorization code to Antigravity: {e}"))
-                })?;
-            let _ = stdin.flush().await;
-            drop(stdin);
-        }
-        let status = match tokio::time::timeout(Duration::from_secs(60), self.child.wait()).await {
-            Ok(Ok(status)) => status,
-            Ok(Err(error)) => {
-                return Err(HarnessError::Protocol(format!(
-                    "Antigravity sign-in process failed: {error}"
-                )));
+        let already_exited = self.child.try_wait().ok().flatten();
+        if already_exited.is_none() {
+            self.stderr_tail.clear();
+            self.stdout_tail.clear();
+            if let Some(mut stdin) = self.stdin.take() {
+                match stdin.write_all(format!("{trimmed}\n").as_bytes()).await {
+                    Ok(()) => {
+                        let _ = stdin.flush().await;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {}
+                    Err(e) => {
+                        return Err(HarnessError::Protocol(format!(
+                            "failed sending authorization code to Antigravity: {e}"
+                        )));
+                    }
+                }
+                drop(stdin);
             }
-            Err(_) => {
-                shutdown_child(&mut self.child, self.kill_grace).await;
-                return Err(HarnessError::Protocol(
-                    "Antigravity sign-in did not complete within 60s".into(),
-                ));
+        } else {
+            drop(self.stdin.take());
+        }
+        let status = if let Some(status) = already_exited {
+            status
+        } else {
+            match tokio::time::timeout(Duration::from_secs(60), self.child.wait()).await {
+                Ok(Ok(status)) => status,
+                Ok(Err(error)) => {
+                    return Err(HarnessError::Protocol(format!(
+                        "Antigravity sign-in process failed: {error}"
+                    )));
+                }
+                Err(_) => {
+                    shutdown_child(&mut self.child, self.kill_grace).await;
+                    return Err(HarnessError::Protocol(
+                        "Antigravity sign-in did not complete within 60s".into(),
+                    ));
+                }
             }
         };
         if status.success() {
             Ok(())
         } else {
-            let detail = match self.stderr_tail.snapshot() {
-                Some(tail) if !tail.is_empty() => crate::redact::redact_output(&tail),
-                _ => format!("exit status {status}"),
-            };
+            self.stderr_tail.wait_closed().await;
+            self.stdout_tail.wait_closed().await;
+            let detail = self
+                .stderr_tail
+                .snapshot()
+                .filter(|s| !s.is_empty())
+                .or_else(|| self.stdout_tail.snapshot().filter(|s| !s.is_empty()))
+                .map(|tail| crate::redact::redact_output(&tail))
+                .unwrap_or_else(|| format!("exit status {status}"));
             Err(HarnessError::Protocol(format!(
                 "Antigravity sign-in failed: {detail}"
             )))
@@ -2414,8 +2444,10 @@ impl AcpHarness {
             cmd.current_dir(home);
         }
         cmd.env("GEMINI_HOME", gemini_home)
-            .env("SSH_CONNECTION", ANTIGRAVITY_SSH_FILE_STORAGE_VALUE)
             .env("AGY_CLI_DISABLE_AUTO_UPDATE", "1");
+        for &(key, value) in ANTIGRAVITY_FILE_STORAGE_ENV {
+            cmd.env(key, value);
+        }
         if let Ok(browser) = noop_browser() {
             cmd.env("BROWSER", browser);
         }
@@ -2429,48 +2461,73 @@ impl AcpHarness {
         let stdin = child.stdin.take();
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
+        let stdout_tail = crate::StderrTail::default();
         let stderr_tail = crate::StderrTail::default();
         let (url_tx, mut url_rx) = mpsc::channel::<String>(4);
 
+        let url_captured = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+
         let spawn_reader = |reader: Option<Box<dyn tokio::io::AsyncRead + Unpin + Send>>,
                             tx: mpsc::Sender<String>,
-                            tail: Option<crate::StderrTail>| {
-            if let Some(stream) = reader {
-                tokio::spawn(async move {
-                    let mut lines = crate::lossy_lines::lossy_lines(stream);
-                    while let Ok(Some(line)) = lines.next_line().await {
-                        if let Some(t) = &tail {
-                            t.push(&line);
-                        }
-                        if let Some(url) = sign_in_url(&line) {
-                            let _ = tx.try_send(url);
-                        }
+                            tail: crate::StderrTail,
+                            url_captured: std::sync::Arc<std::sync::atomic::AtomicBool>| {
+            let Some(stream) = reader else {
+                tail.close();
+                return;
+            };
+            tokio::spawn(async move {
+                use std::sync::atomic::Ordering;
+                let mut lines = crate::lossy_lines::lossy_lines(stream);
+                let mut pending_url: Option<String> = None;
+                while let Ok(Some(line)) = lines.next_line().await {
+                    if !url_captured.load(Ordering::Acquire)
+                        && let Some(url) = sign_in_url(&line)
+                        && url_captured
+                            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                            .is_ok()
+                    {
+                        pending_url = Some(url);
+                    } else {
+                        tail.push(&line);
                     }
-                    if let Some(t) = &tail {
-                        t.close();
+                    if pending_url.is_some()
+                        && !lines.has_buffered_line()
+                        && let Some(url) = pending_url.take()
+                    {
+                        let _ = tx.try_send(url);
                     }
-                });
-            }
+                }
+                if let Some(url) = pending_url.take() {
+                    let _ = tx.try_send(url);
+                }
+                tail.close();
+            });
         };
         spawn_reader(
             stdout.map(|s| Box::new(s) as Box<dyn tokio::io::AsyncRead + Unpin + Send>),
             url_tx.clone(),
-            None,
+            stdout_tail.clone(),
+            url_captured.clone(),
         );
         spawn_reader(
             stderr.map(|s| Box::new(s) as Box<dyn tokio::io::AsyncRead + Unpin + Send>),
             url_tx,
-            Some(stderr_tail.clone()),
+            stderr_tail.clone(),
+            url_captured,
         );
 
         let url = match tokio::time::timeout(Duration::from_secs(30), url_rx.recv()).await {
             Ok(Some(url)) => url,
             Ok(None) => {
                 shutdown_child(&mut child, self.kill_grace).await;
-                let detail = match stderr_tail.snapshot() {
-                    Some(tail) if !tail.is_empty() => crate::redact::redact_output(&tail),
-                    _ => "Antigravity exited before printing a sign-in URL".to_owned(),
-                };
+                stderr_tail.wait_closed().await;
+                stdout_tail.wait_closed().await;
+                let detail = stderr_tail
+                    .snapshot()
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| stdout_tail.snapshot().filter(|s| !s.is_empty()))
+                    .map(|tail| crate::redact::redact_output(&tail))
+                    .unwrap_or_else(|| "Antigravity exited before printing a sign-in URL".to_owned());
                 return Err(HarnessError::Protocol(format!(
                     "Antigravity sign-in did not start: {detail}"
                 )));
@@ -2486,6 +2543,7 @@ impl AcpHarness {
             child,
             stdin,
             url,
+            stdout_tail,
             stderr_tail,
             kill_grace: self.kill_grace,
         })
@@ -2533,10 +2591,9 @@ impl AcpHarness {
             "GEMINI_HOME".into(),
             tmp_dir.to_string_lossy().into_owned(),
         );
-        env.insert(
-            "SSH_CONNECTION".into(),
-            ANTIGRAVITY_SSH_FILE_STORAGE_VALUE.into(),
-        );
+        for &(key, value) in ANTIGRAVITY_FILE_STORAGE_ENV {
+            env.insert(key.into(), value.into());
+        }
         env.insert("AGY_CLI_DISABLE_AUTO_UPDATE".into(), "1".into());
         env.insert("ZERON_ANTIGRAVITY_THOUGHTS_PROXY".into(), "0".into());
 
@@ -3553,7 +3610,9 @@ impl AcpHarness {
                 if antigravity_reads_token_file(&effective_home)
                     || antigravity_oauth_token_file(&effective_home).is_file()
                 {
-                    cmd.env("SSH_CONNECTION", ANTIGRAVITY_SSH_FILE_STORAGE_VALUE);
+                    for &(key, value) in ANTIGRAVITY_FILE_STORAGE_ENV {
+                        cmd.env(key, value);
+                    }
                 }
             } else if antigravity_reads_token_file(&effective_home) {
                 cmd.env("AGY_ACP_FORCE_FILE_STORAGE", "1");
@@ -8933,6 +8992,218 @@ mod tests {
             Some(AntigravityInstallTarget::Fallback(pin))
         );
         assert_eq!(select_antigravity_install_target(None, None), None);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn antigravity_paste_login_complete_surfaces_stdout_failure_without_leaking_url() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let gemini_home = dir.path().join("gemini");
+        std::fs::create_dir_all(&gemini_home).unwrap();
+
+        let write_script = |name: &str, body: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+
+        let exe = write_script(
+            "antigravity",
+            r#"printf 'Open this link in a browser to log in with Google:\n\n  https://accounts.google.com/o/oauth2/auth?client_id=cid&state=oauth-secret-state-999\n\nThen paste the authorization code:\n'
+read -r pasted
+printf 'Exchanging authorization code...\nError: invalid_grant: code has expired\n'
+exit 1"#,
+        );
+        let paste = AcpHarness::antigravity()
+            .with_executable(&exe)
+            .start_antigravity_paste_login(&gemini_home)
+            .await
+            .unwrap();
+        assert_eq!(
+            paste.url(),
+            "https://accounts.google.com/o/oauth2/auth?client_id=cid&state=oauth-secret-state-999"
+        );
+        let err = paste.complete("4/0A-bad-code").await.unwrap_err().to_string();
+        assert!(
+            err.contains("Exchanging authorization code...")
+                && err.contains("Error: invalid_grant: code has expired"),
+            "expected multi-line stdout failure in error, got: {err}"
+        );
+        assert!(
+            !err.contains("oauth-secret-state-999") && !err.contains("accounts.google.com"),
+            "OAuth URL/state leaked into error: {err}"
+        );
+
+        let post_url_and_pre_stderr = write_script(
+            "agy_post_url",
+            r#"printf 'WARN: pre-paste stderr warning\n' >&2
+printf 'https://accounts.google.com/o/oauth2/auth?client_id=cid&state=oauth-secret-state-999\nThen paste the authorization code:\n'
+read -r pasted
+printf 'Post "https://oauth2.googleapis.com/token?code=secret": dial timeout\n'
+exit 1"#,
+        );
+        let paste = AcpHarness::antigravity()
+            .with_executable(&post_url_and_pre_stderr)
+            .start_antigravity_paste_login(&gemini_home)
+            .await
+            .unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while paste.stderr_tail.snapshot().as_deref() != Some("WARN: pre-paste stderr warning") {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "pre-paste stderr warning did not arrive"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let err = paste.complete("4/0A-bad-code").await.unwrap_err().to_string();
+        assert!(
+            err.contains(r#"Post "https://oauth2.googleapis.com/token?…": dial timeout"#),
+            "expected redacted post-paste stdout URL error, got: {err}"
+        );
+        assert!(
+            !err.contains("secret") && !err.contains("WARN: pre-paste stderr warning"),
+            "query param or pre-paste stderr leaked into error: {err}"
+        );
+        assert!(
+            !err.contains("oauth-secret-state-999") && !err.contains("accounts.google.com"),
+            "OAuth URL/state leaked into error: {err}"
+        );
+
+        let early_exit = write_script(
+            "agy_early_exit",
+            r#"printf 'https://accounts.google.com/o/oauth2/auth?client_id=cid&state=oauth-secret-state-999\n'
+printf 'local callback listener failed: address already in use\n' >&2
+exit 1"#,
+        );
+        let mut paste = AcpHarness::antigravity()
+            .with_executable(&early_exit)
+            .start_antigravity_paste_login(&gemini_home)
+            .await
+            .unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while paste.child.try_wait().unwrap().is_none() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "early-exit child stayed alive"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let err = paste.complete("4/0A-bad-code").await.unwrap_err().to_string();
+        assert!(
+            err.contains("local callback listener failed: address already in use"),
+            "expected real error on early exit, got: {err}"
+        );
+        assert!(
+            !err.contains("Broken pipe"),
+            "unexpected Broken pipe error on early exit: {err}"
+        );
+
+        let silent_fail = write_script(
+            "agy",
+            r#"printf 'https://accounts.google.com/o/oauth2/auth?client_id=cid&state=oauth-secret-state-999\nThen paste the authorization code:\n'
+read -r pasted
+exit 1"#,
+        );
+        let paste = AcpHarness::antigravity()
+            .with_executable(&silent_fail)
+            .start_antigravity_paste_login(&gemini_home)
+            .await
+            .unwrap();
+        let err = paste.complete("4/0A-bad-code").await.unwrap_err().to_string();
+        assert!(
+            err.contains("exit status"),
+            "expected exit status fallback, got: {err}"
+        );
+        assert!(
+            !err.contains("Then paste the authorization code"),
+            "pre-paste prompt leaked into error: {err}"
+        );
+        assert!(
+            !err.contains("oauth-secret-state-999") && !err.contains("accounts.google.com"),
+            "OAuth URL/state leaked into error: {err}"
+        );
+
+        let startup_fail = write_script(
+            "cli_startup_fail",
+            r#"printf 'failed to initialize oauth client\n'
+exit 1"#,
+        );
+        let err = AcpHarness::antigravity()
+            .with_executable(&startup_fail)
+            .start_antigravity_paste_login(&gemini_home)
+            .await
+            .err()
+            .expect("startup failure")
+            .to_string();
+        assert!(
+            err.contains("failed to initialize oauth client"),
+            "expected stdout startup error, got: {err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn antigravity_spawn_agent_sets_force_file_token_storage_when_token_file_exists() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let gemini_home = dir.path().join("gemini");
+        let token_path = antigravity_oauth_token_file(&gemini_home);
+        std::fs::create_dir_all(token_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &token_path,
+            r#"{"token":{"access_token":"at","token_type":"Bearer","refresh_token":"1//rt","expiry":"2099-01-01T00:00:00Z"},"auth_method":"consumer"}"#,
+        )
+        .unwrap();
+
+        let exe = dir.path().join("antigravity");
+        std::fs::write(
+            &exe,
+            r#"#!/bin/sh
+while read -r line; do
+  id=$(printf '%s' "$line" | sed 's/.*"id":\([0-9]*\).*/\1/')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"_meta":{"forceFileTokenStorage":"%s","sshConnection":"%s"}}}\n' \
+        "$id" "$AGY_CLI_FORCE_FILE_TOKEN_STORAGE" "$SSH_CONNECTION" ;;
+  esac
+done
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let harness = AcpHarness::antigravity().with_executable(&exe);
+        let mut env = std::collections::BTreeMap::new();
+        env.insert(
+            "GEMINI_HOME".to_owned(),
+            gemini_home.to_string_lossy().into_owned(),
+        );
+        let (_guards, mut child, _stderr_tail, _prompted) = harness
+            .spawn_agent(None, false, &[], None, &env, false, None)
+            .await
+            .unwrap();
+        let (client, _incoming) =
+            RpcClient::new(child.stdin.take().unwrap(), child.stdout.take().unwrap());
+        let init = client
+            .request("initialize", initialize_params(HarnessId::Antigravity))
+            .await
+            .unwrap();
+        client.close_stdin_for_teardown();
+        child.shutdown(harness.kill_grace).await;
+
+        assert_eq!(
+            init["_meta"]["forceFileTokenStorage"],
+            json!("1"),
+            "spawn_agent must set AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 when antigravity-oauth-token exists: {init}"
+        );
+        assert_eq!(
+            init["_meta"]["sshConnection"],
+            json!(ANTIGRAVITY_SSH_FILE_STORAGE_VALUE)
+        );
     }
 
     #[test]
