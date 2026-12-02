@@ -2522,9 +2522,9 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 			expanded:set(e)
 		end)
 	end
-	-- A section folded or opened from outside (the caller's `folded`: on
-	-- another device, say), or the empty projects': its fold plays as a
-	-- click's would.
+	-- A section or group folded or opened from outside (the caller's `folded`:
+	-- on another device, or a shortcut), or the empty projects': its fold plays
+	-- as a click's would.
 	ui.effect(function()
 		local f = folded:get()
 		for key, fold in folds_by do
@@ -2533,6 +2533,11 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 				fold_set(fold, not f[id])
 			elseif key == "empties" and (fold.h.to == 1) ~= (f[EMPTIES] == true) then
 				fold_set(fold, f[EMPTIES] == true)
+			elseif
+				(string.sub(key, 1, 8) == "project:" or string.sub(key, 1, 7) == "device:" or key == "all" or string.sub(key, 1, 2) == "::")
+				and (fold.h.to == 1) == (f[`group:{key}`] == true)
+			then
+				fold_set(fold, not f[`group:{key}`])
 			end
 		end
 	end)

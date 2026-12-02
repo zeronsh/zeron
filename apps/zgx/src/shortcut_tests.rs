@@ -761,3 +761,27 @@ fn check_for_updates_and_settings_lead_the_application_menu() {
     w.app.frames(20);
     assert_eq!(w.route(), "/settings/about", "Check for Updates… didn't open About & updates");
 }
+
+#[test]
+fn command_g_collapses_all_projects_and_restores_previous_state() {
+    let mut w = mount();
+    // Before ⌘G: no project group is folded (collapsed count badge "3" not shown).
+    let folded = |w: &Window| -> String { w.state("shell_sidebar_folded").to_json() };
+    assert!(!folded(&w).contains("\"group:project:"), "expected open projects initially: {}", folded(&w));
+    let before_tree = w.app.tree();
+    assert!(!before_tree.contains("text \"3\""), "expected Atlas expanded before ⌘G: {before_tree}");
+    // First ⌘G: collapses every project group visually (shows count badge "3") and in state.
+    assert_eq!(w.press("cmd+g").as_deref(), Some("shell.toggle_projects"));
+    w.app.frames(40);
+    let collapsed = folded(&w);
+    assert!(collapsed.contains("\"group:project:"), "expected projects collapsed after ⌘G: {collapsed}");
+    let folded_tree = w.app.tree();
+    assert!(folded_tree.contains("text \"3\"") && folded_tree.contains("text \"2\""), "expected projects collapsed visually after ⌘G: {folded_tree}");
+    // Second ⌘G: restores the previous open state visually and in persisted state.
+    assert_eq!(w.press("cmd+g").as_deref(), Some("shell.toggle_projects"));
+    w.app.frames(40);
+    let restored = folded(&w);
+    assert!(!restored.contains("\"group:project:"), "expected projects restored after second ⌘G: {restored}");
+    let restored_tree = w.app.tree();
+    assert!(!restored_tree.contains("text \"3\""), "expected Atlas expanded again after second ⌘G: {restored_tree}");
+}

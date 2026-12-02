@@ -23,6 +23,7 @@ end)
 test("Zeron's defaults", function()
 	local want = {
 		["shell.toggle_sidebar"] = "cmd+b",
+		["shell.toggle_projects"] = "cmd+g",
 		["shell.toggle_files"] = "cmd+r",
 		["shell.toggle_files_tab"] = "cmd+e",
 		["shell.toggle_terminal"] = "cmd+j",
