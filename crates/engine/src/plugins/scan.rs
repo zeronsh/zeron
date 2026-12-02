@@ -206,6 +206,11 @@ pub struct PluginItem {
     /// (`capability::Diff`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub digest_diff: Option<serde_json::Value>,
+    /// True when `.source.json` could not be read reliably (e.g. transient OS
+    /// read error or root moved between enumeration and annotation) so desktop
+    /// preserves its last known source instead of treating the plugin as replaced.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub source_indeterminate: bool,
 }
 
 /// The SVG a manifest names as its icon (`"icon": "icon.svg"`), read
@@ -315,6 +320,7 @@ pub fn entry(inspected: Inspected, author: Author, state: &State) -> Entry {
         icon_svg: manifest.and_then(|m| icon_svg(&inspected.dir, &m.raw)),
         digest: capability::digest(&record),
         digest_diff: verdict.diff.clone(),
+        source_indeterminate: false,
     };
     Entry {
         item,

@@ -57,10 +57,9 @@ pub fn manifest(
     })
 }
 
-/// Write the folder's files (not yet signed). Creates `dir` non-recursively
-/// inside an already-existing parent directory so a temporarily missing
-/// `<data>/plugins/` root can never be recreated empty, and fails without
-/// touching existing data if `dir` already exists.
+/// Write the folder's files (not yet signed) strictly relative to an
+/// already-existing real parent directory handle, never following a symlink or
+/// junction at the parent or recreating a missing `<data>/plugins/` root.
 pub fn write(
     dir: &Path,
     id: &str,
@@ -68,33 +67,79 @@ pub fn write(
     description: &str,
     permissions: &[String],
 ) -> Result<(), String> {
-    match std::fs::create_dir(dir) {
-        Ok(()) => {}
-        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-            return Err(format!("There's already a plugin called {id}"));
+    let Some(parent) = dir.parent() else {
+        return Err(
+            "Your plugins folder is temporarily unavailable; try again once it's back".into(),
+        );
+    };
+    let child = dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(id);
+    let init = init_luau(id, name);
+    let en = super::signing::pretty(&english(name));
+    let manifest_bytes =
+        super::signing::pretty(&manifest(id, name, description, permissions));
+    let files: Vec<(&str, &[u8])> = vec![
+        ("init.luau", init.as_bytes()),
+        ("zeron.luau", SDK.as_bytes()),
+        ("locales/en.json", &en),
+        (MANIFEST_FILE, &manifest_bytes),
+    ];
+    write_tree_in_root(parent, child, id, &files)
+}
+
+/// Write a new plugin's scaffold files (including its README and signed
+/// `zeron-plugin.json`) strictly relative to a verified nofollow handle on
+/// `plugins_dir`, returning the signed manifest bytes on success.
+pub fn write_signed_in_root(
+    plugins_dir: &Path,
+    id: &str,
+    name: &str,
+    description: &str,
+    permissions: &[String],
+    readme: &str,
+    key: &super::signing::SigningKey,
+) -> Result<Vec<u8>, String> {
+    let init = init_luau(id, name);
+    let en = super::signing::pretty(&english(name));
+    let mut hashes = super::signing::FileHashes::new();
+    hashes.insert("init.luau".to_string(), super::signing::sha256_hex(init.as_bytes()));
+    hashes.insert("zeron.luau".to_string(), super::signing::sha256_hex(SDK.as_bytes()));
+    hashes.insert("locales/en.json".to_string(), super::signing::sha256_hex(&en));
+    hashes.insert(
+        super::guides::README.to_string(),
+        super::signing::sha256_hex(readme.as_bytes()),
+    );
+    let raw_manifest = manifest(id, name, description, permissions);
+    let signed_bytes = super::signing::pretty(&key.sign_manifest(&raw_manifest, &hashes));
+    let files: Vec<(&str, &[u8])> = vec![
+        ("init.luau", init.as_bytes()),
+        ("zeron.luau", SDK.as_bytes()),
+        ("locales/en.json", &en),
+        (super::guides::README, readme.as_bytes()),
+        (MANIFEST_FILE, &signed_bytes),
+    ];
+    write_tree_in_root(plugins_dir, id, id, &files)?;
+    Ok(signed_bytes)
+}
+
+fn write_tree_in_root(
+    root_dir: &Path,
+    child: &str,
+    id: &str,
+    files: &[(&str, &[u8])],
+) -> Result<(), String> {
+    match super::snapshot::create_dir_tree_nofollow(root_dir, child, files) {
+        Ok(()) => Ok(()),
+        Err(super::snapshot::CreateDirTreeError::AlreadyExists) => {
+            Err(format!("There's already a plugin called {id}"))
         }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return Err(
-                "Your plugins folder is temporarily unavailable; try again once it's back".into(),
-            );
+        Err(super::snapshot::CreateDirTreeError::RootUnavailable) => Err(
+            "Your plugins folder is temporarily unavailable; try again once it's back".into(),
+        ),
+        Err(super::snapshot::CreateDirTreeError::Failed(_)) => {
+            Err(format!("Couldn't make the folder for {id}"))
         }
-        Err(_) => return Err(format!("Couldn't make the folder for {id}")),
     }
-    let result = (|| -> std::io::Result<()> {
-        std::fs::write(dir.join("init.luau"), init_luau(id, name))?;
-        std::fs::write(dir.join("zeron.luau"), SDK)?;
-        std::fs::create_dir(dir.join("locales"))?;
-        std::fs::write(
-            dir.join("locales").join("en.json"),
-            super::signing::pretty(&english(name)),
-        )?;
-        std::fs::write(
-            dir.join(MANIFEST_FILE),
-            super::signing::pretty(&manifest(id, name, description, permissions)),
-        )
-    })();
-    result.map_err(|_| {
-        let _ = std::fs::remove_dir_all(dir);
-        format!("Couldn't make the folder for {id}")
-    })
 }

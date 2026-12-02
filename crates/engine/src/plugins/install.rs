@@ -131,11 +131,35 @@ pub struct Source {
     pub installed_at: i64,
 }
 
+/// Outcome of reading `<plugins_dir>/<id>/.source.json` without following
+/// symlinks/junctions. Distinguishes a confirmed absence (`Missing`, inside an
+/// accessible real plugin directory) from an indeterminate read (`Indeterminate`,
+/// e.g. `EACCES`, sharing lock, invalid JSON, or vanished root/plugin folder).
+pub enum SourceLoad {
+    Loaded(Source),
+    Missing,
+    Indeterminate,
+}
+
 impl Source {
     pub fn load(dir: &Path) -> Option<Self> {
         std::fs::read(dir.join(SOURCE_FILE))
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+    }
+
+    pub fn load_checked(plugins_dir: &Path, id: &str) -> SourceLoad {
+        match super::snapshot::read_file_in_child_dir_nofollow(plugins_dir, id, SOURCE_FILE) {
+            super::snapshot::ReadInRealDir::Bytes(bytes) => {
+                match serde_json::from_slice::<Self>(&bytes) {
+                    Ok(source) => SourceLoad::Loaded(source),
+                    Err(_) => SourceLoad::Indeterminate,
+                }
+            }
+            super::snapshot::ReadInRealDir::FileMissing => SourceLoad::Missing,
+            super::snapshot::ReadInRealDir::DirMissing
+            | super::snapshot::ReadInRealDir::Error(_) => SourceLoad::Indeterminate,
+        }
     }
 
     /// What the app is shown: never a local path.
@@ -338,49 +362,86 @@ pub fn install(plugins_dir: &Path, package: &Package, source: &Source, rotated_f
         Err(err)
             if err.kind() == std::io::ErrorKind::AlreadyExists
                 && zeron_update::is_real_dir(&incoming) => {}
-        Err(_) => return Err("Couldn't make room for it".to_string()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(super::PLUGINS_ROOT_UNAVAILABLE_ERROR.to_string());
+        }
+        Err(_) => {
+            if !zeron_update::is_real_dir(plugins_dir) {
+                return Err(super::PLUGINS_ROOT_UNAVAILABLE_ERROR.to_string());
+            }
+            return Err("Couldn't make room for it".to_string());
+        }
     }
     let staged = incoming.join(format!("{id}-{}", crate::new_id()));
-    let result = stage(&staged, package, source).and_then(|()| {
+    let result = stage(&staged, package, source)
+        .map_err(|err| match err {
+            StageError::MissingParent => super::PLUGINS_ROOT_UNAVAILABLE_ERROR.to_string(),
+            StageError::Failed(msg) => msg,
+        })
+        .and_then(|()| {
+            if !zeron_update::is_real_dir(plugins_dir) {
+                return Err(super::PLUGINS_ROOT_UNAVAILABLE_ERROR.to_string());
+            }
+            // What's about to be installed is what was verified.
+            let check = scan::inspect(&staged, false);
+            if check.sig != SigCheck::Valid(package.key.clone()) || check.hash != package.hash {
+                return Err("It changed while it was being installed".to_string());
+            }
+            if replaced.is_some() {
+                let old = incoming.join(format!("{id}-old-{}", crate::new_id()));
+                std::fs::rename(&dir, &old).map_err(|_| {
+                    if !zeron_update::is_real_dir(plugins_dir) {
+                        super::PLUGINS_ROOT_UNAVAILABLE_ERROR.to_string()
+                    } else {
+                        "Couldn't replace the installed one".to_string()
+                    }
+                })?;
+                if std::fs::rename(&staged, &dir).is_err() {
+                    let _ = std::fs::rename(&old, &dir);
+                    return Err(if !zeron_update::is_real_dir(plugins_dir) {
+                        super::PLUGINS_ROOT_UNAVAILABLE_ERROR.to_string()
+                    } else {
+                        "Couldn't replace the installed one".into()
+                    });
+                }
+                let _ = std::fs::remove_dir_all(&old);
+                Ok(())
+            } else {
+                std::fs::rename(&staged, &dir).map_err(|_| {
+                    if !zeron_update::is_real_dir(plugins_dir) {
+                        super::PLUGINS_ROOT_UNAVAILABLE_ERROR.to_string()
+                    } else {
+                        "Couldn't install it".to_string()
+                    }
+                })
+            }
+        });
+    if result.is_err() {
+        let _ = std::fs::remove_dir_all(&staged);
         if !zeron_update::is_real_dir(plugins_dir) {
             return Err(super::PLUGINS_ROOT_UNAVAILABLE_ERROR.to_string());
         }
-        // What's about to be installed is what was verified.
-        let check = scan::inspect(&staged, false);
-        if check.sig != SigCheck::Valid(package.key.clone()) || check.hash != package.hash {
-            return Err("It changed while it was being installed".to_string());
-        }
-        if replaced.is_some() {
-            let old = incoming.join(format!("{id}-old-{}", crate::new_id()));
-            std::fs::rename(&dir, &old).map_err(|_| "Couldn't replace the installed one".to_string())?;
-            if std::fs::rename(&staged, &dir).is_err() {
-                let _ = std::fs::rename(&old, &dir);
-                return Err("Couldn't replace the installed one".into());
-            }
-            let _ = std::fs::remove_dir_all(&old);
-            Ok(())
-        } else {
-            std::fs::rename(&staged, &dir).map_err(|_| "Couldn't install it".to_string())
-        }
-    });
-    if result.is_err() {
-        let _ = std::fs::remove_dir_all(&staged);
     }
     result.map(|()| replaced)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum StageError {
+    MissingParent,
+    Failed(String),
 }
 
 /// Non-recursively create `rel_parent` component by component strictly inside
 /// an already-created real `root` directory, never invoking `create_dir_all`
 /// (which could recreate a moved-aside `plugins/` ancestor).
-fn create_rel_dirs_nofollow(root: &Path, rel_parent: &Path) -> Result<(), String> {
-    let write_error = || "Couldn't write its files".to_string();
+fn create_rel_dirs_nofollow(root: &Path, rel_parent: &Path) -> Result<(), StageError> {
     if !zeron_update::is_real_dir(root) {
-        return Err(write_error());
+        return Err(StageError::MissingParent);
     }
     let mut cur = root.to_path_buf();
     for component in rel_parent.components() {
         let std::path::Component::Normal(part) = component else {
-            return Err(write_error());
+            return Err(StageError::Failed("Couldn't write its files".to_string()));
         };
         cur.push(part);
         match std::fs::create_dir(&cur) {
@@ -388,34 +449,51 @@ fn create_rel_dirs_nofollow(root: &Path, rel_parent: &Path) -> Result<(), String
             Err(err)
                 if err.kind() == std::io::ErrorKind::AlreadyExists
                     && zeron_update::is_real_dir(&cur) => {}
-            Err(_) => return Err(write_error()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Err(StageError::MissingParent);
+            }
+            Err(_) => return Err(StageError::Failed("Couldn't write its files".to_string())),
         }
     }
     Ok(())
 }
 
-fn stage(staged: &Path, package: &Package, source: &Source) -> Result<(), String> {
-    let write_error = |_| "Couldn't write its files".to_string();
-    // Non-recursive: fails with `NotFound` if `plugins/.incoming` disappeared,
-    // never recreating a moved-aside `plugins/` root.
-    std::fs::create_dir(staged).map_err(write_error)?;
+fn stage(staged: &Path, package: &Package, source: &Source) -> Result<(), StageError> {
+    let write_io_error = |err: std::io::Error| {
+        if err.kind() == std::io::ErrorKind::NotFound && !zeron_update::is_real_dir(staged) {
+            StageError::MissingParent
+        } else {
+            StageError::Failed("Couldn't write its files".to_string())
+        }
+    };
+    // Non-recursive: fails with `NotFound` (`MissingParent`) if
+    // `plugins/.incoming` disappeared, never recreating a moved-aside
+    // `plugins/` root.
+    std::fs::create_dir(staged).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            StageError::MissingParent
+        } else {
+            StageError::Failed("Couldn't write its files".to_string())
+        }
+    })?;
     for (rel, bytes) in &package.files {
         // (Every path through the one join that keeps it inside, on every
         // system: `D:x.cmd` never leaves the staging folder.)
-        let path = zeron_plugin_guard::path::join(staged, rel)?;
+        let path = zeron_plugin_guard::path::join(staged, rel).map_err(StageError::Failed)?;
         if let Some(parent) = path.parent()
             && parent != staged
         {
             let rel_parent = parent
                 .strip_prefix(staged)
-                .map_err(|_| "Couldn't write its files".to_string())?;
+                .map_err(|_| StageError::Failed("Couldn't write its files".to_string()))?;
             create_rel_dirs_nofollow(staged, rel_parent)?;
         }
-        std::fs::write(&path, bytes).map_err(write_error)?;
+        std::fs::write(&path, bytes).map_err(write_io_error)?;
     }
-    std::fs::write(staged.join(MANIFEST_FILE), signing::pretty(&package.manifest.raw)).map_err(write_error)?;
+    std::fs::write(staged.join(MANIFEST_FILE), signing::pretty(&package.manifest.raw))
+        .map_err(write_io_error)?;
     let source = serde_json::to_vec_pretty(source).unwrap_or_default();
-    std::fs::write(staged.join(SOURCE_FILE), source).map_err(write_error)?;
+    std::fs::write(staged.join(SOURCE_FILE), source).map_err(write_io_error)?;
     Ok(())
 }
 
@@ -928,6 +1006,28 @@ pub fn found(plugins_dir: &Path, id: &str, hash: &str) -> Option<Found> {
     (found.from == hash).then_some(found)
 }
 
+/// Like [`found`], distinguishing a confirmed absence (`Some(None)`) from an
+/// indeterminate read failure (`None`, e.g. `plugins_dir` vanished/symlinked or
+/// an OS read error on `.updates/<id>.json`).
+pub fn found_checked(plugins_dir: &Path, id: &str, hash: &str) -> Option<Option<Found>> {
+    if !zeron_update::is_real_dir(plugins_dir) {
+        return None;
+    }
+    let name = format!("{id}.json");
+    match super::snapshot::read_file_in_child_dir_nofollow(plugins_dir, UPDATES_DIR, &name) {
+        super::snapshot::ReadInRealDir::Bytes(bytes) => {
+            let found: Found = serde_json::from_slice(&bytes).ok()?;
+            Some((found.from == hash).then_some(found))
+        }
+        super::snapshot::ReadInRealDir::FileMissing => Some(None),
+        super::snapshot::ReadInRealDir::DirMissing => {
+            // Normal when `.updates/` has not been created yet inside a real `plugins_dir`.
+            zeron_update::is_real_dir(plugins_dir).then_some(None)
+        }
+        super::snapshot::ReadInRealDir::Error(_) => None,
+    }
+}
+
 pub fn forget_found(plugins_dir: &Path, id: &str) {
     let _ = std::fs::remove_file(found_path(plugins_dir, id));
     let _ = std::fs::remove_file(found_package_path(plugins_dir, id));
@@ -1206,13 +1306,20 @@ pub(crate) mod tests {
         };
         let pkg = parse(signed_package(&key, "focus", "1.0.0", &[], "return 1")).unwrap();
         let missing_plugins = dir.path().join("missing-plugins");
-        assert!(install(&missing_plugins, &pkg, &source, None).is_err());
+        assert_eq!(
+            install(&missing_plugins, &pkg, &source, None).unwrap_err(),
+            crate::plugins::PLUGINS_ROOT_UNAVAILABLE_ERROR
+        );
         assert!(
             !missing_plugins.exists(),
             "install must never recreate a missing plugins root"
         );
         let missing_staged = missing_plugins.join(INCOMING_DIR).join("focus-stage");
-        assert!(stage(&missing_staged, &pkg, &source).is_err());
+        assert_eq!(
+            stage(&missing_staged, &pkg, &source),
+            Err(StageError::MissingParent),
+            "stage must report MissingParent when plugins/.incoming vanishes"
+        );
         assert!(
             !missing_plugins.exists(),
             "stage must never recreate a missing plugins/.incoming ancestor"

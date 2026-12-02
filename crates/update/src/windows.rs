@@ -41,6 +41,11 @@ const UNINSTALL_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstal
 const BETA: &str = "beta";
 /// Where a staged package unpacks, beside the staged `zeron.exe`.
 const PACKAGE: &str = "package";
+/// Sidecar recording that `package\beta\<version>` was moved into
+/// `<install>\beta\<version>` during `apply` so if a sharing lock or crash
+/// interrupts rollback, a later `apply` retry moves it back before validating
+/// the stage.
+const MOVED_VERSION_FILES: &str = "version-files-moved";
 /// Held while one process completes an install ([`complete_install`]), so a
 /// relaunched app and a restarting engine don't both unpack at once.
 const COMPLETING: &str = ".zeron-completing.lock";
@@ -379,15 +384,25 @@ fn install_version_files(
             ensure!(remove_whole(&target), "{} is in use and incomplete", target.display());
         }
     }
-    std::fs::rename(&incoming, &target)
-        .with_context(|| format!("moving {} into place", target.display()))?;
+    let moved_marker = staged.with_file_name(MOVED_VERSION_FILES);
+    std::fs::write(&moved_marker, version)
+        .with_context(|| format!("recording staged move marker {}", moved_marker.display()))?;
+    if let Err(err) = std::fs::rename(&incoming, &target) {
+        let _ = std::fs::remove_file(&moved_marker);
+        return Err(err).with_context(|| format!("moving {} into place", target.display()));
+    }
     Ok(InstalledVersionFiles::MovedFromStage)
 }
 
 /// Move a version folder back from `<install>\beta\<version>` into
 /// `package\beta\<version>` when a subsequent apply step (such as
 /// [`swap_into_place`]) fails, keeping the staged update intact for retry.
-fn restore_staged_version_files(staged: &Path, directory: &Path, version: &str) {
+///
+/// Clears [`MOVED_VERSION_FILES`] ONLY when the rename back succeeds; if a
+/// transient sharing lock blocks rollback, the marker stays on disk so
+/// [`recover_moved_staged_version_files`] completes the rollback on the next
+/// retry before validating the stage.
+fn restore_staged_version_files(staged: &Path, directory: &Path, version: &str) -> bool {
     let target = version_files(directory, version);
     let incoming_beta = staged.with_file_name(PACKAGE).join(BETA);
     let incoming = incoming_beta.join(version);
@@ -396,8 +411,67 @@ fn restore_staged_version_files(staged: &Path, directory: &Path, version: &str) 
         && std::fs::symlink_metadata(&incoming).is_err()
         && std::fs::rename(&target, &incoming).is_ok()
     {
+        let _ = std::fs::remove_file(staged.with_file_name(MOVED_VERSION_FILES));
+        let _ = std::fs::remove_dir(directory.join(BETA));
+        true
+    } else {
+        false
+    }
+}
+
+/// Complete any interrupted rollback recorded by [`MOVED_VERSION_FILES`]
+/// before [`super::validate_windows_apply_stage`] inspects `package\beta\<version>`.
+///
+/// Only acts when the recorded version matches `probed_exe_version` (bound to
+/// the checksum-verified `staged --version`), so a tampered sidecar can never
+/// pull an unrelated installed version folder into the staging directory.
+fn recover_moved_staged_version_files(
+    staged: &Path,
+    directory: &Path,
+    probed_exe_version: &str,
+) -> anyhow::Result<()> {
+    let marker = staged.with_file_name(MOVED_VERSION_FILES);
+    match std::fs::symlink_metadata(&marker) {
+        Ok(_) if super::is_real_file(&marker) => {}
+        Ok(_) => {
+            let _ = std::fs::remove_file(&marker);
+            return Ok(());
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => {
+            return Err(err).with_context(|| format!("checking {}", marker.display()));
+        }
+    }
+    let recorded = match std::fs::read_to_string(&marker) {
+        Ok(text) => text.trim().to_owned(),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => {
+            return Err(err).with_context(|| format!("reading {}", marker.display()));
+        }
+    };
+    if recorded != probed_exe_version.trim() || !valid_version(&recorded) {
+        let _ = std::fs::remove_file(&marker);
+        return Ok(());
+    }
+    let incoming_beta = staged.with_file_name(PACKAGE).join(BETA);
+    let incoming = incoming_beta.join(&recorded);
+    if std::fs::symlink_metadata(&incoming).is_ok() {
+        let _ = std::fs::remove_file(&marker);
+        return Ok(());
+    }
+    let target = version_files(directory, &recorded);
+    if super::is_real_dir(&incoming_beta) && super::is_real_dir(&target) {
+        std::fs::rename(&target, &incoming).with_context(|| {
+            format!(
+                "restoring {} back to {} before retrying update",
+                target.display(),
+                incoming.display()
+            )
+        })?;
+        let _ = std::fs::remove_file(&marker);
         let _ = std::fs::remove_dir(directory.join(BETA));
     }
+    Ok(())
 }
 
 /// Install a packaged update's `beta\<version>` folder (when `packaged_update`
@@ -427,7 +501,7 @@ fn install_version_files_and_swap(
             allow_legacy,
         ) {
             if outcome == InstalledVersionFiles::MovedFromStage {
-                restore_staged_version_files(staged, directory, version);
+                let _ = restore_staged_version_files(staged, directory, version);
             }
             bail!("installed {BETA}\\{version} folder is incomplete");
         }
@@ -437,9 +511,12 @@ fn install_version_files_and_swap(
     };
     if let Err(err) = swap_into_place(staged, installed) {
         if outcome == InstalledVersionFiles::MovedFromStage {
-            restore_staged_version_files(staged, directory, version);
+            let _ = restore_staged_version_files(staged, directory, version);
         }
         return Err(err);
+    }
+    if outcome == InstalledVersionFiles::MovedFromStage {
+        let _ = std::fs::remove_file(staged.with_file_name(MOVED_VERSION_FILES));
     }
     Ok(())
 }
@@ -630,9 +707,12 @@ pub async fn complete_install(
         let outcome = install_version_files(&exe, directory, version)?;
         if !files_complete(&version_files(directory, version)) {
             if outcome == InstalledVersionFiles::MovedFromStage {
-                restore_staged_version_files(&exe, directory, version);
+                let _ = restore_staged_version_files(&exe, directory, version);
             }
             bail!("installed {BETA}\\{version} folder is still incomplete");
+        }
+        if outcome == InstalledVersionFiles::MovedFromStage {
+            let _ = std::fs::remove_file(exe.with_file_name(MOVED_VERSION_FILES));
         }
         return Ok(Completion::Installed);
     }
@@ -847,6 +927,7 @@ fn apply_locked(staged: &Path, directory: &Path, relaunch: bool) -> anyhow::Resu
     recover_from_backup(&installed)?;
     let is_zgx_install = packaged() || version_files(directory, super::app_version()).is_dir();
     let exe_version = probe_staged_version_blocking(staged)?;
+    recover_moved_staged_version_files(staged, directory, &exe_version)?;
     let (version, stage_kind) = super::validate_windows_apply_stage(
         staged,
         is_zgx_install,
@@ -874,6 +955,7 @@ fn apply_locked(staged: &Path, directory: &Path, relaunch: bool) -> anyhow::Resu
     let _ = std::fs::remove_file(staged.with_file_name("sha256"));
     let _ = std::fs::remove_file(staged.with_file_name("version"));
     let _ = std::fs::remove_file(staged.with_file_name(super::WINDOWS_STAGE_KIND_FILE));
+    let _ = std::fs::remove_file(staged.with_file_name(MOVED_VERSION_FILES));
     let _ = std::fs::remove_dir_all(staged.with_file_name(PACKAGE));
     if let Some(parent) = staged.parent() {
         let _ = std::fs::remove_dir(parent);
@@ -1777,5 +1859,48 @@ mod tests {
             .unwrap();
         assert_eq!(std::fs::read(&installed).unwrap(), b"new-0.3.24");
         assert!(files_complete(&version_files(install.path(), "0.3.24")));
+        assert!(!stage.join(MOVED_VERSION_FILES).exists());
+
+        // Also test interrupted rollback (e.g. sharing lock blocked `restore_staged_version_files`
+        // after `install_version_files` moved `package\beta\0.3.25` into `<install>\beta\0.3.25`):
+        // `recover_moved_staged_version_files` must restore the stage before validation so retry
+        // succeeds once the lock clears.
+        let stage2 = install.path().join(".zeron-update-interrupted-rollback");
+        let staged_exe2 = stage2.join("zeron.exe");
+        let staged_pkg2 = stage2.join(PACKAGE).join(BETA).join("0.3.25");
+        write_complete_windows_pkg_for_test(&staged_pkg2, "0.3.25");
+        std::fs::write(&staged_exe2, b"new-0.3.25").unwrap();
+        std::fs::write(
+            stage2.join("sha256"),
+            format!("{:x}", Sha256::digest(b"new-0.3.25")),
+        )
+        .unwrap();
+        std::fs::write(stage2.join("version"), "0.3.25").unwrap();
+        std::fs::write(
+            stage2.join(super::super::WINDOWS_STAGE_KIND_FILE),
+            super::super::WindowsStageKind::Packaged.as_str(),
+        )
+        .unwrap();
+        assert_eq!(
+            install_version_files(&staged_exe2, install.path(), "0.3.25").unwrap(),
+            InstalledVersionFiles::MovedFromStage
+        );
+        assert!(stage2.join(MOVED_VERSION_FILES).is_file());
+        assert!(!staged_pkg2.exists());
+        assert!(
+            super::super::validate_windows_apply_stage(&staged_exe2, true, "0.3.24", Some("0.3.25"))
+                .is_err()
+        );
+        // On retry, `recover_moved_staged_version_files` moves `0.3.25` back
+        // into `package\beta\0.3.25` so stage validation and apply both succeed.
+        recover_moved_staged_version_files(&staged_exe2, install.path(), "0.3.25").unwrap();
+        assert!(!stage2.join(MOVED_VERSION_FILES).exists());
+        assert!(files_complete(&staged_pkg2));
+        super::super::validate_windows_apply_stage(&staged_exe2, true, "0.3.24", Some("0.3.25"))
+            .unwrap();
+        install_version_files_and_swap(&staged_exe2, install.path(), &installed, "0.3.25", true)
+            .unwrap();
+        assert_eq!(std::fs::read(&installed).unwrap(), b"new-0.3.25");
+        assert!(files_complete(&version_files(install.path(), "0.3.25")));
     }
 }

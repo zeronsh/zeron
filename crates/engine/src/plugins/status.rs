@@ -119,7 +119,90 @@ pub enum LoadState {
     Unreadable(String),
 }
 
+/// Reject duplicate keys inside any JSON object at any nesting depth (including
+/// `Decision.grants` `serde_json::Value` payloads, where `serde_json::Value`
+/// deserialization otherwise silently overwrites earlier keys).
+fn reject_duplicate_json_keys(bytes: &[u8]) -> Result<(), String> {
+    struct UniqueJson;
+
+    impl<'de> serde::Deserialize<'de> for UniqueJson {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct Visitor;
+
+            impl<'de> serde::de::Visitor<'de> for Visitor {
+                type Value = UniqueJson;
+
+                fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    formatter.write_str("a JSON value without duplicate object keys")
+                }
+
+                fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                    Ok(UniqueJson)
+                }
+
+                fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                    Ok(UniqueJson)
+                }
+
+                fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                    Ok(UniqueJson)
+                }
+
+                fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                    Ok(UniqueJson)
+                }
+
+                fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                    Ok(UniqueJson)
+                }
+
+                fn visit_string<E>(self, _: String) -> Result<Self::Value, E> {
+                    Ok(UniqueJson)
+                }
+
+                fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                    Ok(UniqueJson)
+                }
+
+                fn visit_none<E>(self) -> Result<Self::Value, E> {
+                    Ok(UniqueJson)
+                }
+
+                fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                    self,
+                    mut seq: A,
+                ) -> Result<Self::Value, A::Error> {
+                    while seq.next_element::<UniqueJson>()?.is_some() {}
+                    Ok(UniqueJson)
+                }
+
+                fn visit_map<A: serde::de::MapAccess<'de>>(
+                    self,
+                    mut map: A,
+                ) -> Result<Self::Value, A::Error> {
+                    let mut seen = std::collections::HashSet::new();
+                    while let Some((key, _)) = map.next_entry::<String, UniqueJson>()? {
+                        if !seen.insert(key.clone()) {
+                            return Err(serde::de::Error::custom(format!(
+                                "duplicate JSON key `{key}`"
+                            )));
+                        }
+                    }
+                    Ok(UniqueJson)
+                }
+            }
+
+            deserializer.deserialize_any(Visitor)
+        }
+    }
+
+    serde_json::from_slice::<UniqueJson>(bytes)
+        .map(|_| ())
+        .map_err(|err| format!("invalid {STATE_FILE}: {err}"))
+}
+
 fn parse_state_strict(bytes: &[u8]) -> Result<State, String> {
+    reject_duplicate_json_keys(bytes)?;
     let value: serde_json::Value =
         serde_json::from_slice(bytes).map_err(|err| format!("invalid {STATE_FILE}: {err}"))?;
     let Some(root) = value.as_object() else {

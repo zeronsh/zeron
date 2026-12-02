@@ -70,28 +70,25 @@ pub(super) const PLUGINS_ROOT_UNAVAILABLE_ERROR: &str =
 /// SQLite's files beside it. A plugin installed later under the id starts
 /// with none of it.
 pub(crate) fn forget_storage(plugins_dir: &Path, id: &str) {
-    let storage = plugins_dir.join(".storage");
-    for end in ["json", "settings.json", "sqlite3", "sqlite3-wal", "sqlite3-shm"] {
-        let _ = std::fs::remove_file(storage.join(format!("{id}.{end}")));
+    let mut names: Vec<String> = ["json", "settings.json", "sqlite3", "sqlite3-wal", "sqlite3-shm"]
+        .into_iter()
+        .map(|end| format!("{id}.{end}"))
+        .collect();
+    if let Some(store_name) = Services::store_path(Path::new(""), id)
+        .file_name()
+        .and_then(|n| n.to_str())
+    {
+        names.push(store_name.to_owned());
     }
-    let _ = std::fs::remove_file(Services::store_path(&storage, id));
+    snapshot::remove_files_in_child_dir_nofollow(plugins_dir, ".storage", &names);
 }
 
 /// Take away what removing plugins left in `plugins_dir/.removed` (each is
 /// moved there first, so it's gone from the list at once, then deleted).
+/// Opens both `plugins_dir` and `.removed` without following symlinks or
+/// junctions and deletes strictly relative to the held directory handle.
 pub(crate) fn sweep_removed(plugins_dir: &Path) {
-    let removed = plugins_dir.join(REMOVED_DIR);
-    let Ok(listed) = std::fs::read_dir(&removed) else { return };
-    for entry in listed.flatten() {
-        let path = entry.path();
-        let gone = match entry.file_type() {
-            Ok(t) if t.is_dir() => std::fs::remove_dir_all(&path),
-            _ => std::fs::remove_file(&path),
-        };
-        if let Err(error) = gone {
-            tracing::debug!(path = %path.display(), %error, "plugins: couldn't delete a removed plugin yet");
-        }
-    }
+    snapshot::sweep_child_dir_nofollow(plugins_dir, REMOVED_DIR);
 }
 /// `PluginSend`'s `data`, serialized (checked again where it lands).
 pub const MAX_SEND_BYTES: usize = 64 * 1024;
@@ -1397,8 +1394,10 @@ impl Plugins {
         let worker = runtime.spawn(Self::worker(Arc::downgrade(&self.inner), rx));
         let this = self.clone();
         let setup = runtime.spawn(async move {
-            let plugins_dir = this.inner.plugins_dir.clone();
-            let _ = tokio::task::spawn_blocking(move || sweep_removed(&plugins_dir)).await;
+            if !this.inner.state_unreadable.load(Ordering::SeqCst) {
+                let plugins_dir = this.inner.plugins_dir.clone();
+                let _ = tokio::task::spawn_blocking(move || sweep_removed(&plugins_dir)).await;
+            }
             let watcher = this.clone();
             let _ = tokio::task::spawn_blocking(move || watcher.install_watch(tx)).await;
             this.register_key().await;
@@ -2284,12 +2283,33 @@ impl Plugins {
             }
         }
 
+        let prior_user_meta: HashMap<String, (Option<serde_json::Value>, Option<serde_json::Value>)> =
+            prior_entries
+                .iter()
+                .filter(|e| !e.item.builtin)
+                .map(|e| {
+                    (
+                        e.item.id.clone(),
+                        (e.item.source.clone(), e.item.update.clone()),
+                    )
+                })
+                .collect();
         for entry in entries.iter_mut() {
             // Clear any snapshot path before verification so a failed
             // `snapshot::ensure` can NEVER publish a runnable snapshot path.
             entry.item.snapshot = None;
             if !preserved.contains(&(entry.item.id.clone(), entry.item.builtin)) {
-                lifecycle::annotate(&self.inner.plugins_dir, &mut entry.item);
+                let (prior_source, prior_update) = prior_user_meta
+                    .get(&entry.item.id)
+                    .map_or((None, None), |(s, u)| (s.as_ref(), u.as_ref()));
+                if lifecycle::annotate(
+                    &self.inner.plugins_dir,
+                    &mut entry.item,
+                    prior_source,
+                    prior_update,
+                ) {
+                    transient_user_retry = true;
+                }
             }
         }
         entries.sort_by(|a, b| {
@@ -3363,47 +3383,41 @@ impl Plugins {
                         "\"{unknown}\" isn't a permission Zeron knows"
                     )));
                 }
-                let dir = self.inner.plugins_dir.join(&p.id);
                 let this = self.clone();
                 let id = p.id.clone();
                 tokio::task::spawn_blocking(move || -> Result<(), String> {
-                    {
-                        let io = lock(&this.inner.state_io);
-                        if !this.try_reload_unreadable_state_locked(&io) {
-                            return Err(STATE_UNREADABLE_ERROR.to_string());
-                        }
-                        if !this.inner.user_root_initialized.load(Ordering::SeqCst) {
-                            std::fs::create_dir_all(&this.inner.plugins_dir)
-                                .map_err(|_| "Couldn't make the plugins folder".to_string())?;
-                            this.inner.user_root_initialized.store(true, Ordering::SeqCst);
-                        }
-                    }
-                    // For an already-initialized root we NEVER call
-                    // `create_dir_all(&plugins_dir)` (nor inside `scaffold::write`,
-                    // which uses non-recursive `create_dir`): if the plugins root
-                    // vanished or moved aside at any point, child creation fails
-                    // atomically with NotFound without recreating the root empty.
-                    scaffold::write(
-                        &dir,
+                    this.ensure_plugins_root_for_write(true)
+                        .map_err(|e| match e {
+                            RpcError::Failed(msg) => msg,
+                            other => other.to_string(),
+                        })?;
+                    let key = signing::load_or_create_key(&this.inner.data_dir)?;
+                    let (guide, _) = guides::ensure(&this.inner.data_dir);
+                    let readme = guides::plugin_readme(p.name.trim(), &guide);
+                    // Creates `<plugins>/<id>` and every scaffold file
+                    // (including README.md and signed zeron-plugin.json)
+                    // strictly relative to a verified nofollow `plugins_dir`
+                    // handle so a missing or symlink-replaced root can never be
+                    // recreated or written through.
+                    let signed_bytes = scaffold::write_signed_in_root(
+                        &this.inner.plugins_dir,
                         &id,
                         p.name.trim(),
                         p.description.as_deref().unwrap_or(""),
                         &p.permissions,
+                        &readme,
+                        &key,
                     )?;
-                    // Its README, linking the guide (signed with the rest).
-                    let (guide, _) = guides::ensure(&this.inner.data_dir);
-                    let _ = std::fs::write(
-                        dir.join(guides::README),
-                        guides::plugin_readme(p.name.trim(), &guide),
-                    );
-                    // Own before it's signed: the watcher's re-sign sees it as own.
-                    let key = signing::load_or_create_key(&this.inner.data_dir)?;
-                    this.update_state(|state| {
+                    lock(&this.inner.written).insert(id.clone(), signed_bytes);
+                    if let Err(err) = this.update_state(|state| {
                         state.own.insert(id.clone());
-                    })
-                    .map_err(|e| e.to_string())?;
-                    if let Some(bytes) = sign_folder(&dir, &key)? {
-                        lock(&this.inner.written).insert(id, bytes);
+                    }) {
+                        lock(&this.inner.written).remove(&id);
+                        snapshot::remove_child_in_existing_dir_nofollow(
+                            &this.inner.plugins_dir,
+                            &id,
+                        );
+                        return Err(err.to_string());
                     }
                     Ok(())
                 })

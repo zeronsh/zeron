@@ -4019,6 +4019,8 @@ async fn plugins_corrupt_state_json_is_preserved_and_withholds_runnable_plugins(
         r#"{"builtin_off":["git"],"builtin_off":[]}"#,
         r#"{"decisions":{"third":{"allowed":false},"third":{"allowed":true}}}"#,
         r#"{"decisions":{"third":{"allowed":false,"allowed":true}}}"#,
+        r#"{"decisions":{"third":{"allowed":true,"grants":{"permissions":["ui.add"],"permissions":[]}}}}"#,
+        r#"{"decisions":{"third":{"allowed":true,"grants":{"tools":[{"name":"a","name":"b"}]}}}}"#,
         r#"{
   "own": ["mine"],
   "builtin_off": ["git"],
@@ -4533,4 +4535,171 @@ fn plugins_large_state_over_8mib_saves_and_reloads() {
             panic!("engine must reload any state it saved, got Unreadable({err})")
         }
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn plugins_sweep_removed_does_not_follow_symlinks() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // Case A: `plugins/` itself is a symlink to an external directory with `.removed/victim`.
+    let external_root = dir.path().join("external-root");
+    std::fs::create_dir_all(external_root.join(REMOVED_DIR).join("victim")).unwrap();
+    std::fs::write(
+        external_root.join(REMOVED_DIR).join("victim/keep.txt"),
+        "safe-a",
+    )
+    .unwrap();
+    let linked_plugins = dir.path().join("linked-plugins");
+    std::os::unix::fs::symlink(&external_root, &linked_plugins).unwrap();
+    super::sweep_removed(&linked_plugins);
+    assert_eq!(
+        std::fs::read_to_string(external_root.join(REMOVED_DIR).join("victim/keep.txt")).unwrap(),
+        "safe-a",
+        "sweep_removed must never follow a symlinked plugins/ root"
+    );
+
+    // Case B: `plugins/` is real, but `plugins/.removed` is a symlink to an external directory.
+    let real_plugins = dir.path().join("real-plugins");
+    std::fs::create_dir_all(&real_plugins).unwrap();
+    let external_removed = dir.path().join("external-removed");
+    std::fs::create_dir_all(external_removed.join("victim")).unwrap();
+    std::fs::write(external_removed.join("victim/keep.txt"), "safe-b").unwrap();
+    std::os::unix::fs::symlink(&external_removed, real_plugins.join(REMOVED_DIR)).unwrap();
+    super::sweep_removed(&real_plugins);
+    assert_eq!(
+        std::fs::read_to_string(external_removed.join("victim/keep.txt")).unwrap(),
+        "safe-b",
+        "sweep_removed must never follow a symlinked .removed directory"
+    );
+
+    // Case C: both `plugins/` and `plugins/.removed` are real, and a removed plugin
+    // inside `.removed` contains a symlink pointing outside: the entry and link are
+    // removed without deleting files in the external target.
+    std::fs::remove_file(real_plugins.join(REMOVED_DIR)).unwrap();
+    let old_dir = real_plugins.join(REMOVED_DIR).join("old-1");
+    std::fs::create_dir_all(&old_dir).unwrap();
+    std::fs::write(old_dir.join("init.luau"), "return 1").unwrap();
+    let external_leaf = dir.path().join("external-leaf");
+    std::fs::create_dir_all(&external_leaf).unwrap();
+    std::fs::write(external_leaf.join("keep.txt"), "safe-c").unwrap();
+    std::os::unix::fs::symlink(&external_leaf, old_dir.join("escape")).unwrap();
+    super::sweep_removed(&real_plugins);
+    assert!(!old_dir.exists(), "real removed plugin should be swept");
+    assert_eq!(
+        std::fs::read_to_string(external_leaf.join("keep.txt")).unwrap(),
+        "safe-c",
+        "sweep_removed must never follow nested symlinks inside removed plugins"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn plugins_new_plugin_refuses_symlinked_initialized_root() {
+    let f = fixture();
+    // Initialize the real `plugins/` root (`user_root_initialized == true`).
+    f.plugins
+        .update_state(|state| {
+            state.builtin_off.insert("git".into());
+        })
+        .unwrap();
+    f.plugins.rescan().await;
+    assert!(
+        f.plugins
+            .inner
+            .user_root_initialized
+            .load(std::sync::atomic::Ordering::SeqCst)
+    );
+
+    // Move the real `plugins/` aside and replace it with a symlink to `decoy`.
+    let away = f.data.join("plugins-real-new");
+    let decoy = f.data.join("decoy-new-plugin");
+    std::fs::create_dir_all(&decoy).unwrap();
+    std::fs::rename(f.plugins.plugins_dir(), &away).unwrap();
+    std::os::unix::fs::symlink(&decoy, f.plugins.plugins_dir()).unwrap();
+
+    let err = call(
+        &f.plugins,
+        methods::NEW_PLUGIN,
+        serde_json::json!({ "id": "escaped", "name": "Escaped" }),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err.contains("temporarily unavailable"),
+        "expected unavailable root refusal from NewPlugin, got: {err}"
+    );
+    assert!(
+        !decoy.join("escaped").exists(),
+        "NewPlugin must never write scaffold or README through a symlinked plugins/ root"
+    );
+    assert!(
+        super::scaffold::write(
+            &f.plugins.plugins_dir().join("direct-escape"),
+            "direct-escape",
+            "Direct Escape",
+            "",
+            &[],
+        )
+        .is_err()
+    );
+    assert!(
+        !decoy.join("direct-escape").exists(),
+        "scaffold::write must never write through a symlinked parent directory"
+    );
+
+    std::fs::remove_file(f.plugins.plugins_dir()).unwrap();
+    std::fs::rename(&away, f.plugins.plugins_dir()).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn plugins_unreadable_source_json_preserves_prior_source_and_recovers() {
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    use std::os::unix::fs::PermissionsExt as _;
+    let f = fixture();
+    let (key, _) = signing::SigningKey::generate().unwrap();
+    let pkg_path = f.data.join("sourced.zeron-plugin");
+    std::fs::write(&pkg_path, signed_package(&key, "sourced", "1.0.0", &[], "return 1")).unwrap();
+    let installed = call(
+        &f.plugins,
+        methods::INSTALL_PLUGIN,
+        serde_json::json!({ "path": pkg_path.display().to_string() }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(installed["plugin"]["source"], serde_json::json!({ "kind": "file" }));
+
+    // Make `.source.json` temporarily unreadable (`EACCES`): the engine must
+    // preserve the last known `source`, flag `source_indeterminate: true`, and
+    // schedule a transient retry rather than clearing `source` (which would make
+    // desktop treat the plugin as replaced and erase its UI state).
+    let source_path = f.plugins.plugins_dir().join("sourced").join(install::SOURCE_FILE);
+    std::fs::set_permissions(&source_path, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let during = item(&f.plugins, "sourced").await;
+    assert_eq!(
+        during["source"],
+        serde_json::json!({ "kind": "file" }),
+        "transient .source.json read error must preserve prior source: {during}"
+    );
+    assert_eq!(
+        during["source_indeterminate"], true,
+        "transient .source.json read error must set source_indeterminate=true: {during}"
+    );
+    assert!(
+        lock(&f.plugins.inner.transient_retry).pending,
+        "transient .source.json read error must schedule a transient retry"
+    );
+
+    // Restoring read permissions clears `source_indeterminate` on the next scan.
+    std::fs::set_permissions(&source_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let after = item(&f.plugins, "sourced").await;
+    assert_eq!(after["source"], serde_json::json!({ "kind": "file" }));
+    assert!(
+        after.get("source_indeterminate").is_none()
+            || after["source_indeterminate"] == serde_json::json!(false),
+        "recovered .source.json read should clear source_indeterminate: {after}"
+    );
 }

@@ -589,9 +589,22 @@ fn reconcile_list(
                 }
                 incoming.push(kept);
             }
-        } else if !user_ready
-            && !incoming.iter().any(|new| new.id() == old.id() && !new.builtin())
+        } else if let Some(existing) = incoming
+            .iter_mut()
+            .find(|new| new.id() == old.id() && !new.builtin())
         {
+            // If `.source.json` hit a transient read failure (e.g. after an
+            // engine restart before the engine has its own cached source, or if
+            // the root moved mid-scan), preserve desktop's last known source so
+            // `gone()` does not misclassify the plugin as replaced and erase
+            // persisted UI state.
+            if existing.json["source_indeterminate"].as_bool().unwrap_or(false)
+                && existing.json["source"].is_null()
+                && !old.json["source"].is_null()
+            {
+                existing.json["source"] = old.json["source"].clone();
+            }
+        } else if !user_ready {
             let mut kept = old.clone();
             if state_unreadable {
                 withhold_item(&mut kept);
@@ -4905,6 +4918,31 @@ mod tests {
         assert!(broken_builtin.json.get("snapshot").is_none());
         assert!(broken_builtin.permissions().is_empty());
         assert!(broken_builtin.network_hosts().is_empty());
+
+        // 9. Transient `.source.json` read failure (`source_indeterminate = true` with
+        //    `source: null` on an otherwise matching user plugin) preserves desktop's
+        //    last known source and MUST NOT treat the plugin as replaced (`gone` stays empty).
+        let focus_indeterminate = item(json!({
+            "id": "focus", "name": "Focus", "builtin": false, "status": "on",
+            "source_indeterminate": true
+        }));
+        let (merged_indet, gone_indet) = reconcile_list(
+            &[before[0].clone()],
+            vec![focus_indeterminate],
+            true,
+            true,
+            false,
+            false,
+        );
+        assert!(
+            gone_indet.is_empty(),
+            "indeterminate .source.json read must NOT forget persisted plugin state: {gone_indet:?}"
+        );
+        assert_eq!(
+            merged_indet[0].json["source"],
+            json!({ "kind": "git", "url": "https://a/focus" }),
+            "desktop must preserve last known source across indeterminate engine reads"
+        );
 
         // 9. Restarted engine with unreadable `.state.json` AND unready roots MUST withhold
         //    previously running user and built-in plugins (unloading VMs and stripping grants)

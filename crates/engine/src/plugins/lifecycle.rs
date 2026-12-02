@@ -137,11 +137,22 @@ impl Plugins {
                         installed_at: 0,
                     };
                     let result = self.install_package(package, source).await;
-                    if let Err(RpcError::Failed(ref msg)) = result
-                        && (msg == super::PLUGINS_ROOT_UNAVAILABLE_ERROR
-                            || msg == super::STATE_UNREADABLE_ERROR)
-                    {
-                        lock(&self.inner.uploads).restore(upload_id, origin, backup);
+                    if let Err(ref err) = result {
+                        let root_or_state_error = matches!(
+                            err,
+                            RpcError::Failed(msg)
+                                if msg == super::PLUGINS_ROOT_UNAVAILABLE_ERROR
+                                    || msg == super::STATE_UNREADABLE_ERROR
+                        );
+                        if root_or_state_error
+                            || !zeron_update::is_real_dir(&self.inner.plugins_dir)
+                            || self
+                                .inner
+                                .state_unreadable
+                                .load(std::sync::atomic::Ordering::SeqCst)
+                        {
+                            lock(&self.inner.uploads).restore(upload_id, origin, backup);
+                        }
                     }
                     return result;
                 }
@@ -638,13 +649,42 @@ impl Plugins {
 }
 
 /// What a scan adds to an item from someone else: where it came from, and
-/// the update found for it.
-pub(super) fn annotate(plugins_dir: &Path, item: &mut super::scan::PluginItem) {
+/// the update found for it. Preserves prior metadata on indeterminate reads
+/// (e.g. transient I/O errors or a root moved between enumeration and
+/// annotation) and returns `true` when a bounded retry rescan should be
+/// scheduled.
+pub(super) fn annotate(
+    plugins_dir: &Path,
+    item: &mut super::scan::PluginItem,
+    prior_source: Option<&Value>,
+    prior_update: Option<&Value>,
+) -> bool {
     if item.builtin {
-        return;
+        return false;
     }
-    let dir = Path::new(&item.dir);
-    item.source = Source::load(dir).map(|s| s.shown());
-    item.update = install::found(plugins_dir, &item.id, &item.hash).map(|f| f.shown());
+    let mut transient = false;
+    match Source::load_checked(plugins_dir, &item.id) {
+        install::SourceLoad::Loaded(source) => {
+            item.source = Some(source.shown());
+            item.source_indeterminate = false;
+        }
+        install::SourceLoad::Missing => {
+            item.source = None;
+            item.source_indeterminate = false;
+        }
+        install::SourceLoad::Indeterminate => {
+            item.source = prior_source.cloned();
+            item.source_indeterminate = true;
+            transient = true;
+        }
+    }
+    match install::found_checked(plugins_dir, &item.id, &item.hash) {
+        Some(found) => item.update = found.map(|f| f.shown()),
+        None => {
+            item.update = prior_update.cloned();
+            transient = true;
+        }
+    }
+    transient
 }
 
