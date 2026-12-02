@@ -260,8 +260,7 @@ impl AgentAccountsConfig {
             cursor_sdk_auth_file: home_dir().join(".cursor").join("sdk").join("auth.json"),
             antigravity_home: zeron_harness::acp::antigravity_home().ok(),
             antigravity_keychain: keychain
-                && std::env::var_os("AGY_ACP_FORCE_FILE_STORAGE")
-                    .is_none_or(|v| !matches!(v.to_str(), Some("1" | "true"))),
+                && !antigravity_force_file_storage_env(),
             grok_home: stores::default_grok_home(),
             devin_credentials_file: stores::default_devin_credentials_file(),
             opencode_auth_file: stores::default_opencode_auth_file(),
@@ -5032,6 +5031,20 @@ fn antigravity_file_login(token: &serde_json::Value, email: Option<String>) -> O
     })
 }
 
+fn parse_truthy_env_flag(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|v| {
+        v.to_str().is_some_and(|s| {
+            let trimmed = s.trim();
+            trimmed == "1" || trimmed.eq_ignore_ascii_case("true")
+        })
+    })
+}
+
+fn antigravity_force_file_storage_env() -> bool {
+    parse_truthy_env_flag(std::env::var_os("AGY_ACP_FORCE_FILE_STORAGE").as_deref())
+        || parse_truthy_env_flag(std::env::var_os("AGY_CLI_FORCE_FILE_TOKEN_STORAGE").as_deref())
+}
+
 async fn detect_antigravity_login(home: &Path, keychain: bool) -> Option<AntigravityLogin> {
     let method = zeron_harness::acp::antigravity_saved_auth_method(home)
         .unwrap_or_else(|| "oauth-personal".into());
@@ -7449,6 +7462,20 @@ mod login_tests {
         );
         std::fs::remove_file(acp.join("acp_token.json")).unwrap();
         assert_eq!(detect_antigravity_login(&home, false).await, None);
+    }
+
+    #[test]
+    fn antigravity_force_file_storage_flag_parses_truthy_values() {
+        use std::ffi::OsStr;
+        assert!(parse_truthy_env_flag(Some(OsStr::new("1"))));
+        assert!(parse_truthy_env_flag(Some(OsStr::new(" 1 "))));
+        assert!(parse_truthy_env_flag(Some(OsStr::new("true"))));
+        assert!(parse_truthy_env_flag(Some(OsStr::new("TRUE"))));
+        assert!(parse_truthy_env_flag(Some(OsStr::new(" True "))));
+        assert!(!parse_truthy_env_flag(Some(OsStr::new("0"))));
+        assert!(!parse_truthy_env_flag(Some(OsStr::new("false"))));
+        assert!(!parse_truthy_env_flag(Some(OsStr::new(""))));
+        assert!(!parse_truthy_env_flag(None));
     }
 
     #[tokio::test]

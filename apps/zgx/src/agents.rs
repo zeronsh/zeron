@@ -467,6 +467,7 @@ pub fn install(host: &ScriptHost) {
     host.action("agents.dismiss", move |id| {
         if let Some(login) = a.logins.borrow_mut().get_mut(&text(&id)) {
             login.failed = false;
+            login.note = None;
         }
         a.publish();
     });
@@ -1281,8 +1282,21 @@ impl Agents {
             login.waiting = false;
             login.failed = failed;
             login.code = false;
+            if !failed {
+                login.note = None;
+            }
         }
         self.publish();
+    }
+
+    fn fail_complete(&self, id: &str, generation: u64, error: &str) -> Outcome {
+        let outcome = fail(error);
+        let note = error.trim();
+        if !note.is_empty() && !matches!(note, "offline" | "closed") {
+            self.note(id, generation, Some(note));
+        }
+        self.settle(id, generation, true);
+        outcome
     }
 
     /// A sign-in that asked for a code, finished with the one pasted back.
@@ -1306,8 +1320,7 @@ impl Agents {
             }
             Err(error) => {
                 eprintln!("zeron-zgx: agents: {id}'s code didn't finish the sign-in: {error}");
-                self.settle(&id, generation, true);
-                Err(fail(&error))
+                Err(self.fail_complete(&id, generation, &error))
             }
         }
     }
@@ -2375,6 +2388,78 @@ mod tests {
         );
         agents.settle("antigravity", 2, false);
         assert_eq!(agents.logins.borrow()["antigravity"].note, None);
+    }
+
+    #[test]
+    fn fail_complete_records_non_offline_error_and_ignores_stale_generations() {
+        let agents = Agents::new();
+        agents.logins.borrow_mut().insert(
+            "antigravity".into(),
+            Login {
+                generation: 2,
+                waiting: true,
+                code: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            agents.fail_complete("antigravity", 1, "  Antigravity sign-in failed: stale  "),
+            "failed"
+        );
+        {
+            let logins = agents.logins.borrow();
+            let login = &logins["antigravity"];
+            assert!(login.waiting);
+            assert!(login.code);
+            assert!(!login.failed);
+            assert_eq!(login.note, None);
+        }
+
+        assert_eq!(agents.fail_complete("antigravity", 2, "offline"), "offline");
+        {
+            let logins = agents.logins.borrow();
+            let login = &logins["antigravity"];
+            assert!(!login.waiting);
+            assert!(!login.code);
+            assert!(login.failed);
+            assert_eq!(login.note, None);
+        }
+
+        assert_eq!(agents.fail_complete("antigravity", 2, "closed"), "offline");
+        assert_eq!(agents.logins.borrow()["antigravity"].note, None);
+
+        assert_eq!(
+            agents.fail_complete(
+                "antigravity",
+                2,
+                "  Antigravity sign-in failed: invalid_grant  "
+            ),
+            "failed"
+        );
+        {
+            let logins = agents.logins.borrow();
+            let login = &logins["antigravity"];
+            assert!(!login.waiting);
+            assert!(!login.code);
+            assert!(login.failed);
+            assert_eq!(
+                login.note.as_deref(),
+                Some("Antigravity sign-in failed: invalid_grant")
+            );
+        }
+
+        assert_eq!(
+            agents.fail_complete(
+                "antigravity",
+                2,
+                "Antigravity sign-in failed: dial tcp: network is unreachable"
+            ),
+            "offline"
+        );
+        assert_eq!(
+            agents.logins.borrow()["antigravity"].note.as_deref(),
+            Some("Antigravity sign-in failed: dial tcp: network is unreachable")
+        );
     }
 }
 
