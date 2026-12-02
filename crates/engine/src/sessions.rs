@@ -502,10 +502,16 @@ struct Inner {
     /// (entered/exited strictly via `BlockingWaitGuard` on authenticated MCP
     /// dispatch). Parsed shell text never sets operational `blocked_on_wait`.
     wait_state: Mutex<HashMap<String, ChatWaitState>>,
-    /// Per-chat authenticated MCP/CLI tool dispatches observed during the
-    /// active run, used to stamp authoritative durable tool identity onto
-    /// wrapped/opaque CLI shell executions and suppress private tails.
-    auth_dispatches: Mutex<HashMap<String, Vec<zeron_mcp::AuthenticatedToolDispatch>>>,
+    /// Per-chat authenticated CLI tool dispatches observed during the active
+    /// run, keyed by chat and filtered by per-run `grant_id` so durable tool
+    /// identity and privacy suppression apply even for wrapped/opaque CLI calls.
+    auth_dispatches: Mutex<HashMap<String, Vec<ObservedCliDispatch>>>,
+}
+
+#[derive(Debug, Clone)]
+struct ObservedCliDispatch {
+    dispatch: zeron_mcp::AuthenticatedToolDispatch,
+    observed_at: std::time::Instant,
 }
 
 #[derive(Default)]
@@ -1243,6 +1249,30 @@ impl SessionsEngine {
         tool_id: &str,
         offset: u64,
     ) -> Result<zeron_proto::ToolOutputChunk, crate::tool_output::ToolOutputError> {
+        // Refuse to serve journal output for any execution that authenticated
+        // CLI dispatch metadata marked privacy-suppressed or promoted to MCP.
+        if let Ok(handle) = self.doc_handle(doc_id)
+            && let Ok(entries) = handle.doc().read_entries()
+        {
+            let suppressed = entries.iter().rev().any(|entry| {
+                entry.parts.iter().any(|part| {
+                    matches!(
+                        part,
+                        MessagePart::Tool {
+                            id,
+                            call,
+                            privacy_suppressed,
+                            ..
+                        } if id == tool_id
+                            && (*privacy_suppressed
+                                || !matches!(call, zeron_proto::ToolCall::Exec { .. }))
+                    )
+                })
+            });
+            if suppressed {
+                return Err(crate::tool_output::ToolOutputError::NotACommand);
+            }
+        }
         let journal = self.inner.journal.clone();
         let (doc_id, tool_id) = (doc_id.to_owned(), tool_id.to_owned());
         tokio::task::spawn_blocking(move || {
@@ -3793,21 +3823,45 @@ impl Inner {
         chat_id: &str,
         dispatch: zeron_mcp::AuthenticatedToolDispatch,
     ) {
+        // Only CLI-transport dispatches can originate from a shell `Exec`
+        // execution; native MCP tool calls already render their own typed
+        // `ToolCall::Mcp` parts and must never be attached to an unrelated
+        // shell command.
+        if !dispatch.from_cli {
+            return;
+        }
         const MAX_DISPATCHES_PER_CHAT: usize = 64;
         let mut map = lock(&self.auth_dispatches);
         let list = map.entry(chat_id.to_owned()).or_default();
         if list.len() < MAX_DISPATCHES_PER_CHAT {
-            list.push(dispatch);
+            list.push(ObservedCliDispatch {
+                dispatch,
+                observed_at: std::time::Instant::now(),
+            });
+        }
+    }
+
+    fn clear_stale_auth_tool_dispatches(&self, chat_id: &str, active_grant_id: Option<u64>) {
+        let mut map = lock(&self.auth_dispatches);
+        let Some(list) = map.get_mut(chat_id) else {
+            return;
+        };
+        list.retain(|entry| entry.dispatch.grant_id == active_grant_id);
+        if list.is_empty() {
+            map.remove(chat_id);
         }
     }
 
     fn take_auth_tool_dispatches(
         &self,
         chat_id: &str,
-    ) -> Vec<zeron_mcp::AuthenticatedToolDispatch> {
-        lock(&self.auth_dispatches)
-            .remove(chat_id)
-            .unwrap_or_default()
+        active_grant_id: Option<u64>,
+    ) -> Vec<ObservedCliDispatch> {
+        let Some(mut all) = lock(&self.auth_dispatches).remove(chat_id) else {
+            return Vec::new();
+        };
+        all.retain(|entry| entry.dispatch.grant_id == active_grant_id);
+        all
     }
 
     fn publish_waiting(&self, chat_id: &str) {
@@ -5042,14 +5096,30 @@ fn format_history_prompt(
                 .iter()
                 .filter_map(|part| match part {
                     zeron_doc::MessagePart::Text { text, .. } => Some(text.clone()),
-                    zeron_doc::MessagePart::Tool { call, output, .. } => {
-                        let sanitized = sanitize_tool_call(call);
-                        let suppress_output = !matches!(sanitized, zeron_proto::ToolCall::Exec { .. })
-                            || matches!(
-                                call,
-                                zeron_proto::ToolCall::Exec { command }
-                                    if zeron_proto::delegation::contains_zeron_cli_invocation(command)
-                            );
+                    zeron_doc::MessagePart::Tool {
+                        call,
+                        output,
+                        privacy_suppressed,
+                        ..
+                    } => {
+                        let is_zeron_cli = matches!(
+                            call,
+                            zeron_proto::ToolCall::Exec { command }
+                                if zeron_proto::delegation::contains_zeron_cli_invocation(command)
+                        );
+                        let suppress = *privacy_suppressed || is_zeron_cli;
+                        let sanitized = if suppress
+                            && !is_zeron_cli
+                            && matches!(call, zeron_proto::ToolCall::Exec { .. })
+                        {
+                            zeron_proto::ToolCall::Exec {
+                                command: "zeron [redacted]".into(),
+                            }
+                        } else {
+                            sanitize_tool_call(call)
+                        };
+                        let suppress_output =
+                            suppress || !matches!(sanitized, zeron_proto::ToolCall::Exec { .. });
                         let shown_output = if suppress_output {
                             ""
                         } else {
@@ -5556,9 +5626,130 @@ fn cap_review_text(text: &str, max: usize) -> String {
     }
 }
 
+/// Tracks open shell `Exec` executions within a single turn and correlates
+/// authenticated CLI dispatches without dropping pre-open dispatches or
+/// misattributing a dispatch from another/concurrent execution.
+#[derive(Default)]
+struct ExecCliCorrelator {
+    open_execs: HashMap<String, std::time::Instant>,
+    /// Exec IDs that overlapped with another open Exec at any point while open.
+    overlapped_execs: std::collections::HashSet<String>,
+    /// Unambiguously attributed dispatches for a sole, non-overlapped Exec.
+    exec_dispatches: HashMap<String, Vec<zeron_mcp::AuthenticatedToolDispatch>>,
+    /// Exec IDs that must fail closed on privacy (`privacy_suppressed = true`,
+    /// redacted command + stripped output) without claiming a specific tool name.
+    tainted_execs: std::collections::HashSet<String>,
+    /// True once at least one Exec has already closed in this turn (so a
+    /// dispatch arriving before a subsequent Exec opens may belong to a
+    /// backgrounded child of an earlier Exec rather than the new Exec).
+    had_closed_exec_in_turn: bool,
+}
+
+impl ExecCliCorrelator {
+    fn has_open_execs(&self) -> bool {
+        !self.open_execs.is_empty()
+    }
+
+    fn is_open_exec(&self, id: &str) -> bool {
+        self.open_execs.contains_key(id)
+    }
+
+    fn reset_turn(&mut self) {
+        self.open_execs.clear();
+        self.overlapped_execs.clear();
+        self.exec_dispatches.clear();
+        self.tainted_execs.clear();
+        self.had_closed_exec_in_turn = false;
+    }
+
+    fn on_exec_open(
+        &mut self,
+        id: &str,
+        now: std::time::Instant,
+        dispatches: Vec<ObservedCliDispatch>,
+        folded: &mut [MessagePart],
+    ) {
+        self.open_execs.entry(id.to_owned()).or_insert(now);
+        if self.open_execs.len() > 1 {
+            for open_id in self.open_execs.keys() {
+                self.overlapped_execs.insert(open_id.clone());
+            }
+        }
+        self.correlate_open(dispatches, folded);
+    }
+
+    fn on_active_poll(
+        &mut self,
+        dispatches: Vec<ObservedCliDispatch>,
+        folded: &mut [MessagePart],
+    ) {
+        self.correlate_open(dispatches, folded);
+    }
+
+    fn on_exec_close(
+        &mut self,
+        id: &str,
+        dispatches: Vec<ObservedCliDispatch>,
+        folded: &mut [MessagePart],
+    ) {
+        if !self.open_execs.contains_key(id) {
+            return;
+        }
+        self.correlate_open(dispatches, folded);
+        self.open_execs.remove(id);
+        self.overlapped_execs.remove(id);
+        self.had_closed_exec_in_turn = true;
+        if self.tainted_execs.remove(id) {
+            self.exec_dispatches.remove(id);
+            apply_authenticated_dispatches(folded, id, &[], true);
+        } else if let Some(list) = self.exec_dispatches.remove(id) {
+            apply_authenticated_dispatches(folded, id, &list, false);
+        }
+    }
+
+    fn correlate_open(
+        &mut self,
+        dispatches: Vec<ObservedCliDispatch>,
+        folded: &mut [MessagePart],
+    ) {
+        if dispatches.is_empty() || self.open_execs.is_empty() {
+            return;
+        }
+        if self.open_execs.len() == 1 {
+            let (sole_id, opened_at) = self
+                .open_execs
+                .iter()
+                .next()
+                .map(|(k, v)| (k.clone(), *v))
+                .expect("len == 1");
+            let overlapped = self.overlapped_execs.contains(&sole_id);
+            let ambiguous_pre_open = self.had_closed_exec_in_turn
+                && dispatches.iter().any(|d| d.observed_at < opened_at);
+            if !overlapped && !ambiguous_pre_open && !self.tainted_execs.contains(&sole_id) {
+                let entry = self.exec_dispatches.entry(sole_id.clone()).or_default();
+                entry.extend(dispatches.into_iter().map(|d| d.dispatch));
+                apply_authenticated_dispatches(folded, &sole_id, entry, false);
+            } else {
+                self.tainted_execs.insert(sole_id.clone());
+                self.exec_dispatches.remove(&sole_id);
+                apply_authenticated_dispatches(folded, &sole_id, &[], true);
+            }
+        } else {
+            let open_ids: Vec<String> = self.open_execs.keys().cloned().collect();
+            for open_id in open_ids {
+                self.overlapped_execs.insert(open_id.clone());
+                self.tainted_execs.insert(open_id.clone());
+                self.exec_dispatches.remove(&open_id);
+                apply_authenticated_dispatches(folded, &open_id, &[], true);
+            }
+        }
+    }
+}
+
 /// Stamp authoritative tool identity from authenticated engine-side MCP/CLI
-/// dispatch metadata onto a folded shell `Exec` part and suppress any shell
-/// output tail/exit metadata, even when the shell command was wrapped or opaque.
+/// dispatch metadata onto a folded shell `Exec` part and persist durable
+/// privacy suppression (`privacy_suppressed = true`), stripping shell output
+/// tail/exit metadata even when the shell command was wrapped or opaque.
 fn apply_authenticated_dispatches(
     parts: &mut [MessagePart],
     tool_id: &str,
@@ -5573,10 +5764,15 @@ fn apply_authenticated_dispatches(
             id,
             call,
             output,
+            diff,
+            output_ref,
             output_bytes,
+            diff_ref,
+            diff_stats,
             output_truncated,
             output_lines,
             exit_code,
+            privacy_suppressed,
             ..
         } = part
         else {
@@ -5585,13 +5781,18 @@ fn apply_authenticated_dispatches(
         if id != tool_id {
             continue;
         }
-        // Always suppress shell output tail and exit metadata when authenticated
-        // Zeron/MCP traffic ran inside this Exec call.
+        // Persist durable suppression so later live refreshes, history replay,
+        // `rebuild_thin_doc`, and `ReadToolOutput` never expose private args or output.
+        *privacy_suppressed = true;
         *output = None;
+        *output_ref = None;
         *output_bytes = None;
         *output_truncated = false;
         *output_lines = None;
         *exit_code = None;
+        *diff = None;
+        *diff_ref = None;
+        *diff_stats = None;
         if !concurrent_execs && dispatches.len() == 1 {
             let d = &dispatches[0];
             *call = zeron_proto::ToolCall::Mcp {
@@ -5618,6 +5819,8 @@ fn apply_authenticated_dispatches(
                 *call = zeron_proto::ToolCall::Exec {
                     command: "zeron [redacted]".into(),
                 };
+            } else {
+                *call = sanitize_tool_call(call);
             }
         }
         break;
@@ -5650,14 +5853,26 @@ fn render_parts(parts: &[MessagePart]) -> Vec<MessagePart> {
                 output_lines,
                 review,
                 chats,
+                privacy_suppressed,
             } => {
-                let sanitized = sanitize_tool_call(call);
-                let suppress_exec_tail = !matches!(sanitized, zeron_proto::ToolCall::Exec { .. })
-                    || matches!(
-                        call,
-                        zeron_proto::ToolCall::Exec { command }
-                            if zeron_proto::delegation::contains_zeron_cli_invocation(command)
-                    );
+                let is_zeron_cli = matches!(
+                    call,
+                    zeron_proto::ToolCall::Exec { command }
+                        if zeron_proto::delegation::contains_zeron_cli_invocation(command)
+                );
+                let suppress = *privacy_suppressed || is_zeron_cli;
+                let sanitized = if suppress
+                    && !is_zeron_cli
+                    && matches!(call, zeron_proto::ToolCall::Exec { .. })
+                {
+                    zeron_proto::ToolCall::Exec {
+                        command: "zeron [redacted]".into(),
+                    }
+                } else {
+                    sanitize_tool_call(call)
+                };
+                let suppress_exec_tail =
+                    suppress || !matches!(sanitized, zeron_proto::ToolCall::Exec { .. });
                 MessagePart::Tool {
                     id: id.clone(),
                     call: sanitized,
@@ -5669,11 +5884,11 @@ fn render_parts(parts: &[MessagePart]) -> Vec<MessagePart> {
                     // bounded them (docs/chat2-sync.md A1). Zeron CLI calls are
                     // normalized to typed MCP calls and drop their shell tail.
                     output: if suppress_exec_tail { None } else { output.clone() },
-                    diff: diff.clone(),
-                    output_ref: output_ref.clone(),
+                    diff: if suppress { None } else { diff.clone() },
+                    output_ref: if suppress { None } else { output_ref.clone() },
                     output_bytes: if suppress_exec_tail { None } else { *output_bytes },
-                    diff_ref: diff_ref.clone(),
-                    diff_stats: diff_stats.clone(),
+                    diff_ref: if suppress { None } else { diff_ref.clone() },
+                    diff_stats: if suppress { None } else { diff_stats.clone() },
                     subagent_ref: subagent_ref.clone(),
                     subagent_status: *subagent_status,
                     subagent_tail: subagent_tail.clone(),
@@ -5689,6 +5904,7 @@ fn render_parts(parts: &[MessagePart]) -> Vec<MessagePart> {
                         ..r.clone()
                     }),
                     chats: chats.clone(),
+                    privacy_suppressed: suppress,
                 }
             }
             other => other.clone(),
@@ -6132,16 +6348,14 @@ async fn drive_run(
     let publish_open = |open: &std::collections::HashSet<String>| {
         open_count.store(open.len(), std::sync::atomic::Ordering::Release);
     };
-    // Shell `Exec` tool calls currently in flight, plus authenticated Zeron/MCP
-    // dispatches observed during them so durable tool identity comes from
-    // authenticated dispatch metadata even for wrapped or opaque shell calls.
-    let mut open_exec_tools: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut exec_dispatches: HashMap<String, Vec<zeron_mcp::AuthenticatedToolDispatch>> =
-        HashMap::new();
-    let mut tainted_exec_tools: std::collections::HashSet<String> =
-        std::collections::HashSet::new();
-    // Clear any stale dispatches from before this run began.
-    let _ = inner.take_auth_tool_dispatches(&chat_id);
+    // Correlate authenticated per-run CLI dispatches with open shell `Exec`
+    // calls so durable tool identity and privacy suppression come from
+    // authenticated metadata without dropping pre-open dispatches or
+    // misattributing dispatches across concurrent/other executions.
+    let active_grant_id = _mcp_grant.as_ref().map(|g| g.id());
+    let mut exec_correlator = ExecCliCorrelator::default();
+    // Drop only stale dispatches from prior runs/grants before this run begins.
+    inner.clear_stale_auth_tool_dispatches(&chat_id, active_grant_id);
     let mut seen_images = std::collections::HashSet::new();
     for entry in doc_ref.read_entries().unwrap_or_default() {
         for part in entry.parts {
@@ -7478,34 +7692,12 @@ async fn drive_run(
             }
             _ => {}
         }
-        // Collect any authenticated MCP/CLI dispatches observed while Exec calls
-        // are running so durable tool identity comes from authenticated metadata.
-        let new_dispatches = inner.take_auth_tool_dispatches(&chat_id);
-        if !new_dispatches.is_empty() && !open_exec_tools.is_empty() {
-            if open_exec_tools.len() == 1 {
-                let sole_id = open_exec_tools.iter().next().expect("len == 1").clone();
-                exec_dispatches
-                    .entry(sole_id.clone())
-                    .or_default()
-                    .extend(new_dispatches);
-                if let Some(list) = exec_dispatches.get(&sole_id) {
-                    apply_authenticated_dispatches(&mut folded, &sole_id, list, false);
-                }
-            } else {
-                for open_id in &open_exec_tools {
-                    tainted_exec_tools.insert(open_id.clone());
-                }
-            }
-        }
         match &event {
-            AgentEvent::ToolCall { id, call }
+            AgentEvent::ToolCall { id, .. }
                 if id != zeron_proto::LIVE_PLAN_TOOL_ID && !closed_tools.contains(id) =>
             {
                 if open_tools.insert(id.clone()) {
                     publish_open(&open_tools);
-                }
-                if matches!(call, zeron_proto::ToolCall::Exec { .. }) {
-                    open_exec_tools.insert(id.clone());
                 }
             }
             AgentEvent::ToolResult { id, .. } => {
@@ -7516,9 +7708,6 @@ async fn drive_run(
             }
             AgentEvent::Done { .. } => {
                 closed_tools.clear();
-                open_exec_tools.clear();
-                exec_dispatches.clear();
-                tainted_exec_tools.clear();
                 if !open_tools.is_empty() {
                     open_tools.clear();
                     publish_open(&open_tools);
@@ -7658,6 +7847,8 @@ async fn drive_run(
             }
             inner.note_message(&chat_id, &folded_text(&folded));
             folded.clear();
+            exec_correlator.reset_turn();
+            let _ = inner.take_auth_tool_dispatches(&chat_id, active_grant_id);
             dirty = false;
             entry_id = next_assistant_message_id.clone().unwrap_or_else(new_id);
             segment_started = now_ms();
@@ -7735,30 +7926,25 @@ async fn drive_run(
         let skip_fold = matches!(&event, AgentEvent::SessionStarted { .. }) && !folded.is_empty();
         if !skip_fold {
             fold_event_into_parts(&mut folded, &event);
-            if let AgentEvent::ToolResult { id, .. } = &event
-                && open_exec_tools.remove(id)
-            {
-                // Drain one final time in case the CLI request completed just
-                // before the harness emitted ToolResult.
-                let tail_dispatches = inner.take_auth_tool_dispatches(&chat_id);
-                if !tail_dispatches.is_empty() {
-                    if open_exec_tools.is_empty() {
-                        exec_dispatches
-                            .entry(id.clone())
-                            .or_default()
-                            .extend(tail_dispatches);
-                    } else {
-                        tainted_exec_tools.insert(id.clone());
-                        for other_id in &open_exec_tools {
-                            tainted_exec_tools.insert(other_id.clone());
-                        }
-                    }
+            match &event {
+                AgentEvent::ToolCall { id, call }
+                    if matches!(call, zeron_proto::ToolCall::Exec { .. })
+                        && id != zeron_proto::LIVE_PLAN_TOOL_ID
+                        && !closed_tools.contains(id) =>
+                {
+                    let now = std::time::Instant::now();
+                    let dispatches = inner.take_auth_tool_dispatches(&chat_id, active_grant_id);
+                    exec_correlator.on_exec_open(id, now, dispatches, &mut folded);
                 }
-                if let Some(list) = exec_dispatches.remove(id) {
-                    apply_authenticated_dispatches(&mut folded, id, &list, false);
-                } else if tainted_exec_tools.remove(id) {
-                    apply_authenticated_dispatches(&mut folded, id, &[], true);
+                AgentEvent::ToolResult { id, .. } if exec_correlator.is_open_exec(id) => {
+                    let dispatches = inner.take_auth_tool_dispatches(&chat_id, active_grant_id);
+                    exec_correlator.on_exec_close(id, dispatches, &mut folded);
                 }
+                _ if exec_correlator.has_open_execs() => {
+                    let dispatches = inner.take_auth_tool_dispatches(&chat_id, active_grant_id);
+                    exec_correlator.on_active_poll(dispatches, &mut folded);
+                }
+                _ => {}
             }
             // R2 sidecar PARKED (2026-08-10, product call): the fold's
             // summary/stats ARE the doc's whole record — no refs stamped, no
@@ -7822,6 +8008,8 @@ async fn drive_run(
                 }
                 inner.note_message(&chat_id, &folded_text(&folded));
             }
+            exec_correlator.reset_turn();
+            let _ = inner.take_auth_tool_dispatches(&chat_id, active_grant_id);
             // The turn's session has now seen the transcript through its reply.
             if let Some((session_id, cwd)) = &run_session {
                 Inner::note_provider_session(&doc, harness_id, session_id, cwd, None);
@@ -7972,7 +8160,7 @@ async fn drive_run(
         }
     }
     inner.set_waiting(&chat_id, None);
-    let _ = inner.take_auth_tool_dispatches(&chat_id);
+    let _ = inner.take_auth_tool_dispatches(&chat_id, active_grant_id);
     lock(&inner.wait_state).remove(&chat_id);
     inner.set_blocked_on_wait(&chat_id, false);
 
@@ -10018,19 +10206,47 @@ mod tests {
             server: "zeron".into(),
             tool: "send_message".into(),
             badge: Some(serde_json::json!({ "chat": "c-target" })),
+            from_cli: true,
+            peer_pid: None,
+            grant_id: Some(7),
         };
         apply_authenticated_dispatches(&mut folded, "exec-1", &[dispatch], false);
+        // Subsequent harness ToolCall refresh and ToolResult must not restore
+        // raw opaque arguments or output once privacy_suppressed is persisted.
+        fold_event_into_parts(
+            &mut folded,
+            &AgentEvent::ToolCall {
+                id: "exec-1".into(),
+                call: zeron_proto::ToolCall::Exec {
+                    command: "./opaque-wrapper.sh --secret PRIVATE_ARG_REFRESH".into(),
+                },
+            },
+        );
+        fold_event_into_parts(
+            &mut folded,
+            &AgentEvent::ToolResult {
+                id: "exec-1".into(),
+                is_error: false,
+                output: Some("PRIVATE_TOOL_RESPONSE_REFRESH".into()),
+                diff: None,
+                preview_paths: Vec::new(),
+                image_payloads: Vec::new(),
+                exit_code: Some(0),
+            },
+        );
         let rendered = render_parts(&folded);
         let MessagePart::Tool {
             call,
             output,
             output_bytes,
             exit_code,
+            privacy_suppressed,
             ..
         } = &rendered[0]
         else {
             panic!("expected tool part");
         };
+        assert!(*privacy_suppressed);
         assert_eq!(
             call,
             &zeron_proto::ToolCall::Mcp {
@@ -10043,33 +10259,61 @@ mod tests {
         assert!(output_bytes.is_none());
         assert!(exit_code.is_none());
 
-        // History prompt replay also sanitizes wrapped Zeron CLI calls from older entries.
+        // History prompt replay also sanitizes wrapped Zeron CLI calls AND
+        // privacy-suppressed opaque wrappers.
         let entry = SessionMessageEntry {
             id: "m1".into(),
             role: MessageRole::Assistant,
-            parts: vec![MessagePart::Tool {
-                id: "w1".into(),
-                call: zeron_proto::ToolCall::Exec {
-                    command: r#"command zeron tool call send_message '{"chat":"c1","text":"SECRET_HISTORY"}'"#.into(),
+            parts: vec![
+                MessagePart::Tool {
+                    id: "w1".into(),
+                    call: zeron_proto::ToolCall::Exec {
+                        command: r#"command zeron tool call send_message '{"chat":"c1","text":"SECRET_HISTORY"}'"#.into(),
+                    },
+                    is_error: false,
+                    resolved: true,
+                    output: Some("SECRET_HISTORY_OUT".into()),
+                    diff: None,
+                    output_ref: None,
+                    output_bytes: Some(18),
+                    diff_ref: None,
+                    diff_stats: None,
+                    subagent_ref: None,
+                    subagent_status: None,
+                    subagent_tail: None,
+                    preview_paths: Vec::new(),
+                    exit_code: Some(0),
+                    output_truncated: false,
+                    output_lines: Some(1),
+                    review: None,
+                    chats: Vec::new(),
+                    privacy_suppressed: false,
                 },
-                is_error: false,
-                resolved: true,
-                output: Some("SECRET_HISTORY_OUT".into()),
-                diff: None,
-                output_ref: None,
-                output_bytes: Some(18),
-                diff_ref: None,
-                diff_stats: None,
-                subagent_ref: None,
-                subagent_status: None,
-                subagent_tail: None,
-                preview_paths: Vec::new(),
-                exit_code: Some(0),
-                output_truncated: false,
-                output_lines: Some(1),
-                review: None,
-                chats: Vec::new(),
-            }],
+                MessagePart::Tool {
+                    id: "w2".into(),
+                    call: zeron_proto::ToolCall::Exec {
+                        command: "./opaque-wrapper.sh --secret OPAQUE_HISTORY_SECRET".into(),
+                    },
+                    is_error: false,
+                    resolved: true,
+                    output: Some("OPAQUE_HISTORY_OUT".into()),
+                    diff: None,
+                    output_ref: None,
+                    output_bytes: Some(18),
+                    diff_ref: None,
+                    diff_stats: None,
+                    subagent_ref: None,
+                    subagent_status: None,
+                    subagent_tail: None,
+                    preview_paths: Vec::new(),
+                    exit_code: Some(0),
+                    output_truncated: false,
+                    output_lines: Some(1),
+                    review: None,
+                    chats: Vec::new(),
+                    privacy_suppressed: true,
+                },
+            ],
             created_at: 1,
             device_id: "d1".into(),
             status: Some(MessageStatus::Complete),
@@ -10079,7 +10323,222 @@ mod tests {
         let prompt = format_history_prompt(&[entry], "continue", "History:").unwrap();
         assert!(!prompt.contains("SECRET_HISTORY"), "{prompt}");
         assert!(!prompt.contains("SECRET_HISTORY_OUT"), "{prompt}");
+        assert!(!prompt.contains("OPAQUE_HISTORY_SECRET"), "{prompt}");
+        assert!(!prompt.contains("OPAQUE_HISTORY_OUT"), "{prompt}");
         assert!(prompt.contains("zeron tool call send_message [redacted]"), "{prompt}");
+        assert!(prompt.contains("zeron [redacted]"), "{prompt}");
+    }
+
+    /// Finding #9 (Round 3):
+    /// - Pre-open CLI dispatches arriving before `ToolCall(Exec)` are preserved
+    ///   (never discarded when no Exec is open yet).
+    /// - Native MCP dispatches (`from_cli: false`) and foreign-run dispatches
+    ///   (`grant_id` mismatch) are never attached to an open shell Exec.
+    /// - Overlapping Execs (including a late dispatch after one closes while the
+    ///   other stays open) fail closed with `privacy_suppressed = true` without
+    ///   misattributing another Exec's specific `ToolCall::Mcp` identity.
+    #[test]
+    fn exec_cli_correlator_preserves_pre_open_and_prevents_misattribution() {
+        let dir = tempfile::tempdir().unwrap();
+        let sessions = SessionsEngine::new(
+            "host".into(),
+            Arc::new(RunJournal::open(dir.path().join("journals")).unwrap()),
+            Arc::new(HarnessRegistry::new()),
+        );
+        let chat = "chat-correlate";
+        let active_grant = Some(42);
+
+        // 1. Native MCP (from_cli = false) and foreign-run grant_id must be ignored.
+        sessions.inner.note_auth_tool_dispatch(
+            chat,
+            zeron_mcp::AuthenticatedToolDispatch {
+                server: "zeron".into(),
+                tool: "whoami".into(),
+                badge: None,
+                from_cli: false,
+                peer_pid: None,
+                grant_id: active_grant,
+            },
+        );
+        sessions.inner.note_auth_tool_dispatch(
+            chat,
+            zeron_mcp::AuthenticatedToolDispatch {
+                server: "zeron".into(),
+                tool: "send_message".into(),
+                badge: Some(serde_json::json!({ "chat": "foreign" })),
+                from_cli: true,
+                peer_pid: None,
+                grant_id: Some(99),
+            },
+        );
+        assert!(
+            sessions
+                .inner
+                .take_auth_tool_dispatches(chat, active_grant)
+                .is_empty(),
+            "native MCP and foreign-grant dispatches must never enter active Exec correlation"
+        );
+
+        // 2. Pre-open CLI dispatch arrives BEFORE ToolCall(Exec) for the first Exec
+        //    in a turn -> retained and correlated when Exec opens (not discarded).
+        let mut folded = Vec::new();
+        let mut correlator = ExecCliCorrelator::default();
+        sessions.inner.note_auth_tool_dispatch(
+            chat,
+            zeron_mcp::AuthenticatedToolDispatch {
+                server: "zeron".into(),
+                tool: "send_message".into(),
+                badge: Some(serde_json::json!({ "chat": "c-pre" })),
+                from_cli: true,
+                peer_pid: None,
+                grant_id: active_grant,
+            },
+        );
+        // Intervening non-Exec event while no Exec is open must NOT drain/discard it.
+        assert!(!correlator.has_open_execs());
+        fold_event_into_parts(
+            &mut folded,
+            &AgentEvent::ToolCall {
+                id: "exec-pre".into(),
+                call: zeron_proto::ToolCall::Exec {
+                    command: "./wrap.sh --secret PRE_OPEN".into(),
+                },
+            },
+        );
+        let dispatches = sessions.inner.take_auth_tool_dispatches(chat, active_grant);
+        correlator.on_exec_open("exec-pre", std::time::Instant::now(), dispatches, &mut folded);
+        fold_event_into_parts(
+            &mut folded,
+            &AgentEvent::ToolResult {
+                id: "exec-pre".into(),
+                is_error: false,
+                output: Some("PRE_OPEN_SECRET_OUT".into()),
+                diff: None,
+                preview_paths: Vec::new(),
+                image_payloads: Vec::new(),
+                exit_code: Some(0),
+            },
+        );
+        let tail = sessions.inner.take_auth_tool_dispatches(chat, active_grant);
+        correlator.on_exec_close("exec-pre", tail, &mut folded);
+        assert!(matches!(
+            &folded[0],
+            MessagePart::Tool {
+                call: zeron_proto::ToolCall::Mcp { server, tool, .. },
+                output: None,
+                privacy_suppressed: true,
+                ..
+            } if server == "zeron" && tool == "send_message"
+        ));
+
+        // 3. Concurrent Execs (e1 and e2): e1 closes while e2 remains open, and
+        //    a dispatch drains while only e2 is open. Because e2 overlapped with e1,
+        //    e2 MUST NOT be stamped with e1's specific `ToolCall::Mcp` identity;
+        //    it fails closed on privacy (`privacy_suppressed = true` + redacted).
+        fold_event_into_parts(
+            &mut folded,
+            &AgentEvent::ToolCall {
+                id: "exec-c1".into(),
+                call: zeron_proto::ToolCall::Exec {
+                    command: "./c1.sh --secret S1".into(),
+                },
+            },
+        );
+        correlator.on_exec_open("exec-c1", std::time::Instant::now(), Vec::new(), &mut folded);
+        fold_event_into_parts(
+            &mut folded,
+            &AgentEvent::ToolCall {
+                id: "exec-c2".into(),
+                call: zeron_proto::ToolCall::Exec {
+                    command: "./c2.sh --secret S2".into(),
+                },
+            },
+        );
+        correlator.on_exec_open("exec-c2", std::time::Instant::now(), Vec::new(), &mut folded);
+        // e1 closes with no dispatch yet.
+        correlator.on_exec_close("exec-c1", Vec::new(), &mut folded);
+        // Now a late dispatch arrives while only e2 is still open.
+        sessions.inner.note_auth_tool_dispatch(
+            chat,
+            zeron_mcp::AuthenticatedToolDispatch {
+                server: "linear".into(),
+                tool: "create_issue".into(),
+                badge: None,
+                from_cli: true,
+                peer_pid: None,
+                grant_id: active_grant,
+            },
+        );
+        let late = sessions.inner.take_auth_tool_dispatches(chat, active_grant);
+        correlator.on_exec_close("exec-c2", late, &mut folded);
+        let c2 = folded.iter().find(|p| p.id() == "exec-c2").unwrap();
+        match c2 {
+            MessagePart::Tool {
+                call,
+                output,
+                privacy_suppressed,
+                ..
+            } => {
+                assert!(*privacy_suppressed);
+                assert!(output.is_none());
+                assert_eq!(
+                    call,
+                    &zeron_proto::ToolCall::Exec {
+                        command: "zeron [redacted]".into(),
+                    },
+                    "overlapped Exec must fail closed without misattributing sibling Mcp identity"
+                );
+            }
+            other => panic!("expected tool part, got {other:?}"),
+        }
+
+        // 4. After a prior Exec closed in the turn, a pre-open dispatch that
+        //    arrived BEFORE the next Exec opened must NOT stamp a specific Mcp
+        //    identity onto the next Exec, while still failing closed on privacy.
+        let earlier = std::time::Instant::now();
+        let next_open = earlier + std::time::Duration::from_millis(5);
+        fold_event_into_parts(
+            &mut folded,
+            &AgentEvent::ToolCall {
+                id: "exec-after".into(),
+                call: zeron_proto::ToolCall::Exec {
+                    command: "./after.sh --secret AFTER_SECRET".into(),
+                },
+            },
+        );
+        correlator.on_exec_open(
+            "exec-after",
+            next_open,
+            vec![ObservedCliDispatch {
+                dispatch: zeron_mcp::AuthenticatedToolDispatch {
+                    server: "zeron".into(),
+                    tool: "delete_chat".into(),
+                    badge: None,
+                    from_cli: true,
+                    peer_pid: None,
+                    grant_id: active_grant,
+                },
+                observed_at: earlier,
+            }],
+            &mut folded,
+        );
+        let after = folded.iter().find(|p| p.id() == "exec-after").unwrap();
+        match after {
+            MessagePart::Tool {
+                call,
+                privacy_suppressed,
+                ..
+            } => {
+                assert!(*privacy_suppressed);
+                assert_eq!(
+                    call,
+                    &zeron_proto::ToolCall::Exec {
+                        command: "zeron [redacted]".into(),
+                    }
+                );
+            }
+            other => panic!("expected tool part, got {other:?}"),
+        }
     }
 
     /// Finding #27: operational `blocked_on_wait` is driven strictly by

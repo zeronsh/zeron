@@ -331,6 +331,12 @@ pub enum MessagePart {
         /// isn't there yet).
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         chats: Vec<String>,
+        /// True when authenticated engine-side CLI dispatch metadata or CLI
+        /// command recognition marked this tool execution private so its raw
+        /// arguments, shell output tail, exit code, and sidecar payload stay
+        /// suppressed across live folding, history replay, and doc rebuild.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        privacy_suppressed: bool,
     },
     #[serde(rename_all = "camelCase")]
     Input {
@@ -523,13 +529,27 @@ pub fn fold_event_into_parts(out: &mut Vec<MessagePart>, event: &AgentEvent) {
             }
         }
         AgentEvent::ToolCall { id, call } => {
-            if let Some(existing) = out.iter_mut().find_map(|p| match p {
+            let is_zeron_cli = matches!(
+                call,
+                ToolCall::Exec { command }
+                    if zeron_proto::delegation::contains_zeron_cli_invocation(command)
+            );
+            if let Some((existing, suppressed)) = out.iter_mut().find_map(|p| match p {
                 MessagePart::Tool {
-                    id: pid, call: c, ..
-                } if pid == id => Some(c),
+                    id: pid,
+                    call: c,
+                    privacy_suppressed,
+                    ..
+                } if pid == id => Some((c, privacy_suppressed)),
                 _ => None,
             }) {
-                *existing = call.clone();
+                // Once authenticated CLI privacy suppression has stamped or
+                // redacted this execution, a later harness refresh must not
+                // restore raw opaque command arguments.
+                if !*suppressed {
+                    *existing = call.clone();
+                    *suppressed = is_zeron_cli;
+                }
             } else {
                 out.push(MessagePart::Tool {
                     id: id.clone(),
@@ -551,6 +571,7 @@ pub fn fold_event_into_parts(out: &mut Vec<MessagePart>, event: &AgentEvent) {
                     output_lines: None,
                     review: None,
                     chats: Vec::new(),
+                    privacy_suppressed: is_zeron_cli,
                 });
             }
         }
@@ -621,6 +642,7 @@ pub fn fold_event_into_parts(out: &mut Vec<MessagePart>, event: &AgentEvent) {
                     output_truncated,
                     output_lines,
                     chats,
+                    privacy_suppressed,
                     ..
                 } = p
                     && pid == id
@@ -661,13 +683,17 @@ pub fn fold_event_into_parts(out: &mut Vec<MessagePart>, event: &AgentEvent) {
                         ToolCall::Exec { command }
                             if zeron_proto::delegation::contains_zeron_cli_invocation(command)
                     );
+                    let suppress = *privacy_suppressed || is_zeron_cli;
+                    if suppress {
+                        *privacy_suppressed = true;
+                    }
                     let tail = match (&*call, output.as_deref()) {
-                        (ToolCall::Exec { command }, Some(output)) if !is_zeron_cli => {
+                        (ToolCall::Exec { command }, Some(output)) if !suppress => {
                             command_output_tail(command, output)
                         }
                         _ => None,
                     };
-                    *exit_slot = if matches!(call, ToolCall::Exec { .. }) && !is_zeron_cli {
+                    *exit_slot = if matches!(call, ToolCall::Exec { .. }) && !suppress {
                         *exit_code
                     } else {
                         None
@@ -1527,6 +1553,7 @@ mod tests {
                 output_lines: None,
                 review: None,
                 chats: Vec::new(),
+                privacy_suppressed: false,
             },
         ];
         let chunks = split_parts(&parts);

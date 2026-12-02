@@ -164,6 +164,10 @@ struct DocPartJson {
     review: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     chats: Option<Vec<String>>,
+    /// True when authenticated CLI privacy suppression applies to this tool
+    /// part (additive; older readers ignore it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    privacy_suppressed: Option<bool>,
 }
 
 /// App parts → doc part json (mirror of `toDocParts`).
@@ -222,6 +226,7 @@ fn to_doc_part(part: &MessagePart) -> Result<DocPartJson, DocError> {
             output_lines,
             review,
             chats,
+            privacy_suppressed,
         } => DocPartJson {
             id: id.clone(),
             kind: "tool".into(),
@@ -251,6 +256,7 @@ fn to_doc_part(part: &MessagePart) -> Result<DocPartJson, DocError> {
             output_lines: *output_lines,
             review: review.as_ref().map(serde_json::to_value).transpose()?,
             chats: (!chats.is_empty()).then(|| chats.clone()),
+            privacy_suppressed: privacy_suppressed.then_some(true),
             ..Default::default()
         },
         MessagePart::Input {
@@ -345,6 +351,7 @@ fn from_doc_part(p: DocPartJson) -> MessagePart {
                     .review
                     .and_then(|value| serde_json::from_value(value).ok()),
                 chats: p.chats.unwrap_or_default(),
+                privacy_suppressed: p.privacy_suppressed.unwrap_or(false),
             },
             None => MessagePart::Text {
                 id: p.id,
@@ -1708,6 +1715,9 @@ fn push_part(parts: &LoroList, part: &MessagePart) -> Result<(), DocError> {
     if let Some(chats) = &doc_part.chats {
         map.insert("chats", loro_value_from_json(&serde_json::json!(chats)))?;
     }
+    if let Some(suppressed) = doc_part.privacy_suppressed {
+        map.insert("privacySuppressed", suppressed)?;
+    }
     Ok(())
 }
 
@@ -1892,6 +1902,10 @@ fn salvage_part(part: &serde_json::Value, entry_id: &str, ix: usize) -> Option<M
                 .get("chats")
                 .and_then(|value| serde_json::from_value(value.clone()).ok())
                 .unwrap_or_default(),
+            privacy_suppressed: obj
+                .get("privacySuppressed")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false),
         });
     }
     if let Some(message) = obj.get("message").and_then(|x| x.as_str()) {
@@ -2257,6 +2271,26 @@ fn update_part_fields(map: &LoroMap, part: &MessagePart) -> Result<(), DocError>
     }
     if let Some(chats) = &doc_part.chats {
         map.insert("chats", loro_value_from_json(&serde_json::json!(chats)))?;
+    }
+    if let Some(suppressed) = doc_part.privacy_suppressed {
+        map.insert("privacySuppressed", suppressed)?;
+        if suppressed {
+            for key in [
+                "output",
+                "outputRef",
+                "outputBytes",
+                "exitCode",
+                "outputTruncated",
+                "outputLines",
+                "diff",
+                "diffRef",
+                "diffStats",
+            ] {
+                if map.get(key).is_some() {
+                    let _ = map.delete(key);
+                }
+            }
+        }
     }
     if let Some(text) = &doc_part.text {
         // Defensive path only — the fold never rewrites earlier text.
@@ -3049,6 +3083,7 @@ mod tests {
             output_lines: None,
             review: None,
             chats: Vec::new(),
+            privacy_suppressed: false,
         };
         let doc = SessionDoc::init("c1").unwrap();
         let mut w = SegmentWriter::begin(&doc, "e1", "dev", 1).unwrap();
@@ -3119,6 +3154,7 @@ mod tests {
             output_lines: None,
             review: None,
             chats: Vec::new(),
+            privacy_suppressed: false,
         };
         w.sync(std::slice::from_ref(&part)).unwrap();
         if let MessagePart::Tool {
@@ -3177,6 +3213,7 @@ mod tests {
             output_lines: None,
             review: None,
             chats: Vec::new(),
+            privacy_suppressed: false,
         };
         let parts = vec![
             tool(
@@ -3740,6 +3777,7 @@ mod tests {
                 output_lines: None,
                 review: None,
                 chats: Vec::new(),
+                privacy_suppressed: false,
             }],
             created_at: 1,
             device_id: "dev-a".into(),

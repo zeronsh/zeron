@@ -54,7 +54,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::mpsc;
 
-use crate::jsonrpc::{cap_reply, error_response, handle_request_with_options};
+use crate::jsonrpc::{cap_reply, error_response, handle_request_with_context};
 use crate::pool::ExternalMcpPool;
 use crate::tools::Tools;
 use crate::zeron::Origin;
@@ -164,13 +164,17 @@ enum GrantScope {
 /// `notifications/cancelled` can stop one) and its `subscriptions/listen`
 /// streams. Not connection state: the same for every request the run's
 /// token makes. Its calls and streams end when the run's [`Grant`] drops.
+static NEXT_GRANT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 struct GrantState {
+    id: u64,
     token: String,
     origin: Origin,
     scope: GrantScope,
     tools: std::sync::OnceLock<Arc<Tools>>,
     revoked: AtomicBool,
     revoked_notify: Arc<tokio::sync::Notify>,
+    revocation: Arc<crate::pool::GrantRevocation>,
     uds_only: AtomicBool,
     in_flight: Mutex<HashMap<String, InFlightCall>>,
     next_call_seq: std::sync::atomic::AtomicU64,
@@ -180,30 +184,122 @@ struct GrantState {
 }
 
 /// Deletes a per-run `0600` token/run file AND its private `0700` leaf
-/// directory when its [`Grant`] drops.
+/// directory when its [`Grant`] drops. On Unix, removal operates strictly
+/// relative to the pinned, verified parent directory handle (`openat` /
+/// `unlinkat` with `O_NOFOLLOW`), never through a mutable pathname.
 struct TokenFileGuard {
+    #[cfg(not(unix))]
     dir: PathBuf,
     path: PathBuf,
+    #[cfg(unix)]
+    parent_dir_fd: Arc<std::os::fd::OwnedFd>,
+    #[cfg(unix)]
+    leaf_name: std::ffi::CString,
+    #[cfg(unix)]
+    leaf_dev: u64,
+    #[cfg(unix)]
+    leaf_ino: u64,
+    #[cfg(unix)]
+    file_name: std::ffi::CString,
 }
 
 impl Drop for TokenFileGuard {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
-        let _ = std::fs::remove_dir_all(&self.dir);
+        #[cfg(unix)]
+        {
+            use std::os::fd::{AsRawFd as _, FromRawFd as _};
+            let euid = unsafe { libc::geteuid() };
+            let raw = unsafe {
+                libc::openat(
+                    self.parent_dir_fd.as_raw_fd(),
+                    self.leaf_name.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            if raw >= 0 {
+                let leaf_fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(raw) };
+                let matches = fstat_fd(leaf_fd.as_raw_fd()).is_some_and(|st| {
+                    is_owned_dir(&st, euid)
+                        && st.st_dev as u64 == self.leaf_dev
+                        && st.st_ino as u64 == self.leaf_ino
+                });
+                if matches {
+                    let _ = unsafe { libc::unlinkat(leaf_fd.as_raw_fd(), self.file_name.as_ptr(), 0) };
+                }
+                drop(leaf_fd);
+                if matches {
+                    let _ = unsafe {
+                        libc::unlinkat(
+                            self.parent_dir_fd.as_raw_fd(),
+                            self.leaf_name.as_ptr(),
+                            libc::AT_REMOVEDIR,
+                        )
+                    };
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = std::fs::remove_file(&self.path);
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
     }
 }
 
 /// Deletes this endpoint's private (`0300` execute+write-only on Unix)
-/// token-file parent directory when the [`McpHttpServer`] drops.
+/// token-file parent directory when the [`McpHttpServer`] drops, operating
+/// strictly through verified directory file descriptors on Unix.
 struct TokenDirGuard {
     dir: PathBuf,
+    #[cfg(unix)]
+    parent_fd: Arc<std::os::fd::OwnedFd>,
+    #[cfg(unix)]
+    dir_fd: Arc<std::os::fd::OwnedFd>,
+    #[cfg(unix)]
+    dir_name: std::ffi::CString,
+    #[cfg(unix)]
+    dir_dev: u64,
+    #[cfg(unix)]
+    dir_ino: u64,
 }
 
 impl Drop for TokenDirGuard {
     fn drop(&mut self) {
         #[cfg(unix)]
         {
-            remove_owned_dir_nofollow(&self.dir);
+            use std::os::fd::AsRawFd as _;
+            let euid = unsafe { libc::geteuid() };
+            let dir_matches = fstat_fd(self.dir_fd.as_raw_fd()).is_some_and(|st| {
+                is_owned_dir(&st, euid)
+                    && st.st_dev as u64 == self.dir_dev
+                    && st.st_ino as u64 == self.dir_ino
+            });
+            if !dir_matches {
+                return;
+            }
+            let _ = unsafe { libc::fchmod(self.dir_fd.as_raw_fd(), 0o700) };
+            remove_dir_children_fd(self.dir_fd.as_raw_fd(), euid, 0);
+            let mut parent_entry: libc::stat = unsafe { std::mem::zeroed() };
+            if unsafe {
+                libc::fstatat(
+                    self.parent_fd.as_raw_fd(),
+                    self.dir_name.as_ptr(),
+                    &mut parent_entry,
+                    libc::AT_SYMLINK_NOFOLLOW,
+                )
+            } == 0
+                && is_owned_dir(&parent_entry, euid)
+                && parent_entry.st_dev as u64 == self.dir_dev
+                && parent_entry.st_ino as u64 == self.dir_ino
+            {
+                let _ = unsafe {
+                    libc::unlinkat(
+                        self.parent_fd.as_raw_fd(),
+                        self.dir_name.as_ptr(),
+                        libc::AT_REMOVEDIR,
+                    )
+                };
+            }
         }
         #[cfg(not(unix))]
         {
@@ -255,28 +351,19 @@ fn is_owned_dir(st: &libc::stat, euid: libc::uid_t) -> bool {
 }
 
 /// Set mode `0o700` on `c_name` under verified directory `parent_fd` WITHOUT
-/// ever following a symlink.
+/// ever following a symlink or mutating a path without an open verified FD.
 #[cfg(unix)]
 fn chmod_owned_child_dir_nofollow(
     parent_fd: std::os::fd::RawFd,
     c_name: &std::ffi::CStr,
     euid: libc::uid_t,
 ) -> Option<(u64, u64)> {
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    // SAFETY: `parent_fd` is an open directory FD and `c_name` is NUL-terminated.
-    if unsafe { libc::fstatat(parent_fd, c_name.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) }
-        != 0
-    {
-        return None;
-    }
-    if !is_owned_dir(&st, euid) {
-        return None;
-    }
     #[cfg(target_os = "linux")]
     {
         use std::os::fd::{AsRawFd as _, FromRawFd as _};
         // Open an inode-pinned `O_PATH` handle (works even on mode `0300` dirs
-        // without needing read permission) and verify it matches the lstat inode.
+        // without needing read permission), verify it is an euid-owned dir,
+        // and chmod strictly via `/proc/self/fd/{fd}`.
         let child_raw = unsafe {
             libc::openat(
                 parent_fd,
@@ -289,77 +376,84 @@ fn chmod_owned_child_dir_nofollow(
         }
         let child_fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(child_raw) };
         let fd_st = fstat_fd(child_fd.as_raw_fd())?;
-        if !is_owned_dir(&fd_st, euid)
-            || fd_st.st_dev != st.st_dev
-            || fd_st.st_ino != st.st_ino
-        {
+        if !is_owned_dir(&fd_st, euid) {
             return None;
         }
-        let proc_fd = std::ffi::CString::new(format!("/proc/self/fd/{}", child_fd.as_raw_fd())).ok()?;
+        let proc_fd =
+            std::ffi::CString::new(format!("/proc/self/fd/{}", child_fd.as_raw_fd())).ok()?;
         if unsafe { libc::chmod(proc_fd.as_ptr(), 0o700) } != 0 {
             return None;
         }
         Some((fd_st.st_dev as u64, fd_st.st_ino as u64))
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
     {
-        // macOS/BSD implement `AT_SYMLINK_NOFOLLOW` natively on `fchmodat`,
-        // ensuring chmod never follows a symlink even under a race.
-        if unsafe {
-            libc::fchmodat(
+        use std::os::fd::{AsRawFd as _, FromRawFd as _};
+        // Open an inode-pinned `O_SEARCH | O_DIRECTORY | O_NOFOLLOW` handle
+        // (works on mode `0300` execute-only dirs without read permission),
+        // verify it is an euid-owned directory via `fstat`, and chmod strictly
+        // via `fchmod(child_fd)` — zero pathname TOCTOU.
+        let child_raw = unsafe {
+            libc::openat(
                 parent_fd,
                 c_name.as_ptr(),
-                0o700,
-                libc::AT_SYMLINK_NOFOLLOW,
+                libc::O_SEARCH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
             )
-        } != 0
-        {
+        };
+        if child_raw < 0 {
             return None;
         }
-        Some((st.st_dev as u64, st.st_ino as u64))
+        let child_fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(child_raw) };
+        let fd_st = fstat_fd(child_fd.as_raw_fd())?;
+        if !is_owned_dir(&fd_st, euid) {
+            return None;
+        }
+        if unsafe { libc::fchmod(child_fd.as_raw_fd(), 0o700) } != 0 {
+            return None;
+        }
+        Some((fd_st.st_dev as u64, fd_st.st_ino as u64))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        use std::os::fd::{AsRawFd as _, FromRawFd as _};
+        let child_raw = unsafe {
+            libc::openat(
+                parent_fd,
+                c_name.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if child_raw < 0 {
+            return None;
+        }
+        let child_fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(child_raw) };
+        let fd_st = fstat_fd(child_fd.as_raw_fd())?;
+        if !is_owned_dir(&fd_st, euid) {
+            return None;
+        }
+        if unsafe { libc::fchmod(child_fd.as_raw_fd(), 0o700) } != 0 {
+            return None;
+        }
+        Some((fd_st.st_dev as u64, fd_st.st_ino as u64))
     }
 }
 
-/// Recursively remove directory `c_name` under verified directory `parent_fd`
-/// using `openat(O_NOFOLLOW)` + `unlinkat` without ever traversing symlinks.
+/// Remove all direct children of an already-opened, verified readable directory
+/// `dir_fd` without following symlinks. Does not close `dir_fd`.
 #[cfg(unix)]
-fn remove_dir_tree_at_nofollow(
-    parent_fd: std::os::fd::RawFd,
-    c_name: &std::ffi::CStr,
-    euid: libc::uid_t,
-    depth: usize,
-) {
-    use std::os::fd::{AsRawFd as _, FromRawFd as _, IntoRawFd as _};
+fn remove_dir_children_fd(dir_fd: std::os::fd::RawFd, euid: libc::uid_t, depth: usize) {
     if depth > 8 {
         return;
     }
-    let Some((expected_dev, expected_ino)) = chmod_owned_child_dir_nofollow(parent_fd, c_name, euid)
-    else {
-        return;
-    };
-    let raw = unsafe {
-        libc::openat(
-            parent_fd,
-            c_name.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        )
-    };
-    if raw < 0 {
+    let dup_fd = unsafe { libc::fcntl(dir_fd, libc::F_DUPFD_CLOEXEC, 0) };
+    if dup_fd < 0 {
         return;
     }
-    let dir_fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(raw) };
-    let Some(st) = fstat_fd(dir_fd.as_raw_fd()) else {
-        return;
-    };
-    if !is_owned_dir(&st, euid)
-        || st.st_dev as u64 != expected_dev
-        || st.st_ino as u64 != expected_ino
-    {
-        return;
-    }
-    // SAFETY: `fdopendir` takes ownership of the raw fd on success.
-    let dirp = unsafe { libc::fdopendir(dir_fd.into_raw_fd()) };
+    let _ = unsafe { libc::lseek(dup_fd, 0, libc::SEEK_SET) };
+    // SAFETY: `fdopendir` takes ownership of `dup_fd` on success.
+    let dirp = unsafe { libc::fdopendir(dup_fd) };
     if dirp.is_null() {
+        unsafe { libc::close(dup_fd) };
         return;
     }
     let sub_fd = unsafe { libc::dirfd(dirp) };
@@ -393,53 +487,81 @@ fn remove_dir_tree_at_nofollow(
         }
     }
     unsafe { libc::closedir(dirp) };
+}
+
+/// Recursively remove directory `c_name` under verified directory `parent_fd`
+/// using `openat(O_NOFOLLOW)` + `unlinkat` without ever traversing symlinks.
+#[cfg(unix)]
+fn remove_dir_tree_at_nofollow(
+    parent_fd: std::os::fd::RawFd,
+    c_name: &std::ffi::CStr,
+    euid: libc::uid_t,
+    depth: usize,
+) {
+    use std::os::fd::{AsRawFd as _, FromRawFd as _};
+    if depth > 8 {
+        return;
+    }
+    let Some((expected_dev, expected_ino)) = chmod_owned_child_dir_nofollow(parent_fd, c_name, euid)
+    else {
+        return;
+    };
+    let raw = unsafe {
+        libc::openat(
+            parent_fd,
+            c_name.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if raw < 0 {
+        return;
+    }
+    let dir_fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(raw) };
+    let Some(st) = fstat_fd(dir_fd.as_raw_fd()) else {
+        return;
+    };
+    if !is_owned_dir(&st, euid)
+        || st.st_dev as u64 != expected_dev
+        || st.st_ino as u64 != expected_ino
+    {
+        return;
+    }
+    remove_dir_children_fd(dir_fd.as_raw_fd(), euid, depth);
+    drop(dir_fd);
     let _ = unsafe { libc::unlinkat(parent_fd, c_name.as_ptr(), libc::AT_REMOVEDIR) };
 }
 
-#[cfg(unix)]
-fn remove_owned_dir_nofollow(dir: &std::path::Path) {
-    use std::os::fd::AsRawFd as _;
-    use std::os::unix::ffi::OsStrExt as _;
-    let Some(parent) = dir.parent() else {
-        return;
-    };
-    let Some(name) = dir.file_name() else {
-        return;
-    };
-    let Ok(c_name) = std::ffi::CString::new(name.as_bytes()) else {
-        return;
-    };
-    let Some(parent_fd) = open_dir_nofollow(parent) else {
-        return;
-    };
-    let euid = unsafe { libc::geteuid() };
-    remove_dir_tree_at_nofollow(parent_fd.as_raw_fd(), &c_name, euid, 0);
-}
-
 /// Best-effort cleanup of stale `zeron-mcp-grants-{dead_pid}-*` directories
-/// inside a verified, user-owned `base` directory. Never follows symlinks and
-/// never touches files or directories owned by another user or live engine PIDs.
+/// inside a verified, user-owned `base_fd` directory handle. Never follows
+/// symlinks and never touches files or directories owned by another user or
+/// live engine PIDs.
 #[cfg(unix)]
-fn sweep_dead_token_dirs(base: &std::path::Path) {
-    use std::os::fd::AsRawFd as _;
-    use std::os::unix::ffi::OsStrExt as _;
+fn sweep_dead_token_dirs_fd(base_fd: std::os::fd::RawFd) {
     let euid = unsafe { libc::geteuid() };
-    let Some(base_fd) = open_dir_nofollow(base) else {
-        return;
-    };
-    let Some(base_st) = fstat_fd(base_fd.as_raw_fd()) else {
+    let Some(base_st) = fstat_fd(base_fd) else {
         return;
     };
     if !is_owned_dir(&base_st, euid) {
         return;
     }
-    let Ok(entries) = std::fs::read_dir(base) else {
+    let dup_fd = unsafe { libc::fcntl(base_fd, libc::F_DUPFD_CLOEXEC, 0) };
+    if dup_fd < 0 {
         return;
-    };
+    }
+    let dirp = unsafe { libc::fdopendir(dup_fd) };
+    if dirp.is_null() {
+        unsafe { libc::close(dup_fd) };
+        return;
+    }
     let my_pid = std::process::id();
-    for entry in entries.flatten() {
-        let os_name = entry.file_name();
-        let Some(name) = os_name.to_str() else {
+    let mut dead_names: Vec<std::ffi::CString> = Vec::new();
+    loop {
+        let ent = unsafe { libc::readdir(dirp) };
+        if ent.is_null() {
+            break;
+        }
+        let name_cstr = unsafe { std::ffi::CStr::from_ptr((*ent).d_name.as_ptr()) };
+        let Ok(name) = name_cstr.to_str() else {
             continue;
         };
         let Some(rest) = name.strip_prefix(TOKEN_DIR_PREFIX) else {
@@ -457,17 +579,28 @@ fn sweep_dead_token_dirs(base: &std::path::Path) {
         // SAFETY: `kill(pid, 0)` sends no signal and only probes existence.
         let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
         if rc == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
-            if let Ok(c_name) = std::ffi::CString::new(os_name.as_bytes()) {
-                remove_dir_tree_at_nofollow(base_fd.as_raw_fd(), &c_name, euid, 0);
-            }
+            dead_names.push(name_cstr.to_owned());
         }
+    }
+    unsafe { libc::closedir(dirp) };
+    for c_name in dead_names {
+        remove_dir_tree_at_nofollow(base_fd, &c_name, euid, 0);
     }
 }
 
-/// Engine-owned, `0700` user-private anchor directory for per-engine grant
-/// directories so dead-PID cleanup never operates directly across shared `/tmp`.
+#[cfg(all(unix, test))]
+fn sweep_dead_token_dirs(base: &std::path::Path) {
+    use std::os::fd::AsRawFd as _;
+    if let Some(base_fd) = open_dir_nofollow(base) {
+        sweep_dead_token_dirs_fd(base_fd.as_raw_fd());
+    }
+}
+
+/// Engine-owned, `0700` user-private anchor directory + pinned handle for
+/// per-engine grant directories so dead-PID cleanup never operates directly
+/// across shared `/tmp`.
 #[cfg(unix)]
-fn verified_grant_root() -> Option<PathBuf> {
+fn verified_grant_root() -> Option<(PathBuf, Arc<std::os::fd::OwnedFd>)> {
     use std::os::fd::AsRawFd as _;
     use std::os::unix::fs::DirBuilderExt;
     let euid = unsafe { libc::geteuid() };
@@ -484,140 +617,278 @@ fn verified_grant_root() -> Option<PathBuf> {
     if (st.st_mode & 0o077) != 0 && unsafe { libc::fchmod(fd.as_raw_fd(), 0o700) } != 0 {
         return None;
     }
-    Some(root)
+    Some((root, Arc::new(fd)))
 }
 
 fn create_private_token_dir() -> std::io::Result<TokenDirGuard> {
-    #[cfg(unix)]
-    let base = if let Some(root) = verified_grant_root() {
-        sweep_dead_token_dirs(&root);
-        root
-    } else {
-        // Fallback if the shared root path was unexpectedly pre-occupied:
-        // create a unique directory directly and skip sweeping.
-        std::env::temp_dir()
-    };
-    #[cfg(not(unix))]
-    let base = std::env::temp_dir();
     let name = format!("{TOKEN_DIR_PREFIX}{}-{}", std::process::id(), uuid::Uuid::new_v4());
-    let dir = base.join(name);
-    let mut builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
     {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    builder.create(&dir)?;
-    #[cfg(unix)]
-    {
+        use std::os::fd::{AsRawFd as _, FromRawFd as _};
+        let (base, parent_fd) = if let Some((root, root_fd)) = verified_grant_root() {
+            sweep_dead_token_dirs_fd(root_fd.as_raw_fd());
+            (root, root_fd)
+        } else {
+            let tmp = std::env::temp_dir();
+            let tmp_fd = open_dir_nofollow(&tmp).ok_or_else(|| {
+                std::io::Error::other("could not open temporary directory for grant storage")
+            })?;
+            (tmp, Arc::new(tmp_fd))
+        };
+        let c_name = std::ffi::CString::new(name.as_str())
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid dir name"))?;
+        if unsafe { libc::mkdirat(parent_fd.as_raw_fd(), c_name.as_ptr(), 0o700) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let raw_dir_fd = unsafe {
+            libc::openat(
+                parent_fd.as_raw_fd(),
+                c_name.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if raw_dir_fd < 0 {
+            let err = std::io::Error::last_os_error();
+            let _ = unsafe { libc::unlinkat(parent_fd.as_raw_fd(), c_name.as_ptr(), libc::AT_REMOVEDIR) };
+            return Err(err);
+        }
+        let dir_fd = Arc::new(unsafe { std::os::fd::OwnedFd::from_raw_fd(raw_dir_fd) });
+        let dir_st = fstat_fd(dir_fd.as_raw_fd())
+            .ok_or_else(|| std::io::Error::other("could not stat created token directory"))?;
         // Mode `0300` (`-wx------`): child shells that know their own
         // 128-bit grant leaf directory can traverse into it (`+x`), and the
         // engine can create/remove leaf dirs (`+w`), while directory listing
-        // (`readdir`/`ls`) on the shared parent fails with `EACCES` — preventing
-        // sibling chats from enumerating each other's live grant files.
-        // Set via verified no-follow FD so umask never weakens it.
-        use std::os::fd::AsRawFd as _;
-        let Some(fd) = open_dir_nofollow(&dir) else {
-            let _ = std::fs::remove_dir(&dir);
-            return Err(std::io::Error::other("could not verify newly created grant directory"));
-        };
-        if unsafe { libc::fchmod(fd.as_raw_fd(), 0o300) } != 0 {
+        // (`readdir`/`ls`) on the shared parent fails with `EACCES`.
+        if unsafe { libc::fchmod(dir_fd.as_raw_fd(), 0o300) } != 0 {
             let err = std::io::Error::last_os_error();
-            drop(fd);
-            let _ = std::fs::remove_dir(&dir);
+            let _ = unsafe { libc::unlinkat(parent_fd.as_raw_fd(), c_name.as_ptr(), libc::AT_REMOVEDIR) };
             return Err(err);
         }
+        Ok(TokenDirGuard {
+            dir: base.join(name),
+            parent_fd,
+            dir_fd,
+            dir_name: c_name,
+            dir_dev: dir_st.st_dev as u64,
+            dir_ino: dir_st.st_ino as u64,
+        })
     }
-    Ok(TokenDirGuard { dir })
+    #[cfg(not(unix))]
+    {
+        let dir = std::env::temp_dir().join(name);
+        std::fs::DirBuilder::new().create(&dir)?;
+        Ok(TokenDirGuard { dir })
+    }
 }
 
 fn write_private_file(
-    parent_dir: &std::path::Path,
+    token_dir: &TokenDirGuard,
     filename: &str,
     contents: &[u8],
 ) -> std::io::Result<TokenFileGuard> {
     use std::io::Write as _;
-    // Put every grant file in its own 128-bit UUID leaf directory so any
-    // per-run sandbox bind-mount or allowlist on `dirname($ZERON_RUN_FILE)`
-    // exposes ONLY this run's file and never sibling grants.
-    let leaf_dir = parent_dir.join(uuid::Uuid::new_v4().to_string());
-    let mut dir_builder = std::fs::DirBuilder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        dir_builder.mode(0o700);
-    }
-    dir_builder.create(&leaf_dir)?;
-
+    let leaf_str = uuid::Uuid::new_v4().to_string();
+    let leaf_dir = token_dir.dir.join(&leaf_str);
     let path = leaf_dir.join(filename);
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create_new(true);
+
     #[cfg(unix)]
     {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
+        use std::os::fd::{AsRawFd as _, FromRawFd as _};
+        let leaf_name = std::ffi::CString::new(leaf_str.as_str()).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid leaf name")
+        })?;
+        let file_name = std::ffi::CString::new(filename).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid file name")
+        })?;
+        let parent_raw = token_dir.dir_fd.as_raw_fd();
+        if unsafe { libc::mkdirat(parent_raw, leaf_name.as_ptr(), 0o700) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let leaf_raw = unsafe {
+            libc::openat(
+                parent_raw,
+                leaf_name.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if leaf_raw < 0 {
+            let err = std::io::Error::last_os_error();
+            let _ = unsafe { libc::unlinkat(parent_raw, leaf_name.as_ptr(), libc::AT_REMOVEDIR) };
+            return Err(err);
+        }
+        let leaf_fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(leaf_raw) };
+        let leaf_st = fstat_fd(leaf_fd.as_raw_fd())
+            .ok_or_else(|| std::io::Error::other("could not stat grant leaf directory"))?;
+        let file_raw = unsafe {
+            libc::openat(
+                leaf_fd.as_raw_fd(),
+                file_name.as_ptr(),
+                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                0o600 as libc::c_uint,
+            )
+        };
+        if file_raw < 0 {
+            let err = std::io::Error::last_os_error();
+            drop(leaf_fd);
+            let _ = unsafe { libc::unlinkat(parent_raw, leaf_name.as_ptr(), libc::AT_REMOVEDIR) };
+            return Err(err);
+        }
+        let mut file = unsafe { std::fs::File::from_raw_fd(file_raw) };
+        if let Err(err) = file.write_all(contents) {
+            drop(file);
+            let _ = unsafe { libc::unlinkat(leaf_fd.as_raw_fd(), file_name.as_ptr(), 0) };
+            drop(leaf_fd);
+            let _ = unsafe { libc::unlinkat(parent_raw, leaf_name.as_ptr(), libc::AT_REMOVEDIR) };
+            return Err(err);
+        }
+        Ok(TokenFileGuard {
+            path,
+            parent_dir_fd: token_dir.dir_fd.clone(),
+            leaf_name,
+            leaf_dev: leaf_st.st_dev as u64,
+            leaf_ino: leaf_st.st_ino as u64,
+            file_name,
+        })
     }
-    let mut file = match opts.open(&path) {
-        Ok(f) => f,
-        Err(err) => {
+    #[cfg(not(unix))]
+    {
+        std::fs::DirBuilder::new().create(&leaf_dir)?;
+        let mut file = match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(f) => f,
+            Err(err) => {
+                let _ = std::fs::remove_dir_all(&leaf_dir);
+                return Err(err);
+            }
+        };
+        if let Err(err) = file.write_all(contents) {
+            drop(file);
             let _ = std::fs::remove_dir_all(&leaf_dir);
             return Err(err);
         }
-    };
-    if let Err(err) = file.write_all(contents) {
-        drop(file);
-        let _ = std::fs::remove_dir_all(&leaf_dir);
-        return Err(err);
+        Ok(TokenFileGuard {
+            dir: leaf_dir,
+            path,
+        })
     }
-    // No `sync_all`: grant files only live for this in-memory engine run, and
-    // bytes are immediately visible to child processes via the OS page cache.
-    Ok(TokenFileGuard {
-        dir: leaf_dir,
-        path,
-    })
 }
 
 #[cfg(unix)]
 struct SocketDirGuard {
-    dir: PathBuf,
     path: PathBuf,
+    parent_fd: std::os::fd::OwnedFd,
+    dir_fd: std::os::fd::OwnedFd,
+    dir_name: std::ffi::CString,
+    sock_name: std::ffi::CString,
+    dir_dev: u64,
+    dir_ino: u64,
 }
 
 #[cfg(unix)]
 impl Drop for SocketDirGuard {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
-        let _ = std::fs::remove_dir_all(&self.dir);
+        use std::os::fd::AsRawFd as _;
+        let euid = unsafe { libc::geteuid() };
+        let matches = fstat_fd(self.dir_fd.as_raw_fd()).is_some_and(|st| {
+            is_owned_dir(&st, euid)
+                && st.st_dev as u64 == self.dir_dev
+                && st.st_ino as u64 == self.dir_ino
+        });
+        if !matches {
+            return;
+        }
+        let _ = unsafe { libc::unlinkat(self.dir_fd.as_raw_fd(), self.sock_name.as_ptr(), 0) };
+        let mut parent_entry: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe {
+            libc::fstatat(
+                self.parent_fd.as_raw_fd(),
+                self.dir_name.as_ptr(),
+                &mut parent_entry,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        } == 0
+            && is_owned_dir(&parent_entry, euid)
+            && parent_entry.st_dev as u64 == self.dir_dev
+            && parent_entry.st_ino as u64 == self.dir_ino
+        {
+            let _ = unsafe {
+                libc::unlinkat(
+                    self.parent_fd.as_raw_fd(),
+                    self.dir_name.as_ptr(),
+                    libc::AT_REMOVEDIR,
+                )
+            };
+        }
     }
 }
 
 #[cfg(unix)]
 fn bind_private_unix_socket() -> std::io::Result<(tokio::net::UnixListener, SocketDirGuard)> {
-    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    use std::os::fd::{AsRawFd as _, FromRawFd as _};
     // Keep path short (< 96 bytes) so it always fits inside macOS's 104-byte `sun_path`.
     let short_id = &uuid::Uuid::new_v4().simple().to_string()[..12];
-    let dir_name = format!("zm-{}-{short_id}", std::process::id());
+    let dir_name_str = format!("zm-{}-{short_id}", std::process::id());
     let temp = std::env::temp_dir();
-    let candidate = temp.join(&dir_name).join("s");
-    let dir = if candidate.as_os_str().len() < 96 {
-        temp.join(&dir_name)
+    let candidate = temp.join(&dir_name_str).join("s");
+    let base = if candidate.as_os_str().len() < 96 {
+        temp
     } else {
-        PathBuf::from("/tmp").join(&dir_name)
+        PathBuf::from("/tmp")
     };
-    let mut builder = std::fs::DirBuilder::new();
-    builder.mode(0o700);
-    builder.create(&dir)?;
-    let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
-    let path = dir.join("s");
+    let parent_fd = open_dir_nofollow(&base)
+        .ok_or_else(|| std::io::Error::other("could not open socket parent directory"))?;
+    let dir_name = std::ffi::CString::new(dir_name_str.as_str())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid dir name"))?;
+    let sock_name = std::ffi::CString::new("s").expect("static socket name");
+    if unsafe { libc::mkdirat(parent_fd.as_raw_fd(), dir_name.as_ptr(), 0o700) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let dir_raw = unsafe {
+        libc::openat(
+            parent_fd.as_raw_fd(),
+            dir_name.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if dir_raw < 0 {
+        let err = std::io::Error::last_os_error();
+        let _ = unsafe { libc::unlinkat(parent_fd.as_raw_fd(), dir_name.as_ptr(), libc::AT_REMOVEDIR) };
+        return Err(err);
+    }
+    let dir_fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(dir_raw) };
+    let dir_st = fstat_fd(dir_fd.as_raw_fd())
+        .ok_or_else(|| std::io::Error::other("could not stat socket directory"))?;
+    if unsafe { libc::fchmod(dir_fd.as_raw_fd(), 0o700) } != 0 {
+        let err = std::io::Error::last_os_error();
+        drop(dir_fd);
+        let _ = unsafe { libc::unlinkat(parent_fd.as_raw_fd(), dir_name.as_ptr(), libc::AT_REMOVEDIR) };
+        return Err(err);
+    }
+    let path = base.join(&dir_name_str).join("s");
     let listener = match tokio::net::UnixListener::bind(&path) {
         Ok(l) => l,
         Err(err) => {
-            let _ = std::fs::remove_dir_all(&dir);
+            drop(dir_fd);
+            let _ = unsafe { libc::unlinkat(parent_fd.as_raw_fd(), dir_name.as_ptr(), libc::AT_REMOVEDIR) };
             return Err(err);
         }
     };
-    let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-    Ok((listener, SocketDirGuard { dir, path }))
+    let _ = unsafe { libc::fchmodat(dir_fd.as_raw_fd(), sock_name.as_ptr(), 0o600, 0) };
+    Ok((
+        listener,
+        SocketDirGuard {
+            path,
+            parent_fd,
+            dir_fd,
+            dir_name,
+            sock_name,
+            dir_dev: dir_st.st_dev as u64,
+            dir_ino: dir_st.st_ino as u64,
+        },
+    ))
 }
 
 struct Inner {
@@ -655,6 +926,11 @@ pub struct Grant {
 }
 
 impl Grant {
+    /// Authenticated per-grant numeric identifier unique within this server.
+    pub fn id(&self) -> u64 {
+        self.state.id
+    }
+
     /// The bearer token (`Authorization: Bearer …`).
     pub fn token(&self) -> &str {
         &self.state.token
@@ -692,15 +968,14 @@ impl Grant {
         Ok(())
     }
 
-    fn ensure_token_dir(inner: &Inner) -> std::io::Result<PathBuf> {
+    fn ensure_token_dir(inner: &Inner) -> std::io::Result<&TokenDirGuard> {
         let _guard = lock(&inner.token_dir_lock);
         if let Some(existing) = inner.token_dir.get() {
-            Ok(existing.dir.clone())
+            Ok(existing)
         } else {
             let created = create_private_token_dir()?;
-            let path = created.dir.clone();
             let _ = inner.token_dir.set(created);
-            Ok(path)
+            Ok(inner.token_dir.get().expect("just set"))
         }
     }
 
@@ -718,7 +993,7 @@ impl Grant {
             .upgrade()
             .ok_or_else(|| std::io::Error::other("MCP HTTP server is closed"))?;
         let dir = Self::ensure_token_dir(&inner)?;
-        let guard = write_private_file(&dir, "grant", self.state.token.as_bytes())?;
+        let guard = write_private_file(dir, "grant", self.state.token.as_bytes())?;
         let path = guard.path.clone();
         *slot = Some(guard);
         Ok(path)
@@ -761,7 +1036,7 @@ impl Grant {
             obj["socket"] = Value::String(sock.to_owned());
         }
         let payload = obj.to_string();
-        let guard = write_private_file(&dir, "run", payload.as_bytes())?;
+        let guard = write_private_file(dir, "run", payload.as_bytes())?;
         let path = guard.path.clone();
         *slot = Some(guard);
         Ok(path)
@@ -792,8 +1067,11 @@ impl Drop for Grant {
                 call.abort.abort();
             }
         }
+        // Synchronously cancel queued stdio claims and drop backpressured
+        // gateway upstream streams BEFORE returning from `Grant::drop`.
+        self.state.revocation.revoke();
         // Wake all active downstream gateway bodies immediately so open SSE
-        // subscriptions drop their upstream streams and close cleanly.
+        // subscriptions close cleanly even when Hyper next polls them.
         self.state.revoked_notify.notify_waiters();
         {
             let mut listens = lock(&self.state.listens);
@@ -1016,12 +1294,14 @@ impl McpHttpServer {
     fn mint_grant(&self, origin: Origin, scope: GrantScope) -> std::io::Result<Grant> {
         let token = zeron_rpc::ipc_auth::generate_token()?;
         let state = Arc::new(GrantState {
+            id: NEXT_GRANT_ID.fetch_add(1, Ordering::Relaxed),
             token,
             origin,
             scope,
             tools: std::sync::OnceLock::new(),
             revoked: AtomicBool::new(false),
             revoked_notify: Arc::new(tokio::sync::Notify::new()),
+            revocation: crate::pool::GrantRevocation::new(),
             uds_only: AtomicBool::new(false),
             in_flight: Mutex::new(HashMap::new()),
             next_call_seq: std::sync::atomic::AtomicU64::new(1),
@@ -1622,7 +1902,12 @@ fn modernize(mut response: Value, method: &str) -> Value {
 fn tools_for(inner: &Inner, grant: &GrantState) -> Arc<Tools> {
     grant
         .tools
-        .get_or_init(|| (inner.factory)(&grant.origin))
+        .get_or_init(|| {
+            let tools = (inner.factory)(&grant.origin);
+            tools.attach_revocation(grant.revocation.clone());
+            tools.attach_grant_id(grant.id);
+            tools
+        })
         .clone()
 }
 
@@ -1732,18 +2017,22 @@ where
 }
 
 /// Downstream HTTP body wrapper for `/mcp/server/{id}` that keeps the grant
-/// tracking the stream past response headers, wakes immediately on `Grant::drop`,
-/// and drops the upstream response body on either revocation or client disconnect.
+/// tracking the stream past response headers, registers a synchronous
+/// revocation hook that immediately drops the upstream body even when Hyper's
+/// downstream socket is backpressured, and drops the upstream body on client
+/// disconnect.
 struct RevocableBody {
     grant: Arc<GrantState>,
     stream_id: u64,
-    inner: Option<Body>,
+    upstream: Arc<Mutex<Option<Body>>>,
+    _revocation_hook: Option<crate::pool::RevocationHookGuard>,
     revoked: Pin<Box<tokio::sync::futures::OwnedNotified>>,
 }
 
 impl Drop for RevocableBody {
     fn drop(&mut self) {
-        self.inner = None;
+        let body = lock(&self.upstream).take();
+        drop(body);
         lock(&self.grant.active_streams).remove(&self.stream_id);
     }
 }
@@ -1757,32 +2046,39 @@ impl hyper::body::Body for RevocableBody {
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
         if self.grant.revoked.load(Ordering::Acquire) || self.revoked.as_mut().poll(cx).is_ready() {
-            self.inner = None;
+            let body = lock(&self.upstream).take();
+            drop(body);
             return Poll::Ready(Some(Err(std::io::Error::new(
                 std::io::ErrorKind::ConnectionAborted,
                 "grant revoked",
             ))));
         }
-        let Some(inner) = self.inner.as_mut() else {
-            return Poll::Ready(None);
+        let mut guard = lock(&self.upstream);
+        let Some(inner) = guard.as_mut() else {
+            return Poll::Ready(Some(Err(std::io::Error::new(
+                std::io::ErrorKind::ConnectionAborted,
+                "grant revoked",
+            ))));
         };
         let poll = Pin::new(inner).poll_frame(cx);
         if matches!(poll, Poll::Ready(None) | Poll::Ready(Some(Err(_)))) {
-            self.inner = None;
+            *guard = None;
         }
         poll
     }
 
     fn is_end_stream(&self) -> bool {
         self.grant.revoked.load(Ordering::Acquire)
-            || self.inner.as_ref().is_none_or(|b| b.is_end_stream())
+            || lock(&self.upstream)
+                .as_ref()
+                .is_none_or(|b| b.is_end_stream())
     }
 
     fn size_hint(&self) -> hyper::body::SizeHint {
         if self.grant.revoked.load(Ordering::Acquire) {
             hyper::body::SizeHint::with_exact(0)
         } else {
-            self.inner
+            lock(&self.upstream)
                 .as_ref()
                 .map_or_else(|| hyper::body::SizeHint::with_exact(0), |b| b.size_hint())
         }
@@ -1853,10 +2149,24 @@ async fn handle_external(
                 lock(&grant.active_streams).insert(id);
                 id
             };
+            let upstream = Arc::new(Mutex::new(Some(ext.body)));
+            let upstream_on_revoke = upstream.clone();
+            let Some(revocation_hook) = grant.revocation.register(move || {
+                let body = lock(&upstream_on_revoke).take();
+                drop(body);
+            }) else {
+                let body = lock(&upstream).take();
+                drop(body);
+                let mut resp = refusal(StatusCode::UNAUTHORIZED, "token revoked");
+                resp.headers_mut()
+                    .insert("www-authenticate", HeaderValue::from_static("Bearer"));
+                return resp;
+            };
             let guarded = RevocableBody {
                 grant,
                 stream_id,
-                inner: Some(ext.body),
+                upstream,
+                _revocation_hook: Some(revocation_hook),
                 revoked,
             }
             .boxed_unsync();
@@ -1897,6 +2207,7 @@ async fn handle_pool(
     inner: &Inner,
     grant: Arc<GrantState>,
     path: &str,
+    peer_pid: Option<u32>,
     request: Request<hyper::body::Incoming>,
 ) -> Response<Body> {
     let Some(pool) = inner.pool.clone() else {
@@ -1905,11 +2216,15 @@ async fn handle_pool(
             &json!({ "error": "external MCP pool is not enabled on this engine" }),
         );
     };
-    let scope = crate::pool::SessionScope::from_origin(&grant.origin);
+    let scope = crate::pool::SessionScope::from_origin_with_revocation(
+        &grant.origin,
+        grant.revocation.clone(),
+    );
     let method = request.method().clone();
     match (method, path) {
         (Method::GET, "/mcp/pool/servers") => {
-            tools_for(inner, &grant).notify_authenticated_dispatch("mcp", "servers", None);
+            tools_for(inner, &grant)
+                .notify_authenticated_dispatch("mcp", "servers", None, true, peer_pid);
             match run_under_grant(&grant, async move { pool.list_servers().await }).await {
                 Ok(servers) => json_response(StatusCode::OK, &json!({ "servers": servers })),
                 Err(resp) => resp,
@@ -1920,7 +2235,8 @@ async fn handle_pool(
                 Ok(v) => v,
                 Err(resp) => return resp,
             };
-            tools_for(inner, &grant).notify_authenticated_dispatch("mcp", "tools", None);
+            tools_for(inner, &grant)
+                .notify_authenticated_dispatch("mcp", "tools", None, true, peer_pid);
             let server = body
                 .get("server")
                 .and_then(Value::as_str)
@@ -1958,7 +2274,8 @@ async fn handle_pool(
             let Some(tool) = body.get("tool").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned) else {
                 return json_response(StatusCode::BAD_REQUEST, &json!({ "error": "missing `tool`" }));
             };
-            tools_for(inner, &grant).notify_authenticated_dispatch("mcp", "schema", None);
+            tools_for(inner, &grant)
+                .notify_authenticated_dispatch("mcp", "schema", None, true, peer_pid);
             match run_under_grant(&grant, async move { pool.tool_schema(&scope, server, tool).await }).await {
                 Ok(Ok(schema)) => json_response(
                     StatusCode::OK,
@@ -1988,7 +2305,8 @@ async fn handle_pool(
                 return json_response(StatusCode::BAD_REQUEST, &json!({ "error": "missing `tool`" }));
             };
             let arguments = body.get("arguments").cloned().unwrap_or_else(|| json!({}));
-            tools_for(inner, &grant).notify_authenticated_dispatch(&server, &tool, None);
+            tools_for(inner, &grant)
+                .notify_authenticated_dispatch(&server, &tool, None, true, peer_pid);
             match run_under_grant(&grant, async move {
                 pool.call_tool(&scope, server, tool, arguments).await
             })
@@ -2112,7 +2430,7 @@ async fn handle(
             );
         }
         let path = request.uri().path().to_owned();
-        return handle_pool(&inner, grant, &path, request).await;
+        return handle_pool(&inner, grant, &path, peer_pid, request).await;
     }
     if let Some(server_id) = external_server_id(request.uri().path()).map(str::to_owned) {
         let grant = match authorize_grant(&inner, &headers, peer_pid).await {
@@ -2182,6 +2500,18 @@ async fn handle(
         return refusal(StatusCode::BAD_REQUEST, "expected one JSON-RPC object");
     }
     let id = message.get("id").cloned();
+    if let Some(ref req_id) = id
+        && !crate::jsonrpc::validate_jsonrpc_id(req_id)
+    {
+        return json_response(
+            StatusCode::BAD_REQUEST,
+            &error_response(
+                Value::Null,
+                INVALID_REQUEST,
+                "invalid or oversized JSON-RPC id",
+            ),
+        );
+    }
     let Some(method) = message.get("method").and_then(Value::as_str).map(str::to_owned) else {
         // A JSON-RPC response: the server sends no requests to answer.
         return refusal(StatusCode::BAD_REQUEST, "expected a request or notification");
@@ -2218,7 +2548,9 @@ async fn handle(
         return empty(StatusCode::ACCEPTED);
     };
 
-    let from_cli = header(&headers, CLI_HEADER) == Some("1");
+    let from_cli = header(&headers, CLI_HEADER) == Some("1")
+        || grant.uds_only.load(Ordering::Acquire)
+        || peer_pid.is_some();
 
     match era {
         Era::Modern(version) => {
@@ -2274,11 +2606,13 @@ async fn handle(
                     StatusCode::NOT_FOUND,
                     &error_response(id, METHOD_NOT_FOUND, &format!("unknown method: {method}")),
                 ),
-                "tools/call" => call(&inner, &grant, &headers, id, method, params, true),
+                "tools/call" => call(&inner, &grant, &headers, id, method, params, true, from_cli, peer_pid),
                 _ => {
                     let tools = tools_for(&inner, &grant);
-                    let response =
-                        handle_request_with_options(&tools, id, &method, params, from_cli).await;
+                    let response = handle_request_with_context(
+                        &tools, id, &method, params, from_cli, peer_pid,
+                    )
+                    .await;
                     let status = if response["error"]["code"] == METHOD_NOT_FOUND {
                         StatusCode::NOT_FOUND
                     } else {
@@ -2299,14 +2633,19 @@ async fn handle(
                 );
             }
             match method.as_str() {
-                "tools/call" => call(&inner, &grant, &headers, id, method, params, false),
+                "tools/call" => {
+                    call(&inner, &grant, &headers, id, method, params, false, from_cli, peer_pid)
+                }
                 // `initialize` included: answered with no session id, so the
                 // client sends none (and one sent anyway is ignored).
                 _ => {
                     let tools = tools_for(&inner, &grant);
                     json_response(
                         StatusCode::OK,
-                        &handle_request_with_options(&tools, id, &method, params, from_cli).await,
+                        &handle_request_with_context(
+                            &tools, id, &method, params, from_cli, peer_pid,
+                        )
+                        .await,
                     )
                 }
             }
@@ -2387,6 +2726,8 @@ fn call(
     method: String,
     params: Value,
     modern: bool,
+    from_cli: bool,
+    peer_pid: Option<u32>,
 ) -> Response<Body> {
     let tools = tools_for(inner, grant);
     let progress_token = params
@@ -2414,7 +2755,7 @@ fn call(
     }
     let seq = grant.next_call_seq.fetch_add(1, Ordering::Relaxed);
     let task = tokio::spawn(async move {
-        let work = handle_request_with_options(&tools, id, &method, params, false);
+        let work = handle_request_with_context(&tools, id, &method, params, from_cli, peer_pid);
         tokio::pin!(work);
         let mut progress = tokio::time::interval_at(
             tokio::time::Instant::now() + PROGRESS_EVERY,

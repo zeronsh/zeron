@@ -578,6 +578,27 @@ fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> anyhow::Re
     }
 }
 
+fn is_http_tchar(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.'
+                | b'^' | b'_' | b'`' | b'|' | b'~'
+        )
+}
+
+fn is_valid_trailer_field_line(line: &str) -> bool {
+    let Some((name, value)) = line.split_once(':') else {
+        return false;
+    };
+    if name.is_empty() || !name.bytes().all(is_http_tchar) {
+        return false;
+    }
+    value
+        .bytes()
+        .all(|b| b == b'\t' || (0x20..=0x7E).contains(&b) || b >= 0x80)
+}
+
 fn consume_chunked_trailers<R: BufRead>(reader: &mut R) -> anyhow::Result<()> {
     let mut trailer_bytes = 0usize;
     loop {
@@ -588,11 +609,15 @@ fn consume_chunked_trailers<R: BufRead>(reader: &mut R) -> anyhow::Result<()> {
         if trailer_bytes > MAX_CLI_TRAILER_BYTES {
             anyhow::bail!("HTTP chunked trailers exceeded {MAX_CLI_TRAILER_BYTES} byte limit");
         }
-        if !trailer.ends_with('\n') {
-            anyhow::bail!("truncated HTTP chunked trailer line");
+        if !trailer.ends_with("\r\n") {
+            anyhow::bail!("invalid HTTP chunked trailer line ending (expected CRLF)");
         }
-        if trailer.trim_end_matches(['\r', '\n']).is_empty() {
+        let content = &trailer[..trailer.len() - 2];
+        if content.is_empty() {
             return Ok(());
+        }
+        if !is_valid_trailer_field_line(content) {
+            anyhow::bail!("malformed HTTP chunked trailer field line");
         }
     }
 }
@@ -668,12 +693,15 @@ fn read_http_response_value<R: Read>(
     if is_sse && (200..300).contains(&status) {
         let mut matcher = SseStreamMatcher::new(expected_id);
         if chunked {
+            let mut buf = [0u8; 4096];
             loop {
                 let size_line = read_bounded_line(&mut reader, MAX_CLI_LINE_BYTES)?.ok_or_else(
                     || anyhow::anyhow!("truncated chunked HTTP response before terminating chunk"),
                 )?;
-                let hex = size_line
-                    .trim_end_matches(['\r', '\n'])
+                if !size_line.ends_with("\r\n") {
+                    anyhow::bail!("invalid HTTP chunk-size line ending (expected CRLF)");
+                }
+                let hex = size_line[..size_line.len() - 2]
                     .split(';')
                     .next()
                     .unwrap_or("")
@@ -687,22 +715,27 @@ fn read_http_response_value<R: Read>(
                     consume_chunked_trailers(&mut reader)?;
                     break;
                 }
-                if matcher.total_bytes.saturating_add(size) > MAX_CLI_RESPONSE_BYTES {
-                    anyhow::bail!("HTTP response exceeded {MAX_CLI_RESPONSE_BYTES} byte limit");
+                // Stream bounded slices from the current chunk directly into the
+                // SSE matcher so a matching event returns immediately without
+                // waiting for the rest of a large or slow chunk.
+                let mut remaining = size;
+                while remaining > 0 {
+                    let want = remaining.min(buf.len());
+                    let n = reader.read(&mut buf[..want])?;
+                    if n == 0 {
+                        anyhow::bail!("truncated HTTP chunk payload");
+                    }
+                    remaining -= n;
+                    if let Some(found) = matcher.push(&buf[..n])? {
+                        return Ok((status, found));
+                    }
                 }
-                let mut chunk = vec![0u8; size];
-                reader
-                    .read_exact(&mut chunk)
-                    .map_err(|e| anyhow::anyhow!("truncated HTTP chunk payload: {e}"))?;
                 let mut crlf = [0u8; 2];
                 reader
                     .read_exact(&mut crlf)
                     .map_err(|e| anyhow::anyhow!("truncated HTTP chunk terminator: {e}"))?;
                 if crlf != *b"\r\n" {
                     anyhow::bail!("invalid HTTP chunk terminator (expected CRLF)");
-                }
-                if let Some(found) = matcher.push(&chunk)? {
-                    return Ok((status, found));
                 }
             }
         } else if let Some(len) = content_length {
@@ -764,8 +797,10 @@ fn read_http_body_after_headers<R: BufRead>(
             let size_line = read_bounded_line(reader, MAX_CLI_LINE_BYTES)?.ok_or_else(
                 || anyhow::anyhow!("truncated chunked HTTP response before terminating chunk"),
             )?;
-            let hex = size_line
-                .trim_end_matches(['\r', '\n'])
+            if !size_line.ends_with("\r\n") {
+                anyhow::bail!("invalid HTTP chunk-size line ending (expected CRLF)");
+            }
+            let hex = size_line[..size_line.len() - 2]
                 .split(';')
                 .next()
                 .unwrap_or("")
@@ -1910,6 +1945,19 @@ mod tests {
         }
         huge_trailers.extend_from_slice(b"\r\n");
         assert!(read_http_response(&huge_trailers[..]).is_err());
+
+        // Bare-LF trailer terminator and malformed trailer field lines are rejected.
+        let bare_lf_trailer = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\n";
+        assert!(read_http_response(&bare_lf_trailer[..]).is_err());
+        let bare_lf_field = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\nX-T: 1\n\r\n";
+        assert!(read_http_response(&bare_lf_field[..]).is_err());
+        let invalid_trailer = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\nnot-a-header\r\n\r\n";
+        assert!(read_http_response(&invalid_trailer[..]).is_err());
+        let bad_name_trailer = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\nBad Name: val\r\n\r\n";
+        assert!(read_http_response(&bad_name_trailer[..]).is_err());
+        // Valid CRLF trailer succeeds.
+        let valid_trailer = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\nX-Digest: sha256=abc\r\n\r\n";
+        assert_eq!(read_http_response(&valid_trailer[..]).unwrap().2, "{}");
     }
 
     #[test]
@@ -1920,14 +1968,16 @@ mod tests {
         let srv = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
             let event = "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":\"req-open\",\"result\":{\"ok\":42}}\n\n";
+            // Declare a large 4096-byte chunk (`1000`) but only send the small
+            // SSE event and stall before completing the rest of the chunk so we
+            // verify streaming mid-chunk matching without waiting for chunk end.
             let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{event}\r\n",
-                event.len()
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n1000\r\n{event}",
             );
             stream.write_all(resp.as_bytes()).unwrap();
             stream.flush().unwrap();
-            // Intentionally keep the TCP stream open (never sending `0\r\n\r\n` or EOF)
-            // until the client finishes reading the matching SSE event.
+            // Intentionally keep the TCP stream open (never sending the rest of
+            // the 4096-byte chunk, `0\r\n\r\n`, or EOF) until the client returns.
             let _ = done_rx.recv_timeout(Duration::from_secs(5));
         });
         let stream = TcpStream::connect(("127.0.0.1", port)).unwrap();

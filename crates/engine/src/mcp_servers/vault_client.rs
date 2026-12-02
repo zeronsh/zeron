@@ -148,6 +148,8 @@ pub struct VaultConnectionView {
     #[serde(default)]
     pub generation: i64,
     #[serde(default)]
+    pub config_revision: i64,
+    #[serde(default)]
     pub updated_at: i64,
     #[serde(default)]
     pub expires_at: Option<i64>,
@@ -317,6 +319,8 @@ pub struct VaultConnectionGrant {
     pub expires_at: Option<i64>,
     #[serde(default)]
     pub generation: i64,
+    #[serde(default)]
+    pub config_revision: i64,
 }
 
 impl std::fmt::Debug for VaultConnectionGrant {
@@ -328,6 +332,7 @@ impl std::fmt::Debug for VaultConnectionGrant {
             .field("header_keys", &self.headers.keys().collect::<Vec<_>>())
             .field("expires_at", &self.expires_at)
             .field("generation", &self.generation)
+            .field("config_revision", &self.config_revision)
             .finish()
     }
 }
@@ -618,6 +623,48 @@ impl VaultClient {
         lock(&self.grant_state).epoch_for(short)
     }
 
+    /// Snapshot both `(epoch, cached_generation)` atomically under `grant_state`
+    /// so conditional `needs_reconnect` publication can detect both invalidations
+    /// and newer grants cached while a failing request was in flight.
+    pub fn failure_guard_snapshot(&self, id: &str) -> ((u64, u64), Option<i64>) {
+        let short = strip_mcp_prefix(id);
+        let st = lock(&self.grant_state);
+        (
+            st.epoch_for(short),
+            st.grants.get(short).map(|c| c.grant.generation),
+        )
+    }
+
+    /// Conditionally evict any stale cached grant for `id` ONLY IF the cache
+    /// invalidation epoch still equals `expected_epoch` AND no newer grant has
+    /// been cached (`generation > max_generation`, or any grant when
+    /// `max_generation` is `None`).
+    ///
+    /// Does NOT bump the invalidation epoch so callers holding `McpServers::vault`
+    /// can atomically verify currency and publish `reauth_required` without
+    /// invalidating their own epoch guard.
+    pub fn evict_stale_grant_if_current(
+        &self,
+        id: &str,
+        expected_epoch: (u64, u64),
+        max_generation: Option<i64>,
+    ) -> bool {
+        let short = strip_mcp_prefix(id);
+        let mut st = lock(&self.grant_state);
+        if st.epoch_for(short) != expected_epoch {
+            return false;
+        }
+        if let Some(existing) = st.grants.get(short) {
+            match max_generation {
+                Some(max_gen) if existing.grant.generation > max_gen => return false,
+                None => return false,
+                Some(_) => {}
+            }
+        }
+        st.grants.remove(short);
+        true
+    }
+
     #[cfg(test)]
     pub(crate) fn cached_grant(&self, id: &str) -> Option<VaultConnectionGrant> {
         let short = strip_mcp_prefix(id);
@@ -903,7 +950,12 @@ impl VaultClient {
         let full_id = mcp_connection_id(short_id);
 
         for attempt in 0..2 {
-            let start_epoch = self.epoch_for(short_id);
+            let (start_epoch, start_cached_gen) = self.failure_guard_snapshot(short_id);
+            let start_max_gen = match (failed_generation, start_cached_gen) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (Some(a), None) | (None, Some(a)) => Some(a),
+                (None, None) => None,
+            };
             let mut result = self
                 .send_grant_connection(&full_id, force_refresh, failed_generation)
                 .await;
@@ -927,7 +979,15 @@ impl VaultClient {
                 }
                 Err(err) => {
                     if err.is_needs_reconnect() {
-                        self.invalidate_grant(short_id);
+                        // Conditionally evict only if no concurrent reconnect or
+                        // newer grant superseded this failing lookup, WITHOUT
+                        // bumping the epoch so caller status publication still
+                        // observes currency atomically.
+                        let _ = self.evict_stale_grant_if_current(
+                            short_id,
+                            start_epoch,
+                            start_max_gen,
+                        );
                     }
                     return Err(err);
                 }
@@ -1020,14 +1080,15 @@ impl VaultClient {
         let mut all_grants = Vec::new();
         let mut all_missing = Vec::new();
         for chunk in sorted.chunks(MAX_VAULT_GRANT_BATCH) {
-            let start_epochs: HashMap<String, (u64, u64)> = {
+            let start_snapshots: HashMap<String, ((u64, u64), Option<i64>)> = {
                 let st = lock(&self.grant_state);
                 chunk
                     .iter()
                     .map(|full| {
                         let short = strip_mcp_prefix(full).to_owned();
                         let ep = st.epoch_for(&short);
-                        (short, ep)
+                        let cached_gen = st.grants.get(&short).map(|c| c.grant.generation);
+                        (short, (ep, cached_gen))
                     })
                     .collect()
             };
@@ -1056,9 +1117,9 @@ impl VaultClient {
                 let mut st = lock(&self.grant_state);
                 for grant in reply.grants {
                     let short = strip_mcp_prefix(&grant.id);
-                    if start_epochs
+                    if start_snapshots
                         .get(short)
-                        .is_some_and(|&ep| st.epoch_for(short) == ep)
+                        .is_some_and(|&(ep, _)| st.epoch_for(short) == ep)
                     {
                         if let Some(existing) = st.grants.get(short)
                             && existing.grant.generation > grant.generation
@@ -1076,16 +1137,24 @@ impl VaultClient {
                         }
                     }
                 }
-                // Drop batch misses whose epoch changed while in flight so a
-                // stale `needs_reconnect` from before a re-auth cannot mark a
-                // freshly reconnected server as `reauth_required`.
+                // Drop batch misses whose epoch changed or where a newer grant
+                // landed while in flight so a stale `needs_reconnect` cannot
+                // evict a newer grant or mark a reconnected server `reauth_required`.
                 for miss in reply.missing {
                     let short = strip_mcp_prefix(&miss.id);
-                    if start_epochs
-                        .get(short)
-                        .is_some_and(|&ep| st.epoch_for(short) == ep)
+                    if let Some(&(ep, start_gen)) = start_snapshots.get(short)
+                        && st.epoch_for(short) == ep
                     {
-                        all_missing.push(miss);
+                        let superseded_by_newer = st.grants.get(short).is_some_and(|c| match start_gen {
+                            Some(max_g) => c.grant.generation > max_g,
+                            None => true,
+                        });
+                        if !superseded_by_newer {
+                            if miss.error == "needs_reconnect" {
+                                st.grants.remove(short);
+                            }
+                            all_missing.push(miss);
+                        }
                     }
                 }
             }

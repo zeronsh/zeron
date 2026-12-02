@@ -99,6 +99,7 @@ type ConnectionRow = {
   account_label: string | null;
   authorized_devices: string;
   generation: number;
+  config_revision: number;
   envelope: string | null;
   expires_at: number | null;
   last_refresh_at: number | null;
@@ -331,6 +332,7 @@ const toView = (row: ConnectionRow): VaultConnectionView => ({
   ...(row.account_label ? { accountLabel: row.account_label } : {}),
   authorizedDevices: parseStringArray(row.authorized_devices),
   generation: row.generation,
+  configRevision: row.config_revision,
   updatedAt: row.updated_at,
   ...(row.expires_at !== null ? { expiresAt: row.expires_at } : {}),
   ...(row.last_error ? { lastError: row.last_error } : {})
@@ -380,6 +382,7 @@ export class VaultConnections extends DurableObject<Env> {
         account_label TEXT,
         authorized_devices TEXT NOT NULL DEFAULT '["*"]',
         generation INTEGER NOT NULL DEFAULT 0,
+        config_revision INTEGER NOT NULL DEFAULT 1,
         envelope TEXT,
         expires_at INTEGER,
         last_refresh_at INTEGER,
@@ -390,6 +393,12 @@ export class VaultConnections extends DurableObject<Env> {
         updated_at INTEGER NOT NULL
       )`
     );
+    const tableSql = this.sql
+      .exec<{ sql: string }>("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'connections'")
+      .toArray()[0]?.sql;
+    if (tableSql && !/\bconfig_revision\b/i.test(tableSql)) {
+      this.sql.exec("ALTER TABLE connections ADD COLUMN config_revision INTEGER NOT NULL DEFAULT 1");
+    }
   }
 
   // ── RPC surface (called only by Vault / VaultApi) ────────────────────────
@@ -499,17 +508,18 @@ export class VaultConnections extends DurableObject<Env> {
           return fail("bad_request", `at most ${MAX_CONNECTIONS} connections per user; delete one first`);
         }
         const generation = this.lastGeneration() + 1;
+        const configRevision = (existing?.config_revision ?? 0) + 1;
         const envelope =
           material !== null && keyring ? await sealJson(keyring, material, connectionAad(userId, id, generation)) : null;
         const now = Date.now();
         this.sql.exec(
           `INSERT INTO connections (
              id, kind, name, preset, url, transport, enabled, auth_kind, status,
-             header_keys, scopes, account_label, authorized_devices, generation,
+             header_keys, scopes, account_label, authorized_devices, generation, config_revision,
              envelope, expires_at, last_refresh_at, last_attempt_at, last_error,
              failures, created_at, updated_at
            )
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, 0, ?, ?)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, 0, ?, ?)
            ON CONFLICT(id) DO UPDATE SET
              kind = excluded.kind,
              name = excluded.name,
@@ -524,6 +534,7 @@ export class VaultConnections extends DurableObject<Env> {
              account_label = excluded.account_label,
              authorized_devices = excluded.authorized_devices,
              generation = excluded.generation,
+             config_revision = excluded.config_revision,
              envelope = excluded.envelope,
              expires_at = excluded.expires_at,
              last_refresh_at = NULL,
@@ -545,6 +556,7 @@ export class VaultConnections extends DurableObject<Env> {
           accountLabel,
           JSON.stringify(authorizedDevices),
           generation,
+          configRevision,
           envelope,
           expiresAt,
           existing?.created_at ?? now,
@@ -641,9 +653,17 @@ export class VaultConnections extends DurableObject<Env> {
       );
       this.setMeta("last_generation", String(generation));
     }
+    const configChanged =
+      urlHref !== existing.url ||
+      transport !== existing.transport ||
+      enabled !== existing.enabled ||
+      authorizedDevicesJson !== existing.authorized_devices ||
+      accountLabel !== existing.account_label;
+    const nextConfigRevision = configChanged ? existing.config_revision + 1 : existing.config_revision;
     this.sql.exec(
       `UPDATE connections
-       SET name = ?, url = ?, transport = ?, enabled = ?, authorized_devices = ?, account_label = ?, updated_at = ?
+       SET name = ?, url = ?, transport = ?, enabled = ?, authorized_devices = ?, account_label = ?,
+           config_revision = ?, updated_at = ?
        WHERE id = ?`,
       name,
       urlHref,
@@ -651,6 +671,7 @@ export class VaultConnections extends DurableObject<Env> {
       enabled,
       authorizedDevicesJson,
       accountLabel,
+      nextConfigRevision,
       now,
       id
     );
@@ -673,14 +694,16 @@ export class VaultConnections extends DurableObject<Env> {
       const existing = this.row(id);
       if (!existing) return fail("not_found", "no such connection");
       const generation = this.lastGeneration() + 1;
+      const nextConfigRevision = existing.config_revision + 1;
       const now = Date.now();
       this.sql.exec(
         `UPDATE connections
-         SET generation = ?, status = 'needs_auth', envelope = NULL, header_keys = '[]',
+         SET generation = ?, config_revision = ?, status = 'needs_auth', envelope = NULL, header_keys = '[]',
              expires_at = NULL, last_refresh_at = NULL, last_attempt_at = NULL,
              last_error = NULL, failures = 0, updated_at = ?
          WHERE id = ?`,
         generation,
+        nextConfigRevision,
         now,
         id
       );
@@ -763,6 +786,7 @@ export class VaultConnections extends DurableObject<Env> {
         const latestTransport: VaultConnectionTransport = latest.transport === "sse" ? "sse" : "http";
         if (
           latest.generation !== result.value.generation ||
+          latest.config_revision !== result.value.configRevision ||
           latest.url !== result.value.url ||
           latestTransport !== result.value.transport
         ) {
@@ -797,7 +821,14 @@ export class VaultConnections extends DurableObject<Env> {
       const transport: VaultConnectionTransport = row.transport === "sse" ? "sse" : "http";
       if (row.auth_kind === "none") {
         if (row.status !== "connected") return fail("needs_reconnect", "connection needs authentication");
-        return ok({ id: row.id, url: row.url, transport, headers: {}, generation: row.generation });
+        return ok({
+          id: row.id,
+          url: row.url,
+          transport,
+          headers: {},
+          generation: row.generation,
+          configRevision: row.config_revision
+        });
       }
 
       if (row.status === "needs_auth") return fail("needs_reconnect", "connection requires authentication");
@@ -815,6 +846,7 @@ export class VaultConnections extends DurableObject<Env> {
       if (
         !afterOpen ||
         afterOpen.generation !== row.generation ||
+        afterOpen.config_revision !== row.config_revision ||
         afterOpen.enabled !== 1 ||
         afterOpen.status === "reauth_required" ||
         afterOpen.url !== row.url ||
@@ -833,7 +865,8 @@ export class VaultConnections extends DurableObject<Env> {
           url: row.url,
           transport,
           headers: { ...material.headers },
-          generation: row.generation
+          generation: row.generation,
+          configRevision: row.config_revision
         });
       }
 
@@ -878,6 +911,7 @@ export class VaultConnections extends DurableObject<Env> {
       if (
         !afterRefresh ||
         afterRefresh.generation !== row.generation ||
+        afterRefresh.config_revision !== row.config_revision ||
         afterRefresh.enabled !== 1 ||
         afterRefresh.status === "reauth_required" ||
         afterRefresh.url !== row.url ||
@@ -906,7 +940,8 @@ export class VaultConnections extends DurableObject<Env> {
       transport,
       headers: { Authorization: `${tokenType} ${material.accessToken}` },
       ...(material.expiresAt !== undefined ? { expiresAt: material.expiresAt } : {}),
-      generation: row.generation
+      generation: row.generation,
+      configRevision: row.config_revision
     };
   }
 
@@ -1100,7 +1135,9 @@ export class VaultConnections extends DurableObject<Env> {
     const done = await this.ctx.blockConcurrencyWhile(async (): Promise<RefreshOutcome> => {
       const current = this.row(row.id);
       // Superseded by a concurrent put, disconnect, or delete: drop refreshed tokens.
-      if (!current || current.generation !== row.generation) return { kind: "ok" };
+      if (!current || current.generation !== row.generation || current.config_revision !== row.config_revision) {
+        return { kind: "ok" };
+      }
       const now = Date.now();
       switch (outcome.kind) {
         case "ok": {

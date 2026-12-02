@@ -602,6 +602,7 @@ fn setup_parts(
                 output_lines: None,
                 review: None,
                 chats: Vec::new(),
+                privacy_suppressed: false,
             }
         })
         .collect()

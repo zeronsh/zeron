@@ -161,6 +161,7 @@ impl ExternalMcpProxy for McpGateway {
             })?;
             let initial_binding = (
                 upstream.config_revision,
+                upstream.vault_config_revision,
                 upstream.url.clone(),
                 initial_origin,
                 upstream.transport,
@@ -172,8 +173,9 @@ impl ExternalMcpProxy for McpGateway {
 
             // If upstream returns 401 for an OAuth server, force a single
             // generation-aware refresh and retry once ONLY if the immutable
-            // target binding (config_revision, url, origin, transport) is
-            // unchanged so an edited connection cannot redirect the request.
+            // target binding (config_revision, vault_config_revision, url,
+            // origin, transport) is unchanged so an edited or replaced account
+            // at the same URL cannot receive the retried request.
             if resp.status() == reqwest::StatusCode::UNAUTHORIZED && upstream.is_oauth {
                 tracing::debug!(
                     server_id = %req.server_id,
@@ -188,9 +190,10 @@ impl ExternalMcpProxy for McpGateway {
                     Ok(refreshed) => {
                         let refreshed_origin = url_origin(&refreshed.url);
                         let same_target = refreshed.config_revision == initial_binding.0
-                            && refreshed.url == initial_binding.1
-                            && refreshed_origin.as_deref() == Some(initial_binding.2.as_str())
-                            && refreshed.transport == initial_binding.3;
+                            && refreshed.vault_config_revision == initial_binding.1
+                            && refreshed.url == initial_binding.2
+                            && refreshed_origin.as_deref() == Some(initial_binding.3.as_str())
+                            && refreshed.transport == initial_binding.4;
                         if !same_target {
                             return Err(format!(
                                 "MCP server '{}' target or configuration changed during OAuth refresh; retry request",

@@ -228,7 +228,7 @@ impl Tools {
                 "note": "External MCP servers are attached directly as approval-gated MCP tools in this access mode; invoke their tools directly rather than through Zeron's bridge.",
             }));
         }
-        let scope = crate::pool::SessionScope::from_origin(self.zeron.origin());
+        let scope = self.session_scope();
         if let Some(tool) = args.tool.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
             let server = args
                 .server
@@ -264,7 +264,7 @@ impl Tools {
         let Some(pool) = self.pool.as_ref() else {
             return Err("external MCP tool pool is not available on this connection".into());
         };
-        let scope = crate::pool::SessionScope::from_origin(self.zeron.origin());
+        let scope = self.session_scope();
         pool.call_tool(&scope, args.server, args.tool, args.arguments)
             .await
     }

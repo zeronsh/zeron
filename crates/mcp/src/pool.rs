@@ -4,14 +4,123 @@
 //! `zeron-engine` (`crates/engine/src/mcp_servers/pool.rs`) so all chats and
 //! stateless CLI invocations share one upstream connection per MCP server.
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// Boxed `Send` future returned by [`ExternalMcpPool`] methods.
 pub type PoolFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
+
+#[derive(Default)]
+struct RevocationState {
+    revoked: bool,
+    next_id: u64,
+    hooks: HashMap<u64, Box<dyn FnOnce() + Send>>,
+}
+
+/// Synchronous revocation coordinator shared between a run's [`crate::http::Grant`]
+/// and downstream operations (queued stdio writes, live gateway upstream bodies).
+///
+/// [`Self::revoke`] runs synchronously inside `Grant::drop`, transitioning
+/// `revoked = true` under the state mutex (serializing against writer start
+/// transitions via [`Self::try_start_while_live`]) and immediately executing
+/// all registered cleanup hooks without waiting for Tokio abort polling.
+#[derive(Default)]
+pub struct GrantRevocation {
+    revoked: AtomicBool,
+    state: Mutex<RevocationState>,
+}
+
+/// RAII guard that removes a registered hook from [`GrantRevocation`] when an
+/// operation completes normally before revocation.
+pub struct RevocationHookGuard {
+    revocation: Arc<GrantRevocation>,
+    id: u64,
+}
+
+impl Drop for RevocationHookGuard {
+    fn drop(&mut self) {
+        let mut st = self
+            .revocation
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        st.hooks.remove(&self.id);
+    }
+}
+
+impl GrantRevocation {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    pub fn is_revoked(&self) -> bool {
+        self.revoked.load(Ordering::Acquire)
+    }
+
+    /// Register a synchronous cancellation hook invoked immediately on
+    /// [`Self::revoke`]. Returns `None` if already revoked (without invoking
+    /// `hook`, so callers can reject work before enqueuing).
+    pub fn register(
+        self: &Arc<Self>,
+        hook: impl FnOnce() + Send + 'static,
+    ) -> Option<RevocationHookGuard> {
+        let mut st = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if st.revoked {
+            return None;
+        }
+        st.next_id = st.next_id.wrapping_add(1);
+        let id = st.next_id;
+        st.hooks.insert(id, Box::new(hook));
+        Some(RevocationHookGuard {
+            revocation: self.clone(),
+            id,
+        })
+    }
+
+    /// Serialize an irreversible start transition (e.g. a stdio writer moving a
+    /// queued frame to `WRITE_STARTED`) against [`Self::revoke`]. Returns
+    /// `false` if revocation already won; otherwise executes `transition` under
+    /// the revocation lock and returns its result.
+    pub fn try_start_while_live(&self, transition: impl FnOnce() -> bool) -> bool {
+        let st = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if st.revoked {
+            return false;
+        }
+        transition()
+    }
+
+    /// Mark revoked under the state mutex and synchronously run all registered
+    /// cancellation hooks.
+    pub fn revoke(&self) {
+        let hooks: Vec<Box<dyn FnOnce() + Send>> = {
+            let mut st = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if st.revoked {
+                return;
+            }
+            st.revoked = true;
+            self.revoked.store(true, Ordering::Release);
+            st.hooks.drain().map(|(_, h)| h).collect()
+        };
+        for hook in hooks {
+            hook();
+        }
+    }
+}
 
 /// Isolation scope for pooled external MCP server sessions.
 ///
@@ -20,12 +129,40 @@ pub type PoolFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 /// streams, and HTTP sessions with `Mcp-Session-Id`) are scoped per chat so
 /// unrelated chats never collide on browser tabs, DB transactions, or working
 /// directories.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Default)]
 pub struct SessionScope {
     /// Originating chat id (`None` for standalone terminal CLI sessions).
     pub chat_id: Option<String>,
     /// Trusted workspace working directory for launching pooled stdio servers.
     pub cwd: Option<String>,
+    /// Synchronous revocation handle of the calling grant, when invoked under a
+    /// run grant (serialized against stdio writer start transitions).
+    pub revocation: Option<Arc<GrantRevocation>>,
+}
+
+impl std::fmt::Debug for SessionScope {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionScope")
+            .field("chat_id", &self.chat_id)
+            .field("cwd", &self.cwd)
+            .field("has_revocation", &self.revocation.is_some())
+            .finish()
+    }
+}
+
+impl PartialEq for SessionScope {
+    fn eq(&self, other: &Self) -> bool {
+        self.chat_id == other.chat_id && self.cwd == other.cwd
+    }
+}
+
+impl Eq for SessionScope {}
+
+impl std::hash::Hash for SessionScope {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.chat_id.hash(state);
+        self.cwd.hash(state);
+    }
 }
 
 impl SessionScope {
@@ -33,6 +170,18 @@ impl SessionScope {
         Self {
             chat_id: origin.chat_id.clone(),
             cwd: origin.cwd.clone(),
+            revocation: None,
+        }
+    }
+
+    pub fn from_origin_with_revocation(
+        origin: &crate::zeron::Origin,
+        revocation: Arc<GrantRevocation>,
+    ) -> Self {
+        Self {
+            chat_id: origin.chat_id.clone(),
+            cwd: origin.cwd.clone(),
+            revocation: Some(revocation),
         }
     }
 

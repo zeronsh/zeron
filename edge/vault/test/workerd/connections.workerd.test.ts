@@ -173,7 +173,8 @@ describe("VaultConnections CRUD, views & encryption", () => {
       url: "https://mcp.linear.app/sse",
       transport: "sse",
       headers: { Authorization: headerSecret, "X-API-Key": apiKeySecret },
-      generation: 2
+      generation: 2,
+      configRevision: 2
     });
 
     // No-auth grant returns empty headers
@@ -183,7 +184,8 @@ describe("VaultConnections CRUD, views & encryption", () => {
       url: "https://docs.example.com/mcp",
       transport: "http",
       headers: {},
-      generation: 1
+      generation: 1,
+      configRevision: 1
     });
 
     // Secrets never appear in views, audit log, or SQLite storage
@@ -967,5 +969,78 @@ describe("VaultConnections OAuth single-flight refresh & SSRF defense", () => {
     expect(reply.missing).toEqual([
       expect.objectContaining({ id: "mcp:fast", error: "not_authorized" })
     ]);
+  });
+
+  it("keeps configRevision stable across OAuth token refresh and advances it on same-URL account replacement", async () => {
+    const userId = `u-cfgrev-${crypto.randomUUID()}`;
+    const caller: VaultCaller = { userId, orgId: "org-1", kind: "user" };
+    const device = await makeDevice("dev-cfgrev");
+    value(
+      await vault().enrollDevice(caller, {
+        deviceId: device.deviceId,
+        kind: "laptop",
+        publicKey: device.publicKey
+      })
+    );
+
+    const created = value(
+      await vault().putConnection(caller, "mcp:linear", {
+        name: "Linear",
+        url: "https://mcp.linear.app/mcp",
+        authKind: "oauth",
+        accountLabel: "alice@example.com",
+        material: {
+          kind: "oauth",
+          accessToken: "at-alice-1",
+          refreshToken: "rt-alice-1",
+          expiresAt: Date.now() + 3600_000,
+          tokenEndpoint: TOKEN_URL,
+          clientId: "cid"
+        }
+      })
+    );
+    expect(created.configRevision).toBe(1);
+
+    const g1 = value(await vault().grantConnection(caller, await signedConnGrant(device, userId, "mcp:linear")));
+    expect(g1.configRevision).toBe(1);
+    expect(g1.generation).toBe(1);
+
+    // Ordinary OAuth token refresh advances `generation` while keeping `configRevision` constant.
+    mockUpstream({
+      [TOKEN_URL]: () => json({ access_token: "at-alice-2", refresh_token: "rt-alice-2", expires_in: 3600 })
+    });
+    const g2 = value(
+      await vault().grantConnection(caller, await signedConnGrant(device, userId, "mcp:linear", undefined, true, 1))
+    );
+    expect(g2.generation).toBeGreaterThan(g1.generation);
+    expect(g2.configRevision).toBe(1);
+    const listedAfterRefresh = value(await vault().listConnections(caller, "mcp"));
+    expect(listedAfterRefresh.connections[0]?.configRevision).toBe(1);
+
+    // Same-URL account replacement via putConnection advances `configRevision` in both list and grant.
+    const replaced = value(
+      await vault().putConnection(caller, "mcp:linear", {
+        name: "Linear",
+        url: "https://mcp.linear.app/mcp",
+        authKind: "oauth",
+        accountLabel: "bob@example.com",
+        material: {
+          kind: "oauth",
+          accessToken: "at-bob-1",
+          refreshToken: "rt-bob-1",
+          expiresAt: Date.now() + 3600_000,
+          tokenEndpoint: TOKEN_URL,
+          clientId: "cid"
+        }
+      })
+    );
+    expect(replaced.configRevision).toBe(2);
+    const g3 = value(await vault().grantConnection(caller, await signedConnGrant(device, userId, "mcp:linear")));
+    expect(g3.configRevision).toBe(2);
+    expect(g3.headers.Authorization).toBe("Bearer at-bob-1");
+
+    // Disconnecting auth also advances `configRevision`.
+    const disconnected = value(await vault().disconnectConnectionAuth(caller, "mcp:linear"));
+    expect(disconnected.configRevision).toBe(3);
   });
 });

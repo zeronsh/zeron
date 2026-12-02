@@ -290,6 +290,7 @@ mod tests {
                         output_lines: None,
                         review: None,
                         chats: Vec::new(),
+                        privacy_suppressed: false,
                     },
                     MessagePart::Text {
                         id: "t2".into(),

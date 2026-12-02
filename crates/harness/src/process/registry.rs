@@ -989,9 +989,12 @@ mod tests {
             "peer-chat-unregistered"
         ));
 
+        // Use `sleep 30 & wait` instead of `sleep 30` so POSIX shells (notably
+        // macOS `/bin/sh`) cannot optimize away the child via implicit `exec`,
+        // keeping the shell parent alive at `pid_a` with a genuine descendant.
         let mut cmd_a = Command::new("/bin/sh");
         cmd_a
-            .args(["-c", "sleep 30"])
+            .args(["-c", "sleep 30 & wait"])
             .env(zeron_proto::ORIGIN_ENV, zeron_proto::chat_origin("peer-chat-a"));
         crate::process::owned::configure(&mut cmd_a);
         let mut child_a = crate::process::owned::Child::new(spawn(&mut cmd_a).unwrap());
@@ -999,7 +1002,7 @@ mod tests {
 
         let mut cmd_b = Command::new("/bin/sh");
         cmd_b
-            .args(["-c", "sleep 30"])
+            .args(["-c", "sleep 30 & wait"])
             .env(zeron_proto::ORIGIN_ENV, zeron_proto::chat_origin("peer-chat-b"));
         crate::process::owned::configure(&mut cmd_b);
         let mut child_b = crate::process::owned::Child::new(spawn(&mut cmd_b).unwrap());
@@ -1016,22 +1019,39 @@ mod tests {
         }
         assert!(!desc_a.is_empty(), "expected descendant process under chat-a");
         let child_of_a = desc_a[0].pid as u32;
+        let child_ppid = super::super::proc_table::read()
+            .into_iter()
+            .find(|e| e.pid == child_of_a as i32)
+            .map(|e| e.ppid);
+        assert_eq!(
+            child_ppid,
+            Some(pid_a as i32),
+            "descendant must genuinely report chat-a shell as its kernel parent"
+        );
 
         // Spawn an unrelated sibling placed directly into chat-a's process group
         // without descending from chat-a; pgid matching MUST NOT authorize it.
-        let mut cmd_pgid_spoof = std::process::Command::new("/bin/sh");
-        cmd_pgid_spoof.args(["-c", "sleep 30"]);
+        let mut cmd_pgid_spoof = std::process::Command::new("sleep");
+        cmd_pgid_spoof.arg("30");
         let target_pgid = pid_a as libc::pid_t;
         // SAFETY: setpgid is async-signal-safe and targets the freshly forked child.
         unsafe {
             use std::os::unix::process::CommandExt as _;
             cmd_pgid_spoof.pre_exec(move || {
-                let _ = libc::setpgid(0, target_pgid);
+                if libc::setpgid(0, target_pgid) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
                 Ok(())
             });
         }
         let mut pgid_spoof = cmd_pgid_spoof.spawn().unwrap();
         let spoof_pid = pgid_spoof.id();
+        // Verify the sibling genuinely joined chat-a's process group.
+        let spoof_pgid = unsafe { libc::getpgid(spoof_pid as libc::pid_t) };
+        assert_eq!(
+            spoof_pgid, target_pgid,
+            "spoof sibling must genuinely share chat-a's process group"
+        );
 
         assert!(authorize_peer_pid_for_chat(pid_a, "peer-chat-a"));
         assert!(authorize_peer_pid_for_chat(child_of_a, "peer-chat-a"));

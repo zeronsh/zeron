@@ -7364,6 +7364,7 @@ async fn run_session(session: Session) {
                     // tolerated by design.
                     let events =
                         session_update_events(&method, &params, &session_id, &mut subagents);
+                    let mut saw_turn_progress = false;
                     for ev in events {
                         track_open_tools(&ev, &mut open_tools);
                         if (preempt_sent
@@ -7374,12 +7375,21 @@ async fn run_session(session: Session) {
                         {
                             continue;
                         }
+                        if is_turn_progress_event(&ev) {
+                            saw_turn_progress = true;
+                        }
                         if !send(&event_tx, ev).await {
                             break 'main;
                         }
                     }
-                    // Live turn updates prove the provider accepted the current prompt.
-                    if turn.is_some() && std::mem::take(&mut current_prompt.instructions_attached) {
+                    // Only genuine non-boilerplate turn progress for the active
+                    // prompt proves the provider accepted its instructions.
+                    if turn.is_some()
+                        && !boilerplate
+                        && saw_turn_progress
+                        && progress_seq == prompt_seq
+                        && std::mem::take(&mut current_prompt.instructions_attached)
+                    {
                         prompt_instructions.acknowledge_sent(true);
                     }
                     // Antigravity keeps a sliding stall watchdog across the whole
@@ -10293,5 +10303,52 @@ mod mcp_injection_tests {
         let init = json!({ "agentCapabilities": { "mcpCapabilities": { "http": true } } });
         assert!(takes_http_mcp(&init));
         assert!(!takes_http_mcp(&json!({ "agentCapabilities": {} })));
+    }
+
+    #[test]
+    fn only_genuine_turn_progress_events_acknowledge_prompt_instructions() {
+        assert!(is_turn_progress_event(&AgentEvent::TextDelta {
+            text: "hi".into(),
+        }));
+        assert!(is_turn_progress_event(&AgentEvent::ReasoningDelta {
+            text: "thinking".into(),
+        }));
+        assert!(is_turn_progress_event(&AgentEvent::ToolCall {
+            id: "t1".into(),
+            call: zeron_proto::ToolCall::Exec {
+                command: "ls".into(),
+            },
+        }));
+        assert!(is_turn_progress_event(&AgentEvent::ToolResult {
+            id: "t1".into(),
+            output: Some("ok".into()),
+            is_error: false,
+            exit_code: Some(0),
+            diff: None,
+            preview_paths: Vec::new(),
+            image_payloads: Vec::new(),
+        }));
+        // Empty deltas and non-progress events must NOT acknowledge.
+        assert!(!is_turn_progress_event(&AgentEvent::TextDelta {
+            text: String::new(),
+        }));
+        assert!(!is_turn_progress_event(&AgentEvent::ReasoningDelta {
+            text: String::new(),
+        }));
+        assert!(!is_turn_progress_event(&AgentEvent::AssistantMessageCompleted {
+            assistant_message_id: "m1".into(),
+        }));
+    }
+}
+
+/// True only when an emitted [`AgentEvent`] represents genuine active-turn
+/// execution progress (non-empty text/reasoning or tool execution), so empty
+/// or boilerplate session notifications never prematurely acknowledge prompt
+/// instructions.
+fn is_turn_progress_event(ev: &AgentEvent) -> bool {
+    match ev {
+        AgentEvent::TextDelta { text } | AgentEvent::ReasoningDelta { text } => !text.is_empty(),
+        AgentEvent::ToolCall { .. } | AgentEvent::ToolResult { .. } => true,
+        _ => false,
     }
 }

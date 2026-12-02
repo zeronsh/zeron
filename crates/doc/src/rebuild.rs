@@ -104,6 +104,7 @@ fn strip_part(chat_id: &str, part: &mut MessagePart) -> Option<SidecarPayload> {
         exit_code,
         output_truncated,
         output_lines,
+        privacy_suppressed,
         ..
     } = part
     else {
@@ -114,8 +115,17 @@ fn strip_part(chat_id: &str, part: &mut MessagePart) -> Option<SidecarPayload> {
         zeron_proto::ToolCall::Exec { command }
             if zeron_proto::delegation::contains_zeron_cli_invocation(command)
     );
-    if is_zeron_cli {
-        *call = sanitize_tool_call(call);
+    if *privacy_suppressed || is_zeron_cli {
+        *privacy_suppressed = true;
+        *call = if is_zeron_cli {
+            sanitize_tool_call(call)
+        } else if matches!(call, zeron_proto::ToolCall::Exec { .. }) {
+            zeron_proto::ToolCall::Exec {
+                command: "zeron [redacted]".into(),
+            }
+        } else {
+            sanitize_tool_call(call)
+        };
         *output = None;
         *output_ref = None;
         *output_bytes = None;
@@ -123,6 +133,8 @@ fn strip_part(chat_id: &str, part: &mut MessagePart) -> Option<SidecarPayload> {
         *output_truncated = false;
         *output_lines = None;
         *diff = None;
+        *diff_ref = None;
+        *diff_stats = None;
         return None;
     }
     let mut payload = SidecarPayload {
@@ -211,6 +223,7 @@ mod tests {
                     output_lines: None,
                     review: None,
                     chats: Vec::new(),
+                    privacy_suppressed: false,
                 },
             ],
             created_at: 5,
@@ -344,6 +357,7 @@ mod tests {
                     output_lines: Some(1),
                     review: None,
                     chats: Vec::new(),
+                    privacy_suppressed: false,
                 }],
                 created_at: 1_700_000_000_000,
                 device_id: "dev-1".into(),
@@ -372,6 +386,96 @@ mod tests {
         assert!(!s.contains("SECRET_MSG"), "command secret leaked: {s}");
         assert!(output.is_none());
         assert!(output_bytes.is_none());
+        assert!(exit_code.is_none());
+    }
+
+    #[test]
+    fn rebuild_redacts_opaque_wrapper_when_privacy_suppressed_is_persisted() {
+        let source = SessionDoc::init("chat-priv-opaque").unwrap();
+        source
+            .push_message(&SessionMessageEntry {
+                id: "m1".into(),
+                role: MessageRole::Assistant,
+                parts: vec![MessagePart::Tool {
+                    id: "t-opaque".into(),
+                    call: ToolCall::Exec {
+                        command: "./opaque-wrapper.sh --secret SUPER_PRIVATE_ARG".into(),
+                    },
+                    is_error: false,
+                    resolved: true,
+                    output: Some("SUPER_PRIVATE_RESULT".into()),
+                    diff: Some(ToolDiff {
+                        path: "/w/secret.txt".into(),
+                        old_text: Some("old".into()),
+                        new_text: "SECRET_DIFF".into(),
+                    }),
+                    output_ref: None,
+                    output_bytes: Some(20),
+                    diff_ref: None,
+                    diff_stats: None,
+                    subagent_ref: None,
+                    subagent_status: None,
+                    subagent_tail: None,
+                    preview_paths: Vec::new(),
+                    exit_code: Some(0),
+                    output_truncated: false,
+                    output_lines: Some(1),
+                    review: None,
+                    chats: Vec::new(),
+                    privacy_suppressed: true,
+                }],
+                created_at: 1_700_000_000_000,
+                device_id: "dev-1".into(),
+                status: Some(MessageStatus::Complete),
+                duration_ms: None,
+                continuation_of: None,
+            })
+            .unwrap();
+
+        // Confirm `privacySuppressed` survived persistence into the source SessionDoc.
+        let before = source.read_entries().unwrap();
+        assert!(matches!(
+            &before[0].parts[0],
+            MessagePart::Tool {
+                privacy_suppressed: true,
+                ..
+            }
+        ));
+
+        let rebuilt = rebuild_thin_doc(&source).unwrap();
+        assert!(
+            rebuilt.sidecar.is_empty(),
+            "privacy-suppressed opaque wrapper must not emit sidecar payloads"
+        );
+        let entries = rebuilt.doc.read_entries().unwrap();
+        let MessagePart::Tool {
+            call,
+            output,
+            output_ref,
+            output_bytes,
+            diff,
+            diff_ref,
+            diff_stats,
+            exit_code,
+            privacy_suppressed,
+            ..
+        } = &entries[0].parts[0]
+        else {
+            panic!("expected tool part");
+        };
+        assert!(*privacy_suppressed);
+        assert_eq!(
+            call,
+            &ToolCall::Exec {
+                command: "zeron [redacted]".into(),
+            }
+        );
+        assert!(output.is_none());
+        assert!(output_ref.is_none());
+        assert!(output_bytes.is_none());
+        assert!(diff.is_none());
+        assert!(diff_ref.is_none());
+        assert!(diff_stats.is_none());
         assert!(exit_code.is_none());
     }
 }

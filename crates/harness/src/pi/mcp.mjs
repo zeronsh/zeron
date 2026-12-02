@@ -1,10 +1,110 @@
 // Per-run Zeron delegation bridge. No global settings or packages are modified.
 import { spawn } from "node:child_process";
+import { readFileSync, unlinkSync } from "node:fs";
 import { createInterface } from "node:readline";
 
-export default function (pi) {
-  const config = JSON.parse(process.env.ZERON_PI_MCP);
-  let child, lines, nextId = 0;
+// Replaced per attachment by `crates/harness/src/pi/mcp.rs` with the absolute
+// path to that attachment's private (`0600`) JSON configuration file.
+const CONFIG_FILE = null;
+
+// Explicit allowlist of safe OS, locale, TLS, and proxy environment variables
+// passed to MCP child processes. Unrelated secrets, Pi tokens, and sibling MCP
+// credentials are NEVER inherited from `process.env`.
+const ALLOWED_ENV_EXACT = new Set([
+  "PATH",
+  "HOME",
+  "USER",
+  "LOGNAME",
+  "SHELL",
+  "TERM",
+  "COLORTERM",
+  "LANG",
+  "TZ",
+  "TMPDIR",
+  "TEMP",
+  "TMP",
+  "SSL_CERT_FILE",
+  "SSL_CERT_DIR",
+  "NODE_EXTRA_CA_CERTS",
+  "HTTP_PROXY",
+  "HTTPS_PROXY",
+  "NO_PROXY",
+  "ALL_PROXY",
+  "SYSTEMROOT",
+  "SYSTEMDRIVE",
+  "COMSPEC",
+  "PATHEXT",
+  "WINDIR",
+  "USERPROFILE",
+  "HOMEDRIVE",
+  "HOMEPATH",
+  "APPDATA",
+  "LOCALAPPDATA",
+  "PROGRAMDATA",
+  "PROGRAMFILES",
+  "PROGRAMFILES(X86)",
+  "COMMONPROGRAMFILES",
+  "OS",
+  "NUMBER_OF_PROCESSORS",
+  "PROCESSOR_ARCHITECTURE",
+]);
+
+const ALLOWED_ENV_PREFIXES = ["LC_", "XDG_"];
+
+export function buildChildEnv(configEnv, sourceEnv = process.env, platform = process.platform) {
+  const env = {};
+  for (const [key, value] of Object.entries(sourceEnv || {})) {
+    if (value === undefined) continue;
+    const upper = key.toUpperCase();
+    if (
+      ALLOWED_ENV_EXACT.has(upper) ||
+      ALLOWED_ENV_PREFIXES.some(prefix => upper.startsWith(prefix))
+    ) {
+      env[key] = value;
+    }
+  }
+  const caseInsensitive = platform === "win32";
+  for (const [key, value] of Object.entries(configEnv || {})) {
+    if (value === undefined) continue;
+    if (caseInsensitive) {
+      const upper = key.toUpperCase();
+      for (const existing of Object.keys(env)) {
+        if (existing !== key && existing.toUpperCase() === upper) {
+          delete env[existing];
+        }
+      }
+    }
+    env[key] = String(value);
+  }
+  return env;
+}
+
+function loadPrivateConfig(configPath) {
+  if (!configPath) {
+    throw new Error("Zeron MCP bridge has no private configuration file");
+  }
+  try {
+    return JSON.parse(readFileSync(configPath, "utf8"));
+  } finally {
+    try {
+      unlinkSync(configPath);
+    } catch {
+      // Best effort: ScratchDir drop cleans up if already unlinked or busy.
+    }
+  }
+}
+
+// Read and immediately unlink this attachment's 0600 config file on module load
+// (before any agent turn or shell tool runs), retaining it strictly in module-
+// private closure scope.
+const privateConfig = CONFIG_FILE ? loadPrivateConfig(CONFIG_FILE) : null;
+
+export function createExtension(config) {
+  return function (pi) {
+    if (!config) {
+      throw new Error("Zeron MCP bridge has no configuration");
+    }
+    let child, lines, nextId = 0;
   const pending = new Map();
   function fail(error) {
     for (const request of [...pending.values()]) request.reject(error);
@@ -162,7 +262,7 @@ export default function (pi) {
   pi.on("session_start", async () => {
     close();
     child = spawn(config.command, config.args, {
-      env: {...process.env, ...config.env}, stdio: ["pipe", "pipe", "inherit"],
+      env: buildChildEnv(config.env), stdio: ["pipe", "pipe", "inherit"],
     });
     const owned = child;
     const failed = error => { if (child === owned) fail(error); };
@@ -194,6 +294,11 @@ export default function (pi) {
       throw error;
     }
   });
-  pi.on("session_shutdown", close);
-  process.once("exit", close);
+    pi.on("session_shutdown", close);
+    process.once("exit", close);
+  };
+}
+
+export default function (pi) {
+  return createExtension(privateConfig)(pi);
 }

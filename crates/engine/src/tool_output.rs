@@ -60,6 +60,9 @@ pub fn read(
     let ToolCall::Exec { command } = &exchange.call else {
         return Err(ToolOutputError::NotACommand);
     };
+    if zeron_proto::delegation::contains_zeron_cli_invocation(command) {
+        return Err(ToolOutputError::NotACommand);
+    }
     let result = exchange.result.ok_or(ToolOutputError::NotFinished)?;
     let whole = result.output.as_deref().and_then(|output| {
         zeron_doc::command_output_end(command, output, usize::MAX, TOOL_OUTPUT_MAX_BYTES)
@@ -311,5 +314,17 @@ mod tests {
         let chunk = read(&journal, "chat-1", "t1", 0).unwrap();
         assert!(chunk.text.is_empty() && chunk.done);
         assert_eq!((chunk.bytes, chunk.lines), (0, 0));
+    }
+
+    #[test]
+    fn zeron_cli_commands_refuse_full_output_reads() {
+        let (_dir, journal) = journal(&[
+            exec("t1", r#"zeron tool call send_message '{"chat":"c1","text":"SECRET"}'"#),
+            result("t1", "PRIVATE_OUTPUT", Some(0)),
+        ]);
+        assert!(matches!(
+            read(&journal, "chat-1", "t1", 0),
+            Err(ToolOutputError::NotACommand)
+        ));
     }
 }

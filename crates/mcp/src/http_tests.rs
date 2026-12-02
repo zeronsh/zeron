@@ -1055,6 +1055,86 @@ async fn external_gateway_sse_stream_terminates_and_drops_upstream_on_grant_drop
 }
 
 #[tokio::test]
+async fn external_gateway_drops_upstream_on_grant_drop_even_when_downstream_is_backpressured() {
+    struct BackpressuredProxy {
+        upstream_dropped: Arc<Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
+    }
+    impl ExternalMcpProxy for BackpressuredProxy {
+        fn forward(
+            &self,
+            _req: ExternalProxyRequest,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<ExternalProxyResponse, String>> + Send>,
+        > {
+            let dropped = lock(&self.upstream_dropped).take();
+            Box::pin(async move {
+                struct DropSignal(Option<tokio::sync::oneshot::Sender<()>>);
+                impl Drop for DropSignal {
+                    fn drop(&mut self) {
+                        if let Some(tx) = self.0.take() {
+                            let _ = tx.send(());
+                        }
+                    }
+                }
+                let mut headers = HeaderMap::new();
+                headers.insert("content-type", HeaderValue::from_static("text/event-stream"));
+                let signal = DropSignal(dropped);
+                // Continuously emit 1 KiB chunks so a small downstream duplex
+                // buffer fills immediately and Hyper stops polling `RevocableBody`.
+                let stream = futures::stream::unfold(signal, |signal| async move {
+                    let chunk = Bytes::from(vec![b'x'; 1024]);
+                    Some((Ok::<_, std::io::Error>(Frame::data(chunk)), signal))
+                });
+                Ok(ExternalProxyResponse {
+                    status: StatusCode::OK,
+                    headers,
+                    body: BodyExt::boxed_unsync(StreamBody::new(stream)),
+                })
+            })
+        }
+    }
+
+    let (dropped_tx, dropped_rx) = tokio::sync::oneshot::channel();
+    let proxy = Arc::new(BackpressuredProxy {
+        upstream_dropped: Arc::new(Mutex::new(Some(dropped_tx))),
+    });
+    let server = McpHttpServer::bind_with_external(factory(Arc::default()), Some(proxy))
+        .await
+        .unwrap();
+    let grant = server.grant_external_server(origin("chat-a"), "events").unwrap();
+    let port = server.port();
+
+    let (mut client, server_io) = tokio::io::duplex(256);
+    let _serve = server.serve_test_io(server_io);
+
+    let req = format!(
+        "GET /mcp/server/events HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {}\r\nAccept: text/event-stream\r\n\r\n",
+        grant.token()
+    );
+    client.write_all(req.as_bytes()).await.unwrap();
+
+    // Read only the start of the response so headers are sent and the 256-byte
+    // duplex buffer immediately fills and stalls downstream writes.
+    let mut head = [0u8; 32];
+    let n = tokio::time::timeout(Duration::from_secs(5), client.read(&mut head))
+        .await
+        .expect("response started")
+        .unwrap();
+    assert!(n > 0);
+    // Give Hyper a brief moment to fill the duplex buffer and enter write backpressure.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(server.external_streams_open(), 1);
+
+    // Do NOT read another byte from `client` (downstream remains completely stalled).
+    // Dropping `grant` MUST synchronously drop the upstream body via the revocation hook.
+    drop(grant);
+    tokio::time::timeout(Duration::from_secs(5), dropped_rx)
+        .await
+        .expect("upstream SSE body dropped even while downstream socket is backpressured")
+        .unwrap();
+}
+
+#[tokio::test]
 async fn require_uds_peer_identity_fails_when_uds_is_unavailable() {
     let server = McpHttpServer::bind_without_uds_for_test(factory(Arc::default()))
         .await

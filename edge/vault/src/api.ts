@@ -453,6 +453,10 @@ export interface VaultConnectionView {
   readonly accountLabel?: string;
   readonly authorizedDevices: readonly string[];
   readonly generation: number;
+  /** Monotonic account/configuration revision: advances on `put`, config `update`,
+   * or `disconnect`, and stays stable across ordinary OAuth token refreshes for
+   * the same account. */
+  readonly configRevision: number;
   readonly updatedAt: number;
   readonly expiresAt?: number;
   readonly lastError?: string;
@@ -509,6 +513,7 @@ export interface ConnectionGrant {
   readonly headers: Readonly<Record<string, string>>;
   readonly expiresAt?: number;
   readonly generation: number;
+  readonly configRevision: number;
 }
 
 /**

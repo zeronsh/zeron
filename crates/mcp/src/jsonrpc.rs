@@ -224,6 +224,18 @@ const PROGRESS_EVERY: Duration = Duration::from_secs(30);
 /// The largest reply this server writes. Claude Code drops its stdio
 /// connection, for good, on a message past 16 MiB.
 const MAX_REPLY_BYTES: usize = 8 * 1024 * 1024;
+/// Maximum serialized byte length accepted for a JSON-RPC `id` at ingress so
+/// error/omission replies can never exceed [`MAX_REPLY_BYTES`] because of an
+/// oversized client-supplied request identifier.
+pub(crate) const MAX_JSONRPC_ID_BYTES: usize = 1024;
+
+/// Validate a JSON-RPC 2.0 request `id` at ingress: must be `null`, a JSON
+/// number, or a string whose serialized representation fits within
+/// [`MAX_JSONRPC_ID_BYTES`].
+pub(crate) fn validate_jsonrpc_id(id: &Value) -> bool {
+    matches!(id, Value::Null | Value::Number(_) | Value::String(_))
+        && serde_json::to_vec(id).is_ok_and(|bytes| bytes.len() <= MAX_JSONRPC_ID_BYTES)
+}
 
 /// Requests in flight, by id, so `notifications/cancelled` can stop one.
 type InFlight = Arc<Mutex<HashMap<String, tokio::task::AbortHandle>>>;
@@ -347,6 +359,13 @@ fn route(
     let params = object.get("params").cloned().unwrap_or(Value::Null);
     match (id, method) {
         (Some(id), Some(method)) => {
+            if !validate_jsonrpc_id(&id) {
+                return Some(error_response(
+                    Value::Null,
+                    INVALID_REQUEST,
+                    "invalid or oversized JSON-RPC id",
+                ));
+            }
             let tools = tools.clone();
             let out = out.clone();
             let key = id.to_string();
@@ -410,6 +429,17 @@ pub async fn handle_request_with_options(
     params: Value,
     full_tool_list: bool,
 ) -> Value {
+    handle_request_with_context(tools, id, method, params, full_tool_list, None).await
+}
+
+pub(crate) async fn handle_request_with_context(
+    tools: &Tools,
+    id: Value,
+    method: &str,
+    params: Value,
+    full_tool_list: bool,
+    peer_pid: Option<u32>,
+) -> Value {
     match method {
         "initialize" => {
             let requested = params
@@ -442,7 +472,10 @@ pub async fn handle_request_with_options(
             )
         }
         "ping" => ok_response(id, json!({})),
-        "tools/list" => ok_response(id, json!({ "tools": tools.list_for_mcp(full_tool_list).await })),
+        "tools/list" => ok_response(
+            id,
+            json!({ "tools": tools.list_for_mcp_with_source(full_tool_list, peer_pid).await }),
+        ),
         "tools/call" => {
             let Some(name) = params.get("name").and_then(Value::as_str) else {
                 return error_response(id, INVALID_PARAMS, "tools/call needs a tool name");
@@ -454,7 +487,10 @@ pub async fn handle_request_with_options(
                 .get("arguments")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
-            match tools.call_mcp(name, arguments).await {
+            match tools
+                .call_mcp_with_source(name, arguments, full_tool_list, peer_pid)
+                .await
+            {
                 Ok(crate::tools::ToolOutcome::Value(value)) => ok_response(
                     id,
                     json!({
@@ -612,6 +648,16 @@ pub(crate) fn cap_reply(mut response: Value) -> Value {
                 );
             }
         }
+    }
+    // Re-measure after fallback replacement: if an oversized/unrepresentable
+    // `id` (or unexpected extra top-level keys) still pushes the serialized
+    // envelope over `MAX_REPLY_BYTES`, return a bounded invalid-request reply.
+    if encoded_len(&response) > MAX_REPLY_BYTES {
+        return error_response(
+            Value::Null,
+            INVALID_REQUEST,
+            "response omitted: request id or envelope exceeded 8 MiB reply limit",
+        );
     }
     response
 }
@@ -779,6 +825,19 @@ mod tests {
         assert_eq!(cut_meta["id"], 3);
         assert_eq!(cut_meta["result"]["isError"], true);
         assert!(cut_meta["result"]["content"][0]["text"].as_str().is_some());
+
+        // Oversized JSON-RPC ID must be rejected at ingress AND never push the
+        // final fallback envelope past `MAX_REPLY_BYTES`.
+        let giant_id = Value::String("i".repeat(MAX_REPLY_BYTES + 1024));
+        assert!(!validate_jsonrpc_id(&giant_id));
+        assert!(!validate_jsonrpc_id(&json!({ "nested": "object" })));
+        assert!(validate_jsonrpc_id(&json!("req-123")));
+        assert!(validate_jsonrpc_id(&json!(42)));
+        let oversized_id_reply = ok_response(giant_id, json!({ "ok": true }));
+        let bounded = cap_reply(oversized_id_reply);
+        assert!(serde_json::to_vec(&bounded).unwrap().len() <= MAX_REPLY_BYTES);
+        assert_eq!(bounded["id"], Value::Null);
+        assert_eq!(bounded["error"]["code"], INVALID_REQUEST);
     }
 
     #[tokio::test(start_paused = true)]

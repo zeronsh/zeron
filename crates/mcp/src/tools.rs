@@ -77,6 +77,14 @@ pub struct AuthenticatedToolDispatch {
     pub server: String,
     pub tool: String,
     pub badge: Option<Value>,
+    /// True when dispatched through the `zeron` CLI transport (`X-Zeron-Cli: 1`,
+    /// a `CliOnly` grant, the private Unix domain socket, or `/mcp/pool/*`),
+    /// false for native MCP tool calls.
+    pub from_cli: bool,
+    /// Kernel-authenticated Unix peer PID when dispatched over the private UDS.
+    pub peer_pid: Option<u32>,
+    /// Authenticated per-run grant identifier, isolating dispatches across runs.
+    pub grant_id: Option<u64>,
 }
 
 /// Callback invoked when an authenticated MCP/CLI tool dispatches for a chat.
@@ -118,6 +126,8 @@ pub(crate) fn enrich_tool_schema(mut tool_json: Value) -> Value {
 pub struct Tools {
     zeron: Arc<Zeron>,
     pool: Option<Arc<dyn crate::pool::ExternalMcpPool>>,
+    revocation: std::sync::OnceLock<Arc<crate::pool::GrantRevocation>>,
+    grant_id: std::sync::OnceLock<u64>,
     wait_observer: Option<BlockingWaitObserver>,
     dispatch_observer: Option<ToolDispatchObserver>,
     // Remember successful sends on this MCP connection so wait_for_turn after
@@ -1032,11 +1042,30 @@ impl Tools {
         Self {
             zeron,
             pool,
+            revocation: std::sync::OnceLock::new(),
+            grant_id: std::sync::OnceLock::new(),
             wait_observer: None,
             dispatch_observer: None,
             pending_turns: Default::default(),
             plugins: Default::default(),
             command_state: Default::default(),
+        }
+    }
+
+    pub(crate) fn attach_revocation(&self, revocation: Arc<crate::pool::GrantRevocation>) {
+        let _ = self.revocation.set(revocation);
+    }
+
+    pub(crate) fn attach_grant_id(&self, id: u64) {
+        let _ = self.grant_id.set(id);
+    }
+
+    pub(crate) fn session_scope(&self) -> crate::pool::SessionScope {
+        match self.revocation.get() {
+            Some(rev) => {
+                crate::pool::SessionScope::from_origin_with_revocation(self.zeron.origin(), rev.clone())
+            }
+            None => crate::pool::SessionScope::from_origin(self.zeron.origin()),
         }
     }
 
@@ -1055,6 +1084,8 @@ impl Tools {
         server: &str,
         tool: &str,
         badge: Option<Value>,
+        from_cli: bool,
+        peer_pid: Option<u32>,
     ) {
         if let Some(chat_id) = self.zeron.origin().chat_id.as_deref()
             && let Some(obs) = &self.dispatch_observer
@@ -1065,6 +1096,9 @@ impl Tools {
                     server: server.to_owned(),
                     tool: tool.to_owned(),
                     badge,
+                    from_cli,
+                    peer_pid,
+                    grant_id: self.grant_id.get().copied(),
                 },
             );
         }
@@ -1147,8 +1181,16 @@ impl Tools {
     /// bridge tools (~850 bytes total) instead of the full 58-tool catalog.
     /// CLI callers pass `full_override = true` (`X-Zeron-Cli: 1`).
     pub async fn list_for_mcp(&self, full_override: bool) -> Vec<ListedTool> {
+        self.list_for_mcp_with_source(full_override, None).await
+    }
+
+    pub(crate) async fn list_for_mcp_with_source(
+        &self,
+        full_override: bool,
+        peer_pid: Option<u32>,
+    ) -> Vec<ListedTool> {
         if full_override {
-            self.notify_authenticated_dispatch("zeron", "tool.list", None);
+            self.notify_authenticated_dispatch("zeron", "tool.list", None, true, peer_pid);
         }
         if self.is_compact_bridge() && !full_override {
             return compact_bridge_catalog()
@@ -1167,22 +1209,38 @@ impl Tools {
     /// `CallToolResult` blocks (`content`, `structuredContent`, `isError`)
     /// without converting image/audio/resource blocks to JSON text.
     pub async fn call_mcp(&self, name: &str, args: Value) -> Result<ToolOutcome, String> {
+        self.call_mcp_with_source(name, args, false, None).await
+    }
+
+    pub(crate) async fn call_mcp_with_source(
+        &self,
+        name: &str,
+        args: Value,
+        from_cli: bool,
+        peer_pid: Option<u32>,
+    ) -> Result<ToolOutcome, String> {
         match name {
             mcp_servers::MCP_CALL => {
                 let parsed: mcp_servers::McpCallArgs =
                     serde_json::from_value(if args.is_null() { json!({}) } else { args })
                         .map_err(|e| format!("invalid arguments: {e}"))?;
-                self.notify_authenticated_dispatch(&parsed.server, &parsed.tool, None);
+                self.notify_authenticated_dispatch(
+                    &parsed.server,
+                    &parsed.tool,
+                    None,
+                    from_cli,
+                    peer_pid,
+                );
                 self.mcp_call_raw(parsed).await.map(ToolOutcome::Raw)
             }
-            ZERON_CALL => Box::pin(self.zeron_call_outcome(args)).await,
+            ZERON_CALL => Box::pin(self.zeron_call_outcome(args, from_cli, peer_pid)).await,
             _ => {
                 let badge = zeron_proto::delegation::badge(&zeron_proto::ToolCall::Mcp {
                     server: "zeron".into(),
                     tool: name.to_owned(),
                     input: Some(args.clone()),
                 });
-                self.notify_authenticated_dispatch("zeron", name, badge);
+                self.notify_authenticated_dispatch("zeron", name, badge, from_cli, peer_pid);
                 self.call(name, args).await.map(ToolOutcome::Value)
             }
         }
@@ -1329,7 +1387,12 @@ impl Tools {
         }))
     }
 
-    async fn zeron_call_outcome(&self, raw: Value) -> Result<ToolOutcome, String> {
+    async fn zeron_call_outcome(
+        &self,
+        raw: Value,
+        from_cli: bool,
+        peer_pid: Option<u32>,
+    ) -> Result<ToolOutcome, String> {
         let args: ZeronCallArgs =
             serde_json::from_value(if raw.is_null() { json!({}) } else { raw })
                 .map_err(|e| format!("invalid arguments: {e}"))?;
@@ -1363,7 +1426,7 @@ impl Tools {
         if kind == "mcp" {
             let server = server
                 .ok_or_else(|| "calling an external MCP tool requires `server`".to_owned())?;
-            self.notify_authenticated_dispatch(&server, &tool, None);
+            self.notify_authenticated_dispatch(&server, &tool, None, from_cli, peer_pid);
             return self
                 .mcp_call_raw(mcp_servers::McpCallArgs {
                     server,
@@ -1379,11 +1442,11 @@ impl Tools {
         if !self.has(&tool) && !is_plugin_tool_name(&tool) {
             return Err(format!("unknown Zeron tool: {tool}"));
         }
-        Box::pin(self.call_mcp(&tool, arguments)).await
+        Box::pin(self.call_mcp_with_source(&tool, arguments, from_cli, peer_pid)).await
     }
 
     async fn zeron_call(&self, raw: Value) -> Result<Value, String> {
-        match Box::pin(self.zeron_call_outcome(raw)).await? {
+        match Box::pin(self.zeron_call_outcome(raw, false, None)).await? {
             ToolOutcome::Value(v) => Ok(v),
             ToolOutcome::Raw(result) => {
                 if result.is_error {

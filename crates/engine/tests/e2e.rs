@@ -1348,6 +1348,7 @@ fn spawn_chip(id: &str, status: SubagentStatus) -> MessagePart {
         output_lines: None,
         review: None,
         chats: Vec::new(),
+        privacy_suppressed: false,
     }
 }
 

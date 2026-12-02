@@ -30,6 +30,14 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Maximum length for negotiated HTTP header values (`Mcp-Session-Id`, `MCP-Protocol-Version`).
 const MAX_HEADER_VALUE_LEN: usize = 256;
+/// Maximum byte length of a single HTTP status/header line.
+const MAX_HEADER_LINE_BYTES: usize = 16 * 1024;
+/// Maximum aggregate byte length of HTTP status + header lines.
+const MAX_HEADER_TOTAL_BYTES: usize = 64 * 1024;
+/// Maximum byte length of a chunk-size framing line.
+const MAX_CHUNK_LINE_BYTES: usize = 4 * 1024;
+/// Maximum byte length of a non-SSE JSON response body or single SSE event/line.
+const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 
 /// Reject control characters, CR/LF, NUL, or empty/oversized strings before
 /// interpolating a server-supplied value into a raw HTTP/1.1 header.
@@ -340,7 +348,7 @@ impl Endpoint {
             .to_socket_addrs()?
             .next()
             .ok_or_else(|| std::io::Error::other("could not resolve loopback MCP endpoint"))?;
-        let mut stream = TcpStream::connect_timeout(&addr, connect_timeout)?;
+        let stream = TcpStream::connect_timeout(&addr, connect_timeout)?;
         let _ = stream.set_nodelay(true);
         let write_timeout = match deadline {
             Some(dl) => remaining_until(dl)?.min(WRITE_TIMEOUT),
@@ -372,11 +380,90 @@ impl Endpoint {
             }
         }
         head.push_str("\r\n");
-        stream.write_all(head.as_bytes())?;
-        stream.write_all(body.as_bytes())?;
-        stream.flush()?;
-        read_reply(stream, deadline)
+        let mut io = DeadlineStream { stream, deadline };
+        io.write_all(head.as_bytes())?;
+        io.write_all(body.as_bytes())?;
+        io.flush()?;
+        read_reply(io)
     }
+}
+
+/// A `TcpStream` wrapper that refreshes read/write timeouts against an
+/// absolute deadline before EVERY underlying syscall so trickled or
+/// fragmented headers, chunk framing, or partial lines cannot outlast the
+/// handshake deadline.
+struct DeadlineStream {
+    stream: TcpStream,
+    deadline: Option<std::time::Instant>,
+}
+
+impl Read for DeadlineStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if let Some(dl) = self.deadline {
+            let rem = remaining_until(dl)?;
+            let _ = self.stream.set_read_timeout(Some(rem));
+        }
+        self.stream.read(buf)
+    }
+}
+
+impl Write for DeadlineStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if let Some(dl) = self.deadline {
+            let rem = remaining_until(dl)?.min(WRITE_TIMEOUT);
+            let _ = self.stream.set_write_timeout(Some(rem));
+        }
+        self.stream.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        if let Some(dl) = self.deadline {
+            let rem = remaining_until(dl)?.min(WRITE_TIMEOUT);
+            let _ = self.stream.set_write_timeout(Some(rem));
+        }
+        self.stream.flush()
+    }
+}
+
+/// Read one `\n`-terminated UTF-8 line capped at `max_bytes`.
+fn read_bounded_line<R: BufRead + ?Sized>(
+    reader: &mut R,
+    out: &mut String,
+    max_bytes: usize,
+) -> std::io::Result<usize> {
+    out.clear();
+    let mut bytes = Vec::new();
+    loop {
+        let avail = reader.fill_buf()?;
+        if avail.is_empty() {
+            break;
+        }
+        if let Some(nl) = avail.iter().position(|&b| b == b'\n') {
+            let take = nl + 1;
+            if bytes.len().saturating_add(take) > max_bytes {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("HTTP/SSE line exceeded {max_bytes} byte limit"),
+                ));
+            }
+            bytes.extend_from_slice(&avail[..take]);
+            reader.consume(take);
+            break;
+        }
+        let n = avail.len();
+        if bytes.len().saturating_add(n) > max_bytes {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("HTTP/SSE line exceeded {max_bytes} byte limit"),
+            ));
+        }
+        bytes.extend_from_slice(avail);
+        reader.consume(n);
+    }
+    let len = bytes.len();
+    *out = String::from_utf8(bytes)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    Ok(len)
 }
 
 fn remaining_until(deadline: std::time::Instant) -> std::io::Result<Duration> {
@@ -394,18 +481,13 @@ struct Reply {
     status: u16,
     event_stream: bool,
     session_id: Option<String>,
-    sock: Option<TcpStream>,
     body: Box<dyn BufRead + Send>,
 }
 
-fn read_reply(stream: TcpStream, deadline: Option<std::time::Instant>) -> std::io::Result<Reply> {
-    let sock = stream.try_clone().ok();
+fn read_reply<R: Read + Send + 'static>(stream: R) -> std::io::Result<Reply> {
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
-    if let (Some(dl), Some(s)) = (deadline, sock.as_ref()) {
-        let _ = s.set_read_timeout(Some(remaining_until(dl)?));
-    }
-    reader.read_line(&mut line)?;
+    let mut header_total = read_bounded_line(&mut reader, &mut line, MAX_HEADER_LINE_BYTES)?;
     let status = line
         .split_whitespace()
         .nth(1)
@@ -416,12 +498,16 @@ fn read_reply(stream: TcpStream, deadline: Option<std::time::Instant>) -> std::i
     let mut event_stream = false;
     let mut session_id: Option<String> = None;
     loop {
-        if let (Some(dl), Some(s)) = (deadline, sock.as_ref()) {
-            let _ = s.set_read_timeout(Some(remaining_until(dl)?));
-        }
-        line.clear();
-        if reader.read_line(&mut line)? == 0 {
+        let n = read_bounded_line(&mut reader, &mut line, MAX_HEADER_LINE_BYTES)?;
+        if n == 0 {
             break;
+        }
+        header_total = header_total.saturating_add(n);
+        if header_total > MAX_HEADER_TOTAL_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("HTTP response headers exceeded {MAX_HEADER_TOTAL_BYTES} byte limit"),
+            ));
         }
         let header = line.trim_end();
         if header.is_empty() {
@@ -452,7 +538,6 @@ fn read_reply(stream: TcpStream, deadline: Option<std::time::Instant>) -> std::i
         status,
         event_stream,
         session_id,
-        sock,
         body,
     })
 }
@@ -473,8 +558,7 @@ impl<R: BufRead> Read for Chunked<R> {
             let mut size = String::new();
             // The CRLF ending the previous chunk, then the size line.
             loop {
-                size.clear();
-                if self.inner.read_line(&mut size)? == 0 {
+                if read_bounded_line(&mut self.inner, &mut size, MAX_CHUNK_LINE_BYTES)? == 0 {
                     self.done = true;
                     return Ok(0);
                 }
@@ -508,35 +592,40 @@ fn messages(reply: Reply, each: impl FnMut(Value)) -> std::io::Result<()> {
 /// Like [`messages`], but:
 /// - when `stop_on_id` is `Some(id)`, stops reading an SSE stream as soon as
 ///   the JSON-RPC response matching `id` (with no `method`) is delivered;
-/// - when `deadline` is `Some(dl)`, refreshes the underlying socket read
-///   timeout against `dl` before every read so periodic SSE keep-alives cannot
-///   extend the handshake past its absolute deadline.
+/// - when `deadline` is `Some(dl)`, enforces `dl` across every read (via the
+///   underlying [`DeadlineStream`] and loop checks) so fragmented lines or
+///   periodic SSE keep-alives cannot extend the handshake past its deadline.
 fn messages_until_deadline(
     reply: Reply,
     stop_on_id: Option<&Value>,
     deadline: Option<std::time::Instant>,
     mut each: impl FnMut(Value),
 ) -> std::io::Result<()> {
-    let sock = reply.sock;
     let mut body = reply.body;
     if !reply.event_stream {
-        let mut text = String::new();
+        // Accumulate raw bytes up to `MAX_BODY_BYTES` before UTF-8 decoding so
+        // multi-byte Unicode sequences split across 4 KiB read boundaries are
+        // never corrupted or rejected.
+        let mut bytes = Vec::new();
         let mut buf = [0u8; 4096];
         loop {
             if let Some(dl) = deadline {
-                let rem = remaining_until(dl)?;
-                if let Some(ref s) = sock {
-                    let _ = s.set_read_timeout(Some(rem));
-                }
+                let _ = remaining_until(dl)?;
             }
             let n = body.read(&mut buf)?;
             if n == 0 {
                 break;
             }
-            let chunk = std::str::from_utf8(&buf[..n])
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-            text.push_str(chunk);
+            if bytes.len().saturating_add(n) > MAX_BODY_BYTES {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("JSON response body exceeded {MAX_BODY_BYTES} byte limit"),
+                ));
+            }
+            bytes.extend_from_slice(&buf[..n]);
         }
+        let text = std::str::from_utf8(&bytes)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         if let Ok(message) = serde_json::from_str::<Value>(text.trim()) {
             each(message);
         }
@@ -548,13 +637,9 @@ fn messages_until_deadline(
     let mut line = String::new();
     loop {
         if let Some(dl) = deadline {
-            let rem = remaining_until(dl)?;
-            if let Some(ref s) = sock {
-                let _ = s.set_read_timeout(Some(rem));
-            }
+            let _ = remaining_until(dl)?;
         }
-        line.clear();
-        if body.read_line(&mut line)? == 0 {
+        if read_bounded_line(&mut *body, &mut line, MAX_BODY_BYTES)? == 0 {
             if !data.is_empty()
                 && let Ok(message) = serde_json::from_str::<Value>(&data)
             {
@@ -577,10 +662,17 @@ fn messages_until_deadline(
                 data.clear();
             }
         } else if let Some(value) = text.strip_prefix("data:") {
+            let fragment = value.strip_prefix(' ').unwrap_or(value);
+            if data.len().saturating_add(fragment.len()).saturating_add(1) > MAX_BODY_BYTES {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("SSE event exceeded {MAX_BODY_BYTES} byte limit"),
+                ));
+            }
             if !data.is_empty() {
                 data.push('\n');
             }
-            data.push_str(value.strip_prefix(' ').unwrap_or(value));
+            data.push_str(fragment);
         }
     }
 }
@@ -879,7 +971,6 @@ mod tests {
                 status: 200,
                 event_stream: true,
                 session_id: None,
-                sock: None,
                 body: Box::new(reader),
             },
             |message| seen.push(message),
@@ -1223,5 +1314,89 @@ mod tests {
         let written = String::from_utf8(out_buf.lock().unwrap().clone()).unwrap();
         assert!(written.contains("\"error\""), "{written}");
         let _ = srv2.join();
+    }
+
+    #[test]
+    fn json_reply_preserves_multibyte_unicode_split_across_4kib_boundary() {
+        // Place a 2-byte UTF-8 character (`é` = 0xC3 0xA9) and a 4-byte emoji
+        // (`🚀` = 0xF0 0x9F 0x9A 0x80) right across byte 4096 so a naive
+        // per-chunk `from_utf8` fails while whole-body decoding succeeds.
+        let prefix = "a".repeat(4070);
+        let payload = json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "result": { "text": format!("{prefix}é🚀done") }
+        })
+        .to_string();
+        assert!(payload.len() > 4096);
+        let mut seen = Vec::new();
+        messages(
+            Reply {
+                status: 200,
+                event_stream: false,
+                session_id: None,
+                body: Box::new(BufReader::new(std::io::Cursor::new(payload.into_bytes()))),
+            },
+            |m| seen.push(m),
+        )
+        .unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0]["id"], 7);
+        assert!(seen[0]["result"]["text"].as_str().unwrap().ends_with("é🚀done"));
+    }
+
+    #[test]
+    fn fragmented_partial_line_and_oversized_header_respect_deadline_and_caps() {
+        // Case 1: Server trickles 1 byte every 40ms with no newline -> must hit
+        // the 250ms absolute handshake deadline promptly instead of outlasting it.
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                    line.clear();
+                }
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: ",
+                );
+                for _ in 0..30 {
+                    if stream.write_all(b"a").is_err() {
+                        break;
+                    }
+                    let _ = stream.flush();
+                    std::thread::sleep(Duration::from_millis(40));
+                }
+            }
+        });
+        let ep = Endpoint::parse(&format!("http://127.0.0.1:{port}/mcp/server/linear"), "tok".into()).unwrap();
+        let out: Out = Arc::new(Mutex::new(Box::new(Vec::<u8>::new())));
+        let started = std::time::Instant::now();
+        let ok = forward_request_with_deadline(
+            &ep,
+            &out,
+            json!(1),
+            "initialize",
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+            Some(started + Duration::from_millis(250)),
+        );
+        assert!(!ok, "trickled partial SSE line must fail at deadline");
+        assert!(
+            started.elapsed() < Duration::from_millis(900),
+            "trickled partial line outlasted handshake deadline: {:?}",
+            started.elapsed()
+        );
+        let _ = srv.join();
+
+        // Case 2: Oversized single HTTP header line (> 16 KiB) is rejected.
+        let huge_header = format!(
+            "HTTP/1.1 200 OK\r\nX-Huge: {}\r\n\r\n",
+            "x".repeat(MAX_HEADER_LINE_BYTES + 100)
+        );
+        assert!(read_reply(std::io::Cursor::new(huge_header.into_bytes())).is_err());
     }
 }
