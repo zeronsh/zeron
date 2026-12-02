@@ -40,10 +40,19 @@ pub fn ensure(
     files: &FileHashes,
 ) -> Result<PathBuf, String> {
     let target = snapshot_dir(plugins_dir, id, hash);
-    // The folders above it are real ones (a link would put it anywhere).
+    // The folders above it must be real directories (a link would put it
+    // anywhere). Fail closed if an unverified ancestor cannot be removed.
     for dir in [plugins_dir.join(LOADED_DIR), plugins_dir.join(LOADED_DIR).join(id)] {
-        if std::fs::symlink_metadata(&dir).is_ok_and(|m| !m.is_dir()) {
-            remove(&dir);
+        match std::fs::symlink_metadata(&dir) {
+            Ok(meta) if !is_real_dir(&meta) => {
+                remove_checked(&dir)?;
+                if std::fs::symlink_metadata(&dir).is_ok() {
+                    return Err(format!("couldn't remove non-directory {}", dir.display()));
+                }
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.to_string()),
         }
     }
     if std::fs::symlink_metadata(&target).is_ok() {
@@ -51,12 +60,14 @@ pub fn ensure(
             Ok(()) => return Ok(target),
             Err(why) => {
                 tracing::warn!(plugin = %id, %why, "plugins: a snapshot didn't match what it should hold; made again");
-                remove(&target);
+                remove_checked(&target)?;
             }
         }
     }
     let parent = target.parent().ok_or("no parent")?.to_path_buf();
     std::fs::create_dir_all(&parent).map_err(|e| e.to_string())?;
+    real_dir(&plugins_dir.join(LOADED_DIR))?;
+    real_dir(&parent)?;
     let temp = parent.join(format!(".tmp-{}", crate::new_id()));
     let result = (|| -> Result<(), String> {
         std::fs::create_dir_all(&temp).map_err(|e| e.to_string())?;
@@ -103,12 +114,13 @@ fn walk(dir: &Path, prefix: &str, out: &mut BTreeMap<String, PathBuf>) -> Result
         let name = entry.file_name().into_string().map_err(|_| "a name that isn't text".to_string())?;
         let rel = if prefix.is_empty() { name.clone() } else { format!("{prefix}/{name}") };
         let kind = entry.file_type().map_err(|e| e.to_string())?;
-        if name.starts_with('.') || kind.is_symlink() {
+        let meta = std::fs::symlink_metadata(entry.path()).map_err(|e| e.to_string())?;
+        if name.starts_with('.') || kind.is_symlink() || is_reparse_point(&meta) {
             return Err(format!("{rel} isn't part of it"));
         }
-        if kind.is_dir() {
+        if is_real_dir(&meta) {
             walk(&entry.path(), &rel, out)?;
-        } else if kind.is_file() {
+        } else if meta.is_file() {
             out.insert(rel, entry.path());
         } else {
             return Err(format!("{rel} isn't a file"));
@@ -120,10 +132,30 @@ fn walk(dir: &Path, prefix: &str, out: &mut BTreeMap<String, PathBuf>) -> Result
     Ok(())
 }
 
-/// The snapshot folder itself, a real folder (never a link).
+fn is_reparse_point(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = meta;
+        false
+    }
+}
+
+/// Whether `meta` (from `symlink_metadata`) describes a real directory, never
+/// a symlink or Windows junction/reparse point.
+fn is_real_dir(meta: &std::fs::Metadata) -> bool {
+    meta.is_dir() && !meta.file_type().is_symlink() && !is_reparse_point(meta)
+}
+
+/// The snapshot folder itself, a real folder (never a link or junction).
 fn real_dir(dir: &Path) -> Result<(), String> {
     match std::fs::symlink_metadata(dir) {
-        Ok(meta) if meta.is_dir() => Ok(()),
+        Ok(meta) if is_real_dir(&meta) => Ok(()),
         Ok(_) => Err("it isn't a folder of its own".into()),
         Err(e) => Err(e.to_string()),
     }
@@ -184,35 +216,245 @@ fn read_only(dir: &Path) {
     }
 }
 
-/// Remove `path`: a link as the link (never what it points to), a folder
-/// with its read-only files.
-pub fn remove(path: &Path) {
-    let Ok(meta) = std::fs::symlink_metadata(path) else { return };
-    if !meta.is_dir() {
-        let _ = std::fs::remove_file(path);
-        return;
+#[cfg(unix)]
+mod unix_nofollow {
+    use std::ffi::{CStr, CString, OsStr};
+    use std::io;
+    use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Path;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    fn cstr_path(path: &Path) -> io::Result<CString> {
+        CString::new(path.as_os_str().as_bytes())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains interior NUL"))
+    }
+
+    pub(super) fn cstr_name(name: &OsStr) -> io::Result<CString> {
+        CString::new(name.as_bytes())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "name contains interior NUL"))
+    }
+
+    /// Open `path` strictly as a real directory without following a trailing
+    /// symlink (`O_DIRECTORY | O_NOFOLLOW`).
+    pub(super) fn open_dir_nofollow(path: &Path) -> io::Result<OwnedFd> {
+        let c = cstr_path(path)?;
+        let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        // SAFETY: `c` is a valid NUL-terminated path; return value is checked.
+        let fd = unsafe { libc::open(c.as_ptr(), flags) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `fd` is a newly opened owned descriptor.
+        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+
+    /// Open child `name` under `dir_fd` strictly as a real directory without
+    /// following symlinks.
+    pub(super) fn openat_dir_nofollow(dir_fd: BorrowedFd<'_>, name: &CStr) -> io::Result<OwnedFd> {
+        let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        // SAFETY: `dir_fd` is a live directory fd and `name` is NUL-terminated.
+        let fd = unsafe { libc::openat(dir_fd.as_raw_fd(), name.as_ptr(), flags) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `fd` is a newly opened owned descriptor.
+        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+
+    pub(super) fn lstat_at(dir_fd: BorrowedFd<'_>, name: &CStr) -> io::Result<libc::stat> {
+        let mut st = std::mem::MaybeUninit::<libc::stat>::zeroed();
+        // SAFETY: `dir_fd` is valid, `name` is NUL-terminated, `st` is writable.
+        let rc = unsafe {
+            libc::fstatat(
+                dir_fd.as_raw_fd(),
+                name.as_ptr(),
+                st.as_mut_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `fstatat` initialized `st` on success.
+        Ok(unsafe { st.assume_init() })
+    }
+
+    pub(super) fn stat_is_dir(st: &libc::stat) -> bool {
+        (st.st_mode & libc::S_IFMT) == libc::S_IFDIR
+    }
+
+    pub(super) fn stat_mtime(st: &libc::stat) -> Option<SystemTime> {
+        u64::try_from(st.st_mtime)
+            .ok()
+            .map(|secs| UNIX_EPOCH + Duration::from_secs(secs))
+    }
+
+    /// Read all non-`.`/`..` entry names from an already-opened directory fd.
+    pub(super) fn list_dir_fd(dir_fd: BorrowedFd<'_>) -> io::Result<Vec<CString>> {
+        // SAFETY: dup `dir_fd` so `fdopendir`/`closedir` owns its own handle.
+        let dup = unsafe { libc::fcntl(dir_fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+        if dup < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: rewind the duplicated directory stream before reading.
+        unsafe { libc::lseek(dup, 0, libc::SEEK_SET) };
+        // SAFETY: `dup` is a valid directory descriptor; on error we close it.
+        let dirp = unsafe { libc::fdopendir(dup) };
+        if dirp.is_null() {
+            let err = io::Error::last_os_error();
+            unsafe { libc::close(dup) };
+            return Err(err);
+        }
+        let mut names = Vec::new();
+        loop {
+            // SAFETY: `dirp` is a valid open `DIR*`.
+            let ent = unsafe { libc::readdir(dirp) };
+            if ent.is_null() {
+                break;
+            }
+            // SAFETY: `d_name` is a NUL-terminated C string within `dirent`.
+            let name = unsafe { CStr::from_ptr((*ent).d_name.as_ptr()) };
+            if name.to_bytes() != b"." && name.to_bytes() != b".." {
+                names.push(name.to_owned());
+            }
+        }
+        // SAFETY: closes `dirp` and its underlying `dup` descriptor.
+        unsafe { libc::closedir(dirp) };
+        Ok(names)
+    }
+
+    /// Remove child `name` under `dir_fd` without ever following a symlink
+    /// (R25): non-directories (including symlinks) are unlinked directly; real
+    /// directories are opened with `O_DIRECTORY | O_NOFOLLOW` and emptied via
+    /// `*at` calls before `unlinkat(..., AT_REMOVEDIR)`.
+    pub(super) fn remove_at_nofollow(dir_fd: BorrowedFd<'_>, name: &CStr) -> io::Result<()> {
+        let st = match lstat_at(dir_fd, name) {
+            Ok(st) => st,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        if !stat_is_dir(&st) {
+            // SAFETY: valid `dir_fd` and NUL-terminated `name`.
+            let rc = unsafe { libc::unlinkat(dir_fd.as_raw_fd(), name.as_ptr(), 0) };
+            return if rc == 0 {
+                Ok(())
+            } else {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::NotFound { Ok(()) } else { Err(err) }
+            };
+        }
+        let child_fd = match openat_dir_nofollow(dir_fd, name) {
+            Ok(fd) => fd,
+            // Swapped to a symlink or non-dir between lstat and openat: unlink
+            // the link itself rather than following it.
+            Err(e) if matches!(e.raw_os_error(), Some(libc::ELOOP) | Some(libc::ENOTDIR)) => {
+                let rc = unsafe { libc::unlinkat(dir_fd.as_raw_fd(), name.as_ptr(), 0) };
+                return if rc == 0 {
+                    Ok(())
+                } else {
+                    let err = io::Error::last_os_error();
+                    if err.kind() == io::ErrorKind::NotFound { Ok(()) } else { Err(err) }
+                };
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        for entry in list_dir_fd(child_fd.as_fd())? {
+            remove_at_nofollow(child_fd.as_fd(), &entry)?;
+        }
+        drop(child_fd);
+        // SAFETY: valid `dir_fd` and NUL-terminated `name`.
+        let rc = unsafe { libc::unlinkat(dir_fd.as_raw_fd(), name.as_ptr(), libc::AT_REMOVEDIR) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::NotFound { Ok(()) } else { Err(err) }
+        }
+    }
+
+    pub(super) fn unlink_dir_at(dir_fd: BorrowedFd<'_>, name: &CStr) {
+        // SAFETY: valid `dir_fd` and NUL-terminated `name`.
+        let _ = unsafe { libc::unlinkat(dir_fd.as_raw_fd(), name.as_ptr(), libc::AT_REMOVEDIR) };
+    }
+
+    use std::os::fd::AsFd as _;
+}
+
+/// Remove `path`, propagating errors: a link or Windows junction is removed as
+/// the link itself (never touching its target), and a real folder is deleted
+/// recursively without following any links inside it (R25).
+pub fn remove_checked(path: &Path) -> Result<(), String> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.to_string()),
+    };
+    #[cfg(unix)]
+    {
+        if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+            let parent_fd = unix_nofollow::open_dir_nofollow(parent).map_err(|e| e.to_string())?;
+            let cname = unix_nofollow::cstr_name(name).map_err(|e| e.to_string())?;
+            use std::os::fd::AsFd as _;
+            return unix_nofollow::remove_at_nofollow(parent_fd.as_fd(), &cname)
+                .map_err(|e| e.to_string());
+        }
+        if !is_real_dir(&meta) {
+            return std::fs::remove_file(path).map_err(|e| e.to_string());
+        }
+        std::fs::remove_dir_all(path).map_err(|e| e.to_string())
     }
     #[cfg(windows)]
     {
-        // (Windows won't delete a read-only file.)
-        fn writable(dir: &Path) {
-            for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-                let Ok(kind) = entry.file_type() else { continue };
-                if kind.is_dir() {
-                    writable(&entry.path());
-                } else if kind.is_file()
-                    && let Ok(meta) = entry.metadata()
-                {
+        use std::os::windows::fs::MetadataExt as _;
+        const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0010;
+        fn remove_entry_win(target: &Path, meta: &std::fs::Metadata) -> std::io::Result<()> {
+            if !is_real_dir(meta) {
+                // Directory symlinks and NTFS junctions have FILE_ATTRIBUTE_DIRECTORY
+                // and must be removed with `remove_dir` (removes the reparse point only).
+                if (meta.file_attributes() & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+                    return match std::fs::remove_dir(target) {
+                        Ok(()) => Ok(()),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                        Err(e) => Err(e),
+                    };
+                }
+                if meta.permissions().readonly() {
                     let mut perms = meta.permissions();
                     #[allow(clippy::permissions_set_readonly_false)]
                     perms.set_readonly(false);
-                    let _ = std::fs::set_permissions(entry.path(), perms);
+                    let _ = std::fs::set_permissions(target, perms);
                 }
+                return match std::fs::remove_file(target) {
+                    Ok(()) => Ok(()),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                    Err(e) => Err(e),
+                };
+            }
+            for entry in std::fs::read_dir(target)? {
+                let entry = entry?;
+                let child = entry.path();
+                let child_meta = match std::fs::symlink_metadata(&child) {
+                    Ok(m) => m,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(e) => return Err(e),
+                };
+                remove_entry_win(&child, &child_meta)?;
+            }
+            match std::fs::remove_dir(target) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(e),
             }
         }
-        writable(path);
+        remove_entry_win(path, &meta).map_err(|e| e.to_string())
     }
-    let _ = std::fs::remove_dir_all(path);
+}
+
+/// Best-effort wrapper around [`remove_checked`] (used for temp cleanup).
+pub fn remove(path: &Path) {
+    let _ = remove_checked(path);
 }
 
 /// Which snapshot each id used last, and since when it was superseded.
@@ -220,44 +462,85 @@ pub fn remove(path: &Path) {
 pub struct Retention {
     current: HashMap<String, String>,
     previous: HashMap<(String, String), Instant>,
+    /// Real snapshots already on disk in `.loaded/` when the engine started
+    /// (e.g. an engine restart while an open window is still reading its loaded
+    /// snapshots). Held while the authoritative plugin roots aren't known yet
+    /// (`hold_seeded = true`), then promoted into `previous` so genuinely
+    /// orphaned snapshots still expire after [`KEEP_PREVIOUS`].
+    seeded: HashSet<(String, String)>,
 }
 
 impl Retention {
     /// Seed retention from snapshots already on disk in `<plugins>/.loaded/`
-    /// when an engine starts up (e.g. an engine restart after sign-in while an
-    /// open window is still reading its loaded snapshots). Existing real
-    /// snapshot folders stay for [`KEEP_PREVIOUS`] so an initial scan before
-    /// `SetBuiltinPlugins` arrives never deletes snapshots out from under a
-    /// running window. Symlinks and dot entries are never seeded (R25).
-    pub fn from_existing(plugins_dir: &Path, now: Instant) -> Self {
+    /// when an engine starts up. Symlinks, Windows junctions, and dot entries
+    /// are never seeded or traversed (R25).
+    pub fn from_existing(plugins_dir: &Path, _now: Instant) -> Self {
         let mut retention = Self::default();
         let loaded = plugins_dir.join(LOADED_DIR);
-        if !std::fs::symlink_metadata(&loaded).is_ok_and(|m| m.is_dir()) {
-            return retention;
-        }
-        let Ok(ids) = std::fs::read_dir(&loaded) else {
-            return retention;
-        };
-        for id_entry in ids.flatten() {
-            if !id_entry.file_type().is_ok_and(|t| t.is_dir()) {
-                continue;
-            }
-            let id = id_entry.file_name().to_string_lossy().into_owned();
-            if id.starts_with('.') {
-                continue;
-            }
-            let Ok(hashes) = std::fs::read_dir(id_entry.path()) else {
-                continue;
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsFd as _;
+            let Ok(loaded_fd) = unix_nofollow::open_dir_nofollow(&loaded) else {
+                return retention;
             };
-            for entry in hashes.flatten() {
-                if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+            let Ok(ids) = unix_nofollow::list_dir_fd(loaded_fd.as_fd()) else {
+                return retention;
+            };
+            for id_cstr in ids {
+                let Ok(id) = id_cstr.to_str() else { continue };
+                if id.starts_with('.') {
                     continue;
                 }
-                let hash = entry.file_name().to_string_lossy().into_owned();
-                if hash.starts_with('.') {
+                let Ok(id_fd) = unix_nofollow::openat_dir_nofollow(loaded_fd.as_fd(), &id_cstr) else {
+                    continue;
+                };
+                let Ok(hashes) = unix_nofollow::list_dir_fd(id_fd.as_fd()) else {
+                    continue;
+                };
+                for hash_cstr in hashes {
+                    let Ok(hash) = hash_cstr.to_str() else { continue };
+                    if hash.starts_with('.') {
+                        continue;
+                    }
+                    if unix_nofollow::lstat_at(id_fd.as_fd(), &hash_cstr)
+                        .is_ok_and(|st| unix_nofollow::stat_is_dir(&st))
+                    {
+                        retention.seeded.insert((id.to_owned(), hash.to_owned()));
+                    }
+                }
+            }
+        }
+        #[cfg(windows)]
+        {
+            if !std::fs::symlink_metadata(&loaded).is_ok_and(|m| is_real_dir(&m)) {
+                return retention;
+            }
+            let Ok(ids) = std::fs::read_dir(&loaded) else {
+                return retention;
+            };
+            for id_entry in ids.flatten() {
+                let id_path = id_entry.path();
+                if !std::fs::symlink_metadata(&id_path).is_ok_and(|m| is_real_dir(&m)) {
                     continue;
                 }
-                retention.previous.insert((id.clone(), hash), now);
+                let id = id_entry.file_name().to_string_lossy().into_owned();
+                if id.starts_with('.') {
+                    continue;
+                }
+                let Ok(hashes) = std::fs::read_dir(&id_path) else {
+                    continue;
+                };
+                for entry in hashes.flatten() {
+                    let hash_path = entry.path();
+                    if !std::fs::symlink_metadata(&hash_path).is_ok_and(|m| is_real_dir(&m)) {
+                        continue;
+                    }
+                    let hash = entry.file_name().to_string_lossy().into_owned();
+                    if hash.starts_with('.') {
+                        continue;
+                    }
+                    retention.seeded.insert((id.clone(), hash));
+                }
             }
         }
         retention
@@ -273,9 +556,44 @@ impl Retention {
         current: HashMap<String, String>,
         now: Instant,
     ) -> bool {
+        self.sweep_with(plugins_dir, current, now, false)
+    }
+
+    /// Like [`Self::sweep`], keeping startup-seeded snapshots protected when
+    /// `hold_seeded` is true (e.g. before `SetBuiltinPlugins` arrives or when a
+    /// plugin root could not be enumerated). Once `hold_seeded` becomes false,
+    /// any remaining unreferenced seeded snapshots enter `previous` with a
+    /// fresh [`KEEP_PREVIOUS`] countdown.
+    pub fn sweep_with(
+        &mut self,
+        plugins_dir: &Path,
+        current: HashMap<String, String>,
+        now: Instant,
+        hold_seeded: bool,
+    ) -> bool {
         for (id, old) in &self.current {
             if current.get(id) != Some(old) {
                 self.previous.insert((id.clone(), old.clone()), now);
+            }
+        }
+        if hold_seeded {
+            let mut promoted = Vec::new();
+            self.seeded.retain(|(id, hash)| match current.get(id) {
+                Some(cur) if cur == hash => false,
+                Some(_) => {
+                    promoted.push((id.clone(), hash.clone()));
+                    false
+                }
+                None => true,
+            });
+            for pair in promoted {
+                self.previous.insert(pair, now);
+            }
+        } else {
+            for (id, hash) in self.seeded.drain() {
+                if current.get(&id) != Some(&hash) {
+                    self.previous.insert((id, hash), now);
+                }
             }
         }
         self.previous.retain(|(id, hash), since| {
@@ -283,61 +601,136 @@ impl Retention {
         });
         self.current = current;
         let loaded = plugins_dir.join(LOADED_DIR);
-        // (Never through a link: `.loaded`, an id's folder or a snapshot that
-        // is one goes as a link, and what it points to stays.)
-        if std::fs::symlink_metadata(&loaded).is_ok_and(|m| !m.is_dir()) {
+        // Never through a link: `.loaded`, an id's folder, or a snapshot that
+        // is a link goes as the link itself, and what it points to stays (R25).
+        if std::fs::symlink_metadata(&loaded).is_ok_and(|m| !is_real_dir(&m)) {
             remove(&loaded);
             return !self.previous.is_empty();
         }
-        let Ok(ids) = std::fs::read_dir(&loaded) else {
-            return !self.previous.is_empty();
-        };
-        for id_entry in ids.flatten() {
-            let id = id_entry.file_name().to_string_lossy().into_owned();
-            if !id_entry.file_type().is_ok_and(|t| t.is_dir()) {
-                remove(&id_entry.path());
-                continue;
-            }
-            let Ok(hashes) = std::fs::read_dir(id_entry.path()) else {
-                continue;
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsFd as _;
+            let Ok(loaded_fd) = unix_nofollow::open_dir_nofollow(&loaded) else {
+                return !self.previous.is_empty();
             };
-            let mut keep: HashSet<&str> = HashSet::new();
-            if let Some(hash) = self.current.get(&id) {
-                keep.insert(hash);
-            }
-            for (prev_id, hash) in self.previous.keys() {
-                if prev_id == &id {
+            let Ok(ids) = unix_nofollow::list_dir_fd(loaded_fd.as_fd()) else {
+                return !self.previous.is_empty();
+            };
+            for id_cstr in ids {
+                let id = id_cstr.to_string_lossy().into_owned();
+                let Ok(id_fd) = unix_nofollow::openat_dir_nofollow(loaded_fd.as_fd(), &id_cstr) else {
+                    let _ = unix_nofollow::remove_at_nofollow(loaded_fd.as_fd(), &id_cstr);
+                    continue;
+                };
+                let Ok(hashes) = unix_nofollow::list_dir_fd(id_fd.as_fd()) else {
+                    continue;
+                };
+                let mut keep: HashSet<&str> = HashSet::new();
+                if let Some(hash) = self.current.get(&id) {
                     keep.insert(hash);
                 }
-            }
-            let mut empty = true;
-            for entry in hashes.flatten() {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                if !entry.file_type().is_ok_and(|t| t.is_dir()) {
-                    remove(&entry.path());
-                    continue;
+                for (prev_id, hash) in self.previous.keys() {
+                    if prev_id == &id {
+                        keep.insert(hash);
+                    }
                 }
-                if keep.contains(name.as_str()) {
-                    empty = false;
-                    continue;
+                for (seeded_id, hash) in &self.seeded {
+                    if seeded_id == &id {
+                        keep.insert(hash);
+                    }
                 }
-                if name.starts_with(".tmp-") {
-                    // In flight, or left by a crash: old ones go.
-                    let old = entry
-                        .metadata()
-                        .and_then(|m| m.modified())
-                        .ok()
-                        .and_then(|t| t.elapsed().ok())
-                        .is_some_and(|age| age > Duration::from_secs(600));
-                    if !old {
+                let mut empty = true;
+                for hash_cstr in hashes {
+                    let name = hash_cstr.to_string_lossy().into_owned();
+                    let st = match unix_nofollow::lstat_at(id_fd.as_fd(), &hash_cstr) {
+                        Ok(st) => st,
+                        Err(_) => continue,
+                    };
+                    if !unix_nofollow::stat_is_dir(&st) {
+                        let _ = unix_nofollow::remove_at_nofollow(id_fd.as_fd(), &hash_cstr);
+                        continue;
+                    }
+                    if keep.contains(name.as_str()) {
                         empty = false;
                         continue;
                     }
+                    if name.starts_with(".tmp-") {
+                        let old = unix_nofollow::stat_mtime(&st)
+                            .and_then(|t| t.elapsed().ok())
+                            .is_some_and(|age| age > Duration::from_secs(600));
+                        if !old {
+                            empty = false;
+                            continue;
+                        }
+                    }
+                    let _ = unix_nofollow::remove_at_nofollow(id_fd.as_fd(), &hash_cstr);
                 }
-                remove(&entry.path());
+                drop(id_fd);
+                if empty {
+                    unix_nofollow::unlink_dir_at(loaded_fd.as_fd(), &id_cstr);
+                }
             }
-            if empty {
-                let _ = std::fs::remove_dir(id_entry.path());
+        }
+        #[cfg(windows)]
+        {
+            let Ok(ids) = std::fs::read_dir(&loaded) else {
+                return !self.previous.is_empty();
+            };
+            for id_entry in ids.flatten() {
+                let id_path = id_entry.path();
+                let id = id_entry.file_name().to_string_lossy().into_owned();
+                if !std::fs::symlink_metadata(&id_path).is_ok_and(|m| is_real_dir(&m)) {
+                    remove(&id_path);
+                    continue;
+                }
+                let Ok(hashes) = std::fs::read_dir(&id_path) else {
+                    continue;
+                };
+                let mut keep: HashSet<&str> = HashSet::new();
+                if let Some(hash) = self.current.get(&id) {
+                    keep.insert(hash);
+                }
+                for (prev_id, hash) in self.previous.keys() {
+                    if prev_id == &id {
+                        keep.insert(hash);
+                    }
+                }
+                for (seeded_id, hash) in &self.seeded {
+                    if seeded_id == &id {
+                        keep.insert(hash);
+                    }
+                }
+                let mut empty = true;
+                for entry in hashes.flatten() {
+                    let entry_path = entry.path();
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    let Ok(meta) = std::fs::symlink_metadata(&entry_path) else {
+                        continue;
+                    };
+                    if !is_real_dir(&meta) {
+                        remove(&entry_path);
+                        continue;
+                    }
+                    if keep.contains(name.as_str()) {
+                        empty = false;
+                        continue;
+                    }
+                    if name.starts_with(".tmp-") {
+                        let old = meta
+                            .modified()
+                            .ok()
+                            .and_then(|t| t.elapsed().ok())
+                            .is_some_and(|age| age > Duration::from_secs(600));
+                        if !old {
+                            empty = false;
+                            continue;
+                        }
+                    }
+                    remove(&entry_path);
+                }
+                if empty {
+                    let _ = std::fs::remove_dir(&id_path);
+                }
             }
         }
         !self.previous.is_empty()
@@ -523,22 +916,29 @@ mod tests {
 
         let t0 = Instant::now();
         let mut retention = Retention::from_existing(plugins, t0);
-        // Initial empty scan after engine restart (before SetBuiltinPlugins):
-        // existing snapshot survives for KEEP_PREVIOUS.
-        let keeps = retention.sweep(plugins, HashMap::new(), t0);
-        assert!(keeps);
-        assert!(snap.join("init.luau").is_file(), "existing snapshot was deleted on restart");
+        // While authoritative roots aren't known yet (`hold_seeded = true`),
+        // seeded snapshots stay intact even past KEEP_PREVIOUS (e.g. long setup).
+        assert!(!retention.sweep_with(plugins, HashMap::new(), t0, true));
+        assert!(!retention.sweep_with(
+            plugins,
+            HashMap::new(),
+            t0 + Duration::from_secs(600),
+            true
+        ));
+        assert!(snap.join("init.luau").is_file(), "seeded snapshot deleted while held");
 
-        // Once the plugin is back in current, it stays past KEEP_PREVIOUS.
-        let keeps = retention.sweep(
+        // Once the plugin is back in current and roots are known, it stays.
+        let keeps = retention.sweep_with(
             plugins,
             [("focus".to_string(), hash[..16].to_string())].into(),
-            t0 + Duration::from_secs(1),
+            t0 + Duration::from_secs(601),
+            false,
         );
         assert!(!keeps);
         assert!(snap.join("init.luau").is_file());
 
-        // A genuinely orphaned snapshot seeded on startup still expires after KEEP_PREVIOUS.
+        // A genuinely orphaned snapshot seeded on startup starts its KEEP_PREVIOUS
+        // countdown once `hold_seeded = false`, then expires cleanly.
         let orphan = ensure(plugins, "orphan", &plugins.join("focus"), "abcdef0123456789", b"{}", &files).unwrap();
         let mut restarted = Retention::from_existing(plugins, t0);
         assert!(restarted.sweep(plugins, HashMap::new(), t0));
@@ -549,19 +949,91 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn from_existing_never_seeds_symlinks() {
+    fn from_existing_and_sweep_never_follow_loaded_id_or_hash_symlinks() {
         let dir = tempfile::tempdir().unwrap();
         let plugins = dir.path();
-        let victim = dir.path().join("victim");
-        std::fs::create_dir_all(victim.join("0000000000000000")).unwrap();
-        std::fs::write(victim.join("0000000000000000/keep.txt"), "mine").unwrap();
+        let t0 = Instant::now();
+
+        // 1. `.loaded` itself is a symlink
+        let loaded_target = dir.path().join("loaded_target");
+        std::fs::create_dir_all(loaded_target.join("git/0000000000000000")).unwrap();
+        std::fs::write(loaded_target.join("git/0000000000000000/keep.txt"), "safe").unwrap();
+        std::os::unix::fs::symlink(&loaded_target, plugins.join(LOADED_DIR)).unwrap();
+
+        let mut retention = Retention::from_existing(plugins, t0);
+        assert!(!retention.sweep(plugins, HashMap::new(), t0));
+        assert!(loaded_target.join("git/0000000000000000/keep.txt").exists(), "sweep followed .loaded symlink");
+        assert!(std::fs::symlink_metadata(plugins.join(LOADED_DIR)).is_err());
+
+        // 2. `.loaded/<id>` and `.loaded/<real_id>/<hash>` are symlinks
+        let id_target = dir.path().join("id_target");
+        std::fs::create_dir_all(id_target.join("1111111111111111")).unwrap();
+        std::fs::write(id_target.join("1111111111111111/keep.txt"), "safe").unwrap();
+        let hash_target = dir.path().join("hash_target");
+        std::fs::create_dir_all(&hash_target).unwrap();
+        std::fs::write(hash_target.join("keep.txt"), "safe").unwrap();
+
+        std::fs::create_dir_all(plugins.join(LOADED_DIR).join("real")).unwrap();
+        std::os::unix::fs::symlink(&id_target, plugins.join(LOADED_DIR).join("linked_id")).unwrap();
+        std::os::unix::fs::symlink(&hash_target, plugins.join(LOADED_DIR).join("real/2222222222222222")).unwrap();
+
+        let mut retention = Retention::from_existing(plugins, t0);
+        assert!(!retention.sweep(plugins, HashMap::new(), t0));
+        assert!(id_target.join("1111111111111111/keep.txt").exists(), "sweep followed id symlink");
+        assert!(hash_target.join("keep.txt").exists(), "sweep followed hash symlink");
+        assert!(std::fs::symlink_metadata(plugins.join(LOADED_DIR).join("linked_id")).is_err());
+        assert!(std::fs::symlink_metadata(plugins.join(LOADED_DIR).join("real/2222222222222222")).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_fails_closed_when_linked_ancestor_cannot_be_removed() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let plugins = dir.path().join("plugins");
+        std::fs::create_dir_all(&plugins).unwrap();
+        let files = focus(&plugins);
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, plugins.join(LOADED_DIR)).unwrap();
+
+        // Make `plugins` non-writable so removing `.loaded` fails (unless root).
+        let mut ro = std::fs::metadata(&plugins).unwrap().permissions();
+        ro.set_mode(0o555);
+        std::fs::set_permissions(&plugins, ro).unwrap();
+        let result = ensure(&plugins, "focus", &plugins.join("focus"), "0123456789abcdef0000", b"{}", &files);
+        let mut rw = std::fs::metadata(&plugins).unwrap().permissions();
+        rw.set_mode(0o755);
+        std::fs::set_permissions(&plugins, rw).unwrap();
+
+        if unsafe { libc::geteuid() } != 0 {
+            assert!(result.is_err(), "ensure must fail closed when unlinking .loaded fails");
+            assert!(!outside.join("focus").exists(), "ensure wrote through .loaded symlink");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn from_existing_and_sweep_never_follow_windows_junctions() {
+        let dir = tempfile::tempdir().unwrap();
+        let plugins = dir.path();
+        let target = dir.path().join("target");
+        std::fs::create_dir_all(target.join("1111111111111111")).unwrap();
+        std::fs::write(target.join("1111111111111111").join("keep.txt"), "safe").unwrap();
         std::fs::create_dir_all(plugins.join(LOADED_DIR)).unwrap();
-        std::os::unix::fs::symlink(&victim, plugins.join(LOADED_DIR).join("linked")).unwrap();
+        let junction = plugins.join(LOADED_DIR).join("linked_junction");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&junction)
+            .arg(&target)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mklink /J failed");
 
         let t0 = Instant::now();
         let mut retention = Retention::from_existing(plugins, t0);
         assert!(!retention.sweep(plugins, HashMap::new(), t0));
-        assert!(victim.join("0000000000000000/keep.txt").exists(), "sweep followed a link");
-        assert!(std::fs::symlink_metadata(plugins.join(LOADED_DIR).join("linked")).is_err());
+        assert!(target.join("1111111111111111").join("keep.txt").exists(), "sweep followed junction");
+        assert!(std::fs::symlink_metadata(&junction).is_err(), "junction was not removed");
     }
 }

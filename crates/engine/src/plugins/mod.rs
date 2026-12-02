@@ -97,30 +97,126 @@ pub const MAX_CALL_BYTES: usize = 1024 * 1024;
 /// key, so never the same as one.
 pub const BUILTIN_AUTHOR: &str = "zeron";
 
-/// Zeron's own packaged plugins folder beside this engine binary, if present:
-/// `Contents/Resources/plugins-builtin` on macOS (`Contents/MacOS/Zeron Engine`),
-/// `beta/<version>/plugins-builtin` on Windows (`beta/<version>/engine/zeron.exe`),
-/// `plugins-builtin` beside `zeron-engine` on Linux.
+/// Whether a packaged version directory name (`0.3.23` or `0.3.23-beta.4`)
+/// matches this engine's `engine_version` (`0.3.23`).
+fn package_version_matches_engine(version: &str, engine_version: &str) -> bool {
+    if version == engine_version {
+        return true;
+    }
+    version
+        .strip_prefix(engine_version)
+        .and_then(|rest| rest.strip_prefix("-beta."))
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Validate a packaged desktop resource root (`Contents/Resources`,
+/// `beta/<version>`, or Linux package root) and return its canonical non-symlink
+/// `plugins-builtin` directory. Requires complete packaged desktop `ui/` beside
+/// `plugins-builtin` so standalone CLI or headless engines never auto-discover
+/// arbitrary directories as `Author::Zeron`.
+fn verified_packaged_builtin_dir(resource_root: &Path) -> Option<PathBuf> {
+    if !zeron_update::is_real_dir(resource_root) {
+        return None;
+    }
+    if !zeron_update::bundled_ui_complete(&resource_root.join("ui")) {
+        return None;
+    }
+    let candidate = resource_root.join("plugins-builtin");
+    if !zeron_update::bundled_plugins_complete(&candidate) {
+        return None;
+    }
+    let canonical_root = std::fs::canonicalize(resource_root).ok()?;
+    let canonical_candidate = std::fs::canonicalize(&candidate).ok()?;
+    if !canonical_candidate.starts_with(&canonical_root) {
+        return None;
+    }
+    Some(candidate)
+}
+
+/// Zeron's own packaged plugins folder beside this engine binary, ONLY when
+/// `exe` (already canonicalized) belongs to a recognized desktop package of a
+/// matching version:
+/// - macOS: `*.app/Contents/MacOS/Zeron Engine` with matching `Info.plist`
+///   `ZeronEngineVersion`, sibling `zeron`, and `Contents/Resources/{ui,plugins-builtin}`;
+/// - Windows: `<install>\beta\<version>\engine\zeron.exe` with matching
+///   `<version>`, managed `<install>\{zeron.exe,zeron-update.json}`, and
+///   `beta\<version>\{ui,plugins-builtin}`;
+/// - Linux: `<pkg>/zeron-engine` with sibling desktop `{zeron,zeron.desktop,ui,plugins-builtin}`.
 ///
-/// Discovering it at startup keeps a restarted engine (e.g. right after
-/// sign-in switches local -> synced) from running its initial scan without
-/// built-in plugins before `SetBuiltinPlugins` arrives.
-fn bundled_builtin_dir_for(exe: &Path, os: &str) -> Option<PathBuf> {
-    let dir = exe.parent()?;
-    let candidate = match os {
-        "macos" => dir.parent()?.join("Resources").join("plugins-builtin"),
-        "windows" => dir.parent()?.join("plugins-builtin"),
-        _ => dir.join("plugins-builtin"),
-    };
-    candidate.is_dir().then_some(candidate)
+/// Returns `None` for standalone CLI/headless engines and symlinked roots.
+fn bundled_builtin_dir_for(exe: &Path, os: &str, engine_version: &str) -> Option<PathBuf> {
+    match os {
+        "macos" => {
+            if exe.file_name()?.to_str()? != "Zeron Engine" {
+                return None;
+            }
+            let macos = exe.parent()?;
+            if macos.file_name()?.to_str()? != "MacOS" {
+                return None;
+            }
+            let contents = macos.parent()?;
+            if contents.file_name()?.to_str()? != "Contents" {
+                return None;
+            }
+            let bundle = contents.parent()?;
+            if !bundle.extension().is_some_and(|e| e == "app") {
+                return None;
+            }
+            if !zeron_update::is_real_file(&macos.join("zeron"))
+                || !zeron_update::is_real_file(&contents.join("Info.plist"))
+            {
+                return None;
+            }
+            let bundle_ver = zeron_update::bundle_engine_version(bundle)?;
+            if !package_version_matches_engine(&bundle_ver, engine_version) {
+                return None;
+            }
+            verified_packaged_builtin_dir(&contents.join("Resources"))
+        }
+        "windows" => {
+            if !exe.file_name()?.eq_ignore_ascii_case("zeron.exe") {
+                return None;
+            }
+            let engine_dir = exe.parent()?;
+            if !engine_dir.file_name()?.eq_ignore_ascii_case("engine") {
+                return None;
+            }
+            let version_dir = engine_dir.parent()?;
+            let dir_ver = version_dir.file_name()?.to_str()?;
+            if !package_version_matches_engine(dir_ver, engine_version) {
+                return None;
+            }
+            let beta_dir = version_dir.parent()?;
+            if !beta_dir.file_name()?.eq_ignore_ascii_case("beta") {
+                return None;
+            }
+            let install_dir = beta_dir.parent()?;
+            if !zeron_update::is_real_file(&install_dir.join("zeron.exe"))
+                || !zeron_update::is_real_file(&install_dir.join("zeron-update.json"))
+            {
+                return None;
+            }
+            verified_packaged_builtin_dir(version_dir)
+        }
+        _ => {
+            if exe.file_name()?.to_str()? != "zeron-engine" {
+                return None;
+            }
+            let dir = exe.parent()?;
+            if !zeron_update::is_real_file(&dir.join("zeron"))
+                || !zeron_update::is_real_file(&dir.join("zeron.desktop"))
+            {
+                return None;
+            }
+            verified_packaged_builtin_dir(dir)
+        }
+    }
 }
 
 fn discover_builtin_dir() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
-    bundled_builtin_dir_for(&exe, std::env::consts::OS).or_else(|| {
-        let canonical = std::fs::canonicalize(&exe).ok()?;
-        bundled_builtin_dir_for(&canonical, std::env::consts::OS)
-    })
+    let canonical = std::fs::canonicalize(&exe).ok()?;
+    bundled_builtin_dir_for(&canonical, std::env::consts::OS, env!("CARGO_PKG_VERSION"))
 }
 /// How often this device looks for signing keys added on the account's
 /// other devices, and rescans so authors looked up longer ago than
@@ -265,7 +361,6 @@ struct Inner {
     list_tx: watch::Sender<serde_json::Value>,
     tools_tx: watch::Sender<serde_json::Value>,
     scan_lock: tokio::sync::Mutex<()>,
-    started_at: Instant,
     retention: Mutex<Retention>,
     sweep_scheduled: AtomicBool,
     /// Manifest bytes the auto re-sign last wrote, per id.
@@ -534,8 +629,7 @@ impl Plugins {
         });
         let (list_tx, _) = watch::channel(empty);
         let (tools_tx, _) = watch::channel(serde_json::Value::Null);
-        let started_at = Instant::now();
-        let retention = Retention::from_existing(&plugins_dir, started_at);
+        let retention = Retention::from_existing(&plugins_dir, Instant::now());
         let builtin_dir = discover_builtin_dir();
         let plugins = Self {
             inner: Arc::new(Inner {
@@ -559,7 +653,6 @@ impl Plugins {
                 list_tx,
                 tools_tx,
                 scan_lock: tokio::sync::Mutex::new(()),
-                started_at,
                 retention: Mutex::new(retention),
                 sweep_scheduled: AtomicBool::new(false),
                 written: Mutex::new(HashMap::new()),
@@ -1210,7 +1303,14 @@ impl Plugins {
         let can_look_up = self.directory().is_some() && account.is_some();
         let now = now_secs();
         let mut owed = Vec::new();
-        let mut entries: Vec<Entry> = scan::plugin_dirs(&self.inner.plugins_dir)
+        let (user_dirs, user_ok) = match scan::try_plugin_dirs(&self.inner.plugins_dir) {
+            Ok(dirs) => (dirs, true),
+            Err(error) => {
+                tracing::warn!(%error, "plugins: couldn't read plugins folder");
+                (Vec::new(), false)
+            }
+        };
+        let mut entries: Vec<Entry> = user_dirs
             .into_iter()
             .map(|dir| {
                 let inspected = scan::inspect(&dir, true);
@@ -1241,17 +1341,26 @@ impl Plugins {
             .collect();
         // Zeron's own, from the app's folder of them. A folder of yours by
         // the same name gives way, said so.
-        if let Some(dir) = lock(&self.inner.builtin_dir).clone() {
-            for dir in scan::plugin_dirs(&dir) {
-                let inspected = scan::inspect(&dir, true);
-                let id = inspected.folder.clone();
-                let off = state.decisions.get(&id).is_some_and(|d| d.off);
-                for theirs in entries.iter_mut().filter(|e| e.item.id == id) {
-                    theirs.item.status = Status::Broken;
-                    theirs.item.error = Some(manifest::RESERVED_ID_ERROR.to_string());
+        let (builtin_dirs, builtin_ok) = match lock(&self.inner.builtin_dir).clone() {
+            Some(dir) => match scan::try_plugin_dirs(&dir) {
+                Ok(dirs) => (dirs, true),
+                Err(error) => {
+                    tracing::warn!(%error, "plugins: couldn't read built-in plugins folder");
+                    (Vec::new(), false)
                 }
-                entries.push(scan::builtin_entry(inspected, off));
+            },
+            None => (Vec::new(), false),
+        };
+        for dir in builtin_dirs {
+            let inspected = scan::inspect(&dir, true);
+            let id = inspected.folder.clone();
+            let off = state.builtin_off.contains(&id)
+                || state.decisions.get(&id).is_some_and(|d| d.off);
+            for theirs in entries.iter_mut().filter(|e| e.item.id == id) {
+                theirs.item.status = Status::Broken;
+                theirs.item.error = Some(manifest::RESERVED_ID_ERROR.to_string());
             }
+            entries.push(scan::builtin_entry(inspected, off));
         }
         for entry in entries.iter_mut() {
             lifecycle::annotate(&self.inner.plugins_dir, &mut entry.item);
@@ -1280,41 +1389,53 @@ impl Plugins {
                 }
             }
         }
-        let keeps =
-            lock(&self.inner.retention).sweep(&self.inner.plugins_dir, current, Instant::now());
+        let hold_seeded = !(user_ok && builtin_ok);
+        let keeps = lock(&self.inner.retention).sweep_with(
+            &self.inner.plugins_dir,
+            current,
+            Instant::now(),
+            hold_seeded,
+        );
         (entries, owed, keeps)
     }
 
-    /// Forget own ids and decisions whose folder is gone (yours, or Zeron's
-    /// own for its off switch). Under the scan lock, which installs hold
-    /// while they swap a folder.
+    /// Forget user own ids and trust grants whose user plugin folder is gone
+    /// (pruned immediately once `<data>/plugins/` enumerates cleanly), and
+    /// forget built-in `off` switches ONLY once `builtin_dir` is set and
+    /// enumerates cleanly (never on I/O failure or before `SetBuiltinPlugins`).
     fn prune_state(&self) {
-        let names = |dir: &Path| -> Vec<String> {
-            scan::plugin_dirs(dir)
-                .iter()
-                .filter_map(|d| d.file_name().map(|n| n.to_string_lossy().into_owned()))
-                .collect()
+        let names = |dir: &Path| -> Option<std::collections::BTreeSet<String>> {
+            scan::try_plugin_dirs(dir).ok().map(|dirs| {
+                dirs.iter()
+                    .filter_map(|d| d.file_name().map(|n| n.to_string_lossy().into_owned()))
+                    .collect()
+            })
         };
-        let mut present: std::collections::BTreeSet<String> = names(&self.inner.plugins_dir).into_iter().collect();
-        let builtin = lock(&self.inner.builtin_dir).clone();
-        if let Some(dir) = &builtin {
-            present.extend(names(dir));
-        }
-        // Before `SetBuiltinPlugins` arrives on a restarted engine, built-in
-        // ids are unknown; keep saved decisions (e.g. a built-in's `off`
-        // switch) until `builtin_dir` is set or the startup grace period ends.
-        let prune_decisions = builtin.is_some()
-            || self.inner.started_at.elapsed() >= snapshot::KEEP_PREVIOUS;
+        let user_present = names(&self.inner.plugins_dir);
+        let builtin_present = lock(&self.inner.builtin_dir)
+            .clone()
+            .and_then(|dir| names(&dir));
         let pruned = {
             let mut state = lock(&self.inner.state);
-            let own_before = state.own.len();
-            let decisions_before = state.decisions.len();
-            state.own.retain(|id| present.contains(id));
-            if prune_decisions {
-                state.decisions.retain(|id, _| present.contains(id));
+            let before = state.clone();
+            if let Some(builtins) = &builtin_present {
+                // Migrate any legacy built-in `off` decision recorded before
+                // `builtin_off` was separated from user-plugin trust grants.
+                for id in builtins {
+                    if user_present.as_ref().is_none_or(|u| !u.contains(id))
+                        && state.decisions.get(id).is_some_and(|d| d.off)
+                    {
+                        state.builtin_off.insert(id.clone());
+                        state.decisions.remove(id);
+                    }
+                }
+                state.builtin_off.retain(|id| builtins.contains(id));
             }
-            (own_before != state.own.len() || decisions_before != state.decisions.len())
-                .then(|| state.clone())
+            if let Some(users) = &user_present {
+                state.own.retain(|id| users.contains(id));
+                state.decisions.retain(|id, _| users.contains(id));
+            }
+            (*state != before).then(|| state.clone())
         };
         if let Some(state) = pruned {
             tracing::info!("plugins: forgot decisions for plugins that are gone");
@@ -1829,12 +1950,18 @@ impl Plugins {
                 let entry = self
                     .entry(&p.id)
                     .ok_or_else(|| failed(format!("There's no plugin {}", p.id)))?;
-                // Zeron's own: on or off is all there is to decide.
+                // Zeron's own: on or off is kept apart from user-plugin grants.
                 if entry.item.builtin {
+                    let is_user_folder = self.inner.plugins_dir.join(&p.id).exists();
                     self.update_state(|state| {
-                        let mut decision = state.decisions.get(&p.id).cloned().unwrap_or_else(|| entry.facts().record(true));
-                        decision.off = p.off;
-                        state.decisions.insert(p.id.clone(), decision);
+                        if p.off {
+                            state.builtin_off.insert(p.id.clone());
+                        } else {
+                            state.builtin_off.remove(&p.id);
+                        }
+                        if !is_user_folder {
+                            state.decisions.remove(&p.id);
+                        }
                     })?;
                     self.rescan().await;
                     return self.item(&p.id);

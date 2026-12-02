@@ -323,10 +323,15 @@ pub fn builtin_entry(inspected: Inspected, off: bool) -> Entry {
     entry
 }
 
-/// The plugin folders under `<data>/plugins/` (dot entries are not plugins).
-pub fn plugin_dirs(plugins_dir: &Path) -> Vec<PathBuf> {
-    let Ok(entries) = std::fs::read_dir(plugins_dir) else {
-        return Vec::new();
+/// The plugin folders under `plugins_dir` (dot entries are not plugins),
+/// returning `Ok(vec![])` when `plugins_dir` does not exist yet and `Err` on
+/// real I/O failures (e.g. `PermissionDenied`) so callers do not mistake an
+/// unreadable directory for an empty one.
+pub fn try_plugin_dirs(plugins_dir: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let entries = match std::fs::read_dir(plugins_dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(err),
     };
     let mut dirs: Vec<PathBuf> = entries
         .flatten()
@@ -340,7 +345,12 @@ pub fn plugin_dirs(plugins_dir: &Path) -> Vec<PathBuf> {
         .map(|e| e.path())
         .collect();
     dirs.sort();
-    dirs
+    Ok(dirs)
+}
+
+/// The plugin folders under `<data>/plugins/` (dot entries are not plugins).
+pub fn plugin_dirs(plugins_dir: &Path) -> Vec<PathBuf> {
+    try_plugin_dirs(plugins_dir).unwrap_or_default()
 }
 
 #[cfg(test)]

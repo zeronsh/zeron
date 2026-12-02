@@ -6,13 +6,55 @@
  */
 import type { Verified } from "./auth";
 import { AUTH_USER_HEADER, CALLER_DEVICE_HEADER, ROOM_KIND_HEADER, RUNNER_ACCOUNT_HEADER, RUNNER_DEVICE_HEADER, RUNNER_EPOCH_HEADER } from "./env";
-import { isTransientDurableObjectError } from "./errors";
+import { isTransientDurableObjectError, TransientDurableObjectError } from "./errors";
 
 const ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 
 const isSafeIdempotentRead = (request: Request): boolean =>
   (request.method === "GET" || request.method === "HEAD") &&
   request.headers.get("upgrade")?.toLowerCase() !== "websocket";
+
+/** Fetch a Durable Object stub with DO-boundary transient error classification:
+ * - Safe idempotent non-WebSocket reads (`GET`/`HEAD`) retry once with a fresh
+ *   stub on a known transient Cloudflare DO disconnect/reset; if the retry also
+ *   fails transiently, throws `TransientDurableObjectError({ safeToRetry: true, afterRetry: true })`.
+ * - Non-idempotent writes (`POST`/`PUT`/`DELETE`) and WebSocket upgrades run
+ *   once; on a transient DO disconnect/reset, throws `TransientDurableObjectError`
+ *   with `safeToRetry: false` for writes (unknown commit outcome) and `true` for
+ *   GET/HEAD (including pre-handshake WebSocket upgrades).
+ * - Non-transient errors are rethrown untouched. */
+export const fetchDurableObject = async (
+  ns: DurableObjectNamespace,
+  name: string,
+  request: Request,
+  makeRequest: () => Request
+): Promise<Response> => {
+  const stub = ns.get(ns.idFromName(name));
+  if (!isSafeIdempotentRead(request)) {
+    try {
+      return await stub.fetch(makeRequest());
+    } catch (err) {
+      if (isTransientDurableObjectError(err)) {
+        const safeToRetry = request.method === "GET" || request.method === "HEAD";
+        throw new TransientDurableObjectError(err, { safeToRetry, afterRetry: false });
+      }
+      throw err;
+    }
+  }
+  try {
+    return await stub.fetch(makeRequest());
+  } catch (err) {
+    if (!isTransientDurableObjectError(err)) throw err;
+    try {
+      return await ns.get(ns.idFromName(name)).fetch(makeRequest());
+    } catch (retryErr) {
+      if (isTransientDurableObjectError(retryErr)) {
+        throw new TransientDurableObjectError(retryErr, { safeToRetry: true, afterRetry: true });
+      }
+      throw retryErr;
+    }
+  }
+};
 
 /** Forward into a DO with the verified caller stamped on the request.
  * Safe idempotent non-WebSocket reads (GET/HEAD) retry once on transient
@@ -55,17 +97,11 @@ export const forward = async (
     // Admitted by its reach alone: revocable (runner-revocation.ts).
     if (runnerEpoch !== undefined) headers.set(RUNNER_EPOCH_HEADER, String(runnerEpoch));
   }
-  const stub = ns.get(ns.idFromName(name));
-  if (!isSafeIdempotentRead(request)) {
-    return stub.fetch(new Request(url.toString(), { method: request.method, body: request.body, headers }));
-  }
-  const makeRead = () => new Request(url.toString(), { method: request.method, headers });
-  try {
-    return await stub.fetch(makeRead());
-  } catch (err) {
-    if (!isTransientDurableObjectError(err)) throw err;
-    return await ns.get(ns.idFromName(name)).fetch(makeRead());
-  }
+  const makeRequest = () =>
+    isSafeIdempotentRead(request)
+      ? new Request(url.toString(), { method: request.method, headers })
+      : new Request(url.toString(), { method: request.method, body: request.body, headers });
+  return fetchDurableObject(ns, name, request, makeRequest);
 };
 
 /** Carry the dialing engine's `&device=` through to the DO (socket

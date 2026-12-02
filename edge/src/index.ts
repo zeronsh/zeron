@@ -108,7 +108,7 @@ import { handlePluginKeyRoute } from "./plugin-keys";
 import { handleVaultRoute } from "./vault-routes";
 import { handleUserDirectoryRoute, UserDirectory } from "./user-directory";
 import { handleAdminDashboard, isAdminHost } from "./admin-ui";
-import { captureWorkerError, handleErrorIngest, isTransientDurableObjectError, runErrorRetentionCron } from "./errors";
+import { captureWorkerError, handleErrorIngest, runErrorRetentionCron, withEdgeFetchErrorHandling } from "./errors";
 import installSh from "./install.sh";
 
 export { SessionRoom, DeviceRoom, RegistryRoom, ChatRoom, PreviewRoom, CloudAccount, CloudIndex, UserDirectory };
@@ -481,27 +481,7 @@ const routeFetch = async (request: Request, env: Env, ctx: ExecutionContext, url
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
-    try {
-      return await routeFetch(request, env, ctx, url);
-    } catch (err) {
-      if (isTransientDurableObjectError(err)) {
-        console.warn("edge: transient Durable Object disconnect", request.method, url.pathname, String(err));
-        return new Response(JSON.stringify({ error: "unavailable", retryable: true }), {
-          status: 503,
-          headers: { "content-type": "application/json", "retry-after": "1" }
-        });
-      }
-      console.error("edge: unhandled fetch exception", request.method, url.pathname, String(err));
-      ctx.waitUntil(
-        captureWorkerError(env, err, {
-          handler: "fetch",
-          method: request.method,
-          path: url.pathname,
-          host: url.hostname
-        })
-      );
-      return json({ error: "internal_error" }, 500);
-    }
+    return withEdgeFetchErrorHandling(request, env, ctx, url, () => routeFetch(request, env, ctx, url));
   },
 
   /** Hourly (`17 * * * *`): Cloud usage reconcile backstop, daily orphan

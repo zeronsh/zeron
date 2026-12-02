@@ -94,10 +94,15 @@ pub(super) fn managed_directory(exe: &Path) -> Option<PathBuf> {
 }
 
 pub(super) fn release_url() -> anyhow::Result<Option<String>> {
-    // A new version on trial runs from beside the installation.
-    let exe = match std::env::var_os(super::INSTALLED_AT_ENV) {
-        Some(directory) => PathBuf::from(directory).join("zeron.exe"),
-        None => match managed_directory(&std::env::current_exe()?) {
+    // A new version on trial runs from a verified staging folder inside the installation.
+    let current = std::env::current_exe()?;
+    let exe = match super::validated_windows_trial_install_dir(
+        &current,
+        std::env::var_os(super::INSTALLED_AT_ENV).as_deref(),
+        None,
+    ) {
+        Some(directory) => directory.join("zeron.exe"),
+        None => match managed_directory(&current) {
             Some(directory) => directory.join("zeron.exe"),
             None => return Ok(None),
         },
@@ -203,7 +208,7 @@ async fn stage_package(
     // release going back to it) has no such folder at all.
     ensure!(
         files_complete(&version_files(&unpacked, &manifest.version)) || !unpacked.join(BETA).exists(),
-        "the package has no {BETA}\\{}\\engine\\zeron.exe",
+        "the package's {BETA}\\{} folder is incomplete",
         manifest.version
     );
     let staged = temporary.path().join("zeron.exe");
@@ -241,10 +246,12 @@ fn install_version_files(staged: &Path, directory: &Path) -> anyhow::Result<()> 
     Ok(())
 }
 
-/// A version's folder has all it runs on: its engine and its scripts. (An
-/// engine alone can be what a cleanup couldn't delete while it ran.)
-fn files_complete(files: &Path) -> bool {
-    files.join("engine").join("zeron.exe").is_file() && files.join("ui").join("app.luau").is_file()
+/// A version's folder has all it runs on: its engine, required UI entry
+/// scripts (including `intro.luau`), and complete built-in plugins. (An
+/// engine alone or half-extracted ZIP can be what a cleanup or interrupted
+/// unpack left behind.)
+pub fn files_complete(files: &Path) -> bool {
+    super::windows_version_files_complete(files)
 }
 
 /// Delete `dir` whole or not at all: it's first moved aside, which Windows
@@ -359,20 +366,30 @@ pub enum Completion {
 /// [`artifact`]) leaves a zgx app: the executable alone. And how an update's
 /// trial starts one: staged on its own, run in place of the installation.
 pub fn incomplete_install(exe: &Path, version: &str) -> Option<PathBuf> {
-    let directory = install_directory(exe)?;
+    let directory = install_directory_for(exe, Some(version))?;
     (is_managed(&directory.join("zeron.exe"))
         && !files_complete(&version_files(&directory, version)))
     .then_some(directory)
 }
 
 /// The installation the executable at `exe` belongs to: its folder, or, for a
-/// new version on trial (started from where the update staged it), the one
-/// it's going to become ([`super::INSTALLED_AT_ENV`]).
+/// verified new version on trial (started from `.zeron-update-*` inside the
+/// installation it's going to become), [`super::INSTALLED_AT_ENV`].
 pub fn install_directory(exe: &Path) -> Option<PathBuf> {
-    match std::env::var_os(super::INSTALLED_AT_ENV) {
-        Some(directory) => Some(PathBuf::from(directory)),
-        None => exe.parent().map(Path::to_path_buf),
+    install_directory_for(exe, None)
+}
+
+/// Like [`install_directory`], also requiring the staged trial's `version`
+/// sidecar to match `expected_version` when supplied.
+pub fn install_directory_for(exe: &Path, expected_version: Option<&str>) -> Option<PathBuf> {
+    if let Some(dir) = super::validated_windows_trial_install_dir(
+        exe,
+        std::env::var_os(super::INSTALLED_AT_ENV).as_deref(),
+        expected_version,
+    ) {
+        return Some(dir);
     }
+    exe.parent().map(Path::to_path_buf)
 }
 
 /// Bring in this version's folder from the release feed (the one
@@ -1036,6 +1053,22 @@ mod tests {
         assert!(!install.path().join(BETA).exists());
     }
 
+    fn write_complete_version_files(dir: &Path) {
+        std::fs::create_dir_all(dir.join("engine")).unwrap();
+        std::fs::create_dir_all(dir.join("ui")).unwrap();
+        std::fs::create_dir_all(dir.join("plugins-builtin").join("git")).unwrap();
+        std::fs::write(dir.join("engine").join("zeron.exe"), "").unwrap();
+        for file in super::super::REQUIRED_UI_FILES {
+            std::fs::write(dir.join("ui").join(file), "return {}").unwrap();
+        }
+        std::fs::write(
+            dir.join("plugins-builtin").join("git").join("zeron-plugin.json"),
+            r#"{"id":"git","entry":"init.luau"}"#,
+        )
+        .unwrap();
+        std::fs::write(dir.join("plugins-builtin").join("git").join("init.luau"), "return {}").unwrap();
+    }
+
     #[test]
     fn a_stable_release_s_files_replace_a_beta_s() {
         let install = tempfile::tempdir().unwrap();
@@ -1044,10 +1077,7 @@ mod tests {
         let stage = tempfile::tempdir().unwrap();
         let staged = stage.path().join("zeron.exe");
         let incoming = stage.path().join(PACKAGE).join(BETA).join("0.2.139");
-        std::fs::create_dir_all(incoming.join("engine")).unwrap();
-        std::fs::create_dir_all(incoming.join("ui")).unwrap();
-        std::fs::write(incoming.join("engine").join("zeron.exe"), "").unwrap();
-        std::fs::write(incoming.join("ui").join("app.luau"), "").unwrap();
+        write_complete_version_files(&incoming);
         install_version_files(&staged, install.path()).unwrap();
         let stable = version_files(install.path(), "0.2.139");
         assert!(files_complete(&stable));
@@ -1100,7 +1130,8 @@ mod tests {
         assert_eq!(incomplete_install(&exe, "0.2.139"), None);
         std::fs::write(install.path().join(CONFIG), "{}").unwrap();
         assert_eq!(incomplete_install(&exe, "0.2.139").as_deref(), Some(install.path()));
-        // A folder without its engine, or its engine alone, is incomplete.
+        // A folder without its engine, or its engine + app.luau alone (missing
+        // intro.luau or built-in plugins), is incomplete.
         let files = version_files(install.path(), "0.2.139");
         std::fs::create_dir_all(files.join("ui")).unwrap();
         assert!(incomplete_install(&exe, "0.2.139").is_some());
@@ -1108,9 +1139,38 @@ mod tests {
         std::fs::write(files.join("engine").join("zeron.exe"), "").unwrap();
         assert!(incomplete_install(&exe, "0.2.139").is_some());
         std::fs::write(files.join("ui").join("app.luau"), "").unwrap();
+        assert!(incomplete_install(&exe, "0.2.139").is_some(), "missing intro.luau and built-ins");
+        for file in super::super::REQUIRED_UI_FILES {
+            std::fs::write(files.join("ui").join(file), "return {}").unwrap();
+        }
+        assert!(incomplete_install(&exe, "0.2.139").is_some(), "missing built-in plugins");
+        write_complete_version_files(&files);
         assert_eq!(incomplete_install(&exe, "0.2.139"), None);
         // Another version's files don't count.
         assert!(incomplete_install(&exe, "0.2.140").is_some());
+    }
+
+    #[test]
+    fn same_version_repair_replaces_partial_install_missing_intro_luau() {
+        let install = tempfile::tempdir().unwrap();
+        std::fs::write(install.path().join(CONFIG), "{}").unwrap();
+        let exe = install.path().join("zeron.exe");
+        let damaged = version_files(install.path(), "0.3.23");
+        std::fs::create_dir_all(damaged.join("engine")).unwrap();
+        std::fs::create_dir_all(damaged.join("ui")).unwrap();
+        std::fs::write(damaged.join("engine").join("zeron.exe"), "").unwrap();
+        std::fs::write(damaged.join("ui").join("app.luau"), "return {}").unwrap();
+        assert!(incomplete_install(&exe, "0.3.23").is_some());
+
+        let stage = tempfile::tempdir().unwrap();
+        let staged = stage.path().join("zeron.exe");
+        let incoming = stage.path().join(PACKAGE).join(BETA).join("0.3.23");
+        write_complete_version_files(&incoming);
+        install_version_files(&staged, install.path()).unwrap();
+
+        assert_eq!(incomplete_install(&exe, "0.3.23"), None);
+        assert!(damaged.join("ui").join("intro.luau").is_file());
+        assert!(damaged.join("plugins-builtin").join("git").join("init.luau").is_file());
     }
 
     #[test]

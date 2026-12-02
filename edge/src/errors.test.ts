@@ -7,7 +7,8 @@ import {
   normalizeLocationForFingerprint,
   normalizeMessageForFingerprint,
   primaryLocationFromStack,
-  scrubText
+  scrubText,
+  TransientDurableObjectError
 } from "./errors";
 import { forward } from "./forward";
 
@@ -27,7 +28,7 @@ describe("error scrubbing & fingerprinting", () => {
     expect(scrubbed).toContain("Bearer <redacted>");
   });
 
-  it("normalizes volatile values so identical crashes group together", () => {
+  it("normalizes volatile values including Cloudflare internal error references", () => {
     const a = normalizeMessageForFingerprint(
       "panic in chat 550e8400-e29b-41d4-a716-446655440000 at 0x7ff612345678\nsecond line"
     );
@@ -36,6 +37,11 @@ describe("error scrubbing & fingerprinting", () => {
     );
     expect(a).toBe(b);
     expect(a).toBe("panic in chat <uuid> at <hex>");
+
+    const refA = normalizeMessageForFingerprint("Error: internal error; reference = 9f8e7d6c5b4a3210");
+    const refB = normalizeMessageForFingerprint("Error: internal error; reference = 1122334455667788");
+    expect(refA).toBe(refB);
+    expect(refA).toBe("Error: internal error; reference = <ref>");
   });
 
   it("extracts primary app frame from Rust and Luau stacks", () => {
@@ -83,9 +89,30 @@ describe("error scrubbing & fingerprinting", () => {
     expect(normalizeLocationForFingerprint("GET /vault/org_abc/devices/cloud-1/token")).toBe(
       "GET /vault/:orgId/devices/:id/token"
     );
+    expect(normalizeLocationForFingerprint("GET /preview/org_01ABC/ws")).toBe("GET /preview/:orgId/ws");
+    expect(normalizeLocationForFingerprint("GET /plugin-keys/AbCdEf123456")).toBe("GET /plugin-keys/:key");
+    expect(normalizeLocationForFingerprint("PUT /blob/chat_1/attachments/up_99")).toBe(
+      "PUT /blob/:id/attachments/:uploadId"
+    );
+    expect(normalizeLocationForFingerprint("GET /blob/chat_1/tool-part-7")).toBe("GET /blob/:id/:partId");
     expect(
       normalizeLocationForFingerprint("GET /custom/550e8400-e29b-41d4-a716-446655440000/items")
     ).toBe("GET /custom/<uuid>/items");
+
+    const previewFp1 = computeFingerprint(
+      "worker_error",
+      "edge",
+      "Error: internal error; reference = aaaa1111bbbb2222",
+      "GET /preview/org_01AAA/ws"
+    );
+    const previewFp2 = computeFingerprint(
+      "worker_error",
+      "edge",
+      "Error: internal error; reference = cccc3333dddd4444",
+      "GET /preview/org_01BBB/ws"
+    );
+    expect(previewFp1).toBe(previewFp2);
+    expect(previewFp1).toBe("worker_error|edge|GET /preview/:orgId/ws|Error: internal error; reference = <ref>");
 
     const fp1 = computeFingerprint(
       "worker_error",
@@ -103,7 +130,7 @@ describe("error scrubbing & fingerprinting", () => {
     expect(fp1).toBe("worker_error|edge|GET /device/cloud-:id/status|Error: boom");
   });
 
-  it("classifies transient Cloudflare Durable Object disconnects and deploy resets", () => {
+  it("classifies ONLY known Cloudflare DO disconnects/resets and rejects non-DO or generic errors", () => {
     expect(isTransientDurableObjectError(new Error("Network connection lost."))).toBe(true);
     expect(
       isTransientDurableObjectError(new Error("Durable Object reset because its code was updated."))
@@ -114,13 +141,19 @@ describe("error scrubbing & fingerprinting", () => {
       )
     ).toBe(true);
     expect(
-      isTransientDurableObjectError(Object.assign(new Error("Internal error"), { retryable: true }))
+      isTransientDurableObjectError(new Error("Cannot resolve Durable Object due to transient issue."))
     ).toBe(true);
+    // Genuine errors that must NOT be misclassified as transient DO disconnects:
+    expect(isTransientDurableObjectError(new Error("The Durable Object metadata was not updated"))).toBe(false);
+    expect(isTransientDurableObjectError(new Error("Network connection lost while reading R2"))).toBe(false);
+    expect(
+      isTransientDurableObjectError(Object.assign(new Error("Internal error"), { retryable: true }))
+    ).toBe(false);
     expect(isTransientDurableObjectError(new TypeError("Cannot read properties of undefined"))).toBe(false);
     expect(isTransientDurableObjectError(new Error("D1_ERROR: no such table"))).toBe(false);
   });
 
-  it("retries safe idempotent GET DO forwards once on transient disconnect and does not retry POST", async () => {
+  it("retries safe idempotent GET DO forwards once, tags exhausted retries, and marks failed POST non-retryable", async () => {
     let getCalls = 0;
     let stubCalls = 0;
     const ns = {
@@ -150,6 +183,37 @@ describe("error scrubbing & fingerprinting", () => {
     expect(getCalls).toBe(2);
     expect(stubCalls).toBe(2);
 
+    // Prolonged outage: both GET attempts fail -> TransientDurableObjectError with safeToRetry=true, afterRetry=true
+    let outageCalls = 0;
+    const outageNs = {
+      idFromName: (name: string) => name as unknown as DurableObjectId,
+      get: () =>
+        ({
+          fetch: async () => {
+            outageCalls += 1;
+            throw new Error("Network connection lost.");
+          }
+        }) as unknown as DurableObjectStub
+    } as unknown as DurableObjectNamespace;
+    let outageErr: unknown;
+    try {
+      await forward(
+        outageNs,
+        "d2/cloud-1",
+        new Request("https://edge.zeron.sh/device/cloud-1/status", { method: "GET" }),
+        auth,
+        "/status",
+        ""
+      );
+    } catch (e) {
+      outageErr = e;
+    }
+    expect(outageCalls).toBe(2);
+    expect(outageErr).toBeInstanceOf(TransientDurableObjectError);
+    expect((outageErr as TransientDurableObjectError).safeToRetry).toBe(true);
+    expect((outageErr as TransientDurableObjectError).afterRetry).toBe(true);
+
+    // POST write: attempted once, never retried, safeToRetry=false
     let postCalls = 0;
     const postNs = {
       idFromName: (name: string) => name as unknown as DurableObjectId,
@@ -161,17 +225,23 @@ describe("error scrubbing & fingerprinting", () => {
           }
         }) as unknown as DurableObjectStub
     } as unknown as DurableObjectNamespace;
-    await expect(
-      forward(
+    let postErr: unknown;
+    try {
+      await forward(
         postNs,
         "d2/cloud-1",
         new Request("https://edge.zeron.sh/device/cloud-1/nudge", { method: "POST" }),
         auth,
         "/nudge",
         ""
-      )
-    ).rejects.toThrow("Network connection lost.");
+      );
+    } catch (e) {
+      postErr = e;
+    }
     expect(postCalls).toBe(1);
+    expect(postErr).toBeInstanceOf(TransientDurableObjectError);
+    expect((postErr as TransientDurableObjectError).safeToRetry).toBe(false);
+    expect((postErr as TransientDurableObjectError).afterRetry).toBe(false);
   });
 
   it("builds safe FTS5 queries from punctuation-heavy input", () => {

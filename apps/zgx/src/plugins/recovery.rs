@@ -12,12 +12,70 @@
 //!
 //! Each failure is told once (`Failures::fail` answers whether it's new).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 
 use zgx_script::Plugin;
 
+/// Normalize a path string for exact entry-path comparison across macOS
+/// `/private` aliases and Windows/Unix path separators.
+fn normalized_entry_key(path: &str) -> String {
+    let slashes = path.replace('\\', "/");
+    slashes.strip_prefix("/private").unwrap_or(&slashes).to_owned()
+}
+
+/// Match a direct file-open error line emitted by zgx-script's loader
+/// (`<exact plugin.entry>: <OS error>`), returning `(plugin_id, entry_path)`.
+/// Matches ONLY at column 0 against a loaded plugin's exact entry path so one
+/// plugin can never frame another by mentioning its path inside an error
+/// message (R26).
+fn direct_entry_match(line: &str, plugins: &[Plugin]) -> Option<(String, PathBuf)> {
+    let line_norm = normalized_entry_key(line);
+    for plugin in plugins {
+        let entry_norm = normalized_entry_key(&plugin.entry.to_string_lossy());
+        if !entry_norm.is_empty()
+            && line_norm
+                .strip_prefix(&entry_norm)
+                .is_some_and(|rest| rest.starts_with(": "))
+        {
+            return Some((plugin.name.clone(), plugin.entry.clone()));
+        }
+    }
+    None
+}
+
+/// All plugins blamed by a direct loader entry-open diagnostic (`<entry>: <os error>`,
+/// possibly multiline when several plugins failed to open in the same load pass,
+/// e.g. localized Windows `os error 3` after an engine restart).
+///
+/// Only triggers when the very first non-empty line is itself a direct
+/// `<plugin.entry>: ` failure — never when line 1 is a plugin VM or app runtime
+/// error whose body/traceback happens to contain another plugin's path (R26).
+pub fn missing_entry_failures(error: &str, plugins: &[Plugin]) -> Vec<(String, PathBuf)> {
+    let mut lines = error.lines().map(str::trim).filter(|l| !l.is_empty());
+    let Some(first) = lines.next() else {
+        return Vec::new();
+    };
+    let Some(first_hit) = direct_entry_match(first, plugins) else {
+        return Vec::new();
+    };
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    seen.insert(first_hit.0.clone());
+    out.push(first_hit);
+    for line in lines {
+        if let Some((id, entry)) = direct_entry_match(line, plugins)
+            && seen.insert(id.clone())
+        {
+            out.push((id, entry));
+        }
+    }
+    out
+}
+
 /// The plugin `error` is on, of those loaded, if any: the VM it names
-/// first (a plugin's own), else the file it's at, exactly (a module a
+/// first (a plugin's own), else a direct loader entry-open failure
+/// (`<plugin.entry>: <os error>`), else the file it's at, exactly (a module a
 /// plugin replaced, run as the app's), never words anywhere in it (one
 /// plugin's message naming another's snapshot once had that one withdrawn).
 pub fn blame(error: &str, plugins: &[Plugin]) -> Option<String> {
@@ -25,8 +83,14 @@ pub fn blame(error: &str, plugins: &[Plugin]) -> Option<String> {
     if let Some(plugin) = plugins.iter().find(|p| error.starts_with(&format!("{}: ", p.name))) {
         return Some(plugin.name.clone());
     }
+    // Direct entry-open error from zgx-script (no VM prefix, no `:line:`).
+    if let Some(first) = error.lines().map(str::trim).find(|l| !l.is_empty())
+        && let Some((id, _)) = direct_entry_match(first, plugins)
+    {
+        return Some(id);
+    }
     // A file of its snapshot, run as the app's: where the error is.
-    let at = std::path::Path::new(located(error)?);
+    let at = Path::new(located(error)?);
     plugins
         .iter()
         .find(|p| p.entry.parent().is_some_and(|dir| within(at, dir)))
@@ -45,6 +109,9 @@ fn located(error: &str) -> Option<&str> {
 /// Whether `file` is in `dir`, by whole parts (`/var` and `/private/var`
 /// are one folder on macOS).
 fn within(file: &std::path::Path, dir: &std::path::Path) -> bool {
+    if dir.as_os_str().is_empty() {
+        return false;
+    }
     let bare = |p: &std::path::Path| p.strip_prefix("/private").map(|rest| std::path::Path::new("/").join(rest)).unwrap_or_else(|_| p.to_path_buf());
     bare(file).starts_with(bare(dir))
 }
@@ -99,6 +166,72 @@ impl Failures {
     }
 }
 
+/// Tracks plugin snapshot entries that failed to open because their snapshot
+/// file disappeared on disk (e.g. an engine restart race), allowing a single
+/// verified engine rescan + reload once the same-hash snapshot reappears on
+/// disk without permanently withdrawing the plugin or looping forever.
+#[derive(Default)]
+pub struct MissingSnapshots {
+    pending: HashMap<String, PathBuf>,
+    attempted: HashSet<(String, PathBuf)>,
+}
+
+impl MissingSnapshots {
+    /// Record a missing snapshot entry for `id`. Returns `true` on the first
+    /// attempt for this `(id, entry)` (caller should request an engine rescan),
+    /// or `false` if recovery was already tried for this exact entry.
+    pub fn note_missing(&mut self, id: &str, entry: PathBuf) -> bool {
+        let key = (id.to_owned(), entry.clone());
+        if !self.attempted.insert(key) {
+            return false;
+        }
+        self.pending.insert(id.to_owned(), entry);
+        true
+    }
+
+    /// Clear any pending missing entries that are now back on disk and return
+    /// whether at least one wanted plugin was restored and needs a reload even
+    /// if the plugin list (`loaded == want`) did not change.
+    pub fn take_restored(&mut self, want: &[Plugin]) -> bool {
+        self.take_restored_with(want, |path| path.is_file())
+    }
+
+    pub(crate) fn take_restored_with(
+        &mut self,
+        want: &[Plugin],
+        exists: impl Fn(&Path) -> bool,
+    ) -> bool {
+        let mut restored = false;
+        for plugin in want {
+            if let Some(missing_entry) = self.pending.get(&plugin.name)
+                && missing_entry == &plugin.entry
+                && exists(&plugin.entry)
+            {
+                self.pending.remove(&plugin.name);
+                restored = true;
+            }
+        }
+        self.pending
+            .retain(|id, entry| want.iter().any(|p| p.name == *id && &p.entry == entry));
+        self.attempted
+            .retain(|(id, entry)| want.iter().any(|p| p.name == *id && &p.entry == entry));
+        restored
+    }
+
+    /// Any plugin ids in `ids` whose missing snapshot was still not restored
+    /// after an engine rescan completed, removing them from `pending` so the
+    /// caller can withdraw them cleanly instead of leaving them stuck.
+    pub fn drain_unresolved_for(&mut self, ids: &[String]) -> Vec<String> {
+        let mut unresolved = Vec::new();
+        for id in ids {
+            if self.pending.remove(id).is_some() {
+                unresolved.push(id.clone());
+            }
+        }
+        unresolved
+    }
+}
+
 /// Why a plugin failed, as its row in Settings → Plugins says it: zgx's rules
 /// for plugins in words its author can act on, any other error as it is.
 pub fn reason(error: &str) -> String {
@@ -142,10 +275,10 @@ fn rule_broken(line: &str) -> Option<String> {
 pub fn first_line(error: &str) -> String {
     let line = error.lines().next().unwrap_or(error);
     let line = line.split(": runtime error: ").last().unwrap_or(line);
-    // A path: its file name onward.
+    // A path: its file name onward (Unix `/` or Windows `\`).
     let line = match line.find(".luau:") {
         Some(at) => {
-            let start = line[..at].rfind(['/', ' ']).map(|i| i + 1).unwrap_or(0);
+            let start = line[..at].rfind(['/', '\\', ' ']).map(|i| i + 1).unwrap_or(0);
             &line[start..]
         }
         None => line,
@@ -229,5 +362,66 @@ mod tests {
         let module = reason("plug: runtime error: ui.override { module = \"@app/screens/chat\" }: plug needs OverrideModule(\"@app/screens/chat\"), a trust grant: the replacement runs as the app");
         assert!(module.contains("@app/screens/chat") && module.contains("ui.replace") && !module.contains("OverrideModule"), "{module}");
         assert_eq!(reason("plug: runtime error: init.luau:3: boom"), "init.luau:3: boom");
+    }
+
+    #[test]
+    fn windows_multiline_localized_missing_entry_errors_attribute_all_plugins_while_keeping_r26() {
+        let plugins = vec![
+            plugin("git", r"C:\Users\Alice\AppData\Local\Zeron\plugins\.loaded\git\c93beb96069425cf\init.luau"),
+            plugin("github", r"C:\Users\Alice\AppData\Local\Zeron\plugins\.loaded\github\8f26b3bf96644efb\init.luau"),
+            plugin("parallax-scenes", r"C:\Users\Alice\AppData\Local\Zeron\plugins\.loaded\parallax-scenes\f492f20219cdd185\init.luau"),
+            plugin("evil", r"C:\Users\Alice\AppData\Local\Zeron\plugins\.loaded\evil\deadbeef00000000\init.luau"),
+        ];
+        let prod = concat!(
+            r"C:\Users\Alice\AppData\Local\Zeron\plugins\.loaded\git\c93beb96069425cf\init.luau: 系统找不到指定的路径。 (os error 3)",
+            "\n",
+            r"C:\Users\Alice\AppData\Local\Zeron\plugins\.loaded\github\8f26b3bf96644efb\init.luau: 系统找不到指定的路径。 (os error 3)",
+            "\n",
+            r"C:\Users\Alice\AppData\Local\Zeron\plugins\.loaded\parallax-scenes\f492f20219cdd185\init.luau: 系统找不到指定的路径。 (os error 3)",
+        );
+        let hits: Vec<String> = missing_entry_failures(prod, &plugins).into_iter().map(|(id, _)| id).collect();
+        assert_eq!(hits, vec!["git", "github", "parallax-scenes"]);
+        assert_eq!(blame(prod, &plugins).as_deref(), Some("git"));
+        assert_eq!(
+            first_line(prod),
+            "init.luau: 系统找不到指定的路径。 (os error 3)"
+        );
+
+        // R26: a malicious plugin emitting another plugin's exact entry path on line 2
+        // must NOT trigger missing_entry_failures or blame the victim.
+        let framed = concat!(
+            "evil: runtime error: init.luau:1: oops\n",
+            r"C:\Users\Alice\AppData\Local\Zeron\plugins\.loaded\git\c93beb96069425cf\init.luau: os error 3",
+        );
+        assert!(missing_entry_failures(framed, &plugins).is_empty());
+        assert_eq!(blame(framed, &plugins).as_deref(), Some("evil"));
+
+        // App error mentioning a plugin path does not trigger missing_entry_failures either.
+        let app_msg = concat!(
+            "app.luau: runtime error: screens/x.luau:3: failed\n",
+            r"C:\Users\Alice\AppData\Local\Zeron\plugins\.loaded\git\c93beb96069425cf\init.luau: os error 3",
+        );
+        assert!(missing_entry_failures(app_msg, &plugins).is_empty());
+        assert_eq!(blame(app_msg, &plugins), None);
+    }
+
+    #[test]
+    fn missing_snapshots_reloads_on_same_hash_restoration_and_caps_retries() {
+        let dir = std::env::temp_dir().join(format!("zeron-missing-snap-{}", std::process::id()));
+        let entry = dir.join("git/c93beb96069425cf/init.luau");
+        let want = vec![Plugin { name: "git".into(), entry: entry.clone(), grants: vec![] }];
+
+        let mut tracker = MissingSnapshots::default();
+        // First failure triggers one recovery attempt.
+        assert!(tracker.note_missing("git", entry.clone()));
+        // While file is still missing, unchanged list does not trigger a reload.
+        assert!(!tracker.take_restored_with(&want, |_| false));
+        // Duplicate failure for the same missing entry does not loop.
+        assert!(!tracker.note_missing("git", entry.clone()));
+        // Once the engine restores the exact same snapshot path/hash on disk,
+        // take_restored signals a forced reload even though `want` is unchanged.
+        assert!(tracker.take_restored_with(&want, |p| p == entry));
+        // Subsequent apply with no missing entries does not trigger another reload.
+        assert!(!tracker.take_restored_with(&want, |p| p == entry));
     }
 }

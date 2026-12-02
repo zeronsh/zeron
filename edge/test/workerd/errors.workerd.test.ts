@@ -4,6 +4,7 @@ import migrationSql from "../../migrations/0001_errors.sql?raw";
 import { handleAdminDashboard } from "../../src/admin-ui";
 import { captureWorkerError, runErrorRetentionCron } from "../../src/errors";
 import type { Env } from "../../src/env";
+import worker from "./fixture";
 
 const applyMigration = async (db: D1Database) => {
   // Split SQL statements respecting BEGIN...END trigger blocks.
@@ -441,70 +442,193 @@ describe("error telemetry D1 + FTS5 + admin.zeron.sh", () => {
     expect(nativeIssue!.source).toBe("desktop");
   });
 
-  it("deduplicates Worker errors across /device/cloud-<uuid>/status and ignores transient DO disconnects", async () => {
-    // Transient Cloudflare DO disconnects & deploy-time resets are skipped.
-    await captureWorkerError(
-      { ERRORS_DB: env.ERRORS_DB },
-      new Error("Network connection lost."),
-      {
-        handler: "fetch",
-        method: "GET",
-        path: "/device/cloud-550e8400-e29b-41d4-a716-446655440000/status",
-        host: "edge.zeron.sh"
-      }
-    );
-    await captureWorkerError(
-      { ERRORS_DB: env.ERRORS_DB },
-      new Error("Durable Object reset because its code was updated."),
-      {
-        handler: "fetch",
-        method: "GET",
-        path: "/device/cloud-11111111-2222-3333-4444-555555555555/status",
-        host: "edge.zeron.sh"
-      }
-    );
-
-    const afterTransient = (await (
-      await SELF.fetch("https://admin.zeron.sh/api/errors/issues?status=all", {
-        headers: { authorization: `Bearer ${env.ADMIN_TOKEN}` }
-      })
-    ).json()) as { total: number; issues: unknown[] };
-    expect(afterTransient.total).toBe(0);
-
-    // Real errors across distinct cloud device UUIDs collapse into one issue.
-    await captureWorkerError(
-      { ERRORS_DB: env.ERRORS_DB },
-      new TypeError("Unexpected status payload"),
-      {
-        handler: "fetch",
-        method: "GET",
-        path: "/device/cloud-550e8400-e29b-41d4-a716-446655440000/status",
-        host: "edge.zeron.sh"
-      }
-    );
-    await captureWorkerError(
-      { ERRORS_DB: env.ERRORS_DB },
-      new TypeError("Unexpected status payload"),
-      {
-        handler: "fetch",
-        method: "GET",
-        path: "/device/cloud-11111111-2222-3333-4444-555555555555/status",
-        host: "edge.zeron.sh"
-      }
-    );
-
-    const afterReal = (await (
-      await SELF.fetch("https://admin.zeron.sh/api/errors/issues?status=all", {
-        headers: { authorization: `Bearer ${env.ADMIN_TOKEN}` }
-      })
-    ).json()) as {
-      total: number;
-      issues: { eventCount: number; fingerprint: string; sampleLocation: string | null }[];
+  it("handles DO boundaries, non-DO errors, write non-retryability, and grouped outage telemetry at Worker entry", async () => {
+    const makeCtx = () => {
+      const pending: Promise<unknown>[] = [];
+      const ctx = {
+        waitUntil: (p: Promise<unknown>) => {
+          pending.push(p);
+        },
+        passThroughOnException: () => {}
+      } as unknown as ExecutionContext;
+      return { ctx, flush: () => Promise.all(pending) };
     };
-    expect(afterReal.total).toBe(1);
-    expect(afterReal.issues[0]!.eventCount).toBe(2);
-    expect(afterReal.issues[0]!.fingerprint).toBe(
-      "worker_error|edge|GET /device/cloud-:id/status|TypeError: Unexpected status payload"
-    );
+
+    const devAuthHeader = { authorization: "Bearer user_1@org_1" };
+
+    // 1. Non-DO R2 failure with "Network connection lost while reading R2" MUST return 500 and be captured as error.
+    {
+      const { ctx, flush } = makeCtx();
+      const testEnv = {
+        ...env,
+        RELEASES: {
+          get: async () => {
+            throw new Error("Network connection lost while reading R2");
+          }
+        }
+      } as unknown as Env;
+      const res = await worker.fetch(new Request("https://edge.zeron.sh/releases/latest.txt"), testEnv, ctx);
+      await flush();
+      expect(res.status).toBe(500);
+      expect(res.headers.get("retry-after")).toBeNull();
+    }
+
+    // 2. Non-DO error with `{ retryable: true }` MUST return 500 and be captured as error.
+    {
+      const { ctx, flush } = makeCtx();
+      const testEnv = {
+        ...env,
+        RELEASES: {
+          get: async () => {
+            throw Object.assign(new Error("Upstream bucket failure"), { retryable: true });
+          }
+        }
+      } as unknown as Env;
+      const res = await worker.fetch(new Request("https://edge.zeron.sh/releases/manifest.json"), testEnv, ctx);
+      await flush();
+      expect(res.status).toBe(500);
+    }
+
+    // 3. Single transient GET /device/cloud-<uuid>/status blip retries once and returns 200 with zero captured issues.
+    {
+      const { ctx, flush } = makeCtx();
+      let calls = 0;
+      const testEnv = {
+        ...env,
+        AUTH_MODE: "dev",
+        DEVICE_ROOMS: {
+          idFromName: (n: string) => n,
+          get: () => ({
+            fetch: async () => {
+              calls += 1;
+              if (calls === 1) throw new Error("Network connection lost.");
+              return new Response(JSON.stringify({ online: true }), { status: 200 });
+            }
+          })
+        }
+      } as unknown as Env;
+      const res = await worker.fetch(
+        new Request("https://edge.zeron.sh/device/cloud-550e8400-e29b-41d4-a716-446655440000/status", {
+          headers: devAuthHeader
+        }),
+        testEnv,
+        ctx
+      );
+      await flush();
+      expect(res.status).toBe(200);
+      expect(calls).toBe(2);
+    }
+
+    // 4. Prolonged GET /device/cloud-<uuid>/status outage (both attempts fail) returns 503 retryable + Retry-After
+    //    AND records ONE grouped warning across distinct cloud UUIDs.
+    for (const uuid of [
+      "550e8400-e29b-41d4-a716-446655440000",
+      "11111111-2222-3333-4444-555555555555"
+    ]) {
+      const { ctx, flush } = makeCtx();
+      const testEnv = {
+        ...env,
+        AUTH_MODE: "dev",
+        DEVICE_ROOMS: {
+          idFromName: (n: string) => n,
+          get: () => ({
+            fetch: async () => {
+              throw new Error("Network connection lost.");
+            }
+          })
+        }
+      } as unknown as Env;
+      const res = await worker.fetch(
+        new Request(`https://edge.zeron.sh/device/cloud-${uuid}/status`, { headers: devAuthHeader }),
+        testEnv,
+        ctx
+      );
+      await flush();
+      expect(res.status).toBe(503);
+      expect(res.headers.get("retry-after")).toBe("1");
+      expect(await res.json()).toEqual({ error: "unavailable", retryable: true });
+    }
+
+    // 5. Failed POST write DO disconnect MUST NOT advertise retryable:true or Retry-After,
+    //    and records a grouped warning.
+    {
+      const { ctx, flush } = makeCtx();
+      let postCalls = 0;
+      const testEnv = {
+        ...env,
+        AUTH_MODE: "dev",
+        DEVICE_ROOMS: {
+          idFromName: (n: string) => n,
+          get: () => ({
+            fetch: async () => {
+              postCalls += 1;
+              throw new Error("Network connection lost.");
+            }
+          })
+        }
+      } as unknown as Env;
+      const res = await worker.fetch(
+        new Request("https://edge.zeron.sh/device/cloud-550e8400-e29b-41d4-a716-446655440000/nudge", {
+          method: "POST",
+          headers: devAuthHeader
+        }),
+        testEnv,
+        ctx
+      );
+      await flush();
+      expect(postCalls).toBe(1);
+      expect(res.status).toBe(503);
+      expect(res.headers.get("retry-after")).toBeNull();
+      expect(await res.json()).toEqual({ error: "unavailable" });
+    }
+
+    // 6. Genuine DO storage/logic error ("The Durable Object metadata was not updated") MUST return 500 + error.
+    {
+      const { ctx, flush } = makeCtx();
+      const testEnv = {
+        ...env,
+        AUTH_MODE: "dev",
+        DEVICE_ROOMS: {
+          idFromName: (n: string) => n,
+          get: () => ({
+            fetch: async () => {
+              throw new Error("The Durable Object metadata was not updated");
+            }
+          })
+        }
+      } as unknown as Env;
+      const res = await worker.fetch(
+        new Request("https://edge.zeron.sh/device/cloud-550e8400-e29b-41d4-a716-446655440000/status", {
+          headers: devAuthHeader
+        }),
+        testEnv,
+        ctx
+      );
+      await flush();
+      expect(res.status).toBe(500);
+    }
+
+    const listRes = await SELF.fetch("https://admin.zeron.sh/api/errors/issues?status=all", {
+      headers: { authorization: `Bearer ${env.ADMIN_TOKEN}` }
+    });
+    const list = (await listRes.json()) as {
+      total: number;
+      issues: { eventCount: number; severity: string; fingerprint: string; sampleLocation: string | null }[];
+    };
+    const byFp = new Map(list.issues.map((i) => [i.fingerprint, i]));
+    // Non-DO R2 and retryable:true errors were both captured as errors:
+    expect(byFp.get("worker_error|edge|GET /releases/latest.txt|Error: Network connection lost while reading R2")?.severity).toBe("error");
+    expect(byFp.get("worker_error|edge|GET /releases/manifest.json|Error: Upstream bucket failure")?.severity).toBe("error");
+    // Genuine DO error captured as error:
+    expect(byFp.get("worker_error|edge|GET /device/cloud-:id/status|Error: The Durable Object metadata was not updated")?.severity).toBe("error");
+    // Prolonged GET status outage grouped across both cloud UUIDs into ONE warning issue (eventCount 2):
+    const statusOutage = byFp.get("worker_error|edge|GET /device/cloud-:id/status|Error: Network connection lost.");
+    expect(statusOutage?.severity).toBe("warning");
+    expect(statusOutage?.eventCount).toBe(2);
+    // Failed POST nudge captured as grouped warning:
+    const postNudge = byFp.get("worker_error|edge|POST /device/cloud-:id/nudge|Error: Network connection lost.");
+    expect(postNudge?.severity).toBe("warning");
+    expect(postNudge?.eventCount).toBe(1);
+    expect(list.total).toBe(5);
   });
 });

@@ -140,11 +140,13 @@ export const scrubText = (input: string): string =>
 
 const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi;
 
-/** Normalize volatile tokens (UUIDs, hex pointers, timestamps, large ints, temp paths)
- * so recurring instances of the same crash group into one issue. */
+/** Normalize volatile tokens (UUIDs, hex pointers, timestamps, Cloudflare
+ * internal error reference ids, large ints, temp paths) so recurring instances
+ * of the same crash group into one issue. */
 export const normalizeMessageForFingerprint = (message: string): string => {
   const firstLine = message.split(/\r?\n/, 1)[0] ?? "";
   return firstLine
+    .replace(/\b(internal error;\s*reference\s*=\s*)[A-Za-z0-9._-]+/gi, "$1<ref>")
     .replace(UUID_RE, "<uuid>")
     .replace(/\b0x[0-9a-f]+\b/gi, "<hex>")
     .replace(/\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?\b/g, "<ts>")
@@ -155,27 +157,42 @@ export const normalizeMessageForFingerprint = (message: string): string => {
     .slice(0, 240);
 };
 
+/** Ordered single-match route templates so dynamic path parameters normalize
+ * cleanly without a later generic pattern clobbering literal segments (e.g.
+ * `/blob/:id/attachments/:uploadId`). */
+const ROUTE_PATTERNS: ReadonlyArray<readonly [RegExp, string]> = [
+  [/^\/device\/cloud-[^/]+(\/.*)?$/, "/device/cloud-:id$1"],
+  [/^\/device\/[^/]+(\/.*)?$/, "/device/:id$1"],
+  [/^\/preview\/[^/]+\/ws$/, "/preview/:orgId/ws"],
+  [/^\/preview\/[^/]+(\/.*)?$/, "/preview/:orgId$1"],
+  [/^\/plugin-keys\/[^/]+$/, "/plugin-keys/:key"],
+  [/^\/(chat2|session)\/[^/]+(\/.*)?$/, "/$1/:id$2"],
+  [/^\/(tail|stats|diff|snapshot|append)\/[^/]+(\/.*)?$/, "/$1/:id$2"],
+  [/^\/(workspace|registry)\/[^/]+(\/.*)?$/, "/$1/:orgId$2"],
+  [/^\/cloud\/[^/]+\/sessions\/[^/]+(\/.*)?$/, "/cloud/:orgId/sessions/:id$1"],
+  [/^\/cloud\/[^/]+(\/.*)?$/, "/cloud/:orgId$1"],
+  [/^\/vault\/[^/]+\/devices\/[^/]+(\/.*)?$/, "/vault/:orgId/devices/:id$1"],
+  [/^\/vault\/[^/]+(\/.*)?$/, "/vault/:orgId$1"],
+  [/^\/blob\/[^/]+\/attachments\/[^/]+$/, "/blob/:id/attachments/:uploadId"],
+  [/^\/blob\/[^/]+\/[^/]+$/, "/blob/:id/:partId"],
+  [/^\/attachments\/[^/]+$/, "/attachments/:id"],
+  [/^\/auth\/orgs\/[^/]+\/(members|invitations)\/[^/]+(\/.*)?$/, "/auth/orgs/:orgId/$1/:id$2"],
+  [/^\/auth\/orgs\/[^/]+(\/.*)?$/, "/auth/orgs/:orgId$1"],
+  [/^\/(cards|c)\/[^/]+(\/.*)?$/, "/$1/:username$2"],
+  [/^\/@[^/]+(\/.*)?$/, "/@:username$1"]
+];
+
 /** Normalize dynamic route parameters and UUIDs in an HTTP request path so
- * errors on `/device/cloud-<uuid>/status`, `/cloud/<orgId>/wake`, etc. group
+ * errors on `/device/cloud-<uuid>/status`, `/preview/<orgId>/ws`, etc. group
  * into a single issue per route template. */
-export const normalizeRoutePathForFingerprint = (path: string): string =>
-  path
-    .replace(/^\/device\/cloud-[^/]+(?=\/|$)/, "/device/cloud-:id")
-    .replace(/^\/device\/(?!cloud-:id(?:\/|$))[^/]+(?=\/|$)/, "/device/:id")
-    .replace(/^\/(chat2|session)\/[^/]+(?=\/|$)/, "/$1/:id")
-    .replace(/^\/(tail|stats|diff|snapshot|append)\/[^/]+(?=\/|$)/, "/$1/:id")
-    .replace(/^\/(workspace|registry)\/[^/]+(?=\/|$)/, "/$1/:orgId")
-    .replace(/^\/cloud\/[^/]+\/sessions\/[^/]+(?=\/|$)/, "/cloud/:orgId/sessions/:id")
-    .replace(/^\/cloud\/[^/]+(?=\/|$)/, "/cloud/:orgId")
-    .replace(/^\/vault\/[^/]+\/devices\/[^/]+(?=\/|$)/, "/vault/:orgId/devices/:id")
-    .replace(/^\/vault\/[^/]+(?=\/|$)/, "/vault/:orgId")
-    .replace(/^\/blob\/[^/]+\/attachments\/[^/]+(?=\/|$)/, "/blob/:id/attachments/:id")
-    .replace(/^\/blob\/[^/]+\/[^/]+(?=\/|$)/, "/blob/:id/:partId")
-    .replace(/^\/auth\/orgs\/[^/]+\/(members|invitations)\/[^/]+(?=\/|$)/, "/auth/orgs/:orgId/$1/:id")
-    .replace(/^\/auth\/orgs\/[^/]+(?=\/|$)/, "/auth/orgs/:orgId")
-    .replace(/^\/(cards|c)\/[^/]+(?=\/|$)/, "/$1/:username")
-    .replace(/^\/@[^/]+(?=\/|$)/, "/@:username")
-    .replace(UUID_RE, "<uuid>");
+export const normalizeRoutePathForFingerprint = (path: string): string => {
+  for (const [pattern, replacement] of ROUTE_PATTERNS) {
+    if (pattern.test(path)) {
+      return path.replace(pattern, replacement).replace(UUID_RE, "<uuid>");
+    }
+  }
+  return path.replace(UUID_RE, "<uuid>");
+};
 
 /** Normalize a source frame or HTTP route location for issue fingerprinting. */
 export const normalizeLocationForFingerprint = (location: string): string => {
@@ -197,22 +214,44 @@ export const normalizeLocationForFingerprint = (location: string): string => {
     .trim();
 };
 
-/** True for expected transient Cloudflare Durable Object disconnects and
- * deploy-time code-update resets (e.g. `Network connection lost.`, `Durable
- * Object reset because its code was updated.`, or runtime-marked `retryable`
- * errors). These are normal infrastructure transitions rather than Worker bugs. */
+/** True ONLY for known Cloudflare Durable Object runtime disconnect and
+ * deploy-time code-update reset errors. Must only be consulted at a Durable
+ * Object call boundary (never as a blanket top-level router catch). */
 export const isTransientDurableObjectError = (err: unknown): boolean => {
-  if (err && typeof err === "object" && (err as { retryable?: unknown }).retryable === true) {
-    return true;
-  }
-  const msg = err instanceof Error ? err.message : typeof err === "string" ? err : String(err ?? "");
+  const raw = err instanceof Error ? err.message : typeof err === "string" ? err : "";
+  const msg = raw.trim();
+  if (!msg) return false;
   return (
-    /\bNetwork connection lost\.?/i.test(msg) ||
-    /Durable Object(?:'s)?\s+(?:reset|code\s+(?:was|has been)\s+updated)/i.test(msg) ||
-    /The Durable Object(?:'s)?\b.*\b(?:updated|reset)\b/i.test(msg) ||
-    /Cannot resolve Durable Object due to transient issue/i.test(msg)
+    /^Network connection lost\.?$/i.test(msg) ||
+    /^Durable Object reset because its code was updated\.?$/i.test(msg) ||
+    /^The Durable Object's code has been updated\b/i.test(msg) ||
+    /^Cannot resolve Durable Object due to transient issue\.?$/i.test(msg) ||
+    /^Durable Object is overloaded\b/i.test(msg)
   );
 };
+
+/** Tagged error thrown strictly at a Durable Object call boundary when a
+ * Cloudflare DO disconnect / deploy reset occurs. `safeToRetry` is true ONLY
+ * for operations with defined idempotent replay semantics (e.g. GET/HEAD),
+ * never for writes whose commit state is unknown. `afterRetry` is true when
+ * our own fresh-stub retry also failed (indicating a prolonged outage). */
+export class TransientDurableObjectError extends Error {
+  readonly safeToRetry: boolean;
+  readonly afterRetry: boolean;
+  override readonly cause: unknown;
+
+  constructor(cause: unknown, opts: { safeToRetry: boolean; afterRetry: boolean }) {
+    const msg = cause instanceof Error ? cause.message : String(cause);
+    super(msg);
+    this.name = "TransientDurableObjectError";
+    this.safeToRetry = opts.safeToRetry;
+    this.afterRetry = opts.afterRetry;
+    this.cause = cause;
+    if (cause instanceof Error && cause.stack) {
+      this.stack = cause.stack;
+    }
+  }
+}
 
 /** Extract the first meaningful application frame from a Rust or Luau stack trace
  * when no explicit `location` was supplied. */
@@ -617,7 +656,68 @@ export interface WorkerErrorContext {
   readonly method?: string;
   readonly path?: string;
   readonly host?: string;
+  readonly severity?: ErrorSeverity;
 }
+
+/** Production fetch error boundary shared by `index.ts` and the workerd
+ * routing fixture:
+ * - Only `TransientDurableObjectError` (thrown strictly at a DO call boundary)
+ *   gets `503 unavailable`. Retry advice (`retryable: true`, `Retry-After: 1`)
+ *   is emitted ONLY when `err.safeToRetry` is true (never for unknown-outcome
+ *   writes). Exhausted safe-read retries and failed writes still record a
+ *   grouped `warning` so prolonged outages remain visible.
+ * - All other errors (R2, auth, billing, admin, D1, non-transient DO logic
+ *   errors, generic `{ retryable: true }` throws) return `500 internal_error`
+ *   and are captured as `severity: "error"`. */
+export const withEdgeFetchErrorHandling = async (
+  request: Request,
+  env: Pick<Env, "ERRORS_DB">,
+  ctx: ExecutionContext,
+  url: URL,
+  run: () => Promise<Response>
+): Promise<Response> => {
+  try {
+    return await run();
+  } catch (err) {
+    if (err instanceof TransientDurableObjectError) {
+      console.warn("edge: transient Durable Object disconnect", request.method, url.pathname, String(err));
+      if (err.afterRetry || !err.safeToRetry) {
+        ctx.waitUntil(
+          captureWorkerError(env, err, {
+            handler: "fetch",
+            method: request.method,
+            path: url.pathname,
+            host: url.hostname,
+            severity: "warning"
+          })
+        );
+      }
+      if (err.safeToRetry) {
+        return new Response(JSON.stringify({ error: "unavailable", retryable: true }), {
+          status: 503,
+          headers: { "content-type": "application/json", "retry-after": "1" }
+        });
+      }
+      return new Response(JSON.stringify({ error: "unavailable" }), {
+        status: 503,
+        headers: { "content-type": "application/json" }
+      });
+    }
+    console.error("edge: unhandled fetch exception", request.method, url.pathname, String(err));
+    ctx.waitUntil(
+      captureWorkerError(env, err, {
+        handler: "fetch",
+        method: request.method,
+        path: url.pathname,
+        host: url.hostname
+      })
+    );
+    return new Response(JSON.stringify({ error: "internal_error" }), {
+      status: 500,
+      headers: { "content-type": "application/json" }
+    });
+  }
+};
 
 /** Capture an unhandled Worker or Cron exception directly into `ERRORS_DB`.
  * Never throws; intended for `ctx.waitUntil(...)` inside top-level `catch`
@@ -628,12 +728,12 @@ export const captureWorkerError = async (
   context: WorkerErrorContext
 ): Promise<void> => {
   if (!env.ERRORS_DB) return;
-  if (context.handler === "fetch" && isTransientDurableObjectError(err)) return;
   try {
-    const name = err instanceof Error && err.name ? err.name : "Error";
-    const rawMsg = err instanceof Error ? err.message : String(err);
+    const root = err instanceof TransientDurableObjectError ? err.cause : err;
+    const name = root instanceof Error && root.name ? root.name : "Error";
+    const rawMsg = root instanceof Error ? root.message : String(root);
     const message = rawMsg ? `${name}: ${rawMsg}` : name;
-    const stack = err instanceof Error ? (err.stack ?? null) : null;
+    const stack = root instanceof Error ? (root.stack ?? null) : null;
     const cleanPath = context.path ? context.path.split("?", 1)[0] : undefined;
     const location = cleanPath
       ? `${context.method ? `${context.method.toUpperCase()} ` : ""}${cleanPath}`
@@ -641,7 +741,7 @@ export const captureWorkerError = async (
     const ev = await normalizeEvent(
       {
         kind: "worker_error",
-        severity: "error",
+        severity: context.severity ?? "error",
         source: "edge",
         message,
         location,

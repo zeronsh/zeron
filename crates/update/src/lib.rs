@@ -917,6 +917,160 @@ impl UpdateAbility {
 /// (macOS: the app bundle; Windows: the folder).
 pub const INSTALLED_AT_ENV: &str = "ZERON_INSTALLED_AT";
 
+/// Required entry scripts of a packaged `ui/` folder: main/onboarding,
+/// first-run intro, and consent windows.
+pub const REQUIRED_UI_FILES: &[&str] = &[
+    "app.luau",
+    "intro.luau",
+    "consent.luau",
+    "template_consent.luau",
+];
+
+fn is_reparse_point(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = meta;
+        false
+    }
+}
+
+/// Whether `path` is a real directory (never a symlink or Windows junction).
+pub fn is_real_dir(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir() && !is_reparse_point(&m))
+}
+
+/// Whether `path` is a real file (never a symlink or Windows reparse point).
+pub fn is_real_file(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && !is_reparse_point(&m))
+}
+
+/// Whether `ui` is a real directory containing every required packaged entry
+/// script (`app.luau`, `intro.luau`, `consent.luau`, `template_consent.luau`).
+pub fn bundled_ui_complete(ui: &Path) -> bool {
+    is_real_dir(ui) && REQUIRED_UI_FILES.iter().all(|file| is_real_file(&ui.join(file)))
+}
+
+/// Whether `dir` (`plugins-builtin`) is a real directory containing at least
+/// one complete built-in plugin and no half-extracted plugin folder missing
+/// its manifest or entry script.
+pub fn bundled_plugins_complete(dir: &Path) -> bool {
+    if !is_real_dir(dir) {
+        return false;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    let mut count = 0usize;
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return false;
+        };
+        if entry.file_name().to_string_lossy().starts_with('.') {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            return false;
+        };
+        if is_reparse_point(&meta) || meta.file_type().is_symlink() {
+            return false;
+        }
+        if !meta.is_dir() {
+            continue;
+        }
+        let manifest_path = path.join("zeron-plugin.json");
+        if !is_real_file(&manifest_path) {
+            return false;
+        }
+        let Ok(manifest_bytes) = std::fs::read(&manifest_path) else {
+            return false;
+        };
+        let Ok(manifest) = serde_json::from_slice::<serde_json::Value>(&manifest_bytes) else {
+            return false;
+        };
+        let entry_name = manifest
+            .get("entry")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("init.luau");
+        if entry_name.contains("..")
+            || entry_name.starts_with('/')
+            || entry_name.starts_with('\\')
+            || Path::new(entry_name).is_absolute()
+        {
+            return false;
+        }
+        if !is_real_file(&path.join(entry_name)) {
+            return false;
+        }
+        count += 1;
+    }
+    count > 0
+}
+
+/// Whether a packaged Windows `beta\<version>\` folder has every required
+/// component: its engine executable, complete UI entry points, and complete
+/// built-in plugins. Shared by the Windows updater/repair flow and desktop
+/// startup checks so a partial extraction never slips past either.
+pub fn windows_version_files_complete(files: &Path) -> bool {
+    is_real_dir(files)
+        && is_real_file(&files.join("engine").join("zeron.exe"))
+        && bundled_ui_complete(&files.join("ui"))
+        && bundled_plugins_complete(&files.join("plugins-builtin"))
+}
+
+/// Validate `ZERON_INSTALLED_AT` for a Windows update trial binary at `exe`.
+///
+/// Only accepts `installed_at_env` when it is a non-empty absolute path to a
+/// managed installation (`zeron-update.json` present), `exe` is running from a
+/// `.zeron-update-*` staging directory directly inside that installation, and
+/// the staging directory's `version` sidecar holds a valid version (matching
+/// `expected_version` when supplied). Prevents an ambient or hostile
+/// `ZERON_INSTALLED_AT` from redirecting a normal or standalone executable to
+/// an unrelated directory.
+pub fn validated_windows_trial_install_dir(
+    exe: &Path,
+    installed_at_env: Option<&std::ffi::OsStr>,
+    expected_version: Option<&str>,
+) -> Option<PathBuf> {
+    let raw = installed_at_env.filter(|v| !v.is_empty())?;
+    let dir = PathBuf::from(raw);
+    if !dir.is_absolute() || !is_real_dir(&dir) || !is_real_file(&dir.join("zeron-update.json")) {
+        return None;
+    }
+    let stage_dir = exe.parent()?;
+    let stage_name = stage_dir.file_name()?.to_str()?;
+    if !stage_name.starts_with(".zeron-update-") || stage_name == ".zeron-update-" {
+        return None;
+    }
+    if !is_real_dir(stage_dir) {
+        return None;
+    }
+    let stage_parent = stage_dir.parent()?;
+    if std::fs::canonicalize(stage_parent).ok()? != std::fs::canonicalize(&dir).ok()? {
+        return None;
+    }
+    let version_file = stage_dir.join("version");
+    if !is_real_file(&version_file) {
+        return None;
+    }
+    let staged_version = std::fs::read_to_string(&version_file).ok()?;
+    let staged_version = staged_version.trim();
+    parse_version(staged_version)?;
+    if let Some(expected) = expected_version
+        && staged_version != expected
+    {
+        return None;
+    }
+    Some(dir)
+}
+
 /// Where this process was installed from, resolved once: an update moves
 /// the running image aside (Windows renames it to `zeron.exe.old`), and a
 /// long-running engine must still recognise the installation it belongs to.
@@ -4292,5 +4446,85 @@ mod tests {
         )
         .unwrap();
         assert_eq!(bundle_app_version(dir.path()).as_deref(), Some("0.2.136"));
+    }
+
+    #[test]
+    fn windows_package_completeness_requires_intro_and_builtins() {
+        let dir = tempfile::tempdir().unwrap();
+        let pkg = dir.path().join("beta/0.3.23");
+        std::fs::create_dir_all(pkg.join("engine")).unwrap();
+        std::fs::create_dir_all(pkg.join("ui")).unwrap();
+        std::fs::create_dir_all(pkg.join("plugins-builtin/git")).unwrap();
+        std::fs::write(pkg.join("engine/zeron.exe"), "").unwrap();
+        // Only app.luau present (partial extraction missing intro.luau and consent scripts)
+        std::fs::write(pkg.join("ui/app.luau"), "return {}").unwrap();
+        std::fs::write(pkg.join("plugins-builtin/git/zeron-plugin.json"), r#"{"id":"git","entry":"init.luau"}"#).unwrap();
+        std::fs::write(pkg.join("plugins-builtin/git/init.luau"), "return {}").unwrap();
+        assert!(!bundled_ui_complete(&pkg.join("ui")));
+        assert!(!windows_version_files_complete(&pkg));
+
+        // Add remaining required UI entry scripts
+        for f in REQUIRED_UI_FILES {
+            std::fs::write(pkg.join("ui").join(f), "return {}").unwrap();
+        }
+        assert!(bundled_ui_complete(&pkg.join("ui")));
+        assert!(windows_version_files_complete(&pkg));
+
+        // A half-extracted built-in plugin (missing init.luau) fails completeness
+        std::fs::create_dir_all(pkg.join("plugins-builtin/github")).unwrap();
+        std::fs::write(pkg.join("plugins-builtin/github/zeron-plugin.json"), r#"{"id":"github","entry":"init.luau"}"#).unwrap();
+        assert!(!bundled_plugins_complete(&pkg.join("plugins-builtin")));
+        assert!(!windows_version_files_complete(&pkg));
+
+        std::fs::write(pkg.join("plugins-builtin/github/init.luau"), "return {}").unwrap();
+        assert!(windows_version_files_complete(&pkg));
+    }
+
+    #[test]
+    fn validated_windows_trial_install_dir_rejects_untrusted_env_values() {
+        let root = tempfile::tempdir().unwrap();
+        let install = root.path().join("install");
+        let evil = root.path().join("evil");
+        let stage = install.join(".zeron-update-abc");
+        std::fs::create_dir_all(&stage).unwrap();
+        std::fs::create_dir_all(&evil).unwrap();
+        std::fs::write(install.join("zeron-update.json"), "{}").unwrap();
+        std::fs::write(evil.join("zeron-update.json"), "{}").unwrap();
+        std::fs::write(stage.join("version"), "0.3.24\n").unwrap();
+
+        let staged_exe = stage.join("zeron.exe");
+        let installed_exe = install.join("zeron.exe");
+        std::fs::write(&staged_exe, "").unwrap();
+        std::fs::write(&installed_exe, "").unwrap();
+
+        // Valid staged trial matching target version is accepted.
+        assert_eq!(
+            validated_windows_trial_install_dir(&staged_exe, Some(install.as_os_str()), Some("0.3.24")),
+            Some(install.clone())
+        );
+        // Wrong version is rejected.
+        assert_eq!(
+            validated_windows_trial_install_dir(&staged_exe, Some(install.as_os_str()), Some("0.3.23")),
+            None
+        );
+        // Empty or relative env values are rejected.
+        assert_eq!(
+            validated_windows_trial_install_dir(&staged_exe, Some(std::ffi::OsStr::new("")), Some("0.3.24")),
+            None
+        );
+        assert_eq!(
+            validated_windows_trial_install_dir(&staged_exe, Some(std::ffi::OsStr::new("relative/dir")), Some("0.3.24")),
+            None
+        );
+        // Pointing ZERON_INSTALLED_AT at a different directory than the stage's parent is rejected.
+        assert_eq!(
+            validated_windows_trial_install_dir(&staged_exe, Some(evil.as_os_str()), Some("0.3.24")),
+            None
+        );
+        // A normal installed exe cannot be redirected by ZERON_INSTALLED_AT.
+        assert_eq!(
+            validated_windows_trial_install_dir(&installed_exe, Some(evil.as_os_str()), Some("0.3.24")),
+            None
+        );
     }
 }

@@ -264,6 +264,9 @@ pub struct Bridge {
     templates_page: Shared,
     /// Plugins that failed, kept out until they change.
     failed_plugins: RefCell<recovery::Failures>,
+    /// Plugins whose snapshot file disappeared on disk; triggers one verified
+    /// `ListPlugins` rescan + same-hash reload before falling back to failure.
+    missing_snapshots: RefCell<recovery::MissingSnapshots>,
     ui: zgx::widgets::WeakUi,
     /// Templates' theme files, read once a change (their previews).
     looks: looks::Cache,
@@ -623,6 +626,7 @@ pub fn install(cx: &mut WindowContext, host: &ScriptHost) {
         fallbacks: RefCell::default(),
         templates_page: host.shared("templates", Value::record([("state", Value::from("loading"))])),
         failed_plugins: RefCell::default(),
+        missing_snapshots: RefCell::default(),
         ui: cx.ui.downgrade(),
         looks: looks::Cache::default(),
         records: RefCell::default(),
@@ -1592,7 +1596,8 @@ impl Bridge {
         self.publish_page();
         let (sources, list) = self.sources(false);
         self.publish_records(&sources, &list);
-        if *self.loaded.borrow() == want {
+        let restored = self.missing_snapshots.borrow_mut().take_restored(&want);
+        if !restored && *self.loaded.borrow() == want {
             return;
         }
         *self.loaded.borrow_mut() = want.clone();
@@ -1655,6 +1660,33 @@ impl Bridge {
             return;
         }
         let loaded = self.loaded.borrow().clone();
+        let entry_failures = recovery::missing_entry_failures(error, &loaded);
+        if !entry_failures.is_empty() {
+            let mut requested_ids = Vec::new();
+            for (id, entry) in entry_failures {
+                if !entry.is_file() && self.missing_snapshots.borrow_mut().note_missing(&id, entry) {
+                    requested_ids.push(id);
+                } else {
+                    self.plugin_failed(&id, error);
+                }
+            }
+            if !requested_ids.is_empty() {
+                let me = Rc::downgrade(&self.me());
+                let error_owned = error.to_string();
+                self.tasks.spawn(async move {
+                    let refreshed =
+                        crate::auth::after_setup(|| async { call("ListPlugins", json!({})).await }).await;
+                    let Some(b) = me.upgrade() else { return };
+                    if let Ok(list) = refreshed {
+                        b.heard(&list);
+                    }
+                    for id in b.missing_snapshots.borrow_mut().drain_unresolved_for(&requested_ids) {
+                        b.plugin_failed(&id, &error_owned);
+                    }
+                });
+            }
+            return;
+        }
         if let Some(id) = recovery::blame(error, &loaded) {
             self.plugin_failed(&id, error);
             return;

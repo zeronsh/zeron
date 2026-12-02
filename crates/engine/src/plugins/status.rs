@@ -23,6 +23,12 @@ pub struct State {
     pub own: BTreeSet<String>,
     #[serde(default)]
     pub decisions: BTreeMap<String, Decision>,
+    /// Built-in plugin ids the user turned off. Stored separately from
+    /// user-plugin trust `decisions` so missing user plugin grants are always
+    /// pruned immediately while built-in `off` switches survive startup or
+    /// setup delays before `SetBuiltinPlugins` arrives (or unreadable dirs).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub builtin_off: BTreeSet<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
