@@ -1085,6 +1085,118 @@ fit.sidebar_width(function(): number
 	return shared.width:get()
 end)
 
+-- Collapse all project groups in the sidebar (remembering which ones were
+-- open), or restore the previous state on the next press.
+local before_collapse: { [string]: boolean }? = nil
+
+local function project_group_id(project: string?): string?
+	if not project then
+		return nil
+	end
+	local all = sessions.now:peek().projects
+	for _, p in all do
+		if p.id == project then
+			return oldest_checkout(p, all).id
+		end
+	end
+	return project
+end
+
+local function unfold_project(project: string?)
+	local gid = project_group_id(project)
+	if not gid then
+		return
+	end
+	local key = `group:project:{gid}`
+	local cur = shared.folded:peek()
+	if cur[key] == true then
+		local next_folded = table.clone(cur)
+		next_folded[key] = nil
+		shared.folded:set(next_folded)
+	end
+end
+
+local function top_group_keys(): { string }
+	local levels = ds_session_row.levels(shared.organize:peek())
+	local out: { string } = {}
+	if levels[1] == "project" then
+		for _, p in projects:peek() do
+			table.insert(out, `group:project:{p.id}`)
+		end
+	elseif levels[1] == "device" then
+		local seen: { [string]: boolean } = {}
+		for _, p in projects:peek() do
+			for _, s in p.sessions do
+				local d = s.device or "Unknown device"
+				if not seen[d] then
+					seen[d] = true
+					table.insert(out, `group:device:{d}`)
+				end
+			end
+		end
+	else
+		table.insert(out, "group:all")
+	end
+	return out
+end
+
+function M.toggle_projects()
+	local group_keys = top_group_keys()
+	if #group_keys == 0 then
+		return
+	end
+	local cur = shared.folded:peek()
+	local any_open = false
+	for _, k in group_keys do
+		if not cur[k] then
+			any_open = true
+			break
+		end
+	end
+	local next_folded = table.clone(cur)
+	if any_open then
+		local snap: { [string]: boolean } = {}
+		for _, k in group_keys do
+			snap[k] = cur[k] == true
+			next_folded[k] = true
+		end
+		before_collapse = snap
+	else
+		local restore = before_collapse
+		local has_open = false
+		if restore then
+			for _, k in group_keys do
+				if restore[k] == false then
+					has_open = true
+					break
+				end
+			end
+		end
+		for _, k in group_keys do
+			if restore and has_open then
+				next_folded[k] = if restore[k] then true else nil
+			else
+				next_folded[k] = nil
+			end
+		end
+		before_collapse = nil
+	end
+	shared.folded:set(next_folded)
+end
+
+-- Starting a new chat in a collapsed project opens that project's group.
+local home_unfold_ready = false
+ui.effect(function()
+	local c = route.chat:get()
+	if not home_unfold_ready then
+		home_unfold_ready = true
+		return
+	end
+	if c.name == "home" and c.project then
+		unfold_project(c.project)
+	end
+end)
+
 function M.archive(id: string)
 	if route.current:peek().session == id then
 		route.new_chat()
@@ -1765,6 +1877,7 @@ M.Sidebar = ui.component(function(props: Props): Node
 		card = card,
 		-- (A device's "+", inside a project's group: on that device too.)
 		on_new = function(project: string?, device: string?)
+			unfold_project(project)
 			route.new_chat(if device then project else checkout_here(project), if device then device_named(device, project) else nil)
 		end,
 		on_archive = M.archive,

@@ -150,6 +150,12 @@ return function(): Node
 	runs["shell.toggle_sidebar"] = function()
 		fit.toggle_sidebar()
 	end
+	runs["shell.toggle_projects"] = function()
+		local sidebar: any = boundary.load("@app/screens/shell/sidebar")
+		if sidebar and sidebar.toggle_projects then
+			sidebar.toggle_projects()
+		end
+	end
 	runs["shell.toggle_files"] = function()
 		local name = route.current:peek().name
 		if name == "session" or name == "plugin" then

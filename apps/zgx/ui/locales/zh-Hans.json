@@ -2798,6 +2798,7 @@
         "shell_pin": "置顶或取消置顶此会话",
         "shell_model_picker": "选择模型",
         "shell_toggle_sidebar": "切换侧边栏",
+        "shell_toggle_projects": "折叠或展开所有项目",
         "shell_toggle_files": "切换面板",
         "shell_toggle_files_tab": "切换文件",
         "shell_toggle_terminal": "切换终端",

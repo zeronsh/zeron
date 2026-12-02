@@ -2798,6 +2798,7 @@
         "shell_pin": "Pin or unpin this session",
         "shell_model_picker": "Choose model",
         "shell_toggle_sidebar": "Toggle sidebar",
+        "shell_toggle_projects": "Collapse or expand projects",
         "shell_toggle_files": "Toggle panel",
         "shell_toggle_files_tab": "Toggle files",
         "shell_toggle_terminal": "Toggle terminal",
