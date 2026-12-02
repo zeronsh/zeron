@@ -4693,13 +4693,113 @@ async fn plugins_unreadable_source_json_preserves_prior_source_and_recovers() {
         "transient .source.json read error must schedule a transient retry"
     );
 
-    // Restoring read permissions clears `source_indeterminate` on the next scan.
+    // Also verify cached-row rebuild preserves `source_indeterminate` when the
+    // root fails to enumerate on a subsequent scan.
+    let away = f.data.join("plugins-away-source");
+    std::fs::rename(f.plugins.plugins_dir(), &away).unwrap();
+    let cached_during = item(&f.plugins, "sourced").await;
+    assert_eq!(
+        cached_during["source_indeterminate"], true,
+        "cached-row rebuild must carry source_indeterminate: {cached_during}"
+    );
+    std::fs::rename(&away, f.plugins.plugins_dir()).unwrap();
+
+    // Verify unreadable `.updates/<id>.json` preserves a cached update notice
+    // and sets `update_indeterminate: true`.
+    let hash = during["hash"].as_str().unwrap().to_owned();
+    let found = install::Found {
+        from: hash,
+        version: "2.0.0".into(),
+        hash: "next".into(),
+        added: vec![],
+        removed: vec![],
+        refused: None,
+        source: None,
+        digest_diff: None,
+        new_key: false,
+    };
+    install::keep_found(f.plugins.plugins_dir(), "sourced", &found, None).unwrap();
     std::fs::set_permissions(&source_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let with_update = item(&f.plugins, "sourced").await;
+    assert_eq!(with_update["update"]["version"], "2.0.0");
+    let update_path = install::found_path(f.plugins.plugins_dir(), "sourced");
+    std::fs::set_permissions(&update_path, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let during_update = item(&f.plugins, "sourced").await;
+    assert_eq!(
+        during_update["update"]["version"], "2.0.0",
+        "transient .updates read error must preserve prior update: {during_update}"
+    );
+    assert_eq!(
+        during_update["update_indeterminate"], true,
+        "transient .updates read error must set update_indeterminate=true: {during_update}"
+    );
+    std::fs::set_permissions(&update_path, std::fs::Permissions::from_mode(0o644)).unwrap();
     let after = item(&f.plugins, "sourced").await;
     assert_eq!(after["source"], serde_json::json!({ "kind": "file" }));
     assert!(
         after.get("source_indeterminate").is_none()
             || after["source_indeterminate"] == serde_json::json!(false),
         "recovered .source.json read should clear source_indeterminate: {after}"
+    );
+    assert!(
+        after.get("update_indeterminate").is_none()
+            || after["update_indeterminate"] == serde_json::json!(false),
+        "recovered .updates read should clear update_indeterminate: {after}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn plugins_new_plugin_rollback_clears_ownership_and_preserves_replacement_dir() {
+    let f = fixture();
+    // Test 1: `CreatedDir::rollback` never deletes a replacement directory that
+    // took the same name with a different OS directory identity.
+    let created = super::snapshot::create_dir_tree_nofollow(
+        f.plugins.plugins_dir(),
+        "raced",
+        &[("init.luau", b"return 1")],
+    )
+    .unwrap();
+    let moved_aside = f.data.join("raced-orig");
+    std::fs::rename(f.plugins.plugins_dir().join("raced"), &moved_aside).unwrap();
+    let replacement = f.plugins.plugins_dir().join("raced");
+    std::fs::create_dir(&replacement).unwrap();
+    std::fs::write(replacement.join("keep.txt"), "replacement-data").unwrap();
+    created.rollback();
+    assert_eq!(
+        std::fs::read_to_string(replacement.join("keep.txt")).unwrap(),
+        "replacement-data",
+        "CreatedDir::rollback must NOT delete a replacement folder with a different identity"
+    );
+
+    // Test 2: When `NewPlugin` fails to persist `.state.json` (simulated by
+    // blocking atomic rename with a non-empty directory at `.state.json`), BOTH
+    // the scaffold directory AND the `state.own` entry + `state_dirty` flag are
+    // rolled back cleanly.
+    let state_blocker = f.plugins.plugins_dir().join(super::status::STATE_FILE);
+    std::fs::create_dir(&state_blocker).unwrap();
+    std::fs::write(state_blocker.join("block"), "1").unwrap();
+    let err = call(
+        &f.plugins,
+        methods::NEW_PLUGIN,
+        serde_json::json!({ "id": "fail-own", "name": "Fail Own" }),
+    )
+    .await
+    .unwrap_err();
+    assert!(!err.is_empty());
+    assert!(
+        !f.plugins.plugins_dir().join("fail-own").exists(),
+        "failed NewPlugin must roll back newly created scaffold directory"
+    );
+    assert!(
+        !lock(&f.plugins.inner.state).own.contains("fail-own"),
+        "failed NewPlugin must NOT leave `fail-own` in in-memory state.own"
+    );
+    assert!(
+        !f.plugins
+            .inner
+            .state_dirty
+            .load(std::sync::atomic::Ordering::SeqCst),
+        "failed NewPlugin must NOT leave state_dirty=true"
     );
 }

@@ -379,36 +379,53 @@ pub fn install(plugins_dir: &Path, package: &Package, source: &Source, rotated_f
             StageError::Failed(msg) => msg,
         })
         .and_then(|()| {
-            if !zeron_update::is_real_dir(plugins_dir) {
+            if !zeron_update::is_real_dir(plugins_dir) || !zeron_update::is_real_dir(&incoming) {
                 return Err(super::PLUGINS_ROOT_UNAVAILABLE_ERROR.to_string());
             }
             // What's about to be installed is what was verified.
             let check = scan::inspect(&staged, false);
             if check.sig != SigCheck::Valid(package.key.clone()) || check.hash != package.hash {
+                if !zeron_update::is_real_dir(plugins_dir)
+                    || !zeron_update::is_real_dir(&incoming)
+                    || !zeron_update::is_real_dir(&staged)
+                {
+                    return Err(super::PLUGINS_ROOT_UNAVAILABLE_ERROR.to_string());
+                }
                 return Err("It changed while it was being installed".to_string());
             }
             if replaced.is_some() {
                 let old = incoming.join(format!("{id}-old-{}", crate::new_id()));
-                std::fs::rename(&dir, &old).map_err(|_| {
-                    if !zeron_update::is_real_dir(plugins_dir) {
+                std::fs::rename(&dir, &old).map_err(|err| {
+                    if err.kind() == std::io::ErrorKind::NotFound
+                        || !zeron_update::is_real_dir(plugins_dir)
+                        || !zeron_update::is_real_dir(&incoming)
+                    {
                         super::PLUGINS_ROOT_UNAVAILABLE_ERROR.to_string()
                     } else {
                         "Couldn't replace the installed one".to_string()
                     }
                 })?;
-                if std::fs::rename(&staged, &dir).is_err() {
+                if let Err(err) = std::fs::rename(&staged, &dir) {
                     let _ = std::fs::rename(&old, &dir);
-                    return Err(if !zeron_update::is_real_dir(plugins_dir) {
-                        super::PLUGINS_ROOT_UNAVAILABLE_ERROR.to_string()
-                    } else {
-                        "Couldn't replace the installed one".into()
-                    });
+                    return Err(
+                        if err.kind() == std::io::ErrorKind::NotFound
+                            || !zeron_update::is_real_dir(plugins_dir)
+                            || !zeron_update::is_real_dir(&incoming)
+                        {
+                            super::PLUGINS_ROOT_UNAVAILABLE_ERROR.to_string()
+                        } else {
+                            "Couldn't replace the installed one".into()
+                        },
+                    );
                 }
                 let _ = std::fs::remove_dir_all(&old);
                 Ok(())
             } else {
-                std::fs::rename(&staged, &dir).map_err(|_| {
-                    if !zeron_update::is_real_dir(plugins_dir) {
+                std::fs::rename(&staged, &dir).map_err(|err| {
+                    if err.kind() == std::io::ErrorKind::NotFound
+                        || !zeron_update::is_real_dir(plugins_dir)
+                        || !zeron_update::is_real_dir(&incoming)
+                    {
                         super::PLUGINS_ROOT_UNAVAILABLE_ERROR.to_string()
                     } else {
                         "Couldn't install it".to_string()
@@ -418,7 +435,7 @@ pub fn install(plugins_dir: &Path, package: &Package, source: &Source, rotated_f
         });
     if result.is_err() {
         let _ = std::fs::remove_dir_all(&staged);
-        if !zeron_update::is_real_dir(plugins_dir) {
+        if !zeron_update::is_real_dir(plugins_dir) || !zeron_update::is_real_dir(&incoming) {
             return Err(super::PLUGINS_ROOT_UNAVAILABLE_ERROR.to_string());
         }
     }

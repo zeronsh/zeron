@@ -86,12 +86,13 @@ pub fn write(
         ("locales/en.json", &en),
         (MANIFEST_FILE, &manifest_bytes),
     ];
-    write_tree_in_root(parent, child, id, &files)
+    write_tree_in_root(parent, child, id, &files).map(|_| ())
 }
 
 /// Write a new plugin's scaffold files (including its README and signed
 /// `zeron-plugin.json`) strictly relative to a verified nofollow handle on
-/// `plugins_dir`, returning the signed manifest bytes on success.
+/// `plugins_dir`, returning the signed manifest bytes and an identity-pinned
+/// [`super::snapshot::CreatedDir`] handle for safe rollback on later errors.
 pub fn write_signed_in_root(
     plugins_dir: &Path,
     id: &str,
@@ -100,7 +101,7 @@ pub fn write_signed_in_root(
     permissions: &[String],
     readme: &str,
     key: &super::signing::SigningKey,
-) -> Result<Vec<u8>, String> {
+) -> Result<(Vec<u8>, super::snapshot::CreatedDir), String> {
     let init = init_luau(id, name);
     let en = super::signing::pretty(&english(name));
     let mut hashes = super::signing::FileHashes::new();
@@ -120,8 +121,8 @@ pub fn write_signed_in_root(
         (super::guides::README, readme.as_bytes()),
         (MANIFEST_FILE, &signed_bytes),
     ];
-    write_tree_in_root(plugins_dir, id, id, &files)?;
-    Ok(signed_bytes)
+    let created = write_tree_in_root(plugins_dir, id, id, &files)?;
+    Ok((signed_bytes, created))
 }
 
 fn write_tree_in_root(
@@ -129,9 +130,9 @@ fn write_tree_in_root(
     child: &str,
     id: &str,
     files: &[(&str, &[u8])],
-) -> Result<(), String> {
+) -> Result<super::snapshot::CreatedDir, String> {
     match super::snapshot::create_dir_tree_nofollow(root_dir, child, files) {
-        Ok(()) => Ok(()),
+        Ok(created) => Ok(created),
         Err(super::snapshot::CreateDirTreeError::AlreadyExists) => {
             Err(format!("There's already a plugin called {id}"))
         }

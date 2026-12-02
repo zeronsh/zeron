@@ -2081,6 +2081,8 @@ impl Plugins {
                         let mut rebuilt = build_user_entry(prior.inspected.clone());
                         rebuilt.item.source = prior.item.source.clone();
                         rebuilt.item.update = prior.item.update.clone();
+                        rebuilt.item.source_indeterminate = prior.item.source_indeterminate;
+                        rebuilt.item.update_indeterminate = prior.item.update_indeterminate;
                         preserved.insert((rebuilt.item.id.clone(), false));
                         rebuilt
                     })
@@ -2283,28 +2285,37 @@ impl Plugins {
             }
         }
 
-        let prior_user_meta: HashMap<String, (Option<serde_json::Value>, Option<serde_json::Value>)> =
-            prior_entries
-                .iter()
-                .filter(|e| !e.item.builtin)
-                .map(|e| {
+        let prior_user_meta: HashMap<
+            String,
+            (String, Option<serde_json::Value>, Option<serde_json::Value>),
+        > = prior_entries
+            .iter()
+            .filter(|e| !e.item.builtin)
+            .map(|e| {
+                (
+                    e.item.id.clone(),
                     (
-                        e.item.id.clone(),
-                        (e.item.source.clone(), e.item.update.clone()),
-                    )
-                })
-                .collect();
+                        e.item.hash.clone(),
+                        e.item.source.clone(),
+                        e.item.update.clone(),
+                    ),
+                )
+            })
+            .collect();
         for entry in entries.iter_mut() {
             // Clear any snapshot path before verification so a failed
             // `snapshot::ensure` can NEVER publish a runnable snapshot path.
             entry.item.snapshot = None;
             if !preserved.contains(&(entry.item.id.clone(), entry.item.builtin)) {
-                let (prior_source, prior_update) = prior_user_meta
+                let (prior_hash, prior_source, prior_update) = prior_user_meta
                     .get(&entry.item.id)
-                    .map_or((None, None), |(s, u)| (s.as_ref(), u.as_ref()));
+                    .map_or((None, None, None), |(h, s, u)| {
+                        (Some(h.as_str()), s.as_ref(), u.as_ref())
+                    });
                 if lifecycle::annotate(
                     &self.inner.plugins_dir,
                     &mut entry.item,
+                    prior_hash,
                     prior_source,
                     prior_update,
                 ) {
@@ -3029,6 +3040,35 @@ impl Plugins {
         }
     }
 
+    /// Persist a state change strictly atomically under `state_io`: does NOT
+    /// mutate in-memory `State` or leave `state_dirty` set unless the updated
+    /// `.state.json` is actually written to disk. Used by `NewPlugin` so a
+    /// failed creation never leaves an orphan `own` grant in memory.
+    fn update_state_strict(&self, change: impl FnOnce(&mut State)) -> Result<(), RpcError> {
+        let io = lock(&self.inner.state_io);
+        if !self.try_reload_unreadable_state_locked(&io) {
+            return Err(failed(STATE_UNREADABLE_ERROR));
+        }
+        let was_dirty = self.inner.state_dirty.load(Ordering::SeqCst);
+        let mut next = lock(&self.inner.state).clone();
+        change(&mut next);
+        match self.persist_state_locked(&io, &next, true) {
+            Ok(true) => {
+                *lock(&self.inner.state) = next;
+                self.inner.state_gen.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+            Ok(false) => {
+                self.inner.state_dirty.store(was_dirty, Ordering::SeqCst);
+                Err(failed(PLUGINS_ROOT_UNAVAILABLE_ERROR))
+            }
+            Err(err) => {
+                self.inner.state_dirty.store(was_dirty, Ordering::SeqCst);
+                Err(failed(err))
+            }
+        }
+    }
+
     /// Native MCP servers for a local run: plugins `on`, with `native`
     /// allowed and an `mcp` entry, each started from its snapshot.
     pub fn native_mcp_servers(&self) -> Vec<zeron_proto::McpServer> {
@@ -3399,7 +3439,7 @@ impl Plugins {
                     // strictly relative to a verified nofollow `plugins_dir`
                     // handle so a missing or symlink-replaced root can never be
                     // recreated or written through.
-                    let signed_bytes = scaffold::write_signed_in_root(
+                    let (signed_bytes, created) = scaffold::write_signed_in_root(
                         &this.inner.plugins_dir,
                         &id,
                         p.name.trim(),
@@ -3409,15 +3449,15 @@ impl Plugins {
                         &key,
                     )?;
                     lock(&this.inner.written).insert(id.clone(), signed_bytes);
-                    if let Err(err) = this.update_state(|state| {
+                    if let Err(err) = this.update_state_strict(|state| {
                         state.own.insert(id.clone());
                     }) {
                         lock(&this.inner.written).remove(&id);
-                        snapshot::remove_child_in_existing_dir_nofollow(
-                            &this.inner.plugins_dir,
-                            &id,
-                        );
-                        return Err(err.to_string());
+                        created.rollback();
+                        return Err(match err {
+                            RpcError::Failed(msg) => msg,
+                            other => other.to_string(),
+                        });
                     }
                     Ok(())
                 })

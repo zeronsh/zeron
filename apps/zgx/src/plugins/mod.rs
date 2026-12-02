@@ -498,9 +498,16 @@ fn gone(before: &[Item], now: &[Item]) -> Vec<(String, Item)> {
     before_auth
         .into_iter()
         .filter(|old| {
-            !now_auth
-                .iter()
-                .any(|new| new.id() == old.id() && origin(new) == origin(old))
+            !now_auth.iter().any(|new| {
+                if new.id() != old.id() || new.builtin() != old.builtin() {
+                    return false;
+                }
+                let old_source_unknown = old.json["source_indeterminate"].as_bool().unwrap_or(false)
+                    && old.json["source"].is_null();
+                let new_source_unknown = new.json["source_indeterminate"].as_bool().unwrap_or(false)
+                    && new.json["source"].is_null();
+                old_source_unknown || new_source_unknown || origin(new) == origin(old)
+            })
         })
         .map(|old| (old.id().to_string(), old))
         .collect()
@@ -597,12 +604,27 @@ fn reconcile_list(
             // engine restart before the engine has its own cached source, or if
             // the root moved mid-scan), preserve desktop's last known source so
             // `gone()` does not misclassify the plugin as replaced and erase
-            // persisted UI state.
+            // persisted UI state. Once a known prior source is restored, clear
+            // `source_indeterminate` on the merged row so a genuine future
+            // origin change is still detected; on a cold start where `old` also
+            // had no source, keep `source_indeterminate: true` until resolved.
             if existing.json["source_indeterminate"].as_bool().unwrap_or(false)
                 && existing.json["source"].is_null()
                 && !old.json["source"].is_null()
             {
                 existing.json["source"] = old.json["source"].clone();
+                existing.json["source_indeterminate"] = json!(false);
+            }
+            // Similarly, if `.updates/<id>.json` hit a transient read failure
+            // (e.g. after an engine restart with no cached prior update), keep
+            // desktop's last known update notice when the installed hash still
+            // matches.
+            if existing.json["update_indeterminate"].as_bool().unwrap_or(false)
+                && existing.json["update"].is_null()
+                && !old.json["update"].is_null()
+                && existing.json["hash"] == old.json["hash"]
+            {
+                existing.json["update"] = old.json["update"].clone();
             }
         } else if !user_ready {
             let mut kept = old.clone();
@@ -4924,11 +4946,19 @@ mod tests {
         //    last known source and MUST NOT treat the plugin as replaced (`gone` stays empty).
         let focus_indeterminate = item(json!({
             "id": "focus", "name": "Focus", "builtin": false, "status": "on",
-            "source_indeterminate": true
+            "hash": "h-focus",
+            "source_indeterminate": true,
+            "update_indeterminate": true
+        }));
+        let focus_with_update = item(json!({
+            "id": "focus", "name": "Focus", "builtin": false, "status": "on",
+            "hash": "h-focus",
+            "source": { "kind": "git", "url": "https://a/focus" },
+            "update": { "version": "2.0.0", "added": [], "removed": [] }
         }));
         let (merged_indet, gone_indet) = reconcile_list(
-            &[before[0].clone()],
-            vec![focus_indeterminate],
+            &[focus_with_update.clone()],
+            vec![focus_indeterminate.clone()],
             true,
             true,
             false,
@@ -4942,6 +4972,53 @@ mod tests {
             merged_indet[0].json["source"],
             json!({ "kind": "git", "url": "https://a/focus" }),
             "desktop must preserve last known source across indeterminate engine reads"
+        );
+        assert_eq!(
+            merged_indet[0].json["update"],
+            json!({ "version": "2.0.0", "added": [], "removed": [] }),
+            "desktop must preserve last known update notice when hash still matches"
+        );
+        // Once restored from `old`, a subsequent confirmed origin change IS detected as replaced.
+        let focus_replaced = item(json!({
+            "id": "focus", "name": "Focus", "builtin": false, "status": "on",
+            "hash": "h-focus-2",
+            "source": { "kind": "git", "url": "https://b/focus" }
+        }));
+        let (_, gone_replaced) = reconcile_list(
+            &merged_indet,
+            vec![focus_replaced],
+            true,
+            true,
+            false,
+            false,
+        );
+        assert_eq!(gone_replaced.len(), 1);
+        assert_eq!(gone_replaced[0].0, "focus");
+
+        // 10. Cold-start `.source.json` failure (`old` has `source_indeterminate: true`
+        //     and `source: null`) followed by recovery (`new` resolves real source) MUST NOT
+        //     treat discovering the source as a replacement (`gone` stays empty).
+        let (cold_first, cold_gone_1) = reconcile_list(
+            &[],
+            vec![focus_indeterminate],
+            true,
+            true,
+            false,
+            false,
+        );
+        assert!(cold_gone_1.is_empty());
+        assert_eq!(cold_first[0].json["source_indeterminate"], json!(true));
+        let (_, cold_gone_2) = reconcile_list(
+            &cold_first,
+            vec![focus_with_update],
+            true,
+            true,
+            false,
+            false,
+        );
+        assert!(
+            cold_gone_2.is_empty(),
+            "recovering a cold-start indeterminate source must NOT call forget(): {cold_gone_2:?}"
         );
 
         // 9. Restarted engine with unreadable `.state.json` AND unready roots MUST withhold

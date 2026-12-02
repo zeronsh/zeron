@@ -211,6 +211,10 @@ pub struct PluginItem {
     /// preserves its last known source instead of treating the plugin as replaced.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub source_indeterminate: bool,
+    /// True when `.updates/<id>.json` could not be read reliably so desktop
+    /// preserves its last known update notice when the installed hash matches.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub update_indeterminate: bool,
 }
 
 /// The SVG a manifest names as its icon (`"icon": "icon.svg"`), read
@@ -321,6 +325,7 @@ pub fn entry(inspected: Inspected, author: Author, state: &State) -> Entry {
         digest: capability::digest(&record),
         digest_diff: verdict.diff.clone(),
         source_indeterminate: false,
+        update_indeterminate: false,
     };
     Entry {
         item,

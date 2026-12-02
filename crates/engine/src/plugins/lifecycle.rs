@@ -656,6 +656,7 @@ impl Plugins {
 pub(super) fn annotate(
     plugins_dir: &Path,
     item: &mut super::scan::PluginItem,
+    prior_hash: Option<&str>,
     prior_source: Option<&Value>,
     prior_update: Option<&Value>,
 ) -> bool {
@@ -679,9 +680,15 @@ pub(super) fn annotate(
         }
     }
     match install::found_checked(plugins_dir, &item.id, &item.hash) {
-        Some(found) => item.update = found.map(|f| f.shown()),
+        Some(found) => {
+            item.update = found.map(|f| f.shown());
+            item.update_indeterminate = false;
+        }
         None => {
-            item.update = prior_update.cloned();
+            item.update = (prior_hash == Some(item.hash.as_str()))
+                .then(|| prior_update.cloned())
+                .flatten();
+            item.update_indeterminate = true;
             transient = true;
         }
     }
