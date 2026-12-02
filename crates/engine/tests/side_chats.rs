@@ -176,6 +176,7 @@ async fn fork_is_frozen_durable_idempotent_and_has_an_independent_provider_sessi
                 access: Default::default(),
                 plan: false,
                 code_mode: false,
+                zeron_mcp_only: false,
                 resume: None,
                 attachments: vec![],
                 worktree: None,
@@ -440,6 +441,7 @@ async fn a_fork_settles_the_running_subagent_chips_it_copies() {
         output_truncated: false,
         output_lines: None,
         review: None,
+        chats: Vec::new(),
     };
     core.doc_host
         .open("main")
@@ -566,6 +568,7 @@ async fn side_turn(
                 access: Default::default(),
                 plan: false,
                 code_mode: false,
+                zeron_mcp_only: false,
                 resume,
                 attachments: vec![],
                 worktree: None,
@@ -779,6 +782,7 @@ async fn warm_side_chat_sends_owed_fork_history_once() {
         access: Default::default(),
         plan: false,
         code_mode: false,
+        zeron_mcp_only: false,
         resume: None,
         attachments: vec![],
         worktree: None,
@@ -969,6 +973,7 @@ async fn orphaned_history_steer_still_owes_the_history() {
         access: Default::default(),
         plan: false,
         code_mode: false,
+        zeron_mcp_only: false,
         resume: None,
         attachments: vec![],
         worktree: None,
@@ -1095,6 +1100,7 @@ async fn a_side_chat_keeps_its_subagent_tools_when_native_subagents_are_off() {
                     access: Default::default(),
                     plan: false,
                     code_mode: false,
+                    zeron_mcp_only: false,
                     resume: None,
                     attachments: vec![],
                     worktree: None,

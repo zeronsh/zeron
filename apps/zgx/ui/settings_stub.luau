@@ -23,6 +23,7 @@ local auth = require("@account/auth")
 local M = {}
 
 local calls = ui.state("settings_stub_calls", {} :: { string })
+local voice = ui.state("settings_stub_voice", { cohere = "absent", supported = true } :: any)
 local refuse = ui.state("settings_stub_refuse", false)
 local role = ui.state("settings_stub_role", "admin")
 local about_next = ui.state("settings_stub_about_next", "ok")
@@ -117,6 +118,7 @@ local invitations = {
 }
 local engine: { [string]: any } = {
 	GetCommitCredit = { enabled = false, cloud = false },
+	GetAsyncDelegation = { enabled = false, chosen = false },
 	GetWorktreeSettings = {
 		settings = { useCustomDirectory = false },
 		defaultDirectory = "~/.zeron/worktrees",
@@ -125,6 +127,7 @@ local engine: { [string]: any } = {
 	GetTitleSettings = {},
 	GetNativeSubagents = { switchable = { "claude-code" }, off = {} },
 	GetCodeMode = { supported = { "codex", "muse" }, enabled = {} },
+	GetZeronMcpOnly = { supported = { "claude-code", "codex", "pi" }, on = {} },
 	GetBackgroundSettings = { keepRunningAfterQuit = true },
 }
 local banners = { desktop = true, background_only = true, agent_updates = true }
@@ -142,8 +145,21 @@ local answers: { [string]: (arg: any) -> any } = {
 	["account.me"] = function()
 		return settled(table.clone(me))
 	end,
+	-- Settings → Voice: Ultra downloaded; Cohere as `settings_stub_voice`
+	-- says ("absent", "partial": some files, "installed"), and whether this
+	-- processor runs them (`supported`).
 	["dictation.call"] = function(arg: any)
-		return settled(if arg.op == "status" then { installed = false, size = 670479942 } elseif arg.op == "inputs" then {} else nil)
+		local v = voice:peek()
+		return settled(if arg.op == "status"
+			then {
+				supported = v.supported,
+				models = {
+					{ id = "parakeet-ultra-q8", name = "Parakeet Ultra", size = 740363168, memory = 1150000000, installed = true, present = true, marks = { "nvidia", "moondream" }, languages = table.create(25, "") },
+					{ id = "cohere-transcribe-q5", name = "Cohere Transcribe", size = 1796963840, memory = 2800000000, installed = v.cohere == "installed", present = v.cohere ~= "absent", slow = true, marks = { "cohere" }, languages = table.create(14, "") },
+				},
+			}
+			elseif arg.op == "inputs" then {}
+			else nil)
 	end,
 	["account.rename"] = function(name: string)
 		local r = change(nil)
@@ -291,7 +307,13 @@ local answers: { [string]: (arg: any) -> any } = {
 				return r
 			end
 			local get = "Get" .. string.sub(m, 4)
-			if m == "SetCommitCredit" then
+			-- (An agent's settings, with the device they're for: "" for this one.)
+			if m == "SetZeronMcpOnly" or m == "SetCodeMode" or m == "SetNativeSubagents" then
+				log(`settings.engine:{m}:{arg.params.harness}:{arg.params.targetDeviceId or ""}`)
+			end
+			if m == "SetAsyncDelegation" then
+				engine[get] = { enabled = arg.params.enabled, chosen = true }
+			elseif m == "SetCommitCredit" then
 				engine[get] = { enabled = arg.params.enabled, cloud = false }
 			elseif m == "SetWorktreeSettings" then
 				local w = table.clone(engine[get])
@@ -299,6 +321,16 @@ local answers: { [string]: (arg: any) -> any } = {
 				engine[get] = w
 			elseif m == "SetTitleSettings" or m == "SetBackgroundSettings" then
 				engine[get] = arg.params
+			elseif m == "SetZeronMcpOnly" then
+				local cur = engine[get]
+				local on = table.clone(cur.on)
+				local idx = table.find(on, arg.params.harness)
+				if arg.params.enabled and not idx then
+					table.insert(on, arg.params.harness)
+				elseif not arg.params.enabled and idx then
+					table.remove(on, idx)
+				end
+				engine[get] = { supported = cur.supported, on = on }
 			elseif m == "SetCodeMode" then
 				local cur = engine[get]
 				local enabled = table.clone(cur.enabled)

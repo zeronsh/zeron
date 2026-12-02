@@ -114,6 +114,11 @@ pub(super) struct Parked {
     /// Whether it launched with Code Mode enabled (the setting may change
     /// before its run: `code_mode_changed`).
     pub(super) code_mode: bool,
+    /// Whether it launched with only Zeron's MCP servers (the setting, or
+    /// whether any is set up, may change before its run).
+    pub(super) zeron_mcp_only: bool,
+    /// How it was told to delegate (a chat not made yet has no parent).
+    pub(super) delegation: zeron_mcp::Delegation,
     /// The projectless folder its launch made, removed if it ends unused
     /// and still empty.
     made_folder: Option<std::path::PathBuf>,
@@ -150,6 +155,7 @@ fn same_ask(a: &RunRequest, b: &RunRequest) -> bool {
         && a.access == b.access
         && a.plan == b.plan
         && a.code_mode == b.code_mode
+        && a.zeron_mcp_only == b.zeron_mcp_only
         && a.auto_approve == b.auto_approve
 }
 
@@ -197,6 +203,7 @@ impl SessionsEngine {
         }
         request.harness = Some(harness_id);
         request.code_mode = self.inner.registry.code_mode(harness_id);
+        request.zeron_mcp_only = self.inner.zeron_mcp_only(harness_id);
         request.prompt.clear();
         request.attachments.clear();
         request.mcp = None;
@@ -328,6 +335,7 @@ impl SessionsEngine {
             // Zeron server with a token for this chat alone, the plugins'
             // servers, the chat's origin and the host's credentials.
             let side_chats_only = self.inner.side_chats_only(chat_id, harness_id);
+            let delegation = self.inner.delegation(chat_id);
             let (mcp, grant) =
                 match self
                     .inner
@@ -337,12 +345,8 @@ impl SessionsEngine {
                     None => (None, None),
                 };
             request.mcp = mcp.clone();
-            request.extra_mcp = self
-                .inner
-                .plugins
-                .get()
-                .map(crate::plugins::Plugins::native_mcp_servers)
-                .unwrap_or_default();
+            self.inner.refresh_mcp_servers_for_run().await;
+            request.extra_mcp = self.inner.extra_mcp_servers(grant.as_ref());
             request.env.insert(
                 zeron_proto::ORIGIN_ENV.into(),
                 zeron_proto::chat_origin(chat_id),
@@ -369,6 +373,7 @@ impl SessionsEngine {
                 return Ok(None);
             }
             let code_mode = request.code_mode;
+            let zeron_mcp_only = request.zeron_mcp_only;
             harness
                 .prewarm(key, request)
                 .await
@@ -381,6 +386,8 @@ impl SessionsEngine {
                 binary,
                 side_chats_only,
                 code_mode,
+                zeron_mcp_only,
+                delegation,
                 made_folder: made_folder.clone(),
             }))
         };

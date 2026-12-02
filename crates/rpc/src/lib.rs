@@ -89,6 +89,10 @@ pub mod methods {
     /// (`{supported, enabled}`; set with `{harness, enabled}`).
     pub const GET_CODE_MODE: &str = "GetCodeMode";
     pub const SET_CODE_MODE: &str = "SetCodeMode";
+    /// Settings → Providers: which agents run with only Zeron's MCP servers
+    /// (their own hidden), and the choice per agent.
+    pub const GET_ZERON_MCP_ONLY: &str = "GetZeronMcpOnly";
+    pub const SET_ZERON_MCP_ONLY: &str = "SetZeronMcpOnly";
     pub const SET_HARNESS_ENABLED: &str = "SetHarnessEnabled";
     pub const LIST_MODELS: &str = "ListModels";
     pub const LIST_SKILLS: &str = "ListSkills";
@@ -306,6 +310,27 @@ pub mod methods {
     /// agent said it waits on no longer hold the chat (its background agents
     /// still do). Relay-forwardable, to the chat's host.
     pub const STOP_WAITING: &str = "StopWaiting";
+    /// Delegated work (`zeron_proto::delegation`), kept by the parent's host.
+    /// `{chatId, childChatId, messageId, mode?, completionWake?, title?}` →
+    /// `DelegatedTask`: the parent `chatId` is about to send its child this
+    /// message. An agent's always names its own chat. Local, like
+    /// `AWAIT_BACKGROUND`.
+    pub const REGISTER_DELEGATED_TASK: &str = "RegisterDelegatedTask";
+    /// `{chatId, index, handedChatId, title?, message?}` → `{ok}`: request
+    /// `index` of the Zeron call `chatId`'s agent is making is that chat, for
+    /// its transcript to open. An agent's always names its own chat. Local.
+    pub const NOTE_HANDED: &str = "NoteHanded";
+    /// `{chatId, taskId, action, status?}` → `{ok}`: `cancel` (stops the
+    /// child), `acknowledge` (a tool returned its result), `async` (a wait
+    /// gave up), `discard` (its message wasn't sent). Local.
+    pub const UPDATE_DELEGATED_TASK: &str = "UpdateDelegatedTask";
+    /// `{chatId}` → `[DelegatedTaskView]`, oldest first. Relay-forwardable, to
+    /// the parent's host.
+    pub const LIST_DELEGATED_TASKS: &str = "ListDelegatedTasks";
+    /// → `{enabled, chosen}`; `{enabled}` sets it: whether this device's
+    /// agents delegate in the background. Relay-forwardable.
+    pub const GET_ASYNC_DELEGATION: &str = "GetAsyncDelegation";
+    pub const SET_ASYNC_DELEGATION: &str = "SetAsyncDelegation";
     /// `{chatId, toolId, offset}` → `ToolOutputChunk`: one command's whole
     /// output, from the run journal of the device that ran it, redacted;
     /// relay-forwardable (target the chat's host).
@@ -726,6 +751,23 @@ pub mod methods {
     /// shown as the engine's own are, under the same Settings, at most a few
     /// a minute for each `source`; clicking it opens `session`.
     pub const POST_NOTIFICATION: &str = "PostNotification";
+
+    // ── Managed MCP servers ──────────────────────────────────────────────────
+    pub const WATCH_MCP_SERVERS: &str = "WatchMcpServers";
+    pub const LIST_MCP_SERVERS: &str = "ListMcpServers";
+    pub const UPSERT_MCP_SERVER: &str = "UpsertMcpServer";
+    pub const SET_MCP_SERVER_ENABLED: &str = "SetMcpServerEnabled";
+    pub const DELETE_MCP_SERVER: &str = "DeleteMcpServer";
+    pub const START_MCP_AUTH: &str = "StartMcpAuth";
+    /// An agent asks for a change to the MCP servers; it waits for the
+    /// person (`ResolveMcpRequest`, this device's app alone).
+    pub const REQUEST_MCP_CHANGE: &str = "RequestMcpChange";
+    pub const GET_MCP_REQUEST: &str = "GetMcpRequest";
+    pub const RESOLVE_MCP_REQUEST: &str = "ResolveMcpRequest";
+    pub const POLL_MCP_AUTH: &str = "PollMcpAuth";
+    pub const CANCEL_MCP_AUTH: &str = "CancelMcpAuth";
+    pub const DISCONNECT_MCP_AUTH: &str = "DisconnectMcpAuth";
+    pub const REFRESH_MCP_SERVERS: &str = "RefreshMcpServers";
 }
 
 /// Methods answered only over this device's own local IPC, never to a peer
@@ -790,6 +832,19 @@ pub fn local_only(method: &str) -> bool {
             // another device (a Cloud machine among them) and never an agent.
             | methods::CLOUD_SET_REACH
             | methods::CLOUD_SESSION_SET_REACH
+            // Managed MCP server mutations and OAuth flows carry secrets or
+            // drive loopback auth callbacks: never cross the peer relay.
+            | methods::UPSERT_MCP_SERVER
+            | methods::SET_MCP_SERVER_ENABLED
+            | methods::DELETE_MCP_SERVER
+            | methods::START_MCP_AUTH
+            | methods::POLL_MCP_AUTH
+            | methods::CANCEL_MCP_AUTH
+            | methods::DISCONNECT_MCP_AUTH
+            // What an agent asks for is this device's to answer, here.
+            | methods::REQUEST_MCP_CHANGE
+            | methods::GET_MCP_REQUEST
+            | methods::RESOLVE_MCP_REQUEST
     )
 }
 
@@ -862,6 +917,11 @@ pub fn agent_allowed(method: &str) -> bool {
             | methods::PUBLISH_IMAGE
             // Saying what the calling chat's agent waits on.
             | methods::AWAIT_BACKGROUND
+            // What the calling chat delegated to its children.
+            | methods::REGISTER_DELEGATED_TASK
+            | methods::UPDATE_DELEGATED_TASK
+            | methods::NOTE_HANDED
+            | methods::LIST_DELEGATED_TASKS
             // Commands on any of the person's devices (Zeron MCP's
             // run_command & co.): full access only (the engine's agent gate).
             | methods::RUN_COMMAND
@@ -893,6 +953,12 @@ pub fn agent_allowed(method: &str) -> bool {
             | methods::DELETE_TEMPLATE
             | methods::EXPORT_TEMPLATE
             | methods::IMPORT_TEMPLATE
+            // MCP servers: reading them (no secret is in the list), and
+            // asking for a change, which waits for the person (only this
+            // device's app answers it: `ResolveMcpRequest` isn't here).
+            | methods::LIST_MCP_SERVERS
+            | methods::REQUEST_MCP_CHANGE
+            | methods::GET_MCP_REQUEST
             // Themes: data only (no consent: a theme can't run anything),
             // read, made, changed, deleted (yours only) and worn. Not the
             // window's watch.
@@ -1102,6 +1168,38 @@ mod tests {
             assert!(peer_refused(method, &serde_json::Value::Null), "{method}");
             assert!(!agent_allowed(method), "{method}");
         }
+    }
+
+    #[test]
+    fn managed_mcp_server_mutations_and_auth_are_local_only_and_never_agent_allowed() {
+        for method in [
+            methods::UPSERT_MCP_SERVER,
+            methods::SET_MCP_SERVER_ENABLED,
+            methods::DELETE_MCP_SERVER,
+            methods::START_MCP_AUTH,
+            methods::POLL_MCP_AUTH,
+            methods::CANCEL_MCP_AUTH,
+            methods::DISCONNECT_MCP_AUTH,
+        ] {
+            assert!(local_only(method), "{method}");
+            assert!(peer_refused(method, &serde_json::Value::Null), "{method}");
+            assert!(!agent_allowed(method), "{method}");
+        }
+        for method in [methods::WATCH_MCP_SERVERS, methods::REFRESH_MCP_SERVERS] {
+            assert!(!local_only(method), "{method}");
+            assert!(!agent_allowed(method), "{method}");
+        }
+        // An agent reads the (secret-free) list, and asks; the person answers,
+        // in this device's app alone.
+        assert!(!local_only(methods::LIST_MCP_SERVERS));
+        assert!(agent_allowed(methods::LIST_MCP_SERVERS));
+        for method in [methods::REQUEST_MCP_CHANGE, methods::GET_MCP_REQUEST] {
+            assert!(local_only(method), "{method}");
+            assert!(agent_allowed(method), "{method}");
+        }
+        assert!(local_only(methods::RESOLVE_MCP_REQUEST));
+        assert!(peer_refused(methods::RESOLVE_MCP_REQUEST, &serde_json::Value::Null));
+        assert!(!agent_allowed(methods::RESOLVE_MCP_REQUEST));
     }
 
     #[test]

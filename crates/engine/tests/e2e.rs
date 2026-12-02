@@ -39,6 +39,7 @@ fn run_request(prompt: &str) -> RunRequest {
         access: Default::default(),
         plan: false,
         code_mode: false,
+        zeron_mcp_only: false,
         attachments: Vec::new(),
         worktree: None,
         resume: None,
@@ -1344,6 +1345,7 @@ fn spawn_chip(id: &str, status: SubagentStatus) -> MessagePart {
         output_truncated: false,
         output_lines: None,
         review: None,
+        chats: Vec::new(),
     }
 }
 
@@ -1364,6 +1366,7 @@ async fn recover_stale_journal_settles_chips_in_completed_local_entries() {
             },
         )
         .unwrap();
+    drop(journal);
     let doc = SessionDoc::init(CHAT).unwrap();
     for (id, device) in [("local", device_id), ("remote", "other-device")] {
         doc.push_message(&SessionMessageEntry {
@@ -2652,6 +2655,7 @@ async fn real_claude_sees_uploaded_image_inline() {
         access: Default::default(),
         plan: false,
         code_mode: false,
+        zeron_mcp_only: false,
         attachments: vec![path],
         resume: None,
         worktree: None,

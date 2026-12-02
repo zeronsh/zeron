@@ -352,6 +352,42 @@ struct StopWaitingParams {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct RegisterDelegatedParams {
+    chat_id: String,
+    child_chat_id: String,
+    message_id: String,
+    mode: Option<zeron_proto::DelegationMode>,
+    completion_wake: Option<zeron_proto::CompletionWake>,
+    title: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdateDelegatedParams {
+    chat_id: String,
+    task_id: String,
+    action: String,
+    status: Option<zeron_proto::DelegatedStatus>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NoteHandedParams {
+    chat_id: String,
+    index: usize,
+    handed_chat_id: String,
+    title: Option<String>,
+    #[serde(default)]
+    message: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct AsyncDelegationParams {
+    enabled: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct RunProjectActionParams {
     space_id: String,
     chat_id: String,
@@ -944,6 +980,8 @@ pub struct EngineRpc {
     viewport_focus: crate::desktop_notify::ViewportFocus,
     /// The plugins service (absent in bare test assemblies).
     plugins: Option<crate::plugins::Plugins>,
+    /// Managed external MCP servers (absent in bare test assemblies).
+    mcp_servers: Option<std::sync::Arc<crate::mcp_servers::McpServers>>,
     engine_info: EngineInfo,
 }
 
@@ -1006,6 +1044,7 @@ impl EngineRpc {
             credentials: None,
             viewport_focus: Default::default(),
             plugins: None,
+            mcp_servers: None,
             engine_info,
         }
     }
@@ -1013,6 +1052,15 @@ impl EngineRpc {
     /// Attach the plugins service (the Plugin* methods).
     pub fn with_plugins(mut self, plugins: crate::plugins::Plugins) -> Self {
         self.plugins = Some(plugins);
+        self
+    }
+
+    /// Attach the managed external MCP servers service.
+    pub fn with_mcp_servers(
+        mut self,
+        mcp_servers: std::sync::Arc<crate::mcp_servers::McpServers>,
+    ) -> Self {
+        self.mcp_servers = Some(mcp_servers);
         self
     }
 
@@ -1258,10 +1306,82 @@ impl EngineRpc {
                 self.handle(method, local(&["chatId", "spaceId", "path"]))
                     .await,
             ),
+            // How the person runs each agent on Cloud: the account's, held by
+            // its registry for every Cloud machine (never one machine's, made
+            // for one chat), so answered here for Cloud and any of its
+            // machines. (A Cloud machine itself only reads them.)
+            methods::GET_NATIVE_SUBAGENTS
+            | methods::SET_NATIVE_SUBAGENTS
+            | methods::GET_CODE_MODE
+            | methods::SET_CODE_MODE
+            | methods::GET_ZERON_MCP_ONLY
+            | methods::SET_ZERON_MCP_ONLY
+                if !crate::runner::is_cloud_platform() =>
+            {
+                Some(self.cloud_agent_settings(method, local(&[])))
+            }
             _ if account => Some(Err(RpcError::Failed(
                 crate::cloud_client::ACCOUNT_DEVICE_HAS_NO_ENGINE.into(),
             ))),
             _ => None,
+        }
+    }
+
+    /// Settings → Providers' agent settings for Cloud, read and made on the
+    /// account's registry rows (`cloudAgents`): the same answers this
+    /// device's own give, over the agents Cloud runs.
+    fn cloud_agent_settings(&self, method: &str, params: serde_json::Value) -> Result<RpcReply, RpcError> {
+        use crate::registry::{CLOUD_HARNESS_IDS, CodeModeSettings, NativeSubagentSettings, ZeronMcpOnlySettings};
+        use zeron_doc::CloudAgentChoice;
+        let ws = &self.workspace;
+        let can = |supports: fn(HarnessId) -> bool| -> Vec<HarnessId> {
+            CLOUD_HARNESS_IDS.iter().copied().filter(|id| supports(*id)).collect()
+        };
+        let chosen = |of: &[HarnessId], choice: CloudAgentChoice, on: bool| -> Vec<HarnessId> {
+            of.iter().copied().filter(|id| ws.cloud_agent_choices(*id).get(choice) == Some(on)).collect()
+        };
+        let choice = match method {
+            methods::GET_NATIVE_SUBAGENTS | methods::SET_NATIVE_SUBAGENTS => CloudAgentChoice::NativeSubagents,
+            methods::GET_CODE_MODE | methods::SET_CODE_MODE => CloudAgentChoice::CodeMode,
+            _ => CloudAgentChoice::ZeronMcpOnly,
+        };
+        let supports: fn(HarnessId) -> bool = match choice {
+            CloudAgentChoice::NativeSubagents => zeron_harness::switches_native_subagents,
+            CloudAgentChoice::CodeMode => zeron_harness::supports_code_mode,
+            CloudAgentChoice::ZeronMcpOnly => zeron_harness::supports_zeron_mcp_only,
+        };
+        let agents = can(supports);
+        if matches!(method, methods::SET_NATIVE_SUBAGENTS | methods::SET_CODE_MODE | methods::SET_ZERON_MCP_ONLY) {
+            // This device's own app or CLI alone: the room takes these rows
+            // from no Cloud machine, so one mustn't have them written by
+            // asking a computer it can reach.
+            if !zeron_rpc::caller().is_local() {
+                return Err(RpcError::Failed(format!(
+                    "{method}: how agents run on Cloud is changed in Zeron's own window"
+                )));
+            }
+            let p: SetHarnessEnabledParams = parse_params(params)?;
+            if !agents.contains(&p.harness) {
+                return Err(RpcError::Failed(format!(
+                    "{} can't change that on Cloud",
+                    zeron_proto::providers::provider_name(p.harness)
+                )));
+            }
+            ws.set_cloud_agent_choice(p.harness, choice, p.enabled);
+        }
+        match choice {
+            CloudAgentChoice::NativeSubagents => RpcReply::value(&NativeSubagentSettings {
+                off: chosen(&agents, choice, false),
+                switchable: agents,
+            }),
+            CloudAgentChoice::CodeMode => RpcReply::value(&CodeModeSettings {
+                enabled: chosen(&agents, choice, true),
+                supported: agents,
+            }),
+            CloudAgentChoice::ZeronMcpOnly => RpcReply::value(&ZeronMcpOnlySettings {
+                on: chosen(&agents, choice, true),
+                supported: agents,
+            }),
         }
     }
 
@@ -2714,10 +2834,14 @@ fn forwardable(method: &str) -> bool {
             | methods::SET_TITLE_SETTINGS
             | methods::GET_COMMIT_CREDIT
             | methods::SET_COMMIT_CREDIT
+            | methods::GET_ASYNC_DELEGATION
+            | methods::SET_ASYNC_DELEGATION
             | methods::GET_NATIVE_SUBAGENTS
             | methods::SET_NATIVE_SUBAGENTS
             | methods::GET_CODE_MODE
             | methods::SET_CODE_MODE
+            | methods::GET_ZERON_MCP_ONLY
+            | methods::SET_ZERON_MCP_ONLY
             | methods::SET_HARNESS_ENABLED
             | methods::LIST_MODELS
             | methods::LIST_SKILLS
@@ -2780,6 +2904,7 @@ fn forwardable(method: &str) -> bool {
             | methods::STOP_BACKGROUND_TASK
             | methods::READ_BACKGROUND_TASK_OUTPUT
             | methods::STOP_WAITING
+            | methods::LIST_DELEGATED_TASKS
             // Checkout diffs are produced on the device holding the checkout.
             | methods::WATCH_CHECKOUT_DIFFS
             | methods::WATCH_WORKSPACE_GIT_STATUS
@@ -2855,6 +2980,11 @@ fn forwardable(method: &str) -> bool {
             | methods::CHECK_PLUGIN_UPDATES
             | methods::UPDATE_PLUGIN
             | methods::PLUGIN_STATUS
+            // Managed MCP servers: read-only views/refresh are forwardable;
+            // mutations and OAuth flows stay local-only (`zeron_rpc::local_only`).
+            | methods::LIST_MCP_SERVERS
+            | methods::WATCH_MCP_SERVERS
+            | methods::REFRESH_MCP_SERVERS
     )
 }
 
@@ -2876,6 +3006,7 @@ fn is_stream_method(method: &str) -> bool {
             | methods::UPDATE_STATUS
             | methods::WATCH_HARNESS_UPDATES
             | methods::WATCH_PLUGINS
+            | methods::WATCH_MCP_SERVERS
     )
 }
 
@@ -3456,6 +3587,99 @@ impl crate::remote_terminals::Relay for EngineRpc {
     }
 }
 
+impl EngineRpc {
+    /// Delegated work and whether it's on ([`crate::delegation`]). Not async,
+    /// and out of `handle`'s match: every arm's locals are that future's, and
+    /// a debug build's threads run near their end in it.
+    fn delegation(&self, method: &str, params: serde_json::Value) -> Result<RpcReply, RpcError> {
+        match method {
+            methods::REGISTER_DELEGATED_TASK => {
+                let p: RegisterDelegatedParams = parse_params(params)?;
+                let child = self
+                    .workspace
+                    .chat(&p.child_chat_id)
+                    .map_err(|e| RpcError::Failed(e.to_string()))?
+                    .filter(|child| child.parent_chat_id.as_deref() == Some(p.chat_id.as_str()))
+                    .ok_or_else(|| RpcError::Failed("That chat isn't a child of this one".into()))?;
+                let sessions = self.workspace.merged_sessions(&self.sessions.watch_sessions());
+                let title = [p.title.as_deref(), child.title.as_deref()]
+                    .into_iter()
+                    .flatten()
+                    .map(zeron_proto::view::single_line)
+                    .find(|t| !t.trim().is_empty())
+                    .unwrap_or_else(|| "Subagent".into());
+                let task = self
+                    .sessions
+                    .delegations()
+                    .register(crate::delegation::NewTask {
+                        parent_turn_id: crate::delegation::current_turn(&self.doc_host, &p.chat_id),
+                        parent_chat_id: p.chat_id,
+                        target_device_id: child.device_id.clone(),
+                        message_id: p.message_id,
+                        harness: child
+                            .config
+                            .as_ref()
+                            .map_or_else(|| self.doc_host.harness_for(&child.id), |c| c.harness),
+                        model: child.config.as_ref().and_then(|c| c.model.clone()),
+                        title: title.chars().take(120).collect(),
+                        mode: p.mode.unwrap_or_default(),
+                        completion_wake: p.completion_wake.unwrap_or_default(),
+                        baseline: crate::delegation::baseline_of(&sessions, &child),
+                        child_chat_id: child.id,
+                    })
+                    .map_err(RpcError::Failed)?;
+                RpcReply::value(&task)
+            }
+            methods::UPDATE_DELEGATED_TASK => {
+                let p: UpdateDelegatedParams = parse_params(params)?;
+                let tasks = self.sessions.delegations();
+                let ok = match p.action.as_str() {
+                    "cancel" => match tasks.cancel(&p.chat_id, &p.task_id) {
+                        Some(task) => {
+                            if task.is_open() {
+                                crate::delegation::interrupt(&self.doc_host, &task.child_chat_id);
+                            }
+                            true
+                        }
+                        None => false,
+                    },
+                    "acknowledge" => tasks.acknowledge(&p.chat_id, &p.task_id, p.status),
+                    "async" => tasks.make_async(&p.chat_id, &p.task_id),
+                    "discard" => tasks.discard(&p.chat_id, &p.task_id),
+                    other => return Err(RpcError::BadParams(format!("unknown action {other:?}"))),
+                };
+                RpcReply::value(&serde_json::json!({ "ok": ok }))
+            }
+            methods::NOTE_HANDED => {
+                let p: NoteHandedParams = parse_params(params)?;
+                let ok = self.sessions.note_handed(
+                    &p.chat_id,
+                    zeron_proto::AgentEvent::Handed {
+                        index: p.index,
+                        chat_id: p.handed_chat_id,
+                        title: p.title,
+                        message: p.message,
+                    },
+                );
+                RpcReply::value(&serde_json::json!({ "ok": ok }))
+            }
+            methods::LIST_DELEGATED_TASKS => {
+                let p: StopWaitingParams = parse_params(params)?;
+                let sessions = self.workspace.merged_sessions(&self.sessions.watch_sessions());
+                RpcReply::value(&self.sessions.delegations().views(&p.chat_id, &sessions))
+            }
+            methods::GET_ASYNC_DELEGATION => RpcReply::value(&self.sessions.async_delegation().status()),
+            methods::SET_ASYNC_DELEGATION => {
+                let p: AsyncDelegationParams = parse_params(params)?;
+                let setting = self.sessions.async_delegation();
+                setting.set(p.enabled);
+                RpcReply::value(&setting.status())
+            }
+            _ => Err(RpcError::UnknownMethod(method.to_owned())),
+        }
+    }
+}
+
 #[async_trait]
 impl RpcService for EngineRpc {
     async fn handle(&self, method: &str, params: serde_json::Value) -> Result<RpcReply, RpcError> {
@@ -3597,6 +3821,12 @@ impl RpcService for EngineRpc {
             };
             return Box::pin(async move { plugins.dispatch(method, params).await }).await;
         }
+        if crate::mcp_servers::handles(method) {
+            let Some(mcp_servers) = self.mcp_servers.clone() else {
+                return Err(RpcError::Failed("MCP servers aren't available here".into()));
+            };
+            return Box::pin(async move { mcp_servers.handle_rpc(method, params).await }).await;
+        }
         if crate::acp_registry::handles(method) {
             return Box::pin(crate::acp_registry::dispatch(
                 &self.registry,
@@ -3686,6 +3916,14 @@ impl RpcService for EngineRpc {
                 RpcReply::value(&self.registry.native_subagent_settings())
             }
             methods::GET_CODE_MODE => RpcReply::value(&self.registry.code_mode_settings()),
+            methods::GET_ZERON_MCP_ONLY => RpcReply::value(&self.registry.zeron_mcp_only_settings()),
+            methods::SET_ZERON_MCP_ONLY => {
+                let p: SetHarnessEnabledParams = parse_params(params)?;
+                self.registry
+                    .set_zeron_mcp_only(p.harness, p.enabled)
+                    .map_err(RpcError::Failed)?;
+                RpcReply::value(&self.registry.zeron_mcp_only_settings())
+            }
             methods::SET_CODE_MODE => {
                 let p: SetHarnessEnabledParams = parse_params(params)?;
                 self.registry
@@ -4302,6 +4540,12 @@ impl RpcService for EngineRpc {
                     )),
                 }
             }
+            methods::REGISTER_DELEGATED_TASK
+            | methods::UPDATE_DELEGATED_TASK
+            | methods::NOTE_HANDED
+            | methods::LIST_DELEGATED_TASKS
+            | methods::GET_ASYNC_DELEGATION
+            | methods::SET_ASYNC_DELEGATION => self.delegation(method, params),
             methods::STOP_WAITING => {
                 let p: StopWaitingParams = parse_params(params)?;
                 let stopped = self.sessions.stop_waiting(&p.chat_id);
