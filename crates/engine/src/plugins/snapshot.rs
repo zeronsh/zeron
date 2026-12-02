@@ -130,6 +130,57 @@ struct WalkedSnapshot {
     entries_seen: usize,
 }
 
+/// Typed error from [`ensure_checked`], distinguishing transient OS read/lock
+/// errors (where callers should schedule a bounded retry rescan) from
+/// non-transient verification or filesystem failures.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EnsureError {
+    Transient(String),
+    Failed(String),
+}
+
+impl EnsureError {
+    fn from_io(err: std::io::Error) -> Self {
+        let msg = err.to_string();
+        if zeron_update::is_transient_io_error(&err) {
+            Self::Transient(msg)
+        } else {
+            Self::Failed(msg)
+        }
+    }
+
+    fn from_io_or(err: std::io::Error, fallback_msg: impl FnOnce() -> String) -> Self {
+        if zeron_update::is_transient_io_error(&err) {
+            Self::Transient(err.to_string())
+        } else {
+            Self::Failed(fallback_msg())
+        }
+    }
+
+    pub fn into_string(self) -> String {
+        match self {
+            Self::Transient(msg) | Self::Failed(msg) => msg,
+        }
+    }
+}
+
+impl std::fmt::Display for EnsureError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Transient(msg) | Self::Failed(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl From<CacheVerifyError> for EnsureError {
+    fn from(err: CacheVerifyError) -> Self {
+        match err {
+            CacheVerifyError::Transient(msg) => Self::Transient(msg),
+            CacheVerifyError::Invalid(msg) => Self::Failed(msg),
+        }
+    }
+}
+
 /// Typed result of walking/verifying an existing cached snapshot so transient
 /// OS read errors (e.g. temporary `EACCES`, `EMFILE`, Windows sharing locks)
 /// withhold the snapshot path for that scan WITHOUT deleting the cached
@@ -174,14 +225,6 @@ fn read_bounded_checked(
         out.extend_from_slice(&chunk[..n]);
     }
     Ok(out)
-}
-
-fn read_bounded(
-    file: &mut std::fs::File,
-    limit: usize,
-    too_big_msg: &str,
-) -> Result<Vec<u8>, String> {
-    read_bounded_checked(file, limit, too_big_msg).map_err(CacheVerifyError::into_string)
 }
 
 fn hash_file_bounded_checked(
@@ -334,9 +377,24 @@ pub fn ensure(
     manifest_bytes: &[u8],
     files: &FileHashes,
 ) -> Result<PathBuf, String> {
+    ensure_checked(plugins_dir, id, source, hash, manifest_bytes, files)
+        .map_err(EnsureError::into_string)
+}
+
+/// Like [`ensure`], returning [`EnsureError::Transient`] when verification or
+/// snapshot creation fails due to a transient OS read/lock error so callers can
+/// schedule a bounded retry rescan.
+pub fn ensure_checked(
+    plugins_dir: &Path,
+    id: &str,
+    source: &Path,
+    hash: &str,
+    manifest_bytes: &[u8],
+    files: &FileHashes,
+) -> Result<PathBuf, EnsureError> {
     let hash_dir = &hash[..hash.len().min(16)];
-    validate_component(id, "plugin id")?;
-    validate_component(hash_dir, "snapshot hash")?;
+    validate_component(id, "plugin id").map_err(EnsureError::Failed)?;
+    validate_component(hash_dir, "snapshot hash").map_err(EnsureError::Failed)?;
     let target = snapshot_dir(plugins_dir, id, hash);
     let temp_name = format!(".tmp-{}", crate::new_id());
 
@@ -344,24 +402,24 @@ pub fn ensure(
     {
         use std::os::fd::AsFd as _;
         let loaded_cstr = unix_nofollow::cstr_name(std::ffi::OsStr::new(LOADED_DIR))
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| EnsureError::Failed(e.to_string()))?;
         let id_cstr = unix_nofollow::cstr_name(std::ffi::OsStr::new(id))
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| EnsureError::Failed(e.to_string()))?;
         let hash_cstr = unix_nofollow::cstr_name(std::ffi::OsStr::new(hash_dir))
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| EnsureError::Failed(e.to_string()))?;
         let temp_cstr = unix_nofollow::cstr_name(std::ffi::OsStr::new(&temp_name))
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| EnsureError::Failed(e.to_string()))?;
         let manifest_cstr = unix_nofollow::cstr_name(std::ffi::OsStr::new(MANIFEST_FILE))
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| EnsureError::Failed(e.to_string()))?;
 
-        let plugins_fd = unix_nofollow::open_dir_nofollow(plugins_dir).map_err(|e| e.to_string())?;
+        let plugins_fd = unix_nofollow::open_dir_nofollow(plugins_dir).map_err(EnsureError::from_io)?;
         let loaded_fd = unix_nofollow::ensure_child_dir_nofollow(plugins_fd.as_fd(), &loaded_cstr)
-            .map_err(|e| e.to_string())?;
+            .map_err(EnsureError::from_io)?;
         let id_fd = unix_nofollow::ensure_child_dir_nofollow(loaded_fd.as_fd(), &id_cstr)
-            .map_err(|e| e.to_string())?;
+            .map_err(EnsureError::from_io)?;
 
         match unix_nofollow::openat_dir_nofollow_classified(id_fd.as_fd(), &hash_cstr)
-            .map_err(|e| e.to_string())?
+            .map_err(EnsureError::from_io)?
         {
             unix_nofollow::OpenChildDir::RealDir(existing) => {
                 match unix_nofollow::verify_fd_with_source_exec(
@@ -375,47 +433,50 @@ pub fn ensure(
                         // Withhold the snapshot path for this scan WITHOUT
                         // deleting/quarantining the cached directory so it can
                         // recover once the transient read lock clears.
-                        return Err(why);
+                        return Err(EnsureError::Transient(why));
                     }
                     Err(CacheVerifyError::Invalid(why)) => {
                         tracing::warn!(plugin = %id, %why, "plugins: a snapshot didn't match what it should hold; made again");
                         drop(existing);
                         unix_nofollow::remove_or_quarantine_at_nofollow(id_fd.as_fd(), &hash_cstr)
-                            .map_err(|e| e.to_string())?;
+                            .map_err(EnsureError::from_io)?;
                     }
                 }
             }
             unix_nofollow::OpenChildDir::NotDirOrLink => {
                 unix_nofollow::unlink_non_dir_at(id_fd.as_fd(), &hash_cstr)
-                    .map_err(|e| e.to_string())?;
+                    .map_err(EnsureError::from_io)?;
             }
             unix_nofollow::OpenChildDir::NotFound => {}
         }
 
-        let source_fd = unix_nofollow::open_dir_nofollow(source).map_err(|e| e.to_string())?;
-        let result = (|| -> Result<(), String> {
-            unix_nofollow::mkdir_at(id_fd.as_fd(), &temp_cstr).map_err(|e| e.to_string())?;
+        let source_fd = unix_nofollow::open_dir_nofollow(source).map_err(EnsureError::from_io)?;
+        let result = (|| -> Result<(), EnsureError> {
+            unix_nofollow::mkdir_at(id_fd.as_fd(), &temp_cstr).map_err(EnsureError::from_io)?;
             let temp_fd = unix_nofollow::openat_dir_nofollow(id_fd.as_fd(), &temp_cstr)
-                .map_err(|e| e.to_string())?;
+                .map_err(EnsureError::from_io)?;
             let mut copied_bytes = 0u64;
             let mut expected_exec_modes: HashMap<String, u32> = HashMap::with_capacity(files.len());
             for (rel, expected) in files {
-                let _ = zeron_plugin_guard::path::join(source, rel)?;
-                let (dirs, file_name) = split_rel_parts(rel)?;
+                let _ = zeron_plugin_guard::path::join(source, rel).map_err(EnsureError::Failed)?;
+                let (dirs, file_name) = split_rel_parts(rel).map_err(EnsureError::Failed)?;
                 let remaining = MAX_SNAPSHOT_BYTES.saturating_sub(copied_bytes);
-                let (bytes, src_mode) = unix_nofollow::read_rel_file_bounded_with_mode_nofollow(
-                    source_fd.as_fd(),
-                    &dirs,
-                    file_name,
-                    remaining.min(usize::MAX as u64) as usize,
-                    "snapshot exceeds size limit",
-                )?;
+                let (bytes, src_mode) =
+                    unix_nofollow::read_rel_file_bounded_with_mode_nofollow_checked(
+                        source_fd.as_fd(),
+                        &dirs,
+                        file_name,
+                        remaining.min(usize::MAX as u64) as usize,
+                        "snapshot exceeds size limit",
+                    )?;
                 copied_bytes = copied_bytes.saturating_add(bytes.len() as u64);
                 if &sha256_hex(&bytes) != expected {
-                    return Err(format!("{rel} changed while it was copied"));
+                    return Err(EnsureError::Failed(format!(
+                        "{rel} changed while it was copied"
+                    )));
                 }
                 let file_cstr = unix_nofollow::cstr_name(std::ffi::OsStr::new(file_name))
-                    .map_err(|e| e.to_string())?;
+                    .map_err(|e| EnsureError::Failed(e.to_string()))?;
                 if dirs.is_empty() {
                     unix_nofollow::create_file_readonly_with_source_mode_at(
                         temp_fd.as_fd(),
@@ -423,25 +484,25 @@ pub fn ensure(
                         &bytes,
                         src_mode,
                     )
-                    .map_err(|e| e.to_string())?;
+                    .map_err(EnsureError::from_io)?;
                 } else {
                     let sub_fd = unix_nofollow::ensure_rel_dir_at(temp_fd.as_fd(), &dirs)
-                        .map_err(|e| e.to_string())?;
+                        .map_err(EnsureError::from_io)?;
                     unix_nofollow::create_file_readonly_with_source_mode_at(
                         sub_fd.as_fd(),
                         &file_cstr,
                         &bytes,
                         src_mode,
                     )
-                    .map_err(|e| e.to_string())?;
+                    .map_err(EnsureError::from_io)?;
                 }
                 expected_exec_modes.insert(rel.clone(), src_mode & 0o111);
             }
             if manifest_bytes.len() > MAX_MANIFEST_BYTES {
-                return Err("manifest exceeds size limit".into());
+                return Err(EnsureError::Failed("manifest exceeds size limit".into()));
             }
             unix_nofollow::create_file_readonly_at(temp_fd.as_fd(), &manifest_cstr, manifest_bytes)
-                .map_err(|e| e.to_string())?;
+                .map_err(EnsureError::from_io)?;
             // Verify the exact staged directory handle (contents, inventory,
             // AND Unix execute bits) before publishing it, and hold `temp_fd`
             // open through publication so we can verify that the published
@@ -451,44 +512,65 @@ pub fn ensure(
                 manifest_bytes,
                 files,
                 &expected_exec_modes,
-            )?;
-            let temp_id = unix_nofollow::fd_identity(temp_fd.as_fd()).map_err(|e| e.to_string())?;
+            )
+            .map_err(EnsureError::from)?;
+            let temp_id =
+                unix_nofollow::fd_identity(temp_fd.as_fd()).map_err(EnsureError::from_io)?;
             if unix_nofollow::lstat_identity(id_fd.as_fd(), &temp_cstr)
-                .map_err(|e| e.to_string())?
+                .map_err(EnsureError::from_io)?
                 != temp_id
             {
-                return Err("staged snapshot directory changed before publish".into());
+                return Err(EnsureError::Failed(
+                    "staged snapshot directory changed before publish".into(),
+                ));
             }
             match unix_nofollow::rename_at(id_fd.as_fd(), &temp_cstr, &hash_cstr) {
                 Ok(()) => {
                     let published_fd = unix_nofollow::openat_dir_nofollow(id_fd.as_fd(), &hash_cstr)
-                        .map_err(|e| e.to_string())?;
+                        .map_err(EnsureError::from_io)?;
                     let published_id = unix_nofollow::fd_identity(published_fd.as_fd())
-                        .map_err(|e| e.to_string())?;
+                        .map_err(EnsureError::from_io)?;
                     drop(temp_fd);
                     if published_id != temp_id {
-                        return Err("published snapshot identity changed".into());
+                        return Err(EnsureError::Failed(
+                            "published snapshot identity changed".into(),
+                        ));
                     }
                     Ok(())
                 }
                 // Another rescan made it first (and it's a real dir under `id_fd`
                 // holding exactly the signed files and matching execute bits).
-                Err(_) => {
+                Err(rename_err) => {
                     drop(temp_fd);
                     match unix_nofollow::openat_dir_nofollow_classified(id_fd.as_fd(), &hash_cstr) {
-                        Ok(unix_nofollow::OpenChildDir::RealDir(existing))
-                            if unix_nofollow::verify_fd_with_expected_exec(
+                        Ok(unix_nofollow::OpenChildDir::RealDir(existing)) => {
+                            match unix_nofollow::verify_fd_with_expected_exec(
                                 existing.as_fd(),
                                 manifest_bytes,
                                 files,
                                 &expected_exec_modes,
-                            )
-                            .is_ok() =>
-                        {
-                            let _ = unix_nofollow::remove_at_nofollow(id_fd.as_fd(), &temp_cstr);
-                            Ok(())
+                            ) {
+                                Ok(()) => {
+                                    let _ =
+                                        unix_nofollow::remove_at_nofollow(id_fd.as_fd(), &temp_cstr);
+                                    Ok(())
+                                }
+                                Err(CacheVerifyError::Transient(why)) => {
+                                    Err(EnsureError::Transient(why))
+                                }
+                                Err(CacheVerifyError::Invalid(_)) => {
+                                    Err(EnsureError::from_io_or(rename_err, || {
+                                        "couldn't publish snapshot".into()
+                                    }))
+                                }
+                            }
                         }
-                        _ => Err("couldn't publish snapshot".into()),
+                        Err(err) if zeron_update::is_transient_io_error(&err) => {
+                            Err(EnsureError::Transient(err.to_string()))
+                        }
+                        _ => Err(EnsureError::from_io_or(rename_err, || {
+                            "couldn't publish snapshot".into()
+                        })),
                     }
                 }
             }
@@ -509,15 +591,15 @@ pub fn ensure(
         let manifest_u16 = win_nofollow::encode_name(std::ffi::OsStr::new(MANIFEST_FILE));
 
         let plugins_dir_h =
-            win_nofollow::open_dir_nofollow(plugins_dir).map_err(|e| e.to_string())?;
+            win_nofollow::open_dir_nofollow(plugins_dir).map_err(EnsureError::from_io)?;
         let loaded_dir_h =
             win_nofollow::ensure_child_dir_nofollow(plugins_dir_h.as_handle(), &loaded_u16)
-                .map_err(|e| e.to_string())?;
+                .map_err(EnsureError::from_io)?;
         let id_dir_h = win_nofollow::ensure_child_dir_nofollow(loaded_dir_h.as_handle(), &id_u16)
-            .map_err(|e| e.to_string())?;
+            .map_err(EnsureError::from_io)?;
 
         match win_nofollow::open_child_dir_nofollow_classified(id_dir_h.as_handle(), &hash_u16)
-            .map_err(|e| e.to_string())?
+            .map_err(EnsureError::from_io)?
         {
             win_nofollow::OpenChildDir::RealDir(existing) => {
                 match win_nofollow::verify_handle_checked(
@@ -527,7 +609,7 @@ pub fn ensure(
                 ) {
                     Ok(()) => return Ok(target),
                     Err(CacheVerifyError::Transient(why)) => {
-                        return Err(why);
+                        return Err(EnsureError::Transient(why));
                     }
                     Err(CacheVerifyError::Invalid(why)) => {
                         tracing::warn!(plugin = %id, %why, "plugins: a snapshot didn't match what it should hold; made again");
@@ -536,30 +618,30 @@ pub fn ensure(
                             id_dir_h.as_handle(),
                             &hash_u16,
                         )
-                        .map_err(|e| e.to_string())?;
+                        .map_err(EnsureError::from_io)?;
                     }
                 }
             }
             win_nofollow::OpenChildDir::NotDirOrReparse => {
                 win_nofollow::delete_child_non_dir_or_reparse(id_dir_h.as_handle(), &hash_u16)
-                    .map_err(|e| e.to_string())?;
+                    .map_err(EnsureError::from_io)?;
             }
             win_nofollow::OpenChildDir::NotFound => {}
         }
 
-        let source_dir_h = win_nofollow::open_dir_nofollow(source).map_err(|e| e.to_string())?;
-        let result = (|| -> Result<(), String> {
+        let source_dir_h = win_nofollow::open_dir_nofollow(source).map_err(EnsureError::from_io)?;
+        let result = (|| -> Result<(), EnsureError> {
             let temp_dir_h = win_nofollow::create_child_dir_for_rename(
                 id_dir_h.as_handle(),
                 &temp_u16,
             )
-            .map_err(|e| e.to_string())?;
+            .map_err(EnsureError::from_io)?;
             let mut copied_bytes = 0u64;
             for (rel, expected) in files {
-                let _ = zeron_plugin_guard::path::join(source, rel)?;
-                let (dirs, file_name) = split_rel_parts(rel)?;
+                let _ = zeron_plugin_guard::path::join(source, rel).map_err(EnsureError::Failed)?;
+                let (dirs, file_name) = split_rel_parts(rel).map_err(EnsureError::Failed)?;
                 let remaining = MAX_SNAPSHOT_BYTES.saturating_sub(copied_bytes);
-                let bytes = win_nofollow::read_rel_file_bounded_nofollow(
+                let bytes = win_nofollow::read_rel_file_bounded_nofollow_checked(
                     source_dir_h.as_handle(),
                     &dirs,
                     file_name,
@@ -568,7 +650,9 @@ pub fn ensure(
                 )?;
                 copied_bytes = copied_bytes.saturating_add(bytes.len() as u64);
                 if &sha256_hex(&bytes) != expected {
-                    return Err(format!("{rel} changed while it was copied"));
+                    return Err(EnsureError::Failed(format!(
+                        "{rel} changed while it was copied"
+                    )));
                 }
                 let file_u16 = win_nofollow::encode_name(std::ffi::OsStr::new(file_name));
                 if dirs.is_empty() {
@@ -577,27 +661,28 @@ pub fn ensure(
                         &file_u16,
                         &bytes,
                     )
-                    .map_err(|e| e.to_string())?;
+                    .map_err(EnsureError::from_io)?;
                 } else {
                     let sub_h = win_nofollow::ensure_rel_dir_handle(temp_dir_h.as_handle(), &dirs)
-                        .map_err(|e| e.to_string())?;
+                        .map_err(EnsureError::from_io)?;
                     win_nofollow::create_file_readonly_child(sub_h.as_handle(), &file_u16, &bytes)
-                        .map_err(|e| e.to_string())?;
+                        .map_err(EnsureError::from_io)?;
                 }
             }
             if manifest_bytes.len() > MAX_MANIFEST_BYTES {
-                return Err("manifest exceeds size limit".into());
+                return Err(EnsureError::Failed("manifest exceeds size limit".into()));
             }
             win_nofollow::create_file_readonly_child(
                 temp_dir_h.as_handle(),
                 &manifest_u16,
                 manifest_bytes,
             )
-            .map_err(|e| e.to_string())?;
+            .map_err(EnsureError::from_io)?;
             // Verify the exact staged directory handle before publishing it.
-            win_nofollow::verify_handle(temp_dir_h.as_handle(), manifest_bytes, files)?;
-            let temp_id =
-                win_nofollow::handle_identity(temp_dir_h.as_handle()).map_err(|e| e.to_string())?;
+            win_nofollow::verify_handle_checked(temp_dir_h.as_handle(), manifest_bytes, files)
+                .map_err(EnsureError::from)?;
+            let temp_id = win_nofollow::handle_identity(temp_dir_h.as_handle())
+                .map_err(EnsureError::from_io)?;
             // Publish THAT SAME open directory handle relative to `id_dir_h` and
             // confirm the published entry resolves to the exact same file index.
             match win_nofollow::rename_open_handle(
@@ -611,40 +696,62 @@ pub fn ensure(
                         id_dir_h.as_handle(),
                         &hash_u16,
                     )
-                    .map_err(|e| e.to_string())?
+                    .map_err(EnsureError::from_io)?
                     {
                         win_nofollow::OpenChildDir::RealDir(h) => h,
-                        _ => return Err("published snapshot isn't a real folder".into()),
+                        _ => {
+                            return Err(EnsureError::Failed(
+                                "published snapshot isn't a real folder".into(),
+                            ));
+                        }
                     };
                     let published_id = win_nofollow::handle_identity(published.as_handle())
-                        .map_err(|e| e.to_string())?;
+                        .map_err(EnsureError::from_io)?;
                     drop(temp_dir_h);
                     if published_id != temp_id {
-                        return Err("published snapshot identity changed".into());
+                        return Err(EnsureError::Failed(
+                            "published snapshot identity changed".into(),
+                        ));
                     }
                     Ok(())
                 }
                 // Another rescan made it first (and it's a real dir under `id_dir_h`
                 // holding exactly the signed files).
-                Err(_) => {
+                Err(rename_err) => {
                     drop(temp_dir_h);
                     match win_nofollow::open_child_dir_nofollow_classified(
                         id_dir_h.as_handle(),
                         &hash_u16,
                     ) {
-                        Ok(win_nofollow::OpenChildDir::RealDir(existing))
-                            if win_nofollow::verify_handle(
+                        Ok(win_nofollow::OpenChildDir::RealDir(existing)) => {
+                            match win_nofollow::verify_handle_checked(
                                 existing.as_handle(),
                                 manifest_bytes,
                                 files,
-                            )
-                            .is_ok() =>
-                        {
-                            let _ =
-                                win_nofollow::remove_child_nofollow(id_dir_h.as_handle(), &temp_u16);
-                            Ok(())
+                            ) {
+                                Ok(()) => {
+                                    let _ = win_nofollow::remove_child_nofollow(
+                                        id_dir_h.as_handle(),
+                                        &temp_u16,
+                                    );
+                                    Ok(())
+                                }
+                                Err(CacheVerifyError::Transient(why)) => {
+                                    Err(EnsureError::Transient(why))
+                                }
+                                Err(CacheVerifyError::Invalid(_)) => {
+                                    Err(EnsureError::from_io_or(rename_err, || {
+                                        "couldn't publish snapshot".into()
+                                    }))
+                                }
+                            }
                         }
-                        _ => Err("couldn't publish snapshot".into()),
+                        Err(err) if zeron_update::is_transient_io_error(&err) => {
+                            Err(EnsureError::Transient(err.to_string()))
+                        }
+                        _ => Err(EnsureError::from_io_or(rename_err, || {
+                            "couldn't publish snapshot".into()
+                        })),
                     }
                 }
             }
@@ -821,10 +928,10 @@ mod unix_nofollow {
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     use super::{
-        CacheVerifyError, DirIdentity, FileHashes, LOADED_DIR, MANIFEST_FILE, MAX_MANIFEST_BYTES,
-        MAX_REMOVE_DEPTH, MAX_REMOVE_ENTRIES, MAX_SNAPSHOT_BYTES, MAX_SNAPSHOT_DEPTH,
-        MAX_SNAPSHOT_ENTRIES, MAX_SNAPSHOT_FILES, REMOVE_BATCH_SIZE, WalkedSnapshot,
-        check_verified_walk, hash_file_bounded_checked, read_bounded, read_bounded_checked,
+        CacheVerifyError, DirIdentity, EnsureError, FileHashes, LOADED_DIR, MANIFEST_FILE,
+        MAX_MANIFEST_BYTES, MAX_REMOVE_DEPTH, MAX_REMOVE_ENTRIES, MAX_SNAPSHOT_BYTES,
+        MAX_SNAPSHOT_DEPTH, MAX_SNAPSHOT_ENTRIES, MAX_SNAPSHOT_FILES, REMOVE_BATCH_SIZE,
+        WalkedSnapshot, check_verified_walk, hash_file_bounded_checked, read_bounded_checked,
         split_rel_parts,
     };
 
@@ -1072,6 +1179,32 @@ mod unix_nofollow {
     /// Read a regular file at `dirs/file_name` relative to `source_fd` without
     /// following any symlink at any component, enforcing `max_bytes` and
     /// returning both its bytes and its `fstat` permission mode (`st_mode & 0o777`).
+    pub(super) fn read_rel_file_bounded_with_mode_nofollow_checked(
+        source_fd: BorrowedFd<'_>,
+        dirs: &[&str],
+        file_name: &str,
+        max_bytes: usize,
+        too_big_msg: &str,
+    ) -> Result<(Vec<u8>, u32), EnsureError> {
+        let mut current: Option<OwnedFd> = None;
+        for part in dirs {
+            let cpart = cstr_name(OsStr::new(part))
+                .map_err(|e| EnsureError::Failed(e.to_string()))?;
+            let parent = current.as_ref().map_or(source_fd, |fd| fd.as_fd());
+            let next = openat_dir_nofollow(parent, &cpart)
+                .map_err(|err| EnsureError::from_io_or(err, || format!("{file_name} changed")))?;
+            current = Some(next);
+        }
+        let parent = current.as_ref().map_or(source_fd, |fd| fd.as_fd());
+        let cfile = cstr_name(OsStr::new(file_name))
+            .map_err(|e| EnsureError::Failed(e.to_string()))?;
+        let (mut file, mode) = openat_file_with_mode_nofollow(parent, &cfile)
+            .map_err(|err| EnsureError::from_io_or(err, || format!("{file_name} changed")))?;
+        let bytes = read_bounded_checked(&mut file, max_bytes, too_big_msg)
+            .map_err(EnsureError::from)?;
+        Ok((bytes, mode))
+    }
+
     pub(super) fn read_rel_file_bounded_with_mode_nofollow(
         source_fd: BorrowedFd<'_>,
         dirs: &[&str],
@@ -1079,20 +1212,14 @@ mod unix_nofollow {
         max_bytes: usize,
         too_big_msg: &str,
     ) -> Result<(Vec<u8>, u32), String> {
-        let mut current: Option<OwnedFd> = None;
-        for part in dirs {
-            let cpart = cstr_name(OsStr::new(part)).map_err(|e| e.to_string())?;
-            let parent = current.as_ref().map_or(source_fd, |fd| fd.as_fd());
-            let next =
-                openat_dir_nofollow(parent, &cpart).map_err(|_| format!("{file_name} changed"))?;
-            current = Some(next);
-        }
-        let parent = current.as_ref().map_or(source_fd, |fd| fd.as_fd());
-        let cfile = cstr_name(OsStr::new(file_name)).map_err(|e| e.to_string())?;
-        let (mut file, mode) = openat_file_with_mode_nofollow(parent, &cfile)
-            .map_err(|_| format!("{file_name} changed"))?;
-        let bytes = read_bounded(&mut file, max_bytes, too_big_msg)?;
-        Ok((bytes, mode))
+        read_rel_file_bounded_with_mode_nofollow_checked(
+            source_fd,
+            dirs,
+            file_name,
+            max_bytes,
+            too_big_msg,
+        )
+        .map_err(EnsureError::into_string)
     }
 
     pub(super) fn read_rel_file_bounded_nofollow(
@@ -1231,15 +1358,17 @@ mod unix_nofollow {
         manifest_bytes: &[u8],
         files: &FileHashes,
         expected_exec_modes: &std::collections::HashMap<String, u32>,
-    ) -> Result<(), String> {
+    ) -> Result<(), CacheVerifyError> {
         let mut walked = WalkedSnapshot::default();
-        walk_fd(dir_fd, "", 0, &mut walked).map_err(CacheVerifyError::into_string)?;
+        walk_fd(dir_fd, "", 0, &mut walked)?;
         let exec_modes = std::mem::take(&mut walked.file_exec_modes);
-        check_verified_walk(walked, manifest_bytes, files)?;
+        check_verified_walk(walked, manifest_bytes, files).map_err(CacheVerifyError::Invalid)?;
         for (rel, want_exec) in expected_exec_modes {
             let got_exec = exec_modes.get(rel).copied().unwrap_or(0);
             if got_exec != *want_exec {
-                return Err(format!("{rel} execute permissions did not match staged mode"));
+                return Err(CacheVerifyError::Invalid(format!(
+                    "{rel} execute permissions did not match staged mode"
+                )));
             }
         }
         Ok(())
@@ -1643,10 +1772,10 @@ mod win_nofollow {
     };
 
     use super::{
-        CacheVerifyError, DirIdentity, FileHashes, LOADED_DIR, MANIFEST_FILE, MAX_MANIFEST_BYTES,
-        MAX_REMOVE_DEPTH, MAX_REMOVE_ENTRIES, MAX_SNAPSHOT_BYTES, MAX_SNAPSHOT_DEPTH,
-        MAX_SNAPSHOT_ENTRIES, MAX_SNAPSHOT_FILES, REMOVE_BATCH_SIZE, WalkedSnapshot,
-        check_verified_walk, hash_file_bounded_checked, read_bounded, read_bounded_checked,
+        CacheVerifyError, DirIdentity, EnsureError, FileHashes, LOADED_DIR, MANIFEST_FILE,
+        MAX_MANIFEST_BYTES, MAX_REMOVE_DEPTH, MAX_REMOVE_ENTRIES, MAX_SNAPSHOT_BYTES,
+        MAX_SNAPSHOT_DEPTH, MAX_SNAPSHOT_ENTRIES, MAX_SNAPSHOT_FILES, REMOVE_BATCH_SIZE,
+        WalkedSnapshot, check_verified_walk, hash_file_bounded_checked, read_bounded_checked,
     };
 
     const OBJ_DONT_REPARSE: u32 = 0x0000_1000;
@@ -2180,6 +2309,35 @@ mod win_nofollow {
 
     /// Read a regular file at `dirs/file_name` relative to `source` without
     /// following any symlink or junction at any component, enforcing `max_bytes`.
+    pub(super) fn read_rel_file_bounded_nofollow_checked(
+        source: BorrowedHandle<'_>,
+        dirs: &[&str],
+        file_name: &str,
+        max_bytes: usize,
+        too_big_msg: &str,
+    ) -> Result<Vec<u8>, EnsureError> {
+        let mut current: Option<OwnedHandle> = None;
+        for part in dirs {
+            let u16_part = encode_name(OsStr::new(part));
+            let parent = current.as_ref().map_or(source, |h| h.as_handle());
+            let next = match open_child_dir_nofollow_classified(parent, &u16_part) {
+                Ok(OpenChildDir::RealDir(h)) => h,
+                Err(err) => {
+                    return Err(EnsureError::from_io_or(err, || {
+                        format!("{file_name} changed")
+                    }));
+                }
+                Ok(_) => return Err(EnsureError::Failed(format!("{file_name} changed"))),
+            };
+            current = Some(next);
+        }
+        let parent = current.as_ref().map_or(source, |h| h.as_handle());
+        let u16_file = encode_name(OsStr::new(file_name));
+        let mut file = open_child_file_nofollow(parent, &u16_file)
+            .map_err(|err| EnsureError::from_io_or(err, || format!("{file_name} changed")))?;
+        read_bounded_checked(&mut file, max_bytes, too_big_msg).map_err(EnsureError::from)
+    }
+
     pub(super) fn read_rel_file_bounded_nofollow(
         source: BorrowedHandle<'_>,
         dirs: &[&str],
@@ -2187,21 +2345,8 @@ mod win_nofollow {
         max_bytes: usize,
         too_big_msg: &str,
     ) -> Result<Vec<u8>, String> {
-        let mut current: Option<OwnedHandle> = None;
-        for part in dirs {
-            let u16_part = encode_name(OsStr::new(part));
-            let parent = current.as_ref().map_or(source, |h| h.as_handle());
-            let next = match open_child_dir_nofollow_classified(parent, &u16_part) {
-                Ok(OpenChildDir::RealDir(h)) => h,
-                _ => return Err(format!("{file_name} changed")),
-            };
-            current = Some(next);
-        }
-        let parent = current.as_ref().map_or(source, |h| h.as_handle());
-        let u16_file = encode_name(OsStr::new(file_name));
-        let mut file =
-            open_child_file_nofollow(parent, &u16_file).map_err(|_| format!("{file_name} changed"))?;
-        read_bounded(&mut file, max_bytes, too_big_msg)
+        read_rel_file_bounded_nofollow_checked(source, dirs, file_name, max_bytes, too_big_msg)
+            .map_err(EnsureError::into_string)
     }
 
     /// Walk `dir` strictly relative to open handles, streaming entries in fixed

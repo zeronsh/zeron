@@ -67,12 +67,36 @@ impl Decision {
     }
 }
 
+/// Outcome of reading `.state.json` from disk.
+///
+/// Missing files (`NotFound`) load cleanly as `State::default()`, whereas OS
+/// read errors (such as `PermissionDenied` or Windows sharing locks) report
+/// `Unreadable` so the engine defers migration, pruning, and saves rather than
+/// overwriting an unreadable `.state.json` with an empty state.
+pub enum LoadState {
+    Loaded(State),
+    Unreadable(std::io::Error),
+}
+
 impl State {
+    pub fn load_checked(plugins_dir: &Path) -> LoadState {
+        match std::fs::read(plugins_dir.join(STATE_FILE)) {
+            Ok(bytes) => {
+                let state = serde_json::from_slice(&bytes).unwrap_or_default();
+                LoadState::Loaded(state)
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                LoadState::Loaded(State::default())
+            }
+            Err(err) => LoadState::Unreadable(err),
+        }
+    }
+
     pub fn load(plugins_dir: &Path) -> Self {
-        std::fs::read(plugins_dir.join(STATE_FILE))
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default()
+        match Self::load_checked(plugins_dir) {
+            LoadState::Loaded(state) => state,
+            LoadState::Unreadable(_) => Self::default(),
+        }
     }
 
     pub fn save(&self, plugins_dir: &Path) -> Result<(), String> {

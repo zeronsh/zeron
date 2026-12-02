@@ -1590,8 +1590,11 @@ pub fn windows_version_files_complete(files: &Path) -> bool {
 
 /// Whether `release_version` is a strictly older pre-manifest Windows release
 /// (`< running_version` AND `<= 0.3.23`) that predates [`PACKAGE_MANIFEST_FILE`]
-/// or the `beta\<version>\` zgx layout.
-pub fn is_supported_legacy_windows_release(release_version: &str, running_version: &str) -> bool {
+/// while still requiring its `beta\<version>\` resource folder (e.g. `0.3.22`).
+pub fn is_supported_pre_manifest_windows_release(
+    release_version: &str,
+    running_version: &str,
+) -> bool {
     let Some(candidate) = parse_version(release_version) else {
         return false;
     };
@@ -1602,6 +1605,27 @@ pub fn is_supported_legacy_windows_release(release_version: &str, running_versio
         return false;
     };
     candidate < running && candidate <= cutoff
+}
+
+/// Whether `release_version` is a strictly older pre-zgx Windows stable
+/// release (`< 0.3.0`, non-prerelease, AND `< running_version`) that shipped
+/// only a single executable with no `beta\<version>\` directory at all.
+/// Every stable `0.3.0+` release (such as `0.3.22`) and every zgx beta ships
+/// `beta\<version>\` and is never allowed to omit it.
+pub fn is_supported_pre_zgx_windows_release(
+    release_version: &str,
+    running_version: &str,
+) -> bool {
+    let Some(candidate) = parse_version(release_version) else {
+        return false;
+    };
+    let Some(running) = parse_version(running_version) else {
+        return false;
+    };
+    let Some(zgx_start) = parse_version("0.3.0") else {
+        return false;
+    };
+    candidate.pre.is_empty() && candidate < zgx_start && candidate < running
 }
 
 /// Whether an installed/downloaded Windows `beta\<version>\` folder for
@@ -1616,7 +1640,7 @@ pub fn windows_version_files_complete_for_release_from(
     allow_legacy_if_older: bool,
 ) -> bool {
     let is_older_pre_manifest = allow_legacy_if_older
-        && is_supported_legacy_windows_release(release_version, running_version);
+        && is_supported_pre_manifest_windows_release(release_version, running_version);
     let policy = if is_older_pre_manifest {
         ManifestPolicy::AllowLegacy
     } else {
@@ -1644,26 +1668,31 @@ pub fn windows_version_files_complete_for_release(
 /// Whether an unpacked Windows release ZIP at `unpacked` contains everything
 /// required for `release_version` relative to `running_version`.
 ///
-/// Current and newer releases always require a complete `beta\<release_version>\`
-/// folder with `package-manifest.json` and valid SHA-256 digests. Only a
-/// strictly older pre-manifest legacy release (going back to the old non-zgx
+/// Every zgx release (`0.3.0+` and every beta) requires a complete
+/// `beta\<release_version>\` folder (with `package-manifest.json` required for
+/// current/newer releases and `AllowLegacy` allowed only for pre-manifest
+/// `<= 0.3.23` releases strictly older than `running_version`). Only a strictly
+/// older pre-zgx stable release (`< 0.3.0`, going back to the old non-zgx
 /// single-executable app) may omit the `beta\` folder altogether.
 pub fn windows_unpacked_package_complete(
     unpacked: &Path,
     release_version: &str,
     running_version: &str,
 ) -> bool {
-    let version_dir = unpacked.join("beta").join(release_version);
-    if windows_version_files_complete_for_release_from(
-        &version_dir,
-        release_version,
-        running_version,
-        true,
-    ) {
+    let beta_dir = unpacked.join("beta");
+    let version_dir = beta_dir.join(release_version);
+    if is_real_dir(&beta_dir)
+        && windows_version_files_complete_for_release_from(
+            &version_dir,
+            release_version,
+            running_version,
+            true,
+        )
+    {
         return true;
     }
-    is_supported_legacy_windows_release(release_version, running_version)
-        && !unpacked.join("beta").exists()
+    is_supported_pre_zgx_windows_release(release_version, running_version)
+        && std::fs::symlink_metadata(&beta_dir).is_err()
 }
 
 /// Sidecar file inside a Windows `.zeron-update-*` staging directory recording
@@ -1705,17 +1734,20 @@ pub fn valid_windows_version(version: &str) -> bool {
 /// Validate a staged Windows update's `version` and `stage-kind` sidecars
 /// BEFORE moving any files or swapping `zeron.exe`.
 ///
-/// - Requires a readable, syntactically valid `version` sidecar so an
-///   unreadable sidecar can never skip verification or cause cleanup to delete
-///   the newly installed version folder.
+/// - Requires a readable, syntactically valid `version` sidecar bound to
+///   `probed_exe_version` (when supplied from running `staged --version`) so an
+///   unreadable or mismatched sidecar can never skip verification or cause
+///   cleanup to delete the newly installed version folder.
+/// - For `Packaged` updates, verifies the exact incoming
+///   `package\beta\<version>\` directory is complete before moving any files.
 /// - Preserves the staging decision (`SingleExe` vs `Packaged` vs
-///   `LegacyPackaged`) so a managed single-executable `apps/zeron` update to a
-///   newer stable release succeeds while a zgx install or damaged ZIP without
-///   `beta\<version>\` is rejected.
+///   `LegacyPackaged`), allowing `LegacyPackaged` (omitting `beta\`) ONLY for
+///   strictly older pre-zgx stable releases (`< 0.3.0`).
 pub fn validate_windows_apply_stage(
     staged: &Path,
     is_zgx_install: bool,
     running_version: &str,
+    probed_exe_version: Option<&str>,
 ) -> anyhow::Result<(String, WindowsStageKind)> {
     let version_raw = std::fs::read_to_string(staged.with_file_name("version"))
         .context("reading the staged update's version")?;
@@ -1724,9 +1756,17 @@ pub fn validate_windows_apply_stage(
         valid_windows_version(version),
         "invalid staged Windows release version"
     );
+    if let Some(exe_ver) = probed_exe_version {
+        anyhow::ensure!(
+            exe_ver.trim() == version,
+            "staged executable version ({exe_ver}) does not match staged version sidecar ({version})"
+        );
+    }
     let package_dir = staged.with_file_name("package");
-    let has_package_beta = package_dir.join("beta").is_dir();
-    let allow_legacy = is_supported_legacy_windows_release(version, running_version);
+    let package_beta = package_dir.join("beta");
+    let has_package_beta = is_real_dir(&package_dir) && is_real_dir(&package_beta);
+    let incoming_version_dir = package_beta.join(version);
+    let allow_pre_zgx = is_supported_pre_zgx_windows_release(version, running_version);
     let kind_path = staged.with_file_name(WINDOWS_STAGE_KIND_FILE);
     let explicit_kind = match std::fs::read_to_string(&kind_path) {
         Ok(text) => Some(text.trim().to_owned()),
@@ -1738,21 +1778,27 @@ pub fn validate_windows_apply_stage(
     let kind = match explicit_kind.as_deref() {
         Some("single-exe") => {
             anyhow::ensure!(
-                !is_zgx_install && !package_dir.exists(),
+                !is_zgx_install && std::fs::symlink_metadata(&package_dir).is_err(),
                 "a single-executable update cannot replace a packaged Zeron installation"
             );
             WindowsStageKind::SingleExe
         }
         Some("packaged") => {
             anyhow::ensure!(
-                has_package_beta,
-                "staged packaged update is missing its beta\\{version} folder"
+                has_package_beta
+                    && windows_version_files_complete_for_release_from(
+                        &incoming_version_dir,
+                        version,
+                        running_version,
+                        true,
+                    ),
+                "staged packaged update is missing or incomplete at beta\\{version}"
             );
             WindowsStageKind::Packaged
         }
         Some("legacy-packaged") => {
             anyhow::ensure!(
-                allow_legacy && !has_package_beta,
+                allow_pre_zgx && std::fs::symlink_metadata(&package_beta).is_err(),
                 "staged legacy package is not valid for Zeron {version}"
             );
             WindowsStageKind::LegacyPackaged
@@ -1760,10 +1806,19 @@ pub fn validate_windows_apply_stage(
         Some(other) => bail!("unrecognized staged Windows update kind: {other:?}"),
         None => {
             if has_package_beta {
+                anyhow::ensure!(
+                    windows_version_files_complete_for_release_from(
+                        &incoming_version_dir,
+                        version,
+                        running_version,
+                        true,
+                    ),
+                    "staged packaged update is missing or incomplete at beta\\{version}"
+                );
                 WindowsStageKind::Packaged
-            } else if !is_zgx_install && !package_dir.exists() {
+            } else if !is_zgx_install && std::fs::symlink_metadata(&package_dir).is_err() {
                 WindowsStageKind::SingleExe
-            } else if allow_legacy && !package_dir.join("beta").exists() {
+            } else if allow_pre_zgx && std::fs::symlink_metadata(&package_beta).is_err() {
                 WindowsStageKind::LegacyPackaged
             } else {
                 bail!("staged update is missing its beta\\{version} folder");
@@ -5600,22 +5655,36 @@ mod tests {
 
     #[test]
     fn windows_legacy_predicate_and_unpacked_package_completeness() {
-        // Strictly older pre-manifest releases qualify for legacy handling,
-        // while current, newer (including stable 0.3.23 vs running 0.3.23-beta.2),
-        // and post-0.3.23 releases always require package-manifest.json and beta\<ver>\.
-        assert!(!is_supported_legacy_windows_release("0.3.23", "0.3.23"));
-        assert!(!is_supported_legacy_windows_release("0.3.23", "0.3.23-beta.2"));
-        assert!(!is_supported_legacy_windows_release("0.3.24", "0.3.23"));
-        assert!(!is_supported_legacy_windows_release("0.3.24", "0.3.25"));
-        assert!(is_supported_legacy_windows_release("0.3.23-beta.1", "0.3.23"));
-        assert!(is_supported_legacy_windows_release("0.3.23", "0.3.24"));
-        assert!(is_supported_legacy_windows_release("0.3.23", "0.3.24-beta.1"));
-        assert!(is_supported_legacy_windows_release("0.2.139", "0.3.23"));
+        // Pre-manifest eligibility (`<= 0.3.23` AND `< running`):
+        // strictly older zgx releases (like 0.3.22 on 0.3.23, or 0.3.23 on 0.3.24)
+        // may lack `package-manifest.json`, while current, newer (including stable
+        // 0.3.23 vs running 0.3.23-beta.2), and post-0.3.23 releases require it.
+        assert!(!is_supported_pre_manifest_windows_release("0.3.23", "0.3.23"));
+        assert!(!is_supported_pre_manifest_windows_release("0.3.23", "0.3.23-beta.2"));
+        assert!(!is_supported_pre_manifest_windows_release("0.3.24", "0.3.23"));
+        assert!(!is_supported_pre_manifest_windows_release("0.3.24", "0.3.25"));
+        assert!(is_supported_pre_manifest_windows_release("0.3.22", "0.3.23"));
+        assert!(is_supported_pre_manifest_windows_release("0.3.23-beta.1", "0.3.23"));
+        assert!(is_supported_pre_manifest_windows_release("0.3.23", "0.3.24"));
+        assert!(is_supported_pre_manifest_windows_release("0.3.23", "0.3.24-beta.1"));
+        assert!(is_supported_pre_manifest_windows_release("0.2.139", "0.3.23"));
+
+        // Pre-zgx eligibility (omitting `beta/` completely): ONLY strictly older
+        // non-prerelease `< 0.3.0` releases. `0.3.22` shipped `beta/0.3.22`, so it
+        // must NEVER qualify to omit `beta/`.
+        assert!(!is_supported_pre_zgx_windows_release("0.3.22", "0.3.23"));
+        assert!(!is_supported_pre_zgx_windows_release("0.3.0", "0.3.23"));
+        assert!(!is_supported_pre_zgx_windows_release("0.2.137-beta.6", "0.3.23"));
+        assert!(!is_supported_pre_zgx_windows_release("0.2.139", "0.2.139"));
+        assert!(is_supported_pre_zgx_windows_release("0.2.139", "0.3.23"));
+        assert!(is_supported_pre_zgx_windows_release("0.2.138", "0.3.23"));
 
         // An unpacked ZIP with only zeron.exe (no `beta/` folder) is rejected for
-        // current and newer releases, and accepted only for strictly older legacy ones.
+        // `0.3.22` (an older zgx release!), `0.3.23`, and `0.3.24`, and accepted
+        // ONLY for strictly older pre-zgx stable releases (`< 0.3.0`, e.g. `0.2.139`).
         let unpacked = tempfile::tempdir().unwrap();
         std::fs::write(unpacked.path().join("zeron.exe"), "").unwrap();
+        assert!(!windows_unpacked_package_complete(unpacked.path(), "0.3.22", "0.3.23"));
         assert!(!windows_unpacked_package_complete(unpacked.path(), "0.3.23", "0.3.23"));
         assert!(!windows_unpacked_package_complete(unpacked.path(), "0.3.23", "0.3.23-beta.2"));
         assert!(!windows_unpacked_package_complete(unpacked.path(), "0.3.24", "0.3.23"));
@@ -5717,13 +5786,51 @@ mod tests {
         let staged_exe = stage.join("zeron.exe");
         std::fs::write(&staged_exe, "").unwrap();
 
+        let write_complete_ver = |root: &Path, ver: &str| {
+            std::fs::create_dir_all(root.join("engine")).unwrap();
+            std::fs::write(root.join("engine/zeron.exe"), "").unwrap();
+            std::fs::create_dir_all(root.join("ui")).unwrap();
+            for f in REQUIRED_UI_FILES {
+                std::fs::write(root.join("ui").join(f), "return {}").unwrap();
+            }
+            let mut builtins = serde_json::Map::new();
+            let mut builtins_sha256 = serde_json::Map::new();
+            for id in REQUIRED_BUILTIN_PLUGINS {
+                let p = root.join("plugins-builtin").join(id);
+                std::fs::create_dir_all(&p).unwrap();
+                let mp = p.join("zeron-plugin.json");
+                let ip = p.join("init.luau");
+                std::fs::write(&mp, format!(r#"{{"id":"{id}","entry":"init.luau"}}"#)).unwrap();
+                std::fs::write(&ip, "return {}").unwrap();
+                builtins.insert((*id).to_owned(), serde_json::json!(["init.luau", "zeron-plugin.json"]));
+                builtins_sha256.insert(
+                    (*id).to_owned(),
+                    serde_json::json!({
+                        "init.luau": sha256_real_file_hex(&ip).unwrap(),
+                        "zeron-plugin.json": sha256_real_file_hex(&mp).unwrap(),
+                    }),
+                );
+            }
+            std::fs::write(
+                root.join(PACKAGE_MANIFEST_FILE),
+                serde_json::json!({
+                    "engine_version": ver,
+                    "ui": REQUIRED_UI_FILES,
+                    "builtins": builtins,
+                    "builtins_sha256": builtins_sha256,
+                })
+                .to_string(),
+            )
+            .unwrap();
+        };
+
         // 1. Missing `version` sidecar is rejected before moving anything.
-        assert!(validate_windows_apply_stage(&staged_exe, true, "0.3.23").is_err());
-        assert!(validate_windows_apply_stage(&staged_exe, false, "0.3.23").is_err());
+        assert!(validate_windows_apply_stage(&staged_exe, true, "0.3.23", Some("0.3.24")).is_err());
+        assert!(validate_windows_apply_stage(&staged_exe, false, "0.3.23", Some("0.3.24")).is_err());
 
         // 2. Invalid `version` sidecar is rejected.
         std::fs::write(stage.join("version"), "../evil\n").unwrap();
-        assert!(validate_windows_apply_stage(&staged_exe, true, "0.3.23").is_err());
+        assert!(validate_windows_apply_stage(&staged_exe, true, "0.3.23", Some("0.3.24")).is_err());
 
         // 3. Unreadable `version` sidecar is rejected (Unix non-root).
         #[cfg(unix)]
@@ -5733,46 +5840,64 @@ mod tests {
             std::fs::write(&vpath, "0.3.24\n").unwrap();
             let orig = std::fs::metadata(&vpath).unwrap().permissions().mode();
             std::fs::set_permissions(&vpath, std::fs::Permissions::from_mode(0o000)).unwrap();
-            let res = validate_windows_apply_stage(&staged_exe, true, "0.3.23");
+            let res = validate_windows_apply_stage(&staged_exe, true, "0.3.23", Some("0.3.24"));
             std::fs::set_permissions(&vpath, std::fs::Permissions::from_mode(orig)).unwrap();
             assert!(res.is_err(), "unreadable version sidecar must fail apply validation");
         }
 
         // 4. Single-executable update to a newer stable release succeeds on a non-zgx install,
-        //    and is rejected on a zgx install.
+        //    and is rejected on a zgx install or when probed exe version disagrees.
         std::fs::write(stage.join("version"), "0.3.24\n").unwrap();
         std::fs::write(stage.join(WINDOWS_STAGE_KIND_FILE), WindowsStageKind::SingleExe.as_str())
             .unwrap();
         assert_eq!(
-            validate_windows_apply_stage(&staged_exe, false, "0.3.23").unwrap(),
+            validate_windows_apply_stage(&staged_exe, false, "0.3.23", Some("0.3.24")).unwrap(),
             ("0.3.24".to_string(), WindowsStageKind::SingleExe)
         );
         assert!(
-            validate_windows_apply_stage(&staged_exe, true, "0.3.23").is_err(),
+            validate_windows_apply_stage(&staged_exe, false, "0.3.23", Some("0.3.23")).is_err(),
+            "mismatched probed executable version must fail apply validation"
+        );
+        assert!(
+            validate_windows_apply_stage(&staged_exe, true, "0.3.23", Some("0.3.24")).is_err(),
             "single-exe stage must not replace a packaged zgx install"
         );
 
-        // 5. Packaged stage missing `package/beta` is rejected for current/newer release.
+        // 5. Packaged stage must contain a COMPLETE `package/beta/<version>` matching the sidecar
+        //    AND matching the probed executable version. Changing only the sidecar to `0.3.23` on
+        //    a staged `0.3.24` package fails both checks before moving anything.
         std::fs::write(stage.join(WINDOWS_STAGE_KIND_FILE), WindowsStageKind::Packaged.as_str())
             .unwrap();
-        assert!(validate_windows_apply_stage(&staged_exe, true, "0.3.23").is_err());
-        std::fs::create_dir_all(stage.join("package/beta/0.3.24")).unwrap();
+        assert!(validate_windows_apply_stage(&staged_exe, true, "0.3.23", Some("0.3.24")).is_err());
+        write_complete_ver(&stage.join("package/beta/0.3.24"), "0.3.24");
         assert_eq!(
-            validate_windows_apply_stage(&staged_exe, true, "0.3.23").unwrap(),
+            validate_windows_apply_stage(&staged_exe, true, "0.3.23", Some("0.3.24")).unwrap(),
             ("0.3.24".to_string(), WindowsStageKind::Packaged)
         );
+        // Tamper ONLY the `version` sidecar to `0.3.23`: rejected even if probed_exe_version is
+        // None (missing `package/beta/0.3.23`) AND when probed_exe_version is `Some("0.3.24")`.
+        std::fs::write(stage.join("version"), "0.3.23\n").unwrap();
+        assert!(validate_windows_apply_stage(&staged_exe, true, "0.3.23", None).is_err());
+        assert!(validate_windows_apply_stage(&staged_exe, true, "0.3.23", Some("0.3.24")).is_err());
 
-        // 6. Legacy-packaged stage omitting `beta/` is accepted ONLY for strictly older legacy releases.
+        // 6. Legacy-packaged stage omitting `beta/` is REJECTED for zgx release `0.3.22` (and
+        //    `0.3.24`), and accepted ONLY for strictly older pre-zgx stable releases (`< 0.3.0`).
         std::fs::remove_dir_all(stage.join("package")).unwrap();
         std::fs::write(
             stage.join(WINDOWS_STAGE_KIND_FILE),
             WindowsStageKind::LegacyPackaged.as_str(),
         )
         .unwrap();
-        assert!(validate_windows_apply_stage(&staged_exe, true, "0.3.23").is_err());
+        std::fs::write(stage.join("version"), "0.3.24\n").unwrap();
+        assert!(validate_windows_apply_stage(&staged_exe, true, "0.3.23", Some("0.3.24")).is_err());
+        std::fs::write(stage.join("version"), "0.3.22\n").unwrap();
+        assert!(
+            validate_windows_apply_stage(&staged_exe, true, "0.3.23", Some("0.3.22")).is_err(),
+            "0.3.22 shipped beta/0.3.22 and must NEVER be accepted as LegacyPackaged"
+        );
         std::fs::write(stage.join("version"), "0.2.139\n").unwrap();
         assert_eq!(
-            validate_windows_apply_stage(&staged_exe, true, "0.3.23").unwrap(),
+            validate_windows_apply_stage(&staged_exe, true, "0.3.23", Some("0.2.139")).unwrap(),
             ("0.2.139".to_string(), WindowsStageKind::LegacyPackaged)
         );
     }

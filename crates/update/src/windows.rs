@@ -176,6 +176,49 @@ async fn verify_staged_version(staged: &Path, version: &str) -> anyhow::Result<(
     Ok(())
 }
 
+/// Run `staged --version` synchronously (bounded to 15s) and return the
+/// version reported after `"zeron "`.
+fn probe_staged_version_blocking(staged: &Path) -> anyhow::Result<String> {
+    let mut child = std::process::Command::new(staged)
+        .arg("--version")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .context("running staged executable for version check")?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    let status = loop {
+        if let Some(status) = child.try_wait().context("waiting for staged executable")? {
+            break status;
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("staged executable version check timed out");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    };
+    ensure!(
+        status.success(),
+        "staged executable exited unsuccessfully during version check"
+    );
+    let mut out = Vec::new();
+    if let Some(stdout) = child.stdout.take() {
+        stdout
+            .take(4096)
+            .read_to_end(&mut out)
+            .context("reading staged executable version output")?;
+    }
+    let text = String::from_utf8_lossy(&out);
+    let trimmed = text.trim();
+    let version = trimmed
+        .strip_prefix("zeron ")
+        .filter(|v| !v.is_empty())
+        .context("staged executable has the wrong version or cannot run")?;
+    Ok(version.to_owned())
+}
+
 /// Stage a release from its package: the executable where the single-file
 /// path leaves one (its checksum beside it), the rest in [`PACKAGE`].
 /// From the feed at `base` (a channel's, or one release's own).
@@ -211,9 +254,9 @@ async fn stage_package(
         String::from_utf8_lossy(&output.stderr).trim()
     );
     std::fs::remove_file(&archive)?;
-    // The zgx app's package has its version's folder; only a strictly older
-    // pre-manifest legacy release (going back to the old non-zgx app) may omit
-    // the `beta\` folder altogether.
+    // Every zgx release (`0.3.0+` and every beta) has its version's folder;
+    // only a strictly older pre-zgx stable release (`< 0.3.0`, going back to
+    // the old non-zgx app) may omit the `beta\` folder altogether.
     ensure!(
         super::windows_unpacked_package_complete(&unpacked, &manifest.version, super::app_version()),
         "the package's {BETA}\\{} folder is incomplete",
@@ -659,13 +702,24 @@ fn apply_locked(staged: &Path, directory: &Path, relaunch: bool) -> anyhow::Resu
     verify(staged)?;
     recover_from_backup(&installed)?;
     let is_zgx_install = packaged() || version_files(directory, super::app_version()).is_dir();
-    let (version, stage_kind) =
-        super::validate_windows_apply_stage(staged, is_zgx_install, super::app_version())?;
+    let exe_version = probe_staged_version_blocking(staged)?;
+    let (version, stage_kind) = super::validate_windows_apply_stage(
+        staged,
+        is_zgx_install,
+        super::app_version(),
+        Some(&exe_version),
+    )?;
     let packaged_update = stage_kind == super::WindowsStageKind::Packaged;
     if packaged_update {
+        let incoming_has_manifest = staged
+            .with_file_name(PACKAGE)
+            .join(BETA)
+            .join(&version)
+            .join(super::PACKAGE_MANIFEST_FILE)
+            .exists();
         install_version_files(staged, directory)?;
-        let allow_legacy =
-            super::is_supported_legacy_windows_release(&version, super::app_version());
+        let allow_legacy = !incoming_has_manifest
+            && super::is_supported_pre_manifest_windows_release(&version, super::app_version());
         ensure!(
             super::windows_version_files_complete_for_release(
                 &version_files(directory, &version),

@@ -3328,6 +3328,46 @@ async fn plugins_legacy_linux_package_not_misclassified_as_damaged_zgx_package()
         .find(|p| p["id"] == "git")
         .unwrap();
     assert_eq!(squat["status"], "broken");
+
+    // 3. Removing ONLY `zeron.desktop` from a Linux zgx install carrying
+    //    `zgx-package` must STILL be detected as a damaged packaged install
+    //    (not fall back to non-packaged mode).
+    let missing_desktop = dir.path().join("missing-desktop-zgx-linux");
+    std::fs::create_dir_all(&missing_desktop).unwrap();
+    std::fs::write(missing_desktop.join("zeron"), "").unwrap();
+    std::fs::write(missing_desktop.join("zgx-package"), format!("{cur}\n")).unwrap();
+    let missing_desktop_exe = missing_desktop.join("zeron-engine");
+    std::fs::write(&missing_desktop_exe, "").unwrap();
+    write_packaged_desktop_resources(&missing_desktop, Some(cur));
+    assert!(
+        super::detect_bundled_install_for(&missing_desktop_exe, "linux", cur).is_some(),
+        "explicit zgx-package marker must detect packaged Linux install even when zeron.desktop is removed"
+    );
+
+    let md_data = dir.path().join("md-data");
+    std::fs::create_dir_all(md_data.join("plugins")).unwrap();
+    write_plugin(
+        &md_data.join("plugins"),
+        "git",
+        serde_json::json!({ "name": "SquatDesktop", "permissions": [] }),
+        None,
+    );
+    let md_plugins =
+        Plugins::with_discovered_exe(&md_data, "dev-md", &missing_desktop_exe, "linux", cur);
+    let md_list = call(&md_plugins, methods::LIST_PLUGINS, serde_json::json!({}))
+        .await
+        .unwrap();
+    assert_eq!(
+        md_list["roots"]["builtin_integrity_failed"], true,
+        "missing zeron.desktop in zgx-package install must report builtin_integrity_failed: {md_list}"
+    );
+    let md_squat = md_list["plugins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "git")
+        .unwrap();
+    assert_eq!(md_squat["status"], "broken");
 }
 
 #[tokio::test]
@@ -3610,4 +3650,250 @@ async fn plugins_new_plugin_refuses_missing_initialized_root_and_survives_concur
     );
     assert!(!f.plugins.plugins_dir().exists());
     std::fs::rename(&away, f.plugins.plugins_dir()).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn plugins_unreadable_state_json_is_not_overwritten_by_builtin_migration_and_recovers() {
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let plugins_dir = data.join("plugins");
+    std::fs::create_dir_all(&plugins_dir).unwrap();
+    let cur = zeron_update::current_version();
+
+    // Create a healthy packaged install matching the host Unix OS.
+    let exe = match std::env::consts::OS {
+        "macos" => {
+            let app = dir.path().join("StateGuard.app");
+            std::fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
+            std::fs::write(app.join("Contents/MacOS/zeron"), "").unwrap();
+            let exe = app.join("Contents/MacOS/Zeron Engine");
+            std::fs::write(&exe, "").unwrap();
+            std::fs::write(
+                app.join("Contents/Info.plist"),
+                format!("<plist><dict><key>ZeronEngineVersion</key><string>{cur}</string></dict></plist>"),
+            )
+            .unwrap();
+            write_packaged_desktop_resources(&app.join("Contents/Resources"), Some(cur));
+            exe
+        }
+        _ => {
+            let pkg = dir.path().join("state-guard-linux");
+            std::fs::create_dir_all(&pkg).unwrap();
+            std::fs::write(pkg.join("zeron"), "").unwrap();
+            std::fs::write(pkg.join("zeron.desktop"), "").unwrap();
+            std::fs::write(pkg.join("zgx-package"), format!("{cur}\n")).unwrap();
+            let exe = pkg.join("zeron-engine");
+            std::fs::write(&exe, "").unwrap();
+            write_packaged_desktop_resources(&pkg, Some(cur));
+            exe
+        }
+    };
+
+    // Create two user plugins: one owned, one with a saved decision.
+    write_plugin(
+        &plugins_dir,
+        "mine",
+        serde_json::json!({ "name": "Mine", "permissions": [] }),
+        None,
+    );
+    write_plugin(
+        &plugins_dir,
+        "third",
+        serde_json::json!({ "name": "Third", "permissions": [] }),
+        None,
+    );
+
+    // Seed an existing `.state.json` (unmigrated) with own, user decision,
+    // builtin_off, and a legacy built-in off decision (`github`).
+    let third_inspected = super::scan::inspect(&plugins_dir.join("third"), true);
+    let initial_state = serde_json::json!({
+        "own": ["mine"],
+        "decisions": {
+            "third": {
+                "allowed": true,
+                "author_key": null,
+                "permissions": [],
+                "content_hash": third_inspected.hash,
+                "off": false,
+                "grants": super::capability::record(third_inspected.manifest.as_ref().unwrap())
+            },
+            "github": {
+                "allowed": true,
+                "author_key": null,
+                "permissions": [],
+                "off": true
+            }
+        },
+        "builtin_off": ["git"]
+    });
+    let state_path = plugins_dir.join(super::status::STATE_FILE);
+    std::fs::write(
+        &state_path,
+        serde_json::to_vec_pretty(&initial_state).unwrap(),
+    )
+    .unwrap();
+
+    // Make `.state.json` unreadable while `<data>/plugins/` stays writable (0o755).
+    std::fs::set_permissions(&state_path, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+    let plugins = Plugins::with_discovered_exe(&data, "dev-s", &exe, std::env::consts::OS, cur);
+    let during = call(&plugins, methods::LIST_PLUGINS, serde_json::json!({}))
+        .await
+        .unwrap();
+    assert_eq!(during["roots"]["builtin"], true);
+
+    // Explicit state mutation must also refuse to overwrite unreadable `.state.json`.
+    let off_err = call(
+        &plugins,
+        methods::SET_PLUGIN_OFF,
+        serde_json::json!({ "id": "parallax-scenes", "off": true }),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        off_err.contains("Couldn't read your saved plugin choices"),
+        "expected unreadable-state refusal, got: {off_err}"
+    );
+
+    // Restore read permissions and verify `.state.json` was NEVER overwritten on disk.
+    std::fs::set_permissions(&state_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let preserved_on_disk: super::status::State =
+        serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
+    assert!(
+        preserved_on_disk.own.contains("mine"),
+        "own must not be wiped while .state.json was unreadable: {preserved_on_disk:?}"
+    );
+    assert!(
+        preserved_on_disk.decisions.contains_key("third"),
+        "user decisions must not be wiped while .state.json was unreadable: {preserved_on_disk:?}"
+    );
+    assert!(
+        preserved_on_disk.builtin_off.contains("git"),
+        "builtin_off must not be wiped while .state.json was unreadable: {preserved_on_disk:?}"
+    );
+    assert!(
+        !preserved_on_disk.builtin_off_migrated,
+        "migration must NOT have overwritten unreadable .state.json"
+    );
+
+    // Next scan reloads `.state.json`, migrates legacy `github` off switch,
+    // and restores all saved plugin choices cleanly.
+    let after = call(&plugins, methods::LIST_PLUGINS, serde_json::json!({}))
+        .await
+        .unwrap();
+    let items = after["plugins"].as_array().unwrap();
+    let mine = items.iter().find(|p| p["id"] == "mine").unwrap();
+    let third = items.iter().find(|p| p["id"] == "third").unwrap();
+    let git = items.iter().find(|p| p["id"] == "git").unwrap();
+    let github = items.iter().find(|p| p["id"] == "github").unwrap();
+    assert_eq!(mine["own"], true);
+    assert_eq!(mine["status"], "on");
+    assert_eq!(third["status"], "on");
+    assert_eq!(git["status"], "off");
+    assert_eq!(github["status"], "off");
+
+    let migrated_on_disk: super::status::State =
+        serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
+    assert!(migrated_on_disk.builtin_off_migrated);
+    assert!(migrated_on_disk.own.contains("mine"));
+    assert!(migrated_on_disk.decisions.contains_key("third"));
+    assert!(migrated_on_disk.builtin_off.contains("git"));
+    assert!(migrated_on_disk.builtin_off.contains("github"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn plugins_transient_cache_read_error_schedules_retry_and_recovers_subscribers() {
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    use std::os::unix::fs::PermissionsExt as _;
+    let f = fixture();
+    write_plugin(
+        f.plugins.plugins_dir(),
+        "auto-recover",
+        serde_json::json!({ "name": "Auto Recover", "permissions": [] }),
+        None,
+    );
+    f.plugins
+        .update_state(|state| {
+            state.own.insert("auto-recover".into());
+        })
+        .unwrap();
+
+    f.plugins.start();
+    let mut rx = f.plugins.inner.list_tx.subscribe();
+
+    // Wait for initial startup scan to publish the verified snapshot.
+    let initial_snapshot = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let snap = rx
+                .borrow_and_update()
+                .get("plugins")
+                .and_then(|v| v.as_array())
+                .and_then(|arr| arr.iter().find(|p| p["id"] == "auto-recover"))
+                .and_then(|p| p["snapshot"].as_str())
+                .map(str::to_owned);
+            if let Some(dir) = snap {
+                return dir;
+            }
+            rx.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("initial startup scan should publish auto-recover snapshot");
+
+    let cached_init = Path::new(&initial_snapshot).join("init.luau");
+    assert!(cached_init.is_file());
+
+    // Make the cached snapshot file temporarily unreadable (`EACCES`). Because
+    // the filesystem watcher ignores `.loaded/`, clearing the permission error
+    // later will NOT produce a watcher event — recovery MUST come from the
+    // scheduled transient-error backoff retry.
+    std::fs::set_permissions(&cached_init, std::fs::Permissions::from_mode(0o000)).unwrap();
+    f.plugins.rescan().await;
+    let withheld = rx
+        .borrow_and_update()
+        .get("plugins")
+        .and_then(|v| v.as_array())
+        .and_then(|arr| arr.iter().find(|p| p["id"] == "auto-recover"))
+        .cloned()
+        .unwrap();
+    assert_eq!(withheld["status"], "on");
+    assert!(
+        withheld["snapshot"].is_null(),
+        "snapshot path must be withheld while cached file is unreadable: {withheld}"
+    );
+    assert!(
+        cached_init.exists(),
+        "cached snapshot file must be preserved on disk during transient EACCES"
+    );
+
+    // Clear the transient read error WITHOUT calling `rescan()` or `ListPlugins`.
+    std::fs::set_permissions(&cached_init, std::fs::Permissions::from_mode(0o444)).unwrap();
+    let recovered_snapshot = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let snap = rx
+                .borrow_and_update()
+                .get("plugins")
+                .and_then(|v| v.as_array())
+                .and_then(|arr| arr.iter().find(|p| p["id"] == "auto-recover"))
+                .and_then(|p| p["snapshot"].as_str())
+                .map(str::to_owned);
+            if let Some(dir) = snap {
+                return dir;
+            }
+            rx.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("transient cache read error must schedule a retry and republish recovered snapshot");
+
+    assert_eq!(recovered_snapshot, initial_snapshot);
+    f.plugins.shutdown();
 }

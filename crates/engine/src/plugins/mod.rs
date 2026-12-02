@@ -38,7 +38,7 @@ pub mod uploads;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
@@ -303,21 +303,20 @@ fn detect_bundled_install_for(
                 return None;
             }
             let dir = exe.parent()?;
-            if !zeron_update::is_real_file(&dir.join("zeron"))
-                || !zeron_update::is_real_file(&dir.join("zeron.desktop"))
-            {
-                return None;
-            }
+            let has_explicit_marker = zeron_update::is_real_file(&dir.join("zgx-package"));
+            let has_desktop_markers = zeron_update::is_real_file(&dir.join("zeron"))
+                && zeron_update::is_real_file(&dir.join("zeron.desktop"));
             // Distinguish zgx Linux desktop packages from legacy (non-zgx)
             // Linux packages built without `ZGX_VERSION`, which also ship
             // `zeron`, `zeron-engine`, and `zeron.desktop` but no zgx assets.
-            // Any one of these markers survives partial damage (such as
-            // deleting `package-manifest.json` or `plugins-builtin/`).
-            let is_zgx_package = zeron_update::is_real_file(&dir.join("zgx-package"))
-                || dir.join("ui").exists()
+            // The explicit `zgx-package` marker establishes a packaged zgx
+            // layout even if `zeron` or `zeron.desktop` was removed, letting
+            // `packaged_layout_matches_typed` report the missing file as an
+            // integrity failure rather than falling back to non-packaged mode.
+            let has_zgx_assets = dir.join("ui").exists()
                 || dir.join("plugins-builtin").exists()
                 || dir.join(zeron_update::PACKAGE_MANIFEST_FILE).exists();
-            if !is_zgx_package {
+            if !(has_explicit_marker || (has_desktop_markers && has_zgx_assets)) {
                 return None;
             }
             Some(BundledInstallSpec {
@@ -729,6 +728,26 @@ struct ScanSnapshot {
     key_notices: Vec<serde_json::Value>,
 }
 
+struct ScanOutcome {
+    entries: Vec<Entry>,
+    owed: Vec<String>,
+    keeps: bool,
+    roots_ready: (bool, bool),
+    builtin_integrity_failed: bool,
+    transient_retry: bool,
+}
+
+fn transient_retry_delay(attempt: u32) -> Duration {
+    #[cfg(test)]
+    {
+        Duration::from_millis(50u64 << attempt.min(4)).min(Duration::from_secs(1))
+    }
+    #[cfg(not(test))]
+    {
+        Duration::from_secs(2u64 << attempt.min(5)).min(Duration::from_secs(60))
+    }
+}
+
 struct Inner {
     data_dir: PathBuf,
     plugins_dir: PathBuf,
@@ -766,6 +785,11 @@ struct Inner {
     /// unavailable; flushed under `state_io` via `save_in_existing_dir` once
     /// the user root enumerates cleanly again.
     state_dirty: AtomicBool,
+    /// True when startup failed to read `.state.json` due to an OS I/O error
+    /// (not `NotFound`). While set, migration, pruning, and state saves are
+    /// deferred so an unreadable `.state.json` is never overwritten with an
+    /// empty `State::default()`.
+    state_unreadable: AtomicBool,
     cache: Mutex<KeyCache>,
     lookup_failed: Mutex<HashMap<String, Instant>>,
     lookups: Mutex<HashSet<String>>,
@@ -783,6 +807,12 @@ struct Inner {
     scan_lock: tokio::sync::Mutex<()>,
     retention: Mutex<Retention>,
     sweep_scheduled: AtomicBool,
+    /// Coalesced bounded backoff retry for scans that encountered transient
+    /// filesystem/read errors (cache verification, built-in read, user root,
+    /// or unreadable `.state.json`).
+    transient_retry_scheduled: AtomicBool,
+    transient_retry_pending: AtomicBool,
+    transient_retry_attempt: AtomicU32,
     /// Manifest bytes the auto re-sign last wrote, per id.
     written: Mutex<HashMap<String, Vec<u8>>>,
     tools: Arc<ToolBroker>,
@@ -1075,7 +1105,16 @@ impl Plugins {
     ) -> Self {
         let plugins_dir = data_dir.join(PLUGINS_DIR);
         let storage = plugins_dir.join(".storage");
-        let state = State::load(&plugins_dir);
+        let (state, state_unreadable) = match State::load_checked(&plugins_dir) {
+            status::LoadState::Loaded(state) => (state, false),
+            status::LoadState::Unreadable(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "plugins: couldn't read .state.json at startup; preserving existing file until readable"
+                );
+                (State::default(), true)
+            }
+        };
         let cache = KeyCache::load(data_dir);
         let instance_id = crate::new_id();
         let empty = serde_json::json!({
@@ -1128,6 +1167,7 @@ impl Plugins {
                 state_gen: AtomicU64::new(0),
                 user_root_initialized: AtomicBool::new(user_root_initialized),
                 state_dirty: AtomicBool::new(false),
+                state_unreadable: AtomicBool::new(state_unreadable),
                 cache: Mutex::new(cache),
                 lookup_failed: Mutex::new(HashMap::new()),
                 lookups: Mutex::new(HashSet::new()),
@@ -1145,6 +1185,9 @@ impl Plugins {
                 scan_lock: tokio::sync::Mutex::new(()),
                 retention: Mutex::new(retention),
                 sweep_scheduled: AtomicBool::new(false),
+                transient_retry_scheduled: AtomicBool::new(false),
+                transient_retry_pending: AtomicBool::new(false),
+                transient_retry_attempt: AtomicU32::new(0),
                 written: Mutex::new(HashMap::new()),
                 reviews: Mutex::new(reviews::Reviews::default()),
                 uploads: Mutex::new(uploads::Uploads::default()),
@@ -1423,6 +1466,7 @@ impl Plugins {
     }
 
     pub fn shutdown(&self) {
+        self.inner.transient_retry_pending.store(false, Ordering::SeqCst);
         lock(&self.inner.watch).take();
         lock(&self.inner.builtin_watch).take();
         lock(&self.inner.kick).take();
@@ -1785,7 +1829,7 @@ impl Plugins {
 
     // ── Scanning ────────────────────────────────────────────────────────────
 
-    fn scan_blocking(&self) -> (Vec<Entry>, Vec<String>, bool, (bool, bool), bool) {
+    fn scan_blocking(&self) -> ScanOutcome {
         #[cfg(test)]
         self.inner.scans.fetch_add(1, Ordering::SeqCst);
         let folder_names = |dirs: &[PathBuf]| -> std::collections::BTreeSet<String> {
@@ -1979,15 +2023,28 @@ impl Plugins {
             scan::entry(inspected, author, &state)
         };
 
+        let mut transient_user_retry = false;
         let (mut entries, user_ok): (Vec<Entry>, bool) = match user_scan {
             Ok(user_dirs) => {
                 let built = user_dirs
                     .into_iter()
-                    .map(|dir| build_user_entry(scan::inspect(&dir, true)))
+                    .map(|dir| {
+                        let inspected = scan::inspect(&dir, true);
+                        if inspected.transient_io {
+                            transient_user_retry = true;
+                        }
+                        build_user_entry(inspected)
+                    })
                     .collect();
                 (built, true)
             }
             Err(error) => {
+                if zeron_update::is_transient_io_error(&error)
+                    || (error.kind() == std::io::ErrorKind::NotFound
+                        && self.inner.user_root_initialized.load(Ordering::SeqCst))
+                {
+                    transient_user_retry = true;
+                }
                 tracing::warn!(%error, "plugins: couldn't read plugins folder; recomputing authorization for cached entries");
                 let kept: Vec<Entry> = prior_entries
                     .iter()
@@ -2062,6 +2119,7 @@ impl Plugins {
 
         // Zeron's own, from the app's folder of them. A folder of yours by
         // the same name gives way, said so.
+        let mut transient_builtin_retry = false;
         let (builtin_ok, builtin_integrity_failed) = match builtin_scan {
             Some(Ok(builtin_dirs)) => {
                 let packaged = builtin_root.as_ref().and_then(|r| r.packaged.as_ref());
@@ -2135,6 +2193,7 @@ impl Plugins {
                         (true, false)
                     }
                     InspectOutcome::Transient(error) => {
+                        transient_builtin_retry = true;
                         tracing::warn!(%error, "plugins: transient read error inspecting built-in plugins; recomputing cached built-ins");
                         preserve_cached_builtins(
                             &mut entries,
@@ -2151,6 +2210,7 @@ impl Plugins {
                 (false, true)
             }
             Some(Err(BuiltinScanError::Transient(error))) => {
+                transient_builtin_retry = true;
                 tracing::warn!(%error, "plugins: couldn't read built-in plugins folder; recomputing cached built-ins");
                 preserve_cached_builtins(
                     &mut entries,
@@ -2190,6 +2250,7 @@ impl Plugins {
             (a.item.name.to_lowercase(), &a.item.id).cmp(&(b.item.name.to_lowercase(), &b.item.id))
         });
         let mut current = HashMap::new();
+        let mut transient_snapshot_retry = false;
         for entry in entries.iter_mut().filter(|e| e.item.status == Status::On) {
             let inspected = &entry.inspected;
             // Never create or touch `.loaded` inside a missing/unreadable user
@@ -2201,7 +2262,7 @@ impl Plugins {
                 }
                 continue;
             }
-            match snapshot::ensure(
+            match snapshot::ensure_checked(
                 &self.inner.plugins_dir,
                 &entry.item.id,
                 &inspected.dir,
@@ -2219,6 +2280,9 @@ impl Plugins {
                 // hash in `current` so retention never sweeps a temporarily
                 // unreadable cached snapshot directory.
                 Err(error) => {
+                    if matches!(error, snapshot::EnsureError::Transient(_)) {
+                        transient_snapshot_retry = true;
+                    }
                     if inspected.hash.len() >= 16 {
                         current.insert(entry.item.id.clone(), inspected.hash[..16].to_owned());
                     }
@@ -2233,13 +2297,43 @@ impl Plugins {
             Instant::now(),
             hold_seeded,
         );
-        (
+        let transient_retry = transient_user_retry
+            || transient_builtin_retry
+            || transient_snapshot_retry
+            || self.inner.state_unreadable.load(Ordering::SeqCst);
+        ScanOutcome {
             entries,
             owed,
             keeps,
-            (user_ok, builtin_ok),
+            roots_ready: (user_ok, builtin_ok),
             builtin_integrity_failed,
-        )
+            transient_retry,
+        }
+    }
+
+    /// If initial `.state.json` load hit an OS I/O error, retry reading it
+    /// under `state_io`. Returns `true` when in-memory state is authoritative
+    /// (already loaded or just reloaded), and `false` while `.state.json`
+    /// remains unreadable so callers never overwrite it with empty state.
+    fn try_reload_unreadable_state_locked(&self, _io: &MutexGuard<'_, ()>) -> bool {
+        if !self.inner.state_unreadable.load(Ordering::SeqCst) {
+            return true;
+        }
+        match State::load_checked(&self.inner.plugins_dir) {
+            status::LoadState::Loaded(loaded) => {
+                *lock(&self.inner.state) = loaded;
+                self.inner.state_unreadable.store(false, Ordering::SeqCst);
+                self.inner.state_gen.fetch_add(1, Ordering::SeqCst);
+                true
+            }
+            status::LoadState::Unreadable(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "plugins: .state.json is still unreadable; deferring state changes to avoid overwriting saved choices"
+                );
+                false
+            }
+        }
     }
 
     /// Persist `state` while holding `state_io`.
@@ -2257,6 +2351,12 @@ impl Plugins {
         state: &State,
         allow_create_fresh: bool,
     ) -> Result<bool, String> {
+        if self.inner.state_unreadable.load(Ordering::SeqCst) {
+            return Err(
+                "Couldn't read your saved plugin choices; try again once the file is readable"
+                    .to_string(),
+            );
+        }
         match state.save_in_existing_dir(&self.inner.plugins_dir) {
             Ok(()) => {
                 self.inner.user_root_initialized.store(true, Ordering::SeqCst);
@@ -2317,6 +2417,9 @@ impl Plugins {
             });
         if user_present.is_some() {
             self.inner.user_root_initialized.store(true, Ordering::SeqCst);
+        }
+        if !self.try_reload_unreadable_state_locked(&io) {
+            return user_present;
         }
         let (pruned, current_state) = {
             let mut state = lock(&self.inner.state);
@@ -2383,26 +2486,24 @@ impl Plugins {
 
     async fn rescan_locked(&self, _guard: &tokio::sync::MutexGuard<'_, ()>) {
         let this = self.clone();
-        let Ok((entries, owed, keeps, roots_ready, builtin_integrity_failed)) =
-            tokio::task::spawn_blocking(move || this.scan_blocking()).await
-        else {
+        let Ok(outcome) = tokio::task::spawn_blocking(move || this.scan_blocking()).await else {
             return;
         };
         {
             let mut snap = lock(&self.inner.snapshot);
             let changed = snap.revision == 0
-                || snap.roots_ready != roots_ready
-                || snap.builtin_integrity_failed != builtin_integrity_failed
-                || snap.entries.len() != entries.len()
-                || snap.entries.iter().zip(&entries).any(|(a, b)| {
+                || snap.roots_ready != outcome.roots_ready
+                || snap.builtin_integrity_failed != outcome.builtin_integrity_failed
+                || snap.entries.len() != outcome.entries.len()
+                || snap.entries.iter().zip(&outcome.entries).any(|(a, b)| {
                     serde_json::to_value(&a.item).ok() != serde_json::to_value(&b.item).ok()
                 });
             if changed {
                 snap.revision += 1;
             }
-            snap.entries = entries;
-            snap.roots_ready = roots_ready;
-            snap.builtin_integrity_failed = builtin_integrity_failed;
+            snap.entries = outcome.entries;
+            snap.roots_ready = outcome.roots_ready;
+            snap.builtin_integrity_failed = outcome.builtin_integrity_failed;
             self.inner.scanned.store(true, Ordering::SeqCst);
             // Publish under the same `snapshot` lock so concurrent key notices
             // and rescans can never overwrite a newer revision in `list_tx`.
@@ -2410,8 +2511,8 @@ impl Plugins {
         }
         self.publish_tools();
         self.sync_services();
-        self.spawn_lookups(owed);
-        if keeps && !self.inner.sweep_scheduled.swap(true, Ordering::SeqCst) {
+        self.spawn_lookups(outcome.owed);
+        if outcome.keeps && !self.inner.sweep_scheduled.swap(true, Ordering::SeqCst) {
             let weak = Arc::downgrade(&self.inner);
             tokio::spawn(async move {
                 tokio::time::sleep(snapshot::KEEP_PREVIOUS + Duration::from_secs(1)).await;
@@ -2420,6 +2521,28 @@ impl Plugins {
                     Plugins { inner }.kick(Kick::Rescan);
                 }
             });
+        }
+        if outcome.transient_retry {
+            self.inner.transient_retry_pending.store(true, Ordering::SeqCst);
+            if lock(&self.inner.kick).is_some()
+                && !self.inner.transient_retry_scheduled.swap(true, Ordering::SeqCst)
+            {
+                let attempt = self.inner.transient_retry_attempt.fetch_add(1, Ordering::SeqCst);
+                let delay = transient_retry_delay(attempt);
+                let weak = Arc::downgrade(&self.inner);
+                tokio::spawn(async move {
+                    tokio::time::sleep(delay).await;
+                    if let Some(inner) = weak.upgrade() {
+                        inner.transient_retry_scheduled.store(false, Ordering::SeqCst);
+                        if inner.transient_retry_pending.load(Ordering::SeqCst) {
+                            Plugins { inner }.kick(Kick::Rescan);
+                        }
+                    }
+                });
+            }
+        } else {
+            self.inner.transient_retry_pending.store(false, Ordering::SeqCst);
+            self.inner.transient_retry_attempt.store(0, Ordering::SeqCst);
         }
     }
 
@@ -2696,6 +2819,11 @@ impl Plugins {
 
     fn update_state(&self, change: impl FnOnce(&mut State)) -> Result<(), RpcError> {
         let io = lock(&self.inner.state_io);
+        if !self.try_reload_unreadable_state_locked(&io) {
+            return Err(failed(
+                "Couldn't read your saved plugin choices; try again once the file is readable",
+            ));
+        }
         let state = {
             let mut state = lock(&self.inner.state);
             change(&mut state);
