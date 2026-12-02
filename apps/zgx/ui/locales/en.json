@@ -2678,7 +2678,8 @@
         "delete": "Delete…",
         "rename": "Rename…",
         "remove": "Remove…",
-        "edit_project": "Edit project…"
+        "edit_project": "Edit project…",
+        "fork": "Fork chat"
       },
       "project": {
         "rename_title": "Rename project",

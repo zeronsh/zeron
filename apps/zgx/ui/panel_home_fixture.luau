@@ -296,6 +296,15 @@ ui.command { id = "session_menu", title = "Session menu", run = function()
 	local sidebar: any = require("@app/screens/shell/sidebar")
 	menu_labels:set(labels(sidebar.session_menu(menu_of:peek())))
 end }
+-- Selects the item labeled `test_menu_pick` in `test_menu_of`'s session menu.
+ui.command { id = "session_menu_pick", title = "Session menu pick", run = function()
+	local sidebar: any = require("@app/screens/shell/sidebar")
+	for _, e in sidebar.session_menu(menu_of:peek()) or {} do
+		if e.label == ui.state("test_menu_pick", ""):peek() then
+			e.on_select()
+		end
+	end
+end }
 ui.command { id = "subagent_menu", title = "Subagent menu", run = function()
 	local entries = require("@app/screens/panel/home").subagent_menu(function()
 		lanes.open_subagent("chat-1", { ref = "chat-1--sub--1", title = "scan the repo", status = "running" })

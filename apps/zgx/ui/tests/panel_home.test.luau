@@ -811,6 +811,26 @@ test("a side chat row's menu is the sidebar's, without pin or move; a top-level 
 	expect(top).to_contain("Move to")
 end)
 
+test("a session's menu has Fork chat after Copy; a side chat's doesn't", function()
+	local app = home()
+	app:set_state("test_menu_of", "chat-1")
+	app:command("session_menu")
+	expect(tostring(app:state("test_menu_labels"))).to_contain("Copy,Fork chat,")
+	app:set_state("test_menu_of", "side-a")
+	app:command("session_menu")
+	expect(tostring(app:state("test_menu_labels"))).never.to_contain("Fork chat")
+end)
+
+test("the menu's Fork chat forks the session into a side chat tab of its panel", function()
+	local app = home()
+	app:set_state("test_menu_of", "chat-1")
+	app:set_state("test_menu_pick", "Fork chat")
+	app:command("session_menu_pick")
+	expect(eventually(app, function(): boolean
+		return calls(app):find("fork:chat-1:", 1, true) ~= nil and home_kinds(app) == "side_chat"
+	end)).to_be(true)
+end)
+
 test("a subagent row's menu only opens it", function()
 	local app = home()
 	app:command("subagent_menu")

@@ -1320,8 +1320,25 @@ local function ask_delete(ids: { string })
 	end
 end
 
+-- `lanes.fork` adds the tab to `id`'s panel but opens the panel of the chat
+-- on screen, so `id` has to be on screen first.
+local function fork(id: string)
+	local lanes: any = boundary.load("@app/screens/chat/lanes")
+	if not lanes then
+		return
+	end
+	route.open_session(id)
+	if route.chat:peek().session == id then
+		lanes.fork(id)
+	else
+		ui.after(0, function()
+			lanes.fork(id)
+		end)
+	end
+end
+
 -- A session's menu, as the gallery's (Zeron's sidebar chat menu): rename,
--- pin, copy, move into one of your sections, archive (kept: Settings →
+-- pin, copy, fork, move into one of your sections, archive (kept: Settings →
 -- Archived lists it), delete (for good, asked once more); then plugins'
 -- items, under their names (screens/plugins/menus: the app's registry of
 -- them, read as the menu opens).
@@ -1366,6 +1383,15 @@ local function menu_of(wanted: { string }): { any }?
 			label = locale.s("common.copy"),
 			icon = "copy",
 			submenu = copies_menu(one),
+		},
+		-- Not for side chats: a fork's parent is its source, so the copy would
+		-- be listed under the side chat instead of next to it.
+		one ~= nil and not side and {
+			label = locale.s("shell.sidebar.menu.fork"),
+			icon = "git-branch",
+			on_select = function()
+				fork(ids[1])
+			end,
 		},
 		-- (Activity lists no sections: nothing to move into.)
 		not side and not activity.on:peek() and {

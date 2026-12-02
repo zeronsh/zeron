@@ -2678,7 +2678,8 @@
         "delete": "删除…",
         "rename": "重命名…",
         "remove": "移除…",
-        "edit_project": "编辑项目…"
+        "edit_project": "编辑项目…",
+        "fork": "分叉对话"
       },
       "project": {
         "rename_title": "重命名项目",
