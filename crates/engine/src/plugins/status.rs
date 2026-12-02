@@ -69,33 +69,68 @@ impl Decision {
 
 /// Outcome of reading `.state.json` from disk.
 ///
-/// Missing files (`NotFound`) load cleanly as `State::default()`, whereas OS
-/// read errors (such as `PermissionDenied` or Windows sharing locks) report
-/// `Unreadable` so the engine defers migration, pruning, and saves rather than
-/// overwriting an unreadable `.state.json` with an empty state.
+/// - [`LoadState::Loaded`]: `.state.json` was read and parsed cleanly, or did
+///   not exist inside an accessible real `plugins_dir`.
+/// - [`LoadState::RootMissing`]: `plugins_dir` itself does not exist yet
+///   (normal on a fresh install, but NOT proof that a previously unreadable
+///   `.state.json` is gone when `plugins_dir` temporarily disappears).
+/// - [`LoadState::Unreadable`]: `.state.json` (or `plugins_dir`) hit an OS I/O
+///   error, was not a real directory, or failed JSON deserialization; callers
+///   must preserve the file untouched and withhold runnable plugins until
+///   readable again.
 pub enum LoadState {
     Loaded(State),
-    Unreadable(std::io::Error),
+    RootMissing,
+    Unreadable(String),
 }
 
 impl State {
     pub fn load_checked(plugins_dir: &Path) -> LoadState {
-        match std::fs::read(plugins_dir.join(STATE_FILE)) {
-            Ok(bytes) => {
-                let state = serde_json::from_slice(&bytes).unwrap_or_default();
-                LoadState::Loaded(state)
-            }
+        let state_path = plugins_dir.join(STATE_FILE);
+        let parse = |bytes: &[u8]| match serde_json::from_slice::<State>(bytes) {
+            Ok(state) => LoadState::Loaded(state),
+            Err(err) => LoadState::Unreadable(format!("invalid {STATE_FILE}: {err}")),
+        };
+        match std::fs::read(&state_path) {
+            Ok(bytes) => parse(&bytes),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                LoadState::Loaded(State::default())
+                match std::fs::symlink_metadata(plugins_dir) {
+                    Err(root_err) if root_err.kind() == std::io::ErrorKind::NotFound => {
+                        LoadState::RootMissing
+                    }
+                    Err(root_err) => LoadState::Unreadable(root_err.to_string()),
+                    Ok(_) if !zeron_update::is_real_dir(plugins_dir) => {
+                        LoadState::Unreadable("plugins folder is not a real directory".to_string())
+                    }
+                    Ok(_) => {
+                        if let Err(dir_err) = std::fs::read_dir(plugins_dir) {
+                            return LoadState::Unreadable(dir_err.to_string());
+                        }
+                        match std::fs::symlink_metadata(&state_path) {
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                                if zeron_update::is_real_dir(plugins_dir) {
+                                    LoadState::Loaded(State::default())
+                                } else {
+                                    LoadState::RootMissing
+                                }
+                            }
+                            Err(e) => LoadState::Unreadable(e.to_string()),
+                            Ok(_) => match std::fs::read(&state_path) {
+                                Ok(bytes) => parse(&bytes),
+                                Err(e) => LoadState::Unreadable(e.to_string()),
+                            },
+                        }
+                    }
+                }
             }
-            Err(err) => LoadState::Unreadable(err),
+            Err(err) => LoadState::Unreadable(err.to_string()),
         }
     }
 
     pub fn load(plugins_dir: &Path) -> Self {
         match Self::load_checked(plugins_dir) {
             LoadState::Loaded(state) => state,
-            LoadState::Unreadable(_) => Self::default(),
+            LoadState::RootMissing | LoadState::Unreadable(_) => Self::default(),
         }
     }
 

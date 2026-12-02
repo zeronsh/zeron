@@ -3747,7 +3747,21 @@ async fn plugins_unreadable_state_json_is_not_overwritten_by_builtin_migration_a
         .unwrap();
     assert_eq!(during["roots"]["builtin"], true);
 
-    // Explicit state mutation must also refuse to overwrite unreadable `.state.json`.
+    // While `.state.json` is unreadable, NO built-in or user plugin may run or
+    // receive a snapshot (in particular disabled built-ins `git`/`github` must
+    // NOT become runnable before saved choices are loaded).
+    for item in during["plugins"].as_array().unwrap() {
+        assert_ne!(
+            item["status"], "on",
+            "no plugin may run while .state.json is unreadable: {item}"
+        );
+        assert!(
+            item["snapshot"].is_null(),
+            "no plugin may receive a snapshot while .state.json is unreadable: {item}"
+        );
+    }
+
+    // Explicit state mutations AND create/remove must refuse BEFORE mutating files on disk.
     let off_err = call(
         &plugins,
         methods::SET_PLUGIN_OFF,
@@ -3759,6 +3773,53 @@ async fn plugins_unreadable_state_json_is_not_overwritten_by_builtin_migration_a
         off_err.contains("Couldn't read your saved plugin choices"),
         "expected unreadable-state refusal, got: {off_err}"
     );
+    let new_err = call(
+        &plugins,
+        methods::NEW_PLUGIN,
+        serde_json::json!({ "id": "blocked-new", "name": "Blocked New" }),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        new_err.contains("Couldn't read your saved plugin choices"),
+        "expected unreadable-state refusal from NewPlugin, got: {new_err}"
+    );
+    assert!(
+        !plugins_dir.join("blocked-new").exists(),
+        "NewPlugin must NOT create plugin files before checking unreadable state"
+    );
+    let remove_err = call(
+        &plugins,
+        methods::REMOVE_PLUGIN,
+        serde_json::json!({ "id": "mine" }),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        remove_err.contains("Couldn't read your saved plugin choices"),
+        "expected unreadable-state refusal from RemovePlugin, got: {remove_err}"
+    );
+    assert!(
+        plugins_dir.join("mine/init.luau").is_file(),
+        "RemovePlugin must NOT delete plugin files before checking unreadable state"
+    );
+
+    // Moving the entire `plugins/` root aside for an intermediate scan must NOT
+    // mistake `NotFound` on the missing root for an absent `.state.json` and
+    // clear `state_unreadable`!
+    let away = dir.path().join("plugins-away-unreadable");
+    std::fs::rename(&plugins_dir, &away).unwrap();
+    let missing_scan = call(&plugins, methods::LIST_PLUGINS, serde_json::json!({}))
+        .await
+        .unwrap();
+    for item in missing_scan["plugins"].as_array().unwrap() {
+        assert_ne!(
+            item["status"], "on",
+            "missing root during unreadable state must keep guard active: {item}"
+        );
+        assert!(item["snapshot"].is_null());
+    }
+    std::fs::rename(&away, &plugins_dir).unwrap();
 
     // Restore read permissions and verify `.state.json` was NEVER overwritten on disk.
     std::fs::set_permissions(&state_path, std::fs::Permissions::from_mode(0o644)).unwrap();
@@ -3791,11 +3852,14 @@ async fn plugins_unreadable_state_json_is_not_overwritten_by_builtin_migration_a
     let third = items.iter().find(|p| p["id"] == "third").unwrap();
     let git = items.iter().find(|p| p["id"] == "git").unwrap();
     let github = items.iter().find(|p| p["id"] == "github").unwrap();
+    let parallax = items.iter().find(|p| p["id"] == "parallax-scenes").unwrap();
     assert_eq!(mine["own"], true);
     assert_eq!(mine["status"], "on");
     assert_eq!(third["status"], "on");
     assert_eq!(git["status"], "off");
     assert_eq!(github["status"], "off");
+    assert_eq!(parallax["status"], "on");
+    assert!(parallax["snapshot"].as_str().is_some());
 
     let migrated_on_disk: super::status::State =
         serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
@@ -3804,6 +3868,180 @@ async fn plugins_unreadable_state_json_is_not_overwritten_by_builtin_migration_a
     assert!(migrated_on_disk.decisions.contains_key("third"));
     assert!(migrated_on_disk.builtin_off.contains("git"));
     assert!(migrated_on_disk.builtin_off.contains("github"));
+}
+
+#[tokio::test]
+async fn plugins_corrupt_state_json_is_preserved_and_withholds_runnable_plugins() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let plugins_dir = data.join("plugins");
+    std::fs::create_dir_all(&plugins_dir).unwrap();
+    let cur = zeron_update::current_version();
+
+    let exe = match std::env::consts::OS {
+        "macos" => {
+            let app = dir.path().join("CorruptState.app");
+            std::fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
+            std::fs::write(app.join("Contents/MacOS/zeron"), "").unwrap();
+            let exe = app.join("Contents/MacOS/Zeron Engine");
+            std::fs::write(&exe, "").unwrap();
+            std::fs::write(
+                app.join("Contents/Info.plist"),
+                format!("<plist><dict><key>ZeronEngineVersion</key><string>{cur}</string></dict></plist>"),
+            )
+            .unwrap();
+            write_packaged_desktop_resources(&app.join("Contents/Resources"), Some(cur));
+            exe
+        }
+        "windows" => {
+            let install = dir.path().join("CorruptWin");
+            let res = install.join("beta").join(cur);
+            std::fs::create_dir_all(res.join("engine")).unwrap();
+            std::fs::write(install.join("zeron.exe"), "").unwrap();
+            std::fs::write(install.join("zeron-update.json"), "{}").unwrap();
+            let exe = res.join("engine/zeron.exe");
+            std::fs::write(&exe, "").unwrap();
+            write_packaged_desktop_resources(&res, Some(cur));
+            exe
+        }
+        _ => {
+            let pkg = dir.path().join("corrupt-state-linux");
+            std::fs::create_dir_all(&pkg).unwrap();
+            std::fs::write(pkg.join("zeron"), "").unwrap();
+            std::fs::write(pkg.join("zeron.desktop"), "").unwrap();
+            std::fs::write(pkg.join("zgx-package"), format!("{cur}\n")).unwrap();
+            let exe = pkg.join("zeron-engine");
+            std::fs::write(&exe, "").unwrap();
+            write_packaged_desktop_resources(&pkg, Some(cur));
+            exe
+        }
+    };
+
+    write_plugin(
+        &plugins_dir,
+        "mine",
+        serde_json::json!({ "name": "Mine", "permissions": [] }),
+        None,
+    );
+
+    // Readable `.state.json` with one ill-typed decision field must NOT trigger
+    // a silent `unwrap_or_default()` + destructive migration overwrite.
+    let corrupt_json = r#"{
+  "own": ["mine"],
+  "builtin_off": ["git"],
+  "decisions": {
+    "third": "not-an-object"
+  }
+}"#;
+    let state_path = plugins_dir.join(super::status::STATE_FILE);
+    std::fs::write(&state_path, corrupt_json).unwrap();
+
+    let plugins = Plugins::with_discovered_exe(&data, "dev-c", &exe, std::env::consts::OS, cur);
+    let during = call(&plugins, methods::LIST_PLUGINS, serde_json::json!({}))
+        .await
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&state_path).unwrap(),
+        corrupt_json,
+        "corrupt .state.json must be preserved untouched on disk"
+    );
+    for item in during["plugins"].as_array().unwrap() {
+        assert_ne!(
+            item["status"], "on",
+            "no plugin may run while .state.json fails deserialization: {item}"
+        );
+        assert!(item["snapshot"].is_null());
+    }
+    assert!(
+        call(
+            &plugins,
+            methods::NEW_PLUGIN,
+            serde_json::json!({ "id": "nope", "name": "Nope" })
+        )
+        .await
+        .is_err()
+    );
+    assert!(!plugins_dir.join("nope").exists());
+
+    // Once repaired on disk, the next scan loads saved choices cleanly.
+    let repaired = serde_json::json!({
+        "own": ["mine"],
+        "builtin_off": ["git"]
+    });
+    std::fs::write(&state_path, serde_json::to_vec_pretty(&repaired).unwrap()).unwrap();
+    let after = call(&plugins, methods::LIST_PLUGINS, serde_json::json!({}))
+        .await
+        .unwrap();
+    let items = after["plugins"].as_array().unwrap();
+    assert_eq!(items.iter().find(|p| p["id"] == "mine").unwrap()["own"], true);
+    assert_eq!(items.iter().find(|p| p["id"] == "git").unwrap()["status"], "off");
+    assert_eq!(
+        items.iter().find(|p| p["id"] == "parallax-scenes").unwrap()["status"],
+        "on"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn plugins_readonly_dir_prune_failure_schedules_retry_and_flushes_dirty_state() {
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let plugins_dir = data.join("plugins");
+    std::fs::create_dir_all(&plugins_dir).unwrap();
+
+    // Seed `.state.json` with an obsolete `own` id (no matching plugin folder).
+    let state_path = plugins_dir.join(super::status::STATE_FILE);
+    std::fs::write(
+        &state_path,
+        serde_json::to_vec_pretty(&serde_json::json!({ "own": ["obsolete"] })).unwrap(),
+    )
+    .unwrap();
+
+    // Make `plugins_dir` read-only so enumeration & reading `.state.json`
+    // succeed, but atomic rename during pruning fails and leaves `state_dirty=true`.
+    std::fs::set_permissions(&plugins_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+    let plugins = Plugins::new(&data, "dev-ro");
+    plugins.start();
+    plugins.rescan().await;
+    assert!(
+        plugins.inner.state_dirty.load(std::sync::atomic::Ordering::SeqCst),
+        "failed prune save must leave state_dirty=true"
+    );
+    assert!(
+        plugins
+            .inner
+            .transient_retry_pending
+            .load(std::sync::atomic::Ordering::SeqCst),
+        "failed prune save must schedule transient retry"
+    );
+    let still_stale: super::status::State =
+        serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
+    assert!(still_stale.own.contains("obsolete"));
+
+    // Restore write permission WITHOUT calling `rescan()` or `ListPlugins`:
+    // the scheduled backoff retry must flush `.state.json` automatically.
+    std::fs::set_permissions(&plugins_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if !plugins.inner.state_dirty.load(std::sync::atomic::Ordering::SeqCst) {
+                let on_disk: super::status::State =
+                    serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
+                if !on_disk.own.contains("obsolete") {
+                    return;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("scheduled retry must flush dirty state once plugins_dir becomes writable");
+
+    plugins.shutdown();
 }
 
 #[cfg(unix)]

@@ -244,6 +244,7 @@ impl Plugins {
     /// its folder is new here (it's the same plugin, installed again).
     async fn install_package_keeping(&self, package: Package, mut source: Source, keep_storage: bool) -> Result<RpcReply, RpcError> {
         self.rescan().await;
+        self.ensure_state_readable()?;
         let id = package.id().to_owned();
         // Signed by another key than the installed one: only its author's
         // own (a new machine), which asks you again.
@@ -512,6 +513,7 @@ impl Plugins {
     /// stored stays; your decision goes, so it asks again.
     async fn reinstall(&self, id: &str) -> Result<RpcReply, RpcError> {
         self.rescan().await;
+        self.ensure_state_readable()?;
         let entry = self.entry(id).ok_or_else(|| failed(format!("There's no plugin {id}")))?;
         if entry.item.builtin {
             return Err(failed("Built-in plugins update when Zeron does"));

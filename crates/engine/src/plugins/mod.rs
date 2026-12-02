@@ -60,6 +60,8 @@ use status::{Author, State, Status};
 pub const PLUGINS_DIR: &str = "plugins";
 pub const TEMPLATES_DIR: &str = "templates";
 pub const REMOVED_DIR: &str = ".removed";
+const STATE_UNREADABLE_ERROR: &str =
+    "Couldn't read your saved plugin choices; try again once the file is readable";
 
 /// Forget what plugin `id` kept under `plugins_dir/.storage`: `zeron.store`
 /// (the app's and its service's), its settings, and its database with
@@ -1107,6 +1109,7 @@ impl Plugins {
         let storage = plugins_dir.join(".storage");
         let (state, state_unreadable) = match State::load_checked(&plugins_dir) {
             status::LoadState::Loaded(state) => (state, false),
+            status::LoadState::RootMissing => (State::default(), false),
             status::LoadState::Unreadable(err) => {
                 tracing::warn!(
                     error = %err,
@@ -1981,6 +1984,7 @@ impl Plugins {
             .map(|dirs| folder_names(dirs));
         let user_present =
             self.prune_state_with(&mut user_scan, builtin_present.as_ref(), gen_before);
+        let state_unreadable = self.inner.state_unreadable.load(Ordering::SeqCst);
 
         let state = lock(&self.inner.state).clone();
         let cache = lock(&self.inner.cache).clone();
@@ -2062,6 +2066,9 @@ impl Plugins {
         };
 
         let builtin_off_for = |id: &str, entries: &[Entry]| -> bool {
+            if state_unreadable {
+                return true;
+            }
             let user_has_id = user_present.as_ref().is_some_and(|u| u.contains(id))
                 || entries.iter().any(|e| !e.item.builtin && e.item.id == id);
             if state.builtin_off_migrated {
@@ -2238,6 +2245,20 @@ impl Plugins {
             }
         }
 
+        // While `.state.json` is unreadable or unparseable, saved off-switches
+        // and decisions are unknown: withhold ALL runnable plugins (built-in
+        // and user) so no disabled built-in or disabled own zero-permission
+        // plugin runs or receives a snapshot until choices are loaded cleanly.
+        if state_unreadable {
+            for entry in entries.iter_mut() {
+                if entry.item.status == Status::On {
+                    entry.item.status = Status::Off;
+                    entry.item.allowed.clear();
+                    entry.item.snapshot = None;
+                }
+            }
+        }
+
         for entry in entries.iter_mut() {
             // Clear any snapshot path before verification so a failed
             // `snapshot::ensure` can NEVER publish a runnable snapshot path.
@@ -2290,7 +2311,7 @@ impl Plugins {
                 }
             }
         }
-        let hold_seeded = !(user_ok && builtin_ok);
+        let hold_seeded = !(user_ok && builtin_ok) || state_unreadable;
         let keeps = lock(&self.inner.retention).sweep_with(
             &self.inner.plugins_dir,
             current,
@@ -2300,7 +2321,8 @@ impl Plugins {
         let transient_retry = transient_user_retry
             || transient_builtin_retry
             || transient_snapshot_retry
-            || self.inner.state_unreadable.load(Ordering::SeqCst);
+            || state_unreadable
+            || self.inner.state_dirty.load(Ordering::SeqCst);
         ScanOutcome {
             entries,
             owed,
@@ -2311,10 +2333,11 @@ impl Plugins {
         }
     }
 
-    /// If initial `.state.json` load hit an OS I/O error, retry reading it
-    /// under `state_io`. Returns `true` when in-memory state is authoritative
-    /// (already loaded or just reloaded), and `false` while `.state.json`
-    /// remains unreadable so callers never overwrite it with empty state.
+    /// If initial `.state.json` load hit an OS I/O or parse error, retry
+    /// reading it under `state_io`. Returns `true` when in-memory state is
+    /// authoritative (already loaded or just reloaded), and `false` while
+    /// `.state.json` remains unreadable or `plugins_dir` is missing so callers
+    /// never overwrite saved choices with an empty state.
     fn try_reload_unreadable_state_locked(&self, _io: &MutexGuard<'_, ()>) -> bool {
         if !self.inner.state_unreadable.load(Ordering::SeqCst) {
             return true;
@@ -2326,6 +2349,12 @@ impl Plugins {
                 self.inner.state_gen.fetch_add(1, Ordering::SeqCst);
                 true
             }
+            status::LoadState::RootMissing => {
+                tracing::warn!(
+                    "plugins: plugins folder is missing while .state.json is still unreadable; keeping guard active"
+                );
+                false
+            }
             status::LoadState::Unreadable(err) => {
                 tracing::warn!(
                     error = %err,
@@ -2333,6 +2362,39 @@ impl Plugins {
                 );
                 false
             }
+        }
+    }
+
+    fn ensure_state_readable(&self) -> Result<(), RpcError> {
+        let io = lock(&self.inner.state_io);
+        if self.try_reload_unreadable_state_locked(&io) {
+            Ok(())
+        } else {
+            Err(failed(STATE_UNREADABLE_ERROR))
+        }
+    }
+
+    fn schedule_transient_retry(&self) {
+        self.inner.transient_retry_pending.store(true, Ordering::SeqCst);
+        if lock(&self.inner.kick).is_some()
+            && !self.inner.transient_retry_scheduled.swap(true, Ordering::SeqCst)
+        {
+            let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+                self.inner.transient_retry_scheduled.store(false, Ordering::SeqCst);
+                return;
+            };
+            let attempt = self.inner.transient_retry_attempt.fetch_add(1, Ordering::SeqCst);
+            let delay = transient_retry_delay(attempt);
+            let weak = Arc::downgrade(&self.inner);
+            runtime.spawn(async move {
+                tokio::time::sleep(delay).await;
+                if let Some(inner) = weak.upgrade() {
+                    inner.transient_retry_scheduled.store(false, Ordering::SeqCst);
+                    if inner.transient_retry_pending.load(Ordering::SeqCst) {
+                        Plugins { inner }.kick(Kick::Rescan);
+                    }
+                }
+            });
         }
     }
 
@@ -2352,10 +2414,7 @@ impl Plugins {
         allow_create_fresh: bool,
     ) -> Result<bool, String> {
         if self.inner.state_unreadable.load(Ordering::SeqCst) {
-            return Err(
-                "Couldn't read your saved plugin choices; try again once the file is readable"
-                    .to_string(),
-            );
+            return Err(STATE_UNREADABLE_ERROR.to_string());
         }
         match state.save_in_existing_dir(&self.inner.plugins_dir) {
             Ok(()) => {
@@ -2523,23 +2582,7 @@ impl Plugins {
             });
         }
         if outcome.transient_retry {
-            self.inner.transient_retry_pending.store(true, Ordering::SeqCst);
-            if lock(&self.inner.kick).is_some()
-                && !self.inner.transient_retry_scheduled.swap(true, Ordering::SeqCst)
-            {
-                let attempt = self.inner.transient_retry_attempt.fetch_add(1, Ordering::SeqCst);
-                let delay = transient_retry_delay(attempt);
-                let weak = Arc::downgrade(&self.inner);
-                tokio::spawn(async move {
-                    tokio::time::sleep(delay).await;
-                    if let Some(inner) = weak.upgrade() {
-                        inner.transient_retry_scheduled.store(false, Ordering::SeqCst);
-                        if inner.transient_retry_pending.load(Ordering::SeqCst) {
-                            Plugins { inner }.kick(Kick::Rescan);
-                        }
-                    }
-                });
-            }
+            self.schedule_transient_retry();
         } else {
             self.inner.transient_retry_pending.store(false, Ordering::SeqCst);
             self.inner.transient_retry_attempt.store(0, Ordering::SeqCst);
@@ -2820,9 +2863,7 @@ impl Plugins {
     fn update_state(&self, change: impl FnOnce(&mut State)) -> Result<(), RpcError> {
         let io = lock(&self.inner.state_io);
         if !self.try_reload_unreadable_state_locked(&io) {
-            return Err(failed(
-                "Couldn't read your saved plugin choices; try again once the file is readable",
-            ));
+            return Err(failed(STATE_UNREADABLE_ERROR));
         }
         let state = {
             let mut state = lock(&self.inner.state);
@@ -2836,9 +2877,13 @@ impl Plugins {
                 tracing::warn!(
                     "plugins: plugins folder is temporarily missing; deferring state save until it returns"
                 );
+                self.schedule_transient_retry();
                 Ok(())
             }
-            Err(err) => Err(failed(err)),
+            Err(err) => {
+                self.schedule_transient_retry();
+                Err(failed(err))
+            }
         }
     }
 
@@ -2979,6 +3024,7 @@ impl Plugins {
             }
             methods::DECIDE_PLUGIN => {
                 let p: DecideParams = parse_params(params)?;
+                self.ensure_state_readable()?;
                 // Allowing is Zeron's consent window's alone: this device's
                 // app's, or another of the account's devices' (its Settings →
                 // Plugins), with a review minted for this plugin as shown,
@@ -3145,6 +3191,9 @@ impl Plugins {
                         format!("There's no plugin {}", p.id)
                     }));
                 }
+                if !builtin {
+                    self.ensure_state_readable()?;
+                }
                 let removed = self.inner.plugins_dir.join(REMOVED_DIR);
                 std::fs::create_dir_all(&removed).map_err(|_| failed("Couldn't remove it"))?;
                 std::fs::rename(&dir, removed.join(format!("{}-{}", p.id, now_secs())))
@@ -3188,7 +3237,10 @@ impl Plugins {
                 let id = p.id.clone();
                 tokio::task::spawn_blocking(move || -> Result<(), String> {
                     {
-                        let _io = lock(&this.inner.state_io);
+                        let io = lock(&this.inner.state_io);
+                        if !this.try_reload_unreadable_state_locked(&io) {
+                            return Err(STATE_UNREADABLE_ERROR.to_string());
+                        }
                         if !this.inner.user_root_initialized.load(Ordering::SeqCst) {
                             std::fs::create_dir_all(&this.inner.plugins_dir)
                                 .map_err(|_| "Couldn't make the plugins folder".to_string())?;
@@ -3239,6 +3291,7 @@ impl Plugins {
             }
             methods::SIGN_PLUGIN => {
                 let p: SignParams = parse_params(params)?;
+                self.ensure_state_readable()?;
                 // Signing makes a plugin yours: the consent window's alone,
                 // with a review minted for this plugin as shown. Only a
                 // plugin in the plugins folder can be signed.

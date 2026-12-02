@@ -176,13 +176,27 @@ async fn verify_staged_version(staged: &Path, version: &str) -> anyhow::Result<(
     Ok(())
 }
 
-/// Run `staged --version` synchronously (bounded to 15s) and return the
-/// version reported after `"zeron "`.
+/// Run `staged --version` synchronously under a single 15-second deadline and
+/// return the version reported after `"zeron "`.
+///
+/// Captures stdout via an anonymous temp file rather than a pipe so neither a
+/// full pipe buffer nor a descendant process retaining an inherited stdout
+/// handle can block output collection past the deadline while `apply` holds
+/// the completion lock.
 fn probe_staged_version_blocking(staged: &Path) -> anyhow::Result<String> {
+    use std::io::{Seek as _, SeekFrom};
+    let mut out_file = tempfile::tempfile()
+        .or_else(|_| {
+            tempfile::tempfile_in(staged.parent().unwrap_or_else(|| Path::new(".")))
+        })
+        .context("creating staged executable version output file")?;
+    let stdout_handle = out_file
+        .try_clone()
+        .context("duplicating staged executable version output handle")?;
     let mut child = std::process::Command::new(staged)
         .arg("--version")
         .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::from(stdout_handle))
         .stderr(std::process::Stdio::null())
         .creation_flags(CREATE_NO_WINDOW)
         .spawn()
@@ -203,13 +217,18 @@ fn probe_staged_version_blocking(staged: &Path) -> anyhow::Result<String> {
         status.success(),
         "staged executable exited unsuccessfully during version check"
     );
+    out_file
+        .seek(SeekFrom::Start(0))
+        .context("rewinding staged executable version output")?;
     let mut out = Vec::new();
-    if let Some(stdout) = child.stdout.take() {
-        stdout
-            .take(4096)
-            .read_to_end(&mut out)
-            .context("reading staged executable version output")?;
-    }
+    out_file
+        .take(4097)
+        .read_to_end(&mut out)
+        .context("reading staged executable version output")?;
+    ensure!(
+        out.len() <= 4096,
+        "staged executable printed excessive version output"
+    );
     let text = String::from_utf8_lossy(&out);
     let trimmed = text.trim();
     let version = trimmed
@@ -262,7 +281,7 @@ async fn stage_package(
         "the package's {BETA}\\{} folder is incomplete",
         manifest.version
     );
-    let stage_kind = if unpacked.join(BETA).is_dir() {
+    let stage_kind = if super::is_real_dir(&unpacked.join(BETA)) {
         super::WindowsStageKind::Packaged
     } else {
         super::WindowsStageKind::LegacyPackaged
@@ -280,35 +299,33 @@ async fn stage_package(
     Ok(staged)
 }
 
-/// A staged package's own folder into place: under its version, so it
-/// replaces nothing in use. (Left behind if the swap then fails; the next try
-/// replaces it, and the next launch removes it.) A version that's already
+/// Move only the validated `version`'s staged folder into place under
+/// `beta\<version>\`, so it replaces nothing in use and never touches
+/// unrelated sibling folders. (Left behind if the swap then fails; the next
+/// try replaces it, and the next launch removes it.) A version that's already
 /// whole there stays as it is: its engine may be running.
-fn install_version_files(staged: &Path, directory: &Path) -> anyhow::Result<()> {
-    let incoming = staged.with_file_name(PACKAGE).join(BETA);
-    if !incoming.is_dir() {
+fn install_version_files(staged: &Path, directory: &Path, version: &str) -> anyhow::Result<()> {
+    ensure!(valid_version(version), "invalid Windows release version");
+    let incoming = staged.with_file_name(PACKAGE).join(BETA).join(version);
+    if !super::is_real_dir(&incoming) {
         return Ok(());
     }
     let installed = directory.join(BETA);
     std::fs::create_dir_all(&installed)?;
-    for entry in std::fs::read_dir(&incoming)? {
-        let entry = entry?;
-        let target = installed.join(entry.file_name());
-        if target.exists() {
-            let incoming_has_manifest = entry.path().join(super::PACKAGE_MANIFEST_FILE).exists();
-            let ver_name = entry.file_name().to_string_lossy().into_owned();
-            if super::windows_version_files_complete_for_release(
-                &target,
-                &ver_name,
-                !incoming_has_manifest,
-            ) {
-                continue;
-            }
-            ensure!(remove_whole(&target), "{} is in use and incomplete", target.display());
+    let target = installed.join(version);
+    if std::fs::symlink_metadata(&target).is_ok() {
+        let incoming_has_manifest = incoming.join(super::PACKAGE_MANIFEST_FILE).exists();
+        if super::windows_version_files_complete_for_release(
+            &target,
+            version,
+            !incoming_has_manifest,
+        ) {
+            return Ok(());
         }
-        std::fs::rename(entry.path(), &target)
-            .with_context(|| format!("moving {} into place", target.display()))?;
+        ensure!(remove_whole(&target), "{} is in use and incomplete", target.display());
     }
+    std::fs::rename(&incoming, &target)
+        .with_context(|| format!("moving {} into place", target.display()))?;
     Ok(())
 }
 
@@ -485,7 +502,7 @@ pub async fn complete_install(
     if let Ok(exe) = std::env::current_exe()
         && files_complete(&version_files(&exe.with_file_name(PACKAGE), version))
     {
-        install_version_files(&exe, directory)?;
+        install_version_files(&exe, directory, version)?;
         ensure!(
             files_complete(&version_files(directory, version)),
             "installed {BETA}\\{version} folder is still incomplete"
@@ -497,7 +514,7 @@ pub async fn complete_install(
     match pinned_release(edge_url, version).await {
         Some((base, manifest)) => match stage_package(&base, &manifest, directory).await {
             Ok(staged) => {
-                let result = install_version_files(&staged, directory).and_then(|()| {
+                let result = install_version_files(&staged, directory, version).and_then(|()| {
                     ensure!(
                         files_complete(&version_files(directory, version)),
                         "installed {BETA}\\{version} folder is still incomplete"
@@ -538,7 +555,7 @@ pub async fn complete_install(
         bail!("the release feed has moved on to Zeron {latest}; this Zeron {version} can't be completed from it");
     }
     if latest == version {
-        let result = install_version_files(&staged, directory).and_then(|()| {
+        let result = install_version_files(&staged, directory, version).and_then(|()| {
             ensure!(
                 files_complete(&version_files(directory, version)),
                 "installed {BETA}\\{version} folder is still incomplete"
@@ -717,7 +734,7 @@ fn apply_locked(staged: &Path, directory: &Path, relaunch: bool) -> anyhow::Resu
             .join(&version)
             .join(super::PACKAGE_MANIFEST_FILE)
             .exists();
-        install_version_files(staged, directory)?;
+        install_version_files(staged, directory, &version)?;
         let allow_legacy = !incoming_has_manifest
             && super::is_supported_pre_manifest_windows_release(&version, super::app_version());
         ensure!(
@@ -1151,7 +1168,7 @@ mod tests {
         let incoming = stage.path().join(PACKAGE).join(BETA).join("0.2.137-beta.2");
         std::fs::create_dir_all(incoming.join("ui")).unwrap();
         std::fs::write(incoming.join("ui").join("app.luau"), "").unwrap();
-        install_version_files(&staged, install.path()).unwrap();
+        install_version_files(&staged, install.path(), "0.2.137-beta.2").unwrap();
         let new = install.path().join(BETA).join("0.2.137-beta.2");
         assert!(new.join("ui").join("app.luau").is_file());
         assert!(old.is_dir(), "the running version's stays until the next launch");
@@ -1160,7 +1177,7 @@ mod tests {
         assert!(new.is_dir());
         // The old app's update brings no package, and there's nothing to move.
         let plain = tempfile::tempdir().unwrap();
-        install_version_files(&plain.path().join("zeron.exe"), install.path()).unwrap();
+        install_version_files(&plain.path().join("zeron.exe"), install.path(), "0.2.138").unwrap();
         remove_version_files(install.path(), None);
         assert!(!install.path().join(BETA).exists());
     }
@@ -1216,7 +1233,7 @@ mod tests {
         let staged = stage.path().join("zeron.exe");
         let incoming = stage.path().join(PACKAGE).join(BETA).join("0.2.139");
         write_complete_version_files(&incoming);
-        install_version_files(&staged, install.path()).unwrap();
+        install_version_files(&staged, install.path(), "0.2.139").unwrap();
         let stable = version_files(install.path(), "0.2.139");
         assert!(files_complete(&stable));
         remove_version_files(install.path(), Some("0.2.139"));
@@ -1313,7 +1330,7 @@ mod tests {
         let staged = stage.path().join("zeron.exe");
         let incoming = stage.path().join(PACKAGE).join(BETA).join("0.3.23");
         write_complete_version_files(&incoming);
-        install_version_files(&staged, install.path()).unwrap();
+        install_version_files(&staged, install.path(), "0.3.23").unwrap();
 
         assert_eq!(incomplete_install(&exe, "0.3.23"), None);
         assert!(damaged.join("ui").join("intro.luau").is_file());
@@ -1462,5 +1479,46 @@ mod tests {
         assert!(error.to_string().contains("checksum mismatch"));
         assert_eq!(std::fs::read(&installed).unwrap(), b"existing installation");
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn install_version_files_moves_only_requested_version_and_leaves_siblings_untouched() {
+        let install = tempfile::tempdir().unwrap();
+        let stage = install.path().join(".zeron-update-sibling");
+        let staged_exe = stage.join("zeron.exe");
+        std::fs::create_dir_all(stage.join(PACKAGE).join(BETA).join("0.3.24")).unwrap();
+        std::fs::create_dir_all(stage.join(PACKAGE).join(BETA).join("0.3.23")).unwrap();
+        std::fs::write(&staged_exe, b"new").unwrap();
+        std::fs::write(
+            stage.join(PACKAGE).join(BETA).join("0.3.24").join("marker"),
+            b"new-24",
+        )
+        .unwrap();
+        std::fs::write(
+            stage.join(PACKAGE).join(BETA).join("0.3.23").join("marker"),
+            b"stale-sibling",
+        )
+        .unwrap();
+
+        // Existing installed `0.3.23` directory must NOT be removed or replaced
+        // when installing only validated version `0.3.24`.
+        let existing_23 = install.path().join(BETA).join("0.3.23");
+        std::fs::create_dir_all(&existing_23).unwrap();
+        std::fs::write(existing_23.join("marker"), b"keep-existing-23").unwrap();
+
+        install_version_files(&staged_exe, install.path(), "0.3.24").unwrap();
+        assert_eq!(
+            std::fs::read(install.path().join(BETA).join("0.3.24").join("marker")).unwrap(),
+            b"new-24"
+        );
+        assert_eq!(
+            std::fs::read(existing_23.join("marker")).unwrap(),
+            b"keep-existing-23",
+            "unrelated sibling directory in package/beta/ must not replace installed 0.3.23"
+        );
+        assert!(
+            stage.join(PACKAGE).join(BETA).join("0.3.23").is_dir(),
+            "unrelated sibling directory in staging must remain untouched"
+        );
     }
 }
