@@ -460,76 +460,100 @@ enum WindowsExeMarker {
 }
 
 /// True iff `a` and `b` are both regular (non-symlink) files referring to the
-/// exact same underlying file on disk (same inode/device on Unix, same NTFS
-/// volume serial + file index on Windows).
+/// exact same underlying file on disk. Both handles are kept open
+/// simultaneously while querying file identity so neither inode nor file ID can
+/// be recycled between opening `a` and `b`.
+///
+/// On Windows, uses `GetFileInformationByHandleEx(FileIdInfo)` to compare the
+/// volume serial number and full 128-bit `FILE_ID_128` (required on ReFS as
+/// well as NTFS), declining migration (`false`) on filesystems where reliable
+/// 128-bit file identity is unavailable.
 #[cfg(any(windows, test))]
 fn same_file_identity(a: &Path, b: &Path) -> bool {
-    let Ok(meta_a) = std::fs::symlink_metadata(a) else {
+    let Ok(link_a) = std::fs::symlink_metadata(a) else {
         return false;
     };
-    let Ok(meta_b) = std::fs::symlink_metadata(b) else {
+    let Ok(link_b) = std::fs::symlink_metadata(b) else {
         return false;
     };
-    if !meta_a.file_type().is_file() || !meta_b.file_type().is_file() {
+    if !link_a.file_type().is_file() || !link_b.file_type().is_file() {
         return false;
     }
+    let Ok(file_a) = std::fs::File::open(a) else {
+        return false;
+    };
+    let Ok(file_b) = std::fs::File::open(b) else {
+        return false;
+    };
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt as _;
-        meta_a.dev() == meta_b.dev() && meta_a.ino() == meta_b.ino()
+        let Ok(meta_a) = file_a.metadata() else {
+            return false;
+        };
+        let Ok(meta_b) = file_b.metadata() else {
+            return false;
+        };
+        let same = meta_a.file_type().is_file()
+            && meta_b.file_type().is_file()
+            && meta_a.dev() == meta_b.dev()
+            && meta_a.ino() == meta_b.ino();
+        drop((file_a, file_b));
+        same
     }
     #[cfg(windows)]
     {
         use std::os::windows::io::AsRawHandle as _;
 
+        // Win32 `FILE_INFO_BY_HANDLE_CLASS::FileIdInfo` (Windows 8 / Server 2012+).
+        const FILE_ID_INFO_CLASS: u32 = 18;
+
         #[repr(C)]
-        struct FileTime {
-            dw_low_date_time: u32,
-            dw_high_date_time: u32,
+        struct FileIdInfo {
+            volume_serial_number: u64,
+            file_id: [u8; 16],
         }
-        #[repr(C)]
-        struct ByHandleFileInformation {
-            dw_file_attributes: u32,
-            ft_creation_time: FileTime,
-            ft_last_access_time: FileTime,
-            ft_last_write_time: FileTime,
-            dw_volume_serial_number: u32,
-            n_file_size_high: u32,
-            n_file_size_low: u32,
-            n_number_of_links: u32,
-            n_file_index_high: u32,
-            n_file_index_low: u32,
-        }
+        const _: () = assert!(std::mem::size_of::<FileIdInfo>() == 24);
+
         #[link(name = "kernel32")]
         unsafe extern "system" {
-            fn GetFileInformationByHandle(
+            fn GetFileInformationByHandleEx(
                 h_file: *mut std::ffi::c_void,
-                lp_file_information: *mut ByHandleFileInformation,
+                file_information_class: u32,
+                lp_file_information: *mut std::ffi::c_void,
+                dw_buffer_size: u32,
             ) -> i32;
         }
 
-        fn file_id(path: &Path) -> Option<(u32, u32, u32)> {
-            let file = std::fs::File::open(path).ok()?;
-            let mut info: ByHandleFileInformation = unsafe { std::mem::zeroed() };
-            let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
-            if ok == 0 || info.dw_volume_serial_number == 0 {
+        fn file_id_128(file: &std::fs::File) -> Option<(u64, [u8; 16])> {
+            let mut info = FileIdInfo {
+                volume_serial_number: 0,
+                file_id: [0u8; 16],
+            };
+            let ok = unsafe {
+                GetFileInformationByHandleEx(
+                    file.as_raw_handle(),
+                    FILE_ID_INFO_CLASS,
+                    (&mut info as *mut FileIdInfo).cast::<std::ffi::c_void>(),
+                    std::mem::size_of::<FileIdInfo>() as u32,
+                )
+            };
+            if ok == 0 || info.volume_serial_number == 0 || info.file_id == [0u8; 16] {
                 return None;
             }
-            Some((
-                info.dw_volume_serial_number,
-                info.n_file_index_high,
-                info.n_file_index_low,
-            ))
+            Some((info.volume_serial_number, info.file_id))
         }
 
-        match (file_id(a), file_id(b)) {
+        let same = match (file_id_128(&file_a), file_id_128(&file_b)) {
             (Some(id_a), Some(id_b)) => id_a == id_b,
             _ => false,
-        }
+        };
+        drop((file_a, file_b));
+        same
     }
     #[cfg(not(any(unix, windows)))]
     {
-        let _ = (meta_a, meta_b);
+        drop((file_a, file_b));
         false
     }
 }

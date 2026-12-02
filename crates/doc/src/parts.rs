@@ -337,6 +337,11 @@ pub enum MessagePart {
         /// suppressed across live folding, history replay, and doc rebuild.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         privacy_suppressed: bool,
+        /// Host-minted unique execution key binding this transcript tool part
+        /// to its exact journal exchange and persisted output-release decision.
+        /// Prevents cross-subagent or cross-run provider-local `id` collisions.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        execution_key: Option<String>,
     },
     #[serde(rename_all = "camelCase")]
     Input {
@@ -572,6 +577,7 @@ pub fn fold_event_into_parts(out: &mut Vec<MessagePart>, event: &AgentEvent) {
                     review: None,
                     chats: Vec::new(),
                     privacy_suppressed: is_zeron_cli,
+                    execution_key: None,
                 });
             }
         }
@@ -1554,6 +1560,7 @@ mod tests {
                 review: None,
                 chats: Vec::new(),
                 privacy_suppressed: false,
+                execution_key: None,
             },
         ];
         let chunks = split_parts(&parts);

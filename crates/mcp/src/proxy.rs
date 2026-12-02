@@ -269,12 +269,10 @@ impl Endpoint {
             Some(deadline),
         ) {
             Ok(notif_reply) if (200..300).contains(&notif_reply.status) => {
-                // Only drain finite non-SSE bodies so an open stream can't stall recovery.
-                if notif_reply.event_stream {
-                    true
-                } else {
-                    messages_until_deadline(notif_reply, None, Some(deadline), |_| {}).is_ok()
-                }
+                // Validate the notification response body through its framing
+                // boundary (including `text/event-stream` replies with declared
+                // Content-Length or chunked framing) before publishing readiness.
+                messages_until_deadline(notif_reply, None, Some(deadline), |_| {}).is_ok()
             }
             _ => false,
         };
@@ -522,19 +520,83 @@ fn read_reply<R: Read + Send + 'static>(stream: R) -> std::io::Result<Reply> {
         if header.is_empty() {
             break;
         }
-        let Some((name, value)) = header.split_once(':') else {
-            continue;
+        let Some((raw_name, raw_value)) = header.split_once(':') else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "malformed HTTP response header missing ':'",
+            ));
         };
-        let value = value.trim();
-        match name.trim().to_ascii_lowercase().as_str() {
-            "content-length" => length = value.parse().ok(),
-            "transfer-encoding" => chunked = value.eq_ignore_ascii_case("chunked"),
+        if raw_name.is_empty() || !raw_name.bytes().all(is_valid_rfc9110_tchar) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "malformed HTTP response header name",
+            ));
+        }
+        let value = raw_value.trim();
+        match raw_name.to_ascii_lowercase().as_str() {
+            "content-length" => {
+                let mut parsed_any = false;
+                for part in value.split(',') {
+                    let token = part.trim();
+                    if token.is_empty() || !token.bytes().all(|b| b.is_ascii_digit()) {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!("invalid Content-Length header: {value:?}"),
+                        ));
+                    }
+                    let parsed = token.parse::<u64>().map_err(|_| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!("invalid Content-Length header: {value:?}"),
+                        )
+                    })?;
+                    if let Some(prev) = length
+                        && prev != parsed
+                    {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "conflicting Content-Length headers",
+                        ));
+                    }
+                    length = Some(parsed);
+                    parsed_any = true;
+                }
+                if !parsed_any {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "empty Content-Length header",
+                    ));
+                }
+            }
+            "transfer-encoding" => {
+                let codings: Vec<&str> = value
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if codings.len() != 1
+                    || !codings[0].eq_ignore_ascii_case("chunked")
+                    || chunked
+                {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("unsupported or duplicate Transfer-Encoding header: {value:?}"),
+                    ));
+                }
+                chunked = true;
+            }
             "content-type" => {
                 event_stream = value.to_ascii_lowercase().starts_with("text/event-stream")
             }
             "mcp-session-id" if !value.is_empty() => session_id = Some(value.to_owned()),
             _ => {}
         }
+    }
+    if chunked && length.is_some() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "conflicting Transfer-Encoding and Content-Length headers",
+        ));
     }
     let body: Box<dyn BufRead + Send> = if chunked {
         Box::new(BufReader::new(Chunked::new(reader)))
@@ -563,7 +625,7 @@ struct ExactLength<R> {
 
 impl<R: Read> Read for ExactLength<R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        if self.remaining == 0 {
+        if self.remaining == 0 || buf.is_empty() {
             return Ok(0);
         }
         let want = (buf.len() as u64).min(self.remaining) as usize;
@@ -665,6 +727,9 @@ fn consume_chunked_trailers<R: BufRead>(reader: &mut R) -> std::io::Result<()> {
 
 impl<R: BufRead> Read for Chunked<R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
         loop {
             match self.state {
                 ChunkState::Done => return Ok(0),
@@ -1061,13 +1126,12 @@ fn run_stdio<R: BufRead>(
                     let notif_res = endpoint.post_with_deadline(&body, &[], Some(dl), false);
                     let handshake_err = match notif_res {
                         Ok(reply) if (200..300).contains(&reply.status) => {
-                            if reply.event_stream {
-                                None
-                            } else {
-                                messages_until_deadline(reply, None, Some(dl), |_| {})
-                                    .err()
-                                    .map(|e| format!("reading notifications/initialized body: {e}"))
-                            }
+                            // Always validate the response body through its
+                            // framing boundary (even when labeled
+                            // `text/event-stream`) before declaring readiness.
+                            messages_until_deadline(reply, None, Some(dl), |_| {})
+                                .err()
+                                .map(|e| format!("reading notifications/initialized body: {e}"))
                         }
                         Ok(reply) => Some(format!(
                             "notifications/initialized rejected with HTTP {}",
@@ -1624,5 +1688,112 @@ mod tests {
         messages(reply, |m| seen.push(m)).unwrap();
         assert_eq!(seen.len(), 1);
         assert_eq!(seen[0]["id"], 1);
+
+        // 6. Finding #8 (Round 5): invalid/conflicting framing headers MUST be rejected.
+        for bad_headers in [
+            "HTTP/1.1 200 OK\r\nContent-Length: abc\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Length: -5\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 10\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Length: 5, 10\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 0\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nBrokenHeaderWithoutColon\r\n\r\n",
+        ] {
+            let err = read_reply(std::io::Cursor::new(bad_headers.as_bytes().to_vec()))
+                .err()
+                .expect("invalid/conflicting framing header must fail");
+            assert_eq!(
+                err.kind(),
+                std::io::ErrorKind::InvalidData,
+                "expected InvalidData for {bad_headers:?}"
+            );
+        }
+
+        // 7. Finding #8 (Round 5): public startup path (`run_stdio`) MUST reject
+        //    a truncated finite `notifications/initialized` response even when
+        //    labeled `Content-Type: text/event-stream`.
+        for notif_wire in [
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 32\r\n\r\ndata: partial",
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n",
+        ] {
+            let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let seen_methods = Arc::new(Mutex::new(Vec::<String>::new()));
+            let recorded = seen_methods.clone();
+            let wire = notif_wire.to_owned();
+            let srv = std::thread::spawn(move || {
+                for step in 0..2 {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut line = String::new();
+                    let mut len = 0usize;
+                    reader.read_line(&mut line).unwrap();
+                    loop {
+                        line.clear();
+                        reader.read_line(&mut line).unwrap();
+                        if line.trim().is_empty() {
+                            break;
+                        }
+                        if let Some((k, v)) = line.split_once(':')
+                            && k.trim().eq_ignore_ascii_case("content-length")
+                        {
+                            len = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                    let mut body = vec![0u8; len];
+                    reader.read_exact(&mut body).unwrap();
+                    let parsed: Value = serde_json::from_slice(&body).unwrap();
+                    recorded.lock().unwrap().push(
+                        parsed
+                            .get("method")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned(),
+                    );
+                    let resp = if step == 0 {
+                        let b = r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18"}}"#;
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nMcp-Session-Id: s1\r\nContent-Length: {}\r\n\r\n{b}",
+                            b.len()
+                        )
+                    } else {
+                        wire.clone()
+                    };
+                    stream.write_all(resp.as_bytes()).unwrap();
+                }
+            });
+            let ep = Endpoint::parse(
+                &format!("http://127.0.0.1:{port}/mcp/server/linear"),
+                "tok".into(),
+            )
+            .unwrap();
+            let stdin_payload = concat!(
+                "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}\n",
+                "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n",
+                "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\n"
+            );
+            let out: Out = Arc::new(Mutex::new(Box::new(Vec::<u8>::new())));
+            let err = run_stdio(
+                ep,
+                std::io::Cursor::new(stdin_payload),
+                out,
+                Duration::from_secs(5),
+            )
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("MCP handshake failed"),
+                "truncated SSE initialized must fail handshake: {err}"
+            );
+            srv.join().unwrap();
+            assert_eq!(
+                *seen_methods.lock().unwrap(),
+                vec![
+                    "initialize".to_owned(),
+                    "notifications/initialized".to_owned()
+                ],
+                "tools/list must never be forwarded after truncated SSE initialized"
+            );
+        }
     }
 }

@@ -356,6 +356,7 @@ mod tests {
             review: None,
             chats: Vec::new(),
             privacy_suppressed: false,
+            execution_key: None,
         }
     }
 

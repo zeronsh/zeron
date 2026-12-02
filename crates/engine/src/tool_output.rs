@@ -46,17 +46,21 @@ pub fn journal_chat(doc_id: &str) -> &str {
         .map_or(doc_id, |(chat, _)| chat)
 }
 
-/// One chunk of the whole output of tool `tool_id` in `doc_id`, from byte
-/// `offset` of the redacted text.
+/// One chunk of the whole output of tool `tool_id` (bound by host
+/// `execution_key`) in `doc_id`, from byte `offset` of the redacted text.
 pub fn read(
     journal: &RunJournal,
     doc_id: &str,
     tool_id: &str,
+    execution_key: &str,
     offset: u64,
 ) -> Result<ToolOutputChunk, ToolOutputError> {
+    if execution_key.is_empty() {
+        return Err(ToolOutputError::NotAvailable);
+    }
     let chat = journal_chat(doc_id);
     let exchange = journal
-        .tool_exchange(chat, tool_id)?
+        .tool_exchange_for_key(chat, tool_id, execution_key)?
         .ok_or(ToolOutputError::NotAvailable)?;
     let ToolCall::Exec { command } = &exchange.call else {
         return Err(ToolOutputError::NotACommand);
@@ -66,10 +70,9 @@ pub fn read(
     }
     let result = exchange.result.ok_or(ToolOutputError::NotFinished)?;
     // Fail closed: require an affirmative, finalized output-release decision
-    // persisted alongside the journal result so a result that reached the
-    // journal before privacy finalization (or was suppressed for an opaque CLI
-    // wrapper) can never be served.
-    match journal.tool_output_decision(chat, tool_id)? {
+    // persisted for this exact host execution key before serving any journal
+    // output (preventing pre-fold races and cross-subagent / cross-run ID reuse).
+    match journal.tool_output_decision(chat, execution_key)? {
         Some(ToolOutputDecision::Allowed) => {}
         Some(ToolOutputDecision::Suppressed) => return Err(ToolOutputError::NotACommand),
         None => return Err(ToolOutputError::NotAvailable),
@@ -134,11 +137,27 @@ mod tests {
         }
     }
 
+    fn key_for(tool_id: &str) -> String {
+        format!("exec-key-{tool_id}")
+    }
+
     fn journal_raw(events: &[AgentEvent]) -> (tempfile::TempDir, RunJournal) {
         let dir = tempfile::tempdir().unwrap();
         let journal = RunJournal::open(dir.path()).unwrap();
         for event in events {
-            journal.append("chat-1", event).unwrap();
+            let mut inner = event;
+            while let AgentEvent::Subagent { event, .. } = inner {
+                inner = event;
+            }
+            let key = match inner {
+                AgentEvent::ToolCall { id, .. } | AgentEvent::ToolResult { id, .. } => {
+                    Some(key_for(id))
+                }
+                _ => None,
+            };
+            journal
+                .append_with_execution_key("chat-1", event, key.as_deref())
+                .unwrap();
         }
         (dir, journal)
     }
@@ -154,7 +173,7 @@ mod tests {
             }
             if let AgentEvent::ToolResult { id, .. } = inner {
                 journal
-                    .record_tool_output_decision("chat-1", id, ToolOutputDecision::Allowed)
+                    .record_tool_output_decision("chat-1", &key_for(id), ToolOutputDecision::Allowed)
                     .unwrap();
             }
         }
@@ -166,8 +185,9 @@ mod tests {
         let mut text = String::new();
         let mut offset = 0;
         let mut chunks = 0;
+        let key = key_for(tool);
         loop {
-            let chunk = read(journal, doc, tool, offset).unwrap();
+            let chunk = read(journal, doc, tool, &key, offset).unwrap();
             chunks += 1;
             text.push_str(&chunk.text);
             offset = chunk.next_offset;
@@ -226,10 +246,10 @@ mod tests {
                 event: Box::new(result("s1", "a.rs\nb.rs\n", Some(0))),
             },
         ]);
-        let chunk = read(&journal, "chat-1", "t1", 0).unwrap();
+        let chunk = read(&journal, "chat-1", "t1", &key_for("t1"), 0).unwrap();
         assert_eq!((chunk.text.as_str(), chunk.exit_code), ("second", Some(0)));
         // A subagent's doc reads its root chat's journal.
-        let chunk = read(&journal, "chat-1--sub--spawn", "s1", 0).unwrap();
+        let chunk = read(&journal, "chat-1--sub--spawn", "s1", &key_for("s1"), 0).unwrap();
         assert_eq!(chunk.text, "a.rs\nb.rs");
         assert_eq!(journal_chat("chat-1--sub--spawn--sub--x"), "chat-1");
     }
@@ -265,7 +285,7 @@ mod tests {
                 Some(0),
             ),
         ]);
-        let chunk = read(&journal, "chat-1", "t1", 0).unwrap();
+        let chunk = read(&journal, "chat-1", "t1", &key_for("t1"), 0).unwrap();
         assert_eq!(chunk.text, zeron_proto::redact::SECRET_OUTPUT_WITHHELD);
         assert!(chunk.done && !chunk.trimmed);
         assert_eq!(chunk.exit_code, Some(0));
@@ -283,7 +303,7 @@ mod tests {
             result("r1", "SECRET=1", None),
         ]);
         assert!(matches!(
-            read(&journal, "chat-1", "r1", 0),
+            read(&journal, "chat-1", "r1", &key_for("r1"), 0),
             Err(ToolOutputError::NotACommand)
         ));
     }
@@ -294,7 +314,7 @@ mod tests {
         let line = format!("{}\n", "é ".repeat(60));
         let output = line.repeat(TOOL_OUTPUT_MAX_BYTES / line.len() + 500);
         let (_dir, journal) = journal(&[exec("t1", "yes é"), result("t1", &output, Some(0))]);
-        let first = read(&journal, "chat-1", "t1", 0).unwrap();
+        let first = read(&journal, "chat-1", "t1", &key_for("t1"), 0).unwrap();
         assert!(!first.done && first.text.len() <= TOOL_OUTPUT_CHUNK_BYTES);
         let (text, last, chunks) = read_all(&journal, "chat-1", "t1");
         assert!(last.trimmed);
@@ -305,11 +325,11 @@ mod tests {
         assert!(chunks >= text.len().div_ceil(TOOL_OUTPUT_CHUNK_BYTES));
         // An offset inside a character, or past the end, is refused.
         assert!(matches!(
-            read(&journal, "chat-1", "t1", 1),
+            read(&journal, "chat-1", "t1", &key_for("t1"), 1),
             Err(ToolOutputError::BadOffset)
         ));
         assert!(matches!(
-            read(&journal, "chat-1", "t1", last.bytes + 1),
+            read(&journal, "chat-1", "t1", &key_for("t1"), last.bytes + 1),
             Err(ToolOutputError::BadOffset)
         ));
     }
@@ -319,15 +339,15 @@ mod tests {
         let (_dir, journal) = journal(&[exec("t1", "sleep 100")]);
         // An old chat whose journal is gone, or a tool it never recorded.
         assert!(matches!(
-            read(&journal, "old-chat", "t1", 0),
+            read(&journal, "old-chat", "t1", &key_for("t1"), 0),
             Err(ToolOutputError::NotAvailable)
         ));
         assert!(matches!(
-            read(&journal, "chat-1", "t9", 0),
+            read(&journal, "chat-1", "t9", &key_for("t9"), 0),
             Err(ToolOutputError::NotAvailable)
         ));
         assert!(matches!(
-            read(&journal, "chat-1", "t1", 0),
+            read(&journal, "chat-1", "t1", &key_for("t1"), 0),
             Err(ToolOutputError::NotFinished)
         ));
         assert_eq!(
@@ -339,7 +359,7 @@ mod tests {
     #[test]
     fn a_command_that_printed_nothing_answers_empty_and_done() {
         let (_dir, journal) = journal(&[exec("t1", "true"), result("t1", "  \n", Some(0))]);
-        let chunk = read(&journal, "chat-1", "t1", 0).unwrap();
+        let chunk = read(&journal, "chat-1", "t1", &key_for("t1"), 0).unwrap();
         assert!(chunk.text.is_empty() && chunk.done);
         assert_eq!((chunk.bytes, chunk.lines), (0, 0));
     }
@@ -351,7 +371,7 @@ mod tests {
             result("t1", "PRIVATE_OUTPUT", Some(0)),
         ]);
         assert!(matches!(
-            read(&journal, "chat-1", "t1", 0),
+            read(&journal, "chat-1", "t1", &key_for("t1"), 0),
             Err(ToolOutputError::NotACommand)
         ));
     }
@@ -364,45 +384,126 @@ mod tests {
             exec("t-pending", "./opaque-wrapper.sh"),
             result("t-pending", "PRIVATE_WRAPPER_OUTPUT", Some(0)),
         ]);
+        let k_pending = key_for("t-pending");
         assert!(matches!(
-            read(&journal, "chat-1", "t-pending", 0),
+            read(&journal, "chat-1", "t-pending", &k_pending, 0),
             Err(ToolOutputError::NotAvailable)
         ));
 
         // 2. Explicit Suppressed decision on an opaque wrapper -> NotACommand.
         journal
-            .record_tool_output_decision("chat-1", "t-pending", ToolOutputDecision::Suppressed)
+            .record_tool_output_decision("chat-1", &k_pending, ToolOutputDecision::Suppressed)
             .unwrap();
         assert!(matches!(
-            read(&journal, "chat-1", "t-pending", 0),
+            read(&journal, "chat-1", "t-pending", &k_pending, 0),
             Err(ToolOutputError::NotACommand)
         ));
 
         // 3. Monotone suppression: even if Allowed was written earlier, a later
         //    Suppressed record permanently revokes release.
+        let k_mono = key_for("t-mono");
         journal
-            .append("chat-1", &exec("t-mono", "./earlier.sh"))
+            .append_with_execution_key("chat-1", &exec("t-mono", "./earlier.sh"), Some(&k_mono))
             .unwrap();
         journal
-            .append("chat-1", &result("t-mono", "EARLIER_SECRET", Some(0)))
+            .append_with_execution_key(
+                "chat-1",
+                &result("t-mono", "EARLIER_SECRET", Some(0)),
+                Some(&k_mono),
+            )
             .unwrap();
         journal
-            .record_tool_output_decision("chat-1", "t-mono", ToolOutputDecision::Allowed)
+            .record_tool_output_decision("chat-1", &k_mono, ToolOutputDecision::Allowed)
             .unwrap();
-        assert!(read(&journal, "chat-1", "t-mono", 0).is_ok());
+        assert!(read(&journal, "chat-1", "t-mono", &k_mono, 0).is_ok());
         journal
-            .record_tool_output_decision("chat-1", "t-mono", ToolOutputDecision::Suppressed)
+            .record_tool_output_decision("chat-1", &k_mono, ToolOutputDecision::Suppressed)
             .unwrap();
         assert!(matches!(
-            read(&journal, "chat-1", "t-mono", 0),
+            read(&journal, "chat-1", "t-mono", &k_mono, 0),
             Err(ToolOutputError::NotACommand)
         ));
 
         // 4. Corrupt policy file fails closed (never falls through to raw journal).
-        std::fs::write(dir.path().join("chat-1.tool-output.jsonl"), "{corrupt\n").unwrap();
+        std::fs::write(dir.path().join("chat-1.tool-policy"), "{corrupt\n").unwrap();
         assert!(matches!(
-            read(&journal, "chat-1", "t-mono", 0),
+            read(&journal, "chat-1", "t-mono", &k_mono, 0),
             Err(ToolOutputError::Journal(_))
+        ));
+    }
+
+    /// Finding #2 (Round 5): two subagents (or two runs) reusing the exact same
+    /// provider-local `tool_id` MUST remain completely isolated by their
+    /// distinct host-minted `execution_key`s.
+    #[test]
+    fn reused_tool_id_across_subagents_and_runs_requires_matching_execution_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = RunJournal::open(dir.path()).unwrap();
+
+        // Subagent A runs `call_1` -> Allowed.
+        journal
+            .append_with_execution_key(
+                "chat-1",
+                &AgentEvent::Subagent {
+                    parent_tool_use_id: "sub-a".into(),
+                    event: Box::new(exec("call_1", "echo from-sub-a")),
+                },
+                Some("key-sub-a"),
+            )
+            .unwrap();
+        journal
+            .append_with_execution_key(
+                "chat-1",
+                &AgentEvent::Subagent {
+                    parent_tool_use_id: "sub-a".into(),
+                    event: Box::new(result("call_1", "PUBLIC_SUB_A", Some(0))),
+                },
+                Some("key-sub-a"),
+            )
+            .unwrap();
+        journal
+            .record_tool_output_decision("chat-1", "key-sub-a", ToolOutputDecision::Allowed)
+            .unwrap();
+
+        // Subagent B reuses the EXACT SAME provider-local `call_1` for an opaque
+        // wrapper whose output decision is STILL PENDING (newer in journal!).
+        journal
+            .append_with_execution_key(
+                "chat-1",
+                &AgentEvent::Subagent {
+                    parent_tool_use_id: "sub-b".into(),
+                    event: Box::new(exec("call_1", "./opaque-sub-b.sh")),
+                },
+                Some("key-sub-b"),
+            )
+            .unwrap();
+        journal
+            .append_with_execution_key(
+                "chat-1",
+                &AgentEvent::Subagent {
+                    parent_tool_use_id: "sub-b".into(),
+                    event: Box::new(result("call_1", "PRIVATE_SUB_B_SECRET", Some(0))),
+                },
+                Some("key-sub-b"),
+            )
+            .unwrap();
+
+        // Reading Subagent A with `key-sub-a` returns Subagent A's OWN output
+        // (NEVER Subagent B's newer journal result!).
+        let chunk_a = read(&journal, "chat-1--sub--sub-a", "call_1", "key-sub-a", 0).unwrap();
+        assert_eq!(chunk_a.text, "PUBLIC_SUB_A");
+
+        // Reading Subagent B with `key-sub-b` fails closed (`NotAvailable`) even
+        // though Subagent A's `call_1` is Allowed!
+        assert!(matches!(
+            read(&journal, "chat-1--sub--sub-b", "call_1", "key-sub-b", 0),
+            Err(ToolOutputError::NotAvailable)
+        ));
+
+        // Reading with a mismatched key or empty key fails closed too.
+        assert!(matches!(
+            read(&journal, "chat-1--sub--sub-b", "call_1", "", 0),
+            Err(ToolOutputError::NotAvailable)
         ));
     }
 }

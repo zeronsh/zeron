@@ -199,10 +199,11 @@ impl SessionBinding {
 enum RpcFailure {
     /// Request was never transmitted to the upstream server.
     NotSent(String),
-    /// The server's target/account binding changed during a 401 OAuth refresh.
-    /// Terminal for the original operation (never replayed against the
-    /// replacement account); the stale session is evicted so a separately
-    /// initiated call establishes a fresh binding.
+    /// The server's target/account binding changed relative to the session
+    /// binding pinned for this operation (pre-POST, post-401 refresh, or during
+    /// 404 recovery). Terminal for the original operation (never replayed
+    /// against the replacement account); the stale session is evicted so a
+    /// separately initiated call establishes a fresh binding.
     BindingChanged(String),
     /// Request may have reached the upstream server before the transport
     /// dropped or timed out.
@@ -492,6 +493,18 @@ impl PooledSession {
             Self::Stdio(s) => s.close(),
         }
     }
+
+    /// True iff `self` and `other` share the exact same pinned target/account
+    /// binding so a transport-level reconnect never replays an operation
+    /// against a replacement account or configuration.
+    fn same_binding(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Http(a), Self::Http(b)) => a.binding == b.binding,
+            (Self::Sse(a), Self::Sse(b)) => a.binding == b.binding,
+            (Self::Stdio(a), Self::Stdio(b)) => a.config_revision == b.config_revision,
+            _ => false,
+        }
+    }
 }
 
 /// Session-owned concurrency limiter & abort registry for background replies to
@@ -554,6 +567,48 @@ impl ServerReplyTracker {
         };
         for h in handles {
             h.abort();
+        }
+    }
+}
+
+impl Drop for ServerReplyTracker {
+    fn drop(&mut self) {
+        self.close_and_abort_all();
+    }
+}
+
+/// RAII cleanup guard for a private handshake [`ServerReplyTracker`] before it
+/// is published into an [`HttpSession`]. If the handshake future is cancelled
+/// or errors before [`Self::into_published`] is called, dropping the guard
+/// immediately closes the tracker and aborts every spawned server-reply task.
+struct CandidateTrackerGuard {
+    tracker: Option<Arc<ServerReplyTracker>>,
+}
+
+impl CandidateTrackerGuard {
+    fn new() -> Self {
+        Self {
+            tracker: Some(Arc::new(ServerReplyTracker::new())),
+        }
+    }
+
+    fn tracker(&self) -> &Arc<ServerReplyTracker> {
+        self.tracker
+            .as_ref()
+            .expect("candidate tracker present before publish")
+    }
+
+    fn into_published(mut self) -> Arc<ServerReplyTracker> {
+        self.tracker
+            .take()
+            .expect("candidate tracker present before publish")
+    }
+}
+
+impl Drop for CandidateTrackerGuard {
+    fn drop(&mut self) {
+        if let Some(tracker) = self.tracker.take() {
+            tracker.close_and_abort_all();
         }
     }
 }
@@ -715,6 +770,7 @@ impl Drop for StdioWriteCancelGuard {
 }
 
 struct StdioSession {
+    config_revision: u64,
     writer_tx: Mutex<Option<mpsc::Sender<StdioWriteItem>>>,
     proto_tx: Mutex<Option<mpsc::Sender<StdioWriteItem>>>,
     alive: Arc<AtomicBool>,
@@ -1374,24 +1430,18 @@ impl PoolInner {
         .await
         .map_err(|_| format!("MCP server '{server_id}' auth lookup timed out"))??;
         let binding = SessionBinding::from_upstream(&upstream)?;
-        let reply_tracker = Arc::new(ServerReplyTracker::new());
-        let state = match self
+        let candidate = CandidateTrackerGuard::new();
+        let state = self
             .perform_http_handshake(
                 server_id,
                 session_key,
                 &binding,
-                &reply_tracker,
+                candidate.tracker(),
                 slot,
                 deadline,
             )
-            .await
-        {
-            Ok(st) => st,
-            Err(err) => {
-                reply_tracker.close_and_abort_all();
-                return Err(err);
-            }
-        };
+            .await?;
+        let reply_tracker = candidate.into_published();
         Ok(HttpSession {
             server_id: server_id.to_owned(),
             binding,
@@ -1545,7 +1595,7 @@ impl PoolInner {
                         || slot.is_retired()
                         || self.is_shutdown()
                     {
-                        return Err(RpcFailure::NotSent(
+                        return Err(RpcFailure::Definitive(
                             "MCP HTTP session closed during recovery".into(),
                         ));
                     }
@@ -1562,7 +1612,7 @@ impl PoolInner {
                         // submit replies with the expired session ID or consume
                         // permits from the replacement generation.
                         current.reply_tracker.close_and_abort_all();
-                        let candidate_tracker = Arc::new(ServerReplyTracker::new());
+                        let candidate = CandidateTrackerGuard::new();
                         let handshake_deadline =
                             deadline.min(Instant::now() + META_CALL_TIMEOUT);
                         match self
@@ -1570,7 +1620,7 @@ impl PoolInner {
                                 server_id,
                                 session_key,
                                 &http_sess.binding,
-                                &candidate_tracker,
+                                candidate.tracker(),
                                 slot,
                                 handshake_deadline,
                             )
@@ -1578,20 +1628,21 @@ impl PoolInner {
                         {
                             Ok(mut rebuilt) => {
                                 let mut w = http_sess.state.write().await;
-                                {
+                                let published_tracker = {
                                     let mut active = lock(&http_sess.active_tracker);
                                     if !http_sess.alive.load(Ordering::SeqCst) {
-                                        candidate_tracker.close_and_abort_all();
-                                        return Err(RpcFailure::NotSent(
+                                        return Err(RpcFailure::Definitive(
                                             "MCP HTTP session closed during recovery".into(),
                                         ));
                                     }
+                                    let published = candidate.into_published();
                                     let prev =
-                                        std::mem::replace(&mut *active, candidate_tracker.clone());
+                                        std::mem::replace(&mut *active, published.clone());
                                     prev.close_and_abort_all();
-                                }
+                                    published
+                                };
                                 rebuilt.generation = w.generation.wrapping_add(1);
-                                rebuilt.reply_tracker = candidate_tracker;
+                                rebuilt.reply_tracker = published_tracker;
                                 *w = rebuilt.clone();
                                 rebuilt
                             }
@@ -1599,7 +1650,7 @@ impl PoolInner {
                                 // Mark dead & clear slot so subsequent calls
                                 // can establish a fresh session rather than
                                 // wedging on a half-initialized state.
-                                candidate_tracker.close_and_abort_all();
+                                drop(candidate);
                                 http_sess.close();
                                 let _ = slot.take_if_same(sess);
                                 return Err(RpcFailure::Definitive(err));
@@ -1644,7 +1695,13 @@ impl PoolInner {
                         if matches!(err, RpcFailure::NotSent(_) | RpcFailure::BindingChanged(_)) {
                             http_sess.close();
                         }
-                        Err(err)
+                        // 404 recovery is already bound to `http_sess.binding`:
+                        // never allow a failed replay POST to fall back into an
+                        // outer `NotSent` reconnect against a replacement account.
+                        Err(match err {
+                            RpcFailure::NotSent(msg) => RpcFailure::Definitive(msg),
+                            other => other,
+                        })
                     }
                 }
             }
@@ -1686,8 +1743,8 @@ impl PoolInner {
         .map_err(RpcFailure::NotSent)?;
 
         if !binding.matches(&upstream) {
-            return Err(RpcFailure::NotSent(format!(
-                "MCP server '{server_id}' target or configuration changed; resetting session"
+            return Err(RpcFailure::BindingChanged(format!(
+                "MCP server '{server_id}' target or configuration changed; retry request"
             )));
         }
 
@@ -2237,8 +2294,8 @@ impl PoolInner {
     ) -> Result<reqwest::Response, RpcFailure> {
         let http = self.http_client().map_err(RpcFailure::NotSent)?;
         if !binding.matches_url_origin(endpoint_url) {
-            return Err(RpcFailure::NotSent(format!(
-                "MCP SSE server '{server_id}' endpoint origin no longer matches bound origin"
+            return Err(RpcFailure::BindingChanged(format!(
+                "MCP SSE server '{server_id}' endpoint origin no longer matches bound origin; retry request"
             )));
         }
         let mgr = self.servers().map_err(RpcFailure::NotSent)?;
@@ -2255,8 +2312,8 @@ impl PoolInner {
         .map_err(RpcFailure::NotSent)?;
 
         if !binding.matches(&upstream) {
-            return Err(RpcFailure::NotSent(format!(
-                "MCP SSE server '{server_id}' configuration or origin changed; resetting session"
+            return Err(RpcFailure::BindingChanged(format!(
+                "MCP SSE server '{server_id}' configuration or origin changed; retry request"
             )));
         }
 
@@ -2605,6 +2662,7 @@ impl PoolInner {
         }));
 
         let sess = StdioSession {
+            config_revision,
             writer_tx: Mutex::new(Some(writer_tx)),
             proto_tx: Mutex::new(Some(proto_tx)),
             alive,
@@ -2704,6 +2762,12 @@ impl PoolInner {
                     scope_key: session_scope_key(scope, fresh_view.transport),
                 };
                 let fresh = self.ensure_session(&fresh_view, scope, slot, deadline).await?;
+                if !fresh.same_binding(&session) {
+                    return Err(format!(
+                        "MCP server '{}' target or configuration changed; retry request",
+                        view.id
+                    ));
+                }
                 self.send_on_session(
                     &fresh_view.id,
                     &fresh_key,
@@ -2739,6 +2803,12 @@ impl PoolInner {
                         scope_key: session_scope_key(scope, fresh_view.transport),
                     };
                     let fresh = self.ensure_session(&fresh_view, scope, slot, deadline).await?;
+                    if !fresh.same_binding(&session) {
+                        return Err(format!(
+                            "MCP server '{}' target or configuration changed; retry request",
+                            view.id
+                        ));
+                    }
                     self.send_on_session(
                         &fresh_view.id,
                         &fresh_key,
@@ -6262,5 +6332,323 @@ done
             mcp_task.abort();
             vault_task.abort();
         }
+    }
+
+    /// Finding #1 (Round 5): an HTTP write admitted under Alice's binding hits
+    /// HTTP 404, completes the replacement handshake on Alice, and then the
+    /// account changes to Bob BEFORE the recovery POST resolves credentials
+    /// (while the engine's connection list has not retired the slot yet).
+    /// The pre-POST binding mismatch MUST be terminal (`BindingChanged`) and
+    /// MUST NOT replay the original write against Bob; a subsequent separately
+    /// initiated call establishes a fresh session on Bob and succeeds.
+    #[tokio::test]
+    async fn pool_404_recovery_binding_change_before_replay_post_is_terminal_without_replay() {
+        use super::super::McpServers;
+        use super::super::vault_client::{LaptopDeviceKey, VaultClient, VaultDeviceSigner};
+        use crate::profile::EngineProfile;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let mcp_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mcp_addr = mcp_listener.local_addr().unwrap();
+        let mcp_url = format!("http://127.0.0.1:{}/mcp", mcp_addr.port());
+
+        let vault_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let vault_addr = vault_listener.local_addr().unwrap();
+        let vault_base = format!("http://127.0.0.1:{}/vault/org-1", vault_addr.port());
+
+        let dir = tempfile::tempdir().unwrap();
+        let profile = EngineProfile::synced(dir.path(), "org-1", "user-1");
+        let signer =
+            VaultDeviceSigner::Laptop(Arc::new(LaptopDeviceKey::new(dir.path(), "dev-1")));
+        let vault = Arc::new(VaultClient::new(
+            &vault_base,
+            "org-1",
+            "user-1",
+            Arc::new(zeron_rpc::StaticToken("user-bearer".into())),
+            signer,
+            super::super::build_http_client(),
+        ));
+
+        let switched_to_bob = Arc::new(AtomicBool::new(false));
+        let expire_next_call = Arc::new(AtomicBool::new(false));
+        let init_count = Arc::new(AtomicUsize::new(0));
+        let alice_writes = Arc::new(AtomicUsize::new(0));
+        let bob_writes = Arc::new(AtomicUsize::new(0));
+
+        let mcp_switched = switched_to_bob.clone();
+        let mcp_expire = expire_next_call.clone();
+        let mcp_inits = init_count.clone();
+        let mcp_alice = alice_writes.clone();
+        let mcp_bob = bob_writes.clone();
+        let mcp_vault = vault.clone();
+        let mcp_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = mcp_listener.accept().await else {
+                    break;
+                };
+                let switched = mcp_switched.clone();
+                let expire = mcp_expire.clone();
+                let inits = mcp_inits.clone();
+                let alice_w = mcp_alice.clone();
+                let bob_w = mcp_bob.clone();
+                let vault_ref = mcp_vault.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let mut header_end = None;
+                    let mut content_len = 0usize;
+                    loop {
+                        let n = stream.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if header_end.is_none()
+                            && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                        {
+                            let h = String::from_utf8_lossy(&buf[..pos]);
+                            for line in h.lines() {
+                                if let Some((k, v)) = line.split_once(':')
+                                    && k.trim().eq_ignore_ascii_case("content-length")
+                                {
+                                    content_len = v.trim().parse().unwrap_or(0);
+                                }
+                            }
+                            header_end = Some(pos + 4);
+                        }
+                        if let Some(he) = header_end
+                            && buf.len() >= he + content_len
+                        {
+                            break;
+                        }
+                    }
+                    let Some(he) = header_end else {
+                        return;
+                    };
+                    let head = String::from_utf8_lossy(&buf[..he]).to_string();
+                    let body_str = String::from_utf8_lossy(&buf[he..he + content_len]).to_string();
+                    let is_bob = head.contains("Bearer tok-bob");
+                    let req: Value = serde_json::from_str(&body_str).unwrap_or(Value::Null);
+                    let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+                    let id = req.get("id").cloned().unwrap_or(json!(1));
+
+                    let resp = if method == "initialize" {
+                        let n = inits.fetch_add(1, Ordering::SeqCst) + 1;
+                        let body = json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "protocolVersion": "2025-06-18",
+                                "capabilities": { "tools": {} },
+                                "serverInfo": { "name": "test", "version": "1.0" }
+                            }
+                        })
+                        .to_string();
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nMcp-Session-Id: sess-{n}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    } else if method == "notifications/initialized" {
+                        // Right after the 404 recovery handshake (2nd initialize)
+                        // succeeds on Alice, switch Vault to Bob and invalidate
+                        // the cached Alice grant BEFORE the recovery POST resolves!
+                        if inits.load(Ordering::SeqCst) == 2 && !is_bob {
+                            switched.store(true, Ordering::SeqCst);
+                            vault_ref.invalidate_grant("acct");
+                        }
+                        "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_owned()
+                    } else if method == "tools/call" {
+                        if !is_bob && expire.swap(false, Ordering::SeqCst) {
+                            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                .to_owned()
+                        } else {
+                            if is_bob {
+                                bob_w.fetch_add(1, Ordering::SeqCst);
+                            } else {
+                                alice_w.fetch_add(1, Ordering::SeqCst);
+                            }
+                            let label = if is_bob { "bob-ok" } else { "alice-ok" };
+                            let body = json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "content": [{ "type": "text", "text": label }],
+                                    "isError": false
+                                }
+                            })
+                            .to_string();
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                        }
+                    } else {
+                        "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_owned()
+                    };
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        let vault_switched = switched_to_bob.clone();
+        let vault_mcp_url = mcp_url.clone();
+        let vault_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = vault_listener.accept().await else {
+                    break;
+                };
+                let switched = vault_switched.clone();
+                let mcp_url = vault_mcp_url.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first = req.lines().next().unwrap_or("");
+                    let body = if first.contains("/devices/enroll") {
+                        json!({"enrolled": true}).to_string()
+                    } else if first.contains("GET") && first.contains("/connections") {
+                        json!({
+                            "connections": [{
+                                "id": "mcp:acct",
+                                "kind": "mcp",
+                                "name": "Acct",
+                                "url": mcp_url,
+                                "transport": "http",
+                                "enabled": true,
+                                "authKind": "oauth",
+                                "status": "connected",
+                                "headerKeys": ["Authorization"],
+                                "scopes": [],
+                                "authorizedDevices": ["*"],
+                                "generation": 1,
+                                "configRevision": 1,
+                                "createdAt": 1,
+                                "updatedAt": 1
+                            }]
+                        })
+                        .to_string()
+                    } else if first.contains("/connections/grant") {
+                        let is_bob = switched.load(Ordering::SeqCst);
+                        json!({
+                            "id": "mcp:acct",
+                            "url": mcp_url,
+                            "transport": "http",
+                            "headers": {
+                                "Authorization": if is_bob { "Bearer tok-bob" } else { "Bearer tok-alice" }
+                            },
+                            "expiresAt": chrono::Utc::now().timestamp_millis() + 3_600_000,
+                            "generation": if is_bob { 2 } else { 1 },
+                            "configRevision": if is_bob { 2 } else { 1 }
+                        })
+                        .to_string()
+                    } else {
+                        "{}".to_owned()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        let mgr = McpServers::with_vault_client(&profile, dir.path(), "dev-1", Some(vault));
+        mgr.refresh().await;
+        let pool = mgr.pool();
+        let scope = chat_scope("chat-404-bind");
+
+        // Call 1: establishes pooled HTTP session bound to Alice (`configRevision: 1`).
+        let r1 = pool
+            .call_tool(&scope, "acct".into(), "write_op".into(), json!({"op": 1}))
+            .await
+            .unwrap();
+        assert_eq!(r1.content[0]["text"], "alice-ok");
+        assert_eq!(alice_writes.load(Ordering::SeqCst), 1);
+        assert_eq!(bob_writes.load(Ordering::SeqCst), 0);
+
+        // Call 2: gets 404 -> replacement handshake succeeds on Alice -> Vault
+        // flips to Bob BEFORE recovery POST resolves -> MUST fail terminally
+        // without replaying the original write against Bob!
+        expire_next_call.store(true, Ordering::SeqCst);
+        let err = pool
+            .call_tool(&scope, "acct".into(), "write_op".into(), json!({"op": 2}))
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("target or configuration changed"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            init_count.load(Ordering::SeqCst),
+            2,
+            "replacement handshake ran before binding change"
+        );
+        assert_eq!(
+            bob_writes.load(Ordering::SeqCst),
+            0,
+            "404 recovery must NEVER replay original write against replacement account"
+        );
+
+        // Call 3: separately initiated call establishes a fresh session on Bob and succeeds.
+        let r3 = pool
+            .call_tool(&scope, "acct".into(), "write_op".into(), json!({"op": 3}))
+            .await
+            .unwrap();
+        assert_eq!(r3.content[0]["text"], "bob-ok");
+        assert_eq!(bob_writes.load(Ordering::SeqCst), 1);
+
+        pool.shutdown();
+        mcp_task.abort();
+        vault_task.abort();
+    }
+
+    /// Finding #10 (Round 5): cancelling a private handshake future before
+    /// publishing its candidate `ServerReplyTracker` MUST immediately abort
+    /// every spawned server-reply task via RAII cleanup + `Drop`.
+    #[tokio::test]
+    async fn cancelled_private_handshake_aborts_candidate_reply_tasks() {
+        let (started_tx, started_rx) = oneshot::channel::<()>();
+        let (aborted_tx, aborted_rx) = oneshot::channel::<()>();
+
+        struct AbortProbe(Option<oneshot::Sender<()>>);
+        impl Drop for AbortProbe {
+            fn drop(&mut self) {
+                if let Some(tx) = self.0.take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+
+        let handshake_fut = async move {
+            let guard = CandidateTrackerGuard::new();
+            let probe = AbortProbe(Some(aborted_tx));
+            let spawned = guard.tracker().spawn(async move {
+                let _probe = probe;
+                let _ = started_tx.send(());
+                std::future::pending::<()>().await;
+            });
+            assert!(spawned);
+            // Simulate awaiting the handshake response while reply task is live.
+            std::future::pending::<()>().await;
+            let _ = guard.into_published();
+        };
+
+        let mut pinned = Box::pin(handshake_fut);
+        tokio::select! {
+            _ = &mut pinned => panic!("handshake future should never resolve"),
+            _ = started_rx => {}
+        }
+        // Cancel the in-flight handshake future before publication.
+        drop(pinned);
+
+        tokio::time::timeout(Duration::from_secs(2), aborted_rx)
+            .await
+            .expect("candidate reply task must be aborted promptly on handshake cancellation")
+            .unwrap();
     }
 }

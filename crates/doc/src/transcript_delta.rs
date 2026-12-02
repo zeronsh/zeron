@@ -958,6 +958,7 @@ mod tests {
             chats: Vec::new(),
             preview_paths: Vec::new(),
             privacy_suppressed: false,
+            execution_key: None,
         }
     }
 

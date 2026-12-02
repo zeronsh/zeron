@@ -445,6 +445,7 @@ async fn a_fork_settles_the_running_subagent_chips_it_copies() {
         review: None,
         chats: Vec::new(),
         privacy_suppressed: false,
+        execution_key: None,
     };
     core.doc_host
         .open("main")

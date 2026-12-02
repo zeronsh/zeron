@@ -68,12 +68,17 @@ async fn seed_local(data_dir: &std::path::Path) -> (String, String, String) {
         .expect("save doc");
     drop(store);
 
-    // Journal + resume budget as a run leaves them.
+    // Journal + resume budget + tool-output policy as a post-upgrade run leaves them.
     let journals = data_dir.join("profiles").join("local").join("journals");
     std::fs::create_dir_all(&journals).expect("journals dir");
-    let (journal, resume) = journal_paths(&journals, "chat-doc");
-    std::fs::write(&journal, "{\"seq\":1,\"event\":{}}\n").expect("journal");
-    std::fs::write(&resume, "1").expect("resume");
+    let files = journal_paths(&journals, "chat-doc").expect("journal paths");
+    std::fs::write(&files.events, "{\"seq\":1,\"event\":{}}\n").expect("journal");
+    std::fs::write(&files.resume, "1").expect("resume");
+    std::fs::write(
+        &files.tool_policy,
+        "{\"executionKey\":\"ek-1\",\"decision\":\"allowed\"}\n",
+    )
+    .expect("tool policy");
 
     // A committed attachment under the local uploads root.
     let uploads = data_dir.join("profiles").join("local").join("uploads");
@@ -181,17 +186,43 @@ async fn local_work_imports_into_synced_profile_once() {
     );
     drop((store, source_store));
 
-    // Journal + resume budget carried over.
-    let (journal, resume) = journal_paths(
+    // Journal + resume budget + tool-output policy carried over.
+    let imported_files = journal_paths(
         &dir.path()
             .join("orgs")
             .join("org1")
             .join("user1")
             .join("journals"),
         &chat_doc,
+    )
+    .expect("imported journal paths");
+    assert!(imported_files.events.is_file(), "journal copied");
+    assert!(imported_files.resume.is_file(), "resume budget copied");
+    assert!(
+        imported_files.tool_policy.is_file(),
+        "tool-output policy copied alongside journal"
     );
-    assert!(journal.is_file(), "journal copied");
-    assert!(resume.is_file(), "resume budget copied");
+    let imported_journal = zeron_engine::RunJournal::open(
+        dir.path()
+            .join("orgs")
+            .join("org1")
+            .join("user1")
+            .join("journals"),
+    )
+    .expect("open imported journal");
+    assert_eq!(
+        imported_journal
+            .tool_output_decision(&chat_doc, "ek-1")
+            .expect("read imported policy"),
+        Some(zeron_engine::run_journal::ToolOutputDecision::Allowed)
+    );
+    // Legacy chat imported without a policy file stays fail-closed (`None`).
+    assert_eq!(
+        imported_journal
+            .tool_output_decision(&chat_bare, "ek-legacy")
+            .expect("read legacy policy"),
+        None
+    );
 
     // Marker recorded, and it grants the local uploads root read-only.
     let granted = marker_grants_read_root(dir.path(), "org1", "user1")

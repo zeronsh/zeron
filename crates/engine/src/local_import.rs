@@ -414,16 +414,24 @@ impl LocalImporter {
         }
 
         let mut copied = false;
-        let (src_journal, src_resume) = journal_paths(source_journals, &chat.id);
-        let (dst_journal, dst_resume) = journal_paths(&self.inner.target_journals, &chat.id);
-        if src_journal.is_file() && !dst_journal.exists() {
+        let src_files = journal_paths(source_journals, &chat.id)?;
+        let dst_files = journal_paths(&self.inner.target_journals, &chat.id)?;
+        if src_files.events.is_file() && !dst_files.events.exists() {
             std::fs::create_dir_all(&self.inner.target_journals)?;
-            std::fs::copy(&src_journal, &dst_journal)?;
+            std::fs::copy(&src_files.events, &dst_files.events)?;
             copied = true;
         }
-        if src_resume.is_file() && !dst_resume.exists() {
+        if src_files.resume.is_file() && !dst_files.resume.exists() {
             std::fs::create_dir_all(&self.inner.target_journals)?;
-            std::fs::copy(&src_resume, &dst_resume)?;
+            std::fs::copy(&src_files.resume, &dst_files.resume)?;
+        }
+        // Carry over persisted tool-output release decisions alongside the
+        // journal BEFORE publishing the imported row so post-upgrade chats keep
+        // approved command output readable while legacy chats without a policy
+        // file stay fail-closed.
+        if src_files.tool_policy.is_file() && !dst_files.tool_policy.exists() {
+            std::fs::create_dir_all(&self.inner.target_journals)?;
+            std::fs::copy(&src_files.tool_policy, &dst_files.tool_policy)?;
         }
 
         // Row last: once it appears in watchers the chat is clickable, and by

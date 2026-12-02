@@ -168,12 +168,19 @@ static NEXT_GRANT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU6
 
 struct GrantState {
     id: u64,
+    /// Root run grant identifier: equals `id` for top-level run grants and
+    /// inherits the parent's `run_grant_id` for per-exec child grants so the
+    /// session observer retains all dispatches belonging to the active run.
+    run_grant_id: u64,
     token: String,
     origin: Origin,
     scope: GrantScope,
-    /// Optional host-authenticated per-execution ID bound at grant creation
-    /// when a grant is scoped to one exact `Exec` invocation.
+    /// Optional host-authenticated per-execution ID bound at child-grant
+    /// creation when a grant is scoped to one exact `Exec` invocation.
     exec_id: Option<String>,
+    /// Live child per-exec grants bound to this parent run grant; revoking or
+    /// dropping the parent immediately revokes every child.
+    children: Mutex<Vec<Weak<GrantState>>>,
     tools: std::sync::OnceLock<Arc<Tools>>,
     revoked: AtomicBool,
     revoked_notify: Arc<tokio::sync::Notify>,
@@ -184,6 +191,44 @@ struct GrantState {
     listens: Mutex<HashMap<u64, tokio::task::AbortHandle>>,
     active_streams: Mutex<std::collections::HashSet<u64>>,
     next_listen: std::sync::atomic::AtomicU64,
+}
+
+impl GrantState {
+    fn revoke_and_abort(self: &Arc<Self>, inner: Option<&Inner>) {
+        if let Some(inner) = inner {
+            lock(&inner.grants).retain(|grant| !Arc::ptr_eq(grant, self));
+        }
+        // Mark revoked under the in_flight lock BEFORE draining so no
+        // concurrent request that already passed header auth can start a new
+        // tool, pool, or external gateway stream after revocation begins.
+        {
+            let mut in_flight = lock(&self.in_flight);
+            self.revoked.store(true, Ordering::Release);
+            for (_, call) in in_flight.drain() {
+                call.abort.abort();
+            }
+        }
+        // Synchronously cancel queued stdio claims and drop backpressured
+        // gateway upstream streams BEFORE returning.
+        self.revocation.revoke();
+        // Wake all active downstream gateway bodies immediately so open SSE
+        // subscriptions close cleanly even when Hyper next polls them.
+        self.revoked_notify.notify_waiters();
+        {
+            let mut listens = lock(&self.listens);
+            for (_, stream) in listens.drain() {
+                stream.abort();
+            }
+        }
+        // Cascade revocation to every per-execution child grant bound to this run.
+        let children: Vec<Arc<GrantState>> = {
+            let mut list = lock(&self.children);
+            list.drain(..).filter_map(|w| w.upgrade()).collect()
+        };
+        for child in children {
+            child.revoke_and_abort(inner);
+        }
+    }
 }
 
 /// Deletes a per-run `0600` token/run file AND its private `0700` leaf
@@ -934,6 +979,98 @@ impl Grant {
         self.state.id
     }
 
+    /// Root run grant identifier shared across a run grant and all per-exec
+    /// child grants derived from it via [`Self::child_for_exec`].
+    pub fn run_grant_id(&self) -> u64 {
+        self.state.run_grant_id
+    }
+
+    /// Host-authenticated per-execution ID if this grant was derived via
+    /// [`Self::child_for_exec`].
+    pub fn exec_id(&self) -> Option<&str> {
+        self.state.exec_id.as_deref()
+    }
+
+    /// Mint a child per-execution grant bound to this parent run grant and ONE
+    /// specific host-launched `exec_id`.
+    ///
+    /// - Inherits the parent's `origin`, `run_grant_id`, and `uds_only` policy
+    ///   so dispatches authenticate BOTH the active run (`grant_id == parent.run_grant_id()`)
+    ///   and the exact originating execution (`exec_id == Some(exec_id)`).
+    /// - Dropping/revoking the parent run grant immediately revokes this child.
+    /// - Refuses external-server grants, empty `exec_id`, or revoked parents.
+    pub fn child_for_exec(&self, exec_id: impl Into<String>) -> std::io::Result<Grant> {
+        if self.state.scope != GrantScope::Run || self.state.exec_id.is_some() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "per-execution child grants require a root parent run grant",
+            ));
+        }
+        let exec_id = exec_id.into();
+        if exec_id.is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "exec_id must be non-empty",
+            ));
+        }
+        let inner = self
+            .inner
+            .upgrade()
+            .ok_or_else(|| std::io::Error::other("MCP HTTP server is closed"))?;
+        if self.state.revoked.load(Ordering::Acquire) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "parent run grant is revoked",
+            ));
+        }
+        let token = zeron_rpc::ipc_auth::generate_token()?;
+        let child = Arc::new(GrantState {
+            id: NEXT_GRANT_ID.fetch_add(1, Ordering::Relaxed),
+            run_grant_id: self.state.run_grant_id,
+            token,
+            origin: self.state.origin.clone(),
+            scope: GrantScope::Run,
+            exec_id: Some(exec_id),
+            children: Mutex::new(Vec::new()),
+            tools: std::sync::OnceLock::new(),
+            revoked: AtomicBool::new(false),
+            revoked_notify: Arc::new(tokio::sync::Notify::new()),
+            revocation: crate::pool::GrantRevocation::new(),
+            uds_only: AtomicBool::new(self.state.uds_only.load(Ordering::Acquire)),
+            in_flight: Mutex::new(HashMap::new()),
+            next_call_seq: std::sync::atomic::AtomicU64::new(1),
+            listens: Mutex::new(HashMap::new()),
+            active_streams: Mutex::new(std::collections::HashSet::new()),
+            next_listen: std::sync::atomic::AtomicU64::new(0),
+        });
+        {
+            let mut kids = lock(&self.state.children);
+            if self.state.revoked.load(Ordering::Acquire) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "parent run grant is revoked",
+                ));
+            }
+            kids.retain(|w| w.strong_count() > 0);
+            kids.push(Arc::downgrade(&child));
+        }
+        lock(&inner.grants).push(child.clone());
+        // Final check in case parent revoked concurrently before `inner.grants` push.
+        if self.state.revoked.load(Ordering::Acquire) {
+            child.revoke_and_abort(Some(&inner));
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "parent run grant is revoked",
+            ));
+        }
+        Ok(Grant {
+            inner: Arc::downgrade(&inner),
+            state: child,
+            token_file: Mutex::new(None),
+            run_file: Mutex::new(None),
+        })
+    }
+
     /// The bearer token (`Authorization: Bearer …`).
     pub fn token(&self) -> &str {
         &self.state.token
@@ -968,6 +1105,12 @@ impl Grant {
             ));
         }
         self.state.uds_only.store(true, Ordering::Release);
+        for child in lock(&self.state.children)
+            .iter()
+            .filter_map(Weak::upgrade)
+        {
+            child.uds_only.store(true, Ordering::Release);
+        }
         Ok(())
     }
 
@@ -1057,31 +1200,8 @@ impl std::fmt::Debug for Grant {
 
 impl Drop for Grant {
     fn drop(&mut self) {
-        if let Some(inner) = self.inner.upgrade() {
-            lock(&inner.grants).retain(|grant| !Arc::ptr_eq(grant, &self.state));
-        }
-        // Mark revoked under the in_flight lock BEFORE draining so no
-        // concurrent request that already passed header auth can start a new
-        // tool, pool, or external gateway stream after revocation begins.
-        {
-            let mut in_flight = lock(&self.state.in_flight);
-            self.state.revoked.store(true, Ordering::Release);
-            for (_, call) in in_flight.drain() {
-                call.abort.abort();
-            }
-        }
-        // Synchronously cancel queued stdio claims and drop backpressured
-        // gateway upstream streams BEFORE returning from `Grant::drop`.
-        self.state.revocation.revoke();
-        // Wake all active downstream gateway bodies immediately so open SSE
-        // subscriptions close cleanly even when Hyper next polls them.
-        self.state.revoked_notify.notify_waiters();
-        {
-            let mut listens = lock(&self.state.listens);
-            for (_, stream) in listens.drain() {
-                stream.abort();
-            }
-        }
+        let inner = self.inner.upgrade();
+        self.state.revoke_and_abort(inner.as_deref());
     }
 }
 
@@ -1279,17 +1399,7 @@ impl McpHttpServer {
     /// A fresh general run token speaking as `origin` (valid for `/mcp` and
     /// `/mcp/pool/*`; refused on `/mcp/server/{id}`).
     pub fn grant(&self, origin: Origin) -> std::io::Result<Grant> {
-        self.mint_grant(origin, GrantScope::Run, None)
-    }
-
-    /// A fresh run token bound to ONE specific host-launched execution ID
-    /// (`exec_id`) so dispatches authenticate their originating `Exec`.
-    pub fn grant_for_exec(
-        &self,
-        origin: Origin,
-        exec_id: impl Into<String>,
-    ) -> std::io::Result<Grant> {
-        self.mint_grant(origin, GrantScope::Run, Some(exec_id.into()))
+        self.mint_grant(origin, GrantScope::Run)
     }
 
     /// A fresh narrowly scoped native gateway capability for ONE managed
@@ -1301,22 +1411,20 @@ impl McpHttpServer {
         origin: Origin,
         server_id: impl Into<String>,
     ) -> std::io::Result<Grant> {
-        self.mint_grant(origin, GrantScope::ExternalServer(server_id.into()), None)
+        self.mint_grant(origin, GrantScope::ExternalServer(server_id.into()))
     }
 
-    fn mint_grant(
-        &self,
-        origin: Origin,
-        scope: GrantScope,
-        exec_id: Option<String>,
-    ) -> std::io::Result<Grant> {
+    fn mint_grant(&self, origin: Origin, scope: GrantScope) -> std::io::Result<Grant> {
         let token = zeron_rpc::ipc_auth::generate_token()?;
+        let id = NEXT_GRANT_ID.fetch_add(1, Ordering::Relaxed);
         let state = Arc::new(GrantState {
-            id: NEXT_GRANT_ID.fetch_add(1, Ordering::Relaxed),
+            id,
+            run_grant_id: id,
             token,
             origin,
             scope,
-            exec_id,
+            exec_id: None,
+            children: Mutex::new(Vec::new()),
             tools: std::sync::OnceLock::new(),
             revoked: AtomicBool::new(false),
             revoked_notify: Arc::new(tokio::sync::Notify::new()),
@@ -1924,7 +2032,7 @@ fn tools_for(inner: &Inner, grant: &GrantState) -> Arc<Tools> {
         .get_or_init(|| {
             let tools = (inner.factory)(&grant.origin);
             tools.attach_revocation(grant.revocation.clone());
-            tools.attach_grant_id(grant.id);
+            tools.attach_grant_id(grant.run_grant_id);
             if let Some(exec_id) = &grant.exec_id {
                 tools.attach_exec_id(exec_id.clone());
             }

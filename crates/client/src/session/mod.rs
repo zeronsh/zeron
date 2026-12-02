@@ -1210,6 +1210,7 @@ fn refresh_setup_placeholder(st: &mut CoreState, machine: MachineWait) -> bool {
                     review: None,
                     chats: Vec::new(),
                     privacy_suppressed: false,
+                    execution_key: None,
                 }],
                 created_at: created_at + 1,
                 device_id: String::new(),
