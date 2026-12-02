@@ -748,7 +748,18 @@ export class VaultConnections extends DurableObject<Env> {
       if (!row.envelope) return fail("needs_reconnect", "connection has no stored credentials");
 
       const material = await this.open(row);
-      if (this.row(id)?.generation !== row.generation) continue;
+      const afterOpen = this.row(id);
+      if (
+        !afterOpen ||
+        afterOpen.generation !== row.generation ||
+        afterOpen.enabled !== 1 ||
+        afterOpen.status === "reauth_required" ||
+        afterOpen.url !== row.url ||
+        afterOpen.transport !== row.transport ||
+        !isDeviceAuthorizedForConnection(parseStringArray(afterOpen.authorized_devices), deviceId, parentId)
+      ) {
+        continue;
+      }
 
       if (row.auth_kind === "headers") {
         if (material.kind !== "headers") {
@@ -783,9 +794,12 @@ export class VaultConnections extends DurableObject<Env> {
       }
 
       if (!shouldRefresh) {
-        if (material.expiresAt !== undefined && material.expiresAt <= now && !hasRefresh) {
-          this.markReauth(row.id, row.generation, "access token expired");
-          return fail("needs_reconnect", "access token expired and no refresh token is stored");
+        if ((effectiveForceRefresh || (material.expiresAt !== undefined && material.expiresAt <= now)) && !hasRefresh) {
+          const msg = effectiveForceRefresh
+            ? "access token rejected and no refresh token is stored"
+            : "access token expired and no refresh token is stored";
+          this.markReauth(row.id, row.generation, effectiveForceRefresh ? "access token rejected" : "access token expired");
+          return fail("needs_reconnect", msg);
         }
         return ok(this.oauthGrant(row, transport, material));
       }
@@ -797,9 +811,20 @@ export class VaultConnections extends DurableObject<Env> {
       }
       if (done.kind === "reauth") return fail("needs_reconnect", `oauth refresh rejected: ${done.reason}`);
       if (done.kind === "ssrf") return fail("bad_request", done.reason);
-      if (this.row(id)?.generation !== row.generation) continue;
+      const afterRefresh = this.row(id);
+      if (
+        !afterRefresh ||
+        afterRefresh.generation !== row.generation ||
+        afterRefresh.enabled !== 1 ||
+        afterRefresh.status === "reauth_required" ||
+        afterRefresh.url !== row.url ||
+        afterRefresh.transport !== row.transport ||
+        !isDeviceAuthorizedForConnection(parseStringArray(afterRefresh.authorized_devices), deviceId, parentId)
+      ) {
+        continue;
+      }
       if (!effectiveForceRefresh && (material.expiresAt === undefined || material.expiresAt > Date.now())) {
-        return ok(this.oauthGrant(row, transport, material));
+        return ok(this.oauthGrant(afterRefresh, transport, material));
       }
       return fail("upstream", `oauth refresh failed: ${done.reason}`);
     }
@@ -863,7 +888,9 @@ export class VaultConnections extends DurableObject<Env> {
         accept: "application/json"
       };
       if (basicAuth && material.clientSecret) {
-        const formEncode = (v: string) => encodeURIComponent(v).replace(/%20/g, "+");
+        // Strict RFC 6749 §2.3.1 application/x-www-form-urlencoded encoding
+        // (encodes `!`, `'`, `(`, `)`, `*` as well as reserved URI chars).
+        const formEncode = (v: string) => new URLSearchParams([["v", v]]).toString().slice(2);
         const creds = `${formEncode(material.clientId)}:${formEncode(material.clientSecret)}`;
         headers.authorization = `Basic ${btoa(creds)}`;
       } else {
@@ -950,7 +977,10 @@ export class VaultConnections extends DurableObject<Env> {
       const isReauth =
         response.status === 401 ||
         (response.status === 400 &&
-          (oauthError === "invalid_grant" || oauthError === "unauthorized_client" || oauthError === "access_denied"));
+          (oauthError === "invalid_grant" ||
+            oauthError === "invalid_client" ||
+            oauthError === "unauthorized_client" ||
+            oauthError === "access_denied"));
       return isReauth
         ? { kind: "reauth", reason, status: response.status, ...(oauthError !== undefined ? { oauthError } : {}) }
         : { kind: "transient", reason, status: response.status, ...(oauthError !== undefined ? { oauthError } : {}) };

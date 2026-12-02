@@ -49,6 +49,7 @@ fn origin(chat: &str) -> Origin {
         delegation: Default::default(),
         waits_on_background: true,
         compact_bridge: false,
+        ..Default::default()
     }
 }
 
@@ -399,17 +400,31 @@ async fn a_closed_listen_stream_is_let_go() {
     panic!("the closed listen stream is still held");
 }
 
+/// Reads from an async stream until `text` has come (no wall/virtual timeout
+/// racing paused-clock duplex I/O).
+async fn read_until_io<S: tokio::io::AsyncRead + Unpin>(stream: &mut S, text: &str) -> String {
+    let mut seen = Vec::new();
+    let mut chunk = [0u8; 4096];
+    while !String::from_utf8_lossy(&seen).contains(text) {
+        let read = stream.read(&mut chunk).await.unwrap();
+        assert!(read > 0, "closed before {text:?}: {}", String::from_utf8_lossy(&seen));
+        seen.extend_from_slice(&chunk[..read]);
+    }
+    String::from_utf8_lossy(&seen).into_owned()
+}
+
 /// A connection that never finishes its request's headers is closed.
 #[tokio::test(start_paused = true)]
 async fn a_connection_trickling_its_headers_is_closed() {
     let server = server(Arc::default()).await;
-    let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", server.port())).await.unwrap();
-    stream
+    let (mut client, server_io) = tokio::io::duplex(8192);
+    let _task = server.serve_test_io(server_io);
+    client
         .write_all(format!("POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n", server.port()).as_bytes())
         .await
         .unwrap();
     let mut rest = Vec::new();
-    tokio::time::timeout(HEADER_READ_TIMEOUT * 3, stream.read_to_end(&mut rest))
+    tokio::time::timeout(HEADER_READ_TIMEOUT * 3, client.read_to_end(&mut rest))
         .await
         .expect("still open long past the header timeout")
         .unwrap();
@@ -417,6 +432,8 @@ async fn a_connection_trickling_its_headers_is_closed() {
 
 /// An idle keep-alive socket survives past HEADER_READ_TIMEOUT (e.g. a 60 s
 /// model think pause), while a trickled follow-up request still times out.
+/// Uses deterministic in-memory `duplex` I/O so paused-clock advancement never
+/// races OS TCP delivery.
 #[tokio::test(start_paused = true)]
 async fn idle_keep_alive_survives_past_header_timeout_but_trickled_followup_closes() {
     let server = server(Arc::default()).await;
@@ -429,32 +446,88 @@ async fn idle_keep_alive_survives_past_header_timeout_but_trickled_followup_clos
         ping.len()
     );
 
-    let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-    stream.write_all(req.as_bytes()).await.unwrap();
-    let first = read_until(&mut stream, "\"result\":{}").await;
+    let (mut client, server_io) = tokio::io::duplex(16384);
+    let _task = server.serve_test_io(server_io);
+
+    client.write_all(req.as_bytes()).await.unwrap();
+    let first = read_until_io(&mut client, "\"result\":{}").await;
     assert!(first.contains("200 OK"), "{first}");
 
     // Sit completely idle for 6x HEADER_READ_TIMEOUT (60 s): keep-alive must stay open.
     tokio::time::sleep(HEADER_READ_TIMEOUT * 6).await;
 
-    stream.write_all(req.as_bytes()).await.unwrap();
-    let second = read_until(&mut stream, "\"result\":{}").await;
+    client.write_all(req.as_bytes()).await.unwrap();
+    let second = read_until_io(&mut client, "\"result\":{}").await;
     assert!(second.contains("200 OK"), "{second}");
 
     // Trickled follow-up headers must still close within HEADER_READ_TIMEOUT
     // (well before KEEP_ALIVE_IDLE_TIMEOUT).
-    stream
+    client
         .write_all(format!("POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n").as_bytes())
         .await
         .unwrap();
-    // Let the server task poll epoll and read the partial header bytes before
-    // paused-clock auto-advance evaluates the next timer deadline.
-    tokio::time::sleep(Duration::from_millis(1)).await;
+    tokio::task::yield_now().await;
     let mut rest = Vec::new();
-    tokio::time::timeout(HEADER_READ_TIMEOUT * 3, stream.read_to_end(&mut rest))
+    tokio::time::timeout(HEADER_READ_TIMEOUT * 3, client.read_to_end(&mut rest))
         .await
         .expect("trickled follow-up headers stayed open")
         .unwrap();
+}
+
+/// A partial follow-up request pipelined in the SAME read as the first request
+/// must still be closed at HEADER_READ_TIMEOUT rather than inheriting the
+/// 300-second keep-alive idle budget.
+#[tokio::test(start_paused = true)]
+async fn pipelined_partial_followup_header_closes_at_header_timeout() {
+    let server = server(Arc::default()).await;
+    let grant = server.grant(origin("chat-a")).unwrap();
+    let port = server.port();
+    let ping = json!({ "jsonrpc": "2.0", "id": 1, "method": "ping", "params": {} }).to_string();
+    let combined = format!(
+        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{ping}\
+         POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n",
+        grant.token(),
+        ping.len()
+    );
+
+    let (mut client, server_io) = tokio::io::duplex(16384);
+    let _task = server.serve_test_io(server_io);
+    client.write_all(combined.as_bytes()).await.unwrap();
+    let first = read_until_io(&mut client, "\"result\":{}").await;
+    assert!(first.contains("200 OK"), "{first}");
+
+    let mut rest = Vec::new();
+    tokio::time::timeout(HEADER_READ_TIMEOUT * 3, client.read_to_end(&mut rest))
+        .await
+        .expect("pipelined partial follow-up header inherited idle timeout")
+        .unwrap();
+}
+
+/// Unauthenticated / rejected 4xx responses include `Connection: close` and
+/// close the socket immediately instead of occupying a keep-alive slot.
+#[tokio::test]
+async fn rejected_request_closes_connection_immediately() {
+    let server = server(Arc::default()).await;
+    let port = server.port();
+    let (mut client, server_io) = tokio::io::duplex(8192);
+    let _task = server.serve_test_io(server_io);
+    client
+        .write_all(
+            format!(
+                "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer wrong\r\nContent-Length: 2\r\n\r\n{{}}"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let mut raw = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), client.read_to_end(&mut raw))
+        .await
+        .expect("rejected connection stayed open")
+        .unwrap();
+    let text = String::from_utf8_lossy(&raw);
+    assert!(text.contains("401 Unauthorized"), "{text}");
+    assert!(text.to_ascii_lowercase().contains("connection: close"), "{text}");
 }
 
 #[tokio::test]
@@ -465,20 +538,129 @@ async fn grant_token_file_is_stable_private_and_removed_on_drop() {
     let path2 = grant.token_file().unwrap();
     assert_eq!(path1, path2, "warm-start env stability requires one path per grant");
     assert_eq!(std::fs::read_to_string(&path1).unwrap(), grant.token());
+    let leaf_dir = path1.parent().unwrap().to_path_buf();
+    let parent_dir = leaf_dir.parent().unwrap().to_path_buf();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let mode = std::fs::metadata(&path1).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
-        let dir_mode = std::fs::metadata(path1.parent().unwrap())
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777;
-        assert_eq!(dir_mode, 0o700);
+        let leaf_mode = std::fs::metadata(&leaf_dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(leaf_mode, 0o700);
+        let parent_mode = std::fs::metadata(&parent_dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(parent_mode, 0o300);
+        // A sibling shell cannot enumerate other grants in the shared parent directory.
+        let list_err = std::fs::read_dir(&parent_dir).unwrap_err();
+        assert_eq!(list_err.kind(), std::io::ErrorKind::PermissionDenied);
     }
     drop(grant);
     assert!(!path1.exists(), "token file must be removed when Grant drops");
+    assert!(!leaf_dir.exists(), "per-grant leaf dir must be removed when Grant drops");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn uds_only_cli_grant_rejects_tcp_and_enforces_kernel_peer_identity() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let server = server(Arc::default()).await;
+    let allow_peer = Arc::new(AtomicBool::new(false));
+    let allow_flag = allow_peer.clone();
+    server.set_peer_authorizer(Arc::new(move |pid, origin| {
+        assert_eq!(pid, std::process::id());
+        assert_eq!(origin.chat_id.as_deref(), Some("chat-a"));
+        allow_flag.load(Ordering::Acquire)
+    }));
+
+    let grant = server.grant(origin("chat-a")).unwrap();
+    grant.require_uds_peer_identity();
+    let run_file = grant.run_file().unwrap();
+    let run_json: Value =
+        serde_json::from_str(&std::fs::read_to_string(&run_file).unwrap()).unwrap();
+    let sock = std::path::PathBuf::from(run_json["socket"].as_str().expect("socket in run file"));
+    assert!(sock.exists());
+
+    let port = server.port();
+    let token = grant.token().to_owned();
+    let ping = json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" }).to_string();
+
+    // 1. Even with the exact stolen token, TCP loopback replay is rejected with 403!
+    let (tcp_status, _, tcp_body) = exchange(port, "POST", &[accept(), bearer(&token)], &ping).await;
+    assert_eq!(tcp_status, 403, "UDS-only CLI grant must reject TCP: {tcp_body}");
+
+    // Helper to send one HTTP/1.1 request over the private Unix domain socket.
+    let uds_request = |sock: std::path::PathBuf, token: String, body: String| async move {
+        let mut stream = tokio::net::UnixStream::connect(&sock).await.unwrap();
+        let req = format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nAccept: application/json\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).await.unwrap();
+        String::from_utf8_lossy(&raw).into_owned()
+    };
+
+    // 2. Over UDS when peer authorizer rejects (sibling chat's PID), returns 403!
+    let denied = uds_request(sock.clone(), token.clone(), ping.clone()).await;
+    assert!(
+        denied.starts_with("HTTP/1.1 403"),
+        "wrong peer PID over UDS must be denied: {denied}"
+    );
+
+    // 3. Over UDS when peer authorizer approves (owning chat's PID), succeeds!
+    allow_peer.store(true, Ordering::Release);
+    let allowed = uds_request(sock, token, ping).await;
+    assert!(
+        allowed.starts_with("HTTP/1.1 200"),
+        "owning peer PID over UDS must succeed: {allowed}"
+    );
+}
+
+#[tokio::test]
+async fn duplicate_active_jsonrpc_id_is_rejected_without_corrupting_inflight() {
+    let engine = Arc::<Engine>::default();
+    let (dropped_tx, dropped_rx) = tokio::sync::oneshot::channel();
+    *lock(&engine.dropped) = Some(dropped_tx);
+    let server = server(engine.clone()).await;
+    let grant = server.grant(origin("chat-a")).unwrap();
+    let port = server.port();
+    let token = grant.token().to_owned();
+    let body = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": { "name": "wait_on_background", "arguments": { "task_ids": ["block"] } }
+    })
+    .to_string();
+
+    let first = tokio::spawn({
+        let token = token.clone();
+        let body = body.clone();
+        async move { exchange(port, "POST", &[accept(), bearer(&token)], &body).await }
+    });
+    for _ in 0..200 {
+        if server.calls_in_flight() == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(server.calls_in_flight(), 1);
+
+    // Second concurrent call with the exact same JSON-RPC id is rejected (400)
+    // and leaves the first call registered in `in_flight`.
+    let (status, _, dup_body) = exchange(port, "POST", &[accept(), bearer(&token)], &body).await;
+    assert_eq!(status, 400, "{dup_body}");
+    assert!(dup_body.contains("duplicate active request id"), "{dup_body}");
+    assert_eq!(server.calls_in_flight(), 1);
+
+    // Dropping the grant still aborts the surviving first call cleanly.
+    drop(grant);
+    tokio::time::timeout(Duration::from_secs(5), dropped_rx)
+        .await
+        .expect("first call aborted on grant drop")
+        .unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(5), first).await;
+    assert_eq!(server.calls_in_flight(), 0);
 }
 
 /// Past the connection cap, a new connection waits until one ends.

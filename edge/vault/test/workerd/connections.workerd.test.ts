@@ -816,4 +816,70 @@ describe("VaultConnections OAuth single-flight refresh & SSRF defense", () => {
     expect(grant).toMatchObject({ headers: { Authorization: "Bearer at-basic-noscope" }, generation: 2 });
     expect(upstream.count(TOKEN_URL)).toBe(3);
   });
+
+  it("marks reauth_required on forceRefresh without refresh_token and on final 400 invalid_client", async () => {
+    const { userId, caller, device } = await setup();
+
+    // 1. OAuth connection with NO refresh token: forceRefresh after a 401 must
+    // mark reauth_required and fail with needs_reconnect rather than returning
+    // the rejected access token.
+    value(
+      await vault().putConnection(caller, "mcp:norefresh", {
+        name: "No Refresh",
+        url: "https://mcp.example.com/v1",
+        authKind: "oauth",
+        material: {
+          kind: "oauth",
+          accessToken: "at-rejected",
+          expiresAt: Date.now() + 3_600_000,
+          tokenEndpoint: TOKEN_URL,
+          clientId: "cid-1"
+        }
+      })
+    );
+    const forced = await vault().grantConnection(
+      caller,
+      await signedConnGrant(device, userId, "mcp:norefresh", undefined, true, 1)
+    );
+    expect(forced).toMatchObject({ ok: false, error: "needs_reconnect", status: 409 });
+    const listed1 = value(await vault().listConnections(caller));
+    expect(listed1.connections.find((c) => c.id === "mcp:norefresh")?.status).toBe("reauth_required");
+
+    // 2. Final 400 invalid_client (after RFC 6749 §2.3.1 Basic retry with form-encoded
+    // special characters) must classify as reauth_required / needs_reconnect.
+    value(
+      await vault().putConnection(caller, "mcp:badclient", {
+        name: "Bad Client",
+        url: "https://mcp.example.com/v1",
+        authKind: "oauth",
+        material: {
+          kind: "oauth",
+          accessToken: "at-old",
+          refreshToken: "rt-1",
+          expiresAt: Date.now() - 10_000,
+          tokenEndpoint: TOKEN_URL,
+          clientId: "id!a(b)*c",
+          clientSecret: "sec'1:2 3"
+        }
+      })
+    );
+    const seenAuthHeaders: string[] = [];
+    const upstream = mockUpstream({
+      [TOKEN_URL]: (call) => {
+        const auth = new Headers(call.init?.headers).get("authorization");
+        if (auth) seenAuthHeaders.push(auth);
+        return json({ error: "invalid_client" }, 400);
+      }
+    });
+    const bad = await vault().grantConnection(caller, await signedConnGrant(device, userId, "mcp:badclient"));
+    expect(bad).toMatchObject({ ok: false, error: "needs_reconnect", status: 409 });
+    expect(upstream.count(TOKEN_URL)).toBe(2);
+    // Basic auth header must use strict RFC 6749 §2.3.1 application/x-www-form-urlencoded
+    // encoding (encoding `!`, `'`, `(`, `)`, `:`, space -> `+`, preserving `*`).
+    expect(seenAuthHeaders).toHaveLength(1);
+    const decodedBasic = atob(seenAuthHeaders[0]!.slice("Basic ".length));
+    expect(decodedBasic).toBe("id%21a%28b%29*c:sec%271%3A2+3");
+    const listed2 = value(await vault().listConnections(caller));
+    expect(listed2.connections.find((c) => c.id === "mcp:badclient")?.status).toBe("reauth_required");
+  });
 });

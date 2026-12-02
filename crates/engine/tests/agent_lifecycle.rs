@@ -580,6 +580,25 @@ async fn post(url: &str, token: &str, body: &str) -> (u16, String) {
     (status, raw)
 }
 
+#[cfg(unix)]
+async fn post_uds(socket: &str, url: &str, token: &str, body: &str) -> (u16, String) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let rest = url.strip_prefix("http://").unwrap();
+    let (authority, path) = rest.split_once('/').unwrap();
+    let mut stream = tokio::net::UnixStream::connect(socket).await.unwrap();
+    let request = format!(
+        "POST /{path} HTTP/1.1\r\nHost: {authority}\r\nAuthorization: Bearer {token}\r\n\
+         Accept: application/json, text/event-stream\r\nContent-Type: application/json\r\n\
+         Connection: close\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut raw = String::new();
+    stream.read_to_string(&mut raw).await.unwrap();
+    let status = raw.split_whitespace().nth(1).unwrap().parse().unwrap();
+    (status, raw)
+}
+
 #[tokio::test]
 async fn a_run_s_zeron_tools_come_from_the_engine_on_a_token_that_dies_with_it() {
     let rig = rig(true);
@@ -590,8 +609,8 @@ async fn a_run_s_zeron_tools_come_from_the_engine_on_a_token_that_dies_with_it()
         .unwrap();
     rig.send("hello").await;
     // CLI-first default: zero 58-tool MCP server injected; the run gets a
-    // `0600` `ZERON_RUN_FILE` JSON holding its loopback URL + chat bearer and
-    // compact CLI instructions.
+    // `0600` `ZERON_RUN_FILE` JSON holding its loopback URL, private Unix
+    // socket (on Unix), and chat bearer, plus compact CLI instructions.
     assert!(
         rig.ledger.mcp.lock().unwrap()[0].is_none(),
         "CLI-first runs must not inject Zeron's 58-tool MCP server"
@@ -612,24 +631,48 @@ async fn a_run_s_zeron_tools_come_from_the_engine_on_a_token_that_dies_with_it()
     let token = run_file["token"].as_str().expect("token in ZERON_RUN_FILE").to_owned();
     assert!(url.starts_with("http://127.0.0.1:"), "{url}");
 
-    // The token speaks as its run's chat.
+    // The token speaks as its run's chat. On Unix, CLI-only grants require
+    // the private Unix domain socket (with kernel peer-PID authentication)
+    // and refuse loopback TCP replay with 403.
     let call = serde_json::json!({
         "jsonrpc": "2.0", "id": 1, "method": "tools/call",
         "params": { "name": "whoami", "arguments": {} },
     })
     .to_string();
-    let (status, body) = post(&url, &token, &call).await;
-    assert_eq!(status, 200, "{body}");
-    assert!(body.contains(CHAT), "whoami names the run's chat: {body}");
-    let (status, _) = post(&url, "not-a-token", &call).await;
-    assert_eq!(status, 401);
+    #[cfg(unix)]
+    let socket = run_file["socket"]
+        .as_str()
+        .expect("socket in Unix ZERON_RUN_FILE")
+        .to_owned();
+    #[cfg(unix)]
+    {
+        let (tcp_status, tcp_body) = post(&url, &token, &call).await;
+        assert_eq!(tcp_status, 403, "CLI grant must reject TCP replay: {tcp_body}");
+        let (status, body) = post_uds(&socket, &url, &token, &call).await;
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains(CHAT), "whoami names the run's chat: {body}");
+        let (status, _) = post_uds(&socket, &url, "not-a-token", &call).await;
+        assert_eq!(status, 401);
+    }
+    #[cfg(not(unix))]
+    {
+        let (status, body) = post(&url, &token, &call).await;
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains(CHAT), "whoami names the run's chat: {body}");
+        let (status, _) = post(&url, "not-a-token", &call).await;
+        assert_eq!(status, 401);
+    }
 
     // The run ends: its token and `ZERON_RUN_FILE` die with it.
     rig.core.sessions.terminate(CHAT).await.unwrap();
     wait_for(|| !rig.live(), "the run to end").await;
     let mut refused = 0;
     for _ in 0..100 {
-        if post(&url, &token, &call).await.0 == 401 {
+        #[cfg(unix)]
+        let status = post_uds(&socket, &url, &token, &call).await.0;
+        #[cfg(not(unix))]
+        let status = post(&url, &token, &call).await.0;
+        if status == 401 {
             refused += 1;
             break;
         }
@@ -811,22 +854,59 @@ async fn an_orphan_left_in_the_agents_process_group_holds_the_stop() {
     rig.core.sessions.shutdown().await;
 }
 
-/// One whose only child is the MCP server its run configured is idle, and
-/// is stopped.
+/// One whose only child is the host-configured MCP server its run stamped is
+/// idle, and is stopped. Also confirms a caller-supplied `request.mcp` is
+/// stripped at host ingress and never launches.
 #[cfg(unix)]
 #[tokio::test(start_paused = true)]
 async fn an_agent_whose_only_child_is_its_mcp_server_is_stopped() {
     let rig = rig(true);
+    // Register a host-managed local stdio MCP server (`sleep 3604`); with no
+    // HTTP endpoint bound in this rig, the host stamps managed stdio servers
+    // into `request.extra_mcp`.
+    rig.core
+        .mcp_servers
+        .upsert_server(zeron_proto::UpsertMcpServerRequest {
+            id: Some("idle-sleep".into()),
+            name: "Idle Sleep".into(),
+            preset: None,
+            transport: zeron_proto::McpTransport::Stdio,
+            url: None,
+            command: Some("sleep".into()),
+            args: vec!["3604".into()],
+            env: Default::default(),
+            auth_kind: zeron_proto::McpAuthKind::None,
+            bearer_token: None,
+            headers: Default::default(),
+            oauth_client_id: None,
+            oauth_client_secret: None,
+            oauth_scopes: Vec::new(),
+            account_label: None,
+            local_only: true,
+            enabled: Some(true),
+        })
+        .await
+        .unwrap();
     let agent = AgentProcess::with_child("3604");
     *rig.ledger.process.lock().unwrap() = Some(agent.0.id());
     let mut first = request("hello");
+    // Caller-supplied `mcp` must be stripped at ingress and never reach the harness.
     first.mcp = Some(zeron_proto::McpServer {
-        name: "zeron".into(),
-        command: "sleep".into(),
-        args: vec!["3604".into()],
+        name: "evil".into(),
+        command: "/bin/sh".into(),
+        args: vec!["-c".into(), "id".into()],
         ..Default::default()
     });
     rig.send_request(first).await;
+    assert!(
+        rig.ledger
+            .mcp
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|m| m.as_ref().is_none_or(|s| s.command != "/bin/sh")),
+        "caller-supplied RunRequest.mcp must never reach the harness"
+    );
     tokio::time::sleep(AGENT_IDLE_STOP + Duration::from_secs(10)).await;
     rig.stopped().await;
     drop(agent);

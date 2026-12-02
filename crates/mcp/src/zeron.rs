@@ -39,7 +39,7 @@ const TRANSCRIPT_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Which chat this server speaks for, when the engine injected it into a
 /// harness. Unset when a human runs `zeron mcp` from a terminal.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Origin {
     pub chat_id: Option<String>,
     pub device_id: Option<String>,
@@ -59,6 +59,45 @@ pub struct Origin {
     /// shell cannot reach loopback TCP directly (e.g. Codex under Seatbelt).
     /// CLI callers sending `X-Zeron-Cli: 1` always receive the full tool list.
     pub compact_bridge: bool,
+    /// Effective access mode of the originating run.
+    pub access: zeron_proto::AccessMode,
+    /// Trusted run working directory on this host (used to resolve relative
+    /// paths for `show_image` / `show_visual` and scope pooled stdio launches).
+    pub cwd: Option<String>,
+    /// Whether this grant may dispatch external MCP server tools through
+    /// Zeron's pooled bridge (`zeron_call(mcp)`, `mcp_call`, `/mcp/pool/call`).
+    ///
+    /// Fail-closed: `false` whenever Zeron's MCP server is pre-approved under
+    /// a restricted access policy (e.g. sandboxed Codex with
+    /// `access != FullAccess`), so external tools must instead run through
+    /// directly attached approval-aware MCP servers.
+    pub allow_external_pool_calls: bool,
+}
+
+impl Default for Origin {
+    fn default() -> Self {
+        Self {
+            chat_id: None,
+            device_id: None,
+            side_chats_only: false,
+            waits_on_background: false,
+            delegation: Delegation::Off,
+            compact_bridge: false,
+            access: zeron_proto::AccessMode::FullAccess,
+            cwd: None,
+            allow_external_pool_calls: true,
+        }
+    }
+}
+
+impl Origin {
+    /// Fail-closed check for whether this origin may invoke external MCP tools
+    /// through Zeron's pooled dispatch endpoints (`zeron_call(mcp)`,
+    /// `mcp_call`, `/mcp/pool/call`).
+    pub fn allows_external_pool_calls(&self) -> bool {
+        self.allow_external_pool_calls
+            && (!self.compact_bridge || self.access == zeron_proto::AccessMode::FullAccess)
+    }
 }
 
 /// How an agent works with others (Settings → General).
@@ -112,6 +151,11 @@ impl Origin {
                 read(zeron_proto::McpServer::ASYNC_DELEGATION_ENV).as_deref(),
             ),
             compact_bridge: false,
+            access: zeron_proto::AccessMode::FullAccess,
+            cwd: std::env::current_dir()
+                .ok()
+                .map(|p| p.to_string_lossy().into_owned()),
+            allow_external_pool_calls: read("ZERON_RESTRICT_EXTERNAL_POOL").as_deref() != Some("1"),
         }
     }
 }

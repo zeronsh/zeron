@@ -60,9 +60,48 @@ pub struct ToolDef {
     pub input_schema: Value,
 }
 
+/// Result returned by [`Tools::call_mcp`]: either a structured Zeron value
+/// (formatted as text + `structuredContent`) or a native external MCP
+/// `CallToolResult` forwarded intact (preserving image/audio/resource blocks,
+/// `structuredContent`, and `isError`).
+pub enum ToolOutcome {
+    Value(Value),
+    Raw(crate::pool::PooledCallResult),
+}
+
+/// Callback invoked when an authenticated blocking wait (`wait_for_turn`, or
+/// `create_chat`/`send_message` with wait) enters (`true`) or exits (`false`).
+pub type BlockingWaitObserver = Arc<dyn Fn(&str, bool) + Send + Sync>;
+
+struct BlockingWaitGuard {
+    observer: Option<BlockingWaitObserver>,
+    chat_id: String,
+}
+
+impl Drop for BlockingWaitGuard {
+    fn drop(&mut self) {
+        if let Some(obs) = &self.observer {
+            obs(&self.chat_id, false);
+        }
+    }
+}
+
+/// Enrich a serialized Zeron tool schema JSON object with any inline guide
+/// (`show_visual` gets `"guide": SHOW_VISUAL_GUIDE`). Shared between
+/// `zeron_discover` and `zeron tool schema --json`.
+pub(crate) fn enrich_tool_schema(mut tool_json: Value) -> Value {
+    if tool_json.get("name").and_then(Value::as_str) == Some(SHOW_VISUAL)
+        && let Some(obj) = tool_json.as_object_mut()
+    {
+        obj.insert("guide".into(), Value::String(SHOW_VISUAL_GUIDE.to_owned()));
+    }
+    tool_json
+}
+
 pub struct Tools {
     zeron: Arc<Zeron>,
     pool: Option<Arc<dyn crate::pool::ExternalMcpPool>>,
+    wait_observer: Option<BlockingWaitObserver>,
     // Remember successful sends on this MCP connection so wait_for_turn after
     // wait:false also waits for a newly created chat with no session row yet.
     pending_turns: tokio::sync::Mutex<HashMap<String, Arc<PendingTurn>>>,
@@ -577,10 +616,24 @@ notes, lg and xl for headings, 2xl for a headline figure. The width is the reply
 as narrow as 360px), so lay out fluidly with grow, wrap, and grid, and give charts, canvases, and \
 scenes heights of 160-420px.";
 
+/// Resolve a file path supplied by a tool call against the run's trusted
+/// working directory when the path is relative (so relative paths resolve
+/// against the agent's cwd rather than the engine process's cwd).
+fn resolve_tool_path(raw: &str, cwd: Option<&str>) -> std::path::PathBuf {
+    let p = std::path::Path::new(raw);
+    if p.is_relative()
+        && let Some(base) = cwd.map(str::trim).filter(|s| !s.is_empty())
+    {
+        return std::path::Path::new(base).join(p);
+    }
+    p.to_path_buf()
+}
+
 /// Read `show_visual`'s asset files (paths relative to the agent's working
 /// directory), base64-encoded by name for the engine.
 async fn read_visual_assets(
     assets: &std::collections::BTreeMap<String, String>,
+    cwd: Option<&str>,
 ) -> anyhow::Result<serde_json::Map<String, Value>> {
     use base64::Engine as _;
     use zeron_proto::{
@@ -605,7 +658,8 @@ async fn read_visual_assets(
             seen.insert(name.to_ascii_lowercase()),
             "asset names must differ by more than case ('{name}')"
         );
-        let metadata = tokio::fs::metadata(path)
+        let resolved = resolve_tool_path(path, cwd);
+        let metadata = tokio::fs::metadata(&resolved)
             .await
             .with_context(|| format!("asset '{name}': can't read {path}"))?;
         anyhow::ensure!(metadata.is_file(), "asset '{name}': {path} is not a file");
@@ -618,7 +672,7 @@ async fn read_visual_assets(
         let mut bytes = Vec::new();
         {
             use tokio::io::AsyncReadExt as _;
-            tokio::fs::File::open(path)
+            tokio::fs::File::open(&resolved)
                 .await
                 .with_context(|| format!("asset '{name}': can't read {path}"))?
                 .take(MAX_ASSET_BYTES as u64 + 1)
@@ -647,11 +701,12 @@ async fn read_visual_assets(
 
 /// Read `show_image`'s file (a path relative to the agent's working
 /// directory), bounded however the file changes (or lies about its size).
-async fn read_image(path: &str) -> anyhow::Result<Vec<u8>> {
+async fn read_image(path: &str, cwd: Option<&str>) -> anyhow::Result<Vec<u8>> {
     use tokio::io::AsyncReadExt as _;
     use zeron_proto::IMAGE_MAX_BYTES;
+    let resolved = resolve_tool_path(path, cwd);
     let too_large = || anyhow::anyhow!("{path} is over {} MB", IMAGE_MAX_BYTES / (1024 * 1024));
-    let metadata = tokio::fs::metadata(path)
+    let metadata = tokio::fs::metadata(&resolved)
         .await
         .with_context(|| format!("can't read {path}"))?;
     anyhow::ensure!(metadata.is_file(), "{path} is not a file");
@@ -659,7 +714,7 @@ async fn read_image(path: &str) -> anyhow::Result<Vec<u8>> {
         return Err(too_large());
     }
     let mut bytes = Vec::new();
-    tokio::fs::File::open(path)
+    tokio::fs::File::open(&resolved)
         .await
         .with_context(|| format!("can't read {path}"))?
         .take(IMAGE_MAX_BYTES as u64 + 1)
@@ -959,10 +1014,32 @@ impl Tools {
         Self {
             zeron,
             pool,
+            wait_observer: None,
             pending_turns: Default::default(),
             plugins: Default::default(),
             command_state: Default::default(),
         }
+    }
+
+    pub fn with_wait_observer(mut self, observer: BlockingWaitObserver) -> Self {
+        self.wait_observer = Some(observer);
+        self
+    }
+
+    fn enter_blocking_wait(&self) -> Option<BlockingWaitGuard> {
+        let chat_id = self.zeron.origin().chat_id.as_deref()?;
+        let obs = self.wait_observer.as_ref()?.clone();
+        obs(chat_id, true);
+        Some(BlockingWaitGuard {
+            observer: Some(obs),
+            chat_id: chat_id.to_owned(),
+        })
+    }
+
+    /// Whether this origin is allowed to invoke external MCP servers through
+    /// Zeron's pooled dispatch.
+    pub fn allows_external_pool_calls(&self) -> bool {
+        self.zeron.origin().allows_external_pool_calls()
     }
 
     /// Agent names of currently ready external MCP servers in the engine pool.
@@ -999,7 +1076,7 @@ impl Tools {
     pub fn list(&self) -> Vec<ToolDef> {
         let in_chat = self.zeron.origin().chat_id.is_some();
         let waits = self.waits_on_background();
-        let has_pool = self.pool.is_some();
+        let has_pool = self.pool.is_some() && self.allows_external_pool_calls();
         let mut tools = catalog();
         delegation::adapt(&mut tools, self.delegation());
         tools
@@ -1035,6 +1112,22 @@ impl Tools {
 
     pub fn has(&self, name: &str) -> bool {
         matches!(name, ZERON_DISCOVER | ZERON_CALL) || self.list().iter().any(|t| t.name == name)
+    }
+
+    /// Execute a tool for MCP `tools/call`, preserving native external
+    /// `CallToolResult` blocks (`content`, `structuredContent`, `isError`)
+    /// without converting image/audio/resource blocks to JSON text.
+    pub async fn call_mcp(&self, name: &str, args: Value) -> Result<ToolOutcome, String> {
+        match name {
+            mcp_servers::MCP_CALL => {
+                let parsed: mcp_servers::McpCallArgs =
+                    serde_json::from_value(if args.is_null() { json!({}) } else { args })
+                        .map_err(|e| format!("invalid arguments: {e}"))?;
+                self.mcp_call_raw(parsed).await.map(ToolOutcome::Raw)
+            }
+            ZERON_CALL => Box::pin(self.zeron_call_outcome(args)).await,
+            _ => self.call(name, args).await.map(ToolOutcome::Value),
+        }
     }
 
     /// `Ok` is the tool's structured result; `Err` is a message the model
@@ -1139,13 +1232,8 @@ impl Tools {
                 .find(|t| t.name == target)
                 .or_else(|| all.iter().find(|t| t.name.eq_ignore_ascii_case(target)))
                 .ok_or_else(|| format!("Zeron tool '{target}' not found"))?;
-            let mut out = serde_json::to_value(found).map_err(|e| e.to_string())?;
-            if found.name == SHOW_VISUAL
-                && let Some(obj) = out.as_object_mut()
-            {
-                obj.insert("guide".into(), Value::String(SHOW_VISUAL_GUIDE.to_owned()));
-            }
-            return Ok(out);
+            let out = serde_json::to_value(found).map_err(|e| e.to_string())?;
+            return Ok(enrich_tool_schema(out));
         }
         let needle = args
             .search
@@ -1172,13 +1260,18 @@ impl Tools {
                 }))
             })
             .collect();
+        let external_servers = if self.allows_external_pool_calls() {
+            self.external_server_names()
+        } else {
+            Vec::new()
+        };
         Ok(json!({
             "tools": tools,
-            "externalServers": self.external_server_names(),
+            "externalServers": external_servers,
         }))
     }
 
-    async fn zeron_call(&self, raw: Value) -> Result<Value, String> {
+    async fn zeron_call_outcome(&self, raw: Value) -> Result<ToolOutcome, String> {
         let args: ZeronCallArgs =
             serde_json::from_value(if raw.is_null() { json!({}) } else { raw })
                 .map_err(|e| format!("invalid arguments: {e}"))?;
@@ -1213,12 +1306,13 @@ impl Tools {
             let server = server
                 .ok_or_else(|| "calling an external MCP tool requires `server`".to_owned())?;
             return self
-                .mcp_call(mcp_servers::McpCallArgs {
+                .mcp_call_raw(mcp_servers::McpCallArgs {
                     server,
                     tool,
                     arguments,
                 })
-                .await;
+                .await
+                .map(ToolOutcome::Raw);
         }
         if matches!(tool.as_str(), ZERON_DISCOVER | ZERON_CALL) {
             return Err(format!("call `{tool}` directly rather than recursively"));
@@ -1226,7 +1320,34 @@ impl Tools {
         if !self.has(&tool) && !is_plugin_tool_name(&tool) {
             return Err(format!("unknown Zeron tool: {tool}"));
         }
-        Box::pin(self.call(&tool, arguments)).await
+        Box::pin(self.call_mcp(&tool, arguments)).await
+    }
+
+    async fn zeron_call(&self, raw: Value) -> Result<Value, String> {
+        match Box::pin(self.zeron_call_outcome(raw)).await? {
+            ToolOutcome::Value(v) => Ok(v),
+            ToolOutcome::Raw(result) => {
+                if result.is_error {
+                    let text: Vec<&str> = result
+                        .content
+                        .iter()
+                        .filter_map(|c| {
+                            (c.get("type").and_then(Value::as_str) == Some("text"))
+                                .then(|| c.get("text").and_then(Value::as_str))
+                                .flatten()
+                        })
+                        .collect();
+                    let message = if !text.is_empty() {
+                        text.join("\n")
+                    } else {
+                        serde_json::to_string(&result.content)
+                            .unwrap_or_else(|_| "MCP tool failed".into())
+                    };
+                    return Err(message);
+                }
+                serde_json::to_value(result).map_err(|e| e.to_string())
+            }
+        }
     }
 
     /// Poll every request together, including its optional wait. A waiting
@@ -1985,7 +2106,8 @@ impl Tools {
         if args.title.trim().is_empty() {
             anyhow::bail!("show_visual requires `title`");
         }
-        let assets = read_visual_assets(&args.assets).await?;
+        let cwd = self.zeron.origin().cwd.as_deref();
+        let assets = read_visual_assets(&args.assets, cwd).await?;
         let shown = self
             .zeron
             .call(
@@ -2012,7 +2134,8 @@ impl Tools {
             .chat_id
             .clone()
             .context("show_image only works from an agent Zeron launched in a chat")?;
-        let bytes = read_image(&args.path).await?;
+        let cwd = self.zeron.origin().cwd.as_deref();
+        let bytes = read_image(&args.path, cwd).await?;
         let name = std::path::Path::new(&args.path)
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
@@ -2291,6 +2414,7 @@ impl Tools {
         timeout: Duration,
         start: TurnStart,
     ) -> anyhow::Result<Value> {
+        let _wait_guard = self.enter_blocking_wait();
         let deadline = Instant::now() + timeout;
         let (mut outcome, session) = self
             .zeron
@@ -4487,6 +4611,7 @@ mod tests {
 
             fn list_tools(
                 &self,
+                _scope: &crate::pool::SessionScope,
                 server: Option<String>,
                 search: Option<String>,
                 _refresh: bool,
@@ -4520,6 +4645,7 @@ mod tests {
 
             fn tool_schema(
                 &self,
+                _scope: &crate::pool::SessionScope,
                 server: String,
                 tool: String,
             ) -> PoolFuture<Result<PooledToolSchema, String>> {
@@ -4546,6 +4672,7 @@ mod tests {
 
             fn call_tool(
                 &self,
+                _scope: &crate::pool::SessionScope,
                 server: String,
                 tool: String,
                 arguments: Value,

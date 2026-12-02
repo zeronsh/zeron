@@ -13,6 +13,38 @@ use serde_json::Value;
 /// Boxed `Send` future returned by [`ExternalMcpPool`] methods.
 pub type PoolFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 
+/// Isolation scope for pooled external MCP server sessions.
+///
+/// The pool shares HTTP transport clients and read-only tool catalogs across
+/// chats, while stateful logical sessions (stdio child processes, legacy SSE
+/// streams, and HTTP sessions with `Mcp-Session-Id`) are scoped per chat so
+/// unrelated chats never collide on browser tabs, DB transactions, or working
+/// directories.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub struct SessionScope {
+    /// Originating chat id (`None` for standalone terminal CLI sessions).
+    pub chat_id: Option<String>,
+    /// Trusted workspace working directory for launching pooled stdio servers.
+    pub cwd: Option<String>,
+}
+
+impl SessionScope {
+    pub fn from_origin(origin: &crate::zeron::Origin) -> Self {
+        Self {
+            chat_id: origin.chat_id.clone(),
+            cwd: origin.cwd.clone(),
+        }
+    }
+
+    /// Stable slot partition key for stateful upstream sessions.
+    pub fn partition_key(&self) -> &str {
+        self.chat_id
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("_standalone")
+    }
+}
+
 /// Summary of one configured external MCP server in the pool.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -107,6 +139,7 @@ pub trait ExternalMcpPool: Send + Sync {
     /// `None`), optionally filtered by case-insensitive `search`.
     fn list_tools(
         &self,
+        scope: &SessionScope,
         server: Option<String>,
         search: Option<String>,
         refresh: bool,
@@ -115,6 +148,7 @@ pub trait ExternalMcpPool: Send + Sync {
     /// Retrieve the full description and JSON input schema for one tool.
     fn tool_schema(
         &self,
+        scope: &SessionScope,
         server: String,
         tool: String,
     ) -> PoolFuture<Result<PooledToolSchema, String>>;
@@ -122,6 +156,7 @@ pub trait ExternalMcpPool: Send + Sync {
     /// Execute `tool` on `server` with `arguments`.
     fn call_tool(
         &self,
+        scope: &SessionScope,
         server: String,
         tool: String,
         arguments: Value,

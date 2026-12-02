@@ -221,6 +221,14 @@ impl Tools {
         let Some(pool) = self.pool.as_ref() else {
             return Err("external MCP tool pool is not available on this connection".into());
         };
+        if !self.allows_external_pool_calls() {
+            return Ok(json!({
+                "servers": [],
+                "tools": [],
+                "note": "External MCP servers are attached directly as approval-gated MCP tools in this access mode; invoke their tools directly rather than through Zeron's bridge.",
+            }));
+        }
+        let scope = crate::pool::SessionScope::from_origin(self.zeron.origin());
         if let Some(tool) = args.tool.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
             let server = args
                 .server
@@ -228,12 +236,14 @@ impl Tools {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| "passing `tool` requires `server`".to_owned())?;
-            let schema = pool.tool_schema(server.to_owned(), tool.to_owned()).await?;
+            let schema = pool
+                .tool_schema(&scope, server.to_owned(), tool.to_owned())
+                .await?;
             return serde_json::to_value(schema).map_err(|e| e.to_string());
         }
         let servers = pool.list_servers().await;
         let tools = pool
-            .list_tools(args.server, args.search, args.refresh)
+            .list_tools(&scope, args.server, args.search, args.refresh)
             .await?;
         Ok(json!({
             "servers": servers,
@@ -241,13 +251,26 @@ impl Tools {
         }))
     }
 
-    pub(super) async fn mcp_call(&self, args: McpCallArgs) -> Result<Value, String> {
+    pub(super) async fn mcp_call_raw(
+        &self,
+        args: McpCallArgs,
+    ) -> Result<crate::pool::PooledCallResult, String> {
+        if !self.allows_external_pool_calls() {
+            return Err(
+                "external MCP tools cannot be invoked through Zeron's pre-approved bridge in restricted access mode; use the directly attached external MCP server tool so the chat's approval policy is enforced"
+                    .into(),
+            );
+        }
         let Some(pool) = self.pool.as_ref() else {
             return Err("external MCP tool pool is not available on this connection".into());
         };
-        let result = pool
-            .call_tool(args.server, args.tool, args.arguments)
-            .await?;
+        let scope = crate::pool::SessionScope::from_origin(self.zeron.origin());
+        pool.call_tool(&scope, args.server, args.tool, args.arguments)
+            .await
+    }
+
+    pub(super) async fn mcp_call(&self, args: McpCallArgs) -> Result<Value, String> {
+        let result = self.mcp_call_raw(args).await?;
         if result.is_error {
             let text: Vec<&str> = result
                 .content

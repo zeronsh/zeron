@@ -45,18 +45,42 @@ export default function (pi) {
       });
     });
   }
-  async function syncTools() {
+  const registeredTools = new Set();
+  let syncInFlight = null;
+  let syncPending = false;
+  let syncRevision = 0;
+
+  async function fetchToolsList() {
     const tools = [];
+    const seenCursors = new Set();
     let cursor;
     for (let page = 0; page < 50; page++) {
       const result = await rpc("tools/list", cursor ? {cursor} : {});
       if (Array.isArray(result?.tools)) tools.push(...result.tools);
-      cursor = typeof result?.nextCursor === "string" && result.nextCursor ? result.nextCursor : undefined;
-      if (!cursor) break;
+      const next = typeof result?.nextCursor === "string" && result.nextCursor ? result.nextCursor : undefined;
+      if (!next) {
+        cursor = undefined;
+        break;
+      }
+      if (seenCursors.has(next)) {
+        throw new Error("Zeron MCP tools/list returned a repeated pagination cursor");
+      }
+      seenCursors.add(next);
+      cursor = next;
     }
+    if (cursor) {
+      throw new Error("Zeron MCP tools/list exceeded 50 pagination pages");
+    }
+    return tools;
+  }
+
+  function applyTools(tools) {
+    const nextNames = new Set();
     for (const tool of tools) {
+      const fullName = `${config.name}_${tool.name}`;
+      nextNames.add(fullName);
       pi.registerTool({
-        name: `${config.name}_${tool.name}`, label: `${config.name === "zeron" ? "Zeron" : config.name}: ${tool.name}`,
+        name: fullName, label: `${config.name === "zeron" ? "Zeron" : config.name}: ${tool.name}`,
         description: tool.description, parameters: tool.inputSchema,
         async execute(_id, args, signal) {
           const result = await rpc("tools/call", {name: tool.name, arguments: args}, signal);
@@ -65,6 +89,37 @@ export default function (pi) {
         },
       });
     }
+    // Reconcile removals against the previously registered set.
+    for (const prev of [...registeredTools]) {
+      if (!nextNames.has(prev)) {
+        if (typeof pi.unregisterTool === "function") {
+          pi.unregisterTool(prev);
+        }
+        registeredTools.delete(prev);
+      }
+    }
+    for (const name of nextNames) registeredTools.add(name);
+  }
+
+  function syncTools() {
+    syncPending = true;
+    if (syncInFlight) return syncInFlight;
+    syncInFlight = (async () => {
+      try {
+        while (syncPending) {
+          syncPending = false;
+          const rev = ++syncRevision;
+          const tools = await fetchToolsList();
+          // Only publish if no newer invalidation superseded this fetch.
+          if (rev === syncRevision && !syncPending) {
+            applyTools(tools);
+          }
+        }
+      } finally {
+        syncInFlight = null;
+      }
+    })();
+    return syncInFlight;
   }
   pi.on("session_start", async () => {
     close();
@@ -81,7 +136,10 @@ export default function (pi) {
       let message;
       try { message = JSON.parse(line); } catch { return; }
       if (message.method === "notifications/tools/list_changed" && message.id === undefined) {
-        syncTools().catch(() => {});
+        syncRevision++;
+        syncTools().catch(err => {
+          console.error(`[zeron-pi-mcp] tools refresh failed: ${err?.message || err}`);
+        });
         return;
       }
       const request = pending.get(message.id);

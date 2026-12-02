@@ -85,12 +85,18 @@ struct Ledger {
 struct State {
     dirs: Vec<PathBuf>,
     agents: Vec<Record>,
+    /// Live `(pid, pgid, origin)` pairs recorded for every spawned agent with
+    /// `ZERON_ORIGIN`, independent of whether a ledger dir is configured.
+    /// Used to verify kernel-authenticated UDS `SO_PEERCRED` / `LOCAL_PEERPID`
+    /// callers belong to the owning chat's process tree.
+    active_origins: Vec<(i32, i32, String)>,
 }
 
 #[cfg(unix)]
 static STATE: Mutex<State> = Mutex::new(State {
     dirs: Vec::new(),
     agents: Vec::new(),
+    active_origins: Vec::new(),
 });
 
 #[cfg(unix)]
@@ -112,17 +118,29 @@ pub fn spawn(command: &mut Command) -> std::io::Result<Child> {
             .to_string_lossy()
             .into_owned();
         let claude_config = claude_config_of(command);
+        let origin = env_of(command, zeron_proto::ORIGIN_ENV);
         #[cfg(target_os = "linux")]
         let child = linux::spawn(command)?;
         #[cfg(not(target_os = "linux"))]
         let child = command.spawn()?;
         if let Some(pid) = child.id() {
-            record(pid as i32, program, cwd, claude_config);
+            record(pid as i32, program, cwd, claude_config, origin);
         }
         Ok(child)
     }
     #[cfg(not(unix))]
     command.spawn()
+}
+
+#[cfg(unix)]
+fn env_of(command: &Command, name: &str) -> Option<String> {
+    command
+        .as_std()
+        .get_envs()
+        .find(|(key, _)| *key == std::ffi::OsStr::new(name))
+        .and_then(|(_, val)| val)
+        .and_then(|v| v.to_str())
+        .map(str::to_owned)
 }
 
 /// The Claude config dir `command` will run with: its own environment over
@@ -159,8 +177,20 @@ fn ledger_name(engine: Engine) -> String {
 }
 
 #[cfg(unix)]
-fn record(pid: i32, program: String, cwd: Option<PathBuf>, claude_config: PathBuf) {
+fn record(
+    pid: i32,
+    program: String,
+    cwd: Option<PathBuf>,
+    claude_config: PathBuf,
+    origin: Option<String>,
+) {
     let mut state = state();
+    // SAFETY: getpgid only inspects our own, unreaped child.
+    let pgid = unsafe { libc::getpgid(pid) };
+    if let Some(origin) = origin {
+        state.active_origins.retain(|(p, _, _)| *p != pid);
+        state.active_origins.push((pid, pgid, origin));
+    }
     if state.dirs.is_empty() {
         // No engine in this process keeps a ledger (a CLI, a test).
         return;
@@ -175,8 +205,6 @@ fn record(pid: i32, program: String, cwd: Option<PathBuf>, claude_config: PathBu
         );
         return;
     };
-    // SAFETY: getpgid only inspects our own, unreaped child.
-    let pgid = unsafe { libc::getpgid(pid) };
     state.agents.retain(|agent| agent.pid != pid);
     state.agents.push(Record {
         pid,
@@ -195,6 +223,7 @@ pub(crate) fn forget(pid: u32) {
     #[cfg(unix)]
     {
         let mut state = state();
+        state.active_origins.retain(|(p, _, _)| *p != pid as i32);
         let before = state.agents.len();
         state.agents.retain(|agent| agent.pid != pid as i32);
         if state.agents.len() != before {
@@ -203,6 +232,76 @@ pub(crate) fn forget(pid: u32) {
     }
     #[cfg(not(unix))]
     let _ = pid;
+}
+
+/// Verify that a kernel-authenticated peer process (`SO_PEERCRED` /
+/// `LOCAL_PEERPID`) belongs to `chat_id`'s agent process tree, preventing a
+/// sibling chat running under the same OS user from replaying another chat's
+/// bearer file.
+#[cfg(unix)]
+pub fn authorize_peer_pid_for_chat(peer_pid: u32, chat_id: &str) -> bool {
+    let expected_origin = zeron_proto::chat_origin(chat_id);
+    let (own_agents, other_agents): (Vec<(i32, i32)>, Vec<(i32, i32)>) = {
+        let st = state();
+        let mut own = Vec::new();
+        let mut other = Vec::new();
+        for &(pid, pgid, ref origin) in &st.active_origins {
+            if *origin == expected_origin {
+                own.push((pid, pgid));
+            } else {
+                other.push((pid, pgid));
+            }
+        }
+        (own, other)
+    };
+    if own_agents.is_empty() && other_agents.is_empty() {
+        // No live OS-spawned agent processes recorded in this engine (e.g.
+        // unit tests with in-process mock harnesses).
+        return true;
+    }
+
+    let table = super::proc_table::read();
+    let mut by_pid = std::collections::HashMap::with_capacity(table.len());
+    for entry in table {
+        by_pid.insert(entry.pid, (entry.ppid, entry.pgid));
+    }
+
+    let peer_i32 = peer_pid as i32;
+    let peer_pgid = by_pid.get(&peer_i32).map(|&(_, pg)| pg).unwrap_or(-1);
+
+    let mut cur = peer_i32;
+    let mut hops = 0usize;
+    while cur > 1 && hops < 64 {
+        if own_agents
+            .iter()
+            .any(|&(apid, apgid)| cur == apid || (apgid > 0 && apgid == apid && peer_pgid == apgid))
+        {
+            return true;
+        }
+        if other_agents
+            .iter()
+            .any(|&(apid, apgid)| cur == apid || (apgid > 0 && apgid == apid && peer_pgid == apgid))
+        {
+            return false;
+        }
+        match by_pid.get(&cur) {
+            Some(&(ppid, _)) if ppid > 0 && ppid != cur => {
+                cur = ppid;
+                hops += 1;
+            }
+            _ => break,
+        }
+    }
+
+    // If `chat_id` has a live spawned agent process, only processes proven to
+    // belong to its process tree/group may use its grant (blocks even
+    // double-forked setsid orphans from sibling chats!).
+    if !own_agents.is_empty() {
+        return false;
+    }
+    // `chat_id` itself is running an in-process harness while another chat has
+    // a real process: allow the engine's own PID, deny unknown external peers.
+    peer_pid == std::process::id()
 }
 
 /// Rewrite this process's ledger in every data dir it serves, without the
@@ -871,5 +970,34 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn authorize_peer_pid_isolates_simultaneous_chats() {
+        let mut cmd_a = Command::new("/bin/sh");
+        cmd_a
+            .args(["-c", "sleep 30"])
+            .env(zeron_proto::ORIGIN_ENV, zeron_proto::chat_origin("peer-chat-a"));
+        crate::process::owned::configure(&mut cmd_a);
+        let mut child_a = crate::process::owned::Child::new(spawn(&mut cmd_a).unwrap());
+        let pid_a = child_a.id().unwrap();
+
+        let mut cmd_b = Command::new("/bin/sh");
+        cmd_b
+            .args(["-c", "sleep 30"])
+            .env(zeron_proto::ORIGIN_ENV, zeron_proto::chat_origin("peer-chat-b"));
+        crate::process::owned::configure(&mut cmd_b);
+        let mut child_b = crate::process::owned::Child::new(spawn(&mut cmd_b).unwrap());
+        let pid_b = child_b.id().unwrap();
+
+        assert!(authorize_peer_pid_for_chat(pid_a, "peer-chat-a"));
+        assert!(!authorize_peer_pid_for_chat(pid_b, "peer-chat-a"));
+        assert!(authorize_peer_pid_for_chat(pid_b, "peer-chat-b"));
+        assert!(!authorize_peer_pid_for_chat(pid_a, "peer-chat-b"));
+        assert!(!authorize_peer_pid_for_chat(std::process::id(), "peer-chat-a"));
+
+        child_a.shutdown(Duration::from_millis(100)).await;
+        child_b.shutdown(Duration::from_millis(100)).await;
     }
 }

@@ -83,24 +83,37 @@ pub fn cli_instructions(
     delegation: crate::Delegation,
     external_servers: &[String],
     sandboxed_bridge: bool,
+    allow_external_pool_calls: bool,
 ) -> String {
     let mut out = if sandboxed_bridge {
-        String::from(
-            "You are running in a Zeron chat (your sandboxed shell cannot reach Zeron's loopback endpoint directly). \
-             Use the two Zeron MCP tools `zeron_discover` and `zeron_call` for Zeron tools (chats, devices, projects, remote commands, visuals, images, themes, plugins) and connected external MCP servers:\n\
-             - `zeron_discover` with `{ \"kind\": \"zeron\", \"search\"?, \"tool\"? }` — list Zeron tools or fetch one tool's full schema (fetch `show_visual` before using it)\n\
-             - `zeron_call` with `{ \"kind\": \"zeron\", \"tool\": \"<name>\", \"arguments\": {...} }` — run a Zeron tool as this chat (e.g. `{\"tool\":\"whoami\"}`)\n\
-             - `zeron_discover` / `zeron_call` with `{ \"kind\": \"mcp\", \"server\"?, \"tool\"?, \"arguments\"? }` — discover and call external MCP server tools\n\
-             Chats are named by id, unique id prefix, or exact title; `whoami` gives yours. \
-             Show charts, tables, diagrams, dashboards, or 3D views with `show_visual` (inspect its schema first) and image files with `show_image`, before your final reply.",
-        )
+        if allow_external_pool_calls {
+            String::from(
+                "You are running in a Zeron chat (your sandboxed shell cannot reach Zeron's loopback endpoint directly). \
+                 Use the two Zeron MCP tools `zeron_discover` and `zeron_call` for Zeron tools (chats, devices, projects, remote commands, visuals, images, themes, plugins) and connected external MCP servers:\n\
+                 - `zeron_discover` with `{ \"kind\": \"zeron\", \"search\"?, \"tool\"? }` — list Zeron tools or fetch one tool's full schema (fetch `show_visual` before using it)\n\
+                 - `zeron_call` with `{ \"kind\": \"zeron\", \"tool\": \"<name>\", \"arguments\": {...} }` — run a Zeron tool as this chat (e.g. `{\"tool\":\"whoami\"}`)\n\
+                 - `zeron_discover` / `zeron_call` with `{ \"kind\": \"mcp\", \"server\"?, \"tool\"?, \"arguments\"? }` — discover and call external MCP server tools\n\
+                 Chats are named by id, unique id prefix, or exact title; `whoami` gives yours. \
+                 Show charts, tables, diagrams, dashboards, or 3D views with `show_visual` (inspect its schema first) and image files with `show_image`, before your final reply.",
+            )
+        } else {
+            String::from(
+                "You are running in a Zeron chat (your sandboxed shell cannot reach Zeron's loopback endpoint directly). \
+                 Use the two Zeron MCP tools `zeron_discover` and `zeron_call` for Zeron's own tools (chats, devices, projects, remote commands, visuals, images, themes, plugins):\n\
+                 - `zeron_discover` with `{ \"kind\": \"zeron\", \"search\"?, \"tool\"? }` — list Zeron tools or fetch one tool's full schema (fetch `show_visual` before using it)\n\
+                 - `zeron_call` with `{ \"kind\": \"zeron\", \"tool\": \"<name>\", \"arguments\": {...} }` — run a Zeron tool as this chat (e.g. `{\"tool\":\"whoami\"}`)\n\
+                 Connected external MCP servers are attached directly as approval-gated MCP tools — call those tools directly rather than through `zeron_call`.\n\
+                 Chats are named by id, unique id prefix, or exact title; `whoami` gives yours. \
+                 Show charts, tables, diagrams, dashboards, or 3D views with `show_visual` (inspect its schema first) and image files with `show_image`, before your final reply.",
+            )
+        }
     } else {
         String::from(
             "You are running in a Zeron chat. Use the `zeron` CLI in your shell for Zeron tools (chats, devices, projects, remote commands, visuals, images, themes, plugins) and connected external MCP servers — fast and stateless, automatically authenticated as this chat:\n\
              - `zeron tool list [--search <q>]` — list available Zeron tools\n\
              - `zeron tool schema <name>` — inspect a tool's full schema and guide (run before `show_visual`)\n\
-             - `zeron tool call <name> '<json>'` (or `--stdin`) — run a Zeron tool (e.g. `zeron tool call whoami`)\n\
-             - `zeron mcp servers` / `zeron mcp tools [server] [--search <q>]` / `zeron mcp schema <server> <tool>` / `zeron mcp call <server> <tool> '<json>'` — discover and call external MCP server tools\n\
+             - `zeron tool call <name> --stdin` (preferred for prompts, messages, scripts, or sensitive payloads via heredoc/pipe) or `zeron tool call <name> '<json>'` for tiny calls (e.g. `zeron tool call whoami`)\n\
+             - `zeron mcp servers` / `zeron mcp tools [server] [--search <q>]` / `zeron mcp schema <server> <tool>` / `zeron mcp call <server> <tool> --stdin` — discover and call external MCP server tools\n\
              Chats are named by id, unique id prefix, or exact title; `whoami` gives yours. \
              Show charts, tables, diagrams, dashboards, or 3D views with `show_visual` (inspect its schema first) and image files with `show_image`, before your final reply.",
         )
@@ -144,11 +157,22 @@ pub(crate) fn instructions_for_mode(
     delegation: crate::Delegation,
     external_servers: &[String],
     compact_bridge: bool,
+    allow_external_pool_calls: bool,
 ) -> std::borrow::Cow<'static, str> {
     if compact_bridge {
-        cli_instructions(waits, side_chats_only, delegation, external_servers, true).into()
-    } else {
+        cli_instructions(
+            waits,
+            side_chats_only,
+            delegation,
+            external_servers,
+            true,
+            allow_external_pool_calls,
+        )
+        .into()
+    } else if allow_external_pool_calls {
         instructions(waits, side_chats_only, delegation, external_servers)
+    } else {
+        instructions(waits, side_chats_only, delegation, &[])
     }
 }
 
@@ -412,6 +436,7 @@ pub async fn handle_request_with_options(
                         tools.delegation(),
                         &tools.external_server_names(),
                         tools.is_compact_bridge(),
+                        tools.allows_external_pool_calls(),
                     ),
                 }),
             )
@@ -429,8 +454,8 @@ pub async fn handle_request_with_options(
                 .get("arguments")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
-            match tools.call(name, arguments).await {
-                Ok(value) => ok_response(
+            match tools.call_mcp(name, arguments).await {
+                Ok(crate::tools::ToolOutcome::Value(value)) => ok_response(
                     id,
                     json!({
                         "content": [{ "type": "text", "text": pretty(&value) }],
@@ -438,6 +463,15 @@ pub async fn handle_request_with_options(
                         "isError": false,
                     }),
                 ),
+                Ok(crate::tools::ToolOutcome::Raw(raw)) => {
+                    let mut result = serde_json::Map::new();
+                    result.insert("content".into(), Value::Array(raw.content));
+                    if let Some(structured) = raw.structured_content {
+                        result.insert("structuredContent".into(), wrap_structured(structured));
+                    }
+                    result.insert("isError".into(), Value::Bool(raw.is_error));
+                    ok_response(id, Value::Object(result))
+                }
                 Err(message) => ok_response(
                     id,
                     json!({
@@ -478,32 +512,80 @@ fn spawn_progress(token: Value, out: mpsc::Sender<String>) -> tokio::task::JoinH
     })
 }
 
-/// `response`, cut down to [`MAX_REPLY_BYTES`] when it is bigger: the
-/// structured copy goes, and the text is truncated with a pointer to paging.
-pub(crate) fn cap_reply(response: Value) -> Value {
+/// `response`, cut down to [`MAX_REPLY_BYTES`] when it is bigger:
+/// drops `structuredContent` first (preserving native media blocks if they
+/// fit), then truncates oversized text blocks without flattening image/audio
+/// blocks into text.
+pub(crate) fn cap_reply(mut response: Value) -> Value {
     if response.to_string().len() <= MAX_REPLY_BYTES {
         return response;
     }
-    let Some(result) = response.get("result") else {
+    // Dropping the redundant `structuredContent` often halves the payload while
+    // preserving native `content` blocks (including image/audio/resource).
+    if let Some(result_obj) = response.get_mut("result").and_then(Value::as_object_mut) {
+        result_obj.remove("structuredContent");
+    } else {
+        return response;
+    }
+    if response.to_string().len() <= MAX_REPLY_BYTES {
+        return response;
+    }
+    let Some(result_obj) = response.get_mut("result").and_then(Value::as_object_mut) else {
         return response;
     };
-    let text = result["content"][0]["text"].as_str().unwrap_or_default();
-    let mut end = (MAX_REPLY_BYTES / 2).min(text.len());
-    while !text.is_char_boundary(end) {
-        end -= 1;
+    let is_error = result_obj
+        .get("isError")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    // Preserve non-text media blocks when they fit individually; trim text blocks
+    // to fit within budget.
+    if let Some(blocks) = result_obj.get_mut("content").and_then(Value::as_array_mut) {
+        let mut kept = Vec::with_capacity(blocks.len());
+        let mut budget = MAX_REPLY_BYTES.saturating_sub(1024);
+        for mut block in std::mem::take(blocks) {
+            let block_len = block.to_string().len();
+            if block_len <= budget {
+                budget = budget.saturating_sub(block_len);
+                kept.push(block);
+                continue;
+            }
+            if block.get("type").and_then(Value::as_str) == Some("text")
+                && let Some(text) = block.get("text").and_then(Value::as_str)
+            {
+                let mut end = (budget / 2).min(text.len());
+                while !text.is_char_boundary(end) {
+                    end -= 1;
+                }
+                let cut = format!(
+                    "{}\n… (reply cut short: too large to send whole. Ask for less, e.g. a smaller `limit` with `offset`.)",
+                    &text[..end]
+                );
+                if let Some(obj) = block.as_object_mut() {
+                    obj.insert("text".into(), Value::String(cut));
+                }
+                kept.push(block);
+                break;
+            }
+            let kind = block
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or("content");
+            kept.push(json!({
+                "type": "text",
+                "text": format!("… (omitted oversized {kind} block: {block_len} bytes exceeds reply limit)")
+            }));
+            break;
+        }
+        if kept.is_empty() {
+            kept.push(json!({
+                "type": "text",
+                "text": "… (reply cut short: too large to send whole.)"
+            }));
+        }
+        result_obj.insert("content".into(), Value::Array(kept));
+        result_obj.insert("isError".into(), Value::Bool(is_error));
     }
-    let cut = format!(
-        "{}\n… (reply cut short: too large to send whole. Ask for less, e.g. a smaller `limit` with `offset`.)",
-        &text[..end]
-    );
-    json!({
-        "jsonrpc": "2.0",
-        "id": response["id"],
-        "result": {
-            "content": [{ "type": "text", "text": cut }],
-            "isError": result["isError"],
-        },
-    })
+    response
 }
 
 /// `structuredContent` must be an object; arrays and scalars are wrapped.

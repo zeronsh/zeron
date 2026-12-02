@@ -906,7 +906,13 @@ impl Harness for CodexHarness {
     /// `thread/resume` config overrides, so switching either starts a fresh
     /// thread.
     fn reconfigures_in_place(&self, live: &RunRequest, next: &RunRequest) -> bool {
+        // Crossing FullAccess <-> restricted switches between CLI-only and the
+        // CompactBridge MCP server installed at `thread/start`, so it requires
+        // a new thread rather than an in-place turn reconfigure.
+        let same_transport = (live.effective_access() == zeron_proto::AccessMode::FullAccess)
+            == (next.effective_access() == zeron_proto::AccessMode::FullAccess);
         live.cwd == next.cwd
+            && same_transport
             && live.code_mode == next.code_mode
             && live.zeron_mcp_only == next.zeron_mcp_only
             && (next.model.is_some() || live.model.is_none())
@@ -3538,14 +3544,23 @@ mod tests {
     fn access_and_plan_changes_apply_in_place() {
         let harness = CodexHarness::new();
         let live = run_request(AccessMode::FullAccess, false);
+        // Plan mode change within FullAccess keeps CLI-only transport and applies in place.
+        let plan_full = run_request(AccessMode::FullAccess, true);
+        assert!(!harness.same_runtime(&live, &plan_full));
+        assert!(harness.reconfigures_in_place(&live, &plan_full));
+        // Crossing FullAccess <-> restricted changes CLI-only <-> CompactBridge
+        // transport, so it must restart the thread rather than apply in place.
         for next in [
             run_request(AccessMode::Supervised, false),
             run_request(AccessMode::AutoAcceptEdits, false),
-            run_request(AccessMode::FullAccess, true),
         ] {
             assert!(!harness.same_runtime(&live, &next), "{next:?}");
-            assert!(harness.reconfigures_in_place(&live, &next), "{next:?}");
+            assert!(!harness.reconfigures_in_place(&live, &next), "{next:?}");
         }
+        // Switching between two restricted modes keeps CompactBridge and applies in place.
+        let supervised = run_request(AccessMode::Supervised, false);
+        let auto_edits = run_request(AccessMode::AutoAcceptEdits, false);
+        assert!(harness.reconfigures_in_place(&supervised, &auto_edits));
         // A request that auto-approves is the same full-access runtime.
         let mut auto = run_request(AccessMode::Supervised, false);
         auto.auto_approve = true;

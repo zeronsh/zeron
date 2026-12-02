@@ -126,9 +126,14 @@ pub(super) struct Parked {
     pub(super) zeron_mcp_only: bool,
     /// How it was told to delegate (a chat not made yet has no parent).
     pub(super) delegation: zeron_mcp::Delegation,
-    /// Direct `extra_mcp` servers stamped at launch (plugin native MCP servers
-    /// or `ZERON_DIRECT_MCP=1` servers).
-    pub(super) extra_mcp_key: Vec<(String, String, Vec<String>)>,
+    /// Direct `extra_mcp` servers stamped at launch (SHA-256 digest of the
+    /// actual stamped snapshot including stdio env, excluding ephemeral tokens).
+    pub(super) extra_mcp_key: [u8; 32],
+    /// Pre-verified run file path for `ZERON_RUN_FILE` (when `CliOnly` or
+    /// `CompactBridge` materialized one at warm start).
+    pub(super) run_file: Option<std::path::PathBuf>,
+    /// Whether this warm start included managed external servers in `extra_mcp`.
+    pub(super) include_managed_external_mcp: bool,
     /// The projectless folder its launch made, removed if it ends unused
     /// and still empty.
     made_folder: Option<std::path::PathBuf>,
@@ -357,18 +362,27 @@ impl SessionsEngine {
             let tools_mode = setup.mode;
             let mcp = setup.mcp;
             let grant = setup.grant;
+            let run_file = setup.run_file;
+            let include_managed_external_mcp = setup.include_managed_external_mcp;
             let system_instructions = setup.system_instructions;
             let disable_native_subagents = setup.disable_native_subagents;
             request.mcp = mcp.clone();
             request.system_instructions = system_instructions.clone();
             request.disable_native_subagents = disable_native_subagents;
-            request.extra_mcp = self.inner.extra_mcp_servers(grant.as_ref());
+            request.extra_mcp = self
+                .inner
+                .extra_mcp_servers(grant.as_ref(), include_managed_external_mcp);
+            let extra_mcp_key = super::extra_mcp_digest(&request.extra_mcp);
             request.env.insert(
                 zeron_proto::ORIGIN_ENV.into(),
                 zeron_proto::chat_origin(chat_id),
             );
-            self.inner
-                .inject_mcp_cli_env(&mut request.env, grant.as_ref());
+            if let Some(path) = run_file.as_ref() {
+                request.env.insert(
+                    zeron_proto::McpServer::RUN_FILE_ENV.into(),
+                    path.to_string_lossy().into_owned(),
+                );
+            }
             self.inner
                 .registry
                 .prepare_run(harness_id, Some(chat_id), &mut request)
@@ -392,7 +406,6 @@ impl SessionsEngine {
             }
             let code_mode = request.code_mode;
             let zeron_mcp_only = request.zeron_mcp_only;
-            let extra_mcp_key = self.inner.extra_mcp_fingerprint();
             harness
                 .prewarm(key, request)
                 .await
@@ -411,6 +424,8 @@ impl SessionsEngine {
                 zeron_mcp_only,
                 delegation,
                 extra_mcp_key,
+                run_file,
+                include_managed_external_mcp,
                 made_folder: made_folder.clone(),
             }))
         };

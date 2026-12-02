@@ -2288,10 +2288,16 @@ async fn run_session(session: Session) {
     // The live prompt's delivery: a stop or interrupt cancels it, so a
     // retry can never post the stopped prompt again.
     let mut delivery = tokio_util::sync::CancellationToken::new();
-    let initial_prompt = crate::with_system_instructions(
+    let mut prompt_instructions = crate::PromptInstructions::new(
+        HarnessId::Opencode,
         request.system_instructions.as_deref(),
-        request.resume.is_none(),
+        request.resume.as_deref(),
+        false,
+    );
+    prompt_instructions.bind_session_id(&session_id);
+    let initial_prompt = prompt_instructions.apply(
         &request.prompt,
+        initial_native_command_selected || crate::starts_with_slash_command(&request.prompt),
     );
     let first_post = post_prompt(
         &server,
@@ -2434,6 +2440,10 @@ async fn run_session(session: Session) {
                     break $label;
                 }
                 let steer = texts.join("\n\n");
+                let steer = prompt_instructions.apply(
+                    &steer,
+                    native_command_selected || crate::starts_with_slash_command(&steer),
+                );
                 let adopted = match config {
                     Some(next) => adopt_config(&server, &session_id, dir, &next, &mut plan)
                         .await
@@ -2850,13 +2860,17 @@ async fn run_session(session: Session) {
                                 None => Ok(()),
                             };
                             delivery = tokio_util::sync::CancellationToken::new();
+                            let delivered = prompt_instructions.apply(
+                                &prompt,
+                                native_command_selected || crate::starts_with_slash_command(&prompt),
+                            );
                             let sent = match adopted {
                                 Ok(()) => post_prompt(
                                     &server,
                                     &session_id,
                                     dir,
                                     &commands,
-                                    &prompt,
+                                    &delivered,
                                     native_command_selected,
                                     turn_generation,
                                     &updates_tx,

@@ -656,13 +656,18 @@ pub fn fold_event_into_parts(out: &mut Vec<MessagePart>, event: &AgentEvent) {
                     // output stays in the host's run journal, never synced;
                     // a reader who expands it asks the host for it
                     // (`ReadToolOutput`, redacted the same way).
+                    let is_zeron_cli = matches!(
+                        call,
+                        ToolCall::Exec { command }
+                            if zeron_proto::delegation::contains_zeron_cli_invocation(command)
+                    );
                     let tail = match (&*call, output.as_deref()) {
-                        (ToolCall::Exec { command }, Some(output)) => {
+                        (ToolCall::Exec { command }, Some(output)) if !is_zeron_cli => {
                             command_output_tail(command, output)
                         }
                         _ => None,
                     };
-                    *exit_slot = if matches!(call, ToolCall::Exec { .. }) {
+                    *exit_slot = if matches!(call, ToolCall::Exec { .. }) && !is_zeron_cli {
                         *exit_code
                     } else {
                         None
@@ -875,7 +880,62 @@ pub fn sidecar_payload(event: &AgentEvent) -> Option<SidecarPayload> {
 /// Drops: WriteFile content, EditFile old/new strings, WebFetch prompt, Mcp/Unknown input.
 /// Full inputs remain only in the host's local run journal. Idempotent.
 pub fn sanitize_tool_call(call: &ToolCall) -> ToolCall {
+    // Normalize the 2-tool compact bridge (`zeron_call`) to its canonical
+    // `(server, tool)` so the sanitized chip retains identity across repeated
+    // folds/sanitizations and only ever keeps allowed delegation badge fields.
+    if let Some((server, tool, _)) = zeron_proto::delegation::unwrap_compact_bridge(call) {
+        let input = if server == "zeron" {
+            zeron_proto::delegation::badge(call)
+        } else {
+            None
+        };
+        return ToolCall::Mcp {
+            server,
+            tool,
+            input,
+        };
+    }
+
     match call {
+        ToolCall::Exec { command } => match zeron_proto::delegation::parse_zeron_cli_command(command)
+        {
+            Some(zeron_proto::delegation::ZeronCliCommand::Direct(inv)) => match inv {
+                zeron_proto::delegation::ZeronCliInvocation::ToolCall { tool, .. } => {
+                    ToolCall::Mcp {
+                        server: "zeron".into(),
+                        tool,
+                        input: zeron_proto::delegation::badge(call),
+                    }
+                }
+                zeron_proto::delegation::ZeronCliInvocation::ToolOther { subcommand } => {
+                    ToolCall::Mcp {
+                        server: "zeron".into(),
+                        tool: format!("tool.{subcommand}"),
+                        input: None,
+                    }
+                }
+                zeron_proto::delegation::ZeronCliInvocation::McpCall { server, tool } => {
+                    ToolCall::Mcp {
+                        server,
+                        tool,
+                        input: None,
+                    }
+                }
+                zeron_proto::delegation::ZeronCliInvocation::McpOther { subcommand } => {
+                    ToolCall::Mcp {
+                        server: "mcp".into(),
+                        tool: subcommand,
+                        input: None,
+                    }
+                }
+            },
+            Some(zeron_proto::delegation::ZeronCliCommand::Embedded(invs)) => ToolCall::Exec {
+                command: zeron_proto::delegation::redact_zeron_cli_command(&invs),
+            },
+            None => ToolCall::Exec {
+                command: command.clone(),
+            },
+        },
         ToolCall::WriteFile { path, .. } => ToolCall::WriteFile {
             path: path.clone(),
             content: None,
@@ -2130,5 +2190,118 @@ mod tests {
             })
             .collect();
         assert_eq!(chats, [vec!["cl".to_owned()], vec!["ca".to_owned(), "cb".to_owned()], vec!["ca".to_owned()]]);
+    }
+
+    #[test]
+    fn cli_and_compact_bridge_calls_strip_private_args_and_outputs_idempotently() {
+        // 1. CLI delegation call with inline private prompt -> normalized to Mcp with badge only.
+        let cli_create = ToolCall::Exec {
+            command: r#"zeron tool call create_chat '{"title":"Audit","harness":"codex","prompt":"confidential roadmap details"}'"#.into(),
+        };
+        let clean_cli = sanitize_tool_call(&cli_create);
+        assert_eq!(sanitize_tool_call(&clean_cli), clean_cli, "idempotent");
+        let serialized = serde_json::to_string(&clean_cli).unwrap();
+        assert!(serialized.contains("Audit") && serialized.contains("codex"), "{serialized}");
+        assert!(!serialized.contains("confidential"), "{serialized}");
+        assert!(zeron_proto::delegation::delegating(&clean_cli).is_some());
+
+        // 2. CLI external MCP call with private message -> normalized to Mcp with no args.
+        let cli_mcp = ToolCall::Exec {
+            command: r#"zeron mcp call slack post_message '{"channel":"C1","text":"private payroll note"}'"#.into(),
+        };
+        let clean_mcp = sanitize_tool_call(&cli_mcp);
+        assert_eq!(
+            clean_mcp,
+            ToolCall::Mcp {
+                server: "slack".into(),
+                tool: "post_message".into(),
+                input: None,
+            }
+        );
+        assert_eq!(sanitize_tool_call(&clean_mcp), clean_mcp);
+
+        // 3. CLI call folded with a shell output must NOT retain any output tail or exit code.
+        let mut parts = Vec::new();
+        fold_event_into_parts(
+            &mut parts,
+            &AgentEvent::ToolCall {
+                id: "cli1".into(),
+                call: cli_create,
+            },
+        );
+        fold_event_into_parts(
+            &mut parts,
+            &AgentEvent::ToolResult {
+                id: "cli1".into(),
+                is_error: false,
+                output: Some(r#"{"chatId":"child-99","secretBody":"private data"}"#.into()),
+                diff: None,
+                preview_paths: Vec::new(),
+                image_payloads: Vec::new(),
+                exit_code: Some(0),
+            },
+        );
+        let MessagePart::Tool {
+            output,
+            exit_code,
+            chats,
+            ..
+        } = &parts[0]
+        else {
+            panic!("expected tool part");
+        };
+        assert!(output.is_none(), "CLI tool output tail must be suppressed");
+        assert!(exit_code.is_none(), "CLI tool exit code must be suppressed");
+        assert_eq!(chats, &["child-99"]);
+
+        // 4. Compact bridge `zeron_call` preserves canonical inner tool identity across double sanitization and Handed.
+        let bridge = ToolCall::Mcp {
+            server: "zeron".into(),
+            tool: "zeron_call".into(),
+            input: Some(serde_json::json!({
+                "kind": "zeron",
+                "tool": "create_chat",
+                "arguments": {
+                    "title": "Fix PR",
+                    "harness": "codex",
+                    "prompt": "super secret private instructions"
+                }
+            })),
+        };
+        let first = sanitize_tool_call(&bridge);
+        let second = sanitize_tool_call(&first);
+        assert_eq!(first, second, "compact bridge sanitization must be idempotent");
+        let json = serde_json::to_string(&first).unwrap();
+        assert!(json.contains("create_chat") && json.contains("Fix PR"), "{json}");
+        assert!(!json.contains("super secret"), "{json}");
+        let mut bridge_parts = Vec::new();
+        fold_event_into_parts(
+            &mut bridge_parts,
+            &AgentEvent::ToolCall {
+                id: "b1".into(),
+                call: first,
+            },
+        );
+        fold_event_into_parts(
+            &mut bridge_parts,
+            &AgentEvent::Handed {
+                index: 0,
+                chat_id: "c-handed".into(),
+                title: Some("Fix PR".into()),
+                message: false,
+            },
+        );
+        let MessagePart::Tool { chats, .. } = &bridge_parts[0] else {
+            panic!("expected tool part");
+        };
+        assert_eq!(chats, &["c-handed"]);
+
+        // 5. Compound shell command embedding a Zeron CLI call strips sensitive payload.
+        let compound = ToolCall::Exec {
+            command: r#"echo hi && zeron mcp call linear create_issue '{"title":"top secret"}'"#.into(),
+        };
+        let clean_compound = sanitize_tool_call(&compound);
+        let cjson = serde_json::to_string(&clean_compound).unwrap();
+        assert!(!cjson.contains("top secret"), "{cjson}");
     }
 }

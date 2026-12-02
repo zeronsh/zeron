@@ -6894,10 +6894,17 @@ async fn run_session(session: Session) {
     // The prompt in flight (re-sent by a preempt when the agent drops an
     // unstarted cancelled prompt). When an unrestorable resumed session fell
     // back to a fresh one, send the host's transcript-wrapped recovery prompt.
-    let initial_prompt = crate::with_system_instructions(
+    let mut prompt_instructions = crate::PromptInstructions::new(
+        harness,
         request.system_instructions.as_deref(),
-        request.resume.is_none() || recovered_prompt.is_some(),
-        recovered_prompt.as_deref().unwrap_or(&request.prompt),
+        request.resume.as_deref(),
+        recovered_prompt.is_some(),
+    );
+    prompt_instructions.bind_session_id(&session_id);
+    let raw_initial_prompt = recovered_prompt.as_deref().unwrap_or(&request.prompt);
+    let initial_prompt = prompt_instructions.apply(
+        raw_initial_prompt,
+        crate::starts_with_slash_command(raw_initial_prompt),
     );
     let mut current_prompt = PromptInput::new(
         prompt_transform(request.reasoning, &initial_prompt),
@@ -7819,9 +7826,14 @@ async fn run_session(session: Session) {
                         }
                     }
                     // Same transform as the initial prompt: Claude's
-                    // Ultrathink prefix rides every steer too.
+                    // Ultrathink prefix rides every steer too, plus any
+                    // deferred `<zeron_cli>` instructions if turn 1 was a command.
+                    let delivered = prompt_instructions.apply(
+                        &msg.prompt,
+                        crate::starts_with_slash_command(&msg.prompt),
+                    );
                     let prompt = PromptInput::new(
-                        prompt_transform(request.reasoning, &msg.prompt),
+                        prompt_transform(request.reasoning, &delivered),
                         &msg.attachments,
                         inline_images,
                     )

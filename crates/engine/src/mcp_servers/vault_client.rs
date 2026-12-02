@@ -546,6 +546,8 @@ impl CachedGrant {
 
 /// Maximum retries when the edge device replay fence answers `stale`.
 const MAX_STALE_RETRIES: usize = 3;
+/// Maximum connection IDs per `/connections/grants` batch (matches edge validator).
+const MAX_VAULT_GRANT_BATCH: usize = 100;
 
 /// Client for `/vault/{orgId}/connections/*` and laptop device enrollment.
 pub struct VaultClient {
@@ -556,6 +558,11 @@ pub struct VaultClient {
     signer: VaultDeviceSigner,
     http: reqwest::Client,
     grants: Mutex<HashMap<String, CachedGrant>>,
+    /// Per-connection invalidation epochs so an older in-flight single or batch
+    /// response finishing after `invalidate_grant` / `clear_grants` never
+    /// repopulates the cache with stale credentials.
+    invalidation_epochs: Mutex<HashMap<String, u64>>,
+    global_invalidation_epoch: std::sync::atomic::AtomicU64,
     /// Per-server single-flight mutexes so concurrent callers (e.g. parallel
     /// tool calls hitting 401 together) coalesce onto one Vault grant request.
     inflight_grants: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
@@ -584,10 +591,28 @@ impl VaultClient {
             signer,
             http,
             grants: Mutex::new(HashMap::new()),
+            invalidation_epochs: Mutex::new(HashMap::new()),
+            global_invalidation_epoch: std::sync::atomic::AtomicU64::new(0),
             inflight_grants: Mutex::new(HashMap::new()),
             enroll_lock: tokio::sync::Mutex::new(()),
             grant_lock: tokio::sync::Mutex::new(()),
         }
+    }
+
+    fn epoch_for(&self, short_id: &str) -> (u64, u64) {
+        let global = self
+            .global_invalidation_epoch
+            .load(std::sync::atomic::Ordering::Acquire);
+        let local = lock(&self.invalidation_epochs)
+            .get(short_id)
+            .copied()
+            .unwrap_or(0);
+        (global, local)
+    }
+
+    fn prune_idle_inflight_locks(&self) {
+        let mut map = lock(&self.inflight_grants);
+        map.retain(|_, mutex| Arc::strong_count(mutex) > 1 || mutex.try_lock().is_err());
     }
 
     async fn lock_signing_order(&self) -> tokio::sync::MutexGuard<'_, ()> {
@@ -644,14 +669,25 @@ impl VaultClient {
             .map_err(|err| VaultClientError::other(format!("vault bearer unavailable: {err}")))
     }
 
-    /// Invalidate any cached grant for `id`.
+    /// Invalidate any cached grant for `id` and advance its epoch so older
+    /// in-flight responses cannot repopulate it.
     pub fn invalidate_grant(&self, id: &str) {
-        lock(&self.grants).remove(strip_mcp_prefix(id));
+        let short = strip_mcp_prefix(id);
+        {
+            let mut epochs = lock(&self.invalidation_epochs);
+            let entry = epochs.entry(short.to_owned()).or_insert(0);
+            *entry = entry.saturating_add(1);
+        }
+        lock(&self.grants).remove(short);
+        self.prune_idle_inflight_locks();
     }
 
-    /// Clear all cached grants.
+    /// Clear all cached grants and advance the global invalidation epoch.
     pub fn clear_grants(&self) {
+        self.global_invalidation_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         lock(&self.grants).clear();
+        self.prune_idle_inflight_locks();
     }
 
     /// Ensure this laptop device's Ed25519 key is enrolled with Vault.
@@ -843,6 +879,7 @@ impl VaultClient {
             return Ok(hit);
         }
 
+        let start_epoch = self.epoch_for(short_id);
         self.ensure_enrolled().await?;
         let full_id = mcp_connection_id(short_id);
         let mut result = self
@@ -874,13 +911,23 @@ impl VaultClient {
             }
         };
 
-        lock(&self.grants).insert(
-            short_id.to_owned(),
-            CachedGrant {
-                grant: grant.clone(),
-                fetched_at: Instant::now(),
-            },
-        );
+        // Insert ONLY if no invalidation occurred while the request was in flight
+        // and any existing cached entry is not already a newer generation.
+        if self.epoch_for(short_id) == start_epoch {
+            let mut cache = lock(&self.grants);
+            let keep_existing = cache
+                .get(short_id)
+                .is_some_and(|existing| existing.grant.generation > grant.generation);
+            if !keep_existing {
+                cache.insert(
+                    short_id.to_owned(),
+                    CachedGrant {
+                        grant: grant.clone(),
+                        fetched_at: Instant::now(),
+                    },
+                );
+            }
+        }
         Ok(grant)
     }
 
@@ -914,7 +961,10 @@ impl VaultClient {
         parse_json_response(resp).await
     }
 
-    /// `POST /vault/{orgId}/connections/grants` for a batch of server IDs.
+    /// `POST /vault/{orgId}/connections/grants` for a batch of server IDs,
+    /// chunked to the edge's [`MAX_VAULT_GRANT_BATCH`] (100) limit with
+    /// epoch-checked cache insertion so late batch responses cannot undo an
+    /// intervening invalidation.
     pub async fn grant_connections(
         &self,
         ids: &[String],
@@ -930,37 +980,68 @@ impl VaultClient {
         }
 
         self.ensure_enrolled().await?;
-        let mut result = self.send_grant_connections(&sorted).await;
-        for _ in 0..MAX_STALE_RETRIES {
-            if !result.as_ref().is_err_and(VaultClientError::is_stale) {
-                break;
-            }
-            result = self.send_grant_connections(&sorted).await;
-        }
-        let reply = match result {
-            Ok(reply) => reply,
-            Err(err) if err.is_not_enrolled() && self.signer.is_laptop() => {
-                if let VaultDeviceSigner::Laptop(laptop) = &self.signer {
-                    laptop.set_enrolled(false);
-                }
-                self.ensure_enrolled().await?;
-                self.send_grant_connections(&sorted).await?
-            }
-            Err(err) => return Err(err),
-        };
+        let mut all_grants = Vec::new();
+        let mut all_missing = Vec::new();
+        for chunk in sorted.chunks(MAX_VAULT_GRANT_BATCH) {
+            let start_epochs: HashMap<String, (u64, u64)> = chunk
+                .iter()
+                .map(|full| {
+                    let short = strip_mcp_prefix(full).to_owned();
+                    let ep = self.epoch_for(&short);
+                    (short, ep)
+                })
+                .collect();
 
-        let fetched_at = Instant::now();
-        let mut cache = lock(&self.grants);
-        for grant in &reply.grants {
-            cache.insert(
-                strip_mcp_prefix(&grant.id).to_owned(),
-                CachedGrant {
-                    grant: grant.clone(),
-                    fetched_at,
-                },
-            );
+            let mut result = self.send_grant_connections(chunk).await;
+            for _ in 0..MAX_STALE_RETRIES {
+                if !result.as_ref().is_err_and(VaultClientError::is_stale) {
+                    break;
+                }
+                result = self.send_grant_connections(chunk).await;
+            }
+            let reply = match result {
+                Ok(reply) => reply,
+                Err(err) if err.is_not_enrolled() && self.signer.is_laptop() => {
+                    if let VaultDeviceSigner::Laptop(laptop) = &self.signer {
+                        laptop.set_enrolled(false);
+                    }
+                    self.ensure_enrolled().await?;
+                    self.send_grant_connections(chunk).await?
+                }
+                Err(err) => return Err(err),
+            };
+
+            let fetched_at = Instant::now();
+            {
+                let mut cache = lock(&self.grants);
+                for grant in &reply.grants {
+                    let short = strip_mcp_prefix(&grant.id);
+                    if start_epochs
+                        .get(short)
+                        .is_some_and(|&ep| self.epoch_for(short) == ep)
+                    {
+                        let keep_existing = cache
+                            .get(short)
+                            .is_some_and(|existing| existing.grant.generation > grant.generation);
+                        if !keep_existing {
+                            cache.insert(
+                                short.to_owned(),
+                                CachedGrant {
+                                    grant: grant.clone(),
+                                    fetched_at,
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+            all_grants.extend(reply.grants);
+            all_missing.extend(reply.missing);
         }
-        Ok(reply)
+        Ok(VaultConnectionGrantManyReply {
+            grants: all_grants,
+            missing: all_missing,
+        })
     }
 
     async fn send_grant_connections(

@@ -1,36 +1,50 @@
 //! Engine-hosted pool of shared upstream MCP server clients.
 //!
 //! Instead of every chat / harness spawning its own `mcp-proxy` processes and
-//! maintaining redundant stateful sessions to Linear, Slack, Notion, Sentry, etc.,
-//! the engine owns ONE [`McpClientPool`] shared across all runs and all stateless
-//! `zeron mcp` CLI invocations:
+//! maintaining redundant connections to Linear, Slack, Notion, Sentry, etc.,
+//! the engine owns ONE [`McpClientPool`] that shares:
 //!
-//! - **Streamable HTTP** (`McpTransport::Http`): persistent connection pool,
-//!   tracked `Mcp-Session-Id` + `MCP-Protocol-Version`, automatic `401`
-//!   generation-aware OAuth refresh, and automatic `404` expired-session recovery.
-//! - **Legacy SSE** (`McpTransport::Sse`): shared `GET` SSE stream + same-origin
-//!   `event: endpoint` POST channel with automatic reconnect on stream drop.
-//! - **Local Stdio** (`McpTransport::Stdio`): single lazily-spawned child process
-//!   per server multiplexed by JSON-RPC `id`, reaped after an idle TTL to keep
-//!   engine RSS minimal.
-//! - **Cached `tools/list`**: paginated across `nextCursor` (never truncating
-//!   large servers), cached with TTL, invalidated on `notifications/tools/list_changed`
-//!   or server configuration changes.
+//! - **HTTP transport connection pooling** (one `reqwest::Client` across all
+//!   chats, with strict same-origin redirect enforcement and fail-closed setup),
+//! - **Read-only `tools/list` catalog caches** (keyed by `server_id`, paginated
+//!   with cycle detection and byte caps, coalesced across concurrent refreshes,
+//!   and invalidated on `notifications/tools/list_changed` or config changes),
+//!
+//! while **isolating stateful logical sessions per chat / scope**
+//! ([`SessionScope`]) so unrelated chats never collide on browser tabs, DB
+//! transactions, selected projects, or stdio working directories:
+//!
+//! - **Streamable HTTP** (`McpTransport::Http`): per-scope `Mcp-Session-Id` +
+//!   `MCP-Protocol-Version` bound to immutable `(config_revision, url, origin,
+//!   transport)`, automatic `401` generation-aware OAuth refresh, atomic
+//!   private-build `404` expired-session recovery, and best-effort same-origin
+//!   `DELETE` on eviction.
+//! - **Legacy SSE** (`McpTransport::Sse`): per-scope `GET` SSE stream +
+//!   same-origin `event: endpoint` POST channel resolved against the final
+//!   response URL and verified against the session's immutable binding on every
+//!   POST and 401 retry.
+//! - **Local Stdio** (`McpTransport::Stdio`): per-scope lazily-spawned child
+//!   process launched with the chat's cwd, composed toolchain `PATH`, explicit
+//!   clean environment, owned process-tree teardown (Unix process groups +
+//!   Linux `PR_SET_PDEATHSIG`, Windows Job Objects), and a bounded session-owned
+//!   stdin writer that guarantees frame integrity under cancellation.
 
-use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ffi::{OsStr, OsString};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use futures::StreamExt;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdin, Command};
-use tokio::sync::{Notify, RwLock, oneshot};
+use tokio::sync::{Notify, RwLock, mpsc, oneshot};
 
+use zeron_harness::process::{ChildStdin, Command as HarnessCommand, Stdio as HarnessStdio, owned};
 use zeron_mcp::pool::{
     ExternalMcpPool, PoolFuture, PooledCallResult, PooledServerInfo, PooledToolSchema,
-    PooledToolSummary, summarize_description,
+    PooledToolSummary, SessionScope, summarize_description,
 };
 use zeron_proto::{McpAuthKind, McpServerStatus, McpServerView, McpTransport};
 
@@ -43,15 +57,21 @@ const POOL_PROTOCOL_VERSION: &str = "2025-06-18";
 const TOOLS_CACHE_TTL: Duration = Duration::from_secs(300);
 /// Maximum `tools/list` pages followed via `nextCursor`.
 const MAX_TOOL_PAGES: usize = 50;
+/// Maximum total serialized schema bytes cached per server catalog.
+const MAX_CATALOG_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum concurrent upstream server fetches during unfiltered discovery.
+const MAX_DISCOVERY_CONCURRENCY: usize = 8;
 /// Maximum summary length for compact `list_tools` entries.
 const SUMMARY_MAX_CHARS: usize = 140;
 /// Timeout for `initialize` and `tools/list` calls.
 const META_CALL_TIMEOUT: Duration = Duration::from_secs(30);
 /// Timeout for `tools/call` execution.
 const TOOL_CALL_TIMEOUT: Duration = Duration::from_secs(180);
-/// Timeout waiting for legacy SSE `event: endpoint`.
-const SSE_ENDPOINT_TIMEOUT: Duration = Duration::from_secs(15);
-/// Idle TTL before reaping a shared local stdio child process.
+/// Timeout for best-effort HTTP session `DELETE` on eviction.
+const SESSION_DELETE_TIMEOUT: Duration = Duration::from_secs(2);
+/// Timeout for best-effort server-initiated request replies (e.g. `ping`).
+const SERVER_REPLY_TIMEOUT: Duration = Duration::from_secs(5);
+/// Idle TTL before reaping a pooled local stdio child process.
 const STDIO_IDLE_TTL: Duration = Duration::from_secs(600);
 /// Idle TTL before closing an unused legacy SSE stream.
 const SSE_IDLE_TTL: Duration = Duration::from_secs(1800);
@@ -59,6 +79,10 @@ const SSE_IDLE_TTL: Duration = Duration::from_secs(1800);
 const HTTP_SESSION_IDLE_TTL: Duration = Duration::from_secs(1800);
 /// Hard memory cap on any single upstream MCP JSON-RPC message or SSE event.
 const MAX_MCP_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
+/// Hard cap on `data:` lines accumulated within a single SSE event.
+const MAX_SSE_EVENT_LINES: usize = 8192;
+/// Maximum queued outbound frames for a stdio child before backpressure.
+const STDIO_WRITER_QUEUE_CAP: usize = 64;
 /// Maximum bytes read from an upstream HTTP error body for diagnostic snippets.
 const MAX_ERROR_SNIPPET_BYTES: usize = 4096;
 /// Shrink long-lived stream buffers back down after a large frame so peak
@@ -68,6 +92,114 @@ const STREAM_BUF_RETAIN_CAPACITY: usize = 4 * 1024;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn remaining_budget(deadline: Instant, label: &str) -> Result<Duration, String> {
+    let now = Instant::now();
+    if now >= deadline {
+        return Err(format!("{label} timed out"));
+    }
+    Ok(deadline.saturating_duration_since(now))
+}
+
+fn is_idempotent_method(method: &str) -> bool {
+    matches!(method, "tools/list" | "initialize" | "ping")
+}
+
+fn validate_header_value(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 2048 {
+        return None;
+    }
+    if reqwest::header::HeaderValue::from_str(trimmed).is_err() {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+/// Abort-on-drop owner for a background reader or writer Tokio task.
+struct AbortOnDrop(Option<tokio::task::JoinHandle<()>>);
+
+impl AbortOnDrop {
+    fn new(handle: tokio::task::JoinHandle<()>) -> Self {
+        Self(Some(handle))
+    }
+
+    fn abort(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.abort();
+    }
+}
+
+/// Immutable security binding captured when an HTTP or SSE session is created.
+///
+/// Verified before attaching fresh credentials to every subsequent POST, 401
+/// retry, 404 re-init, or best-effort `DELETE`, so a server edited or moved to
+/// a different origin/account can never receive fresh credentials on a stale
+/// session or endpoint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SessionBinding {
+    config_revision: u64,
+    url: String,
+    origin: String,
+    transport: McpTransport,
+}
+
+impl SessionBinding {
+    fn from_upstream(upstream: &ResolvedUpstream) -> Result<Self, String> {
+        let parsed = reqwest::Url::parse(&upstream.url)
+            .map_err(|e| format!("invalid MCP server URL: {e}"))?;
+        Ok(Self {
+            config_revision: upstream.config_revision,
+            url: upstream.url.clone(),
+            origin: parsed.origin().ascii_serialization(),
+            transport: upstream.transport,
+        })
+    }
+
+    fn matches(&self, upstream: &ResolvedUpstream) -> bool {
+        if self.config_revision != upstream.config_revision
+            || self.transport != upstream.transport
+            || self.url != upstream.url
+        {
+            return false;
+        }
+        reqwest::Url::parse(&upstream.url)
+            .is_ok_and(|u| u.origin().ascii_serialization() == self.origin)
+    }
+
+    fn matches_url_origin(&self, url: &str) -> bool {
+        reqwest::Url::parse(url).is_ok_and(|u| u.origin().ascii_serialization() == self.origin)
+    }
+}
+
+/// Distinguishes pre-dispatch failures (safe to reconnect & retry once) from
+/// post-dispatch transport failures (never automatically retried for non-
+/// idempotent `tools/call`) and definitive server errors.
+enum RpcFailure {
+    /// Request was never transmitted to the upstream server.
+    NotSent(String),
+    /// Request may have reached the upstream server before the transport
+    /// dropped or timed out.
+    Dispatched(String),
+    /// Upstream returned a definitive JSON-RPC error or non-retryable HTTP
+    /// error status.
+    Definitive(String),
+}
+
+impl RpcFailure {
+    fn into_message(self) -> String {
+        match self {
+            Self::NotSent(s) | Self::Dispatched(s) | Self::Definitive(s) => s,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -93,25 +225,78 @@ impl CachedToolList {
     }
 }
 
-/// Per-server state inside [`McpClientPool`].
-struct ServerSlot {
-    connect_lock: tokio::sync::Mutex<()>,
+/// Shared read-only tool catalog cache per `server_id`.
+struct CatalogSlot {
     tools_lock: tokio::sync::Mutex<()>,
-    session: RwLock<Option<Arc<PooledSession>>>,
     tools_cache: Arc<RwLock<Option<CachedToolList>>>,
-    last_used: Mutex<Instant>,
-    next_id: AtomicU64,
+    /// Bumped on every `notifications/tools/list_changed` or invalidation so an
+    /// in-flight pagination cannot overwrite a newer invalidation.
+    revision: Arc<AtomicU64>,
+    /// Bumped each time a fresh paginated fetch completes so concurrent
+    /// explicit refreshes coalesce onto the winning fetch.
+    fetch_generation: AtomicU64,
+    active_users: AtomicUsize,
+    retired: AtomicBool,
 }
 
-impl ServerSlot {
+impl CatalogSlot {
+    fn new() -> Self {
+        Self {
+            tools_lock: tokio::sync::Mutex::new(()),
+            tools_cache: Arc::new(RwLock::new(None)),
+            revision: Arc::new(AtomicU64::new(0)),
+            fetch_generation: AtomicU64::new(0),
+            active_users: AtomicUsize::new(0),
+            retired: AtomicBool::new(false),
+        }
+    }
+
+    fn cached_tool_count(&self) -> Option<usize> {
+        self.tools_cache
+            .try_read()
+            .ok()
+            .and_then(|guard| guard.as_ref().map(|c| c.tools.len()))
+    }
+}
+
+/// Scoped key for stateful upstream sessions (HTTP sessions, legacy SSE
+/// streams, and local stdio child processes).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct SessionKey {
+    server_id: String,
+    scope_key: String,
+}
+
+fn session_scope_key(scope: &SessionScope, transport: McpTransport) -> String {
+    let chat = scope.partition_key();
+    match (
+        transport,
+        scope.cwd.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+    ) {
+        (McpTransport::Stdio, Some(cwd)) => format!("{chat}\0{cwd}"),
+        _ => chat.to_owned(),
+    }
+}
+
+/// Per-(server, scope) stateful session slot inside [`McpClientPool`].
+struct SessionSlot {
+    connect_lock: tokio::sync::Mutex<()>,
+    session: RwLock<Option<Arc<PooledSession>>>,
+    last_used: Mutex<Instant>,
+    next_id: AtomicU64,
+    active_users: AtomicUsize,
+    retired: AtomicBool,
+}
+
+impl SessionSlot {
     fn new() -> Self {
         Self {
             connect_lock: tokio::sync::Mutex::new(()),
-            tools_lock: tokio::sync::Mutex::new(()),
             session: RwLock::new(None),
-            tools_cache: Arc::new(RwLock::new(None)),
             last_used: Mutex::new(Instant::now()),
             next_id: AtomicU64::new(1),
+            active_users: AtomicUsize::new(0),
+            retired: AtomicBool::new(false),
         }
     }
 
@@ -123,11 +308,46 @@ impl ServerSlot {
         self.next_id.fetch_add(1, Ordering::Relaxed)
     }
 
-    fn cached_tool_count(&self) -> Option<usize> {
-        self.tools_cache
-            .try_read()
-            .ok()
-            .and_then(|guard| guard.as_ref().map(|c| c.tools.len()))
+    fn is_retired(&self) -> bool {
+        self.retired.load(Ordering::Acquire)
+    }
+}
+
+/// RAII lease keeping a [`SessionSlot`] pinned against reaper removal while a
+/// caller is initializing or using it.
+struct SessionSlotLease {
+    slot: Arc<SessionSlot>,
+}
+
+impl std::ops::Deref for SessionSlotLease {
+    type Target = Arc<SessionSlot>;
+    fn deref(&self) -> &Self::Target {
+        &self.slot
+    }
+}
+
+impl Drop for SessionSlotLease {
+    fn drop(&mut self) {
+        self.slot.active_users.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// RAII lease keeping a [`CatalogSlot`] pinned against reaper removal while a
+/// caller is reading or refreshing it.
+struct CatalogSlotLease {
+    slot: Arc<CatalogSlot>,
+}
+
+impl std::ops::Deref for CatalogSlotLease {
+    type Target = Arc<CatalogSlot>;
+    fn deref(&self) -> &Self::Target {
+        &self.slot
+    }
+}
+
+impl Drop for CatalogSlotLease {
+    fn drop(&mut self) {
+        self.slot.active_users.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -140,7 +360,7 @@ enum PooledSession {
 impl PooledSession {
     fn is_alive(&self) -> bool {
         match self {
-            Self::Http(_) => true,
+            Self::Http(s) => s.alive.load(Ordering::Acquire),
             Self::Sse(s) => s.alive.load(Ordering::Acquire),
             Self::Stdio(s) => s.alive.load(Ordering::Acquire),
         }
@@ -156,16 +376,61 @@ impl PooledSession {
 
     fn close(&self) {
         match self {
-            Self::Http(_) => {}
+            Self::Http(s) => s.close(),
             Self::Sse(s) => s.close(),
             Self::Stdio(s) => s.close(),
         }
     }
 }
 
+#[derive(Clone)]
+struct HttpSessionState {
+    session_id: Option<String>,
+    protocol_version: String,
+}
+
 struct HttpSession {
-    session_id: RwLock<Option<String>>,
-    protocol_version: RwLock<String>,
+    server_id: String,
+    binding: SessionBinding,
+    state: RwLock<HttpSessionState>,
+    alive: AtomicBool,
+    pool: Weak<PoolInner>,
+}
+
+impl HttpSession {
+    fn close(&self) {
+        if !self.alive.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        let state = self.state.try_write().ok().and_then(|mut g| {
+            let sid = g.session_id.take()?;
+            Some((sid, g.protocol_version.clone()))
+        });
+        let Some((sid, proto)) = state else {
+            return;
+        };
+        let Some(pool) = self.pool.upgrade() else {
+            return;
+        };
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let server_id = self.server_id.clone();
+        let binding = self.binding.clone();
+        handle.spawn(async move {
+            let _ = tokio::time::timeout(
+                SESSION_DELETE_TIMEOUT,
+                pool.send_best_effort_http_delete(&server_id, &binding, &sid, &proto),
+            )
+            .await;
+        });
+    }
+}
+
+impl Drop for HttpSession {
+    fn drop(&mut self) {
+        self.close();
+    }
 }
 
 enum HttpPostOutcome {
@@ -178,17 +443,48 @@ enum HttpPostOutcome {
 
 type PendingMap = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>;
 
+/// RAII guard that removes a pending request ID from `pending` on any exit
+/// path (completion, error, timeout, or future cancellation).
+struct PendingGuard {
+    pending: PendingMap,
+    id: u64,
+    active: bool,
+}
+
+impl PendingGuard {
+    fn new(pending: PendingMap, id: u64) -> Self {
+        Self {
+            pending,
+            id,
+            active: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for PendingGuard {
+    fn drop(&mut self) {
+        if self.active {
+            lock(&self.pending).remove(&self.id);
+        }
+    }
+}
+
 struct SseSession {
+    binding: SessionBinding,
     endpoint_url: String,
     alive: Arc<AtomicBool>,
     pending: PendingMap,
-    reader_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    reader_task: Mutex<Option<AbortOnDrop>>,
 }
 
 impl SseSession {
     fn close(&self) {
         self.alive.store(false, Ordering::Release);
-        if let Some(task) = lock(&self.reader_task).take() {
+        if let Some(mut task) = lock(&self.reader_task).take() {
             task.abort();
         }
         fail_all_pending(&self.pending, "MCP SSE session closed");
@@ -201,67 +497,42 @@ impl Drop for SseSession {
     }
 }
 
+struct StdioWriteItem {
+    bytes: Vec<u8>,
+    deadline: Instant,
+    ack: Option<oneshot::Sender<Result<(), String>>>,
+}
+
 struct StdioSession {
-    stdin: tokio::sync::Mutex<Option<ChildStdin>>,
+    writer_tx: Mutex<Option<mpsc::Sender<StdioWriteItem>>>,
     alive: Arc<AtomicBool>,
     pending: PendingMap,
-    reader_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
-    child: Mutex<Option<Child>>,
-    #[cfg(unix)]
-    pgid: Mutex<Option<i32>>,
+    reader_task: Mutex<Option<AbortOnDrop>>,
+    writer_task: Mutex<Option<AbortOnDrop>>,
+    child: Mutex<Option<owned::Child>>,
 }
 
 impl StdioSession {
     fn close(&self) {
         self.alive.store(false, Ordering::Release);
-        if let Some(task) = lock(&self.reader_task).take() {
+        // Drop the writer channel first so well-behaved stdio servers see EOF
+        // on stdin immediately, and abort both I/O tasks.
+        lock(&self.writer_tx).take();
+        if let Some(mut task) = lock(&self.writer_task).take() {
             task.abort();
         }
-        // Close stdin first if uncontended so well-behaved servers see EOF.
-        if let Ok(mut guard) = self.stdin.try_lock() {
-            guard.take();
+        if let Some(mut task) = lock(&self.reader_task).take() {
+            task.abort();
         }
-        #[cfg(unix)]
-        let pgid = lock(&self.pgid).take();
-        let child = lock(&self.child).take();
-        if let Some(mut child) = child {
-            #[cfg(unix)]
-            if let Some(pgid) = pgid {
-                // SAFETY: `pgid` was created as a dedicated process group via
-                // `process_group(0)` for this child and is only signalled once.
-                unsafe {
-                    libc::kill(-pgid, libc::SIGTERM);
-                }
-            }
+        if let Some(mut child) = lock(&self.child).take() {
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                // Reap asynchronously after a brief grace period so neither
-                // grandchildren nor zombie entries linger.
                 handle.spawn(async move {
-                    let exited = tokio::time::timeout(
-                        Duration::from_millis(250),
-                        child.wait(),
-                    )
-                    .await;
-                    if exited.is_err() {
-                        #[cfg(unix)]
-                        if let Some(pgid) = pgid {
-                            unsafe {
-                                libc::kill(-pgid, libc::SIGKILL);
-                            }
-                        }
-                        let _ = child.start_kill();
-                        let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
-                    }
+                    child.shutdown(Duration::from_millis(250)).await;
                 });
             } else {
-                #[cfg(unix)]
-                if let Some(pgid) = pgid {
-                    unsafe {
-                        libc::kill(-pgid, libc::SIGKILL);
-                    }
-                }
-                let _ = child.start_kill();
-                let _ = child.try_wait();
+                // `owned::Child::drop` terminates the Unix process group /
+                // Windows Job Object immediately when no runtime is active.
+                drop(child);
             }
         }
         fail_all_pending(&self.pending, "MCP stdio session closed");
@@ -290,8 +561,10 @@ struct ReaperState {
 
 struct PoolInner {
     servers: Weak<McpServers>,
-    http: reqwest::Client,
-    slots: Mutex<HashMap<String, Arc<ServerSlot>>>,
+    http: Result<reqwest::Client, String>,
+    catalogs: Mutex<HashMap<String, Arc<CatalogSlot>>>,
+    sessions: Mutex<HashMap<SessionKey, Arc<SessionSlot>>>,
+    shutdown: AtomicBool,
     reaper: Mutex<ReaperState>,
     reaper_wake: Notify,
 }
@@ -326,7 +599,7 @@ impl McpClientPool {
             .pool_idle_timeout(Duration::from_secs(120))
             .user_agent(concat!("zeron/", env!("CARGO_PKG_VERSION")))
             .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+            .map_err(|e| format!("failed to construct MCP pool HTTP client: {e}"));
 
         // Zero background tasks at startup: the deadline-driven reaper spawns
         // lazily on the first active session or cached tool list and exits as
@@ -334,25 +607,53 @@ impl McpClientPool {
         let inner = Arc::new(PoolInner {
             servers: Arc::downgrade(servers),
             http,
-            slots: Mutex::new(HashMap::new()),
+            catalogs: Mutex::new(HashMap::new()),
+            sessions: Mutex::new(HashMap::new()),
+            shutdown: AtomicBool::new(false),
             reaper: Mutex::new(ReaperState::default()),
             reaper_wake: Notify::new(),
         });
         Arc::new(Self { inner })
     }
 
-    /// Drop any live session and cached tool list for `server_id` (called when
-    /// a server is edited, disabled, deleted, disconnected, or re-authenticated).
+    /// Drop every live session and cached tool catalog for `server_id` (called
+    /// when a server is edited, disabled, deleted, disconnected, or
+    /// re-authenticated).
     pub fn invalidate_server(&self, server_id: &str) {
-        let slot = lock(&self.inner.slots).remove(server_id);
-        if let Some(slot) = slot {
-            close_slot(slot);
+        let catalog = lock(&self.inner.catalogs).remove(server_id);
+        let mut invalidated_any = false;
+        if let Some(catalog) = catalog {
+            catalog.retired.store(true, Ordering::Release);
+            catalog.revision.fetch_add(1, Ordering::AcqRel);
+            if let Ok(mut guard) = catalog.tools_cache.try_write() {
+                *guard = None;
+            }
+            invalidated_any = true;
+        }
+
+        let removed_sessions: Vec<Arc<SessionSlot>> = {
+            let mut map = lock(&self.inner.sessions);
+            let keys: Vec<SessionKey> = map
+                .keys()
+                .filter(|k| k.server_id == server_id)
+                .cloned()
+                .collect();
+            keys.into_iter().filter_map(|k| map.remove(&k)).collect()
+        };
+        for slot in removed_sessions {
+            slot.retired.store(true, Ordering::Release);
+            close_session_slot(slot);
+            invalidated_any = true;
+        }
+        if invalidated_any {
             self.inner.reaper_wake.notify_one();
         }
     }
 
-    /// Close all live stdio children and SSE tasks on engine shutdown.
+    /// Close all live stdio children, SSE streams, and HTTP sessions on engine
+    /// shutdown, rejecting any subsequent pool work.
     pub fn shutdown(&self) {
+        self.inner.shutdown.store(true, Ordering::Release);
         {
             let mut reaper = lock(&self.inner.reaper);
             reaper.stopped = true;
@@ -360,9 +661,15 @@ impl McpClientPool {
                 task.abort();
             }
         }
-        let drained: Vec<_> = lock(&self.inner.slots).drain().collect();
-        for (_, slot) in drained {
-            close_slot(slot);
+        let drained_catalogs: Vec<_> = lock(&self.inner.catalogs).drain().collect();
+        for (_, catalog) in drained_catalogs {
+            catalog.retired.store(true, Ordering::Release);
+            catalog.revision.fetch_add(1, Ordering::AcqRel);
+        }
+        let drained_sessions: Vec<_> = lock(&self.inner.sessions).drain().collect();
+        for (_, slot) in drained_sessions {
+            slot.retired.store(true, Ordering::Release);
+            close_session_slot(slot);
         }
     }
 
@@ -375,7 +682,7 @@ impl McpClientPool {
     }
 }
 
-fn close_slot(slot: Arc<ServerSlot>) {
+fn close_session_slot(slot: Arc<SessionSlot>) {
     if let Ok(mut guard) = slot.session.try_write() {
         if let Some(sess) = guard.take() {
             sess.close();
@@ -391,15 +698,26 @@ fn close_slot(slot: Arc<ServerSlot>) {
 }
 
 impl PoolInner {
+    fn is_shutdown(&self) -> bool {
+        self.shutdown.load(Ordering::Acquire)
+    }
+
+    fn http_client(&self) -> Result<&reqwest::Client, String> {
+        self.http.as_ref().map_err(Clone::clone)
+    }
+
     /// Arm the deadline-driven idle reaper if not already running. Exits
     /// automatically once no slot has an active session or cached tool list so
     /// an idle engine pays zero timer wakeups or CPU.
     fn ensure_reaper(self: &Arc<Self>) {
+        if self.is_shutdown() {
+            return;
+        }
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
             return;
         };
         let mut state = lock(&self.reaper);
-        if state.stopped {
+        if state.stopped || self.is_shutdown() {
             return;
         }
         state.dirty = true;
@@ -416,7 +734,7 @@ impl PoolInner {
                 };
                 {
                     let mut st = lock(&inner.reaper);
-                    if st.stopped {
+                    if st.stopped || inner.is_shutdown() {
                         st.task = None;
                         return;
                     }
@@ -425,7 +743,7 @@ impl PoolInner {
                 let next_deadline = inner.reap_and_next_deadline().await;
                 let Some(deadline) = next_deadline else {
                     let mut st = lock(&inner.reaper);
-                    if st.dirty && !st.stopped {
+                    if st.dirty && !st.stopped && !inner.is_shutdown() {
                         continue;
                     }
                     st.task = None;
@@ -442,10 +760,6 @@ impl PoolInner {
 
     async fn reap_and_next_deadline(&self) -> Option<tokio::time::Instant> {
         let now = Instant::now();
-        let slots: Vec<(String, Arc<ServerSlot>)> = lock(&self.slots)
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
         let mut earliest: Option<Instant> = None;
         let mut track = |when: Instant| {
             earliest = Some(match earliest {
@@ -454,16 +768,20 @@ impl PoolInner {
             });
         };
 
-        for (id, slot) in slots {
-            // 1. Evict expired tool schema caches so idle schemas free RAM.
-            let cache_state = {
-                let guard = slot.tools_cache.read().await;
+        // 1. Reap expired tool catalogs and empty unleased catalog slots.
+        let catalogs: Vec<(String, Arc<CatalogSlot>)> = lock(&self.catalogs)
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        for (id, catalog) in catalogs {
+            let cache_exp = {
+                let guard = catalog.tools_cache.read().await;
                 guard.as_ref().map(|c| c.expires_at())
             };
             let mut has_cache = false;
-            if let Some(exp) = cache_state {
+            if let Some(exp) = cache_exp {
                 if exp <= now {
-                    let mut guard = slot.tools_cache.write().await;
+                    let mut guard = catalog.tools_cache.write().await;
                     if guard.as_ref().is_some_and(|c| c.expires_at() <= now) {
                         *guard = None;
                     } else if let Some(c) = guard.as_ref() {
@@ -475,9 +793,25 @@ impl PoolInner {
                     track(exp);
                 }
             }
+            if !has_cache {
+                let mut map = lock(&self.catalogs);
+                if map.get(&id).is_some_and(|cur| Arc::ptr_eq(cur, &catalog))
+                    && catalog.active_users.load(Ordering::Acquire) == 0
+                    && catalog.tools_lock.try_lock().is_ok()
+                    && catalog.tools_cache.try_read().is_ok_and(|g| g.is_none())
+                {
+                    catalog.retired.store(true, Ordering::Release);
+                    map.remove(&id);
+                }
+            }
+        }
 
-            // 2. Evict dead or idle upstream sessions (stdio children, SSE streams,
-            //    and stale HTTP session slots).
+        // 2. Reap dead or idle scoped sessions and empty unleased session slots.
+        let sessions: Vec<(SessionKey, Arc<SessionSlot>)> = lock(&self.sessions)
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        for (key, slot) in sessions {
             let last_used = *lock(&slot.last_used);
             let idle_for = now.saturating_duration_since(last_used);
             let sess_deadline = {
@@ -497,7 +831,10 @@ impl PoolInner {
                     });
                     if still_expired {
                         if let Some(sess) = guard.take() {
-                            tracing::debug!(server_id = %id, "mcp pool: reaped idle/dead session");
+                            tracing::debug!(
+                                server_id = %key.server_id,
+                                "mcp pool: reaped idle/dead session"
+                            );
                             sess.close();
                         }
                     } else if let Some(sess) = guard.as_ref() {
@@ -509,20 +846,15 @@ impl PoolInner {
                     track(deadline);
                 }
             }
-
-            // 3. Drop completely empty, uncontended slots from the HashMap.
-            if !has_cache
-                && !has_session
-                && slot.connect_lock.try_lock().is_ok()
-                && slot.tools_lock.try_lock().is_ok()
-            {
-                let mut map = lock(&self.slots);
-                if map.get(&id).is_some_and(|cur| Arc::ptr_eq(cur, &slot)) {
-                    let still_empty = slot.session.try_read().is_ok_and(|g| g.is_none())
-                        && slot.tools_cache.try_read().is_ok_and(|g| g.is_none());
-                    if still_empty {
-                        map.remove(&id);
-                    }
+            if !has_session {
+                let mut map = lock(&self.sessions);
+                if map.get(&key).is_some_and(|cur| Arc::ptr_eq(cur, &slot))
+                    && slot.active_users.load(Ordering::Acquire) == 0
+                    && slot.connect_lock.try_lock().is_ok()
+                    && slot.session.try_read().is_ok_and(|g| g.is_none())
+                {
+                    slot.retired.store(true, Ordering::Release);
+                    map.remove(&key);
                 }
             }
         }
@@ -533,12 +865,64 @@ impl PoolInner {
         })
     }
 
-    fn slot_for(&self, server_id: &str) -> Arc<ServerSlot> {
-        let mut slots = lock(&self.slots);
-        slots
-            .entry(server_id.to_owned())
-            .or_insert_with(|| Arc::new(ServerSlot::new()))
-            .clone()
+    fn lease_catalog(&self, server_id: &str) -> Result<CatalogSlotLease, String> {
+        if self.is_shutdown() {
+            return Err("Zeron MCP pool has shut down".to_owned());
+        }
+        let mut catalogs = lock(&self.catalogs);
+        let slot = match catalogs.get(server_id) {
+            Some(existing) if !existing.retired.load(Ordering::Acquire) => existing.clone(),
+            _ => {
+                let fresh = Arc::new(CatalogSlot::new());
+                catalogs.insert(server_id.to_owned(), fresh.clone());
+                fresh
+            }
+        };
+        slot.active_users.fetch_add(1, Ordering::AcqRel);
+        Ok(CatalogSlotLease { slot })
+    }
+
+    fn lease_session(
+        &self,
+        server_id: &str,
+        scope: &SessionScope,
+        transport: McpTransport,
+    ) -> Result<SessionSlotLease, String> {
+        if self.is_shutdown() {
+            return Err("Zeron MCP pool has shut down".to_owned());
+        }
+        let key = SessionKey {
+            server_id: server_id.to_owned(),
+            scope_key: session_scope_key(scope, transport),
+        };
+        let mut sessions = lock(&self.sessions);
+        let slot = match sessions.get(&key) {
+            Some(existing) if !existing.retired.load(Ordering::Acquire) => existing.clone(),
+            _ => {
+                let fresh = Arc::new(SessionSlot::new());
+                sessions.insert(key, fresh.clone());
+                fresh
+            }
+        };
+        slot.active_users.fetch_add(1, Ordering::AcqRel);
+        Ok(SessionSlotLease { slot })
+    }
+
+    /// Remove an empty session slot immediately after a failed first connect if
+    /// no other caller holds a lease on it.
+    fn cleanup_empty_session_slot(&self, server_id: &str, scope: &SessionScope, transport: McpTransport, slot: &Arc<SessionSlot>) {
+        let key = SessionKey {
+            server_id: server_id.to_owned(),
+            scope_key: session_scope_key(scope, transport),
+        };
+        let mut sessions = lock(&self.sessions);
+        if sessions.get(&key).is_some_and(|cur| Arc::ptr_eq(cur, slot))
+            && slot.active_users.load(Ordering::Acquire) <= 1
+            && slot.session.try_read().is_ok_and(|g| g.is_none())
+        {
+            slot.retired.store(true, Ordering::Release);
+            sessions.remove(&key);
+        }
     }
 
     fn servers(&self) -> Result<Arc<McpServers>, String> {
@@ -562,6 +946,27 @@ impl PoolInner {
         }
     }
 
+    fn verify_server_ready(&self, server_id: &str) -> Result<McpServerView, String> {
+        let mgr = self.servers()?;
+        let snap = mgr.snapshot();
+        let Some(view) = snap.servers.into_iter().find(|s| s.id == server_id) else {
+            return Err(format!("MCP server '{server_id}' no longer exists"));
+        };
+        if !view.enabled {
+            return Err(format!(
+                "MCP server '{}' is disabled in Zeron",
+                display_name(&view)
+            ));
+        }
+        if !Self::is_ready(&view) {
+            return Err(format!(
+                "MCP server '{}' is not ready",
+                display_name(&view)
+            ));
+        }
+        Ok(view)
+    }
+
     fn resolve_server(&self, query: &str) -> Result<McpServerView, String> {
         let mgr = self.servers()?;
         let snap = mgr.snapshot();
@@ -569,24 +974,29 @@ impl PoolInner {
         if needle.is_empty() {
             return Err("server name cannot be empty".to_owned());
         }
-        let found = snap
-            .servers
-            .iter()
-            .find(|s| s.id == needle)
-            .or_else(|| {
-                snap.servers
-                    .iter()
-                    .find(|s| !s.agent_name.is_empty() && s.agent_name.eq_ignore_ascii_case(needle))
-            })
-            .or_else(|| {
-                let matches: Vec<&McpServerView> = snap
-                    .servers
-                    .iter()
-                    .filter(|s| s.name.eq_ignore_ascii_case(needle))
-                    .collect();
-                (matches.len() == 1).then(|| matches[0])
-            })
-            .cloned();
+        // Canonical dispatch priority:
+        // 1. Explicit `id:<raw_id>` syntax for raw-ID addressing.
+        // 2. Canonical `agent_name` (the exact handle advertised in discovery).
+        // 3. Raw `id` (only when no server uses `needle` as its `agent_name`).
+        // 4. Unique human display `name`.
+        let found = if let Some(raw_id) = needle.strip_prefix("id:") {
+            let raw_id = raw_id.trim();
+            snap.servers.iter().find(|s| s.id == raw_id)
+        } else {
+            snap.servers
+                .iter()
+                .find(|s| !s.agent_name.is_empty() && s.agent_name.eq_ignore_ascii_case(needle))
+                .or_else(|| snap.servers.iter().find(|s| s.id == needle))
+                .or_else(|| {
+                    let matches: Vec<&McpServerView> = snap
+                        .servers
+                        .iter()
+                        .filter(|s| s.name.eq_ignore_ascii_case(needle))
+                        .collect();
+                    (matches.len() == 1).then(|| matches[0])
+                })
+        }
+        .cloned();
 
         let Some(view) = found else {
             let available: Vec<String> = snap
@@ -634,8 +1044,13 @@ impl PoolInner {
     async fn ensure_session(
         self: &Arc<Self>,
         view: &McpServerView,
-        slot: &Arc<ServerSlot>,
+        scope: &SessionScope,
+        slot: &Arc<SessionSlot>,
+        catalog: &Arc<CatalogSlot>,
     ) -> Result<Arc<PooledSession>, String> {
+        if self.is_shutdown() || slot.is_retired() {
+            return Err("MCP server session slot was retired or shut down".to_owned());
+        }
         if let Some(existing) = slot.session.read().await.as_ref()
             && existing.is_alive()
         {
@@ -644,6 +1059,9 @@ impl PoolInner {
         }
 
         let _connect_guard = slot.connect_lock.lock().await;
+        if self.is_shutdown() || slot.is_retired() {
+            return Err("MCP server session slot was retired or shut down".to_owned());
+        }
         if let Some(existing) = slot.session.read().await.as_ref()
             && existing.is_alive()
         {
@@ -651,24 +1069,53 @@ impl PoolInner {
             return Ok(existing.clone());
         }
 
-        let session = match view.transport {
+        // Re-verify the server is still enabled & ready under the connect lock.
+        let fresh_view = self.verify_server_ready(&view.id)?;
+        let mgr = self.servers()?;
+
+        let connect_result: Result<(Arc<PooledSession>, u64), String> = match fresh_view.transport {
             McpTransport::Http => {
-                let sess = HttpSession {
-                    session_id: RwLock::new(None),
-                    protocol_version: RwLock::new(POOL_PROTOCOL_VERSION.to_owned()),
-                };
-                self.init_http_session(&view.id, &sess, slot).await?;
-                Arc::new(PooledSession::Http(sess))
+                let sess = self.connect_http_session(&fresh_view.id, slot).await?;
+                let rev = sess.binding.config_revision;
+                Ok((Arc::new(PooledSession::Http(sess)), rev))
             }
             McpTransport::Sse => {
-                let sess = self.connect_sse_session(&view.id, slot).await?;
-                Arc::new(PooledSession::Sse(sess))
+                let sess = self
+                    .connect_sse_session(&fresh_view.id, slot, catalog)
+                    .await?;
+                let rev = sess.binding.config_revision;
+                Ok((Arc::new(PooledSession::Sse(sess)), rev))
             }
             McpTransport::Stdio => {
-                let sess = self.spawn_stdio_session(&view.id, slot).await?;
-                Arc::new(PooledSession::Stdio(sess))
+                let (sess, rev) = self
+                    .spawn_stdio_session(&fresh_view.id, scope, slot, catalog)
+                    .await?;
+                Ok((Arc::new(PooledSession::Stdio(sess)), rev))
             }
         };
+
+        let (session, expected_rev) = match connect_result {
+            Ok(pair) => pair,
+            Err(err) => {
+                self.cleanup_empty_session_slot(&fresh_view.id, scope, fresh_view.transport, slot);
+                return Err(err);
+            }
+        };
+
+        // Re-validate shutdown, retirement, enabled status, and configuration
+        // revision before publishing. Close any session that lost a race.
+        let still_valid = !self.is_shutdown()
+            && !slot.is_retired()
+            && self.verify_server_ready(&fresh_view.id).is_ok()
+            && mgr.config_revision(&fresh_view.id) == Some(expected_rev);
+        if !still_valid {
+            session.close();
+            self.cleanup_empty_session_slot(&fresh_view.id, scope, fresh_view.transport, slot);
+            return Err(format!(
+                "MCP server '{}' changed or was disabled while connecting",
+                display_name(&fresh_view)
+            ));
+        }
 
         *slot.session.write().await = Some(session.clone());
         slot.touch();
@@ -678,58 +1125,107 @@ impl PoolInner {
 
     // ── Streamable HTTP transport ────────────────────────────────────────
 
-    async fn init_http_session(
+    async fn connect_http_session(
+        self: &Arc<Self>,
+        server_id: &str,
+        slot: &SessionSlot,
+    ) -> Result<HttpSession, String> {
+        let deadline = Instant::now() + META_CALL_TIMEOUT;
+        let mgr = self.servers()?;
+        let upstream = mgr
+            .resolve_upstream_with_generation(server_id, false, None)
+            .await?;
+        let binding = SessionBinding::from_upstream(&upstream)?;
+        let state = self
+            .perform_http_handshake(server_id, &binding, slot, deadline)
+            .await?;
+        Ok(HttpSession {
+            server_id: server_id.to_owned(),
+            binding,
+            state: RwLock::new(state),
+            alive: AtomicBool::new(true),
+            pool: Arc::downgrade(self),
+        })
+    }
+
+    /// Privately execute `initialize` + `notifications/initialized` without
+    /// mutating any published session state. Only returns `Ok` when the entire
+    /// handshake succeeds with validated headers and a 2xx `initialized` reply.
+    async fn perform_http_handshake(
         &self,
         server_id: &str,
-        sess: &HttpSession,
-        slot: &ServerSlot,
-    ) -> Result<(), String> {
-        *sess.session_id.write().await = None;
-        *sess.protocol_version.write().await = POOL_PROTOCOL_VERSION.to_owned();
+        binding: &SessionBinding,
+        slot: &SessionSlot,
+        deadline: Instant,
+    ) -> Result<HttpSessionState, String> {
+        let init_id = slot.next_request_id();
+        let init_body = init_request_payload(init_id);
+        let (reply, resp_sid) = match self
+            .http_post_jsonrpc_raw(
+                server_id,
+                binding,
+                init_id,
+                &init_body,
+                None,
+                None,
+                deadline,
+            )
+            .await
+        {
+            Ok(HttpPostOutcome::Reply {
+                message,
+                session_id,
+            }) => (message, session_id),
+            Ok(HttpPostOutcome::SessionExpired) => {
+                return Err(format!(
+                    "MCP server '{server_id}' rejected initialize (HTTP 404)"
+                ));
+            }
+            Err(err) => return Err(err.into_message()),
+        };
 
-        let id = slot.next_request_id();
-        let init_body = init_request_payload(id);
-        let (reply, resp_sid) = self
-            .http_post_jsonrpc(server_id, &init_body, None, None, META_CALL_TIMEOUT)
-            .await?;
-
-        if let Some(sid) = resp_sid {
-            *sess.session_id.write().await = Some(sid);
-        }
-        if let Some(version) = reply
-            .get("result")
-            .and_then(|r| r.get("protocolVersion"))
+        let result = extract_jsonrpc_result("initialize", reply)?;
+        let negotiated_proto = match result
+            .get("protocolVersion")
             .and_then(Value::as_str)
             .filter(|v| !v.is_empty())
         {
-            *sess.protocol_version.write().await = version.to_owned();
-        }
-        if let Some(err) = reply.get("error") {
-            return Err(format_jsonrpc_error("initialize", err));
-        }
+            Some(v) => validate_header_value(v).ok_or_else(|| {
+                format!("MCP server '{server_id}' returned invalid protocolVersion header value")
+            })?,
+            None => POOL_PROTOCOL_VERSION.to_owned(),
+        };
 
-        let sid = sess.session_id.read().await.clone();
-        let proto = sess.protocol_version.read().await.clone();
-        let _ = self
-            .http_post_notification(
-                server_id,
-                &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
-                sid.as_deref(),
-                Some(proto.as_str()),
-            )
-            .await;
-        Ok(())
+        self.http_post_notification(
+            server_id,
+            binding,
+            &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+            resp_sid.as_deref(),
+            Some(&negotiated_proto),
+            deadline,
+        )
+        .await?;
+
+        Ok(HttpSessionState {
+            session_id: resp_sid,
+            protocol_version: negotiated_proto,
+        })
     }
 
     async fn http_request(
         &self,
         server_id: &str,
-        sess: &HttpSession,
-        slot: &ServerSlot,
+        sess: &Arc<PooledSession>,
+        http_sess: &HttpSession,
+        slot: &SessionSlot,
         method: &str,
         params: Value,
         timeout: Duration,
-    ) -> Result<Value, String> {
+    ) -> Result<Value, RpcFailure> {
+        if !http_sess.alive.load(Ordering::Acquire) {
+            return Err(RpcFailure::NotSent("MCP HTTP session is closed".into()));
+        }
+        let deadline = Instant::now() + timeout;
         let id = slot.next_request_id();
         let payload = json!({
             "jsonrpc": "2.0",
@@ -738,10 +1234,17 @@ impl PoolInner {
             "params": params,
         });
 
-        let sid = sess.session_id.read().await.clone();
-        let proto = sess.protocol_version.read().await.clone();
+        let snapshot = http_sess.state.read().await.clone();
         match self
-            .http_post_jsonrpc_raw(server_id, &payload, sid.as_deref(), Some(&proto), timeout)
+            .http_post_jsonrpc_raw(
+                server_id,
+                &http_sess.binding,
+                id,
+                &payload,
+                snapshot.session_id.as_deref(),
+                Some(&snapshot.protocol_version),
+                deadline,
+            )
             .await
         {
             Ok(HttpPostOutcome::Reply {
@@ -749,78 +1252,134 @@ impl PoolInner {
                 session_id,
             }) => {
                 if let Some(new_sid) = session_id {
-                    *sess.session_id.write().await = Some(new_sid);
+                    http_sess.state.write().await.session_id = Some(new_sid);
                 }
-                extract_jsonrpc_result(method, message)
+                extract_jsonrpc_result(method, message).map_err(RpcFailure::Definitive)
             }
             Ok(HttpPostOutcome::SessionExpired) => {
-                // Single-flight transparent 404 re-initialization.
-                let _reinit = slot.connect_lock.lock().await;
-                let current_sid = sess.session_id.read().await.clone();
-                if current_sid == sid {
-                    tracing::debug!(
-                        server_id,
-                        "mcp pool: HTTP 404 expired session; re-initializing transparently"
-                    );
-                    self.init_http_session(server_id, sess, slot).await?;
-                }
-                let fresh_sid = sess.session_id.read().await.clone();
-                let fresh_proto = sess.protocol_version.read().await.clone();
-                let (message, new_sid) = self
-                    .http_post_jsonrpc(
-                        server_id,
-                        &payload,
-                        fresh_sid.as_deref(),
-                        Some(&fresh_proto),
-                        timeout,
-                    )
-                    .await?;
-                if let Some(new_sid) = new_sid {
-                    *sess.session_id.write().await = Some(new_sid);
-                }
-                extract_jsonrpc_result(method, message)
-            }
-            Err(err) => Err(err),
-        }
-    }
+                // Single-flight atomic private-build 404 recovery:
+                // hold `connect_lock` ONLY during handshake rebuild & atomic
+                // state swap, NEVER across the replayed tool call.
+                let fresh_state = {
+                    let _reinit = slot.connect_lock.lock().await;
+                    if !http_sess.alive.load(Ordering::Acquire)
+                        || slot.is_retired()
+                        || self.is_shutdown()
+                    {
+                        return Err(RpcFailure::NotSent(
+                            "MCP HTTP session closed during recovery".into(),
+                        ));
+                    }
+                    let current = http_sess.state.read().await.clone();
+                    if current.session_id == snapshot.session_id {
+                        tracing::debug!(
+                            server_id,
+                            "mcp pool: HTTP 404 expired session; rebuilding privately"
+                        );
+                        let handshake_deadline =
+                            deadline.min(Instant::now() + META_CALL_TIMEOUT);
+                        match self
+                            .perform_http_handshake(
+                                server_id,
+                                &http_sess.binding,
+                                slot,
+                                handshake_deadline,
+                            )
+                            .await
+                        {
+                            Ok(rebuilt) => {
+                                *http_sess.state.write().await = rebuilt.clone();
+                                rebuilt
+                            }
+                            Err(err) => {
+                                // Mark dead & clear slot so subsequent calls
+                                // can establish a fresh session rather than
+                                // wedging on a half-initialized state.
+                                http_sess.alive.store(false, Ordering::Release);
+                                let mut guard = slot.session.write().await;
+                                if guard.as_ref().is_some_and(|s| Arc::ptr_eq(s, sess)) {
+                                    guard.take();
+                                }
+                                return Err(RpcFailure::Definitive(err));
+                            }
+                        }
+                    } else {
+                        current
+                    }
+                };
 
-    async fn http_post_jsonrpc(
-        &self,
-        server_id: &str,
-        payload: &Value,
-        session_id: Option<&str>,
-        protocol_version: Option<&str>,
-        timeout: Duration,
-    ) -> Result<(Value, Option<String>), String> {
-        match self
-            .http_post_jsonrpc_raw(server_id, payload, session_id, protocol_version, timeout)
-            .await?
-        {
-            HttpPostOutcome::Reply {
-                message,
-                session_id,
-            } => Ok((message, session_id)),
-            HttpPostOutcome::SessionExpired => Err(format!(
-                "MCP server '{server_id}' rejected the session (HTTP 404)"
-            )),
+                // `connect_lock` is now dropped before replaying the request.
+                match self
+                    .http_post_jsonrpc_raw(
+                        server_id,
+                        &http_sess.binding,
+                        id,
+                        &payload,
+                        fresh_state.session_id.as_deref(),
+                        Some(&fresh_state.protocol_version),
+                        deadline,
+                    )
+                    .await
+                {
+                    Ok(HttpPostOutcome::Reply {
+                        message,
+                        session_id,
+                    }) => {
+                        if let Some(new_sid) = session_id {
+                            http_sess.state.write().await.session_id = Some(new_sid);
+                        }
+                        extract_jsonrpc_result(method, message).map_err(RpcFailure::Definitive)
+                    }
+                    Ok(HttpPostOutcome::SessionExpired) => Err(RpcFailure::Definitive(format!(
+                        "MCP server '{server_id}' rejected the refreshed session (HTTP 404)"
+                    ))),
+                    Err(err) => Err(err),
+                }
+            }
+            Err(err) => {
+                // Binding mismatch marks this session dead so outer rpc_request
+                // discards it and connects cleanly to the new server target.
+                if matches!(err, RpcFailure::NotSent(_)) {
+                    http_sess.alive.store(false, Ordering::Release);
+                }
+                Err(err)
+            }
         }
     }
 
     async fn http_post_jsonrpc_raw(
         &self,
         server_id: &str,
+        binding: &SessionBinding,
+        expected_id: u64,
         payload: &Value,
         session_id: Option<&str>,
         protocol_version: Option<&str>,
-        timeout: Duration,
-    ) -> Result<HttpPostOutcome, String> {
-        let mgr = self.servers()?;
-        let upstream = mgr
-            .resolve_upstream_with_generation(server_id, false, None)
-            .await?;
+        deadline: Instant,
+    ) -> Result<HttpPostOutcome, RpcFailure> {
+        let mgr = self.servers().map_err(RpcFailure::NotSent)?;
+        let rem = remaining_budget(deadline, &format!("MCP server '{server_id}'"))
+            .map_err(RpcFailure::NotSent)?;
+        let upstream = tokio::time::timeout(
+            rem,
+            mgr.resolve_upstream_with_generation(server_id, false, None),
+        )
+        .await
+        .map_err(|_| RpcFailure::NotSent(format!("MCP server '{server_id}' auth lookup timed out")))?
+        .map_err(RpcFailure::NotSent)?;
+
+        if !binding.matches(&upstream) {
+            return Err(RpcFailure::NotSent(format!(
+                "MCP server '{server_id}' target or configuration changed; resetting session"
+            )));
+        }
+
+        let rem = remaining_budget(deadline, &format!("MCP server '{server_id}'"))
+            .map_err(RpcFailure::NotSent)?;
         let mut resp = self
-            .send_http_post(&upstream, payload, session_id, protocol_version, timeout)
-            .await?;
+            .send_http_post(&upstream, payload, session_id, protocol_version, rem)
+            .await
+            .map_err(RpcFailure::Dispatched)?;
 
         if resp.status() == reqwest::StatusCode::UNAUTHORIZED && upstream.is_oauth {
             tracing::debug!(
@@ -828,34 +1387,52 @@ impl PoolInner {
                 failed_generation = ?upstream.generation,
                 "mcp pool: upstream 401; refreshing OAuth token and retrying once"
             );
-            let refreshed = mgr
-                .resolve_upstream_with_generation(server_id, true, upstream.generation)
-                .await
-                .map_err(|err| {
-                    format!(
-                        "MCP server '{server_id}' needs re-authentication in Zeron (Settings → MCP): {err}"
-                    )
-                })?;
+            let rem = remaining_budget(deadline, &format!("MCP server '{server_id}'"))
+                .map_err(RpcFailure::Definitive)?;
+            let refreshed = tokio::time::timeout(
+                rem,
+                mgr.resolve_upstream_with_generation(server_id, true, upstream.generation),
+            )
+            .await
+            .map_err(|_| {
+                RpcFailure::Definitive(format!(
+                    "MCP server '{server_id}' OAuth refresh timed out"
+                ))
+            })?
+            .map_err(|err| {
+                RpcFailure::Definitive(format!(
+                    "MCP server '{server_id}' needs re-authentication in Zeron (Settings → MCP): {err}"
+                ))
+            })?;
+
+            if !binding.matches(&refreshed) {
+                return Err(RpcFailure::NotSent(format!(
+                    "MCP server '{server_id}' target or configuration changed during OAuth refresh; resetting session"
+                )));
+            }
+
+            let rem = remaining_budget(deadline, &format!("MCP server '{server_id}'"))
+                .map_err(RpcFailure::Definitive)?;
             resp = self
-                .send_http_post(&refreshed, payload, session_id, protocol_version, timeout)
-                .await?;
+                .send_http_post(&refreshed, payload, session_id, protocol_version, rem)
+                .await
+                .map_err(RpcFailure::Dispatched)?;
         }
 
         if resp.status() == reqwest::StatusCode::NOT_FOUND && session_id.is_some() {
             return Ok(HttpPostOutcome::SessionExpired);
         }
         if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
-            return Err(format!(
+            return Err(RpcFailure::Definitive(format!(
                 "MCP server '{server_id}' rejected its credentials (HTTP 401); sign in again in Zeron (Settings → MCP)"
-            ));
+            )));
         }
+
         let resp_sid = resp
             .headers()
             .get("mcp-session-id")
             .and_then(|v| v.to_str().ok())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
+            .and_then(validate_header_value);
         let status = resp.status();
         let is_sse = resp
             .headers()
@@ -865,23 +1442,32 @@ impl PoolInner {
 
         if !status.is_success() {
             let body = read_error_snippet(resp).await;
-            return Err(format!(
+            return Err(RpcFailure::Definitive(format!(
                 "MCP server '{server_id}' returned HTTP {status}{}",
                 if body.is_empty() {
                     String::new()
                 } else {
                     format!(": {body}")
                 }
-            ));
+            )));
         }
 
-        let expected_id = payload.get("id").cloned();
+        let rem = remaining_budget(deadline, &format!("MCP server '{server_id}'"))
+            .map_err(RpcFailure::Dispatched)?;
         let message = if is_sse {
-            read_sse_jsonrpc_reply(server_id, resp, expected_id.as_ref(), timeout).await?
+            read_sse_jsonrpc_reply(server_id, resp, expected_id, rem)
+                .await
+                .map_err(RpcFailure::Dispatched)?
         } else {
-            let bytes = read_bytes_capped(server_id, resp, MAX_MCP_MESSAGE_BYTES, timeout).await?;
-            serde_json::from_slice::<Value>(&bytes)
-                .map_err(|e| format!("MCP server '{server_id}' returned invalid JSON: {e}"))?
+            let bytes = read_bytes_capped(server_id, resp, MAX_MCP_MESSAGE_BYTES, rem)
+                .await
+                .map_err(RpcFailure::Dispatched)?;
+            let val = serde_json::from_slice::<Value>(&bytes).map_err(|e| {
+                RpcFailure::Dispatched(format!("MCP server '{server_id}' returned invalid JSON: {e}"))
+            })?;
+            validate_jsonrpc_response(server_id, &val, expected_id)
+                .map_err(RpcFailure::Dispatched)?;
+            val
         };
         Ok(HttpPostOutcome::Reply {
             message,
@@ -892,24 +1478,95 @@ impl PoolInner {
     async fn http_post_notification(
         &self,
         server_id: &str,
+        binding: &SessionBinding,
         payload: &Value,
         session_id: Option<&str>,
         protocol_version: Option<&str>,
+        deadline: Instant,
     ) -> Result<(), String> {
         let mgr = self.servers()?;
-        let upstream = mgr
-            .resolve_upstream_with_generation(server_id, false, None)
+        let rem = remaining_budget(deadline, &format!("MCP server '{server_id}'"))?;
+        let upstream = tokio::time::timeout(
+            rem,
+            mgr.resolve_upstream_with_generation(server_id, false, None),
+        )
+        .await
+        .map_err(|_| format!("MCP server '{server_id}' auth lookup timed out"))??;
+        if !binding.matches(&upstream) {
+            return Err(format!(
+                "MCP server '{server_id}' configuration changed during handshake"
+            ));
+        }
+
+        let rem = remaining_budget(deadline, &format!("MCP server '{server_id}'"))?;
+        let mut resp = self
+            .send_http_post(&upstream, payload, session_id, protocol_version, rem)
             .await?;
-        let _ = self
-            .send_http_post(
-                &upstream,
-                payload,
-                session_id,
-                protocol_version,
-                META_CALL_TIMEOUT,
+
+        if resp.status() == reqwest::StatusCode::UNAUTHORIZED && upstream.is_oauth {
+            let rem = remaining_budget(deadline, &format!("MCP server '{server_id}'"))?;
+            let refreshed = tokio::time::timeout(
+                rem,
+                mgr.resolve_upstream_with_generation(server_id, true, upstream.generation),
             )
-            .await?;
+            .await
+            .map_err(|_| format!("MCP server '{server_id}' OAuth refresh timed out"))??;
+            if !binding.matches(&refreshed) {
+                return Err(format!(
+                    "MCP server '{server_id}' configuration changed during OAuth refresh"
+                ));
+            }
+            let rem = remaining_budget(deadline, &format!("MCP server '{server_id}'"))?;
+            resp = self
+                .send_http_post(&refreshed, payload, session_id, protocol_version, rem)
+                .await?;
+        }
+
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let snippet = read_error_snippet(resp).await;
+            return Err(format!(
+                "MCP server '{server_id}' rejected notifications/initialized (HTTP {status}{})",
+                if snippet.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {snippet}")
+                }
+            ));
+        }
         Ok(())
+    }
+
+    async fn send_best_effort_http_delete(
+        &self,
+        server_id: &str,
+        binding: &SessionBinding,
+        session_id: &str,
+        protocol_version: &str,
+    ) {
+        let Ok(http) = self.http_client() else {
+            return;
+        };
+        let Ok(mgr) = self.servers() else {
+            return;
+        };
+        let Ok(upstream) = mgr
+            .resolve_upstream_with_generation(server_id, false, None)
+            .await
+        else {
+            return;
+        };
+        if !binding.matches(&upstream) {
+            return;
+        }
+        let req = apply_upstream_headers(
+            http.delete(&upstream.url)
+                .header("Mcp-Session-Id", session_id)
+                .header("MCP-Protocol-Version", protocol_version)
+                .timeout(SESSION_DELETE_TIMEOUT),
+            &upstream.headers,
+        );
+        let _ = req.send().await;
     }
 
     async fn send_http_post(
@@ -920,8 +1577,8 @@ impl PoolInner {
         protocol_version: Option<&str>,
         timeout: Duration,
     ) -> Result<reqwest::Response, String> {
-        let mut req = self
-            .http
+        let http = self.http_client()?;
+        let mut req = http
             .post(&upstream.url)
             .header("Content-Type", "application/json")
             .header("Accept", "application/json, text/event-stream")
@@ -942,42 +1599,70 @@ impl PoolInner {
     // ── Legacy SSE transport ─────────────────────────────────────────────
 
     async fn connect_sse_session(
-        &self,
+        self: &Arc<Self>,
         server_id: &str,
-        slot: &Arc<ServerSlot>,
+        slot: &SessionSlot,
+        catalog: &Arc<CatalogSlot>,
     ) -> Result<SseSession, String> {
+        let deadline = Instant::now() + META_CALL_TIMEOUT;
+        let http = self.http_client()?;
         let mgr = self.servers()?;
-        let mut upstream = mgr
-            .resolve_upstream_with_generation(server_id, false, None)
-            .await?;
 
-        let mut resp = apply_upstream_headers(
-            self.http
-                .get(&upstream.url)
-                .header("Accept", "text/event-stream"),
-            &upstream.headers,
+        let rem = remaining_budget(deadline, &format!("MCP SSE server '{server_id}'"))?;
+        let mut upstream = tokio::time::timeout(
+            rem,
+            mgr.resolve_upstream_with_generation(server_id, false, None),
         )
-        .send()
         .await
-        .map_err(|e| format!("MCP SSE connect failed: {}", e.without_url()))?;
+        .map_err(|_| format!("MCP SSE server '{server_id}' auth lookup timed out"))??;
+        let binding = SessionBinding::from_upstream(&upstream)?;
 
-        if resp.status() == reqwest::StatusCode::UNAUTHORIZED && upstream.is_oauth {
-            upstream = mgr
-                .resolve_upstream_with_generation(server_id, true, upstream.generation)
-                .await
-                .map_err(|err| {
-                    format!(
-                        "MCP server '{server_id}' needs re-authentication in Zeron (Settings → MCP): {err}"
-                    )
-                })?;
-            resp = apply_upstream_headers(
-                self.http
-                    .get(&upstream.url)
+        // Bound ONLY header receipt with `tokio::time::timeout`, never setting
+        // `reqwest::RequestBuilder::timeout()` on the long-lived SSE GET stream.
+        let rem = remaining_budget(deadline, &format!("MCP SSE server '{server_id}'"))?;
+        let mut resp = tokio::time::timeout(
+            rem,
+            apply_upstream_headers(
+                http.get(&upstream.url)
                     .header("Accept", "text/event-stream"),
                 &upstream.headers,
             )
-            .send()
+            .send(),
+        )
+        .await
+        .map_err(|_| format!("MCP SSE server '{server_id}' timed out awaiting headers"))?
+        .map_err(|e| format!("MCP SSE connect failed: {}", e.without_url()))?;
+
+        if resp.status() == reqwest::StatusCode::UNAUTHORIZED && upstream.is_oauth {
+            let rem = remaining_budget(deadline, &format!("MCP SSE server '{server_id}'"))?;
+            upstream = tokio::time::timeout(
+                rem,
+                mgr.resolve_upstream_with_generation(server_id, true, upstream.generation),
+            )
             .await
+            .map_err(|_| format!("MCP SSE server '{server_id}' OAuth refresh timed out"))?
+            .map_err(|err| {
+                format!(
+                    "MCP server '{server_id}' needs re-authentication in Zeron (Settings → MCP): {err}"
+                )
+            })?;
+            if !binding.matches(&upstream) {
+                return Err(format!(
+                    "MCP SSE server '{server_id}' configuration changed during OAuth refresh"
+                ));
+            }
+            let rem = remaining_budget(deadline, &format!("MCP SSE server '{server_id}'"))?;
+            resp = tokio::time::timeout(
+                rem,
+                apply_upstream_headers(
+                    http.get(&upstream.url)
+                        .header("Accept", "text/event-stream"),
+                    &upstream.headers,
+                )
+                .send(),
+            )
+            .await
+            .map_err(|_| format!("MCP SSE server '{server_id}' timed out awaiting headers"))?
             .map_err(|e| format!("MCP SSE connect failed: {}", e.without_url()))?;
         }
         if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
@@ -992,22 +1677,35 @@ impl PoolInner {
             ));
         }
 
-        let base_url = reqwest::Url::parse(&upstream.url)
-            .map_err(|e| format!("invalid MCP server URL: {e}"))?;
+        // Resolve relative `event: endpoint` values against the final response
+        // URL after confirming it stayed on the bound origin.
+        let final_url = resp.url().clone();
+        if final_url.origin().ascii_serialization() != binding.origin {
+            return Err(format!(
+                "refusing cross-origin SSE redirect (origin {})",
+                final_url.origin().ascii_serialization()
+            ));
+        }
+
         let alive = Arc::new(AtomicBool::new(true));
         let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
-        let tools_cache = slot.tools_cache.clone();
+        let tools_cache = catalog.tools_cache.clone();
+        let catalog_rev = catalog.revision.clone();
         let (endpoint_tx, endpoint_rx) = oneshot::channel::<Result<String, String>>();
 
         let reader_alive = alive.clone();
         let reader_pending = pending.clone();
-        let reader_task = tokio::spawn(async move {
+        let reader_pool = Arc::downgrade(self);
+        let reader_server_id = server_id.to_owned();
+        let reader_binding = binding.clone();
+
+        // Wrap immediately in `AbortOnDrop` so timeout or cancellation before
+        // `SseSession` construction aborts the background stream reader.
+        let mut reader_guard = AbortOnDrop::new(tokio::spawn(async move {
             let mut endpoint_tx = Some(endpoint_tx);
+            let mut resolved_endpoint: Option<String> = None;
             let mut stream = resp.bytes_stream();
-            let mut buf: Vec<u8> = Vec::new();
-            let mut event_name = String::new();
-            let mut data_lines: Vec<String> = Vec::new();
-            let mut data_bytes: usize = 0;
+            let mut decoder = SseDecoder::new(MAX_MCP_MESSAGE_BYTES, MAX_SSE_EVENT_LINES);
 
             'stream: while let Some(chunk) = stream.next().await {
                 let bytes = match chunk {
@@ -1017,55 +1715,51 @@ impl PoolInner {
                         break;
                     }
                 };
-                if buf.len().saturating_add(bytes.len()) > MAX_MCP_MESSAGE_BYTES {
-                    tracing::warn!("mcp pool: SSE line exceeded {MAX_MCP_MESSAGE_BYTES} byte cap; closing stream");
-                    break;
-                }
-                buf.extend_from_slice(&bytes);
-                let mut offset = 0usize;
-                while let Some(rel) = buf[offset..].iter().position(|&b| b == b'\n') {
-                    let end = offset + rel;
-                    let mut raw_line = &buf[offset..end];
-                    if raw_line.last() == Some(&b'\r') {
-                        raw_line = &raw_line[..raw_line.len() - 1];
+                let events = match decoder.push(&bytes) {
+                    Ok(ev) => ev,
+                    Err(err) => {
+                        tracing::warn!(error = %err, "mcp pool: closing SSE stream");
+                        break 'stream;
                     }
-                    let line = String::from_utf8_lossy(raw_line);
-                    offset = end + 1;
-                    if line.is_empty() {
-                        if !data_lines.is_empty() {
-                            let data = data_lines.join("\n");
-                            data_lines.clear();
-                            data_bytes = 0;
-                            let ev = std::mem::take(&mut event_name);
-                            if ev == "endpoint" {
-                                if let Some(tx) = endpoint_tx.take() {
-                                    let resolved =
-                                        resolve_same_origin_endpoint(&base_url, data.trim());
-                                    let _ = tx.send(resolved);
-                                }
-                            } else if let Ok(msg) = serde_json::from_str::<Value>(&data) {
-                                dispatch_async_jsonrpc_message(msg, &reader_pending, &tools_cache)
-                                    .await;
+                };
+                for ev in events {
+                    if ev.event == "endpoint" {
+                        if let Some(tx) = endpoint_tx.take() {
+                            let resolved =
+                                resolve_same_origin_endpoint(&final_url, &reader_binding, ev.data.trim());
+                            if let Ok(ref url) = resolved {
+                                resolved_endpoint = Some(url.clone());
                             }
-                        } else {
-                            event_name.clear();
+                            let _ = tx.send(resolved);
                         }
-                    } else if let Some(rest) = line.strip_prefix("event:") {
-                        event_name = rest.trim().to_owned();
-                    } else if let Some(rest) = line.strip_prefix("data:") {
-                        let piece = rest.strip_prefix(' ').unwrap_or(rest);
-                        data_bytes = data_bytes.saturating_add(piece.len());
-                        if data_bytes > MAX_MCP_MESSAGE_BYTES {
-                            tracing::warn!("mcp pool: SSE event exceeded {MAX_MCP_MESSAGE_BYTES} byte cap; closing stream");
-                            break 'stream;
+                    } else if let Ok(msg) = serde_json::from_str::<Value>(&ev.data) {
+                        if let Some(reply) = dispatch_async_jsonrpc_message(
+                            &reader_server_id,
+                            msg,
+                            &reader_pending,
+                            &tools_cache,
+                            &catalog_rev,
+                        )
+                        .await
+                        {
+                            if let (Some(pool), Some(ep)) =
+                                (reader_pool.upgrade(), resolved_endpoint.clone())
+                            {
+                                let sid = reader_server_id.clone();
+                                let bind = reader_binding.clone();
+                                tokio::spawn(async move {
+                                    let _ = pool
+                                        .sse_post_only(
+                                            &sid,
+                                            &ep,
+                                            &bind,
+                                            &reply,
+                                            Instant::now() + SERVER_REPLY_TIMEOUT,
+                                        )
+                                        .await;
+                                });
+                            }
                         }
-                        data_lines.push(piece.to_owned());
-                    }
-                }
-                if offset > 0 {
-                    buf.drain(..offset);
-                    if buf.is_empty() && buf.capacity() > STREAM_BUF_SHRINK_THRESHOLD {
-                        buf.shrink_to(STREAM_BUF_RETAIN_CAPACITY);
                     }
                 }
             }
@@ -1074,20 +1768,21 @@ impl PoolInner {
             }
             reader_alive.store(false, Ordering::Release);
             fail_all_pending(&reader_pending, "MCP SSE stream closed");
-        });
+        }));
 
-        let endpoint_url = match tokio::time::timeout(SSE_ENDPOINT_TIMEOUT, endpoint_rx).await {
+        let rem = remaining_budget(deadline, &format!("MCP SSE server '{server_id}'"))?;
+        let endpoint_url = match tokio::time::timeout(rem, endpoint_rx).await {
             Ok(Ok(Ok(url))) => url,
             Ok(Ok(Err(err))) => {
-                reader_task.abort();
+                reader_guard.abort();
                 return Err(err);
             }
             Ok(Err(_)) => {
-                reader_task.abort();
+                reader_guard.abort();
                 return Err("MCP SSE reader exited before endpoint".into());
             }
             Err(_) => {
-                reader_task.abort();
+                reader_guard.abort();
                 return Err(format!(
                     "MCP SSE server '{server_id}' timed out waiting for endpoint event"
                 ));
@@ -1095,10 +1790,11 @@ impl PoolInner {
         };
 
         let sess = SseSession {
+            binding,
             endpoint_url,
             alive,
             pending,
-            reader_task: Mutex::new(Some(reader_task)),
+            reader_task: Mutex::new(Some(reader_guard)),
         };
 
         let init_id = slot.next_request_id();
@@ -1108,21 +1804,28 @@ impl PoolInner {
                 &sess,
                 init_id,
                 &init_request_payload(init_id),
-                META_CALL_TIMEOUT,
+                deadline,
             )
-            .await?;
-        if let Some(err) = init_reply.get("error") {
-            sess.close();
-            return Err(format_jsonrpc_error("initialize", err));
-        }
-        let _ = self
+            .await
+            .map_err(RpcFailure::into_message)?;
+        extract_jsonrpc_result("initialize", init_reply)?;
+
+        let notif_resp = self
             .sse_post_only(
                 server_id,
                 &sess.endpoint_url,
+                &sess.binding,
                 &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
-                META_CALL_TIMEOUT,
+                deadline,
             )
-            .await;
+            .await
+            .map_err(RpcFailure::into_message)?;
+        if !notif_resp.status().is_success() {
+            let status = notif_resp.status();
+            return Err(format!(
+                "MCP SSE server '{server_id}' rejected notifications/initialized (HTTP {status})"
+            ));
+        }
 
         Ok(sess)
     }
@@ -1131,47 +1834,89 @@ impl PoolInner {
         &self,
         server_id: &str,
         endpoint_url: &str,
+        binding: &SessionBinding,
         payload: &Value,
-        timeout: Duration,
-    ) -> Result<reqwest::Response, String> {
-        let mgr = self.servers()?;
-        let upstream = mgr
-            .resolve_upstream_with_generation(server_id, false, None)
-            .await?;
+        deadline: Instant,
+    ) -> Result<reqwest::Response, RpcFailure> {
+        let http = self.http_client().map_err(RpcFailure::NotSent)?;
+        if !binding.matches_url_origin(endpoint_url) {
+            return Err(RpcFailure::NotSent(format!(
+                "MCP SSE server '{server_id}' endpoint origin no longer matches bound origin"
+            )));
+        }
+        let mgr = self.servers().map_err(RpcFailure::NotSent)?;
+        let rem = remaining_budget(deadline, &format!("MCP SSE server '{server_id}'"))
+            .map_err(RpcFailure::NotSent)?;
+        let upstream = tokio::time::timeout(
+            rem,
+            mgr.resolve_upstream_with_generation(server_id, false, None),
+        )
+        .await
+        .map_err(|_| {
+            RpcFailure::NotSent(format!("MCP SSE server '{server_id}' auth lookup timed out"))
+        })?
+        .map_err(RpcFailure::NotSent)?;
+
+        if !binding.matches(&upstream) {
+            return Err(RpcFailure::NotSent(format!(
+                "MCP SSE server '{server_id}' configuration or origin changed; resetting session"
+            )));
+        }
+
+        let rem = remaining_budget(deadline, &format!("MCP SSE server '{server_id}'"))
+            .map_err(RpcFailure::NotSent)?;
         let mut resp = apply_upstream_headers(
-            self.http
-                .post(endpoint_url)
+            http.post(endpoint_url)
                 .header("Content-Type", "application/json")
                 .header("Accept", "application/json, text/event-stream")
-                .timeout(timeout)
+                .timeout(rem)
                 .json(payload),
             &upstream.headers,
         )
         .send()
         .await
-        .map_err(|e| format!("MCP SSE POST failed: {}", e.without_url()))?;
+        .map_err(|e| RpcFailure::Dispatched(format!("MCP SSE POST failed: {}", e.without_url())))?;
 
         if resp.status() == reqwest::StatusCode::UNAUTHORIZED && upstream.is_oauth {
-            let refreshed = mgr
-                .resolve_upstream_with_generation(server_id, true, upstream.generation)
-                .await
-                .map_err(|err| {
-                    format!(
-                        "MCP server '{server_id}' needs re-authentication in Zeron (Settings → MCP): {err}"
-                    )
-                })?;
+            let rem = remaining_budget(deadline, &format!("MCP SSE server '{server_id}'"))
+                .map_err(RpcFailure::Definitive)?;
+            let refreshed = tokio::time::timeout(
+                rem,
+                mgr.resolve_upstream_with_generation(server_id, true, upstream.generation),
+            )
+            .await
+            .map_err(|_| {
+                RpcFailure::Definitive(format!(
+                    "MCP SSE server '{server_id}' OAuth refresh timed out"
+                ))
+            })?
+            .map_err(|err| {
+                RpcFailure::Definitive(format!(
+                    "MCP server '{server_id}' needs re-authentication in Zeron (Settings → MCP): {err}"
+                ))
+            })?;
+
+            if !binding.matches(&refreshed) || !binding.matches_url_origin(endpoint_url) {
+                return Err(RpcFailure::NotSent(format!(
+                    "MCP SSE server '{server_id}' configuration or origin changed during OAuth refresh; resetting session"
+                )));
+            }
+
+            let rem = remaining_budget(deadline, &format!("MCP SSE server '{server_id}'"))
+                .map_err(RpcFailure::Definitive)?;
             resp = apply_upstream_headers(
-                self.http
-                    .post(endpoint_url)
+                http.post(endpoint_url)
                     .header("Content-Type", "application/json")
                     .header("Accept", "application/json, text/event-stream")
-                    .timeout(timeout)
+                    .timeout(rem)
                     .json(payload),
                 &refreshed.headers,
             )
             .send()
             .await
-            .map_err(|e| format!("MCP SSE POST failed: {}", e.without_url()))?;
+            .map_err(|e| {
+                RpcFailure::Dispatched(format!("MCP SSE POST failed: {}", e.without_url()))
+            })?;
         }
         Ok(resp)
     }
@@ -1182,37 +1927,47 @@ impl PoolInner {
         sess: &SseSession,
         id: u64,
         payload: &Value,
-        timeout: Duration,
-    ) -> Result<Value, String> {
+        deadline: Instant,
+    ) -> Result<Value, RpcFailure> {
         if !sess.alive.load(Ordering::Acquire) {
-            return Err("MCP SSE stream is closed".into());
+            return Err(RpcFailure::NotSent("MCP SSE stream is closed".into()));
         }
         let (tx, rx) = oneshot::channel();
+        let mut pending_guard = PendingGuard::new(sess.pending.clone(), id);
         lock(&sess.pending).insert(id, tx);
+        if !sess.alive.load(Ordering::Acquire) {
+            return Err(RpcFailure::NotSent("MCP SSE stream is closed".into()));
+        }
 
         let resp = match self
-            .sse_post_only(server_id, &sess.endpoint_url, payload, timeout)
+            .sse_post_only(server_id, &sess.endpoint_url, &sess.binding, payload, deadline)
             .await
         {
             Ok(resp) => resp,
             Err(err) => {
-                lock(&sess.pending).remove(&id);
+                if matches!(err, RpcFailure::NotSent(_)) {
+                    sess.close();
+                }
                 return Err(err);
             }
         };
 
+        if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+            return Err(RpcFailure::Definitive(format!(
+                "MCP server '{server_id}' rejected its credentials (HTTP 401); sign in again in Zeron (Settings → MCP)"
+            )));
+        }
         if !resp.status().is_success() {
-            lock(&sess.pending).remove(&id);
             let status = resp.status();
             let snippet = read_error_snippet(resp).await;
-            return Err(format!(
+            return Err(RpcFailure::Definitive(format!(
                 "MCP SSE server '{server_id}' returned HTTP {status}{}",
                 if snippet.is_empty() {
                     String::new()
                 } else {
                     format!(": {snippet}")
                 }
-            ));
+            )));
         }
 
         // Some hybrid SSE servers answer directly in the 200 JSON POST body.
@@ -1221,25 +1976,46 @@ impl PoolInner {
             .get(reqwest::header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
             .is_some_and(|ct| ct.to_ascii_lowercase().contains("application/json"));
-        if is_json
-            && let Ok(bytes) = read_bytes_capped(server_id, resp, MAX_MCP_MESSAGE_BYTES, timeout).await
-            && !bytes.is_empty()
-            && let Ok(val) = serde_json::from_slice::<Value>(&bytes)
-            && val.get("id").is_some()
-        {
-            lock(&sess.pending).remove(&id);
-            return Ok(val);
+        if is_json {
+            let rem = remaining_budget(deadline, &format!("MCP SSE server '{server_id}'"))
+                .map_err(RpcFailure::Dispatched)?;
+            let bytes = read_bytes_capped(server_id, resp, MAX_MCP_MESSAGE_BYTES, rem)
+                .await
+                .map_err(RpcFailure::Dispatched)?;
+            if !bytes.is_empty() {
+                let val = serde_json::from_slice::<Value>(&bytes).map_err(|e| {
+                    RpcFailure::Dispatched(format!(
+                        "MCP SSE server '{server_id}' returned invalid inline JSON: {e}"
+                    ))
+                })?;
+                validate_jsonrpc_response(server_id, &val, id)
+                    .map_err(RpcFailure::Dispatched)?;
+                return Ok(val);
+            }
         }
 
-        match tokio::time::timeout(timeout, rx).await {
-            Ok(Ok(result)) => result,
-            Ok(Err(_)) => Err(format!(
-                "MCP SSE server '{server_id}' closed while awaiting reply"
-            )),
-            Err(_) => {
-                lock(&sess.pending).remove(&id);
-                Err(format!("MCP SSE server '{server_id}' timed out"))
+        let rem = remaining_budget(deadline, &format!("MCP SSE server '{server_id}'"))
+            .map_err(RpcFailure::Dispatched)?;
+        match tokio::time::timeout(rem, rx).await {
+            Ok(Ok(Ok(val))) => {
+                pending_guard.disarm();
+                validate_jsonrpc_response(server_id, &val, id)
+                    .map_err(RpcFailure::Dispatched)?;
+                Ok(val)
             }
+            Ok(Ok(Err(err))) => {
+                pending_guard.disarm();
+                Err(RpcFailure::Dispatched(err))
+            }
+            Ok(Err(_)) => {
+                pending_guard.disarm();
+                Err(RpcFailure::Dispatched(format!(
+                    "MCP SSE server '{server_id}' closed while awaiting reply"
+                )))
+            }
+            Err(_) => Err(RpcFailure::Dispatched(format!(
+                "MCP SSE server '{server_id}' timed out"
+            ))),
         }
     }
 
@@ -1248,70 +2024,131 @@ impl PoolInner {
     async fn spawn_stdio_session(
         &self,
         server_id: &str,
-        slot: &Arc<ServerSlot>,
-    ) -> Result<StdioSession, String> {
+        scope: &SessionScope,
+        slot: &SessionSlot,
+        catalog: &Arc<CatalogSlot>,
+    ) -> Result<(StdioSession, u64), String> {
+        let deadline = Instant::now() + META_CALL_TIMEOUT;
         let mgr = self.servers()?;
         let server = mgr
             .local_server(server_id)
             .ok_or_else(|| format!("local stdio MCP server '{server_id}' not found"))?;
+        if !server.enabled {
+            return Err(format!("MCP server '{server_id}' is disabled in Zeron"));
+        }
+        if server.transport != McpTransport::Stdio {
+            return Err(format!("MCP server '{server_id}' is no longer a stdio server"));
+        }
         let command = server
             .command
             .as_deref()
             .map(str::trim)
             .filter(|c| !c.is_empty())
             .ok_or_else(|| format!("MCP server '{server_id}' has no command configured"))?;
+        let config_revision = server.config_revision;
 
-        let mut cmd = Command::new(command);
+        // Compose PATH using the harness's login-shell + managed-Node setup so
+        // GUI/Dock launches find `npx`, `node`, `uvx`, etc., and resolve the
+        // executable against that composed PATH or the chat's trusted cwd.
+        let server_path_override = server
+            .env
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("PATH"))
+            .map(|(_, v)| OsStr::new(v.as_str()));
+        let composed_path = zeron_harness::composed_child_path(server_path_override);
+        let exe = resolve_stdio_executable(
+            command,
+            composed_path.as_deref(),
+            scope.cwd.as_deref(),
+        );
+
+        let mut cmd = HarnessCommand::new(&exe);
         cmd.args(&server.args)
-            .envs(&server.env)
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
+            .stdin(HarnessStdio::piped())
+            .stdout(HarnessStdio::piped())
+            .stderr(HarnessStdio::null())
             .kill_on_drop(true);
-        // Run each pooled stdio MCP server in its own process group so idle
-        // reaping and shutdown terminate grandchildren (e.g. `npx` -> `node`),
-        // and arm PR_SET_PDEATHSIG on Linux so an engine SIGKILL never orphans it.
-        #[cfg(unix)]
+
+        // Explicit clean environment: never inherit Zeron internal tokens or
+        // nested agent markers into third-party MCP servers.
+        cmd.env_clear();
+        apply_safe_stdio_baseline_env(&mut cmd);
+        zeron_harness::compose_child_path(&mut cmd, &exe);
+        if let Some(merged_path) = merge_path_with_exe_and_override(&exe, server_path_override) {
+            cmd.env("PATH", merged_path);
+        }
+        for (key, value) in &server.env {
+            if key.eq_ignore_ascii_case("PATH") {
+                continue;
+            }
+            cmd.env(key, value);
+        }
+        owned::configure(&mut cmd);
+        if !server.env.contains_key("CLAUDE_CODE_ENTRYPOINT") {
+            cmd.env_remove("CLAUDE_CODE_ENTRYPOINT");
+        }
+        if let Some(cwd) = scope.cwd.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            && Path::new(cwd).is_dir()
         {
-            cmd.process_group(0);
-            #[cfg(target_os = "linux")]
-            {
-                let parent_pid = unsafe { libc::getpid() };
-                // SAFETY: `prctl` and `getppid` are async-signal-safe syscalls.
-                unsafe {
-                    cmd.pre_exec(move || {
-                        if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) == -1 {
-                            return Err(std::io::Error::last_os_error());
-                        }
-                        if libc::getppid() != parent_pid {
-                            libc::raise(libc::SIGTERM);
-                        }
-                        Ok(())
-                    });
-                }
+            cmd.current_dir(cwd);
+        }
+
+        // On Linux, also arm PR_SET_PDEATHSIG so an engine SIGKILL never
+        // leaves the pooled stdio process orphaned.
+        #[cfg(target_os = "linux")]
+        {
+            let parent_pid = unsafe { libc::getpid() };
+            // SAFETY: `prctl` and `getppid` are async-signal-safe syscalls.
+            unsafe {
+                cmd.pre_exec(move || {
+                    if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) == -1 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    if libc::getppid() != parent_pid {
+                        libc::raise(libc::SIGTERM);
+                    }
+                    Ok(())
+                });
             }
         }
-        let mut child = cmd
+
+        let mut raw_child = cmd
             .spawn()
             .map_err(|e| format!("failed to spawn MCP server '{server_id}' ({command}): {e}"))?;
-        #[cfg(unix)]
-        let pgid = child.id().map(|pid| pid as i32);
-        let stdin = child
+        let stdin = raw_child
             .stdin
             .take()
             .ok_or_else(|| format!("MCP server '{server_id}' stdin unavailable"))?;
-        let stdout = child
+        let stdout = raw_child
             .stdout
             .take()
             .ok_or_else(|| format!("MCP server '{server_id}' stdout unavailable"))?;
+        let child = owned::Child::new(raw_child);
 
         let alive = Arc::new(AtomicBool::new(true));
         let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
-        let tools_cache = slot.tools_cache.clone();
+        let tools_cache = catalog.tools_cache.clone();
+        let catalog_rev = catalog.revision.clone();
+
+        // Session-owned bounded writer task: guarantees every frame is either
+        // completely written & flushed within its deadline or poisons and
+        // closes stdin so cancelled callers can never corrupt pipe framing.
+        let (writer_tx, writer_rx) = mpsc::channel::<StdioWriteItem>(STDIO_WRITER_QUEUE_CAP);
+        let writer_alive = alive.clone();
+        let writer_pending = pending.clone();
+        let writer_task = AbortOnDrop::new(tokio::spawn(run_stdio_writer(
+            server_id.to_owned(),
+            stdin,
+            writer_rx,
+            writer_alive,
+            writer_pending,
+        )));
 
         let reader_alive = alive.clone();
         let reader_pending = pending.clone();
-        let reader_task = tokio::spawn(async move {
+        let reader_writer_tx = writer_tx.clone();
+        let reader_server_id = server_id.to_owned();
+        let reader_task = AbortOnDrop::new(tokio::spawn(async move {
             let mut reader = BufReader::new(stdout);
             let mut buf: Vec<u8> = Vec::new();
             loop {
@@ -1322,8 +2159,24 @@ impl PoolInner {
                         if !trimmed.is_empty()
                             && let Ok(msg) = serde_json::from_str::<Value>(trimmed)
                         {
-                            dispatch_async_jsonrpc_message(msg, &reader_pending, &tools_cache)
-                                .await;
+                            if let Some(reply) = dispatch_async_jsonrpc_message(
+                                &reader_server_id,
+                                msg,
+                                &reader_pending,
+                                &tools_cache,
+                                &catalog_rev,
+                            )
+                            .await
+                            {
+                                if let Ok(mut bytes) = serde_json::to_vec(&reply) {
+                                    bytes.push(b'\n');
+                                    let _ = reader_writer_tx.try_send(StdioWriteItem {
+                                        bytes,
+                                        deadline: Instant::now() + SERVER_REPLY_TIMEOUT,
+                                        ack: None,
+                                    });
+                                }
+                            }
                         }
                         buf.clear();
                         if buf.capacity() > STREAM_BUF_SHRINK_THRESHOLD {
@@ -1339,16 +2192,15 @@ impl PoolInner {
             }
             reader_alive.store(false, Ordering::Release);
             fail_all_pending(&reader_pending, "MCP stdio server exited");
-        });
+        }));
 
         let sess = StdioSession {
-            stdin: tokio::sync::Mutex::new(Some(stdin)),
+            writer_tx: Mutex::new(Some(writer_tx)),
             alive,
             pending,
             reader_task: Mutex::new(Some(reader_task)),
+            writer_task: Mutex::new(Some(writer_task)),
             child: Mutex::new(Some(child)),
-            #[cfg(unix)]
-            pgid: Mutex::new(pgid),
         };
 
         let init_id = slot.next_request_id();
@@ -1357,20 +2209,20 @@ impl PoolInner {
             &sess,
             init_id,
             &init_request_payload(init_id),
-            META_CALL_TIMEOUT,
+            deadline,
         )
-        .await?;
-        if let Some(err) = init_reply.get("error") {
-            sess.close();
-            return Err(format_jsonrpc_error("initialize", err));
-        }
-        let _ = stdio_write_line(
+        .await
+        .map_err(RpcFailure::into_message)?;
+        extract_jsonrpc_result("initialize", init_reply)?;
+        stdio_write_notification(
+            server_id,
             &sess,
             &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+            deadline,
         )
-        .await;
+        .await?;
 
-        Ok(sess)
+        Ok((sess, config_revision))
     }
 
     // ── Unified request dispatch ─────────────────────────────────────────
@@ -1378,51 +2230,97 @@ impl PoolInner {
     async fn rpc_request(
         self: &Arc<Self>,
         view: &McpServerView,
-        slot: &Arc<ServerSlot>,
+        scope: &SessionScope,
+        slot: &Arc<SessionSlot>,
+        catalog: &Arc<CatalogSlot>,
         method: &str,
         params: Value,
         timeout: Duration,
     ) -> Result<Value, String> {
-        let session = self.ensure_session(view, slot).await?;
+        let session = self.ensure_session(view, scope, slot, catalog).await?;
         slot.touch();
         let first = self
             .send_on_session(&view.id, &session, slot, method, params.clone(), timeout)
             .await;
         match first {
             Ok(val) => Ok(val),
-            Err(err) if !session.is_alive() => {
-                // Dead SSE / stdio session: drop and reconnect transparently once.
+            Err(RpcFailure::Definitive(err)) => Err(err),
+            Err(RpcFailure::NotSent(err)) => {
+                // Request was never transmitted to upstream: safe to discard
+                // the dead/stale session, re-verify the server, reconnect ONCE,
+                // and attempt once.
                 tracing::debug!(
                     server_id = %view.id,
+                    method,
                     error = %err,
-                    "mcp pool: session died; reconnecting once"
+                    "mcp pool: pre-dispatch failure; reconnecting once"
                 );
                 {
                     let mut guard = slot.session.write().await;
                     if guard.as_ref().is_some_and(|s| Arc::ptr_eq(s, &session)) {
-                        guard.take();
+                        if let Some(old) = guard.take() {
+                            old.close();
+                        }
                     }
                 }
-                let fresh = self.ensure_session(view, slot).await?;
-                self.send_on_session(&view.id, &fresh, slot, method, params, timeout)
+                if self.is_shutdown() || slot.is_retired() {
+                    return Err(err);
+                }
+                let fresh_view = self.verify_server_ready(&view.id)?;
+                let fresh = self
+                    .ensure_session(&fresh_view, scope, slot, catalog)
+                    .await?;
+                self.send_on_session(&fresh_view.id, &fresh, slot, method, params, timeout)
                     .await
+                    .map_err(|e| format_post_dispatch_error(method, e))
             }
-            Err(err) => Err(err),
+            Err(RpcFailure::Dispatched(err)) => {
+                let dead = !session.is_alive();
+                if dead {
+                    let mut guard = slot.session.write().await;
+                    if guard.as_ref().is_some_and(|s| Arc::ptr_eq(s, &session)) {
+                        if let Some(old) = guard.take() {
+                            old.close();
+                        }
+                    }
+                }
+                if dead && is_idempotent_method(method) && !self.is_shutdown() && !slot.is_retired()
+                {
+                    tracing::debug!(
+                        server_id = %view.id,
+                        method,
+                        error = %err,
+                        "mcp pool: session died during idempotent request; reconnecting once"
+                    );
+                    let fresh_view = self.verify_server_ready(&view.id)?;
+                    let fresh = self
+                        .ensure_session(&fresh_view, scope, slot, catalog)
+                        .await?;
+                    self.send_on_session(&fresh_view.id, &fresh, slot, method, params, timeout)
+                        .await
+                        .map_err(RpcFailure::into_message)
+                } else {
+                    Err(format_post_dispatch_error(
+                        method,
+                        RpcFailure::Dispatched(err),
+                    ))
+                }
+            }
         }
     }
 
     async fn send_on_session(
         &self,
         server_id: &str,
-        session: &PooledSession,
-        slot: &ServerSlot,
+        session: &Arc<PooledSession>,
+        slot: &SessionSlot,
         method: &str,
         params: Value,
         timeout: Duration,
-    ) -> Result<Value, String> {
-        match session {
+    ) -> Result<Value, RpcFailure> {
+        match session.as_ref() {
             PooledSession::Http(sess) => {
-                self.http_request(server_id, sess, slot, method, params, timeout)
+                self.http_request(server_id, session, sess, slot, method, params, timeout)
                     .await
             }
             PooledSession::Sse(sess) => {
@@ -1434,9 +2332,9 @@ impl PoolInner {
                     "params": params,
                 });
                 let message = self
-                    .sse_request_raw(server_id, sess, id, &payload, timeout)
+                    .sse_request_raw(server_id, sess, id, &payload, Instant::now() + timeout)
                     .await?;
-                extract_jsonrpc_result(method, message)
+                extract_jsonrpc_result(method, message).map_err(RpcFailure::Definitive)
             }
             PooledSession::Stdio(sess) => {
                 let id = slot.next_request_id();
@@ -1446,8 +2344,15 @@ impl PoolInner {
                     "method": method,
                     "params": params,
                 });
-                let message = stdio_request_raw(server_id, sess, id, &payload, timeout).await?;
-                extract_jsonrpc_result(method, message)
+                let message = stdio_request_raw(
+                    server_id,
+                    sess,
+                    id,
+                    &payload,
+                    Instant::now() + timeout,
+                )
+                .await?;
+                extract_jsonrpc_result(method, message).map_err(RpcFailure::Definitive)
             }
         }
     }
@@ -1455,38 +2360,59 @@ impl PoolInner {
     /// Fetch and cache the full paginated `tools/list` for one ready server.
     async fn fetch_server_tools(
         self: &Arc<Self>,
+        scope: &SessionScope,
         view: &McpServerView,
         refresh: bool,
     ) -> Result<Arc<Vec<RawMcpTool>>, String> {
-        let slot = self.slot_for(&view.id);
+        let catalog = self.lease_catalog(&view.id)?;
         if !refresh
-            && let Some(cached) = slot.tools_cache.read().await.as_ref()
+            && let Some(cached) = catalog.tools_cache.read().await.as_ref()
             && cached.is_fresh()
         {
-            slot.touch();
             return Ok(cached.tools.clone());
         }
 
-        // Single-flight cold/refresh `tools/list` per server so parallel
-        // callers never duplicate paginated upstream fetches.
-        let _tools_guard = slot.tools_lock.lock().await;
-        if !refresh
-            && let Some(cached) = slot.tools_cache.read().await.as_ref()
+        // Capture generation before waiting on `tools_lock` so concurrent
+        // explicit refreshes coalesce onto the winning fetch instead of
+        // repeating full pagination back-to-back.
+        let entry_gen = catalog.fetch_generation.load(Ordering::Acquire);
+        let _tools_guard = catalog.tools_lock.lock().await;
+        if let Some(cached) = catalog.tools_cache.read().await.as_ref()
             && cached.is_fresh()
+            && (!refresh || catalog.fetch_generation.load(Ordering::Acquire) != entry_gen)
         {
-            slot.touch();
             return Ok(cached.tools.clone());
         }
+
+        let start_rev = catalog.revision.load(Ordering::Acquire);
+        let session_slot = self.lease_session(&view.id, scope, view.transport)?;
 
         let mut tools = Vec::new();
+        let mut seen_cursors: HashSet<String> = HashSet::new();
+        let mut total_bytes: usize = 0;
         let mut cursor: Option<String> = None;
-        for _ in 0..MAX_TOOL_PAGES {
+
+        for page in 0..MAX_TOOL_PAGES {
+            if self.is_shutdown() || catalog.retired.load(Ordering::Acquire) {
+                return Err(format!(
+                    "MCP server '{}' catalog refresh cancelled (server changed or shut down)",
+                    display_name(view)
+                ));
+            }
             let params = match &cursor {
                 Some(c) => json!({ "cursor": c }),
                 None => json!({}),
             };
             let result = self
-                .rpc_request(view, &slot, "tools/list", params, META_CALL_TIMEOUT)
+                .rpc_request(
+                    view,
+                    scope,
+                    &session_slot,
+                    &catalog,
+                    "tools/list",
+                    params,
+                    META_CALL_TIMEOUT,
+                )
                 .await?;
             if let Some(arr) = result.get("tools").and_then(Value::as_array) {
                 for item in arr {
@@ -1502,6 +2428,19 @@ impl PoolInner {
                         .get("inputSchema")
                         .cloned()
                         .unwrap_or_else(|| json!({ "type": "object", "properties": {} }));
+                    let schema_bytes = serde_json::to_vec(&input_schema)
+                        .map(|v| v.len())
+                        .unwrap_or(0);
+                    total_bytes = total_bytes
+                        .saturating_add(name.len())
+                        .saturating_add(description.len())
+                        .saturating_add(schema_bytes);
+                    if total_bytes > MAX_CATALOG_BYTES {
+                        return Err(format!(
+                            "MCP server '{}' tool catalog exceeded {MAX_CATALOG_BYTES} byte cap",
+                            display_name(view)
+                        ));
+                    }
                     tools.push(RawMcpTool {
                         name: name.to_owned(),
                         description,
@@ -1514,17 +2453,39 @@ impl PoolInner {
                 .and_then(Value::as_str)
                 .filter(|c| !c.is_empty())
                 .map(str::to_owned);
-            if cursor.is_none() {
-                break;
+            match &cursor {
+                None => break,
+                Some(next) => {
+                    if !seen_cursors.insert(next.clone()) {
+                        return Err(format!(
+                            "MCP server '{}' returned repeated tools/list pagination cursor",
+                            display_name(view)
+                        ));
+                    }
+                    if page + 1 == MAX_TOOL_PAGES {
+                        return Err(format!(
+                            "MCP server '{}' tools/list exceeded {MAX_TOOL_PAGES} pages without finishing",
+                            display_name(view)
+                        ));
+                    }
+                }
             }
         }
 
         let tools = Arc::new(tools);
-        *slot.tools_cache.write().await = Some(CachedToolList {
-            tools: tools.clone(),
-            fetched_at: Instant::now(),
-        });
-        self.ensure_reaper();
+        // Only publish into the shared catalog cache if no `list_changed`
+        // notification or server edit occurred during pagination.
+        if !self.is_shutdown()
+            && !catalog.retired.load(Ordering::Acquire)
+            && catalog.revision.load(Ordering::Acquire) == start_rev
+        {
+            *catalog.tools_cache.write().await = Some(CachedToolList {
+                tools: tools.clone(),
+                fetched_at: Instant::now(),
+            });
+            catalog.fetch_generation.fetch_add(1, Ordering::AcqRel);
+            self.ensure_reaper();
+        }
         Ok(tools)
     }
 }
@@ -1537,7 +2498,7 @@ impl ExternalMcpPool for McpClientPool {
                 return Vec::new();
             };
             let snap = mgr.snapshot();
-            let counts: HashMap<String, Option<usize>> = lock(&inner.slots)
+            let counts: HashMap<String, Option<usize>> = lock(&inner.catalogs)
                 .iter()
                 .map(|(id, slot)| (id.clone(), slot.cached_tool_count()))
                 .collect();
@@ -1577,12 +2538,17 @@ impl ExternalMcpPool for McpClientPool {
 
     fn list_tools(
         &self,
+        scope: &SessionScope,
         server: Option<String>,
         search: Option<String>,
         refresh: bool,
     ) -> PoolFuture<Result<Vec<PooledToolSummary>, String>> {
         let inner = self.inner.clone();
+        let scope = scope.clone();
         Box::pin(async move {
+            if inner.is_shutdown() {
+                return Err("Zeron MCP pool has shut down".to_owned());
+            }
             let needle = search
                 .as_deref()
                 .map(str::trim)
@@ -1601,20 +2567,28 @@ impl ExternalMcpPool for McpClientPool {
             };
 
             let single_target = server.is_some();
+            let total_targets = targets.len();
             let fetches = targets.into_iter().map(|view| {
                 let inner = inner.clone();
+                let scope = scope.clone();
                 async move {
                     let server_name = display_name(&view).to_owned();
-                    let result = inner.fetch_server_tools(&view, refresh).await;
+                    let result = inner.fetch_server_tools(&scope, &view, refresh).await;
                     (server_name, result)
                 }
             });
-            let results = futures::future::join_all(fetches).await;
+            let results: Vec<_> = futures::stream::iter(fetches)
+                .buffer_unordered(MAX_DISCOVERY_CONCURRENCY)
+                .collect()
+                .await;
 
             let mut out = Vec::new();
+            let mut failures = Vec::new();
+            let mut succeeded = 0usize;
             for (server_name, result) in results {
                 match result {
                     Ok(tools) => {
+                        succeeded += 1;
                         for tool in tools.iter() {
                             if let Some(ref q) = needle {
                                 let matched = server_name.to_ascii_lowercase().contains(q)
@@ -1643,8 +2617,15 @@ impl ExternalMcpPool for McpClientPool {
                             error = %err,
                             "mcp pool: skipping server whose tools/list failed"
                         );
+                        failures.push(format!("{server_name}: {err}"));
                     }
                 }
+            }
+            if total_targets > 0 && succeeded == 0 && !failures.is_empty() {
+                return Err(format!(
+                    "failed to list tools from MCP servers: {}",
+                    failures.join("; ")
+                ));
             }
             Ok(out)
         })
@@ -1652,21 +2633,26 @@ impl ExternalMcpPool for McpClientPool {
 
     fn tool_schema(
         &self,
+        scope: &SessionScope,
         server: String,
         tool: String,
     ) -> PoolFuture<Result<PooledToolSchema, String>> {
         let inner = self.inner.clone();
+        let scope = scope.clone();
         Box::pin(async move {
+            if inner.is_shutdown() {
+                return Err("Zeron MCP pool has shut down".to_owned());
+            }
             let view = inner.resolve_server(&server)?;
             let server_name = display_name(&view).to_owned();
-            let tools = inner.fetch_server_tools(&view, false).await?;
+            let tools = inner.fetch_server_tools(&scope, &view, false).await?;
             let found = tools
                 .iter()
                 .find(|t| t.name == tool)
                 .or_else(|| tools.iter().find(|t| t.name.eq_ignore_ascii_case(&tool)))
                 .cloned();
             let Some(found) = found else {
-                let fresh_tools = inner.fetch_server_tools(&view, true).await?;
+                let fresh_tools = inner.fetch_server_tools(&scope, &view, true).await?;
                 let Some(fresh_found) = fresh_tools
                     .iter()
                     .find(|t| t.name == tool || t.name.eq_ignore_ascii_case(&tool))
@@ -1693,14 +2679,20 @@ impl ExternalMcpPool for McpClientPool {
 
     fn call_tool(
         &self,
+        scope: &SessionScope,
         server: String,
         tool: String,
         arguments: Value,
     ) -> PoolFuture<Result<PooledCallResult, String>> {
         let inner = self.inner.clone();
+        let scope = scope.clone();
         Box::pin(async move {
+            if inner.is_shutdown() {
+                return Err("Zeron MCP pool has shut down".to_owned());
+            }
             let view = inner.resolve_server(&server)?;
-            let slot = inner.slot_for(&view.id);
+            let catalog = inner.lease_catalog(&view.id)?;
+            let slot = inner.lease_session(&view.id, &scope, view.transport)?;
             let args = if arguments.is_null() {
                 json!({})
             } else {
@@ -1709,7 +2701,9 @@ impl ExternalMcpPool for McpClientPool {
             let result = inner
                 .rpc_request(
                     &view,
+                    &scope,
                     &slot,
+                    &catalog,
                     "tools/call",
                     json!({ "name": tool, "arguments": args }),
                     TOOL_CALL_TIMEOUT,
@@ -1734,7 +2728,498 @@ impl ExternalMcpPool for McpClientPool {
     }
 }
 
-// ── Helpers ──────────────────────────────────────────────────────────────
+// ── Bounded SSE decoder ──────────────────────────────────────────────────
+
+#[derive(Debug, PartialEq, Eq)]
+struct SseEvent {
+    event: String,
+    data: String,
+}
+
+/// Single-buffer bounded SSE parser used by both legacy SSE and streamable HTTP
+/// responses. Enforces byte and line caps without per-line `String` vectors or
+/// re-scanning partial lines across chunks.
+struct SseDecoder {
+    line_buf: Vec<u8>,
+    event_name: String,
+    event_data: Vec<u8>,
+    event_lines: usize,
+    has_data: bool,
+    max_bytes: usize,
+    max_lines: usize,
+}
+
+impl SseDecoder {
+    fn new(max_bytes: usize, max_lines: usize) -> Self {
+        Self {
+            line_buf: Vec::new(),
+            event_name: String::new(),
+            event_data: Vec::new(),
+            event_lines: 0,
+            has_data: false,
+            max_bytes,
+            max_lines,
+        }
+    }
+
+    fn push(&mut self, mut chunk: &[u8]) -> Result<Vec<SseEvent>, String> {
+        let mut events = Vec::new();
+        while !chunk.is_empty() {
+            if let Some(nl) = chunk.iter().position(|&b| b == b'\n') {
+                let piece = &chunk[..nl];
+                chunk = &chunk[nl + 1..];
+                if self.line_buf.is_empty() {
+                    if piece.len() > self.max_bytes {
+                        return Err(format!(
+                            "SSE line exceeded {} byte limit",
+                            self.max_bytes
+                        ));
+                    }
+                    if let Some(ev) = self.process_line(piece)? {
+                        events.push(ev);
+                    }
+                } else {
+                    if self.line_buf.len().saturating_add(piece.len()) > self.max_bytes {
+                        return Err(format!(
+                            "SSE line exceeded {} byte limit",
+                            self.max_bytes
+                        ));
+                    }
+                    self.line_buf.extend_from_slice(piece);
+                    let line = std::mem::take(&mut self.line_buf);
+                    let res = self.process_line(&line);
+                    self.line_buf = line;
+                    self.line_buf.clear();
+                    if self.line_buf.capacity() > STREAM_BUF_SHRINK_THRESHOLD {
+                        self.line_buf.shrink_to(STREAM_BUF_RETAIN_CAPACITY);
+                    }
+                    if let Some(ev) = res? {
+                        events.push(ev);
+                    }
+                }
+            } else {
+                if self.line_buf.len().saturating_add(chunk.len()) > self.max_bytes {
+                    return Err(format!(
+                        "SSE line exceeded {} byte limit",
+                        self.max_bytes
+                    ));
+                }
+                self.line_buf.extend_from_slice(chunk);
+                break;
+            }
+        }
+        Ok(events)
+    }
+
+    fn finish(&mut self) -> Result<Option<SseEvent>, String> {
+        if !self.line_buf.is_empty() {
+            let line = std::mem::take(&mut self.line_buf);
+            let _ = self.process_line(&line)?;
+        }
+        Ok(self.flush_event())
+    }
+
+    fn process_line(&mut self, mut raw: &[u8]) -> Result<Option<SseEvent>, String> {
+        if raw.last() == Some(&b'\r') {
+            raw = &raw[..raw.len() - 1];
+        }
+        if raw.is_empty() {
+            return Ok(self.flush_event());
+        }
+        if raw.starts_with(b":") {
+            return Ok(None);
+        }
+        if let Some(rest) = raw.strip_prefix(b"event:") {
+            let text = String::from_utf8_lossy(rest);
+            let trimmed = text.trim();
+            if trimmed.len() <= 256 {
+                self.event_name.clear();
+                self.event_name.push_str(trimmed);
+            }
+        } else if let Some(rest) = raw.strip_prefix(b"data:") {
+            self.event_lines += 1;
+            if self.event_lines > self.max_lines {
+                return Err(format!(
+                    "SSE event exceeded {} data-line limit",
+                    self.max_lines
+                ));
+            }
+            let piece = rest.strip_prefix(b" ").unwrap_or(rest);
+            let sep = usize::from(self.has_data);
+            if self
+                .event_data
+                .len()
+                .saturating_add(sep)
+                .saturating_add(piece.len())
+                > self.max_bytes
+            {
+                return Err(format!(
+                    "SSE event exceeded {} byte limit",
+                    self.max_bytes
+                ));
+            }
+            if self.has_data {
+                self.event_data.push(b'\n');
+            }
+            self.event_data.extend_from_slice(piece);
+            self.has_data = true;
+        }
+        Ok(None)
+    }
+
+    fn flush_event(&mut self) -> Option<SseEvent> {
+        let ev_name = std::mem::take(&mut self.event_name);
+        if !self.has_data {
+            return None;
+        }
+        let data = String::from_utf8_lossy(&self.event_data).into_owned();
+        self.event_data.clear();
+        if self.event_data.capacity() > STREAM_BUF_SHRINK_THRESHOLD {
+            self.event_data.shrink_to(STREAM_BUF_RETAIN_CAPACITY);
+        }
+        self.event_lines = 0;
+        self.has_data = false;
+        Some(SseEvent {
+            event: ev_name,
+            data,
+        })
+    }
+}
+
+// ── Stdio session-owned writer & environment helpers ─────────────────────
+
+async fn run_stdio_writer(
+    server_id: String,
+    mut stdin: ChildStdin,
+    mut rx: mpsc::Receiver<StdioWriteItem>,
+    alive: Arc<AtomicBool>,
+    pending: PendingMap,
+) {
+    while let Some(item) = rx.recv().await {
+        let write_res = match remaining_budget(item.deadline, &format!("MCP stdio server '{server_id}' write")) {
+            Ok(rem) => match tokio::time::timeout(rem, async {
+                stdin.write_all(&item.bytes).await?;
+                stdin.flush().await
+            })
+            .await
+            {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(e)) => Err(format!("MCP stdio write failed: {e}")),
+                Err(_) => Err(format!("MCP stdio server '{server_id}' write timed out")),
+            },
+            Err(err) => Err(err),
+        };
+
+        if let Err(err) = write_res {
+            // Poison and close stdin immediately so no partial frame can ever
+            // corrupt subsequent messages.
+            alive.store(false, Ordering::Release);
+            drop(stdin);
+            if let Some(ack) = item.ack {
+                let _ = ack.send(Err(err.clone()));
+            }
+            fail_all_pending(&pending, &err);
+            return;
+        }
+        if let Some(ack) = item.ack {
+            let _ = ack.send(Ok(()));
+        }
+    }
+}
+
+async fn stdio_write_notification(
+    server_id: &str,
+    sess: &StdioSession,
+    payload: &Value,
+    deadline: Instant,
+) -> Result<(), String> {
+    let mut bytes = serde_json::to_vec(payload).map_err(|e| format!("serialize JSON-RPC: {e}"))?;
+    bytes.push(b'\n');
+    let tx = lock(&sess.writer_tx)
+        .clone()
+        .ok_or_else(|| format!("MCP stdio server '{server_id}' stdin closed"))?;
+    let (ack_tx, ack_rx) = oneshot::channel();
+    let rem = remaining_budget(deadline, &format!("MCP stdio server '{server_id}'"))?;
+    tokio::time::timeout(
+        rem,
+        tx.send(StdioWriteItem {
+            bytes,
+            deadline,
+            ack: Some(ack_tx),
+        }),
+    )
+    .await
+    .map_err(|_| format!("MCP stdio server '{server_id}' writer queue timed out"))?
+    .map_err(|_| format!("MCP stdio server '{server_id}' writer closed"))?;
+
+    let rem = remaining_budget(deadline, &format!("MCP stdio server '{server_id}'"))?;
+    tokio::time::timeout(rem, ack_rx)
+        .await
+        .map_err(|_| format!("MCP stdio server '{server_id}' write timed out"))?
+        .map_err(|_| format!("MCP stdio server '{server_id}' writer exited"))?
+}
+
+async fn stdio_request_raw(
+    server_id: &str,
+    sess: &StdioSession,
+    id: u64,
+    payload: &Value,
+    deadline: Instant,
+) -> Result<Value, RpcFailure> {
+    if !sess.alive.load(Ordering::Acquire) {
+        return Err(RpcFailure::NotSent(format!(
+            "MCP stdio server '{server_id}' is not running"
+        )));
+    }
+    let mut bytes = serde_json::to_vec(payload)
+        .map_err(|e| RpcFailure::NotSent(format!("serialize JSON-RPC: {e}")))?;
+    bytes.push(b'\n');
+
+    let writer_tx = lock(&sess.writer_tx).clone().ok_or_else(|| {
+        RpcFailure::NotSent(format!("MCP stdio server '{server_id}' stdin closed"))
+    })?;
+
+    let (resp_tx, resp_rx) = oneshot::channel();
+    let mut pending_guard = PendingGuard::new(sess.pending.clone(), id);
+    lock(&sess.pending).insert(id, resp_tx);
+    if !sess.alive.load(Ordering::Acquire) {
+        return Err(RpcFailure::NotSent(format!(
+            "MCP stdio server '{server_id}' is not running"
+        )));
+    }
+
+    let (ack_tx, ack_rx) = oneshot::channel();
+    let rem = remaining_budget(deadline, &format!("MCP stdio server '{server_id}'"))
+        .map_err(RpcFailure::NotSent)?;
+    match tokio::time::timeout(
+        rem,
+        writer_tx.send(StdioWriteItem {
+            bytes,
+            deadline,
+            ack: Some(ack_tx),
+        }),
+    )
+    .await
+    {
+        Ok(Ok(())) => {}
+        Ok(Err(_)) => {
+            return Err(RpcFailure::NotSent(format!(
+                "MCP stdio server '{server_id}' writer closed"
+            )));
+        }
+        Err(_) => {
+            return Err(RpcFailure::NotSent(format!(
+                "MCP stdio server '{server_id}' writer queue timed out"
+            )));
+        }
+    }
+
+    // Frame has been handed to the session-owned writer; any error from here
+    // onward is post-dispatch.
+    let rem = remaining_budget(deadline, &format!("MCP stdio server '{server_id}'"))
+        .map_err(RpcFailure::Dispatched)?;
+    match tokio::time::timeout(rem, ack_rx).await {
+        Ok(Ok(Ok(()))) => {}
+        Ok(Ok(Err(err))) => return Err(RpcFailure::Dispatched(err)),
+        Ok(Err(_)) => {
+            return Err(RpcFailure::Dispatched(format!(
+                "MCP stdio server '{server_id}' writer exited mid-write"
+            )));
+        }
+        Err(_) => {
+            return Err(RpcFailure::Dispatched(format!(
+                "MCP stdio server '{server_id}' write timed out"
+            )));
+        }
+    }
+
+    let rem = remaining_budget(deadline, &format!("MCP stdio server '{server_id}'"))
+        .map_err(RpcFailure::Dispatched)?;
+    match tokio::time::timeout(rem, resp_rx).await {
+        Ok(Ok(Ok(val))) => {
+            pending_guard.disarm();
+            validate_jsonrpc_response(server_id, &val, id).map_err(RpcFailure::Dispatched)?;
+            Ok(val)
+        }
+        Ok(Ok(Err(err))) => {
+            pending_guard.disarm();
+            Err(RpcFailure::Dispatched(err))
+        }
+        Ok(Err(_)) => {
+            pending_guard.disarm();
+            Err(RpcFailure::Dispatched(format!(
+                "MCP stdio server '{server_id}' exited mid-request"
+            )))
+        }
+        Err(_) => Err(RpcFailure::Dispatched(format!(
+            "MCP stdio server '{server_id}' timed out"
+        ))),
+    }
+}
+
+/// Safe baseline OS/user environment variables forwarded to pooled stdio MCP
+/// servers after `env_clear()`. Never copies `ZERON_*` or nested agent secrets.
+const SAFE_STDIO_ENV_KEYS: &[&str] = &[
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TERM",
+    "COLORTERM",
+    "NO_COLOR",
+    "TZ",
+    "SSH_AUTH_SOCK",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "NODE_EXTRA_CA_CERTS",
+    "REQUESTS_CA_BUNDLE",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "no_proxy",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_STATE_HOME",
+    "XDG_RUNTIME_DIR",
+    "__MISE_DIFF",
+    // Windows baseline variables
+    "SYSTEMROOT",
+    "WINDIR",
+    "COMSPEC",
+    "PATHEXT",
+    "USERPROFILE",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "PROGRAMFILES",
+    "PROGRAMFILES(X86)",
+    "PROGRAMDATA",
+    "SYSTEMDRIVE",
+];
+
+fn apply_safe_stdio_baseline_env(cmd: &mut HarnessCommand) {
+    for (key, value) in std::env::vars_os() {
+        let Some(k) = key.to_str() else {
+            continue;
+        };
+        let keep = SAFE_STDIO_ENV_KEYS
+            .iter()
+            .any(|allowed| allowed.eq_ignore_ascii_case(k))
+            || k.starts_with("LC_");
+        if keep {
+            cmd.env(key, value);
+        }
+    }
+}
+
+fn merge_path_with_exe_and_override(
+    exe: &Path,
+    server_path: Option<&OsStr>,
+) -> Option<OsString> {
+    let mut prefix = Vec::new();
+    if let Some(override_path) = server_path {
+        prefix.extend(std::env::split_paths(override_path));
+    }
+    if let Some(parent) = exe.parent().filter(|p| !p.as_os_str().is_empty()) {
+        prefix.push(parent.to_path_buf());
+    }
+    let extra = (!prefix.is_empty())
+        .then(|| std::env::join_paths(&prefix).ok())
+        .flatten();
+    zeron_harness::composed_child_path(extra.as_deref())
+}
+
+fn resolve_stdio_executable(
+    command: &str,
+    composed_path: Option<&OsStr>,
+    cwd: Option<&str>,
+) -> PathBuf {
+    let raw = Path::new(command);
+    if raw.is_absolute() {
+        return raw.to_path_buf();
+    }
+    // Relative path with directory components (e.g. `./scripts/mcp.js`):
+    // resolve against the chat's trusted cwd when available.
+    if raw.components().count() > 1 {
+        if let Some(dir) = cwd.map(str::trim).filter(|s| !s.is_empty()) {
+            let candidate = Path::new(dir).join(raw);
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+        return raw.to_path_buf();
+    }
+    // Bare executable name (e.g. `npx`, `uvx`, `python3`): resolve along the
+    // composed login-shell + managed-Node PATH so GUI/Dock launches find it.
+    if let Some(path_os) = composed_path {
+        for dir in std::env::split_paths(path_os) {
+            if dir.as_os_str().is_empty() {
+                continue;
+            }
+            let direct = dir.join(command);
+            if is_runnable_file(&direct) {
+                return direct;
+            }
+            #[cfg(windows)]
+            if raw.extension().is_none() {
+                for ext in ["exe", "cmd", "bat", "com"] {
+                    let with_ext = dir.join(format!("{command}.{ext}"));
+                    if is_runnable_file(&with_ext) {
+                        return with_ext;
+                    }
+                }
+            }
+        }
+    }
+    raw.to_path_buf()
+}
+
+fn is_runnable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        (meta.permissions().mode() & 0o111) != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+// ── Protocol & JSON-RPC helpers ──────────────────────────────────────────
+
+fn format_post_dispatch_error(method: &str, failure: RpcFailure) -> String {
+    match failure {
+        RpcFailure::Definitive(err) | RpcFailure::NotSent(err) => err,
+        RpcFailure::Dispatched(err) => {
+            if method == "tools/call" {
+                format!(
+                    "MCP tool call outcome unknown (upstream disconnected or timed out after request was dispatched; not retried to avoid duplicate execution): {err}"
+                )
+            } else {
+                err
+            }
+        }
+    }
+}
 
 fn init_request_payload(id: u64) -> Value {
     json!({
@@ -1767,50 +3252,110 @@ fn apply_upstream_headers(
     req
 }
 
-fn resolve_same_origin_endpoint(base: &reqwest::Url, endpoint: &str) -> Result<String, String> {
-    let resolved = base
+fn resolve_same_origin_endpoint(
+    final_base: &reqwest::Url,
+    binding: &SessionBinding,
+    endpoint: &str,
+) -> Result<String, String> {
+    let resolved = final_base
         .join(endpoint)
         .map_err(|e| format!("invalid SSE endpoint '{endpoint}': {e}"))?;
-    if resolved.origin() != base.origin() {
+    let resolved_origin = resolved.origin().ascii_serialization();
+    if resolved_origin != final_base.origin().ascii_serialization()
+        || resolved_origin != binding.origin
+    {
         return Err(format!(
-            "refusing cross-origin SSE message endpoint (origin {})",
-            resolved.origin().ascii_serialization()
+            "refusing cross-origin SSE message endpoint (origin {resolved_origin})"
         ));
     }
     Ok(resolved.to_string())
 }
 
+/// Strictly validate that `msg` is a JSON-RPC 2.0 response matching
+/// `expected_id`, with no `method` field and exactly one of `result` or `error`.
+fn validate_jsonrpc_response(
+    server_id: &str,
+    msg: &Value,
+    expected_id: u64,
+) -> Result<(), String> {
+    let Some(obj) = msg.as_object() else {
+        return Err(format!(
+            "MCP server '{server_id}' returned non-object JSON-RPC response"
+        ));
+    };
+    if obj.contains_key("method") {
+        return Err(format!(
+            "MCP server '{server_id}' returned a JSON-RPC request/notification instead of a response"
+        ));
+    }
+    if obj.get("id").and_then(Value::as_u64) != Some(expected_id) {
+        return Err(format!(
+            "MCP server '{server_id}' returned mismatched JSON-RPC id (expected {expected_id})"
+        ));
+    }
+    let has_result = obj.contains_key("result");
+    let has_error = obj.contains_key("error");
+    if has_result == has_error {
+        return Err(format!(
+            "MCP server '{server_id}' returned malformed JSON-RPC response (must contain exactly one of 'result' or 'error')"
+        ));
+    }
+    Ok(())
+}
+
+/// Dispatch an asynchronous JSON-RPC message arriving over stdio or legacy SSE.
+///
+/// - Server-initiated requests (`method` + `id`) NEVER touch `pending` (even if
+///   their numeric ID collides with an in-flight client request); returns a
+///   JSON-RPC reply (`result: {}` for `ping`, `-32601` for unknown methods).
+/// - Notifications (`method` without `id`) update cache invalidation state.
+/// - Responses (no `method`, `id` present) are validated before delivery.
 async fn dispatch_async_jsonrpc_message(
+    server_id: &str,
     msg: Value,
     pending: &PendingMap,
     tools_cache: &Arc<RwLock<Option<CachedToolList>>>,
-) {
+    catalog_revision: &Arc<AtomicU64>,
+) -> Option<Value> {
+    if let Some(method) = msg.get("method").and_then(Value::as_str) {
+        if let Some(req_id) = msg.get("id").cloned() {
+            return Some(if method == "ping" {
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {},
+                })
+            } else {
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {
+                        "code": -32601,
+                        "message": format!("Method not found: {method}"),
+                    },
+                })
+            });
+        }
+        if method == "notifications/tools/list_changed" {
+            catalog_revision.fetch_add(1, Ordering::AcqRel);
+            *tools_cache.write().await = None;
+        }
+        return None;
+    }
+
     if let Some(id) = msg.get("id").and_then(Value::as_u64) {
         if let Some(tx) = lock(pending).remove(&id) {
-            let _ = tx.send(Ok(msg));
+            match validate_jsonrpc_response(server_id, &msg, id) {
+                Ok(()) => {
+                    let _ = tx.send(Ok(msg));
+                }
+                Err(err) => {
+                    let _ = tx.send(Err(err));
+                }
+            }
         }
-        return;
     }
-    if msg.get("method").and_then(Value::as_str) == Some("notifications/tools/list_changed") {
-        *tools_cache.write().await = None;
-    }
-}
-
-async fn stdio_write_line(sess: &StdioSession, payload: &Value) -> Result<(), String> {
-    let mut bytes = serde_json::to_vec(payload).map_err(|e| format!("serialize JSON-RPC: {e}"))?;
-    bytes.push(b'\n');
-    let mut guard = sess.stdin.lock().await;
-    let Some(stdin) = guard.as_mut() else {
-        return Err("MCP stdio stdin closed".to_owned());
-    };
-    stdin
-        .write_all(&bytes)
-        .await
-        .map_err(|e| format!("MCP stdio write failed: {e}"))?;
-    stdin
-        .flush()
-        .await
-        .map_err(|e| format!("MCP stdio flush failed: {e}"))
+    None
 }
 
 async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
@@ -1879,47 +3424,15 @@ async fn read_bytes_capped(
         .map_err(|_| format!("MCP server '{server_id}' timed out reading response"))?
 }
 
-async fn stdio_request_raw(
-    server_id: &str,
-    sess: &StdioSession,
-    id: u64,
-    payload: &Value,
-    timeout: Duration,
-) -> Result<Value, String> {
-    if !sess.alive.load(Ordering::Acquire) {
-        return Err(format!("MCP stdio server '{server_id}' is not running"));
-    }
-    let (tx, rx) = oneshot::channel();
-    lock(&sess.pending).insert(id, tx);
-
-    if let Err(err) = stdio_write_line(sess, payload).await {
-        lock(&sess.pending).remove(&id);
-        sess.alive.store(false, Ordering::Release);
-        return Err(err);
-    }
-
-    match tokio::time::timeout(timeout, rx).await {
-        Ok(Ok(result)) => result,
-        Ok(Err(_)) => Err(format!("MCP stdio server '{server_id}' exited mid-request")),
-        Err(_) => {
-            lock(&sess.pending).remove(&id);
-            Err(format!("MCP stdio server '{server_id}' timed out"))
-        }
-    }
-}
-
 async fn read_sse_jsonrpc_reply(
     server_id: &str,
     resp: reqwest::Response,
-    expected_id: Option<&Value>,
+    expected_id: u64,
     timeout: Duration,
 ) -> Result<Value, String> {
     let fut = async {
         let mut stream = resp.bytes_stream();
-        let mut buf: Vec<u8> = Vec::new();
-        let mut data_lines: Vec<String> = Vec::new();
-        let mut data_bytes: usize = 0;
-        let mut last_message: Option<Value> = None;
+        let mut decoder = SseDecoder::new(MAX_MCP_MESSAGE_BYTES, MAX_SSE_EVENT_LINES);
 
         while let Some(chunk) = stream.next().await {
             let bytes = chunk.map_err(|e| {
@@ -1928,65 +3441,28 @@ async fn read_sse_jsonrpc_reply(
                     e.without_url()
                 )
             })?;
-            if buf.len().saturating_add(bytes.len()) > MAX_MCP_MESSAGE_BYTES {
-                return Err(format!(
-                    "MCP server '{server_id}' SSE line exceeded {MAX_MCP_MESSAGE_BYTES} byte limit"
-                ));
-            }
-            buf.extend_from_slice(&bytes);
-            let mut offset = 0usize;
-            while let Some(rel) = buf[offset..].iter().position(|&b| b == b'\n') {
-                let end = offset + rel;
-                let mut raw_line = &buf[offset..end];
-                if raw_line.last() == Some(&b'\r') {
-                    raw_line = &raw_line[..raw_line.len() - 1];
-                }
-                let line = String::from_utf8_lossy(raw_line);
-                offset = end + 1;
-                if line.is_empty() {
-                    if !data_lines.is_empty() {
-                        let data = data_lines.join("\n");
-                        data_lines.clear();
-                        data_bytes = 0;
-                        if let Ok(msg) = serde_json::from_str::<Value>(&data) {
-                            let matches_id = expected_id
-                                .is_some_and(|want| msg.get("id") == Some(want))
-                                && msg.get("method").is_none();
-                            if matches_id {
-                                return Ok(msg);
-                            }
-                            if msg.get("result").is_some() || msg.get("error").is_some() {
-                                last_message = Some(msg);
-                            }
-                        }
-                    }
-                } else if let Some(rest) = line.strip_prefix("data:") {
-                    let piece = rest.strip_prefix(' ').unwrap_or(rest);
-                    data_bytes = data_bytes.saturating_add(piece.len());
-                    if data_bytes > MAX_MCP_MESSAGE_BYTES {
-                        return Err(format!(
-                            "MCP server '{server_id}' SSE event exceeded {MAX_MCP_MESSAGE_BYTES} byte limit"
-                        ));
-                    }
-                    data_lines.push(piece.to_owned());
-                }
-            }
-            if offset > 0 {
-                buf.drain(..offset);
-                if buf.is_empty() && buf.capacity() > STREAM_BUF_SHRINK_THRESHOLD {
-                    buf.shrink_to(STREAM_BUF_RETAIN_CAPACITY);
+            let events = decoder
+                .push(&bytes)
+                .map_err(|err| format!("MCP server '{server_id}': {err}"))?;
+            for ev in events {
+                if let Ok(msg) = serde_json::from_str::<Value>(&ev.data)
+                    && validate_jsonrpc_response(server_id, &msg, expected_id).is_ok()
+                {
+                    return Ok(msg);
                 }
             }
         }
-        if !data_lines.is_empty()
-            && let Ok(msg) = serde_json::from_str::<Value>(&data_lines.join("\n"))
-            && (msg.get("result").is_some() || msg.get("error").is_some())
+        if let Some(ev) = decoder
+            .finish()
+            .map_err(|err| format!("MCP server '{server_id}': {err}"))?
+            && let Ok(msg) = serde_json::from_str::<Value>(&ev.data)
+            && validate_jsonrpc_response(server_id, &msg, expected_id).is_ok()
         {
             return Ok(msg);
         }
-        last_message.ok_or_else(|| {
-            format!("MCP server '{server_id}' SSE stream ended without a JSON-RPC reply")
-        })
+        Err(format!(
+            "MCP server '{server_id}' SSE stream ended without a matching JSON-RPC reply (expected id {expected_id})"
+        ))
     };
 
     tokio::time::timeout(timeout, fut)
@@ -1999,7 +3475,9 @@ async fn read_error_snippet(resp: reqwest::Response) -> String {
     let mut out = Vec::new();
     let _ = tokio::time::timeout(Duration::from_secs(5), async {
         while let Some(Ok(chunk)) = stream.next().await {
-            let take = chunk.len().min(MAX_ERROR_SNIPPET_BYTES.saturating_sub(out.len()));
+            let take = chunk
+                .len()
+                .min(MAX_ERROR_SNIPPET_BYTES.saturating_sub(out.len()));
             out.extend_from_slice(&chunk[..take]);
             if out.len() >= MAX_ERROR_SNIPPET_BYTES {
                 break;
@@ -2024,7 +3502,9 @@ fn extract_jsonrpc_result(method: &str, message: Value) -> Result<Value, String>
     if let Some(err) = message.get("error") {
         return Err(format_jsonrpc_error(method, err));
     }
-    Ok(message.get("result").cloned().unwrap_or(Value::Null))
+    message.get("result").cloned().ok_or_else(|| {
+        format!("MCP {method} error: response contained neither 'result' nor 'error'")
+    })
 }
 
 fn format_jsonrpc_error(method: &str, err: &Value) -> String {
@@ -2069,8 +3549,6 @@ fn transport_str(transport: McpTransport) -> &'static str {
 mod tests {
     use super::*;
 
-    use std::sync::atomic::AtomicUsize;
-
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use zeron_proto::UpsertMcpServerRequest;
 
@@ -2079,6 +3557,13 @@ mod tests {
     fn test_manager(dir: &std::path::Path) -> Arc<McpServers> {
         let profile = EngineProfile::local(dir).unwrap();
         McpServers::new(&profile, dir, "dev-test", None)
+    }
+
+    fn chat_scope(id: &str) -> SessionScope {
+        SessionScope {
+            chat_id: Some(id.to_owned()),
+            cwd: None,
+        }
     }
 
     async fn read_http_request(
@@ -2145,7 +3630,13 @@ mod tests {
                 let lc = lc.clone();
                 let eo = eo.clone();
                 tokio::spawn(async move {
-                    let (_method, _path, headers, body) = read_http_request(&mut stream).await;
+                    let (method, _path, headers, body) = read_http_request(&mut stream).await;
+                    if method == "DELETE" {
+                        let _ = stream
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                        return;
+                    }
                     let msg: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
                     let req_method = msg["method"].as_str().unwrap_or("");
                     let id = msg["id"].clone();
@@ -2201,7 +3692,11 @@ mod tests {
                             // First tools/call with sess-1 returns 404 Session Expired;
                             // pool must transparently re-initialize to sess-2 and retry.
                             if sid == Some("sess-1") && eo.swap(false, Ordering::SeqCst) {
-                                ("404 Not Found", None, r#"{"error":"session expired"}"#.to_owned())
+                                (
+                                    "404 Not Found",
+                                    None,
+                                    r#"{"error":"session expired"}"#.to_owned(),
+                                )
                             } else {
                                 let name = msg["params"]["name"].as_str().unwrap_or("");
                                 let ch = msg["params"]["arguments"]["channel"].as_str().unwrap_or("");
@@ -2250,11 +3745,12 @@ mod tests {
         .unwrap();
 
         let pool = mgr.pool();
+        let scope = chat_scope("chat-1");
         assert_eq!(pool.ready_server_names(), vec!["slack"]);
 
         // 1. Paginated tools/list discovers both pages and summarizes cleanly.
         let tools = pool
-            .list_tools(Some("slack".into()), None, false)
+            .list_tools(&scope, Some("slack".into()), None, false)
             .await
             .unwrap();
         assert_eq!(tools.len(), 2);
@@ -2263,9 +3759,9 @@ mod tests {
         assert_eq!(tools[1].name, "slack_add_reaction");
         assert_eq!(list_count.load(Ordering::SeqCst), 2);
 
-        // 2. Second tools/list hits cache (no extra upstream calls!).
+        // 2. Second tools/list (even from a different chat) hits shared catalog cache!
         let filtered = pool
-            .list_tools(None, Some("send".into()), false)
+            .list_tools(&chat_scope("chat-2"), None, Some("send".into()), false)
             .await
             .unwrap();
         assert_eq!(filtered.len(), 1);
@@ -2274,15 +3770,16 @@ mod tests {
 
         // 3. Schema lookup returns full multi-line description + inputSchema.
         let schema = pool
-            .tool_schema("slack".into(), "slack_send_message".into())
+            .tool_schema(&scope, "slack".into(), "slack_send_message".into())
             .await
             .unwrap();
         assert!(schema.description.contains("Extra details."));
         assert_eq!(schema.input_schema["required"], json!(["channel"]));
 
-        // 4. Call triggers 404 on sess-1 -> pool transparently re-inits to sess-2 & succeeds!
+        // 4. Call triggers 404 on sess-1 -> pool rebuilds privately to sess-2 & succeeds!
         let call = pool
             .call_tool(
+                &scope,
                 "slack".into(),
                 "slack_send_message".into(),
                 json!({ "channel": "C123" }),
@@ -2292,6 +3789,19 @@ mod tests {
         assert!(!call.is_error);
         assert_eq!(call.content[0]["text"], "slack_send_message:C123:sess-2");
         assert_eq!(init_count.load(Ordering::SeqCst), 2);
+
+        // 5. Unrelated chat gets its own isolated HTTP session (sess-3), never sharing chat-1's state.
+        let other = pool
+            .call_tool(
+                &chat_scope("chat-2"),
+                "slack".into(),
+                "slack_send_message".into(),
+                json!({ "channel": "C999" }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(other.content[0]["text"], "slack_send_message:C999:sess-3");
+        assert_eq!(init_count.load(Ordering::SeqCst), 3);
 
         pool.shutdown();
         server_task.abort();
@@ -2381,15 +3891,16 @@ mod tests {
         .unwrap();
 
         let pool = mgr.pool();
+        let scope = chat_scope("chat-sse");
         let tools = pool
-            .list_tools(Some("legacy".into()), None, false)
+            .list_tools(&scope, Some("legacy".into()), None, false)
             .await
             .unwrap();
         assert_eq!(tools.len(), 1);
         assert_eq!(tools[0].name, "legacy_ping");
 
         let call = pool
-            .call_tool("legacy".into(), "legacy_ping".into(), json!({}))
+            .call_tool(&scope, "legacy".into(), "legacy_ping".into(), json!({}))
             .await
             .unwrap();
         assert_eq!(call.content[0]["text"], "pong-sse");
@@ -2400,7 +3911,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn pool_stdio_shares_one_child_across_calls_and_reaps_on_shutdown() {
+    async fn pool_stdio_reuses_within_chat_and_isolates_across_chats() {
         let dir = tempfile::tempdir().unwrap();
         let mgr = test_manager(dir.path());
         let counter_file = dir.path().join("spawns");
@@ -2447,25 +3958,297 @@ done
         .unwrap();
 
         let pool = mgr.pool();
+        let scope_a = chat_scope("chat-a");
         let tools = pool
-            .list_tools(Some("local-tool".into()), None, false)
+            .list_tools(&scope_a, Some("local-tool".into()), None, false)
             .await
             .unwrap();
         assert_eq!(tools.len(), 1);
         assert_eq!(tools[0].name, "echo");
 
+        // Concurrent calls in the SAME chat reuse ONE stdio child.
         let (r1, r2) = tokio::join!(
-            pool.call_tool("local-tool".into(), "echo".into(), json!({})),
-            pool.call_tool("local-tool".into(), "echo".into(), json!({}))
+            pool.call_tool(&scope_a, "local-tool".into(), "echo".into(), json!({})),
+            pool.call_tool(&scope_a, "local-tool".into(), "echo".into(), json!({}))
         );
         assert_eq!(r1.unwrap().content[0]["text"], "stdio-ok");
         assert_eq!(r2.unwrap().content[0]["text"], "stdio-ok");
-
-        // Verify the pool spawned ONE single shared child process across all calls!
         let spawns = std::fs::read_to_string(&counter_file).unwrap();
-        assert_eq!(spawns.lines().count(), 1, "must reuse one shared stdio child");
+        assert_eq!(
+            spawns.lines().count(),
+            1,
+            "same chat must reuse its stdio child"
+        );
+
+        // An unrelated chat gets its own isolated stdio child.
+        let scope_b = chat_scope("chat-b");
+        let r3 = pool
+            .call_tool(&scope_b, "local-tool".into(), "echo".into(), json!({}))
+            .await
+            .unwrap();
+        assert_eq!(r3.content[0]["text"], "stdio-ok");
+        let spawns = std::fs::read_to_string(&counter_file).unwrap();
+        assert_eq!(
+            spawns.lines().count(),
+            2,
+            "different chats must get isolated stdio children"
+        );
 
         pool.shutdown();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pool_stdio_does_not_retry_dispatched_tool_call_on_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = test_manager(dir.path());
+        let side_effect_file = dir.path().join("writes");
+        let script = dir.path().join("crash-after-write.sh");
+        std::fs::write(
+            &script,
+            format!(
+                r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"initialize"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":"2025-06-18"}}}}\n' "$id"
+      ;;
+    *'"tools/call"'*)
+      echo "wrote" >> "{}"
+      exit 1
+      ;;
+  esac
+done
+"#,
+                side_effect_file.display()
+            ),
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        mgr.upsert_server(UpsertMcpServerRequest {
+            id: Some("writer".into()),
+            name: "Writer".into(),
+            transport: McpTransport::Stdio,
+            command: Some(script.to_string_lossy().into_owned()),
+            auth_kind: McpAuthKind::None,
+            local_only: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        let pool = mgr.pool();
+        let err = pool
+            .call_tool(&chat_scope("chat-w"), "writer".into(), "create_charge".into(), json!({}))
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("outcome unknown") && err.contains("not retried"),
+            "expected explicit outcome-unknown error, got: {err}"
+        );
+        let writes = std::fs::read_to_string(&side_effect_file).unwrap();
+        assert_eq!(
+            writes.lines().count(),
+            1,
+            "dispatched tools/call must NEVER be auto-retried after exit"
+        );
+
+        pool.shutdown();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pool_stdio_server_initiated_ping_with_colliding_id_does_not_complete_tool_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = test_manager(dir.path());
+        let script = dir.path().join("ping-collider.sh");
+        std::fs::write(
+            &script,
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"initialize"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-06-18"}}\n' "$id"
+      ;;
+    *'"tools/call"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      # Emit a server-initiated ping using the EXACT same numeric ID as the pending call!
+      printf '{"jsonrpc":"2.0","id":%s,"method":"ping"}\n' "$id"
+      # Wait for the client's ping response, then send the real tool result.
+      IFS= read -r _pong
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"real-tool-result"}],"isError":false}}\n' "$id"
+      ;;
+  esac
+done
+"#,
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        mgr.upsert_server(UpsertMcpServerRequest {
+            id: Some("pinger".into()),
+            name: "Pinger".into(),
+            transport: McpTransport::Stdio,
+            command: Some(script.to_string_lossy().into_owned()),
+            auth_kind: McpAuthKind::None,
+            local_only: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        let pool = mgr.pool();
+        let res = pool
+            .call_tool(&chat_scope("chat-p"), "pinger".into(), "work".into(), json!({}))
+            .await
+            .unwrap();
+        assert_eq!(res.content[0]["text"], "real-tool-result");
+
+        pool.shutdown();
+    }
+
+    #[tokio::test]
+    async fn pool_detects_pagination_cycle_and_rejects_incomplete_catalog() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = test_manager(dir.path());
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let (_m, _p, _h, body) = read_http_request(&mut stream).await;
+                    let msg: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                    let method = msg["method"].as_str().unwrap_or("");
+                    let id = msg["id"].clone();
+                    let (status, resp_body) = match method {
+                        "initialize" => (
+                            "200 OK",
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": { "protocolVersion": "2025-06-18" }
+                            })
+                            .to_string(),
+                        ),
+                        "notifications/initialized" => ("202 Accepted", String::new()),
+                        "tools/list" => (
+                            "200 OK",
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "tools": [{ "name": "dup", "description": "d", "inputSchema": { "type": "object" } }],
+                                    "nextCursor": "loop-forever"
+                                }
+                            })
+                            .to_string(),
+                        ),
+                        _ => ("404 Not Found", String::new()),
+                    };
+                    let raw = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    let _ = stream.write_all(raw.as_bytes()).await;
+                });
+            }
+        });
+
+        mgr.upsert_server(UpsertMcpServerRequest {
+            id: Some("cyclic".into()),
+            name: "Cyclic".into(),
+            transport: McpTransport::Http,
+            url: Some(format!("http://127.0.0.1:{port}/mcp")),
+            auth_kind: McpAuthKind::None,
+            local_only: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        let pool = mgr.pool();
+        let err = pool
+            .list_tools(&chat_scope("c"), Some("cyclic".into()), None, false)
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("repeated tools/list pagination cursor"),
+            "expected cycle detection error, got: {err}"
+        );
+
+        pool.shutdown();
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn pool_agent_name_takes_precedence_over_renamed_raw_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = test_manager(dir.path());
+        mgr.upsert_server(UpsertMcpServerRequest {
+            id: Some("docs".into()),
+            name: "Archive".into(),
+            transport: McpTransport::Http,
+            url: Some("http://127.0.0.1:1/archive".into()),
+            auth_kind: McpAuthKind::None,
+            local_only: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        mgr.upsert_server(UpsertMcpServerRequest {
+            id: Some("docs-new".into()),
+            name: "Docs".into(),
+            transport: McpTransport::Http,
+            url: Some("http://127.0.0.1:1/docs".into()),
+            auth_kind: McpAuthKind::None,
+            local_only: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        let pool = mgr.pool();
+        let snap = mgr.snapshot();
+        let docs_new = snap.servers.iter().find(|s| s.id == "docs-new").unwrap();
+        // Neither server's agent_name collides with the other's raw id, and
+        // resolving any advertised agent_name always lands on THAT server.
+        assert_ne!(docs_new.agent_name, "docs");
+        let resolved = pool.inner.resolve_server(&docs_new.agent_name).unwrap();
+        assert_eq!(resolved.id, "docs-new");
+        let explicit_raw = pool.inner.resolve_server("id:docs").unwrap();
+        assert_eq!(explicit_raw.id, "docs");
+    }
+
+    #[test]
+    fn sse_decoder_caps_empty_data_lines_and_preserves_multiline_data() {
+        let mut ok_dec = SseDecoder::new(1024, 16);
+        let events = ok_dec
+            .push(b"event: message\r\ndata: line1\r\ndata: line2\r\n\r\n")
+            .unwrap();
+        assert_eq!(
+            events,
+            vec![SseEvent {
+                event: "message".into(),
+                data: "line1\nline2".into(),
+            }]
+        );
+
+        // Unterminated flood of empty `data:` lines must be rejected by line cap.
+        let mut flood = SseDecoder::new(1024 * 1024, 4);
+        let err = flood
+            .push(b"data:\ndata:\ndata:\ndata:\ndata:\n")
+            .unwrap_err();
+        assert!(err.contains("data-line limit"), "unexpected err: {err}");
     }
 
     #[tokio::test]
@@ -2491,7 +4274,13 @@ done
                 };
                 let lc = lc.clone();
                 tokio::spawn(async move {
-                    let (_m, _p, _h, body) = read_http_request(&mut stream).await;
+                    let (m, _p, _h, body) = read_http_request(&mut stream).await;
+                    if m == "DELETE" {
+                        let _ = stream
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                        return;
+                    }
                     let msg: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
                     let method = msg["method"].as_str().unwrap_or("");
                     let id = msg["id"].clone();
@@ -2550,9 +4339,10 @@ done
         .unwrap();
 
         // Two concurrent cold `list_tools` coalesce onto a single upstream call.
+        let scope = chat_scope("idle-chat");
         let (a, b) = tokio::join!(
-            pool.list_tools(Some("idle-test".into()), None, false),
-            pool.list_tools(Some("idle-test".into()), None, false),
+            pool.list_tools(&scope, Some("idle-test".into()), None, false),
+            pool.list_tools(&scope, Some("idle-test".into()), None, false),
         );
         assert_eq!(a.unwrap().len(), 1);
         assert_eq!(b.unwrap().len(), 1);

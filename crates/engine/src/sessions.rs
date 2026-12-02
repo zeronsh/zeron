@@ -227,7 +227,9 @@ struct RunHandle {
     /// Fingerprint of direct `extra_mcp` servers stamped at launch (plugin
     /// native MCP servers or `ZERON_DIRECT_MCP=1` servers). Pooled external
     /// MCP servers update live in `McpClientPool` without restarting sessions.
-    extra_mcp_key: Vec<(String, String, Vec<String>)>,
+    /// Digest of the actual stamped `extra_mcp` servers (including stdio env,
+    /// excluding ephemeral per-run grant tokens).
+    extra_mcp_key: [u8; 32],
     /// How Zeron's own tools were attached at launch (CLI-only, 2-tool compact
     /// bridge for sandboxed Codex, or legacy 58-tool MCP server).
     tools_mode: ZeronToolsMode,
@@ -257,8 +259,66 @@ pub(super) struct ZeronToolsSetup {
     pub(super) mode: ZeronToolsMode,
     pub(super) mcp: Option<zeron_proto::McpServer>,
     pub(super) grant: Option<zeron_mcp::http::Grant>,
+    pub(super) run_file: Option<std::path::PathBuf>,
+    pub(super) include_managed_external_mcp: bool,
     pub(super) system_instructions: Option<String>,
     pub(super) disable_native_subagents: bool,
+}
+
+/// Compute a deterministic SHA-256 digest of the exact `extra_mcp` servers
+/// stamped onto a launch (including transport, stable identity, command/URL,
+/// args, non-auth HTTP headers, and all stdio environment variables while
+/// excluding ephemeral per-run grant tokens). Never logged raw.
+pub(super) fn extra_mcp_digest(servers: &[zeron_proto::McpServer]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut ordered: Vec<&zeron_proto::McpServer> = servers.iter().collect();
+    ordered.sort_by(|a, b| a.name.cmp(&b.name));
+    let mut h = Sha256::new();
+    let feed_str = |h: &mut Sha256, s: &str| {
+        h.update((s.len() as u64).to_le_bytes());
+        h.update(s.as_bytes());
+    };
+    h.update((ordered.len() as u64).to_le_bytes());
+    for s in ordered {
+        feed_str(&mut h, &s.name);
+        feed_str(&mut h, &s.command);
+        h.update((s.args.len() as u64).to_le_bytes());
+        for a in &s.args {
+            feed_str(&mut h, a);
+        }
+        if let Some(http) = &s.http {
+            h.update([1u8]);
+            feed_str(&mut h, &http.url);
+            let mut hdrs: Vec<(&String, &String)> = http
+                .headers
+                .iter()
+                .filter(|(k, _)| !k.eq_ignore_ascii_case("authorization"))
+                .collect();
+            hdrs.sort_by(|a, b| a.0.cmp(b.0));
+            h.update((hdrs.len() as u64).to_le_bytes());
+            for (k, v) in hdrs {
+                feed_str(&mut h, k);
+                feed_str(&mut h, v);
+            }
+        } else {
+            h.update([0u8]);
+        }
+        let env_filtered: Vec<(&String, &String)> = s
+            .env
+            .iter()
+            .filter(|(k, _)| {
+                k.as_str() != zeron_proto::McpServer::TOKEN_ENV
+                    && k.as_str() != zeron_proto::McpServer::TOKEN_FILE_ENV
+                    && k.as_str() != zeron_proto::McpServer::RUN_FILE_ENV
+            })
+            .collect();
+        h.update((env_filtered.len() as u64).to_le_bytes());
+        for (k, v) in env_filtered {
+            feed_str(&mut h, k);
+            feed_str(&mut h, v);
+        }
+    }
+    h.finalize().into()
 }
 
 /// Opt-in legacy escape hatch: when `ZERON_LEGACY_MCP=1` (or `true`), stamp
@@ -435,6 +495,27 @@ struct Inner {
     /// What each chat's own runtime waits on ([`ParkedWait`]), which its row
     /// shows together with what it delegated.
     runtime_waits: Mutex<HashMap<String, zeron_proto::SessionWaiting>>,
+    /// Whether `ensure_cli_shim` installed a usable `zeron` executable on PATH
+    /// (`CliOnly` mode requires both a verified shim and a verified run file).
+    cli_shim_ready: std::sync::atomic::AtomicBool,
+    /// Per-chat blocking-wait counters combining harness open-tool counts with
+    /// authenticated `Tools::await_turn` dispatches (covers `--stdin` CLI calls).
+    wait_state: Mutex<HashMap<String, ChatWaitState>>,
+}
+
+#[derive(Default)]
+struct ChatWaitState {
+    open_tools: usize,
+    parsed_waits: usize,
+    auth_waits: usize,
+}
+
+impl ChatWaitState {
+    fn is_blocked(&self) -> bool {
+        self.open_tools > 0
+            && (self.parsed_waits == self.open_tools
+                || (self.auth_waits > 0 && self.auth_waits >= self.open_tools))
+    }
 }
 
 /// See [`Inner::held_ends`].
@@ -632,8 +713,19 @@ impl SessionsEngine {
                 held_ends: Mutex::new(HashMap::new()),
                 resuming: Mutex::default(),
                 runtime_waits: Mutex::new(HashMap::new()),
+                cli_shim_ready: std::sync::atomic::AtomicBool::new(
+                    zeron_harness::zeron_cli_bin_dir().is_some(),
+                ),
+                wait_state: Mutex::new(HashMap::new()),
             }),
         }
+    }
+
+    /// Record whether `managed::ensure_cli_shim` succeeded for this engine.
+    pub fn set_cli_shim_ready(&self, ready: bool) {
+        self.inner
+            .cli_shim_ready
+            .store(ready, std::sync::atomic::Ordering::Release);
     }
 
     pub(crate) fn set_delegations(&self, delegations: crate::delegation::Delegations) {
@@ -792,18 +884,35 @@ impl SessionsEngine {
         pool: Option<Arc<dyn zeron_mcp::ExternalMcpPool>>,
     ) -> std::io::Result<()> {
         let tools_pool = pool.clone();
+        let inner_weak = Arc::downgrade(&self.inner);
+        let wait_observer: zeron_mcp::BlockingWaitObserver =
+            Arc::new(move |chat_id: &str, active: bool| {
+                if let Some(inner) = inner_weak.upgrade() {
+                    inner.note_auth_blocking_wait(chat_id, active);
+                }
+            });
         let factory: zeron_mcp::http::ToolsFactory = Arc::new(move |origin: &zeron_mcp::Origin| {
             let chat = origin.chat_id.clone().unwrap_or_default();
-            Arc::new(zeron_mcp::Tools::with_pool(
-                Arc::new(zeron_mcp::Zeron::with_client(
-                    zeron_rpc::memory_client(zeron_rpc::agent_service(service.clone(), chat)),
-                    origin.clone(),
-                )),
-                tools_pool.clone(),
-            ))
+            Arc::new(
+                zeron_mcp::Tools::with_pool(
+                    Arc::new(zeron_mcp::Zeron::with_client(
+                        zeron_rpc::memory_client(zeron_rpc::agent_service(service.clone(), chat)),
+                        origin.clone(),
+                    )),
+                    tools_pool.clone(),
+                )
+                .with_wait_observer(wait_observer.clone()),
+            )
         });
         let endpoint =
             zeron_mcp::http::McpHttpServer::bind_with_backends(factory, external, pool).await?;
+        #[cfg(unix)]
+        endpoint.set_peer_authorizer(Arc::new(|peer_pid: u32, origin: &zeron_mcp::Origin| {
+            let Some(chat_id) = origin.chat_id.as_deref().filter(|s| !s.is_empty()) else {
+                return true;
+            };
+            zeron_harness::process::registry::authorize_peer_pid_for_chat(peer_pid, chat_id)
+        }));
         *lock(&self.inner.mcp_endpoint) = Some(Arc::new(endpoint));
         Ok(())
     }
@@ -1473,9 +1582,13 @@ impl SessionsEngine {
             tracing::info!(chat = %chat_id, "auto-resume skipped: the chat moved on");
             return Ok(String::new());
         }
-        // Code Mode is owned by this host's provider settings and stamped in
-        // `drive_run`; normalize here so parked-session routing and mid-turn
-        // guards go through `code_mode_changed`.
+        // Host-owned fields are always stripped at common ingress and rebuilt
+        // exclusively from trusted host state before routing, journaling, or
+        // warm-start matching.
+        request.mcp = None;
+        request.extra_mcp.clear();
+        request.system_instructions = None;
+        request.disable_native_subagents = false;
         request.code_mode = false;
         request.zeron_mcp_only = false;
         let routed = lock(&self.inner.runs).get(chat_id).map(|h| {
@@ -1540,7 +1653,7 @@ impl SessionsEngine {
                 || self.code_mode_changed(chat_id, harness_id, code_mode)
                 || self.zeron_mcp_only_changed(chat_id, harness_id, zeron_mcp_only)
                 || self.delegation_changed(chat_id, delegation)
-                || self.extra_mcp_changed(chat_id, &extra_mcp_key)
+                || self.extra_mcp_changed(chat_id, harness_id, &request, &extra_mcp_key)
                 || self.tools_mode_changed(chat_id, harness_id, &request, tools_mode)
             {
                 None
@@ -1867,7 +1980,7 @@ impl SessionsEngine {
                 code_mode,
                 zeron_mcp_only,
                 delegation,
-                extra_mcp_key: self.inner.extra_mcp_fingerprint(),
+                extra_mcp_key: self.inner.expected_extra_mcp_key(harness_id, &request),
                 tools_mode: self.inner.zeron_tools_mode(harness_id, &request),
             },
         );
@@ -2074,13 +2187,15 @@ impl SessionsEngine {
     fn extra_mcp_changed(
         &self,
         chat_id: &str,
-        started: &[(String, String, Vec<String>)],
+        harness_id: HarnessId,
+        request: &RunRequest,
+        started: &[u8; 32],
     ) -> bool {
         if self.turn_in_flight(chat_id) || self.holds_background_work(chat_id) {
             return false;
         }
-        let current = self.inner.extra_mcp_fingerprint();
-        if current == started {
+        let current = self.inner.expected_extra_mcp_key(harness_id, request);
+        if &current == started {
             return false;
         }
         tracing::info!(chat = %chat_id, "direct extra MCP servers changed; replacing the parked session");
@@ -2094,9 +2209,6 @@ impl SessionsEngine {
         request: &RunRequest,
         started: ZeronToolsMode,
     ) -> bool {
-        if self.turn_in_flight(chat_id) || self.holds_background_work(chat_id) {
-            return false;
-        }
         let current = self.inner.zeron_tools_mode(harness_id, request);
         if current == started {
             return false;
@@ -2106,9 +2218,43 @@ impl SessionsEngine {
             harness = ?harness_id,
             ?started,
             ?current,
-            "Zeron tools transport changed; replacing the parked session"
+            "Zeron tools transport changed; replacing the runtime"
         );
         true
+    }
+
+    /// True when `request` would require replacing a live runtime's Zeron tool
+    /// transport (e.g. Codex switching between `FullAccess`/CLI-only and
+    /// `Supervised`/`CompactBridge`) while a turn or background work is active,
+    /// so the turn must wait in the queue instead of running on the wrong transport
+    /// or killing active background work.
+    pub fn transport_restart_blocked_by_busy(
+        &self,
+        chat_id: &str,
+        harness_id: HarnessId,
+        request: &RunRequest,
+    ) -> bool {
+        if !self.turn_in_flight(chat_id) && !self.holds_background_work(chat_id) {
+            return false;
+        }
+        let wanted = self.inner.zeron_tools_mode(harness_id, request);
+        lock(&self.inner.runs)
+            .get(chat_id)
+            .is_some_and(|h| h.tools_mode != wanted)
+    }
+
+    /// Same check for a queued row carrying `ChatConfig` while background work
+    /// is active on an otherwise idle runtime.
+    pub fn config_requires_transport_restart(
+        &self,
+        chat_id: &str,
+        harness_id: HarnessId,
+        access: zeron_proto::AccessMode,
+    ) -> bool {
+        let wanted = self.inner.zeron_tools_mode_for_access(harness_id, access);
+        lock(&self.inner.runs)
+            .get(chat_id)
+            .is_some_and(|h| h.tools_mode != wanted)
     }
 
     /// A warm send's prompt with the fork's copied history in front, when the
@@ -3586,6 +3732,34 @@ impl Inner {
         });
     }
 
+    fn note_auth_blocking_wait(&self, chat_id: &str, active: bool) {
+        let blocked = {
+            let mut map = lock(&self.wait_state);
+            let entry = map.entry(chat_id.to_owned()).or_default();
+            if active {
+                entry.auth_waits = entry.auth_waits.saturating_add(1);
+            } else {
+                entry.auth_waits = entry.auth_waits.saturating_sub(1);
+            }
+            entry.is_blocked()
+        };
+        self.set_blocked_on_wait(chat_id, blocked);
+    }
+
+    fn update_parsed_wait_state(&self, chat_id: &str, open_tools: usize, parsed_waits: usize) {
+        let blocked = {
+            let mut map = lock(&self.wait_state);
+            let entry = map.entry(chat_id.to_owned()).or_default();
+            entry.open_tools = open_tools;
+            entry.parsed_waits = parsed_waits;
+            if open_tools == 0 {
+                entry.auth_waits = 0;
+            }
+            entry.is_blocked()
+        };
+        self.set_blocked_on_wait(chat_id, blocked);
+    }
+
     fn publish_waiting(&self, chat_id: &str) {
         let waiting = self.compose_waiting(chat_id, self.delegated_waits(chat_id));
         self.change_row(chat_id, |row| {
@@ -3746,14 +3920,29 @@ impl Inner {
         harness_id: HarnessId,
         request: &RunRequest,
     ) -> ZeronToolsMode {
+        self.zeron_tools_mode_for_access(harness_id, request.effective_access())
+    }
+
+    pub(super) fn zeron_tools_mode_for_access(
+        &self,
+        harness_id: HarnessId,
+        access: zeron_proto::AccessMode,
+    ) -> ZeronToolsMode {
         if lock(&self.mcp_endpoint).is_some() {
             if legacy_mcp_enabled() {
                 return ZeronToolsMode::LegacyMcp;
             }
-            if harness_id == HarnessId::Codex
-                && request.effective_access() != zeron_proto::AccessMode::FullAccess
-            {
+            if harness_id == HarnessId::Codex && access != zeron_proto::AccessMode::FullAccess {
                 return ZeronToolsMode::CompactBridge;
+            }
+            // Commit CLI-only only when the `zeron` CLI shim is installed on PATH;
+            // otherwise fall back to a functioning MCP transport.
+            if !self.cli_shim_ready.load(std::sync::atomic::Ordering::Acquire) {
+                return if harness_id == HarnessId::Codex {
+                    ZeronToolsMode::CompactBridge
+                } else {
+                    ZeronToolsMode::LegacyMcp
+                };
             }
             return ZeronToolsMode::CliOnly;
         }
@@ -3764,12 +3953,30 @@ impl Inner {
         }
     }
 
+    fn allows_external_pool_calls_for(
+        mode: ZeronToolsMode,
+        access: zeron_proto::AccessMode,
+    ) -> bool {
+        mode == ZeronToolsMode::CliOnly || access == zeron_proto::AccessMode::FullAccess
+    }
+
+    fn include_managed_external_mcp_for(
+        &self,
+        mode: ZeronToolsMode,
+        access: zeron_proto::AccessMode,
+    ) -> bool {
+        direct_mcp_enabled()
+            || !Self::allows_external_pool_calls_for(mode, access)
+            || lock(&self.mcp_endpoint).is_none()
+    }
+
     /// Build the developer/system instructions for `mode` (used both to stamp a
     /// run and to check whether a warm start matches the current server list).
     pub(super) fn zeron_system_instructions(
         &self,
         chat_id: &str,
         mode: ZeronToolsMode,
+        access: zeron_proto::AccessMode,
         side_chats_only: bool,
         waits: bool,
     ) -> Option<String> {
@@ -3778,6 +3985,7 @@ impl Inner {
             ZeronToolsMode::CompactBridge => true,
             ZeronToolsMode::LegacyMcp | ZeronToolsMode::None => return None,
         };
+        let allow_external_pool_calls = Self::allows_external_pool_calls_for(mode, access);
         let delegation = self.delegation(chat_id);
         let external_servers = self.external_server_names();
         Some(zeron_mcp::cli_instructions(
@@ -3786,11 +3994,13 @@ impl Inner {
             delegation,
             &external_servers,
             sandboxed_bridge,
+            allow_external_pool_calls,
         ))
     }
 
-    /// Build Zeron's tool transport (`mcp`, `grant`, `system_instructions`,
-    /// `disable_native_subagents`) for a run or warm start of `chat_id`.
+    /// Build Zeron's tool transport (`mcp`, `grant`, `run_file`,
+    /// `system_instructions`, `disable_native_subagents`) for a run or warm
+    /// start of `chat_id`.
     pub(super) fn build_zeron_tools(
         &self,
         chat_id: &str,
@@ -3799,24 +4009,78 @@ impl Inner {
         side_chats_only: bool,
         waits: bool,
     ) -> ZeronToolsSetup {
-        let mode = self.zeron_tools_mode(harness_id, request);
+        let access = request.effective_access();
+        let cwd = Some(request.cwd.clone());
+        let mode = self.zeron_tools_mode_for_access(harness_id, access);
+        let fallback_mcp = |compact_bridge: bool| {
+            let allow_external_pool_calls =
+                Self::allows_external_pool_calls_for(
+                    if compact_bridge {
+                        ZeronToolsMode::CompactBridge
+                    } else {
+                        ZeronToolsMode::LegacyMcp
+                    },
+                    access,
+                );
+            match self.zeron_mcp(
+                chat_id,
+                side_chats_only,
+                waits,
+                compact_bridge,
+                access,
+                cwd.clone(),
+                allow_external_pool_calls,
+            ) {
+                Some((server, grant)) => {
+                    let final_mode = if compact_bridge {
+                        ZeronToolsMode::CompactBridge
+                    } else {
+                        ZeronToolsMode::LegacyMcp
+                    };
+                    ZeronToolsSetup {
+                        mode: final_mode,
+                        mcp: Some(server),
+                        grant,
+                        run_file: None,
+                        include_managed_external_mcp: self
+                            .include_managed_external_mcp_for(final_mode, access),
+                        system_instructions: self.zeron_system_instructions(
+                            chat_id,
+                            final_mode,
+                            access,
+                            side_chats_only,
+                            waits,
+                        ),
+                        disable_native_subagents: compact_bridge && side_chats_only,
+                    }
+                }
+                None => ZeronToolsSetup {
+                    mode: ZeronToolsMode::None,
+                    mcp: None,
+                    grant: None,
+                    run_file: None,
+                    include_managed_external_mcp: self
+                        .include_managed_external_mcp_for(ZeronToolsMode::None, access),
+                    system_instructions: None,
+                    disable_native_subagents: false,
+                },
+            }
+        };
+
         match mode {
             ZeronToolsMode::None => ZeronToolsSetup {
                 mode,
                 mcp: None,
                 grant: None,
+                run_file: None,
+                include_managed_external_mcp: self
+                    .include_managed_external_mcp_for(ZeronToolsMode::None, access),
                 system_instructions: None,
                 disable_native_subagents: false,
             },
             ZeronToolsMode::CliOnly => {
                 let Some(endpoint) = lock(&self.mcp_endpoint).clone() else {
-                    return ZeronToolsSetup {
-                        mode: ZeronToolsMode::None,
-                        mcp: None,
-                        grant: None,
-                        system_instructions: None,
-                        disable_native_subagents: false,
-                    };
+                    return fallback_mcp(false);
                 };
                 let delegation = self.delegation(chat_id);
                 let origin = zeron_mcp::Origin {
@@ -3826,86 +4090,63 @@ impl Inner {
                     waits_on_background: waits,
                     delegation,
                     compact_bridge: false,
+                    access,
+                    cwd: cwd.clone(),
+                    allow_external_pool_calls: true,
                 };
                 match endpoint.grant(origin) {
-                    Ok(grant) => ZeronToolsSetup {
-                        mode,
-                        mcp: None,
-                        grant: Some(grant),
-                        system_instructions: self.zeron_system_instructions(
-                            chat_id,
-                            mode,
-                            side_chats_only,
-                            waits,
-                        ),
-                        disable_native_subagents: side_chats_only,
-                    },
-                    Err(err) => {
-                        tracing::warn!(error = %err, "no token for CLI-only Zeron tools; falling back to legacy MCP");
-                        let (mcp, grant) = match self.zeron_mcp(chat_id, side_chats_only, waits, false) {
-                            Some((s, g)) => (Some(s), g),
-                            None => (None, None),
-                        };
-                        ZeronToolsSetup {
-                            mode: if mcp.is_some() { ZeronToolsMode::LegacyMcp } else { ZeronToolsMode::None },
-                            mcp,
-                            grant,
-                            system_instructions: None,
-                            disable_native_subagents: false,
+                    Ok(grant) => {
+                        grant.require_uds_peer_identity();
+                        match grant.run_file() {
+                            Ok(run_file) => ZeronToolsSetup {
+                                mode,
+                                mcp: None,
+                                grant: Some(grant),
+                                run_file: Some(run_file),
+                                include_managed_external_mcp: self
+                                    .include_managed_external_mcp_for(mode, access),
+                                system_instructions: self.zeron_system_instructions(
+                                    chat_id,
+                                    mode,
+                                    access,
+                                    side_chats_only,
+                                    waits,
+                                ),
+                                disable_native_subagents: side_chats_only,
+                            },
+                            Err(err) => {
+                                tracing::warn!(
+                                    error = %err,
+                                    "could not create per-run ZERON_RUN_FILE; falling back to MCP transport"
+                                );
+                                fallback_mcp(harness_id == HarnessId::Codex)
+                            }
                         }
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            error = %err,
+                            "no token for CLI-only Zeron tools; falling back to MCP transport"
+                        );
+                        fallback_mcp(harness_id == HarnessId::Codex)
                     }
                 }
             }
-            ZeronToolsMode::CompactBridge => {
-                match self.zeron_mcp(chat_id, side_chats_only, waits, true) {
-                    Some((server, grant)) => ZeronToolsSetup {
-                        mode,
-                        mcp: Some(server),
-                        grant,
-                        system_instructions: self.zeron_system_instructions(
-                            chat_id,
-                            mode,
-                            side_chats_only,
-                            waits,
-                        ),
-                        disable_native_subagents: side_chats_only,
-                    },
-                    None => ZeronToolsSetup {
-                        mode: ZeronToolsMode::None,
-                        mcp: None,
-                        grant: None,
-                        system_instructions: None,
-                        disable_native_subagents: false,
-                    },
-                }
-            }
-            ZeronToolsMode::LegacyMcp => {
-                match self.zeron_mcp(chat_id, side_chats_only, waits, false) {
-                    Some((server, grant)) => ZeronToolsSetup {
-                        mode,
-                        mcp: Some(server),
-                        grant,
-                        system_instructions: None,
-                        disable_native_subagents: false,
-                    },
-                    None => ZeronToolsSetup {
-                        mode: ZeronToolsMode::None,
-                        mcp: None,
-                        grant: None,
-                        system_instructions: None,
-                        disable_native_subagents: false,
-                    },
-                }
-            }
+            ZeronToolsMode::CompactBridge => fallback_mcp(true),
+            ZeronToolsMode::LegacyMcp => fallback_mcp(false),
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn zeron_mcp(
         &self,
         chat_id: &str,
         side_chats_only: bool,
         waits: bool,
         compact_bridge: bool,
+        access: zeron_proto::AccessMode,
+        cwd: Option<String>,
+        allow_external_pool_calls: bool,
     ) -> Option<(zeron_proto::McpServer, Option<zeron_mcp::http::Grant>)> {
         let command = crate::managed::mcp_executable()?.to_str()?.to_owned();
         let mut env: std::collections::BTreeMap<String, String> = [
@@ -3926,6 +4167,9 @@ impl Inner {
                 "1".to_owned(),
             );
         }
+        if !allow_external_pool_calls {
+            env.insert("ZERON_RESTRICT_EXTERNAL_POOL".to_owned(), "1".to_owned());
+        }
         let delegation = self.delegation(chat_id);
         if let Some(value) = delegation.env_value() {
             env.insert(
@@ -3942,6 +4186,9 @@ impl Inner {
                 waits_on_background: waits,
                 delegation,
                 compact_bridge,
+                access,
+                cwd,
+                allow_external_pool_calls,
             };
             match endpoint.grant(origin) {
                 Ok(grant) => {
@@ -4013,6 +4260,7 @@ impl Inner {
     /// and `zeron mcp …` in its shell with zero persistent connections, zero
     /// bearer exposure in process env, and a var name that survives Codex's
     /// `*KEY*`/`*SECRET*`/`*TOKEN*` shell env filter.
+    #[cfg(test)]
     pub(super) fn inject_mcp_cli_env(
         &self,
         env: &mut std::collections::BTreeMap<String, String>,
@@ -4050,6 +4298,7 @@ impl Inner {
     pub(super) fn extra_mcp_servers(
         &self,
         grant: Option<&zeron_mcp::http::Grant>,
+        include_managed_external: bool,
     ) -> Vec<zeron_proto::McpServer> {
         let mut out = self
             .plugins
@@ -4062,7 +4311,7 @@ impl Inner {
             .collect();
         seen.insert("zeron".to_owned());
 
-        if direct_mcp_enabled()
+        if include_managed_external
             && let Some(mcp_servers) = self.mcp_servers.get()
         {
             let endpoint = lock(&self.mcp_endpoint).clone();
@@ -4076,44 +4325,18 @@ impl Inner {
         out
     }
 
-    /// Stable fingerprint of direct `extra_mcp` servers (ignoring per-run grant
-    /// tokens) used to decide when a parked session must be replaced.
-    pub(super) fn extra_mcp_fingerprint(&self) -> Vec<(String, String, Vec<String>)> {
-        let mut out: Vec<(String, String, Vec<String>)> = self
-            .plugins
-            .get()
-            .map(crate::plugins::Plugins::native_mcp_servers)
-            .unwrap_or_default()
-            .into_iter()
-            .map(|s| (s.name, s.command, s.args))
-            .collect();
-        if direct_mcp_enabled()
-            && let Some(mcp_servers) = self.mcp_servers.get()
-        {
-            for view in mcp_servers.snapshot().servers {
-                if !view.enabled {
-                    continue;
-                }
-                let ready = match view.transport {
-                    zeron_proto::McpTransport::Stdio => {
-                        view.command.as_deref().is_some_and(|c| !c.trim().is_empty())
-                    }
-                    _ => {
-                        view.status == zeron_proto::McpServerStatus::Connected
-                            || view.auth_kind == zeron_proto::McpAuthKind::None
-                    }
-                };
-                if ready {
-                    out.push((
-                        view.agent_name,
-                        view.url.or(view.command).unwrap_or_default(),
-                        view.args,
-                    ));
-                }
-            }
-        }
-        out.sort();
-        out
+    /// Stable digest of the `extra_mcp` servers that would be stamped right now
+    /// for `(harness_id, request)` (ignoring per-run grant tokens).
+    pub(super) fn expected_extra_mcp_key(
+        &self,
+        harness_id: HarnessId,
+        request: &RunRequest,
+    ) -> [u8; 32] {
+        let access = request.effective_access();
+        let mode = self.zeron_tools_mode_for_access(harness_id, access);
+        let include = self.include_managed_external_mcp_for(mode, access);
+        let servers = self.extra_mcp_servers(None, include);
+        extra_mcp_digest(&servers)
     }
 
     fn workspace(&self) -> Option<crate::workspace_host::WorkspaceHost> {
@@ -5266,37 +5489,47 @@ fn render_parts(parts: &[MessagePart]) -> Vec<MessagePart> {
                 output_lines,
                 review,
                 chats,
-            } => MessagePart::Tool {
-                id: id.clone(),
-                call: sanitize_tool_call(call),
-                is_error: *is_error,
-                resolved: *resolved,
-                // Output summaries, diff stats, and sidecar refs are
-                // deliberately kept: unlike raw tool inputs they are the
-                // transcript's record of what happened, and the strip already
-                // bounded them (docs/chat2-sync.md A1).
-                output: output.clone(),
-                diff: diff.clone(),
-                output_ref: output_ref.clone(),
-                output_bytes: *output_bytes,
-                diff_ref: diff_ref.clone(),
-                diff_stats: diff_stats.clone(),
-                subagent_ref: subagent_ref.clone(),
-                subagent_status: *subagent_status,
-                subagent_tail: subagent_tail.clone(),
-                preview_paths: preview_paths.clone(),
-                exit_code: *exit_code,
-                output_truncated: *output_truncated,
-                output_lines: *output_lines,
-                // The reviewer's verdict stays: it's what the person needs to
-                // see. Its words are bounded, as an output summary is.
-                review: review.as_ref().map(|r| zeron_proto::ToolReview {
-                    risk: r.risk.as_deref().map(|risk| cap_review_text(risk, 32)),
-                    reason: r.reason.as_deref().map(|why| cap_review_text(why, 600)),
-                    ..r.clone()
-                }),
-                chats: chats.clone(),
-            },
+            } => {
+                let sanitized = sanitize_tool_call(call);
+                let suppress_exec_tail = !matches!(sanitized, zeron_proto::ToolCall::Exec { .. })
+                    || matches!(
+                        call,
+                        zeron_proto::ToolCall::Exec { command }
+                            if zeron_proto::delegation::contains_zeron_cli_invocation(command)
+                    );
+                MessagePart::Tool {
+                    id: id.clone(),
+                    call: sanitized,
+                    is_error: *is_error,
+                    resolved: *resolved,
+                    // Output summaries, diff stats, and sidecar refs are
+                    // deliberately kept: unlike raw tool inputs they are the
+                    // transcript's record of what happened, and the strip already
+                    // bounded them (docs/chat2-sync.md A1). Zeron CLI calls are
+                    // normalized to typed MCP calls and drop their shell tail.
+                    output: if suppress_exec_tail { None } else { output.clone() },
+                    diff: diff.clone(),
+                    output_ref: output_ref.clone(),
+                    output_bytes: if suppress_exec_tail { None } else { *output_bytes },
+                    diff_ref: diff_ref.clone(),
+                    diff_stats: diff_stats.clone(),
+                    subagent_ref: subagent_ref.clone(),
+                    subagent_status: *subagent_status,
+                    subagent_tail: subagent_tail.clone(),
+                    preview_paths: preview_paths.clone(),
+                    exit_code: if suppress_exec_tail { None } else { *exit_code },
+                    output_truncated: if suppress_exec_tail { false } else { *output_truncated },
+                    output_lines: if suppress_exec_tail { None } else { *output_lines },
+                    // The reviewer's verdict stays: it's what the person needs to
+                    // see. Its words are bounded, as an output summary is.
+                    review: review.as_ref().map(|r| zeron_proto::ToolReview {
+                        risk: r.risk.as_deref().map(|risk| cap_review_text(risk, 32)),
+                        reason: r.reason.as_deref().map(|why| cap_review_text(why, 600)),
+                        ..r.clone()
+                    }),
+                    chats: chats.clone(),
+                }
+            }
             other => other.clone(),
         })
         .collect()
@@ -5540,10 +5773,13 @@ async fn drive_run(
     // Refresh synced external MCP servers before building instructions or
     // checking whether a parked warm start still matches.
     inner.refresh_mcp_servers_for_run().await;
-    let expected_tools_mode = inner.zeron_tools_mode(harness_id, &request);
+    let expected_access = request.effective_access();
+    let expected_tools_mode = inner.zeron_tools_mode_for_access(harness_id, expected_access);
+    let expected_extra_mcp_key = inner.expected_extra_mcp_key(harness_id, &request);
     let expected_instructions = inner.zeron_system_instructions(
         &chat_id,
         expected_tools_mode,
+        expected_access,
         side_chats_only,
         harness.wakes_on_background(),
     );
@@ -5558,7 +5794,7 @@ async fn drive_run(
             Some("code mode switched")
         } else if taken.parked.zeron_mcp_only != zeron_mcp_only {
             Some("MCP servers switched")
-        } else if taken.parked.extra_mcp_key != inner.extra_mcp_fingerprint() {
+        } else if taken.parked.extra_mcp_key != expected_extra_mcp_key {
             Some("direct extra MCP servers changed")
         } else if taken.parked.tools_mode != expected_tools_mode {
             Some("Zeron tools transport changed")
@@ -5573,12 +5809,19 @@ async fn drive_run(
             .discard_taken(harness.as_ref(), &chat_id, taken, reason)
             .await;
     }
+    // Always construct host-owned tool configuration unconditionally from
+    // trusted host state (never honouring caller-supplied `request.mcp`).
+    request.mcp = None;
+    request.extra_mcp.clear();
     let mut tools_stamped = false;
-    if let Some(taken) = warm.as_mut()
-        && request.mcp.is_none()
-    {
+    let mut verified_run_file: Option<std::path::PathBuf> = None;
+    let mut include_managed_external_mcp =
+        inner.include_managed_external_mcp_for(expected_tools_mode, expected_access);
+    if let Some(taken) = warm.as_mut() {
         request.mcp = taken.parked.mcp.take();
         _mcp_grant = taken.parked.grant.take();
+        verified_run_file = taken.parked.run_file.take();
+        include_managed_external_mcp = taken.parked.include_managed_external_mcp;
         request.system_instructions = taken.parked.system_instructions.take();
         request.disable_native_subagents = taken.parked.disable_native_subagents;
         tools_stamped = true;
@@ -5588,7 +5831,6 @@ async fn drive_run(
     // waits for the tools it's about to serve. Without them it went out with
     // no Zeron tools and no MCP servers, and its session kept running so.
     if !tools_stamped
-        && request.mcp.is_none()
         && inner.ipc_expected.load(std::sync::atomic::Ordering::Acquire)
     {
         tokio::select! {
@@ -5597,7 +5839,7 @@ async fn drive_run(
             () = inner.ipc_port_ready(std::time::Duration::from_secs(10)) => {}
         }
     }
-    if !tools_stamped && request.mcp.is_none() {
+    if !tools_stamped {
         let setup = inner.build_zeron_tools(
             &chat_id,
             harness_id,
@@ -5607,6 +5849,8 @@ async fn drive_run(
         );
         request.mcp = setup.mcp;
         _mcp_grant = setup.grant;
+        verified_run_file = setup.run_file;
+        include_managed_external_mcp = setup.include_managed_external_mcp;
         request.system_instructions = setup.system_instructions;
         request.disable_native_subagents = setup.disable_native_subagents;
         if let Some(handle) = lock(&inner.runs)
@@ -5618,7 +5862,15 @@ async fn drive_run(
     }
     // Plugins' native MCP servers and managed external MCP servers come from
     // this host's own configuration — never from what a sender put here.
-    request.extra_mcp = inner.extra_mcp_servers(_mcp_grant.as_ref());
+    request.extra_mcp =
+        inner.extra_mcp_servers(_mcp_grant.as_ref(), include_managed_external_mcp);
+    let stamped_extra_mcp_key = extra_mcp_digest(&request.extra_mcp);
+    if let Some(handle) = lock(&inner.runs)
+        .get_mut(&chat_id)
+        .filter(|h| h.run_id == run_id)
+    {
+        handle.extra_mcp_key = stamped_extra_mcp_key;
+    }
     request.code_mode = code_mode;
     request.zeron_mcp_only = zeron_mcp_only;
     // The MCP servers the agent starts from this run's config: the only
@@ -5710,7 +5962,6 @@ async fn drive_run(
     // Those of them that only block on another chat (a call's arguments may
     // come after it opens, so each refresh is read again).
     let mut open_waits: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut blocked_on_wait = false;
     let mut seen_images = std::collections::HashSet::new();
     for entry in doc_ref.read_entries().unwrap_or_default() {
         for part in entry.parts {
@@ -5851,7 +6102,12 @@ async fn drive_run(
                     zeron_proto::ORIGIN_ENV.into(),
                     zeron_proto::chat_origin(&chat_id),
                 );
-                inner.inject_mcp_cli_env(&mut wire_request.env, _mcp_grant.as_ref());
+                if let Some(path) = verified_run_file.as_ref() {
+                    wire_request.env.insert(
+                        zeron_proto::McpServer::RUN_FILE_ENV.into(),
+                        path.to_string_lossy().into_owned(),
+                    );
+                }
                 // Host-resolved spawn env (a Cloud device's credential broker);
                 // `RunRequest::env` is serde-skipped, never persisted.
                 let prepared = inner
@@ -6334,6 +6590,8 @@ async fn drive_run(
                     if let Some(parked) = wait.take() {
                         tracing::info!(chat = %chat_id, "wait ended without a wake turn");
                         inner.set_waiting(&chat_id, None);
+    lock(&inner.wait_state).remove(&chat_id);
+    inner.set_blocked_on_wait(&chat_id, false);
                         inner.set_status_with_completion(
                             &chat_id,
                             SessionStatus::Idle,
@@ -6970,6 +7228,8 @@ async fn drive_run(
                         // and the end it held back stands.
                         if let Some(parked) = wait.take() {
                             inner.set_waiting(&chat_id, None);
+    lock(&inner.wait_state).remove(&chat_id);
+    inner.set_blocked_on_wait(&chat_id, false);
                             inner.set_status_with_completion(
                                 &chat_id,
                                 SessionStatus::Idle,
@@ -7074,11 +7334,7 @@ async fn drive_run(
             }
             _ => {}
         }
-        let blocked = !open_waits.is_empty() && open_waits.len() == open_tools.len();
-        if blocked != blocked_on_wait {
-            blocked_on_wait = blocked;
-            inner.set_blocked_on_wait(&chat_id, blocked);
-        }
+        inner.update_parsed_wait_state(&chat_id, open_tools.len(), open_waits.len());
 
         // Startup-crash retry: a run that dies before ever starting (errored
         // Done, no SessionStarted, nothing streamed) means the AGENT CHILD
@@ -7499,6 +7755,8 @@ async fn drive_run(
         }
     }
     inner.set_waiting(&chat_id, None);
+    lock(&inner.wait_state).remove(&chat_id);
+    inner.set_blocked_on_wait(&chat_id, false);
 
     // Claim any accepted-but-unconfirmed steers BEFORE the handle goes away:
     // a routed send that raced this exit either finds its entry gone (we own
@@ -9292,6 +9550,7 @@ mod tests {
             Arc::new(HarnessRegistry::new()),
         );
         sessions.set_mcp_servers(manager);
+        sessions.set_cli_shim_ready(true);
         sessions
             .serve_mcp_endpoint(Arc::new(NoopService))
             .await
@@ -9378,11 +9637,29 @@ mod tests {
             assert_eq!(codex_auto.mode, ZeronToolsMode::CompactBridge);
             assert!(codex_auto.mcp.is_some());
             assert!(
+                codex_auto.include_managed_external_mcp,
+                "restricted Codex must stamp managed external MCP servers directly for approval"
+            );
+            assert!(
                 codex_auto
                     .system_instructions
                     .as_deref()
                     .is_some_and(|s| s.contains("zeron_discover") && s.contains("zeron_call"))
             );
+
+            // When CLI shim setup failed, CliOnly falls back to MCP transport instead of
+            // launching an agent with broken CLI instructions.
+            sessions.set_cli_shim_ready(false);
+            let fallback_claude = sessions.inner.build_zeron_tools(
+                "chat-1",
+                HarnessId::ClaudeCode,
+                &full_req,
+                false,
+                false,
+            );
+            assert_eq!(fallback_claude.mode, ZeronToolsMode::LegacyMcp);
+            assert!(fallback_claude.mcp.is_some());
+            sessions.set_cli_shim_ready(true);
 
             // Claude in Supervised still runs CLI-only (0 MCP tools!).
             let mut claude_sup = sandboxed_req;
@@ -9396,6 +9673,7 @@ mod tests {
             );
             assert_eq!(claude_setup.mode, ZeronToolsMode::CliOnly);
             assert!(claude_setup.mcp.is_none());
+            assert!(claude_setup.run_file.is_some());
             assert!(claude_setup.disable_native_subagents);
             assert!(
                 claude_setup
@@ -9410,10 +9688,37 @@ mod tests {
         // into RunRequest::extra_mcp.
         if !direct_mcp_enabled() {
             assert!(
-                sessions.inner.extra_mcp_servers(Some(&grant)).is_empty(),
+                sessions.inner.extra_mcp_servers(Some(&grant), false).is_empty(),
                 "managed external MCP servers must not be stamped into extra_mcp in pooled mode"
             );
-            assert!(sessions.inner.extra_mcp_fingerprint().is_empty());
+            assert_eq!(
+                sessions.inner.expected_extra_mcp_key(
+                    HarnessId::ClaudeCode,
+                    &RunRequest {
+                        prompt: "hi".into(),
+                        harness: Some(HarnessId::ClaudeCode),
+                        model: None,
+                        reasoning: None,
+                        model_options: Default::default(),
+                        cwd: "/tmp".into(),
+                        sandbox: zeron_proto::SandboxLevel::DangerFullAccess,
+                        auto_approve: true,
+                        access: zeron_proto::AccessMode::FullAccess,
+                        plan: false,
+                        code_mode: false,
+                        zeron_mcp_only: false,
+                        resume: None,
+                        attachments: vec![],
+                        worktree: None,
+                        mcp: None,
+                        extra_mcp: vec![],
+                        env: BTreeMap::new(),
+                        system_instructions: None,
+                        disable_native_subagents: false,
+                    }
+                ),
+                extra_mcp_digest(&[])
+            );
         }
 
         // Dropping the grant removes the private run file.

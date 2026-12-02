@@ -5281,6 +5281,17 @@ impl DocHost {
             if sessions.turn_in_flight(&handle.chat_id) {
                 return; // All queued messages wait, including rows from older clients.
             }
+            if sessions.holds_background_work(&handle.chat_id) {
+                let effective_cfg = head.config.clone().or_else(|| {
+                    self.workspace()
+                        .and_then(|ws| ws.chat_config(&handle.chat_id))
+                });
+                if let Some(cfg) = effective_cfg
+                    && sessions.config_requires_transport_restart(&handle.chat_id, cfg.harness, cfg.access)
+                {
+                    return; // Wait for background work to finish before replacing transport.
+                }
+            }
             // A row from another device names its images by `pending://` ref
             // while the bytes chase it over the peer link. Hold it (in order)
             // until they land — UploadCommit re-drains — rather than handing
@@ -6722,6 +6733,16 @@ impl DocHost {
                 message_id,
             } => {
                 let mut request = request.clone();
+                // Defense-in-depth at command-plane ingress: host-owned fields
+                // are already `#[serde(skip)]`, and we clear them explicitly
+                // before routing, journaling, or warm-start matching.
+                request.mcp = None;
+                request.extra_mcp.clear();
+                request.env.clear();
+                request.system_instructions = None;
+                request.disable_native_subagents = false;
+                request.code_mode = false;
+                request.zeron_mcp_only = false;
                 // Queued-attachment refs (`pending://`) resolve to this
                 // host's absolute paths before anything persists or
                 // dispatches — the drain already gated on the bytes being
@@ -6818,6 +6839,7 @@ impl DocHost {
                     && self.live_turn_sent_earlier(handle, entry, message_id);
                 if other_provider
                     || sent_before_turn
+                    || sessions.transport_restart_blocked_by_busy(chat_id, harness, &request)
                     || sessions.defers_to_turn_end(chat_id, Some((harness, &request)))
                 {
                     self.hold_until_turn_end(

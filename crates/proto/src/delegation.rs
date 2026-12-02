@@ -259,6 +259,77 @@ pub enum DelegatingKind {
     Message,
 }
 
+/// Parsed Zeron CLI invocation from a shell `Exec` command.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ZeronCliInvocation {
+    /// `zeron tool call <tool> [<json> | --stdin]`
+    ToolCall {
+        tool: String,
+        args: Option<serde_json::Value>,
+    },
+    /// `zeron tool <subcommand>` (`list`, `schema`, …)
+    ToolOther { subcommand: String },
+    /// `zeron mcp call <server> <tool> [<json> | --stdin]`
+    McpCall { server: String, tool: String },
+    /// `zeron mcp <subcommand>` (`servers`, `tools`, `schema`, …)
+    McpOther { subcommand: String },
+}
+
+/// How a shell command invokes the Zeron CLI.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ZeronCliCommand {
+    /// The command is a standalone (or stdin-fed / formatter-piped) Zeron CLI
+    /// call and can be normalized directly into a typed [`crate::ToolCall::Mcp`].
+    Direct(ZeronCliInvocation),
+    /// A compound shell script containing at least one Zeron CLI invocation
+    /// alongside unrelated commands; sensitive arguments and output tails must
+    /// still be stripped before persistence.
+    Embedded(Vec<ZeronCliInvocation>),
+}
+
+/// Unwrap the compact 2-tool bridge (`zeron_call`) into its canonical
+/// `(server, tool, arguments)` triple, or `None` if `call` is not `zeron_call`
+/// or does not yet carry an inner tool name.
+pub fn unwrap_compact_bridge(
+    call: &crate::ToolCall,
+) -> Option<(String, String, Option<serde_json::Value>)> {
+    let input = match call {
+        crate::ToolCall::Mcp {
+            server,
+            tool,
+            input,
+        } if server == "zeron" && tool == "zeron_call" => input.as_ref()?,
+        crate::ToolCall::Unknown { name, input }
+            if ["mcp__zeron__", "zeron__", "zeron.", "zeron/"]
+                .iter()
+                .any(|p| name.strip_prefix(p) == Some("zeron_call")) =>
+        {
+            input.as_ref()?
+        }
+        _ => return None,
+    };
+    let tool = input
+        .get("tool")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_owned();
+    let server = input
+        .get("server")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let is_external =
+        server.is_some() || input.get("kind").and_then(serde_json::Value::as_str) == Some("mcp");
+    let canonical_server = if is_external {
+        server.unwrap_or("mcp").to_owned()
+    } else {
+        "zeron".to_owned()
+    };
+    let args = input.get("arguments").cloned();
+    Some((canonical_server, tool, args))
+}
+
 fn unwrap_mcp<'a>(
     tool: &'a str,
     input: Option<&'a serde_json::Value>,
@@ -302,48 +373,421 @@ fn zeron_tool(
     }
 }
 
-/// Extract `(tool, args)` from a `zeron tool call <name> [<json>]` shell command.
+/// Split a shell command into unquoted segments separated by `|`, `&&`, `||`,
+/// `;`, or unquoted newlines, capturing any heredoc body lines so quoted prose
+/// inside `echo "zeron tool call ..."` is never misread as an invocation.
+struct ShellSegment {
+    tokens: Vec<String>,
+    /// Separator that followed this segment (`"|"`, `"&&"`, `";"`, `"\n"`, or `""`).
+    followed_by: &'static str,
+}
+
+fn tokenize_shell_segments(command: &str) -> (Vec<ShellSegment>, Vec<String>) {
+    let mut segments = Vec::new();
+    let mut heredocs = Vec::new();
+    let mut pending_heredocs: Vec<(String, bool)> = Vec::new(); // (delimiter, strip_tabs)
+
+    let mut tokens: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut in_token = false;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escape = false;
+
+    let bytes = command.as_bytes();
+    let mut i = 0;
+    let len = bytes.len();
+
+    let flush_token = |tokens: &mut Vec<String>, current: &mut String, in_token: &mut bool| {
+        if *in_token {
+            tokens.push(std::mem::take(current));
+            *in_token = false;
+        }
+    };
+
+    while i < len {
+        let ch = command[i..].chars().next().unwrap();
+        let ch_len = ch.len_utf8();
+
+        if escape {
+            current.push(ch);
+            in_token = true;
+            escape = false;
+            i += ch_len;
+            continue;
+        }
+
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            } else {
+                current.push(ch);
+            }
+            in_token = true;
+            i += ch_len;
+            continue;
+        }
+
+        if in_double {
+            if ch == '\\' && i + 1 < len {
+                let next = command[i + 1..].chars().next().unwrap();
+                if matches!(next, '"' | '\\' | '$' | '`' | '\n') {
+                    if next != '\n' {
+                        current.push(next);
+                    }
+                    i += 1 + next.len_utf8();
+                    in_token = true;
+                    continue;
+                }
+            }
+            if ch == '"' {
+                in_double = false;
+            } else {
+                current.push(ch);
+            }
+            in_token = true;
+            i += ch_len;
+            continue;
+        }
+
+        match ch {
+            '\\' => {
+                escape = true;
+                i += 1;
+            }
+            '\'' => {
+                in_single = true;
+                in_token = true;
+                i += 1;
+            }
+            '"' => {
+                in_double = true;
+                in_token = true;
+                i += 1;
+            }
+            '<' if i + 1 < len && bytes[i + 1] == b'<' && (i + 2 >= len || bytes[i + 2] != b'<') => {
+                // Heredoc operator `<<` or `<<-`.
+                flush_token(&mut tokens, &mut current, &mut in_token);
+                i += 2;
+                let strip_tabs = if i < len && bytes[i] == b'-' {
+                    i += 1;
+                    true
+                } else {
+                    false
+                };
+                while i < len && matches!(bytes[i], b' ' | b'\t') {
+                    i += 1;
+                }
+                let mut delim = String::new();
+                while i < len {
+                    let dc = command[i..].chars().next().unwrap();
+                    if dc.is_whitespace() || matches!(dc, '|' | '&' | ';' | '<' | '>') {
+                        break;
+                    }
+                    if dc != '\'' && dc != '"' && dc != '\\' {
+                        delim.push(dc);
+                    }
+                    i += dc.len_utf8();
+                }
+                if !delim.is_empty() {
+                    pending_heredocs.push((delim, strip_tabs));
+                }
+            }
+            '\n' => {
+                flush_token(&mut tokens, &mut current, &mut in_token);
+                if !tokens.is_empty() {
+                    segments.push(ShellSegment {
+                        tokens: std::mem::take(&mut tokens),
+                        followed_by: "\n",
+                    });
+                }
+                i += 1;
+                // Consume any pending heredoc bodies on the lines that follow.
+                for (delim, strip_tabs) in std::mem::take(&mut pending_heredocs) {
+                    let mut body = String::new();
+                    while i < len {
+                        let line_end = command[i..]
+                            .find('\n')
+                            .map(|off| i + off)
+                            .unwrap_or(len);
+                        let raw_line = &command[i..line_end];
+                        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+                        let check = if strip_tabs {
+                            line.trim_start_matches('\t')
+                        } else {
+                            line
+                        };
+                        i = (line_end + 1).min(len);
+                        if check == delim {
+                            break;
+                        }
+                        if !body.is_empty() {
+                            body.push('\n');
+                        }
+                        body.push_str(line);
+                    }
+                    heredocs.push(body);
+                }
+            }
+            '|' => {
+                flush_token(&mut tokens, &mut current, &mut in_token);
+                let sep = if i + 1 < len && bytes[i + 1] == b'|' {
+                    i += 2;
+                    "||"
+                } else {
+                    i += 1;
+                    "|"
+                };
+                if !tokens.is_empty() {
+                    segments.push(ShellSegment {
+                        tokens: std::mem::take(&mut tokens),
+                        followed_by: sep,
+                    });
+                }
+            }
+            '&' if i + 1 < len && bytes[i + 1] == b'&' => {
+                flush_token(&mut tokens, &mut current, &mut in_token);
+                i += 2;
+                if !tokens.is_empty() {
+                    segments.push(ShellSegment {
+                        tokens: std::mem::take(&mut tokens),
+                        followed_by: "&&",
+                    });
+                }
+            }
+            ';' => {
+                flush_token(&mut tokens, &mut current, &mut in_token);
+                i += 1;
+                if !tokens.is_empty() {
+                    segments.push(ShellSegment {
+                        tokens: std::mem::take(&mut tokens),
+                        followed_by: ";",
+                    });
+                }
+            }
+            c if c.is_whitespace() => {
+                flush_token(&mut tokens, &mut current, &mut in_token);
+                i += ch_len;
+            }
+            _ => {
+                current.push(ch);
+                in_token = true;
+                i += ch_len;
+            }
+        }
+    }
+    flush_token(&mut tokens, &mut current, &mut in_token);
+    if !tokens.is_empty() {
+        segments.push(ShellSegment {
+            tokens,
+            followed_by: "",
+        });
+    }
+    (segments, heredocs)
+}
+
+fn is_env_assignment(tok: &str) -> bool {
+    let Some((name, _)) = tok.split_once('=') else {
+        return false;
+    };
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && !name.as_bytes()[0].is_ascii_digit()
+}
+
+fn is_zeron_executable(tok: &str) -> bool {
+    let base = tok
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(tok);
+    matches!(
+        base.to_ascii_lowercase().as_str(),
+        "zeron" | "zeron.exe" | "zeron.cmd" | "zeron-engine" | "zeron-engine.exe"
+    )
+}
+
+fn valid_ident(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':'))
+}
+
+fn parse_segment_zeron_cli(
+    tokens: &[String],
+    heredocs: &[String],
+    stdin_payload: Option<&str>,
+) -> Option<ZeronCliInvocation> {
+    let mut idx = 0;
+    // Skip leading `env` and `KEY=VALUE` assignments.
+    while idx < tokens.len() {
+        if tokens[idx] == "env" || is_env_assignment(&tokens[idx]) {
+            idx += 1;
+        } else {
+            break;
+        }
+    }
+    let exe = tokens.get(idx)?;
+    if !is_zeron_executable(exe) {
+        return None;
+    }
+    let group = tokens.get(idx + 1)?.as_str();
+    let sub = tokens.get(idx + 2)?.as_str();
+    match (group, sub) {
+        ("tool", "call") => {
+            let tool = tokens.get(idx + 3)?.as_str();
+            if !valid_ident(tool) {
+                return None;
+            }
+            let rest = &tokens[idx + 4..];
+            let wants_stdin = rest.iter().any(|t| t == "--stdin" || t == "-");
+            let mut args = rest.iter().find_map(|t| {
+                let trimmed = t.trim();
+                (trimmed.starts_with('{') && trimmed.ends_with('}'))
+                    .then(|| serde_json::from_str::<serde_json::Value>(trimmed).ok())
+                    .flatten()
+            });
+            if args.is_none() && (wants_stdin || rest.is_empty()) {
+                args = stdin_payload
+                    .and_then(|s| serde_json::from_str::<serde_json::Value>(s.trim()).ok())
+                    .or_else(|| {
+                        heredocs.iter().find_map(|h| {
+                            serde_json::from_str::<serde_json::Value>(h.trim()).ok()
+                        })
+                    });
+            }
+            Some(ZeronCliInvocation::ToolCall {
+                tool: tool.to_owned(),
+                args,
+            })
+        }
+        ("tool", other) if valid_ident(other) => Some(ZeronCliInvocation::ToolOther {
+            subcommand: other.to_owned(),
+        }),
+        ("mcp", "call") => {
+            let server = tokens.get(idx + 3)?.as_str();
+            let tool = tokens.get(idx + 4)?.as_str();
+            if !valid_ident(server) || !valid_ident(tool) {
+                return None;
+            }
+            Some(ZeronCliInvocation::McpCall {
+                server: server.to_owned(),
+                tool: tool.to_owned(),
+            })
+        }
+        ("mcp", other) if valid_ident(other) => Some(ZeronCliInvocation::McpOther {
+            subcommand: other.to_owned(),
+        }),
+        _ => None,
+    }
+}
+
+/// Inspect a shell command for unquoted `zeron tool …` / `zeron mcp …`
+/// invocations. Never matches quoted text (e.g. `echo "zeron tool call …"`).
+pub fn parse_zeron_cli_command(command: &str) -> Option<ZeronCliCommand> {
+    let (segments, heredocs) = tokenize_shell_segments(command);
+    if segments.is_empty() {
+        return None;
+    }
+
+    let mut found: Vec<(usize, ZeronCliInvocation)> = Vec::new();
+    for (idx, seg) in segments.iter().enumerate() {
+        // If the previous segment piped directly into this one (`echo/printf '{...}' | zeron …`),
+        // extract its JSON payload for `--stdin` badge parsing.
+        let piped_payload: Option<&str> = if idx > 0 && segments[idx - 1].followed_by == "|" {
+            let prev = &segments[idx - 1].tokens;
+            match prev.first().map(String::as_str) {
+                Some("echo" | "printf") => prev.iter().skip(1).find_map(|t| {
+                    let trimmed = t.trim();
+                    (trimmed.starts_with('{') && trimmed.ends_with('}')).then_some(trimmed)
+                }),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if let Some(inv) = parse_segment_zeron_cli(&seg.tokens, &heredocs, piped_payload) {
+            found.push((idx, inv));
+        }
+    }
+
+    if found.is_empty() {
+        return None;
+    }
+
+    // A command is `Direct` when it has exactly one Zeron CLI invocation and
+    // every other segment is a benign wrapper (`cd … &&`, `cat`/`printf`/`echo`
+    // feeding stdin via `|`, or a read-only display filter after `|`).
+    if found.len() == 1 {
+        let (target_idx, _) = &found[0];
+        let is_wrapper = |idx: usize, seg: &ShellSegment| -> bool {
+            let cmd = seg.tokens.first().map(String::as_str).unwrap_or("");
+            if idx < *target_idx {
+                (cmd == "cd" && seg.followed_by == "&&")
+                    || (matches!(cmd, "cat" | "printf" | "echo") && seg.followed_by == "|")
+            } else {
+                // Downstream pipe formatter (`| jq …`, `| head …`, `| tail …`).
+                segments
+                    .get(*target_idx)
+                    .is_some_and(|s| s.followed_by == "|")
+                    && matches!(cmd, "jq" | "head" | "tail" | "cat" | "tr" | "cut")
+            }
+        };
+        if segments
+            .iter()
+            .enumerate()
+            .all(|(idx, seg)| idx == *target_idx || is_wrapper(idx, seg))
+        {
+            return Some(ZeronCliCommand::Direct(found.into_iter().next().unwrap().1));
+        }
+    }
+
+    Some(ZeronCliCommand::Embedded(
+        found.into_iter().map(|(_, inv)| inv).collect(),
+    ))
+}
+
+/// True when `command` contains any unquoted `zeron tool …` / `zeron mcp …`
+/// invocation (used to suppress shell-output tails and redact private args).
+pub fn contains_zeron_cli_invocation(command: &str) -> bool {
+    parse_zeron_cli_command(command).is_some()
+}
+
+/// Redact a compound shell command that embeds one or more Zeron CLI calls,
+/// retaining only the safe tool names without any inline JSON, prompts, or
+/// heredoc payloads.
+pub fn redact_zeron_cli_command(invocations: &[ZeronCliInvocation]) -> String {
+    let labels: Vec<String> = invocations
+        .iter()
+        .map(|inv| match inv {
+            ZeronCliInvocation::ToolCall { tool, .. } => format!("zeron tool call {tool}"),
+            ZeronCliInvocation::ToolOther { subcommand } => format!("zeron tool {subcommand}"),
+            ZeronCliInvocation::McpCall { server, tool } => {
+                format!("zeron mcp call {server} {tool}")
+            }
+            ZeronCliInvocation::McpOther { subcommand } => format!("zeron mcp {subcommand}"),
+        })
+        .collect();
+    if labels.is_empty() {
+        "zeron [redacted]".to_owned()
+    } else {
+        format!("{} [redacted]", labels.join("; "))
+    }
+}
+
+/// Extract `(tool, args)` from a standalone `zeron tool call <name> …` shell
+/// command.
 fn parse_zeron_cli_call(
     command: &str,
 ) -> Option<(std::borrow::Cow<'static, str>, Option<std::borrow::Cow<'static, serde_json::Value>>)> {
     use std::borrow::Cow;
-    let rest = command
-        .trim()
-        .strip_prefix("zeron")
-        .or_else(|| command.trim().split_once("/zeron").map(|(_, r)| r))?;
-    if !rest.starts_with(char::is_whitespace) {
-        return None;
+    match parse_zeron_cli_command(command)? {
+        ZeronCliCommand::Direct(ZeronCliInvocation::ToolCall { tool, args }) => {
+            Some((Cow::Owned(tool), args.map(Cow::Owned)))
+        }
+        _ => None,
     }
-    let rest = rest.trim_start().strip_prefix("tool")?;
-    if !rest.starts_with(char::is_whitespace) {
-        return None;
-    }
-    let rest = rest.trim_start().strip_prefix("call")?;
-    if !rest.starts_with(char::is_whitespace) {
-        return None;
-    }
-    let rest = rest.trim_start();
-    let (tool, tail) = match rest.find(char::is_whitespace) {
-        Some(idx) => (&rest[..idx], rest[idx..].trim()),
-        None => (rest, ""),
-    };
-    if tool.is_empty()
-        || !tool
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-    {
-        return None;
-    }
-    let args = if let (Some(start), Some(end)) = (tail.find('{'), tail.rfind('}'))
-        && start < end
-    {
-        serde_json::from_str::<serde_json::Value>(&tail[start..=end])
-            .ok()
-            .map(Cow::Owned)
-    } else {
-        None
-    };
-    Some((Cow::Owned(tool.to_owned()), args))
 }
 
 /// What a `create_chat(s)` or `send_message(s)` call starts. `None` for any
@@ -646,5 +1090,23 @@ mod tests {
         assert_eq!(kind, DelegatingKind::Subagents);
         assert_eq!(started[0].title.as_deref(), Some("Checks"));
         assert!(!is_blocking_wait(&cli_create));
+
+        // Quoted text inside an unrelated command must NOT match as a wait or delegation.
+        let quoted_echo = crate::ToolCall::Exec {
+            command: r#"echo "example: /usr/local/bin/zeron tool call wait_for_turn '{\"chat\":\"c1\"}'""#.into(),
+        };
+        assert!(!is_blocking_wait(&quoted_echo));
+        assert!(!contains_zeron_cli_invocation(
+            r#"echo "example: /usr/local/bin/zeron tool call wait_for_turn '{\"chat\":\"c1\"}'""#
+        ));
+
+        // Heredoc `--stdin` invocation decodes delegation badge and wait flag cleanly.
+        let heredoc_wait = crate::ToolCall::Exec {
+            command: "cat <<'EOF' | zeron tool call create_chat --stdin\n{\"title\":\"Heredoc\",\"harness\":\"codex\",\"prompt\":\"secret\",\"wait\":true}\nEOF".into(),
+        };
+        let (kind, started) = delegating(&heredoc_wait).unwrap();
+        assert_eq!(kind, DelegatingKind::Subagents);
+        assert_eq!(started[0].title.as_deref(), Some("Heredoc"));
+        assert!(is_blocking_wait(&heredoc_wait));
     }
 }

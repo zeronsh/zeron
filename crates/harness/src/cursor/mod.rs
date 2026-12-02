@@ -453,10 +453,15 @@ impl Harness for CursorHarness {
         tokio::spawn(stdin_writer(stdin, stdin_rx));
         // The SDK takes images with the text; the path refs ride the text too.
         let images = load_images(&request.attachments).await;
-        let initial_prompt = crate::with_system_instructions(
+        let mut prompt_instructions = crate::PromptInstructions::new(
+            HarnessId::Cursor,
             request.system_instructions.as_deref(),
-            request.resume.is_none(),
+            request.resume.as_deref(),
+            false,
+        );
+        let initial_prompt = prompt_instructions.apply(
             &request.prompt,
+            crate::starts_with_slash_command(&request.prompt),
         );
         let first = json!({
             "op": "run",
@@ -494,6 +499,7 @@ impl Harness for CursorHarness {
             kill_grace: self.kill_grace,
             stop_timeout: self.stop_timeout,
             stderr_tail,
+            prompt_instructions,
         }));
 
         Ok(futures::stream::unfold(event_rx, |mut rx| async move {
@@ -670,6 +676,7 @@ struct Session {
     kill_grace: Duration,
     stop_timeout: Duration,
     stderr_tail: crate::StderrTail,
+    prompt_instructions: crate::PromptInstructions,
 }
 
 fn new_message_id() -> String {
@@ -691,6 +698,7 @@ async fn run_session(session: Session) {
         kill_grace,
         stop_timeout,
         stderr_tail,
+        mut prompt_instructions,
     } = session;
     let RunControls {
         realtime: _,
@@ -798,6 +806,7 @@ async fn run_session(session: Session) {
                                 .unwrap_or_default()
                                 .to_owned();
                             session_id = Some(agent_id.clone());
+                            prompt_instructions.bind_session_id(&agent_id);
                             let model = frame
                                 .get("model")
                                 .and_then(Value::as_str)
@@ -878,7 +887,11 @@ async fn run_session(session: Session) {
                     pending_steers += 1;
                     parked = false;
                     any_done = false;
-                    let mut line = json!({ "op": "steer", "prompt": msg.prompt });
+                    let delivered = prompt_instructions.apply(
+                        &msg.prompt,
+                        crate::starts_with_slash_command(&msg.prompt),
+                    );
+                    let mut line = json!({ "op": "steer", "prompt": delivered });
                     if !msg.attachments.is_empty() {
                         line["images"] = load_images(&msg.attachments).await;
                     }

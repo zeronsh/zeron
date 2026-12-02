@@ -24,7 +24,21 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 const READ_TIMEOUT: Duration = Duration::from_secs(3700);
 /// Hard memory cap on HTTP responses read by the stateless CLI.
 const MAX_CLI_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
+/// Hard byte cap on HTTP status line + headers.
+const MAX_CLI_HEADER_BYTES: usize = 64 * 1024;
+/// Hard byte cap on any single HTTP header or chunk-size line.
+const MAX_CLI_LINE_BYTES: usize = 16 * 1024;
 const SUMMARY_MAX_CHARS: usize = 140;
+
+fn next_rpc_id() -> String {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("cli-{}-{nanos}-{seq}", std::process::id())
+}
 
 const MCP_USAGE: &str = "\
 Usage:
@@ -40,32 +54,59 @@ Usage:
   zeron tool call <name> [<json_args>] [--stdin] [--json]";
 
 /// Check process argv and handle fast-path agent CLI commands before clap or
-/// tokio initializes. Returns `None` for every non-fast-path command so the
-/// regular CLI (including `zeron mcp` stdio server and `zeron mcp list|add|…`
-/// admin commands) runs untouched.
+/// tokio initializes. Uses `args_os()` so unrelated invocations carrying
+/// non-UTF-8 paths never panic; returns `None` for every non-fast-path command
+/// so the regular CLI (including `zeron mcp` stdio server and `zeron mcp
+/// list|add|…` admin commands) runs untouched.
 pub fn try_fast_path() -> Option<anyhow::Result<()>> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let first = args.first().map(String::as_str)?;
-    match first {
+    let mut os_args = std::env::args_os().skip(1);
+    let first = os_args.next()?;
+    let first_str = first.to_str()?;
+    match first_str {
         "tool" => {
-            if wants_help(&args[1..]) {
+            let collected = match collect_utf8_args(os_args) {
+                Ok(v) => v,
+                Err(err) => return Some(Err(err)),
+            };
+            if wants_help(&collected) {
                 return None;
             }
-            Some(run_tool_command(&args[1..]))
+            Some(run_tool_command(&collected))
         }
         "mcp" => {
-            let sub = args.get(1).map(String::as_str)?;
-            if matches!(sub, "servers" | "tools" | "schema" | "call") {
-                if wants_help(&args[1..]) {
-                    return None;
-                }
-                Some(run_mcp_command(&args[1..]))
-            } else {
-                None
+            let second = os_args.next()?;
+            let sub = second.to_str()?;
+            if !matches!(sub, "servers" | "tools" | "schema" | "call") {
+                return None;
             }
+            let mut collected = vec![sub.to_owned()];
+            match collect_utf8_args(os_args) {
+                Ok(rest) => collected.extend(rest),
+                Err(err) => return Some(Err(err)),
+            }
+            if wants_help(&collected) {
+                return None;
+            }
+            Some(run_mcp_command(&collected))
         }
         _ => None,
     }
+}
+
+fn collect_utf8_args(
+    iter: impl Iterator<Item = std::ffi::OsString>,
+) -> anyhow::Result<Vec<String>> {
+    let mut out = Vec::new();
+    for raw in iter {
+        match raw.into_string() {
+            Ok(s) => out.push(s),
+            Err(bad) => anyhow::bail!(
+                "argument is not valid UTF-8: {}",
+                bad.to_string_lossy()
+            ),
+        }
+    }
+    Ok(out)
 }
 
 fn wants_help(args: &[String]) -> bool {
@@ -108,12 +149,27 @@ pub fn run_tool_command(args: &[String]) -> anyhow::Result<()> {
     exec_tool(&endpoint, args, None, &mut stdout, &mut stderr)
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct ClientEndpoint {
     host: String,
     port: u16,
     mcp_path: String,
     token: String,
+    #[cfg(unix)]
+    socket: Option<std::path::PathBuf>,
+}
+
+impl std::fmt::Debug for ClientEndpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut s = f.debug_struct("ClientEndpoint");
+        s.field("host", &self.host)
+            .field("port", &self.port)
+            .field("mcp_path", &self.mcp_path)
+            .field("token", &"[REDACTED]");
+        #[cfg(unix)]
+        s.field("has_socket", &self.socket.is_some());
+        s.finish()
+    }
 }
 
 impl ClientEndpoint {
@@ -163,7 +219,17 @@ impl ClientEndpoint {
             .ok_or_else(|| {
                 anyhow::anyhow!("{} missing `token`", zeron_proto::McpServer::RUN_FILE_ENV)
             })?;
-        Self::parse(url, token.to_owned())
+        let mut ep = Self::parse(url, token.to_owned())?;
+        #[cfg(unix)]
+        {
+            ep.socket = val
+                .get("socket")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(std::path::PathBuf::from);
+        }
+        Ok(ep)
     }
 
     fn parse(url: &str, token: String) -> anyhow::Result<Self> {
@@ -191,21 +257,22 @@ impl ClientEndpoint {
             port: port.parse()?,
             mcp_path,
             token,
+            #[cfg(unix)]
+            socket: None,
         })
     }
 
     fn request(&self, method: &str, path: &str, body: Option<&str>) -> anyhow::Result<(u16, Value)> {
-        let connect_host = self.host.trim_matches(['[', ']']);
-        let addr = (connect_host, self.port)
-            .to_socket_addrs()?
-            .next()
-            .ok_or_else(|| anyhow::anyhow!("could not resolve loopback MCP endpoint"))?;
-        let mut stream = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)
-            .map_err(|e| anyhow::anyhow!("could not connect to Zeron MCP endpoint: {e}"))?;
-        let _ = stream.set_nodelay(true);
-        let _ = stream.set_write_timeout(Some(WRITE_TIMEOUT));
-        let _ = stream.set_read_timeout(Some(READ_TIMEOUT));
+        self.request_expecting_id(method, path, body, None)
+    }
 
+    fn request_expecting_id(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&str>,
+        expected_id: Option<&Value>,
+    ) -> anyhow::Result<(u16, Value)> {
         let payload = body.unwrap_or("");
         let mut head = format!(
             "{method} {path} HTTP/1.1\r\nHost: {}:{}\r\nAuthorization: Bearer {}\r\nAccept: application/json\r\nX-Zeron-Cli: 1\r\nConnection: close\r\n",
@@ -217,6 +284,34 @@ impl ClientEndpoint {
         }
         head.push_str("\r\n");
 
+        #[cfg(unix)]
+        if let Some(ref sock_path) = self.socket {
+            let mut stream = std::os::unix::net::UnixStream::connect(sock_path).map_err(|e| {
+                anyhow::anyhow!("could not connect to Zeron local MCP socket: {e}")
+            })?;
+            let _ = stream.set_write_timeout(Some(WRITE_TIMEOUT));
+            let _ = stream.set_read_timeout(Some(READ_TIMEOUT));
+            stream.write_all(head.as_bytes())?;
+            if !payload.is_empty() {
+                stream.write_all(payload.as_bytes())?;
+            }
+            stream.flush()?;
+            let (status, is_sse, raw) = read_http_response(stream)?;
+            let value = decode_http_payload(status, is_sse, &raw, expected_id)?;
+            return Ok((status, value));
+        }
+
+        let connect_host = self.host.trim_matches(['[', ']']);
+        let addr = (connect_host, self.port)
+            .to_socket_addrs()?
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("could not resolve loopback MCP endpoint"))?;
+        let mut stream = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)
+            .map_err(|e| anyhow::anyhow!("could not connect to Zeron MCP endpoint: {e}"))?;
+        let _ = stream.set_nodelay(true);
+        let _ = stream.set_write_timeout(Some(WRITE_TIMEOUT));
+        let _ = stream.set_read_timeout(Some(READ_TIMEOUT));
+
         stream.write_all(head.as_bytes())?;
         if !payload.is_empty() {
             stream.write_all(payload.as_bytes())?;
@@ -224,35 +319,104 @@ impl ClientEndpoint {
         stream.flush()?;
 
         let (status, is_sse, raw) = read_http_response(stream)?;
-        if is_sse {
-            let mut last = Value::Null;
-            for block in raw.split("\n\n") {
-                let mut data = String::new();
-                for line in block.lines() {
-                    if let Some(rest) = line.strip_prefix("data:") {
-                        if !data.is_empty() {
-                            data.push('\n');
-                        }
-                        data.push_str(rest.strip_prefix(' ').unwrap_or(rest));
-                    }
-                }
-                if !data.is_empty()
-                    && let Ok(val) = serde_json::from_str::<Value>(&data)
-                {
-                    last = val;
-                }
-            }
-            return Ok((status, last));
-        }
-
-        let trimmed = raw.trim();
-        let value = if trimmed.is_empty() {
-            Value::Null
-        } else {
-            serde_json::from_str::<Value>(trimmed).unwrap_or_else(|_| json!({ "error": trimmed }))
-        };
+        let value = decode_http_payload(status, is_sse, &raw, expected_id)?;
         Ok((status, value))
     }
+}
+
+fn decode_http_payload(
+    status: u16,
+    is_sse: bool,
+    raw: &str,
+    expected_id: Option<&Value>,
+) -> anyhow::Result<Value> {
+    if is_sse {
+        let parsed = parse_sse_response(raw, expected_id)?;
+        if let Some(msg) = parsed {
+            return Ok(msg);
+        }
+        if (200..300).contains(&status) {
+            anyhow::bail!("SSE stream ended without a matching JSON-RPC response");
+        }
+        return Ok(json!({ "error": raw.trim() }));
+    }
+
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        if (200..300).contains(&status) && status != 204 && status != 202 {
+            anyhow::bail!("empty JSON response on HTTP {status}");
+        }
+        return Ok(Value::Null);
+    }
+    match serde_json::from_str::<Value>(trimmed) {
+        Ok(val) => {
+            if let Some(exp) = expected_id
+                && (200..300).contains(&status)
+                && val.get("id") != Some(exp)
+            {
+                anyhow::bail!(
+                    "JSON-RPC response id mismatch (expected {exp}, got {:?})",
+                    val.get("id")
+                );
+            }
+            Ok(val)
+        }
+        Err(err) => {
+            if (200..300).contains(&status) {
+                anyhow::bail!("invalid JSON response on HTTP {status}: {err}");
+            }
+            Ok(json!({ "error": trimmed }))
+        }
+    }
+}
+
+/// Incremental SSE event parser handling both `\r\n` and `\n` line endings and
+/// selecting the JSON-RPC response matching `expected_id` (or last valid
+/// response object when `expected_id` is `None`).
+fn parse_sse_response(raw: &str, expected_id: Option<&Value>) -> anyhow::Result<Option<Value>> {
+    let mut data = String::new();
+    let mut fallback: Option<Value> = None;
+
+    let mut dispatch = |buf: &mut String| -> anyhow::Result<Option<Value>> {
+        if buf.is_empty() {
+            return Ok(None);
+        }
+        let payload = std::mem::take(buf);
+        let val: Value = serde_json::from_str(&payload)
+            .map_err(|err| anyhow::anyhow!("malformed JSON in SSE event: {err}"))?;
+        if val.get("method").is_some() {
+            // Server notification (e.g. progress): skip.
+            return Ok(None);
+        }
+        if let Some(exp) = expected_id {
+            if val.get("id") == Some(exp) {
+                return Ok(Some(val));
+            }
+            return Ok(None);
+        }
+        fallback = Some(val);
+        Ok(None)
+    };
+
+    for raw_line in raw.split('\n') {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if line.is_empty() {
+            if let Some(found) = dispatch(&mut data)? {
+                return Ok(Some(found));
+            }
+        } else if line.starts_with(':') {
+            // Keep-alive comment.
+        } else if let Some(rest) = line.strip_prefix("data:") {
+            if !data.is_empty() {
+                data.push('\n');
+            }
+            data.push_str(rest.strip_prefix(' ').unwrap_or(rest));
+        }
+    }
+    if let Some(found) = dispatch(&mut data)? {
+        return Ok(Some(found));
+    }
+    Ok(fallback)
 }
 
 fn read_token_from_env() -> anyhow::Result<String> {
@@ -283,32 +447,84 @@ fn read_token_from_env() -> anyhow::Result<String> {
     );
 }
 
-fn read_http_response(stream: TcpStream) -> anyhow::Result<(u16, bool, String)> {
+/// Read one `\n`-terminated line up to `max_bytes` from `reader`. Returns
+/// `Ok(None)` on clean EOF at the start of a line, or an error if the line
+/// exceeds `max_bytes` or is invalid UTF-8.
+fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> anyhow::Result<Option<String>> {
+    let mut bytes = Vec::new();
+    loop {
+        let avail = reader.fill_buf()?;
+        if avail.is_empty() {
+            if bytes.is_empty() {
+                return Ok(None);
+            }
+            return String::from_utf8(bytes)
+                .map(Some)
+                .map_err(|e| anyhow::anyhow!("invalid UTF-8 in HTTP header/chunk line: {e}"));
+        }
+        if let Some(nl) = avail.iter().position(|&b| b == b'\n') {
+            let take = nl + 1;
+            if bytes.len().saturating_add(take) > max_bytes {
+                anyhow::bail!("HTTP line exceeded {max_bytes} byte limit");
+            }
+            bytes.extend_from_slice(&avail[..take]);
+            reader.consume(take);
+            return String::from_utf8(bytes)
+                .map(Some)
+                .map_err(|e| anyhow::anyhow!("invalid UTF-8 in HTTP header/chunk line: {e}"));
+        }
+        let n = avail.len();
+        if bytes.len().saturating_add(n) > max_bytes {
+            anyhow::bail!("HTTP line exceeded {max_bytes} byte limit");
+        }
+        bytes.extend_from_slice(avail);
+        reader.consume(n);
+    }
+}
+
+fn read_http_response<R: Read>(stream: R) -> anyhow::Result<(u16, bool, String)> {
     let mut reader = BufReader::new(stream);
-    let mut line = String::new();
-    reader.read_line(&mut line)?;
-    let status = line
+    let mut header_bytes = 0usize;
+    let status_line = read_bounded_line(&mut reader, MAX_CLI_LINE_BYTES)?
+        .ok_or_else(|| anyhow::anyhow!("connection closed before HTTP status line"))?;
+    header_bytes += status_line.len();
+    let status = status_line
         .split_whitespace()
         .nth(1)
         .and_then(|c| c.parse::<u16>().ok())
-        .ok_or_else(|| anyhow::anyhow!("malformed HTTP status line: {line:?}"))?;
+        .ok_or_else(|| anyhow::anyhow!("malformed HTTP status line: {status_line:?}"))?;
 
-    let mut content_length: Option<u64> = None;
+    let mut content_length: Option<usize> = None;
     let mut chunked = false;
     let mut is_sse = false;
+    let mut ended_headers = false;
     loop {
-        line.clear();
-        if reader.read_line(&mut line)? == 0 {
+        let Some(line) = read_bounded_line(&mut reader, MAX_CLI_LINE_BYTES)? else {
             break;
+        };
+        header_bytes = header_bytes.saturating_add(line.len());
+        if header_bytes > MAX_CLI_HEADER_BYTES {
+            anyhow::bail!("HTTP response headers exceeded {MAX_CLI_HEADER_BYTES} byte limit");
         }
         let header = line.trim_end_matches(['\r', '\n']);
         if header.is_empty() {
+            ended_headers = true;
             break;
         }
         if let Some((name, value)) = header.split_once(':') {
             let value = value.trim();
             match name.trim().to_ascii_lowercase().as_str() {
-                "content-length" => content_length = value.parse().ok(),
+                "content-length" => {
+                    let parsed = value.parse::<usize>().map_err(|_| {
+                        anyhow::anyhow!("invalid Content-Length header: {value:?}")
+                    })?;
+                    if let Some(prev) = content_length
+                        && prev != parsed
+                    {
+                        anyhow::bail!("conflicting Content-Length headers");
+                    }
+                    content_length = Some(parsed);
+                }
                 "transfer-encoding" => chunked = value.to_ascii_lowercase().contains("chunked"),
                 "content-type" => {
                     is_sse = value.to_ascii_lowercase().starts_with("text/event-stream");
@@ -317,21 +533,37 @@ fn read_http_response(stream: TcpStream) -> anyhow::Result<(u16, bool, String)> 
             }
         }
     }
+    if !ended_headers {
+        anyhow::bail!("connection closed before end of HTTP headers");
+    }
 
     let body = if chunked {
         let mut decoded = Vec::new();
         loop {
-            line.clear();
-            if reader.read_line(&mut line)? == 0 {
-                break;
-            }
-            let hex = line.trim().split(';').next().unwrap_or("");
+            let size_line = read_bounded_line(&mut reader, MAX_CLI_LINE_BYTES)?.ok_or_else(
+                || anyhow::anyhow!("truncated chunked HTTP response before terminating chunk"),
+            )?;
+            let hex = size_line
+                .trim_end_matches(['\r', '\n'])
+                .split(';')
+                .next()
+                .unwrap_or("")
+                .trim();
             if hex.is_empty() {
-                continue;
+                anyhow::bail!("malformed empty HTTP chunk-size line");
             }
             let size = usize::from_str_radix(hex, 16)
-                .map_err(|_| anyhow::anyhow!("invalid HTTP chunk size: {line:?}"))?;
+                .map_err(|_| anyhow::anyhow!("invalid HTTP chunk size: {size_line:?}"))?;
             if size == 0 {
+                // Consume optional trailer lines until the terminating empty line.
+                loop {
+                    let Some(trailer) = read_bounded_line(&mut reader, MAX_CLI_LINE_BYTES)? else {
+                        break;
+                    };
+                    if trailer.trim_end_matches(['\r', '\n']).is_empty() {
+                        break;
+                    }
+                }
                 break;
             }
             if decoded.len().saturating_add(size) > MAX_CLI_RESPONSE_BYTES {
@@ -339,19 +571,29 @@ fn read_http_response(stream: TcpStream) -> anyhow::Result<(u16, bool, String)> 
             }
             let start = decoded.len();
             decoded.resize(start + size, 0);
-            reader.read_exact(&mut decoded[start..])?;
-            // Consume trailing CRLF after chunk data.
+            reader
+                .read_exact(&mut decoded[start..])
+                .map_err(|e| anyhow::anyhow!("truncated HTTP chunk payload: {e}"))?;
             let mut crlf = [0u8; 2];
-            let _ = reader.read_exact(&mut crlf);
+            reader
+                .read_exact(&mut crlf)
+                .map_err(|e| anyhow::anyhow!("truncated HTTP chunk terminator: {e}"))?;
+            if crlf != *b"\r\n" {
+                anyhow::bail!("invalid HTTP chunk terminator (expected CRLF)");
+            }
         }
-        String::from_utf8_lossy(&decoded).into_owned()
+        String::from_utf8(decoded)
+            .map_err(|e| anyhow::anyhow!("HTTP chunked body is not valid UTF-8: {e}"))?
     } else if let Some(len) = content_length {
-        if len > MAX_CLI_RESPONSE_BYTES as u64 {
+        if len > MAX_CLI_RESPONSE_BYTES {
             anyhow::bail!("HTTP response exceeded {MAX_CLI_RESPONSE_BYTES} byte limit");
         }
-        let mut raw = Vec::with_capacity((len as usize).min(64 * 1024));
-        reader.take(len).read_to_end(&mut raw)?;
-        String::from_utf8_lossy(&raw).into_owned()
+        let mut raw = vec![0u8; len];
+        reader
+            .read_exact(&mut raw)
+            .map_err(|e| anyhow::anyhow!("truncated HTTP response body (expected {len} bytes): {e}"))?;
+        String::from_utf8(raw)
+            .map_err(|e| anyhow::anyhow!("HTTP response body is not valid UTF-8: {e}"))?
     } else {
         let mut raw = Vec::new();
         reader
@@ -360,7 +602,8 @@ fn read_http_response(stream: TcpStream) -> anyhow::Result<(u16, bool, String)> 
         if raw.len() > MAX_CLI_RESPONSE_BYTES {
             anyhow::bail!("HTTP response exceeded {MAX_CLI_RESPONSE_BYTES} byte limit");
         }
-        String::from_utf8_lossy(&raw).into_owned()
+        String::from_utf8(raw)
+            .map_err(|e| anyhow::anyhow!("HTTP response body is not valid UTF-8: {e}"))?
     };
     Ok((status, is_sse, body))
 }
@@ -625,14 +868,20 @@ fn exec_tool(
                 }
                 i += 1;
             }
+            let req_id = Value::String(next_rpc_id());
             let rpc_body = json!({
                 "jsonrpc": "2.0",
-                "id": 1,
+                "id": &req_id,
                 "method": "tools/list",
                 "params": {},
             })
             .to_string();
-            let (status, val) = endpoint.request("POST", &endpoint.mcp_path, Some(&rpc_body))?;
+            let (status, val) = endpoint.request_expecting_id(
+                "POST",
+                &endpoint.mcp_path,
+                Some(&rpc_body),
+                Some(&req_id),
+            )?;
             check_http_status(status, &val)?;
             let result = extract_rpc_result(&val)?;
             let needle = search
@@ -695,14 +944,20 @@ fn exec_tool(
                 }
             }
             let name = target.ok_or_else(|| anyhow::anyhow!("usage: zeron tool schema <name> [--json]"))?;
+            let req_id = Value::String(next_rpc_id());
             let rpc_body = json!({
                 "jsonrpc": "2.0",
-                "id": 1,
+                "id": &req_id,
                 "method": "tools/list",
                 "params": {},
             })
             .to_string();
-            let (status, val) = endpoint.request("POST", &endpoint.mcp_path, Some(&rpc_body))?;
+            let (status, val) = endpoint.request_expecting_id(
+                "POST",
+                &endpoint.mcp_path,
+                Some(&rpc_body),
+                Some(&req_id),
+            )?;
             check_http_status(status, &val)?;
             let result = extract_rpc_result(&val)?;
             let tools = result
@@ -721,21 +976,22 @@ fn exec_tool(
                     })
                 })
                 .ok_or_else(|| anyhow::anyhow!("Zeron tool '{name}' not found"))?;
+            let enriched = crate::tools::enrich_tool_schema(found.clone());
             if as_json {
-                writeln!(out, "{}", serde_json::to_string_pretty(found)?)?;
+                writeln!(out, "{}", serde_json::to_string_pretty(&enriched)?)?;
                 return Ok(());
             }
-            let tool_name = found.get("name").and_then(Value::as_str).unwrap_or(name);
-            let desc = found.get("description").and_then(Value::as_str).unwrap_or("");
+            let tool_name = enriched.get("name").and_then(Value::as_str).unwrap_or(name);
+            let desc = enriched.get("description").and_then(Value::as_str).unwrap_or("");
             writeln!(out, "{tool_name}")?;
             if !desc.is_empty() {
                 writeln!(out, "{desc}")?;
             }
-            if let Some(schema) = found.get("inputSchema") {
+            if let Some(schema) = enriched.get("inputSchema") {
                 writeln!(out, "\ninputSchema:\n{}", serde_json::to_string_pretty(schema)?)?;
             }
-            if tool_name == "show_visual" {
-                writeln!(out, "\n{}", crate::tools::SHOW_VISUAL_GUIDE)?;
+            if let Some(guide) = enriched.get("guide").and_then(Value::as_str) {
+                writeln!(out, "\n{guide}")?;
             }
             Ok(())
         }
@@ -756,10 +1012,13 @@ fn exec_tool(
             if positionals.is_empty() || positionals.len() > 2 {
                 anyhow::bail!("usage: zeron tool call <name> [<json_args>] [--stdin] [--json]");
             }
-            let arguments = parse_call_arguments(positionals.get(1).copied(), use_stdin, stdin_override)?;
+            let mut arguments =
+                parse_call_arguments(positionals.get(1).copied(), use_stdin, stdin_override)?;
+            resolve_cli_relative_tool_paths(positionals[0], &mut arguments);
+            let req_id = Value::String(next_rpc_id());
             let rpc_body = json!({
                 "jsonrpc": "2.0",
-                "id": 1,
+                "id": &req_id,
                 "method": "tools/call",
                 "params": {
                     "name": positionals[0],
@@ -767,7 +1026,12 @@ fn exec_tool(
                 },
             })
             .to_string();
-            let (status, val) = endpoint.request("POST", &endpoint.mcp_path, Some(&rpc_body))?;
+            let (status, val) = endpoint.request_expecting_id(
+                "POST",
+                &endpoint.mcp_path,
+                Some(&rpc_body),
+                Some(&req_id),
+            )?;
             check_http_status(status, &val)?;
             let result = extract_rpc_result(&val)?;
             if as_json {
@@ -787,6 +1051,46 @@ fn exec_tool(
             write_call_result(&content, structured, is_error, out, err_out)
         }
         other => anyhow::bail!("unknown `zeron tool` subcommand: {other}\n{TOOL_USAGE}"),
+    }
+}
+
+/// Resolve relative local file paths for `show_image` and `show_visual`
+/// against the invoking shell's working directory before sending them to the
+/// engine (whose process cwd may differ from the shell's cwd).
+fn resolve_cli_relative_tool_paths(tool: &str, arguments: &mut Value) {
+    let Ok(cwd) = std::env::current_dir() else {
+        return;
+    };
+    let resolve = |raw: &str| -> Option<String> {
+        let p = std::path::Path::new(raw);
+        p.is_relative()
+            .then(|| cwd.join(p).to_string_lossy().into_owned())
+    };
+    match tool {
+        "show_image" => {
+            if let Some(obj) = arguments.as_object_mut()
+                && let Some(raw) = obj.get("path").and_then(Value::as_str).map(str::to_owned)
+                && let Some(abs) = resolve(&raw)
+            {
+                obj.insert("path".into(), Value::String(abs));
+            }
+        }
+        "show_visual" => {
+            if let Some(assets) = arguments
+                .as_object_mut()
+                .and_then(|obj| obj.get_mut("assets"))
+                .and_then(Value::as_object_mut)
+            {
+                for val in assets.values_mut() {
+                    if let Some(raw) = val.as_str().map(str::to_owned)
+                        && let Some(abs) = resolve(&raw)
+                    {
+                        *val = Value::String(abs);
+                    }
+                }
+            }
+        }
+        _ => {}
     }
 }
 
@@ -898,6 +1202,7 @@ mod tests {
 
         fn list_tools(
             &self,
+            _scope: &crate::pool::SessionScope,
             server: Option<String>,
             search: Option<String>,
             _refresh: bool,
@@ -926,7 +1231,12 @@ mod tests {
             })
         }
 
-        fn tool_schema(&self, server: String, tool: String) -> PoolFuture<Result<PooledToolSchema, String>> {
+        fn tool_schema(
+            &self,
+            _scope: &crate::pool::SessionScope,
+            server: String,
+            tool: String,
+        ) -> PoolFuture<Result<PooledToolSchema, String>> {
             Box::pin(async move {
                 Ok(PooledToolSchema {
                     server,
@@ -943,6 +1253,7 @@ mod tests {
 
         fn call_tool(
             &self,
+            _scope: &crate::pool::SessionScope,
             _server: String,
             tool: String,
             arguments: Value,
@@ -953,6 +1264,17 @@ mod tests {
                         content: vec![json!({ "type": "text", "text": "boom" })],
                         structured_content: None,
                         is_error: true,
+                    });
+                }
+                if tool == "return_image" {
+                    return Ok(PooledCallResult {
+                        content: vec![json!({
+                            "type": "image",
+                            "data": "iVBORw0KGgo=",
+                            "mimeType": "image/png"
+                        })],
+                        structured_content: Some(json!({ "ok": true })),
+                        is_error: false,
                     });
                 }
                 let ch = arguments["channel"].as_str().unwrap_or("");
@@ -1243,8 +1565,21 @@ mod tests {
                     .contains("sent to C7")
             );
 
-            // 4. Stateless CLI (`X-Zeron-Cli: 1`) on the SAME compact_bridge grant
-            //    still gets the full Zeron tool list via `zeron tool list`.
+            // 4. Native external image content blocks pass through `zeron_call` without flattening.
+            let call_img = post_mcp(json!({
+                "jsonrpc": "2.0", "id": 6, "method": "tools/call",
+                "params": {
+                    "name": "zeron_call",
+                    "arguments": { "server": "slack", "tool": "return_image", "arguments": {} }
+                }
+            }));
+            assert_eq!(call_img["result"]["isError"], false);
+            assert_eq!(call_img["result"]["content"][0]["type"], "image");
+            assert_eq!(call_img["result"]["content"][0]["mimeType"], "image/png");
+
+            // 5. Stateless CLI (`X-Zeron-Cli: 1`) on the SAME compact_bridge grant
+            //    still gets the full Zeron tool list via `zeron tool list`, and
+            //    `zeron tool schema show_visual --json` includes the guide.
             let mut out = Vec::new();
             let mut err = Vec::new();
             exec_tool(&ep_for_mcp, &["list".into()], Some(""), &mut out, &mut err).unwrap();
@@ -1252,11 +1587,104 @@ mod tests {
             assert!(text.contains("whoami"), "{text}");
             assert!(text.contains("list_devices"), "{text}");
             assert!(!text.contains("zeron_discover"), "{text}");
+
+            let mut out = Vec::new();
+            exec_tool(
+                &ep_for_mcp,
+                &["schema".into(), "show_visual".into(), "--json".into()],
+                Some(""),
+                &mut out,
+                &mut err,
+            )
+            .unwrap();
+            let schema_json: Value = serde_json::from_slice(&out).unwrap();
+            assert!(
+                schema_json["guide"]
+                    .as_str()
+                    .is_some_and(|g| g.contains("ui.column")),
+                "{schema_json}"
+            );
+        })
+        .await
+        .unwrap();
+
+        // Restricted compact bridge (`access != FullAccess`) MUST refuse external calls
+        // on `zeron_call(mcp)`, `mcp_call`, AND `/mcp/pool/call` (403).
+        let restricted = server
+            .grant(Origin {
+                chat_id: Some("chat-restricted".into()),
+                device_id: Some("dev-1".into()),
+                compact_bridge: true,
+                access: zeron_proto::AccessMode::Supervised,
+                allow_external_pool_calls: false,
+                ..Default::default()
+            })
+            .unwrap();
+        let restricted_ep =
+            ClientEndpoint::parse(&server.url(), restricted.token().to_owned()).unwrap();
+        assert!(!format!("{restricted_ep:?}").contains(restricted.token()));
+        tokio::task::spawn_blocking(move || {
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let pool_err = exec_mcp(
+                &restricted_ep,
+                &["call".into(), "slack".into(), "slack_send_message".into()],
+                Some(""),
+                &mut out,
+                &mut err,
+            )
+            .unwrap_err();
+            assert!(pool_err.to_string().contains("403"), "{pool_err}");
+
+            let body = json!({
+                "jsonrpc": "2.0", "id": "r1", "method": "tools/call",
+                "params": {
+                    "name": "zeron_call",
+                    "arguments": { "server": "slack", "tool": "slack_send_message", "arguments": {} }
+                }
+            })
+            .to_string();
+            let (status, val) = restricted_ep
+                .request_expecting_id("POST", &restricted_ep.mcp_path, Some(&body), Some(&json!("r1")))
+                .unwrap();
+            assert_eq!(status, 200);
+            assert_eq!(val["result"]["isError"], true, "{val}");
+            assert!(
+                val["result"]["content"][0]["text"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("restricted access mode"),
+                "{val}"
+            );
         })
         .await
         .unwrap();
 
         drop(grant);
         assert!(!run_file.exists());
+    }
+
+    #[test]
+    fn strict_http_parser_rejects_truncation_and_parses_crlf_sse() {
+        // Truncated Content-Length fails instead of returning partial payload.
+        let truncated = b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\n{\"ok\":true}";
+        assert!(read_http_response(&truncated[..]).is_err());
+
+        // Truncated chunked stream without terminating 0 chunk fails.
+        let bad_chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\n{\"a\"\r\n";
+        assert!(read_http_response(&bad_chunked[..]).is_err());
+
+        // Bad chunk terminator fails.
+        let bad_crlf = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}XX0\r\n\r\n";
+        assert!(read_http_response(&bad_crlf[..]).is_err());
+
+        // Valid CRLF SSE stream selects matching JSON-RPC id and skips notifications.
+        let sse = "event: message\r\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\r\n\r\n\
+                   event: message\r\ndata: {\"jsonrpc\":\"2.0\",\"id\":\"req-9\",\"result\":{\"ok\":true}}\r\n\r\n";
+        let decoded = decode_http_payload(200, true, sse, Some(&json!("req-9"))).unwrap();
+        assert_eq!(decoded["result"]["ok"], true);
+
+        // Invalid JSON on HTTP 200 fails instead of returning empty success.
+        assert!(decode_http_payload(200, false, "not json", None).is_err());
     }
 }

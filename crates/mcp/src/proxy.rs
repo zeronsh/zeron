@@ -26,6 +26,27 @@ const LISTEN_VERSION: &str = "2026-07-28";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Write timeout so a stalled socket cannot wedge a worker thread forever.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Handshake read timeout for `initialize` and `notifications/initialized`.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Maximum length for negotiated HTTP header values (`Mcp-Session-Id`, `MCP-Protocol-Version`).
+const MAX_HEADER_VALUE_LEN: usize = 256;
+
+/// Reject control characters, CR/LF, NUL, or empty/oversized strings before
+/// interpolating a server-supplied value into a raw HTTP/1.1 header.
+fn is_valid_header_value(val: &str) -> bool {
+    !val.is_empty()
+        && val.len() <= MAX_HEADER_VALUE_LEN
+        && val.bytes().all(|b| (0x21..=0x7E).contains(&b))
+}
+
+#[derive(Clone, Default)]
+struct SessionSnapshot {
+    session_id: Option<String>,
+    protocol_version: Option<String>,
+    /// True once a live session returned 404 and recovery has not yet succeeded,
+    /// so later calls still attempt recovery instead of wedging without a session id.
+    needs_reinit: bool,
+}
 
 #[derive(Clone)]
 struct Endpoint {
@@ -33,8 +54,7 @@ struct Endpoint {
     port: u16,
     path: String,
     token: String,
-    session_id: Arc<Mutex<Option<String>>>,
-    protocol_version: Arc<Mutex<Option<String>>>,
+    session: Arc<Mutex<SessionSnapshot>>,
     init_body: Arc<Mutex<Option<String>>>,
     initialized_body: Arc<Mutex<Option<String>>>,
     reinit_lock: Arc<Mutex<()>>,
@@ -87,8 +107,7 @@ impl Endpoint {
             port: port.parse()?,
             path: path.to_owned(),
             token,
-            session_id: Arc::new(Mutex::new(None)),
-            protocol_version: Arc::new(Mutex::new(None)),
+            session: Arc::new(Mutex::new(SessionSnapshot::default())),
             init_body: Arc::new(Mutex::new(None)),
             initialized_body: Arc::new(Mutex::new(None)),
             reinit_lock: Arc::new(Mutex::new(())),
@@ -100,19 +119,34 @@ impl Endpoint {
         self.path == "/mcp"
     }
 
-    fn current_session_id(&self) -> Option<String> {
-        self.session_id
+    fn session_snapshot(&self) -> SessionSnapshot {
+        self.session
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
     }
 
-    fn set_protocol_version(&self, version: String) {
-        if !version.is_empty() {
-            *self
-                .protocol_version
+    fn current_session_id(&self) -> Option<String> {
+        self.session_snapshot().session_id
+    }
+
+    fn set_session_id(&self, sid: String) {
+        if is_valid_header_value(&sid) {
+            let mut st = self
+                .session
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(version);
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            st.session_id = Some(sid);
+            st.needs_reinit = false;
+        }
+    }
+
+    fn set_protocol_version(&self, version: String) {
+        if is_valid_header_value(&version) {
+            self.session
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .protocol_version = Some(version);
         }
     }
 
@@ -130,18 +164,19 @@ impl Endpoint {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(body.to_owned());
     }
 
-    /// Clear an expired `Mcp-Session-Id` (only if it still matches `expired_sid`)
-    /// and replay the saved `initialize` + `notifications/initialized` handshake
-    /// so a session-expired `HTTP 404` recovers transparently.
-    fn recover_expired_session(&self, expired_sid: &str) -> bool {
+    /// Build a replacement session privately (`initialize` + validated
+    /// `notifications/initialized`) without clearing the live session state
+    /// until the full handshake succeeds, then atomically publish it and
+    /// release `reinit_lock` before callers retry.
+    fn recover_expired_session(&self, expired_sid: Option<&str>) -> bool {
         let _guard = self
             .reinit_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let current = self.current_session_id();
-        if current.as_deref() != Some(expired_sid) {
-            // Another worker already re-initialized and obtained a new session id.
-            return current.is_some();
+        let snap = self.session_snapshot();
+        if !snap.needs_reinit && snap.session_id.as_deref() != expired_sid {
+            // Another worker already recovered and published a fresh session.
+            return snap.session_id.is_some();
         }
         let init_body = self
             .init_body
@@ -151,44 +186,135 @@ impl Endpoint {
         let Some(init_body) = init_body else {
             return false;
         };
-        *self
-            .session_id
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-        *self
-            .protocol_version
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        let init_id = serde_json::from_str::<Value>(&init_body)
+            .ok()
+            .and_then(|v| v.get("id").cloned());
 
-        let Ok(reply) = self.post(&init_body, &[]) else {
-            return false;
+        // Step 1: Send fresh `initialize` privately (no session / protocol headers, no shared mutation).
+        let reply = match self.post_raw(&init_body, None, None, &[], Some(HANDSHAKE_TIMEOUT)) {
+            Ok(r) if r.status == 200 => r,
+            _ => {
+                self.session
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .needs_reinit = true;
+                return false;
+            }
         };
-        if reply.status != 200 {
+        let candidate_sid = reply
+            .session_id
+            .clone()
+            .filter(|s| is_valid_header_value(s));
+        let mut candidate_version: Option<String> = None;
+        let mut got_init_result = false;
+        let read_res = messages_until(
+            reply,
+            init_id.as_ref(),
+            |msg| {
+                let matches = init_id
+                    .as_ref()
+                    .is_none_or(|exp| msg.get("id") == Some(exp))
+                    && msg.get("method").is_none();
+                if matches && let Some(res) = msg.get("result") {
+                    got_init_result = true;
+                    if let Some(v) = res.get("protocolVersion").and_then(Value::as_str)
+                        && is_valid_header_value(v)
+                    {
+                        candidate_version = Some(v.to_owned());
+                    }
+                }
+            },
+        );
+        if read_res.is_err() || !got_init_result {
+            self.session
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .needs_reinit = true;
             return false;
         }
-        let _ = messages(reply, |msg| {
-            if let Some(version) = msg
-                .get("result")
-                .and_then(|r| r.get("protocolVersion"))
-                .and_then(Value::as_str)
-            {
-                self.set_protocol_version(version.to_owned());
-            }
-        });
+
+        // Step 2: Send `notifications/initialized` using ONLY the private candidate session,
+        // and verify HTTP 2xx before publishing.
         let initialized_body = self
             .initialized_body
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
             .unwrap_or_else(|| r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#.to_owned());
-        if let Ok(reply) = self.post(&initialized_body, &[]) {
-            let _ = messages(reply, |_| {});
+        let notif_ok = match self.post_raw(
+            &initialized_body,
+            candidate_sid.as_deref(),
+            candidate_version.as_deref(),
+            &[],
+            Some(HANDSHAKE_TIMEOUT),
+        ) {
+            Ok(notif_reply) if (200..300).contains(&notif_reply.status) => {
+                // Only drain finite non-SSE bodies so an open stream can't stall recovery.
+                if !notif_reply.event_stream {
+                    let _ = messages(notif_reply, |_| {});
+                }
+                true
+            }
+            _ => false,
+        };
+        if !notif_ok {
+            self.session
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .needs_reinit = true;
+            return false;
         }
+
+        // Step 3: Atomically publish the validated replacement session.
+        let mut st = self
+            .session
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        st.session_id = candidate_sid;
+        st.protocol_version = candidate_version;
+        st.needs_reinit = false;
         true
     }
 
-    /// POST `body`; the response's status, content type and body reader.
+    /// POST `body` using the current published session headers.
     fn post(&self, body: &str, extra: &[(&str, String)]) -> std::io::Result<Reply> {
+        self.post_with_timeout(body, extra, None)
+    }
+
+    fn post_with_timeout(
+        &self,
+        body: &str,
+        extra: &[(&str, String)],
+        read_timeout: Option<Duration>,
+    ) -> std::io::Result<Reply> {
+        let snap = self.session_snapshot();
+        let has_session_override = extra
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("mcp-session-id"));
+        let has_version_override = extra
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("mcp-protocol-version"));
+        let sid = (!has_session_override)
+            .then_some(snap.session_id.as_deref())
+            .flatten();
+        let ver = (!has_version_override)
+            .then_some(snap.protocol_version.as_deref())
+            .flatten();
+        let reply = self.post_raw(body, sid, ver, extra, read_timeout)?;
+        if let Some(ref new_sid) = reply.session_id {
+            self.set_session_id(new_sid.clone());
+        }
+        Ok(reply)
+    }
+
+    fn post_raw(
+        &self,
+        body: &str,
+        session_id: Option<&str>,
+        protocol_version: Option<&str>,
+        extra: &[(&str, String)],
+        read_timeout: Option<Duration>,
+    ) -> std::io::Result<Reply> {
         let addr = (self.host.as_str(), self.port)
             .to_socket_addrs()?
             .next()
@@ -196,6 +322,9 @@ impl Endpoint {
         let mut stream = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)?;
         let _ = stream.set_nodelay(true);
         let _ = stream.set_write_timeout(Some(WRITE_TIMEOUT));
+        if let Some(timeout) = read_timeout {
+            let _ = stream.set_read_timeout(Some(timeout));
+        }
         let mut head = format!(
             "POST {} HTTP/1.1\r\nHost: {}:{}\r\nAuthorization: Bearer {}\r\n\
              Content-Type: application/json\r\nAccept: application/json, text/event-stream\r\n\
@@ -206,41 +335,22 @@ impl Endpoint {
             self.token,
             body.len()
         );
-        let has_session_override = extra
-            .iter()
-            .any(|(name, _)| name.eq_ignore_ascii_case("mcp-session-id"));
-        if !has_session_override
-            && let Some(session_id) = self.current_session_id()
-        {
-            head.push_str(&format!("Mcp-Session-Id: {session_id}\r\n"));
+        if let Some(sid) = session_id.filter(|v| is_valid_header_value(v)) {
+            head.push_str(&format!("Mcp-Session-Id: {sid}\r\n"));
         }
-        let has_version_override = extra
-            .iter()
-            .any(|(name, _)| name.eq_ignore_ascii_case("mcp-protocol-version"));
-        if !has_version_override
-            && let Some(version) = self
-                .protocol_version
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone()
-        {
+        if let Some(version) = protocol_version.filter(|v| is_valid_header_value(v)) {
             head.push_str(&format!("MCP-Protocol-Version: {version}\r\n"));
         }
         for (name, value) in extra {
-            head.push_str(&format!("{name}: {value}\r\n"));
+            if is_valid_header_value(name) && is_valid_header_value(value) {
+                head.push_str(&format!("{name}: {value}\r\n"));
+            }
         }
         head.push_str("\r\n");
         stream.write_all(head.as_bytes())?;
         stream.write_all(body.as_bytes())?;
         stream.flush()?;
-        let reply = read_reply(stream)?;
-        if let Some(ref sid) = reply.session_id {
-            *self
-                .session_id
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(sid.clone());
-        }
-        Ok(reply)
+        read_reply(stream)
     }
 }
 
@@ -346,7 +456,19 @@ impl<R: BufRead> Read for Chunked<R> {
 }
 
 /// Every JSON-RPC message in a reply, in order, to `each`.
-fn messages(reply: Reply, mut each: impl FnMut(Value)) -> std::io::Result<()> {
+fn messages(reply: Reply, each: impl FnMut(Value)) -> std::io::Result<()> {
+    messages_until(reply, None, each)
+}
+
+/// Like [`messages`], but when `stop_on_id` is `Some(id)` stops reading an SSE
+/// stream as soon as the JSON-RPC response matching `id` (with no `method`) is
+/// delivered — so an upstream that leaves its `initialize` SSE stream open
+/// cannot stall the proxy's stdin loop.
+fn messages_until(
+    reply: Reply,
+    stop_on_id: Option<&Value>,
+    mut each: impl FnMut(Value),
+) -> std::io::Result<()> {
     let mut body = reply.body;
     if !reply.event_stream {
         let mut text = String::new();
@@ -363,13 +485,24 @@ fn messages(reply: Reply, mut each: impl FnMut(Value)) -> std::io::Result<()> {
     loop {
         line.clear();
         if body.read_line(&mut line)? == 0 {
+            if !data.is_empty()
+                && let Ok(message) = serde_json::from_str::<Value>(&data)
+            {
+                each(message);
+            }
             return Ok(());
         }
         let text = line.trim_end_matches(['\r', '\n']);
         if text.is_empty() {
             if !data.is_empty() {
                 if let Ok(message) = serde_json::from_str::<Value>(&data) {
+                    let is_match = stop_on_id.is_some_and(|exp| {
+                        message.get("id") == Some(exp) && message.get("method").is_none()
+                    });
                     each(message);
+                    if is_match {
+                        return Ok(());
+                    }
                 }
                 data.clear();
             }
@@ -395,19 +528,29 @@ fn failure(id: Value, message: String) -> Value {
 }
 
 /// Forward one request; its reply (or an error) goes to `out`.
-/// On HTTP 404 when a tracked `Mcp-Session-Id` expired, transparently clears
-/// the session, replays `initialize` + `notifications/initialized`, and retries once.
+/// On HTTP 404 when a tracked `Mcp-Session-Id` expired (or after an earlier
+/// recovery failure), transparently builds a replacement session privately,
+/// publishes it, and retries once.
 fn forward_request(endpoint: &Endpoint, out: &Out, id: Value, method: &str, line: &str) {
     let mut answered = false;
     let is_initialize = method == "initialize";
+    let read_timeout = is_initialize.then_some(HANDSHAKE_TIMEOUT);
+    let stop_on_id = is_initialize.then_some(&id);
+
+    // If a prior recovery failed, recover before issuing this request.
+    let snap = endpoint.session_snapshot();
+    if !is_initialize && snap.needs_reinit {
+        let _ = endpoint.recover_expired_session(snap.session_id.as_deref());
+    }
+
     let sent_session = endpoint.current_session_id();
     let mut send_once = || -> std::io::Result<u16> {
-        let reply = endpoint.post(line, &[])?;
+        let reply = endpoint.post_with_timeout(line, &[], read_timeout)?;
         let status = reply.status;
-        if status == 404 && !is_initialize && sent_session.is_some() {
+        if status == 404 && !is_initialize && (sent_session.is_some() || endpoint.session_snapshot().needs_reinit) {
             return Ok(status);
         }
-        messages(reply, |message| {
+        messages_until(reply, stop_on_id, |message| {
             if is_initialize
                 && let Some(version) = message
                     .get("result")
@@ -427,8 +570,8 @@ fn forward_request(endpoint: &Endpoint, out: &Out, id: Value, method: &str, line
     let mut result = send_once();
     if let Ok(404) = result
         && !is_initialize
-        && let Some(ref expired_sid) = sent_session
-        && endpoint.recover_expired_session(expired_sid)
+        && (sent_session.is_some() || endpoint.session_snapshot().needs_reinit)
+        && endpoint.recover_expired_session(sent_session.as_deref())
     {
         result = endpoint.post(line, &[]).and_then(|reply| {
             let status = reply.status;
@@ -546,10 +689,15 @@ pub fn run() -> anyhow::Result<()> {
             (None, Some(method)) => {
                 if method == "notifications/initialized" {
                     endpoint.remember_initialized(&body);
-                    // Send `notifications/initialized` synchronously before
-                    // accepting the next stdin line (`tools/list`) so strict
-                    // servers never reject an out-of-order `tools/list`.
-                    let _ = endpoint.post(&body, &[]).map(|reply| messages(reply, |_| {}));
+                    // Send `notifications/initialized` synchronously under a
+                    // bounded handshake timeout before accepting the next stdin
+                    // line (`tools/list`), and never wait for EOF on an open SSE
+                    // stream so stdin cannot stall.
+                    if let Ok(reply) = endpoint.post_with_timeout(&body, &[], Some(HANDSHAKE_TIMEOUT))
+                        && !reply.event_stream
+                    {
+                        let _ = messages(reply, |_| {});
+                    }
                     if !listening && endpoint.should_listen_for_changes() {
                         listening = true;
                         let out = out.clone();

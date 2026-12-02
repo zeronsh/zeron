@@ -91,6 +91,7 @@ pub(super) struct Runner {
     /// isn't (`account::explain_no_models`).
     pub exe: Option<std::path::PathBuf>,
     lost_context: Option<String>,
+    prompt_instructions: crate::PromptInstructions,
 }
 
 impl Runner {
@@ -102,6 +103,12 @@ impl Runner {
     ) -> Self {
         let client = host.client();
         let root = workspace_root(Path::new(&request.cwd));
+        let prompt_instructions = crate::PromptInstructions::new(
+            HarnessId::Muse,
+            request.system_instructions.as_deref(),
+            request.resume.as_deref(),
+            false,
+        );
         Self {
             host,
             client,
@@ -129,6 +136,7 @@ impl Runner {
             turn: TurnControl::default(),
             exe: None,
             lost_context: None,
+            prompt_instructions,
         }
     }
 
@@ -298,9 +306,22 @@ impl Runner {
         }
         self.started(model.unwrap_or_else(|| "default".into()))
             .await?;
-        if let Some(message) = self.lost_context.take() {
-            self.emit(AgentEvent::Error { message }).await?;
+        let lost_context = self.lost_context.take();
+        if let Some(message) = lost_context.as_ref() {
+            self.emit(AgentEvent::Error {
+                message: message.clone(),
+            })
+            .await?;
         }
+        // Re-initialize instruction tracking now that we know the real session id
+        // and whether resume fell back to a fresh session (`lost_context`).
+        self.prompt_instructions = crate::PromptInstructions::new(
+            HarnessId::Muse,
+            self.request.system_instructions.as_deref(),
+            self.request.resume.as_deref(),
+            lost_context.is_some(),
+        );
+        self.prompt_instructions.bind_session_id(&self.session);
         let prompt = if self.read_only {
             format!(
                 "{}\n\n<session_request>\n{}\n</session_request>",
@@ -308,10 +329,9 @@ impl Runner {
                 self.request.prompt
             )
         } else {
-            crate::with_system_instructions(
-                self.request.system_instructions.as_deref(),
-                self.request.resume.is_none() || self.lost_context.is_some(),
+            self.prompt_instructions.apply(
                 &self.request.prompt,
+                crate::starts_with_slash_command(&self.request.prompt),
             )
         };
         let attachments = self.request.attachments.clone();
@@ -398,8 +418,16 @@ impl Runner {
                 self.set_model(&model)?;
             }
         }
+        let delivered = if self.read_only {
+            steer.prompt.clone()
+        } else {
+            self.prompt_instructions.apply(
+                &steer.prompt,
+                crate::starts_with_slash_command(&steer.prompt),
+            )
+        };
         let turn = self
-            .submit(&steer.prompt, &steer.attachments, "steer")
+            .submit(&delivered, &steer.attachments, "steer")
             .await?;
         self.deliveries.push_back(());
         if self.active.is_none() {

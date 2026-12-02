@@ -103,6 +103,9 @@ const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long an idle HTTP/1.1 keep-alive connection stays open between requests
 /// while an agent thinks between tool calls.
 const KEEP_ALIVE_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+/// Hard deadline to receive the HTTP request body after headers arrive, so a
+/// stalled or trickling client cannot hang a grant past revocation.
+const BODY_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 type Body = UnsyncBoxBody<Bytes, std::io::Error>;
 
@@ -137,6 +140,16 @@ pub trait ExternalMcpProxy: Send + Sync {
     >;
 }
 
+/// Verifies that a kernel-authenticated Unix domain socket peer PID
+/// (`SO_PEERCRED` / `LOCAL_PEERPID`) belongs to the process tree owning
+/// `origin` (preventing cross-chat token replay across same-UID sibling shells).
+pub type PeerAuthorizer = Arc<dyn Fn(u32, &Origin) -> bool + Send + Sync>;
+
+struct InFlightCall {
+    seq: u64,
+    abort: tokio::task::AbortHandle,
+}
+
 /// One run's access: who it speaks for, its tools (made at its first
 /// call), its calls in flight (so a 2025 client's
 /// `notifications/cancelled` can stop one) and its `subscriptions/listen`
@@ -146,30 +159,41 @@ struct GrantState {
     token: String,
     origin: Origin,
     tools: std::sync::OnceLock<Arc<Tools>>,
-    in_flight: Mutex<HashMap<String, tokio::task::AbortHandle>>,
+    revoked: AtomicBool,
+    uds_only: AtomicBool,
+    in_flight: Mutex<HashMap<String, InFlightCall>>,
+    next_call_seq: std::sync::atomic::AtomicU64,
     listens: Mutex<HashMap<u64, tokio::task::AbortHandle>>,
     next_listen: std::sync::atomic::AtomicU64,
 }
 
-/// Deletes a per-run `0600` token file when its [`Grant`] drops.
+/// Deletes a per-run `0600` token/run file AND its private `0700` leaf
+/// directory when its [`Grant`] drops.
 struct TokenFileGuard {
+    dir: PathBuf,
     path: PathBuf,
 }
 
 impl Drop for TokenFileGuard {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.path);
+        let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
 
-/// Deletes this endpoint's private `0700` token-file directory when the
-/// [`McpHttpServer`] drops.
+/// Deletes this endpoint's private (`0300` execute+write-only on Unix)
+/// token-file parent directory when the [`McpHttpServer`] drops.
 struct TokenDirGuard {
     dir: PathBuf,
 }
 
 impl Drop for TokenDirGuard {
     fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&self.dir, std::fs::Permissions::from_mode(0o700));
+        }
         let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
@@ -181,6 +205,7 @@ const TOKEN_DIR_PREFIX: &str = "zeron-mcp-grants-";
 /// Live engine processes are never touched.
 #[cfg(unix)]
 fn sweep_dead_token_dirs(base: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
     let Ok(entries) = std::fs::read_dir(base) else {
         return;
     };
@@ -205,7 +230,9 @@ fn sweep_dead_token_dirs(base: &std::path::Path) {
         // SAFETY: `kill(pid, 0)` sends no signal and only probes existence.
         let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
         if rc == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
-            let _ = std::fs::remove_dir_all(entry.path());
+            let path = entry.path();
+            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700));
+            let _ = std::fs::remove_dir_all(path);
         }
     }
 }
@@ -220,19 +247,42 @@ fn create_private_token_dir() -> std::io::Result<TokenDirGuard> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
+        // Mode `0300` (`-wx------`): child shells that know their own
+        // 128-bit grant leaf directory can traverse into it (`+x`), and the
+        // engine can create/remove leaf dirs (`+w`), while directory listing
+        // (`readdir`/`ls`) on the shared parent fails with `EACCES` — preventing
+        // sibling chats from enumerating each other's live grant files.
+        builder.mode(0o300);
     }
     builder.create(&dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // Enforce exact mode regardless of process umask.
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o300));
+    }
     Ok(TokenDirGuard { dir })
 }
 
 fn write_private_file(
-    dir: &std::path::Path,
-    prefix: &str,
+    parent_dir: &std::path::Path,
+    filename: &str,
     contents: &[u8],
 ) -> std::io::Result<TokenFileGuard> {
     use std::io::Write as _;
-    let path = dir.join(format!("{prefix}-{}", uuid::Uuid::new_v4()));
+    // Put every grant file in its own 128-bit UUID leaf directory so any
+    // per-run sandbox bind-mount or allowlist on `dirname($ZERON_RUN_FILE)`
+    // exposes ONLY this run's file and never sibling grants.
+    let leaf_dir = parent_dir.join(uuid::Uuid::new_v4().to_string());
+    let mut dir_builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        dir_builder.mode(0o700);
+    }
+    dir_builder.create(&leaf_dir)?;
+
+    let path = leaf_dir.join(filename);
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
@@ -240,11 +290,67 @@ fn write_private_file(
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
-    let mut file = opts.open(&path)?;
-    file.write_all(contents)?;
+    let mut file = match opts.open(&path) {
+        Ok(f) => f,
+        Err(err) => {
+            let _ = std::fs::remove_dir_all(&leaf_dir);
+            return Err(err);
+        }
+    };
+    if let Err(err) = file.write_all(contents) {
+        drop(file);
+        let _ = std::fs::remove_dir_all(&leaf_dir);
+        return Err(err);
+    }
     // No `sync_all`: grant files only live for this in-memory engine run, and
     // bytes are immediately visible to child processes via the OS page cache.
-    Ok(TokenFileGuard { path })
+    Ok(TokenFileGuard {
+        dir: leaf_dir,
+        path,
+    })
+}
+
+#[cfg(unix)]
+struct SocketDirGuard {
+    dir: PathBuf,
+    path: PathBuf,
+}
+
+#[cfg(unix)]
+impl Drop for SocketDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[cfg(unix)]
+fn bind_private_unix_socket() -> std::io::Result<(tokio::net::UnixListener, SocketDirGuard)> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    // Keep path short (< 96 bytes) so it always fits inside macOS's 104-byte `sun_path`.
+    let short_id = &uuid::Uuid::new_v4().simple().to_string()[..12];
+    let dir_name = format!("zm-{}-{short_id}", std::process::id());
+    let temp = std::env::temp_dir();
+    let candidate = temp.join(&dir_name).join("s");
+    let dir = if candidate.as_os_str().len() < 96 {
+        temp.join(&dir_name)
+    } else {
+        PathBuf::from("/tmp").join(&dir_name)
+    };
+    let mut builder = std::fs::DirBuilder::new();
+    builder.mode(0o700);
+    builder.create(&dir)?;
+    let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    let path = dir.join("s");
+    let listener = match tokio::net::UnixListener::bind(&path) {
+        Ok(l) => l,
+        Err(err) => {
+            let _ = std::fs::remove_dir_all(&dir);
+            return Err(err);
+        }
+    };
+    let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    Ok((listener, SocketDirGuard { dir, path }))
 }
 
 struct Inner {
@@ -255,6 +361,9 @@ struct Inner {
     grants: Mutex<Vec<Arc<GrantState>>>,
     token_dir: std::sync::OnceLock<TokenDirGuard>,
     token_dir_lock: Mutex<()>,
+    peer_authorizer: std::sync::OnceLock<PeerAuthorizer>,
+    #[cfg(unix)]
+    socket_path: Option<PathBuf>,
 }
 
 /// A run's access to the endpoint: its token works until this drops.
@@ -269,6 +378,20 @@ impl Grant {
     /// The bearer token (`Authorization: Bearer …`).
     pub fn token(&self) -> &str {
         &self.state.token
+    }
+
+    /// Require that this grant is presented ONLY over the engine's private Unix
+    /// domain socket (with kernel `SO_PEERCRED` / `LOCAL_PEERPID` process-tree
+    /// verification), rejecting loopback TCP replay with HTTP 403.
+    pub fn require_uds_peer_identity(&self) {
+        #[cfg(unix)]
+        if self
+            .inner
+            .upgrade()
+            .is_some_and(|inner| inner.socket_path.is_some())
+        {
+            self.state.uds_only.store(true, Ordering::Release);
+        }
     }
 
     fn ensure_token_dir(inner: &Inner) -> std::io::Result<PathBuf> {
@@ -319,11 +442,15 @@ impl Grant {
             .upgrade()
             .ok_or_else(|| std::io::Error::other("MCP HTTP server is closed"))?;
         let dir = Self::ensure_token_dir(&inner)?;
-        let payload = json!({
+        let mut obj = json!({
             "url": format!("http://127.0.0.1:{}/mcp", inner.port),
             "token": &self.state.token,
-        })
-        .to_string();
+        });
+        #[cfg(unix)]
+        if let Some(sock) = inner.socket_path.as_ref().and_then(|p| p.to_str()) {
+            obj["socket"] = Value::String(sock.to_owned());
+        }
+        let payload = obj.to_string();
         let guard = write_private_file(&dir, "run", payload.as_bytes())?;
         let path = guard.path.clone();
         *slot = Some(guard);
@@ -339,17 +466,24 @@ impl std::fmt::Debug for Grant {
 
 impl Drop for Grant {
     fn drop(&mut self) {
-        let Some(inner) = self.inner.upgrade() else {
-            return;
-        };
-        lock(&inner.grants).retain(|grant| !Arc::ptr_eq(grant, &self.state));
-        // Calls still running for a finished run end with it, and so do
-        // its listen streams (each held its tools' engine connection).
-        for (_, call) in lock(&self.state.in_flight).drain() {
-            call.abort();
+        if let Some(inner) = self.inner.upgrade() {
+            lock(&inner.grants).retain(|grant| !Arc::ptr_eq(grant, &self.state));
         }
-        for (_, stream) in lock(&self.state.listens).drain() {
-            stream.abort();
+        // Mark revoked under the in_flight lock BEFORE draining so no
+        // concurrent request that already passed header auth can start a new
+        // tool or pool dispatch after revocation begins.
+        {
+            let mut in_flight = lock(&self.state.in_flight);
+            self.state.revoked.store(true, Ordering::Release);
+            for (_, call) in in_flight.drain() {
+                call.abort.abort();
+            }
+        }
+        {
+            let mut listens = lock(&self.state.listens);
+            for (_, stream) in listens.drain() {
+                stream.abort();
+            }
         }
     }
 }
@@ -358,11 +492,19 @@ impl Drop for Grant {
 pub struct McpHttpServer {
     inner: Arc<Inner>,
     accept: tokio::task::JoinHandle<()>,
+    #[cfg(unix)]
+    uds_accept: Option<tokio::task::JoinHandle<()>>,
+    #[cfg(unix)]
+    _socket_guard: Option<SocketDirGuard>,
 }
 
 impl Drop for McpHttpServer {
     fn drop(&mut self) {
         self.accept.abort();
+        #[cfg(unix)]
+        if let Some(task) = self.uds_accept.take() {
+            task.abort();
+        }
     }
 }
 
@@ -405,6 +547,17 @@ impl McpHttpServer {
     ) -> std::io::Result<Self> {
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
         let port = listener.local_addr()?.port();
+        #[cfg(unix)]
+        let (uds_listener, socket_guard, socket_path) = match bind_private_unix_socket() {
+            Ok((l, guard)) => {
+                let p = guard.path.clone();
+                (Some(l), Some(guard), Some(p))
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "mcp http: could not bind private Unix socket; falling back to loopback TCP");
+                (None, None, None)
+            }
+        };
         let inner = Arc::new(Inner {
             port,
             factory,
@@ -413,13 +566,17 @@ impl McpHttpServer {
             grants: Mutex::new(Vec::new()),
             token_dir: std::sync::OnceLock::new(),
             token_dir_lock: Mutex::new(()),
+            peer_authorizer: std::sync::OnceLock::new(),
+            #[cfg(unix)]
+            socket_path,
         });
         let weak = Arc::downgrade(&inner);
-        let slots = Arc::new(tokio::sync::Semaphore::new(max_connections));
+        let tcp_slots = Arc::new(tokio::sync::Semaphore::new(max_connections));
+        let tcp_weak = weak.clone();
         let accept = tokio::spawn(async move {
             loop {
                 // A free slot before the next connection is taken.
-                let Ok(slot) = slots.clone().acquire_owned().await else {
+                let Ok(slot) = tcp_slots.clone().acquire_owned().await else {
                     return;
                 };
                 let (stream, peer) = match listener.accept().await {
@@ -430,15 +587,63 @@ impl McpHttpServer {
                         continue;
                     }
                 };
-                let Some(inner) = weak.upgrade() else { return };
+                let Some(inner) = tcp_weak.upgrade() else { return };
                 tokio::spawn(async move {
                     serve_socket(inner, stream, peer).await;
                     drop(slot);
                 });
             }
         });
+        #[cfg(unix)]
+        let uds_accept = uds_listener.map(|uds| {
+            let uds_slots = Arc::new(tokio::sync::Semaphore::new(max_connections));
+            tokio::spawn(async move {
+                loop {
+                    let Ok(slot) = uds_slots.clone().acquire_owned().await else {
+                        return;
+                    };
+                    let (stream, _) = match uds.accept().await {
+                        Ok(accepted) => accepted,
+                        Err(err) => {
+                            tracing::warn!(error = %err, "mcp uds: accept failed");
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                            continue;
+                        }
+                    };
+                    let peer_pid = stream
+                        .peer_cred()
+                        .ok()
+                        .and_then(|cred| cred.pid())
+                        .and_then(|pid| u32::try_from(pid).ok());
+                    let Some(inner) = weak.upgrade() else { return };
+                    tokio::spawn(async move {
+                        serve_io(inner, stream, peer_pid).await;
+                        drop(slot);
+                    });
+                }
+            })
+        });
         tracing::info!(port, "agent MCP endpoint listening");
-        Ok(Self { inner, accept })
+        Ok(Self {
+            inner,
+            accept,
+            #[cfg(unix)]
+            uds_accept,
+            #[cfg(unix)]
+            _socket_guard: socket_guard,
+        })
+    }
+
+    /// Install a kernel-peer-PID authorizer used on Unix domain socket
+    /// connections to verify that the caller belongs to the owning chat's
+    /// process tree.
+    pub fn set_peer_authorizer(&self, auth: PeerAuthorizer) {
+        let _ = self.inner.peer_authorizer.set(auth);
+    }
+
+    #[cfg(unix)]
+    pub fn socket_path(&self) -> Option<&std::path::Path> {
+        self.inner.socket_path.as_deref()
     }
 
     pub fn port(&self) -> u16 {
@@ -462,7 +667,10 @@ impl McpHttpServer {
             token,
             origin,
             tools: std::sync::OnceLock::new(),
+            revoked: AtomicBool::new(false),
+            uds_only: AtomicBool::new(false),
             in_flight: Mutex::new(HashMap::new()),
+            next_call_seq: std::sync::atomic::AtomicU64::new(1),
             listens: Mutex::new(HashMap::new()),
             next_listen: std::sync::atomic::AtomicU64::new(0),
         });
@@ -496,40 +704,195 @@ impl McpHttpServer {
             .map(|grant| lock(&grant.listens).len())
             .sum()
     }
+    /// Serve one in-memory bidirectional stream (tests with deterministic
+    /// paused clocks and zero OS-socket timing races).
+    #[cfg(test)]
+    fn serve_test_io<S>(&self, io: S) -> tokio::task::JoinHandle<()>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let inner = self.inner.clone();
+        tokio::spawn(async move {
+            serve_io(inner, io, None).await;
+        })
+    }
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// Tracks keep-alive idle vs. active header reading on one HTTP/1.1 socket.
+/// Tracks keep-alive idle vs. active header reading on one HTTP/1.1 socket,
+/// including pipelined follow-up bytes that arrived in the same TCP read as
+/// the preceding request.
 ///
 /// Hyper's `header_read_timeout` runs between keep-alive requests as well as
 /// while reading headers. Using `HEADER_READ_TIMEOUT` directly drops idle
 /// pooled sockets after 10 s (causing `ECONNRESET` after model think pauses).
-/// This phase lets idle keep-alive sockets live for `KEEP_ALIVE_IDLE_TIMEOUT`
-/// while still closing brand-new silent/trickling sockets and trickled follow-up
-/// requests within `HEADER_READ_TIMEOUT`.
+/// This scanner distinguishes true idle keep-alive (0 buffered bytes of a
+/// subsequent request -> `KEEP_ALIVE_IDLE_TIMEOUT`) from any active or
+/// pipelined header read (strict `HEADER_READ_TIMEOUT`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReadFrameState {
+    /// Initial socket before first request headers complete.
+    InitialHeader(tokio::time::Instant),
+    /// Currently reading headers of a subsequent request (including pipelined bytes).
+    Header(tokio::time::Instant),
+    /// Currently reading fixed-length body bytes of an active request.
+    FixedBody { remaining: usize },
+    /// Currently reading a chunked/unknown body; fail-safe to strict header timeout
+    /// until the service completes with no leftover bytes.
+    OpaqueBody,
+    /// Between requests with 0 buffered follow-up bytes.
+    Idle,
+}
+
+struct ConnPhaseState {
+    frame: ReadFrameState,
+    header_buf: Vec<u8>,
+    sleep_waker: Option<std::task::Waker>,
+}
+
 struct ConnPhase {
-    completed: AtomicBool,
-    next_head_started: Mutex<Option<tokio::time::Instant>>,
+    state: Mutex<ConnPhaseState>,
 }
 
 impl ConnPhase {
     fn new() -> Self {
         Self {
-            completed: AtomicBool::new(false),
-            next_head_started: Mutex::new(None),
+            state: Mutex::new(ConnPhaseState {
+                frame: ReadFrameState::InitialHeader(tokio::time::Instant::now()),
+                header_buf: Vec::new(),
+                sleep_waker: None,
+            }),
+        }
+    }
+
+    fn on_bytes_read(&self, mut bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        let now = tokio::time::Instant::now();
+        let mut wake = None;
+        {
+            let mut st = lock(&self.state);
+            while !bytes.is_empty() {
+                match st.frame {
+                    ReadFrameState::Idle => {
+                        st.frame = ReadFrameState::Header(now);
+                        st.header_buf.clear();
+                        wake = st.sleep_waker.take();
+                    }
+                    ReadFrameState::InitialHeader(_) | ReadFrameState::Header(_) => {
+                        const MAX_SCAN_HEADER: usize = 64 * 1024;
+                        let room = MAX_SCAN_HEADER.saturating_sub(st.header_buf.len());
+                        let take = bytes.len().min(room);
+                        st.header_buf.extend_from_slice(&bytes[..take]);
+                        if let Some(end_idx) = find_header_end(&st.header_buf) {
+                            let consumed_from_new =
+                                end_idx.saturating_sub(st.header_buf.len() - take);
+                            let content_len = parse_content_length_from_head(&st.header_buf[..end_idx]);
+                            let chunked = has_chunked_te(&st.header_buf[..end_idx]);
+                            st.header_buf.clear();
+                            bytes = &bytes[consumed_from_new..];
+                            if chunked {
+                                st.frame = ReadFrameState::OpaqueBody;
+                            } else if let Some(len) = content_len {
+                                if len == 0 {
+                                    st.frame = ReadFrameState::Idle;
+                                } else {
+                                    st.frame = ReadFrameState::FixedBody { remaining: len };
+                                }
+                            } else {
+                                // No Content-Length and not chunked (e.g. GET): 0-byte body.
+                                st.frame = ReadFrameState::Idle;
+                            }
+                        } else {
+                            // Still in headers (or oversized headers, which Hyper will reject).
+                            break;
+                        }
+                    }
+                    ReadFrameState::FixedBody { remaining } => {
+                        if bytes.len() >= remaining {
+                            bytes = &bytes[remaining..];
+                            st.frame = ReadFrameState::Idle;
+                        } else {
+                            st.frame = ReadFrameState::FixedBody {
+                                remaining: remaining - bytes.len(),
+                            };
+                            break;
+                        }
+                    }
+                    ReadFrameState::OpaqueBody => {
+                        // Fail-safe: stay in OpaqueBody until service completes.
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(waker) = wake {
+            waker.wake();
+        }
+    }
+
+    fn on_request_finished(&self) {
+        let mut st = lock(&self.state);
+        // Only transition OpaqueBody -> Idle once the request finished; if
+        // pipelined follow-up bytes ALREADY started `Header(ts)`, preserve `ts`!
+        if matches!(st.frame, ReadFrameState::OpaqueBody) {
+            st.frame = ReadFrameState::Idle;
+            st.header_buf.clear();
+        }
+    }
+
+    fn deadline_for(&self, fallback: tokio::time::Instant) -> (tokio::time::Instant, bool) {
+        let st = lock(&self.state);
+        match st.frame {
+            ReadFrameState::Idle => (tokio::time::Instant::now() + KEEP_ALIVE_IDLE_TIMEOUT, false),
+            ReadFrameState::InitialHeader(started) | ReadFrameState::Header(started) => {
+                (started + HEADER_READ_TIMEOUT, true)
+            }
+            ReadFrameState::FixedBody { .. } | ReadFrameState::OpaqueBody => (fallback, true),
         }
     }
 }
 
-struct TrackedStream {
-    inner: tokio::net::TcpStream,
+fn find_header_end(buf: &[u8]) -> Option<usize> {
+    buf.windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|pos| pos + 4)
+}
+
+fn parse_content_length_from_head(head: &[u8]) -> Option<usize> {
+    let text = std::str::from_utf8(head).ok()?;
+    for line in text.split("\r\n").skip(1) {
+        if let Some((name, val)) = line.split_once(':')
+            && name.trim().eq_ignore_ascii_case("content-length")
+        {
+            return val.trim().parse::<usize>().ok();
+        }
+    }
+    None
+}
+
+fn has_chunked_te(head: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(head) else {
+        return false;
+    };
+    text.split("\r\n").skip(1).any(|line| {
+        line.split_once(':').is_some_and(|(name, val)| {
+            name.trim().eq_ignore_ascii_case("transfer-encoding")
+                && val.to_ascii_lowercase().contains("chunked")
+        })
+    })
+}
+
+struct TrackedStream<S> {
+    inner: S,
     phase: Arc<ConnPhase>,
 }
 
-impl AsyncRead for TrackedStream {
+impl<S: AsyncRead + Unpin> AsyncRead for TrackedStream<S> {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -537,20 +900,14 @@ impl AsyncRead for TrackedStream {
     ) -> Poll<std::io::Result<()>> {
         let before = buf.filled().len();
         let poll = Pin::new(&mut self.inner).poll_read(cx, buf);
-        if matches!(poll, Poll::Ready(Ok(())))
-            && buf.filled().len() > before
-            && self.phase.completed.load(Ordering::Acquire)
-        {
-            let mut started = lock(&self.phase.next_head_started);
-            if started.is_none() {
-                *started = Some(tokio::time::Instant::now());
-            }
+        if matches!(poll, Poll::Ready(Ok(()))) && buf.filled().len() > before {
+            self.phase.on_bytes_read(&buf.filled()[before..]);
         }
         poll
     }
 }
 
-impl AsyncWrite for TrackedStream {
+impl<S: AsyncWrite + Unpin> AsyncWrite for TrackedStream<S> {
     fn poll_write(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -596,7 +953,19 @@ impl Future for IdleSafeSleep {
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         if !self.tightened {
-            let started = *lock(&self.phase.next_head_started);
+            let started = {
+                let mut st = lock(&self.phase.state);
+                match st.frame {
+                    ReadFrameState::Header(started) | ReadFrameState::InitialHeader(started) => {
+                        Some(started)
+                    }
+                    ReadFrameState::Idle => {
+                        st.sleep_waker = Some(cx.waker().clone());
+                        None
+                    }
+                    _ => None,
+                }
+            };
             if let Some(started) = started {
                 self.tightened = true;
                 let tightened_deadline = started + HEADER_READ_TIMEOUT;
@@ -613,16 +982,8 @@ impl hyper::rt::Sleep for IdleSafeSleep {}
 
 impl hyper::rt::Timer for IdleSafeTimer {
     fn sleep(&self, duration: Duration) -> Pin<Box<dyn hyper::rt::Sleep>> {
-        let now = tokio::time::Instant::now();
-        let (deadline, tightened) = if self.phase.completed.load(Ordering::Acquire) {
-            if let Some(started) = *lock(&self.phase.next_head_started) {
-                (started + HEADER_READ_TIMEOUT, true)
-            } else {
-                (now + KEEP_ALIVE_IDLE_TIMEOUT, false)
-            }
-        } else {
-            (now + duration, true)
-        };
+        let fallback = tokio::time::Instant::now() + duration;
+        let (deadline, tightened) = self.phase.deadline_for(fallback);
         Box::pin(IdleSafeSleep {
             inner: Box::pin(tokio::time::sleep_until(deadline)),
             phase: self.phase.clone(),
@@ -631,15 +992,8 @@ impl hyper::rt::Timer for IdleSafeTimer {
     }
 
     fn sleep_until(&self, deadline: Instant) -> Pin<Box<dyn hyper::rt::Sleep>> {
-        let (effective, tightened) = if self.phase.completed.load(Ordering::Acquire) {
-            if let Some(started) = *lock(&self.phase.next_head_started) {
-                (started + HEADER_READ_TIMEOUT, true)
-            } else {
-                (tokio::time::Instant::now() + KEEP_ALIVE_IDLE_TIMEOUT, false)
-            }
-        } else {
-            (tokio::time::Instant::from_std(deadline), true)
-        };
+        let fallback = tokio::time::Instant::from_std(deadline);
+        let (effective, tightened) = self.phase.deadline_for(fallback);
         Box::pin(IdleSafeSleep {
             inner: Box::pin(tokio::time::sleep_until(effective)),
             phase: self.phase.clone(),
@@ -650,15 +1004,8 @@ impl hyper::rt::Timer for IdleSafeTimer {
     fn reset(&self, sleep: &mut Pin<Box<dyn hyper::rt::Sleep>>, new_deadline: Instant) {
         if let Some(sleep) = sleep.as_mut().downcast_mut_pin::<IdleSafeSleep>() {
             let sleep = sleep.get_mut();
-            let (effective, tightened) = if self.phase.completed.load(Ordering::Acquire) {
-                if let Some(started) = *lock(&self.phase.next_head_started) {
-                    (started + HEADER_READ_TIMEOUT, true)
-                } else {
-                    (tokio::time::Instant::now() + KEEP_ALIVE_IDLE_TIMEOUT, false)
-                }
-            } else {
-                (tokio::time::Instant::from_std(new_deadline), true)
-            };
+            let fallback = tokio::time::Instant::from_std(new_deadline);
+            let (effective, tightened) = self.phase.deadline_for(fallback);
             sleep.tightened = tightened;
             sleep.inner.as_mut().reset(effective);
         }
@@ -674,19 +1021,28 @@ async fn serve_socket(inner: Arc<Inner>, stream: tokio::net::TcpStream, peer: So
         return;
     }
     let _ = stream.set_nodelay(true);
+    serve_io(inner, stream, None).await;
+}
+
+async fn serve_io<S>(inner: Arc<Inner>, stream: S, peer_pid: Option<u32>)
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     let phase = Arc::new(ConnPhase::new());
     let service_phase = phase.clone();
     let service = hyper::service::service_fn(move |request| {
         let inner = inner.clone();
         let phase = service_phase.clone();
         async move {
-            let response = handle(inner, request).await;
-            // Request headers + body have been consumed: clear any stale
-            // timestamp from this request so the next keep-alive idle period
-            // starts clean (and any pipelined next-request bytes arriving
-            // after this point get their own HEADER_READ_TIMEOUT).
-            *lock(&phase.next_head_started) = None;
-            phase.completed.store(true, Ordering::Release);
+            let mut response = handle(inner, request, peer_pid).await;
+            // Close rejected / unauthenticated connections immediately so they
+            // cannot hold a `MAX_CONNECTIONS` slot idle for 5 minutes.
+            if response.status().is_client_error() {
+                response
+                    .headers_mut()
+                    .insert(hyper::header::CONNECTION, HeaderValue::from_static("close"));
+            }
+            phase.on_request_finished();
             Ok::<_, Infallible>(response)
         }
     });
@@ -923,8 +1279,85 @@ fn is_hop_by_hop_response_header(name: &hyper::header::HeaderName) -> bool {
     )
 }
 
+/// Collect a bounded HTTP request body under [`BODY_READ_TIMEOUT`].
+async fn collect_body_bounded(
+    body: hyper::body::Incoming,
+) -> Result<Bytes, Response<Body>> {
+    match tokio::time::timeout(
+        BODY_READ_TIMEOUT,
+        http_body_util::Limited::new(body, MAX_BODY).collect(),
+    )
+    .await
+    {
+        Ok(Ok(collected)) => Ok(collected.to_bytes()),
+        Ok(Err(_)) => Err(refusal(StatusCode::PAYLOAD_TOO_LARGE, "request too large")),
+        Err(_) => Err(refusal(StatusCode::REQUEST_TIMEOUT, "request body timed out")),
+    }
+}
+
+/// Run an async operation registered atomically under `grant.in_flight` so it
+/// refuses to start after revocation and aborts immediately if `grant` drops.
+async fn run_under_grant<T, F>(
+    grant: &Arc<GrantState>,
+    fut: F,
+) -> Result<T, Response<Body>>
+where
+    T: Send + 'static,
+    F: Future<Output = T> + Send + 'static,
+{
+    let seq = grant.next_call_seq.fetch_add(1, Ordering::Relaxed);
+    let key = format!("grant-op:{seq}");
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let abort = {
+        let mut in_flight = lock(&grant.in_flight);
+        if grant.revoked.load(Ordering::Acquire) {
+            let mut resp = refusal(StatusCode::UNAUTHORIZED, "token revoked");
+            resp.headers_mut()
+                .insert("www-authenticate", HeaderValue::from_static("Bearer"));
+            return Err(resp);
+        }
+        let grant_weak = Arc::downgrade(grant);
+        let done_key = key.clone();
+        let handle = tokio::spawn(async move {
+            let result = fut.await;
+            let _ = tx.send(result);
+            if let Some(g) = grant_weak.upgrade() {
+                let mut map = lock(&g.in_flight);
+                if map.get(&done_key).is_some_and(|entry| entry.seq == seq) {
+                    map.remove(&done_key);
+                }
+            }
+        });
+        let abort = handle.abort_handle();
+        in_flight.insert(
+            key.clone(),
+            InFlightCall {
+                seq,
+                abort: abort.clone(),
+            },
+        );
+        abort
+    };
+    let _guard = CallGuard {
+        call: abort,
+        grant: Arc::downgrade(grant),
+        key,
+        seq,
+    };
+    match rx.await {
+        Ok(val) => Ok(val),
+        Err(_) => {
+            let mut resp = refusal(StatusCode::UNAUTHORIZED, "request cancelled: grant revoked");
+            resp.headers_mut()
+                .insert("www-authenticate", HeaderValue::from_static("Bearer"));
+            Err(resp)
+        }
+    }
+}
+
 async fn handle_external(
     inner: &Inner,
+    grant: Arc<GrantState>,
     server_id: String,
     mut headers: HeaderMap,
     request: Request<hyper::body::Incoming>,
@@ -937,16 +1370,13 @@ async fn handle_external(
             .insert("allow", HeaderValue::from_static("GET, POST, DELETE"));
         return response;
     }
-    let Some(proxy) = inner.external.as_ref() else {
+    let Some(proxy) = inner.external.clone() else {
         return empty(StatusCode::NOT_FOUND);
     };
     let body = if method == Method::POST {
-        match http_body_util::Limited::new(request.into_body(), MAX_BODY)
-            .collect()
-            .await
-        {
-            Ok(collected) => collected.to_bytes(),
-            Err(_) => return refusal(StatusCode::PAYLOAD_TOO_LARGE, "request too large"),
+        match collect_body_bounded(request.into_body()).await {
+            Ok(bytes) => bytes,
+            Err(resp) => return resp,
         }
     } else {
         Bytes::new()
@@ -954,15 +1384,22 @@ async fn handle_external(
     // Never forward the loopback run grant token to an upstream MCP server.
     headers.remove(hyper::header::AUTHORIZATION);
     let server_id_for_log = server_id.clone();
-    match proxy
-        .forward(ExternalProxyRequest {
-            server_id,
-            method,
-            headers,
-            body,
-        })
-        .await
+    let forwarded = match run_under_grant(&grant, async move {
+        proxy
+            .forward(ExternalProxyRequest {
+                server_id,
+                method,
+                headers,
+                body,
+            })
+            .await
+    })
+    .await
     {
+        Ok(res) => res,
+        Err(resp) => return resp,
+    };
+    match forwarded {
         Ok(ext) => {
             let mut response = Response::new(ext.body);
             *response.status_mut() = ext.status;
@@ -999,20 +1436,24 @@ async fn handle_external(
 
 async fn handle_pool(
     inner: &Inner,
+    grant: Arc<GrantState>,
     path: &str,
     request: Request<hyper::body::Incoming>,
 ) -> Response<Body> {
-    let Some(pool) = inner.pool.as_ref() else {
+    let Some(pool) = inner.pool.clone() else {
         return json_response(
             StatusCode::NOT_FOUND,
             &json!({ "error": "external MCP pool is not enabled on this engine" }),
         );
     };
+    let scope = crate::pool::SessionScope::from_origin(&grant.origin);
     let method = request.method().clone();
     match (method, path) {
         (Method::GET, "/mcp/pool/servers") => {
-            let servers = pool.list_servers().await;
-            json_response(StatusCode::OK, &json!({ "servers": servers }))
+            match run_under_grant(&grant, async move { pool.list_servers().await }).await {
+                Ok(servers) => json_response(StatusCode::OK, &json!({ "servers": servers })),
+                Err(resp) => resp,
+            }
         }
         (Method::POST, "/mcp/pool/tools") => {
             let body = match read_json_body(request).await {
@@ -1035,9 +1476,14 @@ async fn handle_pool(
                 .get("refresh")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            match pool.list_tools(server, search, refresh).await {
-                Ok(tools) => json_response(StatusCode::OK, &json!({ "tools": tools })),
-                Err(err) => json_response(StatusCode::BAD_GATEWAY, &json!({ "error": err })),
+            match run_under_grant(&grant, async move {
+                pool.list_tools(&scope, server, search, refresh).await
+            })
+            .await
+            {
+                Ok(Ok(tools)) => json_response(StatusCode::OK, &json!({ "tools": tools })),
+                Ok(Err(err)) => json_response(StatusCode::BAD_GATEWAY, &json!({ "error": err })),
+                Err(resp) => resp,
             }
         }
         (Method::POST, "/mcp/pool/schema") => {
@@ -1045,38 +1491,52 @@ async fn handle_pool(
                 Ok(v) => v,
                 Err(resp) => return resp,
             };
-            let Some(server) = body.get("server").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
+            let Some(server) = body.get("server").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned) else {
                 return json_response(StatusCode::BAD_REQUEST, &json!({ "error": "missing `server`" }));
             };
-            let Some(tool) = body.get("tool").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
+            let Some(tool) = body.get("tool").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned) else {
                 return json_response(StatusCode::BAD_REQUEST, &json!({ "error": "missing `tool`" }));
             };
-            match pool.tool_schema(server.to_owned(), tool.to_owned()).await {
-                Ok(schema) => json_response(
+            match run_under_grant(&grant, async move { pool.tool_schema(&scope, server, tool).await }).await {
+                Ok(Ok(schema)) => json_response(
                     StatusCode::OK,
                     &serde_json::to_value(schema).unwrap_or_else(|_| json!({})),
                 ),
-                Err(err) => json_response(StatusCode::BAD_GATEWAY, &json!({ "error": err })),
+                Ok(Err(err)) => json_response(StatusCode::BAD_GATEWAY, &json!({ "error": err })),
+                Err(resp) => resp,
             }
         }
         (Method::POST, "/mcp/pool/call") => {
+            if !grant.origin.allows_external_pool_calls() {
+                return json_response(
+                    StatusCode::FORBIDDEN,
+                    &json!({
+                        "error": "external MCP tools cannot be invoked through Zeron's pooled endpoint in restricted access mode; use the directly attached approval-gated MCP server tool"
+                    }),
+                );
+            }
             let body = match read_json_body(request).await {
                 Ok(v) => v,
                 Err(resp) => return resp,
             };
-            let Some(server) = body.get("server").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
+            let Some(server) = body.get("server").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned) else {
                 return json_response(StatusCode::BAD_REQUEST, &json!({ "error": "missing `server`" }));
             };
-            let Some(tool) = body.get("tool").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
+            let Some(tool) = body.get("tool").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned) else {
                 return json_response(StatusCode::BAD_REQUEST, &json!({ "error": "missing `tool`" }));
             };
             let arguments = body.get("arguments").cloned().unwrap_or_else(|| json!({}));
-            match pool.call_tool(server.to_owned(), tool.to_owned(), arguments).await {
-                Ok(result) => json_response(
+            match run_under_grant(&grant, async move {
+                pool.call_tool(&scope, server, tool, arguments).await
+            })
+            .await
+            {
+                Ok(Ok(result)) => json_response(
                     StatusCode::OK,
                     &serde_json::to_value(result).unwrap_or_else(|_| json!({})),
                 ),
-                Err(err) => json_response(StatusCode::BAD_GATEWAY, &json!({ "error": err })),
+                Ok(Err(err)) => json_response(StatusCode::BAD_GATEWAY, &json!({ "error": err })),
+                Err(resp) => resp,
             }
         }
         (_, "/mcp/pool/servers") => {
@@ -1094,11 +1554,7 @@ async fn handle_pool(
 }
 
 async fn read_json_body(request: Request<hyper::body::Incoming>) -> Result<Value, Response<Body>> {
-    let bytes = http_body_util::Limited::new(request.into_body(), MAX_BODY)
-        .collect()
-        .await
-        .map_err(|_| json_response(StatusCode::PAYLOAD_TOO_LARGE, &json!({ "error": "request too large" })))?
-        .to_bytes();
+    let bytes = collect_body_bounded(request.into_body()).await?;
     if bytes.is_empty() {
         return Ok(json!({}));
     }
@@ -1110,7 +1566,51 @@ async fn read_json_body(request: Request<hyper::body::Incoming>) -> Result<Value
     })
 }
 
-async fn handle(inner: Arc<Inner>, request: Request<hyper::body::Incoming>) -> Response<Body> {
+async fn authorize_grant(
+    inner: &Inner,
+    headers: &HeaderMap,
+    peer_pid: Option<u32>,
+) -> Result<Arc<GrantState>, Response<Body>> {
+    let Some(grant) = find_grant(inner, headers) else {
+        let mut response = refusal(StatusCode::UNAUTHORIZED, "missing or wrong token");
+        response
+            .headers_mut()
+            .insert("www-authenticate", HeaderValue::from_static("Bearer"));
+        return Err(response);
+    };
+    if grant.revoked.load(Ordering::Acquire) {
+        let mut response = refusal(StatusCode::UNAUTHORIZED, "token revoked");
+        response
+            .headers_mut()
+            .insert("www-authenticate", HeaderValue::from_static("Bearer"));
+        return Err(response);
+    }
+    if grant.uds_only.load(Ordering::Acquire) && peer_pid.is_none() {
+        return Err(refusal(
+            StatusCode::FORBIDDEN,
+            "CLI grant requires local socket peer authentication",
+        ));
+    }
+    if let (Some(pid), Some(auth)) = (peer_pid, inner.peer_authorizer.get().cloned()) {
+        let origin = grant.origin.clone();
+        let allowed = tokio::task::spawn_blocking(move || auth(pid, &origin))
+            .await
+            .unwrap_or(false);
+        if !allowed {
+            return Err(refusal(
+                StatusCode::FORBIDDEN,
+                "bearer token belongs to a different agent process",
+            ));
+        }
+    }
+    Ok(grant)
+}
+
+async fn handle(
+    inner: Arc<Inner>,
+    request: Request<hyper::body::Incoming>,
+    peer_pid: Option<u32>,
+) -> Response<Body> {
     let headers = request.headers().clone();
     // Any browser page carries `Origin`; nothing that should reach this does.
     if headers.contains_key("origin") {
@@ -1120,26 +1620,22 @@ async fn handle(inner: Arc<Inner>, request: Request<hyper::body::Incoming>) -> R
         return refusal(StatusCode::FORBIDDEN, "host not allowed");
     }
     if request.uri().path().starts_with("/mcp/pool/") {
-        if find_grant(&inner, &headers).is_none() {
-            let mut response = refusal(StatusCode::UNAUTHORIZED, "missing or wrong token");
-            response
-                .headers_mut()
-                .insert("www-authenticate", HeaderValue::from_static("Bearer"));
-            return response;
-        }
+        let grant = match authorize_grant(&inner, &headers, peer_pid).await {
+            Ok(g) => g,
+            Err(resp) => return resp,
+        };
         let path = request.uri().path().to_owned();
-        return handle_pool(&inner, &path, request).await;
+        return handle_pool(&inner, grant, &path, request).await;
     }
     if let Some(server_id) = external_server_id(request.uri().path()).map(str::to_owned) {
-        if find_grant(&inner, &headers).is_none() {
-            tracing::warn!(server = %server_id, "mcp gateway: refused a request without a run's token");
-            let mut response = refusal(StatusCode::UNAUTHORIZED, "missing or wrong token");
-            response
-                .headers_mut()
-                .insert("www-authenticate", HeaderValue::from_static("Bearer"));
-            return response;
-        }
-        return handle_external(&inner, server_id, headers, request).await;
+        let grant = match authorize_grant(&inner, &headers, peer_pid).await {
+            Ok(g) => g,
+            Err(resp) => {
+                tracing::warn!(server = %server_id, "mcp gateway: refused unauthorized request");
+                return resp;
+            }
+        };
+        return handle_external(&inner, grant, server_id, headers, request).await;
     }
     if request.uri().path() != "/mcp" {
         return empty(StatusCode::NOT_FOUND);
@@ -1152,20 +1648,21 @@ async fn handle(inner: Arc<Inner>, request: Request<hyper::body::Incoming>) -> R
             .insert("allow", HeaderValue::from_static("POST"));
         return response;
     }
-    let Some(grant) = find_grant(&inner, &headers) else {
-        let mut response = refusal(StatusCode::UNAUTHORIZED, "missing or wrong token");
+    let grant = match authorize_grant(&inner, &headers, peer_pid).await {
+        Ok(g) => g,
+        Err(resp) => return resp,
+    };
+    let body = match collect_body_bounded(request.into_body()).await {
+        Ok(bytes) => bytes,
+        Err(resp) => return resp,
+    };
+    if grant.revoked.load(Ordering::Acquire) {
+        let mut response = refusal(StatusCode::UNAUTHORIZED, "token revoked");
         response
             .headers_mut()
             .insert("www-authenticate", HeaderValue::from_static("Bearer"));
         return response;
-    };
-    let body = match http_body_util::Limited::new(request.into_body(), MAX_BODY)
-        .collect()
-        .await
-    {
-        Ok(collected) => collected.to_bytes(),
-        Err(_) => return refusal(StatusCode::PAYLOAD_TOO_LARGE, "request too large"),
-    };
+    }
     let message: Value = match serde_json::from_slice(&body) {
         Ok(message) => message,
         Err(err) => {
@@ -1210,7 +1707,7 @@ async fn handle(inner: Arc<Inner>, request: Request<hyper::body::Incoming>) -> R
             && let Some(key) = params.get("requestId").map(Value::to_string)
             && let Some(call) = lock(&grant.in_flight).remove(&key)
         {
-            call.abort();
+            call.abort.abort();
         }
         return empty(StatusCode::ACCEPTED);
     };
@@ -1257,6 +1754,7 @@ async fn handle(inner: Arc<Inner>, request: Request<hyper::body::Incoming>) -> R
                                     tools.delegation(),
                                     &tools.external_server_names(),
                                     tools.is_compact_bridge(),
+                                    tools.allows_external_pool_calls(),
                                 ),
                                 "ttlMs": TOOLS_TTL_MS,
                                 "cacheScope": "private",
@@ -1335,13 +1833,17 @@ struct CallGuard {
     call: tokio::task::AbortHandle,
     grant: Weak<GrantState>,
     key: String,
+    seq: u64,
 }
 
 impl Drop for CallGuard {
     fn drop(&mut self) {
         self.call.abort();
         if let Some(grant) = self.grant.upgrade() {
-            lock(&grant.in_flight).remove(&self.key);
+            let mut map = lock(&grant.in_flight);
+            if map.get(&self.key).is_some_and(|entry| entry.seq == self.seq) {
+                map.remove(&self.key);
+            }
         }
     }
 }
@@ -1391,6 +1893,20 @@ fn call(
     let registry = Arc::downgrade(grant);
     let done_key = key.clone();
     let mut in_flight = lock(&grant.in_flight);
+    if grant.revoked.load(Ordering::Acquire) {
+        let mut response = refusal(StatusCode::UNAUTHORIZED, "token revoked");
+        response
+            .headers_mut()
+            .insert("www-authenticate", HeaderValue::from_static("Bearer"));
+        return response;
+    }
+    if in_flight.contains_key(&key) {
+        return json_response(
+            StatusCode::BAD_REQUEST,
+            &error_response(id, INVALID_REQUEST, "duplicate active request id"),
+        );
+    }
+    let seq = grant.next_call_seq.fetch_add(1, Ordering::Relaxed);
     let task = tokio::spawn(async move {
         let work = handle_request_with_options(&tools, id, &method, params, false);
         tokio::pin!(work);
@@ -1429,15 +1945,25 @@ fn call(
         };
         let _ = out_tx.send(bytes).await;
         if let Some(grant) = registry.upgrade() {
-            lock(&grant.in_flight).remove(&done_key);
+            let mut map = lock(&grant.in_flight);
+            if map.get(&done_key).is_some_and(|entry| entry.seq == seq) {
+                map.remove(&done_key);
+            }
         }
     });
-    in_flight.insert(key.clone(), task.abort_handle());
+    in_flight.insert(
+        key.clone(),
+        InFlightCall {
+            seq,
+            abort: task.abort_handle(),
+        },
+    );
     drop(in_flight);
     let guard = CallGuard {
         call: task.abort_handle(),
         grant: Arc::downgrade(grant),
         key,
+        seq,
     };
     if streams {
         let mut response = Response::new(sse_body(out_rx, guard));
@@ -1466,6 +1992,13 @@ fn listen(inner: &Arc<Inner>, grant: &Arc<GrantState>, id: Value, params: &Value
     let (out_tx, out_rx) = mpsc::channel::<Bytes>(16);
     // Registered before it runs, under the lock a dropping grant drains.
     let mut listens = lock(&grant.listens);
+    if grant.revoked.load(Ordering::Acquire) {
+        let mut response = refusal(StatusCode::UNAUTHORIZED, "token revoked");
+        response
+            .headers_mut()
+            .insert("www-authenticate", HeaderValue::from_static("Bearer"));
+        return response;
+    }
     let task = tokio::spawn(async move {
         let honoured = if wants_tools {
             json!({ "toolsListChanged": true })
