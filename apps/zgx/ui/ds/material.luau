@@ -15,6 +15,8 @@ local glass_tint = require("@self/glass_tint")
 local M = {}
 
 M.frosted = ui.persist("frosted", true)
+-- Energy saving: opaque surfaces while active, unless transparency is kept.
+M.energy_opaque = nil :: State<boolean>?
 
 -- How much the desktop blurs behind the window's glass, in points, where
 -- the app can tell (Hyprland, by its blur settings: src/desktop_blur.rs);
@@ -73,6 +75,7 @@ local menus_blur: State<boolean>? = if ok_blur then popups_blur :: any else nil
 -- tint and blur, in a binding (it follows the setting and the system).
 function M.see_through(): boolean
 	return M.frosted:get() and not prefers.reduced_transparency:get() and not (system_solid ~= nil and system_solid:get())
+		and not (M.energy_opaque ~= nil and M.energy_opaque:get())
 end
 
 -- The same for the menus' glass (ds/glass `menu`: menus, popovers, tooltips,

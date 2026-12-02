@@ -24,12 +24,14 @@ local M = {}
 -- and what a state change shows is right on the next frame. Tracked: read in
 -- a binding or computed, it follows a change of either.
 M.reduce = ui.persist("motion_reduce", false)
+-- Energy saving calms UI motion without rewriting Reduce motion.
+M.energy_saving = nil :: State<boolean>?
 function M.reduced(): boolean
-	return M.reduce:get() or prefers.reduced_motion:get()
+	return M.reduce:get() or prefers.reduced_motion:get() or (M.energy_saving ~= nil and M.energy_saving:get())
 end
 -- The same, untracked (where a move starts: a handler, an effect).
 function M.reduced_now(): boolean
-	return M.reduce:peek() or prefers.reduced_motion:peek()
+	return M.reduce:peek() or prefers.reduced_motion:peek() or (M.energy_saving ~= nil and M.energy_saving:peek())
 end
 -- The longest a fade runs with motion reduced: a crossfade, not a move.
 M.FADE = 120

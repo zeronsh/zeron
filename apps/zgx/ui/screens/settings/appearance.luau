@@ -17,6 +17,7 @@ local motion = require("@ds/motion")
 local prefers = require("@ds/prefers")
 local themes = require("@app/screens/themes/state")
 local route = require("@app/screens/shell/route")
+local energy = require("@app/screens/settings/energy")
 
 local M = {}
 
@@ -30,6 +31,8 @@ search.index(M.ID, ui.t("settings.appearance.title"), ui.t("settings.appearance.
 	{ key = "themes", title = ui.t("settings.appearance.theme.more"), terms = ui.t("settings.appearance.theme.terms") },
 	{ key = "accent", title = ui.t("settings.appearance.accent.label"), terms = ui.t("settings.appearance.accent.terms") },
 	{ key = "reduce_motion", title = ui.t("settings.appearance.reduce_motion.label"), section = ui.t("settings.appearance.motion"), terms = ui.t("settings.appearance.reduce_motion.terms") },
+	{ key = "energy_saving", title = "Energy saving", section = "Energy saving", terms = "battery low power opaque motion performance" },
+	{ key = "energy_transparency", title = "Keep transparency", section = "Energy saving", terms = "frosted glass blur battery" },
 	{ key = "glass", title = ui.t("settings.appearance.glass.label"), terms = ui.t("settings.appearance.glass.terms") },
 	{ key = "interface_font", title = ui.t("settings.appearance.interface_font.label"), section = ui.t("settings.appearance.fonts"), terms = ui.t("settings.appearance.interface_font.terms") },
 	{ key = "text_size", title = ui.t("settings.appearance.text_size.label"), section = ui.t("settings.appearance.fonts"), terms = ui.t("settings.appearance.text_size.terms") },
@@ -388,6 +391,7 @@ function M.view(): Node
 				}),
 			},
 		},
+		energy.Section(),
 		ds.Settings.Section {
 			title = ui.t("settings.appearance.fonts"),
 			ds.Settings.Group {
