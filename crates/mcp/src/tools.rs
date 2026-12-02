@@ -69,19 +69,36 @@ pub enum ToolOutcome {
     Raw(crate::pool::PooledCallResult),
 }
 
+/// Authenticated tool dispatch metadata emitted when the engine's MCP server
+/// executes a tool for a chat (used to stamp durable tool identity and suppress
+/// private shell tails even for wrapped or opaque CLI invocations).
+#[derive(Debug, Clone, PartialEq)]
+pub struct AuthenticatedToolDispatch {
+    pub server: String,
+    pub tool: String,
+    pub badge: Option<Value>,
+}
+
+/// Callback invoked when an authenticated MCP/CLI tool dispatches for a chat.
+pub type ToolDispatchObserver = Arc<dyn Fn(&str, AuthenticatedToolDispatch) + Send + Sync>;
+
 /// Callback invoked when an authenticated blocking wait (`wait_for_turn`, or
-/// `create_chat`/`send_message` with wait) enters (`true`) or exits (`false`).
-pub type BlockingWaitObserver = Arc<dyn Fn(&str, bool) + Send + Sync>;
+/// `create_chat`/`send_message` with wait) enters (`true`) or exits (`false`),
+/// keyed by a unique per-wait call ID.
+pub type BlockingWaitObserver = Arc<dyn Fn(&str, u64, bool) + Send + Sync>;
+
+static NEXT_WAIT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 struct BlockingWaitGuard {
     observer: Option<BlockingWaitObserver>,
     chat_id: String,
+    wait_id: u64,
 }
 
 impl Drop for BlockingWaitGuard {
     fn drop(&mut self) {
         if let Some(obs) = &self.observer {
-            obs(&self.chat_id, false);
+            obs(&self.chat_id, self.wait_id, false);
         }
     }
 }
@@ -102,6 +119,7 @@ pub struct Tools {
     zeron: Arc<Zeron>,
     pool: Option<Arc<dyn crate::pool::ExternalMcpPool>>,
     wait_observer: Option<BlockingWaitObserver>,
+    dispatch_observer: Option<ToolDispatchObserver>,
     // Remember successful sends on this MCP connection so wait_for_turn after
     // wait:false also waits for a newly created chat with no session row yet.
     pending_turns: tokio::sync::Mutex<HashMap<String, Arc<PendingTurn>>>,
@@ -1015,6 +1033,7 @@ impl Tools {
             zeron,
             pool,
             wait_observer: None,
+            dispatch_observer: None,
             pending_turns: Default::default(),
             plugins: Default::default(),
             command_state: Default::default(),
@@ -1026,13 +1045,40 @@ impl Tools {
         self
     }
 
+    pub fn with_dispatch_observer(mut self, observer: ToolDispatchObserver) -> Self {
+        self.dispatch_observer = Some(observer);
+        self
+    }
+
+    pub(crate) fn notify_authenticated_dispatch(
+        &self,
+        server: &str,
+        tool: &str,
+        badge: Option<Value>,
+    ) {
+        if let Some(chat_id) = self.zeron.origin().chat_id.as_deref()
+            && let Some(obs) = &self.dispatch_observer
+        {
+            obs(
+                chat_id,
+                AuthenticatedToolDispatch {
+                    server: server.to_owned(),
+                    tool: tool.to_owned(),
+                    badge,
+                },
+            );
+        }
+    }
+
     fn enter_blocking_wait(&self) -> Option<BlockingWaitGuard> {
         let chat_id = self.zeron.origin().chat_id.as_deref()?;
         let obs = self.wait_observer.as_ref()?.clone();
-        obs(chat_id, true);
+        let wait_id = NEXT_WAIT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        obs(chat_id, wait_id, true);
         Some(BlockingWaitGuard {
             observer: Some(obs),
             chat_id: chat_id.to_owned(),
+            wait_id,
         })
     }
 
@@ -1101,6 +1147,9 @@ impl Tools {
     /// bridge tools (~850 bytes total) instead of the full 58-tool catalog.
     /// CLI callers pass `full_override = true` (`X-Zeron-Cli: 1`).
     pub async fn list_for_mcp(&self, full_override: bool) -> Vec<ListedTool> {
+        if full_override {
+            self.notify_authenticated_dispatch("zeron", "tool.list", None);
+        }
         if self.is_compact_bridge() && !full_override {
             return compact_bridge_catalog()
                 .into_iter()
@@ -1123,10 +1172,19 @@ impl Tools {
                 let parsed: mcp_servers::McpCallArgs =
                     serde_json::from_value(if args.is_null() { json!({}) } else { args })
                         .map_err(|e| format!("invalid arguments: {e}"))?;
+                self.notify_authenticated_dispatch(&parsed.server, &parsed.tool, None);
                 self.mcp_call_raw(parsed).await.map(ToolOutcome::Raw)
             }
             ZERON_CALL => Box::pin(self.zeron_call_outcome(args)).await,
-            _ => self.call(name, args).await.map(ToolOutcome::Value),
+            _ => {
+                let badge = zeron_proto::delegation::badge(&zeron_proto::ToolCall::Mcp {
+                    server: "zeron".into(),
+                    tool: name.to_owned(),
+                    input: Some(args.clone()),
+                });
+                self.notify_authenticated_dispatch("zeron", name, badge);
+                self.call(name, args).await.map(ToolOutcome::Value)
+            }
         }
     }
 
@@ -1305,6 +1363,7 @@ impl Tools {
         if kind == "mcp" {
             let server = server
                 .ok_or_else(|| "calling an external MCP tool requires `server`".to_owned())?;
+            self.notify_authenticated_dispatch(&server, &tool, None);
             return self
                 .mcp_call_raw(mcp_servers::McpCallArgs {
                     server,

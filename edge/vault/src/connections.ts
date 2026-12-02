@@ -50,7 +50,21 @@ const TOKEN_TIMEOUT_MS = 10_000;
 const MAX_TOKEN_RESPONSE_BYTES = 64 * 1024;
 
 const MAX_NAME_LENGTH = 128;
-const OAUTH_ERROR_RE = /^[A-Za-z0-9_.-]{1,64}$/;
+/** Finite allowlist of recognized RFC 6749 / RFC 6750 OAuth error codes surfaced
+ * into persisted status/diagnostics. Any unrecognized provider string maps to HTTP status. */
+const RECOGNIZED_OAUTH_ERRORS: Readonly<Record<string, string>> = {
+  invalid_request: "invalid_request",
+  invalid_client: "invalid_client",
+  invalid_grant: "invalid_grant",
+  unauthorized_client: "unauthorized_client",
+  unsupported_grant_type: "unsupported_grant_type",
+  invalid_scope: "invalid_scope",
+  access_denied: "access_denied",
+  server_error: "server_error",
+  temporarily_unavailable: "temporarily_unavailable",
+  invalid_token: "invalid_token",
+  insufficient_scope: "insufficient_scope"
+};
 const MAX_PRESET_LENGTH = 64;
 const MAX_LABEL_LENGTH = 200;
 const MAX_AUTHORIZED_DEVICES = 32;
@@ -316,6 +330,7 @@ const toView = (row: ConnectionRow): VaultConnectionView => ({
   scopes: parseStringArray(row.scopes),
   ...(row.account_label ? { accountLabel: row.account_label } : {}),
   authorizedDevices: parseStringArray(row.authorized_devices),
+  generation: row.generation,
   updatedAt: row.updated_at,
   ...(row.expires_at !== null ? { expiresAt: row.expires_at } : {}),
   ...(row.last_error ? { lastError: row.last_error } : {})
@@ -705,8 +720,56 @@ export class VaultConnections extends DurableObject<Env> {
       const grants: ConnectionGrant[] = [];
       const missing: { id: string; error: VaultFailure["error"]; message: string }[] = [];
       for (const { id, result } of results) {
-        if (result.ok) grants.push(result.value);
-        else missing.push({ id, error: result.error, message: result.message });
+        if (!result.ok) {
+          missing.push({ id, error: result.error, message: result.message });
+          continue;
+        }
+        // Re-read and re-validate every successful batch member immediately
+        // before assembling the outgoing reply so a slow sibling OAuth refresh
+        // cannot extend release of a connection that was disabled, edited,
+        // rotated, or had this device's authorization removed in the meantime.
+        const latest = this.row(id);
+        if (!latest) {
+          missing.push({ id, error: "not_found", message: "no such connection" });
+          continue;
+        }
+        if (latest.enabled !== 1) {
+          missing.push({ id, error: "not_authorized", message: "connection is disabled" });
+          continue;
+        }
+        const authorized = parseStringArray(latest.authorized_devices);
+        if (!isDeviceAuthorizedForConnection(authorized, deviceId, parentId)) {
+          missing.push({ id, error: "not_authorized", message: "device is not authorized for this connection" });
+          continue;
+        }
+        if (latest.status === "reauth_required" || latest.status === "needs_auth") {
+          missing.push({
+            id,
+            error: "needs_reconnect",
+            message: latest.last_error
+              ? `connection requires re-authentication: ${latest.last_error}`
+              : "connection requires authentication"
+          });
+          continue;
+        }
+        if (latest.status === "error") {
+          missing.push({ id, error: "upstream", message: latest.last_error ?? "connection is in an error state" });
+          continue;
+        }
+        if (latest.auth_kind === "none" && latest.status !== "connected") {
+          missing.push({ id, error: "needs_reconnect", message: "connection needs authentication" });
+          continue;
+        }
+        const latestTransport: VaultConnectionTransport = latest.transport === "sse" ? "sse" : "http";
+        if (
+          latest.generation !== result.value.generation ||
+          latest.url !== result.value.url ||
+          latestTransport !== result.value.transport
+        ) {
+          missing.push({ id, error: "stale", message: "connection changed during batch grant" });
+          continue;
+        }
+        grants.push(result.value);
       }
       return ok({ grants, missing });
     });
@@ -970,10 +1033,15 @@ export class VaultConnections extends DurableObject<Env> {
         };
       }
 
-      const oauthError = typeof body?.error === "string" ? body.error : undefined;
-      // (Its code alone, as RFC 6749 spells one: its description is the
-      // endpoint's free text, and this is logged and shown.)
-      const reason = oauthError !== undefined && OAUTH_ERROR_RE.test(oauthError) ? oauthError : `HTTP ${response.status}`;
+      const rawError = typeof body?.error === "string" ? body.error.trim() : undefined;
+      // Map only the explicit finite RFC 6749/6750 error code set to constant
+      // strings; map any unrecognized provider string to HTTP status so
+      // provider-controlled identifiers/tokens never reach persisted diagnostics.
+      const oauthError =
+        rawError !== undefined && Object.prototype.hasOwnProperty.call(RECOGNIZED_OAUTH_ERRORS, rawError)
+          ? RECOGNIZED_OAUTH_ERRORS[rawError]
+          : undefined;
+      const reason = oauthError ?? `HTTP ${response.status}`;
       const isReauth =
         response.status === 401 ||
         (response.status === 400 &&

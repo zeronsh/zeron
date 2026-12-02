@@ -72,7 +72,9 @@ pub struct McpGateway {
     servers: Arc<McpServers>,
     /// Dedicated HTTP client with no overall request timeout so long-lived SSE
     /// streams (`GET /mcp/server/{id}` or streaming `POST`) never time out.
-    http: reqwest::Client,
+    /// Fails closed if client construction fails so the same-origin redirect
+    /// policy is never silently discarded.
+    http: Result<reqwest::Client, String>,
 }
 
 impl McpGateway {
@@ -91,7 +93,7 @@ impl McpGateway {
             .connect_timeout(Duration::from_secs(30))
             .user_agent(concat!("zeron/", env!("CARGO_PKG_VERSION")))
             .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+            .map_err(|e| format!("failed to construct MCP gateway HTTP client: {e}"));
         Self { servers, http }
     }
 
@@ -102,9 +104,10 @@ impl McpGateway {
         client_headers: &HeaderMap,
         body: &Bytes,
     ) -> Result<reqwest::Response, String> {
+        let http = self.http.as_ref().map_err(Clone::clone)?;
         let reqwest_method = reqwest::Method::from_bytes(method.as_str().as_bytes())
             .map_err(|e| format!("unsupported HTTP method {method}: {e}"))?;
-        let mut builder = self.http.request(reqwest_method, &upstream.url);
+        let mut builder = http.request(reqwest_method, &upstream.url);
 
         for name in FORWARDED_CLIENT_HEADERS {
             if let Some(value) = client_headers.get(name)
@@ -150,13 +153,27 @@ impl ExternalMcpProxy for McpGateway {
                 .servers
                 .resolve_upstream(&req.server_id, false)
                 .await?;
+            let initial_origin = url_origin(&upstream.url).ok_or_else(|| {
+                format!(
+                    "MCP server '{}' has an invalid upstream URL",
+                    req.server_id
+                )
+            })?;
+            let initial_binding = (
+                upstream.config_revision,
+                upstream.url.clone(),
+                initial_origin,
+                upstream.transport,
+            );
 
             let mut resp = gateway
                 .send_upstream(&upstream, &req.method, &req.headers, &req.body)
                 .await?;
 
             // If upstream returns 401 for an OAuth server, force a single
-            // generation-aware refresh and retry once with the fresh token.
+            // generation-aware refresh and retry once ONLY if the immutable
+            // target binding (config_revision, url, origin, transport) is
+            // unchanged so an edited connection cannot redirect the request.
             if resp.status() == reqwest::StatusCode::UNAUTHORIZED && upstream.is_oauth {
                 tracing::debug!(
                     server_id = %req.server_id,
@@ -169,6 +186,17 @@ impl ExternalMcpProxy for McpGateway {
                     .await
                 {
                     Ok(refreshed) => {
+                        let refreshed_origin = url_origin(&refreshed.url);
+                        let same_target = refreshed.config_revision == initial_binding.0
+                            && refreshed.url == initial_binding.1
+                            && refreshed_origin.as_deref() == Some(initial_binding.2.as_str())
+                            && refreshed.transport == initial_binding.3;
+                        if !same_target {
+                            return Err(format!(
+                                "MCP server '{}' target or configuration changed during OAuth refresh; retry request",
+                                req.server_id
+                            ));
+                        }
                         resp = gateway
                             .send_upstream(&refreshed, &req.method, &req.headers, &req.body)
                             .await?;

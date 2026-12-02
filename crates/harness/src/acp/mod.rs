@@ -5290,10 +5290,16 @@ fn prompt_turn(
 struct PromptInput {
     text: String,
     images: Vec<Value>,
+    instructions_attached: bool,
 }
 
 impl PromptInput {
-    async fn new(text: String, attachments: &[String], inline_images: bool) -> Self {
+    async fn new(
+        text: String,
+        attachments: &[String],
+        inline_images: bool,
+        instructions_attached: bool,
+    ) -> Self {
         let images = if inline_images && !attachments.is_empty() {
             match crate::pi::load_images(attachments).await {
                 Value::Array(images) => images,
@@ -5302,7 +5308,11 @@ impl PromptInput {
         } else {
             Vec::new()
         };
-        Self { text, images }
+        Self {
+            text,
+            images,
+            instructions_attached,
+        }
     }
 
     fn blocks(&self) -> Vec<Value> {
@@ -5315,13 +5325,16 @@ impl PromptInput {
     fn join(prompts: impl IntoIterator<Item = PromptInput>) -> Self {
         let mut texts = Vec::new();
         let mut images = Vec::new();
+        let mut instructions_attached = false;
         for prompt in prompts {
             texts.push(prompt.text);
             images.extend(prompt.images);
+            instructions_attached |= prompt.instructions_attached;
         }
         Self {
             text: texts.join("\n\n"),
             images,
+            instructions_attached,
         }
     }
 }
@@ -6902,7 +6915,7 @@ async fn run_session(session: Session) {
     );
     prompt_instructions.bind_session_id(&session_id);
     let raw_initial_prompt = recovered_prompt.as_deref().unwrap_or(&request.prompt);
-    let initial_prompt = prompt_instructions.apply(
+    let (initial_prompt, initial_instructions_attached) = prompt_instructions.prepare(
         raw_initial_prompt,
         crate::starts_with_slash_command(raw_initial_prompt),
     );
@@ -6910,6 +6923,7 @@ async fn run_session(session: Session) {
         prompt_transform(request.reasoning, &initial_prompt),
         &request.attachments,
         inline_images,
+        initial_instructions_attached,
     )
     .await;
     let mut turn: Option<BoxFuture<'static, Result<Value, HarnessError>>> = Some({
@@ -7051,6 +7065,9 @@ async fn run_session(session: Session) {
                 if res.is_err() && client.is_closed() {
                     break 'main;
                 }
+                if res.is_ok() && std::mem::take(&mut current_prompt.instructions_attached) {
+                    prompt_instructions.acknowledge_sent(true);
+                }
                 prompt_settled_at = Some(tokio::time::Instant::now());
                 // The settled prompt's tool calls are over with it; a tool
                 // still reported open would read as an unowned turn.
@@ -7092,6 +7109,7 @@ async fn run_session(session: Session) {
                     if interrupted || stopping {
                         // Winding down; abandoned like any queued steer.
                     } else if outcome != "promptRequired" {
+                        prompt_instructions.acknowledge_sent(text.instructions_attached);
                         let (prev, next) = rotate(&mut assistant_message_id);
                         if !send(
                             &event_tx,
@@ -7360,6 +7378,10 @@ async fn run_session(session: Session) {
                             break 'main;
                         }
                     }
+                    // Live turn updates prove the provider accepted the current prompt.
+                    if turn.is_some() && std::mem::take(&mut current_prompt.instructions_attached) {
+                        prompt_instructions.acknowledge_sent(true);
+                    }
                     // Antigravity keeps a sliding stall watchdog across the whole
                     // turn whenever no local tool or user question is open, so a
                     // post-tool wedge cannot spin Working forever while long tool
@@ -7412,6 +7434,9 @@ async fn run_session(session: Session) {
                         && let Ok(res @ Ok(_)) =
                             tokio::time::timeout(Duration::from_millis(50), &mut fut).await
                     {
+                        if std::mem::take(&mut current_prompt.instructions_attached) {
+                            prompt_instructions.acknowledge_sent(true);
+                        }
                         let (prev, _next) = rotate(&mut assistant_message_id);
                         let _ = send(
                             &event_tx,
@@ -7464,6 +7489,7 @@ async fn run_session(session: Session) {
                     // The run is winding down, or its turn stopping: the
                     // steer is abandoned like any queued steer.
                 } else if outcome != "promptRequired" {
+                    prompt_instructions.acknowledge_sent(text.instructions_attached);
                     // Injected into a live turn → a Steered boundary. But if
                     // the turn ended while the call was in flight, the
                     // injection was consumed by THAT turn — its output
@@ -7828,7 +7854,7 @@ async fn run_session(session: Session) {
                     // Same transform as the initial prompt: Claude's
                     // Ultrathink prefix rides every steer too, plus any
                     // deferred `<zeron_cli>` instructions if turn 1 was a command.
-                    let delivered = prompt_instructions.apply(
+                    let (delivered, steer_instructions_attached) = prompt_instructions.prepare(
                         &msg.prompt,
                         crate::starts_with_slash_command(&msg.prompt),
                     );
@@ -7836,6 +7862,7 @@ async fn run_session(session: Session) {
                         prompt_transform(request.reasoning, &delivered),
                         &msg.attachments,
                         inline_images,
+                        steer_instructions_attached,
                     )
                     .await;
                     if turn.is_none() && cancel_flush_deadline.is_some() {

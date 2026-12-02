@@ -1175,23 +1175,35 @@ impl PromptInstructions {
         }
     }
 
-    /// Prepend `<zeron_cli>` instructions if still pending and `is_native_command`
-    /// is false. When deferred for a native command, stays pending so the next
-    /// ordinary turn/steer receives the instructions.
-    pub(crate) fn apply(&mut self, prompt: &str, is_native_command: bool) -> String {
+    /// Build the outgoing prompt with `<zeron_cli>` instructions prepended when
+    /// still pending and `is_native_command` is false, WITHOUT recording
+    /// delivery yet.
+    ///
+    /// Returns `(prompt_to_send, instructions_attached)`. Call
+    /// [`Self::acknowledge_sent`] only after the provider accepts the prompt;
+    /// if sending fails or the transport closes first, delivery stays pending
+    /// so a retry or future resume still includes the instructions.
+    pub(crate) fn prepare(&self, prompt: &str, is_native_command: bool) -> (String, bool) {
         if !self.pending || is_native_command {
-            return prompt.to_owned();
+            return (prompt.to_owned(), false);
         }
         let Some(instr) = self.instructions.as_deref() else {
-            self.pending = false;
-            return prompt.to_owned();
+            return (prompt.to_owned(), false);
         };
+        (format!("<zeron_cli>\n{instr}\n</zeron_cli>\n\n{prompt}"), true)
+    }
+
+    /// Record that a prompt prepared with `instructions_attached` was accepted
+    /// by the provider. No-op when `instructions_attached` is false.
+    pub(crate) fn acknowledge_sent(&mut self, instructions_attached: bool) {
+        if !instructions_attached || self.instructions.is_none() {
+            return;
+        }
         self.pending = false;
         self.delivered = true;
         if let Some(sid) = self.session_id.as_deref() {
             record_delivered_instructions(self.harness, sid, self.digest);
         }
-        format!("<zeron_cli>\n{instr}\n</zeron_cli>\n\n{prompt}")
     }
 }
 
@@ -1400,50 +1412,78 @@ mod stderr_tests {
             false,
         );
         tracker.bind_session_id(&sid);
-        assert_eq!(tracker.apply("/compact", true), "/compact");
-        let turn2 = tracker.apply("/Users/me/file.rs review", false);
-        assert!(turn2.starts_with("<zeron_cli>\nv1 instructions\n</zeron_cli>\n\n"));
+        let (cmd_prompt, cmd_attached) = tracker.prepare("/compact", true);
+        assert_eq!(cmd_prompt, "/compact");
+        assert!(!cmd_attached);
+        tracker.acknowledge_sent(cmd_attached);
 
-        // 2. Resuming the same session with unchanged instructions does not re-inject.
-        let mut resumed_same = super::PromptInstructions::new(
+        // 1b. Preparing a prompt whose send fails (no acknowledge_sent) leaves
+        // delivery pending for BOTH retry and future resume of the same session.
+        let (failed_prompt, failed_attached) = tracker.prepare("/Users/me/file.rs review", false);
+        assert!(failed_prompt.starts_with("<zeron_cli>\nv1 instructions\n</zeron_cli>\n\n"));
+        assert!(failed_attached);
+        let resumed_after_failure = super::PromptInstructions::new(
             zeron_proto::HarnessId::Cursor,
             Some("v1 instructions"),
             Some(&sid),
             false,
         );
-        assert_eq!(resumed_same.apply("follow up", false), "follow up");
+        let (retry_on_resume, retry_attached) = resumed_after_failure.prepare("retry", false);
+        assert!(retry_attached);
+        assert!(retry_on_resume.starts_with("<zeron_cli>\nv1 instructions\n</zeron_cli>\n\n"));
 
-        // 3. Resuming with updated instructions (e.g. new MCP server) delivers once.
+        // Now acknowledge acceptance -> marks delivered for this session.
+        let (turn2, turn2_attached) = tracker.prepare("/Users/me/file.rs review", false);
+        assert!(turn2.starts_with("<zeron_cli>\nv1 instructions\n</zeron_cli>\n\n"));
+        assert!(turn2_attached);
+        tracker.acknowledge_sent(turn2_attached);
+
+        // 2. Resuming the same session with unchanged instructions does not re-inject.
+        let resumed_same = super::PromptInstructions::new(
+            zeron_proto::HarnessId::Cursor,
+            Some("v1 instructions"),
+            Some(&sid),
+            false,
+        );
+        assert_eq!(resumed_same.prepare("follow up", false), ("follow up".into(), false));
+
+        // 3. Resuming with updated instructions (e.g. new MCP server) delivers once after ack.
         let mut resumed_updated = super::PromptInstructions::new(
             zeron_proto::HarnessId::Cursor,
             Some("v2 instructions"),
             Some(&sid),
             false,
         );
-        let updated = resumed_updated.apply("follow up", false);
+        let (updated, updated_attached) = resumed_updated.prepare("follow up", false);
         assert!(updated.starts_with("<zeron_cli>\nv2 instructions\n</zeron_cli>\n\n"));
+        assert!(updated_attached);
+        resumed_updated.acknowledge_sent(updated_attached);
+        assert_eq!(
+            resumed_updated.prepare("next turn", false),
+            ("next turn".into(), false)
+        );
 
         // 4. Resuming a pre-PR session (unknown id) delivers on first ordinary turn.
         let pre_pr_sid = format!("pre-pr-{}", uuid::Uuid::new_v4());
-        let mut pre_pr = super::PromptInstructions::new(
+        let pre_pr = super::PromptInstructions::new(
             zeron_proto::HarnessId::Opencode,
             Some("v1 instructions"),
             Some(&pre_pr_sid),
             false,
         );
-        assert!(pre_pr
-            .apply("hello", false)
-            .starts_with("<zeron_cli>\nv1 instructions\n</zeron_cli>\n\n"));
+        let (pre_pr_prompt, pre_pr_attached) = pre_pr.prepare("hello", false);
+        assert!(pre_pr_attached);
+        assert!(pre_pr_prompt.starts_with("<zeron_cli>\nv1 instructions\n</zeron_cli>\n\n"));
 
         // 5. Failed resume (`force_deliver = true`, e.g. Muse lost_context) delivers again.
-        let mut lost = super::PromptInstructions::new(
+        let lost = super::PromptInstructions::new(
             zeron_proto::HarnessId::Cursor,
             Some("v2 instructions"),
             Some(&sid),
             true,
         );
-        assert!(lost
-            .apply("continue", false)
-            .starts_with("<zeron_cli>\nv2 instructions\n</zeron_cli>\n\n"));
+        let (lost_prompt, lost_attached) = lost.prepare("continue", false);
+        assert!(lost_attached);
+        assert!(lost_prompt.starts_with("<zeron_cli>\nv2 instructions\n</zeron_cli>\n\n"));
     }
 }

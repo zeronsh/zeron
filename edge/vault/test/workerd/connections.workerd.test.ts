@@ -882,4 +882,90 @@ describe("VaultConnections OAuth single-flight refresh & SSRF defense", () => {
     const listed2 = value(await vault().listConnections(caller));
     expect(listed2.connections.find((c) => c.id === "mcp:badclient")?.status).toBe("reauth_required");
   });
+
+  it("maps unrecognized provider OAuth error strings to HTTP status rather than persisting them", async () => {
+    const { userId, caller, device } = await setup();
+    value(
+      await vault().putConnection(caller, "mcp:customerr", {
+        name: "Custom Error",
+        url: "https://mcp.example.com/v1",
+        authKind: "oauth",
+        material: {
+          kind: "oauth",
+          accessToken: "at-old",
+          refreshToken: "rt-1",
+          expiresAt: Date.now() - 10_000,
+          tokenEndpoint: TOKEN_URL,
+          clientId: "cid-1"
+        }
+      })
+    );
+    mockUpstream({
+      [TOKEN_URL]: () => json({ error: "acct_secret_identifier_99", error_description: "leak" }, 500)
+    });
+    const res = await vault().grantConnection(caller, await signedConnGrant(device, userId, "mcp:customerr"));
+    expect(res.ok).toBe(false);
+    const listed = value(await vault().listConnections(caller));
+    const conn = listed.connections.find((c) => c.id === "mcp:customerr");
+    expect(conn?.lastError).toBe("HTTP 500");
+    expect(conn?.lastError).not.toContain("acct_secret_identifier_99");
+  });
+
+  it("re-validates fast batch members after a slow sibling OAuth refresh settles", async () => {
+    const { userId, caller, device } = await setup();
+    value(
+      await vault().putConnection(caller, "mcp:fast", {
+        name: "Fast",
+        url: "https://fast.example.com/mcp",
+        authKind: "headers",
+        material: { kind: "headers", headers: { Authorization: "Bearer fast-secret" } }
+      })
+    );
+    value(
+      await vault().putConnection(caller, "mcp:slow", {
+        name: "Slow",
+        url: "https://slow.example.com/mcp",
+        authKind: "oauth",
+        material: {
+          kind: "oauth",
+          accessToken: "at-old",
+          refreshToken: "rt-1",
+          expiresAt: Date.now() - 10_000,
+          tokenEndpoint: TOKEN_URL,
+          clientId: "cid-1"
+        }
+      })
+    );
+
+    let releaseSlow!: () => void;
+    let slowStarted!: () => void;
+    const slowGate = new Promise<void>((r) => {
+      releaseSlow = r;
+    });
+    const slowInFlight = new Promise<void>((r) => {
+      slowStarted = r;
+    });
+    mockUpstream({
+      [TOKEN_URL]: async () => {
+        slowStarted();
+        await slowGate;
+        return json({ access_token: "at-fresh", refresh_token: "rt-2", expires_in: 3600 });
+      }
+    });
+
+    const batchPromise = vault().grantConnections(
+      caller,
+      await signedConnGrantMany(device, userId, ["mcp:fast", "mcp:slow"])
+    );
+    await slowInFlight;
+    // While `mcp:slow` is still refreshing, disable `mcp:fast`.
+    value(await vault().updateConnection(caller, "mcp:fast", { enabled: false }));
+    releaseSlow();
+
+    const reply = value(await batchPromise);
+    expect(reply.grants.map((g) => g.id)).toEqual(["mcp:slow"]);
+    expect(reply.missing).toEqual([
+      expect.objectContaining({ id: "mcp:fast", error: "not_authorized" })
+    ]);
+  });
 });

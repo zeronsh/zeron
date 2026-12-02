@@ -26,6 +26,8 @@ const READ_TIMEOUT: Duration = Duration::from_secs(3700);
 const MAX_CLI_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 /// Hard byte cap on HTTP status line + headers.
 const MAX_CLI_HEADER_BYTES: usize = 64 * 1024;
+/// Hard byte cap on aggregate HTTP chunked trailer lines.
+const MAX_CLI_TRAILER_BYTES: usize = 64 * 1024;
 /// Hard byte cap on any single HTTP header or chunk-size line.
 const MAX_CLI_LINE_BYTES: usize = 16 * 1024;
 const SUMMARY_MAX_CHARS: usize = 140;
@@ -162,9 +164,7 @@ struct ClientEndpoint {
 impl std::fmt::Debug for ClientEndpoint {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let mut s = f.debug_struct("ClientEndpoint");
-        s.field("host", &self.host)
-            .field("port", &self.port)
-            .field("mcp_path", &self.mcp_path)
+        s.field("origin", &format!("{}:{}", self.host, self.port))
             .field("token", &"[REDACTED]");
         #[cfg(unix)]
         s.field("has_socket", &self.socket.is_some());
@@ -236,17 +236,22 @@ impl ClientEndpoint {
         let rest = url
             .trim()
             .strip_prefix("http://")
-            .ok_or_else(|| anyhow::anyhow!("not an http:// URL: {url}"))?;
+            .ok_or_else(|| anyhow::anyhow!("MCP endpoint URL must start with http://"))?;
         let (authority, path) = match rest.find('/') {
             Some(slash) => (&rest[..slash], &rest[slash..]),
             None => (rest, "/mcp"),
         };
+        // Strip any query string from authority when there is no `/` before `?`.
+        let authority = authority.split('?').next().unwrap_or(authority);
         let (host, port) = authority
             .rsplit_once(':')
-            .ok_or_else(|| anyhow::anyhow!("no port in {url}"))?;
+            .ok_or_else(|| anyhow::anyhow!("MCP endpoint URL is missing a port"))?;
         if host != "127.0.0.1" && host != "localhost" && host != "[::1]" {
-            anyhow::bail!("refusing non-loopback MCP endpoint: {url}");
+            anyhow::bail!("refusing non-loopback MCP endpoint");
         }
+        let port: u16 = port
+            .parse()
+            .map_err(|_| anyhow::anyhow!("MCP endpoint URL has an invalid port"))?;
         let mcp_path = if path.is_empty() || path == "/" {
             "/mcp".to_owned()
         } else {
@@ -254,7 +259,7 @@ impl ClientEndpoint {
         };
         Ok(Self {
             host: host.to_owned(),
-            port: port.parse()?,
+            port,
             mcp_path,
             token,
             #[cfg(unix)]
@@ -296,9 +301,7 @@ impl ClientEndpoint {
                 stream.write_all(payload.as_bytes())?;
             }
             stream.flush()?;
-            let (status, is_sse, raw) = read_http_response(stream)?;
-            let value = decode_http_payload(status, is_sse, &raw, expected_id)?;
-            return Ok((status, value));
+            return read_http_response_value(stream, expected_id);
         }
 
         let connect_host = self.host.trim_matches(['[', ']']);
@@ -318,9 +321,102 @@ impl ClientEndpoint {
         }
         stream.flush()?;
 
-        let (status, is_sse, raw) = read_http_response(stream)?;
-        let value = decode_http_payload(status, is_sse, &raw, expected_id)?;
-        Ok((status, value))
+        read_http_response_value(stream, expected_id)
+    }
+}
+
+/// Incremental SSE event parser that feeds arbitrary decoded byte chunks,
+/// handles both `\r\n` and `\n` line endings, and returns the matching
+/// JSON-RPC response immediately without waiting for stream EOF.
+struct SseStreamMatcher<'a> {
+    expected_id: Option<&'a Value>,
+    line_buf: Vec<u8>,
+    data: String,
+    fallback: Option<Value>,
+    total_bytes: usize,
+}
+
+impl<'a> SseStreamMatcher<'a> {
+    fn new(expected_id: Option<&'a Value>) -> Self {
+        Self {
+            expected_id,
+            line_buf: Vec::new(),
+            data: String::new(),
+            fallback: None,
+            total_bytes: 0,
+        }
+    }
+
+    fn dispatch_event(&mut self) -> anyhow::Result<Option<Value>> {
+        if self.data.is_empty() {
+            return Ok(None);
+        }
+        let payload = std::mem::take(&mut self.data);
+        let val: Value = serde_json::from_str(&payload)
+            .map_err(|err| anyhow::anyhow!("malformed JSON in SSE event: {err}"))?;
+        if val.get("method").is_some() {
+            return Ok(None);
+        }
+        if let Some(exp) = self.expected_id {
+            if val.get("id") == Some(exp) {
+                return Ok(Some(val));
+            }
+            return Ok(None);
+        }
+        self.fallback = Some(val);
+        Ok(None)
+    }
+
+    fn feed_line(&mut self, raw_line: &[u8]) -> anyhow::Result<Option<Value>> {
+        let line_str = std::str::from_utf8(raw_line)
+            .map_err(|e| anyhow::anyhow!("SSE stream is not valid UTF-8: {e}"))?;
+        let line = line_str.strip_suffix('\r').unwrap_or(line_str);
+        if line.is_empty() {
+            return self.dispatch_event();
+        }
+        if line.starts_with(':') {
+            return Ok(None);
+        }
+        if let Some(rest) = line.strip_prefix("data:") {
+            if !self.data.is_empty() {
+                self.data.push('\n');
+            }
+            self.data.push_str(rest.strip_prefix(' ').unwrap_or(rest));
+        }
+        Ok(None)
+    }
+
+    fn push(&mut self, bytes: &[u8]) -> anyhow::Result<Option<Value>> {
+        self.total_bytes = self.total_bytes.saturating_add(bytes.len());
+        if self.total_bytes > MAX_CLI_RESPONSE_BYTES {
+            anyhow::bail!("HTTP response exceeded {MAX_CLI_RESPONSE_BYTES} byte limit");
+        }
+        let mut slice = bytes;
+        while let Some(nl) = slice.iter().position(|&b| b == b'\n') {
+            self.line_buf.extend_from_slice(&slice[..nl]);
+            let line = std::mem::take(&mut self.line_buf);
+            if let Some(found) = self.feed_line(&line)? {
+                return Ok(Some(found));
+            }
+            slice = &slice[nl + 1..];
+        }
+        if !slice.is_empty() {
+            self.line_buf.extend_from_slice(slice);
+        }
+        Ok(None)
+    }
+
+    fn finish(mut self) -> anyhow::Result<Option<Value>> {
+        if !self.line_buf.is_empty() {
+            let tail = std::mem::take(&mut self.line_buf);
+            if let Some(found) = self.feed_line(&tail)? {
+                return Ok(Some(found));
+            }
+        }
+        if let Some(found) = self.dispatch_event()? {
+            return Ok(Some(found));
+        }
+        Ok(self.fallback)
     }
 }
 
@@ -482,10 +578,30 @@ fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> anyhow::Re
     }
 }
 
-fn read_http_response<R: Read>(stream: R) -> anyhow::Result<(u16, bool, String)> {
-    let mut reader = BufReader::new(stream);
+fn consume_chunked_trailers<R: BufRead>(reader: &mut R) -> anyhow::Result<()> {
+    let mut trailer_bytes = 0usize;
+    loop {
+        let Some(trailer) = read_bounded_line(reader, MAX_CLI_LINE_BYTES)? else {
+            anyhow::bail!("truncated HTTP chunked trailers before terminating empty line");
+        };
+        trailer_bytes = trailer_bytes.saturating_add(trailer.len());
+        if trailer_bytes > MAX_CLI_TRAILER_BYTES {
+            anyhow::bail!("HTTP chunked trailers exceeded {MAX_CLI_TRAILER_BYTES} byte limit");
+        }
+        if !trailer.ends_with('\n') {
+            anyhow::bail!("truncated HTTP chunked trailer line");
+        }
+        if trailer.trim_end_matches(['\r', '\n']).is_empty() {
+            return Ok(());
+        }
+    }
+}
+
+fn read_http_response_headers<R: BufRead>(
+    reader: &mut R,
+) -> anyhow::Result<(u16, Option<usize>, bool, bool)> {
     let mut header_bytes = 0usize;
-    let status_line = read_bounded_line(&mut reader, MAX_CLI_LINE_BYTES)?
+    let status_line = read_bounded_line(reader, MAX_CLI_LINE_BYTES)?
         .ok_or_else(|| anyhow::anyhow!("connection closed before HTTP status line"))?;
     header_bytes += status_line.len();
     let status = status_line
@@ -499,7 +615,7 @@ fn read_http_response<R: Read>(stream: R) -> anyhow::Result<(u16, bool, String)>
     let mut is_sse = false;
     let mut ended_headers = false;
     loop {
-        let Some(line) = read_bounded_line(&mut reader, MAX_CLI_LINE_BYTES)? else {
+        let Some(line) = read_bounded_line(reader, MAX_CLI_LINE_BYTES)? else {
             break;
         };
         header_bytes = header_bytes.saturating_add(line.len());
@@ -536,11 +652,116 @@ fn read_http_response<R: Read>(stream: R) -> anyhow::Result<(u16, bool, String)>
     if !ended_headers {
         anyhow::bail!("connection closed before end of HTTP headers");
     }
+    Ok((status, content_length, chunked, is_sse))
+}
 
-    let body = if chunked {
+fn read_http_response_value<R: Read>(
+    stream: R,
+    expected_id: Option<&Value>,
+) -> anyhow::Result<(u16, Value)> {
+    let mut reader = BufReader::new(stream);
+    let (status, content_length, chunked, is_sse) = read_http_response_headers(&mut reader)?;
+
+    // For successful SSE streams, feed decoded bytes incrementally into the
+    // event matcher so a complete JSON-RPC reply returns immediately even if
+    // the server keeps the SSE stream open.
+    if is_sse && (200..300).contains(&status) {
+        let mut matcher = SseStreamMatcher::new(expected_id);
+        if chunked {
+            loop {
+                let size_line = read_bounded_line(&mut reader, MAX_CLI_LINE_BYTES)?.ok_or_else(
+                    || anyhow::anyhow!("truncated chunked HTTP response before terminating chunk"),
+                )?;
+                let hex = size_line
+                    .trim_end_matches(['\r', '\n'])
+                    .split(';')
+                    .next()
+                    .unwrap_or("")
+                    .trim();
+                if hex.is_empty() {
+                    anyhow::bail!("malformed empty HTTP chunk-size line");
+                }
+                let size = usize::from_str_radix(hex, 16)
+                    .map_err(|_| anyhow::anyhow!("invalid HTTP chunk size: {size_line:?}"))?;
+                if size == 0 {
+                    consume_chunked_trailers(&mut reader)?;
+                    break;
+                }
+                if matcher.total_bytes.saturating_add(size) > MAX_CLI_RESPONSE_BYTES {
+                    anyhow::bail!("HTTP response exceeded {MAX_CLI_RESPONSE_BYTES} byte limit");
+                }
+                let mut chunk = vec![0u8; size];
+                reader
+                    .read_exact(&mut chunk)
+                    .map_err(|e| anyhow::anyhow!("truncated HTTP chunk payload: {e}"))?;
+                let mut crlf = [0u8; 2];
+                reader
+                    .read_exact(&mut crlf)
+                    .map_err(|e| anyhow::anyhow!("truncated HTTP chunk terminator: {e}"))?;
+                if crlf != *b"\r\n" {
+                    anyhow::bail!("invalid HTTP chunk terminator (expected CRLF)");
+                }
+                if let Some(found) = matcher.push(&chunk)? {
+                    return Ok((status, found));
+                }
+            }
+        } else if let Some(len) = content_length {
+            if len > MAX_CLI_RESPONSE_BYTES {
+                anyhow::bail!("HTTP response exceeded {MAX_CLI_RESPONSE_BYTES} byte limit");
+            }
+            let mut remaining = len;
+            let mut buf = [0u8; 4096];
+            while remaining > 0 {
+                let want = remaining.min(buf.len());
+                let n = reader.read(&mut buf[..want])?;
+                if n == 0 {
+                    anyhow::bail!("truncated HTTP response body (expected {len} bytes)");
+                }
+                remaining -= n;
+                if let Some(found) = matcher.push(&buf[..n])? {
+                    return Ok((status, found));
+                }
+            }
+        } else {
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = reader.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                if let Some(found) = matcher.push(&buf[..n])? {
+                    return Ok((status, found));
+                }
+            }
+        }
+        if let Some(found) = matcher.finish()? {
+            return Ok((status, found));
+        }
+        anyhow::bail!("SSE stream ended without a matching JSON-RPC response");
+    }
+
+    let body = read_http_body_after_headers(&mut reader, content_length, chunked)?;
+    let value = decode_http_payload(status, is_sse, &body, expected_id)?;
+    Ok((status, value))
+}
+
+#[cfg(test)]
+fn read_http_response<R: Read>(stream: R) -> anyhow::Result<(u16, bool, String)> {
+    let mut reader = BufReader::new(stream);
+    let (status, content_length, chunked, is_sse) = read_http_response_headers(&mut reader)?;
+    let body = read_http_body_after_headers(&mut reader, content_length, chunked)?;
+    Ok((status, is_sse, body))
+}
+
+fn read_http_body_after_headers<R: BufRead>(
+    reader: &mut R,
+    content_length: Option<usize>,
+    chunked: bool,
+) -> anyhow::Result<String> {
+    if chunked {
         let mut decoded = Vec::new();
         loop {
-            let size_line = read_bounded_line(&mut reader, MAX_CLI_LINE_BYTES)?.ok_or_else(
+            let size_line = read_bounded_line(reader, MAX_CLI_LINE_BYTES)?.ok_or_else(
                 || anyhow::anyhow!("truncated chunked HTTP response before terminating chunk"),
             )?;
             let hex = size_line
@@ -555,15 +776,7 @@ fn read_http_response<R: Read>(stream: R) -> anyhow::Result<(u16, bool, String)>
             let size = usize::from_str_radix(hex, 16)
                 .map_err(|_| anyhow::anyhow!("invalid HTTP chunk size: {size_line:?}"))?;
             if size == 0 {
-                // Consume optional trailer lines until the terminating empty line.
-                loop {
-                    let Some(trailer) = read_bounded_line(&mut reader, MAX_CLI_LINE_BYTES)? else {
-                        break;
-                    };
-                    if trailer.trim_end_matches(['\r', '\n']).is_empty() {
-                        break;
-                    }
-                }
+                consume_chunked_trailers(reader)?;
                 break;
             }
             if decoded.len().saturating_add(size) > MAX_CLI_RESPONSE_BYTES {
@@ -583,7 +796,7 @@ fn read_http_response<R: Read>(stream: R) -> anyhow::Result<(u16, bool, String)>
             }
         }
         String::from_utf8(decoded)
-            .map_err(|e| anyhow::anyhow!("HTTP chunked body is not valid UTF-8: {e}"))?
+            .map_err(|e| anyhow::anyhow!("HTTP chunked body is not valid UTF-8: {e}"))
     } else if let Some(len) = content_length {
         if len > MAX_CLI_RESPONSE_BYTES {
             anyhow::bail!("HTTP response exceeded {MAX_CLI_RESPONSE_BYTES} byte limit");
@@ -593,7 +806,7 @@ fn read_http_response<R: Read>(stream: R) -> anyhow::Result<(u16, bool, String)>
             .read_exact(&mut raw)
             .map_err(|e| anyhow::anyhow!("truncated HTTP response body (expected {len} bytes): {e}"))?;
         String::from_utf8(raw)
-            .map_err(|e| anyhow::anyhow!("HTTP response body is not valid UTF-8: {e}"))?
+            .map_err(|e| anyhow::anyhow!("HTTP response body is not valid UTF-8: {e}"))
     } else {
         let mut raw = Vec::new();
         reader
@@ -603,9 +816,8 @@ fn read_http_response<R: Read>(stream: R) -> anyhow::Result<(u16, bool, String)>
             anyhow::bail!("HTTP response exceeded {MAX_CLI_RESPONSE_BYTES} byte limit");
         }
         String::from_utf8(raw)
-            .map_err(|e| anyhow::anyhow!("HTTP response body is not valid UTF-8: {e}"))?
-    };
-    Ok((status, is_sse, body))
+            .map_err(|e| anyhow::anyhow!("HTTP response body is not valid UTF-8: {e}"))
+    }
 }
 
 fn check_http_status(status: u16, value: &Value) -> anyhow::Result<()> {
@@ -1686,5 +1898,69 @@ mod tests {
 
         // Invalid JSON on HTTP 200 fails instead of returning empty success.
         assert!(decode_http_payload(200, false, "not json", None).is_err());
+
+        // Truncated trailer section (EOF before terminating empty line) fails.
+        let truncated_trailer = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\nX-Trailer: val\r\n";
+        assert!(read_http_response(&truncated_trailer[..]).is_err());
+
+        // Oversized trailer section (> 64 KiB) fails.
+        let mut huge_trailers = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n".to_vec();
+        for _ in 0..80 {
+            huge_trailers.extend_from_slice(format!("X-T: {}\r\n", "a".repeat(1000)).as_bytes());
+        }
+        huge_trailers.extend_from_slice(b"\r\n");
+        assert!(read_http_response(&huge_trailers[..]).is_err());
+    }
+
+    #[test]
+    fn incremental_sse_returns_on_matching_event_without_waiting_for_eof() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let srv = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let event = "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":\"req-open\",\"result\":{\"ok\":42}}\n\n";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{event}\r\n",
+                event.len()
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+            stream.flush().unwrap();
+            // Intentionally keep the TCP stream open (never sending `0\r\n\r\n` or EOF)
+            // until the client finishes reading the matching SSE event.
+            let _ = done_rx.recv_timeout(Duration::from_secs(5));
+        });
+        let stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+        let (status, val) = read_http_response_value(stream, Some(&json!("req-open"))).unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(val["result"]["ok"], 42);
+        let _ = done_tx.send(());
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn client_endpoint_diagnostics_never_leak_url_path_or_query() {
+        let ep = ClientEndpoint::parse(
+            "http://127.0.0.1:4321/secret-path?api_key=supersecret",
+            "tok-secret".into(),
+        )
+        .unwrap();
+        let dbg = format!("{ep:?}");
+        assert!(dbg.contains("127.0.0.1:4321"), "{dbg}");
+        assert!(!dbg.contains("secret-path"), "{dbg}");
+        assert!(!dbg.contains("supersecret"), "{dbg}");
+        assert!(!dbg.contains("tok-secret"), "{dbg}");
+
+        for bad_url in [
+            "https://127.0.0.1:4321/p?secret=abc",
+            "http://127.0.0.1/p?secret=abc",
+            "http://evil.example:4321/p?secret=abc",
+            "http://127.0.0.1:notaport/p?secret=abc",
+        ] {
+            let err = ClientEndpoint::parse(bad_url, "tok".into()).unwrap_err().to_string();
+            assert!(!err.contains("secret=abc"), "error leaked query: {err}");
+            assert!(!err.contains("/p"), "error leaked path: {err}");
+        }
     }
 }

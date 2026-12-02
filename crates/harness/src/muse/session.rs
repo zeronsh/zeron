@@ -50,7 +50,10 @@ const OPEN_TIMEOUT: Duration = Duration::from_secs(60);
 /// What a request in flight was for.
 enum Pending {
     /// A prompt's `turn/start`; `turn` is the id it would start.
-    Prompt { turn: String },
+    Prompt {
+        turn: String,
+        instructions_attached: bool,
+    },
     /// Anything else: only a refusal matters.
     Other(&'static str),
 }
@@ -322,20 +325,25 @@ impl Runner {
             lost_context.is_some(),
         );
         self.prompt_instructions.bind_session_id(&self.session);
-        let prompt = if self.read_only {
-            format!(
-                "{}\n\n<session_request>\n{}\n</session_request>",
-                crate::TITLE_INSTRUCTIONS,
-                self.request.prompt
+        let (prompt, instructions_attached) = if self.read_only {
+            (
+                format!(
+                    "{}\n\n<session_request>\n{}\n</session_request>",
+                    crate::TITLE_INSTRUCTIONS,
+                    self.request.prompt
+                ),
+                false,
             )
         } else {
-            self.prompt_instructions.apply(
+            self.prompt_instructions.prepare(
                 &self.request.prompt,
                 crate::starts_with_slash_command(&self.request.prompt),
             )
         };
         let attachments = self.request.attachments.clone();
-        let turn = self.submit(&prompt, &attachments, "queue").await?;
+        let turn = self
+            .submit(&prompt, &attachments, "queue", instructions_attached)
+            .await?;
         self.active = Some(turn);
         self.first = true;
         for frame in backlog {
@@ -372,6 +380,7 @@ impl Runner {
         prompt: &str,
         attachments: &[String],
         if_busy: &str,
+        instructions_attached: bool,
     ) -> Result<String, HarnessError> {
         let turn = command_id();
         let mut input = Vec::new();
@@ -401,8 +410,13 @@ impl Runner {
             params["reasoningEffort"] = json!(effort);
         }
         let id = self.client.request("turn/start", params)?;
-        self.pending
-            .insert(id, Pending::Prompt { turn: turn.clone() });
+        self.pending.insert(
+            id,
+            Pending::Prompt {
+                turn: turn.clone(),
+                instructions_attached,
+            },
+        );
         Ok(turn)
     }
 
@@ -418,16 +432,16 @@ impl Runner {
                 self.set_model(&model)?;
             }
         }
-        let delivered = if self.read_only {
-            steer.prompt.clone()
+        let (delivered, instructions_attached) = if self.read_only {
+            (steer.prompt.clone(), false)
         } else {
-            self.prompt_instructions.apply(
+            self.prompt_instructions.prepare(
                 &steer.prompt,
                 crate::starts_with_slash_command(&steer.prompt),
             )
         };
         let turn = self
-            .submit(&delivered, &steer.attachments, "steer")
+            .submit(&delivered, &steer.attachments, "steer", instructions_attached)
             .await?;
         self.deliveries.push_back(());
         if self.active.is_none() {
@@ -535,7 +549,15 @@ impl Runner {
             return Ok(());
         };
         match (pending, result) {
-            (Pending::Prompt { turn }, Ok(ack)) => {
+            (
+                Pending::Prompt {
+                    turn,
+                    instructions_attached,
+                },
+                Ok(ack),
+            ) => {
+                self.prompt_instructions
+                    .acknowledge_sent(instructions_attached);
                 let absorbed = string(&ack, "turnId").to_owned();
                 if absorbed.is_empty() || self.owns(&absorbed) {
                     return Ok(());
@@ -550,7 +572,7 @@ impl Runner {
                     self.joined.insert(absorbed);
                 }
             }
-            (Pending::Prompt { turn }, Err(failure)) => {
+            (Pending::Prompt { turn, .. }, Err(failure)) => {
                 let message = format!("Muse could not take the message: {}", failure.message);
                 self.deliveries.pop_front();
                 if self.active.as_deref() == Some(&turn) {

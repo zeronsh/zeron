@@ -146,6 +146,8 @@ pub struct VaultConnectionView {
     #[serde(default)]
     pub authorized_devices: Vec<String>,
     #[serde(default)]
+    pub generation: i64,
+    #[serde(default)]
     pub updated_at: i64,
     #[serde(default)]
     pub expires_at: Option<i64>,
@@ -549,6 +551,25 @@ const MAX_STALE_RETRIES: usize = 3;
 /// Maximum connection IDs per `/connections/grants` batch (matches edge validator).
 const MAX_VAULT_GRANT_BATCH: usize = 100;
 
+/// Single lock-protected cache + invalidation epoch state so epoch validation
+/// and grant publication are strictly atomic (an invalidation can never slip
+/// between checking the epoch and inserting into the cache).
+#[derive(Default)]
+struct GrantCacheState {
+    grants: HashMap<String, CachedGrant>,
+    per_id_epochs: HashMap<String, u64>,
+    global_epoch: u64,
+}
+
+impl GrantCacheState {
+    fn epoch_for(&self, short_id: &str) -> (u64, u64) {
+        (
+            self.global_epoch,
+            self.per_id_epochs.get(short_id).copied().unwrap_or(0),
+        )
+    }
+}
+
 /// Client for `/vault/{orgId}/connections/*` and laptop device enrollment.
 pub struct VaultClient {
     edge_url: String,
@@ -557,12 +578,7 @@ pub struct VaultClient {
     tokens: Arc<dyn TokenSource>,
     signer: VaultDeviceSigner,
     http: reqwest::Client,
-    grants: Mutex<HashMap<String, CachedGrant>>,
-    /// Per-connection invalidation epochs so an older in-flight single or batch
-    /// response finishing after `invalidate_grant` / `clear_grants` never
-    /// repopulates the cache with stale credentials.
-    invalidation_epochs: Mutex<HashMap<String, u64>>,
-    global_invalidation_epoch: std::sync::atomic::AtomicU64,
+    grant_state: Mutex<GrantCacheState>,
     /// Per-server single-flight mutexes so concurrent callers (e.g. parallel
     /// tool calls hitting 401 together) coalesce onto one Vault grant request.
     inflight_grants: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
@@ -590,24 +606,25 @@ impl VaultClient {
             tokens,
             signer,
             http,
-            grants: Mutex::new(HashMap::new()),
-            invalidation_epochs: Mutex::new(HashMap::new()),
-            global_invalidation_epoch: std::sync::atomic::AtomicU64::new(0),
+            grant_state: Mutex::new(GrantCacheState::default()),
             inflight_grants: Mutex::new(HashMap::new()),
             enroll_lock: tokio::sync::Mutex::new(()),
             grant_lock: tokio::sync::Mutex::new(()),
         }
     }
 
-    fn epoch_for(&self, short_id: &str) -> (u64, u64) {
-        let global = self
-            .global_invalidation_epoch
-            .load(std::sync::atomic::Ordering::Acquire);
-        let local = lock(&self.invalidation_epochs)
-            .get(short_id)
-            .copied()
-            .unwrap_or(0);
-        (global, local)
+    pub fn epoch_for(&self, id: &str) -> (u64, u64) {
+        let short = strip_mcp_prefix(id);
+        lock(&self.grant_state).epoch_for(short)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cached_grant(&self, id: &str) -> Option<VaultConnectionGrant> {
+        let short = strip_mcp_prefix(id);
+        lock(&self.grant_state)
+            .grants
+            .get(short)
+            .map(|c| c.grant.clone())
     }
 
     fn prune_idle_inflight_locks(&self) {
@@ -632,11 +649,11 @@ impl VaultClient {
     /// Return the subset of `ids` whose cached grant is missing or expiring.
     pub fn uncached_ids<'a>(&self, ids: impl IntoIterator<Item = &'a str>) -> Vec<String> {
         let now = now_ms();
-        let cache = lock(&self.grants);
+        let st = lock(&self.grant_state);
         ids.into_iter()
             .filter_map(|id| {
                 let short = strip_mcp_prefix(id);
-                let fresh = cache.get(short).is_some_and(|c| c.is_fresh(now));
+                let fresh = st.grants.get(short).is_some_and(|c| c.is_fresh(now));
                 (!fresh).then(|| short.to_owned())
             })
             .collect()
@@ -669,24 +686,27 @@ impl VaultClient {
             .map_err(|err| VaultClientError::other(format!("vault bearer unavailable: {err}")))
     }
 
-    /// Invalidate any cached grant for `id` and advance its epoch so older
-    /// in-flight responses cannot repopulate it.
+    /// Atomically invalidate any cached grant for `id` and advance its epoch
+    /// under the same state lock used for publication so older in-flight
+    /// responses cannot resurrect or return stale credentials.
     pub fn invalidate_grant(&self, id: &str) {
         let short = strip_mcp_prefix(id);
         {
-            let mut epochs = lock(&self.invalidation_epochs);
-            let entry = epochs.entry(short.to_owned()).or_insert(0);
+            let mut st = lock(&self.grant_state);
+            let entry = st.per_id_epochs.entry(short.to_owned()).or_insert(0);
             *entry = entry.saturating_add(1);
+            st.grants.remove(short);
         }
-        lock(&self.grants).remove(short);
         self.prune_idle_inflight_locks();
     }
 
-    /// Clear all cached grants and advance the global invalidation epoch.
+    /// Atomically clear all cached grants and advance the global invalidation epoch.
     pub fn clear_grants(&self) {
-        self.global_invalidation_epoch
-            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-        lock(&self.grants).clear();
+        {
+            let mut st = lock(&self.grant_state);
+            st.global_epoch = st.global_epoch.saturating_add(1);
+            st.grants.clear();
+        }
         self.prune_idle_inflight_locks();
     }
 
@@ -853,8 +873,8 @@ impl VaultClient {
         let short_id = strip_mcp_prefix(id);
         let cache_hit = || {
             let now = now_ms();
-            let cache = lock(&self.grants);
-            let cached = cache.get(short_id)?;
+            let st = lock(&self.grant_state);
+            let cached = st.grants.get(short_id)?;
             if !cached.is_fresh(now) {
                 return None;
             }
@@ -879,56 +899,73 @@ impl VaultClient {
             return Ok(hit);
         }
 
-        let start_epoch = self.epoch_for(short_id);
         self.ensure_enrolled().await?;
         let full_id = mcp_connection_id(short_id);
-        let mut result = self
-            .send_grant_connection(&full_id, force_refresh, failed_generation)
-            .await;
-        for _ in 0..MAX_STALE_RETRIES {
-            if !result.as_ref().is_err_and(VaultClientError::is_stale) {
-                break;
-            }
-            result = self
+
+        for attempt in 0..2 {
+            let start_epoch = self.epoch_for(short_id);
+            let mut result = self
                 .send_grant_connection(&full_id, force_refresh, failed_generation)
                 .await;
-        }
-        let grant = match result {
-            Ok(grant) => grant,
-            Err(err) if err.is_not_enrolled() && self.signer.is_laptop() => {
-                if let VaultDeviceSigner::Laptop(laptop) = &self.signer {
-                    laptop.set_enrolled(false);
+            for _ in 0..MAX_STALE_RETRIES {
+                if !result.as_ref().is_err_and(VaultClientError::is_stale) {
+                    break;
                 }
-                self.ensure_enrolled().await?;
-                self.send_grant_connection(&full_id, force_refresh, failed_generation)
-                    .await?
+                result = self
+                    .send_grant_connection(&full_id, force_refresh, failed_generation)
+                    .await;
             }
-            Err(err) => {
-                if err.is_needs_reconnect() {
-                    self.invalidate_grant(short_id);
+            let grant = match result {
+                Ok(grant) => grant,
+                Err(err) if err.is_not_enrolled() && self.signer.is_laptop() => {
+                    if let VaultDeviceSigner::Laptop(laptop) = &self.signer {
+                        laptop.set_enrolled(false);
+                    }
+                    self.ensure_enrolled().await?;
+                    self.send_grant_connection(&full_id, force_refresh, failed_generation)
+                        .await?
                 }
-                return Err(err);
-            }
-        };
+                Err(err) => {
+                    if err.is_needs_reconnect() {
+                        self.invalidate_grant(short_id);
+                    }
+                    return Err(err);
+                }
+            };
 
-        // Insert ONLY if no invalidation occurred while the request was in flight
-        // and any existing cached entry is not already a newer generation.
-        if self.epoch_for(short_id) == start_epoch {
-            let mut cache = lock(&self.grants);
-            let keep_existing = cache
-                .get(short_id)
-                .is_some_and(|existing| existing.grant.generation > grant.generation);
-            if !keep_existing {
-                cache.insert(
-                    short_id.to_owned(),
-                    CachedGrant {
-                        grant: grant.clone(),
-                        fetched_at: Instant::now(),
-                    },
-                );
+            // Atomically check epoch + generation under the exact same state
+            // lock used by `invalidate_grant` / `clear_grants`. Never insert
+            // AND never return a grant invalidated while in flight; return only
+            // the winning grant or retry / fail stale.
+            let mut st = lock(&self.grant_state);
+            if st.epoch_for(short_id) != start_epoch {
+                drop(st);
+                if attempt == 0 {
+                    continue;
+                }
+                return Err(VaultClientError {
+                    code: Some("stale".into()),
+                    status: Some(409),
+                    message: format!(
+                        "Vault connection '{short_id}' changed while fetching credentials; retry"
+                    ),
+                });
             }
+            if let Some(existing) = st.grants.get(short_id)
+                && existing.grant.generation > grant.generation
+            {
+                return Ok(existing.grant.clone());
+            }
+            st.grants.insert(
+                short_id.to_owned(),
+                CachedGrant {
+                    grant: grant.clone(),
+                    fetched_at: Instant::now(),
+                },
+            );
+            return Ok(grant);
         }
-        Ok(grant)
+        unreachable!("loop returns on publish or retry exhaustion")
     }
 
     async fn send_grant_connection(
@@ -983,14 +1020,17 @@ impl VaultClient {
         let mut all_grants = Vec::new();
         let mut all_missing = Vec::new();
         for chunk in sorted.chunks(MAX_VAULT_GRANT_BATCH) {
-            let start_epochs: HashMap<String, (u64, u64)> = chunk
-                .iter()
-                .map(|full| {
-                    let short = strip_mcp_prefix(full).to_owned();
-                    let ep = self.epoch_for(&short);
-                    (short, ep)
-                })
-                .collect();
+            let start_epochs: HashMap<String, (u64, u64)> = {
+                let st = lock(&self.grant_state);
+                chunk
+                    .iter()
+                    .map(|full| {
+                        let short = strip_mcp_prefix(full).to_owned();
+                        let ep = st.epoch_for(&short);
+                        (short, ep)
+                    })
+                    .collect()
+            };
 
             let mut result = self.send_grant_connections(chunk).await;
             for _ in 0..MAX_STALE_RETRIES {
@@ -1013,30 +1053,42 @@ impl VaultClient {
 
             let fetched_at = Instant::now();
             {
-                let mut cache = lock(&self.grants);
-                for grant in &reply.grants {
+                let mut st = lock(&self.grant_state);
+                for grant in reply.grants {
                     let short = strip_mcp_prefix(&grant.id);
                     if start_epochs
                         .get(short)
-                        .is_some_and(|&ep| self.epoch_for(short) == ep)
+                        .is_some_and(|&ep| st.epoch_for(short) == ep)
                     {
-                        let keep_existing = cache
-                            .get(short)
-                            .is_some_and(|existing| existing.grant.generation > grant.generation);
-                        if !keep_existing {
-                            cache.insert(
+                        if let Some(existing) = st.grants.get(short)
+                            && existing.grant.generation > grant.generation
+                        {
+                            all_grants.push(existing.grant.clone());
+                        } else {
+                            st.grants.insert(
                                 short.to_owned(),
                                 CachedGrant {
                                     grant: grant.clone(),
                                     fetched_at,
                                 },
                             );
+                            all_grants.push(grant);
                         }
                     }
                 }
+                // Drop batch misses whose epoch changed while in flight so a
+                // stale `needs_reconnect` from before a re-auth cannot mark a
+                // freshly reconnected server as `reauth_required`.
+                for miss in reply.missing {
+                    let short = strip_mcp_prefix(&miss.id);
+                    if start_epochs
+                        .get(short)
+                        .is_some_and(|&ep| st.epoch_for(short) == ep)
+                    {
+                        all_missing.push(miss);
+                    }
+                }
             }
-            all_grants.extend(reply.grants);
-            all_missing.extend(reply.missing);
         }
         Ok(VaultConnectionGrantManyReply {
             grants: all_grants,

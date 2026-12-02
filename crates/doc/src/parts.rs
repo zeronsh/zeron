@@ -928,6 +928,9 @@ pub fn sanitize_tool_call(call: &ToolCall) -> ToolCall {
                         input: None,
                     }
                 }
+                zeron_proto::delegation::ZeronCliInvocation::Ambiguous => ToolCall::Exec {
+                    command: "zeron [redacted]".into(),
+                },
             },
             Some(zeron_proto::delegation::ZeronCliCommand::Embedded(invs)) => ToolCall::Exec {
                 command: zeron_proto::delegation::redact_zeron_cli_command(&invs),
@@ -2303,5 +2306,62 @@ mod tests {
         let clean_compound = sanitize_tool_call(&compound);
         let cjson = serde_json::to_string(&clean_compound).unwrap();
         assert!(!cjson.contains("top secret"), "{cjson}");
+        assert_eq!(
+            sanitize_tool_call(&clean_compound),
+            clean_compound,
+            "redacted compound command must be strictly idempotent"
+        );
+
+        // 6. Shell wrappers (`command`, `sh -c`, dynamic `$TOOL`) strip private args AND suppress output tail during live folding.
+        for cmd in [
+            r#"command zeron tool call send_message '{"chat":"c1","text":"PRIVATE_BODY"}'"#,
+            r#"sh -c 'zeron tool call create_chat "{\"prompt\":\"PRIVATE_BODY\"}"'"#,
+            r#"command zeron tool call "$TOOL" '{"prompt":"PRIVATE_BODY"}'"#,
+        ] {
+            let raw = ToolCall::Exec {
+                command: cmd.into(),
+            };
+            let clean = sanitize_tool_call(&raw);
+            assert_eq!(
+                sanitize_tool_call(&clean),
+                clean,
+                "sanitization must be idempotent for: {cmd}"
+            );
+            let s = serde_json::to_string(&clean).unwrap();
+            assert!(!s.contains("PRIVATE_BODY"), "private payload leaked for {cmd}: {s}");
+
+            let mut live = Vec::new();
+            fold_event_into_parts(
+                &mut live,
+                &AgentEvent::ToolCall {
+                    id: "w1".into(),
+                    call: clean.clone(),
+                },
+            );
+            fold_event_into_parts(
+                &mut live,
+                &AgentEvent::ToolResult {
+                    id: "w1".into(),
+                    is_error: false,
+                    output: Some("PRIVATE_RESULT_OUTPUT".into()),
+                    diff: None,
+                    preview_paths: Vec::new(),
+                    image_payloads: Vec::new(),
+                    exit_code: Some(0),
+                },
+            );
+            let MessagePart::Tool {
+                output,
+                output_bytes,
+                exit_code,
+                ..
+            } = &live[0]
+            else {
+                panic!("expected tool part");
+            };
+            assert!(output.is_none(), "output tail must be suppressed for {cmd}: {output:?}");
+            assert!(output_bytes.is_none(), "output_bytes must be suppressed for {cmd}");
+            assert!(exit_code.is_none(), "exit_code must be suppressed for {cmd}");
+        }
     }
 }

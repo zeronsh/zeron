@@ -2295,7 +2295,7 @@ async fn run_session(session: Session) {
         false,
     );
     prompt_instructions.bind_session_id(&session_id);
-    let initial_prompt = prompt_instructions.apply(
+    let (initial_prompt, initial_instructions_attached) = prompt_instructions.prepare(
         &request.prompt,
         initial_native_command_selected || crate::starts_with_slash_command(&request.prompt),
     );
@@ -2318,7 +2318,10 @@ async fn run_session(session: Session) {
     )
     .await;
     let awaiting_ack = match first_post {
-        Ok(awaiting_ack) => awaiting_ack,
+        Ok(awaiting_ack) => {
+            prompt_instructions.acknowledge_sent(initial_instructions_attached);
+            awaiting_ack
+        }
         Err(e) => {
             let _ = send(
                 &event_tx,
@@ -2440,7 +2443,7 @@ async fn run_session(session: Session) {
                     break $label;
                 }
                 let steer = texts.join("\n\n");
-                let steer = prompt_instructions.apply(
+                let (steer, steer_instructions_attached) = prompt_instructions.prepare(
                     &steer,
                     native_command_selected || crate::starts_with_slash_command(&steer),
                 );
@@ -2474,6 +2477,7 @@ async fn run_session(session: Session) {
                 };
                 match sent {
                     Ok(awaiting_ack) => {
+                        prompt_instructions.acknowledge_sent(steer_instructions_attached);
                         turn = TurnState::begin(stall, awaiting_ack);
                         continue $label;
                     }
@@ -2860,7 +2864,7 @@ async fn run_session(session: Session) {
                                 None => Ok(()),
                             };
                             delivery = tokio_util::sync::CancellationToken::new();
-                            let delivered = prompt_instructions.apply(
+                            let (delivered, steer_instructions_attached) = prompt_instructions.prepare(
                                 &prompt,
                                 native_command_selected || crate::starts_with_slash_command(&prompt),
                             );
@@ -2886,7 +2890,11 @@ async fn run_session(session: Session) {
                                 Err(e) => Err(e),
                             };
                             match sent {
-                                Ok(awaiting_ack) => turn = TurnState::begin(stall, awaiting_ack),
+                                Ok(awaiting_ack) => {
+                                    prompt_instructions
+                                        .acknowledge_sent(steer_instructions_attached);
+                                    turn = TurnState::begin(stall, awaiting_ack);
+                                }
                                 Err(error) => {
                                     let message = error.to_string();
                                     let _ = send(

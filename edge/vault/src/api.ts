@@ -452,6 +452,7 @@ export interface VaultConnectionView {
   readonly scopes: readonly string[];
   readonly accountLabel?: string;
   readonly authorizedDevices: readonly string[];
+  readonly generation: number;
   readonly updatedAt: number;
   readonly expiresAt?: number;
   readonly lastError?: string;

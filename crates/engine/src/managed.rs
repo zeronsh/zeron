@@ -238,8 +238,11 @@ pub(crate) fn mcp_executable() -> Option<PathBuf> {
 #[cfg(unix)]
 const UNIX_SHIM_HEADER: &str = "#!/bin/sh\n# zeron-managed-cli-shim\n";
 /// Marker line identifying a Zeron-owned Windows CLI shim script.
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 const WINDOWS_CMD_HEADER: &str = "@echo off\r\n@rem zeron-managed-cli-shim\r\n";
+/// Marker line identifying a Zeron-owned Windows `zeron.exe` hardlink.
+#[cfg(any(windows, test))]
+const WINDOWS_EXE_MARKER_HEADER: &str = "zeron-managed-exe-v1\n";
 
 /// Ensure `{data_dir}/cli-shim/zeron` (or a native `zeron.exe` / atomic
 /// `zeron.cmd` on Windows) launches the running engine executable
@@ -373,12 +376,6 @@ fn install_cli_shim_for(data_dir: &Path, exe: &Path) -> Option<PathBuf> {
 
     #[cfg(windows)]
     {
-        use std::io::Write;
-
-        // Prefer a native `zeron.exe` hardlink for real Zeron executables so
-        // Win32 argv boundaries (JSON quotes, `%`, `&`, `|`, `^`) pass
-        // untouched without `cmd.exe` metacharacter mangling. Avoid hardlinking
-        // cargo test binaries into temp test directories.
         let is_real_zeron_exe = exe
             .file_name()
             .and_then(|n| n.to_str())
@@ -388,100 +385,186 @@ fn install_cli_shim_for(data_dir: &Path, exe: &Path) -> Option<PathBuf> {
                     "zeron.exe" | "zeron-engine.exe" | "zeron engine.exe"
                 )
             });
-
-        let exe_shim = bin_dir.join("zeron.exe");
-        let cmd_shim = bin_dir.join("zeron.cmd");
-        let marker = bin_dir.join(".zeron-managed-exe");
-
-        if is_real_zeron_exe {
-            let can_replace_exe = match std::fs::symlink_metadata(&exe_shim) {
-                Ok(meta) => meta.file_type().is_file() && marker.is_file(),
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
-                Err(_) => false,
-            };
-            if can_replace_exe {
-                let nonce = uuid::Uuid::new_v4().simple();
-                let tmp = bin_dir.join(format!(".zeron-exe-{}-{nonce}.tmp", std::process::id()));
-                if std::fs::hard_link(exe, &tmp).is_ok() {
-                    if std::fs::rename(&tmp, &exe_shim).is_ok() {
-                        let _ = std::fs::write(&marker, exe.to_string_lossy().as_bytes());
-                        let _ = std::fs::remove_file(&cmd_shim);
-                        return Some(bin_dir);
-                    }
-                    let _ = std::fs::remove_file(&tmp);
-                }
-            }
-        }
-
-        // Fallback: atomic managed `zeron.cmd` (when cross-volume or running under tests).
-        let exe_str = exe.to_str()?;
-        if exe_str.contains('\r') || exe_str.contains('\n') || exe_str.contains('"') {
-            tracing::warn!("refusing to install Zeron CLI .cmd shim for unsafe executable path");
-            return None;
-        }
-        let content = format!("{WINDOWS_CMD_HEADER}\"{exe_str}\" %*\r\n");
-        match std::fs::symlink_metadata(&cmd_shim) {
-            Ok(meta) => {
-                if !meta.file_type().is_file() {
-                    tracing::warn!(
-                        path = %cmd_shim.display(),
-                        "refusing to overwrite non-regular file at Zeron CLI shim path"
-                    );
-                    return None;
-                }
-                let existing = match std::fs::read_to_string(&cmd_shim) {
-                    Ok(s) => s,
-                    Err(err) => {
-                        tracing::warn!(path = %cmd_shim.display(), error = %err, "refusing to overwrite unreadable Zeron CLI shim");
-                        return None;
-                    }
-                };
-                if !existing.starts_with(WINDOWS_CMD_HEADER) {
-                    tracing::warn!(
-                        path = %cmd_shim.display(),
-                        "refusing to overwrite unrecognized file at Zeron CLI shim path"
-                    );
-                    return None;
-                }
-                if existing == content {
-                    return Some(bin_dir);
-                }
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => {
-                tracing::warn!(path = %cmd_shim.display(), error = %err, "could not inspect Zeron CLI shim");
-                return None;
-            }
-        }
-
-        let nonce = uuid::Uuid::new_v4().simple();
-        let tmp = bin_dir.join(format!(".zeron-shim-{}-{nonce}.tmp", std::process::id()));
-        let mut file = match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)
-        {
-            Ok(f) => f,
-            Err(err) => {
-                tracing::warn!(error = %err, "could not create Zeron CLI shim temp file");
-                return None;
-            }
-        };
-        if let Err(err) = file.write_all(content.as_bytes()).and_then(|()| file.sync_all()) {
-            drop(file);
-            let _ = std::fs::remove_file(&tmp);
-            tracing::warn!(error = %err, "could not write Zeron CLI shim");
-            return None;
-        }
-        drop(file);
-        if let Err(err) = std::fs::rename(&tmp, &cmd_shim) {
-            let _ = std::fs::remove_file(&tmp);
-            tracing::warn!(error = %err, "could not install Zeron CLI shim");
+        if !install_windows_cli_shim(&bin_dir, exe, is_real_zeron_exe) {
             return None;
         }
     }
 
     Some(bin_dir)
+}
+
+#[cfg(any(windows, test))]
+enum ExistingWindowsDestination {
+    Missing,
+    Managed(String),
+    Unrecognized,
+}
+
+#[cfg(any(windows, test))]
+fn inspect_windows_cmd_shim(cmd_shim: &Path) -> ExistingWindowsDestination {
+    match std::fs::symlink_metadata(cmd_shim) {
+        Ok(meta) if meta.file_type().is_file() => match std::fs::read_to_string(cmd_shim) {
+            Ok(s) if s.starts_with(WINDOWS_CMD_HEADER) => ExistingWindowsDestination::Managed(s),
+            _ => ExistingWindowsDestination::Unrecognized,
+        },
+        Ok(_) => ExistingWindowsDestination::Unrecognized,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            ExistingWindowsDestination::Missing
+        }
+        Err(_) => ExistingWindowsDestination::Unrecognized,
+    }
+}
+
+#[cfg(any(windows, test))]
+fn inspect_windows_exe_marker(marker: &Path) -> Option<String> {
+    let meta = std::fs::symlink_metadata(marker).ok()?;
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    let body = std::fs::read_to_string(marker).ok()?;
+    let target = body.strip_prefix(WINDOWS_EXE_MARKER_HEADER)?.trim();
+    (!target.is_empty()).then(|| target.to_owned())
+}
+
+#[cfg(any(windows, test))]
+fn inspect_windows_exe_shim(exe_shim: &Path, marker: &Path) -> ExistingWindowsDestination {
+    match std::fs::symlink_metadata(exe_shim) {
+        Ok(meta) if meta.file_type().is_file() => match inspect_windows_exe_marker(marker) {
+            Some(target) => ExistingWindowsDestination::Managed(target),
+            None => ExistingWindowsDestination::Unrecognized,
+        },
+        Ok(_) => ExistingWindowsDestination::Unrecognized,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            ExistingWindowsDestination::Missing
+        }
+        Err(_) => ExistingWindowsDestination::Unrecognized,
+    }
+}
+
+#[cfg(any(windows, test))]
+fn write_atomic_regular_file(bin_dir: &Path, prefix: &str, dest: &Path, content: &[u8]) -> bool {
+    use std::io::Write;
+    let nonce = uuid::Uuid::new_v4().simple();
+    let tmp = bin_dir.join(format!("{prefix}-{}-{nonce}.tmp", std::process::id()));
+    let mut file = match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+    {
+        Ok(f) => f,
+        Err(err) => {
+            tracing::warn!(error = %err, "could not create Zeron CLI shim temp file");
+            return false;
+        }
+    };
+    if let Err(err) = file.write_all(content).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = std::fs::remove_file(&tmp);
+        tracing::warn!(error = %err, "could not write Zeron CLI shim");
+        return false;
+    }
+    drop(file);
+    if let Err(err) = std::fs::rename(&tmp, dest) {
+        let _ = std::fs::remove_file(&tmp);
+        tracing::warn!(error = %err, "could not install Zeron CLI shim");
+        return false;
+    }
+    true
+}
+
+/// Install a Zeron-owned Windows CLI shim (`zeron.exe` hardlink preferred,
+/// else atomic `zeron.cmd`) while verifying ownership of both destinations and
+/// the marker. Refuses to overwrite or delete unrecognized files and declines
+/// CLI-only if an unrecognized `zeron.exe` would shadow `zeron.cmd`.
+#[cfg(any(windows, test))]
+fn install_windows_cli_shim(bin_dir: &Path, exe: &Path, is_real_zeron_exe: bool) -> bool {
+    let exe_shim = bin_dir.join("zeron.exe");
+    let cmd_shim = bin_dir.join("zeron.cmd");
+    let marker = bin_dir.join(".zeron-managed-exe");
+
+    let exe_state = inspect_windows_exe_shim(&exe_shim, &marker);
+    // On Windows PATHEXT resolves `.exe` ahead of `.cmd`. An unrecognized
+    // `zeron.exe` (or symlink/dir or missing/untrusted marker) cannot be
+    // replaced and would shadow any fallback `zeron.cmd` -> decline CLI-only.
+    if matches!(exe_state, ExistingWindowsDestination::Unrecognized) {
+        tracing::warn!(
+            path = %exe_shim.display(),
+            "refusing to install Zeron CLI shim: unrecognized zeron.exe would shadow CLI lookup"
+        );
+        return false;
+    }
+
+    if is_real_zeron_exe {
+        // Also ensure marker itself isn't an unrecognized symlink/directory before writing it.
+        let marker_safe = match std::fs::symlink_metadata(&marker) {
+            Ok(meta) => meta.file_type().is_file(),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
+            Err(_) => false,
+        };
+        if marker_safe {
+            let nonce = uuid::Uuid::new_v4().simple();
+            let tmp = bin_dir.join(format!(".zeron-exe-{}-{nonce}.tmp", std::process::id()));
+            if std::fs::hard_link(exe, &tmp).is_ok() {
+                if std::fs::rename(&tmp, &exe_shim).is_ok() {
+                    let marker_body =
+                        format!("{WINDOWS_EXE_MARKER_HEADER}{}\n", exe.to_string_lossy());
+                    let _ = write_atomic_regular_file(
+                        bin_dir,
+                        ".zeron-marker",
+                        &marker,
+                        marker_body.as_bytes(),
+                    );
+                    // Only remove `zeron.cmd` if we verified its managed header;
+                    // never delete an unrelated user-owned `zeron.cmd`.
+                    if matches!(
+                        inspect_windows_cmd_shim(&cmd_shim),
+                        ExistingWindowsDestination::Managed(_)
+                    ) {
+                        let _ = std::fs::remove_file(&cmd_shim);
+                    }
+                    return true;
+                }
+                let _ = std::fs::remove_file(&tmp);
+            }
+        }
+    }
+
+    // Fallback to managed `zeron.cmd`. If a previously managed `zeron.exe`
+    // exists, remove it first so it cannot shadow the new `zeron.cmd`!
+    if matches!(exe_state, ExistingWindowsDestination::Managed(_)) {
+        if std::fs::remove_file(&exe_shim).is_err() {
+            tracing::warn!(
+                path = %exe_shim.display(),
+                "could not remove stale managed zeron.exe before .cmd fallback; declining CLI-only"
+            );
+            return false;
+        }
+        let _ = std::fs::remove_file(&marker);
+    }
+
+    let Some(exe_str) = exe.to_str() else {
+        return false;
+    };
+    if exe_str.contains('\r') || exe_str.contains('\n') || exe_str.contains('"') {
+        tracing::warn!("refusing to install Zeron CLI .cmd shim for unsafe executable path");
+        return false;
+    }
+    let content = format!("{WINDOWS_CMD_HEADER}\"{exe_str}\" %*\r\n");
+    match inspect_windows_cmd_shim(&cmd_shim) {
+        ExistingWindowsDestination::Unrecognized => {
+            tracing::warn!(
+                path = %cmd_shim.display(),
+                "refusing to overwrite unrecognized file at Zeron CLI shim path"
+            );
+            return false;
+        }
+        ExistingWindowsDestination::Managed(existing) if existing == content => {
+            return true;
+        }
+        ExistingWindowsDestination::Missing | ExistingWindowsDestination::Managed(_) => {}
+    }
+
+    write_atomic_regular_file(bin_dir, ".zeron-shim", &cmd_shim, content.as_bytes())
 }
 
 /// The app was moved to the Trash or uninstalled: once nothing is running,
@@ -1233,5 +1316,68 @@ mod tests {
         std::os::unix::fs::symlink(&fake_exe, &shim).unwrap();
         assert!(install_cli_shim_for(dir.path(), &fake_exe).is_none());
         assert!(std::fs::symlink_metadata(&shim).unwrap().file_type().is_symlink());
+    }
+
+    #[test]
+    fn windows_cli_shim_verifies_ownership_preserves_unrelated_cmd_and_refuses_shadowing_exe() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin_dir = dir.path().join("cli-shim");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let fake_exe = dir.path().join("zeron-engine.exe");
+        std::fs::write(&fake_exe, b"MZ-zeron-binary").unwrap();
+
+        let exe_shim = bin_dir.join("zeron.exe");
+        let cmd_shim = bin_dir.join("zeron.cmd");
+        let marker = bin_dir.join(".zeron-managed-exe");
+
+        // 1. Native hardlink install must NOT delete an unrelated user-owned `zeron.cmd`.
+        std::fs::write(&cmd_shim, "@echo off\r\necho user-owned\r\n").unwrap();
+        assert!(install_windows_cli_shim(&bin_dir, &fake_exe, true));
+        assert!(exe_shim.is_file());
+        assert!(
+            std::fs::read_to_string(&marker)
+                .unwrap()
+                .starts_with(WINDOWS_EXE_MARKER_HEADER)
+        );
+        assert_eq!(
+            std::fs::read_to_string(&cmd_shim).unwrap(),
+            "@echo off\r\necho user-owned\r\n",
+            "unrelated zeron.cmd must never be deleted"
+        );
+
+        // 2. Managed `zeron.cmd` IS cleaned up when native `zeron.exe` succeeds.
+        std::fs::write(&cmd_shim, format!("{WINDOWS_CMD_HEADER}\"old.exe\" %*\r\n")).unwrap();
+        assert!(install_windows_cli_shim(&bin_dir, &fake_exe, true));
+        assert!(!cmd_shim.exists(), "managed zeron.cmd should be removed");
+
+        // 3. Fallback to `.cmd` removes a previously managed `zeron.exe` so it won't shadow `.cmd`.
+        assert!(install_windows_cli_shim(&bin_dir, &fake_exe, false));
+        assert!(!exe_shim.exists(), "stale managed zeron.exe must not shadow zeron.cmd");
+        assert!(
+            std::fs::read_to_string(&cmd_shim)
+                .unwrap()
+                .starts_with(WINDOWS_CMD_HEADER)
+        );
+
+        // 4. An unrecognized `zeron.exe` (missing or untrusted marker) must NOT be
+        //    overwritten AND must cause both native and `.cmd` fallback to decline.
+        std::fs::remove_file(&cmd_shim).unwrap();
+        std::fs::write(&exe_shim, b"foreign-exe").unwrap();
+        std::fs::write(&marker, "not-a-valid-header\n").unwrap();
+        assert!(!install_windows_cli_shim(&bin_dir, &fake_exe, true));
+        assert!(!install_windows_cli_shim(&bin_dir, &fake_exe, false));
+        assert_eq!(std::fs::read(&exe_shim).unwrap(), b"foreign-exe");
+        assert!(!cmd_shim.exists(), "must not install shadowed zeron.cmd");
+
+        // 5. On Unix, a symlinked marker cannot forge ownership of `zeron.exe`.
+        #[cfg(unix)]
+        {
+            let real_marker = dir.path().join("elsewhere-marker");
+            std::fs::write(&real_marker, format!("{WINDOWS_EXE_MARKER_HEADER}ok\n")).unwrap();
+            std::fs::remove_file(&marker).unwrap();
+            std::os::unix::fs::symlink(&real_marker, &marker).unwrap();
+            assert!(!install_windows_cli_shim(&bin_dir, &fake_exe, true));
+            assert_eq!(std::fs::read(&exe_shim).unwrap(), b"foreign-exe");
+        }
     }
 }

@@ -46,6 +46,8 @@ export default function (pi) {
     });
   }
   const registeredTools = new Set();
+  const activeCatalog = new Map();
+  const retiredTools = new Set();
   let syncInFlight = null;
   let syncPending = false;
   let syncRevision = 0;
@@ -76,26 +78,62 @@ export default function (pi) {
 
   function applyTools(tools) {
     const nextNames = new Set();
+    const nextCatalog = new Map();
     for (const tool of tools) {
+      if (!tool || typeof tool.name !== "string" || !tool.name) continue;
       const fullName = `${config.name}_${tool.name}`;
       nextNames.add(fullName);
+      nextCatalog.set(fullName, tool.name);
       pi.registerTool({
         name: fullName, label: `${config.name === "zeron" ? "Zeron" : config.name}: ${tool.name}`,
         description: tool.description, parameters: tool.inputSchema,
         async execute(_id, args, signal) {
+          if (!activeCatalog.has(fullName)) {
+            throw new Error(`Zeron tool "${tool.name}" is no longer available`);
+          }
           const result = await rpc("tools/call", {name: tool.name, arguments: args}, signal);
           if (result.isError) throw new Error(result.content?.filter(c => c.type === "text").map(c => c.text).join("\n") || "Zeron tool failed");
           return {content: result.content, details: result.structuredContent ?? {}};
         },
       });
     }
-    // Reconcile removals against the previously registered set.
+    activeCatalog.clear();
+    for (const [k, v] of nextCatalog) activeCatalog.set(k, v);
+
+    // Reconcile removals against the previously registered set without silently
+    // forgetting tools we could not remove.
+    const toDeactivate = new Set();
+    const toReactivate = new Set();
+    for (const name of nextNames) {
+      if (retiredTools.has(name)) {
+        toReactivate.add(name);
+      }
+    }
     for (const prev of [...registeredTools]) {
       if (!nextNames.has(prev)) {
         if (typeof pi.unregisterTool === "function") {
           pi.unregisterTool(prev);
+          registeredTools.delete(prev);
+          retiredTools.delete(prev);
+        } else {
+          toDeactivate.add(prev);
+          retiredTools.add(prev);
         }
-        registeredTools.delete(prev);
+      }
+    }
+    if (
+      (toDeactivate.size > 0 || toReactivate.size > 0) &&
+      typeof pi.getActiveTools === "function" &&
+      typeof pi.setActiveTools === "function"
+    ) {
+      const current = pi.getActiveTools();
+      if (Array.isArray(current)) {
+        const nextActive = current.filter(name => !toDeactivate.has(name));
+        for (const name of toReactivate) {
+          if (!nextActive.includes(name)) nextActive.push(name);
+        }
+        pi.setActiveTools(nextActive);
+        for (const name of toReactivate) retiredTools.delete(name);
       }
     }
     for (const name of nextNames) registeredTools.add(name);

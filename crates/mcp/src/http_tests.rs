@@ -572,7 +572,7 @@ async fn uds_only_cli_grant_rejects_tcp_and_enforces_kernel_peer_identity() {
     }));
 
     let grant = server.grant(origin("chat-a")).unwrap();
-    grant.require_uds_peer_identity();
+    grant.require_uds_peer_identity().unwrap();
     let run_file = grant.run_file().unwrap();
     let run_json: Value =
         serde_json::from_str(&std::fs::read_to_string(&run_file).unwrap()).unwrap();
@@ -756,12 +756,56 @@ async fn external_proxy_routes_enforces_auth_and_passes_headers_and_sse() {
     let server = McpHttpServer::bind_with_external(factory(Arc::default()), Some(proxy.clone()))
         .await
         .unwrap();
-    let grant = server.grant(origin("chat-a")).unwrap();
+    let run_grant = server.grant(origin("chat-a")).unwrap();
+    let grant_linear = server.grant_external_server(origin("chat-a"), "linear").unwrap();
+    let grant_linear_v2 = server
+        .grant_external_server(origin("chat-a"), "linear-v2.0")
+        .unwrap();
+    let grant_sse = server
+        .grant_external_server(origin("chat-a"), "sse-srv")
+        .unwrap();
+    let grant_boom = server.grant_external_server(origin("chat-a"), "boom").unwrap();
     let port = server.port();
 
     assert_eq!(
         server.server_url("linear_1.0"),
         format!("http://127.0.0.1:{port}/mcp/server/linear_1.0")
+    );
+
+    // General run grants MUST be rejected (403) on /mcp/server/{id}, and
+    // external server grants MUST be rejected on /mcp, /mcp/pool/*, other
+    // servers, and run_file().
+    let (status, ..) = exchange_path(
+        port,
+        "POST",
+        "/mcp/server/linear",
+        &[bearer(run_grant.token())],
+        "{}",
+    )
+    .await;
+    assert_eq!(status, 403, "general run grant rejected on external gateway");
+
+    let (status, ..) = exchange_path(
+        port,
+        "POST",
+        "/mcp/server/linear-v2.0",
+        &[bearer(grant_linear.token())],
+        "{}",
+    )
+    .await;
+    assert_eq!(status, 403, "server A capability rejected on server B");
+
+    let (status, ..) = exchange(
+        port,
+        "POST",
+        &[accept(), bearer(grant_linear.token())],
+        &json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" }).to_string(),
+    )
+    .await;
+    assert_eq!(status, 403, "external capability rejected on /mcp");
+    assert!(
+        grant_linear.run_file().is_err(),
+        "external capability must never be written to ZERON_RUN_FILE"
     );
 
     // Auth & CSRF/DNS-rebinding enforcement on /mcp/server/{id}.
@@ -783,7 +827,7 @@ async fn external_proxy_routes_enforces_auth_and_passes_headers_and_sse() {
         port,
         "POST",
         "/mcp/server/linear",
-        &[bearer(grant.token()), ("Origin", "https://evil.example".into())],
+        &[bearer(grant_linear.token()), ("Origin", "https://evil.example".into())],
         "{}",
     )
     .await;
@@ -793,7 +837,7 @@ async fn external_proxy_routes_enforces_auth_and_passes_headers_and_sse() {
         port,
         "POST",
         "/mcp/server/linear",
-        &[bearer(grant.token()), ("Host", format!("evil.example:{port}"))],
+        &[bearer(grant_linear.token()), ("Host", format!("evil.example:{port}"))],
         "{}",
     )
     .await;
@@ -801,13 +845,20 @@ async fn external_proxy_routes_enforces_auth_and_passes_headers_and_sse() {
 
     // Invalid server IDs -> 404.
     for bad in ["/mcp/server/", "/mcp/server/..", "/mcp/server/a/b", "/mcp/server/bad$id"] {
-        let (status, ..) = exchange_path(port, "POST", bad, &[bearer(grant.token())], "{}").await;
+        let (status, ..) =
+            exchange_path(port, "POST", bad, &[bearer(grant_linear.token())], "{}").await;
         assert_eq!(status, 404, "{bad}");
     }
 
     // Disallowed HTTP method -> 405.
-    let (status, head, _) =
-        exchange_path(port, "PUT", "/mcp/server/linear", &[bearer(grant.token())], "{}").await;
+    let (status, head, _) = exchange_path(
+        port,
+        "PUT",
+        "/mcp/server/linear",
+        &[bearer(grant_linear.token())],
+        "{}",
+    )
+    .await;
     assert_eq!(status, 405);
     assert!(head.contains("allow: get, post, delete"));
 
@@ -817,7 +868,7 @@ async fn external_proxy_routes_enforces_auth_and_passes_headers_and_sse() {
         "POST",
         "/mcp/server/linear-v2.0",
         &[
-            bearer(grant.token()),
+            bearer(grant_linear_v2.token()),
             ("Mcp-Session-Id", "client-sess".into()),
             ("Accept", "application/json, text/event-stream".into()),
         ],
@@ -834,7 +885,7 @@ async fn external_proxy_routes_enforces_auth_and_passes_headers_and_sse() {
         port,
         "GET",
         "/mcp/server/linear-v2.0",
-        &[bearer(grant.token())],
+        &[bearer(grant_linear_v2.token())],
         "",
     )
     .await;
@@ -844,7 +895,7 @@ async fn external_proxy_routes_enforces_auth_and_passes_headers_and_sse() {
         port,
         "DELETE",
         "/mcp/server/linear-v2.0",
-        &[bearer(grant.token())],
+        &[bearer(grant_linear_v2.token())],
         "",
     )
     .await;
@@ -855,7 +906,7 @@ async fn external_proxy_routes_enforces_auth_and_passes_headers_and_sse() {
         port,
         "POST",
         "/mcp/server/sse-srv",
-        &[bearer(grant.token()), accept()],
+        &[bearer(grant_sse.token()), accept()],
         r#"{"jsonrpc":"2.0","id":2,"method":"tools/call"}"#,
     )
     .await;
@@ -872,7 +923,7 @@ async fn external_proxy_routes_enforces_auth_and_passes_headers_and_sse() {
         port,
         "POST",
         "/mcp/server/boom",
-        &[bearer(grant.token())],
+        &[bearer(grant_boom.token())],
         "{}",
     )
     .await;
@@ -898,7 +949,7 @@ async fn external_proxy_routes_enforces_auth_and_passes_headers_and_sse() {
 #[tokio::test]
 async fn external_proxy_returns_404_when_no_proxy_is_registered() {
     let server = server(Arc::default()).await;
-    let grant = server.grant(origin("chat-a")).unwrap();
+    let grant = server.grant_external_server(origin("chat-a"), "linear").unwrap();
     let (status, ..) = exchange_path(
         server.port(),
         "POST",
@@ -913,24 +964,164 @@ async fn external_proxy_returns_404_when_no_proxy_is_registered() {
     assert_eq!(status, 401);
 }
 
+#[tokio::test]
+async fn external_gateway_sse_stream_terminates_and_drops_upstream_on_grant_drop() {
+    struct StreamingProxy {
+        upstream_dropped: Arc<Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
+    }
+    impl ExternalMcpProxy for StreamingProxy {
+        fn forward(
+            &self,
+            _req: ExternalProxyRequest,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<ExternalProxyResponse, String>> + Send>,
+        > {
+            let dropped = lock(&self.upstream_dropped).take();
+            Box::pin(async move {
+                struct DropSignal(Option<tokio::sync::oneshot::Sender<()>>);
+                impl Drop for DropSignal {
+                    fn drop(&mut self) {
+                        if let Some(tx) = self.0.take() {
+                            let _ = tx.send(());
+                        }
+                    }
+                }
+                let mut headers = HeaderMap::new();
+                headers.insert("content-type", HeaderValue::from_static("text/event-stream"));
+                let (tx, rx) = mpsc::channel::<Bytes>(4);
+                tx.send(Bytes::from_static(b"event: message\ndata: {\"first\":true}\n\n"))
+                    .await
+                    .unwrap();
+                // Hold `tx` and `DropSignal` inside the body stream so the stream
+                // stays open indefinitely until the downstream drops it.
+                let signal = DropSignal(dropped);
+                let stream = futures::stream::unfold((rx, tx, signal), |(mut rx, tx, signal)| async move {
+                    rx.recv()
+                        .await
+                        .map(|chunk| (Ok::<_, std::io::Error>(Frame::data(chunk)), (rx, tx, signal)))
+                });
+                Ok(ExternalProxyResponse {
+                    status: StatusCode::OK,
+                    headers,
+                    body: BodyExt::boxed_unsync(StreamBody::new(stream)),
+                })
+            })
+        }
+    }
+
+    let (dropped_tx, dropped_rx) = tokio::sync::oneshot::channel();
+    let proxy = Arc::new(StreamingProxy {
+        upstream_dropped: Arc::new(Mutex::new(Some(dropped_tx))),
+    });
+    let server = McpHttpServer::bind_with_external(factory(Arc::default()), Some(proxy))
+        .await
+        .unwrap();
+    let grant = server.grant_external_server(origin("chat-a"), "events").unwrap();
+    let port = server.port();
+
+    let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let req = format!(
+        "GET /mcp/server/events HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {}\r\nAccept: text/event-stream\r\n\r\n",
+        grant.token()
+    );
+    stream.write_all(req.as_bytes()).await.unwrap();
+
+    // Read headers + first SSE chunk while the stream remains open.
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 1024];
+    while !String::from_utf8_lossy(&buf).contains("{\"first\":true}") {
+        let n = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut chunk))
+            .await
+            .expect("first SSE event arrived")
+            .unwrap();
+        assert!(n > 0);
+        buf.extend_from_slice(&chunk[..n]);
+    }
+    assert_eq!(server.external_streams_open(), 1);
+
+    // Revoke the grant while the SSE stream is quiet: upstream body must drop
+    // AND downstream HTTP response must reach clean EOF immediately!
+    drop(grant);
+    tokio::time::timeout(Duration::from_secs(5), dropped_rx)
+        .await
+        .expect("upstream SSE body dropped on grant revocation")
+        .unwrap();
+    let mut rest = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut rest))
+        .await
+        .expect("downstream SSE stream closed on grant revocation")
+        .unwrap();
+    assert_eq!(server.external_streams_open(), 0);
+}
+
+#[tokio::test]
+async fn require_uds_peer_identity_fails_when_uds_is_unavailable() {
+    let server = McpHttpServer::bind_without_uds_for_test(factory(Arc::default()))
+        .await
+        .unwrap();
+    assert!(!server.has_peer_authenticated_transport());
+    let grant = server.grant(origin("chat-a")).unwrap();
+    assert!(
+        grant.require_uds_peer_identity().is_err(),
+        "CLI-only peer requirement must fail closed when peer-authenticated transport is unavailable"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn chunked_request_with_pipelined_partial_header_closes_instead_of_hanging_idle() {
+    let server = server(Arc::default()).await;
+    let grant = server.grant(origin("chat-a")).unwrap();
+    let port = server.port();
+    let (mut client, server_io) = tokio::io::duplex(8192);
+    let task = server.serve_test_io(server_io);
+
+    let ping = json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" }).to_string();
+    let pipelined = format!(
+        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {}\r\nAccept: application/json\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{ping}\r\n0\r\n\r\nPOST /mcp HTTP/1.1\r\nHost: ",
+        grant.token(),
+        ping.len()
+    );
+    client.write_all(pipelined.as_bytes()).await.unwrap();
+
+    // Connection must answer the chunked request with `Connection: close` and
+    // terminate cleanly WITHOUT waiting 5 minutes on the pipelined partial header.
+    let mut resp = Vec::new();
+    client.read_to_end(&mut resp).await.unwrap();
+    let text = String::from_utf8_lossy(&resp);
+    assert!(text.starts_with("HTTP/1.1 200"), "{text}");
+    assert!(text.to_ascii_lowercase().contains("connection: close"), "{text}");
+    task.await.unwrap();
+}
+
 #[cfg(unix)]
 #[test]
 fn sweep_dead_token_dirs_removes_stale_pids_and_preserves_live_ones() {
+    use std::os::unix::fs::PermissionsExt;
     let base = tempfile::tempdir().unwrap();
     let live = base
         .path()
         .join(format!("{TOKEN_DIR_PREFIX}{}-live", std::process::id()));
     let dead = base.path().join(format!("{TOKEN_DIR_PREFIX}999999999-stale"));
     let unrelated = base.path().join("other-dir");
+    let target = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(target.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let evil_symlink = base.path().join(format!("{TOKEN_DIR_PREFIX}999999998-symlink"));
+    std::os::unix::fs::symlink(target.path(), &evil_symlink).unwrap();
+
     std::fs::create_dir(&live).unwrap();
     std::fs::create_dir(&dead).unwrap();
     std::fs::create_dir(&unrelated).unwrap();
     std::fs::write(dead.join("grant-1"), b"tok").unwrap();
+    // Simulate a real `0300` dead grant dir.
+    std::fs::set_permissions(&dead, std::fs::Permissions::from_mode(0o300)).unwrap();
 
     sweep_dead_token_dirs(base.path());
 
     assert!(live.exists(), "live process grant dir must never be deleted");
-    assert!(!dead.exists(), "dead process grant dir must be swept");
+    assert!(!dead.exists(), "dead process 0300 grant dir must be swept");
     assert!(unrelated.exists(), "unrelated temp dir must be untouched");
+    assert!(target.path().exists(), "symlink target must never be removed");
+    let target_mode = std::fs::metadata(target.path()).unwrap().permissions().mode() & 0o777;
+    assert_eq!(target_mode, 0o755, "symlink target permissions must never be modified");
 }
 

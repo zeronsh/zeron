@@ -515,75 +515,103 @@ fn spawn_progress(token: Value, out: mpsc::Sender<String>) -> tokio::task::JoinH
 /// `response`, cut down to [`MAX_REPLY_BYTES`] when it is bigger:
 /// drops `structuredContent` first (preserving native media blocks if they
 /// fit), then truncates oversized text blocks without flattening image/audio
-/// blocks into text.
+/// blocks into text, and finally verifies the encoded JSON envelope fits
+/// strictly within [`MAX_REPLY_BYTES`].
 pub(crate) fn cap_reply(mut response: Value) -> Value {
-    if response.to_string().len() <= MAX_REPLY_BYTES {
+    let encoded_len = |v: &Value| serde_json::to_vec(v).map(|b| b.len()).unwrap_or(usize::MAX);
+    if encoded_len(&response) <= MAX_REPLY_BYTES {
         return response;
     }
+    let is_error = response
+        .get("result")
+        .and_then(|r| r.get("isError"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     // Dropping the redundant `structuredContent` often halves the payload while
     // preserving native `content` blocks (including image/audio/resource).
     if let Some(result_obj) = response.get_mut("result").and_then(Value::as_object_mut) {
         result_obj.remove("structuredContent");
-    } else {
+    }
+    if encoded_len(&response) <= MAX_REPLY_BYTES {
         return response;
     }
-    if response.to_string().len() <= MAX_REPLY_BYTES {
-        return response;
-    }
-    let Some(result_obj) = response.get_mut("result").and_then(Value::as_object_mut) else {
-        return response;
-    };
-    let is_error = result_obj
-        .get("isError")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    // Preserve non-text media blocks when they fit individually; trim text blocks
-    // to fit within budget.
-    if let Some(blocks) = result_obj.get_mut("content").and_then(Value::as_array_mut) {
-        let mut kept = Vec::with_capacity(blocks.len());
-        let mut budget = MAX_REPLY_BYTES.saturating_sub(1024);
-        for mut block in std::mem::take(blocks) {
-            let block_len = block.to_string().len();
-            if block_len <= budget {
-                budget = budget.saturating_sub(block_len);
-                kept.push(block);
-                continue;
-            }
-            if block.get("type").and_then(Value::as_str) == Some("text")
-                && let Some(text) = block.get("text").and_then(Value::as_str)
-            {
-                let mut end = (budget / 2).min(text.len());
-                while !text.is_char_boundary(end) {
-                    end -= 1;
+    if let Some(result_obj) = response.get_mut("result").and_then(Value::as_object_mut) {
+        // Preserve non-text media blocks when they fit individually; trim text blocks
+        // to fit within budget.
+        if let Some(blocks) = result_obj.get_mut("content").and_then(Value::as_array_mut) {
+            let mut kept = Vec::with_capacity(blocks.len());
+            let mut budget = MAX_REPLY_BYTES.saturating_sub(2048);
+            for block in std::mem::take(blocks) {
+                let block_len = encoded_len(&block).saturating_add(1);
+                if block_len <= budget {
+                    budget = budget.saturating_sub(block_len);
+                    kept.push(block);
+                    continue;
                 }
-                let cut = format!(
-                    "{}\n… (reply cut short: too large to send whole. Ask for less, e.g. a smaller `limit` with `offset`.)",
-                    &text[..end]
-                );
-                if let Some(obj) = block.as_object_mut() {
-                    obj.insert("text".into(), Value::String(cut));
+                if block.get("type").and_then(Value::as_str) == Some("text")
+                    && let Some(text) = block.get("text").and_then(Value::as_str)
+                {
+                    let mut end = (budget / 2).min(text.len());
+                    while !text.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    let cut = format!(
+                        "{}\n… (reply cut short: too large to send whole. Ask for less, e.g. a smaller `limit` with `offset`.)",
+                        &text[..end]
+                    );
+                    kept.push(json!({
+                        "type": "text",
+                        "text": cut,
+                    }));
+                    break;
                 }
-                kept.push(block);
+                let kind = block
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("content");
+                kept.push(json!({
+                    "type": "text",
+                    "text": format!("… (omitted oversized {kind} block: {block_len} bytes exceeds reply limit)")
+                }));
                 break;
             }
-            let kind = block
-                .get("type")
-                .and_then(Value::as_str)
-                .unwrap_or("content");
-            kept.push(json!({
-                "type": "text",
-                "text": format!("… (omitted oversized {kind} block: {block_len} bytes exceeds reply limit)")
-            }));
-            break;
+            if kept.is_empty() {
+                kept.push(json!({
+                    "type": "text",
+                    "text": "… (reply cut short: too large to send whole.)"
+                }));
+            }
+            result_obj.insert("content".into(), Value::Array(kept));
+            result_obj.insert("isError".into(), Value::Bool(is_error));
         }
-        if kept.is_empty() {
-            kept.push(json!({
-                "type": "text",
-                "text": "… (reply cut short: too large to send whole.)"
-            }));
+    }
+    // Final guarantee: measure the actual encoded JSON-RPC envelope. Large
+    // sibling metadata fields or many small blocks can still push the envelope
+    // over `MAX_REPLY_BYTES`; replace with a small valid omission notice.
+    if encoded_len(&response) > MAX_REPLY_BYTES {
+        if let Some(obj) = response.as_object_mut() {
+            if obj.contains_key("result") {
+                obj.insert(
+                    "result".into(),
+                    json!({
+                        "content": [{
+                            "type": "text",
+                            "text": "… (reply omitted: serialized payload exceeded 8 MiB limit. Ask for less, e.g. a smaller `limit` with `offset`.)"
+                        }],
+                        "isError": is_error,
+                    }),
+                );
+            } else if let Some(err_obj) = obj.get("error").and_then(Value::as_object) {
+                let code = err_obj.get("code").and_then(Value::as_i64).unwrap_or(-32603);
+                obj.insert(
+                    "error".into(),
+                    json!({
+                        "code": code,
+                        "message": "error payload omitted: exceeded 8 MiB reply limit",
+                    }),
+                );
+            }
         }
-        result_obj.insert("content".into(), Value::Array(kept));
-        result_obj.insert("isError".into(), Value::Bool(is_error));
     }
     response
 }
@@ -730,10 +758,27 @@ mod tests {
             }),
         );
         let cut = cap_reply(big);
-        assert!(cut.to_string().len() <= MAX_REPLY_BYTES);
+        assert!(serde_json::to_vec(&cut).unwrap().len() <= MAX_REPLY_BYTES);
         assert_eq!(cut["id"], 2);
         assert!(cut["result"].get("structuredContent").is_none());
         assert!(cut["result"]["content"][0]["text"].as_str().unwrap().ends_with("`offset`.)"));
+
+        // Oversized metadata on result or extra fields on a text block must
+        // STILL respect the final 8 MiB serialized envelope cap and preserve isError.
+        let giant_meta = "x".repeat(MAX_REPLY_BYTES + 4096);
+        let with_meta = ok_response(
+            json!(3),
+            json!({
+                "content": [{ "type": "text", "text": "short", "extraBlob": giant_meta }],
+                "_meta": { "huge": giant_meta },
+                "isError": true,
+            }),
+        );
+        let cut_meta = cap_reply(with_meta);
+        assert!(serde_json::to_vec(&cut_meta).unwrap().len() <= MAX_REPLY_BYTES);
+        assert_eq!(cut_meta["id"], 3);
+        assert_eq!(cut_meta["result"]["isError"], true);
+        assert!(cut_meta["result"]["content"][0]["text"].as_str().is_some());
     }
 
     #[tokio::test(start_paused = true)]

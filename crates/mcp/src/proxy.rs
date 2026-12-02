@@ -43,6 +43,10 @@ fn is_valid_header_value(val: &str) -> bool {
 struct SessionSnapshot {
     session_id: Option<String>,
     protocol_version: Option<String>,
+    /// Monotonic generation incremented whenever a session is established or
+    /// replaced, so a late response from an older generation cannot roll back
+    /// `session_id`.
+    generation: u64,
     /// True once a live session returned 404 and recovery has not yet succeeded,
     /// so later calls still attempt recovery instead of wedging without a session id.
     needs_reinit: bool,
@@ -130,15 +134,26 @@ impl Endpoint {
         self.session_snapshot().session_id
     }
 
-    fn set_session_id(&self, sid: String) {
+    fn set_session_id_if_gen(&self, sid: String, expected_gen: u64, is_initialize: bool) {
         if is_valid_header_value(&sid) {
             let mut st = self
                 .session
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            st.session_id = Some(sid);
-            st.needs_reinit = false;
+            if st.generation == expected_gen && (is_initialize || !st.needs_reinit) {
+                st.session_id = Some(sid);
+                if is_initialize {
+                    st.needs_reinit = false;
+                }
+            }
         }
+    }
+
+    fn mark_needs_reinit(&self) {
+        self.session
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .needs_reinit = true;
     }
 
     fn set_protocol_version(&self, version: String) {
@@ -165,8 +180,9 @@ impl Endpoint {
     }
 
     /// Build a replacement session privately (`initialize` + validated
-    /// `notifications/initialized`) without clearing the live session state
-    /// until the full handshake succeeds, then atomically publish it and
+    /// `notifications/initialized`) under one absolute handshake deadline
+    /// without clearing the live session state until the full handshake
+    /// succeeds, then atomically publish it with a bumped generation and
     /// release `reinit_lock` before callers retry.
     fn recover_expired_session(&self, expired_sid: Option<&str>) -> bool {
         let _guard = self
@@ -189,15 +205,13 @@ impl Endpoint {
         let init_id = serde_json::from_str::<Value>(&init_body)
             .ok()
             .and_then(|v| v.get("id").cloned());
+        let deadline = std::time::Instant::now() + HANDSHAKE_TIMEOUT;
 
         // Step 1: Send fresh `initialize` privately (no session / protocol headers, no shared mutation).
-        let reply = match self.post_raw(&init_body, None, None, &[], Some(HANDSHAKE_TIMEOUT)) {
+        let reply = match self.post_raw(&init_body, None, None, &[], Some(deadline)) {
             Ok(r) if r.status == 200 => r,
             _ => {
-                self.session
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .needs_reinit = true;
+                self.mark_needs_reinit();
                 return false;
             }
         };
@@ -207,9 +221,10 @@ impl Endpoint {
             .filter(|s| is_valid_header_value(s));
         let mut candidate_version: Option<String> = None;
         let mut got_init_result = false;
-        let read_res = messages_until(
+        let read_res = messages_until_deadline(
             reply,
             init_id.as_ref(),
+            Some(deadline),
             |msg| {
                 let matches = init_id
                     .as_ref()
@@ -226,15 +241,12 @@ impl Endpoint {
             },
         );
         if read_res.is_err() || !got_init_result {
-            self.session
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .needs_reinit = true;
+            self.mark_needs_reinit();
             return false;
         }
 
         // Step 2: Send `notifications/initialized` using ONLY the private candidate session,
-        // and verify HTTP 2xx before publishing.
+        // under the SAME absolute handshake deadline, and verify HTTP 2xx before publishing.
         let initialized_body = self
             .initialized_body
             .lock()
@@ -246,46 +258,48 @@ impl Endpoint {
             candidate_sid.as_deref(),
             candidate_version.as_deref(),
             &[],
-            Some(HANDSHAKE_TIMEOUT),
+            Some(deadline),
         ) {
             Ok(notif_reply) if (200..300).contains(&notif_reply.status) => {
                 // Only drain finite non-SSE bodies so an open stream can't stall recovery.
-                if !notif_reply.event_stream {
-                    let _ = messages(notif_reply, |_| {});
+                if notif_reply.event_stream {
+                    true
+                } else {
+                    messages_until_deadline(notif_reply, None, Some(deadline), |_| {}).is_ok()
                 }
-                true
             }
             _ => false,
         };
         if !notif_ok {
-            self.session
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .needs_reinit = true;
+            self.mark_needs_reinit();
             return false;
         }
 
-        // Step 3: Atomically publish the validated replacement session.
+        // Step 3: Atomically publish the validated replacement session with a
+        // bumped generation so slower in-flight responses from the expired
+        // session cannot overwrite it.
         let mut st = self
             .session
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         st.session_id = candidate_sid;
         st.protocol_version = candidate_version;
+        st.generation = st.generation.wrapping_add(1);
         st.needs_reinit = false;
         true
     }
 
     /// POST `body` using the current published session headers.
     fn post(&self, body: &str, extra: &[(&str, String)]) -> std::io::Result<Reply> {
-        self.post_with_timeout(body, extra, None)
+        self.post_with_deadline(body, extra, None, false)
     }
 
-    fn post_with_timeout(
+    fn post_with_deadline(
         &self,
         body: &str,
         extra: &[(&str, String)],
-        read_timeout: Option<Duration>,
+        deadline: Option<std::time::Instant>,
+        is_initialize: bool,
     ) -> std::io::Result<Reply> {
         let snap = self.session_snapshot();
         let has_session_override = extra
@@ -294,15 +308,15 @@ impl Endpoint {
         let has_version_override = extra
             .iter()
             .any(|(name, _)| name.eq_ignore_ascii_case("mcp-protocol-version"));
-        let sid = (!has_session_override)
+        let sid = (!has_session_override && !is_initialize)
             .then_some(snap.session_id.as_deref())
             .flatten();
-        let ver = (!has_version_override)
+        let ver = (!has_version_override && !is_initialize)
             .then_some(snap.protocol_version.as_deref())
             .flatten();
-        let reply = self.post_raw(body, sid, ver, extra, read_timeout)?;
+        let reply = self.post_raw(body, sid, ver, extra, deadline)?;
         if let Some(ref new_sid) = reply.session_id {
-            self.set_session_id(new_sid.clone());
+            self.set_session_id_if_gen(new_sid.clone(), snap.generation, is_initialize);
         }
         Ok(reply)
     }
@@ -313,17 +327,28 @@ impl Endpoint {
         session_id: Option<&str>,
         protocol_version: Option<&str>,
         extra: &[(&str, String)],
-        read_timeout: Option<Duration>,
+        deadline: Option<std::time::Instant>,
     ) -> std::io::Result<Reply> {
+        let connect_timeout = match deadline {
+            Some(dl) => {
+                let rem = remaining_until(dl)?;
+                rem.min(CONNECT_TIMEOUT)
+            }
+            None => CONNECT_TIMEOUT,
+        };
         let addr = (self.host.as_str(), self.port)
             .to_socket_addrs()?
             .next()
             .ok_or_else(|| std::io::Error::other("could not resolve loopback MCP endpoint"))?;
-        let mut stream = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)?;
+        let mut stream = TcpStream::connect_timeout(&addr, connect_timeout)?;
         let _ = stream.set_nodelay(true);
-        let _ = stream.set_write_timeout(Some(WRITE_TIMEOUT));
-        if let Some(timeout) = read_timeout {
-            let _ = stream.set_read_timeout(Some(timeout));
+        let write_timeout = match deadline {
+            Some(dl) => remaining_until(dl)?.min(WRITE_TIMEOUT),
+            None => WRITE_TIMEOUT,
+        };
+        let _ = stream.set_write_timeout(Some(write_timeout));
+        if let Some(dl) = deadline {
+            let _ = stream.set_read_timeout(Some(remaining_until(dl)?));
         }
         let mut head = format!(
             "POST {} HTTP/1.1\r\nHost: {}:{}\r\nAuthorization: Bearer {}\r\n\
@@ -350,20 +375,36 @@ impl Endpoint {
         stream.write_all(head.as_bytes())?;
         stream.write_all(body.as_bytes())?;
         stream.flush()?;
-        read_reply(stream)
+        read_reply(stream, deadline)
     }
+}
+
+fn remaining_until(deadline: std::time::Instant) -> std::io::Result<Duration> {
+    let rem = deadline.saturating_duration_since(std::time::Instant::now());
+    if rem.is_zero() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "MCP handshake deadline exceeded",
+        ));
+    }
+    Ok(rem)
 }
 
 struct Reply {
     status: u16,
     event_stream: bool,
     session_id: Option<String>,
+    sock: Option<TcpStream>,
     body: Box<dyn BufRead + Send>,
 }
 
-fn read_reply(stream: TcpStream) -> std::io::Result<Reply> {
+fn read_reply(stream: TcpStream, deadline: Option<std::time::Instant>) -> std::io::Result<Reply> {
+    let sock = stream.try_clone().ok();
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
+    if let (Some(dl), Some(s)) = (deadline, sock.as_ref()) {
+        let _ = s.set_read_timeout(Some(remaining_until(dl)?));
+    }
     reader.read_line(&mut line)?;
     let status = line
         .split_whitespace()
@@ -375,6 +416,9 @@ fn read_reply(stream: TcpStream) -> std::io::Result<Reply> {
     let mut event_stream = false;
     let mut session_id: Option<String> = None;
     loop {
+        if let (Some(dl), Some(s)) = (deadline, sock.as_ref()) {
+            let _ = s.set_read_timeout(Some(remaining_until(dl)?));
+        }
         line.clear();
         if reader.read_line(&mut line)? == 0 {
             break;
@@ -408,6 +452,7 @@ fn read_reply(stream: TcpStream) -> std::io::Result<Reply> {
         status,
         event_stream,
         session_id,
+        sock,
         body,
     })
 }
@@ -457,22 +502,41 @@ impl<R: BufRead> Read for Chunked<R> {
 
 /// Every JSON-RPC message in a reply, in order, to `each`.
 fn messages(reply: Reply, each: impl FnMut(Value)) -> std::io::Result<()> {
-    messages_until(reply, None, each)
+    messages_until_deadline(reply, None, None, each)
 }
 
-/// Like [`messages`], but when `stop_on_id` is `Some(id)` stops reading an SSE
-/// stream as soon as the JSON-RPC response matching `id` (with no `method`) is
-/// delivered — so an upstream that leaves its `initialize` SSE stream open
-/// cannot stall the proxy's stdin loop.
-fn messages_until(
+/// Like [`messages`], but:
+/// - when `stop_on_id` is `Some(id)`, stops reading an SSE stream as soon as
+///   the JSON-RPC response matching `id` (with no `method`) is delivered;
+/// - when `deadline` is `Some(dl)`, refreshes the underlying socket read
+///   timeout against `dl` before every read so periodic SSE keep-alives cannot
+///   extend the handshake past its absolute deadline.
+fn messages_until_deadline(
     reply: Reply,
     stop_on_id: Option<&Value>,
+    deadline: Option<std::time::Instant>,
     mut each: impl FnMut(Value),
 ) -> std::io::Result<()> {
+    let sock = reply.sock;
     let mut body = reply.body;
     if !reply.event_stream {
         let mut text = String::new();
-        body.read_to_string(&mut text)?;
+        let mut buf = [0u8; 4096];
+        loop {
+            if let Some(dl) = deadline {
+                let rem = remaining_until(dl)?;
+                if let Some(ref s) = sock {
+                    let _ = s.set_read_timeout(Some(rem));
+                }
+            }
+            let n = body.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            let chunk = std::str::from_utf8(&buf[..n])
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+            text.push_str(chunk);
+        }
         if let Ok(message) = serde_json::from_str::<Value>(text.trim()) {
             each(message);
         }
@@ -483,6 +547,12 @@ fn messages_until(
     let mut data = String::new();
     let mut line = String::new();
     loop {
+        if let Some(dl) = deadline {
+            let rem = remaining_until(dl)?;
+            if let Some(ref s) = sock {
+                let _ = s.set_read_timeout(Some(rem));
+            }
+        }
         line.clear();
         if body.read_line(&mut line)? == 0 {
             if !data.is_empty()
@@ -515,7 +585,7 @@ fn messages_until(
     }
 }
 
-type Out = Arc<Mutex<std::io::Stdout>>;
+type Out = Arc<Mutex<Box<dyn Write + Send>>>;
 
 fn write_line(out: &Out, message: &Value) {
     let mut out = out.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -532,9 +602,23 @@ fn failure(id: Value, message: String) -> Value {
 /// recovery failure), transparently builds a replacement session privately,
 /// publishes it, and retries once.
 fn forward_request(endpoint: &Endpoint, out: &Out, id: Value, method: &str, line: &str) {
+    let _ = forward_request_with_deadline(endpoint, out, id, method, line, None);
+}
+
+fn forward_request_with_deadline(
+    endpoint: &Endpoint,
+    out: &Out,
+    id: Value,
+    method: &str,
+    line: &str,
+    deadline: Option<std::time::Instant>,
+) -> bool {
     let mut answered = false;
+    let mut succeeded = false;
     let is_initialize = method == "initialize";
-    let read_timeout = is_initialize.then_some(HANDSHAKE_TIMEOUT);
+    let effective_deadline = deadline.or_else(|| {
+        is_initialize.then(|| std::time::Instant::now() + HANDSHAKE_TIMEOUT)
+    });
     let stop_on_id = is_initialize.then_some(&id);
 
     // If a prior recovery failed, recover before issuing this request.
@@ -545,12 +629,12 @@ fn forward_request(endpoint: &Endpoint, out: &Out, id: Value, method: &str, line
 
     let sent_session = endpoint.current_session_id();
     let mut send_once = || -> std::io::Result<u16> {
-        let reply = endpoint.post_with_timeout(line, &[], read_timeout)?;
+        let reply = endpoint.post_with_deadline(line, &[], effective_deadline, is_initialize)?;
         let status = reply.status;
         if status == 404 && !is_initialize && (sent_session.is_some() || endpoint.session_snapshot().needs_reinit) {
             return Ok(status);
         }
-        messages_until(reply, stop_on_id, |message| {
+        messages_until_deadline(reply, stop_on_id, effective_deadline, |message| {
             if is_initialize
                 && let Some(version) = message
                     .get("result")
@@ -561,6 +645,7 @@ fn forward_request(endpoint: &Endpoint, out: &Out, id: Value, method: &str, line
             }
             if message.get("id") == Some(&id) && message.get("method").is_none() {
                 answered = true;
+                succeeded = (200..300).contains(&status) && message.get("result").is_some();
             }
             write_line(out, &message);
         })?;
@@ -578,6 +663,7 @@ fn forward_request(endpoint: &Endpoint, out: &Out, id: Value, method: &str, line
             messages(reply, |message| {
                 if message.get("id") == Some(&id) && message.get("method").is_none() {
                     answered = true;
+                    succeeded = (200..300).contains(&status) && message.get("result").is_some();
                 }
                 write_line(out, &message);
             })
@@ -593,6 +679,7 @@ fn forward_request(endpoint: &Endpoint, out: &Out, id: Value, method: &str, line
         };
         write_line(out, &failure(id, why));
     }
+    succeeded
 }
 
 /// Tool-list changes, while the agent runs: a `subscriptions/listen`
@@ -645,11 +732,20 @@ fn listen_for_changes(endpoint: Endpoint, out: Out) {
 /// Run until stdin closes.
 pub fn run() -> anyhow::Result<()> {
     let endpoint = Endpoint::from_env()?;
-    let out: Out = Arc::new(Mutex::new(std::io::stdout()));
-    let mut listening = false;
+    let out: Out = Arc::new(Mutex::new(Box::new(std::io::stdout())));
     let stdin = std::io::stdin();
+    run_stdio(endpoint, stdin.lock(), out, HANDSHAKE_TIMEOUT)
+}
+
+fn run_stdio<R: BufRead>(
+    endpoint: Endpoint,
+    mut input: R,
+    out: Out,
+    handshake_timeout: Duration,
+) -> anyhow::Result<()> {
+    let mut listening = false;
+    let mut handshake_deadline: Option<std::time::Instant> = None;
     let mut line = String::new();
-    let mut input = stdin.lock();
     loop {
         line.clear();
         match input.read_line(&mut line) {
@@ -676,11 +772,24 @@ pub fn run() -> anyhow::Result<()> {
         match (id, method) {
             (Some(id), Some(method)) => {
                 if method == "initialize" {
-                    // Run `initialize` synchronously so the negotiated session id
-                    // and protocol version are captured before any subsequent
-                    // notification or `tools/list` runs.
+                    // Run `initialize` synchronously under ONE absolute handshake
+                    // deadline carried through `notifications/initialized` so the
+                    // negotiated session id and protocol version are captured
+                    // before any subsequent notification or `tools/list` runs.
+                    let dl = std::time::Instant::now() + handshake_timeout;
+                    handshake_deadline = Some(dl);
                     endpoint.remember_init(&body);
-                    forward_request(&endpoint, &out, id, &method, &body);
+                    let ok = forward_request_with_deadline(
+                        &endpoint,
+                        &out,
+                        id,
+                        &method,
+                        &body,
+                        Some(dl),
+                    );
+                    if !ok {
+                        endpoint.mark_needs_reinit();
+                    }
                 } else {
                     let out = out.clone();
                     std::thread::spawn(move || forward_request(&endpoint, &out, id, &method, &body));
@@ -689,14 +798,33 @@ pub fn run() -> anyhow::Result<()> {
             (None, Some(method)) => {
                 if method == "notifications/initialized" {
                     endpoint.remember_initialized(&body);
-                    // Send `notifications/initialized` synchronously under a
-                    // bounded handshake timeout before accepting the next stdin
-                    // line (`tools/list`), and never wait for EOF on an open SSE
-                    // stream so stdin cannot stall.
-                    if let Ok(reply) = endpoint.post_with_timeout(&body, &[], Some(HANDSHAKE_TIMEOUT))
-                        && !reply.event_stream
-                    {
-                        let _ = messages(reply, |_| {});
+                    let dl = handshake_deadline
+                        .take()
+                        .unwrap_or_else(|| std::time::Instant::now() + handshake_timeout);
+                    // Send `notifications/initialized` synchronously under the same
+                    // absolute handshake deadline and REQUIRE HTTP 2xx (and clean
+                    // finite body completion) before entering the ready state or
+                    // starting the change listener.
+                    let notif_res = endpoint.post_with_deadline(&body, &[], Some(dl), false);
+                    let handshake_err = match notif_res {
+                        Ok(reply) if (200..300).contains(&reply.status) => {
+                            if reply.event_stream {
+                                None
+                            } else {
+                                messages_until_deadline(reply, None, Some(dl), |_| {})
+                                    .err()
+                                    .map(|e| format!("reading notifications/initialized body: {e}"))
+                            }
+                        }
+                        Ok(reply) => Some(format!(
+                            "notifications/initialized rejected with HTTP {}",
+                            reply.status
+                        )),
+                        Err(err) => Some(format!("notifications/initialized failed: {err}")),
+                    };
+                    if let Some(reason) = handshake_err {
+                        endpoint.mark_needs_reinit();
+                        anyhow::bail!("MCP handshake failed: {reason}");
                     }
                     if !listening && endpoint.should_listen_for_changes() {
                         listening = true;
@@ -751,6 +879,7 @@ mod tests {
                 status: 200,
                 event_stream: true,
                 session_id: None,
+                sock: None,
                 body: Box::new(reader),
             },
             |message| seen.push(message),
@@ -937,7 +1066,7 @@ mod tests {
             "tok".into(),
         )
         .unwrap();
-        let out: Out = Arc::new(Mutex::new(std::io::stdout()));
+        let out: Out = Arc::new(Mutex::new(Box::new(Vec::<u8>::new())));
         let init_line = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"#;
         endpoint.remember_init(init_line);
         forward_request(&endpoint, &out, json!(1), "initialize", init_line);
@@ -956,5 +1085,143 @@ mod tests {
                 ("tools/call".into(), Some("sess-new".into()), Some("2025-06-18".into())),
             ]
         );
+    }
+
+    #[test]
+    fn late_response_from_older_generation_cannot_rollback_session_id() {
+        let endpoint = Endpoint::parse("http://127.0.0.1:4321/mcp/server/linear", "tok".into()).unwrap();
+        endpoint.set_session_id_if_gen("sess-A".into(), 0, true);
+        assert_eq!(endpoint.current_session_id().as_deref(), Some("sess-A"));
+        // Simulate a 404 recovery publishing sess-B at generation 1.
+        {
+            let mut st = endpoint.session.lock().unwrap();
+            st.session_id = Some("sess-B".into());
+            st.generation = 1;
+            st.needs_reinit = false;
+        }
+        // A slower response that started in generation 0 echoing sess-A MUST NOT overwrite sess-B.
+        endpoint.set_session_id_if_gen("sess-A".into(), 0, false);
+        assert_eq!(endpoint.current_session_id().as_deref(), Some("sess-B"));
+    }
+
+    #[test]
+    fn initial_handshake_rejects_non_2xx_initialized_and_enforces_deadline_across_keepalives() {
+        // Case 1: notifications/initialized returns 500 -> proxy refuses ready state & returns error.
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen_methods = Arc::new(Mutex::new(Vec::<String>::new()));
+        let recorded = seen_methods.clone();
+        let srv = std::thread::spawn(move || {
+            for step in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                let mut len = 0usize;
+                reader.read_line(&mut line).unwrap();
+                loop {
+                    line.clear();
+                    if reader.read_line(&mut line).unwrap() == 0 {
+                        break;
+                    }
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.trim().eq_ignore_ascii_case("content-length")
+                    {
+                        len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body = vec![0u8; len];
+                if len > 0 {
+                    reader.read_exact(&mut body).unwrap();
+                }
+                let msg: Value = serde_json::from_slice(&body).unwrap();
+                recorded
+                    .lock()
+                    .unwrap()
+                    .push(msg["method"].as_str().unwrap_or("").to_owned());
+                let resp = if step == 0 {
+                    let b = r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18"}}"#;
+                    format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nMcp-Session-Id: s1\r\nContent-Length: {}\r\n\r\n{b}", b.len())
+                } else {
+                    "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n".to_owned()
+                };
+                stream.write_all(resp.as_bytes()).unwrap();
+            }
+        });
+        let ep = Endpoint::parse(&format!("http://127.0.0.1:{port}/mcp/server/linear"), "tok".into()).unwrap();
+        let stdin_payload = concat!(
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}\n",
+            "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\n"
+        );
+        let out: Out = Arc::new(Mutex::new(Box::new(Vec::<u8>::new())));
+        let err = run_stdio(ep, std::io::Cursor::new(stdin_payload), out, Duration::from_secs(5))
+            .unwrap_err();
+        assert!(err.to_string().contains("500"), "{err}");
+        srv.join().unwrap();
+        assert_eq!(
+            *seen_methods.lock().unwrap(),
+            vec!["initialize".to_owned(), "notifications/initialized".to_owned()],
+            "tools/list must never be forwarded after notifications/initialized fails"
+        );
+
+        // Case 2: periodic SSE keepalives during initialize cannot extend past the single deadline.
+        let listener2 = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port2 = listener2.local_addr().unwrap().port();
+        let srv2 = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener2.accept() {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                    line.clear();
+                }
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                );
+                for _ in 0..20 {
+                    if stream.write_all(b": keep-alive\n\n").is_err() {
+                        break;
+                    }
+                    let _ = stream.flush();
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+        });
+        let ep2 = Endpoint::parse(&format!("http://127.0.0.1:{port2}/mcp/server/linear"), "tok".into()).unwrap();
+        let out_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+        struct SharedVec(Arc<Mutex<Vec<u8>>>);
+        impl Write for SharedVec {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let out2: Out = Arc::new(Mutex::new(Box::new(SharedVec(out_buf.clone()))));
+        let started = std::time::Instant::now();
+        let ok = forward_request_with_deadline(
+            &ep2,
+            &out2,
+            json!(1),
+            "initialize",
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+            Some(started + Duration::from_millis(250)),
+        );
+        assert!(!ok, "keepalive-only initialize must fail at deadline");
+        assert!(
+            started.elapsed() < Duration::from_millis(900),
+            "periodic keepalives must not extend handshake deadline (took {:?})",
+            started.elapsed()
+        );
+        let written = String::from_utf8(out_buf.lock().unwrap().clone()).unwrap();
+        assert!(written.contains("\"error\""), "{written}");
+        let _ = srv2.join();
     }
 }

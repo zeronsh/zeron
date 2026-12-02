@@ -852,17 +852,25 @@ fn form_encode_basic_component(input: &str) -> String {
     out
 }
 
-/// Allowlist for RFC 6749 error codes surfaced into persisted status/logs
-/// (free-form `error_description` is never persisted or returned).
-fn sanitized_oauth_error_code(raw: &str) -> Option<&str> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > 64 {
-        return None;
+/// Finite allowlist of recognized RFC 6749 / RFC 6750 OAuth error codes mapped
+/// to static strings. Any unrecognized provider string maps to `None` (HTTP
+/// status only) so provider-controlled identifiers or tokens never reach logs
+/// or persisted diagnostics.
+fn sanitized_oauth_error_code(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "invalid_request" => Some("invalid_request"),
+        "invalid_client" => Some("invalid_client"),
+        "invalid_grant" => Some("invalid_grant"),
+        "unauthorized_client" => Some("unauthorized_client"),
+        "unsupported_grant_type" => Some("unsupported_grant_type"),
+        "invalid_scope" => Some("invalid_scope"),
+        "access_denied" => Some("access_denied"),
+        "server_error" => Some("server_error"),
+        "temporarily_unavailable" => Some("temporarily_unavailable"),
+        "invalid_token" => Some("invalid_token"),
+        "insufficient_scope" => Some("insufficient_scope"),
+        _ => None,
     }
-    trimmed
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
-        .then_some(trimmed)
 }
 
 async fn post_local_refresh(
@@ -1197,5 +1205,21 @@ mod tests {
 
         assert!(reloaded.delete("my-tool").unwrap());
         assert!(reloaded.list_views().is_empty());
+    }
+
+    #[test]
+    fn sanitized_oauth_error_code_allowlist_rejects_arbitrary_identifiers() {
+        assert_eq!(sanitized_oauth_error_code("invalid_grant"), Some("invalid_grant"));
+        assert_eq!(sanitized_oauth_error_code("  INVALID_CLIENT  "), Some("invalid_client"));
+        assert_eq!(sanitized_oauth_error_code("insufficient_scope"), Some("insufficient_scope"));
+        assert_eq!(
+            sanitized_oauth_error_code("temporarily_unavailable"),
+            Some("temporarily_unavailable")
+        );
+        // Provider-controlled short identifier-shaped strings must be mapped to None.
+        assert_eq!(sanitized_oauth_error_code("acct_secret_12345"), None);
+        assert_eq!(sanitized_oauth_error_code("tok-9f8e7d6c"), None);
+        assert_eq!(sanitized_oauth_error_code("user_email_foo"), None);
+        assert_eq!(sanitized_oauth_error_code(""), None);
     }
 }

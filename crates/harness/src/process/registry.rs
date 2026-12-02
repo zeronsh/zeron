@@ -85,11 +85,12 @@ struct Ledger {
 struct State {
     dirs: Vec<PathBuf>,
     agents: Vec<Record>,
-    /// Live `(pid, pgid, origin)` pairs recorded for every spawned agent with
-    /// `ZERON_ORIGIN`, independent of whether a ledger dir is configured.
+    /// Live `(pid, start_time, origin)` tuples recorded for every spawned agent
+    /// with `ZERON_ORIGIN`, independent of whether a ledger dir is configured.
     /// Used to verify kernel-authenticated UDS `SO_PEERCRED` / `LOCAL_PEERPID`
-    /// callers belong to the owning chat's process tree.
-    active_origins: Vec<(i32, i32, String)>,
+    /// callers strictly descend from the owning chat's recorded process birth
+    /// identity.
+    active_origins: Vec<(i32, u64, String)>,
 }
 
 #[cfg(unix)]
@@ -187,18 +188,23 @@ fn record(
     let mut state = state();
     // SAFETY: getpgid only inspects our own, unreaped child.
     let pgid = unsafe { libc::getpgid(pid) };
+    let start = super::proc_table::start_time(pid);
     if let Some(origin) = origin {
-        state.active_origins.retain(|(p, _, _)| *p != pid);
-        state.active_origins.push((pid, pgid, origin));
+        if let Some(start) = start {
+            state.active_origins.retain(|(p, _, _)| *p != pid);
+            state.active_origins.push((pid, start, origin));
+        } else {
+            tracing::warn!(
+                pid,
+                "agent started with origin, but process birth time could not be read; peer auth will deny it"
+            );
+        }
     }
     if state.dirs.is_empty() {
         // No engine in this process keeps a ledger (a CLI, a test).
         return;
     }
-    let (Some(start), Some(exe)) = (
-        super::proc_table::start_time(pid),
-        super::proc_table::exe(pid),
-    ) else {
+    let (Some(start), Some(exe)) = (start, super::proc_table::exe(pid)) else {
         tracing::warn!(
             pid,
             "agent started, but the process table can't identify it"
@@ -235,73 +241,75 @@ pub(crate) fn forget(pid: u32) {
 }
 
 /// Verify that a kernel-authenticated peer process (`SO_PEERCRED` /
-/// `LOCAL_PEERPID`) belongs to `chat_id`'s agent process tree, preventing a
-/// sibling chat running under the same OS user from replaying another chat's
+/// `LOCAL_PEERPID`) strictly descends from a live agent spawned for `chat_id`
+/// with a matching recorded process birth time, preventing a sibling chat or
+/// same-session process group manipulation from replaying another chat's
 /// bearer file.
+///
+/// Fails closed whenever no live agent with a recorded birth identity exists
+/// for `chat_id` (in-process test fixtures inject an explicit test authorizer).
 #[cfg(unix)]
 pub fn authorize_peer_pid_for_chat(peer_pid: u32, chat_id: &str) -> bool {
     let expected_origin = zeron_proto::chat_origin(chat_id);
-    let (own_agents, other_agents): (Vec<(i32, i32)>, Vec<(i32, i32)>) = {
+    let (own_agents, other_agents): (Vec<(i32, u64)>, Vec<(i32, u64)>) = {
         let st = state();
         let mut own = Vec::new();
         let mut other = Vec::new();
-        for &(pid, pgid, ref origin) in &st.active_origins {
+        for &(pid, start, ref origin) in &st.active_origins {
             if *origin == expected_origin {
-                own.push((pid, pgid));
+                own.push((pid, start));
             } else {
-                other.push((pid, pgid));
+                other.push((pid, start));
             }
         }
         (own, other)
     };
-    if own_agents.is_empty() && other_agents.is_empty() {
-        // No live OS-spawned agent processes recorded in this engine (e.g.
-        // unit tests with in-process mock harnesses).
-        return true;
+    if own_agents.is_empty() {
+        return false;
     }
+
+    let peer_i32 = match i32::try_from(peer_pid) {
+        Ok(p) if p > 1 => p,
+        _ => return false,
+    };
 
     let table = super::proc_table::read();
     let mut by_pid = std::collections::HashMap::with_capacity(table.len());
     for entry in table {
-        by_pid.insert(entry.pid, (entry.ppid, entry.pgid));
+        by_pid.insert(entry.pid, (entry.ppid, entry.start));
     }
 
-    let peer_i32 = peer_pid as i32;
-    let peer_pgid = by_pid.get(&peer_i32).map(|&(_, pg)| pg).unwrap_or(-1);
-
+    // Walk strictly up the kernel parent chain (`ppid`) verifying recorded
+    // process birth identity (`start`). Never accept process-group (`pgid`)
+    // membership, which can be altered within the same OS session.
     let mut cur = peer_i32;
     let mut hops = 0usize;
     while cur > 1 && hops < 64 {
-        if own_agents
-            .iter()
-            .any(|&(apid, apgid)| cur == apid || (apgid > 0 && apgid == apid && peer_pgid == apgid))
-        {
-            return true;
-        }
-        if other_agents
-            .iter()
-            .any(|&(apid, apgid)| cur == apid || (apgid > 0 && apgid == apid && peer_pgid == apgid))
-        {
-            return false;
-        }
-        match by_pid.get(&cur) {
-            Some(&(ppid, _)) if ppid > 0 && ppid != cur => {
-                cur = ppid;
-                hops += 1;
+        let Some(&(ppid, cur_start)) = by_pid.get(&cur) else {
+            break;
+        };
+        if let Some(start) = cur_start {
+            if own_agents
+                .iter()
+                .any(|&(apid, astart)| apid == cur && astart == start)
+            {
+                return true;
             }
-            _ => break,
+            if other_agents
+                .iter()
+                .any(|&(apid, astart)| apid == cur && astart == start)
+            {
+                return false;
+            }
+        }
+        if ppid > 1 && ppid != cur {
+            cur = ppid;
+            hops += 1;
+        } else {
+            break;
         }
     }
-
-    // If `chat_id` has a live spawned agent process, only processes proven to
-    // belong to its process tree/group may use its grant (blocks even
-    // double-forked setsid orphans from sibling chats!).
-    if !own_agents.is_empty() {
-        return false;
-    }
-    // `chat_id` itself is running an in-process harness while another chat has
-    // a real process: allow the engine's own PID, deny unknown external peers.
-    peer_pid == std::process::id()
+    false
 }
 
 /// Rewrite this process's ledger in every data dir it serves, without the
@@ -975,6 +983,12 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn authorize_peer_pid_isolates_simultaneous_chats() {
+        // Unknown chats (or empty registry) always fail closed.
+        assert!(!authorize_peer_pid_for_chat(
+            std::process::id(),
+            "peer-chat-unregistered"
+        ));
+
         let mut cmd_a = Command::new("/bin/sh");
         cmd_a
             .args(["-c", "sleep 30"])
@@ -991,12 +1005,58 @@ mod tests {
         let mut child_b = crate::process::owned::Child::new(spawn(&mut cmd_b).unwrap());
         let pid_b = child_b.id().unwrap();
 
+        // Wait briefly for `sh` to spawn its `sleep 30` descendant.
+        let mut desc_a = Vec::new();
+        for _ in 0..40 {
+            desc_a = super::super::descendants(pid_a).await;
+            if !desc_a.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(!desc_a.is_empty(), "expected descendant process under chat-a");
+        let child_of_a = desc_a[0].pid as u32;
+
+        // Spawn an unrelated sibling placed directly into chat-a's process group
+        // without descending from chat-a; pgid matching MUST NOT authorize it.
+        let mut cmd_pgid_spoof = std::process::Command::new("/bin/sh");
+        cmd_pgid_spoof.args(["-c", "sleep 30"]);
+        let target_pgid = pid_a as libc::pid_t;
+        // SAFETY: setpgid is async-signal-safe and targets the freshly forked child.
+        unsafe {
+            use std::os::unix::process::CommandExt as _;
+            cmd_pgid_spoof.pre_exec(move || {
+                let _ = libc::setpgid(0, target_pgid);
+                Ok(())
+            });
+        }
+        let mut pgid_spoof = cmd_pgid_spoof.spawn().unwrap();
+        let spoof_pid = pgid_spoof.id();
+
         assert!(authorize_peer_pid_for_chat(pid_a, "peer-chat-a"));
+        assert!(authorize_peer_pid_for_chat(child_of_a, "peer-chat-a"));
         assert!(!authorize_peer_pid_for_chat(pid_b, "peer-chat-a"));
+        assert!(!authorize_peer_pid_for_chat(spoof_pid, "peer-chat-a"));
         assert!(authorize_peer_pid_for_chat(pid_b, "peer-chat-b"));
         assert!(!authorize_peer_pid_for_chat(pid_a, "peer-chat-b"));
+        assert!(!authorize_peer_pid_for_chat(child_of_a, "peer-chat-b"));
         assert!(!authorize_peer_pid_for_chat(std::process::id(), "peer-chat-a"));
+        assert!(!authorize_peer_pid_for_chat(pid_a, "peer-chat-unregistered"));
 
+        // Mismatched recorded birth time (simulating PID reuse) must be denied.
+        {
+            let mut st = state();
+            for entry in &mut st.active_origins {
+                if entry.0 == pid_a as i32 {
+                    entry.1 = entry.1.wrapping_add(1);
+                }
+            }
+        }
+        assert!(!authorize_peer_pid_for_chat(pid_a, "peer-chat-a"));
+        assert!(!authorize_peer_pid_for_chat(child_of_a, "peer-chat-a"));
+
+        let _ = pgid_spoof.kill();
+        let _ = pgid_spoof.wait();
         child_a.shutdown(Duration::from_millis(100)).await;
         child_b.shutdown(Duration::from_millis(100)).await;
     }

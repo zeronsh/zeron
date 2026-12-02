@@ -105,6 +105,10 @@ pub(super) struct Parked {
     /// The runtime's MCP server and its token's grant (dead once dropped).
     pub(super) mcp: Option<zeron_proto::McpServer>,
     pub(super) grant: Option<zeron_mcp::http::Grant>,
+    /// Stamped direct `extra_mcp` servers and their server-scoped gateway grants
+    /// (transferred intact to `drive_run` so parked runtimes keep working tokens).
+    pub(super) extra_mcp: Vec<zeron_proto::McpServer>,
+    pub(super) extra_grants: Vec<zeron_mcp::http::Grant>,
     /// Developer/system instructions stamped at launch.
     pub(super) system_instructions: Option<String>,
     /// Native subagent tools disabled at launch.
@@ -132,8 +136,6 @@ pub(super) struct Parked {
     /// Pre-verified run file path for `ZERON_RUN_FILE` (when `CliOnly` or
     /// `CompactBridge` materialized one at warm start).
     pub(super) run_file: Option<std::path::PathBuf>,
-    /// Whether this warm start included managed external servers in `extra_mcp`.
-    pub(super) include_managed_external_mcp: bool,
     /// The projectless folder its launch made, removed if it ends unused
     /// and still empty.
     made_folder: Option<std::path::PathBuf>,
@@ -369,9 +371,20 @@ impl SessionsEngine {
             request.mcp = mcp.clone();
             request.system_instructions = system_instructions.clone();
             request.disable_native_subagents = disable_native_subagents;
-            request.extra_mcp = self
+            let extra_origin = grant
+                .as_ref()
+                .map(|g| g.origin().clone())
+                .unwrap_or_else(|| zeron_mcp::Origin {
+                    chat_id: Some(chat_id.to_owned()),
+                    device_id: Some(self.inner.device_id.clone()),
+                    access: request.effective_access(),
+                    cwd: Some(request.cwd.clone()),
+                    ..Default::default()
+                });
+            let (extra_mcp, extra_grants) = self
                 .inner
-                .extra_mcp_servers(grant.as_ref(), include_managed_external_mcp);
+                .extra_mcp_servers(Some(&extra_origin), include_managed_external_mcp);
+            request.extra_mcp = extra_mcp.clone();
             let extra_mcp_key = super::extra_mcp_digest(&request.extra_mcp);
             request.env.insert(
                 zeron_proto::ORIGIN_ENV.into(),
@@ -414,6 +427,8 @@ impl SessionsEngine {
                 tools_mode,
                 mcp,
                 grant,
+                extra_mcp,
+                extra_grants,
                 system_instructions,
                 disable_native_subagents,
                 execution_lease: Arc::new(execution_lease),
@@ -425,7 +440,6 @@ impl SessionsEngine {
                 delegation,
                 extra_mcp_key,
                 run_file,
-                include_managed_external_mcp,
                 made_folder: made_folder.clone(),
             }))
         };

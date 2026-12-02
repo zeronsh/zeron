@@ -150,6 +150,15 @@ struct InFlightCall {
     abort: tokio::task::AbortHandle,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum GrantScope {
+    /// General run capability for `/mcp` and `/mcp/pool/*`. Never valid on `/mcp/server/{id}`.
+    Run,
+    /// Narrowly scoped capability for ONE managed external MCP server (`/mcp/server/{id}`).
+    /// Never written to `ZERON_RUN_FILE` and never valid on `/mcp`, `/mcp/pool/*`, or any other server.
+    ExternalServer(String),
+}
+
 /// One run's access: who it speaks for, its tools (made at its first
 /// call), its calls in flight (so a 2025 client's
 /// `notifications/cancelled` can stop one) and its `subscriptions/listen`
@@ -158,12 +167,15 @@ struct InFlightCall {
 struct GrantState {
     token: String,
     origin: Origin,
+    scope: GrantScope,
     tools: std::sync::OnceLock<Arc<Tools>>,
     revoked: AtomicBool,
+    revoked_notify: Arc<tokio::sync::Notify>,
     uds_only: AtomicBool,
     in_flight: Mutex<HashMap<String, InFlightCall>>,
     next_call_seq: std::sync::atomic::AtomicU64,
     listens: Mutex<HashMap<u64, tokio::task::AbortHandle>>,
+    active_streams: Mutex<std::collections::HashSet<u64>>,
     next_listen: std::sync::atomic::AtomicU64,
 }
 
@@ -191,28 +203,243 @@ impl Drop for TokenDirGuard {
     fn drop(&mut self) {
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&self.dir, std::fs::Permissions::from_mode(0o700));
+            remove_owned_dir_nofollow(&self.dir);
         }
-        let _ = std::fs::remove_dir_all(&self.dir);
+        #[cfg(not(unix))]
+        {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
     }
 }
 
 const TOKEN_DIR_PREFIX: &str = "zeron-mcp-grants-";
 
+#[cfg(unix)]
+fn c_path(path: &std::path::Path) -> Option<std::ffi::CString> {
+    use std::os::unix::ffi::OsStrExt as _;
+    std::ffi::CString::new(path.as_os_str().as_bytes()).ok()
+}
+
+#[cfg(unix)]
+fn open_dir_nofollow(path: &std::path::Path) -> Option<std::os::fd::OwnedFd> {
+    use std::os::fd::FromRawFd as _;
+    let c = c_path(path)?;
+    // SAFETY: `c` is NUL-terminated; flags prevent following symlinks.
+    let fd = unsafe {
+        libc::open(
+            c.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return None;
+    }
+    // SAFETY: `fd` was just returned by `open`.
+    Some(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) })
+}
+
+#[cfg(unix)]
+fn fstat_fd(fd: std::os::fd::RawFd) -> Option<libc::stat> {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `fd` is valid and `st` is writable.
+    if unsafe { libc::fstat(fd, &mut st) } == 0 {
+        Some(st)
+    } else {
+        None
+    }
+}
+
+#[cfg(unix)]
+fn is_owned_dir(st: &libc::stat, euid: libc::uid_t) -> bool {
+    (st.st_mode & libc::S_IFMT) == libc::S_IFDIR && st.st_uid == euid
+}
+
+/// Set mode `0o700` on `c_name` under verified directory `parent_fd` WITHOUT
+/// ever following a symlink.
+#[cfg(unix)]
+fn chmod_owned_child_dir_nofollow(
+    parent_fd: std::os::fd::RawFd,
+    c_name: &std::ffi::CStr,
+    euid: libc::uid_t,
+) -> Option<(u64, u64)> {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `parent_fd` is an open directory FD and `c_name` is NUL-terminated.
+    if unsafe { libc::fstatat(parent_fd, c_name.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) }
+        != 0
+    {
+        return None;
+    }
+    if !is_owned_dir(&st, euid) {
+        return None;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::{AsRawFd as _, FromRawFd as _};
+        // Open an inode-pinned `O_PATH` handle (works even on mode `0300` dirs
+        // without needing read permission) and verify it matches the lstat inode.
+        let child_raw = unsafe {
+            libc::openat(
+                parent_fd,
+                c_name.as_ptr(),
+                libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if child_raw < 0 {
+            return None;
+        }
+        let child_fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(child_raw) };
+        let fd_st = fstat_fd(child_fd.as_raw_fd())?;
+        if !is_owned_dir(&fd_st, euid)
+            || fd_st.st_dev != st.st_dev
+            || fd_st.st_ino != st.st_ino
+        {
+            return None;
+        }
+        let proc_fd = std::ffi::CString::new(format!("/proc/self/fd/{}", child_fd.as_raw_fd())).ok()?;
+        if unsafe { libc::chmod(proc_fd.as_ptr(), 0o700) } != 0 {
+            return None;
+        }
+        Some((fd_st.st_dev as u64, fd_st.st_ino as u64))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        // macOS/BSD implement `AT_SYMLINK_NOFOLLOW` natively on `fchmodat`,
+        // ensuring chmod never follows a symlink even under a race.
+        if unsafe {
+            libc::fchmodat(
+                parent_fd,
+                c_name.as_ptr(),
+                0o700,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        } != 0
+        {
+            return None;
+        }
+        Some((st.st_dev as u64, st.st_ino as u64))
+    }
+}
+
+/// Recursively remove directory `c_name` under verified directory `parent_fd`
+/// using `openat(O_NOFOLLOW)` + `unlinkat` without ever traversing symlinks.
+#[cfg(unix)]
+fn remove_dir_tree_at_nofollow(
+    parent_fd: std::os::fd::RawFd,
+    c_name: &std::ffi::CStr,
+    euid: libc::uid_t,
+    depth: usize,
+) {
+    use std::os::fd::{AsRawFd as _, FromRawFd as _, IntoRawFd as _};
+    if depth > 8 {
+        return;
+    }
+    let Some((expected_dev, expected_ino)) = chmod_owned_child_dir_nofollow(parent_fd, c_name, euid)
+    else {
+        return;
+    };
+    let raw = unsafe {
+        libc::openat(
+            parent_fd,
+            c_name.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if raw < 0 {
+        return;
+    }
+    let dir_fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(raw) };
+    let Some(st) = fstat_fd(dir_fd.as_raw_fd()) else {
+        return;
+    };
+    if !is_owned_dir(&st, euid)
+        || st.st_dev as u64 != expected_dev
+        || st.st_ino as u64 != expected_ino
+    {
+        return;
+    }
+    // SAFETY: `fdopendir` takes ownership of the raw fd on success.
+    let dirp = unsafe { libc::fdopendir(dir_fd.into_raw_fd()) };
+    if dirp.is_null() {
+        return;
+    }
+    let sub_fd = unsafe { libc::dirfd(dirp) };
+    loop {
+        // SAFETY: `readdir` on a valid DIR* owned exclusively by this frame.
+        let ent = unsafe { libc::readdir(dirp) };
+        if ent.is_null() {
+            break;
+        }
+        let name_cstr = unsafe { std::ffi::CStr::from_ptr((*ent).d_name.as_ptr()) };
+        let name_bytes = name_cstr.to_bytes();
+        if name_bytes == b"." || name_bytes == b".." {
+            continue;
+        }
+        let mut child_st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe {
+            libc::fstatat(
+                sub_fd,
+                name_cstr.as_ptr(),
+                &mut child_st,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        } != 0
+        {
+            continue;
+        }
+        if (child_st.st_mode & libc::S_IFMT) == libc::S_IFDIR {
+            remove_dir_tree_at_nofollow(sub_fd, name_cstr, euid, depth + 1);
+        } else {
+            let _ = unsafe { libc::unlinkat(sub_fd, name_cstr.as_ptr(), 0) };
+        }
+    }
+    unsafe { libc::closedir(dirp) };
+    let _ = unsafe { libc::unlinkat(parent_fd, c_name.as_ptr(), libc::AT_REMOVEDIR) };
+}
+
+#[cfg(unix)]
+fn remove_owned_dir_nofollow(dir: &std::path::Path) {
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::ffi::OsStrExt as _;
+    let Some(parent) = dir.parent() else {
+        return;
+    };
+    let Some(name) = dir.file_name() else {
+        return;
+    };
+    let Ok(c_name) = std::ffi::CString::new(name.as_bytes()) else {
+        return;
+    };
+    let Some(parent_fd) = open_dir_nofollow(parent) else {
+        return;
+    };
+    let euid = unsafe { libc::geteuid() };
+    remove_dir_tree_at_nofollow(parent_fd.as_raw_fd(), &c_name, euid, 0);
+}
+
 /// Best-effort cleanup of stale `zeron-mcp-grants-{dead_pid}-*` directories
-/// left behind in `temp_dir` if a previous engine process exited via `SIGKILL`.
-/// Live engine processes are never touched.
+/// inside a verified, user-owned `base` directory. Never follows symlinks and
+/// never touches files or directories owned by another user or live engine PIDs.
 #[cfg(unix)]
 fn sweep_dead_token_dirs(base: &std::path::Path) {
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::ffi::OsStrExt as _;
+    let euid = unsafe { libc::geteuid() };
+    let Some(base_fd) = open_dir_nofollow(base) else {
+        return;
+    };
+    let Some(base_st) = fstat_fd(base_fd.as_raw_fd()) else {
+        return;
+    };
+    if !is_owned_dir(&base_st, euid) {
+        return;
+    }
     let Ok(entries) = std::fs::read_dir(base) else {
         return;
     };
     let my_pid = std::process::id();
     for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else {
+        let os_name = entry.file_name();
+        let Some(name) = os_name.to_str() else {
             continue;
         };
         let Some(rest) = name.strip_prefix(TOKEN_DIR_PREFIX) else {
@@ -230,36 +457,76 @@ fn sweep_dead_token_dirs(base: &std::path::Path) {
         // SAFETY: `kill(pid, 0)` sends no signal and only probes existence.
         let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
         if rc == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
-            let path = entry.path();
-            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700));
-            let _ = std::fs::remove_dir_all(path);
+            if let Ok(c_name) = std::ffi::CString::new(os_name.as_bytes()) {
+                remove_dir_tree_at_nofollow(base_fd.as_raw_fd(), &c_name, euid, 0);
+            }
         }
     }
 }
 
+/// Engine-owned, `0700` user-private anchor directory for per-engine grant
+/// directories so dead-PID cleanup never operates directly across shared `/tmp`.
+#[cfg(unix)]
+fn verified_grant_root() -> Option<PathBuf> {
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::fs::DirBuilderExt;
+    let euid = unsafe { libc::geteuid() };
+    let root = std::env::temp_dir().join(format!("{TOKEN_DIR_PREFIX}u{euid}"));
+    let mut b = std::fs::DirBuilder::new();
+    b.mode(0o700);
+    let _ = b.create(&root);
+    let fd = open_dir_nofollow(&root)?;
+    let st = fstat_fd(fd.as_raw_fd())?;
+    if !is_owned_dir(&st, euid) {
+        return None;
+    }
+    // Tighten via verified FD only (never pathname chmod).
+    if (st.st_mode & 0o077) != 0 && unsafe { libc::fchmod(fd.as_raw_fd(), 0o700) } != 0 {
+        return None;
+    }
+    Some(root)
+}
+
 fn create_private_token_dir() -> std::io::Result<TokenDirGuard> {
-    let base = std::env::temp_dir();
     #[cfg(unix)]
-    sweep_dead_token_dirs(&base);
+    let base = if let Some(root) = verified_grant_root() {
+        sweep_dead_token_dirs(&root);
+        root
+    } else {
+        // Fallback if the shared root path was unexpectedly pre-occupied:
+        // create a unique directory directly and skip sweeping.
+        std::env::temp_dir()
+    };
+    #[cfg(not(unix))]
+    let base = std::env::temp_dir();
     let name = format!("{TOKEN_DIR_PREFIX}{}-{}", std::process::id(), uuid::Uuid::new_v4());
     let dir = base.join(name);
     let mut builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(&dir)?;
+    #[cfg(unix)]
+    {
         // Mode `0300` (`-wx------`): child shells that know their own
         // 128-bit grant leaf directory can traverse into it (`+x`), and the
         // engine can create/remove leaf dirs (`+w`), while directory listing
         // (`readdir`/`ls`) on the shared parent fails with `EACCES` — preventing
         // sibling chats from enumerating each other's live grant files.
-        builder.mode(0o300);
-    }
-    builder.create(&dir)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        // Enforce exact mode regardless of process umask.
-        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o300));
+        // Set via verified no-follow FD so umask never weakens it.
+        use std::os::fd::AsRawFd as _;
+        let Some(fd) = open_dir_nofollow(&dir) else {
+            let _ = std::fs::remove_dir(&dir);
+            return Err(std::io::Error::other("could not verify newly created grant directory"));
+        };
+        if unsafe { libc::fchmod(fd.as_raw_fd(), 0o300) } != 0 {
+            let err = std::io::Error::last_os_error();
+            drop(fd);
+            let _ = std::fs::remove_dir(&dir);
+            return Err(err);
+        }
     }
     Ok(TokenDirGuard { dir })
 }
@@ -361,9 +628,22 @@ struct Inner {
     grants: Mutex<Vec<Arc<GrantState>>>,
     token_dir: std::sync::OnceLock<TokenDirGuard>,
     token_dir_lock: Mutex<()>,
-    peer_authorizer: std::sync::OnceLock<PeerAuthorizer>,
+    peer_authorizer: Mutex<Option<PeerAuthorizer>>,
     #[cfg(unix)]
     socket_path: Option<PathBuf>,
+}
+
+impl Inner {
+    fn has_peer_authenticated_transport(&self) -> bool {
+        #[cfg(unix)]
+        {
+            self.socket_path.is_some()
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    }
 }
 
 /// A run's access to the endpoint: its token works until this drops.
@@ -380,18 +660,36 @@ impl Grant {
         &self.state.token
     }
 
-    /// Require that this grant is presented ONLY over the engine's private Unix
-    /// domain socket (with kernel `SO_PEERCRED` / `LOCAL_PEERPID` process-tree
-    /// verification), rejecting loopback TCP replay with HTTP 403.
-    pub fn require_uds_peer_identity(&self) {
-        #[cfg(unix)]
-        if self
-            .inner
-            .upgrade()
-            .is_some_and(|inner| inner.socket_path.is_some())
-        {
-            self.state.uds_only.store(true, Ordering::Release);
+    /// The run's origin metadata.
+    pub fn origin(&self) -> &Origin {
+        &self.state.origin
+    }
+
+    /// Require that this grant is presented ONLY over a kernel peer-authenticated
+    /// local transport (private Unix domain socket with `SO_PEERCRED` /
+    /// `LOCAL_PEERPID`), rejecting loopback TCP replay with HTTP 403.
+    ///
+    /// Fails closed when no peer-authenticated local transport is available (for
+    /// example on Windows or if Unix socket binding failed), so callers never
+    /// silently fall back to an unauthenticated replayable CLI bearer.
+    pub fn require_uds_peer_identity(&self) -> std::io::Result<()> {
+        if self.state.scope != GrantScope::Run {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "peer-authenticated CLI mode requires a general run grant",
+            ));
         }
+        let Some(inner) = self.inner.upgrade() else {
+            return Err(std::io::Error::other("MCP HTTP server is closed"));
+        };
+        if !inner.has_peer_authenticated_transport() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "peer-authenticated local MCP transport is unavailable",
+            ));
+        }
+        self.state.uds_only.store(true, Ordering::Release);
+        Ok(())
     }
 
     fn ensure_token_dir(inner: &Inner) -> std::io::Result<PathBuf> {
@@ -433,6 +731,12 @@ impl Grant {
     /// `KEY`/`SECRET`/`TOKEN` substring so harness shell env policies preserve
     /// it).
     pub fn run_file(&self) -> std::io::Result<PathBuf> {
+        if self.state.scope != GrantScope::Run {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "external server gateway grants cannot be written to ZERON_RUN_FILE",
+            ));
+        }
         let mut slot = lock(&self.run_file);
         if let Some(guard) = slot.as_ref() {
             return Ok(guard.path.clone());
@@ -441,6 +745,12 @@ impl Grant {
             .inner
             .upgrade()
             .ok_or_else(|| std::io::Error::other("MCP HTTP server is closed"))?;
+        if self.state.uds_only.load(Ordering::Acquire) && !inner.has_peer_authenticated_transport() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "peer-authenticated local MCP transport is unavailable",
+            ));
+        }
         let dir = Self::ensure_token_dir(&inner)?;
         let mut obj = json!({
             "url": format!("http://127.0.0.1:{}/mcp", inner.port),
@@ -460,7 +770,10 @@ impl Grant {
 
 impl std::fmt::Debug for Grant {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Grant").field("origin", &self.state.origin).finish()
+        f.debug_struct("Grant")
+            .field("origin", &self.state.origin)
+            .field("scope", &self.state.scope)
+            .finish()
     }
 }
 
@@ -471,7 +784,7 @@ impl Drop for Grant {
         }
         // Mark revoked under the in_flight lock BEFORE draining so no
         // concurrent request that already passed header auth can start a new
-        // tool or pool dispatch after revocation begins.
+        // tool, pool, or external gateway stream after revocation begins.
         {
             let mut in_flight = lock(&self.state.in_flight);
             self.state.revoked.store(true, Ordering::Release);
@@ -479,6 +792,9 @@ impl Drop for Grant {
                 call.abort.abort();
             }
         }
+        // Wake all active downstream gateway bodies immediately so open SSE
+        // subscriptions drop their upstream streams and close cleanly.
+        self.state.revoked_notify.notify_waiters();
         {
             let mut listens = lock(&self.state.listens);
             for (_, stream) in listens.drain() {
@@ -520,7 +836,7 @@ impl McpHttpServer {
         factory: ToolsFactory,
         external: Option<Arc<dyn ExternalMcpProxy>>,
     ) -> std::io::Result<Self> {
-        Self::bind_inner(factory, external, None, MAX_CONNECTIONS).await
+        Self::bind_inner(factory, external, None, MAX_CONNECTIONS, true).await
     }
 
     /// Bind `127.0.0.1` on a free port with both the `/mcp/server/{id}` proxy
@@ -530,13 +846,19 @@ impl McpHttpServer {
         external: Option<Arc<dyn ExternalMcpProxy>>,
         pool: Option<Arc<dyn ExternalMcpPool>>,
     ) -> std::io::Result<Self> {
-        Self::bind_inner(factory, external, pool, MAX_CONNECTIONS).await
+        Self::bind_inner(factory, external, pool, MAX_CONNECTIONS, true).await
     }
 
     /// [`Self::bind`], serving at most `max_connections` at once.
     #[cfg(test)]
     async fn bind_with(factory: ToolsFactory, max_connections: usize) -> std::io::Result<Self> {
-        Self::bind_inner(factory, None, None, max_connections).await
+        Self::bind_inner(factory, None, None, max_connections, true).await
+    }
+
+    /// Bind TCP only (simulating a Unix socket bind failure) for tests.
+    #[cfg(test)]
+    pub async fn bind_without_uds_for_test(factory: ToolsFactory) -> std::io::Result<Self> {
+        Self::bind_inner(factory, None, None, MAX_CONNECTIONS, false).await
     }
 
     async fn bind_inner(
@@ -544,19 +866,26 @@ impl McpHttpServer {
         external: Option<Arc<dyn ExternalMcpProxy>>,
         pool: Option<Arc<dyn ExternalMcpPool>>,
         max_connections: usize,
+        enable_uds: bool,
     ) -> std::io::Result<Self> {
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
         let port = listener.local_addr()?.port();
+        #[cfg(not(unix))]
+        let _ = enable_uds;
         #[cfg(unix)]
-        let (uds_listener, socket_guard, socket_path) = match bind_private_unix_socket() {
-            Ok((l, guard)) => {
-                let p = guard.path.clone();
-                (Some(l), Some(guard), Some(p))
+        let (uds_listener, socket_guard, socket_path) = if enable_uds {
+            match bind_private_unix_socket() {
+                Ok((l, guard)) => {
+                    let p = guard.path.clone();
+                    (Some(l), Some(guard), Some(p))
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "mcp http: could not bind private Unix socket; CLI-only mode will fall back to MCP transport");
+                    (None, None, None)
+                }
             }
-            Err(err) => {
-                tracing::warn!(error = %err, "mcp http: could not bind private Unix socket; falling back to loopback TCP");
-                (None, None, None)
-            }
+        } else {
+            (None, None, None)
         };
         let inner = Arc::new(Inner {
             port,
@@ -566,7 +895,7 @@ impl McpHttpServer {
             grants: Mutex::new(Vec::new()),
             token_dir: std::sync::OnceLock::new(),
             token_dir_lock: Mutex::new(()),
-            peer_authorizer: std::sync::OnceLock::new(),
+            peer_authorizer: Mutex::new(None),
             #[cfg(unix)]
             socket_path,
         });
@@ -634,11 +963,17 @@ impl McpHttpServer {
         })
     }
 
-    /// Install a kernel-peer-PID authorizer used on Unix domain socket
-    /// connections to verify that the caller belongs to the owning chat's
-    /// process tree.
+    /// Install (or replace, e.g. in in-process test fixtures) the kernel
+    /// peer-PID authorizer used on Unix domain socket connections to verify
+    /// that the caller belongs to the owning chat's process tree.
     pub fn set_peer_authorizer(&self, auth: PeerAuthorizer) {
-        let _ = self.inner.peer_authorizer.set(auth);
+        *lock(&self.inner.peer_authorizer) = Some(auth);
+    }
+
+    /// Whether a kernel peer-authenticated local transport (Unix domain socket
+    /// with `SO_PEERCRED` / `LOCAL_PEERPID`) is active on this server.
+    pub fn has_peer_authenticated_transport(&self) -> bool {
+        self.inner.has_peer_authenticated_transport()
     }
 
     #[cfg(unix)]
@@ -660,18 +995,38 @@ impl McpHttpServer {
         format!("http://127.0.0.1:{}/mcp/server/{}", self.inner.port, server_id)
     }
 
-    /// A fresh token for one run speaking as `origin`.
+    /// A fresh general run token speaking as `origin` (valid for `/mcp` and
+    /// `/mcp/pool/*`; refused on `/mcp/server/{id}`).
     pub fn grant(&self, origin: Origin) -> std::io::Result<Grant> {
+        self.mint_grant(origin, GrantScope::Run)
+    }
+
+    /// A fresh narrowly scoped native gateway capability for ONE managed
+    /// external MCP server (`/mcp/server/{server_id}`). Cannot be written to
+    /// `ZERON_RUN_FILE`, cannot access `/mcp` or `/mcp/pool/*`, and cannot
+    /// access any other server ID.
+    pub fn grant_external_server(
+        &self,
+        origin: Origin,
+        server_id: impl Into<String>,
+    ) -> std::io::Result<Grant> {
+        self.mint_grant(origin, GrantScope::ExternalServer(server_id.into()))
+    }
+
+    fn mint_grant(&self, origin: Origin, scope: GrantScope) -> std::io::Result<Grant> {
         let token = zeron_rpc::ipc_auth::generate_token()?;
         let state = Arc::new(GrantState {
             token,
             origin,
+            scope,
             tools: std::sync::OnceLock::new(),
             revoked: AtomicBool::new(false),
+            revoked_notify: Arc::new(tokio::sync::Notify::new()),
             uds_only: AtomicBool::new(false),
             in_flight: Mutex::new(HashMap::new()),
             next_call_seq: std::sync::atomic::AtomicU64::new(1),
             listens: Mutex::new(HashMap::new()),
+            active_streams: Mutex::new(std::collections::HashSet::new()),
             next_listen: std::sync::atomic::AtomicU64::new(0),
         });
         lock(&self.inner.grants).push(state.clone());
@@ -702,6 +1057,15 @@ impl McpHttpServer {
         lock(&self.inner.grants)
             .iter()
             .map(|grant| lock(&grant.listens).len())
+            .sum()
+    }
+
+    /// External gateway response bodies streaming now, across grants (tests,
+    /// diagnostics).
+    pub fn external_streams_open(&self) -> usize {
+        lock(&self.inner.grants)
+            .iter()
+            .map(|grant| lock(&grant.active_streams).len())
             .sum()
     }
     /// Serve one in-memory bidirectional stream (tests with deterministic
@@ -751,6 +1115,10 @@ struct ConnPhaseState {
     frame: ReadFrameState,
     header_buf: Vec<u8>,
     sleep_waker: Option<std::task::Waker>,
+    /// Set whenever a chunked/opaque-body request is seen on this connection so
+    /// `serve_io` closes the socket right after the response instead of letting
+    /// pipelined follow-up bytes inherit the 5-minute keep-alive idle window.
+    saw_opaque_body: bool,
 }
 
 struct ConnPhase {
@@ -764,8 +1132,13 @@ impl ConnPhase {
                 frame: ReadFrameState::InitialHeader(tokio::time::Instant::now()),
                 header_buf: Vec::new(),
                 sleep_waker: None,
+                saw_opaque_body: false,
             }),
         }
+    }
+
+    fn take_saw_opaque_body(&self) -> bool {
+        std::mem::take(&mut lock(&self.state).saw_opaque_body)
     }
 
     fn on_bytes_read(&self, mut bytes: &[u8]) {
@@ -797,6 +1170,7 @@ impl ConnPhase {
                             bytes = &bytes[consumed_from_new..];
                             if chunked {
                                 st.frame = ReadFrameState::OpaqueBody;
+                                st.saw_opaque_body = true;
                             } else if let Some(len) = content_len {
                                 if len == 0 {
                                     st.frame = ReadFrameState::Idle;
@@ -1036,8 +1410,10 @@ where
         async move {
             let mut response = handle(inner, request, peer_pid).await;
             // Close rejected / unauthenticated connections immediately so they
-            // cannot hold a `MAX_CONNECTIONS` slot idle for 5 minutes.
-            if response.status().is_client_error() {
+            // cannot hold a `MAX_CONNECTIONS` slot idle for 5 minutes, and
+            // close after chunked/opaque-body requests so pipelined follow-up
+            // headers cannot lose their header start timestamp.
+            if response.status().is_client_error() || phase.take_saw_opaque_body() {
                 response
                     .headers_mut()
                     .insert(hyper::header::CONNECTION, HeaderValue::from_static("close"));
@@ -1355,6 +1731,64 @@ where
     }
 }
 
+/// Downstream HTTP body wrapper for `/mcp/server/{id}` that keeps the grant
+/// tracking the stream past response headers, wakes immediately on `Grant::drop`,
+/// and drops the upstream response body on either revocation or client disconnect.
+struct RevocableBody {
+    grant: Arc<GrantState>,
+    stream_id: u64,
+    inner: Option<Body>,
+    revoked: Pin<Box<tokio::sync::futures::OwnedNotified>>,
+}
+
+impl Drop for RevocableBody {
+    fn drop(&mut self) {
+        self.inner = None;
+        lock(&self.grant.active_streams).remove(&self.stream_id);
+    }
+}
+
+impl hyper::body::Body for RevocableBody {
+    type Data = Bytes;
+    type Error = std::io::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        if self.grant.revoked.load(Ordering::Acquire) || self.revoked.as_mut().poll(cx).is_ready() {
+            self.inner = None;
+            return Poll::Ready(Some(Err(std::io::Error::new(
+                std::io::ErrorKind::ConnectionAborted,
+                "grant revoked",
+            ))));
+        }
+        let Some(inner) = self.inner.as_mut() else {
+            return Poll::Ready(None);
+        };
+        let poll = Pin::new(inner).poll_frame(cx);
+        if matches!(poll, Poll::Ready(None) | Poll::Ready(Some(Err(_)))) {
+            self.inner = None;
+        }
+        poll
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.grant.revoked.load(Ordering::Acquire)
+            || self.inner.as_ref().is_none_or(|b| b.is_end_stream())
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        if self.grant.revoked.load(Ordering::Acquire) {
+            hyper::body::SizeHint::with_exact(0)
+        } else {
+            self.inner
+                .as_ref()
+                .map_or_else(|| hyper::body::SizeHint::with_exact(0), |b| b.size_hint())
+        }
+    }
+}
+
 async fn handle_external(
     inner: &Inner,
     grant: Arc<GrantState>,
@@ -1401,7 +1835,32 @@ async fn handle_external(
     };
     match forwarded {
         Ok(ext) => {
-            let mut response = Response::new(ext.body);
+            // Atomically register the live downstream stream under the same
+            // lock `Grant::drop` uses to set `revoked = true`, enabling the
+            // revocation waiter before checking `revoked` so no wakeup is lost.
+            let mut revoked = Box::pin(grant.revoked_notify.clone().notified_owned());
+            revoked.as_mut().enable();
+            let stream_id = {
+                let _in_flight = lock(&grant.in_flight);
+                if grant.revoked.load(Ordering::Acquire) {
+                    drop(ext.body);
+                    let mut resp = refusal(StatusCode::UNAUTHORIZED, "token revoked");
+                    resp.headers_mut()
+                        .insert("www-authenticate", HeaderValue::from_static("Bearer"));
+                    return resp;
+                }
+                let id = grant.next_listen.fetch_add(1, Ordering::Relaxed);
+                lock(&grant.active_streams).insert(id);
+                id
+            };
+            let guarded = RevocableBody {
+                grant,
+                stream_id,
+                inner: Some(ext.body),
+                revoked,
+            }
+            .boxed_unsync();
+            let mut response = Response::new(guarded);
             *response.status_mut() = ext.status;
             let mut last_name: Option<hyper::header::HeaderName> = None;
             for (name, value) in ext.headers {
@@ -1450,6 +1909,7 @@ async fn handle_pool(
     let method = request.method().clone();
     match (method, path) {
         (Method::GET, "/mcp/pool/servers") => {
+            tools_for(inner, &grant).notify_authenticated_dispatch("mcp", "servers", None);
             match run_under_grant(&grant, async move { pool.list_servers().await }).await {
                 Ok(servers) => json_response(StatusCode::OK, &json!({ "servers": servers })),
                 Err(resp) => resp,
@@ -1460,6 +1920,7 @@ async fn handle_pool(
                 Ok(v) => v,
                 Err(resp) => return resp,
             };
+            tools_for(inner, &grant).notify_authenticated_dispatch("mcp", "tools", None);
             let server = body
                 .get("server")
                 .and_then(Value::as_str)
@@ -1497,6 +1958,7 @@ async fn handle_pool(
             let Some(tool) = body.get("tool").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned) else {
                 return json_response(StatusCode::BAD_REQUEST, &json!({ "error": "missing `tool`" }));
             };
+            tools_for(inner, &grant).notify_authenticated_dispatch("mcp", "schema", None);
             match run_under_grant(&grant, async move { pool.tool_schema(&scope, server, tool).await }).await {
                 Ok(Ok(schema)) => json_response(
                     StatusCode::OK,
@@ -1526,6 +1988,7 @@ async fn handle_pool(
                 return json_response(StatusCode::BAD_REQUEST, &json!({ "error": "missing `tool`" }));
             };
             let arguments = body.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            tools_for(inner, &grant).notify_authenticated_dispatch(&server, &tool, None);
             match run_under_grant(&grant, async move {
                 pool.call_tool(&scope, server, tool, arguments).await
             })
@@ -1585,13 +2048,31 @@ async fn authorize_grant(
             .insert("www-authenticate", HeaderValue::from_static("Bearer"));
         return Err(response);
     }
-    if grant.uds_only.load(Ordering::Acquire) && peer_pid.is_none() {
-        return Err(refusal(
-            StatusCode::FORBIDDEN,
-            "CLI grant requires local socket peer authentication",
-        ));
-    }
-    if let (Some(pid), Some(auth)) = (peer_pid, inner.peer_authorizer.get().cloned()) {
+    let authorizer = lock(&inner.peer_authorizer).clone();
+    if grant.uds_only.load(Ordering::Acquire) {
+        let Some(pid) = peer_pid else {
+            return Err(refusal(
+                StatusCode::FORBIDDEN,
+                "CLI grant requires local socket peer authentication",
+            ));
+        };
+        let Some(auth) = authorizer else {
+            return Err(refusal(
+                StatusCode::FORBIDDEN,
+                "CLI grant requires a configured peer process authorizer",
+            ));
+        };
+        let origin = grant.origin.clone();
+        let allowed = tokio::task::spawn_blocking(move || auth(pid, &origin))
+            .await
+            .unwrap_or(false);
+        if !allowed {
+            return Err(refusal(
+                StatusCode::FORBIDDEN,
+                "bearer token belongs to a different agent process",
+            ));
+        }
+    } else if let (Some(pid), Some(auth)) = (peer_pid, authorizer) {
         let origin = grant.origin.clone();
         let allowed = tokio::task::spawn_blocking(move || auth(pid, &origin))
             .await
@@ -1624,6 +2105,12 @@ async fn handle(
             Ok(g) => g,
             Err(resp) => return resp,
         };
+        if grant.scope != GrantScope::Run {
+            return refusal(
+                StatusCode::FORBIDDEN,
+                "external server gateway capability cannot access Zeron pool endpoints",
+            );
+        }
         let path = request.uri().path().to_owned();
         return handle_pool(&inner, grant, &path, request).await;
     }
@@ -1635,6 +2122,19 @@ async fn handle(
                 return resp;
             }
         };
+        match &grant.scope {
+            GrantScope::ExternalServer(allowed_id) if allowed_id == &server_id => {}
+            _ => {
+                tracing::warn!(
+                    server = %server_id,
+                    "mcp gateway: refused grant not scoped to this external server"
+                );
+                return refusal(
+                    StatusCode::FORBIDDEN,
+                    "request requires a capability scoped to this external MCP server",
+                );
+            }
+        }
         return handle_external(&inner, grant, server_id, headers, request).await;
     }
     if request.uri().path() != "/mcp" {
@@ -1652,6 +2152,12 @@ async fn handle(
         Ok(g) => g,
         Err(resp) => return resp,
     };
+    if grant.scope != GrantScope::Run {
+        return refusal(
+            StatusCode::FORBIDDEN,
+            "external server gateway capability cannot access Zeron MCP endpoint",
+        );
+    }
     let body = match collect_body_bounded(request.into_body()).await {
         Ok(bytes) => bytes,
         Err(resp) => return resp,

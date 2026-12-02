@@ -148,13 +148,18 @@ pub struct McpServers {
     vault_listed_at: Mutex<Option<Instant>>,
     /// One listing at a time for runs starting together.
     run_refresh: tokio::sync::Mutex<()>,
-    /// Failure backoff for `refresh_for_run` so repeated queued runs don't each
-    /// stall for `RUN_REFRESH_WAIT` while Vault is slow or unreachable.
+    /// Failure backoff for `refresh_for_run` list/transport errors so repeated
+    /// queued runs don't each stall for `RUN_REFRESH_WAIT` while Vault is slow
+    /// or unreachable.
     vault_prefetch_backoff: Mutex<Option<Instant>>,
     vault_prefetch_failures: std::sync::atomic::AtomicU32,
+    /// Per-connection backoff for transient batch grant misses so a single
+    /// failing server does not get re-fetched on every run while healthy
+    /// servers remain immediately usable.
+    vault_grant_backoff: Mutex<HashMap<String, (u32, Instant)>>,
     /// Per-server monotonic revision for Vault connections, bumped whenever
     /// Vault snapshot refresh observes a change in URL, transport, auth,
-    /// account, or enabled state.
+    /// account, device authorization, headers/scopes, status, or update time.
     vault_revisions: Mutex<HashMap<String, u64>>,
     /// Changes agents asked for, waiting for the person here (`requests`).
     requests: Mutex<Vec<zeron_proto::McpRequestView>>,
@@ -230,6 +235,7 @@ impl McpServers {
             run_refresh: tokio::sync::Mutex::new(()),
             vault_prefetch_backoff: Mutex::new(None),
             vault_prefetch_failures: std::sync::atomic::AtomicU32::new(0),
+            vault_grant_backoff: Mutex::new(HashMap::new()),
             vault_revisions: Mutex::new(HashMap::new()),
             requests: Mutex::new(Vec::new()),
             answering: Mutex::default(),
@@ -276,6 +282,7 @@ impl McpServers {
             run_refresh: tokio::sync::Mutex::new(()),
             vault_prefetch_backoff: Mutex::new(None),
             vault_prefetch_failures: std::sync::atomic::AtomicU32::new(0),
+            vault_grant_backoff: Mutex::new(HashMap::new()),
             vault_revisions: Mutex::new(HashMap::new()),
             requests: Mutex::new(Vec::new()),
             answering: Mutex::default(),
@@ -498,12 +505,50 @@ impl McpServers {
             && let Some(ids) = self.uncached_ready_vault_ids()
             && !ids.is_empty()
         {
+            let start_revs: HashMap<String, (u64, (u64, u64))> = ids
+                .iter()
+                .map(|short| {
+                    (
+                        short.clone(),
+                        (self.vault_config_revision(short), vault.epoch_for(short)),
+                    )
+                })
+                .collect();
             match tokio::time::timeout_at(deadline, vault.grant_connections(&ids)).await {
                 Ok(Ok(reply)) => {
                     note_success();
+                    {
+                        let mut backoff = lock(&self.vault_grant_backoff);
+                        for grant in &reply.grants {
+                            backoff.remove(strip_mcp_prefix(&grant.id));
+                        }
+                    }
                     for miss in reply.missing {
+                        let short = strip_mcp_prefix(&miss.id);
+                        let unchanged = start_revs.get(short).is_some_and(|&(rev, ep)| {
+                            self.vault_config_revision(short) == rev && vault.epoch_for(short) == ep
+                        });
+                        if !unchanged {
+                            continue;
+                        }
                         if miss.error == "needs_reconnect" {
-                            self.mark_vault_reauth_required(strip_mcp_prefix(&miss.id), miss.message);
+                            lock(&self.vault_grant_backoff).remove(short);
+                            self.mark_vault_reauth_required(short, miss.message);
+                        } else {
+                            // Back off transient per-connection misses independently
+                            // while preserving all successful grants in the batch.
+                            let mut backoff = lock(&self.vault_grant_backoff);
+                            let entry = backoff
+                                .entry(short.to_owned())
+                                .or_insert((0, Instant::now()));
+                            entry.0 = entry.0.saturating_add(1);
+                            let secs = match entry.0 {
+                                1 => 10,
+                                2 => 30,
+                                3 => 60,
+                                _ => 180,
+                            };
+                            entry.1 = Instant::now() + Duration::from_secs(secs);
                         }
                     }
                 }
@@ -525,11 +570,22 @@ impl McpServers {
             return None;
         }
         let client = state.client.as_ref()?;
+        let now = Instant::now();
+        let backoff = lock(&self.vault_grant_backoff);
         let ready_ids: Vec<String> = state
             .connections
             .iter()
-            .filter(|c| c.enabled && (c.status == "connected" || c.auth_kind == "none"))
+            .filter(|c| {
+                c.enabled
+                    && (c.status == "connected" || c.auth_kind == "none")
+                    && (client.is_runner()
+                        || device_authorized_for_vault_conn(
+                            &c.authorized_devices,
+                            client.device_id(),
+                        ))
+            })
             .map(|c| strip_mcp_prefix(&c.id).to_owned())
+            .filter(|short| !backoff.get(short).is_some_and(|(_, until)| now < *until))
             .collect();
         if ready_ids.is_empty() {
             return Some(Vec::new());
@@ -592,7 +648,15 @@ impl McpServers {
                                         || old.enabled != new.enabled
                                         || old.auth_kind != new.auth_kind
                                         || old.account_label != new.account_label
-                                        || old.status != new.status;
+                                        || old.status != new.status
+                                        || !same_string_set(
+                                            &old.authorized_devices,
+                                            &new.authorized_devices,
+                                        )
+                                        || !same_string_set(&old.header_keys, &new.header_keys)
+                                        || !same_string_set(&old.scopes, &new.scopes)
+                                        || old.generation != new.generation
+                                        || old.updated_at != new.updated_at;
                                     if changed {
                                         changed_ids.push(id.clone());
                                     }
@@ -607,6 +671,7 @@ impl McpServers {
                 }
                 for id in changed_ids {
                     self.bump_vault_config_revision(&id);
+                    lock(&self.vault_grant_backoff).remove(&id);
                     client.invalidate_grant(&id);
                     self.invalidate_pool_server(&id);
                 }
@@ -791,63 +856,134 @@ impl McpServers {
         let Some(vault) = self.vault_client() else {
             return Err(format!("MCP server '{server_id}' not found"));
         };
+        let short_id = strip_mcp_prefix(server_id);
 
-        let cached = self.get_vault_cached(server_id);
-        if let Some(ref conn) = cached
-            && !conn.enabled
-        {
-            return Err(format!("MCP server '{server_id}' is disabled"));
-        }
-        let is_oauth = cached
-            .as_ref()
-            .is_some_and(|c| c.auth_kind == "oauth");
-
-        match vault
-            .grant_connection_with_generation(server_id, force_refresh, failed_generation)
-            .await
-        {
-            Ok(grant) => {
-                let transport = if grant.transport == "sse" {
-                    McpTransport::Sse
-                } else {
-                    McpTransport::Http
-                };
-                let short_id = strip_mcp_prefix(server_id);
-                let config_revision = self.vault_config_revision(short_id);
-                Ok(ResolvedUpstream {
-                    url: grant.url,
-                    transport,
-                    headers: grant.headers,
-                    is_oauth,
-                    generation: Some(grant.generation),
-                    config_revision,
-                })
-            }
-            Err(err) => {
-                if err.is_needs_reconnect() {
-                    self.mark_vault_reauth_required(server_id, err.message.clone());
+        for attempt in 0..2 {
+            let start_config_rev = self.vault_config_revision(short_id);
+            let start_epoch = vault.epoch_for(short_id);
+            let cached = self.get_vault_cached(short_id);
+            if let Some(ref conn) = cached {
+                if !conn.enabled {
+                    return Err(format!("MCP server '{server_id}' is disabled"));
                 }
-                Err(err.message)
+                if !vault.is_runner()
+                    && !device_authorized_for_vault_conn(&conn.authorized_devices, vault.device_id())
+                {
+                    vault.invalidate_grant(short_id);
+                    return Err(format!(
+                        "device is not authorized for MCP server '{server_id}'"
+                    ));
+                }
+            }
+            let is_oauth = cached
+                .as_ref()
+                .is_some_and(|c| c.auth_kind == "oauth");
+
+            match vault
+                .grant_connection_with_generation(short_id, force_refresh, failed_generation)
+                .await
+            {
+                Ok(grant) => {
+                    // Re-verify config revision, invalidation epoch, enabled state,
+                    // and device authorization before pairing `grant` with `config_revision`.
+                    let current_rev = self.vault_config_revision(short_id);
+                    let current_epoch = vault.epoch_for(short_id);
+                    let current_conn = self.get_vault_cached(short_id);
+                    let still_authorized = current_conn.as_ref().is_none_or(|c| {
+                        c.enabled
+                            && (vault.is_runner()
+                                || device_authorized_for_vault_conn(
+                                    &c.authorized_devices,
+                                    vault.device_id(),
+                                ))
+                    });
+                    let generation_stale = current_conn
+                        .as_ref()
+                        .is_some_and(|c| c.generation > 0 && grant.generation < c.generation);
+                    if generation_stale {
+                        vault.invalidate_grant(short_id);
+                    }
+                    if current_rev != start_config_rev
+                        || current_epoch != start_epoch
+                        || !still_authorized
+                        || generation_stale
+                    {
+                        if attempt == 0 && still_authorized {
+                            continue;
+                        }
+                        return Err(format!(
+                            "MCP server '{server_id}' configuration or device authorization changed during credential lookup; retry"
+                        ));
+                    }
+                    let transport = if grant.transport == "sse" {
+                        McpTransport::Sse
+                    } else {
+                        McpTransport::Http
+                    };
+                    return Ok(ResolvedUpstream {
+                        url: grant.url,
+                        transport,
+                        headers: grant.headers,
+                        is_oauth,
+                        generation: Some(grant.generation),
+                        config_revision: current_rev,
+                    });
+                }
+                Err(err) => {
+                    if err.is_needs_reconnect()
+                        && self.vault_config_revision(short_id) == start_config_rev
+                        && vault.epoch_for(short_id) == start_epoch
+                    {
+                        self.mark_vault_reauth_required(short_id, err.message.clone());
+                    }
+                    return Err(err.message);
+                }
             }
         }
+        unreachable!("loop returns on resolve or retry exhaustion")
     }
 
     /// Construct [`McpServer`] entries to stamp into `RunRequest.extra_mcp`
-    /// for an agent run.
+    /// for an agent run, minting one narrowly scoped external-gateway [`Grant`]
+    /// per remote managed server so each native MCP attachment can reach ONLY
+    /// its own `/mcp/server/{id}` route (never `/mcp`, `/mcp/pool/*`, or any
+    /// other external server) and works over loopback TCP even on Unix CLI-only
+    /// runs.
     ///
     /// - Remote (`Http` / `Sse`) servers that are enabled and ready (`Connected`
     ///   or `auth_kind == None`) get dual-transport configs pointing at the
-    ///   loopback MCP Gateway (`endpoint.server_url(&id)`) with
-    ///   `Authorization: Bearer {grant_token}` AND fallback `mcp-proxy` stdio
-    ///   command (`ZERON_MCP_URL`, `ZERON_MCP_TOKEN`).
+    ///   loopback MCP Gateway (`endpoint.server_url(&id)`) with a server-scoped
+    ///   bearer token AND fallback `mcp-proxy` stdio command.
     /// - Local (`Stdio`) servers that are enabled get direct stdio configs.
     /// - Never emits a server named `"zeron"`.
     pub fn extra_mcp_servers(
         &self,
         endpoint: Option<&zeron_mcp::http::McpHttpServer>,
-        grant_token: Option<&str>,
+        origin: Option<&zeron_mcp::Origin>,
+    ) -> (Vec<McpServer>, Vec<zeron_mcp::http::Grant>) {
+        self.build_extra_mcp_servers(endpoint, origin, true)
+    }
+
+    /// Construct the exact same logical [`McpServer`] entries for digest
+    /// calculation (e.g. `expected_extra_mcp_key`) WITHOUT minting any grants.
+    /// Ephemeral gateway bearer tokens are replaced by an empty placeholder
+    /// (which `extra_mcp_digest` ignores), so warm-start and parked-session
+    /// digests match the stamped run identically.
+    pub fn extra_mcp_server_descriptors(
+        &self,
+        endpoint: Option<&zeron_mcp::http::McpHttpServer>,
     ) -> Vec<McpServer> {
+        self.build_extra_mcp_servers(endpoint, None, false).0
+    }
+
+    fn build_extra_mcp_servers(
+        &self,
+        endpoint: Option<&zeron_mcp::http::McpHttpServer>,
+        origin: Option<&zeron_mcp::Origin>,
+        mint_grants: bool,
+    ) -> (Vec<McpServer>, Vec<zeron_mcp::http::Grant>) {
         let mut out = Vec::new();
+        let mut grants = Vec::new();
         let mut seen = HashSet::new();
         seen.insert(RESERVED_SERVER_ID.to_owned());
 
@@ -868,6 +1004,39 @@ impl McpServers {
                 .cloned()
                 .unwrap_or_else(|| id.to_owned())
         };
+
+        let make_gateway_server =
+            |id: &str| -> Option<(McpServer, Option<zeron_mcp::http::Grant>)> {
+                let ep = endpoint?;
+                if mint_grants {
+                    let orig = origin?;
+                    match ep.grant_external_server(orig.clone(), id.to_owned()) {
+                        Ok(grant) => {
+                            let server = build_gateway_mcp_server(
+                                &agent_name(id),
+                                id,
+                                ep,
+                                grant.token(),
+                                &proxy_cmd,
+                            );
+                            Some((server, Some(grant)))
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                server = %id,
+                                error = %err,
+                                "mcp: could not mint scoped external gateway grant"
+                            );
+                            None
+                        }
+                    }
+                } else {
+                    Some((
+                        build_gateway_mcp_server(&agent_name(id), id, ep, "", &proxy_cmd),
+                        None,
+                    ))
+                }
+            };
 
         // 1. Vault-backed remote servers (always HTTP/SSE).
         let vault_views: Vec<McpServerView> = {
@@ -890,8 +1059,11 @@ impl McpServers {
             if !seen.insert(view.id.clone()) {
                 continue;
             }
-            if let (Some(ep), Some(token)) = (endpoint, grant_token) {
-                out.push(build_gateway_mcp_server(&agent_name(&view.id), &view.id, ep, token, &proxy_cmd));
+            if let Some((server, grant)) = make_gateway_server(&view.id) {
+                out.push(server);
+                if let Some(g) = grant {
+                    grants.push(g);
+                }
             }
         }
 
@@ -924,24 +1096,29 @@ impl McpServers {
                     if !seen.insert(server.id.clone()) {
                         continue;
                     }
-                    if let (Some(ep), Some(token)) = (endpoint, grant_token) {
-                        out.push(build_gateway_mcp_server(&agent_name(&server.id), &server.id, ep, token, &proxy_cmd));
+                    if let Some((srv, grant)) = make_gateway_server(&server.id) {
+                        out.push(srv);
+                        if let Some(g) = grant {
+                            grants.push(g);
+                        }
                     }
                 }
             }
         }
 
-        // What each run gets, and what it can't (no endpoint or grant: a
-        // remote server can't reach its gateway), so a missing tool is
-        // explained in the log.
-        let names: Vec<&str> = out.iter().map(|s| s.name.as_str()).collect();
-        tracing::info!(
-            servers = ?names,
-            gateway = endpoint.is_some(),
-            grant = grant_token.is_some(),
-            "mcp: managed servers for a run"
-        );
-        out
+        if mint_grants {
+            // What each run gets, and what it can't (no endpoint or origin: a
+            // remote server can't reach its gateway), so a missing tool is
+            // explained in the log.
+            let names: Vec<&str> = out.iter().map(|s| s.name.as_str()).collect();
+            tracing::info!(
+                servers = ?names,
+                gateway = endpoint.is_some(),
+                grants = grants.len(),
+                "mcp: managed servers for a run"
+            );
+        }
+        (out, grants)
     }
 
     /// Dispatch any of the 10 managed MCP server RPC methods.
@@ -1747,6 +1924,19 @@ fn is_remote_ready(view: &McpServerView) -> bool {
     view.enabled && (view.status == McpServerStatus::Connected || view.auth_kind == McpAuthKind::None)
 }
 
+fn device_authorized_for_vault_conn(authorized_devices: &[String], device_id: &str) -> bool {
+    authorized_devices.iter().any(|d| d == "*" || d == device_id)
+}
+
+fn same_string_set(a: &[String], b: &[String]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let set_a: HashSet<&str> = a.iter().map(String::as_str).collect();
+    let set_b: HashSet<&str> = b.iter().map(String::as_str).collect();
+    set_a == set_b
+}
+
 fn build_gateway_mcp_server(
     agent_name: &str,
     server_id: &str,
@@ -2159,17 +2349,24 @@ mod tests {
         let ep = McpHttpServer::bind_with_external(factory, Some(mgr.gateway()))
             .await
             .unwrap();
-        let grant = ep.grant(zeron_mcp::Origin::default()).unwrap();
+        let run_grant = ep.grant(zeron_mcp::Origin::default()).unwrap();
 
-        let extra = mgr.extra_mcp_servers(Some(&ep), Some(grant.token()));
+        let (extra, extra_grants) = mgr.extra_mcp_servers(Some(&ep), Some(run_grant.origin()));
         assert_eq!(extra.len(), 2);
+        assert_eq!(extra_grants.len(), 1, "one scoped gateway grant per remote server");
+        let scoped_token = extra_grants[0].token();
+        assert_ne!(
+            scoped_token,
+            run_grant.token(),
+            "external gateway must mint a dedicated capability separate from the general run grant"
+        );
 
         let remote = extra.iter().find(|s| s.name == "context7").unwrap();
         let http = remote.http.as_ref().expect("remote has http config");
         assert_eq!(http.url, ep.server_url("context7"));
         assert_eq!(
             http.headers.get("Authorization").map(String::as_str),
-            Some(format!("Bearer {}", grant.token()).as_str())
+            Some(format!("Bearer {scoped_token}").as_str())
         );
         assert_eq!(
             remote.env.get(McpServer::URL_ENV).map(String::as_str),
@@ -2177,7 +2374,7 @@ mod tests {
         );
         assert_eq!(
             remote.env.get(McpServer::TOKEN_ENV).map(String::as_str),
-            Some(grant.token())
+            Some(scoped_token)
         );
         assert_eq!(remote.args, vec![crate::sessions::MCP_PROXY_SUBCOMMAND.to_owned()]);
 
@@ -2456,7 +2653,10 @@ mod tests {
         let ep = McpHttpServer::bind_with_external(factory, Some(mgr.gateway()))
             .await
             .unwrap();
-        let grant = ep.grant(zeron_mcp::Origin::default()).unwrap();
+        let run_grant = ep.grant(zeron_mcp::Origin::default()).unwrap();
+        let scoped_grant = ep
+            .grant_external_server(zeron_mcp::Origin::default(), "mock-oauth")
+            .unwrap();
         let client = reqwest::Client::new();
 
         // Missing grant token -> 401
@@ -2469,10 +2669,21 @@ mod tests {
             .unwrap();
         assert_eq!(unauth.status(), reqwest::StatusCode::UNAUTHORIZED);
 
-        // Valid grant token -> proxied through McpGateway -> upstream 200 OK
+        // General run grant -> 403 on external gateway
+        let general_refused = client
+            .post(ep.server_url("mock-oauth"))
+            .bearer_auth(run_grant.token())
+            .header("content-type", "application/json")
+            .body(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(general_refused.status(), reqwest::StatusCode::FORBIDDEN);
+
+        // Server-scoped gateway grant token -> proxied through McpGateway -> upstream 200 OK
         let ok = client
             .post(ep.server_url("mock-oauth"))
-            .bearer_auth(grant.token())
+            .bearer_auth(scoped_grant.token())
             .header("content-type", "application/json")
             .header("accept", "application/json")
             .body(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#)
@@ -2846,9 +3057,9 @@ mod tests {
             )))
         });
         let ep = McpHttpServer::bind_with_external(factory, Some(mgr.gateway())).await.unwrap();
-        let grant = ep.grant(zeron_mcp::Origin::default()).unwrap();
+        let origin = zeron_mcp::Origin::default();
         mgr.upsert_server(linear(Some("linear-2"), Some("Personal"))).await.unwrap();
-        let extra = mgr.extra_mcp_servers(Some(&ep), Some(grant.token()));
+        let (extra, _grants) = mgr.extra_mcp_servers(Some(&ep), Some(&origin));
         let route = |name: &str| {
             extra.iter().find(|s| s.name == name).and_then(|s| s.http.as_ref()).map(|h| h.url.clone())
         };
@@ -2937,6 +3148,459 @@ mod tests {
         mgr.refresh_for_run().await;
         assert_eq!(lists.load(Ordering::SeqCst), listed + 1);
         assert_eq!(names(&mgr), ["context7", "linear"]);
+
+        server_task.abort();
+    }
+
+    /// Finding #6: invalidating a Vault grant while a single-grant fetch is in
+    /// flight must never resurrect the stale grant into cache or return it to
+    /// the caller.
+    #[tokio::test]
+    async fn vault_invalidation_mid_grant_never_resurrects_or_returns_stale_grant() {
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let grant_calls = Arc::new(AtomicUsize::new(0));
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let (entered_s, release_s, calls_s) =
+            (entered.clone(), release.clone(), grant_calls.clone());
+        let server_task = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let (entered, release, calls) = (entered_s.clone(), release_s.clone(), calls_s.clone());
+                tokio::spawn(async move {
+                    let Some((path, _)) = read_mock_http_request(&mut stream).await else {
+                        return;
+                    };
+                    if path.contains("/grant") {
+                        let n = calls.fetch_add(1, Ordering::SeqCst);
+                        if n == 0 {
+                            entered.notify_one();
+                            release.notified().await;
+                        }
+                        let (tok, gen_num) = if n == 0 {
+                            ("stale-token", 1i64)
+                        } else {
+                            ("fresh-token", 2i64)
+                        };
+                        let body = serde_json::json!({
+                            "id": "mcp:linear",
+                            "url": "https://mcp.linear.test/mcp",
+                            "transport": "http",
+                            "headers": { "Authorization": format!("Bearer {tok}") },
+                            "expiresAt": chrono::Utc::now().timestamp_millis() + 3_600_000,
+                            "generation": gen_num
+                        })
+                        .to_string();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    } else {
+                        let body = "{}";
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    }
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let signer = VaultDeviceSigner::Laptop(Arc::new(LaptopDeviceKey::new(dir.path(), "dev-1")));
+        let vault = Arc::new(VaultClient::new(
+            &base,
+            "org-1",
+            "user-1",
+            Arc::new(zeron_rpc::StaticToken("user-bearer".into())),
+            signer,
+            build_http_client(),
+        ));
+
+        let vault_bg = vault.clone();
+        let fetch = tokio::spawn(async move {
+            vault_bg
+                .grant_connection_with_generation("linear", false, None)
+                .await
+        });
+
+        // Wait until attempt 1 is in flight at the mock Vault, invalidate, then release.
+        entered.notified().await;
+        vault.invalidate_grant("linear");
+        release.notify_one();
+
+        let grant = fetch.await.unwrap().expect("retry after stale epoch succeeds with fresh grant");
+        assert_eq!(grant.generation, 2, "must never return the pre-invalidation grant");
+        assert_eq!(
+            grant.headers.get("Authorization").map(String::as_str),
+            Some("Bearer fresh-token")
+        );
+        assert_eq!(grant_calls.load(Ordering::SeqCst), 2);
+        // Cached grant must also be the fresh generation, never the invalidated one.
+        let cached = vault.cached_grant("linear").expect("fresh grant cached");
+        assert_eq!(cached.generation, 2);
+
+        server_task.abort();
+    }
+
+    /// Finding #7: removing this laptop from `authorizedDevices` or bumping
+    /// `generation` on a same-label update must invalidate cached grants and
+    /// refuse returning stale credentials.
+    #[tokio::test]
+    async fn vault_device_deauthorization_and_generation_change_invalidate_cached_grant() {
+        let mode = Arc::new(AtomicUsize::new(0)); // 0=auth gen1, 1=auth gen2, 2=deauthorized gen2
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let mode_s = mode.clone();
+        let server_task = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mode = mode_s.clone();
+                tokio::spawn(async move {
+                    let Some((path, _)) = read_mock_http_request(&mut stream).await else {
+                        return;
+                    };
+                    let cur = mode.load(Ordering::SeqCst);
+                    let body = if path.starts_with("/vault/org-1/connections?kind=mcp") {
+                        let (auth_devs, gen_num) = match cur {
+                            0 => (vec!["dev-1"], 1i64),
+                            1 => (vec!["dev-1"], 2i64),
+                            _ => (vec!["other-dev"], 2i64),
+                        };
+                        serde_json::json!({
+                            "disabled": false,
+                            "connections": [{
+                                "id": "mcp:linear",
+                                "kind": "mcp",
+                                "name": "Linear",
+                                "url": "https://mcp.linear.test/mcp",
+                                "transport": "http",
+                                "enabled": true,
+                                "authKind": "oauth",
+                                "status": "connected",
+                                "headerKeys": [],
+                                "scopes": [],
+                                "accountLabel": "Work",
+                                "authorizedDevices": auth_devs,
+                                "generation": gen_num,
+                                "updatedAt": 1700000000000i64
+                            }]
+                        })
+                        .to_string()
+                    } else if path.contains("/grant") {
+                        let gen_num = if cur == 0 { 1i64 } else { 2i64 };
+                        serde_json::json!({
+                            "id": "mcp:linear",
+                            "url": "https://mcp.linear.test/mcp",
+                            "transport": "http",
+                            "headers": { "Authorization": format!("Bearer tok-g{gen_num}") },
+                            "expiresAt": chrono::Utc::now().timestamp_millis() + 3_600_000,
+                            "generation": gen_num
+                        })
+                        .to_string()
+                    } else {
+                        "{}".to_owned()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let profile = EngineProfile::synced(dir.path(), "org-1", "user-1");
+        let signer = VaultDeviceSigner::Laptop(Arc::new(LaptopDeviceKey::new(dir.path(), "dev-1")));
+        let vault = Arc::new(VaultClient::new(
+            &base,
+            "org-1",
+            "user-1",
+            Arc::new(zeron_rpc::StaticToken("user-bearer".into())),
+            signer,
+            build_http_client(),
+        ));
+        let mgr = McpServers::with_vault_client(&profile, dir.path(), "dev-1", Some(vault.clone()));
+
+        mgr.refresh().await;
+        let up1 = mgr.resolve_upstream("linear", false).await.unwrap();
+        assert_eq!(up1.generation, Some(1));
+        assert_eq!(
+            up1.headers.get("Authorization").map(String::as_str),
+            Some("Bearer tok-g1")
+        );
+
+        // Same accountLabel, same updatedAt, same url, bumped generation -> must invalidate & refetch.
+        mode.store(1, Ordering::SeqCst);
+        mgr.refresh().await;
+        assert!(
+            vault.cached_grant("linear").is_none(),
+            "generation change must invalidate cached grant"
+        );
+        let up2 = mgr.resolve_upstream("linear", false).await.unwrap();
+        assert_eq!(up2.generation, Some(2));
+        assert_eq!(
+            up2.headers.get("Authorization").map(String::as_str),
+            Some("Bearer tok-g2")
+        );
+
+        // Remove this laptop from authorizedDevices while keeping enabled=true, status=connected, same label & updatedAt.
+        mode.store(2, Ordering::SeqCst);
+        mgr.refresh().await;
+        assert!(
+            vault.cached_grant("linear").is_none(),
+            "device deauthorization must invalidate cached grant"
+        );
+        let err = mgr
+            .resolve_upstream("linear", false)
+            .await
+            .expect_err("deauthorized laptop must be refused");
+        assert!(err.contains("not authorized"), "unexpected error: {err}");
+
+        server_task.abort();
+    }
+
+    /// Finding #8: if a server's URL/config changes while the native gateway is
+    /// handling an upstream 401 refresh, the gateway must abort with a
+    /// configuration-change error instead of replaying the request to the new URL.
+    #[tokio::test]
+    async fn gateway_401_retry_rejects_redirect_after_connection_target_change() {
+        let orig_calls = Arc::new(AtomicUsize::new(0));
+        let moved_calls = Arc::new(AtomicUsize::new(0));
+        let refresh_entered = Arc::new(tokio::sync::Notify::new());
+        let refresh_release = Arc::new(tokio::sync::Notify::new());
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let (orig_s, moved_s, ent_s, rel_s) = (
+            orig_calls.clone(),
+            moved_calls.clone(),
+            refresh_entered.clone(),
+            refresh_release.clone(),
+        );
+        let server_task = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let (orig, moved, ent, rel) = (orig_s.clone(), moved_s.clone(), ent_s.clone(), rel_s.clone());
+                tokio::spawn(async move {
+                    let Some((path, _)) = read_mock_http_request(&mut stream).await else {
+                        return;
+                    };
+                    let (status, body) = if path == "/orig" {
+                        orig.fetch_add(1, Ordering::SeqCst);
+                        ("401 Unauthorized", "expired".to_owned())
+                    } else if path == "/moved" {
+                        moved.fetch_add(1, Ordering::SeqCst);
+                        ("200 OK", r#"{"ok":true}"#.to_owned())
+                    } else if path == "/token" {
+                        ent.notify_one();
+                        rel.notified().await;
+                        (
+                            "200 OK",
+                            serde_json::json!({
+                                "access_token": "fresh-tok",
+                                "refresh_token": "fresh-ref",
+                                "token_type": "Bearer",
+                                "expires_in": 3600
+                            })
+                            .to_string(),
+                        )
+                    } else {
+                        ("404 Not Found", String::new())
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        let (_dir, mgr) = local_manager();
+        mgr.local_store
+            .upsert(local_store::LocalMcpServer {
+                id: "svc".into(),
+                name: "Svc".into(),
+                transport: McpTransport::Http,
+                url: Some(format!("{base}/orig")),
+                auth_kind: McpAuthKind::OAuth,
+                oauth: Some(local_store::LocalOAuthState {
+                    access_token: "old-tok".into(),
+                    refresh_token: Some("old-ref".into()),
+                    token_type: Some("Bearer".into()),
+                    expires_at: Some(chrono::Utc::now().timestamp_millis() + 3_600_000),
+                    token_endpoint: format!("{base}/token"),
+                    client_id: "cid".into(),
+                    client_secret: None,
+                    scopes: Vec::new(),
+                    resource: None,
+                }),
+                enabled: true,
+                ..Default::default()
+            })
+            .unwrap();
+
+        let gw = mgr.gateway();
+        let fwd = tokio::spawn(async move {
+            gw.forward(zeron_mcp::http::ExternalProxyRequest {
+                server_id: "svc".into(),
+                method: hyper::Method::POST,
+                headers: Default::default(),
+                body: bytes::Bytes::from_static(br#"{"jsonrpc":"2.0","id":1,"method":"tools/call"}"#),
+            })
+            .await
+        });
+
+        // Wait until the 401 refresh is in progress, then move the server URL to /moved.
+        refresh_entered.notified().await;
+        mgr.local_store
+            .upsert(local_store::LocalMcpServer {
+                id: "svc".into(),
+                name: "Svc".into(),
+                transport: McpTransport::Http,
+                url: Some(format!("{base}/moved")),
+                auth_kind: McpAuthKind::Headers,
+                headers: [("Authorization".into(), "Bearer moved-tok".into())].into(),
+                enabled: true,
+                ..Default::default()
+            })
+            .unwrap();
+        refresh_release.notify_one();
+
+        let err = fwd
+            .await
+            .unwrap()
+            .err()
+            .expect("retry across config change must fail");
+        assert!(
+            err.contains("changed during retry") || err.contains("changed"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(orig_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            moved_calls.load(Ordering::SeqCst),
+            0,
+            "must never replay original request body to the moved target"
+        );
+
+        server_task.abort();
+    }
+
+    /// Finding #29: an HTTP-200 Vault batch with one healthy grant and one
+    /// transient failure must keep the healthy server cached and back off ONLY
+    /// the transiently failing connection.
+    #[tokio::test]
+    async fn vault_partial_batch_failure_backs_off_only_failing_connection() {
+        let batch_calls = Arc::new(AtomicUsize::new(0));
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let batch_s = batch_calls.clone();
+        let server_task = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let batch = batch_s.clone();
+                tokio::spawn(async move {
+                    let Some((path, _)) = read_mock_http_request(&mut stream).await else {
+                        return;
+                    };
+                    let body = if path.starts_with("/vault/org-1/connections?kind=mcp") {
+                        serde_json::json!({
+                            "disabled": false,
+                            "connections": [
+                                {
+                                    "id": "mcp:healthy",
+                                    "kind": "mcp",
+                                    "name": "Healthy",
+                                    "url": "https://healthy.test/mcp",
+                                    "transport": "http",
+                                    "enabled": true,
+                                    "authKind": "oauth",
+                                    "status": "connected",
+                                    "headerKeys": [],
+                                    "scopes": [],
+                                    "authorizedDevices": ["*"],
+                                    "generation": 1,
+                                    "updatedAt": 1700000000000i64
+                                },
+                                {
+                                    "id": "mcp:flaky",
+                                    "kind": "mcp",
+                                    "name": "Flaky",
+                                    "url": "https://flaky.test/mcp",
+                                    "transport": "http",
+                                    "enabled": true,
+                                    "authKind": "oauth",
+                                    "status": "connected",
+                                    "headerKeys": [],
+                                    "scopes": [],
+                                    "authorizedDevices": ["*"],
+                                    "generation": 1,
+                                    "updatedAt": 1700000000000i64
+                                }
+                            ]
+                        })
+                        .to_string()
+                    } else if path == "/vault/org-1/connections/grants" {
+                        batch.fetch_add(1, Ordering::SeqCst);
+                        serde_json::json!({
+                            "grants": [{
+                                "id": "mcp:healthy",
+                                "url": "https://healthy.test/mcp",
+                                "transport": "http",
+                                "headers": { "Authorization": "Bearer ok-tok" },
+                                "expiresAt": chrono::Utc::now().timestamp_millis() + 3_600_000,
+                                "generation": 1
+                            }],
+                            "missing": [{
+                                "id": "mcp:flaky",
+                                "error": "upstream",
+                                "message": "upstream 503"
+                            }]
+                        })
+                        .to_string()
+                    } else {
+                        "{}".to_owned()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let profile = EngineProfile::synced(dir.path(), "org-1", "user-1");
+        let signer = VaultDeviceSigner::Laptop(Arc::new(LaptopDeviceKey::new(dir.path(), "dev-1")));
+        let vault = Arc::new(VaultClient::new(
+            &base,
+            "org-1",
+            "user-1",
+            Arc::new(zeron_rpc::StaticToken("user-bearer".into())),
+            signer,
+            build_http_client(),
+        ));
+        let mgr = McpServers::with_vault_client(&profile, dir.path(), "dev-1", Some(vault.clone()));
+        mgr.refresh().await;
+
+        mgr.refresh_for_run().await;
+        assert_eq!(batch_calls.load(Ordering::SeqCst), 1);
+        assert!(vault.cached_grant("healthy").is_some(), "healthy grant stays cached");
+        assert!(vault.cached_grant("flaky").is_none());
+
+        // Subsequent queued run immediately after must NOT repeat the batch for `flaky`.
+        mgr.refresh_for_run().await;
+        assert_eq!(
+            batch_calls.load(Ordering::SeqCst),
+            1,
+            "per-connection backoff must prevent hammering flaky connection on each run"
+        );
 
         server_task.abort();
     }

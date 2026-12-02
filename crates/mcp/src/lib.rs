@@ -31,7 +31,10 @@ pub use pool::{
     ExternalMcpPool, PoolFuture, PooledCallResult, PooledServerInfo, PooledToolSchema,
     PooledToolSummary,
 };
-pub use tools::{BlockingWaitObserver, ListedTool, ToolDef, Tools};
+pub use tools::{
+    AuthenticatedToolDispatch, BlockingWaitObserver, ListedTool, ToolDef, ToolDispatchObserver,
+    Tools,
+};
 pub use transcript::{RenderOptions, RenderedMessage, render_entries};
 pub use zeron::{Delegation, Origin, Zeron};
 

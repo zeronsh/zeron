@@ -273,6 +273,11 @@ pub enum ZeronCliInvocation {
     McpCall { server: String, tool: String },
     /// `zeron mcp <subcommand>` (`servers`, `tools`, `schema`, …)
     McpOther { subcommand: String },
+    /// An invocation of `zeron` whose subcommand or tool name cannot be
+    /// resolved statically (e.g. shell variable `$TOOL`, unknown flags, or
+    /// already-redacted `"zeron [redacted]"`). Treated conservatively so its
+    /// command payload and output tail are suppressed.
+    Ambiguous,
 }
 
 /// How a shell command invokes the Zeron CLI.
@@ -373,11 +378,18 @@ fn zeron_tool(
     }
 }
 
+#[derive(Debug, Clone)]
+struct ShellToken {
+    text: String,
+    quoted: bool,
+}
+
 /// Split a shell command into unquoted segments separated by `|`, `&&`, `||`,
-/// `;`, or unquoted newlines, capturing any heredoc body lines so quoted prose
-/// inside `echo "zeron tool call ..."` is never misread as an invocation.
+/// `&`, `;`, `(`, `)`, or unquoted newlines, capturing any heredoc body lines
+/// so quoted prose inside `echo "zeron tool call ..."` is never misread as an
+/// invocation.
 struct ShellSegment {
-    tokens: Vec<String>,
+    tokens: Vec<ShellToken>,
     /// Separator that followed this segment (`"|"`, `"&&"`, `";"`, `"\n"`, or `""`).
     followed_by: &'static str,
 }
@@ -387,9 +399,10 @@ fn tokenize_shell_segments(command: &str) -> (Vec<ShellSegment>, Vec<String>) {
     let mut heredocs = Vec::new();
     let mut pending_heredocs: Vec<(String, bool)> = Vec::new(); // (delimiter, strip_tabs)
 
-    let mut tokens: Vec<String> = Vec::new();
+    let mut tokens: Vec<ShellToken> = Vec::new();
     let mut current = String::new();
     let mut in_token = false;
+    let mut token_quoted = false;
     let mut in_single = false;
     let mut in_double = false;
     let mut escape = false;
@@ -398,10 +411,17 @@ fn tokenize_shell_segments(command: &str) -> (Vec<ShellSegment>, Vec<String>) {
     let mut i = 0;
     let len = bytes.len();
 
-    let flush_token = |tokens: &mut Vec<String>, current: &mut String, in_token: &mut bool| {
+    let flush_token = |tokens: &mut Vec<ShellToken>,
+                       current: &mut String,
+                       in_token: &mut bool,
+                       token_quoted: &mut bool| {
         if *in_token {
-            tokens.push(std::mem::take(current));
+            tokens.push(ShellToken {
+                text: std::mem::take(current),
+                quoted: *token_quoted,
+            });
             *in_token = false;
+            *token_quoted = false;
         }
     };
 
@@ -424,6 +444,7 @@ fn tokenize_shell_segments(command: &str) -> (Vec<ShellSegment>, Vec<String>) {
                 current.push(ch);
             }
             in_token = true;
+            token_quoted = true;
             i += ch_len;
             continue;
         }
@@ -437,6 +458,7 @@ fn tokenize_shell_segments(command: &str) -> (Vec<ShellSegment>, Vec<String>) {
                     }
                     i += 1 + next.len_utf8();
                     in_token = true;
+                    token_quoted = true;
                     continue;
                 }
             }
@@ -446,6 +468,7 @@ fn tokenize_shell_segments(command: &str) -> (Vec<ShellSegment>, Vec<String>) {
                 current.push(ch);
             }
             in_token = true;
+            token_quoted = true;
             i += ch_len;
             continue;
         }
@@ -458,16 +481,18 @@ fn tokenize_shell_segments(command: &str) -> (Vec<ShellSegment>, Vec<String>) {
             '\'' => {
                 in_single = true;
                 in_token = true;
+                token_quoted = true;
                 i += 1;
             }
             '"' => {
                 in_double = true;
                 in_token = true;
+                token_quoted = true;
                 i += 1;
             }
             '<' if i + 1 < len && bytes[i + 1] == b'<' && (i + 2 >= len || bytes[i + 2] != b'<') => {
                 // Heredoc operator `<<` or `<<-`.
-                flush_token(&mut tokens, &mut current, &mut in_token);
+                flush_token(&mut tokens, &mut current, &mut in_token, &mut token_quoted);
                 i += 2;
                 let strip_tabs = if i < len && bytes[i] == b'-' {
                     i += 1;
@@ -494,7 +519,7 @@ fn tokenize_shell_segments(command: &str) -> (Vec<ShellSegment>, Vec<String>) {
                 }
             }
             '\n' => {
-                flush_token(&mut tokens, &mut current, &mut in_token);
+                flush_token(&mut tokens, &mut current, &mut in_token, &mut token_quoted);
                 if !tokens.is_empty() {
                     segments.push(ShellSegment {
                         tokens: std::mem::take(&mut tokens),
@@ -530,7 +555,7 @@ fn tokenize_shell_segments(command: &str) -> (Vec<ShellSegment>, Vec<String>) {
                 }
             }
             '|' => {
-                flush_token(&mut tokens, &mut current, &mut in_token);
+                flush_token(&mut tokens, &mut current, &mut in_token, &mut token_quoted);
                 let sep = if i + 1 < len && bytes[i + 1] == b'|' {
                     i += 2;
                     "||"
@@ -545,28 +570,39 @@ fn tokenize_shell_segments(command: &str) -> (Vec<ShellSegment>, Vec<String>) {
                     });
                 }
             }
-            '&' if i + 1 < len && bytes[i + 1] == b'&' => {
-                flush_token(&mut tokens, &mut current, &mut in_token);
-                i += 2;
+            '&' => {
+                flush_token(&mut tokens, &mut current, &mut in_token, &mut token_quoted);
+                let sep = if i + 1 < len && bytes[i + 1] == b'&' {
+                    i += 2;
+                    "&&"
+                } else {
+                    i += 1;
+                    "&"
+                };
                 if !tokens.is_empty() {
                     segments.push(ShellSegment {
                         tokens: std::mem::take(&mut tokens),
-                        followed_by: "&&",
+                        followed_by: sep,
                     });
                 }
             }
-            ';' => {
-                flush_token(&mut tokens, &mut current, &mut in_token);
+            ';' | '(' | ')' => {
+                flush_token(&mut tokens, &mut current, &mut in_token, &mut token_quoted);
+                let sep = match ch {
+                    ';' => ";",
+                    '(' => "(",
+                    _ => ")",
+                };
                 i += 1;
                 if !tokens.is_empty() {
                     segments.push(ShellSegment {
                         tokens: std::mem::take(&mut tokens),
-                        followed_by: ";",
+                        followed_by: sep,
                     });
                 }
             }
             c if c.is_whitespace() => {
-                flush_token(&mut tokens, &mut current, &mut in_token);
+                flush_token(&mut tokens, &mut current, &mut in_token, &mut token_quoted);
                 i += ch_len;
             }
             _ => {
@@ -576,7 +612,7 @@ fn tokenize_shell_segments(command: &str) -> (Vec<ShellSegment>, Vec<String>) {
             }
         }
     }
-    flush_token(&mut tokens, &mut current, &mut in_token);
+    flush_token(&mut tokens, &mut current, &mut in_token, &mut token_quoted);
     if !tokens.is_empty() {
         segments.push(ShellSegment {
             tokens,
@@ -584,6 +620,129 @@ fn tokenize_shell_segments(command: &str) -> (Vec<ShellSegment>, Vec<String>) {
         });
     }
     (segments, heredocs)
+}
+
+/// Extract command-substitution bodies (`$(...)` and `` `...` ``) that a POSIX
+/// shell would evaluate (outside single quotes).
+fn extract_command_substitutions(command: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let bytes = command.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escape = false;
+
+    while i < len {
+        let b = bytes[i];
+        if escape {
+            escape = false;
+            i += 1;
+            continue;
+        }
+        if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'\\' {
+            escape = true;
+            i += 1;
+            continue;
+        }
+        if b == b'\'' && !in_double {
+            in_single = true;
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_double = !in_double;
+            i += 1;
+            continue;
+        }
+        if b == b'$' && i + 1 < len && bytes[i + 1] == b'(' {
+            // Skip arithmetic `$((...))`
+            if i + 2 < len && bytes[i + 2] == b'(' {
+                i += 3;
+                continue;
+            }
+            let start = i + 2;
+            let mut j = start;
+            let mut depth = 1usize;
+            let mut sub_single = false;
+            let mut sub_double = false;
+            let mut sub_escape = false;
+            while j < len && depth > 0 {
+                let sb = bytes[j];
+                if sub_escape {
+                    sub_escape = false;
+                    j += 1;
+                    continue;
+                }
+                if sub_single {
+                    if sb == b'\'' {
+                        sub_single = false;
+                    }
+                    j += 1;
+                    continue;
+                }
+                if sb == b'\\' {
+                    sub_escape = true;
+                    j += 1;
+                    continue;
+                }
+                if sb == b'\'' && !sub_double {
+                    sub_single = true;
+                } else if sb == b'"' {
+                    sub_double = !sub_double;
+                } else if !sub_double {
+                    if sb == b'(' {
+                        depth += 1;
+                    } else if sb == b')' {
+                        depth -= 1;
+                    }
+                }
+                j += 1;
+            }
+            let end = if depth == 0 { j - 1 } else { j };
+            if end > start {
+                out.push(command[start..end].to_owned());
+            }
+            i = j;
+            continue;
+        }
+        if b == b'`' {
+            let start = i + 1;
+            let mut j = start;
+            let mut sub_escape = false;
+            while j < len {
+                let sb = bytes[j];
+                if sub_escape {
+                    sub_escape = false;
+                    j += 1;
+                    continue;
+                }
+                if sb == b'\\' {
+                    sub_escape = true;
+                    j += 1;
+                    continue;
+                }
+                if sb == b'`' {
+                    break;
+                }
+                j += 1;
+            }
+            if j > start {
+                out.push(command[start..j].to_owned());
+            }
+            i = (j + 1).min(len);
+            continue;
+        }
+        i += 1;
+    }
+    out
 }
 
 fn is_env_assignment(tok: &str) -> bool {
@@ -597,13 +756,16 @@ fn is_env_assignment(tok: &str) -> bool {
         && !name.as_bytes()[0].is_ascii_digit()
 }
 
-fn is_zeron_executable(tok: &str) -> bool {
-    let base = tok
-        .rsplit(['/', '\\'])
+fn token_basename_lower(tok: &str) -> String {
+    tok.rsplit(['/', '\\'])
         .next()
-        .unwrap_or(tok);
+        .unwrap_or(tok)
+        .to_ascii_lowercase()
+}
+
+fn is_zeron_executable(tok: &str) -> bool {
     matches!(
-        base.to_ascii_lowercase().as_str(),
+        token_basename_lower(tok).as_str(),
         "zeron" | "zeron.exe" | "zeron.cmd" | "zeron-engine" | "zeron-engine.exe"
     )
 }
@@ -614,36 +776,443 @@ fn valid_ident(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':'))
 }
 
-fn parse_segment_zeron_cli(
-    tokens: &[String],
-    heredocs: &[String],
-    stdin_payload: Option<&str>,
-) -> Option<ZeronCliInvocation> {
+fn is_non_exec_prose_command(tok: &str) -> bool {
+    matches!(
+        token_basename_lower(tok).as_str(),
+        "echo"
+            | "printf"
+            | "grep"
+            | "egrep"
+            | "fgrep"
+            | "rg"
+            | "ag"
+            | "ack"
+            | "git"
+            | "sed"
+            | "awk"
+            | "jq"
+            | "cat"
+            | "head"
+            | "tail"
+            | "less"
+            | "more"
+            | "wc"
+            | "sort"
+            | "uniq"
+            | "tr"
+            | "cut"
+            | "tee"
+            | "man"
+            | "help"
+            | "which"
+            | "type"
+            | "whereis"
+            | "file"
+            | "ls"
+            | "stat"
+            | "test"
+            | "["
+            | "[["
+    )
+}
+
+/// Unwrap shell keywords and standard command wrappers (`env`, `command`,
+/// `builtin`, `exec`, `nohup`, `time`, `nice`, `timeout`, `stdbuf`, `setsid`,
+/// `sudo`, `doas`, `ionice`, `caffeinate`, `xargs`).
+///
+/// Returns `(index_after_wrappers, wrapped_conservatively, inline_script_from_env_s)`.
+fn unwrap_command_wrappers(tokens: &[ShellToken]) -> (usize, bool, Option<String>) {
     let mut idx = 0;
-    // Skip leading `env` and `KEY=VALUE` assignments.
+    let mut wrapped = false;
     while idx < tokens.len() {
-        if tokens[idx] == "env" || is_env_assignment(&tokens[idx]) {
+        let tok = tokens[idx].text.as_str();
+        if is_env_assignment(tok) {
             idx += 1;
-        } else {
-            break;
+            continue;
+        }
+        if matches!(
+            tok,
+            "!" | "{" | "}" | "if" | "then" | "elif" | "else" | "do" | "while" | "until" | "coproc"
+        ) {
+            wrapped = true;
+            idx += 1;
+            continue;
+        }
+        let base = token_basename_lower(tok);
+        match base.as_str() {
+            "env" => {
+                idx += 1;
+                while idx < tokens.len() {
+                    let arg = tokens[idx].text.as_str();
+                    if arg == "--" {
+                        wrapped = true;
+                        idx += 1;
+                        break;
+                    }
+                    if matches!(arg, "-S" | "--split-string") {
+                        wrapped = true;
+                        if let Some(script) = tokens.get(idx + 1) {
+                            return (idx + 2, true, Some(script.text.clone()));
+                        }
+                        idx += 1;
+                        break;
+                    }
+                    if let Some(script) = arg.strip_prefix("--split-string=") {
+                        return (idx + 1, true, Some(script.to_owned()));
+                    }
+                    if matches!(arg, "-u" | "-C" | "--unset" | "--chdir") {
+                        wrapped = true;
+                        idx = (idx + 2).min(tokens.len());
+                    } else if arg.starts_with('-') {
+                        wrapped = true;
+                        idx += 1;
+                    } else if is_env_assignment(arg) {
+                        idx += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            "command" => {
+                wrapped = true;
+                idx += 1;
+                while idx < tokens.len() {
+                    let arg = tokens[idx].text.as_str();
+                    if arg == "--" {
+                        idx += 1;
+                        break;
+                    }
+                    if arg.starts_with('-')
+                        && arg.len() > 1
+                        && arg[1..].bytes().all(|b| matches!(b, b'p' | b'v' | b'V'))
+                    {
+                        idx += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            "builtin" | "nohup" => {
+                wrapped = true;
+                idx += 1;
+                if tokens.get(idx).is_some_and(|t| t.text == "--") {
+                    idx += 1;
+                }
+            }
+            "time" => {
+                wrapped = true;
+                idx += 1;
+                while idx < tokens.len() {
+                    let arg = tokens[idx].text.as_str();
+                    if arg == "--" {
+                        idx += 1;
+                        break;
+                    }
+                    if arg == "-p" {
+                        idx += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            "exec" => {
+                wrapped = true;
+                idx += 1;
+                while idx < tokens.len() {
+                    let arg = tokens[idx].text.as_str();
+                    if arg == "--" {
+                        idx += 1;
+                        break;
+                    }
+                    if arg == "-a" {
+                        idx = (idx + 2).min(tokens.len());
+                    } else if arg.starts_with('-') && arg.len() > 1 {
+                        idx += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            "nice" => {
+                wrapped = true;
+                idx += 1;
+                while idx < tokens.len() {
+                    let arg = tokens[idx].text.as_str();
+                    if arg == "--" {
+                        idx += 1;
+                        break;
+                    }
+                    if arg == "-n" || arg == "--adjustment" {
+                        idx = (idx + 2).min(tokens.len());
+                    } else if arg.starts_with('-') && arg.len() > 1 {
+                        idx += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            "timeout" => {
+                wrapped = true;
+                idx += 1;
+                while idx < tokens.len() {
+                    let arg = tokens[idx].text.as_str();
+                    if arg == "--" {
+                        idx += 1;
+                        break;
+                    }
+                    if matches!(arg, "-k" | "-s" | "--kill-after" | "--signal") {
+                        idx = (idx + 2).min(tokens.len());
+                    } else if arg.starts_with('-') && arg.len() > 1 {
+                        idx += 1;
+                    } else {
+                        break;
+                    }
+                }
+                // Consume the required duration operand.
+                if idx < tokens.len() {
+                    idx += 1;
+                }
+            }
+            "stdbuf" => {
+                wrapped = true;
+                idx += 1;
+                while idx < tokens.len() {
+                    let arg = tokens[idx].text.as_str();
+                    if arg == "--" {
+                        idx += 1;
+                        break;
+                    }
+                    if matches!(arg, "-i" | "-o" | "-e") {
+                        idx = (idx + 2).min(tokens.len());
+                    } else if arg.starts_with('-') && arg.len() > 1 {
+                        idx += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            "setsid" | "caffeinate" => {
+                wrapped = true;
+                idx += 1;
+                while idx < tokens.len() {
+                    let arg = tokens[idx].text.as_str();
+                    if arg == "--" {
+                        idx += 1;
+                        break;
+                    }
+                    if arg.starts_with('-') && arg.len() > 1 {
+                        idx += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            "sudo" | "doas" => {
+                wrapped = true;
+                idx += 1;
+                while idx < tokens.len() {
+                    let arg = tokens[idx].text.as_str();
+                    if arg == "--" {
+                        idx += 1;
+                        break;
+                    }
+                    if matches!(
+                        arg,
+                        "-u" | "-g" | "-C" | "-D" | "-h" | "-p" | "-r" | "-t" | "-T" | "-U"
+                    ) {
+                        idx = (idx + 2).min(tokens.len());
+                    } else if arg.starts_with('-') && arg.len() > 1 {
+                        idx += 1;
+                    } else if is_env_assignment(arg) {
+                        idx += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            "ionice" => {
+                wrapped = true;
+                idx += 1;
+                while idx < tokens.len() {
+                    let arg = tokens[idx].text.as_str();
+                    if arg == "--" {
+                        idx += 1;
+                        break;
+                    }
+                    if matches!(arg, "-c" | "-n" | "-p" | "-P" | "-u") {
+                        idx = (idx + 2).min(tokens.len());
+                    } else if arg.starts_with('-') && arg.len() > 1 {
+                        idx += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            "xargs" => {
+                wrapped = true;
+                idx += 1;
+                while idx < tokens.len() {
+                    let arg = tokens[idx].text.as_str();
+                    if arg == "--" {
+                        idx += 1;
+                        break;
+                    }
+                    if matches!(
+                        arg,
+                        "-I" | "-J" | "-L" | "-n" | "-P" | "-s" | "-d" | "-E" | "-a"
+                    ) {
+                        idx = (idx + 2).min(tokens.len());
+                    } else if arg.starts_with('-') && arg.len() > 1 {
+                        idx += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            _ => break,
         }
     }
-    let exe = tokens.get(idx)?;
-    if !is_zeron_executable(exe) {
-        return None;
-    }
-    let group = tokens.get(idx + 1)?.as_str();
-    let sub = tokens.get(idx + 2)?.as_str();
-    match (group, sub) {
-        ("tool", "call") => {
-            let tool = tokens.get(idx + 3)?.as_str();
-            if !valid_ident(tool) {
+    (idx, wrapped, None)
+}
+
+/// Extract an inline script from a nested shell invocation (`sh -c ...`,
+/// `bash -lc ...`, `zsh -c ...`, `eval ...`, `cmd /c ...`, `pwsh -Command ...`).
+fn extract_nested_shell_script(tokens: &[ShellToken]) -> Option<String> {
+    let head = tokens.first()?;
+    let base = token_basename_lower(&head.text);
+    match base.as_str() {
+        "eval" => {
+            if tokens.len() <= 1 {
                 return None;
             }
+            Some(
+                tokens[1..]
+                    .iter()
+                    .map(|t| t.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            )
+        }
+        "sh" | "bash" | "zsh" | "dash" | "ksh" | "mksh" | "ash" | "fish" => {
+            let mut i = 1;
+            while i < tokens.len() {
+                let arg = tokens[i].text.as_str();
+                if arg == "--" {
+                    break;
+                }
+                if arg == "-o" || arg == "+o" {
+                    i += 2;
+                    continue;
+                }
+                if arg == "-c"
+                    || (arg.starts_with('-')
+                        && !arg.starts_with("--")
+                        && arg.len() > 1
+                        && arg[1..].bytes().all(|b| b.is_ascii_alphabetic())
+                        && arg[1..].contains('c'))
+                {
+                    return tokens.get(i + 1).map(|t| t.text.clone());
+                }
+                if !arg.starts_with('-') && !arg.starts_with('+') {
+                    break;
+                }
+                i += 1;
+            }
+            None
+        }
+        "cmd" | "cmd.exe" => {
+            let mut i = 1;
+            while i < tokens.len() {
+                let arg = tokens[i].text.to_ascii_lowercase();
+                if matches!(arg.as_str(), "/c" | "/k") {
+                    if i + 1 < tokens.len() {
+                        return Some(
+                            tokens[i + 1..]
+                                .iter()
+                                .map(|t| t.text.as_str())
+                                .collect::<Vec<_>>()
+                                .join(" "),
+                        );
+                    }
+                    return None;
+                }
+                i += 1;
+            }
+            None
+        }
+        "pwsh" | "pwsh.exe" | "powershell" | "powershell.exe" => {
+            let mut i = 1;
+            while i < tokens.len() {
+                let arg = tokens[i].text.to_ascii_lowercase();
+                if matches!(arg.as_str(), "-c" | "-command") {
+                    if i + 1 < tokens.len() {
+                        return Some(
+                            tokens[i + 1..]
+                                .iter()
+                                .map(|t| t.text.as_str())
+                                .collect::<Vec<_>>()
+                                .join(" "),
+                        );
+                    }
+                    return None;
+                }
+                i += 1;
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// Parse a `zeron` invocation starting at `tokens[idx]`.
+/// Returns `(invocation, force_embedded)` where `force_embedded` is true for
+/// ambiguous calls or already-redacted commands (ensuring idempotency).
+fn parse_zeron_at(
+    tokens: &[ShellToken],
+    idx: usize,
+    heredocs: &[String],
+    stdin_payload: Option<&str>,
+) -> Option<(ZeronCliInvocation, bool)> {
+    let exe = tokens.get(idx)?;
+    if !is_zeron_executable(&exe.text) {
+        return None;
+    }
+    let already_redacted = tokens.last().is_some_and(|t| t.text == "[redacted]");
+    let Some(group_tok) = tokens.get(idx + 1) else {
+        return None;
+    };
+    let group = group_tok.text.as_str();
+    if group == "[redacted]" {
+        return Some((ZeronCliInvocation::Ambiguous, true));
+    }
+    if !matches!(group, "tool" | "mcp") {
+        // Leading flags or dynamic subcommand before `tool`/`mcp`
+        // (e.g. `zeron --flag tool call ...` or `zeron "$GROUP" call ...`).
+        let mentions_tool_or_mcp = tokens[idx + 1..]
+            .iter()
+            .any(|t| matches!(t.text.as_str(), "tool" | "mcp" | "[redacted]"));
+        if mentions_tool_or_mcp || group.starts_with('$') {
+            return Some((ZeronCliInvocation::Ambiguous, true));
+        }
+        return None;
+    }
+    let Some(sub_tok) = tokens.get(idx + 2) else {
+        return Some((ZeronCliInvocation::Ambiguous, true));
+    };
+    let sub = sub_tok.text.as_str();
+    match (group, sub) {
+        ("tool", "call") => {
+            let Some(tool_tok) = tokens.get(idx + 3) else {
+                return Some((ZeronCliInvocation::Ambiguous, true));
+            };
+            let tool = tool_tok.text.as_str();
+            if !valid_ident(tool) {
+                return Some((ZeronCliInvocation::Ambiguous, true));
+            }
             let rest = &tokens[idx + 4..];
-            let wants_stdin = rest.iter().any(|t| t == "--stdin" || t == "-");
+            let wants_stdin = rest.iter().any(|t| t.text == "--stdin" || t.text == "-");
             let mut args = rest.iter().find_map(|t| {
-                let trimmed = t.trim();
+                let trimmed = t.text.trim();
                 (trimmed.starts_with('{') && trimmed.ends_with('}'))
                     .then(|| serde_json::from_str::<serde_json::Value>(trimmed).ok())
                     .flatten()
@@ -657,49 +1226,78 @@ fn parse_segment_zeron_cli(
                         })
                     });
             }
-            Some(ZeronCliInvocation::ToolCall {
-                tool: tool.to_owned(),
-                args,
-            })
+            Some((
+                ZeronCliInvocation::ToolCall {
+                    tool: tool.to_owned(),
+                    args,
+                },
+                already_redacted,
+            ))
         }
-        ("tool", other) if valid_ident(other) => Some(ZeronCliInvocation::ToolOther {
-            subcommand: other.to_owned(),
-        }),
+        ("tool", other) if valid_ident(other) => Some((
+            ZeronCliInvocation::ToolOther {
+                subcommand: other.to_owned(),
+            },
+            already_redacted,
+        )),
         ("mcp", "call") => {
-            let server = tokens.get(idx + 3)?.as_str();
-            let tool = tokens.get(idx + 4)?.as_str();
+            let Some(server_tok) = tokens.get(idx + 3) else {
+                return Some((ZeronCliInvocation::Ambiguous, true));
+            };
+            let Some(tool_tok) = tokens.get(idx + 4) else {
+                return Some((ZeronCliInvocation::Ambiguous, true));
+            };
+            let server = server_tok.text.as_str();
+            let tool = tool_tok.text.as_str();
             if !valid_ident(server) || !valid_ident(tool) {
-                return None;
+                return Some((ZeronCliInvocation::Ambiguous, true));
             }
-            Some(ZeronCliInvocation::McpCall {
-                server: server.to_owned(),
-                tool: tool.to_owned(),
-            })
+            Some((
+                ZeronCliInvocation::McpCall {
+                    server: server.to_owned(),
+                    tool: tool.to_owned(),
+                },
+                already_redacted,
+            ))
         }
-        ("mcp", other) if valid_ident(other) => Some(ZeronCliInvocation::McpOther {
-            subcommand: other.to_owned(),
-        }),
-        _ => None,
+        ("mcp", other) if valid_ident(other) => Some((
+            ZeronCliInvocation::McpOther {
+                subcommand: other.to_owned(),
+            },
+            already_redacted,
+        )),
+        _ => Some((ZeronCliInvocation::Ambiguous, true)),
     }
 }
 
-/// Inspect a shell command for unquoted `zeron tool …` / `zeron mcp …`
-/// invocations. Never matches quoted text (e.g. `echo "zeron tool call …"`).
+/// Inspect a shell command for unquoted or wrapped `zeron tool …` /
+/// `zeron mcp …` invocations (including shell builtins, command wrappers,
+/// nested shells, and command substitutions). Never matches quoted prose
+/// inside commands such as `echo "zeron tool call …"`.
 pub fn parse_zeron_cli_command(command: &str) -> Option<ZeronCliCommand> {
-    let (segments, heredocs) = tokenize_shell_segments(command);
-    if segments.is_empty() {
+    parse_zeron_cli_command_inner(command, 0)
+}
+
+const MAX_SHELL_PARSE_DEPTH: u8 = 4;
+
+fn parse_zeron_cli_command_inner(command: &str, depth: u8) -> Option<ZeronCliCommand> {
+    if depth > MAX_SHELL_PARSE_DEPTH {
         return None;
     }
+    let (segments, heredocs) = tokenize_shell_segments(command);
 
-    let mut found: Vec<(usize, ZeronCliInvocation)> = Vec::new();
-    for (idx, seg) in segments.iter().enumerate() {
+    let mut found: Vec<(Option<usize>, ZeronCliInvocation)> = Vec::new();
+    let mut forced_embedded = false;
+
+    for (seg_idx, seg) in segments.iter().enumerate() {
         // If the previous segment piped directly into this one (`echo/printf '{...}' | zeron …`),
         // extract its JSON payload for `--stdin` badge parsing.
-        let piped_payload: Option<&str> = if idx > 0 && segments[idx - 1].followed_by == "|" {
-            let prev = &segments[idx - 1].tokens;
-            match prev.first().map(String::as_str) {
+        let piped_payload: Option<&str> = if seg_idx > 0 && segments[seg_idx - 1].followed_by == "|"
+        {
+            let prev = &segments[seg_idx - 1].tokens;
+            match prev.first().map(|t| t.text.as_str()) {
                 Some("echo" | "printf") => prev.iter().skip(1).find_map(|t| {
-                    let trimmed = t.trim();
+                    let trimmed = t.text.trim();
                     (trimmed.starts_with('{') && trimmed.ends_with('}')).then_some(trimmed)
                 }),
                 _ => None,
@@ -707,8 +1305,76 @@ pub fn parse_zeron_cli_command(command: &str) -> Option<ZeronCliCommand> {
         } else {
             None
         };
-        if let Some(inv) = parse_segment_zeron_cli(&seg.tokens, &heredocs, piped_payload) {
-            found.push((idx, inv));
+
+        let (idx, wrapped, env_script) = unwrap_command_wrappers(&seg.tokens);
+        if let Some(script) = env_script {
+            if let Some(nested) = parse_zeron_cli_command_inner(&script, depth + 1) {
+                forced_embedded = true;
+                match nested {
+                    ZeronCliCommand::Direct(inv) => found.push((Some(seg_idx), inv)),
+                    ZeronCliCommand::Embedded(invs) => {
+                        for inv in invs {
+                            found.push((Some(seg_idx), inv));
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+
+        if idx < seg.tokens.len() {
+            if let Some((inv, force)) = parse_zeron_at(&seg.tokens, idx, &heredocs, piped_payload) {
+                if wrapped || force {
+                    forced_embedded = true;
+                }
+                found.push((Some(seg_idx), inv));
+                continue;
+            }
+            if let Some(script) = extract_nested_shell_script(&seg.tokens[idx..]) {
+                if let Some(nested) = parse_zeron_cli_command_inner(&script, depth + 1) {
+                    forced_embedded = true;
+                    match nested {
+                        ZeronCliCommand::Direct(inv) => found.push((Some(seg_idx), inv)),
+                        ZeronCliCommand::Embedded(invs) => {
+                            for inv in invs {
+                                found.push((Some(seg_idx), inv));
+                            }
+                        }
+                    }
+                    continue;
+                }
+            }
+            // Conservative fallback for unknown command wrappers (excluding
+            // non-executing prose/search utilities like `echo`, `printf`, `rg`, `git`):
+            // if an unquoted `zeron` executable token appears followed by
+            // `tool` / `mcp` / `[redacted]`, classify conservatively as embedded.
+            if !is_non_exec_prose_command(&seg.tokens[idx].text) {
+                for pos in (idx + 1)..seg.tokens.len() {
+                    if !seg.tokens[pos].quoted
+                        && is_zeron_executable(&seg.tokens[pos].text)
+                        && let Some((inv, _)) = parse_zeron_at(&seg.tokens, pos, &heredocs, None)
+                    {
+                        forced_embedded = true;
+                        found.push((Some(seg_idx), inv));
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    // Also inspect command substitutions (`$(...)` and `` `...` ``) outside single quotes.
+    for sub in extract_command_substitutions(command) {
+        if let Some(nested) = parse_zeron_cli_command_inner(&sub, depth + 1) {
+            forced_embedded = true;
+            match nested {
+                ZeronCliCommand::Direct(inv) => found.push((None, inv)),
+                ZeronCliCommand::Embedded(invs) => {
+                    for inv in invs {
+                        found.push((None, inv));
+                    }
+                }
+            }
         }
     }
 
@@ -716,30 +1382,34 @@ pub fn parse_zeron_cli_command(command: &str) -> Option<ZeronCliCommand> {
         return None;
     }
 
-    // A command is `Direct` when it has exactly one Zeron CLI invocation and
-    // every other segment is a benign wrapper (`cd … &&`, `cat`/`printf`/`echo`
-    // feeding stdin via `|`, or a read-only display filter after `|`).
-    if found.len() == 1 {
-        let (target_idx, _) = &found[0];
-        let is_wrapper = |idx: usize, seg: &ShellSegment| -> bool {
-            let cmd = seg.tokens.first().map(String::as_str).unwrap_or("");
-            if idx < *target_idx {
-                (cmd == "cd" && seg.followed_by == "&&")
-                    || (matches!(cmd, "cat" | "printf" | "echo") && seg.followed_by == "|")
-            } else {
-                // Downstream pipe formatter (`| jq …`, `| head …`, `| tail …`).
-                segments
-                    .get(*target_idx)
-                    .is_some_and(|s| s.followed_by == "|")
-                    && matches!(cmd, "jq" | "head" | "tail" | "cat" | "tr" | "cut")
-            }
-        };
-        if segments
-            .iter()
-            .enumerate()
-            .all(|(idx, seg)| idx == *target_idx || is_wrapper(idx, seg))
+    // A command is `Direct` when it has no shell/command wrapper, no ambiguity,
+    // exactly one Zeron CLI invocation, and every other segment is a benign
+    // wrapper (`cd … &&`, `cat`/`printf`/`echo` feeding stdin via `|`, or a
+    // read-only display filter after `|`).
+    if !forced_embedded && found.len() == 1 {
+        if let (Some(target_idx), inv) = &found[0]
+            && !matches!(inv, ZeronCliInvocation::Ambiguous)
         {
-            return Some(ZeronCliCommand::Direct(found.into_iter().next().unwrap().1));
+            let is_wrapper = |idx: usize, seg: &ShellSegment| -> bool {
+                let cmd = seg.tokens.first().map(|t| t.text.as_str()).unwrap_or("");
+                if idx < *target_idx {
+                    (cmd == "cd" && seg.followed_by == "&&")
+                        || (matches!(cmd, "cat" | "printf" | "echo") && seg.followed_by == "|")
+                } else {
+                    // Downstream pipe formatter (`| jq …`, `| head …`, `| tail …`).
+                    segments
+                        .get(*target_idx)
+                        .is_some_and(|s| s.followed_by == "|")
+                        && matches!(cmd, "jq" | "head" | "tail" | "cat" | "tr" | "cut")
+                }
+            };
+            if segments
+                .iter()
+                .enumerate()
+                .all(|(idx, seg)| idx == *target_idx || is_wrapper(idx, seg))
+            {
+                return Some(ZeronCliCommand::Direct(found.into_iter().next().unwrap().1));
+            }
         }
     }
 
@@ -748,25 +1418,27 @@ pub fn parse_zeron_cli_command(command: &str) -> Option<ZeronCliCommand> {
     ))
 }
 
-/// True when `command` contains any unquoted `zeron tool …` / `zeron mcp …`
-/// invocation (used to suppress shell-output tails and redact private args).
+/// True when `command` contains any unquoted or wrapped `zeron tool …` /
+/// `zeron mcp …` invocation (used to suppress shell-output tails and redact
+/// private args).
 pub fn contains_zeron_cli_invocation(command: &str) -> bool {
     parse_zeron_cli_command(command).is_some()
 }
 
-/// Redact a compound shell command that embeds one or more Zeron CLI calls,
-/// retaining only the safe tool names without any inline JSON, prompts, or
-/// heredoc payloads.
+/// Redact a compound or wrapped shell command that embeds one or more Zeron CLI
+/// calls, retaining only the safe tool names without any inline JSON, prompts,
+/// or heredoc payloads.
 pub fn redact_zeron_cli_command(invocations: &[ZeronCliInvocation]) -> String {
     let labels: Vec<String> = invocations
         .iter()
-        .map(|inv| match inv {
-            ZeronCliInvocation::ToolCall { tool, .. } => format!("zeron tool call {tool}"),
-            ZeronCliInvocation::ToolOther { subcommand } => format!("zeron tool {subcommand}"),
+        .filter_map(|inv| match inv {
+            ZeronCliInvocation::ToolCall { tool, .. } => Some(format!("zeron tool call {tool}")),
+            ZeronCliInvocation::ToolOther { subcommand } => Some(format!("zeron tool {subcommand}")),
             ZeronCliInvocation::McpCall { server, tool } => {
-                format!("zeron mcp call {server} {tool}")
+                Some(format!("zeron mcp call {server} {tool}"))
             }
-            ZeronCliInvocation::McpOther { subcommand } => format!("zeron mcp {subcommand}"),
+            ZeronCliInvocation::McpOther { subcommand } => Some(format!("zeron mcp {subcommand}")),
+            ZeronCliInvocation::Ambiguous => None,
         })
         .collect();
     if labels.is_empty() {
@@ -1108,5 +1780,71 @@ mod tests {
         assert_eq!(kind, DelegatingKind::Subagents);
         assert_eq!(started[0].title.as_deref(), Some("Heredoc"));
         assert!(is_blocking_wait(&heredoc_wait));
+    }
+
+    #[test]
+    fn shell_wrappers_nested_shells_and_ambiguous_zeron_calls_are_classified_conservatively() {
+        // `command` / `command -p` / `exec` / `timeout` / `nohup` / `env -u` wrappers
+        for cmd in [
+            r#"command zeron tool call send_message '{"chat":"c1","text":"TOP_SECRET"}'"#,
+            r#"command -p zeron tool call send_message '{"chat":"c1","text":"TOP_SECRET"}'"#,
+            r#"exec zeron mcp call linear create_issue '{"title":"TOP_SECRET"}'"#,
+            r#"timeout 30 zeron tool call create_chat '{"prompt":"TOP_SECRET"}'"#,
+            r#"env -u FOO BAR=1 zeron tool call send_message '{"chat":"c1","text":"TOP_SECRET"}'"#,
+            r#"nohup /usr/local/bin/zeron tool call create_chat '{"prompt":"TOP_SECRET"}'"#,
+            r#"sh -c 'zeron tool call send_message "{\"chat\":\"c1\",\"text\":\"TOP_SECRET\"}"'"#,
+            r#"bash -lc 'command zeron mcp call slack post_message "{\"text\":\"TOP_SECRET\"}"'"#,
+            r#"eval "zeron tool call create_chat '{\"prompt\":\"TOP_SECRET\"}'""#,
+            r#"OUT=$(zeron tool call send_message '{"chat":"c1","text":"TOP_SECRET"}')"#,
+            r#"my-wrapper zeron tool call send_message '{"chat":"c1","text":"TOP_SECRET"}'"#,
+        ] {
+            let parsed = parse_zeron_cli_command(cmd)
+                .unwrap_or_else(|| panic!("expected Zeron CLI detection for: {cmd}"));
+            let ZeronCliCommand::Embedded(invs) = parsed else {
+                panic!("wrapped/nested invocation must be classified conservatively as Embedded: {cmd} -> {parsed:?}");
+            };
+            let redacted = redact_zeron_cli_command(&invs);
+            assert!(
+                !redacted.contains("TOP_SECRET"),
+                "secret leaked in redacted command for {cmd}: {redacted}"
+            );
+            assert!(
+                contains_zeron_cli_invocation(&redacted),
+                "redacted form must remain recognizable for idempotency and tail suppression: {redacted}"
+            );
+            assert!(
+                matches!(parse_zeron_cli_command(&redacted), Some(ZeronCliCommand::Embedded(_))),
+                "redacted form must stay Embedded on second pass: {redacted}"
+            );
+        }
+
+        // Ambiguous dynamic tool name or flags must redact completely without returning None.
+        for cmd in [
+            r#"zeron tool call "$TOOL" '{"text":"TOP_SECRET"}'"#,
+            r#"command zeron tool call "$T" '{"prompt":"TOP_SECRET"}'"#,
+            r#"sh -c 'zeron tool call "$1" "$2"' _ send_message '{"text":"TOP_SECRET"}'"#,
+            r#"zeron --config /tmp/c tool call send_message '{"text":"TOP_SECRET"}'"#,
+        ] {
+            let parsed = parse_zeron_cli_command(cmd)
+                .unwrap_or_else(|| panic!("expected ambiguous detection for: {cmd}"));
+            let ZeronCliCommand::Embedded(invs) = parsed else {
+                panic!("ambiguous call must be Embedded: {cmd} -> {parsed:?}");
+            };
+            let redacted = redact_zeron_cli_command(&invs);
+            assert_eq!(redacted, "zeron [redacted]", "for {cmd}");
+            assert!(contains_zeron_cli_invocation(&redacted));
+            assert_eq!(
+                parse_zeron_cli_command(&redacted),
+                Some(ZeronCliCommand::Embedded(vec![ZeronCliInvocation::Ambiguous]))
+            );
+        }
+
+        // Non-executing prose commands mentioning `zeron tool call` stay generic Exec.
+        assert!(!contains_zeron_cli_invocation(
+            r#"git commit -m "fix zeron tool call redaction""#
+        ));
+        assert!(!contains_zeron_cli_invocation(
+            r#"rg "zeron tool call" crates/"#
+        ));
     }
 }
