@@ -173,6 +173,17 @@ pub enum MissingDisposition {
     Exhausted,
 }
 
+/// Outcome of matching a completed `ListPlugins` rescan against `pending`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RescanPromotion {
+    /// At least one requested `(id, entry)` pair was still pending and promoted
+    /// to `verified_reload`.
+    pub promoted_any: bool,
+    /// Every requested `(id, entry)` pair was still current (none was
+    /// superseded by a newer plugin version while the rescan was in flight).
+    pub all_current: bool,
+}
+
 /// Tracks plugin snapshot entries that failed to open because their snapshot
 /// file disappeared on disk (e.g. an engine restart race), allowing a single
 /// verified engine rescan + reload once `ListPlugins` confirms the same-hash
@@ -201,21 +212,21 @@ impl MissingSnapshots {
 
     /// Promote exact `(id, entry)` pairs in `requested` that are still the
     /// current pending missing entry so the immediately following `apply()`
-    /// forces a verified same-hash reload once on disk. Returns whether at
-    /// least one requested pair was still current (if `false`, a newer version
-    /// or reload superseded this rescan and its stale response should be
-    /// ignored).
-    pub fn rescan_succeeded(&mut self, requested: &[(String, PathBuf)]) -> bool {
-        let mut promoted_any = false;
+    /// forces a verified same-hash reload once on disk.
+    pub fn rescan_succeeded(&mut self, requested: &[(String, PathBuf)]) -> RescanPromotion {
+        let mut promoted = 0usize;
         for (id, entry) in requested {
             if self.pending.get(id) == Some(entry) {
                 self.pending.remove(id);
                 self.exhausted.insert((id.clone(), entry.clone()));
                 self.verified_reload.insert(id.clone(), entry.clone());
-                promoted_any = true;
+                promoted += 1;
             }
         }
-        promoted_any
+        RescanPromotion {
+            promoted_any: promoted > 0,
+            all_current: !requested.is_empty() && promoted == requested.len(),
+        }
     }
 
     /// Clear any verified restorations that are now back on disk and return
@@ -484,7 +495,10 @@ mod tests {
         assert_eq!(tracker.note_missing("git", entry.clone()), MissingDisposition::PendingRescan);
         let req = vec![("git".to_string(), entry.clone())];
         // Once ListPlugins succeeds, take_verified_reload signals a forced same-hash reload.
-        assert!(tracker.rescan_succeeded(&req));
+        assert_eq!(
+            tracker.rescan_succeeded(&req),
+            RescanPromotion { promoted_any: true, all_current: true }
+        );
         assert!(tracker.take_verified_reload_with(&want, |p| p == entry));
         assert!(tracker.drain_unresolved_for(&req).is_empty());
         // Subsequent apply with no new failure does not trigger another reload.
@@ -527,13 +541,41 @@ mod tests {
 
         // Stale v1 rescan returns late (both Ok and Err paths): must NOT promote,
         // withdraw, or exhaust v2.
-        assert!(!tracker.rescan_succeeded(&req_v1));
+        assert_eq!(
+            tracker.rescan_succeeded(&req_v1),
+            RescanPromotion { promoted_any: false, all_current: false }
+        );
         assert!(tracker.drain_unresolved_for(&req_v1).is_empty());
         assert_eq!(tracker.note_missing("git", v2.clone()), MissingDisposition::PendingRescan);
 
         // Now v2's own rescan succeeds and restores v2 cleanly.
-        assert!(tracker.rescan_succeeded(&req_v2));
+        assert_eq!(
+            tracker.rescan_succeeded(&req_v2),
+            RescanPromotion { promoted_any: true, all_current: true }
+        );
         assert!(tracker.take_verified_reload_with(&want_v2, |p| p == v2));
         assert!(tracker.drain_unresolved_for(&req_v2).is_empty());
+
+        // Partial supersession: A and B both request rescan; B advances to v2 while A stays pending.
+        let a_v1 = dir.join("alpha/1111111111111111/init.luau");
+        let b_v1 = dir.join("beta/1111111111111111/init.luau");
+        let b_v2 = dir.join("beta/2222222222222222/init.luau");
+        let mut two = MissingSnapshots::default();
+        assert_eq!(two.note_missing("alpha", a_v1.clone()), MissingDisposition::RequestRescan);
+        assert_eq!(two.note_missing("beta", b_v1.clone()), MissingDisposition::RequestRescan);
+        let req_ab = vec![("alpha".to_string(), a_v1.clone()), ("beta".to_string(), b_v1.clone())];
+        // B advances to v2; A stays pending on a_v1.
+        let want_b2 = vec![
+            Plugin { name: "alpha".into(), entry: a_v1.clone(), grants: vec![] },
+            Plugin { name: "beta".into(), entry: b_v2.clone(), grants: vec![] },
+        ];
+        assert!(!two.take_verified_reload_with(&want_b2, |_| false));
+        // Old rescan for (A, B v1) promotes only A and signals all_current = false!
+        assert_eq!(
+            two.rescan_succeeded(&req_ab),
+            RescanPromotion { promoted_any: true, all_current: false }
+        );
+        assert!(two.take_verified_reload_with(&want_b2, |p| p == a_v1));
+        assert!(two.drain_unresolved_for(&req_ab).is_empty());
     }
 }

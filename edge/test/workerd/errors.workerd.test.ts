@@ -743,6 +743,90 @@ describe("error telemetry D1 + FTS5 + admin.zeron.sh", () => {
       expect(await res.json()).toEqual({ error: "unavailable" });
     }
 
+    // 11. Post-write read inside POST /admin/usernames/face retries the read internally
+    //     once, and if both reads fail transiently it must NOT advertise client replay
+    //     (no Retry-After / retryable: true on a POST).
+    {
+      const { ctx, flush } = makeCtx();
+      let faceCalls = 0;
+      let cardCalls = 0;
+      const testEnv = {
+        ...env,
+        USER_DIRECTORY: {
+          idFromName: (n: string) => n,
+          get: () => ({
+            setCardFace: async () => {
+              faceCalls += 1;
+              return "alice";
+            },
+            card: async () => {
+              cardCalls += 1;
+              throw new Error("Network connection lost.");
+            }
+          })
+        }
+      } as unknown as Env;
+      const res = await worker.fetch(
+        new Request("https://edge.zeron.sh/admin/usernames/face", {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${env.ADMIN_TOKEN}`,
+            "content-type": "application/json"
+          },
+          body: JSON.stringify({ userId: "user_0123456789ABCDEF", scene: 1, holo: null })
+        }),
+        testEnv,
+        ctx
+      );
+      await flush();
+      expect(faceCalls).toBe(1);
+      expect(cardCalls).toBe(2);
+      expect(res.status).toBe(503);
+      expect(res.headers.get("retry-after")).toBeNull();
+      expect(await res.json()).toEqual({ error: "unavailable" });
+    }
+
+    // 12. POST /auth/orgs existing-admin branch releases its claim outside WorkOS try/catch:
+    //     a DO disconnect during release runs once and returns 503 (never retried twice or 401).
+    {
+      const { ctx, flush } = makeCtx();
+      await workosControl("__users", { id: "user_org_existing", email: "org@zeron.sh", first_name: "Org", last_name: "Admin" });
+      await workosControl("__memberships", { user_id: "user_org_existing", organization_id: "org_existing_1", role: "admin" });
+      let releaseCalls = 0;
+      const testEnv = {
+        ...env,
+        AUTH_MODE: "dev",
+        WORKOS_API_KEY: "sk_workos_test",
+        USER_DIRECTORY: {
+          idFromName: (n: string) => n,
+          get: () => ({
+            claimOrgCreation: async () => ({ claimId: "claim-1" }),
+            releaseOrgCreation: async () => {
+              releaseCalls += 1;
+              throw new Error("Network connection lost.");
+            }
+          })
+        }
+      } as unknown as Env;
+      const res = await worker.fetch(
+        new Request("https://edge.zeron.sh/auth/orgs", {
+          method: "POST",
+          headers: {
+            authorization: "Bearer user_org_existing@org_existing_1",
+            "content-type": "application/json"
+          },
+          body: JSON.stringify({ name: "My Org" })
+        }),
+        testEnv,
+        ctx
+      );
+      await flush();
+      expect(res.status, await res.clone().text()).toBe(503);
+      expect(releaseCalls).toBe(1);
+      expect(res.headers.get("retry-after")).toBeNull();
+      expect(await res.json()).toEqual({ error: "unavailable" });
+    }
+
     const listRes = await SELF.fetch("https://admin.zeron.sh/api/errors/issues?status=all", {
       headers: { authorization: `Bearer ${env.ADMIN_TOKEN}` }
     });
@@ -776,6 +860,14 @@ describe("error telemetry D1 + FTS5 + admin.zeron.sh", () => {
     const usernameCheck = byFp.get("worker_error|edge|GET /username/check|Error: Network connection lost.");
     expect(usernameCheck?.severity).toBe("warning");
     expect(usernameCheck?.eventCount).toBe(1);
-    expect(list.total).toBe(8);
+    // Post-write read on POST /admin/usernames/face captured as grouped warning (eventCount 1):
+    const faceWrite = byFp.get("worker_error|edge|POST /admin/usernames/face|Error: Network connection lost.");
+    expect(faceWrite?.severity).toBe("warning");
+    expect(faceWrite?.eventCount).toBe(1);
+    // Existing-admin release on POST /auth/orgs captured as grouped warning (eventCount 1):
+    const orgRelease = byFp.get("worker_error|edge|POST /auth/orgs|Error: Network connection lost.");
+    expect(orgRelease?.severity).toBe("warning");
+    expect(orgRelease?.eventCount).toBe(1);
+    expect(list.total).toBe(10);
   });
 });

@@ -270,6 +270,13 @@ pub struct Bridge {
     /// Plugins whose snapshot file disappeared on disk; triggers one verified
     /// `ListPlugins` rescan + same-hash reload before falling back to failure.
     missing_snapshots: RefCell<recovery::MissingSnapshots>,
+    /// Latest `(engine_instance_id, revision)` applied by `Bridge::heard`, used
+    /// to reject stale out-of-order frames from the same engine while accepting
+    /// revision 1 after an engine restart.
+    list_version: RefCell<Option<(String, u64)>>,
+    /// Incremented on every `connect()` so an in-flight `ListPlugins` recovery
+    /// RPC from a previous engine connection is dropped cleanly.
+    connection_gen: Cell<u64>,
     ui: zgx::widgets::WeakUi,
     /// Templates' theme files, read once a change (their previews).
     looks: looks::Cache,
@@ -395,15 +402,23 @@ fn preload(b: &Rc<Bridge>) {
 }
 
 fn connect(b: &Rc<Bridge>, rpc: &Rpc) {
+    b.connection_gen.set(b.connection_gen.get().wrapping_add(1));
     // Zeron's own plugins, shipped beside the app's scripts: the engine
     // scans them with yours (each connection: an engine started again
-    // forgets).
+    // forgets). Development checkouts pass `dev: true`; packaged / beta
+    // builds omit it so the engine enforces full packaged verification.
     let builtin = builtin_dir();
     if builtin.is_dir() {
+        let dev = crate::is_dev_builtin_root();
         b.tasks.spawn(async move {
             let asked = crate::auth::after_setup(|| {
                 let builtin = builtin.clone();
-                async move { call("SetBuiltinPlugins", json!({ "dir": builtin })).await }
+                let params = if dev {
+                    json!({ "dir": builtin, "dev": true })
+                } else {
+                    json!({ "dir": builtin })
+                };
+                async move { call("SetBuiltinPlugins", params).await }
             });
             if let Err(error) = asked.await {
                 eprintln!("zeron-zgx: Zeron's own plugins weren't loaded: {error}");
@@ -471,6 +486,23 @@ fn gone(before: &[Item], now: &[Item]) -> Vec<(String, Item)> {
         .collect()
 }
 
+fn frame_is_not_stale(latest: &Option<(String, u64)>, frame: &Json) -> bool {
+    let (Some(inst), Some(rev)) = (frame["instance"].as_str(), frame["revision"].as_u64()) else {
+        return true;
+    };
+    !matches!(latest, Some((cur_inst, cur_rev)) if cur_inst == inst && rev < *cur_rev)
+}
+
+fn accept_frame_version(latest: &mut Option<(String, u64)>, frame: &Json) -> bool {
+    if !frame_is_not_stale(latest, frame) {
+        return false;
+    }
+    if let (Some(inst), Some(rev)) = (frame["instance"].as_str(), frame["revision"].as_u64()) {
+        *latest = Some((inst.to_owned(), rev));
+    }
+    true
+}
+
 /// Merge an incoming engine plugin list with `before` while respecting
 /// per-root readiness (`roots.user`, `roots.builtin`).
 ///
@@ -480,7 +512,9 @@ fn gone(before: &[Item], now: &[Item]) -> Vec<(String, Item)> {
 /// merged list and excluded from `gone` so desktop never unloads them or erases
 /// their persisted `ui.persist`/`ui.state` data across restarts. If the engine
 /// already included an updated item for the same `(id, builtin)` (e.g. a
-/// recomputed status/revocation), the incoming item wins.
+/// recomputed status/revocation), the incoming item wins. Built-in precedence
+/// is enforced on the merged list so a user plugin squatting a built-in's ID
+/// can never run alongside the built-in under the same name.
 fn reconcile_list(
     before: &[Item],
     mut incoming: Vec<Item>,
@@ -495,6 +529,19 @@ fn reconcile_list(
                 .any(|new| new.id() == old.id() && new.builtin() == old.builtin())
         {
             incoming.push(old.clone());
+        }
+    }
+    let builtin_ids: HashSet<String> = incoming
+        .iter()
+        .filter(|i| i.builtin())
+        .map(|i| i.id().to_string())
+        .collect();
+    for item in &mut incoming {
+        if !item.builtin() && builtin_ids.contains(item.id()) {
+            item.json["status"] = json!("broken");
+            if let Some(obj) = item.json.as_object_mut() {
+                obj.remove("snapshot");
+            }
         }
     }
     incoming.sort_by_key(|a| a.name().to_lowercase());
@@ -661,6 +708,8 @@ pub fn install(cx: &mut WindowContext, host: &ScriptHost) {
         templates_page: host.shared("templates", Value::record([("state", Value::from("loading"))])),
         failed_plugins: RefCell::default(),
         missing_snapshots: RefCell::default(),
+        list_version: RefCell::default(),
+        connection_gen: Cell::new(0),
         ui: cx.ui.downgrade(),
         looks: looks::Cache::default(),
         records: RefCell::default(),
@@ -1488,6 +1537,9 @@ impl Bridge {
 
     /// The engine's list, as it changes.
     fn heard(&self, frame: &Json) {
+        if !accept_frame_version(&mut self.list_version.borrow_mut(), frame) {
+            return;
+        }
         let incoming: Vec<Item> = frame["plugins"]
             .as_array()
             .into_iter()
@@ -1705,16 +1757,22 @@ impl Bridge {
         ) {
             if !requested.is_empty() {
                 let me = Rc::downgrade(&self.me());
+                let conn_gen = self.connection_gen.get();
                 let error_owned = error.to_string();
                 self.tasks.spawn(async move {
                     let refreshed =
                         crate::auth::after_setup(|| async { call("ListPlugins", json!({})).await }).await;
                     let Some(b) = me.upgrade() else { return };
+                    if b.connection_gen.get() != conn_gen {
+                        return;
+                    }
                     finish_missing_entry_rescan(
                         &b.missing_snapshots,
+                        &b.list_version,
                         &requested,
                         refreshed,
                         |list| b.heard(list),
+                        || b.apply(),
                         |id| b.plugin_failed(id, &error_owned),
                     );
                 });
@@ -3909,21 +3967,37 @@ fn classify_missing_entry_failures(
 }
 
 /// Complete a `ListPlugins` rescan requested for `requested`: promotes only
-/// still-current `(id, entry)` pairs to verified reload right before `on_heard`
-/// runs `apply()` (skipping `on_heard` if every requested pair was superseded),
-/// then withdraws any exact requested pairs still unresolved without holding a
-/// `RefCell` borrow or touching newer superseded plugin versions.
+/// still-current `(id, entry)` pairs to verified reload, applies `list` via
+/// `on_heard` ONLY if the frame is not stale (never rolling back newer plugins
+/// when another requested pair advanced while this RPC was in flight; falls
+/// back to `on_apply` against the already-newer latest list so still-pending
+/// pairs can still reload), then withdraws any exact requested pairs still
+/// unresolved without holding a `RefCell` borrow.
 fn finish_missing_entry_rescan(
     missing_snapshots: &RefCell<recovery::MissingSnapshots>,
+    list_version: &RefCell<Option<(String, u64)>>,
     requested: &[(String, PathBuf)],
     refreshed: Result<Json, String>,
     on_heard: impl FnOnce(&Json),
+    on_apply: impl FnOnce(),
     mut on_unresolved: impl FnMut(&str),
 ) {
-    if let Ok(list) = refreshed
-        && missing_snapshots.borrow_mut().rescan_succeeded(requested)
-    {
-        on_heard(&list);
+    if let Ok(list) = refreshed {
+        let promotion = missing_snapshots.borrow_mut().rescan_succeeded(requested);
+        if promotion.promoted_any {
+            let has_version =
+                list["instance"].as_str().is_some() && list["revision"].as_u64().is_some();
+            let fresh = if has_version {
+                frame_is_not_stale(&list_version.borrow(), &list)
+            } else {
+                promotion.all_current
+            };
+            if fresh {
+                on_heard(&list);
+            } else {
+                on_apply();
+            }
+        }
     }
     let unresolved = missing_snapshots
         .borrow_mut()
@@ -4152,12 +4226,15 @@ mod tests {
         apply(&loaded);
         assert_eq!(reloads.get(), 0, "unrelated apply must not consume pending rescan");
 
+        let list_version: RefCell<Option<(String, u64)>> = RefCell::default();
         // Now `ListPlugins` returns Ok: promotes pending -> verified reload and forces reload.
         finish_missing_entry_rescan(
             &missing,
+            &list_version,
             &git_req,
             Ok(json!({ "plugins": [] })),
             |_| apply(&loaded),
+            || apply(&loaded),
             fail_plugin,
         );
         assert_eq!(reloads.get(), 1, "verified rescan must force same-hash reload");
@@ -4180,6 +4257,7 @@ mod tests {
         assert!(withdrawn2.borrow().is_empty());
         finish_missing_entry_rescan(
             &missing2,
+            &list_version,
             &git_req,
             Ok(json!({ "plugins": [] })),
             |_| {
@@ -4187,6 +4265,7 @@ mod tests {
                     reloads2.set(reloads2.get() + 1);
                 }
             },
+            || {},
             |id| withdrawn2.borrow_mut().push(id.to_string()),
         );
         assert_eq!(reloads2.get(), 1);
@@ -4210,9 +4289,11 @@ mod tests {
         // Ordering 4: Failed `ListPlugins` RPC withdraws unresolved id cleanly with RefCell re-entrancy.
         finish_missing_entry_rescan(
             &missing3,
+            &list_version,
             &git_req,
             Err("rpc failed".into()),
             |_| {},
+            || {},
             |id| {
                 withdrawn3.borrow_mut().push(id.to_string());
                 let _ = missing3.borrow_mut().take_verified_reload(&loaded);
@@ -4245,16 +4326,20 @@ mod tests {
         // Late v1 Err and late v1 Ok are both ignored cleanly.
         finish_missing_entry_rescan(
             &missing5,
+            &list_version,
             &req_v1,
             Err("stale timeout".into()),
             |_| heard5.set(heard5.get() + 1),
+            || {},
             |id| withdrawn5.borrow_mut().push(id.to_string()),
         );
         finish_missing_entry_rescan(
             &missing5,
+            &list_version,
             &req_v1,
             Ok(json!({ "plugins": [] })),
             |_| heard5.set(heard5.get() + 1),
+            || {},
             |id| withdrawn5.borrow_mut().push(id.to_string()),
         );
         assert_eq!(heard5.get(), 0, "stale superseded rescan must not invoke on_heard");
@@ -4264,6 +4349,7 @@ mod tests {
         std::fs::write(&git_v2_entry, "return {}").unwrap();
         finish_missing_entry_rescan(
             &missing5,
+            &list_version,
             &req_v2,
             Ok(json!({ "plugins": [] })),
             |_| {
@@ -4272,11 +4358,66 @@ mod tests {
                     reloads5.set(reloads5.get() + 1);
                 }
             },
+            || {},
             |id| withdrawn5.borrow_mut().push(id.to_string()),
         );
         assert_eq!(heard5.get(), 1);
         assert_eq!(reloads5.get(), 1);
         assert!(withdrawn5.borrow().is_empty());
+
+        // Ordering 6: Two plugins (`git` + `github`) request recovery together; `github` advances
+        // to v2 at revision 2 while `git` remains pending. A late revision-1 response (or an
+        // unversioned response) containing `github v1` must NEVER call `on_heard` to roll back
+        // `github`, yet MUST still call `on_apply` to reload still-pending `git`.
+        let gh_v2_snap = dir.join("github/dddd");
+        std::fs::create_dir_all(&gh_v2_snap).unwrap();
+        let gh_v2_entry = gh_v2_snap.join("init.luau");
+        std::fs::write(&gh_v2_entry, "return {}").unwrap();
+        let loaded_v2_both = vec![
+            Plugin { name: "git".into(), entry: git_entry.clone(), grants: vec![] },
+            Plugin { name: "github".into(), entry: gh_v2_entry.clone(), grants: vec![] },
+        ];
+        for stale_frame in [
+            json!({ "instance": "eng-1", "revision": 1, "plugins": [] }),
+            json!({ "plugins": [] }),
+        ] {
+            let missing6 = RefCell::new(recovery::MissingSnapshots::default());
+            let ver6 = RefCell::new(Some(("eng-1".to_string(), 2u64)));
+            let heard6 = Cell::new(0usize);
+            let applied6 = Cell::new(0usize);
+            let withdrawn6: RefCell<Vec<String>> = RefCell::default();
+            let both_err = format!("{}: os error 3\n{}: os error 3", git_entry.display(), gh_entry.display());
+            let req_both = classify_missing_entry_failures(&missing6, &both_err, &loaded, |_| {}).unwrap();
+            assert_eq!(req_both.len(), 2);
+            // `github` advances to v2 via a newer WatchPlugins revision 2; `git` stays on v1.
+            assert!(!missing6.borrow_mut().take_verified_reload(&loaded_v2_both));
+            finish_missing_entry_rescan(
+                &missing6,
+                &ver6,
+                &req_both,
+                Ok(stale_frame),
+                |_| heard6.set(heard6.get() + 1),
+                || {
+                    if missing6.borrow_mut().take_verified_reload(&loaded_v2_both) {
+                        applied6.set(applied6.get() + 1);
+                    }
+                },
+                |id| withdrawn6.borrow_mut().push(id.to_string()),
+            );
+            assert_eq!(heard6.get(), 0, "stale response with superseded B must NOT invoke on_heard");
+            assert_eq!(applied6.get(), 1, "still-pending A must still reload against latest list");
+            assert!(withdrawn6.borrow().is_empty());
+        }
+
+        // Monotonic frame version check: rejects older rev from same engine instance,
+        // accepts newer rev, and resets cleanly on a new engine instance (restart).
+        let mut ver = None;
+        assert!(accept_frame_version(&mut ver, &json!({ "instance": "eng-1", "revision": 5 })));
+        assert!(!accept_frame_version(&mut ver, &json!({ "instance": "eng-1", "revision": 4 })));
+        assert!(accept_frame_version(&mut ver, &json!({ "instance": "eng-1", "revision": 5 })));
+        assert!(accept_frame_version(&mut ver, &json!({ "instance": "eng-1", "revision": 6 })));
+        assert!(accept_frame_version(&mut ver, &json!({ "instance": "eng-2", "revision": 1 })));
+        assert_eq!(ver, Some(("eng-2".to_string(), 1)));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -4331,11 +4472,29 @@ mod tests {
         // 4. SetBuiltinPlugins completes (`user: true, builtin: true`) and omits `github`:
         //    now `github` IS forgotten while `git` and `focus` stay.
         let (merged2, gone2) =
-            reconcile_list(&merged1, vec![user_focus, builtin_git], true, true);
+            reconcile_list(&merged1, vec![user_focus, builtin_git.clone()], true, true);
         let gone2_ids: Vec<&str> = gone2.iter().map(|(id, _)| id.as_str()).collect();
         assert_eq!(gone2_ids, vec!["github"]);
         let merged2_ids: Vec<&str> = merged2.iter().map(Item::id).collect();
         assert_eq!(merged2_ids, vec!["focus", "git"]);
+
+        // 5. Same-ID user plugin + cached built-in across restart: built-in takes precedence
+        //    so `apply()` never passes two runnable plugins under the same name to zgx.
+        let builtin_git_on = item(json!({
+            "id": "git", "name": "Git", "builtin": true, "status": "on",
+            "snapshot": "/builtin/git/aaaa", "entry": "init.luau", "permissions": ["ui.add"]
+        }));
+        let user_git_on = item(json!({
+            "id": "git", "name": "My Git", "builtin": false, "status": "on",
+            "snapshot": "/user/git/bbbb", "entry": "init.luau", "permissions": ["ui.add"]
+        }));
+        let (merged_dup, _) = reconcile_list(&[builtin_git_on], vec![user_git_on], true, false);
+        let runnable: Vec<Plugin> = merged_dup.iter().filter_map(Item::plugin).collect();
+        assert_eq!(runnable.len(), 1, "must never produce two runnable plugins for one id: {merged_dup:?}");
+        assert_eq!(runnable[0].entry, PathBuf::from("/builtin/git/aaaa/init.luau"));
+        let shadowed_user = merged_dup.iter().find(|i| !i.builtin()).unwrap();
+        assert_eq!(shadowed_user.status(), "broken");
+        assert!(shadowed_user.json.get("snapshot").is_none());
     }
 }
 

@@ -371,7 +371,8 @@ impl Plugins {
             allowed: Value,
         }
         let decisions = lock(&self.inner.state).decisions.clone();
-        let candidates: Vec<Candidate> = lock(&self.inner.entries)
+        let candidates: Vec<Candidate> = lock(&self.inner.snapshot)
+            .entries
             .iter()
             .filter(|e| !e.item.builtin && !e.item.own && only.is_none_or(|id| id == e.item.id))
             .filter_map(|e| {

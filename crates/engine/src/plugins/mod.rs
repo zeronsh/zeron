@@ -276,10 +276,147 @@ fn bundled_builtin_dir_for(exe: &Path, os: &str, engine_version: &str) -> Option
     bundled_builtin_package_for(exe, os, engine_version).map(|(dir, _)| dir)
 }
 
-fn discover_builtin_package() -> Option<(PathBuf, HashSet<String>)> {
+fn packaged_layout_matches(
+    resource_root: &Path,
+    has_manifest: bool,
+    os: &str,
+    engine_version: &str,
+) -> bool {
+    match os {
+        "macos" => {
+            let Some("Resources") = resource_root.file_name().and_then(|n| n.to_str()) else {
+                return false;
+            };
+            let Some(contents) = resource_root.parent() else {
+                return false;
+            };
+            if contents.file_name().and_then(|n| n.to_str()) != Some("Contents") {
+                return false;
+            }
+            let Some(bundle) = contents.parent() else {
+                return false;
+            };
+            if !bundle.extension().is_some_and(|e| e == "app") {
+                return false;
+            }
+            if !zeron_update::is_real_file(&contents.join("MacOS").join("zeron"))
+                || !zeron_update::is_real_file(&contents.join("Info.plist"))
+            {
+                return false;
+            }
+            zeron_update::bundle_engine_version(bundle)
+                .is_some_and(|ver| ver.trim() == engine_version)
+        }
+        "windows" => {
+            let Some(dir_ver) = resource_root.file_name().and_then(|n| n.to_str()) else {
+                return false;
+            };
+            if !has_manifest && !package_version_matches_engine(dir_ver, engine_version) {
+                return false;
+            }
+            let Some(beta_dir) = resource_root.parent() else {
+                return false;
+            };
+            if !beta_dir
+                .file_name()
+                .is_some_and(|n| n.eq_ignore_ascii_case("beta"))
+            {
+                return false;
+            }
+            let Some(install_dir) = beta_dir.parent() else {
+                return false;
+            };
+            zeron_update::is_real_file(&install_dir.join("zeron.exe"))
+                && zeron_update::is_real_file(&install_dir.join("zeron-update.json"))
+                && zeron_update::windows_version_files_complete(resource_root)
+        }
+        _ => {
+            zeron_update::is_real_file(&resource_root.join("zeron"))
+                && zeron_update::is_real_file(&resource_root.join("zeron.desktop"))
+                && zeron_update::is_real_file(&resource_root.join("zeron-engine"))
+                && (has_manifest || linux_package_dir_matches_engine(resource_root, engine_version))
+        }
+    }
+}
+
+/// Validate a `SetBuiltinPlugins` registration request.
+///
+/// - Always requires an absolute real directory (never a symlink/junction).
+/// - Development roots (`dev_mode: true`) are accepted ONLY when `allow_dev`
+///   is true (debug/test builds — never in release binaries).
+/// - Packaged roots (`dev_mode: false`, the only mode accepted by release
+///   engines) must match the exact platform desktop package layout AND pass
+///   the full packaged resource verifier: exact `package-manifest.json`
+///   inventory and `engine_version` match (or exact legacy
+///   `REQUIRED_BUILTIN_PLUGINS` allowlist + platform version match for
+///   pre-manifest packages), and canonical containment inside `resource_root`.
+fn resolve_builtin_registration(
+    dir: &Path,
+    dev_mode: bool,
+    allow_dev: bool,
+    os: &str,
+    engine_version: &str,
+) -> Result<BuiltinRoot, String> {
+    if !dir.is_absolute() || !zeron_update::is_real_dir(dir) {
+        return Err("Zeron's own plugins: that isn't a real folder".into());
+    }
+    if dev_mode {
+        if !allow_dev {
+            return Err("Zeron's own plugins: development folders aren't allowed in release builds".into());
+        }
+        return Ok(BuiltinRoot {
+            dir: dir.to_path_buf(),
+            allowlist: None,
+        });
+    }
+    let dir_name = dir.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let name_ok = if os == "windows" {
+        dir_name.eq_ignore_ascii_case("plugins-builtin")
+    } else {
+        dir_name == "plugins-builtin"
+    };
+    if !name_ok {
+        return Err("Zeron's own plugins: packaged folder must be plugins-builtin".into());
+    }
+    let resource_root = dir
+        .parent()
+        .ok_or_else(|| "Zeron's own plugins: packaged folder has no resource root".to_string())?;
+    let has_manifest = match zeron_update::read_package_manifest(resource_root) {
+        Ok(Some(_)) => true,
+        Ok(None) => false,
+        Err(()) => {
+            return Err("Zeron's own plugins: package manifest is invalid".into());
+        }
+    };
+    if !packaged_layout_matches(resource_root, has_manifest, os, engine_version) {
+        return Err(
+            "Zeron's own plugins: packaged desktop layout or version doesn't match this engine"
+                .into(),
+        );
+    }
+    let Some((verified_dir, allowlist)) =
+        verified_packaged_builtin_package(resource_root, engine_version)
+    else {
+        return Err(
+            "Zeron's own plugins: packaged resources don't match this engine version or inventory"
+                .into(),
+        );
+    };
+    Ok(BuiltinRoot {
+        dir: verified_dir,
+        allowlist: Some(allowlist),
+    })
+}
+
+fn discover_builtin_package() -> Option<BuiltinRoot> {
     let exe = std::env::current_exe().ok()?;
     let canonical = std::fs::canonicalize(&exe).ok()?;
-    bundled_builtin_package_for(&canonical, std::env::consts::OS, zeron_update::current_version())
+    let (dir, allowlist) =
+        bundled_builtin_package_for(&canonical, std::env::consts::OS, zeron_update::current_version())?;
+    Some(BuiltinRoot {
+        dir,
+        allowlist: Some(allowlist),
+    })
 }
 /// How often this device looks for signing keys added on the account's
 /// other devices, and rescans so authors looked up longer ago than
@@ -400,10 +537,30 @@ pub struct Plugins {
     inner: Arc<Inner>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct BuiltinRoot {
+    dir: PathBuf,
+    allowlist: Option<HashSet<String>>,
+}
+
+/// Atomic scan result committed and read together so `ListPlugins` /
+/// `WatchPlugins` never mix entries, readiness flags, or revision numbers from
+/// different scans.
+#[derive(Clone)]
+struct ScanSnapshot {
+    revision: u64,
+    entries: Vec<Entry>,
+    roots_ready: (bool, bool),
+}
+
 struct Inner {
     data_dir: PathBuf,
     plugins_dir: PathBuf,
     device_id: String,
+    /// Fresh per-engine-instance identifier paired with monotonic
+    /// `ScanSnapshot::revision` so clients reject stale out-of-order frames
+    /// within one engine while accepting revision 1 after an engine restart.
+    instance_id: String,
     device_name: Mutex<String>,
     workspace: Mutex<Option<crate::WorkspaceHost>>,
     directory: Mutex<Option<Arc<dyn KeyDirectory>>>,
@@ -419,7 +576,8 @@ struct Inner {
     cache: Mutex<KeyCache>,
     lookup_failed: Mutex<HashMap<String, Instant>>,
     lookups: Mutex<HashSet<String>>,
-    entries: Mutex<Vec<Entry>>,
+    /// Latest atomic scan result (`revision`, `entries`, `roots_ready`).
+    snapshot: Mutex<ScanSnapshot>,
     scanned: AtomicBool,
     list_tx: watch::Sender<serde_json::Value>,
     tools_tx: watch::Sender<serde_json::Value>,
@@ -437,16 +595,10 @@ struct Inner {
     watch: Mutex<Option<crate::fs_watch::FsWatch>>,
     /// The plugins dir as the watcher reports it (canonical).
     root: Mutex<Option<PathBuf>>,
-    /// Zeron's own plugins, the app's folder of them (`SetBuiltinPlugins`).
-    builtin_dir: Mutex<Option<PathBuf>>,
-    /// Exact built-in plugin allowlist when `builtin_dir` belongs to a packaged
-    /// desktop release (so unlisted folders never gain `Author::Zeron`).
-    builtin_allowlist: Mutex<Option<HashSet<String>>>,
-    /// Whether `(user_root, builtin_root)` enumerated cleanly on the latest scan;
-    /// carried on `ListPlugins` / `WatchPlugins` so a surviving desktop window
-    /// never erases persisted plugin state while a restarted engine's root is
-    /// unavailable or awaiting `SetBuiltinPlugins`.
-    roots_ready: Mutex<(bool, bool)>,
+    /// Zeron's own plugins' root and exact allowlist policy, stored together
+    /// under one lock and updated under `scan_lock` so root and policy never
+    /// tear across concurrent registrations and scans.
+    builtin_root: Mutex<Option<BuiltinRoot>>,
     /// Zeron's own plugins' folder, watched as yours are: an edit to one
     /// (developing Zeron) loads as it's saved, not at the next rescan.
     builtin_watch: Mutex<Option<crate::fs_watch::FsWatch>>,
@@ -691,7 +843,10 @@ impl Plugins {
         let storage = plugins_dir.join(".storage");
         let state = State::load(&plugins_dir);
         let cache = KeyCache::load(data_dir);
+        let instance_id = crate::new_id();
         let empty = serde_json::json!({
+            "instance": instance_id,
+            "revision": 0,
             "dirs": {
                 "plugins": plugins_dir.display().to_string(),
                 "templates": data_dir.join(TEMPLATES_DIR).display().to_string(),
@@ -705,15 +860,13 @@ impl Plugins {
         let (list_tx, _) = watch::channel(empty);
         let (tools_tx, _) = watch::channel(serde_json::Value::Null);
         let retention = Retention::from_existing(&plugins_dir, Instant::now());
-        let (builtin_dir, builtin_allowlist) = match discover_builtin_package() {
-            Some((dir, allowlist)) => (Some(dir), Some(allowlist)),
-            None => (None, None),
-        };
+        let builtin_root = discover_builtin_package();
         let plugins = Self {
             inner: Arc::new(Inner {
                 data_dir: data_dir.to_path_buf(),
                 plugins_dir,
                 device_id: device_id.to_owned(),
+                instance_id,
                 device_name: Mutex::new(crate::local_device_name(device_id)),
                 workspace: Mutex::new(None),
                 directory: Mutex::new(None),
@@ -726,7 +879,11 @@ impl Plugins {
                 cache: Mutex::new(cache),
                 lookup_failed: Mutex::new(HashMap::new()),
                 lookups: Mutex::new(HashSet::new()),
-                entries: Mutex::new(Vec::new()),
+                snapshot: Mutex::new(ScanSnapshot {
+                    revision: 0,
+                    entries: Vec::new(),
+                    roots_ready: (false, false),
+                }),
                 scanned: AtomicBool::new(false),
                 list_tx,
                 tools_tx,
@@ -743,9 +900,7 @@ impl Plugins {
                 tasks: Mutex::new(Vec::new()),
                 watch: Mutex::new(None),
                 root: Mutex::new(None),
-                builtin_dir: Mutex::new(builtin_dir),
-                builtin_allowlist: Mutex::new(builtin_allowlist),
-                roots_ready: Mutex::new((false, false)),
+                builtin_root: Mutex::new(builtin_root),
                 builtin_watch: Mutex::new(None),
                 services: Services::new(&storage, config),
                 agents: agents::Agents::default(),
@@ -1381,34 +1536,30 @@ impl Plugins {
         };
         // Enumerate each root once and use the exact same result for state
         // pruning, entry building, snapshot retention, and publication so a
-        // transiently unavailable root never looks like an uninstall.
-        let user_scan = scan::try_plugin_dirs(&self.inner.plugins_dir, true);
-        let builtin_dir = lock(&self.inner.builtin_dir).clone();
-        let builtin_allowlist = lock(&self.inner.builtin_allowlist).clone();
-        let builtin_scan = builtin_dir
-            .as_deref()
-            .map(|dir| scan::try_plugin_dirs(dir, false))
-            .map(|res| {
-                res.map(|dirs| match &builtin_allowlist {
-                    Some(allowed) => dirs
-                        .into_iter()
-                        .filter(|d| {
-                            let ok = d
-                                .file_name()
-                                .and_then(|n| n.to_str())
-                                .is_some_and(|name| allowed.contains(name));
-                            if !ok {
-                                tracing::warn!(
-                                    path = %d.display(),
-                                    "plugins: ignoring unlisted folder in packaged built-in plugins dir"
-                                );
-                            }
-                            ok
-                        })
-                        .collect(),
-                    None => dirs,
-                })
-            });
+        // transiently missing or unavailable root never looks like an uninstall.
+        let user_scan = scan::try_plugin_dirs(&self.inner.plugins_dir);
+        let builtin_root = lock(&self.inner.builtin_root).clone();
+        let builtin_scan = builtin_root.as_ref().map(|root| {
+            scan::try_plugin_dirs(&root.dir).map(|dirs| match &root.allowlist {
+                Some(allowed) => dirs
+                    .into_iter()
+                    .filter(|d| {
+                        let ok = d
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|name| allowed.contains(name));
+                        if !ok {
+                            tracing::warn!(
+                                path = %d.display(),
+                                "plugins: ignoring unlisted folder in packaged built-in plugins dir"
+                            );
+                        }
+                        ok
+                    })
+                    .collect(),
+                None => dirs,
+            })
+        });
         let user_present = user_scan.as_ref().ok().map(|dirs| folder_names(dirs));
         let builtin_present = builtin_scan
             .as_ref()
@@ -1419,7 +1570,7 @@ impl Plugins {
         let state = lock(&self.inner.state).clone();
         let cache = lock(&self.inner.cache).clone();
         let failed = lock(&self.inner.lookup_failed).clone();
-        let prior_entries = lock(&self.inner.entries).clone();
+        let prior_entries = lock(&self.inner.snapshot).entries.clone();
         let own_key = signing::load_key(&self.inner.data_dir).map(|k| k.public());
         let account = self.account();
         let can_look_up = self.directory().is_some() && account.is_some();
@@ -1515,16 +1666,25 @@ impl Plugins {
             }
             Some(Err(error)) => {
                 tracing::warn!(%error, "plugins: couldn't read built-in plugins folder; recomputing cached built-ins");
-                for prior in prior_entries.iter().filter(|e| e.item.builtin) {
-                    let id = prior.inspected.folder.clone();
-                    let off = builtin_off_for(&id, &entries);
-                    for theirs in entries.iter_mut().filter(|e| e.item.id == id) {
-                        theirs.item.status = Status::Broken;
-                        theirs.item.error = Some(manifest::RESERVED_ID_ERROR.to_string());
+                if let Some(root) = builtin_root.as_ref() {
+                    for prior in prior_entries.iter().filter(|e| {
+                        e.item.builtin
+                            && e.inspected.dir.parent() == Some(root.dir.as_path())
+                            && root
+                                .allowlist
+                                .as_ref()
+                                .is_none_or(|allowed| allowed.contains(&e.inspected.folder))
+                    }) {
+                        let id = prior.inspected.folder.clone();
+                        let off = builtin_off_for(&id, &entries);
+                        for theirs in entries.iter_mut().filter(|e| e.item.id == id) {
+                            theirs.item.status = Status::Broken;
+                            theirs.item.error = Some(manifest::RESERVED_ID_ERROR.to_string());
+                        }
+                        let rebuilt = scan::builtin_entry(prior.inspected.clone(), off);
+                        preserved.insert((rebuilt.item.id.clone(), true));
+                        entries.push(rebuilt);
                     }
-                    let rebuilt = scan::builtin_entry(prior.inspected.clone(), off);
-                    preserved.insert((rebuilt.item.id.clone(), true));
-                    entries.push(rebuilt);
                 }
                 false
             }
@@ -1545,6 +1705,15 @@ impl Plugins {
         let mut current = HashMap::new();
         for entry in entries.iter_mut().filter(|e| e.item.status == Status::On) {
             let inspected = &entry.inspected;
+            // Never create or touch `.loaded` inside a missing/unreadable user
+            // plugins root (calling `snapshot::ensure` while `!user_ok` must
+            // not recreate `<data>/plugins/` or trust an unverified copy).
+            if !user_ok {
+                if inspected.hash.len() >= 16 {
+                    current.insert(entry.item.id.clone(), inspected.hash[..16].to_owned());
+                }
+                continue;
+            }
             match snapshot::ensure(
                 &self.inner.plugins_dir,
                 &entry.item.id,
@@ -1559,13 +1728,8 @@ impl Plugins {
                 }
                 // It changed while it was copied or failed verification: leave
                 // `entry.item.snapshot = None` so desktop never loads an
-                // unverified copy. If `<data>/plugins/` itself is unreadable,
-                // keep the tracked hash in retention so a long outage doesn't
-                // expire it once readable again.
+                // unverified copy.
                 Err(error) => {
-                    if !user_ok && inspected.hash.len() >= 16 {
-                        current.insert(entry.item.id.clone(), inspected.hash[..16].to_owned());
-                    }
                     tracing::debug!(plugin = %entry.item.id, %error, "plugins: no snapshot yet")
                 }
             }
@@ -1638,15 +1802,31 @@ impl Plugins {
 
     /// Scan every plugin folder and push the list (and tools) if it changed.
     pub async fn rescan(&self) {
-        let _guard = self.inner.scan_lock.lock().await;
+        let guard = self.inner.scan_lock.lock().await;
+        self.rescan_locked(&guard).await;
+    }
+
+    async fn rescan_locked(&self, _guard: &tokio::sync::MutexGuard<'_, ()>) {
         let this = self.clone();
         let Ok((entries, owed, keeps, roots_ready)) =
             tokio::task::spawn_blocking(move || this.scan_blocking()).await
         else {
             return;
         };
-        *lock(&self.inner.entries) = entries;
-        *lock(&self.inner.roots_ready) = roots_ready;
+        {
+            let mut snap = lock(&self.inner.snapshot);
+            let changed = snap.revision == 0
+                || snap.roots_ready != roots_ready
+                || snap.entries.len() != entries.len()
+                || snap.entries.iter().zip(&entries).any(|(a, b)| {
+                    serde_json::to_value(&a.item).ok() != serde_json::to_value(&b.item).ok()
+                });
+            if changed {
+                snap.revision += 1;
+            }
+            snap.entries = entries;
+            snap.roots_ready = roots_ready;
+        }
         self.inner.scanned.store(true, Ordering::SeqCst);
         self.publish_list();
         self.publish_tools();
@@ -1671,11 +1851,13 @@ impl Plugins {
     }
 
     fn list_value(&self) -> serde_json::Value {
-        let entries = lock(&self.inner.entries);
-        let items: Vec<&scan::PluginItem> = entries.iter().map(|e| &e.item).collect();
+        let snap = lock(&self.inner.snapshot).clone();
+        let items: Vec<&scan::PluginItem> = snap.entries.iter().map(|e| &e.item).collect();
         let key_notices = lock(&self.inner.key_notices).clone();
-        let (user_ready, builtin_ready) = *lock(&self.inner.roots_ready);
+        let (user_ready, builtin_ready) = snap.roots_ready;
         serde_json::json!({
+            "instance": self.inner.instance_id,
+            "revision": snap.revision,
             "dirs": {
                 "plugins": self.inner.plugins_dir.display().to_string(),
                 "templates": self.inner.data_dir.join(TEMPLATES_DIR).display().to_string(),
@@ -1702,8 +1884,9 @@ impl Plugins {
 
     fn tools_value(&self) -> serde_json::Value {
         let window = self.inner.tools.serve.is_open();
-        let entries = lock(&self.inner.entries);
-        let tools: Vec<serde_json::Value> = entries
+        let snap = lock(&self.inner.snapshot);
+        let tools: Vec<serde_json::Value> = snap
+            .entries
             .iter()
             .filter(|e| e.allows("tools"))
             .flat_map(|e| {
@@ -1722,7 +1905,7 @@ impl Plugins {
                 })
             })
             .collect();
-        drop(entries);
+        drop(snap);
         serde_json::json!({
             "device": { "id": self.inner.device_id, "name": self.device_name(&self.inner.device_id) },
             "tools": tools,
@@ -1911,11 +2094,11 @@ impl Plugins {
     /// (that folder is listed Broken beside it, and what's kept under the id
     /// is the built-in's).
     fn entry(&self, id: &str) -> Option<Entry> {
-        let entries = lock(&self.inner.entries);
-        entries
+        let snap = lock(&self.inner.snapshot);
+        snap.entries
             .iter()
             .find(|e| e.item.id == id && e.item.builtin)
-            .or_else(|| entries.iter().find(|e| e.item.id == id))
+            .or_else(|| snap.entries.iter().find(|e| e.item.id == id))
             .cloned()
     }
 
@@ -1940,7 +2123,8 @@ impl Plugins {
     /// Native MCP servers for a local run: plugins `on`, with `native`
     /// allowed and an `mcp` entry, each started from its snapshot.
     pub fn native_mcp_servers(&self) -> Vec<zeron_proto::McpServer> {
-        lock(&self.inner.entries)
+        lock(&self.inner.snapshot)
+            .entries
             .iter()
             .filter(|e| e.allows("native"))
             .filter_map(|e| {
@@ -2130,23 +2314,24 @@ impl Plugins {
                 #[derive(serde::Deserialize)]
                 struct BuiltinParams {
                     dir: String,
+                    #[serde(default)]
+                    dev: bool,
                 }
                 let p: BuiltinParams = parse_params(params)?;
                 let dir = PathBuf::from(p.dir.trim());
-                if !dir.is_absolute() || !dir.is_dir() {
-                    return Err(failed("Zeron's own plugins: that isn't a folder"));
-                }
-                let allowlist = match dir.parent().map(zeron_update::read_package_manifest) {
-                    Some(Ok(Some(manifest))) => Some(manifest.builtins.keys().cloned().collect()),
-                    Some(Ok(None)) | None => None,
-                    Some(Err(())) => {
-                        return Err(failed("Zeron's own plugins: package manifest is invalid"));
-                    }
-                };
-                *lock(&self.inner.builtin_dir) = Some(dir.clone());
-                *lock(&self.inner.builtin_allowlist) = allowlist;
-                self.watch_builtin(&dir);
-                self.rescan().await;
+                let root = resolve_builtin_registration(
+                    &dir,
+                    p.dev,
+                    cfg!(any(debug_assertions, test)),
+                    std::env::consts::OS,
+                    zeron_update::current_version(),
+                )
+                .map_err(failed)?;
+                let guard = self.inner.scan_lock.lock().await;
+                let watch_dir = root.dir.clone();
+                *lock(&self.inner.builtin_root) = Some(root);
+                self.watch_builtin(&watch_dir);
+                self.rescan_locked(&guard).await;
                 RpcReply::value(&self.list_value())
             }
             methods::SET_PLUGIN_OFF => {
@@ -2857,7 +3042,8 @@ impl Plugins {
             (None, Some(plugin), Some(tool)) => mcp_name(plugin, tool),
             _ => return Err(failed("Say which tool to call")),
         };
-        let found = lock(&self.inner.entries)
+        let found = lock(&self.inner.snapshot)
+            .entries
             .iter()
             .filter(|e| e.allows("tools"))
             .find_map(|e| {
@@ -3131,15 +3317,28 @@ impl service::Hooks for ServiceHooks {
     }
 
     /// R11: the snapshot a service loads from is the version allowed, or it
-    /// isn't loaded: it's removed, and a rescan makes it again from the
-    /// plugin's (checked) folder.
+    /// isn't loaded: it's removed strictly handle-by-handle under `inner.plugins_dir`,
+    /// and a rescan makes it again from the plugin's (checked) folder.
     fn verify(&self, plan: &service::Plan) -> Result<(), String> {
-        let Err(why) = snapshot::verify_hash(&plan.dir, &plan.hash) else {
+        let Some(inner) = self.inner.upgrade() else {
+            return Err("engine shutting down".into());
+        };
+        let expected_dir = snapshot::snapshot_dir(&inner.plugins_dir, &plan.plugin, &plan.hash);
+        let check = if plan.dir == expected_dir {
+            snapshot::verify_hash_under(&inner.plugins_dir, &plan.plugin, &plan.hash)
+        } else {
+            snapshot::verify_hash(&plan.dir, &plan.hash)
+        };
+        let Err(why) = check else {
             return Ok(());
         };
         tracing::warn!(plugin = %plan.plugin, %why, "plugins: a service's snapshot changed; not loaded");
-        snapshot::remove(&plan.dir);
-        if let (Some(inner), Ok(runtime)) = (self.inner.upgrade(), tokio::runtime::Handle::try_current()) {
+        if plan.dir == expected_dir {
+            snapshot::remove_under(&inner.plugins_dir, &plan.plugin, &plan.hash);
+        } else {
+            snapshot::remove(&plan.dir);
+        }
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             runtime.spawn(async move { Plugins { inner }.rescan().await });
         }
         Err(format!("its files changed since you allowed it ({why}); Zeron is checking it again"))
@@ -3376,9 +3575,14 @@ impl Plugins {
     /// Run what should run, after a scan.
     fn sync_services(&self) {
         let (plans, on): (Vec<Plan>, HashSet<String>) = {
-            let entries = lock(&self.inner.entries);
-            let on = entries.iter().filter(|e| e.item.status == Status::On).map(|e| e.item.id.clone()).collect();
-            (entries.iter().filter_map(service_plan).collect(), on)
+            let snap = lock(&self.inner.snapshot);
+            let on = snap
+                .entries
+                .iter()
+                .filter(|e| e.item.status == Status::On)
+                .map(|e| e.item.id.clone())
+                .collect();
+            (snap.entries.iter().filter_map(service_plan).collect(), on)
         };
         // Listeners of plugins no longer on here are forgotten; a service
         // that may no longer run here hears nothing.

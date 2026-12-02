@@ -1425,6 +1425,14 @@ fn fallback_ui_dir() -> PathBuf {
     }
 }
 
+/// Whether `plugins::builtin_dir()` points to a development source checkout
+/// rather than a packaged desktop resource root (always `false` in shipped
+/// `--features beta` builds).
+pub(crate) fn is_dev_builtin_root() -> bool {
+    !cfg!(feature = "beta")
+        && (dev::smoke_switch("ZERON_ZGX_UI").is_some() || bundled_ui().is_none())
+}
+
 #[cfg(any(not(all(windows, feature = "beta")), test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Platform {
@@ -1550,7 +1558,9 @@ fn resolve_bundled_ui_for(
             Platform::Windows => ui
                 .parent()
                 .is_some_and(zeron_update::windows_version_files_complete),
-            Platform::MacOs | Platform::Other => zeron_update::bundled_ui_complete(ui),
+            Platform::MacOs | Platform::Other => ui
+                .parent()
+                .is_some_and(zeron_update::packaged_resources_complete),
         })
 }
 
@@ -1823,9 +1833,44 @@ mod bundled_ui_tests {
 
     #[test]
     fn macos_and_linux_resolve_bundled_ui_including_symlinks() {
+        let write_packaged = |resource_root: &std::path::Path| {
+            let ui = resource_root.join("ui");
+            write_complete_ui(&ui);
+            std::fs::create_dir_all(ui.join("ds")).unwrap();
+            std::fs::write(ui.join("ds/transcript.luau"), "return {}").unwrap();
+            let mut builtins = serde_json::Map::new();
+            for id in zeron_update::REQUIRED_BUILTIN_PLUGINS {
+                let plugin = resource_root.join("plugins-builtin").join(id);
+                std::fs::create_dir_all(&plugin).unwrap();
+                std::fs::write(
+                    plugin.join("zeron-plugin.json"),
+                    format!(r#"{{"id":"{id}","entry":"init.luau"}}"#),
+                )
+                .unwrap();
+                std::fs::write(plugin.join("init.luau"), "return {}").unwrap();
+                builtins.insert(
+                    (*id).to_owned(),
+                    serde_json::json!(["init.luau", "zeron-plugin.json"]),
+                );
+            }
+            let mut ui_files: Vec<&str> = zeron_update::REQUIRED_UI_FILES.to_vec();
+            ui_files.push("ds/transcript.luau");
+            std::fs::write(
+                resource_root.join(zeron_update::PACKAGE_MANIFEST_FILE),
+                serde_json::json!({
+                    "engine_version": "0.3.23",
+                    "ui": ui_files,
+                    "builtins": builtins,
+                })
+                .to_string(),
+            )
+            .unwrap();
+        };
+
         let root = temp_dir("unix");
-        let mac_ui = root.join("Zeron.app/Contents/Resources/ui");
-        write_complete_ui(&mac_ui);
+        let mac_res = root.join("Zeron.app/Contents/Resources");
+        let mac_ui = mac_res.join("ui");
+        write_packaged(&mac_res);
         let mac_exe = root.join("Zeron.app/Contents/MacOS/zeron");
         assert_eq!(
             resolve_bundled_ui_for(Platform::MacOs, &mac_exe, None, None, "0.3.23"),
@@ -1836,6 +1881,20 @@ mod bundled_ui_tests {
             resolve_bundled_ui_for(Platform::MacOs, &shim, Some(&mac_exe), None, "0.3.23"),
             Some(mac_ui.clone())
         );
+        // Missing listed UI module (`ds/transcript.luau`) is rejected on macOS.
+        std::fs::remove_file(mac_ui.join("ds/transcript.luau")).unwrap();
+        assert_eq!(
+            resolve_bundled_ui_for(Platform::MacOs, &mac_exe, None, None, "0.3.23"),
+            None
+        );
+        std::fs::write(mac_ui.join("ds/transcript.luau"), "return {}").unwrap();
+        // Extra unlisted file in `ui/` is rejected on macOS.
+        std::fs::write(mac_ui.join("unlisted.luau"), "return {}").unwrap();
+        assert_eq!(
+            resolve_bundled_ui_for(Platform::MacOs, &mac_exe, None, None, "0.3.23"),
+            None
+        );
+        std::fs::remove_file(mac_ui.join("unlisted.luau")).unwrap();
         // Partial macOS UI missing intro.luau is rejected.
         std::fs::remove_file(mac_ui.join("intro.luau")).unwrap();
         assert_eq!(
@@ -1843,12 +1902,19 @@ mod bundled_ui_tests {
             None
         );
 
-        let linux_ui = root.join("linux/ui");
-        write_complete_ui(&linux_ui);
-        let linux_exe = root.join("linux/zeron");
+        let linux_res = root.join("linux");
+        let linux_ui = linux_res.join("ui");
+        write_packaged(&linux_res);
+        let linux_exe = linux_res.join("zeron");
         assert_eq!(
             resolve_bundled_ui_for(Platform::Other, &linux_exe, None, None, "0.3.23"),
-            Some(linux_ui)
+            Some(linux_ui.clone())
+        );
+        // Missing listed UI module (`ds/transcript.luau`) is rejected on Linux too.
+        std::fs::remove_file(linux_ui.join("ds/transcript.luau")).unwrap();
+        assert_eq!(
+            resolve_bundled_ui_for(Platform::Other, &linux_exe, None, None, "0.3.23"),
+            None
         );
 
         let _ = std::fs::remove_dir_all(&root);

@@ -179,18 +179,28 @@ export const handleAuthRoute = async (
           });
         }
       };
-      let created: { organizationId: string };
+      let existingAdmin: { organizationId: string } | undefined;
       try {
         // An admin membership counts as having created one: creators from
         // before the claims, and a create that died after WorkOS made the org.
-        const admin = (await listOrgs(apiKey, caller.userId)).find((m) => m.role === "admin");
-        if (admin) {
-          await release();
-          return orgExists(admin.organizationId);
-        }
+        existingAdmin = (await listOrgs(apiKey, caller.userId)).find((m) => m.role === "admin");
+      } catch (e) {
+        await release().catch((re: unknown) =>
+          console.warn("auth/orgs: releasing creation claim after listOrgs failed", String(re))
+        );
+        return authFailed(e);
+      }
+      if (existingAdmin) {
+        await release();
+        return orgExists(existingAdmin.organizationId);
+      }
+      let created: { organizationId: string };
+      try {
         created = await createOrg(apiKey, caller.userId, trimmed);
       } catch (e) {
-        await release();
+        await release().catch((re: unknown) =>
+          console.warn("auth/orgs: releasing creation claim after createOrg failed", String(re))
+        );
         return authFailed(e);
       }
       if (claim && env.USER_DIRECTORY) {

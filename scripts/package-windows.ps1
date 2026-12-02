@@ -170,13 +170,13 @@ try {
         Copy-Item -LiteralPath $ZgxEngine -Destination (Join-Path $files 'engine/zeron.exe')
         $engineVersion = Get-ZeronVersion $ZgxEngine
         $uiRoot = ((Resolve-Path -LiteralPath (Join-Path $files 'ui')).Path).TrimEnd('\', '/')
-        $uiFiles = @(Get-ChildItem -File -Recurse -LiteralPath $uiRoot | ForEach-Object {
+        $uiFiles = @(Get-ChildItem -File -Force -Recurse -LiteralPath $uiRoot | ForEach-Object {
             $_.FullName.Substring($uiRoot.Length + 1).Replace('\', '/')
         } | Sort-Object)
         $builtinsMap = [ordered]@{}
         foreach ($dir in Get-ChildItem -Directory -LiteralPath (Join-Path $files 'plugins-builtin') | Sort-Object Name) {
             $pluginRoot = $dir.FullName.TrimEnd('\', '/')
-            $pluginFiles = @(Get-ChildItem -File -Recurse -LiteralPath $pluginRoot | ForEach-Object {
+            $pluginFiles = @(Get-ChildItem -File -Force -Recurse -LiteralPath $pluginRoot | ForEach-Object {
                 $_.FullName.Substring($pluginRoot.Length + 1).Replace('\', '/')
             } | Sort-Object)
             $builtinsMap[$dir.Name] = $pluginFiles

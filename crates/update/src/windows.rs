@@ -105,7 +105,7 @@ pub(super) fn release_url() -> anyhow::Result<Option<String>> {
             match super::validated_windows_trial_install_dir(
                 effective,
                 std::env::var_os(super::INSTALLED_AT_ENV).as_deref(),
-                Some(super::current_version()),
+                Some(super::app_version()),
             )
             .or_else(|| managed_directory(effective))
             {

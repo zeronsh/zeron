@@ -685,7 +685,12 @@ export const withEdgeFetchErrorHandling = async (
   } catch (err) {
     if (err instanceof TransientDurableObjectError) {
       console.warn("edge: transient Durable Object disconnect", request.method, url.pathname, String(err));
-      if (err.afterRetry || !err.safeToRetry) {
+      // Only advertise client-side HTTP replay for safe idempotent HTTP methods
+      // (GET/HEAD) where the failing DO operation itself was safe to retry. A
+      // post-write read failing inside a POST/PUT/PATCH/DELETE must NEVER tell
+      // the client to replay the entire write request.
+      const clientSafeToRetry = err.safeToRetry && (request.method === "GET" || request.method === "HEAD");
+      if (err.afterRetry || !clientSafeToRetry) {
         ctx.waitUntil(
           captureWorkerError(env, err, {
             handler: "fetch",
@@ -696,7 +701,7 @@ export const withEdgeFetchErrorHandling = async (
           })
         );
       }
-      if (err.safeToRetry) {
+      if (clientSafeToRetry) {
         return new Response(JSON.stringify({ error: "unavailable", retryable: true }), {
           status: 503,
           headers: { "content-type": "application/json", "retry-after": "1" }

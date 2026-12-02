@@ -325,19 +325,11 @@ pub fn builtin_entry(inspected: Inspected, off: bool) -> Entry {
 
 /// The plugin folders under `plugins_dir` (dot entries are not plugins).
 ///
-/// When `allow_missing` is `true` (used for `<data>/plugins/`, which may not
-/// exist yet on a fresh install), `NotFound` returns `Ok(vec![])`. When
-/// `allow_missing` is `false` (used for a configured built-in root), `NotFound`
-/// is returned as `Err` so a temporarily missing root is never mistaken for an
-/// uninstall. All directory-iteration and metadata errors propagate as `Err`.
-pub fn try_plugin_dirs(plugins_dir: &Path, allow_missing: bool) -> std::io::Result<Vec<PathBuf>> {
-    let entries = match std::fs::read_dir(plugins_dir) {
-        Ok(entries) => entries,
-        Err(err) if allow_missing && err.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(Vec::new());
-        }
-        Err(err) => return Err(err),
-    };
+/// Every directory-open, iteration, and metadata error (including `NotFound`)
+/// propagates as `Err` so a temporarily missing or unreadable root is never
+/// mistaken for an authoritative empty scan or uninstall.
+pub fn try_plugin_dirs(plugins_dir: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let entries = std::fs::read_dir(plugins_dir)?;
     let mut dirs = Vec::new();
     for entry in entries {
         let entry = entry?;
@@ -357,7 +349,7 @@ pub fn try_plugin_dirs(plugins_dir: &Path, allow_missing: bool) -> std::io::Resu
 
 /// The plugin folders under `<data>/plugins/` (dot entries are not plugins).
 pub fn plugin_dirs(plugins_dir: &Path) -> Vec<PathBuf> {
-    try_plugin_dirs(plugins_dir, true).unwrap_or_default()
+    try_plugin_dirs(plugins_dir).unwrap_or_default()
 }
 
 #[cfg(test)]

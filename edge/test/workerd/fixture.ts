@@ -25,6 +25,7 @@ import { handleUserDirectoryRoute } from "../../src/user-directory";
 import { handleOnboardingRoute } from "../../src/onboarding-routes";
 import { handlePluginKeyRoute } from "../../src/plugin-keys";
 import { handleAdminDashboard, isAdminHost } from "../../src/admin-ui";
+import { handleAuthRoute } from "../../src/auth-routes";
 import { handleErrorIngest, withEdgeFetchErrorHandling } from "../../src/errors";
 export { DeviceRoom } from "../../src/device-room";
 export { ChatRoom } from "../../src/chat-room";
@@ -225,6 +226,8 @@ const routeFixture = async (request: Request, env: Env, ctx: ExecutionContext, u
     if (modelList) return modelList;
     const errorIngest = await handleErrorIngest(request, env, url);
     if (errorIngest) return errorIngest;
+    const authRouted = await handleAuthRoute(request, env, url);
+    if (authRouted) return authRouted;
     const admin = await handleAdminRoute(request, env, url);
     if (admin) return admin;
     const billing = await handleBillingPublicRoute(request, env, url);

@@ -1092,9 +1092,80 @@ pub fn bundled_ui_complete(ui: &Path) -> bool {
     is_real_dir(ui) && REQUIRED_UI_FILES.iter().all(|file| is_real_file(&ui.join(file)))
 }
 
+/// Recursively collect every real regular file under `dir` (forward-slash
+/// relative paths) without following any symlink or Windows reparse point.
+/// Returns `false` if any entry is a symlink/reparse point, non-regular
+/// non-directory node, unreadable, or exceeds the file count bound.
+fn collect_real_files(
+    dir: &Path,
+    prefix: &str,
+    out: &mut std::collections::BTreeSet<String>,
+) -> bool {
+    const MAX_PACKAGE_FILES: usize = 20_000;
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return false;
+        };
+        let Ok(name) = entry.file_name().into_string() else {
+            return false;
+        };
+        if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\', '\0']) {
+            return false;
+        }
+        let rel = if prefix.is_empty() {
+            name
+        } else {
+            format!("{prefix}/{name}")
+        };
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            return false;
+        };
+        if meta.file_type().is_symlink() || is_reparse_point(&meta) {
+            return false;
+        }
+        if meta.is_dir() {
+            if !collect_real_files(&path, &rel, out) {
+                return false;
+            }
+        } else if meta.is_file() {
+            if !out.insert(rel) || out.len() > MAX_PACKAGE_FILES {
+                return false;
+            }
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+/// Verify `root` is a real directory whose recursive real-file set matches
+/// `expected` **bidirectionally** (every listed file exists and no unlisted
+/// file or symlink/reparse point is present anywhere under `root`).
+fn exact_file_inventory(root: &Path, expected: &[String]) -> bool {
+    if !is_real_dir(root) || expected.is_empty() {
+        return false;
+    }
+    let mut want = std::collections::BTreeSet::new();
+    for rel in expected {
+        if !safe_relative_package_path(rel) || !want.insert(rel.as_str()) {
+            return false;
+        }
+    }
+    let mut actual = std::collections::BTreeSet::new();
+    if !collect_real_files(root, "", &mut actual) {
+        return false;
+    }
+    actual.len() == want.len() && actual.iter().all(|rel| want.contains(rel.as_str()))
+}
+
 fn bundled_plugins_complete_exact(
     dir: &Path,
     expected: &std::collections::BTreeMap<String, Vec<String>>,
+    exact_files: bool,
 ) -> bool {
     if !is_real_dir(dir) || expected.is_empty() {
         return false;
@@ -1110,6 +1181,9 @@ fn bundled_plugins_complete_exact(
         };
         let name = entry.file_name().to_string_lossy().into_owned();
         if name.starts_with('.') {
+            if exact_files {
+                return false;
+            }
             continue;
         }
         let path = entry.path();
@@ -1120,6 +1194,9 @@ fn bundled_plugins_complete_exact(
             return false;
         }
         if !meta.is_dir() {
+            if exact_files {
+                return false;
+            }
             continue;
         }
         // Reject any unlisted plugin folder immediately so extra or stale
@@ -1145,10 +1222,7 @@ fn bundled_plugins_complete_exact(
         if !real_file_within(&path, entry_name, &mut verified_dirs) {
             return false;
         }
-        if !expected_files
-            .iter()
-            .all(|rel| real_file_within(&path, rel, &mut verified_dirs))
-        {
+        if exact_files && !exact_file_inventory(&path, expected_files) {
             return false;
         }
         present.insert(name);
@@ -1164,7 +1238,7 @@ pub fn bundled_plugins_complete(dir: &Path) -> bool {
         .iter()
         .map(|id| ((*id).to_owned(), Vec::new()))
         .collect();
-    bundled_plugins_complete_exact(dir, &expected)
+    bundled_plugins_complete_exact(dir, &expected, false)
 }
 
 /// Whether a packaged desktop resource root (`Contents/Resources`,
@@ -1186,10 +1260,8 @@ pub fn packaged_resources_complete(resource_root: &Path) -> bool {
     let plugins = resource_root.join("plugins-builtin");
     match manifest {
         Some(m) => {
-            let mut verified_dirs = std::collections::HashSet::new();
-            m.ui.iter()
-                .all(|rel| real_file_within(&ui, rel, &mut verified_dirs))
-                && bundled_plugins_complete_exact(&plugins, &m.builtins)
+            exact_file_inventory(&ui, &m.ui)
+                && bundled_plugins_complete_exact(&plugins, &m.builtins, true)
         }
         None => bundled_plugins_complete(&plugins),
     }
@@ -1299,7 +1371,7 @@ pub fn detect_install() -> InstallKind {
                 if let Some(installed) = validated_windows_trial_install_dir(
                     effective,
                     env_val.as_deref(),
-                    Some(current_version()),
+                    Some(app_version()),
                 ) {
                     return InstallKind::WindowsPortable { directory: installed };
                 }
@@ -4762,6 +4834,19 @@ mod tests {
         std::fs::remove_dir_all(pkg.join("plugins-builtin/rogue")).unwrap();
         assert!(windows_version_files_complete(&pkg));
 
+        // Extra unlisted file in `ui/` or inside a listed built-in fails bidirectional completeness.
+        std::fs::write(pkg.join("ui/unlisted.luau"), "return {}").unwrap();
+        assert!(!packaged_resources_complete(&pkg));
+        assert!(!windows_version_files_complete(&pkg));
+        std::fs::remove_file(pkg.join("ui/unlisted.luau")).unwrap();
+        assert!(packaged_resources_complete(&pkg));
+
+        std::fs::write(pkg.join("plugins-builtin/git/unlisted.luau"), "return {}").unwrap();
+        assert!(!packaged_resources_complete(&pkg));
+        assert!(!windows_version_files_complete(&pkg));
+        std::fs::remove_file(pkg.join("plugins-builtin/git/unlisted.luau")).unwrap();
+        assert!(packaged_resources_complete(&pkg));
+
         // Corrupted package-manifest.json fails closed.
         std::fs::write(pkg.join(PACKAGE_MANIFEST_FILE), "{not json").unwrap();
         assert!(!windows_version_files_complete(&pkg));
@@ -4876,6 +4961,26 @@ mod tests {
         // A normal installed exe cannot be redirected by ZERON_INSTALLED_AT.
         assert_eq!(
             validated_windows_trial_install_dir(&installed_exe, Some(evil.as_os_str()), Some("0.3.24")),
+            None
+        );
+
+        // Beta staged trials carry `app_version()` (e.g. `0.3.23-beta.4`) in
+        // `.zeron-update-*/version`, which differs from workspace `current_version()`.
+        std::fs::write(stage.join("version"), "0.3.23-beta.4\n").unwrap();
+        assert_eq!(
+            validated_windows_trial_install_dir(
+                &staged_exe,
+                Some(install.as_os_str()),
+                Some("0.3.23-beta.4")
+            ),
+            Some(install.clone())
+        );
+        assert_eq!(
+            validated_windows_trial_install_dir(
+                &staged_exe,
+                Some(install.as_os_str()),
+                Some("0.3.23")
+            ),
             None
         );
     }

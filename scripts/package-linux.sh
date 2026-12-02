@@ -53,15 +53,19 @@ if [[ -n "$ZGX_VERSION" ]]; then
     ENGINE_BIN="$ZGX_ENGINE"
   fi
   [[ -x "$ENGINE_BIN" ]] || { echo "no zeron-engine in $ZGX_ENGINE" >&2; exit 1; }
-  ENGINE_VERSION="$("$ENGINE_BIN" --version | sed -n 's/^zeron-engine //p')"
-  [[ "$ENGINE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-(beta|dev)\.[0-9]+)?$ ]] ||
-    { echo "$ENGINE_BIN didn't say its version" >&2; exit 1; }
   # The interface hands `zeron headless` and the engine's other subcommands to
-  # this engine, as scripts/package-zgx-macos.sh requires of macOS's. (Read,
-  # not run: an engine from before the shared command line starts on any
-  # argument.)
+  # this engine, as scripts/package-zgx-macos.sh requires of macOS's. (Check the
+  # marker BEFORE running `--version`: an engine from before the shared command
+  # line starts normally on any argument and would hang packaging.)
   LC_ALL=C grep -aq "Multi-device controller for coding agents" "$ENGINE_BIN" ||
     { echo "the engine predates the shared command line" >&2; exit 1; }
+  if command -v timeout >/dev/null 2>&1; then
+    ENGINE_VERSION="$(timeout 10 "$ENGINE_BIN" --version | sed -n 's/^zeron-engine //p')"
+  else
+    ENGINE_VERSION="$("$ENGINE_BIN" --version | sed -n 's/^zeron-engine //p')"
+  fi
+  [[ "$ENGINE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-(beta|dev)\.[0-9]+)?$ ]] ||
+    { echo "$ENGINE_BIN didn't say its version" >&2; exit 1; }
   # A workspace of its own (its own lock, patches). Built from its folder:
   # cargo reads .cargo/config.toml by where it runs, not by the manifest, and
   # the build's flags are there (Luau's NDEBUG), as scripts/package-zgx-macos.sh.

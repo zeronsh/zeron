@@ -1036,7 +1036,7 @@ async fn plugins_zeron_s_own_are_allowed_what_they_ask_turn_off_and_never_go() {
     write_plugin(&shipped, "github", serde_json::json!({ "name": "GitHub", "permissions": ["ui.add", "github"] }), None);
     // One of yours by the same name gives way.
     write_plugin(f.plugins.plugins_dir(), "github", serde_json::json!({ "name": "Mine" }), None);
-    call(&f.plugins, methods::SET_BUILTIN_PLUGINS, serde_json::json!({ "dir": shipped }))
+    call(&f.plugins, methods::SET_BUILTIN_PLUGINS, serde_json::json!({ "dir": shipped, "dev": true }))
         .await
         .unwrap();
     let list = call(&f.plugins, methods::LIST_PLUGINS, serde_json::json!({})).await.unwrap();
@@ -1075,7 +1075,7 @@ async fn plugins_zeron_s_own_load_from_the_app_s_folder_with_none_of_yours_besid
     let shipped = f.data.join("app-plugins");
     std::fs::create_dir_all(&shipped).unwrap();
     write_plugin(&shipped, "github", serde_json::json!({ "name": "GitHub", "permissions": ["ui.add", "github"] }), None);
-    call(&f.plugins, methods::SET_BUILTIN_PLUGINS, serde_json::json!({ "dir": shipped }))
+    call(&f.plugins, methods::SET_BUILTIN_PLUGINS, serde_json::json!({ "dir": shipped, "dev": true }))
         .await
         .unwrap();
     let list = call(&f.plugins, methods::LIST_PLUGINS, serde_json::json!({})).await.unwrap();
@@ -1473,7 +1473,7 @@ async fn plugins_removing_a_folder_that_squats_a_builtin_keeps_the_builtins() {
     write_plugin(&shipped, "github", serde_json::json!({ "name": "GitHub", "permissions": ["ui.add"] }), None);
     // Named to sort before Zeron's own.
     write_plugin(f.plugins.plugins_dir(), "github", serde_json::json!({ "name": "Aardvark" }), None);
-    call(&f.plugins, methods::SET_BUILTIN_PLUGINS, serde_json::json!({ "dir": shipped })).await.unwrap();
+    call(&f.plugins, methods::SET_BUILTIN_PLUGINS, serde_json::json!({ "dir": shipped, "dev": true })).await.unwrap();
     call(&f.plugins, methods::SET_PLUGIN_OFF, serde_json::json!({ "id": "github", "off": true })).await.unwrap();
     let storage = f.plugins.plugins_dir().join(".storage");
     std::fs::create_dir_all(&storage).unwrap();
@@ -1545,7 +1545,7 @@ async fn plugins_engine_restart_keeps_builtin_snapshots_and_off_decisions_while_
     std::fs::create_dir_all(&shipped).unwrap();
     write_plugin(&shipped, "git", serde_json::json!({ "name": "Git", "permissions": ["ui.add"] }), None);
     write_plugin(&shipped, "github", serde_json::json!({ "name": "GitHub", "permissions": ["ui.add"] }), None);
-    call(&f.plugins, methods::SET_BUILTIN_PLUGINS, serde_json::json!({ "dir": shipped }))
+    call(&f.plugins, methods::SET_BUILTIN_PLUGINS, serde_json::json!({ "dir": shipped, "dev": true }))
         .await
         .unwrap();
     call(&f.plugins, methods::SET_PLUGIN_OFF, serde_json::json!({ "id": "github", "off": true }))
@@ -1610,11 +1610,11 @@ async fn plugins_engine_restart_keeps_builtin_snapshots_and_off_decisions_while_
         use std::os::unix::fs::PermissionsExt as _;
         let unreadable = f.data.join("unreadable-builtins");
         std::fs::create_dir_all(&unreadable).unwrap();
-        call(&restarted, methods::SET_BUILTIN_PLUGINS, serde_json::json!({ "dir": unreadable }))
+        call(&restarted, methods::SET_BUILTIN_PLUGINS, serde_json::json!({ "dir": unreadable, "dev": true }))
             .await
             .unwrap();
         // Wait: SET_BUILTIN_PLUGINS just scanned empty dir — re-set off on real shipped first.
-        call(&restarted, methods::SET_BUILTIN_PLUGINS, serde_json::json!({ "dir": shipped }))
+        call(&restarted, methods::SET_BUILTIN_PLUGINS, serde_json::json!({ "dir": shipped, "dev": true }))
             .await
             .unwrap();
         call(&restarted, methods::SET_PLUGIN_OFF, serde_json::json!({ "id": "github", "off": true }))
@@ -1634,7 +1634,7 @@ async fn plugins_engine_restart_keeps_builtin_snapshots_and_off_decisions_while_
     }
 
     // Once SetBuiltinPlugins arrives, git stays on at the same snapshot and github stays off.
-    call(&restarted, methods::SET_BUILTIN_PLUGINS, serde_json::json!({ "dir": shipped }))
+    call(&restarted, methods::SET_BUILTIN_PLUGINS, serde_json::json!({ "dir": shipped, "dev": true }))
         .await
         .unwrap();
     assert_eq!(item(&restarted, "git").await["snapshot"].as_str(), Some(git_snapshot.to_string_lossy().as_ref()));
@@ -1691,7 +1691,7 @@ async fn plugins_legacy_0_3_23_builtin_off_migrates_without_loss_before_set_buil
     assert!(!mid.builtin_off_migrated);
 
     // Once SetBuiltinPlugins arrives, `github` stays off and migrates to `builtin_off`.
-    call(&upgraded, methods::SET_BUILTIN_PLUGINS, serde_json::json!({ "dir": shipped }))
+    call(&upgraded, methods::SET_BUILTIN_PLUGINS, serde_json::json!({ "dir": shipped, "dev": true }))
         .await
         .unwrap();
     assert_eq!(item(&upgraded, "github").await["status"], "off");
@@ -1743,7 +1743,7 @@ async fn plugins_missing_or_unavailable_builtin_root_preserves_entries_snapshots
     std::fs::create_dir_all(&shipped).unwrap();
     write_plugin(&shipped, "git", serde_json::json!({ "name": "Git", "permissions": ["ui.add"] }), None);
     write_plugin(&shipped, "github", serde_json::json!({ "name": "GitHub", "permissions": ["ui.add"] }), None);
-    call(&f.plugins, methods::SET_BUILTIN_PLUGINS, serde_json::json!({ "dir": shipped }))
+    call(&f.plugins, methods::SET_BUILTIN_PLUGINS, serde_json::json!({ "dir": shipped, "dev": true }))
         .await
         .unwrap();
     call(&f.plugins, methods::SET_PLUGIN_OFF, serde_json::json!({ "id": "github", "off": true }))
@@ -1819,7 +1819,7 @@ async fn plugins_disabled_user_plugin_sharing_builtin_id_does_not_keep_builtin_o
     let shipped = f.data.join("app-plugins");
     std::fs::create_dir_all(&shipped).unwrap();
     write_plugin(&shipped, "git", serde_json::json!({ "name": "Git", "permissions": ["ui.add"] }), None);
-    call(&f.plugins, methods::SET_BUILTIN_PLUGINS, serde_json::json!({ "dir": shipped }))
+    call(&f.plugins, methods::SET_BUILTIN_PLUGINS, serde_json::json!({ "dir": shipped, "dev": true }))
         .await
         .unwrap();
 
@@ -2062,11 +2062,13 @@ async fn plugins_list_reports_per_root_readiness_before_and_after_set_builtin() 
     let shipped = f.data.join("app-plugins");
     std::fs::create_dir_all(&shipped).unwrap();
     write_plugin(&shipped, "git", serde_json::json!({ "name": "Git", "permissions": ["ui.add"] }), None);
-    let after = call(&f.plugins, methods::SET_BUILTIN_PLUGINS, serde_json::json!({ "dir": shipped }))
+    let after = call(&f.plugins, methods::SET_BUILTIN_PLUGINS, serde_json::json!({ "dir": shipped, "dev": true }))
         .await
         .unwrap();
     assert_eq!(after["roots"]["user"], true);
     assert_eq!(after["roots"]["builtin"], true);
+    assert!(after["revision"].as_u64().unwrap() > before["revision"].as_u64().unwrap());
+    assert_eq!(after["instance"], before["instance"]);
 }
 
 #[tokio::test]
@@ -2075,7 +2077,7 @@ async fn plugins_unavailable_builtin_root_clears_snapshot_when_cached_snapshot_i
     let shipped = f.data.join("app-plugins");
     std::fs::create_dir_all(&shipped).unwrap();
     write_plugin(&shipped, "git", serde_json::json!({ "name": "Git", "permissions": ["ui.add"] }), None);
-    call(&f.plugins, methods::SET_BUILTIN_PLUGINS, serde_json::json!({ "dir": shipped }))
+    call(&f.plugins, methods::SET_BUILTIN_PLUGINS, serde_json::json!({ "dir": shipped, "dev": true }))
         .await
         .unwrap();
     let git_snapshot = PathBuf::from(item(&f.plugins, "git").await["snapshot"].as_str().unwrap());
@@ -2188,26 +2190,71 @@ async fn plugins_unavailable_user_root_recomputes_key_revocation_and_clears_snap
 }
 
 #[tokio::test]
-async fn plugins_set_builtin_respects_package_manifest_allowlist_and_rejects_corrupt_manifest() {
+async fn plugins_set_builtin_enforces_packaged_verification_and_gates_dev_roots() {
     let f = fixture();
-    let pkg = f.data.join("packaged-root");
-    let builtins = pkg.join("plugins-builtin");
-    std::fs::create_dir_all(&builtins).unwrap();
-    write_plugin(&builtins, "git", serde_json::json!({ "name": "Git", "permissions": ["ui.add"] }), None);
-    write_plugin(&builtins, "rogue", serde_json::json!({ "name": "Rogue", "permissions": ["ui.add"] }), None);
-    std::fs::write(
-        pkg.join(zeron_update::PACKAGE_MANIFEST_FILE),
-        serde_json::json!({
-            "engine_version": "0.3.23",
-            "ui": zeron_update::REQUIRED_UI_FILES,
-            "builtins": {
-                "git": ["init.luau", "zeron-plugin.json"]
-            }
-        })
-        .to_string(),
-    )
-    .unwrap();
+    let cur = zeron_update::current_version();
 
+    // Helper to build a platform-valid desktop package root for the current OS.
+    let make_host_package = |label: &str, engine_ver: &str| -> PathBuf {
+        match std::env::consts::OS {
+            "macos" => {
+                let app = f.data.join(format!("{label}.app"));
+                std::fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
+                std::fs::write(app.join("Contents/MacOS/zeron"), "").unwrap();
+                std::fs::write(
+                    app.join("Contents/Info.plist"),
+                    format!(
+                        "<plist><dict><key>ZeronEngineVersion</key><string>{engine_ver}</string></dict></plist>"
+                    ),
+                )
+                .unwrap();
+                let res = app.join("Contents/Resources");
+                write_packaged_desktop_resources(&res, Some(engine_ver));
+                res
+            }
+            "windows" => {
+                let install = f.data.join(label);
+                let res = install.join("beta").join(engine_ver);
+                std::fs::create_dir_all(res.join("engine")).unwrap();
+                std::fs::write(install.join("zeron.exe"), "").unwrap();
+                std::fs::write(install.join("zeron-update.json"), "{}").unwrap();
+                std::fs::write(res.join("engine/zeron.exe"), "").unwrap();
+                write_packaged_desktop_resources(&res, Some(engine_ver));
+                res
+            }
+            _ => {
+                let res = f.data.join(label);
+                std::fs::create_dir_all(&res).unwrap();
+                std::fs::write(res.join("zeron"), "").unwrap();
+                std::fs::write(res.join("zeron.desktop"), "").unwrap();
+                std::fs::write(res.join("zeron-engine"), "").unwrap();
+                write_packaged_desktop_resources(&res, Some(engine_ver));
+                res
+            }
+        }
+    };
+
+    // 0. A loose directory with a forged package-manifest.json (not a desktop package layout) is REJECTED.
+    let loose = f.data.join("loose-manifest-dir");
+    write_packaged_desktop_resources(&loose, Some(cur));
+    assert!(
+        call(
+            &f.plugins,
+            methods::SET_BUILTIN_PLUGINS,
+            serde_json::json!({ "dir": loose.join("plugins-builtin") }),
+        )
+        .await
+        .is_err(),
+        "loose directory outside desktop package layout must be rejected"
+    );
+
+    // 1. Valid platform desktop package (matching exact engine_version + exact file inventory) succeeds without `dev: true`.
+    let pkg = make_host_package("ZeronValid", cur);
+    let builtins = pkg.join("plugins-builtin");
+    // Overwrite plugin manifests with full `version` field so scan marks them valid/on.
+    for id in zeron_update::REQUIRED_BUILTIN_PLUGINS {
+        write_plugin(&builtins, id, serde_json::json!({ "name": id, "permissions": ["ui.add"] }), None);
+    }
     let list = call(&f.plugins, methods::SET_BUILTIN_PLUGINS, serde_json::json!({ "dir": builtins }))
         .await
         .unwrap();
@@ -2217,12 +2264,183 @@ async fn plugins_set_builtin_respects_package_manifest_allowlist_and_rejects_cor
         .iter()
         .filter_map(|p| p["id"].as_str())
         .collect();
-    assert_eq!(ids, vec!["git"], "unlisted rogue plugin must be ignored when package-manifest.json is present");
+    assert_eq!(ids, vec!["git", "github", "parallax-scenes"]);
 
-    // Corrupt package-manifest.json beside plugins-builtin must fail closed.
+    // 2. Adding an unlisted folder or unlisted file causes packaged registration to FAIL.
+    write_plugin(&builtins, "rogue", serde_json::json!({ "name": "Rogue", "permissions": ["ui.add"] }), None);
+    assert!(
+        call(&f.plugins, methods::SET_BUILTIN_PLUGINS, serde_json::json!({ "dir": builtins }))
+            .await
+            .is_err(),
+        "unlisted plugin folder must be rejected by packaged SetBuiltinPlugins"
+    );
+    std::fs::remove_dir_all(builtins.join("rogue")).unwrap();
+
+    // 3. Mismatched engine_version in package-manifest.json is REJECTED by SetBuiltinPlugins.
+    let wrong_ver = make_host_package("ZeronWrongVer", "9.9.9-beta.1");
+    assert!(
+        call(
+            &f.plugins,
+            methods::SET_BUILTIN_PLUGINS,
+            serde_json::json!({ "dir": wrong_ver.join("plugins-builtin") }),
+        )
+        .await
+        .is_err(),
+        "mismatched package version must be rejected by SetBuiltinPlugins"
+    );
+
+    // 4. Corrupt package-manifest.json beside plugins-builtin fails closed.
     std::fs::write(pkg.join(zeron_update::PACKAGE_MANIFEST_FILE), "{not valid json").unwrap();
     let err = call(&f.plugins, methods::SET_BUILTIN_PLUGINS, serde_json::json!({ "dir": builtins }))
         .await
         .unwrap_err();
     assert!(err.contains("package manifest"), "{err}");
+
+    // 5. Symlinked plugins-builtin directory is rejected even in dev mode.
+    #[cfg(unix)]
+    {
+        let linked = f.data.join("linked-builtins");
+        std::os::unix::fs::symlink(&builtins, &linked).unwrap();
+        assert!(
+            call(&f.plugins, methods::SET_BUILTIN_PLUGINS, serde_json::json!({ "dir": linked, "dev": true }))
+                .await
+                .is_err(),
+            "symlinked built-in directory must be rejected"
+        );
+    }
+
+    // 6. Release engine (`allow_dev = false`) refuses `dev: true`, and pre-manifest
+    //    packaged registration still requires matching platform version + exact legacy allowlist.
+    let dev_dir = f.data.join("dev-builtins");
+    std::fs::create_dir_all(&dev_dir).unwrap();
+    assert!(
+        super::resolve_builtin_registration(&dev_dir, true, false, "macos", cur).is_err(),
+        "release builds must refuse dev built-in roots"
+    );
+    assert!(
+        super::resolve_builtin_registration(&dev_dir, false, true, "macos", cur).is_err(),
+        "unverified plain directory must be rejected when dev=false"
+    );
+    let mac_legacy = f.data.join("Legacy.app");
+    std::fs::create_dir_all(mac_legacy.join("Contents/MacOS")).unwrap();
+    std::fs::write(mac_legacy.join("Contents/MacOS/zeron"), "").unwrap();
+    std::fs::write(
+        mac_legacy.join("Contents/Info.plist"),
+        format!("<plist><dict><key>ZeronEngineVersion</key><string>{cur}</string></dict></plist>"),
+    )
+    .unwrap();
+    write_packaged_desktop_resources(&mac_legacy.join("Contents/Resources"), None);
+    let legacy_res = super::resolve_builtin_registration(
+        &mac_legacy.join("Contents/Resources/plugins-builtin"),
+        false,
+        false,
+        "macos",
+        cur,
+    )
+    .unwrap();
+    assert_eq!(
+        legacy_res.allowlist.as_ref().map(|s| s.len()),
+        Some(zeron_update::REQUIRED_BUILTIN_PLUGINS.len()),
+        "pre-manifest packaged registration must enforce legacy built-in allowlist"
+    );
+}
+
+#[tokio::test]
+async fn plugins_switching_builtin_root_does_not_preserve_removed_builtins_on_enumeration_error() {
+    let f = fixture();
+    let root_a = f.data.join("builtins-a");
+    let root_b = f.data.join("builtins-b");
+    std::fs::create_dir_all(&root_a).unwrap();
+    std::fs::create_dir_all(&root_b).unwrap();
+    write_plugin(&root_a, "git", serde_json::json!({ "name": "Git", "permissions": ["ui.add"] }), None);
+    write_plugin(&root_a, "legacy", serde_json::json!({ "name": "Legacy", "permissions": ["ui.add"] }), None);
+
+    call(&f.plugins, methods::SET_BUILTIN_PLUGINS, serde_json::json!({ "dir": root_a, "dev": true }))
+        .await
+        .unwrap();
+    assert_eq!(item(&f.plugins, "legacy").await["status"], "on");
+
+    // Switch to root_b (contains only `git`), then make root_b missing before next scan:
+    // `legacy` from root_a must NEVER be preserved under root_b.
+    write_plugin(&root_b, "git", serde_json::json!({ "name": "Git", "permissions": ["ui.add"] }), None);
+    call(&f.plugins, methods::SET_BUILTIN_PLUGINS, serde_json::json!({ "dir": root_b, "dev": true }))
+        .await
+        .unwrap();
+    // Now also test directly switching builtin_root to root_c (without intermediate scan)
+    // and moving root_c away so the very first scan under root_c fails to enumerate.
+    let root_c = f.data.join("builtins-c");
+    std::fs::create_dir_all(&root_c).unwrap();
+    *lock(&f.plugins.inner.builtin_root) = Some(super::BuiltinRoot {
+        dir: root_c.clone(),
+        allowlist: Some(["git".to_string()].into_iter().collect()),
+    });
+    std::fs::remove_dir_all(&root_c).unwrap();
+    f.plugins.rescan().await;
+    let during = call(&f.plugins, methods::LIST_PLUGINS, serde_json::json!({})).await.unwrap();
+    assert_eq!(during["roots"]["builtin"], false);
+    assert!(
+        during["plugins"].as_array().unwrap().is_empty(),
+        "prior entries from a different built-in root must NOT be preserved when the new root fails to enumerate: {during}"
+    );
+}
+
+#[tokio::test]
+async fn plugins_temporarily_missing_user_root_marks_unready_and_preserves_grants_and_entries() {
+    let f = fixture();
+    write_plugin(
+        f.plugins.plugins_dir(),
+        "focus",
+        serde_json::json!({ "name": "Focus", "permissions": ["ui.add"] }),
+        None,
+    );
+    f.plugins.rescan().await;
+    let hash = item(&f.plugins, "focus").await["hash"].as_str().unwrap().to_string();
+    let review = call(
+        &f.plugins,
+        methods::REVIEW_PLUGIN,
+        serde_json::json!({ "id": "focus", "hash": hash }),
+    )
+    .await
+    .unwrap()["review"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    call(
+        &f.plugins,
+        methods::DECIDE_PLUGIN,
+        serde_json::json!({ "id": "focus", "allow": true, "hash": hash, "review": review }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(item(&f.plugins, "focus").await["status"], "on");
+
+    // Temporarily move `<data>/plugins` away (NotFound!).
+    let away = f.data.join("plugins-away");
+    std::fs::rename(f.plugins.plugins_dir(), &away).unwrap();
+    f.plugins.rescan().await;
+
+    let during = call(&f.plugins, methods::LIST_PLUGINS, serde_json::json!({})).await.unwrap();
+    assert_eq!(during["roots"]["user"], false, "missing user root must report roots.user = false: {during}");
+    let focus = during["plugins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "focus")
+        .expect("user plugin must be preserved while user root is temporarily missing");
+    assert!(
+        focus.get("snapshot").is_none() || focus["snapshot"].is_null(),
+        "unavailable user root must clear snapshot path: {focus}"
+    );
+    assert!(
+        lock(&f.plugins.inner.state).decisions.contains_key("focus"),
+        "missing user root must NOT prune user trust grants"
+    );
+
+    // Move `<data>/plugins` back: user root recovers cleanly with grant intact.
+    std::fs::rename(&away, f.plugins.plugins_dir()).unwrap();
+    f.plugins.rescan().await;
+    let back = call(&f.plugins, methods::LIST_PLUGINS, serde_json::json!({})).await.unwrap();
+    assert_eq!(back["roots"]["user"], true);
+    assert_eq!(item(&f.plugins, "focus").await["status"], "on");
+    assert!(item(&f.plugins, "focus").await["snapshot"].as_str().is_some());
 }
