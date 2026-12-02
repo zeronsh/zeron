@@ -14,6 +14,7 @@ import {
   AlertCircleIcon,
   ChevronsUpDownIcon,
   CopyIcon,
+  FileTextIcon,
   KeyboardIcon,
   LogOutIcon,
   PanelLeftIcon,
@@ -26,18 +27,21 @@ import type { AdminUser } from "../types";
 export interface ShellSubNavItem {
   id: string;
   label: string;
+  title?: string;
   dotClass?: string;
   count?: string | null;
+  muted?: boolean;
   active: boolean;
   onSelect: () => void;
 }
 
 interface AppShellProps {
   activePage: AdminPageId;
+  activePageExact?: boolean;
   onNavigate: (page: AdminPageId) => void;
   user: AdminUser;
   pageBadges?: Partial<Record<AdminPageId, string | null>>;
-  subNav?: ShellSubNavItem[];
+  itemSubNav?: Partial<Record<AdminPageId, ShellSubNavItem[]>>;
   mobileOpen: boolean;
   onCloseMobile: () => void;
   onOpenCommand: () => void;
@@ -61,6 +65,8 @@ function PageIcon(props: { id: AdminPageId }) {
   switch (props.id) {
     case "errors":
       return <AlertCircleIcon size={15} />;
+    case "pages":
+      return <FileTextIcon size={15} />;
   }
 }
 
@@ -195,8 +201,11 @@ export function AppShell(props: AppShellProps) {
 
                 <For each={group.items}>
                   {(item) => {
-                    const isActive = () => props.activePage === item.id;
+                    const isSectionActive = () => props.activePage === item.id;
+                    const isItemHighlighted = () =>
+                      isSectionActive() && (props.activePageExact ?? true);
                     const badge = () => props.pageBadges?.[item.id] ?? null;
+                    const subItems = () => props.itemSubNav?.[item.id] ?? [];
 
                     return (
                       <div class="rail-item-block">
@@ -205,8 +214,8 @@ export function AppShell(props: AppShellProps) {
                           fallback={
                             <button
                               type="button"
-                              class={{ "rail-item": true, active: isActive() }}
-                              aria-current={isActive() ? "page" : undefined}
+                              class={{ "rail-item": true, active: isItemHighlighted() }}
+                              aria-current={isItemHighlighted() ? "page" : undefined}
                               onClick={() => {
                                 props.onNavigate(item.id);
                                 props.onCloseMobile();
@@ -218,12 +227,7 @@ export function AppShell(props: AppShellProps) {
                                 </span>
                                 <span class="rail-item-label">{item.label}</span>
                               </span>
-                              <Show
-                                when={
-                                  badge() &&
-                                  (!isActive() || !props.subNav || props.subNav.length === 0)
-                                }
-                              >
+                              <Show when={badge()}>
                                 {(b) => <span class="rail-item-count">{b()}</span>}
                               </Show>
                             </button>
@@ -238,10 +242,10 @@ export function AppShell(props: AppShellProps) {
                                   class={{
                                     "rail-item": true,
                                     "rail-item-collapsed": true,
-                                    active: isActive(),
+                                    active: isSectionActive(),
                                   }}
                                   aria-label={item.label}
-                                  aria-current={isActive() ? "page" : undefined}
+                                  aria-current={isSectionActive() ? "page" : undefined}
                                   onClick={() => {
                                     props.onNavigate(item.id);
                                     props.onCloseMobile();
@@ -255,21 +259,19 @@ export function AppShell(props: AppShellProps) {
                           </Tooltip>
                         </Show>
 
-                        {/* Contextual sub-views nested under active page */}
-                        <Show
-                          when={
-                            !collapsed() &&
-                            isActive() &&
-                            props.subNav &&
-                            props.subNav.length > 0
-                          }
-                        >
-                          <div class="rail-subnav" role="group" aria-label={`${item.label} views`}>
-                            <For each={props.subNav ?? []}>
+                        {/* Nested sub-items (status views under Errors, 5 recent pages + Show more under Pages) */}
+                        <Show when={!collapsed() && subItems().length > 0}>
+                          <div class="rail-subnav" role="group" aria-label={`${item.label} items`}>
+                            <For each={subItems()}>
                               {(sub) => (
                                 <button
                                   type="button"
-                                  class={{ "rail-subitem": true, active: sub.active }}
+                                  class={{
+                                    "rail-subitem": true,
+                                    "rail-subitem-more": Boolean(sub.muted),
+                                    active: sub.active,
+                                  }}
+                                  title={sub.title ?? sub.label}
                                   onClick={() => {
                                     sub.onSelect();
                                     props.onCloseMobile();

@@ -16,20 +16,33 @@ import {
 import {
   ApiError,
   deleteIssue,
+  deletePageApi,
   fetchIssueDetail,
   fetchIssues,
   fetchMe,
+  fetchPageDetail,
+  fetchPages,
   fetchStats,
   patchIssue,
+  patchPage,
+  rollbackPageApi,
 } from "./api";
 import { AppShell, type ShellSubNavItem } from "./components/AppShell";
 import { AuthGate } from "./components/AuthGate";
 import { CommandPalette } from "./components/CommandPalette";
 import { ShortcutsDialog } from "./components/ShortcutsDialog";
 import { copyText, formatCount } from "./format";
-import { ADMIN_NAV_GROUPS, resolveAdminPage, type AdminPageId } from "./nav";
+import {
+  ADMIN_NAV_GROUPS,
+  resolveAdminPage,
+  resolvePageSlug,
+  type AdminPageId,
+} from "./nav";
 import { ErrorsPage } from "./pages/ErrorsPage";
+import { PageDetailView } from "./pages/PageDetailView";
+import { PagesDirectoryPage } from "./pages/PagesDirectoryPage";
 import type {
+  AdminPageSummary,
   AuthMeResponse,
   ErrorIssue,
   IssueDetailResponse,
@@ -38,6 +51,9 @@ import type {
   IssueStatus,
   IssueStatusFilter,
   IssuesFacets,
+  PageDetailResponse,
+  PageFilters,
+  PageVisibility,
   StatsResponse,
   TimeRange,
 } from "./types";
@@ -50,6 +66,7 @@ const VALID_SORTS: readonly IssueSort[] = ["last_seen", "events", "users", "firs
 
 function readInitialUrlState(): {
   page: AdminPageId;
+  pageSlug: string | null;
   filters: IssueFilters;
   selectedId: string | null;
 } {
@@ -61,6 +78,7 @@ function readInitialUrlState(): {
 
   return {
     page: resolveAdminPage(window.location.pathname),
+    pageSlug: resolvePageSlug(window.location.pathname),
     filters: {
       status: rawStatus && VALID_STATUSES.includes(rawStatus) ? rawStatus : "open",
       range: rawRange && VALID_RANGES.includes(rawRange) ? rawRange : "7d",
@@ -95,6 +113,7 @@ export function App() {
   const [auth, setAuth] = createSignal<AuthMeResponse | null>(null);
   const [authLoading, setAuthLoading] = createSignal(true);
   const [activePage, setActivePage] = createSignal<AdminPageId>(initial.page);
+  const [activePageSlug, setActivePageSlug] = createSignal<string | null>(initial.pageSlug);
 
   const [filters, setFilters] = createSignal<IssueFilters>(initial.filters);
   const [searchDraft, setSearchDraft] = createSignal<string>(initial.filters.q);
@@ -116,6 +135,31 @@ export function App() {
   const [detail, setDetail] = createSignal<IssueDetailResponse | null>(null);
   const [detailLoading, setDetailLoading] = createSignal(false);
   const [detailError, setDetailError] = createSignal<string | null>(null);
+
+  // Zeron Pages state (sidebar recent 5 + directory + active page detail)
+  const [recentPages, setRecentPages] = createSignal<AdminPageSummary[]>([]);
+  const [recentPagesTotal, setRecentPagesTotal] = createSignal(0);
+  const [pagesFilters, setPagesFilters] = createSignal<PageFilters>({
+    q: "",
+    visibility: "all",
+    author: "",
+    sort: "updated",
+    offset: 0,
+  });
+  const [pagesSearchDraft, setPagesSearchDraft] = createSignal("");
+  const [dirPages, setDirPages] = createSignal<AdminPageSummary[]>([]);
+  const [dirTotal, setDirTotal] = createSignal(0);
+  const [dirPublicCount, setDirPublicCount] = createSignal(0);
+  const [dirPrivateCount, setDirPrivateCount] = createSignal(0);
+  const [dirTotalVersions, setDirTotalVersions] = createSignal(0);
+  const [dirAuthors, setDirAuthors] = createSignal<{ email: string; name: string | null; count: number }[]>([]);
+  const [dirLoading, setDirLoading] = createSignal(false);
+  const [dirError, setDirError] = createSignal<string | null>(null);
+
+  const [pageDetail, setPageDetail] = createSignal<PageDetailResponse | null>(null);
+  const [pageDetailLoading, setPageDetailLoading] = createSignal(false);
+  const [pageDetailError, setPageDetailError] = createSignal<string | null>(null);
+  const [pagesRefreshTick, setPagesRefreshTick] = createSignal(0);
 
   const [refreshTick, setRefreshTick] = createSignal(0);
   const [cmdOpen, setCmdOpen] = createSignal(false);
@@ -140,16 +184,42 @@ export function App() {
 
   const navigateTo = (page: AdminPageId) => {
     setActivePage(page);
+    setActivePageSlug(null);
     const navItem = ADMIN_NAV_GROUPS.flatMap((g) => g.items).find((i) => i.id === page);
-    if (navItem && window.location.pathname !== navItem.path) {
-      const url = new URL(window.location.href);
-      url.pathname = navItem.path;
-      history.pushState(null, "", url.pathname + url.search);
+    if (navItem) {
+      const targetPath = navItem.path;
+      if (window.location.pathname !== targetPath || (page === "pages" && window.location.search)) {
+        history.pushState(null, "", targetPath);
+      }
+    }
+  };
+
+  const openPageBySlug = (slug: string) => {
+    setActivePage("pages");
+    setActivePageSlug(slug);
+    const targetPath = `/pages/${encodeURIComponent(slug)}`;
+    if (window.location.pathname !== targetPath) {
+      history.pushState(null, "", targetPath);
     }
   };
 
   const updateFilters = (patch: Partial<IssueFilters>) => {
     setFilters((prev) => ({ ...prev, ...patch }));
+  };
+
+  const updatePagesFilters = (patch: Partial<PageFilters>) => {
+    setPagesFilters((prev) => ({ ...prev, ...patch }));
+  };
+
+  const resetPagesFilters = () => {
+    setPagesSearchDraft("");
+    setPagesFilters({
+      q: "",
+      visibility: "all",
+      author: "",
+      sort: "updated",
+      offset: 0,
+    });
   };
 
   const resetFilters = () => {
@@ -169,6 +239,11 @@ export function App() {
 
   const triggerRefresh = () => {
     setRefreshTick((n) => n + 1);
+    setPagesRefreshTick((n) => n + 1);
+  };
+
+  const triggerPagesRefresh = () => {
+    setPagesRefreshTick((n) => n + 1);
   };
 
   const isAuthenticated = createMemo(() => auth()?.authenticated === true);
@@ -182,10 +257,11 @@ export function App() {
     return issues().find((item) => item.id === id) ?? null;
   });
 
-  // Handle browser back/forward navigation across admin pages
+  // Handle browser back/forward navigation across admin pages and individual Zeron pages
   onSettled(() => {
     const onPopState = () => {
       setActivePage(resolveAdminPage(window.location.pathname));
+      setActivePageSlug(resolvePageSlug(window.location.pathname));
     };
     window.addEventListener("popstate", onPopState);
     return () => window.removeEventListener("popstate", onPopState);
@@ -459,38 +535,226 @@ export function App() {
       if (e.key === "?") {
         e.preventDefault();
         setShortcutsOpen(true);
-      } else if (e.key === "/") {
-        e.preventDefault();
-        searchInputRef?.focus();
-        searchInputRef?.select();
-      } else if (e.key === "j" || e.key === "ArrowDown") {
-        e.preventDefault();
-        stepSelection(1);
-      } else if (e.key === "k" || e.key === "ArrowUp") {
-        e.preventDefault();
-        stepSelection(-1);
-      } else if (e.key === "e") {
-        const cur = selectedIssue();
-        if (cur) {
-          e.preventDefault();
-          void handleUpdateStatus(cur.id, cur.status === "resolved" ? "open" : "resolved");
-        }
-      } else if (e.key === "i") {
-        const cur = selectedIssue();
-        if (cur) {
-          e.preventDefault();
-          void handleUpdateStatus(cur.id, cur.status === "ignored" ? "open" : "ignored");
-        }
       } else if (e.key === "r") {
         e.preventDefault();
         triggerRefresh();
         notify("default", "Refreshed");
+      } else if (activePage() === "errors") {
+        if (e.key === "/") {
+          e.preventDefault();
+          searchInputRef?.focus();
+          searchInputRef?.select();
+        } else if (e.key === "j" || e.key === "ArrowDown") {
+          e.preventDefault();
+          stepSelection(1);
+        } else if (e.key === "k" || e.key === "ArrowUp") {
+          e.preventDefault();
+          stepSelection(-1);
+        } else if (e.key === "e") {
+          const cur = selectedIssue();
+          if (cur) {
+            e.preventDefault();
+            void handleUpdateStatus(cur.id, cur.status === "resolved" ? "open" : "resolved");
+          }
+        } else if (e.key === "i") {
+          const cur = selectedIssue();
+          if (cur) {
+            e.preventDefault();
+            void handleUpdateStatus(cur.id, cur.status === "ignored" ? "open" : "ignored");
+          }
+        }
       }
     };
 
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   });
+
+  // Debounce pagesSearchDraft -> pagesFilters.q
+  createEffect(
+    () => pagesSearchDraft(),
+    (draft) => {
+      if (draft === pagesFilters().q) return;
+      const timer = setTimeout(() => {
+        setPagesFilters((prev) => (prev.q === draft ? prev : { ...prev, q: draft, offset: 0 }));
+      }, 220);
+      return () => clearTimeout(timer);
+    },
+  );
+
+  // Load 5 most recent pages for the left sidebar rail whenever authenticated
+  createEffect(
+    () => ({
+      authed: isAuthenticated(),
+      hasDb: dbConfigured(),
+      tick: pagesRefreshTick(),
+    }),
+    ({ authed, hasDb }) => {
+      if (!authed || !hasDb) return;
+      const controller = new AbortController();
+      fetchPages({ sort: "updated", limit: 5, offset: 0 }, controller.signal)
+        .then((res) => {
+          setRecentPages(res.pages);
+          setRecentPagesTotal(res.publicCount + res.privateCount);
+        })
+        .catch((err) => {
+          if (err instanceof DOMException && err.name === "AbortError") return;
+        });
+      return () => controller.abort();
+    },
+  );
+
+  // Load full filtered Pages Directory when viewing /pages
+  createEffect(
+    () => ({
+      authed: isAuthenticated(),
+      hasDb: dbConfigured(),
+      isDir: activePage() === "pages" && activePageSlug() === null,
+      f: pagesFilters(),
+      tick: pagesRefreshTick(),
+    }),
+    ({ authed, hasDb, isDir, f }) => {
+      if (!authed || !hasDb || !isDir) return;
+      const controller = new AbortController();
+      setDirLoading(true);
+      setDirError(null);
+      fetchPages(
+        {
+          q: f.q,
+          visibility: f.visibility,
+          author: f.author || undefined,
+          sort: f.sort,
+          limit: 50,
+          offset: f.offset,
+        },
+        controller.signal,
+      )
+        .then((res) => {
+          setDirPages(res.pages);
+          setDirTotal(res.total);
+          setDirPublicCount(res.publicCount);
+          setDirPrivateCount(res.privateCount);
+          setDirTotalVersions(res.totalVersions);
+          setDirAuthors(res.authors);
+        })
+        .catch((err) => {
+          if (err instanceof DOMException && err.name === "AbortError") return;
+          setDirError(err instanceof Error ? err.message : String(err));
+        })
+        .finally(() => {
+          if (!controller.signal.aborted) setDirLoading(false);
+        });
+      return () => controller.abort();
+    },
+  );
+
+  // Load active page detail + version history when viewing /pages/:slug
+  createEffect(
+    () => ({
+      authed: isAuthenticated(),
+      hasDb: dbConfigured(),
+      slug: activePage() === "pages" ? activePageSlug() : null,
+      tick: pagesRefreshTick(),
+    }),
+    ({ authed, hasDb, slug }) => {
+      if (!authed || !hasDb || !slug) {
+        setPageDetail(null);
+        setPageDetailError(null);
+        return;
+      }
+      const controller = new AbortController();
+      setPageDetailLoading(true);
+      setPageDetailError(null);
+      fetchPageDetail(slug, controller.signal)
+        .then((res) => {
+          setPageDetail(res);
+        })
+        .catch((err) => {
+          if (err instanceof DOMException && err.name === "AbortError") return;
+          setPageDetailError(
+            err instanceof ApiError && err.status === 404
+              ? "This page was not found or has been deleted."
+              : err instanceof Error
+                ? err.message
+                : String(err),
+          );
+          setPageDetail(null);
+        })
+        .finally(() => {
+          if (!controller.signal.aborted) setPageDetailLoading(false);
+        });
+      return () => controller.abort();
+    },
+  );
+
+  // Keep document.title synchronized with active admin surface
+  createEffect(
+    () => ({
+      page: activePage(),
+      slug: activePageSlug(),
+      title: pageDetail()?.page.title ?? null,
+    }),
+    ({ page, slug, title }) => {
+      if (page === "pages") {
+        document.title = slug
+          ? `${title ?? slug} — Pages · Zeron Admin`
+          : "Pages — Zeron Admin";
+      } else {
+        document.title = "Errors — Zeron Admin";
+      }
+    },
+  );
+
+  const handleUpdatePageVisibility = async (slug: string, visibility: PageVisibility) => {
+    try {
+      const updated = await patchPage(slug, { visibility });
+      setPageDetail((prev) => (prev ? { ...prev, page: updated } : prev));
+      notify(
+        "success",
+        visibility === "public" ? "Page is now public" : "Page is now private",
+        visibility === "public" && updated.publicUrl
+          ? updated.publicUrl
+          : "Only authorized admins can view this page.",
+      );
+      triggerPagesRefresh();
+    } catch (err) {
+      notify(
+        "error",
+        "Could not update visibility",
+        err instanceof Error ? err.message : String(err),
+      );
+    }
+  };
+
+  const handleRollbackPage = async (slug: string, version: number) => {
+    try {
+      const updated = await rollbackPageApi(slug, version);
+      setPageDetail((prev) => (prev ? { ...prev, page: updated } : prev));
+      notify("success", `Restored v${version}`, `Live version is now v${version}.`);
+      triggerPagesRefresh();
+    } catch (err) {
+      notify(
+        "error",
+        "Could not restore version",
+        err instanceof Error ? err.message : String(err),
+      );
+    }
+  };
+
+  const handleDeletePage = async (slug: string) => {
+    try {
+      await deletePageApi(slug);
+      notify("success", "Page deleted");
+      navigateTo("pages");
+      triggerPagesRefresh();
+    } catch (err) {
+      notify(
+        "error",
+        "Could not delete page",
+        err instanceof Error ? err.message : String(err),
+      );
+    }
+  };
 
   // Contextual sub-navigation rendered under Errors in AppShell
   const errorsSubNav = createMemo<ShellSubNavItem[]>(() => {
@@ -532,10 +796,44 @@ export function App() {
     ];
   });
 
+  // Nested 5 most recent pages + "Show more" rendered under Pages in AppShell
+  const pagesSubNav = createMemo<ShellSubNavItem[]>(() => {
+    const items = recentPages();
+    const curSlug = activePage() === "pages" ? activePageSlug() : null;
+    if (items.length === 0) return [];
+
+    const nav: ShellSubNavItem[] = items.slice(0, 5).map((p) => ({
+      id: `page-${p.id}`,
+      label: p.title,
+      title: `${p.title} (${p.visibility === "public" ? "Public" : "Private"} · v${p.currentVersion})`,
+      dotClass: p.visibility === "public" ? "dot-public" : "dot-private",
+      active: curSlug === p.slug || curSlug === p.id,
+      onSelect: () => openPageBySlug(p.slug),
+    }));
+
+    const extra = Math.max(0, recentPagesTotal() - items.length);
+    nav.push({
+      id: "pages-show-more",
+      label: extra > 0 ? `Show more (${formatCount(recentPagesTotal())})` : "Show more",
+      muted: true,
+      active: activePage() === "pages" && activePageSlug() === null,
+      onSelect: () => navigateTo("pages"),
+    });
+
+    return nav;
+  });
+
+  const itemSubNav = createMemo<Partial<Record<AdminPageId, ShellSubNavItem[]>>>(() => ({
+    errors: activePage() === "errors" ? errorsSubNav() : [],
+    pages: pagesSubNav(),
+  }));
+
   const pageBadges = createMemo<Partial<Record<AdminPageId, string | null>>>(() => {
     const open = stats()?.openIssues ?? 0;
+    const totalPages = recentPagesTotal();
     return {
-      errors: open > 0 ? formatCount(open) : null,
+      errors: activePage() === "errors" ? null : open > 0 ? formatCount(open) : null,
+      pages: totalPages > 0 ? formatCount(totalPages) : null,
     };
   });
 
@@ -573,10 +871,11 @@ export function App() {
               <>
                 <AppShell
                   activePage={activePage()}
+                  activePageExact={activePage() !== "pages" || activePageSlug() === null}
                   onNavigate={navigateTo}
                   user={user()}
                   pageBadges={pageBadges()}
-                  subNav={activePage() === "errors" ? errorsSubNav() : undefined}
+                  itemSubNav={itemSubNav()}
                   mobileOpen={mobileNavOpen()}
                   onCloseMobile={() => setMobileNavOpen(false)}
                   onOpenCommand={() => setCmdOpen(true)}
@@ -594,53 +893,104 @@ export function App() {
                     </Show>
                   }
                 >
-                  <ErrorsPage
-                    stats={stats()}
-                    issues={issues()}
-                    total={total()}
-                    limit={PAGE_LIMIT}
-                    facets={facets()}
-                    loading={listLoading()}
-                    error={listError()}
-                    filters={filters()}
-                    searchDraft={searchDraft()}
-                    selectedId={selectedId()}
-                    detail={detail()}
-                    detailLoading={detailLoading()}
-                    detailError={detailError()}
-                    onSearchDraftChange={setSearchDraft}
-                    onSearchInputRef={(el) => {
-                      searchInputRef = el;
-                    }}
-                    onUpdateFilters={updateFilters}
-                    onResetFilters={resetFilters}
-                    onSelectIssue={(id) =>
-                      setSelectedId((prev) => (prev === id ? null : id))
+                  <Show
+                    when={activePage() === "pages"}
+                    fallback={
+                      <ErrorsPage
+                        stats={stats()}
+                        issues={issues()}
+                        total={total()}
+                        limit={PAGE_LIMIT}
+                        facets={facets()}
+                        loading={listLoading()}
+                        error={listError()}
+                        filters={filters()}
+                        searchDraft={searchDraft()}
+                        selectedId={selectedId()}
+                        detail={detail()}
+                        detailLoading={detailLoading()}
+                        detailError={detailError()}
+                        onSearchDraftChange={setSearchDraft}
+                        onSearchInputRef={(el) => {
+                          searchInputRef = el;
+                        }}
+                        onUpdateFilters={updateFilters}
+                        onResetFilters={resetFilters}
+                        onSelectIssue={(id) =>
+                          setSelectedId((prev) => (prev === id ? null : id))
+                        }
+                        onCloseInspector={() => setSelectedId(null)}
+                        onUpdateStatus={handleUpdateStatus}
+                        onSaveNotes={handleSaveNotes}
+                        onDeleteIssue={handleDeleteIssue}
+                        onFilterByUser={(userQuery) => {
+                          updateFilters({ user: userQuery, offset: 0 });
+                          notify("default", `Filtered by user ${userQuery}`);
+                        }}
+                        onRefresh={() => {
+                          triggerRefresh();
+                          notify("default", "Refreshed");
+                        }}
+                        onOpenMobileNav={() => setMobileNavOpen((v) => !v)}
+                        onOpenShortcuts={() => setShortcutsOpen(true)}
+                        onNotify={notify}
+                      />
                     }
-                    onCloseInspector={() => setSelectedId(null)}
-                    onUpdateStatus={handleUpdateStatus}
-                    onSaveNotes={handleSaveNotes}
-                    onDeleteIssue={handleDeleteIssue}
-                    onFilterByUser={(userQuery) => {
-                      updateFilters({ user: userQuery, offset: 0 });
-                      notify("default", `Filtered by user ${userQuery}`);
-                    }}
-                    onRefresh={() => {
-                      triggerRefresh();
-                      notify("default", "Refreshed");
-                    }}
-                    onOpenMobileNav={() => setMobileNavOpen((v) => !v)}
-                    onOpenShortcuts={() => setShortcutsOpen(true)}
-                    onNotify={notify}
-                  />
+                  >
+                    <Show
+                      when={activePageSlug()}
+                      fallback={
+                        <PagesDirectoryPage
+                          pages={dirPages()}
+                          total={dirTotal()}
+                          publicCount={dirPublicCount()}
+                          privateCount={dirPrivateCount()}
+                          totalVersions={dirTotalVersions()}
+                          authors={dirAuthors()}
+                          loading={dirLoading()}
+                          error={dirError()}
+                          filters={pagesFilters()}
+                          searchDraft={pagesSearchDraft()}
+                          onSearchDraftChange={setPagesSearchDraft}
+                          onUpdateFilters={updatePagesFilters}
+                          onResetFilters={resetPagesFilters}
+                          onOpenPage={openPageBySlug}
+                          onRefresh={() => {
+                            triggerPagesRefresh();
+                            notify("default", "Refreshed");
+                          }}
+                          onOpenMobileNav={() => setMobileNavOpen((v) => !v)}
+                          onNotify={notify}
+                        />
+                      }
+                    >
+                      {(slug) => (
+                        <PageDetailView
+                          slug={slug()}
+                          detail={pageDetail()}
+                          loading={pageDetailLoading()}
+                          error={pageDetailError()}
+                          onBackToDirectory={() => navigateTo("pages")}
+                          onUpdateVisibility={handleUpdatePageVisibility}
+                          onRollback={handleRollbackPage}
+                          onDelete={handleDeletePage}
+                          onRefresh={triggerPagesRefresh}
+                          onOpenMobileNav={() => setMobileNavOpen((v) => !v)}
+                          onNotify={notify}
+                        />
+                      )}
+                    </Show>
+                  </Show>
                 </AppShell>
 
                 <CommandPalette
                   open={cmdOpen()}
                   onOpenChange={setCmdOpen}
-                  selectedIssue={selectedIssue()}
+                  selectedIssue={activePage() === "errors" ? selectedIssue() : null}
                   sources={facets().sources}
+                  recentPages={recentPages()}
                   onNavigate={navigateTo}
+                  onOpenPage={openPageBySlug}
                   onSetStatus={(status) => {
                     navigateTo("errors");
                     updateFilters({ status, offset: 0 });

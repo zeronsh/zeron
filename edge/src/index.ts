@@ -108,6 +108,7 @@ import { handlePluginKeyRoute } from "./plugin-keys";
 import { handleVaultRoute } from "./vault-routes";
 import { handleUserDirectoryRoute, UserDirectory } from "./user-directory";
 import { handleAdminDashboard, isAdminHost } from "./admin-ui";
+import { handlePublicPagesHost, isPublicPagesHost } from "./public-pages";
 import { captureWorkerError, handleErrorIngest, runErrorRetentionCron } from "./errors";
 import installSh from "./install.sh";
 
@@ -141,6 +142,9 @@ const routeFetch = async (request: Request, env: Env, ctx: ExecutionContext, url
     // origin with user sync/relay routes.
     if (isAdminHost(url)) {
       return handleAdminDashboard(request, env, url);
+    }
+    if (isPublicPagesHost(url)) {
+      return handlePublicPagesHost(request, env, url);
     }
 
     const parts = url.pathname.split("/").filter(Boolean);

@@ -279,3 +279,16 @@ export function formatKindLabel(kind: string): string {
       return kind.replace(/_/g, " ");
   }
 }
+
+export function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 0) return "0 B";
+  if (bytes < 1024) return `${Math.round(bytes)} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+export function formatAuthorName(author: { name: string | null; email: string }): string {
+  if (author.name && author.name.trim()) return author.name.trim();
+  const at = author.email.indexOf("@");
+  return at > 0 ? author.email.slice(0, at) : author.email;
+}

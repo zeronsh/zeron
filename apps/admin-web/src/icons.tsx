@@ -253,3 +253,77 @@ export function CheckCircleIcon(props: IconProps) {
     </Svg>
   );
 }
+
+export function FileTextIcon(props: IconProps) {
+  return (
+    <Svg size={props.size} class={props.class}>
+      <path d="M9.5 2H4.25A1.25 1.25 0 0 0 3 3.25v9.5A1.25 1.25 0 0 0 4.25 14h7.5A1.25 1.25 0 0 0 13 12.75V5.5L9.5 2Z" />
+      <path d="M9.5 2v3.5H13" />
+      <path d="M5.75 8.5h4.5M5.75 11h3" />
+    </Svg>
+  );
+}
+
+export function GlobeIcon(props: IconProps) {
+  return (
+    <Svg size={props.size} class={props.class}>
+      <circle cx="8" cy="8" r="5.75" />
+      <path d="M2.5 8h11" />
+      <path d="M8 2.25c1.6 1.55 2.4 3.55 2.4 5.75s-.8 4.2-2.4 5.75c-1.6-1.55-2.4-3.55-2.4-5.75S6.4 3.8 8 2.25Z" />
+    </Svg>
+  );
+}
+
+export function LockIcon(props: IconProps) {
+  return (
+    <Svg size={props.size} class={props.class}>
+      <rect x="3.25" y="7.25" width="9.5" height="6.5" rx="1.5" />
+      <path d="M5.5 7.25V5.25a2.5 2.5 0 0 1 5 0v2" />
+    </Svg>
+  );
+}
+
+export function HistoryIcon(props: IconProps) {
+  return (
+    <Svg size={props.size} class={props.class}>
+      <path d="M2.75 8a5.25 5.25 0 1 0 1.4-3.55L2.75 5.75" />
+      <path d="M2.75 2.75v3h3" />
+      <path d="M8 5.25V8l2 1.25" />
+    </Svg>
+  );
+}
+
+export function ExternalLinkIcon(props: IconProps) {
+  return (
+    <Svg size={props.size} class={props.class}>
+      <path d="M9.5 2.75h3.75V6.5" />
+      <path d="M13.25 2.75 7.5 8.5" />
+      <path d="M11.75 9.25v2.75a1.25 1.25 0 0 1-1.25 1.25H4a1.25 1.25 0 0 1-1.25-1.25V5.5A1.25 1.25 0 0 1 4 4.25h2.75" />
+    </Svg>
+  );
+}
+
+export function MaximizeIcon(props: IconProps) {
+  return (
+    <Svg size={props.size} class={props.class}>
+      <path d="M9.75 2.75h3.5v3.5M6.25 13.25h-3.5v-3.5M13.25 2.75 9.25 6.75M2.75 13.25l4-4" />
+    </Svg>
+  );
+}
+
+export function MinimizeIcon(props: IconProps) {
+  return (
+    <Svg size={props.size} class={props.class}>
+      <path d="M9.25 6.75V3.25m0 3.5h3.5M6.75 9.25v3.5m0-3.5h-3.5M9.25 6.75l4-4M6.75 9.25l-4 4" />
+    </Svg>
+  );
+}
+
+export function UserIcon(props: IconProps) {
+  return (
+    <Svg size={props.size} class={props.class}>
+      <circle cx="8" cy="5.5" r="2.5" />
+      <path d="M3.25 13.25a4.75 4.75 0 0 1 9.5 0" />
+    </Svg>
+  );
+}

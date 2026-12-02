@@ -16,23 +16,34 @@ import {
   updateErrorIssue
 } from "./admin-errors";
 import { mcpWwwAuthenticate, resolveAdminMcpAuth } from "./admin-oauth";
+import {
+  deletePage,
+  getPageDetail,
+  listPages,
+  publicPagesOrigin,
+  publishPage,
+  rollbackPage,
+  updatePageSettings,
+  uploadPageAsset
+} from "./admin-pages";
 import type { Env } from "./env";
+import { PAGES_KIT_VERSION, ZERON_PAGE_BASE_HTML, ZERON_PAGE_GUIDE_MD } from "./pages-kit";
 
 const SERVER_INFO = {
   name: "zeron-admin",
-  version: "1.0.0"
+  version: "1.1.0"
 } as const;
 
 const SUPPORTED_PROTOCOL_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"] as const;
 const DEFAULT_PROTOCOL_VERSION = "2025-06-18";
 
-const MAX_BODY_BYTES = 1024 * 1024; // 1 MiB
+const MAX_BODY_BYTES = 5 * 1024 * 1024; // 5 MiB (supports up to 3.5 MB HTML pages & 3 MB base64 assets)
 
 const MCP_INSTRUCTIONS = [
-  "Zeron Admin MCP server for querying and triaging production/staging errors and crashes on admin.zeron.sh.",
-  "Start with get_error_stats or list_error_issues (supports FTS5 search via `q`, status/severity/kind/source/platform/version/user/range filters).",
-  "Inspect full stack traces, breadcrumbs, context, breakdowns, and affected users with get_error_issue or get_error_event.",
-  "Resolve, reopen, ignore, or annotate issues with update_error_issue (records your WorkOS admin email as resolvedBy)."
+  "Zeron Admin MCP server for admin.zeron.sh: (1) querying and triaging production/staging errors and crashes, and (2) authoring, versioning, and sharing Zeron Pages.",
+  "For errors: start with get_error_stats or list_error_issues, inspect details with get_error_issue / get_error_event, and triage with update_error_issue.",
+  "For pages: ALWAYS call get_pages_guide first before building HTML so your page uses the standardized Zeron Pages Kit (zeron-page.css / zeron-page.js) and editorial craft.",
+  "Publish private-by-default pages with publish_page (re-publishing with pageId creates a new immutable revision), upload images/video with upload_page_asset, toggle public sharing on pages.zeron.sh with update_page, inspect history with get_page, and restore earlier versions with rollback_page."
 ].join(" ");
 
 const CORS_HEADERS: Record<string, string> = {
@@ -287,6 +298,276 @@ const TOOLS: readonly McpToolDefinition[] = [
       idempotentHint: false,
       openWorldHint: false
     }
+  },
+  {
+    name: "get_pages_guide",
+    description:
+      "Return the Zeron Pages authoring & design guide, hosted Zeron Pages Kit URLs (CSS + JS), and starter base.html template. Always call this before building HTML for publish_page so pages follow standardized Zeron editorial styling.",
+    inputSchema: {
+      type: "object",
+      properties: {},
+      additionalProperties: false
+    },
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false
+    }
+  },
+  {
+    name: "publish_page",
+    description:
+      "Publish a new Zeron Page or publish a new immutable revision of an existing page. Pages default to 'private' (admin-only on admin.zeron.sh/pages/<slug>) and can be shared on pages.zeron.sh/<slug> when visibility is 'public'. Pass pageId (or slug) to update an existing page; identical HTML bytes are an idempotent no-op.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        pageId: {
+          type: ["string", "null"],
+          description: "Existing page ID, slug, or URL to update with a new revision. Omit or pass null to create a new page."
+        },
+        slug: {
+          type: "string",
+          description: "Optional URL-safe slug (lowercase letters, digits, hyphens). Auto-derived from title when omitted."
+        },
+        title: {
+          type: "string",
+          description: "Page title (1-200 characters)."
+        },
+        description: {
+          type: "string",
+          description: "Optional 1-2 sentence summary shown in the pages directory and OpenGraph preview."
+        },
+        html: {
+          type: "string",
+          description: "Complete standalone HTML document (up to 3.5 MB). Call get_pages_guide first for the standardized kit and template."
+        },
+        note: {
+          type: "string",
+          description: "Optional short revision note describing what changed in this version."
+        },
+        visibility: {
+          type: "string",
+          enum: ["private", "public"],
+          description: "Visibility setting. Defaults to 'private' on new pages (admin-only); 'public' publishes a clean standalone link on pages.zeron.sh/<slug>."
+        }
+      },
+      required: ["title", "html"],
+      additionalProperties: false
+    },
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false
+    }
+  },
+  {
+    name: "list_pages",
+    description:
+      "List and search Zeron Pages with visibility counts, authors, current versions, and admin/public URLs.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        q: {
+          type: "string",
+          description: "Search across page title, slug, description, and author."
+        },
+        visibility: {
+          type: "string",
+          enum: ["private", "public"],
+          description: "Filter by visibility."
+        },
+        author: {
+          type: "string",
+          description: "Filter by creator email."
+        },
+        sort: {
+          type: "string",
+          enum: ["updated", "created", "title", "versions"],
+          description: "Sort order. Defaults to 'updated'."
+        },
+        limit: {
+          type: "integer",
+          minimum: 1,
+          maximum: 100,
+          description: "Maximum pages to return (1-100). Defaults to 25."
+        },
+        offset: {
+          type: "integer",
+          minimum: 0,
+          description: "Pagination offset. Defaults to 0."
+        }
+      },
+      additionalProperties: false
+    },
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false
+    }
+  },
+  {
+    name: "get_page",
+    description:
+      "Fetch full metadata, author attribution, version history, audit activity, and optionally the HTML source (latest or any historical version) for a Zeron Page.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        pageId: {
+          type: "string",
+          description: "Page ID (pg_...), slug, or full URL."
+        },
+        version: {
+          type: "integer",
+          minimum: 1,
+          description: "Specific version number to read HTML for (defaults to current live version)."
+        },
+        includeHtml: {
+          type: "boolean",
+          description: "Whether to include the HTML source in the response. Defaults to false."
+        },
+        maxHtmlBytes: {
+          type: "integer",
+          minimum: 1024,
+          maximum: 3500000,
+          description: "Maximum UTF-8 bytes of HTML to return when includeHtml is true (defaults to 200000)."
+        }
+      },
+      required: ["pageId"],
+      additionalProperties: false
+    },
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false
+    }
+  },
+  {
+    name: "update_page",
+    description:
+      "Update a Zeron Page's visibility ('private' <-> 'public'), title, description, or slug without publishing a new HTML version.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        pageId: {
+          type: "string",
+          description: "Page ID, slug, or full URL."
+        },
+        visibility: {
+          type: "string",
+          enum: ["private", "public"],
+          description: "Set to 'public' to enable sharing at pages.zeron.sh/<slug>, or 'private' to restrict to admin.zeron.sh."
+        },
+        title: {
+          type: "string",
+          description: "Updated page title."
+        },
+        description: {
+          type: ["string", "null"],
+          description: "Updated short summary, or null to clear."
+        },
+        slug: {
+          type: "string",
+          description: "Updated URL-safe slug."
+        }
+      },
+      required: ["pageId"],
+      additionalProperties: false
+    },
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false
+    }
+  },
+  {
+    name: "rollback_page",
+    description:
+      "Restore a Zeron Page to an earlier immutable version from its history without losing newer versions.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        pageId: {
+          type: "string",
+          description: "Page ID, slug, or full URL."
+        },
+        version: {
+          type: "integer",
+          minimum: 1,
+          description: "The version number to restore as the live version."
+        }
+      },
+      required: ["pageId", "version"],
+      additionalProperties: false
+    },
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false
+    }
+  },
+  {
+    name: "delete_page",
+    description:
+      "Unpublish and soft-delete a Zeron Page, immediately removing it from admin.zeron.sh and pages.zeron.sh and freeing its slug.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        pageId: {
+          type: "string",
+          description: "Page ID, slug, or full URL to delete."
+        }
+      },
+      required: ["pageId"],
+      additionalProperties: false
+    },
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: false,
+      openWorldHint: false
+    }
+  },
+  {
+    name: "upload_page_asset",
+    description:
+      "Upload an image or video asset (up to 3 MB) for embedding inside Zeron Pages. Returns an immutable https://pages.zeron.sh/a/<assetId> URL that works on both private and public pages without leaking admin URLs.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        contentType: {
+          type: "string",
+          enum: [
+            "image/png",
+            "image/jpeg",
+            "image/gif",
+            "image/webp",
+            "image/avif",
+            "image/svg+xml",
+            "video/mp4",
+            "video/webm"
+          ],
+          description: "MIME type of the uploaded media."
+        },
+        dataBase64: {
+          type: "string",
+          description: "Base64-encoded file bytes (optional data: URI prefix accepted)."
+        }
+      },
+      required: ["contentType", "dataBase64"],
+      additionalProperties: false
+    },
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: false
+    }
   }
 ];
 
@@ -332,6 +613,11 @@ const numArg = (args: Record<string, unknown>, key: string): number | undefined 
   return typeof v === "number" && Number.isFinite(v) ? v : undefined;
 };
 
+const boolArg = (args: Record<string, unknown>, key: string): boolean | undefined => {
+  const v = args[key];
+  return typeof v === "boolean" ? v : undefined;
+};
+
 const executeTool = async (
   name: string,
   args: Record<string, unknown>,
@@ -345,7 +631,23 @@ const executeTool = async (
       result: toolOk({
         user: actor,
         origin: url.origin,
+        publicPagesOrigin: publicPagesOrigin(url),
         dbConfigured: Boolean(env.ERRORS_DB)
+      })
+    };
+  }
+
+  if (name === "get_pages_guide") {
+    const pubOrigin = publicPagesOrigin(url);
+    return {
+      result: toolOk({
+        kitVersion: PAGES_KIT_VERSION,
+        cssUrl: `${pubOrigin}/kit/v1/zeron-page.css`,
+        jsUrl: `${pubOrigin}/kit/v1/zeron-page.js`,
+        guideUrl: `${pubOrigin}/kit/v1/guide.md`,
+        publicPagesOrigin: pubOrigin,
+        guide: ZERON_PAGE_GUIDE_MD,
+        baseHtml: ZERON_PAGE_BASE_HTML
       })
     };
   }
@@ -356,7 +658,14 @@ const executeTool = async (
     name === "get_error_issue" ||
     name === "get_error_event" ||
     name === "update_error_issue" ||
-    name === "delete_error_issue";
+    name === "delete_error_issue" ||
+    name === "publish_page" ||
+    name === "list_pages" ||
+    name === "get_page" ||
+    name === "update_page" ||
+    name === "rollback_page" ||
+    name === "delete_page" ||
+    name === "upload_page_asset";
 
   if (!requiresDb) return { unknownTool: true };
   if (!env.ERRORS_DB) {
@@ -434,6 +743,99 @@ const executeTool = async (
       if (!issueId) return { result: toolError("invalid_arguments", "issueId is required.") };
       const res = await deleteErrorIssue(env.ERRORS_DB, issueId);
       if (!res.ok) return { result: toolError("not_found", `Issue '${issueId}' was not found.`) };
+      return { result: toolOk(res as unknown as Record<string, unknown>) };
+    }
+    case "publish_page": {
+      const title = strArg(args, "title");
+      const html = strArg(args, "html");
+      if (!title || !html) {
+        return { result: toolError("invalid_arguments", "Both title and html are required.") };
+      }
+      const res = await publishPage(
+        env.ERRORS_DB,
+        env.BLOBS,
+        url,
+        actor,
+        {
+          pageId: args.pageId === null ? null : strArg(args, "pageId"),
+          slug: strArg(args, "slug"),
+          title,
+          description: strArg(args, "description"),
+          html,
+          note: strArg(args, "note"),
+          visibility: strArg(args, "visibility")
+        },
+        nowMs
+      );
+      if (!res.ok) return { result: toolError(res.error, res.message) };
+      return { result: toolOk(res as unknown as Record<string, unknown>) };
+    }
+    case "list_pages": {
+      const list = await listPages(env.ERRORS_DB, url, {
+        q: strArg(args, "q"),
+        visibility: strArg(args, "visibility"),
+        author: strArg(args, "author"),
+        sort: strArg(args, "sort"),
+        limit: numArg(args, "limit") ?? 25,
+        offset: numArg(args, "offset") ?? 0
+      });
+      return { result: toolOk(list as unknown as Record<string, unknown>) };
+    }
+    case "get_page": {
+      const pageId = strArg(args, "pageId")?.trim();
+      if (!pageId) return { result: toolError("invalid_arguments", "pageId is required.") };
+      const detail = await getPageDetail(env.ERRORS_DB, env.BLOBS, url, pageId, {
+        version: numArg(args, "version"),
+        includeHtml: boolArg(args, "includeHtml") ?? false,
+        maxHtmlBytes: numArg(args, "maxHtmlBytes")
+      });
+      if (!detail) return { result: toolError("not_found", `Page '${pageId}' was not found.`) };
+      return { result: toolOk(detail as unknown as Record<string, unknown>) };
+    }
+    case "update_page": {
+      const pageId = strArg(args, "pageId")?.trim();
+      if (!pageId) return { result: toolError("invalid_arguments", "pageId is required.") };
+      const res = await updatePageSettings(
+        env.ERRORS_DB,
+        url,
+        actor,
+        pageId,
+        {
+          visibility: args.visibility,
+          title: args.title,
+          description: args.description,
+          slug: args.slug
+        },
+        nowMs
+      );
+      if (!res.ok) return { result: toolError(res.error, res.message) };
+      return { result: toolOk(res as unknown as Record<string, unknown>) };
+    }
+    case "rollback_page": {
+      const pageId = strArg(args, "pageId")?.trim();
+      const version = numArg(args, "version");
+      if (!pageId || version === undefined) {
+        return { result: toolError("invalid_arguments", "Both pageId and version are required.") };
+      }
+      const res = await rollbackPage(env.ERRORS_DB, url, actor, pageId, version, nowMs);
+      if (!res.ok) return { result: toolError(res.error, res.message) };
+      return { result: toolOk(res as unknown as Record<string, unknown>) };
+    }
+    case "delete_page": {
+      const pageId = strArg(args, "pageId")?.trim();
+      if (!pageId) return { result: toolError("invalid_arguments", "pageId is required.") };
+      const res = await deletePage(env.ERRORS_DB, actor, pageId, nowMs);
+      if (!res.ok) return { result: toolError(res.error, res.message) };
+      return { result: toolOk(res as unknown as Record<string, unknown>) };
+    }
+    case "upload_page_asset": {
+      const contentType = strArg(args, "contentType");
+      const dataBase64 = strArg(args, "dataBase64");
+      if (!contentType || !dataBase64) {
+        return { result: toolError("invalid_arguments", "Both contentType and dataBase64 are required.") };
+      }
+      const res = await uploadPageAsset(env.ERRORS_DB, env.BLOBS, url, actor, { contentType, dataBase64 }, nowMs);
+      if (!res.ok) return { result: toolError(res.error, res.message) };
       return { result: toolOk(res as unknown as Record<string, unknown>) };
     }
     default:
@@ -553,12 +955,12 @@ export const handleAdminMcpRoute = async (
 
   const contentLength = Number(request.headers.get("content-length") ?? "0");
   if (Number.isFinite(contentLength) && contentLength > MAX_BODY_BYTES) {
-    return jsonResponse(rpcError(null, -32600, "Request body exceeds 1 MiB limit."), 413);
+    return jsonResponse(rpcError(null, -32600, "Request body exceeds 5 MiB limit."), 413);
   }
 
   const rawText = await request.text();
   if (rawText.length > MAX_BODY_BYTES) {
-    return jsonResponse(rpcError(null, -32600, "Request body exceeds 1 MiB limit."), 413);
+    return jsonResponse(rpcError(null, -32600, "Request body exceeds 5 MiB limit."), 413);
   }
 
   let parsed: unknown;

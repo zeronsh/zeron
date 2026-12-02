@@ -28,6 +28,7 @@
   "routes": [
     { "pattern": "edge.zeron.sh", "custom_domain": true },
     { "pattern": "admin.zeron.sh", "custom_domain": true },
+    { "pattern": "pages.zeron.sh", "custom_domain": true },
     { "pattern": "zeron.sh/install.sh", "zone_name": "zeron.sh" },
     { "pattern": "zeron.sh/releases/*", "zone_name": "zeron.sh" },
     { "pattern": "zeron.sh/@*", "zone_name": "zeron.sh" },
@@ -269,7 +270,8 @@
       "workers_dev": true,
       "routes": [
         { "pattern": "staging.zeron.sh", "custom_domain": true },
-        { "pattern": "admin-staging.zeron.sh", "custom_domain": true }
+        { "pattern": "admin-staging.zeron.sh", "custom_domain": true },
+        { "pattern": "pages-staging.zeron.sh", "custom_domain": true }
       ],
       "durable_objects": {
         "bindings": [

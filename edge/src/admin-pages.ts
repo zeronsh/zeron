@@ -1,0 +1,1340 @@
+/**
+ * Zeron Admin Pages domain layer and HTTP API (`/api/pages/*`, `/pages-kit/v1/*`)
+ * served exclusively on `admin.zeron.sh` (and `admin-staging.zeron.sh`, `admin.localhost`).
+ *
+ * Metadata, version history, and audit trail live in D1 (`ERRORS_DB`,
+ * `migrations/0002_pages.sql`). Content-addressed HTML blobs and uploaded
+ * assets live in R2 (`BLOBS`) under `admin-pages/blobs/<sha256>.html` and
+ * `admin-pages/assets/<assetId>`.
+ *
+ * All queries and mutations are exported so `admin-mcp.ts` uses the exact same
+ * logic as the web dashboard.
+ */
+import { checkAdminCsrf, resolveAdminAuth, type AdminActor } from "./admin-auth";
+import type { Env } from "./env";
+import { servePagesKit } from "./pages-kit";
+
+export const MAX_PAGE_HTML_BYTES = 3_500_000;
+export const MAX_ASSET_BYTES = 3_000_000;
+export const DEFAULT_MAX_GET_HTML_BYTES = 200_000;
+
+export const ALLOWED_ASSET_MIME_TYPES = new Set([
+  "image/png",
+  "image/jpeg",
+  "image/gif",
+  "image/webp",
+  "image/avif",
+  "image/svg+xml",
+  "video/mp4",
+  "video/webm"
+]);
+
+const RESERVED_SLUGS = new Set([
+  "kit",
+  "a",
+  "r",
+  "api",
+  "health",
+  "robots.txt",
+  "favicon.ico",
+  "sitemap.xml",
+  "pages",
+  "pages-kit",
+  "errors",
+  "admin",
+  "auth",
+  "mcp"
+]);
+
+export type PageVisibility = "private" | "public";
+export type PageSort = "updated" | "created" | "title" | "versions";
+
+export interface PageAuthorRef {
+  readonly userId: string;
+  readonly email: string;
+  readonly name: string | null;
+}
+
+export interface AdminPageSummary {
+  readonly id: string;
+  readonly slug: string;
+  readonly title: string;
+  readonly description: string | null;
+  readonly visibility: PageVisibility;
+  readonly createdBy: PageAuthorRef;
+  readonly updatedBy: PageAuthorRef;
+  readonly currentVersion: number;
+  readonly currentHash: string;
+  readonly currentSizeBytes: number;
+  readonly createdAt: number;
+  readonly updatedAt: number;
+  readonly adminUrl: string;
+  readonly publicUrl: string | null;
+}
+
+export interface AdminPageVersion {
+  readonly pageId: string;
+  readonly version: number;
+  readonly title: string;
+  readonly description: string | null;
+  readonly note: string | null;
+  readonly contentHash: string;
+  readonly sizeBytes: number;
+  readonly createdBy: PageAuthorRef;
+  readonly createdAt: number;
+  readonly isCurrent: boolean;
+}
+
+export interface AdminPageAuditEntry {
+  readonly id: string;
+  readonly pageId: string;
+  readonly version: number | null;
+  readonly action: string;
+  readonly actor: PageAuthorRef;
+  readonly detail: Record<string, unknown> | null;
+  readonly createdAt: number;
+}
+
+export interface PagesListResponse {
+  readonly pages: readonly AdminPageSummary[];
+  readonly total: number;
+  readonly publicCount: number;
+  readonly privateCount: number;
+  readonly totalVersions: number;
+  readonly limit: number;
+  readonly offset: number;
+  readonly authors: readonly { readonly email: string; readonly name: string | null; readonly count: number }[];
+}
+
+export interface PageDetailResponse {
+  readonly page: AdminPageSummary;
+  readonly versions: readonly AdminPageVersion[];
+  readonly audit: readonly AdminPageAuditEntry[];
+  readonly html?: string;
+  readonly htmlVersion?: number;
+  readonly htmlTruncated?: boolean;
+  readonly htmlTotalBytes?: number;
+}
+
+interface PageRow {
+  id: string;
+  slug: string;
+  title: string;
+  description: string | null;
+  visibility: string;
+  created_by_id: string;
+  created_by_email: string;
+  created_by_name: string | null;
+  updated_by_id: string;
+  updated_by_email: string;
+  updated_by_name: string | null;
+  current_version: number;
+  current_hash: string;
+  current_size_bytes: number;
+  created_at: number;
+  updated_at: number;
+  deleted_at: number | null;
+}
+
+interface VersionRow {
+  page_id: string;
+  version: number;
+  title: string;
+  description: string | null;
+  note: string | null;
+  content_hash: string;
+  size_bytes: number;
+  created_by_id: string;
+  created_by_email: string;
+  created_by_name: string | null;
+  created_at: number;
+}
+
+interface AuditRow {
+  id: string;
+  page_id: string;
+  version: number | null;
+  action: string;
+  actor_id: string;
+  actor_email: string;
+  actor_name: string | null;
+  detail_json: string | null;
+  created_at: number;
+}
+
+const json = (value: unknown, status = 200): Response =>
+  new Response(JSON.stringify(value), {
+    status,
+    headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" }
+  });
+
+/** Map the current admin or public URL to its paired public pages origin. */
+export const publicPagesOrigin = (url: URL): string => {
+  const host = url.hostname.toLowerCase();
+  const portSuffix = url.port ? `:${url.port}` : "";
+  if (host === "admin.zeron.sh" || host === "pages.zeron.sh") return "https://pages.zeron.sh";
+  if (host === "admin-staging.zeron.sh" || host === "pages-staging.zeron.sh") {
+    return "https://pages-staging.zeron.sh";
+  }
+  if (host === "admin.localhost" || host === "pages.localhost") {
+    return `${url.protocol}//pages.localhost${portSuffix}`;
+  }
+  if (host.startsWith("admin.") && host.endsWith(".localhost")) {
+    return `${url.protocol}//pages.${host.slice("admin.".length)}${portSuffix}`;
+  }
+  if (host.startsWith("pages.") && host.endsWith(".localhost")) {
+    return `${url.protocol}//${host}${portSuffix}`;
+  }
+  return "https://pages.zeron.sh";
+};
+
+const randomHex = (bytes: number): string => {
+  const buf = new Uint8Array(bytes);
+  crypto.getRandomValues(buf);
+  return Array.from(buf, (b) => b.toString(16).padStart(2, "0")).join("");
+};
+
+const sha256Hex = async (bytes: Uint8Array): Promise<string> => {
+  const copy = new Uint8Array(bytes.byteLength);
+  copy.set(bytes);
+  const digest = await crypto.subtle.digest("SHA-256", copy);
+  return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
+};
+
+export const pageBlobKey = (hash: string): string => `admin-pages/blobs/${hash}.html`;
+export const pageAssetKey = (assetId: string): string => `admin-pages/assets/${assetId}`;
+
+/** Normalize a caller-provided slug or derive one from a title. */
+export const normalizeSlug = (raw: string): string => {
+  const cleaned = raw
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 64)
+    .replace(/-+$/g, "");
+  return cleaned;
+};
+
+/** Extract a page ID or slug from a raw ID, slug, `/pages/<slug>` path, or full URL. */
+export const parsePageRef = (raw: string): string => {
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) {
+    try {
+      const u = new URL(trimmed);
+      const parts = u.pathname.split("/").filter(Boolean);
+      if (parts[0] === "pages" && parts[1]) return decodeURIComponent(parts[1]);
+      if (parts[0] === "r" && parts[1]) return decodeURIComponent(parts[1]);
+      if (parts[0]) return decodeURIComponent(parts[0]);
+    } catch {
+      return trimmed;
+    }
+  }
+  if (trimmed.startsWith("/pages/")) {
+    return trimmed.slice("/pages/".length).split(/[/?#]/)[0] ?? "";
+  }
+  return trimmed.replace(/^\/+|\/+$/g, "");
+};
+
+const toSummary = (row: PageRow, url: URL): AdminPageSummary => {
+  const visibility: PageVisibility = row.visibility === "public" ? "public" : "private";
+  const pubOrigin = publicPagesOrigin(url);
+  return {
+    id: row.id,
+    slug: row.slug,
+    title: row.title,
+    description: row.description,
+    visibility,
+    createdBy: {
+      userId: row.created_by_id,
+      email: row.created_by_email,
+      name: row.created_by_name
+    },
+    updatedBy: {
+      userId: row.updated_by_id,
+      email: row.updated_by_email,
+      name: row.updated_by_name
+    },
+    currentVersion: row.current_version,
+    currentHash: row.current_hash,
+    currentSizeBytes: row.current_size_bytes,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+    adminUrl: `${url.origin}/pages/${encodeURIComponent(row.slug)}`,
+    publicUrl: visibility === "public" ? `${pubOrigin}/${encodeURIComponent(row.slug)}` : null
+  };
+};
+
+const toVersion = (row: VersionRow, currentVersion: number): AdminPageVersion => ({
+  pageId: row.page_id,
+  version: row.version,
+  title: row.title,
+  description: row.description,
+  note: row.note,
+  contentHash: row.content_hash,
+  sizeBytes: row.size_bytes,
+  createdBy: {
+    userId: row.created_by_id,
+    email: row.created_by_email,
+    name: row.created_by_name
+  },
+  createdAt: row.created_at,
+  isCurrent: row.version === currentVersion
+});
+
+const toAudit = (row: AuditRow): AdminPageAuditEntry => {
+  let detail: Record<string, unknown> | null = null;
+  if (row.detail_json) {
+    try {
+      const parsed = JSON.parse(row.detail_json);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        detail = parsed as Record<string, unknown>;
+      }
+    } catch {
+      detail = null;
+    }
+  }
+  return {
+    id: row.id,
+    pageId: row.page_id,
+    version: row.version,
+    action: row.action,
+    actor: {
+      userId: row.actor_id,
+      email: row.actor_email,
+      name: row.actor_name
+    },
+    detail,
+    createdAt: row.created_at
+  };
+};
+
+const findActivePageRow = async (db: D1Database, idOrSlug: string): Promise<PageRow | null> => {
+  const ref = parsePageRef(idOrSlug);
+  if (!ref) return null;
+  return db
+    .prepare("SELECT * FROM admin_pages WHERE deleted_at IS NULL AND (id = ?1 OR slug = ?1) LIMIT 1")
+    .bind(ref)
+    .first<PageRow>();
+};
+
+const isSlugTaken = async (db: D1Database, slug: string, excludeId?: string): Promise<boolean> => {
+  const row = excludeId
+    ? await db
+        .prepare("SELECT id FROM admin_pages WHERE deleted_at IS NULL AND slug = ?1 AND id != ?2 LIMIT 1")
+        .bind(slug, excludeId)
+        .first<{ id: string }>()
+    : await db
+        .prepare("SELECT id FROM admin_pages WHERE deleted_at IS NULL AND slug = ?1 LIMIT 1")
+        .bind(slug)
+        .first<{ id: string }>();
+  return Boolean(row);
+};
+
+const allocateDerivedSlug = async (db: D1Database, title: string): Promise<string> => {
+  let base = normalizeSlug(title);
+  if (!base || RESERVED_SLUGS.has(base)) {
+    base = `page-${randomHex(3)}`;
+  }
+  if (!(await isSlugTaken(db, base))) return base;
+  for (let i = 0; i < 6; i++) {
+    const candidate = `${base.slice(0, 56)}-${randomHex(2)}`;
+    if (!RESERVED_SLUGS.has(candidate) && !(await isSlugTaken(db, candidate))) {
+      return candidate;
+    }
+  }
+  return `page-${randomHex(5)}`;
+};
+
+const recordAudit = async (
+  db: D1Database,
+  pageId: string,
+  version: number | null,
+  action: string,
+  actor: AdminActor,
+  detail: Record<string, unknown> | null,
+  nowMs: number
+): Promise<void> => {
+  await db
+    .prepare(
+      `INSERT INTO admin_page_audit (id, page_id, version, action, actor_id, actor_email, actor_name, detail_json, created_at)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)`
+    )
+    .bind(
+      `aud_${randomHex(8)}`,
+      pageId,
+      version,
+      action,
+      actor.userId,
+      actor.email,
+      actor.name,
+      detail ? JSON.stringify(detail) : null,
+      nowMs
+    )
+    .run();
+};
+
+const truncateUtf8 = (input: string, maxBytes: number): { text: string; truncated: boolean; totalBytes: number } => {
+  const enc = new TextEncoder();
+  const bytes = enc.encode(input);
+  if (bytes.byteLength <= maxBytes) {
+    return { text: input, truncated: false, totalBytes: bytes.byteLength };
+  }
+  // Walk back from maxBytes so we never split a multibyte UTF-8 sequence.
+  let end = Math.max(0, maxBytes);
+  while (end > 0 && (bytes[end]! & 0xc0) === 0x80) end--;
+  return {
+    text: new TextDecoder("utf-8").decode(bytes.subarray(0, end)),
+    truncated: true,
+    totalBytes: bytes.byteLength
+  };
+};
+
+/** List active pages with search, visibility/author filters, sorting, and aggregate counts. */
+export const listPages = async (
+  db: D1Database,
+  url: URL,
+  params: {
+    readonly q?: string;
+    readonly visibility?: string;
+    readonly author?: string;
+    readonly sort?: string;
+    readonly limit?: number;
+    readonly offset?: number;
+  } = {}
+): Promise<PagesListResponse> => {
+  const limit = Math.min(100, Math.max(1, Math.floor(params.limit ?? 50)));
+  const offset = Math.max(0, Math.floor(params.offset ?? 0));
+
+  const where: string[] = ["deleted_at IS NULL"];
+  const binds: unknown[] = [];
+
+  const q = params.q?.trim();
+  if (q) {
+    const like = `%${q.toLowerCase()}%`;
+    binds.push(like);
+    const idx = binds.length;
+    where.push(
+      `(LOWER(title) LIKE ?${idx} OR LOWER(slug) LIKE ?${idx} OR LOWER(COALESCE(description, '')) LIKE ?${idx} OR LOWER(created_by_email) LIKE ?${idx} OR LOWER(COALESCE(created_by_name, '')) LIKE ?${idx})`
+    );
+  }
+
+  if (params.visibility === "public" || params.visibility === "private") {
+    binds.push(params.visibility);
+    where.push(`visibility = ?${binds.length}`);
+  }
+
+  const author = params.author?.trim();
+  if (author) {
+    binds.push(author.toLowerCase());
+    where.push(`LOWER(created_by_email) = ?${binds.length}`);
+  }
+
+  const orderBy = (() => {
+    switch (params.sort) {
+      case "created":
+        return "created_at DESC, id DESC";
+      case "title":
+        return "LOWER(title) ASC, updated_at DESC";
+      case "versions":
+        return "current_version DESC, updated_at DESC";
+      case "updated":
+      default:
+        return "updated_at DESC, id DESC";
+    }
+  })();
+
+  const whereSql = where.join(" AND ");
+
+  const [rowsRes, countRes, statsRes, authorsRes] = await Promise.all([
+    db
+      .prepare(`SELECT * FROM admin_pages WHERE ${whereSql} ORDER BY ${orderBy} LIMIT ?${binds.length + 1} OFFSET ?${binds.length + 2}`)
+      .bind(...binds, limit, offset)
+      .all<PageRow>(),
+    db
+      .prepare(`SELECT COUNT(*) AS cnt FROM admin_pages WHERE ${whereSql}`)
+      .bind(...binds)
+      .first<{ cnt: number }>(),
+    db
+      .prepare(
+        `SELECT
+           SUM(CASE WHEN visibility = 'public' THEN 1 ELSE 0 END) AS pub_cnt,
+           SUM(CASE WHEN visibility != 'public' THEN 1 ELSE 0 END) AS priv_cnt,
+           (SELECT COUNT(*) FROM admin_page_versions v JOIN admin_pages p ON p.id = v.page_id WHERE p.deleted_at IS NULL) AS ver_cnt
+         FROM admin_pages
+         WHERE deleted_at IS NULL`
+      )
+      .first<{ pub_cnt: number | null; priv_cnt: number | null; ver_cnt: number | null }>(),
+    db
+      .prepare(
+        `SELECT created_by_email AS email, MAX(created_by_name) AS name, COUNT(*) AS count
+         FROM admin_pages
+         WHERE deleted_at IS NULL
+         GROUP BY created_by_email
+         ORDER BY count DESC, email ASC
+         LIMIT 50`
+      )
+      .all<{ email: string; name: string | null; count: number }>()
+  ]);
+
+  return {
+    pages: (rowsRes.results ?? []).map((row) => toSummary(row, url)),
+    total: Number(countRes?.cnt ?? 0),
+    publicCount: Number(statsRes?.pub_cnt ?? 0),
+    privateCount: Number(statsRes?.priv_cnt ?? 0),
+    totalVersions: Number(statsRes?.ver_cnt ?? 0),
+    limit,
+    offset,
+    authors: (authorsRes.results ?? []).map((a) => ({
+      email: a.email,
+      name: a.name ?? null,
+      count: Number(a.count)
+    }))
+  };
+};
+
+/** Fetch page metadata, full version history, audit trail, and optionally HTML source. */
+export const getPageDetail = async (
+  db: D1Database,
+  blobs: R2Bucket,
+  url: URL,
+  idOrSlug: string,
+  opts: { readonly version?: number; readonly includeHtml?: boolean; readonly maxHtmlBytes?: number } = {}
+): Promise<PageDetailResponse | null> => {
+  const row = await findActivePageRow(db, idOrSlug);
+  if (!row) return null;
+
+  const [versionsRes, auditRes] = await Promise.all([
+    db
+      .prepare("SELECT * FROM admin_page_versions WHERE page_id = ?1 ORDER BY version DESC LIMIT 100")
+      .bind(row.id)
+      .all<VersionRow>(),
+    db
+      .prepare("SELECT * FROM admin_page_audit WHERE page_id = ?1 ORDER BY created_at DESC LIMIT 50")
+      .bind(row.id)
+      .all<AuditRow>()
+  ]);
+
+  const versions = (versionsRes.results ?? []).map((v) => toVersion(v, row.current_version));
+  const audit = (auditRes.results ?? []).map(toAudit);
+  const base: PageDetailResponse = {
+    page: toSummary(row, url),
+    versions,
+    audit
+  };
+
+  if (!opts.includeHtml) return base;
+
+  const targetVersion = opts.version ?? row.current_version;
+  const targetVerRow =
+    targetVersion === row.current_version
+      ? { content_hash: row.current_hash, version: row.current_version }
+      : await db
+          .prepare("SELECT content_hash, version FROM admin_page_versions WHERE page_id = ?1 AND version = ?2 LIMIT 1")
+          .bind(row.id, targetVersion)
+          .first<{ content_hash: string; version: number }>();
+
+  if (!targetVerRow) return base;
+
+  const blob = await blobs.get(pageBlobKey(targetVerRow.content_hash));
+  if (!blob) return base;
+
+  const rawHtml = await blob.text();
+  const maxBytes = Math.min(MAX_PAGE_HTML_BYTES, Math.max(1024, opts.maxHtmlBytes ?? DEFAULT_MAX_GET_HTML_BYTES));
+  const { text, truncated, totalBytes } = truncateUtf8(rawHtml, maxBytes);
+
+  return {
+    ...base,
+    html: text,
+    htmlVersion: targetVerRow.version,
+    htmlTruncated: truncated,
+    htmlTotalBytes: totalBytes
+  };
+};
+
+/** Create a new page or publish a new immutable version of an existing page. */
+export const publishPage = async (
+  db: D1Database,
+  blobs: R2Bucket,
+  url: URL,
+  actor: AdminActor,
+  input: {
+    readonly pageId?: string | null;
+    readonly slug?: string | null;
+    readonly title: string;
+    readonly description?: string | null;
+    readonly html: string;
+    readonly note?: string | null;
+    readonly visibility?: string | null;
+  },
+  nowMs = Date.now()
+): Promise<
+  | { readonly ok: true; readonly page: AdminPageSummary; readonly version: number; readonly unchanged: boolean; readonly created: boolean }
+  | { readonly ok: false; readonly error: string; readonly message: string; readonly status: number }
+> => {
+  const title = input.title.trim();
+  if (!title) {
+    return { ok: false, error: "invalid_title", message: "title is required.", status: 400 };
+  }
+  if (title.length > 200) {
+    return { ok: false, error: "invalid_title", message: "title must be 200 characters or fewer.", status: 400 };
+  }
+
+  const description = input.description !== undefined && input.description !== null ? input.description.trim().slice(0, 500) || null : undefined;
+  const note = input.note !== undefined && input.note !== null ? input.note.trim().slice(0, 500) || null : null;
+
+  if (input.visibility !== undefined && input.visibility !== null && input.visibility !== "private" && input.visibility !== "public") {
+    return { ok: false, error: "invalid_visibility", message: "visibility must be 'private' or 'public'.", status: 400 };
+  }
+  const requestedVisibility: PageVisibility | undefined =
+    input.visibility === "public" || input.visibility === "private" ? input.visibility : undefined;
+
+  if (typeof input.html !== "string" || input.html.trim().length === 0) {
+    return { ok: false, error: "invalid_html", message: "html must be a non-empty HTML string.", status: 400 };
+  }
+
+  const htmlBytes = new TextEncoder().encode(input.html);
+  if (htmlBytes.byteLength > MAX_PAGE_HTML_BYTES) {
+    return {
+      ok: false,
+      error: "html_too_large",
+      message: `HTML exceeds the ${MAX_PAGE_HTML_BYTES.toLocaleString()} byte limit (got ${htmlBytes.byteLength.toLocaleString()} bytes).`,
+      status: 413
+    };
+  }
+
+  const hash = await sha256Hex(htmlBytes);
+
+  // Update existing page
+  const existingRef = input.pageId?.trim();
+  if (existingRef) {
+    const existing = await findActivePageRow(db, existingRef);
+    if (!existing) {
+      return { ok: false, error: "not_found", message: `Page '${existingRef}' was not found.`, status: 404 };
+    }
+
+    let nextSlug = existing.slug;
+    if (input.slug !== undefined && input.slug !== null && input.slug.trim()) {
+      const normalized = normalizeSlug(input.slug);
+      if (!normalized || RESERVED_SLUGS.has(normalized)) {
+        return { ok: false, error: "invalid_slug", message: "slug must contain URL-safe letters/numbers and cannot be a reserved path.", status: 400 };
+      }
+      if (normalized !== existing.slug && (await isSlugTaken(db, normalized, existing.id))) {
+        return { ok: false, error: "slug_taken", message: `Slug '${normalized}' is already used by another page.`, status: 409 };
+      }
+      nextSlug = normalized;
+    }
+
+    const nextVisibility: PageVisibility = requestedVisibility ?? (existing.visibility === "public" ? "public" : "private");
+    const nextDescription = description !== undefined ? description : existing.description;
+
+    // Idempotent no-op if HTML bytes are identical
+    if (hash === existing.current_hash) {
+      const metaChanged =
+        title !== existing.title ||
+        nextDescription !== existing.description ||
+        nextSlug !== existing.slug ||
+        nextVisibility !== existing.visibility;
+
+      if (metaChanged) {
+        await db
+          .prepare(
+            `UPDATE admin_pages
+             SET title = ?1, description = ?2, slug = ?3, visibility = ?4,
+                 updated_by_id = ?5, updated_by_email = ?6, updated_by_name = ?7, updated_at = ?8
+             WHERE id = ?9`
+          )
+          .bind(
+            title,
+            nextDescription,
+            nextSlug,
+            nextVisibility,
+            actor.userId,
+            actor.email,
+            actor.name,
+            nowMs,
+            existing.id
+          )
+          .run();
+
+        if (nextVisibility !== existing.visibility) {
+          await recordAudit(
+            db,
+            existing.id,
+            existing.current_version,
+            "set_visibility",
+            actor,
+            { from: existing.visibility, to: nextVisibility },
+            nowMs
+          );
+        }
+        if (title !== existing.title || nextDescription !== existing.description || nextSlug !== existing.slug) {
+          await recordAudit(
+            db,
+            existing.id,
+            existing.current_version,
+            "update_meta",
+            actor,
+            { title, slug: nextSlug },
+            nowMs
+          );
+        }
+      }
+
+      const refreshed = (await findActivePageRow(db, existing.id))!;
+      return { ok: true, page: toSummary(refreshed, url), version: refreshed.current_version, unchanged: true, created: false };
+    }
+
+    // Store new content-addressed HTML blob in R2 before updating D1
+    await blobs.put(pageBlobKey(hash), htmlBytes, {
+      httpMetadata: { contentType: "text/html; charset=utf-8" }
+    });
+
+    const maxRow = await db
+      .prepare("SELECT COALESCE(MAX(version), 0) AS max_ver FROM admin_page_versions WHERE page_id = ?1")
+      .bind(existing.id)
+      .first<{ max_ver: number }>();
+    const nextVersion = Number(maxRow?.max_ver ?? existing.current_version) + 1;
+
+    await db.batch([
+      db
+        .prepare(
+          `INSERT INTO admin_page_versions
+             (page_id, version, title, description, note, content_hash, size_bytes, created_by_id, created_by_email, created_by_name, created_at)
+           VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)`
+        )
+        .bind(
+          existing.id,
+          nextVersion,
+          title,
+          nextDescription,
+          note,
+          hash,
+          htmlBytes.byteLength,
+          actor.userId,
+          actor.email,
+          actor.name,
+          nowMs
+        ),
+      db
+        .prepare(
+          `UPDATE admin_pages
+           SET slug = ?1, title = ?2, description = ?3, visibility = ?4,
+               updated_by_id = ?5, updated_by_email = ?6, updated_by_name = ?7,
+               current_version = ?8, current_hash = ?9, current_size_bytes = ?10, updated_at = ?11
+           WHERE id = ?12`
+        )
+        .bind(
+          nextSlug,
+          title,
+          nextDescription,
+          nextVisibility,
+          actor.userId,
+          actor.email,
+          actor.name,
+          nextVersion,
+          hash,
+          htmlBytes.byteLength,
+          nowMs,
+          existing.id
+        )
+    ]);
+
+    await recordAudit(
+      db,
+      existing.id,
+      nextVersion,
+      "publish",
+      actor,
+      { note, sizeBytes: htmlBytes.byteLength, ...(nextVisibility !== existing.visibility ? { visibility: nextVisibility } : {}) },
+      nowMs
+    );
+
+    const refreshed = (await findActivePageRow(db, existing.id))!;
+    return { ok: true, page: toSummary(refreshed, url), version: nextVersion, unchanged: false, created: false };
+  }
+
+  // Create new page
+  let slug: string;
+  if (input.slug !== undefined && input.slug !== null && input.slug.trim()) {
+    const normalized = normalizeSlug(input.slug);
+    if (!normalized || RESERVED_SLUGS.has(normalized)) {
+      return { ok: false, error: "invalid_slug", message: "slug must contain URL-safe letters/numbers and cannot be a reserved path.", status: 400 };
+    }
+    if (await isSlugTaken(db, normalized)) {
+      return { ok: false, error: "slug_taken", message: `Slug '${normalized}' is already used by another page.`, status: 409 };
+    }
+    slug = normalized;
+  } else {
+    slug = await allocateDerivedSlug(db, title);
+  }
+
+  const pageId = `pg_${randomHex(8)}`;
+  const visibility: PageVisibility = requestedVisibility ?? "private";
+  const finalDescription = description ?? null;
+
+  await blobs.put(pageBlobKey(hash), htmlBytes, {
+    httpMetadata: { contentType: "text/html; charset=utf-8" }
+  });
+
+  await db.batch([
+    db
+      .prepare(
+        `INSERT INTO admin_pages
+           (id, slug, title, description, visibility,
+            created_by_id, created_by_email, created_by_name,
+            updated_by_id, updated_by_email, updated_by_name,
+            current_version, current_hash, current_size_bytes,
+            created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 1, ?12, ?13, ?14, ?15)`
+      )
+      .bind(
+        pageId,
+        slug,
+        title,
+        finalDescription,
+        visibility,
+        actor.userId,
+        actor.email,
+        actor.name,
+        actor.userId,
+        actor.email,
+        actor.name,
+        hash,
+        htmlBytes.byteLength,
+        nowMs,
+        nowMs
+      ),
+    db
+      .prepare(
+        `INSERT INTO admin_page_versions
+           (page_id, version, title, description, note, content_hash, size_bytes, created_by_id, created_by_email, created_by_name, created_at)
+         VALUES (?1, 1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)`
+      )
+      .bind(
+        pageId,
+        title,
+        finalDescription,
+        note,
+        hash,
+        htmlBytes.byteLength,
+        actor.userId,
+        actor.email,
+        actor.name,
+        nowMs
+      )
+  ]);
+
+  await recordAudit(
+    db,
+    pageId,
+    1,
+    "publish",
+    actor,
+    { note, visibility, sizeBytes: htmlBytes.byteLength },
+    nowMs
+  );
+
+  const created = (await findActivePageRow(db, pageId))!;
+  return { ok: true, page: toSummary(created, url), version: 1, unchanged: false, created: true };
+};
+
+/** Update page visibility (`private` ↔ `public`), title, description, or slug. */
+export const updatePageSettings = async (
+  db: D1Database,
+  url: URL,
+  actor: AdminActor,
+  idOrSlug: string,
+  patch: {
+    readonly visibility?: unknown;
+    readonly title?: unknown;
+    readonly description?: unknown;
+    readonly slug?: unknown;
+  },
+  nowMs = Date.now()
+): Promise<
+  | { readonly ok: true; readonly page: AdminPageSummary }
+  | { readonly ok: false; readonly error: string; readonly message: string; readonly status: number }
+> => {
+  const existing = await findActivePageRow(db, idOrSlug);
+  if (!existing) {
+    return { ok: false, error: "not_found", message: `Page '${idOrSlug}' was not found.`, status: 404 };
+  }
+
+  let nextVisibility: PageVisibility = existing.visibility === "public" ? "public" : "private";
+  if (patch.visibility !== undefined) {
+    if (patch.visibility !== "private" && patch.visibility !== "public") {
+      return { ok: false, error: "invalid_visibility", message: "visibility must be 'private' or 'public'.", status: 400 };
+    }
+    nextVisibility = patch.visibility;
+  }
+
+  let nextTitle = existing.title;
+  if (patch.title !== undefined) {
+    if (typeof patch.title !== "string" || !patch.title.trim() || patch.title.trim().length > 200) {
+      return { ok: false, error: "invalid_title", message: "title must be a non-empty string (<= 200 chars).", status: 400 };
+    }
+    nextTitle = patch.title.trim();
+  }
+
+  let nextDescription = existing.description;
+  if (patch.description !== undefined) {
+    if (patch.description === null) {
+      nextDescription = null;
+    } else if (typeof patch.description === "string") {
+      nextDescription = patch.description.trim().slice(0, 500) || null;
+    } else {
+      return { ok: false, error: "invalid_description", message: "description must be a string or null.", status: 400 };
+    }
+  }
+
+  let nextSlug = existing.slug;
+  if (patch.slug !== undefined) {
+    if (typeof patch.slug !== "string") {
+      return { ok: false, error: "invalid_slug", message: "slug must be a string.", status: 400 };
+    }
+    const normalized = normalizeSlug(patch.slug);
+    if (!normalized || RESERVED_SLUGS.has(normalized)) {
+      return { ok: false, error: "invalid_slug", message: "slug must contain URL-safe letters/numbers and cannot be a reserved path.", status: 400 };
+    }
+    if (normalized !== existing.slug && (await isSlugTaken(db, normalized, existing.id))) {
+      return { ok: false, error: "slug_taken", message: `Slug '${normalized}' is already used by another page.`, status: 409 };
+    }
+    nextSlug = normalized;
+  }
+
+  const changed =
+    nextVisibility !== existing.visibility ||
+    nextTitle !== existing.title ||
+    nextDescription !== existing.description ||
+    nextSlug !== existing.slug;
+
+  if (changed) {
+    await db
+      .prepare(
+        `UPDATE admin_pages
+         SET visibility = ?1, title = ?2, description = ?3, slug = ?4,
+             updated_by_id = ?5, updated_by_email = ?6, updated_by_name = ?7, updated_at = ?8
+         WHERE id = ?9`
+      )
+      .bind(
+        nextVisibility,
+        nextTitle,
+        nextDescription,
+        nextSlug,
+        actor.userId,
+        actor.email,
+        actor.name,
+        nowMs,
+        existing.id
+      )
+      .run();
+
+    if (nextVisibility !== existing.visibility) {
+      await recordAudit(
+        db,
+        existing.id,
+        existing.current_version,
+        "set_visibility",
+        actor,
+        { from: existing.visibility, to: nextVisibility },
+        nowMs
+      );
+    }
+    if (nextTitle !== existing.title || nextDescription !== existing.description || nextSlug !== existing.slug) {
+      await recordAudit(
+        db,
+        existing.id,
+        existing.current_version,
+        "update_meta",
+        actor,
+        { title: nextTitle, slug: nextSlug },
+        nowMs
+      );
+    }
+  }
+
+  const refreshed = (await findActivePageRow(db, existing.id))!;
+  return { ok: true, page: toSummary(refreshed, url) };
+};
+
+/** Roll a page back to an earlier immutable version without losing history. */
+export const rollbackPage = async (
+  db: D1Database,
+  url: URL,
+  actor: AdminActor,
+  idOrSlug: string,
+  version: number,
+  nowMs = Date.now()
+): Promise<
+  | { readonly ok: true; readonly page: AdminPageSummary; readonly restoredVersion: number }
+  | { readonly ok: false; readonly error: string; readonly message: string; readonly status: number }
+> => {
+  const existing = await findActivePageRow(db, idOrSlug);
+  if (!existing) {
+    return { ok: false, error: "not_found", message: `Page '${idOrSlug}' was not found.`, status: 404 };
+  }
+  if (!Number.isInteger(version) || version < 1) {
+    return { ok: false, error: "invalid_version", message: "version must be a positive integer.", status: 400 };
+  }
+
+  const target = await db
+    .prepare("SELECT * FROM admin_page_versions WHERE page_id = ?1 AND version = ?2 LIMIT 1")
+    .bind(existing.id, version)
+    .first<VersionRow>();
+
+  if (!target) {
+    return { ok: false, error: "version_not_found", message: `Version v${version} was not found for this page.`, status: 404 };
+  }
+
+  await db
+    .prepare(
+      `UPDATE admin_pages
+       SET current_version = ?1, current_hash = ?2, current_size_bytes = ?3,
+           title = ?4, description = ?5,
+           updated_by_id = ?6, updated_by_email = ?7, updated_by_name = ?8, updated_at = ?9
+       WHERE id = ?10`
+    )
+    .bind(
+      target.version,
+      target.content_hash,
+      target.size_bytes,
+      target.title,
+      target.description,
+      actor.userId,
+      actor.email,
+      actor.name,
+      nowMs,
+      existing.id
+    )
+    .run();
+
+  await recordAudit(
+    db,
+    existing.id,
+    target.version,
+    "rollback",
+    actor,
+    { fromVersion: existing.current_version, toVersion: target.version },
+    nowMs
+  );
+
+  const refreshed = (await findActivePageRow(db, existing.id))!;
+  return { ok: true, page: toSummary(refreshed, url), restoredVersion: target.version };
+};
+
+/** Soft-delete (unpublish) a page. Frees its slug immediately for reuse. */
+export const deletePage = async (
+  db: D1Database,
+  actor: AdminActor,
+  idOrSlug: string,
+  nowMs = Date.now()
+): Promise<
+  | { readonly ok: true; readonly deletedId: string; readonly slug: string }
+  | { readonly ok: false; readonly error: string; readonly message: string; readonly status: number }
+> => {
+  const existing = await findActivePageRow(db, idOrSlug);
+  if (!existing) {
+    return { ok: false, error: "not_found", message: `Page '${idOrSlug}' was not found.`, status: 404 };
+  }
+
+  await db
+    .prepare(
+      `UPDATE admin_pages
+       SET deleted_at = ?1, visibility = 'private',
+           updated_by_id = ?2, updated_by_email = ?3, updated_by_name = ?4, updated_at = ?1
+       WHERE id = ?5`
+    )
+    .bind(nowMs, actor.userId, actor.email, actor.name, existing.id)
+    .run();
+
+  await recordAudit(db, existing.id, existing.current_version, "delete", actor, { slug: existing.slug }, nowMs);
+  return { ok: true, deletedId: existing.id, slug: existing.slug };
+};
+
+const decodeBase64 = (b64: string): Uint8Array | undefined => {
+  try {
+    const cleaned = b64.replace(/^data:[^;]+;base64,/, "").replace(/\s+/g, "");
+    const binary = atob(cleaned);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+    return bytes;
+  } catch {
+    return undefined;
+  }
+};
+
+/** Upload a static image/video asset to R2, returning a `pages.zeron.sh/a/<id>` URL. */
+export const uploadPageAsset = async (
+  db: D1Database,
+  blobs: R2Bucket,
+  url: URL,
+  actor: AdminActor,
+  input: { readonly contentType: string; readonly dataBase64: string },
+  nowMs = Date.now()
+): Promise<
+  | { readonly ok: true; readonly assetId: string; readonly url: string; readonly contentType: string; readonly sizeBytes: number }
+  | { readonly ok: false; readonly error: string; readonly message: string; readonly status: number }
+> => {
+  const ct = input.contentType.trim().toLowerCase().split(";")[0] ?? "";
+  if (!ALLOWED_ASSET_MIME_TYPES.has(ct)) {
+    return {
+      ok: false,
+      error: "unsupported_media_type",
+      message: `Unsupported contentType '${ct}'. Allowed: ${Array.from(ALLOWED_ASSET_MIME_TYPES).join(", ")}.`,
+      status: 400
+    };
+  }
+
+  const bytes = decodeBase64(input.dataBase64);
+  if (!bytes || bytes.byteLength === 0) {
+    return { ok: false, error: "invalid_base64", message: "dataBase64 must be valid non-empty base64.", status: 400 };
+  }
+  if (bytes.byteLength > MAX_ASSET_BYTES) {
+    return {
+      ok: false,
+      error: "asset_too_large",
+      message: `Asset exceeds the ${MAX_ASSET_BYTES.toLocaleString()} byte limit (got ${bytes.byteLength.toLocaleString()} bytes).`,
+      status: 413
+    };
+  }
+
+  const assetId = `as_${randomHex(10)}`;
+  const key = pageAssetKey(assetId);
+  await blobs.put(key, bytes, { httpMetadata: { contentType: ct } });
+
+  await db
+    .prepare(
+      `INSERT INTO admin_page_assets (id, content_type, size_bytes, r2_key, uploaded_by_id, uploaded_by_email, created_at)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)`
+    )
+    .bind(assetId, ct, bytes.byteLength, key, actor.userId, actor.email, nowMs)
+    .run();
+
+  return {
+    ok: true,
+    assetId,
+    url: `${publicPagesOrigin(url)}/a/${assetId}`,
+    contentType: ct,
+    sizeBytes: bytes.byteLength
+  };
+};
+
+/** Small snippet appended to sandboxed HTML so external links open safely in a new tab. */
+const LINK_RETARGET_SNIPPET = `<script>(function(){document.addEventListener("click",function(e){var a=e.target&&e.target.closest?e.target.closest("a[href]"):null;if(!a)return;var h=a.getAttribute("href")||"";if(h.startsWith("#"))return;if(/^https?:\\/\\//i.test(h)){a.setAttribute("target","_blank");a.setAttribute("rel","noopener noreferrer");}},true);})();</script>`;
+
+/**
+ * Serve raw page HTML with structural sandbox isolation:
+ * - Opaque origin (`sandbox` without `allow-same-origin`) so page JS cannot
+ *   access cookies, storage, or parent DOM on `admin.zeron.sh` or `pages.zeron.sh`.
+ * - `connect-src 'none'`, `form-action 'none'`, `base-uri 'none'`.
+ * - `frame-ancestors 'self'` so only the host's own viewer shell can embed it.
+ */
+export const serveSandboxedPageHtml = (
+  html: string,
+  status: number,
+  publicOrigin: string,
+  cacheControl: string,
+  method: string
+): Response => {
+  const pubSources = Array.from(new Set([publicOrigin, "https://pages.zeron.sh"])).join(" ");
+  const csp = [
+    "sandbox allow-scripts allow-popups allow-popups-to-escape-sandbox",
+    "default-src 'none'",
+    `script-src 'unsafe-inline' ${pubSources} https://cdnjs.cloudflare.com https://unpkg.com https://cdn.jsdelivr.net`,
+    `style-src 'unsafe-inline' ${pubSources} https://fonts.googleapis.com https://cdnjs.cloudflare.com https://unpkg.com https://cdn.jsdelivr.net`,
+    `img-src ${pubSources} https: data: blob:`,
+    `media-src ${pubSources} https: data: blob:`,
+    `font-src ${pubSources} https://fonts.gstatic.com https://cdnjs.cloudflare.com https://cdn.jsdelivr.net data:`,
+    "connect-src 'none'",
+    "form-action 'none'",
+    "base-uri 'none'",
+    "frame-ancestors 'self'"
+  ].join("; ");
+
+  const body = status === 200 ? `${html}\n${LINK_RETARGET_SNIPPET}` : html;
+  return new Response(method === "HEAD" ? null : body, {
+    status,
+    headers: {
+      "content-type": "text/html; charset=utf-8",
+      "cache-control": cacheControl,
+      "content-security-policy": csp,
+      "x-content-type-options": "nosniff",
+      "referrer-policy": "no-referrer",
+      "cross-origin-opener-policy": "same-origin"
+    }
+  });
+};
+
+/** Handle `/pages-kit/v1/*` and `/api/pages/*` on `admin.zeron.sh`. */
+export const handleAdminPagesApi = async (
+  request: Request,
+  env: Env,
+  url: URL,
+  nowMs = Date.now()
+): Promise<Response | undefined> => {
+  const kit = servePagesKit(url.pathname, request.method);
+  if (kit) return kit;
+
+  if (!url.pathname.startsWith("/api/pages")) return undefined;
+
+  const auth = await resolveAdminAuth(request, env, url, nowMs);
+  if (!auth.ok) {
+    return json({ error: auth.reason, ...(auth.email ? { email: auth.email } : {}) }, auth.status);
+  }
+  if (!checkAdminCsrf(request, url, auth.actor)) {
+    return json({ error: "csrf_rejected" }, 403);
+  }
+  if (!env.ERRORS_DB) {
+    return json({ error: "db_not_configured" }, 503);
+  }
+
+  const parts = url.pathname.split("/").filter(Boolean); // ["api", "pages", ...]
+
+  // GET /api/pages
+  if (parts.length === 2 && request.method === "GET") {
+    const limitRaw = Number(url.searchParams.get("limit") ?? "50");
+    const offsetRaw = Number(url.searchParams.get("offset") ?? "0");
+    const list = await listPages(env.ERRORS_DB, url, {
+      q: url.searchParams.get("q") ?? undefined,
+      visibility: url.searchParams.get("visibility") ?? undefined,
+      author: url.searchParams.get("author") ?? undefined,
+      sort: url.searchParams.get("sort") ?? undefined,
+      limit: Number.isFinite(limitRaw) ? limitRaw : 50,
+      offset: Number.isFinite(offsetRaw) ? offsetRaw : 0
+    });
+    return json(list);
+  }
+
+  // POST /api/pages (optional direct publish endpoint)
+  if (parts.length === 2 && request.method === "POST") {
+    let body: Record<string, unknown>;
+    try {
+      body = (await request.json()) as Record<string, unknown>;
+    } catch {
+      return json({ error: "invalid_json" }, 400);
+    }
+    const res = await publishPage(
+      env.ERRORS_DB,
+      env.BLOBS,
+      url,
+      auth.actor,
+      {
+        pageId: typeof body.pageId === "string" ? body.pageId : null,
+        slug: typeof body.slug === "string" ? body.slug : null,
+        title: typeof body.title === "string" ? body.title : "",
+        description: typeof body.description === "string" ? body.description : undefined,
+        html: typeof body.html === "string" ? body.html : "",
+        note: typeof body.note === "string" ? body.note : undefined,
+        visibility: typeof body.visibility === "string" ? body.visibility : undefined
+      },
+      nowMs
+    );
+    if (!res.ok) return json({ error: res.error, message: res.message }, res.status);
+    return json(res, res.created ? 201 : 200);
+  }
+
+  if (parts.length < 3 || !parts[2]) return json({ error: "not_found" }, 404);
+  let idOrSlug: string;
+  try {
+    idOrSlug = decodeURIComponent(parts[2]);
+  } catch {
+    return json({ error: "invalid_slug" }, 400);
+  }
+
+  // GET /api/pages/:idOrSlug/raw[?v=N]
+  if (parts.length === 4 && parts[3] === "raw" && (request.method === "GET" || request.method === "HEAD")) {
+    const row = await findActivePageRow(env.ERRORS_DB, idOrSlug);
+    if (!row) {
+      return serveSandboxedPageHtml("<!doctype html><title>Not Found</title><p>Page not found.</p>", 404, publicPagesOrigin(url), "no-store", request.method);
+    }
+
+    const vParam = url.searchParams.get("v");
+    let contentHash = row.current_hash;
+    if (vParam !== null && vParam !== "") {
+      const vNum = Number(vParam);
+      if (!Number.isInteger(vNum) || vNum < 1) {
+        return serveSandboxedPageHtml("<!doctype html><title>Invalid Version</title><p>Invalid version.</p>", 400, publicPagesOrigin(url), "no-store", request.method);
+      }
+      const ver = await env.ERRORS_DB
+        .prepare("SELECT content_hash FROM admin_page_versions WHERE page_id = ?1 AND version = ?2 LIMIT 1")
+        .bind(row.id, vNum)
+        .first<{ content_hash: string }>();
+      if (!ver) {
+        return serveSandboxedPageHtml("<!doctype html><title>Not Found</title><p>Version not found.</p>", 404, publicPagesOrigin(url), "no-store", request.method);
+      }
+      contentHash = ver.content_hash;
+    }
+
+    const blob = await env.BLOBS.get(pageBlobKey(contentHash));
+    if (!blob) {
+      return serveSandboxedPageHtml("<!doctype html><title>Not Found</title><p>Page content missing.</p>", 404, publicPagesOrigin(url), "no-store", request.method);
+    }
+
+    const html = await blob.text();
+    return serveSandboxedPageHtml(html, 200, publicPagesOrigin(url), "no-store", request.method);
+  }
+
+  // POST /api/pages/:idOrSlug/rollback
+  if (parts.length === 4 && parts[3] === "rollback" && request.method === "POST") {
+    let body: { version?: unknown };
+    try {
+      body = (await request.json()) as { version?: unknown };
+    } catch {
+      return json({ error: "invalid_json" }, 400);
+    }
+    const ver = typeof body.version === "number" ? body.version : Number(body.version);
+    const res = await rollbackPage(env.ERRORS_DB, url, auth.actor, idOrSlug, ver, nowMs);
+    if (!res.ok) return json({ error: res.error, message: res.message }, res.status);
+    return json(res);
+  }
+
+  // GET /api/pages/:idOrSlug
+  if (parts.length === 3 && request.method === "GET") {
+    const includeHtml = url.searchParams.get("includeHtml") === "1" || url.searchParams.get("includeHtml") === "true";
+    const vRaw = url.searchParams.get("version");
+    const version = vRaw ? Number(vRaw) : undefined;
+    const detail = await getPageDetail(env.ERRORS_DB, env.BLOBS, url, idOrSlug, {
+      includeHtml,
+      version: version && Number.isInteger(version) ? version : undefined
+    });
+    if (!detail) return json({ error: "not_found" }, 404);
+    return json(detail);
+  }
+
+  // PATCH /api/pages/:idOrSlug
+  if (parts.length === 3 && request.method === "PATCH") {
+    let body: Record<string, unknown>;
+    try {
+      body = (await request.json()) as Record<string, unknown>;
+    } catch {
+      return json({ error: "invalid_json" }, 400);
+    }
+    const res = await updatePageSettings(
+      env.ERRORS_DB,
+      url,
+      auth.actor,
+      idOrSlug,
+      {
+        visibility: body.visibility,
+        title: body.title,
+        description: body.description,
+        slug: body.slug
+      },
+      nowMs
+    );
+    if (!res.ok) return json({ error: res.error, message: res.message }, res.status);
+    return json(res);
+  }
+
+  // DELETE /api/pages/:idOrSlug
+  if (parts.length === 3 && request.method === "DELETE") {
+    const res = await deletePage(env.ERRORS_DB, auth.actor, idOrSlug, nowMs);
+    if (!res.ok) return json({ error: res.error, message: res.message }, res.status);
+    return json(res);
+  }
+
+  return json({ error: "not_found" }, 404);
+};

@@ -159,3 +159,78 @@ export interface IssueFilters {
   sort: IssueSort;
   offset: number;
 }
+
+export type PageVisibility = "private" | "public";
+export type PageVisibilityFilter = "all" | "private" | "public";
+export type PageSort = "updated" | "created" | "title" | "versions";
+
+export interface PageAuthorRef {
+  userId: string;
+  email: string;
+  name: string | null;
+}
+
+export interface AdminPageSummary {
+  id: string;
+  slug: string;
+  title: string;
+  description: string | null;
+  visibility: PageVisibility;
+  createdBy: PageAuthorRef;
+  updatedBy: PageAuthorRef;
+  currentVersion: number;
+  currentHash: string;
+  currentSizeBytes: number;
+  createdAt: number;
+  updatedAt: number;
+  adminUrl: string;
+  publicUrl: string | null;
+}
+
+export interface AdminPageVersion {
+  pageId: string;
+  version: number;
+  title: string;
+  description: string | null;
+  note: string | null;
+  contentHash: string;
+  sizeBytes: number;
+  createdBy: PageAuthorRef;
+  createdAt: number;
+  isCurrent: boolean;
+}
+
+export interface AdminPageAuditEntry {
+  id: string;
+  pageId: string;
+  version: number | null;
+  action: string;
+  actor: PageAuthorRef;
+  detail: Record<string, unknown> | null;
+  createdAt: number;
+}
+
+export interface PagesListResponse {
+  pages: AdminPageSummary[];
+  total: number;
+  publicCount: number;
+  privateCount: number;
+  totalVersions: number;
+  limit: number;
+  offset: number;
+  authors: { email: string; name: string | null; count: number }[];
+}
+
+export interface PageDetailResponse {
+  page: AdminPageSummary;
+  versions: AdminPageVersion[];
+  audit: AdminPageAuditEntry[];
+}
+
+export interface PageFilters {
+  q: string;
+  visibility: PageVisibilityFilter;
+  author: string;
+  sort: PageSort;
+  offset: number;
+}

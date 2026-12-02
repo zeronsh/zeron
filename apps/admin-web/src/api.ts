@@ -148,3 +148,97 @@ export async function deleteIssue(issueId: string): Promise<void> {
     throw new ApiError(res.status, res.data?.error ?? `http_${res.status}`);
   }
 }
+
+export async function fetchPages(
+  params: {
+    q?: string;
+    visibility?: "all" | "private" | "public";
+    author?: string;
+    sort?: "updated" | "created" | "title" | "versions";
+    limit?: number;
+    offset?: number;
+  } = {},
+  signal?: AbortSignal,
+): Promise<import("./types").PagesListResponse> {
+  const qs = new URLSearchParams();
+  if (params.q?.trim()) qs.set("q", params.q.trim());
+  if (params.visibility && params.visibility !== "all") qs.set("visibility", params.visibility);
+  if (params.author) qs.set("author", params.author);
+  if (params.sort) qs.set("sort", params.sort);
+  if (params.limit !== undefined) qs.set("limit", String(params.limit));
+  if (params.offset !== undefined && params.offset > 0) qs.set("offset", String(params.offset));
+  const suffix = qs.toString() ? `?${qs.toString()}` : "";
+  const res = await requestJson<import("./types").PagesListResponse | { error?: string }>(
+    `/api/pages${suffix}`,
+    { signal },
+  );
+  if (res.status >= 400) {
+    const code = (res.data as { error?: string } | null)?.error ?? `http_${res.status}`;
+    throw new ApiError(res.status, code);
+  }
+  return res.data as import("./types").PagesListResponse;
+}
+
+export async function fetchPageDetail(
+  idOrSlug: string,
+  signal?: AbortSignal,
+): Promise<import("./types").PageDetailResponse> {
+  const res = await requestJson<import("./types").PageDetailResponse | { error?: string }>(
+    `/api/pages/${encodeURIComponent(idOrSlug)}`,
+    { signal },
+  );
+  if (res.status >= 400) {
+    const code = (res.data as { error?: string } | null)?.error ?? `http_${res.status}`;
+    throw new ApiError(res.status, code);
+  }
+  return res.data as import("./types").PageDetailResponse;
+}
+
+export async function patchPage(
+  idOrSlug: string,
+  patch: {
+    visibility?: import("./types").PageVisibility;
+    title?: string;
+    description?: string | null;
+    slug?: string;
+  },
+): Promise<import("./types").AdminPageSummary> {
+  const res = await requestJson<{ page?: import("./types").AdminPageSummary; error?: string; message?: string }>(
+    `/api/pages/${encodeURIComponent(idOrSlug)}`,
+    {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    },
+  );
+  if (res.status >= 400 || !res.data?.page) {
+    throw new ApiError(res.status, res.data?.error ?? `http_${res.status}`, res.data?.message);
+  }
+  return res.data.page;
+}
+
+export async function rollbackPageApi(
+  idOrSlug: string,
+  version: number,
+): Promise<import("./types").AdminPageSummary> {
+  const res = await requestJson<{ page?: import("./types").AdminPageSummary; error?: string; message?: string }>(
+    `/api/pages/${encodeURIComponent(idOrSlug)}/rollback`,
+    {
+      method: "POST",
+      body: JSON.stringify({ version }),
+    },
+  );
+  if (res.status >= 400 || !res.data?.page) {
+    throw new ApiError(res.status, res.data?.error ?? `http_${res.status}`, res.data?.message);
+  }
+  return res.data.page;
+}
+
+export async function deletePageApi(idOrSlug: string): Promise<void> {
+  const res = await requestJson<{ ok?: boolean; error?: string; message?: string }>(
+    `/api/pages/${encodeURIComponent(idOrSlug)}`,
+    { method: "DELETE" },
+  );
+  if (res.status >= 400) {
+    throw new ApiError(res.status, res.data?.error ?? `http_${res.status}`, res.data?.message);
+  }
+}
