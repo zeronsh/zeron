@@ -38,7 +38,7 @@ pub mod uploads;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
@@ -724,6 +724,10 @@ struct ScanSnapshot {
     /// the latest scan (distinct from transient I/O errors or pre-registration
     /// startup), signalling desktop to immediately unload running built-ins.
     builtin_integrity_failed: bool,
+    /// True while `.state.json` is unreadable or unparseable, signalling
+    /// desktop to withhold runnable plugins (without forgetting settings) even
+    /// if a root is temporarily unready.
+    state_unreadable: bool,
     /// What the host says about the account's signing keys (a key added on
     /// another device, this device's revoked): `{id, kind, words}`, carried
     /// on the plugin list for the app's own strip, newest last.
@@ -736,7 +740,17 @@ struct ScanOutcome {
     keeps: bool,
     roots_ready: (bool, bool),
     builtin_integrity_failed: bool,
+    state_unreadable: bool,
     transient_retry: bool,
+    retry_epoch_before: u64,
+}
+
+#[derive(Default)]
+struct RetryState {
+    scheduled: bool,
+    pending: bool,
+    attempt: u32,
+    epoch: u64,
 }
 
 fn transient_retry_delay(attempt: u32) -> Duration {
@@ -811,10 +825,8 @@ struct Inner {
     sweep_scheduled: AtomicBool,
     /// Coalesced bounded backoff retry for scans that encountered transient
     /// filesystem/read errors (cache verification, built-in read, user root,
-    /// or unreadable `.state.json`).
-    transient_retry_scheduled: AtomicBool,
-    transient_retry_pending: AtomicBool,
-    transient_retry_attempt: AtomicU32,
+    /// dirty state flush, or unreadable `.state.json`).
+    transient_retry: Mutex<RetryState>,
     /// Manifest bytes the auto re-sign last wrote, per id.
     written: Mutex<HashMap<String, Vec<u8>>>,
     tools: Arc<ToolBroker>,
@@ -1131,6 +1143,7 @@ impl Plugins {
                 "user": false,
                 "builtin": false,
                 "builtin_integrity_failed": false,
+                "state_unreadable": state_unreadable,
             },
             "plugins": [],
         });
@@ -1179,6 +1192,7 @@ impl Plugins {
                     entries: Vec::new(),
                     roots_ready: (false, false),
                     builtin_integrity_failed: false,
+                    state_unreadable,
                     key_notices: Vec::new(),
                 }),
                 reserved_builtin_ids: Mutex::new(initial_reserved_builtins),
@@ -1188,9 +1202,7 @@ impl Plugins {
                 scan_lock: tokio::sync::Mutex::new(()),
                 retention: Mutex::new(retention),
                 sweep_scheduled: AtomicBool::new(false),
-                transient_retry_scheduled: AtomicBool::new(false),
-                transient_retry_pending: AtomicBool::new(false),
-                transient_retry_attempt: AtomicU32::new(0),
+                transient_retry: Mutex::new(RetryState::default()),
                 written: Mutex::new(HashMap::new()),
                 reviews: Mutex::new(reviews::Reviews::default()),
                 uploads: Mutex::new(uploads::Uploads::default()),
@@ -1363,9 +1375,20 @@ impl Plugins {
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return;
         };
-        match std::fs::create_dir_all(&self.inner.plugins_dir) {
-            Ok(()) => self.inner.user_root_initialized.store(true, Ordering::SeqCst),
-            Err(err) => tracing::warn!(error = %err, "plugins: couldn't make the plugins folder"),
+        {
+            let _io = lock(&self.inner.state_io);
+            if !self.inner.user_root_initialized.load(Ordering::SeqCst)
+                && !self.inner.state_unreadable.load(Ordering::SeqCst)
+                && matches!(
+                    std::fs::symlink_metadata(&self.inner.plugins_dir),
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound
+                )
+            {
+                match std::fs::create_dir_all(&self.inner.plugins_dir) {
+                    Ok(()) => self.inner.user_root_initialized.store(true, Ordering::SeqCst),
+                    Err(err) => tracing::warn!(error = %err, "plugins: couldn't make the plugins folder"),
+                }
+            }
         }
         let (tx, rx) = mpsc::unbounded_channel();
         *lock(&self.inner.kick) = Some(tx.clone());
@@ -1469,7 +1492,7 @@ impl Plugins {
     }
 
     pub fn shutdown(&self) {
-        self.inner.transient_retry_pending.store(false, Ordering::SeqCst);
+        lock(&self.inner.transient_retry).pending = false;
         lock(&self.inner.watch).take();
         lock(&self.inner.builtin_watch).take();
         lock(&self.inner.kick).take();
@@ -1845,10 +1868,10 @@ impl Plugins {
             Integrity(String),
         }
 
-        // Capture `state_gen` before enumerating `<data>/plugins/` so
-        // `prune_state_with` can detect any concurrent `update_state` (such as
-        // `NewPlugin` persisting `state.own`) and re-enumerate under `state_io`
-        // rather than pruning newly added ownership using a stale listing.
+        // Capture `state_gen` and `retry_epoch_before` before enumerating so
+        // `prune_state_with` detects concurrent state mutations and
+        // `rescan_locked` never clears a retry scheduled by a concurrent RPC.
+        let retry_epoch_before = lock(&self.inner.transient_retry).epoch;
         let gen_before = self.inner.state_gen.load(Ordering::SeqCst);
         let mut user_scan = scan::try_plugin_dirs(&self.inner.plugins_dir);
         let mut builtin_root = lock(&self.inner.builtin_root).clone();
@@ -2247,15 +2270,15 @@ impl Plugins {
 
         // While `.state.json` is unreadable or unparseable, saved off-switches
         // and decisions are unknown: withhold ALL runnable plugins (built-in
-        // and user) so no disabled built-in or disabled own zero-permission
-        // plugin runs or receives a snapshot until choices are loaded cleanly.
+        // and user) and strip advertised `allowed` permissions and `snapshot`
+        // paths until choices are loaded cleanly.
         if state_unreadable {
             for entry in entries.iter_mut() {
                 if entry.item.status == Status::On {
                     entry.item.status = Status::Off;
-                    entry.item.allowed.clear();
-                    entry.item.snapshot = None;
                 }
+                entry.item.allowed.clear();
+                entry.item.snapshot = None;
             }
         }
 
@@ -2329,7 +2352,9 @@ impl Plugins {
             keeps,
             roots_ready: (user_ok, builtin_ok),
             builtin_integrity_failed,
+            state_unreadable,
             transient_retry,
+            retry_epoch_before,
         }
     }
 
@@ -2374,23 +2399,66 @@ impl Plugins {
         }
     }
 
-    fn schedule_transient_retry(&self) {
-        self.inner.transient_retry_pending.store(true, Ordering::SeqCst);
-        if lock(&self.inner.kick).is_some()
-            && !self.inner.transient_retry_scheduled.swap(true, Ordering::SeqCst)
+    /// Ensure `<data>/plugins` is an existing real directory before creating
+    /// child scratch/staging/plugin directories inside it. Only creates a
+    /// brand-new root on a fresh install (`allow_create_fresh &&
+    /// !user_root_initialized && !state_unreadable`); refuses to recreate a
+    /// temporarily missing initialized root or follow a symlink/junction.
+    fn ensure_plugins_root_for_write(&self, allow_create_fresh: bool) -> Result<(), RpcError> {
+        let io = lock(&self.inner.state_io);
+        if !self.try_reload_unreadable_state_locked(&io) {
+            return Err(failed(STATE_UNREADABLE_ERROR));
+        }
+        if zeron_update::is_real_dir(&self.inner.plugins_dir) {
+            self.inner.user_root_initialized.store(true, Ordering::SeqCst);
+            return Ok(());
+        }
+        let missing = matches!(
+            std::fs::symlink_metadata(&self.inner.plugins_dir),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound
+        );
+        if missing
+            && allow_create_fresh
+            && !self.inner.user_root_initialized.load(Ordering::SeqCst)
         {
-            let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-                self.inner.transient_retry_scheduled.store(false, Ordering::SeqCst);
-                return;
-            };
-            let attempt = self.inner.transient_retry_attempt.fetch_add(1, Ordering::SeqCst);
-            let delay = transient_retry_delay(attempt);
+            std::fs::create_dir_all(&self.inner.plugins_dir)
+                .map_err(|_| failed("Couldn't make the plugins folder"))?;
+            self.inner.user_root_initialized.store(true, Ordering::SeqCst);
+            return Ok(());
+        }
+        Err(failed("Plugins folder is temporarily unavailable"))
+    }
+
+    fn schedule_transient_retry(&self) {
+        let delay_to_spawn = {
+            let mut r = lock(&self.inner.transient_retry);
+            r.pending = true;
+            r.epoch = r.epoch.wrapping_add(1);
+            if !r.scheduled
+                && lock(&self.inner.kick).is_some()
+                && tokio::runtime::Handle::try_current().is_ok()
+            {
+                r.scheduled = true;
+                let delay = transient_retry_delay(r.attempt);
+                r.attempt = r.attempt.saturating_add(1);
+                Some(delay)
+            } else {
+                None
+            }
+        };
+        if let Some(delay) = delay_to_spawn
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
             let weak = Arc::downgrade(&self.inner);
             runtime.spawn(async move {
                 tokio::time::sleep(delay).await;
                 if let Some(inner) = weak.upgrade() {
-                    inner.transient_retry_scheduled.store(false, Ordering::SeqCst);
-                    if inner.transient_retry_pending.load(Ordering::SeqCst) {
+                    let should_kick = {
+                        let mut r = lock(&inner.transient_retry);
+                        r.scheduled = false;
+                        r.pending
+                    };
+                    if should_kick {
                         Plugins { inner }.kick(Kick::Rescan);
                     }
                 }
@@ -2439,9 +2507,17 @@ impl Plugins {
                         return Ok(true);
                     }
                     self.inner.state_dirty.store(true, Ordering::SeqCst);
+                    {
+                        let mut r = lock(&self.inner.transient_retry);
+                        r.epoch = r.epoch.wrapping_add(1);
+                    }
                     return Ok(false);
                 }
                 self.inner.state_dirty.store(true, Ordering::SeqCst);
+                {
+                    let mut r = lock(&self.inner.transient_retry);
+                    r.epoch = r.epoch.wrapping_add(1);
+                }
                 Err(err)
             }
         }
@@ -2553,6 +2629,7 @@ impl Plugins {
             let changed = snap.revision == 0
                 || snap.roots_ready != outcome.roots_ready
                 || snap.builtin_integrity_failed != outcome.builtin_integrity_failed
+                || snap.state_unreadable != outcome.state_unreadable
                 || snap.entries.len() != outcome.entries.len()
                 || snap.entries.iter().zip(&outcome.entries).any(|(a, b)| {
                     serde_json::to_value(&a.item).ok() != serde_json::to_value(&b.item).ok()
@@ -2563,6 +2640,7 @@ impl Plugins {
             snap.entries = outcome.entries;
             snap.roots_ready = outcome.roots_ready;
             snap.builtin_integrity_failed = outcome.builtin_integrity_failed;
+            snap.state_unreadable = outcome.state_unreadable;
             self.inner.scanned.store(true, Ordering::SeqCst);
             // Publish under the same `snapshot` lock so concurrent key notices
             // and rescans can never overwrite a newer revision in `list_tx`.
@@ -2584,8 +2662,22 @@ impl Plugins {
         if outcome.transient_retry {
             self.schedule_transient_retry();
         } else {
-            self.inner.transient_retry_pending.store(false, Ordering::SeqCst);
-            self.inner.transient_retry_attempt.store(0, Ordering::SeqCst);
+            let need_retry = {
+                let mut r = lock(&self.inner.transient_retry);
+                if r.epoch == outcome.retry_epoch_before
+                    && !self.inner.state_dirty.load(Ordering::SeqCst)
+                    && !self.inner.state_unreadable.load(Ordering::SeqCst)
+                {
+                    r.pending = false;
+                    r.attempt = 0;
+                    false
+                } else {
+                    true
+                }
+            };
+            if need_retry {
+                self.schedule_transient_retry();
+            }
         }
     }
 
@@ -2609,6 +2701,7 @@ impl Plugins {
                 "user": user_ready,
                 "builtin": builtin_ready,
                 "builtin_integrity_failed": snap.builtin_integrity_failed,
+                "state_unreadable": snap.state_unreadable,
             },
             "plugins": items,
             "key_notices": snap.key_notices,

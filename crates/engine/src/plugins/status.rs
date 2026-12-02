@@ -84,46 +84,39 @@ pub enum LoadState {
     Unreadable(String),
 }
 
+fn parse_state_strict(bytes: &[u8]) -> Result<State, String> {
+    let value: serde_json::Value =
+        serde_json::from_slice(bytes).map_err(|err| format!("invalid {STATE_FILE}: {err}"))?;
+    let Some(root) = value.as_object() else {
+        return Err(format!("invalid {STATE_FILE}: expected JSON object"));
+    };
+    if let Some(decisions) = root.get("decisions") {
+        let Some(map) = decisions.as_object() else {
+            return Err(format!(
+                "invalid {STATE_FILE}: expected `decisions` to be a JSON object"
+            ));
+        };
+        for (id, entry) in map {
+            if !entry.is_object() {
+                return Err(format!(
+                    "invalid {STATE_FILE}: expected decision for `{id}` to be a JSON object"
+                ));
+            }
+        }
+    }
+    serde_json::from_value::<State>(value).map_err(|err| format!("invalid {STATE_FILE}: {err}"))
+}
+
 impl State {
     pub fn load_checked(plugins_dir: &Path) -> LoadState {
-        let state_path = plugins_dir.join(STATE_FILE);
-        let parse = |bytes: &[u8]| match serde_json::from_slice::<State>(bytes) {
-            Ok(state) => LoadState::Loaded(state),
-            Err(err) => LoadState::Unreadable(format!("invalid {STATE_FILE}: {err}")),
-        };
-        match std::fs::read(&state_path) {
-            Ok(bytes) => parse(&bytes),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                match std::fs::symlink_metadata(plugins_dir) {
-                    Err(root_err) if root_err.kind() == std::io::ErrorKind::NotFound => {
-                        LoadState::RootMissing
-                    }
-                    Err(root_err) => LoadState::Unreadable(root_err.to_string()),
-                    Ok(_) if !zeron_update::is_real_dir(plugins_dir) => {
-                        LoadState::Unreadable("plugins folder is not a real directory".to_string())
-                    }
-                    Ok(_) => {
-                        if let Err(dir_err) = std::fs::read_dir(plugins_dir) {
-                            return LoadState::Unreadable(dir_err.to_string());
-                        }
-                        match std::fs::symlink_metadata(&state_path) {
-                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                                if zeron_update::is_real_dir(plugins_dir) {
-                                    LoadState::Loaded(State::default())
-                                } else {
-                                    LoadState::RootMissing
-                                }
-                            }
-                            Err(e) => LoadState::Unreadable(e.to_string()),
-                            Ok(_) => match std::fs::read(&state_path) {
-                                Ok(bytes) => parse(&bytes),
-                                Err(e) => LoadState::Unreadable(e.to_string()),
-                            },
-                        }
-                    }
-                }
-            }
-            Err(err) => LoadState::Unreadable(err.to_string()),
+        match super::snapshot::read_file_in_existing_real_dir(plugins_dir, STATE_FILE) {
+            super::snapshot::ReadInRealDir::Bytes(bytes) => match parse_state_strict(&bytes) {
+                Ok(state) => LoadState::Loaded(state),
+                Err(err) => LoadState::Unreadable(err),
+            },
+            super::snapshot::ReadInRealDir::FileMissing => LoadState::Loaded(State::default()),
+            super::snapshot::ReadInRealDir::DirMissing => LoadState::RootMissing,
+            super::snapshot::ReadInRealDir::Error(err) => LoadState::Unreadable(err),
         }
     }
 

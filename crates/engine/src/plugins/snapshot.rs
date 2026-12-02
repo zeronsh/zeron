@@ -26,6 +26,7 @@ pub const LOADED_DIR: &str = ".loaded";
 /// How long a superseded snapshot stays for an app that's still reloading.
 pub const KEEP_PREVIOUS: Duration = Duration::from_secs(60);
 const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
+const MAX_STATE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_SNAPSHOT_DEPTH: usize = 32;
 const MAX_SNAPSHOT_ENTRIES: usize = MAX_SNAPSHOT_FILES * 2 + 16;
 const MAX_REMOVE_DEPTH: usize = MAX_SNAPSHOT_DEPTH + 4;
@@ -360,6 +361,69 @@ pub fn write_private_in_existing_dir(dir: &Path, name: &str, bytes: &[u8]) -> Re
             let _ = win_nofollow::delete_child_non_dir_or_reparse(dir_h.as_handle(), &temp_u16);
         }
         res.map_err(|e| e.to_string())
+    }
+}
+
+/// Outcome of reading a regular child file inside an existing real directory
+/// strictly relative to a nofollow directory handle (never following symlinks
+/// or NTFS junctions at either the directory or child file).
+pub enum ReadInRealDir {
+    Bytes(Vec<u8>),
+    FileMissing,
+    DirMissing,
+    Error(String),
+}
+
+pub fn read_file_in_existing_real_dir(dir: &Path, name: &str) -> ReadInRealDir {
+    if let Err(err) = validate_component(name, "file name") {
+        return ReadInRealDir::Error(err);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsFd as _;
+        let dir_fd = match unix_nofollow::open_dir_nofollow(dir) {
+            Ok(fd) => fd,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return ReadInRealDir::DirMissing;
+            }
+            Err(err) => return ReadInRealDir::Error(err.to_string()),
+        };
+        let name_cstr = match unix_nofollow::cstr_name(std::ffi::OsStr::new(name)) {
+            Ok(c) => c,
+            Err(err) => return ReadInRealDir::Error(err.to_string()),
+        };
+        match unix_nofollow::openat_file_with_mode_nofollow(dir_fd.as_fd(), &name_cstr) {
+            Ok((mut file, _)) => {
+                match read_bounded_checked(&mut file, MAX_STATE_BYTES, "state file exceeds size limit") {
+                    Ok(bytes) => ReadInRealDir::Bytes(bytes),
+                    Err(err) => ReadInRealDir::Error(err.into_string()),
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => ReadInRealDir::FileMissing,
+            Err(err) => ReadInRealDir::Error(err.to_string()),
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsHandle as _;
+        let dir_h = match win_nofollow::open_dir_nofollow(dir) {
+            Ok(h) => h,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return ReadInRealDir::DirMissing;
+            }
+            Err(err) => return ReadInRealDir::Error(err.to_string()),
+        };
+        let name_u16 = win_nofollow::encode_name(std::ffi::OsStr::new(name));
+        match win_nofollow::open_child_file_nofollow(dir_h.as_handle(), &name_u16) {
+            Ok(mut file) => {
+                match read_bounded_checked(&mut file, MAX_STATE_BYTES, "state file exceeds size limit") {
+                    Ok(bytes) => ReadInRealDir::Bytes(bytes),
+                    Err(err) => ReadInRealDir::Error(err.into_string()),
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => ReadInRealDir::FileMissing,
+            Err(err) => ReadInRealDir::Error(err.to_string()),
+        }
     }
 }
 
@@ -1081,7 +1145,7 @@ mod unix_nofollow {
         }
     }
 
-    fn openat_file_with_mode_nofollow(
+    pub(super) fn openat_file_with_mode_nofollow(
         dir_fd: BorrowedFd<'_>,
         name: &CStr,
     ) -> io::Result<(std::fs::File, u32)> {
@@ -2228,7 +2292,7 @@ mod win_nofollow {
         Ok(OwnedHandle::from(file))
     }
 
-    fn open_child_file_nofollow(
+    pub(super) fn open_child_file_nofollow(
         parent: BorrowedHandle<'_>,
         name: &[u16],
     ) -> io::Result<std::fs::File> {

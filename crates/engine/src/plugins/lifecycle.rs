@@ -107,6 +107,7 @@ impl Plugins {
         match method {
             methods::INSTALL_PLUGIN => {
                 let p: InstallParams = parse_params(params)?;
+                self.ensure_state_readable()?;
                 if let Some(id) = p.reinstall.filter(|s| !s.trim().is_empty()) {
                     return self.reinstall(id.trim()).await;
                 }
@@ -156,7 +157,7 @@ impl Plugins {
                     }
                     (None, Some(url)) => {
                         let origin = install::origin(&url, p.git_ref.as_deref(), p.folder.as_deref()).map_err(failed)?;
-                        install::fetch(&origin, &self.scratch()?).await.map_err(failed)?
+                        install::fetch(&origin, &self.scratch(true)?).await.map_err(failed)?
                     }
                     _ => return Err(failed("Give a package file (`path`) or a link (`url`)")),
                 };
@@ -174,6 +175,7 @@ impl Plugins {
             }
             methods::UPDATE_PLUGIN => {
                 let p: UpdateParams = parse_params(params)?;
+                self.ensure_state_readable()?;
                 self.update(&p.id).await
             }
             methods::EXPORT_PLUGIN => {
@@ -228,10 +230,21 @@ impl Plugins {
 
     /// Where fetched repositories are put together (inside the plugins
     /// folder's dot entries, so never scanned or watched as a plugin).
-    fn scratch(&self) -> Result<PathBuf, RpcError> {
+    /// Never recreates a temporarily missing initialized plugins root or
+    /// creates directories while `.state.json` is unreadable.
+    fn scratch(&self, allow_create_fresh: bool) -> Result<PathBuf, RpcError> {
+        self.ensure_plugins_root_for_write(allow_create_fresh)?;
         let dir = self.inner.plugins_dir.join(install::INCOMING_DIR);
-        std::fs::create_dir_all(&dir).map_err(|_| failed("Couldn't make room for it"))?;
-        Ok(dir)
+        match std::fs::create_dir(&dir) {
+            Ok(()) => Ok(dir),
+            Err(err)
+                if err.kind() == std::io::ErrorKind::AlreadyExists
+                    && zeron_update::is_real_dir(&dir) =>
+            {
+                Ok(dir)
+            }
+            Err(_) => Err(failed("Couldn't make room for it")),
+        }
     }
 
     /// Install a verified package, keep the decisions right, and say what
@@ -273,6 +286,7 @@ impl Plugins {
         // Held while the folder is swapped: a scan in between would see it
         // gone and forget its decision.
         let scan_guard = self.inner.scan_lock.lock().await;
+        self.ensure_plugins_root_for_write(true)?;
         let replaced = blocking(move || install::install(&plugins_dir, &staged, &source, rotated_from.as_deref())).await?;
         let record = capability::record(&package.manifest);
         if replaced.is_none() && !keep_storage {
@@ -361,6 +375,9 @@ impl Plugins {
     /// Check every installed plugin's source (or `only`'s) for a new version.
     pub(super) async fn check_updates(&self, only: Option<&str>) -> Value {
         self.rescan().await;
+        if self.inner.state_unreadable.load(std::sync::atomic::Ordering::SeqCst) {
+            return json!({ "updates": [], "errors": [] });
+        }
         struct Candidate {
             id: String,
             name: String,
@@ -396,9 +413,12 @@ impl Plugins {
                 })
             })
             .collect();
+        if candidates.is_empty() {
+            return json!({ "updates": [], "errors": [] });
+        }
         let mut updates = Vec::new();
         let mut errors = Vec::new();
-        let Ok(scratch) = self.scratch() else {
+        let Ok(scratch) = self.scratch(false) else {
             return json!({ "updates": [], "errors": [{ "error": "Couldn't make room to check" }] });
         };
         for c in candidates {
@@ -528,7 +548,7 @@ impl Plugins {
                 "Where it came from isn't known, so it can't be installed again from there",
             ))
         })?;
-        let (package, mut fresh) = install::refetch(&source, &self.scratch()?).await.map_err(failed)?;
+        let (package, mut fresh) = install::refetch(&source, &self.scratch(false)?).await.map_err(failed)?;
         if package.id() != id {
             return Err(failed(install::failure(
                 install::reason::DIFFERENT_PLUGIN,

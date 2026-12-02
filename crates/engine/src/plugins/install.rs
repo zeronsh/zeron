@@ -329,8 +329,17 @@ pub fn install(plugins_dir: &Path, package: &Package, source: &Source, rotated_f
     } else {
         None
     };
+    if !zeron_update::is_real_dir(plugins_dir) {
+        return Err("Plugins folder is temporarily unavailable".to_string());
+    }
     let incoming = plugins_dir.join(INCOMING_DIR);
-    std::fs::create_dir_all(&incoming).map_err(|_| "Couldn't make room for it".to_string())?;
+    match std::fs::create_dir(&incoming) {
+        Ok(()) => {}
+        Err(err)
+            if err.kind() == std::io::ErrorKind::AlreadyExists
+                && zeron_update::is_real_dir(&incoming) => {}
+        Err(_) => return Err("Couldn't make room for it".to_string()),
+    }
     let staged = incoming.join(format!("{id}-{}", crate::new_id()));
     let result = stage(&staged, package, source).and_then(|()| {
         // What's about to be installed is what was verified.
@@ -888,8 +897,17 @@ pub fn forget_found(plugins_dir: &Path, id: &str) {
 
 /// Keep `package` as `id`'s update, found against the plugin at `from`.
 pub fn keep_found(plugins_dir: &Path, id: &str, found: &Found, package: Option<&Package>) -> Result<(), String> {
+    if !zeron_update::is_real_dir(plugins_dir) {
+        return Err("Couldn't keep the update".to_string());
+    }
     let dir = updates_dir(plugins_dir);
-    std::fs::create_dir_all(&dir).map_err(|_| "Couldn't keep the update".to_string())?;
+    match std::fs::create_dir(&dir) {
+        Ok(()) => {}
+        Err(err)
+            if err.kind() == std::io::ErrorKind::AlreadyExists
+                && zeron_update::is_real_dir(&dir) => {}
+        Err(_) => return Err("Couldn't keep the update".to_string()),
+    }
     match package {
         Some(package) => {
             let raw = package::pack(FORMAT, &package.manifest.raw, &package.files)?;

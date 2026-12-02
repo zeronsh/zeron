@@ -207,8 +207,11 @@ fn probe_staged_version_blocking(staged: &Path) -> anyhow::Result<String> {
             break status;
         }
         if std::time::Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
+            if child.kill().is_ok() {
+                // Non-blocking reap attempt only: never call blocking `wait()`
+                // past the deadline while holding the completion lock.
+                let _ = child.try_wait();
+            }
             bail!("staged executable version check timed out");
         }
         std::thread::sleep(std::time::Duration::from_millis(25));
@@ -306,23 +309,62 @@ async fn stage_package(
 /// whole there stays as it is: its engine may be running.
 fn install_version_files(staged: &Path, directory: &Path, version: &str) -> anyhow::Result<()> {
     ensure!(valid_version(version), "invalid Windows release version");
-    let incoming = staged.with_file_name(PACKAGE).join(BETA).join(version);
-    if !super::is_real_dir(&incoming) {
+    let incoming_pkg = staged.with_file_name(PACKAGE);
+    let incoming_beta = incoming_pkg.join(BETA);
+    let incoming = incoming_beta.join(version);
+    if !super::is_real_dir(&incoming_pkg)
+        || !super::is_real_dir(&incoming_beta)
+        || !super::is_real_dir(&incoming)
+    {
         return Ok(());
     }
+    ensure!(
+        super::is_real_dir(directory),
+        "{} is not a real installation directory",
+        directory.display()
+    );
     let installed = directory.join(BETA);
-    std::fs::create_dir_all(&installed)?;
+    match std::fs::symlink_metadata(&installed) {
+        Ok(_) => ensure!(
+            super::is_real_dir(&installed),
+            "{} is not a real directory",
+            installed.display()
+        ),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir(&installed)
+                .with_context(|| format!("creating {}", installed.display()))?;
+        }
+        Err(err) => {
+            return Err(err).with_context(|| format!("checking {}", installed.display()));
+        }
+    }
+    ensure!(
+        super::is_real_dir(&installed),
+        "{} is not a real directory",
+        installed.display()
+    );
     let target = installed.join(version);
     if std::fs::symlink_metadata(&target).is_ok() {
-        let incoming_has_manifest = incoming.join(super::PACKAGE_MANIFEST_FILE).exists();
-        if super::windows_version_files_complete_for_release(
-            &target,
-            version,
-            !incoming_has_manifest,
-        ) {
-            return Ok(());
+        if !super::is_real_dir(&target) {
+            let removed = std::fs::remove_dir(&target)
+                .or_else(|_| std::fs::remove_file(&target))
+                .is_ok();
+            ensure!(
+                removed,
+                "{} is not a real directory and cannot be replaced",
+                target.display()
+            );
+        } else {
+            let incoming_has_manifest = incoming.join(super::PACKAGE_MANIFEST_FILE).exists();
+            if super::windows_version_files_complete_for_release(
+                &target,
+                version,
+                !incoming_has_manifest,
+            ) {
+                return Ok(());
+            }
+            ensure!(remove_whole(&target), "{} is in use and incomplete", target.display());
         }
-        ensure!(remove_whole(&target), "{} is in use and incomplete", target.display());
     }
     std::fs::rename(&incoming, &target)
         .with_context(|| format!("moving {} into place", target.display()))?;
@@ -376,17 +418,27 @@ fn leave_github_feed(directory: &Path) {
 /// Remove every version's folder but `keep`'s, best-effort: an engine that's
 /// still running keeps its own executable until it stops.
 fn remove_version_files(directory: &Path, keep: Option<&str>) {
+    if !super::is_real_dir(directory) {
+        return;
+    }
     let installed = directory.join(BETA);
+    if !super::is_real_dir(&installed) {
+        return;
+    }
     let Ok(entries) = std::fs::read_dir(&installed) else {
         return;
     };
     for entry in entries.flatten() {
+        let path = entry.path();
+        if !super::is_real_dir(&path) {
+            continue;
+        }
         let name = entry.file_name();
         if name.to_string_lossy().starts_with('.') {
             // Moved aside by a removal that didn't finish: nothing runs from it.
-            let _ = std::fs::remove_dir_all(entry.path());
+            let _ = std::fs::remove_dir_all(&path);
         } else if keep.is_none_or(|keep| name != keep) {
-            remove_whole(&entry.path());
+            remove_whole(&path);
         }
     }
     let _ = std::fs::remove_dir(&installed);
@@ -1520,5 +1572,53 @@ mod tests {
             stage.join(PACKAGE).join(BETA).join("0.3.23").is_dir(),
             "unrelated sibling directory in staging must remain untouched"
         );
+
+        // Non-real-directory `<install>\beta` (regular file or NTFS junction)
+        // must be rejected by `install_version_files` and ignored by
+        // `remove_version_files` without touching external targets.
+        let blocked = tempfile::tempdir().unwrap();
+        std::fs::write(blocked.path().join(BETA), b"not-a-dir").unwrap();
+        let stage2 = blocked.path().join(".zeron-update-blocked");
+        let staged_exe2 = stage2.join("zeron.exe");
+        std::fs::create_dir_all(stage2.join(PACKAGE).join(BETA).join("0.3.24")).unwrap();
+        std::fs::write(&staged_exe2, b"new").unwrap();
+        assert!(install_version_files(&staged_exe2, blocked.path(), "0.3.24").is_err());
+        remove_version_files(blocked.path(), None);
+        assert_eq!(std::fs::read(blocked.path().join(BETA)).unwrap(), b"not-a-dir");
+
+        // Also test a real NTFS directory junction when `cmd /c mklink /J` is available.
+        let junc_install = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let outside_victim = outside.path().join("0.3.23");
+        std::fs::create_dir_all(&outside_victim).unwrap();
+        std::fs::write(outside_victim.join("keep"), b"untouched").unwrap();
+        let junc_beta = junc_install.path().join(BETA);
+        if std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&junc_beta)
+            .arg(outside.path())
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+            .is_ok_and(|s| s.success())
+        {
+            let stage3 = junc_install.path().join(".zeron-update-junc");
+            let staged_exe3 = stage3.join("zeron.exe");
+            std::fs::create_dir_all(stage3.join(PACKAGE).join(BETA).join("0.3.24")).unwrap();
+            std::fs::write(&staged_exe3, b"new").unwrap();
+            assert!(
+                install_version_files(&staged_exe3, junc_install.path(), "0.3.24").is_err(),
+                "install_version_files must refuse a junction at <install>\\beta"
+            );
+            remove_version_files(junc_install.path(), Some("0.3.24"));
+            assert_eq!(
+                std::fs::read(outside_victim.join("keep")).unwrap(),
+                b"untouched",
+                "remove_version_files must never delete siblings through a <install>\\beta junction"
+            );
+            assert!(
+                !outside.path().join("0.3.24").exists(),
+                "install_version_files must never write through a <install>\\beta junction"
+            );
+        }
     }
 }

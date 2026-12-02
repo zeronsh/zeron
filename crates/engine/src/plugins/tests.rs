@@ -3746,10 +3746,10 @@ async fn plugins_unreadable_state_json_is_not_overwritten_by_builtin_migration_a
         .await
         .unwrap();
     assert_eq!(during["roots"]["builtin"], true);
+    assert_eq!(during["roots"]["state_unreadable"], true);
 
-    // While `.state.json` is unreadable, NO built-in or user plugin may run or
-    // receive a snapshot (in particular disabled built-ins `git`/`github` must
-    // NOT become runnable before saved choices are loaded).
+    // While `.state.json` is unreadable, NO built-in or user plugin may run,
+    // receive a snapshot, or advertise nonempty `allowed` permissions.
     for item in during["plugins"].as_array().unwrap() {
         assert_ne!(
             item["status"], "on",
@@ -3759,9 +3759,14 @@ async fn plugins_unreadable_state_json_is_not_overwritten_by_builtin_migration_a
             item["snapshot"].is_null(),
             "no plugin may receive a snapshot while .state.json is unreadable: {item}"
         );
+        assert!(
+            item["allowed"].as_array().is_some_and(Vec::is_empty),
+            "no plugin may advertise allowed permissions while .state.json is unreadable: {item}"
+        );
     }
 
-    // Explicit state mutations AND create/remove must refuse BEFORE mutating files on disk.
+    // Explicit state mutations, create/remove, AND upload install must refuse
+    // BEFORE mutating files on disk or consuming staged uploads.
     let off_err = call(
         &plugins,
         methods::SET_PLUGIN_OFF,
@@ -3803,22 +3808,74 @@ async fn plugins_unreadable_state_json_is_not_overwritten_by_builtin_migration_a
         plugins_dir.join("mine/init.luau").is_file(),
         "RemovePlugin must NOT delete plugin files before checking unreadable state"
     );
+    // Stage an upload and attempt InstallPlugin while state is unreadable:
+    // must fail BEFORE consuming the staged upload!
+    let staged_upload = call(
+        &plugins,
+        methods::STAGE_PLUGIN_PACKAGE,
+        serde_json::json!({ "data": "dGVzdA==" }),
+    )
+    .await
+    .unwrap();
+    let upload_id = staged_upload["upload"].as_str().unwrap().to_owned();
+    let install_err = call(
+        &plugins,
+        methods::INSTALL_PLUGIN,
+        serde_json::json!({ "upload": &upload_id }),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        install_err.contains("Couldn't read your saved plugin choices"),
+        "expected unreadable-state refusal from InstallPlugin, got: {install_err}"
+    );
 
-    // Moving the entire `plugins/` root aside for an intermediate scan must NOT
-    // mistake `NotFound` on the missing root for an absent `.state.json` and
+    // Moving the entire `plugins/` root aside for an intermediate scan OR
+    // background `CheckPluginUpdates` must NOT recreate `plugins/` empty or
     // clear `state_unreadable`!
     let away = dir.path().join("plugins-away-unreadable");
     std::fs::rename(&plugins_dir, &away).unwrap();
+    let _ = call(&plugins, methods::CHECK_PLUGIN_UPDATES, serde_json::json!({}))
+        .await
+        .unwrap();
+    assert!(
+        !plugins_dir.exists(),
+        "CheckPluginUpdates must NOT recreate a missing plugins root"
+    );
     let missing_scan = call(&plugins, methods::LIST_PLUGINS, serde_json::json!({}))
         .await
         .unwrap();
+    assert_eq!(missing_scan["roots"]["state_unreadable"], true);
     for item in missing_scan["plugins"].as_array().unwrap() {
         assert_ne!(
             item["status"], "on",
             "missing root during unreadable state must keep guard active: {item}"
         );
         assert!(item["snapshot"].is_null());
+        assert!(item["allowed"].as_array().is_some_and(Vec::is_empty));
     }
+
+    // Replacing the missing `plugins/` root with a symlink pointing to another
+    // directory containing a readable `{}` `.state.json` must ALSO keep the
+    // guard active (never clearing `state_unreadable` via a symlinked root).
+    let decoy = dir.path().join("decoy-plugins");
+    std::fs::create_dir_all(&decoy).unwrap();
+    std::fs::write(decoy.join(super::status::STATE_FILE), "{}").unwrap();
+    std::os::unix::fs::symlink(&decoy, &plugins_dir).unwrap();
+    let linked_scan = call(&plugins, methods::LIST_PLUGINS, serde_json::json!({}))
+        .await
+        .unwrap();
+    std::fs::remove_file(&plugins_dir).unwrap();
+    assert_eq!(
+        linked_scan["roots"]["state_unreadable"], true,
+        "symlinked plugins root with readable {{}} must NOT clear state_unreadable: {linked_scan}"
+    );
+    for item in linked_scan["plugins"].as_array().unwrap() {
+        assert_ne!(item["status"], "on");
+        assert!(item["snapshot"].is_null());
+        assert!(item["allowed"].as_array().is_some_and(Vec::is_empty));
+    }
+
     std::fs::rename(&away, &plugins_dir).unwrap();
 
     // Restore read permissions and verify `.state.json` was NEVER overwritten on disk.
@@ -3847,6 +3904,7 @@ async fn plugins_unreadable_state_json_is_not_overwritten_by_builtin_migration_a
     let after = call(&plugins, methods::LIST_PLUGINS, serde_json::json!({}))
         .await
         .unwrap();
+    assert_eq!(after["roots"]["state_unreadable"], false);
     let items = after["plugins"].as_array().unwrap();
     let mine = items.iter().find(|p| p["id"] == "mine").unwrap();
     let third = items.iter().find(|p| p["id"] == "third").unwrap();
@@ -3860,6 +3918,20 @@ async fn plugins_unreadable_state_json_is_not_overwritten_by_builtin_migration_a
     assert_eq!(github["status"], "off");
     assert_eq!(parallax["status"], "on");
     assert!(parallax["snapshot"].as_str().is_some());
+
+    // The upload staged while state was unreadable was NOT consumed: retrying
+    // with the same upload ID reaches package parsing rather than "That upload is gone".
+    let retry_err = call(
+        &plugins,
+        methods::INSTALL_PLUGIN,
+        serde_json::json!({ "upload": &upload_id }),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        !retry_err.contains("That upload is gone"),
+        "InstallPlugin must NOT consume a staged upload when state is unreadable: {retry_err}"
+    );
 
     let migrated_on_disk: super::status::State =
         serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
@@ -3924,46 +3996,58 @@ async fn plugins_corrupt_state_json_is_preserved_and_withholds_runnable_plugins(
         None,
     );
 
-    // Readable `.state.json` with one ill-typed decision field must NOT trigger
-    // a silent `unwrap_or_default()` + destructive migration overwrite.
-    let corrupt_json = r#"{
+    // Readable `.state.json` with an ill-typed decision field OR positional JSON
+    // arrays (`[]`, `{"decisions":{"sample":[true]}}`) must ALL fail strict
+    // object validation rather than triggering a destructive migration overwrite.
+    let state_path = plugins_dir.join(super::status::STATE_FILE);
+    for malformed in [
+        r#"[]"#,
+        r#"{"decisions":{"sample":[true]}}"#,
+        r#"{
   "own": ["mine"],
   "builtin_off": ["git"],
   "decisions": {
     "third": "not-an-object"
   }
-}"#;
-    let state_path = plugins_dir.join(super::status::STATE_FILE);
-    std::fs::write(&state_path, corrupt_json).unwrap();
-
-    let plugins = Plugins::with_discovered_exe(&data, "dev-c", &exe, std::env::consts::OS, cur);
-    let during = call(&plugins, methods::LIST_PLUGINS, serde_json::json!({}))
-        .await
-        .unwrap();
-    assert_eq!(
-        std::fs::read_to_string(&state_path).unwrap(),
-        corrupt_json,
-        "corrupt .state.json must be preserved untouched on disk"
-    );
-    for item in during["plugins"].as_array().unwrap() {
-        assert_ne!(
-            item["status"], "on",
-            "no plugin may run while .state.json fails deserialization: {item}"
+}"#,
+    ] {
+        std::fs::write(&state_path, malformed).unwrap();
+        let plugins =
+            Plugins::with_discovered_exe(&data, "dev-c", &exe, std::env::consts::OS, cur);
+        let during = call(&plugins, methods::LIST_PLUGINS, serde_json::json!({}))
+            .await
+            .unwrap();
+        assert_eq!(during["roots"]["state_unreadable"], true);
+        assert_eq!(
+            std::fs::read_to_string(&state_path).unwrap(),
+            malformed,
+            "malformed .state.json ({malformed}) must be preserved untouched on disk"
         );
-        assert!(item["snapshot"].is_null());
+        for item in during["plugins"].as_array().unwrap() {
+            assert_ne!(
+                item["status"], "on",
+                "no plugin may run while .state.json fails strict object validation: {item}"
+            );
+            assert!(item["snapshot"].is_null());
+            assert!(
+                item["allowed"].as_array().is_some_and(Vec::is_empty),
+                "withheld plugin must advertise empty allowed list: {item}"
+            );
+        }
+        assert!(
+            call(
+                &plugins,
+                methods::NEW_PLUGIN,
+                serde_json::json!({ "id": "nope", "name": "Nope" })
+            )
+            .await
+            .is_err()
+        );
+        assert!(!plugins_dir.join("nope").exists());
     }
-    assert!(
-        call(
-            &plugins,
-            methods::NEW_PLUGIN,
-            serde_json::json!({ "id": "nope", "name": "Nope" })
-        )
-        .await
-        .is_err()
-    );
-    assert!(!plugins_dir.join("nope").exists());
 
     // Once repaired on disk, the next scan loads saved choices cleanly.
+    let plugins = Plugins::with_discovered_exe(&data, "dev-c", &exe, std::env::consts::OS, cur);
     let repaired = serde_json::json!({
         "own": ["mine"],
         "builtin_off": ["git"]
@@ -3972,6 +4056,7 @@ async fn plugins_corrupt_state_json_is_preserved_and_withholds_runnable_plugins(
     let after = call(&plugins, methods::LIST_PLUGINS, serde_json::json!({}))
         .await
         .unwrap();
+    assert_eq!(after["roots"]["state_unreadable"], false);
     let items = after["plugins"].as_array().unwrap();
     assert_eq!(items.iter().find(|p| p["id"] == "mine").unwrap()["own"], true);
     assert_eq!(items.iter().find(|p| p["id"] == "git").unwrap()["status"], "off");
@@ -4013,10 +4098,7 @@ async fn plugins_readonly_dir_prune_failure_schedules_retry_and_flushes_dirty_st
         "failed prune save must leave state_dirty=true"
     );
     assert!(
-        plugins
-            .inner
-            .transient_retry_pending
-            .load(std::sync::atomic::Ordering::SeqCst),
+        lock(&plugins.inner.transient_retry).pending,
         "failed prune save must schedule transient retry"
     );
     let still_stale: super::status::State =
@@ -4040,6 +4122,37 @@ async fn plugins_readonly_dir_prune_failure_schedules_retry_and_flushes_dirty_st
     })
     .await
     .expect("scheduled retry must flush dirty state once plugins_dir becomes writable");
+
+    // Also verify a concurrent RPC save failure advances `transient_retry.epoch`
+    // so an older scan's stale `retry_epoch_before` cannot clear `pending`.
+    let stale_epoch = lock(&plugins.inner.transient_retry).epoch;
+    std::fs::set_permissions(&plugins_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    assert!(
+        plugins
+            .update_state(|state| {
+                state.builtin_off.insert("git".into());
+            })
+            .is_err()
+    );
+    let epoch_after_fail = lock(&plugins.inner.transient_retry).epoch;
+    assert_ne!(epoch_after_fail, stale_epoch);
+    assert!(lock(&plugins.inner.transient_retry).pending);
+    assert!(plugins.inner.state_dirty.load(std::sync::atomic::Ordering::SeqCst));
+    std::fs::set_permissions(&plugins_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if !plugins.inner.state_dirty.load(std::sync::atomic::Ordering::SeqCst) {
+                let on_disk: super::status::State =
+                    serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
+                if on_disk.builtin_off.contains("git") {
+                    return;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("concurrent dirty-state retry must flush once plugins_dir becomes writable");
 
     plugins.shutdown();
 }
