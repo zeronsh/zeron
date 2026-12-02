@@ -657,8 +657,12 @@ const TOOLS: readonly McpToolDefinition[] = [
         prNumber: { type: "integer", minimum: 1, description: "Pull request number." },
         mode: { type: "string", enum: ["quick", "full", "deep"], description: "Review depth (defaults to admin settings)." },
         focus: { type: "string", description: "Optional focus instruction for the reviewer." },
-        model: { type: "string", description: "Optional model override (e.g. 'gpt-5.4')." },
-        reasoningEffort: { type: "string", enum: ["low", "medium", "high"], description: "Reasoning effort override." },
+        model: { type: "string", description: "Optional model override (e.g. 'gpt-6.1-sol', 'gpt-6-astra')." },
+        reasoningEffort: {
+          type: "string",
+          enum: ["low", "medium", "high", "xhigh", "max", "ultra"],
+          description: "Reasoning effort override."
+        },
         enableSpecialists: { type: "boolean", description: "Enable specialist passes (security/infra/concurrency/cross-app)." },
         useBoatVm: { type: "boolean", description: "Allow the harness to spin up an isolated Boat.dev VM on demand for testing/repro." },
         boatMachine: { type: "string", enum: ["small", "default", "large"], description: "Boat.dev VM machine class." },
@@ -765,7 +769,7 @@ const TOOLS: readonly McpToolDefinition[] = [
         syncedRepos: { type: "array", items: { type: "string" }, description: "Repositories synced by Zeron Bot (owner/name)." },
         autoSyncEnabled: { type: "boolean" },
         defaultModel: { type: "string" },
-        defaultReasoningEffort: { type: "string", enum: ["low", "medium", "high"] },
+        defaultReasoningEffort: { type: "string", enum: ["low", "medium", "high", "xhigh", "max", "ultra"] },
         reviewDepth: { type: "string", enum: ["quick", "full", "deep"] },
         enableSpecialists: { type: "boolean" },
         enableBoatVm: { type: "boolean" },

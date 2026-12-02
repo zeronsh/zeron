@@ -29,7 +29,6 @@ import {
   PanelLeftIcon,
   SearchIcon,
   SettingsIcon,
-  SparklesIcon,
   ZeronMark,
 } from "../icons";
 import { ADMIN_NAV_GROUPS, type AdminPageId } from "../nav";
@@ -97,8 +96,6 @@ function PageIcon(props: { id: AdminPageId }) {
       return <GitPullRequestIcon size={15} />;
     case "pages":
       return <FileTextIcon size={15} />;
-    case "chatgpt":
-      return <SparklesIcon size={15} />;
     case "settings":
       return <SettingsIcon size={15} />;
   }
@@ -382,6 +379,8 @@ export function AppShell(props: AppShellProps) {
                         {(item) => {
                           const subItems = () => props.itemSubNav?.[item.id] ?? [];
                           const hasBranch = () => subItems().length > 0;
+                          const isBranchExpanded = () =>
+                            hasBranch() && groupExpanded().includes(`nav:${item.id}`);
                           const badge = () => props.pageBadges?.[item.id] ?? null;
                           const dot = () => props.pageDots?.[item.id] ?? null;
                           const isParentSection = () => props.activePage === item.id;
@@ -409,10 +408,10 @@ export function AppShell(props: AppShellProps) {
                                   <span class="rail-item-label">{item.label}</span>
                                 </span>
                                 <span class="rail-tree-right">
-                                  <Show when={dot()}>
+                                  <Show when={dot() && !isBranchExpanded()}>
                                     {(d) => <span class={`dot ${d()}`} />}
                                   </Show>
-                                  <Show when={badge()}>
+                                  <Show when={badge() && !isBranchExpanded()}>
                                     {(b) => <span class="rail-item-count">{b()}</span>}
                                   </Show>
                                 </span>

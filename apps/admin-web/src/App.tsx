@@ -47,7 +47,6 @@ import {
   type PrRouteTarget,
   type SettingsTabId,
 } from "./nav";
-import { ChatGptConnectionPage } from "./pages/ChatGptConnectionPage";
 import { ErrorsPage } from "./pages/ErrorsPage";
 import { PageDetailView } from "./pages/PageDetailView";
 import { PagesDirectoryPage } from "./pages/PagesDirectoryPage";
@@ -887,8 +886,6 @@ export function App() {
         document.title = pr
           ? `${pr.owner}/${pr.repo}#${pr.prNumber} — Pull Requests · Zeron Admin`
           : "Pull Requests — Zeron Admin";
-      } else if (page === "chatgpt") {
-        document.title = "ChatGPT Connection — Zeron Admin";
       } else if (page === "settings") {
         document.title = "Settings — Zeron Admin";
       } else {
@@ -1084,6 +1081,12 @@ export function App() {
   const settingsSubNav = createMemo<ShellSubNavItem[]>(() => {
     const curTab = settingsTab();
     const onSettings = activePage() === "settings";
+    const cg = chatgptStatus();
+    const connDot = cg
+      ? cg.connected || cg.openaiApiKey.configured
+        ? "dot-public"
+        : "dot-warning"
+      : undefined;
     return [
       {
         id: "general",
@@ -1100,6 +1103,7 @@ export function App() {
       {
         id: "connections",
         label: "Connections",
+        dotClass: connDot,
         active: onSettings && curTab === "connections",
         onSelect: () => navigateSettingsTab("connections"),
       },
@@ -1133,7 +1137,7 @@ export function App() {
   const pageDots = createMemo<Partial<Record<AdminPageId, string | null>>>(() => {
     const cg = chatgptStatus();
     return {
-      chatgpt: cg
+      settings: cg
         ? cg.connected || cg.openaiApiKey.configured
           ? "dot-public"
           : "dot-warning"
@@ -1278,7 +1282,7 @@ export function App() {
                             repo={target().repo}
                             prNumber={target().prNumber}
                             onBack={() => navigateTo("prs")}
-                            onOpenChatGptSettings={() => navigateTo("chatgpt")}
+                            onOpenChatGptSettings={() => navigateSettingsTab("connections")}
                             onOpenGithubSettings={() => navigateSettingsTab("connections")}
                             onOpenMobileNav={() => setMobileNavOpen((v) => !v)}
                             onNotify={notify}
@@ -1333,19 +1337,10 @@ export function App() {
                       </Show>
                     </Match>
 
-                    <Match when={activePage() === "chatgpt"}>
-                      <ChatGptConnectionPage
-                        onStatusChange={setChatgptStatus}
-                        onOpenMobileNav={() => setMobileNavOpen((v) => !v)}
-                        onNotify={notify}
-                      />
-                    </Match>
-
                     <Match when={activePage() === "settings"}>
                       <SettingsPage
                         activeTab={settingsTab()}
                         onSelectTab={navigateSettingsTab}
-                        onOpenChatGpt={() => navigateTo("chatgpt")}
                         onConnectionsUpdated={(c) => setChatgptStatus(c.chatgpt)}
                         onOpenMobileNav={() => setMobileNavOpen((v) => !v)}
                         onNotify={notify}
@@ -1361,6 +1356,7 @@ export function App() {
                   sources={facets().sources}
                   recentPages={recentPages()}
                   onNavigate={navigateTo}
+                  onOpenSettingsTab={navigateSettingsTab}
                   onOpenPage={openPageBySlug}
                   onSetStatus={(status) => {
                     navigateTo("errors");

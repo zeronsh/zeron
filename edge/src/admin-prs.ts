@@ -29,7 +29,7 @@ import {
   submitGitHubPullReview,
   type GitHubPrSummary
 } from "./admin-github";
-import { loadAdminSettings, type BoatMachineClass, type ReasoningEffort } from "./admin-settings";
+import { isValidReasoningEffort, loadAdminSettings, type BoatMachineClass, type ReasoningEffort } from "./admin-settings";
 import type { Env } from "./env";
 import {
   formatGitHubReviewMarkdown,
@@ -720,10 +720,9 @@ export const triggerPrReviewService = async (
       ? options.mode
       : settings.reviewDepth;
   const model = options.model?.trim() || settings.defaultModel;
-  const reasoningEffort: ReasoningEffort =
-    options.reasoningEffort === "low" || options.reasoningEffort === "medium" || options.reasoningEffort === "high"
-      ? options.reasoningEffort
-      : settings.defaultReasoningEffort;
+  const reasoningEffort: ReasoningEffort = isValidReasoningEffort(options.reasoningEffort)
+    ? options.reasoningEffort
+    : settings.defaultReasoningEffort;
   const enableSpecialists =
     typeof options.enableSpecialists === "boolean" ? options.enableSpecialists : settings.enableSpecialists;
   const useBoatVm =

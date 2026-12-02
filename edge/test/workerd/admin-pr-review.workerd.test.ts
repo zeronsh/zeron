@@ -209,10 +209,14 @@ describe("PR Review Dashboard, Settings, ChatGPT & GitHub Connections, PrReviewe
     );
     expect(getSettings.status).toBe(200);
     const initial = (await getSettings.json()) as {
-      settings: { syncedRepos: string[]; defaultModel: string; enableBoatVm: boolean };
+      settings: { syncedRepos: string[]; defaultModel: string; defaultReasoningEffort: string; enableBoatVm: boolean };
+      models: { id: string; label: string; reasoningLevels: string[] }[];
       environment: { boatConfigured: boolean };
     };
     expect(initial.settings.syncedRepos).toContain("zeronsh/zeron");
+    expect(initial.settings.defaultModel).toBe("gpt-6.1-sol");
+    expect(initial.models.some((m) => m.id === "gpt-6.1-sol")).toBe(true);
+    expect(initial.models.some((m) => m.id === "gpt-6-astra")).toBe(true);
     expect(initial.environment.boatConfigured).toBe(true);
 
     const patchSettings = await callAdmin(
@@ -222,7 +226,8 @@ describe("PR Review Dashboard, Settings, ChatGPT & GitHub Connections, PrReviewe
         headers: authHeaders({ "content-type": "application/json" }),
         body: JSON.stringify({
           syncedRepos: ["zeronsh/zeron", "zeronsh/docs"],
-          defaultModel: "gpt-5.4",
+          defaultModel: "gpt-6-astra",
+          defaultReasoningEffort: "xhigh",
           enableBoatVm: true,
           customInstructions: "Flag any non-constant-time token check."
         })
@@ -231,9 +236,11 @@ describe("PR Review Dashboard, Settings, ChatGPT & GitHub Connections, PrReviewe
     );
     expect(patchSettings.status).toBe(200);
     const patched = (await patchSettings.json()) as {
-      settings: { syncedRepos: string[]; customInstructions: string };
+      settings: { syncedRepos: string[]; defaultModel: string; defaultReasoningEffort: string; customInstructions: string };
     };
     expect(patched.settings.syncedRepos).toEqual(["zeronsh/zeron", "zeronsh/docs"]);
+    expect(patched.settings.defaultModel).toBe("gpt-6-astra");
+    expect(patched.settings.defaultReasoningEffort).toBe("xhigh");
     expect(patched.settings.customInstructions).toContain("constant-time");
 
     const botReposRes = await callAdmin(

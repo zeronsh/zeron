@@ -45,6 +45,7 @@ interface CommandPaletteProps {
   sources: string[];
   recentPages: AdminPageSummary[];
   onNavigate: (page: AdminPageId) => void;
+  onOpenSettingsTab?: (tab: "general" | "reviewer" | "connections" | "access") => void;
   onOpenPage: (slug: string) => void;
   onSetStatus: (status: IssueStatusFilter) => void;
   onSetRange: (range: TimeRange) => void;
@@ -75,6 +76,11 @@ export function CommandPalette(props: CommandPaletteProps) {
 
     if (value.startsWith("page:")) {
       props.onNavigate(value.slice(5) as AdminPageId);
+      return;
+    }
+    if (value.startsWith("settings:")) {
+      const tab = value.slice(9) as "general" | "reviewer" | "connections" | "access";
+      props.onOpenSettingsTab?.(tab);
       return;
     }
     if (value.startsWith("zpage:")) {
@@ -209,8 +215,6 @@ export function CommandPalette(props: CommandPaletteProps) {
                         <FileTextIcon size={13} />
                       ) : item.id === "prs" ? (
                         <GitPullRequestIcon size={13} />
-                      ) : item.id === "chatgpt" ? (
-                        <SparklesIcon size={13} />
                       ) : item.id === "settings" ? (
                         <SettingsIcon size={13} />
                       ) : (
@@ -221,6 +225,24 @@ export function CommandPalette(props: CommandPaletteProps) {
                   </CommandItem>
                 )}
               </For>
+              <CommandItem
+                value="settings:connections"
+                keywords={["chatgpt", "openai", "oauth", "github", "login", "api key", "boat"]}
+              >
+                <CommandItemIcon>
+                  <SparklesIcon size={13} />
+                </CommandItemIcon>
+                <CommandItemText>Settings → Connections (ChatGPT &amp; GitHub)</CommandItemText>
+              </CommandItem>
+              <CommandItem
+                value="settings:reviewer"
+                keywords={["model", "codex", "reasoning", "boat", "vm", "harness"]}
+              >
+                <CommandItemIcon>
+                  <SettingsIcon size={13} />
+                </CommandItemIcon>
+                <CommandItemText>Settings → Reviewer &amp; Boat VM</CommandItemText>
+              </CommandItem>
             </CommandGroup>
 
             <Show when={props.recentPages.length > 0}>

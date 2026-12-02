@@ -3,18 +3,30 @@ import {
   SegmentedControlIndicator,
   SegmentedControlItem,
 } from "@ui-sdk/solid/segmented-control";
-import { createEffect, createMemo, createSignal, For, onCleanup, Show } from "solid-js";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectItemIndicator,
+  SelectTrigger,
+  SelectValue,
+} from "@ui-sdk/solid/select";
+import { createEffect, createMemo, createSignal, For, onCleanup, onSettled, Show } from "solid-js";
 import {
   cancelPrReviewRun,
+  fetchAdminSettings,
   fetchPrReviewRun,
   fetchPullRequestDetail,
   postPrCommentApi,
   submitPrGithubReviewApi,
   triggerPrReviewApi,
 } from "../api";
+import { SwitchControl } from "../components/SwitchControl";
 import { formatRelativeTime, formatUtcTimestamp } from "../format";
 import {
   CheckCircleIcon,
+  CheckIcon,
+  ChevronDownIcon,
   ChevronLeftIcon,
   ChevronRightIcon,
   CpuIcon,
@@ -37,8 +49,10 @@ import type {
   PullRequestDetailResponse,
   ReviewDepth,
   ReviewFinding,
+  ReviewModelOption,
 } from "../types";
 import { gradeToneClass } from "./PullRequestsPage";
+import { FALLBACK_REVIEW_MODELS } from "./SettingsPage";
 
 interface PullRequestDetailViewProps {
   owner: string;
@@ -87,6 +101,21 @@ function parsePatchLines(patch: string | undefined): ParsedDiffLine[] {
 
 const SEVERITY_ORDER: Record<string, number> = { P0: 0, P1: 1, P2: 2, style: 3 };
 
+const BOAT_MACHINE_OPTIONS: { value: BoatMachineClass; label: string }[] = [
+  { value: "small", label: "Small VM" },
+  { value: "default", label: "Default VM" },
+  { value: "large", label: "Large VM" },
+];
+
+const PUBLISH_EVENT_OPTIONS: {
+  value: "COMMENT" | "REQUEST_CHANGES" | "APPROVE";
+  label: string;
+}[] = [
+  { value: "COMMENT", label: "Comment review" },
+  { value: "REQUEST_CHANGES", label: "Request changes" },
+  { value: "APPROVE", label: "Approve PR" },
+];
+
 export function PullRequestDetailView(props: PullRequestDetailViewProps) {
   const [detail, setDetail] = createSignal<PullRequestDetailResponse | null>(null);
   const [loading, setLoading] = createSignal(true);
@@ -96,6 +125,12 @@ export function PullRequestDetailView(props: PullRequestDetailViewProps) {
 
   // Review launch controls
   const [reviewMode, setReviewMode] = createSignal<ReviewDepth>("full");
+  const [modelCatalog, setModelCatalog] = createSignal<ReviewModelOption[]>([
+    ...FALLBACK_REVIEW_MODELS,
+  ]);
+  const [selectedModel, setSelectedModel] = createSignal<string>(
+    FALLBACK_REVIEW_MODELS[0]?.id ?? "gpt-6.1-sol",
+  );
   const [reviewFocus, setReviewFocus] = createSignal("");
   const [useBoatVm, setUseBoatVm] = createSignal(true);
   const [boatMachine, setBoatMachine] = createSignal<BoatMachineClass>("default");
@@ -103,6 +138,29 @@ export function PullRequestDetailView(props: PullRequestDetailViewProps) {
   const [selectedReviewId, setSelectedReviewId] = createSignal<string | null>(null);
   const [showDropped, setShowDropped] = createSignal(false);
   const [showSteps, setShowSteps] = createSignal(true);
+
+  onSettled(() => {
+    fetchAdminSettings()
+      .then((res) => {
+        if (res.models && res.models.length > 0) {
+          setModelCatalog(res.models);
+        }
+        const catalogIds = (res.models ?? FALLBACK_REVIEW_MODELS).map((m) => m.id);
+        if (res.settings.defaultModel && catalogIds.includes(res.settings.defaultModel)) {
+          setSelectedModel(res.settings.defaultModel);
+        }
+        setReviewMode(res.settings.reviewDepth);
+        setUseBoatVm(res.settings.enableBoatVm);
+        setBoatMachine(res.settings.boatMachine);
+      })
+      .catch(() => {
+        // Non-fatal: defaults already initialized
+      });
+  });
+
+  const modelOptions = createMemo(() =>
+    modelCatalog().map((m) => ({ value: m.id, label: m.label })),
+  );
 
   // Publish review / inline comment controls
   const [postAs, setPostAs] = createSignal<"auto" | "user" | "bot">("auto");
@@ -262,6 +320,7 @@ export function PullRequestDetailView(props: PullRequestDetailViewProps) {
     try {
       const run = await triggerPrReviewApi(props.owner, props.repo, props.prNumber, {
         mode: reviewMode(),
+        model: selectedModel(),
         focus: reviewFocus().trim() || undefined,
         useBoatVm: useBoatVm(),
         boatMachine: boatMachine(),
@@ -565,6 +624,7 @@ export function PullRequestDetailView(props: PullRequestDetailViewProps) {
               {/* Workbench Tabs */}
               <div class="pr-tabs-row">
                 <SegmentedControl
+                  class="seg-sans"
                   value={tab()}
                   onValueChange={(v) => {
                     if (v) setTab(v as DetailTab);
@@ -596,7 +656,7 @@ export function PullRequestDetailView(props: PullRequestDetailViewProps) {
                       </button>
                     }
                   >
-                    <span class="identity-label">Post as:</span>
+                    <span class="identity-label">Post as</span>
                     <button
                       type="button"
                       class={{
@@ -630,8 +690,8 @@ export function PullRequestDetailView(props: PullRequestDetailViewProps) {
                   <Show when={!llmReady()}>
                     <div class="inline-alert inline-alert-warning row-between">
                       <span>
-                        Connect ChatGPT (or configure an OpenAI API key fallback) to trigger
-                        automated PR reviews.
+                        Connect ChatGPT (or configure an OpenAI API key fallback) in Settings to
+                        trigger automated PR reviews.
                       </span>
                       <button
                         type="button"
@@ -639,7 +699,7 @@ export function PullRequestDetailView(props: PullRequestDetailViewProps) {
                         onClick={() => props.onOpenChatGptSettings()}
                       >
                         <SparklesIcon size={12} />
-                        <span>Connect ChatGPT</span>
+                        <span>Open Connections</span>
                       </button>
                     </div>
                   </Show>
@@ -650,6 +710,7 @@ export function PullRequestDetailView(props: PullRequestDetailViewProps) {
                       <div class="launcher-group">
                         <span class="launcher-label">Depth</span>
                         <SegmentedControl
+                          class="seg-sans"
                           value={reviewMode()}
                           onValueChange={(v) => {
                             if (v) setReviewMode(v as ReviewDepth);
@@ -662,30 +723,82 @@ export function PullRequestDetailView(props: PullRequestDetailViewProps) {
                         </SegmentedControl>
                       </div>
 
-                      <label class="launcher-toggle">
-                        <input
-                          type="checkbox"
-                          class="toggle-checkbox"
+                      <Select
+                        value={selectedModel()}
+                        items={modelOptions()}
+                        modal={false}
+                        onValueChange={(v) => {
+                          if (v) setSelectedModel(v);
+                        }}
+                      >
+                        <SelectTrigger
+                          class="facet-select-trigger has-value"
+                          aria-label="Review model"
+                        >
+                          <SparklesIcon size={11} />
+                          <SelectValue>
+                            {modelCatalog().find((m) => m.id === selectedModel())?.label ??
+                              selectedModel()}
+                          </SelectValue>
+                          <ChevronDownIcon size={11} />
+                        </SelectTrigger>
+                        <SelectContent>
+                          <For each={modelCatalog()}>
+                            {(m) => (
+                              <SelectItem value={m.id}>
+                                <SelectItemIndicator>
+                                  <CheckIcon size={12} />
+                                </SelectItemIndicator>
+                                <span>{m.label}</span>
+                              </SelectItem>
+                            )}
+                          </For>
+                        </SelectContent>
+                      </Select>
+
+                      <div class="launcher-toggle">
+                        <SwitchControl
+                          size="sm"
+                          aria-label="Boat.dev VM on demand"
                           checked={useBoatVm()}
-                          onChange={(e) => setUseBoatVm(e.currentTarget.checked)}
+                          onChange={(checked) => setUseBoatVm(checked)}
                         />
-                        <CpuIcon size={13} />
-                        <span>Boat.dev VM on demand</span>
-                      </label>
+                        <CpuIcon size={12} />
+                        <span>Boat VM</span>
+                      </div>
 
                       <Show when={useBoatVm()}>
-                        <select
-                          class="compact-select"
+                        <Select
                           value={boatMachine()}
-                          onChange={(e) =>
-                            setBoatMachine(e.currentTarget.value as BoatMachineClass)
-                          }
-                          aria-label="Boat VM machine class"
+                          items={BOAT_MACHINE_OPTIONS}
+                          modal={false}
+                          onValueChange={(v) => {
+                            if (v) setBoatMachine(v as BoatMachineClass);
+                          }}
                         >
-                          <option value="small">small VM</option>
-                          <option value="default">default VM</option>
-                          <option value="large">large VM</option>
-                        </select>
+                          <SelectTrigger
+                            class="facet-select-trigger"
+                            aria-label="Boat VM machine class"
+                          >
+                            <SelectValue>
+                              {BOAT_MACHINE_OPTIONS.find((o) => o.value === boatMachine())?.label ??
+                                "Default VM"}
+                            </SelectValue>
+                            <ChevronDownIcon size={11} />
+                          </SelectTrigger>
+                          <SelectContent>
+                            <For each={BOAT_MACHINE_OPTIONS}>
+                              {(opt) => (
+                                <SelectItem value={opt.value}>
+                                  <SelectItemIndicator>
+                                    <CheckIcon size={12} />
+                                  </SelectItemIndicator>
+                                  <span>{opt.label}</span>
+                                </SelectItem>
+                              )}
+                            </For>
+                          </SelectContent>
+                        </Select>
                       </Show>
 
                       <input
@@ -824,22 +937,41 @@ export function PullRequestDetailView(props: PullRequestDetailViewProps) {
                             {/* Publish to GitHub Bar */}
                             <div class="review-publish-bar">
                               <div class="row-gap">
-                                <select
-                                  class="compact-select"
+                                <Select
                                   value={publishEvent()}
-                                  onChange={(e) =>
-                                    setPublishEvent(
-                                      e.currentTarget.value as
-                                        | "COMMENT"
-                                        | "REQUEST_CHANGES"
-                                        | "APPROVE",
-                                    )
-                                  }
+                                  items={PUBLISH_EVENT_OPTIONS}
+                                  modal={false}
+                                  onValueChange={(v) => {
+                                    if (v) {
+                                      setPublishEvent(
+                                        v as "COMMENT" | "REQUEST_CHANGES" | "APPROVE",
+                                      );
+                                    }
+                                  }}
                                 >
-                                  <option value="COMMENT">Comment review</option>
-                                  <option value="REQUEST_CHANGES">Request changes</option>
-                                  <option value="APPROVE">Approve PR</option>
-                                </select>
+                                  <SelectTrigger
+                                    class="facet-select-trigger"
+                                    aria-label="GitHub review action"
+                                  >
+                                    <SelectValue>
+                                      {PUBLISH_EVENT_OPTIONS.find((o) => o.value === publishEvent())
+                                        ?.label ?? "Comment review"}
+                                    </SelectValue>
+                                    <ChevronDownIcon size={11} />
+                                  </SelectTrigger>
+                                  <SelectContent>
+                                    <For each={PUBLISH_EVENT_OPTIONS}>
+                                      {(opt) => (
+                                        <SelectItem value={opt.value}>
+                                          <SelectItemIndicator>
+                                            <CheckIcon size={12} />
+                                          </SelectItemIndicator>
+                                          <span>{opt.label}</span>
+                                        </SelectItem>
+                                      )}
+                                    </For>
+                                  </SelectContent>
+                                </Select>
                                 <button
                                   type="button"
                                   class="btn btn-primary btn-xs"

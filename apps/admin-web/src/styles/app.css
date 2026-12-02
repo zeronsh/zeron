@@ -5693,10 +5693,309 @@
   word-break: break-word;
 }
 
+/* ============================================================================
+   Design Engineer Polish: Spin, Tactile Switch, Hairline Settings, Model Picker,
+   Embedded ChatGPT Panel & Aligned PR Workbench
+   ============================================================================ */
+
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.spin {
+  animation: spin 780ms linear infinite;
+}
+
+.ml-6 {
+  margin-left: 6px;
+}
+
+.facet-select-trigger.has-value {
+  border-color: var(--accent-border);
+  background: var(--accent-tint);
+  color: var(--ink);
+}
+
+/* Accessible pill switch replacing raw browser checkboxes */
+.switch-btn {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  width: 34px;
+  height: 19px;
+  padding: 2px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-recessed);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background-color 140ms ease, border-color 140ms ease;
+}
+
+.switch-btn:hover:not(:disabled) {
+  border-color: var(--ink-4);
+}
+
+.switch-btn:focus-visible {
+  outline: 2px solid var(--accent-ring);
+  outline-offset: 2px;
+}
+
+.switch-btn.is-checked {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+
+.switch-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.switch-thumb {
+  width: 13px;
+  height: 13px;
+  border-radius: 999px;
+  background: var(--ink-2);
+  transform: translateX(0);
+  transition: transform 150ms cubic-bezier(0.22, 1, 0.36, 1), background-color 140ms ease;
+}
+
+.switch-btn.is-checked .switch-thumb {
+  background: #ffffff;
+  transform: translateX(15px);
+}
+
+.switch-btn-sm {
+  width: 28px;
+  height: 16px;
+  padding: 2px;
+}
+
+.switch-btn-sm .switch-thumb {
+  width: 10px;
+  height: 10px;
+}
+
+.switch-btn-sm.is-checked .switch-thumb {
+  transform: translateX(12px);
+}
+
+/* Linear-style hairline grouped Settings rows */
+.settings-tabs-bar {
+  padding: 10px 24px;
+}
+
+.settings-card.settings-list {
+  padding: 0;
+  overflow: hidden;
+}
+
+.settings-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 18px;
+  padding: 15px 18px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.settings-row:last-child {
+  border-bottom: 0;
+}
+
+.settings-row-col {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+}
+
+.settings-row-sub {
+  padding-left: 28px;
+  background: rgba(255, 255, 255, 0.015);
+}
+
+.settings-row-info {
+  flex: 1;
+  min-width: 0;
+}
+
+/* Codex Model Catalog Picker */
+.model-picker-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.model-select-trigger {
+  width: 100%;
+  min-height: 36px;
+  padding: 6px 10px 6px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--bg-recessed);
+  color: var(--ink);
+  font-size: 12.5px;
+  justify-content: space-between;
+}
+
+.model-select-trigger:hover {
+  border-color: var(--border-strong);
+  background: var(--bg-elevated);
+}
+
+.model-trigger-label {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+}
+
+.model-trigger-id {
+  font-size: 11px;
+  color: var(--ink-3);
+}
+
+.model-select-content {
+  min-width: 340px;
+  max-width: 460px;
+}
+
+.model-select-item {
+  align-items: flex-start;
+  padding: 7px 10px;
+  height: auto;
+}
+
+.model-option-body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+
+.model-option-top {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+}
+
+.model-option-name {
+  font-size: 12.5px;
+  font-weight: 540;
+  color: var(--ink);
+}
+
+.model-option-id {
+  font-size: 10.5px;
+  color: var(--ink-3);
+}
+
+.model-option-desc {
+  font-size: 11.5px;
+  color: var(--ink-3);
+  line-height: 1.4;
+}
+
+/* Embedded ChatGPT Connection Panel */
+.conn-mini-icon-accent {
+  border-color: var(--accent-border);
+  background: var(--accent-tint);
+  color: var(--accent-soft);
+}
+
+.conn-auth-body {
+  padding-top: 12px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.sub-panel {
+  padding: 13px 14px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-recessed);
+}
+
+/* PR Directory & Workbench Alignment */
+.pr-cols-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  height: 32px;
+  padding: 0 24px;
+  background: rgba(255, 255, 255, 0.015);
+  border-bottom: 1px solid var(--border-subtle);
+  font-size: 11px;
+  font-weight: 520;
+  letter-spacing: 0.01em;
+  color: var(--ink-3);
+  user-select: none;
+}
+
+.pr-cols-right {
+  padding-right: 32px;
+}
+
+.pr-row {
+  padding: 12px 24px;
+}
+
+.pr-diff-stat {
+  font-size: 11px;
+}
+
+.pr-ext-link {
+  opacity: 0.45;
+  transition: opacity 100ms ease, color 100ms ease, background-color 100ms ease;
+}
+
+.pr-row:hover .pr-ext-link,
+.pr-row:focus-within .pr-ext-link {
+  opacity: 1;
+}
+
+.pr-hero-band {
+  padding: 16px 24px 12px;
+}
+
+.pr-tab-scroll {
+  padding: 18px 24px 44px;
+}
+
+.review-launcher {
+  padding: 11px 14px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+}
+
+.review-launcher-row {
+  gap: 9px;
+}
+
+.launcher-toggle {
+  padding: 0 4px;
+  gap: 6px;
+  user-select: none;
+}
+
+.launcher-focus {
+  height: 28px;
+  font-size: 12px;
+}
+
 @media (max-width: 900px) {
   .settings-split-grid,
   .settings-field-grid {
     grid-template-columns: 1fr;
+  }
+
+  .settings-row {
+    flex-direction: column;
+    align-items: flex-start;
   }
 
   .diff-workspace {
@@ -5715,9 +6014,19 @@
 }
 
 @media (max-width: 640px) {
+  .settings-tabs-bar,
+  .pr-hero-band {
+    padding-left: 14px;
+    padding-right: 14px;
+  }
+
   .settings-scroll,
   .pr-tab-scroll {
     padding: 14px 14px 36px;
+  }
+
+  .pr-cols-head {
+    display: none;
   }
 
   .pr-row {
@@ -5738,6 +6047,12 @@
   .diff-add-comment-btn {
     opacity: 0.75;
   }
+}
+
+.vm-output-mini {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
 }
 
 @media (prefers-reduced-motion: reduce) {

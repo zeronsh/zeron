@@ -22,6 +22,7 @@ import { DurableObject } from "cloudflare:workers";
 import {
   CHATGPT_RESPONSES_URL,
   OPENAI_RESPONSES_URL,
+  refreshStoredChatGptToken,
   resolveAdminLlmCredentials,
   type ResolvedLlmCredential
 } from "./admin-chatgpt";
@@ -32,6 +33,7 @@ import {
   listPullRequestFiles,
   submitGitHubPullReview
 } from "./admin-github";
+import type { ReasoningEffort } from "./admin-settings";
 import { BoatProvider } from "./cloud/providers/boat";
 import type { SandboxMachine } from "./cloud/sandbox-provider";
 import type { Env } from "./env";
@@ -80,7 +82,7 @@ export interface StartReviewPayload {
   readonly mode: ReviewDepth;
   readonly focus?: string;
   readonly model: string;
-  readonly reasoningEffort: "low" | "medium" | "high";
+  readonly reasoningEffort: ReasoningEffort;
   readonly enableSpecialists: boolean;
   readonly useBoatVm: boolean;
   readonly boatMachine: SandboxMachine;
@@ -151,6 +153,62 @@ const json = (body: unknown, status = 200): Response =>
 const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
 
 const shellQuote = (value: string): string => `'${value.replace(/'/g, `'\\''`)}'`;
+
+const utf8ToBase64 = (value: string): string => {
+  const bytes = new TextEncoder().encode(value);
+  const chunkSize = 0x8000;
+  let binary = "";
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+  }
+  return btoa(binary);
+};
+
+const formatLlmHttpError = (
+  kind: "chatgpt" | "openai_api",
+  status: number,
+  rawText: string,
+  viaBoatVm: boolean,
+  boatVmAvailable: boolean
+): string => {
+  const trimmed = rawText.trim();
+  // Try JSON error extraction first
+  if (trimmed.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(trimmed) as {
+        error?: { message?: unknown; code?: unknown } | string;
+        detail?: unknown;
+        message?: unknown;
+      };
+      const msg =
+        (typeof parsed.error === "object" && parsed.error !== null && typeof parsed.error.message === "string"
+          ? parsed.error.message
+          : typeof parsed.error === "string"
+            ? parsed.error
+            : undefined) ??
+        (typeof parsed.detail === "string" ? parsed.detail : undefined) ??
+        (typeof parsed.message === "string" ? parsed.message : undefined);
+      if (msg) {
+        return `${kind === "chatgpt" ? "ChatGPT" : "OpenAI"} API error (HTTP ${status}${viaBoatVm ? " via Boat VM" : ""}): ${msg.slice(0, 320)}`;
+      }
+    } catch {
+      // fall through
+    }
+  }
+  // Never dump raw HTML/CSS challenge pages into error banners or toasts
+  if (/<(?:!doctype|html|head|style)\b/i.test(trimmed)) {
+    if (kind === "chatgpt" && status === 403) {
+      if (viaBoatVm) {
+        return "ChatGPT blocked the Boat.dev VM request with an anti-bot challenge (HTTP 403). Add an OpenAI API key fallback in Settings → Connections for reliable headless reviews.";
+      }
+      return boatVmAvailable
+        ? "ChatGPT blocked the Cloudflare Worker request (HTTP 403). Enable Boat.dev VM egress or configure an OpenAI API key in Settings → Connections."
+        : "ChatGPT blocked the Cloudflare Worker request (HTTP 403). Enable Boat.dev VM on demand or configure an OpenAI API key in Settings → Connections.";
+    }
+    return `${kind === "chatgpt" ? "ChatGPT" : "OpenAI"} returned an HTML error page (HTTP ${status}${viaBoatVm ? " via Boat VM" : ""}).`;
+  }
+  return `LLM request failed (${kind} HTTP ${status}${viaBoatVm ? " via Boat VM" : ""}): ${trimmed.slice(0, 260) || "empty response"}`;
+};
 
 /** Extract JSON object from model text that may contain prose or markdown code fences. */
 export const extractJsonObject = (raw: string): Record<string, unknown> | undefined => {
@@ -575,7 +633,7 @@ export class PrReviewer extends DurableObject<Env> {
 
       if (!creds.primary) {
         throw new Error(
-          "No ChatGPT login or OpenAI API key is connected. Connect ChatGPT under Settings → ChatGPT Login first."
+          "No ChatGPT login or OpenAI API key is connected. Connect ChatGPT or an OpenAI API key under Settings → Connections first."
         );
       }
       if (!botTok.ok) {
@@ -767,11 +825,89 @@ export class PrReviewer extends DurableObject<Env> {
         return JSON.stringify({ error: `Unknown tool: ${call.name}` });
       };
 
+      let activeCred: ResolvedLlmCredential = creds.primary;
+      let preferBoatEgress = false;
+
+      const supportsReasoning = (modelId: string): boolean =>
+        modelId.startsWith("gpt-6") ||
+        modelId.startsWith("gpt-5") ||
+        modelId.startsWith("gpt-daybreak") ||
+        modelId.startsWith("o");
+
+      const callViaBoatVm = async (
+        cred: Extract<ResolvedLlmCredential, { kind: "chatgpt" }>,
+        endpoint: string,
+        body: Record<string, unknown>
+      ): Promise<{ ok: true; result: LlmResponseResult } | { ok: false; status: number; bodyText: string }> => {
+        const sandboxId = await ensureBoatVm(botTok.token, pr.headSha, "ChatGPT API egress");
+        const bodyB64 = utf8ToBase64(JSON.stringify(body));
+        const chunkSize = 24_000;
+
+        // Write payload in <=24KB chunks to avoid Linux MAX_ARG_STRLEN (128KB E2BIG) on large diffs
+        for (let offset = 0; offset < bodyB64.length; offset += chunkSize) {
+          const chunk = bodyB64.slice(offset, offset + chunkSize);
+          const writeCmd =
+            offset === 0
+              ? `rm -f /tmp/.req.b64 /tmp/.req.json /tmp/.resp.out && printf '%s' ${shellQuote(chunk)} > /tmp/.req.b64`
+              : `printf '%s' ${shellQuote(chunk)} >> /tmp/.req.b64`;
+          const writeRes = await boatProvider!.exec(sandboxId, {
+            command: `bash -c ${shellQuote(writeCmd)}`,
+            timeoutSeconds: 30
+          });
+          if (writeRes.exitCode !== 0) {
+            throw new Error(
+              `Failed to stage LLM payload in Boat VM (exit ${writeRes.exitCode}): ${writeRes.stderr.slice(0, 200)}`
+            );
+          }
+        }
+
+        const curlArgs = [
+          `curl -sS -o /tmp/.resp.out -w '__HTTP_STATUS__:%{http_code}\\n' -X POST ${shellQuote(endpoint)}`,
+          `-H 'content-type: application/json'`,
+          `-H 'accept: text/event-stream'`,
+          `-H ${shellQuote(`authorization: Bearer ${cred.accessToken}`)}`,
+          `-H 'OpenAI-Beta: responses=experimental'`,
+          `-H 'originator: codex_cli_rs'`,
+          `-H 'user-agent: codex_cli_rs/0.163.0'`,
+          ...(cred.accountId ? [`-H ${shellQuote(`chatgpt-account-id: ${cred.accountId}`)}`] : []),
+          `--data-binary @/tmp/.req.json`
+        ].join(" ");
+
+        const proxyCmd = `base64 -d /tmp/.req.b64 > /tmp/.req.json && ${curlArgs} && cat /tmp/.resp.out; rc=$?; rm -f /tmp/.req.b64 /tmp/.req.json /tmp/.resp.out; exit $rc`;
+        const execRes = await boatProvider!.exec(sandboxId, {
+          command: `bash -c ${shellQuote(proxyCmd)}`,
+          timeoutSeconds: 180
+        });
+
+        const rawOut = execRes.stdout ?? "";
+        const statusMatch = /^__HTTP_STATUS__:(\d+)\r?\n?([\s\S]*)$/.exec(rawOut);
+        if (!statusMatch) {
+          const detail = (execRes.stderr || rawOut).trim().slice(0, 260) || "empty response";
+          return { ok: false, status: execRes.exitCode === 0 ? 502 : 500, bodyText: detail };
+        }
+
+        const httpStatus = Number(statusMatch[1]);
+        const respBody = statusMatch[2] ?? "";
+        if (httpStatus < 200 || httpStatus >= 300) {
+          return { ok: false, status: httpStatus, bodyText: respBody };
+        }
+
+        const contentType = respBody.includes("data:") ? "text/event-stream" : "application/json";
+        const parsed = await parseResponsesOutput(
+          new Response(respBody, {
+            status: httpStatus,
+            headers: { "content-type": contentType }
+          })
+        );
+        return { ok: true, result: parsed };
+      };
+
       const callModel = async (
         cred: ResolvedLlmCredential,
         systemPrompt: string,
         inputItems: Record<string, unknown>[],
-        allowTools: boolean
+        allowTools: boolean,
+        retriedAuth = false
       ): Promise<LlmResponseResult> => {
         const isChatGpt = cred.kind === "chatgpt";
         const endpoint = isChatGpt ? CHATGPT_RESPONSES_URL : OPENAI_RESPONSES_URL;
@@ -782,10 +918,44 @@ export class PrReviewer extends DurableObject<Env> {
           store: false,
           ...(isChatGpt ? { stream: true } : {}),
           ...(allowTools ? { tools } : {}),
-          ...(payload.model.startsWith("gpt-5") || payload.model.startsWith("o")
-            ? { reasoning: { effort: payload.reasoningEffort } }
-            : {})
+          ...(supportsReasoning(payload.model) ? { reasoning: { effort: payload.reasoningEffort } } : {})
         };
+
+        const tryRefreshAndRetry = async (): Promise<LlmResponseResult | null> => {
+          if (!isChatGpt || retriedAuth) return null;
+          const refreshed = await refreshStoredChatGptToken(this.env);
+          if (!refreshed.ok) return null;
+          const nextCred: ResolvedLlmCredential = {
+            kind: "chatgpt",
+            accessToken: refreshed.payload.accessToken,
+            accountId: refreshed.payload.accountId
+          };
+          activeCred = nextCred;
+          await this.addStep(state, state.stage, "Refreshed ChatGPT OAuth token automatically");
+          return callModel(nextCred, systemPrompt, inputItems, allowTools, true);
+        };
+
+        // Once Boat VM egress was required for ChatGPT, stay on it for the rest of the run
+        if (isChatGpt && preferBoatEgress && boatVmAvailable) {
+          const vmRes = await callViaBoatVm(cred, endpoint, body);
+          if (vmRes.ok) return vmRes.result;
+          if (vmRes.status === 401) {
+            const retried = await tryRefreshAndRetry();
+            if (retried) return retried;
+          }
+          if (creds.fallback) {
+            activeCred = creds.fallback;
+            state.provider = creds.fallback.kind;
+            await this.addStep(
+              state,
+              state.stage,
+              `ChatGPT via Boat VM failed (HTTP ${vmRes.status}); switching to configured OpenAI API key`
+            );
+            return callModel(creds.fallback, systemPrompt, inputItems, allowTools);
+          }
+          throw new Error(formatLlmHttpError("chatgpt", vmRes.status, vmRes.bodyText, true, boatVmAvailable));
+        }
+
         const headers: Record<string, string> = isChatGpt
           ? {
               "content-type": "application/json",
@@ -793,6 +963,7 @@ export class PrReviewer extends DurableObject<Env> {
               authorization: `Bearer ${cred.accessToken}`,
               "OpenAI-Beta": "responses=experimental",
               originator: "codex_cli_rs",
+              "user-agent": "codex_cli_rs/0.163.0",
               ...(cred.accountId ? { "chatgpt-account-id": cred.accountId } : {})
             }
           : {
@@ -804,54 +975,41 @@ export class PrReviewer extends DurableObject<Env> {
         const resp = await fetch(endpoint, { method: "POST", headers, body: JSON.stringify(body) });
         if (!resp.ok) {
           const text = await resp.text().catch(() => "");
+          if (isChatGpt && resp.status === 401) {
+            const retried = await tryRefreshAndRetry();
+            if (retried) return retried;
+          }
           // Handle Cloudflare egress IP block against chatgpt.com seamlessly:
           // 1) Try OpenAI API key fallback if configured
-          // 2) Or proxy the single ChatGPT request via Boat.dev VM if Boat is enabled
-          if (isChatGpt && (resp.status === 403 || resp.status === 429 || text.includes("cf-"))) {
+          // 2) Or proxy ChatGPT requests via the isolated Boat.dev VM if Boat is enabled
+          if (isChatGpt && (resp.status === 403 || resp.status === 429 || text.includes("cf-") || /<(?:!doctype|html)\b/i.test(text))) {
             if (creds.fallback) {
+              activeCred = creds.fallback;
               state.provider = creds.fallback.kind;
               await this.addStep(
                 state,
                 state.stage,
-                "ChatGPT edge request blocked (HTTP " + resp.status + "); switching to configured OpenAI API key"
+                `ChatGPT edge request blocked (HTTP ${resp.status}); switching to configured OpenAI API key`
               );
               return callModel(creds.fallback, systemPrompt, inputItems, allowTools);
             }
             if (boatVmAvailable) {
+              preferBoatEgress = true;
               await this.addStep(
                 state,
                 state.stage,
                 "Routing ChatGPT request through isolated Boat.dev VM egress"
               );
-              const sandboxId = await ensureBoatVm(botTok.token, pr.headSha, "ChatGPT API egress");
-              const bodyB64 = btoa(unescape(encodeURIComponent(JSON.stringify(body))));
-              const proxyCmd = [
-                `printf '%s' ${shellQuote(bodyB64)} | base64 -d > /tmp/.req.json`,
-                `curl -sS -X POST ${shellQuote(endpoint)}`,
-                `-H 'content-type: application/json'`,
-                `-H 'accept: text/event-stream'`,
-                `-H ${shellQuote(`authorization: Bearer ${cred.accessToken}`)}`,
-                `-H 'OpenAI-Beta: responses=experimental'`,
-                `-H 'originator: codex_cli_rs'`,
-                ...(cred.accountId ? [`-H ${shellQuote(`chatgpt-account-id: ${cred.accountId}`)}`] : []),
-                `--data-binary @/tmp/.req.json`,
-                `; rc=$?; rm -f /tmp/.req.json; exit $rc`
-              ].join(" ");
-              const execRes = await boatProvider!.exec(sandboxId, {
-                command: `bash -c ${shellQuote(proxyCmd)}`,
-                timeoutSeconds: 120
-              });
-              if (execRes.exitCode === 0 && execRes.stdout.trim()) {
-                return parseResponsesOutput(
-                  new Response(execRes.stdout, {
-                    status: 200,
-                    headers: { "content-type": execRes.stdout.includes("data:") ? "text/event-stream" : "application/json" }
-                  })
-                );
+              const vmRes = await callViaBoatVm(cred, endpoint, body);
+              if (vmRes.ok) return vmRes.result;
+              if (vmRes.status === 401) {
+                const retried = await tryRefreshAndRetry();
+                if (retried) return retried;
               }
+              throw new Error(formatLlmHttpError("chatgpt", vmRes.status, vmRes.bodyText, true, boatVmAvailable));
             }
           }
-          throw new Error(`LLM request failed (${cred.kind} HTTP ${resp.status}): ${text.slice(0, 300)}`);
+          throw new Error(formatLlmHttpError(cred.kind, resp.status, text, false, boatVmAvailable));
         }
         return parseResponsesOutput(resp);
       };
@@ -861,8 +1019,13 @@ export class PrReviewer extends DurableObject<Env> {
         userPrompt: string,
         maxTurns: number
       ): Promise<string> => {
-        const activeCred = creds.primary!;
-        const items: Record<string, unknown>[] = [{ role: "user", content: userPrompt }];
+        const items: Record<string, unknown>[] = [
+          {
+            type: "message",
+            role: "user",
+            content: [{ type: "input_text", text: userPrompt }]
+          }
+        ];
         let lastText = "";
 
         for (let turn = 0; turn < maxTurns; turn++) {

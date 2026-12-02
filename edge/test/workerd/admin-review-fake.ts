@@ -237,7 +237,7 @@ export const createAdminReviewFake = () => {
 
   const handleLlm = async (request: Request, url: URL, body: unknown): Promise<Response> => {
     if (request.method === "GET" && url.pathname === "/v1/models") {
-      return json({ data: [{ id: "gpt-5.4" }] });
+      return json({ data: [{ id: "gpt-6.1-sol" }, { id: "gpt-6-astra" }] });
     }
     const req = (body ?? {}) as {
       instructions?: string;
@@ -249,8 +249,26 @@ export const createAdminReviewFake = () => {
     const inputText = inputArr
       .map((item) => {
         if (typeof item === "string") return item;
-        if (typeof item === "object" && item !== null && typeof (item as { content?: unknown }).content === "string") {
-          return (item as { content: string }).content;
+        if (typeof item === "object" && item !== null) {
+          const content = (item as { content?: unknown }).content;
+          if (typeof content === "string") {
+            return content;
+          }
+          if (Array.isArray(content)) {
+            return content
+              .map((part) => {
+                if (typeof part === "string") return part;
+                if (
+                  typeof part === "object" &&
+                  part !== null &&
+                  typeof (part as { text?: unknown }).text === "string"
+                ) {
+                  return (part as { text: string }).text;
+                }
+                return JSON.stringify(part);
+              })
+              .join("\n");
+          }
         }
         return JSON.stringify(item);
       })

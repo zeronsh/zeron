@@ -5,11 +5,15 @@
 import { checkAdminCsrf, parseAdminAccess, resolveAdminAuth, type AdminActor } from "./admin-auth";
 import { getChatGptConnectionStatus } from "./admin-chatgpt";
 import { getAdminGithubConnectionStatus, isValidRepoName } from "./admin-github";
+import { CLOUD_MODELS } from "./cloud/models";
 import type { Env } from "./env";
 import type { ReviewDepth } from "./pr-review-grade";
 
 export type BoatMachineClass = "small" | "default" | "large";
-export type ReasoningEffort = "low" | "medium" | "high";
+export const VALID_REASONING_EFFORTS = ["low", "medium", "high", "xhigh", "max", "ultra"] as const;
+export type ReasoningEffort = (typeof VALID_REASONING_EFFORTS)[number];
+export const isValidReasoningEffort = (v: unknown): v is ReasoningEffort =>
+  typeof v === "string" && (VALID_REASONING_EFFORTS as readonly string[]).includes(v);
 
 export interface AdminSettings {
   readonly syncedRepos: readonly string[];
@@ -29,7 +33,7 @@ export interface AdminSettings {
 export const DEFAULT_ADMIN_SETTINGS: AdminSettings = {
   syncedRepos: ["zeronsh/zeron"],
   autoSyncEnabled: true,
-  defaultModel: "gpt-5.4",
+  defaultModel: CLOUD_MODELS.codex[0]?.id ?? "gpt-6.1-sol",
   defaultReasoningEffort: "high",
   reviewDepth: "full",
   enableSpecialists: true,
@@ -85,10 +89,9 @@ export const loadAdminSettings = async (env: Env): Promise<AdminSettings> => {
     .catch(() => null);
 
   if (!row) return DEFAULT_ADMIN_SETTINGS;
-  const effort: ReasoningEffort =
-    row.default_reasoning_effort === "low" || row.default_reasoning_effort === "medium" || row.default_reasoning_effort === "high"
-      ? row.default_reasoning_effort
-      : "high";
+  const effort: ReasoningEffort = isValidReasoningEffort(row.default_reasoning_effort)
+    ? row.default_reasoning_effort
+    : "high";
   const depth: ReviewDepth =
     row.review_depth === "quick" || row.review_depth === "full" || row.review_depth === "deep"
       ? row.review_depth
@@ -151,10 +154,9 @@ export const saveAdminSettings = async (
       typeof patch.defaultModel === "string" && patch.defaultModel.trim().length > 0 && patch.defaultModel.trim().length <= 80
         ? patch.defaultModel.trim()
         : current.defaultModel,
-    defaultReasoningEffort:
-      patch.defaultReasoningEffort === "low" || patch.defaultReasoningEffort === "medium" || patch.defaultReasoningEffort === "high"
-        ? patch.defaultReasoningEffort
-        : current.defaultReasoningEffort,
+    defaultReasoningEffort: isValidReasoningEffort(patch.defaultReasoningEffort)
+      ? patch.defaultReasoningEffort
+      : current.defaultReasoningEffort,
     reviewDepth:
       patch.reviewDepth === "quick" || patch.reviewDepth === "full" || patch.reviewDepth === "deep"
         ? patch.reviewDepth
@@ -253,7 +255,13 @@ export const handleAdminSettingsApi = async (
       connections: {
         chatgpt,
         github
-      }
+      },
+      models: CLOUD_MODELS.codex.map((m) => ({
+        id: m.id,
+        label: m.label,
+        description: m.description,
+        reasoningLevels: m.reasoningLevels
+      }))
     });
   }
 

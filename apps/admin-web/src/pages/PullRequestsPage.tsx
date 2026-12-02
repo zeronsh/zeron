@@ -152,7 +152,7 @@ export function PullRequestsPage(props: PullRequestsPageProps) {
         </div>
       </header>
 
-      {/* Open Typographic Overview Band */}
+      {/* Open Typographic Overview Band (matches ErrorsPage & PagesDirectoryPage) */}
       <section class="overview-band" aria-label="PR Review overview">
         <div class="metrics-row">
           <button
@@ -238,22 +238,23 @@ export function PullRequestsPage(props: PullRequestsPageProps) {
         </div>
       </section>
 
-      {/* Toolbar */}
-      <div class="toolbar">
-        <div class="toolbar-left">
+      {/* Single-Row Search & Filter Bar (matches ErrorsPage & PagesDirectoryPage) */}
+      <div class="filter-bar" role="region" aria-label="Filter pull requests">
+        <div class="filter-bar-left">
           <div class="inline-search">
             <SearchIcon size={13} class="inline-search-icon" />
             <input
-              type="text"
+              type="search"
               class="inline-search-input"
               placeholder="Filter PRs, repo, author, #number…"
+              aria-label="Filter pull requests"
               value={props.searchDraft}
               onInput={(e) => props.onSearchDraftChange(e.currentTarget.value)}
             />
-            <Show when={props.searchDraft}>
+            <Show when={props.searchDraft.length > 0}>
               <button
                 type="button"
-                class="inline-search-clear"
+                class="search-clear-btn"
                 aria-label="Clear search"
                 onClick={() => props.onSearchDraftChange("")}
               >
@@ -263,10 +264,12 @@ export function PullRequestsPage(props: PullRequestsPageProps) {
           </div>
 
           <SegmentedControl
+            class="seg-sans"
             value={props.filters.state}
             onValueChange={(v) => {
               if (v) props.onUpdateFilters({ state: v as PrStateFilter, offset: 0 });
             }}
+            aria-label="PR state filter"
           >
             <SegmentedControlIndicator />
             <SegmentedControlItem value="open">Open</SegmentedControlItem>
@@ -277,6 +280,8 @@ export function PullRequestsPage(props: PullRequestsPageProps) {
 
           <Select
             value={props.filters.repo || ALL_SENTINEL}
+            items={repoOptions()}
+            modal={false}
             onValueChange={(v) =>
               props.onUpdateFilters({
                 repo: !v || v === ALL_SENTINEL ? "" : v,
@@ -284,12 +289,16 @@ export function PullRequestsPage(props: PullRequestsPageProps) {
               })
             }
           >
-            <SelectTrigger class="filter-select-trigger">
+            <SelectTrigger
+              class={{
+                "facet-select-trigger": true,
+                "has-value": Boolean(props.filters.repo),
+              }}
+              aria-label="Filter by repository"
+            >
               <GitHubIcon size={12} />
-              <SelectValue>
-                {props.filters.repo || "All repositories"}
-              </SelectValue>
-              <ChevronDownIcon size={12} />
+              <SelectValue>{props.filters.repo || "All repositories"}</SelectValue>
+              <ChevronDownIcon size={11} />
             </SelectTrigger>
             <SelectContent>
               <For each={repoOptions()}>
@@ -308,7 +317,7 @@ export function PullRequestsPage(props: PullRequestsPageProps) {
           <Show when={hasActiveFilters()}>
             <button
               type="button"
-              class="btn btn-ghost btn-xs"
+              class="filter-reset-btn"
               onClick={() => props.onResetFilters()}
             >
               Reset
@@ -316,22 +325,24 @@ export function PullRequestsPage(props: PullRequestsPageProps) {
           </Show>
         </div>
 
-        <div class="toolbar-right">
-          <span class="toolbar-count tabular">
+        <div class="filter-bar-right">
+          <span class="filter-count tabular">
             {formatCount(props.total)} {props.total === 1 ? "PR" : "PRs"}
           </span>
 
           <Select
             value={props.filters.sort}
+            items={SORT_OPTIONS}
+            modal={false}
             onValueChange={(v) => {
               if (v) props.onUpdateFilters({ sort: v as PrSort, offset: 0 });
             }}
           >
-            <SelectTrigger class="filter-select-trigger">
+            <SelectTrigger class="sort-select-trigger" aria-label="Sort pull requests">
               <SelectValue>
                 {SORT_OPTIONS.find((s) => s.value === props.filters.sort)?.label ?? "Last updated"}
               </SelectValue>
-              <ChevronDownIcon size={12} />
+              <ChevronDownIcon size={11} />
             </SelectTrigger>
             <SelectContent>
               <For each={SORT_OPTIONS}>
@@ -392,6 +403,11 @@ export function PullRequestsPage(props: PullRequestsPageProps) {
             </div>
           }
         >
+          <div class="pr-cols-head" aria-hidden="true">
+            <span>Pull request</span>
+            <span class="pr-cols-right">AI review</span>
+          </div>
+
           <div class="pr-list" role="list">
             <For each={props.items}>
               {(pr) => (

@@ -3,6 +3,14 @@ import {
   SegmentedControlIndicator,
   SegmentedControlItem,
 } from "@ui-sdk/solid/segmented-control";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectItemIndicator,
+  SelectTrigger,
+  SelectValue,
+} from "@ui-sdk/solid/select";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@ui-sdk/solid/tooltip";
 import { createEffect, createMemo, createSignal, For, onCleanup, onSettled, Show } from "solid-js";
 import {
@@ -14,9 +22,13 @@ import {
   saveAdminGithubPat,
   startAdminGithubDevice,
 } from "../api";
+import { ChatGptConnectionPanel } from "../components/ChatGptConnectionPanel";
+import { SwitchControl } from "../components/SwitchControl";
 import { copyText, formatRelativeTime } from "../format";
 import {
   CheckCircleIcon,
+  CheckIcon,
+  ChevronDownIcon,
   CopyIcon,
   CpuIcon,
   ExternalLinkIcon,
@@ -26,7 +38,6 @@ import {
   PlusIcon,
   RefreshIcon,
   ShieldIcon,
-  SparklesIcon,
   TrashIcon,
 } from "../icons";
 import type { SettingsTabId } from "../nav";
@@ -39,12 +50,12 @@ import type {
   ChatGptConnectionStatus,
   ReasoningEffort,
   ReviewDepth,
+  ReviewModelOption,
 } from "../types";
 
 interface SettingsPageProps {
   activeTab: SettingsTabId;
   onSelectTab: (tab: SettingsTabId) => void;
-  onOpenChatGpt: () => void;
   onConnectionsUpdated?: (conns: {
     chatgpt: ChatGptConnectionStatus;
     github: AdminGithubConnectionStatus;
@@ -53,7 +64,74 @@ interface SettingsPageProps {
   onNotify: (kind: "default" | "success" | "error", title: string, description?: string) => void;
 }
 
-const MODEL_PRESETS = ["gpt-5.4", "gpt-5.3-codex", "gpt-5.2-codex", "gpt-5", "o3"];
+export const FALLBACK_REVIEW_MODELS: readonly ReviewModelOption[] = [
+  {
+    id: "gpt-6.1-sol",
+    label: "GPT-6.1-Sol",
+    description: "Latest workhorse model across coding, planning, and review.",
+    defaultEffort: "medium",
+    efforts: ["low", "medium", "high", "xhigh", "max", "ultra"],
+    isDefault: true,
+  },
+  {
+    id: "gpt-6-astra",
+    label: "GPT-6-Astra",
+    description: "Frontier intelligence for the hardest architectural & security reviews.",
+    defaultEffort: "medium",
+    efforts: ["low", "medium", "high", "xhigh", "max", "ultra"],
+  },
+  {
+    id: "gpt-6-sol",
+    label: "GPT-6-Sol",
+    description: "Previous generation workhorse model.",
+    defaultEffort: "medium",
+    efforts: ["low", "medium", "high", "xhigh", "max", "ultra"],
+  },
+  {
+    id: "gpt-6-luna",
+    label: "GPT-6-Luna",
+    description: "Fast and affordable for high-throughput PR triage.",
+    defaultEffort: "medium",
+    efforts: ["low", "medium", "high", "xhigh", "max"],
+  },
+  {
+    id: "gpt-5.6-sol",
+    label: "GPT-5.6-Sol",
+    description: "Older generation workhorse model.",
+    defaultEffort: "medium",
+    efforts: ["low", "medium", "high", "xhigh", "max", "ultra"],
+  },
+  {
+    id: "gpt-5.6-terra",
+    label: "GPT-5.6-Terra",
+    description: "Older balanced speed and intelligence.",
+    defaultEffort: "medium",
+    efforts: ["low", "medium", "high", "xhigh", "max", "ultra"],
+  },
+  {
+    id: "gpt-5.6-luna",
+    label: "GPT-5.6-Luna",
+    description: "Older fast and affordable model.",
+    defaultEffort: "medium",
+    efforts: ["low", "medium", "high", "xhigh", "max"],
+  },
+  {
+    id: "gpt-daybreak-blue-latest",
+    label: "Daybreak Blue",
+    description: "Defensive cybersecurity specialist model.",
+    defaultEffort: "medium",
+    efforts: ["low", "medium", "high", "xhigh", "max", "ultra"],
+  },
+];
+
+const EFFORT_LABELS: Record<ReasoningEffort, string> = {
+  low: "Low",
+  medium: "Medium",
+  high: "High",
+  xhigh: "X-High",
+  max: "Max",
+  ultra: "Ultra",
+};
 
 const MCP_TOOLS_SUMMARY = [
   "list_pull_requests",
@@ -77,6 +155,10 @@ export function SettingsPage(props: SettingsPageProps) {
   const [saving, setSaving] = createSignal(false);
   const [serverSettings, setServerSettings] = createSignal<AdminSettings | null>(null);
   const [draft, setDraft] = createSignal<AdminSettings | null>(null);
+  const [modelCatalog, setModelCatalog] = createSignal<ReviewModelOption[]>([
+    ...FALLBACK_REVIEW_MODELS,
+  ]);
+  const [showCustomModel, setShowCustomModel] = createSignal(false);
   const [envInfo, setEnvInfo] = createSignal<AdminEnvironmentInfo | null>(null);
   const [chatgpt, setChatgpt] = createSignal<ChatGptConnectionStatus | null>(null);
   const [github, setGithub] = createSignal<AdminGithubConnectionStatus | null>(null);
@@ -117,6 +199,9 @@ export function SettingsPage(props: SettingsPageProps) {
       const res = await fetchAdminSettings();
       setServerSettings(res.settings);
       setDraft({ ...res.settings, syncedRepos: [...res.settings.syncedRepos] });
+      if (res.models && res.models.length > 0) {
+        setModelCatalog(res.models);
+      }
       setEnvInfo(res.environment);
       setChatgpt(res.connections.chatgpt);
       setGithub(res.connections.github);
@@ -171,6 +256,36 @@ export function SettingsPage(props: SettingsPageProps) {
     setDraft((prev) => (prev ? { ...prev, ...patch } : prev));
   };
 
+  const selectedModelMeta = createMemo(() => {
+    const cur = draft()?.defaultModel ?? "";
+    return modelCatalog().find((m) => m.id === cur) ?? null;
+  });
+
+  const availableEfforts = createMemo<ReasoningEffort[]>(() => {
+    const meta = selectedModelMeta();
+    return meta && meta.efforts.length > 0
+      ? meta.efforts
+      : ["low", "medium", "high", "xhigh", "max", "ultra"];
+  });
+
+  const modelSelectItems = createMemo(() => {
+    const list = modelCatalog();
+    const cur = draft()?.defaultModel ?? "";
+    const items = list.map((m) => ({ value: m.id, label: m.label }));
+    if (cur && !list.some((m) => m.id === cur)) {
+      items.unshift({ value: cur, label: `${cur} (legacy / custom)` });
+    }
+    return items;
+  });
+
+  const handleSelectModel = (modelId: string) => {
+    const meta = modelCatalog().find((m) => m.id === modelId);
+    const curEffort = draft()?.defaultReasoningEffort ?? "medium";
+    const nextEffort =
+      meta && !meta.efforts.includes(curEffort) ? meta.defaultEffort : curEffort;
+    updateDraft({ defaultModel: modelId, defaultReasoningEffort: nextEffort });
+  };
+
   const toggleRepo = (fullName: string) => {
     const cur = draft()?.syncedRepos ?? [];
     if (cur.includes(fullName)) {
@@ -222,6 +337,13 @@ export function SettingsPage(props: SettingsPageProps) {
       );
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleChatGptChange = (next: ChatGptConnectionStatus) => {
+    setChatgpt(next);
+    if (github()) {
+      props.onConnectionsUpdated?.({ chatgpt: next, github: github()! });
     }
   };
 
@@ -366,7 +488,7 @@ export function SettingsPage(props: SettingsPageProps) {
       case "general":
         return "General & Sync";
       case "reviewer":
-        return "Reviewer & VM";
+        return "Reviewer & Boat VM";
       case "connections":
         return "Connections";
       case "access":
@@ -457,6 +579,7 @@ export function SettingsPage(props: SettingsPageProps) {
       {/* Sub-navigation tab bar */}
       <div class="settings-tabs-bar">
         <SegmentedControl
+          class="seg-sans"
           value={props.activeTab}
           onValueChange={(v) => {
             if (v) props.onSelectTab(v as SettingsTabId);
@@ -483,9 +606,9 @@ export function SettingsPage(props: SettingsPageProps) {
                   <section class="settings-section">
                     <div class="settings-section-head">
                       <div>
-                        <h3 class="settings-section-title">Synced Repositories (Zeron Bot)</h3>
+                        <h3 class="settings-section-title">Synced Repositories</h3>
                         <p class="settings-section-desc">
-                          Repositories synced into Zeron Admin&apos;s PR Review Dashboard using the
+                          Repositories synced into Zeron Admin&apos;s PR Review Dashboard via the
                           installed Zeron Bot GitHub App.
                         </p>
                       </div>
@@ -578,24 +701,23 @@ export function SettingsPage(props: SettingsPageProps) {
                       </div>
                     </div>
 
-                    <div class="settings-card stack-md">
-                      <label class="toggle-row">
-                        <div>
+                    <div class="settings-card settings-list">
+                      <div class="settings-row">
+                        <div class="settings-row-info">
                           <div class="toggle-title">Auto-sync on GitHub PR webhooks</div>
                           <div class="toggle-desc">
                             Upsert opened, updated, and merged pull requests automatically when
                             GitHub delivers events.
                           </div>
                         </div>
-                        <input
-                          type="checkbox"
-                          class="toggle-checkbox"
+                        <SwitchControl
+                          aria-label="Auto-sync on GitHub PR webhooks"
                           checked={d().autoSyncEnabled}
-                          onChange={(e) => updateDraft({ autoSyncEnabled: e.currentTarget.checked })}
+                          onChange={(checked) => updateDraft({ autoSyncEnabled: checked })}
                         />
-                      </label>
+                      </div>
 
-                      <div class="field-group">
+                      <div class="settings-row settings-row-col">
                         <div class="field-label">GitHub Webhook Endpoint</div>
                         <div class="copy-row">
                           <code class="copy-row-code mono">
@@ -635,129 +757,224 @@ export function SettingsPage(props: SettingsPageProps) {
                   <section class="settings-section">
                     <div class="settings-section-head">
                       <div>
-                        <h3 class="settings-section-title">PR Review Harness Defaults</h3>
+                        <h3 class="settings-section-title">Model &amp; Reasoning</h3>
                         <p class="settings-section-desc">
-                          Anara-style multi-stage Durable Object harness: scoping → tool-calling
-                          review → domain specialists → adversarial verification → deterministic
-                          0–5 grading.
+                          Synced with Zeron&apos;s live Codex model catalog. Drives the Durable
+                          Object analyzer, domain specialists, and adversarial verifier.
+                        </p>
+                      </div>
+                      <span class="badge-muted mono">Codex 0.163 catalog</span>
+                    </div>
+
+                    <div class="settings-card settings-list">
+                      <div class="settings-row settings-row-col">
+                        <div class="field-label-row">
+                          <span class="field-label">Default Review Model</span>
+                          <button
+                            type="button"
+                            class="btn btn-ghost btn-xs"
+                            onClick={() => setShowCustomModel((v) => !v)}
+                          >
+                            {showCustomModel() ? "Use catalog picker" : "Custom model ID"}
+                          </button>
+                        </div>
+
+                        <Show
+                          when={!showCustomModel()}
+                          fallback={
+                            <input
+                              id="settings-default-model"
+                              type="text"
+                              class="field-input mono"
+                              placeholder="e.g. gpt-6.1-sol"
+                              value={d().defaultModel}
+                              onInput={(e) => updateDraft({ defaultModel: e.currentTarget.value })}
+                            />
+                          }
+                        >
+                          <div class="model-picker-row">
+                            <Select
+                              value={d().defaultModel}
+                              items={modelSelectItems()}
+                              modal={false}
+                              onValueChange={(v) => {
+                                if (v) handleSelectModel(v);
+                              }}
+                            >
+                              <SelectTrigger class="model-select-trigger">
+                                <SelectValue>
+                                  <span class="model-trigger-label">
+                                    <strong>
+                                      {selectedModelMeta()?.label ?? d().defaultModel}
+                                    </strong>
+                                    <span class="mono model-trigger-id">{d().defaultModel}</span>
+                                  </span>
+                                </SelectValue>
+                                <ChevronDownIcon size={12} />
+                              </SelectTrigger>
+                              <SelectContent class="model-select-content">
+                                <For each={modelCatalog()}>
+                                  {(m) => (
+                                    <SelectItem value={m.id} class="model-select-item">
+                                      <SelectItemIndicator>
+                                        <CheckIcon size={12} />
+                                      </SelectItemIndicator>
+                                      <div class="model-option-body">
+                                        <div class="model-option-top">
+                                          <span class="model-option-name">{m.label}</span>
+                                          <span class="mono model-option-id">{m.id}</span>
+                                          <Show when={m.isDefault}>
+                                            <span class="badge-accent">default</span>
+                                          </Show>
+                                        </div>
+                                        <div class="model-option-desc">{m.description}</div>
+                                      </div>
+                                    </SelectItem>
+                                  )}
+                                </For>
+                              </SelectContent>
+                            </Select>
+                          </div>
+
+                          <Show when={selectedModelMeta()}>
+                            {(meta) => (
+                              <div class="field-hint">{meta().description}</div>
+                            )}
+                          </Show>
+                          <Show when={!selectedModelMeta() && d().defaultModel}>
+                            <div class="inline-alert inline-alert-warning row-between">
+                              <span>
+                                Saved model <code class="mono">{d().defaultModel}</code> is
+                                outdated or custom. Switch to{" "}
+                                <strong>{modelCatalog()[0]?.label ?? "GPT-6.1-Sol"}</strong> for
+                                best results.
+                              </span>
+                              <button
+                                type="button"
+                                class="btn btn-xs btn-primary"
+                                onClick={() =>
+                                  handleSelectModel(modelCatalog()[0]?.id ?? "gpt-6.1-sol")
+                                }
+                              >
+                                Upgrade to {modelCatalog()[0]?.label ?? "GPT-6.1-Sol"}
+                              </button>
+                            </div>
+                          </Show>
+                        </Show>
+                      </div>
+
+                      <div class="settings-row">
+                        <div class="settings-row-info">
+                          <div class="toggle-title">Reasoning Effort</div>
+                          <div class="toggle-desc">
+                            Higher effort spends more reasoning tokens on tricky concurrency, auth,
+                            and data-integrity paths.
+                          </div>
+                        </div>
+                        <SegmentedControl
+                          class="seg-sans"
+                          value={d().defaultReasoningEffort}
+                          onValueChange={(v) => {
+                            if (v) updateDraft({ defaultReasoningEffort: v as ReasoningEffort });
+                          }}
+                        >
+                          <SegmentedControlIndicator />
+                          <For each={availableEfforts()}>
+                            {(eff) => (
+                              <SegmentedControlItem value={eff}>
+                                {EFFORT_LABELS[eff]}
+                              </SegmentedControlItem>
+                            )}
+                          </For>
+                        </SegmentedControl>
+                      </div>
+
+                      <div class="settings-row">
+                        <div class="settings-row-info">
+                          <div class="toggle-title">Default Review Depth</div>
+                          <div class="toggle-desc">
+                            Full runs specialists + adversarial verification; Deep increases tool
+                            budget and Boat.dev VM test checks.
+                          </div>
+                        </div>
+                        <SegmentedControl
+                          class="seg-sans"
+                          value={d().reviewDepth}
+                          onValueChange={(v) => {
+                            if (v) updateDraft({ reviewDepth: v as ReviewDepth });
+                          }}
+                        >
+                          <SegmentedControlIndicator />
+                          <SegmentedControlItem value="quick">Quick</SegmentedControlItem>
+                          <SegmentedControlItem value="full">Full</SegmentedControlItem>
+                          <SegmentedControlItem value="deep">Deep</SegmentedControlItem>
+                        </SegmentedControl>
+                      </div>
+                    </div>
+                  </section>
+
+                  <section class="settings-section">
+                    <div class="settings-section-head">
+                      <div>
+                        <h3 class="settings-section-title">Harness &amp; Boat.dev VM</h3>
+                        <p class="settings-section-desc">
+                          Control specialist passes, on-demand ephemeral sandbox VMs, and GitHub
+                          publishing defaults.
                         </p>
                       </div>
                     </div>
 
-                    <div class="settings-card stack-lg">
-                      <div class="settings-field-grid">
-                        <div class="field-group">
-                          <label class="field-label" for="settings-default-model">
-                            Default Model
-                          </label>
-                          <input
-                            id="settings-default-model"
-                            type="text"
-                            class="field-input mono"
-                            value={d().defaultModel}
-                            onInput={(e) => updateDraft({ defaultModel: e.currentTarget.value })}
-                          />
-                          <div class="preset-pills">
-                            <For each={MODEL_PRESETS}>
-                              {(m) => (
-                                <button
-                                  type="button"
-                                  class={{
-                                    "preset-pill": true,
-                                    active: d().defaultModel === m,
-                                  }}
-                                  onClick={() => updateDraft({ defaultModel: m })}
-                                >
-                                  {m}
-                                </button>
-                              )}
-                            </For>
-                          </div>
-                        </div>
-
-                        <div class="field-group">
-                          <div class="field-label">Reasoning Effort</div>
-                          <SegmentedControl
-                            value={d().defaultReasoningEffort}
-                            onValueChange={(v) => {
-                              if (v) updateDraft({ defaultReasoningEffort: v as ReasoningEffort });
-                            }}
-                          >
-                            <SegmentedControlIndicator />
-                            <SegmentedControlItem value="low">Low</SegmentedControlItem>
-                            <SegmentedControlItem value="medium">Medium</SegmentedControlItem>
-                            <SegmentedControlItem value="high">High</SegmentedControlItem>
-                          </SegmentedControl>
-                        </div>
-
-                        <div class="field-group">
-                          <div class="field-label">Default Review Depth</div>
-                          <SegmentedControl
-                            value={d().reviewDepth}
-                            onValueChange={(v) => {
-                              if (v) updateDraft({ reviewDepth: v as ReviewDepth });
-                            }}
-                          >
-                            <SegmentedControlIndicator />
-                            <SegmentedControlItem value="quick">Quick</SegmentedControlItem>
-                            <SegmentedControlItem value="full">Full</SegmentedControlItem>
-                            <SegmentedControlItem value="deep">Deep</SegmentedControlItem>
-                          </SegmentedControl>
-                          <div class="field-hint">
-                            Full runs verification + specialists; Deep adds extra tool budget and
-                            thorough VM checks.
-                          </div>
-                        </div>
-                      </div>
-
-                      <div class="settings-divider" />
-
-                      <label class="toggle-row">
-                        <div>
+                    <div class="settings-card settings-list">
+                      <div class="settings-row">
+                        <div class="settings-row-info">
                           <div class="toggle-title">Domain specialist passes</div>
                           <div class="toggle-desc">
                             Automatically dispatch Security, Infra, Concurrency, and Cross-App
                             specialists when diff signals warrant deeper inspection.
                           </div>
                         </div>
-                        <input
-                          type="checkbox"
-                          class="toggle-checkbox"
+                        <SwitchControl
+                          aria-label="Domain specialist passes"
                           checked={d().enableSpecialists}
-                          onChange={(e) =>
-                            updateDraft({ enableSpecialists: e.currentTarget.checked })
-                          }
+                          onChange={(checked) => updateDraft({ enableSpecialists: checked })}
                         />
-                      </label>
+                      </div>
 
-                      <label class="toggle-row">
-                        <div>
+                      <div class="settings-row">
+                        <div class="settings-row-info">
                           <div class="toggle-title">
-                            On-demand Boat.dev VM testing{" "}
+                            <span>On-demand Boat.dev VM testing</span>
                             <span
                               class={`status-pill status-pill-${envInfo()?.boatConfigured ? "success" : "warning"}`}
                             >
+                              <span class="status-pill-dot" />
                               {envInfo()?.boatConfigured ? "BOAT_API_KEY ready" : "Not configured"}
                             </span>
                           </div>
                           <div class="toggle-desc">
-                            Allow the review harness Durable Object to boot an ephemeral Boat.dev
-                            sandbox VM, check out the PR branch, run targeted tests or repro
-                            commands, and tear down the VM automatically when done.
+                            Allow the Durable Object harness to boot an isolated Boat.dev VM, check
+                            out the PR branch, run tests or repro commands, and tear down
+                            automatically when complete.
                           </div>
                         </div>
-                        <input
-                          type="checkbox"
-                          class="toggle-checkbox"
+                        <SwitchControl
+                          aria-label="On-demand Boat.dev VM testing"
                           checked={d().enableBoatVm}
-                          onChange={(e) => updateDraft({ enableBoatVm: e.currentTarget.checked })}
+                          onChange={(checked) => updateDraft({ enableBoatVm: checked })}
                         />
-                      </label>
+                      </div>
 
                       <Show when={d().enableBoatVm}>
-                        <div class="field-group indent-group">
-                          <div class="field-label">Boat.dev VM Machine Class</div>
+                        <div class="settings-row settings-row-sub">
+                          <div class="settings-row-info">
+                            <div class="toggle-title">Boat.dev VM Machine Class</div>
+                            <div class="toggle-desc">
+                              Size of the ephemeral sandbox provisioned for PR checkout and test
+                              runs.
+                            </div>
+                          </div>
                           <SegmentedControl
+                            class="seg-sans"
                             value={d().boatMachine}
                             onValueChange={(v) => {
                               if (v) updateDraft({ boatMachine: v as BoatMachineClass });
@@ -771,25 +988,22 @@ export function SettingsPage(props: SettingsPageProps) {
                         </div>
                       </Show>
 
-                      <label class="toggle-row">
-                        <div>
+                      <div class="settings-row">
+                        <div class="settings-row-info">
                           <div class="toggle-title">Auto-post completed reviews to GitHub</div>
                           <div class="toggle-desc">
-                            When off (recommended), reviews are saved in Zeron Admin so you can
+                            When off (recommended), reviews stay inside Zeron Admin so you can
                             inspect findings and publish selectively as yourself or Zeron Bot.
                           </div>
                         </div>
-                        <input
-                          type="checkbox"
-                          class="toggle-checkbox"
+                        <SwitchControl
+                          aria-label="Auto-post completed reviews to GitHub"
                           checked={d().autoPostReviews}
-                          onChange={(e) =>
-                            updateDraft({ autoPostReviews: e.currentTarget.checked })
-                          }
+                          onChange={(checked) => updateDraft({ autoPostReviews: checked })}
                         />
-                      </label>
+                      </div>
 
-                      <div class="field-group">
+                      <div class="settings-row settings-row-col">
                         <label class="field-label" for="settings-custom-instructions">
                           Custom Review Instructions
                         </label>
@@ -808,26 +1022,33 @@ export function SettingsPage(props: SettingsPageProps) {
                   </section>
                 </Show>
 
-                {/* TAB 3: Connections */}
+                {/* TAB 3: Connections (ChatGPT Sign-In + Personal GitHub + Boat.dev VM) */}
                 <Show when={props.activeTab === "connections"}>
                   <section class="settings-section">
                     <div class="settings-section-head">
                       <div>
                         <h3 class="settings-section-title">Connected Accounts &amp; Providers</h3>
                         <p class="settings-section-desc">
-                          Connect your personal GitHub account to post comments and reviews as
-                          yourself, and manage workspace-level ChatGPT credentials.
+                          Sign in to ChatGPT for automated PR reviews, connect your personal GitHub
+                          account to comment as yourself, and monitor Boat.dev VM status.
                         </p>
                       </div>
                     </div>
 
                     <div class="stack-md">
+                      {/* Full Embedded ChatGPT Sign-In & OpenAI API Key Panel */}
+                      <ChatGptConnectionPanel
+                        status={chatgpt()}
+                        onStatusChange={handleChatGptChange}
+                        onNotify={props.onNotify}
+                      />
+
                       {/* Personal GitHub Connection */}
                       <div class="settings-card stack-md">
                         <div class="card-head-row">
                           <div class="conn-row-left">
                             <div class="conn-mini-icon">
-                              <GitHubIcon size={16} />
+                              <GitHubIcon size={15} />
                             </div>
                             <div>
                               <h4 class="card-title">Personal GitHub Account</h4>
@@ -883,7 +1104,7 @@ export function SettingsPage(props: SettingsPageProps) {
                                     <div class="device-code-actions">
                                       <button
                                         type="button"
-                                        class="btn"
+                                        class="btn btn-xs"
                                         onClick={() =>
                                           void copyText(flow().userCode).then((ok) =>
                                             props.onNotify(
@@ -893,21 +1114,21 @@ export function SettingsPage(props: SettingsPageProps) {
                                           )
                                         }
                                       >
-                                        <CopyIcon size={13} />
+                                        <CopyIcon size={12} />
                                         <span>Copy code</span>
                                       </button>
                                       <a
                                         href={flow().verificationUri}
                                         target="_blank"
                                         rel="noopener noreferrer"
-                                        class="btn btn-primary"
+                                        class="btn btn-primary btn-xs"
                                       >
-                                        <ExternalLinkIcon size={13} />
+                                        <ExternalLinkIcon size={12} />
                                         <span>Open github.com/login/device</span>
                                       </a>
                                       <button
                                         type="button"
-                                        class="btn btn-ghost"
+                                        class="btn btn-ghost btn-xs"
                                         onClick={() => {
                                           stopGhPolling();
                                           setGhDeviceFlow(null);
@@ -975,55 +1196,15 @@ export function SettingsPage(props: SettingsPageProps) {
                             </div>
                             <button
                               type="button"
-                              class="btn btn-danger"
+                              class="btn btn-danger btn-xs"
                               disabled={disconnectingGh()}
                               onClick={() => void handleDisconnectGh()}
                             >
-                              <TrashIcon size={13} />
+                              <TrashIcon size={12} />
                               <span>Disconnect</span>
                             </button>
                           </div>
                         </Show>
-                      </div>
-
-                      {/* ChatGPT Connection Summary */}
-                      <div class="settings-card">
-                        <div class="card-head-row">
-                          <div class="conn-row-left">
-                            <div class="conn-mini-icon">
-                              <SparklesIcon size={16} />
-                            </div>
-                            <div>
-                              <h4 class="card-title">ChatGPT / OpenAI Reviewer Auth</h4>
-                              <p class="card-desc">
-                                {chatgpt()?.connected
-                                  ? `Connected as ${chatgpt()?.email ?? "ChatGPT OAuth"}${chatgpt()?.plan ? ` (${chatgpt()?.plan})` : ""}`
-                                  : chatgpt()?.openaiApiKey.configured
-                                    ? `OpenAI API key fallback configured (${chatgpt()?.openaiApiKey.hint})`
-                                    : "Connect ChatGPT to power automated PR reviews."}
-                              </p>
-                            </div>
-                          </div>
-                          <div class="row-gap">
-                            <span
-                              class={`status-pill status-pill-${chatgpt()?.connected || chatgpt()?.openaiApiKey.configured ? "success" : "warning"}`}
-                            >
-                              <span class="status-pill-dot" />
-                              {chatgpt()?.connected
-                                ? "Connected"
-                                : chatgpt()?.openaiApiKey.configured
-                                  ? "API key"
-                                  : "Not connected"}
-                            </span>
-                            <button
-                              type="button"
-                              class="btn"
-                              onClick={() => props.onOpenChatGpt()}
-                            >
-                              Manage
-                            </button>
-                          </div>
-                        </div>
                       </div>
 
                       {/* Boat.dev VM Provider Card */}
@@ -1031,7 +1212,7 @@ export function SettingsPage(props: SettingsPageProps) {
                         <div class="card-head-row">
                           <div class="conn-row-left">
                             <div class="conn-mini-icon">
-                              <CpuIcon size={16} />
+                              <CpuIcon size={15} />
                             </div>
                             <div>
                               <h4 class="card-title">Boat.dev Ephemeral Sandbox VMs</h4>

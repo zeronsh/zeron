@@ -238,8 +238,17 @@ export interface PageFilters {
 // ── Settings & Connections ───────────────────────────────────────────────────
 
 export type BoatMachineClass = "small" | "default" | "large";
-export type ReasoningEffort = "low" | "medium" | "high";
+export type ReasoningEffort = "low" | "medium" | "high" | "xhigh" | "max" | "ultra";
 export type ReviewDepth = "quick" | "full" | "deep";
+
+export interface ReviewModelOption {
+  id: string;
+  label: string;
+  description: string;
+  defaultEffort: ReasoningEffort;
+  efforts: ReasoningEffort[];
+  isDefault?: boolean;
+}
 
 export interface AdminSettings {
   syncedRepos: string[];
@@ -301,6 +310,7 @@ export interface AdminEnvironmentInfo {
 
 export interface AdminSettingsResponse {
   settings: AdminSettings;
+  models?: ReviewModelOption[];
   environment: AdminEnvironmentInfo;
   connections: {
     chatgpt: ChatGptConnectionStatus;

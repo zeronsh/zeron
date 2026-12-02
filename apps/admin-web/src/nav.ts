@@ -6,7 +6,7 @@
  * the page component inside `<AppShell>` in `App.tsx`.
  */
 
-export type AdminPageId = "errors" | "prs" | "pages" | "settings" | "chatgpt";
+export type AdminPageId = "errors" | "prs" | "pages" | "settings";
 export type SettingsTabId = "general" | "reviewer" | "connections" | "access";
 
 export interface PrRouteTarget {
@@ -58,16 +58,23 @@ export const ADMIN_NAV_GROUPS: readonly AdminNavGroup[] = [
         keywords: ["docs", "reports", "briefs", "html", "share", "published", "artifacts"],
       },
       {
-        id: "chatgpt",
-        label: "ChatGPT",
-        path: "/connections/chatgpt",
-        keywords: ["openai", "oauth", "login", "codex", "llm", "ai", "connection"],
-      },
-      {
         id: "settings",
         label: "Settings",
         path: "/settings",
-        keywords: ["config", "repos", "github", "boat", "vm", "mcp", "preferences", "admin"],
+        keywords: [
+          "config",
+          "repos",
+          "github",
+          "chatgpt",
+          "openai",
+          "oauth",
+          "codex",
+          "boat",
+          "vm",
+          "mcp",
+          "preferences",
+          "admin",
+        ],
       },
     ],
   },
@@ -81,12 +88,11 @@ export function resolveAdminPage(pathname: string): AdminPageId {
   if (clean === "/pages" || clean.startsWith("/pages/")) {
     return "pages";
   }
-  if (clean === "/connections/chatgpt" || clean.startsWith("/connections/chatgpt/")) {
-    return "chatgpt";
-  }
   if (
     clean === "/settings" ||
     clean.startsWith("/settings/") ||
+    clean === "/connections/chatgpt" ||
+    clean.startsWith("/connections/chatgpt/") ||
     clean === "/connections/github" ||
     clean.startsWith("/connections/github/")
   ) {
@@ -130,7 +136,15 @@ export function resolvePrRoute(pathname: string): PrRouteTarget | null {
 
 export function resolveSettingsTab(pathname: string): SettingsTabId {
   const clean = pathname.replace(/\/+$/, "") || "/";
-  if (clean === "/connections/github" || clean === "/settings/connections") return "connections";
+  if (
+    clean === "/connections/chatgpt" ||
+    clean.startsWith("/connections/chatgpt/") ||
+    clean === "/connections/github" ||
+    clean.startsWith("/connections/github/") ||
+    clean === "/settings/connections"
+  ) {
+    return "connections";
+  }
   if (clean === "/settings/reviewer") return "reviewer";
   if (clean === "/settings/access") return "access";
   return "general";
