@@ -171,6 +171,9 @@ struct GrantState {
     token: String,
     origin: Origin,
     scope: GrantScope,
+    /// Optional host-authenticated per-execution ID bound at grant creation
+    /// when a grant is scoped to one exact `Exec` invocation.
+    exec_id: Option<String>,
     tools: std::sync::OnceLock<Arc<Tools>>,
     revoked: AtomicBool,
     revoked_notify: Arc<tokio::sync::Notify>,
@@ -1276,7 +1279,17 @@ impl McpHttpServer {
     /// A fresh general run token speaking as `origin` (valid for `/mcp` and
     /// `/mcp/pool/*`; refused on `/mcp/server/{id}`).
     pub fn grant(&self, origin: Origin) -> std::io::Result<Grant> {
-        self.mint_grant(origin, GrantScope::Run)
+        self.mint_grant(origin, GrantScope::Run, None)
+    }
+
+    /// A fresh run token bound to ONE specific host-launched execution ID
+    /// (`exec_id`) so dispatches authenticate their originating `Exec`.
+    pub fn grant_for_exec(
+        &self,
+        origin: Origin,
+        exec_id: impl Into<String>,
+    ) -> std::io::Result<Grant> {
+        self.mint_grant(origin, GrantScope::Run, Some(exec_id.into()))
     }
 
     /// A fresh narrowly scoped native gateway capability for ONE managed
@@ -1288,16 +1301,22 @@ impl McpHttpServer {
         origin: Origin,
         server_id: impl Into<String>,
     ) -> std::io::Result<Grant> {
-        self.mint_grant(origin, GrantScope::ExternalServer(server_id.into()))
+        self.mint_grant(origin, GrantScope::ExternalServer(server_id.into()), None)
     }
 
-    fn mint_grant(&self, origin: Origin, scope: GrantScope) -> std::io::Result<Grant> {
+    fn mint_grant(
+        &self,
+        origin: Origin,
+        scope: GrantScope,
+        exec_id: Option<String>,
+    ) -> std::io::Result<Grant> {
         let token = zeron_rpc::ipc_auth::generate_token()?;
         let state = Arc::new(GrantState {
             id: NEXT_GRANT_ID.fetch_add(1, Ordering::Relaxed),
             token,
             origin,
             scope,
+            exec_id,
             tools: std::sync::OnceLock::new(),
             revoked: AtomicBool::new(false),
             revoked_notify: Arc::new(tokio::sync::Notify::new()),
@@ -1906,6 +1925,9 @@ fn tools_for(inner: &Inner, grant: &GrantState) -> Arc<Tools> {
             let tools = (inner.factory)(&grant.origin);
             tools.attach_revocation(grant.revocation.clone());
             tools.attach_grant_id(grant.id);
+            if let Some(exec_id) = &grant.exec_id {
+                tools.attach_exec_id(exec_id.clone());
+            }
             tools
         })
         .clone()

@@ -244,6 +244,11 @@ const WINDOWS_CMD_HEADER: &str = "@echo off\r\n@rem zeron-managed-cli-shim\r\n";
 /// SHA-256 content verification (`sha256=<hex>\ntarget=<path>\n`).
 #[cfg(any(windows, test))]
 const WINDOWS_EXE_MARKER_HEADER: &str = "zeron-managed-exe-v2\n";
+/// Legacy v1 marker header (`zeron-managed-exe-v1\n<target>\n`); only accepted
+/// for upgrade when kernel file identity proves `zeron.exe` is still a hardlink
+/// to `<target>`.
+#[cfg(any(windows, test))]
+const WINDOWS_EXE_MARKER_V1_HEADER: &str = "zeron-managed-exe-v1\n";
 
 /// Ensure `{data_dir}/cli-shim/zeron` (or a native `zeron.exe` / atomic
 /// `zeron.cmd` on Windows) launches the running engine executable
@@ -443,43 +448,181 @@ fn file_sha256_hex(path: &Path) -> Option<String> {
 }
 
 #[cfg(any(windows, test))]
-fn inspect_windows_exe_marker(marker: &Path) -> Option<(String, String)> {
+enum WindowsExeMarker {
+    V2 {
+        sha256: String,
+        previous_sha256: Option<String>,
+        target: String,
+    },
+    V1 {
+        target: String,
+    },
+}
+
+/// True iff `a` and `b` are both regular (non-symlink) files referring to the
+/// exact same underlying file on disk (same inode/device on Unix, same NTFS
+/// volume serial + file index on Windows).
+#[cfg(any(windows, test))]
+fn same_file_identity(a: &Path, b: &Path) -> bool {
+    let Ok(meta_a) = std::fs::symlink_metadata(a) else {
+        return false;
+    };
+    let Ok(meta_b) = std::fs::symlink_metadata(b) else {
+        return false;
+    };
+    if !meta_a.file_type().is_file() || !meta_b.file_type().is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        meta_a.dev() == meta_b.dev() && meta_a.ino() == meta_b.ino()
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle as _;
+
+        #[repr(C)]
+        struct FileTime {
+            dw_low_date_time: u32,
+            dw_high_date_time: u32,
+        }
+        #[repr(C)]
+        struct ByHandleFileInformation {
+            dw_file_attributes: u32,
+            ft_creation_time: FileTime,
+            ft_last_access_time: FileTime,
+            ft_last_write_time: FileTime,
+            dw_volume_serial_number: u32,
+            n_file_size_high: u32,
+            n_file_size_low: u32,
+            n_number_of_links: u32,
+            n_file_index_high: u32,
+            n_file_index_low: u32,
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetFileInformationByHandle(
+                h_file: *mut std::ffi::c_void,
+                lp_file_information: *mut ByHandleFileInformation,
+            ) -> i32;
+        }
+
+        fn file_id(path: &Path) -> Option<(u32, u32, u32)> {
+            let file = std::fs::File::open(path).ok()?;
+            let mut info: ByHandleFileInformation = unsafe { std::mem::zeroed() };
+            let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
+            if ok == 0 || info.dw_volume_serial_number == 0 {
+                return None;
+            }
+            Some((
+                info.dw_volume_serial_number,
+                info.n_file_index_high,
+                info.n_file_index_low,
+            ))
+        }
+
+        match (file_id(a), file_id(b)) {
+            (Some(id_a), Some(id_b)) => id_a == id_b,
+            _ => false,
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (meta_a, meta_b);
+        false
+    }
+}
+
+#[cfg(any(windows, test))]
+fn inspect_windows_exe_marker(marker: &Path) -> Option<WindowsExeMarker> {
     let meta = std::fs::symlink_metadata(marker).ok()?;
     if !meta.file_type().is_file() {
         return None;
     }
     let body = std::fs::read_to_string(marker).ok()?;
-    let rest = body.strip_prefix(WINDOWS_EXE_MARKER_HEADER)?;
-    let mut sha256: Option<String> = None;
-    let mut target: Option<String> = None;
-    for line in rest.lines() {
-        let line = line.trim_end_matches('\r');
-        if let Some(hex) = line.strip_prefix("sha256=") {
-            if hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
-                sha256 = Some(hex.to_owned());
-            }
-        } else if let Some(t) = line.strip_prefix("target=") {
-            let trimmed = t.trim();
-            if !trimmed.is_empty() {
-                target = Some(trimmed.to_owned());
+    if let Some(rest) = body.strip_prefix(WINDOWS_EXE_MARKER_HEADER) {
+        let mut sha256: Option<String> = None;
+        let mut previous_sha256: Option<String> = None;
+        let mut target: Option<String> = None;
+        let is_hex64 = |hex: &str| {
+            hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        };
+        for line in rest.lines() {
+            let line = line.trim_end_matches('\r');
+            if let Some(hex) = line.strip_prefix("sha256=") {
+                if is_hex64(hex) {
+                    sha256 = Some(hex.to_owned());
+                }
+            } else if let Some(hex) = line.strip_prefix("previous_sha256=") {
+                if is_hex64(hex) {
+                    previous_sha256 = Some(hex.to_owned());
+                }
+            } else if let Some(t) = line.strip_prefix("target=") {
+                let trimmed = t.trim();
+                if !trimmed.is_empty() {
+                    target = Some(trimmed.to_owned());
+                }
             }
         }
+        return Some(WindowsExeMarker::V2 {
+            sha256: sha256?,
+            previous_sha256,
+            target: target?,
+        });
     }
-    Some((sha256?, target?))
+    if let Some(rest) = body.strip_prefix(WINDOWS_EXE_MARKER_V1_HEADER) {
+        let target = rest.trim();
+        if !target.is_empty() {
+            return Some(WindowsExeMarker::V1 {
+                target: target.to_owned(),
+            });
+        }
+    }
+    None
 }
 
 #[cfg(any(windows, test))]
-fn inspect_windows_exe_shim(exe_shim: &Path, marker: &Path) -> ExistingWindowsDestination {
+fn inspect_windows_exe_shim(
+    exe_shim: &Path,
+    marker: &Path,
+    current_exe: &Path,
+) -> ExistingWindowsDestination {
     match std::fs::symlink_metadata(exe_shim) {
         Ok(meta) if meta.file_type().is_file() => {
-            let Some((expected_sha256, target)) = inspect_windows_exe_marker(marker) else {
-                return ExistingWindowsDestination::Unrecognized;
-            };
-            match file_sha256_hex(exe_shim) {
-                Some(actual) if actual == expected_sha256 => {
-                    ExistingWindowsDestination::Managed(target)
+            // Self-heal an interrupted install where `zeron.exe` was already
+            // renamed into place as a hardlink to `current_exe` before marker
+            // publication succeeded: kernel file-identity proves ownership.
+            if same_file_identity(exe_shim, current_exe) {
+                return ExistingWindowsDestination::Managed(
+                    current_exe.to_string_lossy().into_owned(),
+                );
+            }
+            match inspect_windows_exe_marker(marker) {
+                Some(WindowsExeMarker::V2 {
+                    sha256,
+                    previous_sha256,
+                    target,
+                }) => match file_sha256_hex(exe_shim) {
+                    Some(actual)
+                        if actual == sha256
+                            || previous_sha256.as_deref() == Some(actual.as_str()) =>
+                    {
+                        ExistingWindowsDestination::Managed(target)
+                    }
+                    _ => ExistingWindowsDestination::Unrecognized,
+                },
+                // Upgrade legitimate v1 shims ONLY when kernel file-identity
+                // independently proves `exe_shim` is still a hardlink to the
+                // recorded v1 target binary (rejecting any foreign binary).
+                Some(WindowsExeMarker::V1 { target }) => {
+                    if same_file_identity(exe_shim, Path::new(&target)) {
+                        ExistingWindowsDestination::Managed(target)
+                    } else {
+                        ExistingWindowsDestination::Unrecognized
+                    }
                 }
-                _ => ExistingWindowsDestination::Unrecognized,
+                None => ExistingWindowsDestination::Unrecognized,
             }
         }
         Ok(_) => ExistingWindowsDestination::Unrecognized,
@@ -531,7 +674,7 @@ fn install_windows_cli_shim(bin_dir: &Path, exe: &Path, is_real_zeron_exe: bool)
     let cmd_shim = bin_dir.join("zeron.cmd");
     let marker = bin_dir.join(".zeron-managed-exe");
 
-    let exe_state = inspect_windows_exe_shim(&exe_shim, &marker);
+    let exe_state = inspect_windows_exe_shim(&exe_shim, &marker, exe);
     // On Windows PATHEXT resolves `.exe` ahead of `.cmd`. An unrecognized
     // `zeron.exe` (or symlink/dir or missing/untrusted marker) cannot be
     // replaced and would shadow any fallback `zeron.cmd` -> decline CLI-only.
@@ -553,25 +696,53 @@ fn install_windows_cli_shim(bin_dir: &Path, exe: &Path, is_real_zeron_exe: bool)
         if marker_safe
             && let Some(exe_sha256) = file_sha256_hex(exe)
         {
+            // Crash-safe write-ahead marker publication: when replacing an
+            // already-verified managed `zeron.exe`, record BOTH the incoming
+            // `sha256` and `previous_sha256` atomically BEFORE renaming
+            // `tmp -> zeron.exe`, then finalize to the clean v2 marker after
+            // rename. That eliminates any failure/crash window where
+            // `zeron.exe` and `.zeron-managed-exe` disagree on disk, even if a
+            // third Zeron version launches next.
+            let previous_sha256 = matches!(exe_state, ExistingWindowsDestination::Managed(_))
+                .then(|| file_sha256_hex(&exe_shim))
+                .flatten();
+            let final_marker_body = format!(
+                "{WINDOWS_EXE_MARKER_HEADER}sha256={exe_sha256}\ntarget={}\n",
+                exe.to_string_lossy()
+            );
+            let staging_marker_body = match previous_sha256 {
+                Some(ref prev) if prev != &exe_sha256 => format!(
+                    "{WINDOWS_EXE_MARKER_HEADER}sha256={exe_sha256}\nprevious_sha256={prev}\ntarget={}\n",
+                    exe.to_string_lossy()
+                ),
+                _ => final_marker_body.clone(),
+            };
             let nonce = uuid::Uuid::new_v4().simple();
             let tmp = bin_dir.join(format!(".zeron-exe-{}-{nonce}.tmp", std::process::id()));
             if std::fs::hard_link(exe, &tmp).is_ok() {
-                if std::fs::rename(&tmp, &exe_shim).is_ok() {
-                    let marker_body = format!(
-                        "{WINDOWS_EXE_MARKER_HEADER}sha256={exe_sha256}\ntarget={}\n",
-                        exe.to_string_lossy()
+                if !write_atomic_regular_file(
+                    bin_dir,
+                    ".zeron-marker",
+                    &marker,
+                    staging_marker_body.as_bytes(),
+                ) {
+                    let _ = std::fs::remove_file(&tmp);
+                    tracing::warn!(
+                        path = %marker.display(),
+                        "could not write Zeron CLI exe identity marker before installing hardlink"
                     );
-                    if !write_atomic_regular_file(
-                        bin_dir,
-                        ".zeron-marker",
-                        &marker,
-                        marker_body.as_bytes(),
-                    ) {
-                        tracing::warn!(
-                            path = %marker.display(),
-                            "could not write Zeron CLI exe identity marker"
+                    return false;
+                }
+                if std::fs::rename(&tmp, &exe_shim).is_ok() {
+                    if staging_marker_body != final_marker_body {
+                        // Best-effort cleanup of `previous_sha256`; the staging
+                        // marker ALREADY validates `exe_sha256` durably.
+                        let _ = write_atomic_regular_file(
+                            bin_dir,
+                            ".zeron-marker",
+                            &marker,
+                            final_marker_body.as_bytes(),
                         );
-                        return false;
                     }
                     // Only remove `zeron.cmd` if we verified its managed header;
                     // never delete an unrelated user-owned `zeron.cmd`.
@@ -1470,5 +1641,112 @@ mod tests {
             "unrelated zeron.exe must remain untouched"
         );
         assert!(!cmd_shim.exists(), "must not write shadowed zeron.cmd");
+
+        // 7. Finding #22 (Round 4): legitimate v1 hardlink shim upgrades cleanly
+        //    to v2 when file identity proves it is hardlinked to the v1 target,
+        //    while a foreign executable beside a v1 marker is still refused.
+        let old_exe = dir.path().join("zeron-old.exe");
+        let new_exe = dir.path().join("zeron-new.exe");
+        std::fs::write(&old_exe, b"MZ-old-zeron-binary").unwrap();
+        std::fs::write(&new_exe, b"MZ-new-zeron-binary").unwrap();
+        std::fs::remove_file(&exe_shim).unwrap();
+        std::fs::remove_file(&marker).unwrap();
+
+        // 7a. Legitimate v1 hardlink to `old_exe` upgrades to `new_exe` + v2 marker.
+        std::fs::hard_link(&old_exe, &exe_shim).unwrap();
+        std::fs::write(
+            &marker,
+            format!("{WINDOWS_EXE_MARKER_V1_HEADER}{}\n", old_exe.to_string_lossy()),
+        )
+        .unwrap();
+        assert!(
+            install_windows_cli_shim(&bin_dir, &new_exe, true),
+            "legitimate v1 hardlink must upgrade cleanly to v2"
+        );
+        assert!(same_file_identity(&exe_shim, &new_exe));
+        assert!(
+            std::fs::read_to_string(&marker)
+                .unwrap()
+                .starts_with(WINDOWS_EXE_MARKER_HEADER),
+            "marker must be upgraded to v2"
+        );
+
+        // 7b. Foreign binary (not hardlinked to `old_exe`) beside a v1 marker MUST be refused.
+        std::fs::remove_file(&exe_shim).unwrap();
+        std::fs::write(&exe_shim, b"MZ-foreign-beside-v1").unwrap();
+        std::fs::write(
+            &marker,
+            format!("{WINDOWS_EXE_MARKER_V1_HEADER}{}\n", old_exe.to_string_lossy()),
+        )
+        .unwrap();
+        assert!(
+            !install_windows_cli_shim(&bin_dir, &new_exe, true),
+            "foreign executable beside v1 marker must be refused"
+        );
+        assert_eq!(std::fs::read(&exe_shim).unwrap(), b"MZ-foreign-beside-v1");
+
+        // 8. Interrupted install recovery:
+        //    8a. If `zeron.exe` is already hardlinked to `current_exe` (e.g. an
+        //        earlier build crashed after rename before writing the marker),
+        //        next launch recovers and writes the v2 marker.
+        std::fs::remove_file(&exe_shim).unwrap();
+        std::fs::remove_file(&marker).unwrap();
+        std::fs::hard_link(&new_exe, &exe_shim).unwrap();
+        std::fs::write(&marker, "stale-old-marker\n").unwrap();
+        assert!(
+            install_windows_cli_shim(&bin_dir, &new_exe, true),
+            "interrupted install with hardlink to current_exe must self-heal"
+        );
+        assert!(
+            std::fs::read_to_string(&marker)
+                .unwrap()
+                .starts_with(WINDOWS_EXE_MARKER_HEADER)
+        );
+        assert!(
+            !std::fs::read_to_string(&marker)
+                .unwrap()
+                .contains("previous_sha256="),
+            "finalized v2 marker must drop previous_sha256"
+        );
+
+        //    8b. Write-ahead staging marker recovers cleanly even if a THIRD
+        //        version launches next after a crash before or after rename,
+        //        while still refusing a foreign executable.
+        let v3_exe = dir.path().join("zeron-v3.exe");
+        std::fs::write(&v3_exe, b"MZ-v3-zeron-binary").unwrap();
+        let old_sha = file_sha256_hex(&old_exe).unwrap();
+        let new_sha = file_sha256_hex(&new_exe).unwrap();
+        std::fs::remove_file(&exe_shim).unwrap();
+        std::fs::hard_link(&old_exe, &exe_shim).unwrap();
+        std::fs::write(
+            &marker,
+            format!(
+                "{WINDOWS_EXE_MARKER_HEADER}sha256={new_sha}\nprevious_sha256={old_sha}\ntarget={}\n",
+                new_exe.to_string_lossy()
+            ),
+        )
+        .unwrap();
+        assert!(
+            install_windows_cli_shim(&bin_dir, &v3_exe, true),
+            "staging marker with previous_sha256 must allow third-version recovery"
+        );
+        assert!(same_file_identity(&exe_shim, &v3_exe));
+
+        // Foreign executable beside a staging marker is still refused.
+        std::fs::remove_file(&exe_shim).unwrap();
+        std::fs::write(&exe_shim, b"MZ-foreign-beside-staging").unwrap();
+        std::fs::write(
+            &marker,
+            format!(
+                "{WINDOWS_EXE_MARKER_HEADER}sha256={new_sha}\nprevious_sha256={old_sha}\ntarget={}\n",
+                new_exe.to_string_lossy()
+            ),
+        )
+        .unwrap();
+        assert!(
+            !install_windows_cli_shim(&bin_dir, &v3_exe, true),
+            "foreign executable beside staging marker must be refused"
+        );
+        assert_eq!(std::fs::read(&exe_shim).unwrap(), b"MZ-foreign-beside-staging");
     }
 }

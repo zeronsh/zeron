@@ -508,7 +508,7 @@ export class VaultConnections extends DurableObject<Env> {
           return fail("bad_request", `at most ${MAX_CONNECTIONS} connections per user; delete one first`);
         }
         const generation = this.lastGeneration() + 1;
-        const configRevision = (existing?.config_revision ?? 0) + 1;
+        const configRevision = this.allocateConfigRevision();
         const envelope =
           material !== null && keyring ? await sealJson(keyring, material, connectionAad(userId, id, generation)) : null;
         const now = Date.now();
@@ -659,7 +659,7 @@ export class VaultConnections extends DurableObject<Env> {
       enabled !== existing.enabled ||
       authorizedDevicesJson !== existing.authorized_devices ||
       accountLabel !== existing.account_label;
-    const nextConfigRevision = configChanged ? existing.config_revision + 1 : existing.config_revision;
+    const nextConfigRevision = configChanged ? this.allocateConfigRevision() : existing.config_revision;
     this.sql.exec(
       `UPDATE connections
        SET name = ?, url = ?, transport = ?, enabled = ?, authorized_devices = ?, account_label = ?,
@@ -682,6 +682,13 @@ export class VaultConnections extends DurableObject<Env> {
     const owner = this.claim(userId);
     if (owner) return owner;
     if (!CONNECTION_ID_RE.test(id)) return fail("bad_request", "malformed connection id");
+    // Persist the high-water mark before removing the row so deleting and
+    // recreating a connection with the same ID/URL can never reuse an earlier
+    // `configRevision`.
+    const floor = this.lastConfigRevision();
+    if (floor > 0) {
+      this.setMeta("last_config_revision", String(floor));
+    }
     const removed = this.sql.exec("DELETE FROM connections WHERE id = ?", id).rowsWritten > 0;
     return ok({ deleted: removed });
   }
@@ -694,7 +701,7 @@ export class VaultConnections extends DurableObject<Env> {
       const existing = this.row(id);
       if (!existing) return fail("not_found", "no such connection");
       const generation = this.lastGeneration() + 1;
-      const nextConfigRevision = existing.config_revision + 1;
+      const nextConfigRevision = this.allocateConfigRevision();
       const now = Date.now();
       this.sql.exec(
         `UPDATE connections
@@ -1291,6 +1298,22 @@ export class VaultConnections extends DurableObject<Env> {
     const raw = this.getMeta("last_generation");
     const parsed = raw ? Number.parseInt(raw, 10) : 0;
     return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : 0;
+  }
+
+  private lastConfigRevision(): number {
+    const raw = this.getMeta("last_config_revision");
+    const parsed = raw ? Number.parseInt(raw, 10) : 0;
+    const fromMeta = Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : 0;
+    const maxRow =
+      this.sql.exec<{ max_rev: number | null }>("SELECT MAX(config_revision) AS max_rev FROM connections").toArray()[0]
+        ?.max_rev ?? 0;
+    return Math.max(fromMeta, maxRow);
+  }
+
+  private allocateConfigRevision(): number {
+    const next = this.lastConfigRevision() + 1;
+    this.setMeta("last_config_revision", String(next));
+    return next;
   }
 
   private getMeta(key: string): string | undefined {

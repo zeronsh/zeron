@@ -174,7 +174,7 @@ describe("VaultConnections CRUD, views & encryption", () => {
       transport: "sse",
       headers: { Authorization: headerSecret, "X-API-Key": apiKeySecret },
       generation: 2,
-      configRevision: 2
+      configRevision: 4
     });
 
     // No-auth grant returns empty headers
@@ -1042,5 +1042,29 @@ describe("VaultConnections OAuth single-flight refresh & SSRF defense", () => {
     // Disconnecting auth also advances `configRevision`.
     const disconnected = value(await vault().disconnectConnectionAuth(caller, "mcp:linear"));
     expect(disconnected.configRevision).toBe(3);
+
+    // Deleting and recreating with the exact same ID, URL, and transport MUST
+    // allocate a strictly higher `configRevision` (never reusing revision 1).
+    expect(value(await vault().deleteConnection(caller, "mcp:linear"))).toEqual({ deleted: true });
+    const recreated = value(
+      await vault().putConnection(caller, "mcp:linear", {
+        name: "Linear",
+        url: "https://mcp.linear.app/mcp",
+        authKind: "oauth",
+        accountLabel: "carol@example.com",
+        material: {
+          kind: "oauth",
+          accessToken: "at-carol-1",
+          refreshToken: "rt-carol-1",
+          expiresAt: Date.now() + 3600_000,
+          tokenEndpoint: TOKEN_URL,
+          clientId: "cid"
+        }
+      })
+    );
+    expect(recreated.configRevision).toBeGreaterThan(disconnected.configRevision);
+    const g4 = value(await vault().grantConnection(caller, await signedConnGrant(device, userId, "mcp:linear")));
+    expect(g4.configRevision).toBe(recreated.configRevision);
+    expect(g4.headers.Authorization).toBe("Bearer at-carol-1");
   });
 });

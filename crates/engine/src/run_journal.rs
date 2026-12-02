@@ -133,6 +133,24 @@ pub struct RunJournal {
     dir: PathBuf,
     shared: Arc<Shared>,
     flusher: Option<std::thread::JoinHandle<()>>,
+    tool_output_policy_lock: Mutex<()>,
+}
+
+/// Persisted output-release decision for one tool execution in a chat's run
+/// journal. `ReadToolOutput` fails closed (`NotAvailable`) until an affirmative
+/// `Allowed` decision is recorded, and `Suppressed` dominates permanently.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolOutputDecision {
+    Allowed,
+    Suppressed,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ToolOutputDecisionLine {
+    tool_id: String,
+    decision: ToolOutputDecision,
 }
 
 /// What the journal shares with its flusher thread.
@@ -223,6 +241,7 @@ impl RunJournal {
             dir,
             shared,
             flusher: Some(flusher),
+            tool_output_policy_lock: Mutex::new(()),
         })
     }
 
@@ -530,12 +549,89 @@ impl RunJournal {
         Ok(stale)
     }
 
+    fn tool_output_policy_path(&self, chat_id: &str) -> PathBuf {
+        self.dir.join(format!("{chat_id}.tool-output.jsonl"))
+    }
+
+    /// Persist a finalized output-release decision (`Allowed` or `Suppressed`)
+    /// alongside the chat's run journal for `tool_id`. Written and flushed
+    /// immediately so `ReadToolOutput` observes it deterministically even across
+    /// restarts.
+    pub fn record_tool_output_decision(
+        &self,
+        chat_id: &str,
+        tool_id: &str,
+        decision: ToolOutputDecision,
+    ) -> Result<(), JournalError> {
+        let _guard = self
+            .tool_output_policy_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let path = self.tool_output_policy_path(chat_id);
+        let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
+        let mut line = serde_json::to_vec(&ToolOutputDecisionLine {
+            tool_id: tool_id.to_owned(),
+            decision,
+        })?;
+        line.push(b'\n');
+        file.write_all(&line)?;
+        file.flush()?;
+        Ok(())
+    }
+
+    /// Read the finalized output-release decision for `(chat_id, tool_id)`.
+    ///
+    /// - Returns `Ok(None)` while pending / absent (caller fails closed as unavailable).
+    /// - Returns `Ok(Some(ToolOutputDecision::Suppressed))` if ANY record for
+    ///   `tool_id` suppressed it (monotone: suppression permanently dominates).
+    /// - Returns `Err` if the policy file is unreadable or corrupt (fail closed).
+    pub fn tool_output_decision(
+        &self,
+        chat_id: &str,
+        tool_id: &str,
+    ) -> Result<Option<ToolOutputDecision>, JournalError> {
+        let _guard = self
+            .tool_output_policy_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let path = self.tool_output_policy_path(chat_id);
+        let file = match File::open(&path) {
+            Ok(f) => f,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err.into()),
+        };
+        let mut decision: Option<ToolOutputDecision> = None;
+        for line in BufReader::new(file).lines() {
+            let line = line?;
+            if line.trim().is_empty() {
+                continue;
+            }
+            let parsed: ToolOutputDecisionLine = serde_json::from_str(&line).map_err(|err| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("corrupt tool output decision record: {err}"),
+                )
+            })?;
+            if parsed.tool_id == tool_id {
+                if parsed.decision == ToolOutputDecision::Suppressed {
+                    return Ok(Some(ToolOutputDecision::Suppressed));
+                }
+                decision = Some(ToolOutputDecision::Allowed);
+            }
+        }
+        Ok(decision)
+    }
+
     /// Remove a chat's journal file entirely (tests / future compaction).
     pub fn discard(&self, chat_id: &str) -> Result<(), JournalError> {
         self.lock().remove(chat_id);
         let path = self.path_for(chat_id);
         if path.exists() {
             std::fs::remove_file(path)?;
+        }
+        let policy = self.tool_output_policy_path(chat_id);
+        if policy.exists() {
+            std::fs::remove_file(policy)?;
         }
         Ok(())
     }

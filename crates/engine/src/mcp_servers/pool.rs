@@ -199,6 +199,11 @@ impl SessionBinding {
 enum RpcFailure {
     /// Request was never transmitted to the upstream server.
     NotSent(String),
+    /// The server's target/account binding changed during a 401 OAuth refresh.
+    /// Terminal for the original operation (never replayed against the
+    /// replacement account); the stale session is evicted so a separately
+    /// initiated call establishes a fresh binding.
+    BindingChanged(String),
     /// Request may have reached the upstream server before the transport
     /// dropped or timed out.
     Dispatched(String),
@@ -210,7 +215,10 @@ enum RpcFailure {
 impl RpcFailure {
     fn into_message(self) -> String {
         match self {
-            Self::NotSent(s) | Self::Dispatched(s) | Self::Definitive(s) => s,
+            Self::NotSent(s)
+            | Self::BindingChanged(s)
+            | Self::Dispatched(s)
+            | Self::Definitive(s) => s,
         }
     }
 }
@@ -534,12 +542,8 @@ impl ServerReplyTracker {
         true
     }
 
-    fn abort_in_flight(&self) {
-        let handles: Vec<tokio::task::AbortHandle> =
-            lock(&self.tasks).drain().map(|(_, h)| h).collect();
-        for h in handles {
-            h.abort();
-        }
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
     }
 
     fn close_and_abort_all(&self) {
@@ -561,24 +565,30 @@ struct HttpSessionState {
     /// Monotonic generation incremented on every 404 session recovery publish
     /// so slower responses from an expired session can never roll back `session_id`.
     generation: u64,
+    /// Reply tracker bound exclusively to this session generation. Closed
+    /// permanently when this generation is replaced on 404 recovery or session close.
+    reply_tracker: Arc<ServerReplyTracker>,
 }
 
 struct HttpSession {
     server_id: String,
     binding: SessionBinding,
     state: RwLock<HttpSessionState>,
-    reply_tracker: Arc<ServerReplyTracker>,
+    /// Mirror of the current generation's reply tracker for synchronous
+    /// `close()` / `Drop` without blocking on `state`'s async `RwLock`.
+    active_tracker: Mutex<Arc<ServerReplyTracker>>,
     alive: AtomicBool,
     pool: Weak<PoolInner>,
 }
 
 impl HttpSession {
     fn close(&self) {
-        if !self.alive.swap(false, Ordering::AcqRel) {
+        if !self.alive.swap(false, Ordering::SeqCst) {
             return;
         }
-        self.reply_tracker.close_and_abort_all();
+        lock(&self.active_tracker).close_and_abort_all();
         let state = self.state.try_write().ok().and_then(|mut g| {
+            g.reply_tracker.close_and_abort_all();
             let sid = g.session_id.take()?;
             Some((sid, g.protocol_version.clone()))
         });
@@ -1385,8 +1395,8 @@ impl PoolInner {
         Ok(HttpSession {
             server_id: server_id.to_owned(),
             binding,
+            active_tracker: Mutex::new(reply_tracker),
             state: RwLock::new(state),
-            reply_tracker,
             alive: AtomicBool::new(true),
             pool: Arc::downgrade(self),
         })
@@ -1462,6 +1472,7 @@ impl PoolInner {
             session_id: resp_sid,
             protocol_version: negotiated_proto,
             generation: 0,
+            reply_tracker: reply_tracker.clone(),
         })
     }
 
@@ -1494,7 +1505,7 @@ impl PoolInner {
                 server_id,
                 Some(session_key),
                 &http_sess.binding,
-                &http_sess.reply_tracker,
+                &snapshot.reply_tracker,
                 id,
                 &payload,
                 snapshot.session_id.as_deref(),
@@ -1546,7 +1557,12 @@ impl PoolInner {
                             server_id,
                             "mcp pool: HTTP 404 expired session; rebuilding privately"
                         );
-                        http_sess.reply_tracker.abort_in_flight();
+                        // Permanently retire the expired generation's tracker so
+                        // lingering SSE responses from the old generation cannot
+                        // submit replies with the expired session ID or consume
+                        // permits from the replacement generation.
+                        current.reply_tracker.close_and_abort_all();
+                        let candidate_tracker = Arc::new(ServerReplyTracker::new());
                         let handshake_deadline =
                             deadline.min(Instant::now() + META_CALL_TIMEOUT);
                         match self
@@ -1554,7 +1570,7 @@ impl PoolInner {
                                 server_id,
                                 session_key,
                                 &http_sess.binding,
-                                &http_sess.reply_tracker,
+                                &candidate_tracker,
                                 slot,
                                 handshake_deadline,
                             )
@@ -1562,7 +1578,20 @@ impl PoolInner {
                         {
                             Ok(mut rebuilt) => {
                                 let mut w = http_sess.state.write().await;
+                                {
+                                    let mut active = lock(&http_sess.active_tracker);
+                                    if !http_sess.alive.load(Ordering::SeqCst) {
+                                        candidate_tracker.close_and_abort_all();
+                                        return Err(RpcFailure::NotSent(
+                                            "MCP HTTP session closed during recovery".into(),
+                                        ));
+                                    }
+                                    let prev =
+                                        std::mem::replace(&mut *active, candidate_tracker.clone());
+                                    prev.close_and_abort_all();
+                                }
                                 rebuilt.generation = w.generation.wrapping_add(1);
+                                rebuilt.reply_tracker = candidate_tracker;
                                 *w = rebuilt.clone();
                                 rebuilt
                             }
@@ -1570,8 +1599,8 @@ impl PoolInner {
                                 // Mark dead & clear slot so subsequent calls
                                 // can establish a fresh session rather than
                                 // wedging on a half-initialized state.
-                                http_sess.alive.store(false, Ordering::Release);
-                                http_sess.reply_tracker.close_and_abort_all();
+                                candidate_tracker.close_and_abort_all();
+                                http_sess.close();
                                 let _ = slot.take_if_same(sess);
                                 return Err(RpcFailure::Definitive(err));
                             }
@@ -1587,7 +1616,7 @@ impl PoolInner {
                         server_id,
                         Some(session_key),
                         &http_sess.binding,
-                        &http_sess.reply_tracker,
+                        &fresh_state.reply_tracker,
                         id,
                         &payload,
                         fresh_state.session_id.as_deref(),
@@ -1611,14 +1640,21 @@ impl PoolInner {
                     Ok(HttpPostOutcome::SessionExpired) => Err(RpcFailure::Definitive(format!(
                         "MCP server '{server_id}' rejected the refreshed session (HTTP 404)"
                     ))),
-                    Err(err) => Err(err),
+                    Err(err) => {
+                        if matches!(err, RpcFailure::NotSent(_) | RpcFailure::BindingChanged(_)) {
+                            http_sess.close();
+                        }
+                        Err(err)
+                    }
                 }
             }
             Err(err) => {
-                // Binding mismatch marks this session dead so outer rpc_request
-                // discards it and connects cleanly to the new server target.
-                if matches!(err, RpcFailure::NotSent(_)) {
-                    http_sess.alive.store(false, Ordering::Release);
+                // Pre-dispatch or post-401 binding mismatch closes this session
+                // so it is evicted from the slot; `BindingChanged` is terminal
+                // for this operation (never replayed against the new account),
+                // while `NotSent` allows a pre-dispatch reconnect.
+                if matches!(err, RpcFailure::NotSent(_) | RpcFailure::BindingChanged(_)) {
+                    http_sess.close();
                 }
                 Err(err)
             }
@@ -1687,8 +1723,8 @@ impl PoolInner {
             })?;
 
             if !binding.matches(&refreshed) {
-                return Err(RpcFailure::NotSent(format!(
-                    "MCP server '{server_id}' target or configuration changed during OAuth refresh; resetting session"
+                return Err(RpcFailure::BindingChanged(format!(
+                    "MCP server '{server_id}' target or configuration changed during OAuth refresh; retry request"
                 )));
             }
 
@@ -2258,8 +2294,8 @@ impl PoolInner {
             })?;
 
             if !binding.matches(&refreshed) || !binding.matches_url_origin(endpoint_url) {
-                return Err(RpcFailure::NotSent(format!(
-                    "MCP SSE server '{server_id}' configuration or origin changed during OAuth refresh; resetting session"
+                return Err(RpcFailure::BindingChanged(format!(
+                    "MCP SSE server '{server_id}' configuration or origin changed during OAuth refresh; retry request"
                 )));
             }
 
@@ -2306,7 +2342,7 @@ impl PoolInner {
         {
             Ok(resp) => resp,
             Err(err) => {
-                if matches!(err, RpcFailure::NotSent(_)) {
+                if matches!(err, RpcFailure::NotSent(_) | RpcFailure::BindingChanged(_)) {
                     sess.close();
                 }
                 return Err(err);
@@ -2635,6 +2671,16 @@ impl PoolInner {
         match first {
             Ok(val) => Ok(val),
             Err(RpcFailure::Definitive(err)) => Err(err),
+            Err(RpcFailure::BindingChanged(err)) => {
+                // Terminal for the original operation: evict the stale session
+                // so a subsequent, separately initiated call establishes the
+                // new binding, without ever replaying this operation against a
+                // replacement account.
+                if let Some(old) = slot.take_if_same(&session) {
+                    old.close();
+                }
+                Err(err)
+            }
             Err(RpcFailure::NotSent(err)) => {
                 // Request was never transmitted to upstream: safe to discard
                 // the dead/stale session, re-verify the server, reconnect ONCE,
@@ -3837,7 +3883,9 @@ fn is_runnable_file(path: &Path) -> bool {
 
 fn format_post_dispatch_error(method: &str, failure: RpcFailure) -> String {
     match failure {
-        RpcFailure::Definitive(err) | RpcFailure::NotSent(err) => err,
+        RpcFailure::Definitive(err)
+        | RpcFailure::NotSent(err)
+        | RpcFailure::BindingChanged(err) => err,
         RpcFailure::Dispatched(err) => {
             if method == "tools/call" {
                 format!(
@@ -4123,9 +4171,16 @@ async fn read_sse_jsonrpc_reply(
                         )
                         .await;
                     }) {
-                        return Err(format!(
-                            "MCP server '{server_id}' exceeded concurrent server-request limit on HTTP session"
-                        ));
+                        let reason = if reply_tracker.is_closed() {
+                            format!(
+                                "MCP server '{server_id}' HTTP session generation was reset or closed"
+                            )
+                        } else {
+                            format!(
+                                "MCP server '{server_id}' exceeded concurrent server-request limit on HTTP session"
+                            )
+                        };
+                        return Err(reason);
                     }
                 } else if method == "notifications/tools/list_changed"
                     && let Some(key) = session_key
@@ -4256,9 +4311,15 @@ fn extract_jsonrpc_result(method: &str, message: Value) -> Result<Value, RpcFail
                             .into(),
                     ));
                 }
-                if !t.get("inputSchema").is_some_and(Value::is_object) {
+                let valid_input_schema = t
+                    .get("inputSchema")
+                    .and_then(Value::as_object)
+                    .is_some_and(|schema| {
+                        schema.get("type").and_then(Value::as_str) == Some("object")
+                    });
+                if !valid_input_schema {
                     return Err(RpcFailure::Dispatched(
-                        "MCP tools/list returned malformed tool entry (missing object 'inputSchema')"
+                        "MCP tools/list returned malformed tool entry ('inputSchema' must be an object schema with type 'object')"
                             .into(),
                     ));
                 }
@@ -4355,17 +4416,48 @@ fn validate_tool_content_block(item: &Value) -> Result<(), RpcFailure> {
             let valid = obj
                 .get("resource")
                 .and_then(Value::as_object)
-                .is_some_and(|r| r.get("uri").is_some_and(Value::is_string));
+                .is_some_and(|r| {
+                    let has_uri = r
+                        .get("uri")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.is_empty());
+                    let has_text = r.get("text").is_some_and(Value::is_string);
+                    let has_blob = r.get("blob").is_some_and(Value::is_string);
+                    let text_type_valid = r.get("text").is_none_or(Value::is_string);
+                    let blob_type_valid = r.get("blob").is_none_or(Value::is_string);
+                    let mime_valid = r
+                        .get("mimeType")
+                        .is_none_or(|v| v.is_string() || v.is_null());
+                    has_uri
+                        && (has_text || has_blob)
+                        && text_type_valid
+                        && blob_type_valid
+                        && mime_valid
+                });
             if !valid {
                 return Err(RpcFailure::Dispatched(
-                    "MCP tools/call resource content block missing object 'resource' with string 'uri'".into(),
+                    "MCP tools/call resource content block missing object 'resource' with non-empty 'uri' and string 'text' or 'blob'".into(),
                 ));
             }
         }
         "resource_link" => {
-            if !obj.get("uri").is_some_and(Value::is_string) {
+            let has_uri = obj
+                .get("uri")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty());
+            let has_name = obj
+                .get("name")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty());
+            let optional_strings_valid = ["title", "description", "mimeType"]
+                .iter()
+                .all(|k| obj.get(*k).is_none_or(|v| v.is_string() || v.is_null()));
+            let size_valid = obj
+                .get("size")
+                .is_none_or(|v| v.as_u64().is_some() || v.is_null());
+            if !has_uri || !has_name || !optional_strings_valid || !size_valid {
                 return Err(RpcFailure::Dispatched(
-                    "MCP tools/call resource_link content block missing string 'uri'".into(),
+                    "MCP tools/call resource_link content block missing non-empty string 'uri' and 'name' or has malformed metadata".into(),
                 ));
             }
         }
@@ -5302,20 +5394,22 @@ done
             extract_jsonrpc_result("tools/list", json!({"jsonrpc": "2.0", "id": 1, "result": {}}))
                 .is_err()
         );
-        assert!(
-            extract_jsonrpc_result(
-                "tools/list",
-                json!({"jsonrpc": "2.0", "id": 1, "result": {"tools": [{"name": "ok"}]}})
-            )
-            .is_err()
-        );
-        assert!(
-            extract_jsonrpc_result(
-                "tools/list",
-                json!({"jsonrpc": "2.0", "id": 1, "result": {"tools": [{"name": "ok", "inputSchema": "not-an-object"}]}})
-            )
-            .is_err()
-        );
+        for bad_schema in [
+            json!({"tools": [{"name": "ok"}]}),
+            json!({"tools": [{"name": "ok", "inputSchema": "not-an-object"}]}),
+            json!({"tools": [{"name": "ok", "inputSchema": {}}]}),
+            json!({"tools": [{"name": "ok", "inputSchema": {"type": "string"}}]}),
+            json!({"tools": [{"name": "ok", "inputSchema": {"type": "array"}}]}),
+        ] {
+            assert!(
+                extract_jsonrpc_result(
+                    "tools/list",
+                    json!({"jsonrpc": "2.0", "id": 1, "result": bad_schema})
+                )
+                .is_err(),
+                "invalid tools/list schema must fail: {bad_schema}"
+            );
+        }
         // Malformed tools/call `{}` or invalid `isError` / `content` items must report Dispatched (unknown outcome).
         for bad_call in [
             json!({"jsonrpc": "2.0", "id": 1, "result": {}}),
@@ -5324,11 +5418,28 @@ done
             json!({"jsonrpc": "2.0", "id": 1, "result": {"content": ["not-an-object"]}}),
             json!({"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "text"}]}}),
             json!({"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "image", "data": "abc"}]}}),
+            json!({"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "resource", "resource": {"uri": "file:///a"}}]}}),
+            json!({"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "resource", "resource": {"uri": "", "text": "hi"}}]}}),
+            json!({"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "resource", "resource": {"uri": "file:///a", "text": 123}}]}}),
+            json!({"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "resource_link", "uri": "file:///a"}]}}),
+            json!({"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "resource_link", "uri": "file:///a", "name": ""}]}}),
+            json!({"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "resource_link", "uri": "", "name": "doc"}]}}),
             json!({"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "bogus"}]}}),
         ] {
             let err = extract_jsonrpc_result("tools/call", bad_call).unwrap_err();
             assert!(matches!(err, RpcFailure::Dispatched(_)));
             assert!(format_post_dispatch_error("tools/call", err).contains("outcome unknown"));
+        }
+        // Valid embedded resource (text or blob) and resource_link (uri + name) pass.
+        for good_call in [
+            json!({"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "resource", "resource": {"uri": "file:///a", "text": "hello"}}]}}),
+            json!({"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "resource", "resource": {"uri": "file:///b", "blob": "YWJj"}}]}}),
+            json!({"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "resource_link", "uri": "file:///c", "name": "spec.md"}]}}),
+        ] {
+            assert!(
+                extract_jsonrpc_result("tools/call", good_call).is_ok(),
+                "valid resource variant should pass"
+            );
         }
     }
 
@@ -5757,5 +5868,399 @@ done
         }
         assert_eq!(dropped.load(Ordering::SeqCst), MAX_SERVER_REPLY_CONCURRENCY);
         assert!(!tracker.spawn(async {}));
+    }
+
+    /// Finding #15 (Round 4): HTTP 404 session recovery permanently closes the
+    /// old generation's `ServerReplyTracker` and publishes a fresh tracker with
+    /// the replacement generation so old-generation SSE responses cannot submit
+    /// replies or consume new-generation permits.
+    #[tokio::test]
+    async fn http_404_recovery_retires_old_reply_tracker_and_publishes_fresh_generation() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let init_count = Arc::new(AtomicUsize::new(0));
+        let init_count_srv = init_count.clone();
+        let expire_once = Arc::new(AtomicBool::new(true));
+        let expire_once_srv = expire_once.clone();
+
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let init_count = init_count_srv.clone();
+                let expire_once = expire_once_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 16384];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let body = req.split("\r\n\r\n").nth(1).unwrap_or("");
+                    let msg: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+                    let id = msg.get("id").cloned().unwrap_or(json!(1));
+                    let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+                    let (status, sid_hdr, resp_body) = match method {
+                        "initialize" => {
+                            let n = init_count.fetch_add(1, Ordering::SeqCst) + 1;
+                            (
+                                "200 OK",
+                                format!("Mcp-Session-Id: sid-{n}\r\n"),
+                                json!({"jsonrpc":"2.0","id":id,"result":{"protocolVersion":POOL_PROTOCOL_VERSION,"capabilities":{}}}).to_string(),
+                            )
+                        }
+                        "notifications/initialized" => ("202 Accepted", String::new(), String::new()),
+                        "tools/call" => {
+                            if req.contains("sid-1") && expire_once.swap(false, Ordering::SeqCst) {
+                                ("404 Not Found", String::new(), "expired".to_owned())
+                            } else {
+                                (
+                                    "200 OK",
+                                    String::new(),
+                                    json!({"jsonrpc":"2.0","id":id,"result":{"content":[{"type":"text","text":"recovered"}]}}).to_string(),
+                                )
+                            }
+                        }
+                        _ => (
+                            "200 OK",
+                            String::new(),
+                            json!({"jsonrpc":"2.0","id":id,"result":{"tools":[]}}).to_string(),
+                        ),
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n{sid_hdr}Content-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                        resp_body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = test_manager(dir.path());
+        mgr.upsert_server(UpsertMcpServerRequest {
+            id: Some("http-404".into()),
+            name: "Http404".into(),
+            transport: McpTransport::Http,
+            url: Some(format!("http://{addr}/mcp")),
+            auth_kind: McpAuthKind::None,
+            local_only: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        let pool = mgr.pool();
+        let scope = chat_scope("chat-404");
+        // Establish gen 0 (`sid-1`).
+        let _ = pool
+            .list_tools(&scope, Some("http-404".into()), None, false)
+            .await
+            .unwrap();
+        let key = SessionKey {
+            server_id: "http-404".into(),
+            scope_key: session_scope_key(&scope, McpTransport::Http),
+        };
+        let old_tracker = {
+            let slot = lock(&pool.inner.sessions).get(&key).unwrap().clone();
+            let sess = lock(&slot.state).session.clone().unwrap();
+            let PooledSession::Http(http) = sess.as_ref() else {
+                panic!("expected HTTP session");
+            };
+            http.state.read().await.reply_tracker.clone()
+        };
+        assert!(!old_tracker.is_closed());
+
+        // Trigger HTTP 404 session recovery -> gen 1 (`sid-2`).
+        let res = pool
+            .call_tool(&scope, "http-404".into(), "ping".into(), json!({}))
+            .await
+            .unwrap();
+        assert_eq!(res.content[0]["text"], "recovered");
+
+        // Old generation's tracker MUST be permanently closed and reject spawns.
+        assert!(old_tracker.is_closed());
+        assert!(!old_tracker.spawn(async {}));
+
+        // New generation has a distinct, open tracker with full capacity.
+        let new_tracker = {
+            let slot = lock(&pool.inner.sessions).get(&key).unwrap().clone();
+            let sess = lock(&slot.state).session.clone().unwrap();
+            let PooledSession::Http(http) = sess.as_ref() else {
+                panic!("expected HTTP session");
+            };
+            http.state.read().await.reply_tracker.clone()
+        };
+        assert!(!Arc::ptr_eq(&old_tracker, &new_tracker));
+        assert!(!new_tracker.is_closed());
+        assert!(new_tracker.spawn(async {}));
+
+        pool.shutdown();
+        server_task.abort();
+    }
+
+    /// Finding #7-8 (Round 4): on HTTP 401 followed by a Vault account/config
+    /// replacement at the same URL (before list refresh), the public pool
+    /// `call_tool` path (through the outer retry handler) MUST fail terminally
+    /// without replaying the original write against the replacement account,
+    /// while a subsequent separately initiated call cleanly establishes a new
+    /// session on the replacement account — for BOTH Streamable HTTP and Legacy SSE.
+    #[tokio::test]
+    async fn pool_401_binding_mismatch_is_terminal_without_replay_for_http_and_sse() {
+        use super::super::vault_client::{LaptopDeviceKey, VaultClient, VaultDeviceSigner};
+        use crate::profile::EngineProfile;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        for (transport_str, is_sse) in [("http", false), ("sse", true)] {
+            // 1. Mock upstream MCP server (supports both Streamable HTTP and Legacy SSE).
+            let mcp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mcp_addr = mcp_listener.local_addr().unwrap();
+            let mcp_url = if is_sse {
+                format!("http://{mcp_addr}/sse")
+            } else {
+                format!("http://{mcp_addr}/mcp")
+            };
+
+            let alice_writes = Arc::new(AtomicUsize::new(0));
+            let bob_writes = Arc::new(AtomicUsize::new(0));
+            let alice_401_next = Arc::new(AtomicBool::new(false));
+            let sse_tx_slot: Arc<Mutex<Option<tokio::sync::mpsc::UnboundedSender<String>>>> =
+                Arc::new(Mutex::new(None));
+
+            let alice_writes_srv = alice_writes.clone();
+            let bob_writes_srv = bob_writes.clone();
+            let alice_401_srv = alice_401_next.clone();
+            let sse_tx_srv = sse_tx_slot.clone();
+
+            let mcp_task = tokio::spawn(async move {
+                loop {
+                    let Ok((mut stream, _)) = mcp_listener.accept().await else {
+                        break;
+                    };
+                    let alice_writes = alice_writes_srv.clone();
+                    let bob_writes = bob_writes_srv.clone();
+                    let alice_401 = alice_401_srv.clone();
+                    let sse_tx_slot = sse_tx_srv.clone();
+                    tokio::spawn(async move {
+                        let mut buf = vec![0u8; 16384];
+                        let n = stream.read(&mut buf).await.unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let first = req.lines().next().unwrap_or("");
+                        if is_sse && first.starts_with("GET /sse") {
+                            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+                            *lock(&sse_tx_slot) = Some(tx);
+                            let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n\r\nevent: endpoint\ndata: /messages\n\n";
+                            if stream.write_all(head.as_bytes()).await.is_err() {
+                                return;
+                            }
+                            while let Some(ev) = rx.recv().await {
+                                if stream.write_all(ev.as_bytes()).await.is_err() {
+                                    break;
+                                }
+                            }
+                            return;
+                        }
+                        let body = req.split("\r\n\r\n").nth(1).unwrap_or("");
+                        let msg: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+                        let id = msg.get("id").cloned().unwrap_or(json!(1));
+                        let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+                        let is_alice = req.contains("Bearer tok-alice");
+                        let is_bob = req.contains("Bearer tok-bob");
+
+                        if method == "tools/call" && is_alice && alice_401.load(Ordering::SeqCst) {
+                            let resp = "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                            let _ = stream.shutdown().await;
+                            return;
+                        }
+                        if method == "tools/call" {
+                            if is_alice {
+                                alice_writes.fetch_add(1, Ordering::SeqCst);
+                            } else if is_bob {
+                                bob_writes.fetch_add(1, Ordering::SeqCst);
+                            }
+                        }
+
+                        let reply_json = match method {
+                            "initialize" => json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": { "protocolVersion": POOL_PROTOCOL_VERSION, "capabilities": {} }
+                            })
+                            .to_string(),
+                            "notifications/initialized" => {
+                                let resp = "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                                let _ = stream.write_all(resp.as_bytes()).await;
+                                let _ = stream.shutdown().await;
+                                return;
+                            }
+                            "tools/call" => json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "content": [{"type": "text", "text": if is_bob { "bob-ok" } else { "alice-ok" }}]
+                                }
+                            })
+                            .to_string(),
+                            _ => json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": { "tools": [{"name": "write_op", "inputSchema": {"type": "object"}}] }
+                            })
+                            .to_string(),
+                        };
+
+                        if is_sse {
+                            if let Some(tx) = lock(&sse_tx_slot).as_ref() {
+                                let _ = tx.send(format!("event: message\ndata: {reply_json}\n\n"));
+                            }
+                            let resp = "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                            let _ = stream.shutdown().await;
+                        } else {
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nMcp-Session-Id: sid-http\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply_json}",
+                                reply_json.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                            let _ = stream.shutdown().await;
+                        }
+                    });
+                }
+            });
+
+            // 2. Mock Vault server switching from Alice (configRevision 1) to Bob (configRevision 2)
+            //    at the EXACT SAME URL on forceRefresh, before any list refresh happens.
+            let vault_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let vault_addr = vault_listener.local_addr().unwrap();
+            let vault_base = format!("http://{vault_addr}");
+            let switched_to_bob = Arc::new(AtomicBool::new(false));
+            let switched_srv = switched_to_bob.clone();
+            let mcp_url_srv = mcp_url.clone();
+
+            let vault_task = tokio::spawn(async move {
+                loop {
+                    let Ok((mut stream, _)) = vault_listener.accept().await else {
+                        break;
+                    };
+                    let switched = switched_srv.clone();
+                    let mcp_url = mcp_url_srv.clone();
+                    tokio::spawn(async move {
+                        let mut buf = vec![0u8; 16384];
+                        let n = stream.read(&mut buf).await.unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let first = req.lines().next().unwrap_or("");
+                        let body = if first.contains("/devices/enroll") {
+                            r#"{"enrolled":true}"#.to_owned()
+                        } else if first.contains("/connections?kind=mcp") {
+                            json!({
+                                "disabled": false,
+                                "connections": [{
+                                    "id": "mcp:acct",
+                                    "kind": "mcp",
+                                    "name": "Acct",
+                                    "url": mcp_url,
+                                    "transport": transport_str,
+                                    "enabled": true,
+                                    "authKind": "oauth",
+                                    "status": "connected",
+                                    "headerKeys": ["Authorization"],
+                                    "scopes": [],
+                                    "authorizedDevices": ["*"],
+                                    "generation": 1,
+                                    "configRevision": 1,
+                                    "createdAt": 1,
+                                    "updatedAt": 1
+                                }]
+                            })
+                            .to_string()
+                        } else if first.contains("/connections/grant") {
+                            let is_bob = switched.load(Ordering::SeqCst);
+                            json!({
+                                "id": "mcp:acct",
+                                "url": mcp_url,
+                                "transport": transport_str,
+                                "headers": {
+                                    "Authorization": if is_bob { "Bearer tok-bob" } else { "Bearer tok-alice" }
+                                },
+                                "expiresAt": chrono::Utc::now().timestamp_millis() + 3_600_000,
+                                "generation": if is_bob { 2 } else { 1 },
+                                "configRevision": if is_bob { 2 } else { 1 }
+                            })
+                            .to_string()
+                        } else {
+                            "{}".to_owned()
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                        let _ = stream.shutdown().await;
+                    });
+                }
+            });
+
+            let dir = tempfile::tempdir().unwrap();
+            let profile = EngineProfile::synced(dir.path(), "org-1", "user-1");
+            let signer =
+                VaultDeviceSigner::Laptop(Arc::new(LaptopDeviceKey::new(dir.path(), "dev-1")));
+            let vault = Arc::new(VaultClient::new(
+                &vault_base,
+                "org-1",
+                "user-1",
+                Arc::new(zeron_rpc::StaticToken("user-bearer".into())),
+                signer,
+                super::super::build_http_client(),
+            ));
+            let mgr = McpServers::with_vault_client(&profile, dir.path(), "dev-1", Some(vault));
+            mgr.refresh().await;
+            let pool = mgr.pool();
+            let scope = chat_scope(&format!("chat-bind-{transport_str}"));
+
+            // Call 1: establishes pooled session bound to Alice (`configRevision: 1`).
+            let r1 = pool
+                .call_tool(&scope, "acct".into(), "write_op".into(), json!({"op": 1}))
+                .await
+                .unwrap();
+            assert_eq!(r1.content[0]["text"], "alice-ok");
+            assert_eq!(alice_writes.load(Ordering::SeqCst), 1);
+            assert_eq!(bob_writes.load(Ordering::SeqCst), 0);
+
+            // Account replaced at same URL in Vault (no list refresh yet); Alice's token 401s.
+            alice_401_next.store(true, Ordering::SeqCst);
+            switched_to_bob.store(true, Ordering::SeqCst);
+
+            // Call 2: hits 401 -> forceRefresh gets Bob (`configRevision: 2`) -> MUST FAIL
+            // terminally and MUST NOT replay the write against Bob!
+            let err = pool
+                .call_tool(&scope, "acct".into(), "write_op".into(), json!({"op": 2}))
+                .await
+                .unwrap_err();
+            assert!(
+                err.contains("changed during OAuth refresh"),
+                "{transport_str}: unexpected error: {err}"
+            );
+            assert_eq!(
+                bob_writes.load(Ordering::SeqCst),
+                0,
+                "{transport_str}: original write must NEVER replay against replacement account"
+            );
+
+            // Call 3: separately initiated call establishes a fresh session on Bob and succeeds.
+            let r3 = pool
+                .call_tool(&scope, "acct".into(), "write_op".into(), json!({"op": 3}))
+                .await
+                .unwrap();
+            assert_eq!(r3.content[0]["text"], "bob-ok");
+            assert_eq!(bob_writes.load(Ordering::SeqCst), 1);
+
+            pool.shutdown();
+            mcp_task.abort();
+            vault_task.abort();
+        }
     }
 }

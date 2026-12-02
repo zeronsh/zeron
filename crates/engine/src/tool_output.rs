@@ -22,7 +22,7 @@
 
 use zeron_proto::{TOOL_OUTPUT_CHUNK_BYTES, TOOL_OUTPUT_MAX_BYTES, ToolCall, ToolOutputChunk};
 
-use crate::run_journal::{JournalError, RunJournal};
+use crate::run_journal::{JournalError, RunJournal, ToolOutputDecision};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ToolOutputError {
@@ -54,8 +54,9 @@ pub fn read(
     tool_id: &str,
     offset: u64,
 ) -> Result<ToolOutputChunk, ToolOutputError> {
+    let chat = journal_chat(doc_id);
     let exchange = journal
-        .tool_exchange(journal_chat(doc_id), tool_id)?
+        .tool_exchange(chat, tool_id)?
         .ok_or(ToolOutputError::NotAvailable)?;
     let ToolCall::Exec { command } = &exchange.call else {
         return Err(ToolOutputError::NotACommand);
@@ -64,6 +65,15 @@ pub fn read(
         return Err(ToolOutputError::NotACommand);
     }
     let result = exchange.result.ok_or(ToolOutputError::NotFinished)?;
+    // Fail closed: require an affirmative, finalized output-release decision
+    // persisted alongside the journal result so a result that reached the
+    // journal before privacy finalization (or was suppressed for an opaque CLI
+    // wrapper) can never be served.
+    match journal.tool_output_decision(chat, tool_id)? {
+        Some(ToolOutputDecision::Allowed) => {}
+        Some(ToolOutputDecision::Suppressed) => return Err(ToolOutputError::NotACommand),
+        None => return Err(ToolOutputError::NotAvailable),
+    }
     let whole = result.output.as_deref().and_then(|output| {
         zeron_doc::command_output_end(command, output, usize::MAX, TOOL_OUTPUT_MAX_BYTES)
     });
@@ -124,11 +134,29 @@ mod tests {
         }
     }
 
-    fn journal(events: &[AgentEvent]) -> (tempfile::TempDir, RunJournal) {
+    fn journal_raw(events: &[AgentEvent]) -> (tempfile::TempDir, RunJournal) {
         let dir = tempfile::tempdir().unwrap();
         let journal = RunJournal::open(dir.path()).unwrap();
         for event in events {
             journal.append("chat-1", event).unwrap();
+        }
+        (dir, journal)
+    }
+
+    fn journal(events: &[AgentEvent]) -> (tempfile::TempDir, RunJournal) {
+        let (dir, journal) = journal_raw(events);
+        // Simulate finalized affirmative output-release decisions for ordinary
+        // finished Exec tools in unit fixtures.
+        for event in events {
+            let mut inner = event;
+            while let AgentEvent::Subagent { event, .. } = inner {
+                inner = event;
+            }
+            if let AgentEvent::ToolResult { id, .. } = inner {
+                journal
+                    .record_tool_output_decision("chat-1", id, ToolOutputDecision::Allowed)
+                    .unwrap();
+            }
         }
         (dir, journal)
     }
@@ -325,6 +353,56 @@ mod tests {
         assert!(matches!(
             read(&journal, "chat-1", "t1", 0),
             Err(ToolOutputError::NotACommand)
+        ));
+    }
+
+    #[test]
+    fn pending_suppressed_and_corrupt_decisions_fail_closed() {
+        // 1. Finished journal result WITHOUT an affirmative release decision
+        //    (e.g. ordering window before privacy decision settles) -> NotAvailable.
+        let (dir, journal) = journal_raw(&[
+            exec("t-pending", "./opaque-wrapper.sh"),
+            result("t-pending", "PRIVATE_WRAPPER_OUTPUT", Some(0)),
+        ]);
+        assert!(matches!(
+            read(&journal, "chat-1", "t-pending", 0),
+            Err(ToolOutputError::NotAvailable)
+        ));
+
+        // 2. Explicit Suppressed decision on an opaque wrapper -> NotACommand.
+        journal
+            .record_tool_output_decision("chat-1", "t-pending", ToolOutputDecision::Suppressed)
+            .unwrap();
+        assert!(matches!(
+            read(&journal, "chat-1", "t-pending", 0),
+            Err(ToolOutputError::NotACommand)
+        ));
+
+        // 3. Monotone suppression: even if Allowed was written earlier, a later
+        //    Suppressed record permanently revokes release.
+        journal
+            .append("chat-1", &exec("t-mono", "./earlier.sh"))
+            .unwrap();
+        journal
+            .append("chat-1", &result("t-mono", "EARLIER_SECRET", Some(0)))
+            .unwrap();
+        journal
+            .record_tool_output_decision("chat-1", "t-mono", ToolOutputDecision::Allowed)
+            .unwrap();
+        assert!(read(&journal, "chat-1", "t-mono", 0).is_ok());
+        journal
+            .record_tool_output_decision("chat-1", "t-mono", ToolOutputDecision::Suppressed)
+            .unwrap();
+        assert!(matches!(
+            read(&journal, "chat-1", "t-mono", 0),
+            Err(ToolOutputError::NotACommand)
+        ));
+
+        // 4. Corrupt policy file fails closed (never falls through to raw journal).
+        std::fs::write(dir.path().join("chat-1.tool-output.jsonl"), "{corrupt\n").unwrap();
+        assert!(matches!(
+            read(&journal, "chat-1", "t-mono", 0),
+            Err(ToolOutputError::Journal(_))
         ));
     }
 }

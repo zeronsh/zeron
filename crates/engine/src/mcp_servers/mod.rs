@@ -548,18 +548,19 @@ impl McpServers {
                     }
                     for miss in reply.missing {
                         let short = strip_mcp_prefix(&miss.id);
-                        let Some(&(rev, ep, cached_gen)) = start_revs.get(short) else {
+                        let Some(&(rev, ep, _)) = start_revs.get(short) else {
                             continue;
                         };
                         if miss.error == "needs_reconnect" {
-                            self.mark_vault_reauth_required_if_current(
-                                &vault,
-                                short,
-                                rev,
-                                ep,
-                                cached_gen,
-                                miss.message,
-                            );
+                            if let Some(committed_epoch) = miss.committed_failure_epoch {
+                                self.mark_vault_reauth_required_if_current(
+                                    &vault,
+                                    short,
+                                    rev,
+                                    committed_epoch,
+                                    miss.message,
+                                );
+                            }
                         } else {
                             let unchanged = {
                                 let state = lock(&self.vault);
@@ -828,17 +829,17 @@ impl McpServers {
             .cloned()
     }
 
-    /// Atomically check `(config_revision, grant_epoch, max_generation)` under
-    /// `self.vault` + `vault.grant_state` before evicting a stale grant and
-    /// marking `reauth_required`, so a late failure can never overwrite a
-    /// concurrent reconnect or evict a newer grant.
+    /// Atomically verify `(config_revision, committed_failure_epoch)` under
+    /// `self.vault` + `vault.grant_state` before publishing `reauth_required`.
+    /// The negative cache barrier (eviction + per-ID epoch advance) was already
+    /// committed once inside `VaultClient`, so neither a delayed older batch
+    /// success nor an intervening reconnect can race status publication.
     fn mark_vault_reauth_required_if_current(
         &self,
         vault: &VaultClient,
         id: &str,
         expected_rev: u64,
-        expected_epoch: (u64, u64),
-        max_generation: Option<i64>,
+        committed_failure_epoch: (u64, u64),
         message: String,
     ) -> bool {
         let mut updated = false;
@@ -847,7 +848,7 @@ impl McpServers {
             if state.config_revision(id) != expected_rev {
                 return false;
             }
-            if !vault.evict_stale_grant_if_current(id, expected_epoch, max_generation) {
+            if !vault.is_failure_barrier_current(id, committed_failure_epoch) {
                 return false;
             }
             if let Some(conn) = state
@@ -911,7 +912,7 @@ impl McpServers {
         let short_id = strip_mcp_prefix(server_id);
 
         for attempt in 0..2 {
-            let (start_config_rev, cached, start_epoch, start_cached_gen) = {
+            let (start_config_rev, cached, start_epoch) = {
                 let state = lock(&self.vault);
                 let rev = state.config_revision(short_id);
                 let conn = state
@@ -919,13 +920,8 @@ impl McpServers {
                     .iter()
                     .find(|c| strip_mcp_prefix(&c.id) == short_id)
                     .cloned();
-                let (ep, cached_gen) = vault.failure_guard_snapshot(short_id);
-                (rev, conn, ep, cached_gen)
-            };
-            let start_max_gen = match (failed_generation, start_cached_gen) {
-                (Some(a), Some(b)) => Some(a.max(b)),
-                (Some(a), None) | (None, Some(a)) => Some(a),
-                (None, None) => None,
+                let (ep, _) = vault.failure_guard_snapshot(short_id);
+                (rev, conn, ep)
             };
             if let Some(ref conn) = cached {
                 if !conn.enabled {
@@ -1012,13 +1008,14 @@ impl McpServers {
                     });
                 }
                 Err(err) => {
-                    if err.is_needs_reconnect() {
+                    if err.is_needs_reconnect()
+                        && let Some(committed_epoch) = err.committed_failure_epoch
+                    {
                         self.mark_vault_reauth_required_if_current(
                             &vault,
                             short_id,
                             start_config_rev,
-                            start_epoch,
-                            start_max_gen,
+                            committed_epoch,
                             err.message.clone(),
                         );
                     }
@@ -4002,7 +3999,7 @@ mod tests {
         assert_eq!(view.status, McpServerStatus::ReauthRequired);
 
         // 2. Reconnect succeeds with a fresh grant (`generation: 2`), then a stale
-        //    failure guard captured before the newer grant MUST NOT evict it or
+        //    failure barrier captured before the newer grant MUST NOT evict it or
         //    mark the server `ReauthRequired`.
         return_reauth.store(false, Ordering::SeqCst);
         let stale_rev = mgr.config_revision("svc").unwrap();
@@ -4014,12 +4011,17 @@ mod tests {
         let up = mgr.resolve_upstream("svc", false).await.unwrap();
         assert_eq!(up.generation, Some(2));
         assert!(
+            vault
+                .commit_reconnect_failure_if_current("svc", stale_ep, stale_gen)
+                .is_none(),
+            "stale failure before newer grant must not commit a barrier"
+        );
+        assert!(
             !mgr.mark_vault_reauth_required_if_current(
                 &vault,
                 "svc",
                 stale_rev,
                 stale_ep,
-                stale_gen,
                 "late stale failure".into(),
             ),
             "late failure must be ignored once a newer grant landed"
@@ -4027,6 +4029,160 @@ mod tests {
         assert_eq!(vault.cached_grant("svc").map(|g| g.generation), Some(2));
         let view2 = mgr.snapshot().servers.into_iter().find(|s| s.id == "svc").unwrap();
         assert_eq!(view2.status, McpServerStatus::Connected);
+
+        server_task.abort();
+    }
+
+    /// Finding #6 (Round 4): a delayed batch `grant_connections` success started
+    /// before a single-grant `needs_reconnect` failure MUST NOT repopulate the
+    /// grant cache after the failure barrier is committed and `ReauthRequired`
+    /// is published.
+    #[tokio::test]
+    async fn delayed_batch_success_cannot_repopulate_cache_after_reconnect_failure() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+
+        let batch_started = Arc::new(tokio::sync::Notify::new());
+        let release_batch = Arc::new(tokio::sync::Notify::new());
+        let batch_started_srv = batch_started.clone();
+        let release_batch_srv = release_batch.clone();
+
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let batch_started = batch_started_srv.clone();
+                let release_batch = release_batch_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 16384];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first = req.lines().next().unwrap_or("");
+                    let (status, body) = if first.contains("/devices/enroll") {
+                        ("200 OK", r#"{"enrolled":true}"#.to_owned())
+                    } else if first.contains("/connections?kind=mcp") {
+                        (
+                            "200 OK",
+                            serde_json::json!({
+                                "disabled": false,
+                                "connections": [{
+                                    "id": "mcp:svc",
+                                    "kind": "mcp",
+                                    "name": "Svc",
+                                    "url": "https://svc.test/mcp",
+                                    "transport": "http",
+                                    "enabled": true,
+                                    "authKind": "oauth",
+                                    "status": "connected",
+                                    "headerKeys": ["Authorization"],
+                                    "scopes": [],
+                                    "authorizedDevices": ["*"],
+                                    "generation": 1,
+                                    "configRevision": 1,
+                                    "createdAt": 1,
+                                    "updatedAt": 1
+                                }]
+                            })
+                            .to_string(),
+                        )
+                    } else if first.contains("/connections/grants") {
+                        // Send HTTP 200 headers immediately (so signing order
+                        // lock releases as on a real network), then hold the
+                        // JSON body until the single-grant `needs_reconnect`
+                        // failure has committed its barrier!
+                        let body = serde_json::json!({
+                            "grants": [{
+                                "id": "mcp:svc",
+                                "url": "https://svc.test/mcp",
+                                "transport": "http",
+                                "headers": { "Authorization": "Bearer stale-batch-tok" },
+                                "expiresAt": chrono::Utc::now().timestamp_millis() + 3_600_000,
+                                "generation": 1,
+                                "configRevision": 1
+                            }],
+                            "missing": []
+                        })
+                        .to_string();
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(head.as_bytes()).await;
+                        let _ = stream.flush().await;
+                        batch_started.notify_one();
+                        release_batch.notified().await;
+                        let _ = stream.write_all(body.as_bytes()).await;
+                        let _ = stream.shutdown().await;
+                        return;
+                    } else if first.contains("/connections/grant") {
+                        (
+                            "409 Conflict",
+                            serde_json::json!({
+                                "error": "needs_reconnect",
+                                "message": "refresh token revoked"
+                            })
+                            .to_string(),
+                        )
+                    } else {
+                        ("200 OK", "{}".to_owned())
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let profile = EngineProfile::synced(dir.path(), "org-1", "user-1");
+        let signer = VaultDeviceSigner::Laptop(Arc::new(LaptopDeviceKey::new(dir.path(), "dev-1")));
+        let vault = Arc::new(VaultClient::new(
+            &base,
+            "org-1",
+            "user-1",
+            Arc::new(zeron_rpc::StaticToken("user-bearer".into())),
+            signer,
+            build_http_client(),
+        ));
+        let mgr = McpServers::with_vault_client(&profile, dir.path(), "dev-1", Some(vault.clone()));
+        mgr.refresh().await;
+
+        // 1. Start a batch grant request (which blocks on the mock server).
+        let vault_batch = vault.clone();
+        let batch_handle =
+            tokio::spawn(async move { vault_batch.grant_connections(&["svc".into()]).await });
+        batch_started.notified().await;
+
+        // 2. While the batch is in flight, a single-grant lookup fails with
+        //    `needs_reconnect` -> commits failure barrier and publishes `ReauthRequired`.
+        let err = mgr.resolve_upstream("svc", false).await.unwrap_err();
+        assert!(err.contains("revoked"), "{err}");
+        let view = mgr.snapshot().servers.into_iter().find(|s| s.id == "svc").unwrap();
+        assert_eq!(view.status, McpServerStatus::ReauthRequired);
+        assert!(vault.cached_grant("svc").is_none());
+
+        // 3. Release the delayed batch success; it MUST NOT repopulate the cache!
+        release_batch.notify_one();
+        let reply = batch_handle.await.unwrap().unwrap();
+        assert!(
+            reply.grants.is_empty(),
+            "stale batch grant must be dropped after committed reconnect failure: {:?}",
+            reply.grants
+        );
+        assert!(
+            vault.cached_grant("svc").is_none(),
+            "delayed batch grant must not repopulate cache after reconnect failure"
+        );
+        let view_after = mgr.snapshot().servers.into_iter().find(|s| s.id == "svc").unwrap();
+        assert_eq!(view_after.status, McpServerStatus::ReauthRequired);
 
         server_task.abort();
     }

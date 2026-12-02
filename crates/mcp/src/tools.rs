@@ -85,6 +85,11 @@ pub struct AuthenticatedToolDispatch {
     pub peer_pid: Option<u32>,
     /// Authenticated per-run grant identifier, isolating dispatches across runs.
     pub grant_id: Option<u64>,
+    /// Host-authenticated per-execution identifier when the grant was minted
+    /// for a single specific shell `Exec` invocation (never taken from an
+    /// untrusted client header). `None` on run-level grants where provenance
+    /// across multiple `Exec`s in the run is ambiguous.
+    pub exec_id: Option<String>,
 }
 
 /// Callback invoked when an authenticated MCP/CLI tool dispatches for a chat.
@@ -128,6 +133,7 @@ pub struct Tools {
     pool: Option<Arc<dyn crate::pool::ExternalMcpPool>>,
     revocation: std::sync::OnceLock<Arc<crate::pool::GrantRevocation>>,
     grant_id: std::sync::OnceLock<u64>,
+    exec_id: std::sync::OnceLock<String>,
     wait_observer: Option<BlockingWaitObserver>,
     dispatch_observer: Option<ToolDispatchObserver>,
     // Remember successful sends on this MCP connection so wait_for_turn after
@@ -1044,6 +1050,7 @@ impl Tools {
             pool,
             revocation: std::sync::OnceLock::new(),
             grant_id: std::sync::OnceLock::new(),
+            exec_id: std::sync::OnceLock::new(),
             wait_observer: None,
             dispatch_observer: None,
             pending_turns: Default::default(),
@@ -1058,6 +1065,10 @@ impl Tools {
 
     pub(crate) fn attach_grant_id(&self, id: u64) {
         let _ = self.grant_id.set(id);
+    }
+
+    pub(crate) fn attach_exec_id(&self, exec_id: String) {
+        let _ = self.exec_id.set(exec_id);
     }
 
     pub(crate) fn session_scope(&self) -> crate::pool::SessionScope {
@@ -1099,6 +1110,7 @@ impl Tools {
                     from_cli,
                     peer_pid,
                     grant_id: self.grant_id.get().copied(),
+                    exec_id: self.exec_id.get().cloned(),
                 },
             );
         }

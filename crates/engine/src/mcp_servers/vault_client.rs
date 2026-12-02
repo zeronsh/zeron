@@ -74,6 +74,11 @@ pub struct VaultClientError {
     pub code: Option<String>,
     pub status: Option<u16>,
     pub message: String,
+    /// When a `needs_reconnect` failure was atomically committed as a cache
+    /// barrier (evicting any stale grant and advancing the per-ID invalidation
+    /// epoch so delayed older batch grants cannot repopulate the cache), holds
+    /// the resulting post-barrier epoch `(global_epoch, per_id_epoch)`.
+    pub committed_failure_epoch: Option<(u64, u64)>,
 }
 
 impl VaultClientError {
@@ -82,6 +87,7 @@ impl VaultClientError {
             code: None,
             status: None,
             message: message.into(),
+            committed_failure_epoch: None,
         }
     }
 
@@ -353,6 +359,10 @@ pub struct VaultConnectionGrantMissing {
     pub id: String,
     pub error: String,
     pub message: String,
+    /// Set when a `needs_reconnect` miss was atomically committed as a cache
+    /// barrier (evicting stale cache + advancing the per-ID epoch).
+    #[serde(skip)]
+    pub committed_failure_epoch: Option<(u64, u64)>,
 }
 
 #[derive(Debug, Serialize)]
@@ -635,34 +645,50 @@ impl VaultClient {
         )
     }
 
-    /// Conditionally evict any stale cached grant for `id` ONLY IF the cache
+    /// Atomically commit a `needs_reconnect` failure barrier ONLY IF the cache
     /// invalidation epoch still equals `expected_epoch` AND no newer grant has
     /// been cached (`generation > max_generation`, or any grant when
     /// `max_generation` is `None`).
     ///
-    /// Does NOT bump the invalidation epoch so callers holding `McpServers::vault`
-    /// can atomically verify currency and publish `reauth_required` without
-    /// invalidating their own epoch guard.
-    pub fn evict_stale_grant_if_current(
+    /// Evicts any stale cached grant AND advances the per-ID invalidation epoch
+    /// so any delayed older single or batch success started before this barrier
+    /// cannot repopulate the cache. Returns the post-barrier epoch so the caller
+    /// can atomically check [`Self::is_failure_barrier_current`] when publishing
+    /// `reauth_required`.
+    pub fn commit_reconnect_failure_if_current(
         &self,
         id: &str,
         expected_epoch: (u64, u64),
         max_generation: Option<i64>,
-    ) -> bool {
+    ) -> Option<(u64, u64)> {
         let short = strip_mcp_prefix(id);
         let mut st = lock(&self.grant_state);
         if st.epoch_for(short) != expected_epoch {
-            return false;
+            return None;
         }
         if let Some(existing) = st.grants.get(short) {
             match max_generation {
-                Some(max_gen) if existing.grant.generation > max_gen => return false,
-                None => return false,
+                Some(max_gen) if existing.grant.generation > max_gen => return None,
+                None => return None,
                 Some(_) => {}
             }
         }
         st.grants.remove(short);
-        true
+        let next_id_epoch = {
+            let entry = st.per_id_epochs.entry(short.to_owned()).or_insert(0);
+            *entry = entry.saturating_add(1);
+            *entry
+        };
+        Some((st.global_epoch, next_id_epoch))
+    }
+
+    /// True iff `committed_epoch` (returned by [`Self::commit_reconnect_failure_if_current`])
+    /// is still the current invalidation epoch for `id` AND no subsequent
+    /// grant has populated the cache since the barrier was committed.
+    pub fn is_failure_barrier_current(&self, id: &str, committed_epoch: (u64, u64)) -> bool {
+        let short = strip_mcp_prefix(id);
+        let st = lock(&self.grant_state);
+        st.epoch_for(short) == committed_epoch && !st.grants.contains_key(short)
     }
 
     #[cfg(test)]
@@ -967,23 +993,27 @@ impl VaultClient {
                     .send_grant_connection(&full_id, force_refresh, failed_generation)
                     .await;
             }
+            if result
+                .as_ref()
+                .is_err_and(VaultClientError::is_not_enrolled)
+                && self.signer.is_laptop()
+            {
+                if let VaultDeviceSigner::Laptop(laptop) = &self.signer {
+                    laptop.set_enrolled(false);
+                }
+                self.ensure_enrolled().await?;
+                result = self
+                    .send_grant_connection(&full_id, force_refresh, failed_generation)
+                    .await;
+            }
             let grant = match result {
                 Ok(grant) => grant,
-                Err(err) if err.is_not_enrolled() && self.signer.is_laptop() => {
-                    if let VaultDeviceSigner::Laptop(laptop) = &self.signer {
-                        laptop.set_enrolled(false);
-                    }
-                    self.ensure_enrolled().await?;
-                    self.send_grant_connection(&full_id, force_refresh, failed_generation)
-                        .await?
-                }
-                Err(err) => {
+                Err(mut err) => {
                     if err.is_needs_reconnect() {
-                        // Conditionally evict only if no concurrent reconnect or
-                        // newer grant superseded this failing lookup, WITHOUT
-                        // bumping the epoch so caller status publication still
-                        // observes currency atomically.
-                        let _ = self.evict_stale_grant_if_current(
+                        // Commit the negative failure barrier ONCE: evict any
+                        // stale grant and advance the per-ID epoch so delayed
+                        // older batch successes cannot repopulate the cache.
+                        err.committed_failure_epoch = self.commit_reconnect_failure_if_current(
                             short_id,
                             start_epoch,
                             start_max_gen,
@@ -1009,6 +1039,7 @@ impl VaultClient {
                     message: format!(
                         "Vault connection '{short_id}' changed while fetching credentials; retry"
                     ),
+                    committed_failure_epoch: None,
                 });
             }
             if let Some(existing) = st.grants.get(short_id)
@@ -1035,26 +1066,27 @@ impl VaultClient {
         failed_generation: Option<i64>,
     ) -> Result<VaultConnectionGrant, VaultClientError> {
         let bearer = self.bearer().await?;
-        let _in_order = self.lock_signing_order().await;
-        let subject = format!("conn:{full_id}");
-        let (ts, sig) = self.signer.sign_grant(&self.user_id, &subject)?;
-        let body = ConnectionGrantBody {
-            id: full_id.to_owned(),
-            device_id: self.signer.device_id().to_owned(),
-            ts,
-            sig,
-            force_refresh: force_refresh.then_some(true),
-            failed_generation: if force_refresh { failed_generation } else { None },
+        let resp = {
+            let _in_order = self.lock_signing_order().await;
+            let subject = format!("conn:{full_id}");
+            let (ts, sig) = self.signer.sign_grant(&self.user_id, &subject)?;
+            let body = ConnectionGrantBody {
+                id: full_id.to_owned(),
+                device_id: self.signer.device_id().to_owned(),
+                ts,
+                sig,
+                force_refresh: force_refresh.then_some(true),
+                failed_generation: if force_refresh { failed_generation } else { None },
+            };
+            let url = format!("{}/connections/grant", self.base_url());
+            self.http
+                .post(&url)
+                .bearer_auth(&bearer)
+                .json(&body)
+                .send()
+                .await
+                .map_err(|e| VaultClientError::other(describe_http_error(e)))?
         };
-        let url = format!("{}/connections/grant", self.base_url());
-        let resp = self
-            .http
-            .post(&url)
-            .bearer_auth(&bearer)
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| VaultClientError::other(describe_http_error(e)))?;
         parse_json_response(resp).await
     }
 
@@ -1140,7 +1172,7 @@ impl VaultClient {
                 // Drop batch misses whose epoch changed or where a newer grant
                 // landed while in flight so a stale `needs_reconnect` cannot
                 // evict a newer grant or mark a reconnected server `reauth_required`.
-                for miss in reply.missing {
+                for mut miss in reply.missing {
                     let short = strip_mcp_prefix(&miss.id);
                     if let Some(&(ep, start_gen)) = start_snapshots.get(short)
                         && st.epoch_for(short) == ep
@@ -1152,6 +1184,13 @@ impl VaultClient {
                         if !superseded_by_newer {
                             if miss.error == "needs_reconnect" {
                                 st.grants.remove(short);
+                                let next_id_epoch = {
+                                    let entry = st.per_id_epochs.entry(short.to_owned()).or_insert(0);
+                                    *entry = entry.saturating_add(1);
+                                    *entry
+                                };
+                                miss.committed_failure_epoch =
+                                    Some((st.global_epoch, next_id_epoch));
                             }
                             all_missing.push(miss);
                         }
@@ -1170,24 +1209,25 @@ impl VaultClient {
         sorted_full_ids: &[String],
     ) -> Result<VaultConnectionGrantManyReply, VaultClientError> {
         let bearer = self.bearer().await?;
-        let _in_order = self.lock_signing_order().await;
-        let subject = format!("conns:{}", sorted_full_ids.join(","));
-        let (ts, sig) = self.signer.sign_grant(&self.user_id, &subject)?;
-        let body = ConnectionGrantManyBody {
-            ids: sorted_full_ids.to_vec(),
-            device_id: self.signer.device_id().to_owned(),
-            ts,
-            sig,
+        let resp = {
+            let _in_order = self.lock_signing_order().await;
+            let subject = format!("conns:{}", sorted_full_ids.join(","));
+            let (ts, sig) = self.signer.sign_grant(&self.user_id, &subject)?;
+            let body = ConnectionGrantManyBody {
+                ids: sorted_full_ids.to_vec(),
+                device_id: self.signer.device_id().to_owned(),
+                ts,
+                sig,
+            };
+            let url = format!("{}/connections/grants", self.base_url());
+            self.http
+                .post(&url)
+                .bearer_auth(&bearer)
+                .json(&body)
+                .send()
+                .await
+                .map_err(|e| VaultClientError::other(describe_http_error(e)))?
         };
-        let url = format!("{}/connections/grants", self.base_url());
-        let resp = self
-            .http
-            .post(&url)
-            .bearer_auth(&bearer)
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| VaultClientError::other(describe_http_error(e)))?;
         parse_json_response(resp).await
     }
 }
@@ -1219,12 +1259,14 @@ async fn parse_error_response(resp: reqwest::Response) -> VaultClientError {
             code,
             status: Some(status.as_u16()),
             message,
+            committed_failure_epoch: None,
         };
     }
     VaultClientError {
         code: None,
         status: Some(status.as_u16()),
         message: format!("vault HTTP {}", status.as_u16()),
+        committed_failure_epoch: None,
     }
 }
 

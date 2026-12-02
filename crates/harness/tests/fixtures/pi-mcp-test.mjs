@@ -65,9 +65,31 @@ if (process.argv[2] === 'server') {
       );
       writeFileSync(extPath, source, { mode: 0o600 });
 
-      const { default: extension } = await import(pathToFileURL(extPath).href);
+      const { default: extension, loadPrivateConfig } = await import(pathToFileURL(extPath).href);
       // Config file must be unlinked immediately on extension import before any turn runs.
       assert.equal(existsSync(cfgPath), false, 'private config file must be unlinked on module load');
+
+      // Finding #3 (Round 4): non-ENOENT unlink failure MUST fail attachment load
+      // rather than continuing with credentials left on disk; ENOENT is tolerated.
+      if (idx === 1) {
+        const stuckPath = join(dir, 'stuck-config.json');
+        writeFileSync(stuckPath, JSON.stringify({ name: 'zeron', command: 'echo', args: [], env: {} }), { mode: 0o600 });
+        assert.throws(
+          () => loadPrivateConfig(stuckPath, () => {
+            const err = new Error('permission denied');
+            err.code = 'EACCES';
+            throw err;
+          }),
+          /failed to unlink private configuration file/,
+        );
+        const alreadyGone = loadPrivateConfig(stuckPath, () => {
+          const err = new Error('already gone');
+          err.code = 'ENOENT';
+          throw err;
+        });
+        assert.equal(alreadyGone.name, 'zeron');
+        rmSync(stuckPath, { force: true });
+      }
 
       const handlers = {}, tools = {};
       extension({on:(event,fn)=>handlers[event]=fn,registerTool:tool=>tools[tool.name]=tool});

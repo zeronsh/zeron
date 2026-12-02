@@ -79,19 +79,34 @@ export function buildChildEnv(configEnv, sourceEnv = process.env, platform = pro
   return env;
 }
 
-function loadPrivateConfig(configPath) {
+export function loadPrivateConfig(configPath, unlinkFn = unlinkSync) {
   if (!configPath) {
     throw new Error("Zeron MCP bridge has no private configuration file");
   }
+  let raw;
+  let readErr = null;
   try {
-    return JSON.parse(readFileSync(configPath, "utf8"));
-  } finally {
-    try {
-      unlinkSync(configPath);
-    } catch {
-      // Best effort: ScratchDir drop cleans up if already unlinked or busy.
+    raw = readFileSync(configPath, "utf8");
+  } catch (err) {
+    readErr = err;
+  }
+  let unlinkErr = null;
+  try {
+    unlinkFn(configPath);
+  } catch (err) {
+    if (!err || err.code !== "ENOENT") {
+      unlinkErr = err;
     }
   }
+  if (readErr) {
+    throw readErr;
+  }
+  if (unlinkErr) {
+    throw new Error(
+      `Zeron MCP bridge failed to unlink private configuration file: ${unlinkErr.message || unlinkErr}`
+    );
+  }
+  return JSON.parse(raw);
 }
 
 // Read and immediately unlink this attachment's 0600 config file on module load

@@ -488,6 +488,12 @@ fn read_reply<R: Read + Send + 'static>(stream: R) -> std::io::Result<Reply> {
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
     let mut header_total = read_bounded_line(&mut reader, &mut line, MAX_HEADER_LINE_BYTES)?;
+    if header_total == 0 || !line.ends_with('\n') {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "truncated HTTP response status line",
+        ));
+    }
     let status = line
         .split_whitespace()
         .nth(1)
@@ -499,8 +505,11 @@ fn read_reply<R: Read + Send + 'static>(stream: R) -> std::io::Result<Reply> {
     let mut session_id: Option<String> = None;
     loop {
         let n = read_bounded_line(&mut reader, &mut line, MAX_HEADER_LINE_BYTES)?;
-        if n == 0 {
-            break;
+        if n == 0 || !line.ends_with('\n') {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "truncated HTTP response headers before terminating empty line",
+            ));
         }
         header_total = header_total.saturating_add(n);
         if header_total > MAX_HEADER_TOTAL_BYTES {
@@ -509,7 +518,7 @@ fn read_reply<R: Read + Send + 'static>(stream: R) -> std::io::Result<Reply> {
                 format!("HTTP response headers exceeded {MAX_HEADER_TOTAL_BYTES} byte limit"),
             ));
         }
-        let header = line.trim_end();
+        let header = line.trim_end_matches(['\r', '\n']);
         if header.is_empty() {
             break;
         }
@@ -528,9 +537,12 @@ fn read_reply<R: Read + Send + 'static>(stream: R) -> std::io::Result<Reply> {
         }
     }
     let body: Box<dyn BufRead + Send> = if chunked {
-        Box::new(BufReader::new(Chunked { inner: reader, left: 0, done: false }))
+        Box::new(BufReader::new(Chunked::new(reader)))
     } else if let Some(length) = length {
-        Box::new(BufReader::new(reader.take(length)))
+        Box::new(BufReader::new(ExactLength {
+            inner: reader,
+            remaining: length,
+        }))
     } else {
         Box::new(reader)
     };
@@ -542,45 +554,194 @@ fn read_reply<R: Read + Send + 'static>(stream: R) -> std::io::Result<Reply> {
     })
 }
 
-/// A `Transfer-Encoding: chunked` body, decoded.
+/// A `Content-Length`-delimited body that returns `UnexpectedEof` if the peer
+/// closes early before sending all declared bytes.
+struct ExactLength<R> {
+    inner: R,
+    remaining: u64,
+}
+
+impl<R: Read> Read for ExactLength<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.remaining == 0 {
+            return Ok(0);
+        }
+        let want = (buf.len() as u64).min(self.remaining) as usize;
+        let n = self.inner.read(&mut buf[..want])?;
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                format!(
+                    "truncated HTTP response body ({} bytes remaining)",
+                    self.remaining
+                ),
+            ));
+        }
+        self.remaining -= n as u64;
+        Ok(n)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChunkState {
+    ReadSize,
+    ReadData(usize),
+    ReadDataCrlf,
+    Done,
+}
+
+/// A `Transfer-Encoding: chunked` body, decoded strictly through chunk lengths,
+/// chunk-data CRLF delimiters, terminating `0\r\n` chunk, and RFC 9110 trailers.
 struct Chunked<R> {
     inner: R,
-    left: usize,
-    done: bool,
+    state: ChunkState,
+}
+
+impl<R> Chunked<R> {
+    fn new(inner: R) -> Self {
+        Self {
+            inner,
+            state: ChunkState::ReadSize,
+        }
+    }
+}
+
+fn is_valid_rfc9110_tchar(b: u8) -> bool {
+    matches!(
+        b,
+        b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.'
+            | b'^' | b'_' | b'`' | b'|' | b'~'
+            | b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z'
+    )
+}
+
+fn is_valid_trailer_field_line(line: &str) -> bool {
+    let Some((name, value)) = line.split_once(':') else {
+        return false;
+    };
+    if name.is_empty() || !name.bytes().all(is_valid_rfc9110_tchar) {
+        return false;
+    }
+    value
+        .bytes()
+        .all(|b| b == b'\t' || (0x20..=0x7E).contains(&b))
+}
+
+fn consume_chunked_trailers<R: BufRead>(reader: &mut R) -> std::io::Result<()> {
+    let mut line = String::new();
+    let mut total = 0usize;
+    loop {
+        let n = read_bounded_line(reader, &mut line, MAX_HEADER_LINE_BYTES)?;
+        if n == 0 || !line.ends_with('\n') {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "truncated HTTP chunked trailers before terminating empty line",
+            ));
+        }
+        total = total.saturating_add(n);
+        if total > MAX_HEADER_TOTAL_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("HTTP chunked trailers exceeded {MAX_HEADER_TOTAL_BYTES} byte limit"),
+            ));
+        }
+        let Some(without_crlf) = line.strip_suffix("\r\n") else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "HTTP chunked trailer line missing CRLF delimiter",
+            ));
+        };
+        if without_crlf.is_empty() {
+            return Ok(());
+        }
+        if !is_valid_trailer_field_line(without_crlf) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "malformed HTTP chunked trailer header line",
+            ));
+        }
+    }
 }
 
 impl<R: BufRead> Read for Chunked<R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        if self.done {
-            return Ok(0);
-        }
-        if self.left == 0 {
-            let mut size = String::new();
-            // The CRLF ending the previous chunk, then the size line.
-            loop {
-                if read_bounded_line(&mut self.inner, &mut size, MAX_CHUNK_LINE_BYTES)? == 0 {
-                    self.done = true;
-                    return Ok(0);
+        loop {
+            match self.state {
+                ChunkState::Done => return Ok(0),
+                ChunkState::ReadDataCrlf => {
+                    let mut crlf = [0u8; 2];
+                    let mut got = 0;
+                    while got < 2 {
+                        let n = self.inner.read(&mut crlf[got..])?;
+                        if n == 0 {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::UnexpectedEof,
+                                "truncated HTTP chunked body before chunk CRLF delimiter",
+                            ));
+                        }
+                        got += n;
+                    }
+                    if crlf != *b"\r\n" {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "malformed HTTP chunk delimiter (expected CRLF)",
+                        ));
+                    }
+                    self.state = ChunkState::ReadSize;
                 }
-                if !size.trim().is_empty() {
-                    break;
+                ChunkState::ReadSize => {
+                    let mut size = String::new();
+                    let n = read_bounded_line(&mut self.inner, &mut size, MAX_CHUNK_LINE_BYTES)?;
+                    if n == 0 || !size.ends_with('\n') {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::UnexpectedEof,
+                            "truncated HTTP chunked response before terminating chunk",
+                        ));
+                    }
+                    let Some(line) = size.strip_suffix("\r\n") else {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "HTTP chunk size line missing CRLF delimiter",
+                        ));
+                    };
+                    let hex = line.split(';').next().unwrap_or("").trim();
+                    if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!("bad chunk size: {size:?}"),
+                        ));
+                    }
+                    let chunk_len = usize::from_str_radix(hex, 16).map_err(|_| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!("bad chunk size: {size:?}"),
+                        )
+                    })?;
+                    if chunk_len == 0 {
+                        consume_chunked_trailers(&mut self.inner)?;
+                        self.state = ChunkState::Done;
+                        return Ok(0);
+                    }
+                    self.state = ChunkState::ReadData(chunk_len);
+                }
+                ChunkState::ReadData(left) => {
+                    let want = buf.len().min(left);
+                    let read = self.inner.read(&mut buf[..want])?;
+                    if read == 0 {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::UnexpectedEof,
+                            format!("truncated HTTP chunked body ({left} bytes remaining in chunk)"),
+                        ));
+                    }
+                    self.state = if left == read {
+                        ChunkState::ReadDataCrlf
+                    } else {
+                        ChunkState::ReadData(left - read)
+                    };
+                    return Ok(read);
                 }
             }
-            let hex = size.trim().split(';').next().unwrap_or("0");
-            self.left = usize::from_str_radix(hex, 16)
-                .map_err(|_| std::io::Error::other(format!("bad chunk size: {size:?}")))?;
-            if self.left == 0 {
-                self.done = true;
-                return Ok(0);
-            }
         }
-        let want = buf.len().min(self.left);
-        let read = self.inner.read(&mut buf[..want])?;
-        if read == 0 {
-            self.done = true;
-        }
-        self.left -= read;
-        Ok(read)
     }
 }
 
@@ -960,11 +1121,9 @@ mod tests {
             wire.push_str(&format!("{:x}\r\n{piece}\r\n", piece.len()));
         }
         wire.push_str("0\r\n\r\n");
-        let reader = BufReader::new(Chunked {
-            inner: BufReader::new(std::io::Cursor::new(wire.into_bytes())),
-            left: 0,
-            done: false,
-        });
+        let reader = BufReader::new(Chunked::new(BufReader::new(std::io::Cursor::new(
+            wire.into_bytes(),
+        ))));
         let mut seen = Vec::new();
         messages(
             Reply {
@@ -1398,5 +1557,72 @@ mod tests {
             "x".repeat(MAX_HEADER_LINE_BYTES + 100)
         );
         assert!(read_reply(std::io::Cursor::new(huge_header.into_bytes())).is_err());
+    }
+
+    /// Finding #19 (Round 4): truncated HTTP response headers, truncated
+    /// `Content-Length` bodies, and truncated/malformed chunked framing (including
+    /// missing terminating chunk or trailers) MUST return `UnexpectedEof` /
+    /// `InvalidData` rather than cleanly completing an initialized handshake.
+    #[test]
+    fn truncated_http_headers_and_chunked_bodies_fail_with_unexpected_eof() {
+        // 1. Truncated status line or headers without terminating empty line.
+        for bad in [
+            "HTTP/1.1 200 OK",
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n",
+            "HTTP/1.1 202 Accepted\r\nX-Foo: bar",
+        ] {
+            let err = read_reply(std::io::Cursor::new(bad.as_bytes().to_vec()))
+                .err()
+                .expect("truncated header must fail");
+            assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof, "{bad:?}");
+        }
+
+        // 2. Truncated Content-Length body.
+        let trunc_cl = b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\nshort".to_vec();
+        let reply = read_reply(std::io::Cursor::new(trunc_cl)).unwrap();
+        let err = messages(reply, |_| {}).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+
+        // 3. Truncated chunked bodies: missing terminating `0\r\n\r\n`, mid-chunk EOF,
+        //    missing chunk CRLF, and truncated trailers.
+        for bad_chunked in [
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhel",
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n",
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}",
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n",
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX-Trailer: ok\r\n",
+        ] {
+            let reply = read_reply(std::io::Cursor::new(bad_chunked.as_bytes().to_vec())).unwrap();
+            let err = messages(reply, |_| {}).unwrap_err();
+            assert_eq!(
+                err.kind(),
+                std::io::ErrorKind::UnexpectedEof,
+                "truncated chunked must return UnexpectedEof: {bad_chunked:?}"
+            );
+        }
+
+        // 4. Malformed chunk framing (bare LF, bad chunk delimiter, invalid trailer).
+        for malformed in [
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\n\n",
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}XX0\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nNotAHeader\r\n\r\n",
+        ] {
+            let reply = read_reply(std::io::Cursor::new(malformed.as_bytes().to_vec())).unwrap();
+            let err = messages(reply, |_| {}).unwrap_err();
+            assert_eq!(
+                err.kind(),
+                std::io::ErrorKind::InvalidData,
+                "malformed chunked must return InvalidData: {malformed:?}"
+            );
+        }
+
+        // 5. Valid chunked JSON reply with valid trailer succeeds cleanly.
+        let valid = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n25\r\n{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n\r\n0\r\nX-Check: ok\r\n\r\n";
+        let reply = read_reply(std::io::Cursor::new(valid.as_bytes().to_vec())).unwrap();
+        let mut seen = Vec::new();
+        messages(reply, |m| seen.push(m)).unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0]["id"], 1);
     }
 }
