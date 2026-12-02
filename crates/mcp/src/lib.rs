@@ -66,7 +66,10 @@ impl McpConfig {
 
 /// Run the MCP server on this process's stdin/stdout until stdin closes.
 pub async fn run(config: McpConfig) -> anyhow::Result<()> {
+    let settings = zeron_proto::mcp_settings::McpSettings::load(config.data_dir.as_deref());
     let zeron = Zeron::new(config.ipc_port, config.data_dir, config.origin);
-    let tools = Tools::new(std::sync::Arc::new(zeron));
+    let tools = Tools::new(std::sync::Arc::new(zeron))
+        .with_zeron_enabled(settings.user_enabled)
+        .with_customizations_enabled(settings.customizations_enabled);
     serve_stdio(std::sync::Arc::new(tools)).await
 }

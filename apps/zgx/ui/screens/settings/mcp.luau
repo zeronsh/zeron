@@ -33,6 +33,11 @@ search.index(M.ID, ui.t("settings.mcp.title"), ui.t("settings.mcp.terms"), {
 	{ key = "requests", title = ui.t("settings.mcp.requests.title"), terms = ui.t("settings.mcp.requests.terms") },
 	{ key = "servers", title = ui.t("settings.mcp.servers.title"), terms = ui.t("settings.mcp.servers.terms") },
 	{ key = "add", title = ui.t("settings.mcp.add.title"), terms = ui.t("settings.mcp.add.terms") },
+	{
+		key = "builtin",
+		title = "Built-in Zeron MCP",
+		terms = "zeron mcp built-in tools agent-created chats plugins themes templates",
+	},
 })
 
 -- The engine's word for a server whose OAuth can't register a client
@@ -2048,10 +2053,34 @@ local function preset_row(p: mcp.Preset): Node
 	}
 end
 
+local builtin_tools = ui.state("mcp_builtin_tools", true)
+local builtin_created_chats = ui.state("mcp_builtin_created_chats", true)
+local builtin_customizations = ui.state("mcp_builtin_customizations", true)
+local builtin_problem = ui.state("mcp_builtin_problem", false)
+
+local function took_builtin(answer: any)
+	if type(answer) == "table" then
+		builtin_tools:set(answer.tools ~= false)
+		builtin_created_chats:set(answer.createdChats ~= false)
+		builtin_customizations:set(answer.customizations ~= false)
+		builtin_problem:set(false)
+	end
+end
+
+local function failed_builtin()
+	builtin_problem:set(true)
+	host.call("mcp.builtin.get"):after(took_builtin, function() end)
+end
+
+local function set_builtin(change: { tools: boolean?, createdChats: boolean?, customizations: boolean? })
+	host.call("mcp.builtin.set", change):after(took_builtin, failed_builtin)
+end
+
 function M.view(): Node
 	visits.once("mcp", function()
 		mcp.refresh():after(function() end, function() end)
 	end)
+	host.call("mcp.builtin.get"):after(took_builtin, function() end)
 
 	local servers = ui.computed(function(): { mcp.Server }
 		return snapshot().servers or {}
@@ -2158,6 +2187,55 @@ function M.view(): Node
 		}
 	)
 
+	local builtin = search.anchor(
+		"builtin",
+		ds.Settings.Section {
+			title = "Built-in Zeron MCP",
+			description = function(): string
+				return if builtin_problem:get()
+					then "Couldn't save that. Check the data folder's permissions."
+					else "Applies to agents started from now on. Your own MCP servers are unaffected."
+			end,
+			ds.Settings.Group {
+				ds.Settings.Row {
+					label = "Zeron MCP",
+					description = "Agents create, message and manage chats, delegate work, run commands on your devices and draw visuals. Off, agents start without the Zeron MCP server.",
+					control = ds.Switch {
+						value = builtin_tools,
+						label = "Zeron MCP",
+						on_change = function(on: boolean)
+							set_builtin { tools = on }
+						end,
+					},
+				},
+			},
+			ui.show(builtin_tools, ds.Settings.Group {
+				ds.Settings.Row {
+					label = "Zeron MCP in agent-created chats",
+					description = "When off, chats created through MCP start on this device without Zeron tools or instructions. Chats you open yourself keep their settings.",
+					control = ds.Switch {
+						value = builtin_created_chats,
+						label = "Zeron MCP in agent-created chats",
+						on_change = function(on: boolean)
+							set_builtin { createdChats = on }
+						end,
+					},
+				},
+				ds.Settings.Row {
+					label = "Plugins, themes, and templates",
+					description = "Tools for making and editing Zeron plugins, themes and UI templates (21 tools). Off saves context; chats keep working.",
+					control = ds.Switch {
+						value = builtin_customizations,
+						label = "Plugins, themes, and templates",
+						on_change = function(on: boolean)
+							set_builtin { customizations = on }
+						end,
+					},
+				},
+			}),
+		}
+	)
+
 	return ds.Settings.Page {
 		title = ui.t("settings.mcp.title"),
 		description = function(): string
@@ -2168,6 +2246,7 @@ function M.view(): Node
 		waiting,
 		yours,
 		add,
+		builtin,
 		connect_dialog(),
 		form_dialog(),
 		remove_dialog(),

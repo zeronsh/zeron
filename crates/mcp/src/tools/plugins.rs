@@ -361,6 +361,9 @@ impl Tools {
     /// tools. Without an engine (or one without plugins) it is the static
     /// catalog alone.
     pub async fn list_all(&self) -> Vec<ListedTool> {
+        if !self.zeron_enabled() {
+            return Vec::new();
+        }
         let mut tools: Vec<ListedTool> = self.list().into_iter().map(ListedTool::from).collect();
         let reply = tokio::time::timeout(
             LIST_TIMEOUT,

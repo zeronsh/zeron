@@ -62,6 +62,9 @@ pub struct ToolDef {
 
 pub struct Tools {
     zeron: Arc<Zeron>,
+    zeron_enabled: bool,
+    /// Plugin, template, and theme management tools (21 static tools).
+    customizations_enabled: bool,
     // Remember successful sends on this MCP connection so wait_for_turn after
     // wait:false also waits for a newly created chat with no session row yet.
     pending_turns: tokio::sync::Mutex<HashMap<String, Arc<PendingTurn>>>,
@@ -859,10 +862,59 @@ impl Tools {
     pub fn new(zeron: Arc<Zeron>) -> Self {
         Self {
             zeron,
+            zeron_enabled: true,
+            customizations_enabled: true,
             pending_turns: Default::default(),
             plugins: Default::default(),
             command_state: Default::default(),
         }
+    }
+
+    /// Built-in chat and visual tools and their instructions.
+    pub fn with_zeron_enabled(mut self, enabled: bool) -> Self {
+        self.zeron_enabled = enabled;
+        self
+    }
+
+    pub fn zeron_enabled(&self) -> bool {
+        self.zeron_enabled
+    }
+
+    /// Plugin, template, and theme management tools (21 static tools).
+    pub fn with_customizations_enabled(mut self, enabled: bool) -> Self {
+        self.customizations_enabled = enabled;
+        self
+    }
+
+    pub fn customizations_enabled(&self) -> bool {
+        self.customizations_enabled
+    }
+
+    fn is_customization_tool(name: &str) -> bool {
+        matches!(
+            name,
+            plugins::CREATE_PLUGIN
+                | plugins::LIST_PLUGINS
+                | plugins::PLUGIN_STATUS
+                | plugins::INSTALL_PLUGIN
+                | plugins::UPDATE_PLUGIN
+                | plugins::EXPORT_PLUGIN
+                | plugins::DESCRIBE_ELEMENTS
+                | plugins::LIST_TEMPLATES
+                | plugins::CREATE_TEMPLATE
+                | plugins::USE_TEMPLATE
+                | plugins::TEMPLATE_STATUS
+                | plugins::DELETE_TEMPLATE
+                | plugins::DESCRIBE_APP
+                | plugins::EXPORT_TEMPLATE
+                | plugins::IMPORT_TEMPLATE
+                | themes::LIST_THEMES
+                | themes::GET_THEME
+                | themes::CREATE_THEME
+                | themes::UPDATE_THEME
+                | themes::DELETE_THEME
+                | themes::USE_THEME
+        )
     }
 
     /// Whether the host launched this server's agent without its own
@@ -889,8 +941,12 @@ impl Tools {
     }
 
     pub fn list(&self) -> Vec<ToolDef> {
+        if !self.zeron_enabled {
+            return Vec::new();
+        }
         let in_chat = self.zeron.origin().chat_id.is_some();
         let waits = self.waits_on_background();
+        let customizations = self.customizations_enabled;
         let mut tools = catalog();
         delegation::adapt(&mut tools, self.delegation());
         tools
@@ -898,6 +954,7 @@ impl Tools {
             .filter(|tool| match tool.name {
                 SHOW_VISUAL | SHOW_IMAGE => in_chat,
                 WAIT_ON_BACKGROUND => waits,
+                name if !customizations && Self::is_customization_tool(name) => false,
                 _ => true,
             })
             .collect()
@@ -910,6 +967,15 @@ impl Tools {
     /// `Ok` is the tool's structured result; `Err` is a message the model
     /// should read (surfaced as `isError`, never as a protocol error).
     pub async fn call(&self, name: &str, args: Value) -> Result<Value, String> {
+        if !self.zeron_enabled {
+            return Err("Zeron chat and visual tools are disabled in Settings > MCP.".into());
+        }
+        if !self.customizations_enabled && Self::is_customization_tool(name) {
+            return Err(
+                "Zeron customization tools (plugins, templates, themes) are disabled in Settings > MCP."
+                    .into(),
+            );
+        }
         // (Boxed: one frame held every tool's future, and the largest of them
         // set how deep a debug build's 2 MB test thread went.)
         let result = match name {
@@ -1378,7 +1444,7 @@ impl Tools {
             plan: args.plan,
         };
 
-        let chat_id = uuid::Uuid::new_v4().to_string();
+        let chat_id = zeron_proto::mcp_settings::new_mcp_chat_id();
         let mut mutate = json!({
             "op": "createChat",
             "chatId": chat_id,
@@ -3110,6 +3176,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn disabled_zeron_catalog_and_instructions_are_empty() {
+        let world = Arc::new(World::default());
+        let tools = tools(world.clone(), Origin::default()).with_zeron_enabled(false);
+        assert!(tools.list().is_empty());
+        assert!(!tools.has("whoami"));
+        let init = crate::jsonrpc::handle_request(&tools, json!(1), "initialize", json!({})).await;
+        assert_eq!(init["result"]["instructions"], "");
+        let list = crate::jsonrpc::handle_request(&tools, json!(2), "tools/list", json!({})).await;
+        assert_eq!(list["result"]["tools"], json!([]));
+        let call = crate::jsonrpc::handle_request(&tools, json!(3), "tools/call", json!({"name":"whoami"})).await;
+        assert!(call["error"].is_object());
+        assert!(tools.call("whoami", json!({})).await.is_err());
+        assert!(world.writes.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn disabled_customizations_hides_plugins_templates_and_themes() {
+        let world = Arc::new(World::default());
+        let all = tools(world.clone(), Origin::default());
+        let trimmed = tools(world.clone(), Origin::default()).with_customizations_enabled(false);
+        assert_eq!(all.list().len() - trimmed.list().len(), 21);
+        assert!(trimmed.has("whoami"));
+        assert!(trimmed.has("create_chat"));
+        assert!(trimmed.has("run_command"));
+        for hidden in ["create_plugin", "list_plugins", "list_templates", "describe_app", "list_themes", "create_theme"] {
+            assert!(!trimmed.has(hidden), "{hidden} should be hidden");
+            let err = trimmed.call(hidden, json!({})).await.unwrap_err();
+            assert!(err.contains("Settings > MCP"), "{hidden}: {err}");
+        }
+        assert!(world.writes.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn invalid_batch_sizes_have_no_side_effects() {
         let world = Arc::new(World::default());
         let tools = tools(world.clone(), Origin::default());
@@ -3472,6 +3571,7 @@ mod tests {
         ] {
             let created = from_chat.call("create_chat", args).await.unwrap();
             assert_eq!(created["kind"], kind);
+            assert!(created["chatId"].as_str().unwrap().ends_with("-mcp"));
             assert_eq!(created["parentChatId"], parent);
             let writes = world.writes.lock().unwrap();
             let row = &writes.last().unwrap().1;

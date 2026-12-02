@@ -101,6 +101,7 @@ pub(super) struct WarmStart {
 pub(super) struct Parked {
     /// The runtime's MCP server and its token's grant (dead once dropped).
     pub(super) mcp: Option<zeron_proto::McpServer>,
+    pub(super) inject_mcp: bool,
     pub(super) grant: Option<zeron_mcp::http::Grant>,
     /// Held from before the launch: no CLI update under it.
     pub(super) execution_lease: Arc<tokio::sync::OwnedRwLockReadGuard<()>>,
@@ -336,14 +337,17 @@ impl SessionsEngine {
             // servers, the chat's origin and the host's credentials.
             let side_chats_only = self.inner.side_chats_only(chat_id, harness_id);
             let delegation = self.inner.delegation(chat_id);
-            let (mcp, grant) =
-                match self
-                    .inner
+            let inject_mcp = self.inner.inject_zeron_mcp(chat_id);
+            let server = if inject_mcp {
+                self.inner
                     .zeron_mcp(chat_id, side_chats_only, harness.wakes_on_background())
-                {
-                    Some((server, grant)) => (Some(server), grant),
-                    None => (None, None),
-                };
+            } else {
+                None
+            };
+            let (mcp, grant) = server
+                .map(|(server, grant)| (Some(server), grant))
+                .unwrap_or_default();
+            let grant = grant.or_else(|| self.inner.mcp_gateway_grant(chat_id));
             request.mcp = mcp.clone();
             self.inner.refresh_mcp_servers_for_run().await;
             request.extra_mcp = self.inner.extra_mcp_servers(grant.as_ref());
@@ -380,6 +384,7 @@ impl SessionsEngine {
                 .map_err(|e| e.to_string())?;
             Ok::<_, String>(Some(Parked {
                 mcp,
+                inject_mcp,
                 grant,
                 execution_lease: Arc::new(execution_lease),
                 credential,

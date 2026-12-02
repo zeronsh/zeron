@@ -15,6 +15,8 @@
 //!   `mcp.disconnect_auth`  DisconnectMcpAuth
 //!   `mcp.cancel_auth`      CancelMcpAuth
 //!   `mcp.start_auth`       StartMcpAuth + open browser + poll PollMcpAuth
+//!   `mcp.builtin.get`      Read local built-in Zeron MCP marker preferences
+//!   `mcp.builtin.set`      Update local built-in Zeron MCP marker preferences
 
 use std::{
     cell::RefCell,
@@ -596,6 +598,51 @@ pub fn install(host: &ScriptHost) {
             Ok(json_value(&reply))
         } }
     });
+
+    host.async_action("mcp.builtin.get", |_| async {
+        let dir = crate::engine::data_dir().ok_or("offline")?;
+        Ok(builtin_state(&dir))
+    });
+    host.async_action("mcp.builtin.set", |args| {
+        let tools = bool_field(&args, "tools");
+        let created_chats = bool_field(&args, "createdChats");
+        let customizations = bool_field(&args, "customizations");
+        let in_preview = crate::plugins::preview::current().is_some();
+        async move {
+            if in_preview {
+                return Err("preview".to_string());
+            }
+            let dir = crate::engine::data_dir().ok_or("offline")?;
+            if let Some(on) = tools {
+                zeron_proto::mcp_settings::set_user_enabled(&dir, on).map_err(|_| "failed")?;
+            }
+            if let Some(on) = created_chats {
+                zeron_proto::mcp_settings::set_created_chats_enabled(&dir, on)
+                    .map_err(|_| "failed")?;
+            }
+            if let Some(on) = customizations {
+                zeron_proto::mcp_settings::set_customizations_enabled(&dir, on)
+                    .map_err(|_| "failed")?;
+            }
+            Ok(builtin_state(&dir))
+        }
+    });
+}
+
+fn bool_field(args: &Value, key: &str) -> Option<bool> {
+    match args.field(key) {
+        Some(Value::Bool(on)) => Some(*on),
+        _ => None,
+    }
+}
+
+fn builtin_state(dir: &std::path::Path) -> Value {
+    let settings = zeron_proto::mcp_settings::McpSettings::load(Some(dir));
+    Value::record([
+        ("tools", Value::Bool(settings.user_enabled)),
+        ("createdChats", Value::Bool(settings.created_chats_enabled)),
+        ("customizations", Value::Bool(settings.customizations_enabled)),
+    ])
 }
 
 #[cfg(test)]
@@ -762,6 +809,8 @@ mod tests {
                 "mcp.cancel_auth",
                 "mcp.disconnect_auth",
                 "mcp.resolve_request",
+                "mcp.builtin.get",
+                "mcp.builtin.set",
             ] {
                 host.async_action(name, |_| async { Ok(Value::Nil) });
             }
@@ -851,5 +900,24 @@ mod tests {
         let form_texts = app.texts();
         assert!(form_texts.iter().any(|t| t == "Add server"), "missing custom server dialog: {form_texts:?}");
         assert!(form_texts.iter().any(|t| t == "Remote URL"), "missing server type choice: {form_texts:?}");
+    }
+
+    #[test]
+    fn builtin_mcp_state_reflects_marker_files() {
+        let dir = std::env::temp_dir().join(format!("zeron-zgx-builtin-mcp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let initial = builtin_state(&dir);
+        assert_eq!(bool_field(&initial, "tools"), Some(true));
+        assert_eq!(bool_field(&initial, "createdChats"), Some(true));
+        assert_eq!(bool_field(&initial, "customizations"), Some(true));
+
+        zeron_proto::mcp_settings::set_customizations_enabled(&dir, false).unwrap();
+        zeron_proto::mcp_settings::set_created_chats_enabled(&dir, false).unwrap();
+        let updated = builtin_state(&dir);
+        assert_eq!(bool_field(&updated, "tools"), Some(true));
+        assert_eq!(bool_field(&updated, "createdChats"), Some(false));
+        assert_eq!(bool_field(&updated, "customizations"), Some(false));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
