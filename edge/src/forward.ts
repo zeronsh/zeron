@@ -6,11 +6,18 @@
  */
 import type { Verified } from "./auth";
 import { AUTH_USER_HEADER, CALLER_DEVICE_HEADER, ROOM_KIND_HEADER, RUNNER_ACCOUNT_HEADER, RUNNER_DEVICE_HEADER, RUNNER_EPOCH_HEADER } from "./env";
+import { isTransientDurableObjectError } from "./errors";
 
 const ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 
-/** Forward into a DO with the verified caller stamped on the request. */
-export const forward = (
+const isSafeIdempotentRead = (request: Request): boolean =>
+  (request.method === "GET" || request.method === "HEAD") &&
+  request.headers.get("upgrade")?.toLowerCase() !== "websocket";
+
+/** Forward into a DO with the verified caller stamped on the request.
+ * Safe idempotent non-WebSocket reads (GET/HEAD) retry once on transient
+ * Cloudflare DO disconnects / deploy-time resets with a fresh stub. */
+export const forward = async (
   ns: DurableObjectNamespace,
   name: string,
   request: Request,
@@ -21,7 +28,6 @@ export const forward = (
   callerDevice?: string,
   runnerEpoch?: number
 ): Promise<Response> => {
-  const stub = ns.get(ns.idFromName(name));
   const url = new URL(request.url);
   url.pathname = path;
   if (search !== undefined) url.search = search;
@@ -49,7 +55,17 @@ export const forward = (
     // Admitted by its reach alone: revocable (runner-revocation.ts).
     if (runnerEpoch !== undefined) headers.set(RUNNER_EPOCH_HEADER, String(runnerEpoch));
   }
-  return stub.fetch(new Request(url.toString(), { method: request.method, body: request.body, headers }));
+  const stub = ns.get(ns.idFromName(name));
+  if (!isSafeIdempotentRead(request)) {
+    return stub.fetch(new Request(url.toString(), { method: request.method, body: request.body, headers }));
+  }
+  const makeRead = () => new Request(url.toString(), { method: request.method, headers });
+  try {
+    return await stub.fetch(makeRead());
+  } catch (err) {
+    if (!isTransientDurableObjectError(err)) throw err;
+    return await ns.get(ns.idFromName(name)).fetch(makeRead());
+  }
 };
 
 /** Carry the dialing engine's `&device=` through to the DO (socket

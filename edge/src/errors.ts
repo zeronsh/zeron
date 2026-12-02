@@ -138,12 +138,14 @@ export const scrubText = (input: string): string =>
     .replace(/\b(Bearer\s+)[A-Za-z0-9._~+/=-]{12,}/gi, "$1<redacted>")
     .replace(/\b(sk_(?:live|test)_[A-Za-z0-9]{12,}|gh[pousr]_[A-Za-z0-9]{12,}|eyJ[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{10,})\b/g, "<redacted>");
 
+const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi;
+
 /** Normalize volatile tokens (UUIDs, hex pointers, timestamps, large ints, temp paths)
  * so recurring instances of the same crash group into one issue. */
 export const normalizeMessageForFingerprint = (message: string): string => {
   const firstLine = message.split(/\r?\n/, 1)[0] ?? "";
   return firstLine
-    .replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi, "<uuid>")
+    .replace(UUID_RE, "<uuid>")
     .replace(/\b0x[0-9a-f]+\b/gi, "<hex>")
     .replace(/\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?\b/g, "<ts>")
     .replace(/\/(?:tmp|var\/folders)\/[^\s:,)"']+/g, "<tmp>")
@@ -151,6 +153,65 @@ export const normalizeMessageForFingerprint = (message: string): string => {
     .replace(/\s+/g, " ")
     .trim()
     .slice(0, 240);
+};
+
+/** Normalize dynamic route parameters and UUIDs in an HTTP request path so
+ * errors on `/device/cloud-<uuid>/status`, `/cloud/<orgId>/wake`, etc. group
+ * into a single issue per route template. */
+export const normalizeRoutePathForFingerprint = (path: string): string =>
+  path
+    .replace(/^\/device\/cloud-[^/]+(?=\/|$)/, "/device/cloud-:id")
+    .replace(/^\/device\/(?!cloud-:id(?:\/|$))[^/]+(?=\/|$)/, "/device/:id")
+    .replace(/^\/(chat2|session)\/[^/]+(?=\/|$)/, "/$1/:id")
+    .replace(/^\/(tail|stats|diff|snapshot|append)\/[^/]+(?=\/|$)/, "/$1/:id")
+    .replace(/^\/(workspace|registry)\/[^/]+(?=\/|$)/, "/$1/:orgId")
+    .replace(/^\/cloud\/[^/]+\/sessions\/[^/]+(?=\/|$)/, "/cloud/:orgId/sessions/:id")
+    .replace(/^\/cloud\/[^/]+(?=\/|$)/, "/cloud/:orgId")
+    .replace(/^\/vault\/[^/]+\/devices\/[^/]+(?=\/|$)/, "/vault/:orgId/devices/:id")
+    .replace(/^\/vault\/[^/]+(?=\/|$)/, "/vault/:orgId")
+    .replace(/^\/blob\/[^/]+\/attachments\/[^/]+(?=\/|$)/, "/blob/:id/attachments/:id")
+    .replace(/^\/blob\/[^/]+\/[^/]+(?=\/|$)/, "/blob/:id/:partId")
+    .replace(/^\/auth\/orgs\/[^/]+\/(members|invitations)\/[^/]+(?=\/|$)/, "/auth/orgs/:orgId/$1/:id")
+    .replace(/^\/auth\/orgs\/[^/]+(?=\/|$)/, "/auth/orgs/:orgId")
+    .replace(/^\/(cards|c)\/[^/]+(?=\/|$)/, "/$1/:username")
+    .replace(/^\/@[^/]+(?=\/|$)/, "/@:username")
+    .replace(UUID_RE, "<uuid>");
+
+/** Normalize a source frame or HTTP route location for issue fingerprinting. */
+export const normalizeLocationForFingerprint = (location: string): string => {
+  const trimmed = location.trim();
+  if (!trimmed) return "";
+  const methodPath = trimmed.match(/^(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+(\/\S*)$/i);
+  if (methodPath) {
+    return `${methodPath[1]!.toUpperCase()} ${normalizeRoutePathForFingerprint(methodPath[2]!)}`;
+  }
+  const looksLikeSourceFrame =
+    /^.*\/(apps|crates|ui|edge)\//.test(trimmed) || /\.(?:rs|luau|[cm]?[jt]sx?):\d+(?::\d+)?$/.test(trimmed);
+  if (!looksLikeSourceFrame && /^\/\S*$/.test(trimmed)) {
+    return normalizeRoutePathForFingerprint(trimmed);
+  }
+  return trimmed
+    .replace(/^.*\/(apps|crates|ui|edge)\//, "$1/")
+    .replace(/:\d+:\d+$/, (m) => m.replace(/:\d+$/, ""))
+    .replace(UUID_RE, "<uuid>")
+    .trim();
+};
+
+/** True for expected transient Cloudflare Durable Object disconnects and
+ * deploy-time code-update resets (e.g. `Network connection lost.`, `Durable
+ * Object reset because its code was updated.`, or runtime-marked `retryable`
+ * errors). These are normal infrastructure transitions rather than Worker bugs. */
+export const isTransientDurableObjectError = (err: unknown): boolean => {
+  if (err && typeof err === "object" && (err as { retryable?: unknown }).retryable === true) {
+    return true;
+  }
+  const msg = err instanceof Error ? err.message : typeof err === "string" ? err : String(err ?? "");
+  return (
+    /\bNetwork connection lost\.?/i.test(msg) ||
+    /Durable Object(?:'s)?\s+(?:reset|code\s+(?:was|has been)\s+updated)/i.test(msg) ||
+    /The Durable Object(?:'s)?\b.*\b(?:updated|reset)\b/i.test(msg) ||
+    /Cannot resolve Durable Object due to transient issue/i.test(msg)
+  );
 };
 
 /** Extract the first meaningful application frame from a Rust or Luau stack trace
@@ -183,12 +244,7 @@ const sha256Hex = async (text: string): Promise<string> => {
 
 export const computeFingerprint = (kind: ErrorKind, source: ErrorSource, message: string, location: string | null): string => {
   const normMsg = normalizeMessageForFingerprint(message);
-  const normLoc = location
-    ? location
-        .replace(/^.*\/(apps|crates|ui|edge)\//, "$1/")
-        .replace(/:\d+:\d+$/, (m) => m.replace(/:\d+$/, ""))
-        .trim()
-    : "";
+  const normLoc = location ? normalizeLocationForFingerprint(location) : "";
   return `${kind}|${source}|${normLoc}|${normMsg}`;
 };
 
@@ -572,6 +628,7 @@ export const captureWorkerError = async (
   context: WorkerErrorContext
 ): Promise<void> => {
   if (!env.ERRORS_DB) return;
+  if (context.handler === "fetch" && isTransientDurableObjectError(err)) return;
   try {
     const name = err instanceof Error && err.name ? err.name : "Error";
     const rawMsg = err instanceof Error ? err.message : String(err);

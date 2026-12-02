@@ -219,10 +219,50 @@ pub fn remove(path: &Path) {
 #[derive(Default)]
 pub struct Retention {
     current: HashMap<String, String>,
-    previous: HashMap<String, (String, Instant)>,
+    previous: HashMap<(String, String), Instant>,
 }
 
 impl Retention {
+    /// Seed retention from snapshots already on disk in `<plugins>/.loaded/`
+    /// when an engine starts up (e.g. an engine restart after sign-in while an
+    /// open window is still reading its loaded snapshots). Existing real
+    /// snapshot folders stay for [`KEEP_PREVIOUS`] so an initial scan before
+    /// `SetBuiltinPlugins` arrives never deletes snapshots out from under a
+    /// running window. Symlinks and dot entries are never seeded (R25).
+    pub fn from_existing(plugins_dir: &Path, now: Instant) -> Self {
+        let mut retention = Self::default();
+        let loaded = plugins_dir.join(LOADED_DIR);
+        if !std::fs::symlink_metadata(&loaded).is_ok_and(|m| m.is_dir()) {
+            return retention;
+        }
+        let Ok(ids) = std::fs::read_dir(&loaded) else {
+            return retention;
+        };
+        for id_entry in ids.flatten() {
+            if !id_entry.file_type().is_ok_and(|t| t.is_dir()) {
+                continue;
+            }
+            let id = id_entry.file_name().to_string_lossy().into_owned();
+            if id.starts_with('.') {
+                continue;
+            }
+            let Ok(hashes) = std::fs::read_dir(id_entry.path()) else {
+                continue;
+            };
+            for entry in hashes.flatten() {
+                if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+                    continue;
+                }
+                let hash = entry.file_name().to_string_lossy().into_owned();
+                if hash.starts_with('.') {
+                    continue;
+                }
+                retention.previous.insert((id.clone(), hash), now);
+            }
+        }
+        retention
+    }
+
     /// Record the current `{id → hash16}` and delete every snapshot that is
     /// neither current nor an id's previous one superseded under
     /// [`KEEP_PREVIOUS`] ago. Returns whether some previous one is still kept
@@ -235,11 +275,11 @@ impl Retention {
     ) -> bool {
         for (id, old) in &self.current {
             if current.get(id) != Some(old) {
-                self.previous.insert(id.clone(), (old.clone(), now));
+                self.previous.insert((id.clone(), old.clone()), now);
             }
         }
-        self.previous.retain(|id, (hash, since)| {
-            now.duration_since(*since) < KEEP_PREVIOUS && current.get(id) != Some(hash)
+        self.previous.retain(|(id, hash), since| {
+            now.saturating_duration_since(*since) < KEEP_PREVIOUS && current.get(id) != Some(hash)
         });
         self.current = current;
         let loaded = plugins_dir.join(LOADED_DIR);
@@ -265,8 +305,10 @@ impl Retention {
             if let Some(hash) = self.current.get(&id) {
                 keep.insert(hash);
             }
-            if let Some((hash, _)) = self.previous.get(&id) {
-                keep.insert(hash);
+            for (prev_id, hash) in self.previous.keys() {
+                if prev_id == &id {
+                    keep.insert(hash);
+                }
             }
             let mut empty = true;
             for entry in hashes.flatten() {
@@ -469,5 +511,57 @@ mod tests {
         std::fs::write(snap.join("lib/x.luau"), "b").unwrap();
         std::fs::write(snap.join("lib/more.luau"), "planted").unwrap();
         assert!(verify_hash(&snap, &hash).is_err(), "an extra file passed");
+    }
+
+    #[test]
+    fn from_existing_keeps_loaded_snapshots_across_restart_for_keep_previous() {
+        let dir = tempfile::tempdir().unwrap();
+        let plugins = dir.path();
+        let files = focus(plugins);
+        let hash = "0123456789abcdef0000";
+        let snap = ensure(plugins, "focus", &plugins.join("focus"), hash, b"{}", &files).unwrap();
+
+        let t0 = Instant::now();
+        let mut retention = Retention::from_existing(plugins, t0);
+        // Initial empty scan after engine restart (before SetBuiltinPlugins):
+        // existing snapshot survives for KEEP_PREVIOUS.
+        let keeps = retention.sweep(plugins, HashMap::new(), t0);
+        assert!(keeps);
+        assert!(snap.join("init.luau").is_file(), "existing snapshot was deleted on restart");
+
+        // Once the plugin is back in current, it stays past KEEP_PREVIOUS.
+        let keeps = retention.sweep(
+            plugins,
+            [("focus".to_string(), hash[..16].to_string())].into(),
+            t0 + Duration::from_secs(1),
+        );
+        assert!(!keeps);
+        assert!(snap.join("init.luau").is_file());
+
+        // A genuinely orphaned snapshot seeded on startup still expires after KEEP_PREVIOUS.
+        let orphan = ensure(plugins, "orphan", &plugins.join("focus"), "abcdef0123456789", b"{}", &files).unwrap();
+        let mut restarted = Retention::from_existing(plugins, t0);
+        assert!(restarted.sweep(plugins, HashMap::new(), t0));
+        assert!(orphan.join("init.luau").is_file());
+        assert!(!restarted.sweep(plugins, HashMap::new(), t0 + KEEP_PREVIOUS + Duration::from_secs(1)));
+        assert!(!orphan.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn from_existing_never_seeds_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let plugins = dir.path();
+        let victim = dir.path().join("victim");
+        std::fs::create_dir_all(victim.join("0000000000000000")).unwrap();
+        std::fs::write(victim.join("0000000000000000/keep.txt"), "mine").unwrap();
+        std::fs::create_dir_all(plugins.join(LOADED_DIR)).unwrap();
+        std::os::unix::fs::symlink(&victim, plugins.join(LOADED_DIR).join("linked")).unwrap();
+
+        let t0 = Instant::now();
+        let mut retention = Retention::from_existing(plugins, t0);
+        assert!(!retention.sweep(plugins, HashMap::new(), t0));
+        assert!(victim.join("0000000000000000/keep.txt").exists(), "sweep followed a link");
+        assert!(std::fs::symlink_metadata(plugins.join(LOADED_DIR).join("linked")).is_err());
     }
 }

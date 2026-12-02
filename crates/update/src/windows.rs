@@ -69,7 +69,7 @@ struct Config {
 }
 
 pub(super) fn is_managed(exe: &Path) -> bool {
-    exe.file_name().is_some_and(|name| name == "zeron.exe")
+    exe.file_name().is_some_and(|name| name.eq_ignore_ascii_case("zeron.exe"))
         && exe.parent().is_some_and(|dir| dir.join(CONFIG).is_file())
 }
 
@@ -83,7 +83,10 @@ pub(super) fn managed_directory(exe: &Path) -> Option<PathBuf> {
     }
     let engine = exe.parent()?;
     let folder = engine.parent()?.parent()?;
-    if exe.file_name()? != "zeron.exe" || engine.file_name()? != "engine" || folder.file_name()? != BETA {
+    if !exe.file_name()?.eq_ignore_ascii_case("zeron.exe")
+        || !engine.file_name()?.eq_ignore_ascii_case("engine")
+        || !folder.file_name()?.eq_ignore_ascii_case(BETA)
+    {
         return None;
     }
     let directory = folder.parent()?;
@@ -996,6 +999,7 @@ mod tests {
         assert!(!is_managed(&exe));
         std::fs::write(dir.path().join(CONFIG), "{}").unwrap();
         assert!(is_managed(&exe));
+        assert!(is_managed(&dir.path().join("Zeron.EXE")));
         assert!(!is_managed(&dir.path().join("another.exe")));
     }
 

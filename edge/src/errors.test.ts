@@ -3,10 +3,13 @@ import { isAdminAllowed, signCookiePayload, verifyCookiePayload } from "./admin-
 import {
   buildFtsQuery,
   computeFingerprint,
+  isTransientDurableObjectError,
+  normalizeLocationForFingerprint,
   normalizeMessageForFingerprint,
   primaryLocationFromStack,
   scrubText
 } from "./errors";
+import { forward } from "./forward";
 
 describe("error scrubbing & fingerprinting", () => {
   it("scrubs home directory usernames and bearer/api tokens", () => {
@@ -61,6 +64,114 @@ describe("error scrubbing & fingerprinting", () => {
       "/home/b/.cargo/git/checkouts/zgx/def/crates/zgx/src/compose.rs:4715:30"
     );
     expect(fp1).toBe(fp2);
+  });
+
+  it("normalizes dynamic HTTP route locations so per-device/org worker errors group together", () => {
+    expect(
+      normalizeLocationForFingerprint("GET /device/cloud-550e8400-e29b-41d4-a716-446655440000/status")
+    ).toBe("GET /device/cloud-:id/status");
+    expect(
+      normalizeLocationForFingerprint("GET /device/cloud-11111111-2222-3333-4444-555555555555/status")
+    ).toBe("GET /device/cloud-:id/status");
+    expect(normalizeLocationForFingerprint("GET /device/dev_abc123/status")).toBe("GET /device/:id/status");
+    expect(normalizeLocationForFingerprint("POST /cloud/org_123/wake")).toBe("POST /cloud/:orgId/wake");
+    expect(normalizeLocationForFingerprint("POST /cloud/org_456/sessions/chat-99/sleep")).toBe(
+      "POST /cloud/:orgId/sessions/:id/sleep"
+    );
+    expect(normalizeLocationForFingerprint("GET /chat2/abc123/tail")).toBe("GET /chat2/:id/tail");
+    expect(normalizeLocationForFingerprint("GET /registry/org_abc/rows")).toBe("GET /registry/:orgId/rows");
+    expect(normalizeLocationForFingerprint("GET /vault/org_abc/devices/cloud-1/token")).toBe(
+      "GET /vault/:orgId/devices/:id/token"
+    );
+    expect(
+      normalizeLocationForFingerprint("GET /custom/550e8400-e29b-41d4-a716-446655440000/items")
+    ).toBe("GET /custom/<uuid>/items");
+
+    const fp1 = computeFingerprint(
+      "worker_error",
+      "edge",
+      "Error: boom",
+      "GET /device/cloud-550e8400-e29b-41d4-a716-446655440000/status"
+    );
+    const fp2 = computeFingerprint(
+      "worker_error",
+      "edge",
+      "Error: boom",
+      "GET /device/cloud-11111111-2222-3333-4444-555555555555/status"
+    );
+    expect(fp1).toBe(fp2);
+    expect(fp1).toBe("worker_error|edge|GET /device/cloud-:id/status|Error: boom");
+  });
+
+  it("classifies transient Cloudflare Durable Object disconnects and deploy resets", () => {
+    expect(isTransientDurableObjectError(new Error("Network connection lost."))).toBe(true);
+    expect(
+      isTransientDurableObjectError(new Error("Durable Object reset because its code was updated."))
+    ).toBe(true);
+    expect(
+      isTransientDurableObjectError(
+        new Error("The Durable Object's code has been updated, this version can no longer access storage.")
+      )
+    ).toBe(true);
+    expect(
+      isTransientDurableObjectError(Object.assign(new Error("Internal error"), { retryable: true }))
+    ).toBe(true);
+    expect(isTransientDurableObjectError(new TypeError("Cannot read properties of undefined"))).toBe(false);
+    expect(isTransientDurableObjectError(new Error("D1_ERROR: no such table"))).toBe(false);
+  });
+
+  it("retries safe idempotent GET DO forwards once on transient disconnect and does not retry POST", async () => {
+    let getCalls = 0;
+    let stubCalls = 0;
+    const ns = {
+      idFromName: (name: string) => name as unknown as DurableObjectId,
+      get: () => {
+        stubCalls += 1;
+        return {
+          fetch: async () => {
+            getCalls += 1;
+            if (getCalls === 1) throw new Error("Network connection lost.");
+            return new Response(JSON.stringify({ online: true }), { status: 200 });
+          }
+        } as unknown as DurableObjectStub;
+      }
+    } as unknown as DurableObjectNamespace;
+
+    const auth = { userId: "user_1", orgId: "org_1", kind: "user" as const };
+    const res = await forward(
+      ns,
+      "d2/cloud-1",
+      new Request("https://edge.zeron.sh/device/cloud-1/status", { method: "GET" }),
+      auth,
+      "/status",
+      ""
+    );
+    expect(res.status).toBe(200);
+    expect(getCalls).toBe(2);
+    expect(stubCalls).toBe(2);
+
+    let postCalls = 0;
+    const postNs = {
+      idFromName: (name: string) => name as unknown as DurableObjectId,
+      get: () =>
+        ({
+          fetch: async () => {
+            postCalls += 1;
+            throw new Error("Network connection lost.");
+          }
+        }) as unknown as DurableObjectStub
+    } as unknown as DurableObjectNamespace;
+    await expect(
+      forward(
+        postNs,
+        "d2/cloud-1",
+        new Request("https://edge.zeron.sh/device/cloud-1/nudge", { method: "POST" }),
+        auth,
+        "/nudge",
+        ""
+      )
+    ).rejects.toThrow("Network connection lost.");
+    expect(postCalls).toBe(1);
   });
 
   it("builds safe FTS5 queries from punctuation-heavy input", () => {

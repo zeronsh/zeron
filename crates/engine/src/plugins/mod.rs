@@ -96,6 +96,32 @@ pub const MAX_CALL_BYTES: usize = 1024 * 1024;
 /// The author Zeron's own plugins say they are across devices: never a
 /// key, so never the same as one.
 pub const BUILTIN_AUTHOR: &str = "zeron";
+
+/// Zeron's own packaged plugins folder beside this engine binary, if present:
+/// `Contents/Resources/plugins-builtin` on macOS (`Contents/MacOS/Zeron Engine`),
+/// `beta/<version>/plugins-builtin` on Windows (`beta/<version>/engine/zeron.exe`),
+/// `plugins-builtin` beside `zeron-engine` on Linux.
+///
+/// Discovering it at startup keeps a restarted engine (e.g. right after
+/// sign-in switches local -> synced) from running its initial scan without
+/// built-in plugins before `SetBuiltinPlugins` arrives.
+fn bundled_builtin_dir_for(exe: &Path, os: &str) -> Option<PathBuf> {
+    let dir = exe.parent()?;
+    let candidate = match os {
+        "macos" => dir.parent()?.join("Resources").join("plugins-builtin"),
+        "windows" => dir.parent()?.join("plugins-builtin"),
+        _ => dir.join("plugins-builtin"),
+    };
+    candidate.is_dir().then_some(candidate)
+}
+
+fn discover_builtin_dir() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    bundled_builtin_dir_for(&exe, std::env::consts::OS).or_else(|| {
+        let canonical = std::fs::canonicalize(&exe).ok()?;
+        bundled_builtin_dir_for(&canonical, std::env::consts::OS)
+    })
+}
 /// How often this device looks for signing keys added on the account's
 /// other devices, and rescans so authors looked up longer ago than
 /// `keys::CACHE_TTL_SECS` are looked up again (a key revoked elsewhere
@@ -239,6 +265,7 @@ struct Inner {
     list_tx: watch::Sender<serde_json::Value>,
     tools_tx: watch::Sender<serde_json::Value>,
     scan_lock: tokio::sync::Mutex<()>,
+    started_at: Instant,
     retention: Mutex<Retention>,
     sweep_scheduled: AtomicBool,
     /// Manifest bytes the auto re-sign last wrote, per id.
@@ -507,6 +534,9 @@ impl Plugins {
         });
         let (list_tx, _) = watch::channel(empty);
         let (tools_tx, _) = watch::channel(serde_json::Value::Null);
+        let started_at = Instant::now();
+        let retention = Retention::from_existing(&plugins_dir, started_at);
+        let builtin_dir = discover_builtin_dir();
         let plugins = Self {
             inner: Arc::new(Inner {
                 data_dir: data_dir.to_path_buf(),
@@ -529,7 +559,8 @@ impl Plugins {
                 list_tx,
                 tools_tx,
                 scan_lock: tokio::sync::Mutex::new(()),
-                retention: Mutex::new(Retention::default()),
+                started_at,
+                retention: Mutex::new(retention),
                 sweep_scheduled: AtomicBool::new(false),
                 written: Mutex::new(HashMap::new()),
                 reviews: Mutex::new(reviews::Reviews::default()),
@@ -541,7 +572,7 @@ impl Plugins {
                 tasks: Mutex::new(Vec::new()),
                 watch: Mutex::new(None),
                 root: Mutex::new(None),
-                builtin_dir: Mutex::new(None),
+                builtin_dir: Mutex::new(builtin_dir),
                 builtin_watch: Mutex::new(None),
                 services: Services::new(&storage, config),
                 agents: agents::Agents::default(),
@@ -1265,12 +1296,25 @@ impl Plugins {
                 .collect()
         };
         let mut present: std::collections::BTreeSet<String> = names(&self.inner.plugins_dir).into_iter().collect();
-        if let Some(dir) = lock(&self.inner.builtin_dir).clone() {
-            present.extend(names(&dir));
+        let builtin = lock(&self.inner.builtin_dir).clone();
+        if let Some(dir) = &builtin {
+            present.extend(names(dir));
         }
+        // Before `SetBuiltinPlugins` arrives on a restarted engine, built-in
+        // ids are unknown; keep saved decisions (e.g. a built-in's `off`
+        // switch) until `builtin_dir` is set or the startup grace period ends.
+        let prune_decisions = builtin.is_some()
+            || self.inner.started_at.elapsed() >= snapshot::KEEP_PREVIOUS;
         let pruned = {
             let mut state = lock(&self.inner.state);
-            state.prune(&present).then(|| state.clone())
+            let own_before = state.own.len();
+            let decisions_before = state.decisions.len();
+            state.own.retain(|id| present.contains(id));
+            if prune_decisions {
+                state.decisions.retain(|id, _| present.contains(id));
+            }
+            (own_before != state.own.len() || decisions_before != state.decisions.len())
+                .then(|| state.clone())
         };
         if let Some(state) = pruned {
             tracing::info!("plugins: forgot decisions for plugins that are gone");

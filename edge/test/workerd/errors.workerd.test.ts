@@ -440,4 +440,71 @@ describe("error telemetry D1 + FTS5 + admin.zeron.sh", () => {
     expect(nativeIssue!.severity).toBe("fatal");
     expect(nativeIssue!.source).toBe("desktop");
   });
+
+  it("deduplicates Worker errors across /device/cloud-<uuid>/status and ignores transient DO disconnects", async () => {
+    // Transient Cloudflare DO disconnects & deploy-time resets are skipped.
+    await captureWorkerError(
+      { ERRORS_DB: env.ERRORS_DB },
+      new Error("Network connection lost."),
+      {
+        handler: "fetch",
+        method: "GET",
+        path: "/device/cloud-550e8400-e29b-41d4-a716-446655440000/status",
+        host: "edge.zeron.sh"
+      }
+    );
+    await captureWorkerError(
+      { ERRORS_DB: env.ERRORS_DB },
+      new Error("Durable Object reset because its code was updated."),
+      {
+        handler: "fetch",
+        method: "GET",
+        path: "/device/cloud-11111111-2222-3333-4444-555555555555/status",
+        host: "edge.zeron.sh"
+      }
+    );
+
+    const afterTransient = (await (
+      await SELF.fetch("https://admin.zeron.sh/api/errors/issues?status=all", {
+        headers: { authorization: `Bearer ${env.ADMIN_TOKEN}` }
+      })
+    ).json()) as { total: number; issues: unknown[] };
+    expect(afterTransient.total).toBe(0);
+
+    // Real errors across distinct cloud device UUIDs collapse into one issue.
+    await captureWorkerError(
+      { ERRORS_DB: env.ERRORS_DB },
+      new TypeError("Unexpected status payload"),
+      {
+        handler: "fetch",
+        method: "GET",
+        path: "/device/cloud-550e8400-e29b-41d4-a716-446655440000/status",
+        host: "edge.zeron.sh"
+      }
+    );
+    await captureWorkerError(
+      { ERRORS_DB: env.ERRORS_DB },
+      new TypeError("Unexpected status payload"),
+      {
+        handler: "fetch",
+        method: "GET",
+        path: "/device/cloud-11111111-2222-3333-4444-555555555555/status",
+        host: "edge.zeron.sh"
+      }
+    );
+
+    const afterReal = (await (
+      await SELF.fetch("https://admin.zeron.sh/api/errors/issues?status=all", {
+        headers: { authorization: `Bearer ${env.ADMIN_TOKEN}` }
+      })
+    ).json()) as {
+      total: number;
+      issues: { eventCount: number; fingerprint: string; sampleLocation: string | null }[];
+    };
+    expect(afterReal.total).toBe(1);
+    expect(afterReal.issues[0]!.eventCount).toBe(2);
+    expect(afterReal.issues[0]!.fingerprint).toBe(
+      "worker_error|edge|GET /device/cloud-:id/status|TypeError: Unexpected status payload"
+    );
+  });
 });

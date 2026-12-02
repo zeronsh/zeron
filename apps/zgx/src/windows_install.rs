@@ -117,3 +117,23 @@ fn ask_to_retry(error: &str) -> bool {
     };
     answer == IDRETRY
 }
+
+/// Show a fatal missing-files dialog when a packaged Windows executable is
+/// launched without its `beta\<version>\ui` folder (e.g. a standalone `.exe`
+/// or `zeron.exe` run directly from inside an unextracted ZIP).
+pub fn show_missing_files(message: &str) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        MB_ICONERROR, MB_OK, MB_SETFOREGROUND, MessageBoxW,
+    };
+    let wide = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
+    let (text, caption) = (wide(message), wide("Zeron"));
+    // SAFETY: both are NUL-terminated UTF-16 strings that outlive the call.
+    unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            text.as_ptr(),
+            caption.as_ptr(),
+            MB_OK | MB_ICONERROR | MB_SETFOREGROUND,
+        );
+    }
+}

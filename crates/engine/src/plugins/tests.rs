@@ -1532,3 +1532,76 @@ async fn plugins_storage_and_removed_folders_go_with_the_plugin() {
     sweep_removed(f.plugins.plugins_dir());
     assert_eq!(std::fs::read_dir(&removed).unwrap().count(), 0);
 }
+
+/// Regression for err_d2c6c80c0e05a5e4: when the engine restarts (e.g. right
+/// after sign-in switches local -> synced) and runs its initial rescan before
+/// `SetBuiltinPlugins` arrives, already-loaded `.loaded/<id>/<hash>` snapshots
+/// and saved built-in `off` decisions must not be wiped out from under the
+/// running desktop window.
+#[tokio::test]
+async fn plugins_engine_restart_keeps_builtin_snapshots_and_off_decisions_before_set_builtin() {
+    let f = fixture();
+    let shipped = f.data.join("app-plugins");
+    std::fs::create_dir_all(&shipped).unwrap();
+    write_plugin(&shipped, "git", serde_json::json!({ "name": "Git", "permissions": ["ui.add"] }), None);
+    write_plugin(&shipped, "github", serde_json::json!({ "name": "GitHub", "permissions": ["ui.add"] }), None);
+    call(&f.plugins, methods::SET_BUILTIN_PLUGINS, serde_json::json!({ "dir": shipped }))
+        .await
+        .unwrap();
+    call(&f.plugins, methods::SET_PLUGIN_OFF, serde_json::json!({ "id": "github", "off": true }))
+        .await
+        .unwrap();
+
+    let git_item = item(&f.plugins, "git").await;
+    let git_snapshot = PathBuf::from(git_item["snapshot"].as_str().expect("git snapshot"));
+    assert!(git_snapshot.join("init.luau").is_file());
+
+    // Simulate engine restart on the same data_dir, before SetBuiltinPlugins is called.
+    let restarted = Plugins::new(&f.data, "dev-1");
+    restarted.rescan().await;
+    assert!(
+        git_snapshot.join("init.luau").is_file(),
+        "restarted engine deleted .loaded snapshot before SetBuiltinPlugins arrived"
+    );
+    assert!(
+        State::load(restarted.plugins_dir()).decisions.get("github").is_some_and(|d| d.off),
+        "restarted engine pruned built-in off decision before SetBuiltinPlugins arrived"
+    );
+
+    // Once SetBuiltinPlugins arrives, git stays on at the same snapshot and github stays off.
+    call(&restarted, methods::SET_BUILTIN_PLUGINS, serde_json::json!({ "dir": shipped }))
+        .await
+        .unwrap();
+    assert_eq!(item(&restarted, "git").await["snapshot"].as_str(), Some(git_snapshot.to_string_lossy().as_ref()));
+    assert_eq!(item(&restarted, "github").await["status"], "off");
+}
+
+#[test]
+fn plugins_bundled_builtin_dir_resolves_packaged_layouts() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    let win_plugins = root.join("win/beta/0.3.23/plugins-builtin");
+    std::fs::create_dir_all(&win_plugins).unwrap();
+    let win_exe = root.join("win/beta/0.3.23/engine/zeron.exe");
+    assert_eq!(
+        super::bundled_builtin_dir_for(&win_exe, "windows"),
+        Some(win_plugins)
+    );
+
+    let mac_plugins = root.join("Zeron.app/Contents/Resources/plugins-builtin");
+    std::fs::create_dir_all(&mac_plugins).unwrap();
+    let mac_exe = root.join("Zeron.app/Contents/MacOS/Zeron Engine");
+    assert_eq!(
+        super::bundled_builtin_dir_for(&mac_exe, "macos"),
+        Some(mac_plugins)
+    );
+
+    let linux_plugins = root.join("linux/plugins-builtin");
+    std::fs::create_dir_all(&linux_plugins).unwrap();
+    let linux_exe = root.join("linux/zeron-engine");
+    assert_eq!(
+        super::bundled_builtin_dir_for(&linux_exe, "linux"),
+        Some(linux_plugins)
+    );
+}

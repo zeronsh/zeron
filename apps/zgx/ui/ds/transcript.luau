@@ -625,6 +625,32 @@ local function seed_of(id: string): number
 	return n
 end
 
+-- (`step`: said as a setup step's tool row, `summary` its group's line.)
+export type TurnLine = { text: string, spinner: boolean?, step: string?, summary: string? }
+
+-- The line said in a working word's place: a ring while it's still on its
+-- way, then its words, in the working word's quiet ink.
+local function turn_line(line: () -> TurnLine?): Node
+	return ui.row {
+		gap = "$space.2",
+		items = "center",
+		role = "status",
+		ui.show(function(): boolean
+			local l = line()
+			return l ~= nil and l.spinner == true
+		end, status.StatusIcon { kind = "working", size = 14 }),
+		ui.text {
+			function(): string
+				local l = line()
+				return if l then l.text else ""
+			end,
+			text_size = "$font.size.sm",
+			line_height = "$font.line.sm",
+			color = "$text.tertiary",
+		},
+	}
+end
+
 -- Under a person's newest prompt while its reply hasn't begun, in that
 -- reply's place: "Sending…" while it is on its way, then the turn's working
 -- word and clock, as Zeron's working trailer (transcript.rs); not
@@ -747,32 +773,6 @@ end
 -- (Markdown's `window`), so a long reply builds only what's near the view.
 -- (And the pictures its replies show: Props' `pictures`.)
 -- (`at_end`: whether the list rests at its end, the end then what it holds.)
--- (`step`: said as a setup step's tool row, `summary` its group's line.)
-export type TurnLine = { text: string, spinner: boolean?, step: string?, summary: string? }
-
--- The line said in a working word's place: a ring while it's still on its
--- way, then its words, in the working word's quiet ink.
-local function turn_line(line: () -> TurnLine?): Node
-	return ui.row {
-		gap = "$space.2",
-		items = "center",
-		role = "status",
-		ui.show(function(): boolean
-			local l = line()
-			return l ~= nil and l.spinner == true
-		end, status.StatusIcon { kind = "working", size = 14 }),
-		ui.text {
-			function(): string
-				local l = line()
-				return if l then l.text else ""
-			end,
-			text_size = "$font.size.sm",
-			line_height = "$font.line.sm",
-			color = "$text.tertiary",
-		},
-	}
-end
-
 type View = {
 	turn_state: ((m: Message, sending: boolean) -> TurnLine?)?,
 	view: Ref,

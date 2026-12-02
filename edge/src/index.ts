@@ -108,7 +108,7 @@ import { handlePluginKeyRoute } from "./plugin-keys";
 import { handleVaultRoute } from "./vault-routes";
 import { handleUserDirectoryRoute, UserDirectory } from "./user-directory";
 import { handleAdminDashboard, isAdminHost } from "./admin-ui";
-import { captureWorkerError, handleErrorIngest, runErrorRetentionCron } from "./errors";
+import { captureWorkerError, handleErrorIngest, isTransientDurableObjectError, runErrorRetentionCron } from "./errors";
 import installSh from "./install.sh";
 
 export { SessionRoom, DeviceRoom, RegistryRoom, ChatRoom, PreviewRoom, CloudAccount, CloudIndex, UserDirectory };
@@ -484,6 +484,13 @@ export default {
     try {
       return await routeFetch(request, env, ctx, url);
     } catch (err) {
+      if (isTransientDurableObjectError(err)) {
+        console.warn("edge: transient Durable Object disconnect", request.method, url.pathname, String(err));
+        return new Response(JSON.stringify({ error: "unavailable", retryable: true }), {
+          status: 503,
+          headers: { "content-type": "application/json", "retry-after": "1" }
+        });
+      }
       console.error("edge: unhandled fetch exception", request.method, url.pathname, String(err));
       ctx.waitUntil(
         captureWorkerError(env, err, {

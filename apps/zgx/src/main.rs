@@ -279,6 +279,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             zeron_cli::Launch::Appshot => return Err("Appshots from the command line aren't in this app yet".into()),
         }
     }
+    // A packaged release runs from its bundled `ui/` folder (never the build
+    // runner's `CARGO_MANIFEST_DIR`). If the folder is missing — e.g. a
+    // standalone Windows `.exe` or `zeron.exe` launched straight from inside
+    // an unextracted ZIP — stop cleanly instead of opening a broken window on
+    // a non-existent CI path.
+    #[cfg(all(feature = "beta", not(test)))]
+    if bundled_ui().is_none() {
+        let message = missing_bundled_ui_message();
+        #[cfg(windows)]
+        windows_install::show_missing_files(&message);
+        return Err(message.into());
+    }
     errors::init();
     let mut screen = Screen::Intro;
     let mut asked_for_intro = false;
@@ -1374,40 +1386,181 @@ fn gallery_window() -> WindowOptions {
 fn ui_dir() -> PathBuf {
     match dev::smoke_switch("ZERON_ZGX_UI") {
         Some(dir) if !dir.is_empty() => PathBuf::from(dir),
-        _ => bundled_ui().unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("ui")),
+        _ => bundled_ui().unwrap_or_else(fallback_ui_dir),
     }
+}
+
+fn fallback_ui_dir() -> PathBuf {
+    // Packaged release builds never fall back to the build machine's
+    // `CARGO_MANIFEST_DIR` (e.g. `D:\a\zeron\zeron\apps\zgx\ui`).
+    #[cfg(all(feature = "beta", not(test)))]
+    {
+        if let Ok(exe) = std::env::current_exe() {
+            let install_dir = windows_install_dir(&exe);
+            if let Some(first) = bundled_ui_candidates(
+                Platform::CURRENT,
+                &exe,
+                None,
+                install_dir.as_deref(),
+                about::APP_VERSION,
+            )
+            .into_iter()
+            .next()
+            {
+                return first;
+            }
+        }
+        PathBuf::from("ui")
+    }
+    #[cfg(not(all(feature = "beta", not(test))))]
+    {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("ui")
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Platform {
+    MacOs,
+    Windows,
+    Other,
+}
+
+impl Platform {
+    const CURRENT: Self = if cfg!(target_os = "macos") {
+        Self::MacOs
+    } else if cfg!(windows) {
+        Self::Windows
+    } else {
+        Self::Other
+    };
+}
+
+/// Strip Windows' extended-length verbatim prefix (`\\?\C:\...`) from a
+/// canonicalized drive path so scripts and logs see normal Windows paths.
+fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
+    let Some(text) = path.to_str() else {
+        return path;
+    };
+    if let Some(rest) = text.strip_prefix(r"\\?\")
+        && !rest.starts_with(r"UNC\")
+    {
+        return PathBuf::from(rest);
+    }
+    path
+}
+
+fn bundled_ui_candidates(
+    platform: Platform,
+    exe: &std::path::Path,
+    canonical_exe: Option<&std::path::Path>,
+    windows_install_dir: Option<&std::path::Path>,
+    version: &str,
+) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut push = |candidate: PathBuf| {
+        if !out.contains(&candidate) {
+            out.push(candidate);
+        }
+    };
+    let exes = [Some(exe), canonical_exe];
+    match platform {
+        Platform::MacOs => {
+            for e in exes.into_iter().flatten() {
+                if let Some(ui) = e.parent().and_then(|d| d.parent()).map(|d| d.join("Resources").join("ui")) {
+                    push(ui);
+                }
+            }
+        }
+        Platform::Windows => {
+            // Honor `ZERON_INSTALLED_AT` (update trials run from a staging dir
+            // while `beta\<version>\ui` lives in the installation dir).
+            if let Some(dir) = windows_install_dir {
+                push(dir.join("beta").join(version).join("ui"));
+            }
+            for e in exes.into_iter().flatten() {
+                if let Some(dir) = e.parent() {
+                    push(dir.join("beta").join(version).join("ui"));
+                }
+            }
+            for e in exes.into_iter().flatten() {
+                if let Some(dir) = e.parent() {
+                    push(dir.join("ui"));
+                }
+            }
+        }
+        Platform::Other => {
+            for e in exes.into_iter().flatten() {
+                if let Some(dir) = e.parent() {
+                    push(dir.join("ui"));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn resolve_bundled_ui_for(
+    platform: Platform,
+    exe: &std::path::Path,
+    canonical_exe: Option<&std::path::Path>,
+    windows_install_dir: Option<&std::path::Path>,
+    version: &str,
+) -> Option<PathBuf> {
+    bundled_ui_candidates(platform, exe, canonical_exe, windows_install_dir, version)
+        .into_iter()
+        .find(|ui| ui.join("app.luau").is_file())
 }
 
 /// The packaged scripts of the install this executable runs from, if any:
 /// `Contents/Resources/ui` of a macOS bundle, `ui` beside it on Linux (the
-/// tarball's, scripts/package-linux.sh), `beta\<version>\ui` beside it on
-/// Windows (scripts/package-windows.ps1).
+/// tarball's, scripts/package-linux.sh), `beta\<version>\ui` beside it (or in
+/// `ZERON_INSTALLED_AT`) on Windows (scripts/package-windows.ps1).
 fn bundled_ui() -> Option<PathBuf> {
     static BUNDLED: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
     BUNDLED
         .get_or_init(|| {
             let exe = std::env::current_exe().ok()?;
-            let dir = exe.parent()?;
-            let ui = if cfg!(target_os = "macos") {
-                dir.parent()?.join("Resources").join("ui")
-            } else if cfg!(windows) {
-                windows_version_files(dir)?.join("ui")
-            } else {
-                dir.join("ui")
-            };
-            ui.join("app.luau").is_file().then_some(ui)
+            let canonical = std::fs::canonicalize(&exe).ok().map(strip_verbatim_prefix);
+            let install_dir = windows_install_dir(&exe);
+            resolve_bundled_ui_for(
+                Platform::CURRENT,
+                &exe,
+                canonical.as_deref(),
+                install_dir.as_deref(),
+                about::APP_VERSION,
+            )
         })
         .clone()
 }
 
-/// This version's own folder beside the executable on Windows.
-fn windows_version_files(dir: &std::path::Path) -> Option<PathBuf> {
+/// The installation directory on Windows (`ZERON_INSTALLED_AT` during an
+/// update trial, else the executable's folder).
+fn windows_install_dir(exe: &std::path::Path) -> Option<PathBuf> {
     #[cfg(windows)]
-    return Some(zeron_update::windows::version_files(dir, about::APP_VERSION));
+    return zeron_update::windows::install_directory(exe);
     #[cfg(not(windows))]
     {
-        let _ = dir;
+        let _ = exe;
         None
+    }
+}
+
+#[cfg(all(feature = "beta", not(test)))]
+fn missing_bundled_ui_message() -> String {
+    let version = about::APP_VERSION;
+    if cfg!(windows) {
+        let exe_name = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .unwrap_or_else(|| "zeron.exe".into());
+        format!(
+            "Zeron {version} couldn't find its packaged interface files (beta\\{version}\\ui) next to {exe_name}.\n\nIf you downloaded the ZIP archive, extract all files before running zeron.exe. Otherwise, install Zeron using the Windows installer (zeron-{version}-windows-{}-setup.exe).",
+            std::env::consts::ARCH
+        )
+    } else {
+        format!(
+            "Zeron {version} couldn't find its packaged interface files next to this executable. Reinstall Zeron and try again."
+        )
     }
 }
 
@@ -1465,5 +1618,107 @@ mod welcome_tests {
         assert_eq!(opening(true, false, false, false), Opening::Setup);
         assert_eq!(opening(true, true, false, true), Opening::Welcome);
         assert_eq!(opening(true, true, true, true), Opening::Main);
+    }
+}
+
+#[cfg(test)]
+mod bundled_ui_tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "zeron-zgx-bundled-ui-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn windows_resolves_install_dir_before_exe_parent_and_falls_back_to_sibling_ui() {
+        let root = temp_dir("win");
+        let staged = root.join("stage");
+        let installed = root.join("install");
+        std::fs::create_dir_all(&staged).unwrap();
+        let trial_ui = installed.join("beta").join("0.3.23").join("ui");
+        std::fs::create_dir_all(&trial_ui).unwrap();
+        std::fs::write(trial_ui.join("app.luau"), "return {}").unwrap();
+
+        let exe = staged.join("zeron.exe");
+        // Update trial (`ZERON_INSTALLED_AT` points to `install`, while exe runs from `stage`).
+        assert_eq!(
+            resolve_bundled_ui_for(Platform::Windows, &exe, None, Some(&installed), "0.3.23"),
+            Some(trial_ui.clone())
+        );
+        // Without `install_dir`, missing `beta\0.3.23\ui` next to exe returns None (no CI path leak).
+        assert_eq!(
+            resolve_bundled_ui_for(Platform::Windows, &exe, None, None, "0.3.23"),
+            None
+        );
+        // Canonicalized symlink target finds `beta\0.3.23\ui`.
+        let canonical = installed.join("zeron.exe");
+        assert_eq!(
+            resolve_bundled_ui_for(Platform::Windows, &exe, Some(&canonical), None, "0.3.23"),
+            Some(trial_ui)
+        );
+        // Flat `ui/` beside `zeron.exe` works as fallback.
+        let flat_ui = staged.join("ui");
+        std::fs::create_dir_all(&flat_ui).unwrap();
+        std::fs::write(flat_ui.join("app.luau"), "return {}").unwrap();
+        assert_eq!(
+            resolve_bundled_ui_for(Platform::Windows, &exe, None, None, "0.3.23"),
+            Some(flat_ui)
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn macos_and_linux_resolve_bundled_ui_including_symlinks() {
+        let root = temp_dir("unix");
+        let mac_ui = root.join("Zeron.app/Contents/Resources/ui");
+        std::fs::create_dir_all(&mac_ui).unwrap();
+        std::fs::write(mac_ui.join("app.luau"), "return {}").unwrap();
+        let mac_exe = root.join("Zeron.app/Contents/MacOS/zeron");
+        assert_eq!(
+            resolve_bundled_ui_for(Platform::MacOs, &mac_exe, None, None, "0.3.23"),
+            Some(mac_ui.clone())
+        );
+        let shim = root.join("bin/zeron");
+        assert_eq!(
+            resolve_bundled_ui_for(Platform::MacOs, &shim, Some(&mac_exe), None, "0.3.23"),
+            Some(mac_ui)
+        );
+
+        let linux_ui = root.join("linux/ui");
+        std::fs::create_dir_all(&linux_ui).unwrap();
+        std::fs::write(linux_ui.join("app.luau"), "return {}").unwrap();
+        let linux_exe = root.join("linux/zeron");
+        assert_eq!(
+            resolve_bundled_ui_for(Platform::Other, &linux_exe, None, None, "0.3.23"),
+            Some(linux_ui)
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn strip_verbatim_prefix_strips_drive_prefix_and_keeps_unc() {
+        assert_eq!(
+            strip_verbatim_prefix(PathBuf::from(r"\\?\C:\Users\alice\Zeron\zeron.exe")),
+            PathBuf::from(r"C:\Users\alice\Zeron\zeron.exe")
+        );
+        assert_eq!(
+            strip_verbatim_prefix(PathBuf::from(r"\\?\UNC\server\share\zeron.exe")),
+            PathBuf::from(r"\\?\UNC\server\share\zeron.exe")
+        );
+        assert_eq!(
+            strip_verbatim_prefix(PathBuf::from("/Applications/Zeron.app")),
+            PathBuf::from("/Applications/Zeron.app")
+        );
     }
 }
