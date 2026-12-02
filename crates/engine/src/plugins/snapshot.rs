@@ -320,7 +320,6 @@ pub fn ensure(
         let manifest_cstr = unix_nofollow::cstr_name(std::ffi::OsStr::new(MANIFEST_FILE))
             .map_err(|e| e.to_string())?;
 
-        let source_fd = unix_nofollow::open_dir_nofollow(source).map_err(|e| e.to_string())?;
         let plugins_fd = unix_nofollow::open_dir_nofollow(plugins_dir).map_err(|e| e.to_string())?;
         let loaded_fd = unix_nofollow::ensure_child_dir_nofollow(plugins_fd.as_fd(), &loaded_cstr)
             .map_err(|e| e.to_string())?;
@@ -333,7 +332,7 @@ pub fn ensure(
             unix_nofollow::OpenChildDir::RealDir(existing) => {
                 match unix_nofollow::verify_fd_with_source_exec(
                     existing.as_fd(),
-                    source_fd.as_fd(),
+                    source,
                     manifest_bytes,
                     files,
                 ) {
@@ -353,11 +352,13 @@ pub fn ensure(
             unix_nofollow::OpenChildDir::NotFound => {}
         }
 
+        let source_fd = unix_nofollow::open_dir_nofollow(source).map_err(|e| e.to_string())?;
         let result = (|| -> Result<(), String> {
             unix_nofollow::mkdir_at(id_fd.as_fd(), &temp_cstr).map_err(|e| e.to_string())?;
             let temp_fd = unix_nofollow::openat_dir_nofollow(id_fd.as_fd(), &temp_cstr)
                 .map_err(|e| e.to_string())?;
             let mut copied_bytes = 0u64;
+            let mut expected_exec_modes: HashMap<String, u32> = HashMap::with_capacity(files.len());
             for (rel, expected) in files {
                 let _ = zeron_plugin_guard::path::join(source, rel)?;
                 let (dirs, file_name) = split_rel_parts(rel)?;
@@ -394,16 +395,23 @@ pub fn ensure(
                     )
                     .map_err(|e| e.to_string())?;
                 }
+                expected_exec_modes.insert(rel.clone(), src_mode & 0o111);
             }
             if manifest_bytes.len() > MAX_MANIFEST_BYTES {
                 return Err("manifest exceeds size limit".into());
             }
             unix_nofollow::create_file_readonly_at(temp_fd.as_fd(), &manifest_cstr, manifest_bytes)
                 .map_err(|e| e.to_string())?;
-            // Verify the exact staged directory handle before publishing it, and
-            // hold `temp_fd` open through publication so we can verify that the
-            // published `<hash16>` entry has the exact same `(dev, ino)` identity.
-            unix_nofollow::verify_fd(temp_fd.as_fd(), manifest_bytes, files)?;
+            // Verify the exact staged directory handle (contents, inventory,
+            // AND Unix execute bits) before publishing it, and hold `temp_fd`
+            // open through publication so we can verify that the published
+            // `<hash16>` entry has the exact same `(dev, ino)` identity.
+            unix_nofollow::verify_fd_with_expected_exec(
+                temp_fd.as_fd(),
+                manifest_bytes,
+                files,
+                &expected_exec_modes,
+            )?;
             let temp_id = unix_nofollow::fd_identity(temp_fd.as_fd()).map_err(|e| e.to_string())?;
             if unix_nofollow::lstat_identity(id_fd.as_fd(), &temp_cstr)
                 .map_err(|e| e.to_string())?
@@ -429,11 +437,11 @@ pub fn ensure(
                     drop(temp_fd);
                     match unix_nofollow::openat_dir_nofollow_classified(id_fd.as_fd(), &hash_cstr) {
                         Ok(unix_nofollow::OpenChildDir::RealDir(existing))
-                            if unix_nofollow::verify_fd_with_source_exec(
+                            if unix_nofollow::verify_fd_with_expected_exec(
                                 existing.as_fd(),
-                                source_fd.as_fd(),
                                 manifest_bytes,
                                 files,
+                                &expected_exec_modes,
                             )
                             .is_ok() =>
                         {
@@ -971,7 +979,9 @@ mod unix_nofollow {
             file.sync_all()?;
         }
         // SAFETY: enforce mode bits on the created fd regardless of umask.
-        let _ = unsafe { libc::fchmod(file.as_raw_fd(), mode) };
+        if unsafe { libc::fchmod(file.as_raw_fd(), mode) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
         Ok(())
     }
 
@@ -1046,24 +1056,39 @@ mod unix_nofollow {
             .map(|(bytes, _)| bytes)
     }
 
-    fn rel_file_exec_bits_nofollow(
+    fn rel_file_exec_bits_checked(
         source_fd: BorrowedFd<'_>,
         dirs: &[&str],
         file_name: &str,
-    ) -> Result<u32, String> {
+    ) -> Result<Option<u32>, String> {
         let mut current: Option<OwnedFd> = None;
         for part in dirs {
             let cpart = cstr_name(OsStr::new(part)).map_err(|e| e.to_string())?;
             let parent = current.as_ref().map_or(source_fd, |fd| fd.as_fd());
-            let next =
-                openat_dir_nofollow(parent, &cpart).map_err(|_| format!("{file_name} changed"))?;
+            let next = match openat_dir_nofollow(parent, &cpart) {
+                Ok(fd) => fd,
+                Err(err)
+                    if err.kind() == io::ErrorKind::NotFound
+                        || zeron_update::is_transient_io_error(&err) =>
+                {
+                    return Ok(None);
+                }
+                Err(_) => return Err(format!("{file_name} changed")),
+            };
             current = Some(next);
         }
         let parent = current.as_ref().map_or(source_fd, |fd| fd.as_fd());
         let cfile = cstr_name(OsStr::new(file_name)).map_err(|e| e.to_string())?;
-        let (_, mode) = openat_file_with_mode_nofollow(parent, &cfile)
-            .map_err(|_| format!("{file_name} changed"))?;
-        Ok(mode & 0o111)
+        match openat_file_with_mode_nofollow(parent, &cfile) {
+            Ok((_, mode)) => Ok(Some(mode & 0o111)),
+            Err(err)
+                if err.kind() == io::ErrorKind::NotFound
+                    || zeron_update::is_transient_io_error(&err) =>
+            {
+                Ok(None)
+            }
+            Err(_) => Err(format!("{file_name} changed")),
+        }
     }
 
     /// Walk `dir_fd` strictly via `*at` calls without ever following symlinks,
@@ -1142,12 +1167,35 @@ mod unix_nofollow {
         check_verified_walk(walked, manifest_bytes, files)
     }
 
-    /// Verify a cached snapshot's files AND confirm that every file's Unix
-    /// execute bits (`0o111`) still match its source file (so a snapshot cached
-    /// before execute-bit preservation is automatically rebuilt).
+    /// Verify a staged snapshot's files AND confirm that every file's Unix
+    /// execute bits (`0o111`) match `expected_exec_modes` before publishing.
+    pub(super) fn verify_fd_with_expected_exec(
+        dir_fd: BorrowedFd<'_>,
+        manifest_bytes: &[u8],
+        files: &FileHashes,
+        expected_exec_modes: &std::collections::HashMap<String, u32>,
+    ) -> Result<(), String> {
+        let mut walked = WalkedSnapshot::default();
+        walk_fd(dir_fd, "", 0, &mut walked)?;
+        let exec_modes = std::mem::take(&mut walked.file_exec_modes);
+        check_verified_walk(walked, manifest_bytes, files)?;
+        for (rel, want_exec) in expected_exec_modes {
+            let got_exec = exec_modes.get(rel).copied().unwrap_or(0);
+            if got_exec != *want_exec {
+                return Err(format!("{rel} execute permissions did not match staged mode"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Verify a cached snapshot's files AND confirm that every readable source
+    /// file's Unix execute bits (`0o111`) still match (so a snapshot cached
+    /// before execute-bit preservation is automatically rebuilt), while
+    /// preserving an already-verified cached snapshot if reading the source
+    /// hits a transient OS error (e.g. temporary `EACCES`/`EMFILE`/`NotFound`).
     pub(super) fn verify_fd_with_source_exec(
         dir_fd: BorrowedFd<'_>,
-        source_fd: BorrowedFd<'_>,
+        source: &Path,
         manifest_bytes: &[u8],
         files: &FileHashes,
     ) -> Result<(), String> {
@@ -1155,9 +1203,25 @@ mod unix_nofollow {
         walk_fd(dir_fd, "", 0, &mut walked)?;
         let exec_modes = std::mem::take(&mut walked.file_exec_modes);
         check_verified_walk(walked, manifest_bytes, files)?;
+        let source_fd = match open_dir_nofollow(source) {
+            Ok(fd) => fd,
+            Err(err)
+                if err.kind() == io::ErrorKind::NotFound
+                    || zeron_update::is_transient_io_error(&err) =>
+            {
+                return Ok(());
+            }
+            Err(err) => return Err(err.to_string()),
+        };
         for rel in files.keys() {
             let (dirs, file_name) = split_rel_parts(rel)?;
-            let want_exec = rel_file_exec_bits_nofollow(source_fd, &dirs, file_name)?;
+            let Some(want_exec) = rel_file_exec_bits_checked(source_fd.as_fd(), &dirs, file_name)?
+            else {
+                // Indeterminate/transient source read error: preserve the
+                // content-verified cached snapshot rather than deleting it and
+                // failing to rebuild from an unreadable source.
+                continue;
+            };
             let got_exec = exec_modes.get(rel).copied().unwrap_or(0);
             if got_exec != want_exec {
                 return Err(format!("{rel} execute permissions changed"));
@@ -3831,6 +3895,20 @@ mod tests {
         assert_eq!(rebuilt, snap);
         let rebuilt_mode = std::fs::metadata(&snap_bin).unwrap().permissions().mode() & 0o777;
         assert_eq!(rebuilt_mode, 0o555, "stale 0444 cached executable must be rebuilt to 0555");
+
+        // A transient source EACCES (0o000 on source binary) must preserve the
+        // already-verified cached snapshot rather than deleting it.
+        if unsafe { libc::geteuid() } != 0 {
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let kept = ensure(&plugins, "native-mcp", &src, hash, raw, &files).unwrap();
+            let kept_out = std::process::Command::new(&snap_bin).output().unwrap();
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert_eq!(kept, snap);
+            assert!(
+                kept_out.status.success(),
+                "cached executable snapshot must stay intact and runnable during transient source EACCES"
+            );
+        }
     }
 
     #[test]

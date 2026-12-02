@@ -1624,7 +1624,8 @@ impl Bridge {
         let builtin_integrity_failed = frame["roots"]["builtin_integrity_failed"]
             .as_bool()
             .unwrap_or(false);
-        self.roots_ready.set((user_ready, builtin_ready));
+        self.roots_ready
+            .set((user_ready, builtin_ready || builtin_integrity_failed));
         if let (Some(p), Some(t)) = (frame["dirs"]["plugins"].as_str(), frame["dirs"]["templates"].as_str()) {
             *self.dirs.borrow_mut() = Some((PathBuf::from(p), PathBuf::from(t)));
         }
@@ -1878,16 +1879,26 @@ impl Bridge {
                 &requested,
                 refreshed,
                 |id, list| {
-                    let builtin =
-                        authoritative_item(&b.items.borrow(), id).is_some_and(Item::builtin);
-                    if builtin {
-                        list["roots"]["builtin"].as_bool().unwrap_or(true)
-                            || list["roots"]["builtin_integrity_failed"]
-                                .as_bool()
-                                .unwrap_or(false)
-                    } else {
-                        list["roots"]["user"].as_bool().unwrap_or(true)
-                    }
+                    authoritative_item(&b.items.borrow(), id).map_or(true, |i| {
+                        if i.builtin() {
+                            list["roots"]["builtin"].as_bool().unwrap_or(true)
+                                || list["roots"]["builtin_integrity_failed"]
+                                    .as_bool()
+                                    .unwrap_or(false)
+                        } else {
+                            list["roots"]["user"].as_bool().unwrap_or(true)
+                        }
+                    })
+                },
+                |id| {
+                    let (user_ready, builtin_ready) = b.roots_ready.get();
+                    authoritative_item(&b.items.borrow(), id).map_or(true, |i| {
+                        if i.builtin() {
+                            builtin_ready
+                        } else {
+                            user_ready
+                        }
+                    })
                 },
                 |list| b.heard(list),
                 || b.apply(),
@@ -4114,12 +4125,14 @@ fn classify_missing_entry_failures(
     Some(requested)
 }
 
-/// Complete a `ListPlugins` rescan requested for `requested`: defers any pairs
-/// whose root reported unready in `list` back to `reconnect_reissue` without
-/// exhausting them, promotes still-current ready pairs to verified reload,
-/// applies `list` via `on_heard` ONLY if the frame is not stale, then withdraws
-/// any exact ready requested pairs still unresolved without holding a `RefCell`
-/// borrow.
+/// Complete a `ListPlugins` rescan requested for `requested`: checks frame
+/// freshness BEFORE mutating recovery state so a stale unready RPC reply can
+/// never overwrite readiness from a newer watch frame and strand recovery in
+/// `reconnect_reissue`. Defers pairs whose authoritative root is still unready,
+/// promotes still-current ready pairs to verified reload, applies `list` via
+/// `on_heard` ONLY if the frame is not stale (otherwise `on_apply`), then
+/// withdraws any exact ready requested pairs still unresolved without holding a
+/// `RefCell` borrow.
 #[allow(clippy::too_many_arguments)]
 fn finish_missing_entry_rescan(
     missing_snapshots: &RefCell<recovery::MissingSnapshots>,
@@ -4127,16 +4140,29 @@ fn finish_missing_entry_rescan(
     requested: &[(String, PathBuf)],
     refreshed: Result<Json, String>,
     is_root_ready_in_frame: impl Fn(&str, &Json) -> bool,
+    is_root_ready_now: impl Fn(&str) -> bool,
     on_heard: impl FnOnce(&Json),
     on_apply: impl FnOnce(),
     mut on_unresolved: impl FnMut(&str),
 ) {
     let mut to_drain: Vec<(String, PathBuf)> = requested.to_vec();
     if let Ok(list) = refreshed {
+        let has_version =
+            list["instance"].as_str().is_some() && list["revision"].as_u64().is_some();
+        let fresh = if has_version {
+            frame_is_not_stale(&list_version.borrow(), &list)
+        } else {
+            true
+        };
         let mut ready_req = Vec::new();
         let mut unready_req = Vec::new();
         for pair in requested {
-            if is_root_ready_in_frame(&pair.0, &list) {
+            let ready = if fresh {
+                is_root_ready_in_frame(&pair.0, &list)
+            } else {
+                is_root_ready_now(&pair.0)
+            };
+            if ready {
                 ready_req.push(pair.clone());
             } else {
                 unready_req.push(pair.clone());
@@ -4155,15 +4181,13 @@ fn finish_missing_entry_rescan(
         } else {
             missing_snapshots.borrow_mut().rescan_succeeded(&ready_req)
         };
-        let has_version =
-            list["instance"].as_str().is_some() && list["revision"].as_u64().is_some();
-        let fresh = if has_version {
-            frame_is_not_stale(&list_version.borrow(), &list)
+        let apply_list = if has_version {
+            fresh
         } else {
             promotion.all_current
         };
         if promotion.promoted_any {
-            if fresh {
+            if apply_list {
                 on_heard(&list);
             } else {
                 on_apply();
@@ -4409,6 +4433,7 @@ mod tests {
             &git_req,
             Ok(json!({ "plugins": [] })),
             |_, _| true,
+            |_| true,
             |_| apply(&loaded),
             || apply(&loaded),
             fail_plugin,
@@ -4443,6 +4468,7 @@ mod tests {
             &git_req,
             Ok(json!({ "plugins": [] })),
             |_, _| true,
+            |_| true,
             |_| {
                 if missing2.borrow_mut().take_verified_reload(&loaded, &ready_all) {
                     reloads2.set(reloads2.get() + 1);
@@ -4482,6 +4508,7 @@ mod tests {
             &git_req,
             Err("rpc failed".into()),
             |_, _| true,
+            |_| true,
             |_| {},
             || {},
             |id| {
@@ -4532,6 +4559,7 @@ mod tests {
             &req_v1,
             Err("stale timeout".into()),
             |_, _| true,
+            |_| true,
             |_| heard5.set(heard5.get() + 1),
             || {},
             |id| withdrawn5.borrow_mut().push(id.to_string()),
@@ -4542,6 +4570,7 @@ mod tests {
             &req_v1,
             Ok(json!({ "plugins": [] })),
             |_, _| true,
+            |_| true,
             |_| heard5.set(heard5.get() + 1),
             || {},
             |id| withdrawn5.borrow_mut().push(id.to_string()),
@@ -4557,6 +4586,7 @@ mod tests {
             &req_v2,
             Ok(json!({ "plugins": [] })),
             |_, _| true,
+            |_| true,
             |_| {
                 heard5.set(heard5.get() + 1);
                 if missing5.borrow_mut().take_verified_reload(&loaded_v2, &ready_all) {
@@ -4602,6 +4632,7 @@ mod tests {
                 &req_both,
                 Ok(stale_frame),
                 |_, _| true,
+                |_| true,
                 |_| heard6.set(heard6.get() + 1),
                 || {
                     if missing6.borrow_mut().take_verified_reload(&loaded_v2_both, &ready_all) {
@@ -4650,6 +4681,7 @@ mod tests {
             &req_early,
             Ok(json!({ "instance": "eng-3", "revision": 1, "roots": { "user": true, "builtin": false }, "plugins": [] })),
             |_id, list| list["roots"]["builtin"].as_bool().unwrap_or(true),
+            |_| false,
             |_| {},
             || {},
             |id| withdrawn8.borrow_mut().push(id.to_string()),
@@ -4662,6 +4694,52 @@ mod tests {
             missing8.borrow_mut().take_verified_reload(&loaded, &ready_all),
             "deferred git must still reload once built-in root becomes ready"
         );
+
+        // Ordering 8: A stale unready ListPlugins reply (rev 1, builtin: false) arriving AFTER a
+        // newer watch frame (rev 2, builtin: true) already marked the root ready MUST use the
+        // latest accepted readiness (ready=true) instead of stranding recovery in reconnect_reissue.
+        let missing9 = RefCell::new(recovery::MissingSnapshots::default());
+        let ver9 = RefCell::new(Some(("eng-4".to_string(), 2u64)));
+        let heard9 = Cell::new(0usize);
+        let applied9 = Cell::new(0usize);
+        let withdrawn9: RefCell<Vec<String>> = RefCell::default();
+        let req9 = classify_missing_entry_failures(
+            &missing9,
+            &err,
+            &loaded,
+            |_| true,
+            |id| withdrawn9.borrow_mut().push(id.to_string()),
+        )
+        .unwrap();
+        assert_eq!(req9, git_req);
+        finish_missing_entry_rescan(
+            &missing9,
+            &ver9,
+            &req9,
+            Ok(json!({ "instance": "eng-4", "revision": 1, "roots": { "user": true, "builtin": false }, "plugins": [] })),
+            |_id, list| list["roots"]["builtin"].as_bool().unwrap_or(true),
+            |_id| true,
+            |_| heard9.set(heard9.get() + 1),
+            || {
+                if missing9.borrow_mut().take_verified_reload(&loaded, &ready_all) {
+                    applied9.set(applied9.get() + 1);
+                }
+            },
+            |id| withdrawn9.borrow_mut().push(id.to_string()),
+        );
+        assert_eq!(heard9.get(), 0, "stale ListPlugins reply must not call on_heard");
+        assert_eq!(applied9.get(), 1, "stale unready reply must still resolve via latest ready state");
+        assert!(withdrawn9.borrow().is_empty());
+        // If a repeat failure happens after reload, it must be Exhausted (NOT stranded pending).
+        let req9_repeat = classify_missing_entry_failures(
+            &missing9,
+            &err,
+            &loaded,
+            |_| true,
+            |id| withdrawn9.borrow_mut().push(id.to_string()),
+        );
+        assert_eq!(req9_repeat, Some(vec![]));
+        assert_eq!(*withdrawn9.borrow(), vec!["git".to_string()]);
 
         // Monotonic frame version check: rejects older rev from same engine instance,
         // accepts newer rev, and resets cleanly on a new engine instance (restart).

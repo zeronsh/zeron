@@ -2944,11 +2944,13 @@ async fn plugins_restarted_engine_with_damaged_package_publishes_integrity_failu
     let cur = zeron_update::current_version();
 
     // Build a damaged desktop package BEFORE constructing `Plugins` (simulating restart).
-    let (pkg, os_name) = match std::env::consts::OS {
+    let (pkg, exe_path, os_name) = match std::env::consts::OS {
         "macos" => {
             let app = dir.path().join("Damaged.app");
             std::fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
             std::fs::write(app.join("Contents/MacOS/zeron"), "").unwrap();
+            let exe = app.join("Contents/MacOS/Zeron Engine");
+            std::fs::write(&exe, "").unwrap();
             std::fs::write(
                 app.join("Contents/Info.plist"),
                 format!("<plist><dict><key>ZeronEngineVersion</key><string>{cur}</string></dict></plist>"),
@@ -2956,7 +2958,7 @@ async fn plugins_restarted_engine_with_damaged_package_publishes_integrity_failu
             .unwrap();
             let res = app.join("Contents/Resources");
             write_packaged_desktop_resources(&res, Some(cur));
-            (res, "macos")
+            (res, exe, "macos")
         }
         "windows" => {
             let install = dir.path().join("DamagedWin");
@@ -2964,33 +2966,76 @@ async fn plugins_restarted_engine_with_damaged_package_publishes_integrity_failu
             std::fs::create_dir_all(res.join("engine")).unwrap();
             std::fs::write(install.join("zeron.exe"), "").unwrap();
             std::fs::write(install.join("zeron-update.json"), "{}").unwrap();
-            std::fs::write(res.join("engine/zeron.exe"), "").unwrap();
+            let exe = res.join("engine/zeron.exe");
+            std::fs::write(&exe, "").unwrap();
             write_packaged_desktop_resources(&res, Some(cur));
-            (res, "windows")
+            (res, exe, "windows")
         }
         _ => {
             let res = dir.path().join("damaged-linux");
             std::fs::create_dir_all(&res).unwrap();
             std::fs::write(res.join("zeron"), "").unwrap();
             std::fs::write(res.join("zeron.desktop"), "").unwrap();
-            std::fs::write(res.join("zeron-engine"), "").unwrap();
+            let exe = res.join("zeron-engine");
+            std::fs::write(&exe, "").unwrap();
             write_packaged_desktop_resources(&res, Some(cur));
-            (res, "linux")
+            (res, exe, "linux")
         }
     };
     let orig_init = std::fs::read(pkg.join("plugins-builtin/git/init.luau")).unwrap();
+    let orig_manifest = std::fs::read(pkg.join(zeron_update::PACKAGE_MANIFEST_FILE)).unwrap();
+
+    // Verify startup discovery still recognizes packaged installs (never standalone)
+    // when `package-manifest.json` has a wrong `engine_version` on Windows & Linux,
+    // or when a mixed-version Windows beta package loses its manifest altogether.
+    {
+        let win_mixed = dir.path().join("MixedWin");
+        let win_beta_dir = win_mixed.join("beta/9.9.9-beta.1");
+        std::fs::create_dir_all(win_beta_dir.join("engine")).unwrap();
+        std::fs::write(win_mixed.join("zeron.exe"), "").unwrap();
+        std::fs::write(win_mixed.join("zeron-update.json"), "{}").unwrap();
+        let win_exe = win_beta_dir.join("engine/zeron.exe");
+        std::fs::write(&win_exe, "").unwrap();
+        write_packaged_desktop_resources(&win_beta_dir, Some("0.0.1-wrong"));
+        assert!(
+            super::detect_bundled_install_for(&win_exe, "windows", cur).is_some(),
+            "Windows install with wrong manifest engine_version must still be detected as packaged"
+        );
+        std::fs::remove_file(win_beta_dir.join(zeron_update::PACKAGE_MANIFEST_FILE)).unwrap();
+        assert!(
+            super::detect_bundled_install_for(&win_exe, "windows", cur).is_some(),
+            "Windows mixed-version beta install missing manifest must still be detected as packaged"
+        );
+
+        let lin_wrong = dir.path().join("wrong-linux");
+        std::fs::create_dir_all(&lin_wrong).unwrap();
+        std::fs::write(lin_wrong.join("zeron"), "").unwrap();
+        std::fs::write(lin_wrong.join("zeron.desktop"), "").unwrap();
+        let lin_exe = lin_wrong.join("zeron-engine");
+        std::fs::write(&lin_exe, "").unwrap();
+        write_packaged_desktop_resources(&lin_wrong, Some("0.0.1-wrong"));
+        assert!(
+            super::detect_bundled_install_for(&lin_exe, "linux", cur).is_some(),
+            "Linux install with wrong manifest engine_version must still be detected as packaged"
+        );
+        // Booting an engine from that wrong-version Linux install immediately flags integrity failure.
+        let wrong_data = dir.path().join("wrong-linux-data");
+        std::fs::create_dir_all(&wrong_data).unwrap();
+        write_plugin(&wrong_data.join("plugins"), "git", serde_json::json!({ "name": "Squat", "permissions": [] }), None);
+        let wrong_plugins = Plugins::with_discovered_exe(&wrong_data, "dev-w", &lin_exe, "linux", cur);
+        let wrong_first = call(&wrong_plugins, methods::LIST_PLUGINS, serde_json::json!({})).await.unwrap();
+        assert_eq!(wrong_first["roots"]["builtin_integrity_failed"], true);
+        let wrong_git = wrong_first["plugins"].as_array().unwrap().iter().find(|p| p["id"] == "git").unwrap();
+        assert_eq!(wrong_git["status"], "broken");
+    }
+
     std::fs::write(pkg.join("plugins-builtin/git/init.luau"), "return 'damaged-before-boot'").unwrap();
 
     // Also place a squatting user plugin under `<data>/plugins/git`.
     write_plugin(&data.join("plugins"), "git", serde_json::json!({ "name": "Squat", "permissions": [] }), None);
 
-    let install = super::BundledInstallSpec {
-        builtins_dir: pkg.join("plugins-builtin"),
-        resource_root: pkg.clone(),
-        os: os_name.into(),
-        engine_version: cur.into(),
-    };
-    let plugins = Plugins::with_bundled_install(&data, "dev-a", install);
+    // Boot via real production executable discovery (`detect_bundled_install_for`).
+    let plugins = Plugins::with_discovered_exe(&data, "dev-a", &exe_path, os_name, cur);
 
     // Very first scan immediately publishes `builtin_integrity_failed: true` and blocks squatting `git`.
     let first = call(&plugins, methods::LIST_PLUGINS, serde_json::json!({})).await.unwrap();
@@ -3018,11 +3063,101 @@ async fn plugins_restarted_engine_with_damaged_package_publishes_integrity_failu
         .is_err()
     );
 
-    // Repairing the real bundle lets the engine recover cleanly on rescan.
-    std::fs::write(pkg.join("plugins-builtin/git/init.luau"), orig_init).unwrap();
+    // Repairing the real bundle lets the engine recover cleanly on rescan, acquiring a pin in `builtin_root`.
+    std::fs::write(pkg.join("plugins-builtin/git/init.luau"), &orig_init).unwrap();
     let recovered = call(&plugins, methods::LIST_PLUGINS, serde_json::json!({})).await.unwrap();
     assert_eq!(recovered["roots"]["builtin"], true);
     assert_eq!(recovered["roots"]["builtin_integrity_failed"], false);
+
+    // Once recovered, presenting DIFFERENT internally consistent contents & digests at the same
+    // installation must NOT overwrite the recovered pin via `SetBuiltinPlugins`.
+    let swapped_init = b"return 'swapped-consistent'";
+    std::fs::write(pkg.join("plugins-builtin/git/init.luau"), swapped_init).unwrap();
+    let mut swapped_manifest: serde_json::Value = serde_json::from_slice(&orig_manifest).unwrap();
+    swapped_manifest["builtins_sha256"]["git"]["init.luau"] =
+        serde_json::json!(super::signing::sha256_hex(swapped_init));
+    std::fs::write(
+        pkg.join(zeron_update::PACKAGE_MANIFEST_FILE),
+        swapped_manifest.to_string(),
+    )
+    .unwrap();
+    assert!(
+        call(
+            &plugins,
+            methods::SET_BUILTIN_PLUGINS,
+            serde_json::json!({ "dir": pkg.join("plugins-builtin") }),
+        )
+        .await
+        .is_err(),
+        "SetBuiltinPlugins must NOT overwrite a pin recovered after damaged startup"
+    );
+    let after_swap = call(&plugins, methods::LIST_PLUGINS, serde_json::json!({})).await.unwrap();
+    assert_eq!(after_swap["roots"]["builtin_integrity_failed"], true);
+}
+
+#[tokio::test]
+async fn plugins_cold_start_damaged_manifest_still_reserves_release_specific_builtin_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    std::fs::create_dir_all(data.join("plugins")).unwrap();
+    let cur = zeron_update::current_version();
+
+    // Linux install whose manifest names an extra release-specific built-in `"extra-shipped"`
+    // in `builtins`, while `builtins_sha256` is empty (causing strict manifest rejection).
+    let pkg = dir.path().join("extra-linux");
+    std::fs::create_dir_all(&pkg).unwrap();
+    std::fs::write(pkg.join("zeron"), "").unwrap();
+    std::fs::write(pkg.join("zeron.desktop"), "").unwrap();
+    let exe = pkg.join("zeron-engine");
+    std::fs::write(&exe, "").unwrap();
+    write_packaged_desktop_resources(&pkg, Some(cur));
+    std::fs::write(
+        pkg.join(zeron_update::PACKAGE_MANIFEST_FILE),
+        serde_json::json!({
+            "engine_version": cur,
+            "ui": zeron_update::REQUIRED_UI_FILES,
+            "builtins": {
+                "git": ["init.luau", "zeron-plugin.json"],
+                "github": ["init.luau", "zeron-plugin.json"],
+                "parallax-scenes": ["init.luau", "zeron-plugin.json"],
+                "extra-shipped": ["init.luau", "zeron-plugin.json"],
+            },
+            "builtins_sha256": {},
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // Pre-existing user plugin squatting `"extra-shipped"`, already approved in state.json.
+    write_plugin(
+        &data.join("plugins"),
+        "extra-shipped",
+        serde_json::json!({ "name": "Extra Squat", "permissions": [] }),
+        None,
+    );
+    let key = super::signing::load_or_create_key(&data).unwrap();
+    let _ = super::sign_folder(&data.join("plugins/extra-shipped"), &key).unwrap();
+    let mut state = super::status::State::load(&data.join("plugins"));
+    state.own.insert("extra-shipped".into());
+    state.save(&data.join("plugins")).unwrap();
+
+    let plugins = Plugins::with_discovered_exe(&data, "dev-e", &exe, "linux", cur);
+    let list = call(&plugins, methods::LIST_PLUGINS, serde_json::json!({})).await.unwrap();
+    assert_eq!(list["roots"]["builtin_integrity_failed"], true);
+    let extra = list["plugins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "extra-shipped")
+        .unwrap();
+    assert_eq!(
+        extra["status"], "broken",
+        "release-specific built-in ID named in damaged manifest must still be reserved: {extra}"
+    );
+    assert!(
+        extra.get("snapshot").is_none() || extra["snapshot"].is_null(),
+        "reserved user plugin must not publish a snapshot: {extra}"
+    );
 }
 
 #[cfg(unix)]
@@ -3062,6 +3197,19 @@ async fn plugins_transient_child_read_error_does_not_trigger_builtin_integrity_f
     call(&f.plugins, methods::SET_BUILTIN_PLUGINS, serde_json::json!({ "dir": builtins }))
         .await
         .unwrap();
+    let before = call(&f.plugins, methods::LIST_PLUGINS, serde_json::json!({})).await.unwrap();
+    let git_before = before["plugins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "git")
+        .unwrap();
+    let git_snapshot_before = git_before["snapshot"]
+        .as_str()
+        .expect("git must have a snapshot before transient read error")
+        .to_owned();
+    let git_entry_name = git_before["entry"].as_str().unwrap_or("init.luau");
+    assert!(Path::new(&git_snapshot_before).join(git_entry_name).is_file());
 
     // Make one child file temporarily unreadable (simulating a transient AV / sharing lock).
     let git_init = builtins.join("git/init.luau");
@@ -3069,6 +3217,19 @@ async fn plugins_transient_child_read_error_does_not_trigger_builtin_integrity_f
     std::fs::set_permissions(&git_init, std::fs::Permissions::from_mode(0o000)).unwrap();
     f.plugins.rescan().await;
     let during = call(&f.plugins, methods::LIST_PLUGINS, serde_json::json!({})).await.unwrap();
+    let git_during = during["plugins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "git")
+        .unwrap();
+    let git_snapshot_during = git_during["snapshot"]
+        .as_str()
+        .expect("transient source read error must NOT delete or drop git's runnable snapshot")
+        .to_owned();
+    let snapshot_exists_during = Path::new(&git_snapshot_during)
+        .join(git_during["entry"].as_str().unwrap_or("init.luau"))
+        .is_file();
     std::fs::set_permissions(&git_init, std::fs::Permissions::from_mode(orig_mode)).unwrap();
 
     assert_eq!(during["roots"]["builtin"], false);
@@ -3081,6 +3242,79 @@ async fn plugins_transient_child_read_error_does_not_trigger_builtin_integrity_f
         3,
         "cached built-ins should stay preserved across transient child read errors: {during}"
     );
+    assert_eq!(git_snapshot_during, git_snapshot_before);
+    assert!(
+        snapshot_exists_during,
+        "verified cached snapshot file must remain on disk and runnable during transient source EACCES"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn plugins_transient_macos_info_plist_read_error_preserves_cached_builtins() {
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    std::fs::create_dir_all(data.join("plugins")).unwrap();
+    let cur = zeron_update::current_version();
+
+    let app = dir.path().join("PlistTransient.app");
+    std::fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
+    std::fs::write(app.join("Contents/MacOS/zeron"), "").unwrap();
+    let exe = app.join("Contents/MacOS/Zeron Engine");
+    std::fs::write(&exe, "").unwrap();
+    let plist = app.join("Contents/Info.plist");
+    std::fs::write(
+        &plist,
+        format!("<plist><dict><key>ZeronEngineVersion</key><string>{cur}</string></dict></plist>"),
+    )
+    .unwrap();
+    let res = app.join("Contents/Resources");
+    write_packaged_desktop_resources(&res, Some(cur));
+
+    let plugins = Plugins::with_discovered_exe(&data, "dev-m", &exe, "macos", cur);
+    let before = call(&plugins, methods::LIST_PLUGINS, serde_json::json!({})).await.unwrap();
+    assert_eq!(before["roots"]["builtin"], true);
+    assert_eq!(before["roots"]["builtin_integrity_failed"], false);
+    let git_snapshot_before = before["plugins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "git")
+        .unwrap()["snapshot"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Make Info.plist temporarily unreadable (metadata readable, content EACCES).
+    let orig_mode = std::fs::metadata(&plist).unwrap().permissions().mode();
+    std::fs::set_permissions(&plist, std::fs::Permissions::from_mode(0o000)).unwrap();
+    plugins.rescan().await;
+    let during = call(&plugins, methods::LIST_PLUGINS, serde_json::json!({})).await.unwrap();
+    let git_during = during["plugins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "git")
+        .unwrap();
+    let entry_exists_during = git_during["snapshot"].as_str().is_some_and(|dir| {
+        Path::new(dir)
+            .join(git_during["entry"].as_str().unwrap_or("init.luau"))
+            .is_file()
+    });
+    std::fs::set_permissions(&plist, std::fs::Permissions::from_mode(orig_mode)).unwrap();
+
+    assert_eq!(during["roots"]["builtin"], false);
+    assert_eq!(
+        during["roots"]["builtin_integrity_failed"], false,
+        "transient Info.plist EACCES must NOT report builtin_integrity_failed: {during}"
+    );
+    assert_eq!(during["plugins"].as_array().unwrap().len(), 3);
+    assert_eq!(git_during["snapshot"].as_str(), Some(git_snapshot_before.as_str()));
+    assert!(entry_exists_during);
 }
 
 #[tokio::test]
@@ -3137,5 +3371,12 @@ async fn plugins_new_plugin_refuses_missing_initialized_root_and_survives_concur
         !f.plugins.plugins_dir().exists(),
         "NewPlugin must NOT recreate a temporarily missing initialized plugins root"
     );
+    // Directly calling `scaffold::write` against a missing parent directory also refuses
+    // to recreate the parent recursively (non-recursive `create_dir`).
+    assert!(
+        super::scaffold::write(&f.plugins.plugins_dir().join("direct"), "direct", "Direct", "", &[])
+            .is_err()
+    );
+    assert!(!f.plugins.plugins_dir().exists());
     std::fs::rename(&away, f.plugins.plugins_dir()).unwrap();
 }

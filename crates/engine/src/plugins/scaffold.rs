@@ -57,7 +57,10 @@ pub fn manifest(
     })
 }
 
-/// Write the folder's files (not yet signed). Fails if the folder exists.
+/// Write the folder's files (not yet signed). Creates `dir` non-recursively
+/// inside an already-existing parent directory so a temporarily missing
+/// `<data>/plugins/` root can never be recreated empty, and fails without
+/// touching existing data if `dir` already exists.
 pub fn write(
     dir: &Path,
     id: &str,
@@ -65,14 +68,22 @@ pub fn write(
     description: &str,
     permissions: &[String],
 ) -> Result<(), String> {
-    if dir.exists() {
-        return Err(format!("There's already a plugin called {id}"));
+    match std::fs::create_dir(dir) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Err(format!("There's already a plugin called {id}"));
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(
+                "Your plugins folder is temporarily unavailable; try again once it's back".into(),
+            );
+        }
+        Err(_) => return Err(format!("Couldn't make the folder for {id}")),
     }
     let result = (|| -> std::io::Result<()> {
-        std::fs::create_dir_all(dir)?;
         std::fs::write(dir.join("init.luau"), init_luau(id, name))?;
         std::fs::write(dir.join("zeron.luau"), SDK)?;
-        std::fs::create_dir_all(dir.join("locales"))?;
+        std::fs::create_dir(dir.join("locales"))?;
         std::fs::write(
             dir.join("locales").join("en.json"),
             super::signing::pretty(&english(name)),

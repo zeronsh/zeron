@@ -211,14 +211,11 @@ async fn stage_package(
         String::from_utf8_lossy(&output.stderr).trim()
     );
     std::fs::remove_file(&archive)?;
-    // The zgx app's package has its version's folder; the old app's (a
-    // release going back to it) has no such folder at all.
+    // The zgx app's package has its version's folder; only a strictly older
+    // pre-manifest legacy release (going back to the old non-zgx app) may omit
+    // the `beta\` folder altogether.
     ensure!(
-        super::windows_version_files_complete_for_release(
-            &version_files(&unpacked, &manifest.version),
-            &manifest.version,
-            true,
-        ) || !unpacked.join(BETA).exists(),
+        super::windows_unpacked_package_complete(&unpacked, &manifest.version, super::app_version()),
         "the package's {BETA}\\{} folder is incomplete",
         manifest.version
     );
@@ -433,6 +430,10 @@ pub async fn complete_install(
         && files_complete(&version_files(&exe.with_file_name(PACKAGE), version))
     {
         install_version_files(&exe, directory)?;
+        ensure!(
+            files_complete(&version_files(directory, version)),
+            "installed {BETA}\\{version} folder is still incomplete"
+        );
         return Ok(Completion::Installed);
     }
     // This version's own package first, wherever the feed keeps one release's
@@ -440,7 +441,13 @@ pub async fn complete_install(
     match pinned_release(edge_url, version).await {
         Some((base, manifest)) => match stage_package(&base, &manifest, directory).await {
             Ok(staged) => {
-                let result = install_version_files(&staged, directory);
+                let result = install_version_files(&staged, directory).and_then(|()| {
+                    ensure!(
+                        files_complete(&version_files(directory, version)),
+                        "installed {BETA}\\{version} folder is still incomplete"
+                    );
+                    Ok(())
+                });
                 if let Some(stage) = staged.parent() {
                     let _ = std::fs::remove_dir_all(stage);
                 }
@@ -475,7 +482,13 @@ pub async fn complete_install(
         bail!("the release feed has moved on to Zeron {latest}; this Zeron {version} can't be completed from it");
     }
     if latest == version {
-        let result = install_version_files(&staged, directory);
+        let result = install_version_files(&staged, directory).and_then(|()| {
+            ensure!(
+                files_complete(&version_files(directory, version)),
+                "installed {BETA}\\{version} folder is still incomplete"
+            );
+            Ok(())
+        });
         if let Some(stage) = staged.parent() {
             let _ = std::fs::remove_dir_all(stage);
         }
@@ -634,11 +647,24 @@ fn apply_locked(staged: &Path, directory: &Path, relaunch: bool) -> anyhow::Resu
     recover_from_backup(&installed)?;
     let version = std::fs::read_to_string(staged.with_file_name("version")).ok();
     let version = version.as_deref().map(str::trim);
+    let packaged_update = staged.with_file_name(PACKAGE).join(BETA).is_dir();
     install_version_files(staged, directory)?;
+    if let Some(ver) = version {
+        let allow_legacy = super::is_supported_legacy_windows_release(ver, super::app_version());
+        if packaged_update || !allow_legacy {
+            ensure!(
+                super::windows_version_files_complete_for_release(
+                    &version_files(directory, ver),
+                    ver,
+                    allow_legacy,
+                ),
+                "installed {BETA}\\{ver} folder is incomplete"
+            );
+        }
+    }
     swap_into_place(staged, &installed)?;
     // The old app (a single executable) reads no folder; the zgx app only
     // its own version's. Others' go, except while an engine still runs them.
-    let packaged_update = staged.with_file_name(PACKAGE).join(BETA).is_dir();
     remove_version_files(directory, version.filter(|_| packaged_update));
     if let Some(version) = version {
         refresh_installer_version(directory, version);

@@ -1269,6 +1269,39 @@ pub fn read_package_manifest(resource_root: &Path) -> Result<Option<PackageManif
     read_package_manifest_checked(resource_root).map_err(|_| ())
 }
 
+/// Best-effort extraction of valid built-in plugin folder IDs from
+/// [`PACKAGE_MANIFEST_FILE`], used strictly to reserve built-in IDs during an
+/// integrity failure when strict manifest parsing fails (e.g. incomplete
+/// `builtins_sha256` or invalid `engine_version`/`ui`). Never used to load or
+/// authorize built-in plugins.
+pub fn read_package_manifest_builtin_ids_best_effort(resource_root: &Path) -> Vec<String> {
+    const MAX_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
+    let path = resource_root.join(PACKAGE_MANIFEST_FILE);
+    let Ok(meta) = std::fs::symlink_metadata(&path) else {
+        return Vec::new();
+    };
+    if !meta.is_file() || is_reparse_point(&meta) || meta.len() > MAX_MANIFEST_BYTES {
+        return Vec::new();
+    }
+    let Ok(bytes) = std::fs::read(&path) else {
+        return Vec::new();
+    };
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return Vec::new();
+    };
+    let mut ids = std::collections::BTreeSet::new();
+    for field in ["builtins", "builtins_sha256"] {
+        if let Some(map) = value.get(field).and_then(|v| v.as_object()) {
+            for key in map.keys() {
+                if safe_package_component(key) {
+                    ids.insert(key.clone());
+                }
+            }
+        }
+    }
+    ids.into_iter().collect()
+}
+
 fn bundled_ui_complete_typed(ui: &Path) -> Result<(), PackageVerifyError> {
     check_real_dir_typed(ui)?;
     for file in REQUIRED_UI_FILES {
@@ -1549,33 +1582,82 @@ pub fn windows_version_files_complete(files: &Path) -> bool {
     verify_windows_version_files(files, ManifestPolicy::Required).is_ok()
 }
 
-/// Whether an installed/downloaded Windows `beta\<version>\` folder for an
-/// arbitrary release `version` is complete. Only strictly older pre-manifest
-/// releases (`<= 0.3.23` when distinct from this running binary's version) may
-/// use [`ManifestPolicy::AllowLegacy`]; the current release and newer releases
+/// Whether `release_version` is a strictly older pre-manifest Windows release
+/// (`< running_version` AND `<= 0.3.23`) that predates [`PACKAGE_MANIFEST_FILE`]
+/// or the `beta\<version>\` zgx layout.
+pub fn is_supported_legacy_windows_release(release_version: &str, running_version: &str) -> bool {
+    let Some(candidate) = parse_version(release_version) else {
+        return false;
+    };
+    let Some(running) = parse_version(running_version) else {
+        return false;
+    };
+    let Some(cutoff) = parse_version("0.3.23") else {
+        return false;
+    };
+    candidate < running && candidate <= cutoff
+}
+
+/// Whether an installed/downloaded Windows `beta\<version>\` folder for
+/// `release_version` is complete relative to `running_version`. Only strictly
+/// older pre-manifest releases (`< running_version` and `<= 0.3.23`) may use
+/// [`ManifestPolicy::AllowLegacy`]; the current release and newer releases
 /// always require [`PACKAGE_MANIFEST_FILE`].
-pub fn windows_version_files_complete_for_release(
+pub fn windows_version_files_complete_for_release_from(
     files: &Path,
     release_version: &str,
+    running_version: &str,
     allow_legacy_if_older: bool,
 ) -> bool {
-    let trimmed = release_version.trim();
-    let cur = current_version();
-    let matches_current = trimmed == cur
-        || trimmed
-            .strip_prefix(cur)
-            .is_some_and(|rest| rest.starts_with('-'));
     let is_older_pre_manifest = allow_legacy_if_older
-        && !matches_current
-        && parse_version(trimmed)
-            .zip(parse_version("0.3.23"))
-            .is_some_and(|(v, cutoff)| v <= cutoff);
+        && is_supported_legacy_windows_release(release_version, running_version);
     let policy = if is_older_pre_manifest {
         ManifestPolicy::AllowLegacy
     } else {
         ManifestPolicy::Required
     };
     verify_windows_version_files(files, policy).is_ok()
+}
+
+/// Whether an installed/downloaded Windows `beta\<version>\` folder for an
+/// arbitrary release `version` is complete relative to this running app's
+/// version ([`app_version`]).
+pub fn windows_version_files_complete_for_release(
+    files: &Path,
+    release_version: &str,
+    allow_legacy_if_older: bool,
+) -> bool {
+    windows_version_files_complete_for_release_from(
+        files,
+        release_version,
+        app_version(),
+        allow_legacy_if_older,
+    )
+}
+
+/// Whether an unpacked Windows release ZIP at `unpacked` contains everything
+/// required for `release_version` relative to `running_version`.
+///
+/// Current and newer releases always require a complete `beta\<release_version>\`
+/// folder with `package-manifest.json` and valid SHA-256 digests. Only a
+/// strictly older pre-manifest legacy release (going back to the old non-zgx
+/// single-executable app) may omit the `beta\` folder altogether.
+pub fn windows_unpacked_package_complete(
+    unpacked: &Path,
+    release_version: &str,
+    running_version: &str,
+) -> bool {
+    let version_dir = unpacked.join("beta").join(release_version);
+    if windows_version_files_complete_for_release_from(
+        &version_dir,
+        release_version,
+        running_version,
+        true,
+    ) {
+        return true;
+    }
+    is_supported_legacy_windows_release(release_version, running_version)
+        && !unpacked.join("beta").exists()
 }
 
 /// Resolve the single Windows installation root for an executable at `exe`
@@ -1746,6 +1828,20 @@ pub fn installed_version(kind: &InstallKind) -> Option<String> {
     parse_version(&version).map(|_| version)
 }
 
+/// Checked variant of [`bundle_engine_version`] preserving transient I/O errors
+/// (e.g. temporary `EACCES`/`EMFILE`/`EIO`) instead of collapsing them into a
+/// missing or mismatched version.
+pub fn bundle_engine_version_checked(bundle: &Path) -> Result<Option<String>, PackageVerifyError> {
+    let plist_path = bundle.join("Contents/Info.plist");
+    check_real_file_typed(&plist_path)?;
+    let bytes = std::fs::read(&plist_path).map_err(|e| classify_io_err(&plist_path, e))?;
+    let plist = String::from_utf8(bytes).map_err(|e| {
+        PackageVerifyError::Integrity(format!("invalid UTF-8 in {}: {e}", plist_path.display()))
+    })?;
+    Ok(plist_string(&plist, "ZeronEngineVersion")
+        .or_else(|| plist_string(&plist, "CFBundleShortVersionString")))
+}
+
 /// The engine a macOS app bundle carries: its Info.plist's `ZeronEngineVersion`
 /// (packaging writes it; a beta app's engine is stable's, older than the app),
 /// else `CFBundleShortVersionString` (bundles from before the key, whose
@@ -1753,8 +1849,7 @@ pub fn installed_version(kind: &InstallKind) -> Option<String> {
 /// its own to restart into a newer one; comparing the app's version would
 /// restart a beta's engine forever.
 pub fn bundle_engine_version(bundle: &Path) -> Option<String> {
-    let plist = std::fs::read_to_string(bundle.join("Contents/Info.plist")).ok()?;
-    plist_string(&plist, "ZeronEngineVersion").or_else(|| plist_string(&plist, "CFBundleShortVersionString"))
+    bundle_engine_version_checked(bundle).ok().flatten()
 }
 
 /// The app's own version in a macOS bundle (a beta's isn't its engine's). A
@@ -5388,5 +5483,116 @@ mod tests {
                 "unreadable child file should classify as Transient, got: {err:?}"
             );
         }
+    }
+
+    #[test]
+    fn windows_legacy_predicate_and_unpacked_package_completeness() {
+        // Strictly older pre-manifest releases qualify for legacy handling,
+        // while current, newer (including stable 0.3.23 vs running 0.3.23-beta.2),
+        // and post-0.3.23 releases always require package-manifest.json and beta\<ver>\.
+        assert!(!is_supported_legacy_windows_release("0.3.23", "0.3.23"));
+        assert!(!is_supported_legacy_windows_release("0.3.23", "0.3.23-beta.2"));
+        assert!(!is_supported_legacy_windows_release("0.3.24", "0.3.23"));
+        assert!(!is_supported_legacy_windows_release("0.3.24", "0.3.25"));
+        assert!(is_supported_legacy_windows_release("0.3.23-beta.1", "0.3.23"));
+        assert!(is_supported_legacy_windows_release("0.3.23", "0.3.24"));
+        assert!(is_supported_legacy_windows_release("0.3.23", "0.3.24-beta.1"));
+        assert!(is_supported_legacy_windows_release("0.2.139", "0.3.23"));
+
+        // An unpacked ZIP with only zeron.exe (no `beta/` folder) is rejected for
+        // current and newer releases, and accepted only for strictly older legacy ones.
+        let unpacked = tempfile::tempdir().unwrap();
+        std::fs::write(unpacked.path().join("zeron.exe"), "").unwrap();
+        assert!(!windows_unpacked_package_complete(unpacked.path(), "0.3.23", "0.3.23"));
+        assert!(!windows_unpacked_package_complete(unpacked.path(), "0.3.23", "0.3.23-beta.2"));
+        assert!(!windows_unpacked_package_complete(unpacked.path(), "0.3.24", "0.3.23"));
+        assert!(windows_unpacked_package_complete(unpacked.path(), "0.2.139", "0.3.23"));
+
+        // Pre-manifest legacy beta\<ver>\ without package-manifest.json is rejected
+        // when candidate >= running (0.3.23 from 0.3.23-beta.2), accepted when older (0.3.23 from 0.3.24).
+        let legacy_ver = unpacked.path().join("beta/0.3.23");
+        std::fs::create_dir_all(legacy_ver.join("engine")).unwrap();
+        std::fs::write(legacy_ver.join("engine/zeron.exe"), "").unwrap();
+        std::fs::create_dir_all(legacy_ver.join("ui")).unwrap();
+        for f in REQUIRED_UI_FILES {
+            std::fs::write(legacy_ver.join("ui").join(f), "return {}").unwrap();
+        }
+        for id in REQUIRED_BUILTIN_PLUGINS {
+            let p = legacy_ver.join("plugins-builtin").join(id);
+            std::fs::create_dir_all(&p).unwrap();
+            std::fs::write(p.join("zeron-plugin.json"), format!(r#"{{"id":"{id}","entry":"init.luau"}}"#)).unwrap();
+            std::fs::write(p.join("init.luau"), "return {}").unwrap();
+        }
+        assert!(!windows_version_files_complete_for_release_from(
+            &legacy_ver,
+            "0.3.23",
+            "0.3.23-beta.2",
+            true,
+        ));
+        assert!(!windows_unpacked_package_complete(unpacked.path(), "0.3.23", "0.3.23-beta.2"));
+        assert!(windows_version_files_complete_for_release_from(
+            &legacy_ver,
+            "0.3.23",
+            "0.3.24",
+            true,
+        ));
+        assert!(windows_unpacked_package_complete(unpacked.path(), "0.3.23", "0.3.24"));
+    }
+
+    #[test]
+    fn best_effort_builtin_ids_extracts_keys_from_partially_invalid_manifest() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join(PACKAGE_MANIFEST_FILE),
+            serde_json::json!({
+                "engine_version": "0.3.23",
+                "ui": REQUIRED_UI_FILES,
+                "builtins": {
+                    "git": ["init.luau"],
+                    "extra-release-plugin": ["init.luau"],
+                    "../bad": ["init.luau"],
+                },
+                "builtins_sha256": {},
+            })
+            .to_string(),
+        )
+        .unwrap();
+        // Strict reader rejects the manifest because builtins_sha256 is incomplete.
+        assert!(read_package_manifest_checked(root.path()).is_err());
+        // Best-effort ID extractor still recovers valid built-in IDs for reservation.
+        assert_eq!(
+            read_package_manifest_builtin_ids_best_effort(root.path()),
+            vec!["extra-release-plugin".to_string(), "git".to_string()]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bundle_engine_version_checked_preserves_transient_read_error() {
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt as _;
+        let bundle = tempfile::tempdir().unwrap();
+        let contents = bundle.path().join("Contents");
+        std::fs::create_dir_all(&contents).unwrap();
+        let plist = contents.join("Info.plist");
+        std::fs::write(
+            &plist,
+            "<plist><dict><key>ZeronEngineVersion</key><string>0.3.23</string></dict></plist>",
+        )
+        .unwrap();
+        assert_eq!(
+            bundle_engine_version_checked(bundle.path()).unwrap().as_deref(),
+            Some("0.3.23")
+        );
+        let orig = std::fs::metadata(&plist).unwrap().permissions().mode();
+        std::fs::set_permissions(&plist, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let err = bundle_engine_version_checked(bundle.path()).unwrap_err();
+        std::fs::set_permissions(&plist, std::fs::Permissions::from_mode(orig)).unwrap();
+        assert!(
+            matches!(err, PackageVerifyError::Transient(_)),
+            "unreadable Info.plist should be Transient, got: {err:?}"
+        );
     }
 }

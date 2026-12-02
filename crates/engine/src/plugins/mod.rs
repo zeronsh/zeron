@@ -97,18 +97,6 @@ pub const MAX_CALL_BYTES: usize = 1024 * 1024;
 /// key, so never the same as one.
 pub const BUILTIN_AUTHOR: &str = "zeron";
 
-/// Whether a packaged version directory name (`0.3.23` or `0.3.23-beta.4`)
-/// matches this engine's `engine_version` (`0.3.23`).
-fn package_version_matches_engine(version: &str, engine_version: &str) -> bool {
-    if version == engine_version {
-        return true;
-    }
-    version
-        .strip_prefix(engine_version)
-        .and_then(|rest| rest.strip_prefix("-beta."))
-        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-}
-
 fn check_real_file_typed(path: &Path) -> Result<(), zeron_update::PackageVerifyError> {
     match std::fs::symlink_metadata(path) {
         Ok(_) if zeron_update::is_real_file(path) => Ok(()),
@@ -156,6 +144,7 @@ fn verify_packaged_builtin_package(
     os: &str,
     engine_version: &str,
 ) -> Result<BuiltinRoot, zeron_update::PackageVerifyError> {
+    packaged_layout_matches_typed(resource_root, os, engine_version)?;
     let Some(manifest) = zeron_update::verify_packaged_resources(
         resource_root,
         zeron_update::ManifestPolicy::Required,
@@ -243,33 +232,12 @@ fn verify_packaged_builtin_package(
     })
 }
 
-/// Fallback version match for Linux desktop package directory names matching
-/// `engine_version` (`<ver>`, `beta-<ver>`, or `zeron-<ver>-linux-<arch>`).
-fn linux_package_dir_matches_engine(dir: &Path, engine_version: &str) -> bool {
-    let Some(name) = dir.file_name().and_then(|n| n.to_str()) else {
-        return false;
-    };
-    if package_version_matches_engine(name, engine_version) {
-        return true;
-    }
-    if let Some(rest) = name.strip_prefix("beta-")
-        && package_version_matches_engine(rest, engine_version)
-    {
-        return true;
-    }
-    if let Some((ver, _arch)) = name
-        .strip_prefix("zeron-")
-        .and_then(|rest| rest.split_once("-linux-"))
-        && package_version_matches_engine(ver, engine_version)
-    {
-        return true;
-    }
-    false
-}
-
 /// Detect whether `exe` (already canonicalized) belongs to a recognized
-/// desktop installation of a matching `engine_version`, WITHOUT requiring
-/// `plugins-builtin/` or `package-manifest.json` to pass content verification.
+/// packaged desktop installation layout, purely from structural executable
+/// path and sibling desktop launcher markers — WITHOUT requiring
+/// `package-manifest.json`, `Info.plist`, or `plugins-builtin/` to be intact
+/// or match `engine_version`. That way an engine starting inside a damaged or
+/// mismatched package is never misclassified as a standalone engine.
 fn detect_bundled_install_for(
     exe: &Path,
     os: &str,
@@ -292,13 +260,7 @@ fn detect_bundled_install_for(
             if !bundle.extension().is_some_and(|e| e == "app") {
                 return None;
             }
-            if !zeron_update::is_real_file(&macos.join("zeron"))
-                || !zeron_update::is_real_file(&contents.join("Info.plist"))
-            {
-                return None;
-            }
-            let bundle_ver = zeron_update::bundle_engine_version(bundle)?;
-            if bundle_ver.trim() != engine_version {
+            if !zeron_update::is_real_file(&macos.join("zeron")) {
                 return None;
             }
             let resource_root = contents.join("Resources");
@@ -318,14 +280,7 @@ fn detect_bundled_install_for(
                 return None;
             }
             let version_dir = engine_dir.parent()?;
-            let dir_ver = version_dir.file_name()?.to_str()?;
-            let version_matches = match zeron_update::read_package_manifest_checked(version_dir) {
-                Ok(Some(manifest)) => manifest.engine_version.trim() == engine_version,
-                Ok(None) | Err(_) => package_version_matches_engine(dir_ver, engine_version),
-            };
-            if !version_matches {
-                return None;
-            }
+            let _ = version_dir.file_name()?.to_str()?;
             let beta_dir = version_dir.parent()?;
             if !beta_dir.file_name()?.eq_ignore_ascii_case("beta") {
                 return None;
@@ -351,14 +306,6 @@ fn detect_bundled_install_for(
             if !zeron_update::is_real_file(&dir.join("zeron"))
                 || !zeron_update::is_real_file(&dir.join("zeron.desktop"))
             {
-                return None;
-            }
-            let version_matches = match zeron_update::read_package_manifest_checked(dir) {
-                Ok(Some(manifest)) => manifest.engine_version.trim() == engine_version,
-                Ok(None) => linux_package_dir_matches_engine(dir, engine_version),
-                Err(_) => true,
-            };
-            if !version_matches {
                 return None;
             }
             Some(BundledInstallSpec {
@@ -424,15 +371,11 @@ fn packaged_layout_matches_typed(
                 ));
             }
             check_real_file_typed(&contents.join("MacOS").join("zeron"))?;
-            check_real_file_typed(&contents.join("Info.plist"))?;
-            if zeron_update::bundle_engine_version(bundle)
-                .is_some_and(|ver| ver.trim() == engine_version)
-            {
-                Ok(())
-            } else {
-                Err(zeron_update::PackageVerifyError::Integrity(
+            match zeron_update::bundle_engine_version_checked(bundle)? {
+                Some(ver) if ver.trim() == engine_version => Ok(()),
+                _ => Err(zeron_update::PackageVerifyError::Integrity(
                     "macOS Info.plist engine version does not match".into(),
-                ))
+                )),
             }
         }
         "windows" => {
@@ -542,23 +485,20 @@ fn resolve_builtin_registration(
                     .into(),
             );
         }
-        packaged_layout_matches_typed(
-            &install.resource_root,
-            &install.os,
-            &install.engine_version,
-        )
-        .map_err(|_| {
-            "Zeron's own plugins: packaged desktop layout or version doesn't match this engine"
-                .to_string()
-        })?;
-        return verify_packaged_builtin_package(
+        let verified = verify_packaged_builtin_package(
             &install.resource_root,
             &install.os,
             &install.engine_version,
         )
         .map_err(|_| {
             "Zeron's own plugins: packaged resources failed integrity verification".to_string()
-        });
+        })?;
+        if let (Some(prev), Some(next)) = (existing_packaged, verified.packaged.as_ref())
+            && next != prev
+        {
+            return Err("Zeron's own plugins: packaged resources changed after registration".into());
+        }
+        return Ok(verified);
     }
     let dir_name = dir.file_name().and_then(|n| n.to_str()).unwrap_or("");
     let name_ok = if os == "windows" {
@@ -578,10 +518,6 @@ fn resolve_builtin_registration(
             return Err("Zeron's own plugins: package manifest is missing or invalid".into());
         }
     }
-    packaged_layout_matches_typed(resource_root, os, engine_version).map_err(|_| {
-        "Zeron's own plugins: packaged desktop layout or version doesn't match this engine"
-            .to_string()
-    })?;
     let verified = verify_packaged_builtin_package(resource_root, os, engine_version).map_err(
         |_| {
             "Zeron's own plugins: packaged resources don't match this engine version or inventory"
@@ -589,7 +525,7 @@ fn resolve_builtin_registration(
         },
     )?;
     if let (Some(prev), Some(next)) = (existing_packaged, verified.packaged.as_ref())
-        && next.dir_identity == prev.dir_identity
+        && (next.dir_identity == prev.dir_identity || next.resource_root == prev.resource_root)
         && next != prev
     {
         return Err("Zeron's own plugins: packaged resources changed after registration".into());
@@ -1091,22 +1027,23 @@ impl Plugins {
     }
 
     #[cfg(test)]
-    fn with_bundled_install(
+    fn with_discovered_exe(
         data_dir: &Path,
         device_id: &str,
-        install: BundledInstallSpec,
+        exe: &Path,
+        os: &str,
+        engine_version: &str,
     ) -> Self {
-        let verified = verify_packaged_builtin_package(
-            &install.resource_root,
-            &install.os,
-            &install.engine_version,
-        )
-        .ok();
+        let install = detect_bundled_install_for(exe, os, engine_version);
+        let verified = install.as_ref().and_then(|spec| {
+            verify_packaged_builtin_package(&spec.resource_root, &spec.os, &spec.engine_version)
+                .ok()
+        });
         Self::with_services_and_install(
             data_dir,
             device_id,
             service::Config::default(),
-            Some(install),
+            install,
             verified,
         )
     }
@@ -2063,10 +2000,9 @@ impl Plugins {
                     .iter()
                     .map(|id| (*id).to_owned()),
             );
-            if let Ok(Some(m)) = zeron_update::read_package_manifest_checked(&install.resource_root)
-            {
-                reserved_builtin_ids.extend(m.builtins.into_keys());
-            }
+            reserved_builtin_ids.extend(
+                zeron_update::read_package_manifest_builtin_ids_best_effort(&install.resource_root),
+            );
         }
 
         let preserve_cached_builtins =
@@ -3074,21 +3010,17 @@ impl Plugins {
                 tokio::task::spawn_blocking(move || -> Result<(), String> {
                     {
                         let _io = lock(&this.inner.state_io);
-                        if this.inner.user_root_initialized.load(Ordering::SeqCst)
-                            && matches!(
-                                std::fs::symlink_metadata(&this.inner.plugins_dir),
-                                Err(e) if e.kind() == std::io::ErrorKind::NotFound
-                            )
-                        {
-                            return Err(
-                                "Your plugins folder is temporarily unavailable; try again once it's back"
-                                    .into(),
-                            );
+                        if !this.inner.user_root_initialized.load(Ordering::SeqCst) {
+                            std::fs::create_dir_all(&this.inner.plugins_dir)
+                                .map_err(|_| "Couldn't make the plugins folder".to_string())?;
+                            this.inner.user_root_initialized.store(true, Ordering::SeqCst);
                         }
                     }
-                    std::fs::create_dir_all(&this.inner.plugins_dir)
-                        .map_err(|_| "Couldn't make the plugins folder".to_string())?;
-                    this.inner.user_root_initialized.store(true, Ordering::SeqCst);
+                    // For an already-initialized root we NEVER call
+                    // `create_dir_all(&plugins_dir)` (nor inside `scaffold::write`,
+                    // which uses non-recursive `create_dir`): if the plugins root
+                    // vanished or moved aside at any point, child creation fails
+                    // atomically with NotFound without recreating the root empty.
                     scaffold::write(
                         &dir,
                         &id,
