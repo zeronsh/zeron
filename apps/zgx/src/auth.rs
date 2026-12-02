@@ -526,7 +526,14 @@ impl Auth {
             let heard = Rc::downgrade(&auth);
             let watch = rpc.watch("AuthStatus", json!({}), move |item| {
                 if let Some(auth) = heard.upgrade() {
+                    let was_signed_in = auth.signed_in();
                     auth.heard(session_from(&item));
+                    if auth.signed_in() && (!was_signed_in || auth.access.borrow().is_none()) {
+                        let warm = auth.clone();
+                        engine::get().spawn(async move {
+                            let _ = warm.bearer().await;
+                        });
+                    }
                 }
             });
             *auth.watch.borrow_mut() = Some(watch);
@@ -539,6 +546,7 @@ impl Auth {
         if changed {
             // A new session or organization: its bearer is another.
             self.access.borrow_mut().take();
+            crate::errors::set_bearer(None);
         }
         let now_signed_in = matches!(session, Session::SignedIn { .. });
         let now_set_up = matches!(session, Session::SignedIn { org: Some(_), .. });
@@ -559,6 +567,7 @@ impl Auth {
         }
         engine::get().session(now_signed_in);
         if changed {
+            crate::errors::record_breadcrumb("auth", if now_signed_in { "signed_in" } else { "signed_out" });
             self.publish();
         }
     }
@@ -672,6 +681,7 @@ impl Auth {
         self.waiting.set(false);
         self.signed_out_here.set(true);
         self.access.borrow_mut().take();
+        crate::errors::set_bearer(None);
         if let Err(error) = engine::get().call("SignOut", json!({})).await {
             eprintln!("zeron-zgx: account: the engine didn't sign out: {error}");
         }
@@ -696,6 +706,7 @@ impl Auth {
         let token = answer["token"].as_str().ok_or("failed")?.to_string();
         // No expiry said: used once, asked for again next time.
         let expires = answer["expiresAt"].as_i64().unwrap_or_else(now);
+        crate::errors::set_bearer(Some(token.clone()));
         *self.access.borrow_mut() = Some(Access {
             token: token.clone(),
             expires,

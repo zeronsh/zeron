@@ -32,6 +32,7 @@ pub mod cloud;
 mod cloud_stage;
 pub mod config;
 pub mod connectivity;
+mod crash;
 mod demo;
 pub mod error;
 pub mod events;

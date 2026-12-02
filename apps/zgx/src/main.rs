@@ -44,6 +44,7 @@ mod desktop_blur;
 mod engine;
 mod engine_update;
 mod editor_menu;
+mod errors;
 mod favicons;
 mod files;
 mod fonts;
@@ -278,6 +279,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             zeron_cli::Launch::Appshot => return Err("Appshots from the command line aren't in this app yet".into()),
         }
     }
+    errors::init();
     let mut screen = Screen::Intro;
     let mut asked_for_intro = false;
     let mut inspect = false;
@@ -691,6 +693,7 @@ fn script_host_at(cx: &mut WindowContext, path: PathBuf, entry: &str) -> ScriptH
         ScriptHost::new(&cx.ui.runtime, path).app_id(APP_ID).large_heap_goal(150).limits(script_limits()),
         &lent,
     );
+    errors::attach_host(&host, entry);
     // The network, for `ui.fetch` and remote images: the app's scripts, and
     // plugins granted "network" (zgx's own transport; a plugin without the
     // grant reaches none).

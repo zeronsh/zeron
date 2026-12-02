@@ -472,6 +472,9 @@ fn start(about: &Rc<About>) {
         let heard = Rc::downgrade(&about);
         let watch = rpc.watch("UpdateStatus", json!({}), move |item| {
             if let Some(about) = heard.upgrade() {
+                if let Some(version) = item["currentVersion"].as_str() {
+                    crate::errors::set_engine_version(Some(version.to_owned()));
+                }
                 *about.status.borrow_mut() = item;
                 about.publish();
             }
@@ -480,6 +483,9 @@ fn start(about: &Rc<About>) {
         let (me, rpc) = (about.clone(), rpc.clone());
         engine::get().spawn(async move {
             if let Ok(info) = rpc.call("EngineInfo", json!({})).await {
+                if let Some(version) = info["version"].as_str() {
+                    crate::errors::set_engine_version(Some(version.to_owned()));
+                }
                 *me.build.borrow_mut() = info["build"].as_str().map(Into::into);
                 me.publish();
             }

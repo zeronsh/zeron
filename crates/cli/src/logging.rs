@@ -31,6 +31,112 @@ pub fn spawn_malloc_trimmer() {
     }
 }
 
+use std::sync::OnceLock;
+
+/// A captured `tracing::error!` event passed to the optional crash/error spool sink.
+pub struct ErrorLogRecord<'a> {
+    pub target: &'a str,
+    pub file: Option<&'a str>,
+    pub line: Option<u32>,
+    pub message: &'a str,
+}
+
+pub type ErrorLogSink = fn(&ErrorLogRecord<'_>);
+
+static ERROR_LOG_SINK: OnceLock<ErrorLogSink> = OnceLock::new();
+
+/// Register a process-wide sink for `tracing::error!` events (idempotent).
+/// Non-error levels pay a single level comparison with zero allocations.
+pub fn set_error_log_sink(sink: ErrorLogSink) {
+    let _ = ERROR_LOG_SINK.set(sink);
+}
+
+struct ErrorCaptureLayer;
+
+struct ErrorFieldVisitor {
+    message: String,
+    extra: String,
+}
+
+impl ErrorFieldVisitor {
+    fn push_extra(&mut self, name: &str, value: std::fmt::Arguments<'_>) {
+        use std::fmt::Write as _;
+        if self.extra.len() >= 512 {
+            return;
+        }
+        if !self.extra.is_empty() {
+            self.extra.push_str(", ");
+        }
+        let _ = write!(self.extra, "{name}={value}");
+    }
+}
+
+impl tracing::field::Visit for ErrorFieldVisitor {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        if field.name() == "message" {
+            use std::fmt::Write as _;
+            let _ = write!(self.message, "{value:?}");
+        } else {
+            self.push_extra(field.name(), format_args!("{value:?}"));
+        }
+    }
+
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        if field.name() == "message" {
+            self.message.push_str(value);
+        } else {
+            self.push_extra(field.name(), format_args!("{value}"));
+        }
+    }
+
+    fn record_error(
+        &mut self,
+        field: &tracing::field::Field,
+        value: &(dyn std::error::Error + 'static),
+    ) {
+        self.push_extra(field.name(), format_args!("{value}"));
+    }
+}
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for ErrorCaptureLayer {
+    fn on_event(
+        &self,
+        event: &tracing::Event<'_>,
+        _ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        // Fast path: non-ERROR levels exit immediately with zero allocations.
+        let meta = event.metadata();
+        if *meta.level() != tracing::Level::ERROR {
+            return;
+        }
+        let Some(sink) = ERROR_LOG_SINK.get() else {
+            return;
+        };
+        // `long_running_setup` mirrors panics via `tracing::error!`; the panic
+        // hook already captures those as fatal `engine_panic` events.
+        if meta.target().starts_with("zeron_cli::logging") {
+            return;
+        }
+        let mut visitor = ErrorFieldVisitor {
+            message: String::new(),
+            extra: String::new(),
+        };
+        event.record(&mut visitor);
+        let combined = match (visitor.message.trim(), visitor.extra.trim()) {
+            ("", "") => return,
+            (msg, "") => msg.to_string(),
+            ("", extra) => extra.to_string(),
+            (msg, extra) => format!("{msg} ({extra})"),
+        };
+        sink(&ErrorLogRecord {
+            target: meta.target(),
+            file: meta.file(),
+            line: meta.line(),
+            message: &combined,
+        });
+    }
+}
+
 /// Logging for a process: stdout (stderr for `zeron mcp`, whose stdout is
 /// the protocol), mirrored to `{data_dir}/logs/zeron-{mode}.log` for
 /// long-running modes — a process launched from Finder or by the app has no
@@ -67,7 +173,8 @@ pub fn init_logging(long_running: bool, mode: &str, stderr_only: bool) {
         .map(|(file, path)| RotatingLog::new(file, path, LOG_LIMIT));
     let registry = tracing_subscriber::registry()
         .with(filter)
-        .with(tracing_subscriber::fmt::layer());
+        .with(tracing_subscriber::fmt::layer())
+        .with(long_running.then_some(ErrorCaptureLayer));
     match log_file {
         Some(file) => registry
             .with(
