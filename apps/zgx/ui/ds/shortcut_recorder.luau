@@ -92,6 +92,33 @@ function M.combo_of(e: KeyEvent): string?
 	return table.concat(parts, "+")
 end
 
+-- The modifiers held now, followed from here on. (Read at load: the host
+-- follows the keys only once something has.)
+local held = ui.modifiers
+local mac = string.find(ui.shortcut_text("cmd"), "⌘", 1, true) ~= nil
+
+-- The modifiers held now, as a combination with no key yet (`ctrl+alt`,
+-- "" for none), tracked: named as `combo_of` names them.
+function M.held(): string
+	local parts = {}
+	if held.control:get() then
+		table.insert(parts, if mac then "ctrl" else "cmd")
+	end
+	if held.meta:get() and not mac then
+		table.insert(parts, "meta")
+	end
+	if held.alt:get() then
+		table.insert(parts, "alt")
+	end
+	if held.shift:get() then
+		table.insert(parts, "shift")
+	end
+	if held.meta:get() and mac then
+		table.insert(parts, "cmd")
+	end
+	return table.concat(parts, "+")
+end
+
 -- A combination as its keys show it, or "None" (in the locale shown: read
 -- in a function, it follows).
 function M.shown(combo: string): string
@@ -153,7 +180,13 @@ M.Recorder = ui.component(function(props: Props): Node
 			end,
 			ui.text {
 				function(): string
-					return if listening:get() then locale.s("ds.shortcut_recorder.press_waiting") else M.shown(props.value())
+					if not listening:get() then
+						return M.shown(props.value())
+					end
+					-- The modifiers held so far (⌃⌥…), so a press shows it was
+					-- heard before its key comes; none yet, the prompt.
+					local keys = M.held()
+					return if keys == "" then locale.s("ds.shortcut_recorder.press_waiting") else `{ui.shortcut_text(keys)}…`
 				end,
 			},
 		},
