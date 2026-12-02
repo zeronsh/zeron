@@ -1466,7 +1466,8 @@ fn resolve_windows_root_for(
 }
 
 /// Resolve the packaged Windows engine executable path from the single
-/// resolved Windows install root (`<root>\beta\<version>\engine\zeron.exe`).
+/// resolved Windows install root (`<root>\beta\<version>\engine\zeron.exe`),
+/// verifying `<root>\beta\<version>` (and its real `beta` parent) is complete.
 #[cfg(test)]
 fn resolve_windows_engine_for(
     exe: &std::path::Path,
@@ -1475,7 +1476,9 @@ fn resolve_windows_engine_for(
     version: &str,
 ) -> Option<PathBuf> {
     let root = resolve_windows_root_for(exe, canonical_exe, windows_installed_at, version)?;
-    Some(root.join("beta").join(version).join("engine").join("zeron.exe"))
+    let version_dir = root.join("beta").join(version);
+    zeron_update::windows_version_files_complete(&version_dir)
+        .then(|| version_dir.join("engine").join("zeron.exe"))
 }
 
 #[cfg(all(windows, feature = "beta"))]
@@ -1499,8 +1502,9 @@ fn windows_install_root() -> Option<PathBuf> {
 
 #[cfg(all(windows, feature = "beta"))]
 fn windows_engine_path() -> Option<PathBuf> {
-    let root = windows_install_root()?;
-    Some(root.join("beta").join(about::APP_VERSION).join("engine").join("zeron.exe"))
+    let version_dir = windows_install_root()?.join("beta").join(about::APP_VERSION);
+    zeron_update::windows_version_files_complete(&version_dir)
+        .then(|| version_dir.join("engine").join("zeron.exe"))
 }
 
 #[cfg(any(not(all(windows, feature = "beta")), test))]
@@ -1860,6 +1864,25 @@ mod bundled_ui_tests {
             resolve_windows_engine_for(&staged_exe, Some(&staged_exe), Some(installed.as_os_str()), "0.3.23"),
             Some(installed_pkg.join("engine/zeron.exe"))
         );
+
+        // Replacing `<install>/beta` with a symlink to a complete external tree
+        // must be rejected by BOTH UI and engine startup resolution.
+        #[cfg(unix)]
+        {
+            let external_beta = root.join("external-beta");
+            std::fs::rename(installed.join("beta"), &external_beta).unwrap();
+            std::os::unix::fs::symlink(&external_beta, installed.join("beta")).unwrap();
+            assert_eq!(
+                resolve_bundled_ui_for(Platform::Windows, &installed_exe, Some(&installed_exe), None, "0.3.23"),
+                None,
+                "symlinked <install>/beta must NOT pass bundled UI verification"
+            );
+            assert_eq!(
+                resolve_windows_engine_for(&installed_exe, Some(&installed_exe), None, "0.3.23"),
+                None,
+                "symlinked <install>/beta must NOT pass Windows engine resolution"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&root);
     }

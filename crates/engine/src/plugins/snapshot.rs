@@ -26,7 +26,6 @@ pub const LOADED_DIR: &str = ".loaded";
 /// How long a superseded snapshot stays for an app that's still reloading.
 pub const KEEP_PREVIOUS: Duration = Duration::from_secs(60);
 const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
-const MAX_STATE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_SNAPSHOT_DEPTH: usize = 32;
 const MAX_SNAPSHOT_ENTRIES: usize = MAX_SNAPSHOT_FILES * 2 + 16;
 const MAX_REMOVE_DEPTH: usize = MAX_SNAPSHOT_DEPTH + 4;
@@ -394,9 +393,10 @@ pub fn read_file_in_existing_real_dir(dir: &Path, name: &str) -> ReadInRealDir {
         };
         match unix_nofollow::openat_file_with_mode_nofollow(dir_fd.as_fd(), &name_cstr) {
             Ok((mut file, _)) => {
-                match read_bounded_checked(&mut file, MAX_STATE_BYTES, "state file exceeds size limit") {
-                    Ok(bytes) => ReadInRealDir::Bytes(bytes),
-                    Err(err) => ReadInRealDir::Error(err.into_string()),
+                let mut bytes = Vec::new();
+                match file.read_to_end(&mut bytes) {
+                    Ok(_) => ReadInRealDir::Bytes(bytes),
+                    Err(err) => ReadInRealDir::Error(err.to_string()),
                 }
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => ReadInRealDir::FileMissing,
@@ -416,14 +416,64 @@ pub fn read_file_in_existing_real_dir(dir: &Path, name: &str) -> ReadInRealDir {
         let name_u16 = win_nofollow::encode_name(std::ffi::OsStr::new(name));
         match win_nofollow::open_child_file_nofollow(dir_h.as_handle(), &name_u16) {
             Ok(mut file) => {
-                match read_bounded_checked(&mut file, MAX_STATE_BYTES, "state file exceeds size limit") {
-                    Ok(bytes) => ReadInRealDir::Bytes(bytes),
-                    Err(err) => ReadInRealDir::Error(err.into_string()),
+                let mut bytes = Vec::new();
+                match file.read_to_end(&mut bytes) {
+                    Ok(_) => ReadInRealDir::Bytes(bytes),
+                    Err(err) => ReadInRealDir::Error(err.to_string()),
                 }
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => ReadInRealDir::FileMissing,
             Err(err) => ReadInRealDir::Error(err.to_string()),
         }
+    }
+}
+
+/// Enumerate non-dot plugin folders or links directly inside an existing real
+/// directory `dir`, strictly relative to a nofollow directory handle (never
+/// following a symlink or Windows junction at `dir`).
+pub fn list_plugin_subdirs_nofollow(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
+    #[cfg(unix)]
+    {
+        use std::ffi::OsStr;
+        use std::os::fd::AsFd as _;
+        use std::os::unix::ffi::OsStrExt as _;
+        let dir_fd = unix_nofollow::open_dir_nofollow(dir)?;
+        let names = unix_nofollow::list_dir_fd(dir_fd.as_fd())?;
+        let mut dirs = Vec::new();
+        for cname in names {
+            let name = OsStr::from_bytes(cname.as_bytes());
+            if name.to_string_lossy().starts_with('.') {
+                continue;
+            }
+            let st = unix_nofollow::lstat_at(dir_fd.as_fd(), &cname)?;
+            let kind = (st.st_mode as u32) & (libc::S_IFMT as u32);
+            // A folder, or a link (reported broken), not a stray file.
+            if kind == libc::S_IFDIR as u32 || kind == libc::S_IFLNK as u32 {
+                dirs.push(dir.join(name));
+            }
+        }
+        dirs.sort();
+        Ok(dirs)
+    }
+    #[cfg(windows)]
+    {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::OsStringExt as _;
+        use std::os::windows::io::AsHandle as _;
+        let dir_h = win_nofollow::open_dir_nofollow(dir)?;
+        let entries = win_nofollow::list_dir_handle(dir_h.as_handle())?;
+        let mut dirs = Vec::new();
+        for entry in entries {
+            let name = OsString::from_wide(&entry.name_u16);
+            if name.to_string_lossy().starts_with('.') {
+                continue;
+            }
+            if win_nofollow::attrs_is_dir_or_link(entry.attrs, entry.reparse_tag) {
+                dirs.push(dir.join(name));
+            }
+        }
+        dirs.sort();
+        Ok(dirs)
     }
 }
 
@@ -1962,8 +2012,12 @@ mod win_nofollow {
         pub(super) name_u16: Vec<u16>,
         pub(super) name: Option<String>,
         pub(super) attrs: u32,
+        pub(super) reparse_tag: u32,
         pub(super) mtime: Option<SystemTime>,
     }
+
+    const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
+    const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
 
     pub(super) fn encode_name(name: &OsStr) -> Vec<u16> {
         name.encode_wide().collect()
@@ -1971,6 +2025,15 @@ mod win_nofollow {
 
     pub(super) fn attrs_is_real_dir(attrs: u32) -> bool {
         (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 && (attrs & FILE_ATTRIBUTE_REPARSE_POINT) == 0
+    }
+
+    pub(super) fn attrs_is_dir_or_link(attrs: u32, reparse_tag: u32) -> bool {
+        (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0
+            || ((attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+                && matches!(
+                    reparse_tag,
+                    IO_REPARSE_TAG_SYMLINK | IO_REPARSE_TAG_MOUNT_POINT
+                ))
     }
 
     fn attrs_is_real_file(attrs: u32) -> bool {
@@ -2705,6 +2768,10 @@ mod win_nofollow {
                 // SAFETY: `offset` is aligned per NTFS `NextEntryOffset` contract and within `buf`.
                 let entry = unsafe { &*(base.add(offset) as *const FILE_ID_BOTH_DIR_INFO) };
                 let name_units = (entry.FileNameLength as usize) / 2;
+                let name_offset = offset + std::mem::offset_of!(FILE_ID_BOTH_DIR_INFO, FileName);
+                if name_offset.saturating_add(name_units.saturating_mul(2)) > total_bytes {
+                    return Err(io::Error::other("invalid directory entry length"));
+                }
                 let name_ptr = std::ptr::addr_of!(entry.FileName) as *const u16;
                 // SAFETY: `FileName` holds `name_units` UTF-16 code units within the buffer.
                 let slice = unsafe { std::slice::from_raw_parts(name_ptr, name_units) };
@@ -2713,6 +2780,11 @@ mod win_nofollow {
                         name_u16: slice.to_vec(),
                         name: String::from_utf16(slice).ok(),
                         attrs: entry.FileAttributes,
+                        reparse_tag: if (entry.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                            entry.EaSize
+                        } else {
+                            0
+                        },
                         mtime: windows_time_to_system_time(entry.LastWriteTime),
                     });
                 }

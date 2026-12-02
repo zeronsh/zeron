@@ -60,8 +60,10 @@ use status::{Author, State, Status};
 pub const PLUGINS_DIR: &str = "plugins";
 pub const TEMPLATES_DIR: &str = "templates";
 pub const REMOVED_DIR: &str = ".removed";
-const STATE_UNREADABLE_ERROR: &str =
+pub(super) const STATE_UNREADABLE_ERROR: &str =
     "Couldn't read your saved plugin choices; try again once the file is readable";
+pub(super) const PLUGINS_ROOT_UNAVAILABLE_ERROR: &str =
+    "Plugins folder is temporarily unavailable";
 
 /// Forget what plugin `id` kept under `plugins_dir/.storage`: `zeron.store`
 /// (the app's and its service's), its settings, and its database with
@@ -2399,6 +2401,33 @@ impl Plugins {
         }
     }
 
+    /// Verify `<data>/plugins` is available for a write without creating it
+    /// yet (used before consuming a staged upload or starting a remote fetch).
+    fn ensure_plugins_root_available_for_write(
+        &self,
+        allow_create_fresh: bool,
+    ) -> Result<(), RpcError> {
+        let io = lock(&self.inner.state_io);
+        if !self.try_reload_unreadable_state_locked(&io) {
+            return Err(failed(STATE_UNREADABLE_ERROR));
+        }
+        if zeron_update::is_real_dir(&self.inner.plugins_dir) {
+            self.inner.user_root_initialized.store(true, Ordering::SeqCst);
+            return Ok(());
+        }
+        let missing = matches!(
+            std::fs::symlink_metadata(&self.inner.plugins_dir),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound
+        );
+        if missing
+            && allow_create_fresh
+            && !self.inner.user_root_initialized.load(Ordering::SeqCst)
+        {
+            return Ok(());
+        }
+        Err(failed(PLUGINS_ROOT_UNAVAILABLE_ERROR))
+    }
+
     /// Ensure `<data>/plugins` is an existing real directory before creating
     /// child scratch/staging/plugin directories inside it. Only creates a
     /// brand-new root on a fresh install (`allow_create_fresh &&
@@ -2426,7 +2455,7 @@ impl Plugins {
             self.inner.user_root_initialized.store(true, Ordering::SeqCst);
             return Ok(());
         }
-        Err(failed("Plugins folder is temporarily unavailable"))
+        Err(failed(PLUGINS_ROOT_UNAVAILABLE_ERROR))
     }
 
     fn schedule_transient_retry(&self) {
@@ -3287,8 +3316,17 @@ impl Plugins {
                 if !builtin {
                     self.ensure_state_readable()?;
                 }
+                if !zeron_update::is_real_dir(&self.inner.plugins_dir) {
+                    return Err(failed(PLUGINS_ROOT_UNAVAILABLE_ERROR));
+                }
                 let removed = self.inner.plugins_dir.join(REMOVED_DIR);
-                std::fs::create_dir_all(&removed).map_err(|_| failed("Couldn't remove it"))?;
+                match std::fs::create_dir(&removed) {
+                    Ok(()) => {}
+                    Err(err)
+                        if err.kind() == std::io::ErrorKind::AlreadyExists
+                            && zeron_update::is_real_dir(&removed) => {}
+                    Err(_) => return Err(failed("Couldn't remove it")),
+                }
                 std::fs::rename(&dir, removed.join(format!("{}-{}", p.id, now_secs())))
                     .map_err(|_| failed("Couldn't remove it"))?;
                 // Gone from the list now; its files go with it (what can't

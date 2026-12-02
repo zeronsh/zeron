@@ -1569,10 +1569,26 @@ pub fn packaged_resources_complete(resource_root: &Path) -> bool {
 }
 
 /// Verify a packaged Windows `beta\<version>\` folder under `policy`.
+///
+/// Requires `files`, its immediate parent (`beta`), and `beta`'s parent
+/// installation/package root (when not a filesystem root) to be real
+/// directories so a junction or symlink at `<install>\beta` cannot redirect
+/// startup or repair checks to an external tree.
 pub fn verify_windows_version_files(
     files: &Path,
     policy: ManifestPolicy,
 ) -> Result<Option<PackageManifest>, PackageVerifyError> {
+    if let Some(beta_dir) = files.parent()
+        && !beta_dir.as_os_str().is_empty()
+    {
+        check_real_dir_typed(beta_dir)?;
+        if let Some(root_dir) = beta_dir.parent()
+            && !root_dir.as_os_str().is_empty()
+            && root_dir.parent().is_some()
+        {
+            check_real_dir_typed(root_dir)?;
+        }
+    }
     let engine_dir = files.join("engine");
     check_real_dir_typed(files)?;
     check_real_dir_typed(&engine_dir)?;
@@ -5451,6 +5467,25 @@ mod tests {
             std::fs::remove_dir_all(pkg.join("engine")).unwrap();
             std::os::unix::fs::symlink(&real_engine, pkg.join("engine")).unwrap();
             assert!(!windows_version_files_complete(&pkg));
+
+            // Restore a real `engine` dir, then replace `<install>/beta` itself
+            // with a symlink pointing to an external directory holding the
+            // complete version tree: startup/repair verification must reject it!
+            std::fs::remove_file(pkg.join("engine")).unwrap();
+            std::fs::create_dir_all(pkg.join("engine")).unwrap();
+            std::fs::write(pkg.join("engine/zeron.exe"), "").unwrap();
+            assert!(windows_version_files_complete(&pkg));
+            let external_beta = dir.path().join("external-beta");
+            std::fs::rename(dir.path().join("beta"), &external_beta).unwrap();
+            std::os::unix::fs::symlink(&external_beta, dir.path().join("beta")).unwrap();
+            assert!(
+                !windows_version_files_complete(&pkg),
+                "symlinked <install>/beta must be rejected even when target holds complete version files"
+            );
+            assert!(
+                verify_windows_version_files(&pkg, ManifestPolicy::AllowLegacy).is_err(),
+                "symlinked <install>/beta must also be rejected under AllowLegacy"
+            );
         }
     }
 

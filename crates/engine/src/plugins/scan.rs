@@ -343,26 +343,12 @@ pub fn builtin_entry(inspected: Inspected, off: bool) -> Entry {
 
 /// The plugin folders under `plugins_dir` (dot entries are not plugins).
 ///
-/// Every directory-open, iteration, and metadata error (including `NotFound`)
-/// propagates as `Err` so a temporarily missing or unreadable root is never
-/// mistaken for an authoritative empty scan or uninstall.
+/// Opens `plugins_dir` without following a trailing symlink or Windows
+/// junction, and propagates every directory-open, iteration, and metadata error
+/// (including `NotFound`) as `Err` so a missing, unreadable, or symlinked root
+/// is never mistaken for an authoritative empty scan or uninstall.
 pub fn try_plugin_dirs(plugins_dir: &Path) -> std::io::Result<Vec<PathBuf>> {
-    let entries = std::fs::read_dir(plugins_dir)?;
-    let mut dirs = Vec::new();
-    for entry in entries {
-        let entry = entry?;
-        if entry.file_name().to_string_lossy().starts_with('.') {
-            continue;
-        }
-        let path = entry.path();
-        let meta = std::fs::symlink_metadata(&path)?;
-        // A folder, or a link (reported broken), not a stray file.
-        if meta.is_dir() || meta.file_type().is_symlink() {
-            dirs.push(path);
-        }
-    }
-    dirs.sort();
-    Ok(dirs)
+    super::snapshot::list_plugin_subdirs_nofollow(plugins_dir)
 }
 
 /// The plugin folders under `<data>/plugins/` (dot entries are not plugins).

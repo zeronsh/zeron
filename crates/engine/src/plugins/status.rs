@@ -17,11 +17,46 @@ use super::capability;
 
 pub const STATE_FILE: &str = ".state.json";
 
+fn deserialize_unique_decisions<'de, D>(
+    deserializer: D,
+) -> Result<BTreeMap<String, Decision>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct UniqueDecisionsVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for UniqueDecisionsVisitor {
+        type Value = BTreeMap<String, Decision>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a map of plugin decisions with unique keys")
+        }
+
+        fn visit_map<A>(self, mut access: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::MapAccess<'de>,
+        {
+            let mut out = BTreeMap::new();
+            while let Some((key, value)) = access.next_entry::<String, Decision>()? {
+                if out.contains_key(&key) {
+                    return Err(serde::de::Error::custom(format!(
+                        "duplicate decision key `{key}`"
+                    )));
+                }
+                out.insert(key, value);
+            }
+            Ok(out)
+        }
+    }
+
+    deserializer.deserialize_map(UniqueDecisionsVisitor)
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct State {
     #[serde(default)]
     pub own: BTreeSet<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_unique_decisions")]
     pub decisions: BTreeMap<String, Decision>,
     /// Built-in plugin ids the user turned off. Stored separately from
     /// user-plugin trust `decisions` so missing user plugin grants are always
@@ -104,7 +139,7 @@ fn parse_state_strict(bytes: &[u8]) -> Result<State, String> {
             }
         }
     }
-    serde_json::from_value::<State>(value).map_err(|err| format!("invalid {STATE_FILE}: {err}"))
+    serde_json::from_slice::<State>(bytes).map_err(|err| format!("invalid {STATE_FILE}: {err}"))
 }
 
 impl State {

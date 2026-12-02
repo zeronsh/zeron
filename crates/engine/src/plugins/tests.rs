@@ -3870,7 +3870,20 @@ async fn plugins_unreadable_state_json_is_not_overwritten_by_builtin_migration_a
         linked_scan["roots"]["state_unreadable"], true,
         "symlinked plugins root with readable {{}} must NOT clear state_unreadable: {linked_scan}"
     );
-    for item in linked_scan["plugins"].as_array().unwrap() {
+    assert_eq!(
+        linked_scan["roots"]["user"], false,
+        "symlinked plugins root must report roots.user=false so desktop never calls forget(): {linked_scan}"
+    );
+    let linked_items = linked_scan["plugins"].as_array().unwrap();
+    assert!(
+        linked_items.iter().any(|p| p["id"] == "mine" && !p["builtin"].as_bool().unwrap_or(false)),
+        "prior user plugin `mine` must stay present while plugins/ is symlinked: {linked_scan}"
+    );
+    assert!(
+        linked_items.iter().any(|p| p["id"] == "third" && !p["builtin"].as_bool().unwrap_or(false)),
+        "prior user plugin `third` must stay present while plugins/ is symlinked: {linked_scan}"
+    );
+    for item in linked_items {
         assert_ne!(item["status"], "on");
         assert!(item["snapshot"].is_null());
         assert!(item["allowed"].as_array().is_some_and(Vec::is_empty));
@@ -4003,6 +4016,9 @@ async fn plugins_corrupt_state_json_is_preserved_and_withholds_runnable_plugins(
     for malformed in [
         r#"[]"#,
         r#"{"decisions":{"sample":[true]}}"#,
+        r#"{"builtin_off":["git"],"builtin_off":[]}"#,
+        r#"{"decisions":{"third":{"allowed":false},"third":{"allowed":true}}}"#,
+        r#"{"decisions":{"third":{"allowed":false,"allowed":true}}}"#,
         r#"{
   "own": ["mine"],
   "builtin_off": ["git"],
@@ -4247,4 +4263,274 @@ async fn plugins_transient_cache_read_error_schedules_retry_and_recovers_subscri
 
     assert_eq!(recovered_snapshot, initial_snapshot);
     f.plugins.shutdown();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn plugins_symlinked_user_root_reports_user_unready_and_preserves_prior_rows() {
+    let f = fixture();
+    write_plugin(
+        f.plugins.plugins_dir(),
+        "keep-me",
+        serde_json::json!({ "name": "Keep Me", "permissions": [] }),
+        None,
+    );
+    f.plugins
+        .update_state(|state| {
+            state.own.insert("keep-me".into());
+        })
+        .unwrap();
+    let before = call(&f.plugins, methods::LIST_PLUGINS, serde_json::json!({}))
+        .await
+        .unwrap();
+    assert_eq!(before["roots"]["user"], true);
+    assert_eq!(before["roots"]["state_unreadable"], false);
+    assert!(
+        before["plugins"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["id"] == "keep-me")
+    );
+
+    // Move the real `plugins/` root aside and place a symlink pointing to an
+    // empty decoy directory with a different plugin inside: `try_plugin_dirs`
+    // must NOT follow the symlink, must report `roots.user == false`, and must
+    // preserve prior user rows rather than dropping them for desktop `forget()`.
+    let away = f.data.join("plugins-real");
+    let decoy = f.data.join("plugins-decoy");
+    std::fs::create_dir_all(&decoy).unwrap();
+    write_plugin(
+        &decoy,
+        "decoy-only",
+        serde_json::json!({ "name": "Decoy", "permissions": [] }),
+        None,
+    );
+    std::fs::rename(f.plugins.plugins_dir(), &away).unwrap();
+    std::os::unix::fs::symlink(&decoy, f.plugins.plugins_dir()).unwrap();
+
+    let during = call(&f.plugins, methods::LIST_PLUGINS, serde_json::json!({}))
+        .await
+        .unwrap();
+    std::fs::remove_file(f.plugins.plugins_dir()).unwrap();
+    std::fs::rename(&away, f.plugins.plugins_dir()).unwrap();
+
+    assert_eq!(
+        during["roots"]["user"], false,
+        "symlinked plugins/ root must report roots.user=false: {during}"
+    );
+    let items = during["plugins"].as_array().unwrap();
+    assert!(
+        items.iter().any(|p| p["id"] == "keep-me"),
+        "prior user row must be preserved when plugins/ is symlinked: {during}"
+    );
+    assert!(
+        !items.iter().any(|p| p["id"] == "decoy-only"),
+        "decoy plugin behind symlinked plugins/ root must never be scanned: {during}"
+    );
+}
+
+#[tokio::test]
+async fn plugins_missing_initialized_root_preserves_staged_upload_for_retry() {
+    use base64::Engine as _;
+    let f = fixture();
+    // Initialize `plugins/` with readable `.state.json`.
+    f.plugins
+        .update_state(|state| {
+            state.builtin_off.insert("git".into());
+        })
+        .unwrap();
+    let initial = call(&f.plugins, methods::LIST_PLUGINS, serde_json::json!({}))
+        .await
+        .unwrap();
+    assert_eq!(initial["roots"]["state_unreadable"], false);
+
+    // Stage a valid signed `.zeron-plugin` upload.
+    let (key, _) = signing::SigningKey::generate().unwrap();
+    let raw = signed_package(&key, "uploaded-ok", "1.0.0", &[], "return 1");
+    let staged = call(
+        &f.plugins,
+        methods::STAGE_PLUGIN_PACKAGE,
+        serde_json::json!({
+            "data": base64::engine::general_purpose::STANDARD.encode(&raw),
+        }),
+    )
+    .await
+    .unwrap();
+    let upload_id = staged["upload"].as_str().unwrap().to_owned();
+
+    // Move the initialized `plugins/` root aside and attempt InstallPlugin:
+    // must fail without recreating `plugins/` and without consuming the upload!
+    let away = f.data.join("plugins-away-upload");
+    std::fs::rename(f.plugins.plugins_dir(), &away).unwrap();
+    let err = call(
+        &f.plugins,
+        methods::INSTALL_PLUGIN,
+        serde_json::json!({ "upload": &upload_id }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err, super::PLUGINS_ROOT_UNAVAILABLE_ERROR);
+    assert!(
+        !f.plugins.plugins_dir().exists(),
+        "InstallPlugin must NOT recreate a moved-aside initialized plugins root"
+    );
+
+    // Restore `plugins/` and retry with the exact same upload ID: must succeed!
+    std::fs::rename(&away, f.plugins.plugins_dir()).unwrap();
+    let installed = call(
+        &f.plugins,
+        methods::INSTALL_PLUGIN,
+        serde_json::json!({ "upload": &upload_id, "name": "uploaded-ok.zeron-plugin" }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(installed["plugin"]["id"], "uploaded-ok");
+    assert!(f.plugins.plugins_dir().join("uploaded-ok/init.luau").is_file());
+}
+
+#[tokio::test]
+async fn plugins_git_update_check_does_not_recreate_missing_root() {
+    let f = fixture();
+    let fake = Arc::new(FakeDirectory::default());
+    let ada = someone(&f, &fake, "ada");
+    let repo = f.data.join("repo-missing-root");
+    let folder = repo.join("plugins/focus");
+    let publish = |version: &str, body: &str| {
+        let package = install::parse(signed_package(&ada, "focus", version, &["ui.add"], body)).unwrap();
+        std::fs::create_dir_all(folder.join("ui")).unwrap();
+        for (rel, bytes) in &package.files {
+            std::fs::write(folder.join(rel), bytes).unwrap();
+        }
+        std::fs::write(folder.join(MANIFEST_FILE), signing::pretty(&package.manifest.raw)).unwrap();
+        let git = |args: &[&str]| {
+            let ok = std::process::Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"])
+                .args(args)
+                .current_dir(&repo)
+                .output()
+                .unwrap();
+            assert!(ok.status.success(), "{}", String::from_utf8_lossy(&ok.stderr));
+        };
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", version]);
+    };
+    std::fs::create_dir_all(&repo).unwrap();
+    assert!(
+        std::process::Command::new("git")
+            .args(["init", "-q", "-b", "main"])
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    publish("1.0.0", "return 1");
+    let url = format!("file://{}", repo.display());
+    call(
+        &f.plugins,
+        methods::INSTALL_PLUGIN,
+        serde_json::json!({ "url": url, "folder": "plugins/focus" }),
+    )
+    .await
+    .unwrap();
+
+    // Advance the remote branch and move the initialized `plugins/` root aside
+    // before update checking (and simulate mid-flight disappearance before
+    // `fetch_again` + `keep_found`): neither git clone nor keep_found may
+    // recreate `plugins/`.
+    let source = install::Source::load(&f.plugins.plugins_dir().join("focus")).unwrap();
+    publish("1.1.0", "return 2");
+    let away = f.data.join("plugins-away-git-check");
+    std::fs::rename(f.plugins.plugins_dir(), &away).unwrap();
+
+    let checked = call(&f.plugins, methods::CHECK_PLUGIN_UPDATES, serde_json::json!({}))
+        .await
+        .unwrap();
+    assert!(
+        !checked["errors"].as_array().unwrap().is_empty(),
+        "CheckPluginUpdates should report an error when plugins/ is missing: {checked}"
+    );
+    assert!(
+        !f.plugins.plugins_dir().exists(),
+        "CheckPluginUpdates must NOT recreate a missing plugins root"
+    );
+
+    // Even when a git clone runs after an in-flight `ls-remote` (using the
+    // external system scratch tempdir), `plugins/` is never touched or recreated.
+    let external_scratch = tempfile::Builder::new()
+        .prefix("zeron-plugin-test-fetch-")
+        .tempdir()
+        .unwrap();
+    let fetched = install::fetch_again(&source, external_scratch.path())
+        .await
+        .unwrap()
+        .expect("advanced branch should yield updated package");
+    assert_eq!(fetched.0.manifest.version, "1.1.0");
+    assert!(
+        !f.plugins.plugins_dir().exists(),
+        "git clone during fetch_again must use external scratch and never recreate plugins/"
+    );
+    let found = install::Found {
+        from: "old".into(),
+        version: fetched.0.manifest.version.clone(),
+        hash: fetched.0.hash.clone(),
+        added: vec![],
+        removed: vec![],
+        refused: None,
+        source: Some(fetched.1),
+        digest_diff: None,
+        new_key: false,
+    };
+    assert!(install::keep_found(f.plugins.plugins_dir(), "focus", &found, Some(&fetched.0)).is_err());
+    assert!(
+        !f.plugins.plugins_dir().exists(),
+        "keep_found must NOT recreate a missing plugins root"
+    );
+    // And direct `from_git` into a vanished scratch path refuses to invoke `git clone`.
+    let missing_scratch = f.data.join("gone-scratch");
+    assert!(
+        install::from_git(&url, None, Some("plugins/focus"), &missing_scratch)
+            .await
+            .is_err()
+    );
+    assert!(!missing_scratch.exists());
+}
+
+#[test]
+fn plugins_large_state_over_8mib_saves_and_reloads() {
+    let dir = tempfile::tempdir().unwrap();
+    let plugins_dir = dir.path().join("plugins");
+    std::fs::create_dir_all(&plugins_dir).unwrap();
+
+    let mut state = super::status::State::default();
+    state.builtin_off.insert("git".into());
+    // Exceed the former 8 MiB read cap to verify anything the engine saves can
+    // always be reloaded cleanly.
+    let big_grant = "x".repeat(8 * 1024 * 1024 + 64 * 1024);
+    state.decisions.insert(
+        "large".into(),
+        super::status::Decision {
+            allowed: true,
+            author_key: Some("ed25519:test".into()),
+            permissions: vec!["ui.add".into()],
+            content_hash: None,
+            off: false,
+            grants: Some(serde_json::json!({ "blob": big_grant })),
+            reask: false,
+        },
+    );
+
+    state.save_in_existing_dir(&plugins_dir).unwrap();
+    let len = std::fs::metadata(plugins_dir.join(super::status::STATE_FILE))
+        .unwrap()
+        .len();
+    assert!(len > 8 * 1024 * 1024, "expected >8 MiB state file, got {len}");
+
+    match super::status::State::load_checked(&plugins_dir) {
+        super::status::LoadState::Loaded(reloaded) => assert_eq!(reloaded, state),
+        super::status::LoadState::RootMissing => panic!("expected Loaded, got RootMissing"),
+        super::status::LoadState::Unreadable(err) => {
+            panic!("engine must reload any state it saved, got Unreadable({err})")
+        }
+    }
 }

@@ -118,7 +118,10 @@ impl Plugins {
                         return Err(failed("Give a package file (`path`), a link (`url`) or a file sent here (`upload`)"));
                     }
                     let origin = uploads_origin()?;
-                    let raw = lock(&self.inner.uploads).take(&origin, upload.trim())?;
+                    self.ensure_plugins_root_available_for_write(true)?;
+                    let upload_id = upload.trim().to_owned();
+                    let raw = lock(&self.inner.uploads).take(&origin, &upload_id)?;
+                    let backup = raw.clone();
                     let package = blocking(move || install::parse(raw)).await?;
                     let name = p.name.as_deref().map(str::trim).filter(|n| !n.is_empty()).map(|n| {
                         // Only the file's name: its folder is the other device's.
@@ -133,7 +136,14 @@ impl Plugins {
                         version: String::new(),
                         installed_at: 0,
                     };
-                    return self.install_package(package, source).await;
+                    let result = self.install_package(package, source).await;
+                    if let Err(RpcError::Failed(ref msg)) = result
+                        && (msg == super::PLUGINS_ROOT_UNAVAILABLE_ERROR
+                            || msg == super::STATE_UNREADABLE_ERROR)
+                    {
+                        lock(&self.inner.uploads).restore(upload_id, origin, backup);
+                    }
+                    return result;
                 }
                 let (package, source) = match (path, url) {
                     (Some(path), None) => {
@@ -157,7 +167,9 @@ impl Plugins {
                     }
                     (None, Some(url)) => {
                         let origin = install::origin(&url, p.git_ref.as_deref(), p.folder.as_deref()).map_err(failed)?;
-                        install::fetch(&origin, &self.scratch(true)?).await.map_err(failed)?
+                        self.ensure_plugins_root_available_for_write(true)?;
+                        let scratch = Self::fetch_scratch()?;
+                        install::fetch(&origin, scratch.path()).await.map_err(failed)?
                     }
                     _ => return Err(failed("Give a package file (`path`) or a link (`url`)")),
                 };
@@ -228,11 +240,19 @@ impl Plugins {
         }
     }
 
-    /// Where fetched repositories are put together (inside the plugins
-    /// folder's dot entries, so never scanned or watched as a plugin).
-    /// Never recreates a temporarily missing initialized plugins root or
-    /// creates directories while `.state.json` is unreadable.
-    fn scratch(&self, allow_create_fresh: bool) -> Result<PathBuf, RpcError> {
+    /// Temporary directory outside `<data>/plugins` for cloning remote git
+    /// repositories while fetching/checking updates, so an in-flight `git clone`
+    /// can never recreate a moved-aside `<data>/plugins` root.
+    fn fetch_scratch() -> Result<tempfile::TempDir, RpcError> {
+        tempfile::Builder::new()
+            .prefix("zeron-plugin-fetch-")
+            .tempdir()
+            .map_err(|_| failed("Couldn't make room for it"))
+    }
+
+    /// Ensure `<data>/plugins/.incoming` exists inside an existing real plugins
+    /// root without ever recreating a temporarily missing initialized root.
+    fn ensure_incoming_dir(&self, allow_create_fresh: bool) -> Result<PathBuf, RpcError> {
         self.ensure_plugins_root_for_write(allow_create_fresh)?;
         let dir = self.inner.plugins_dir.join(install::INCOMING_DIR);
         match std::fs::create_dir(&dir) {
@@ -418,7 +438,10 @@ impl Plugins {
         }
         let mut updates = Vec::new();
         let mut errors = Vec::new();
-        let Ok(scratch) = self.scratch(false) else {
+        if self.ensure_plugins_root_available_for_write(false).is_err() {
+            return json!({ "updates": [], "errors": [{ "error": "Couldn't make room to check" }] });
+        }
+        let Ok(scratch) = Self::fetch_scratch() else {
             return json!({ "updates": [], "errors": [{ "error": "Couldn't make room to check" }] });
         };
         for c in candidates {
@@ -433,7 +456,7 @@ impl Plugins {
                 hash: &c.hash,
                 allowed: &c.allowed,
             };
-            match install::fetch_again(&source, &scratch).await {
+            match install::fetch_again(&source, scratch.path()).await {
                 Ok(Some((fetched, source))) => match install::compare(
                     &installed,
                     &fetched,
@@ -548,7 +571,9 @@ impl Plugins {
                 "Where it came from isn't known, so it can't be installed again from there",
             ))
         })?;
-        let (package, mut fresh) = install::refetch(&source, &self.scratch(false)?).await.map_err(failed)?;
+        self.ensure_plugins_root_available_for_write(false)?;
+        let scratch = Self::fetch_scratch()?;
+        let (package, mut fresh) = install::refetch(&source, scratch.path()).await.map_err(failed)?;
         if package.id() != id {
             return Err(failed(install::failure(
                 install::reason::DIFFERENT_PLUGIN,
@@ -559,11 +584,13 @@ impl Plugins {
         if fresh.path.is_none() {
             fresh.path = source.path.clone();
         }
-        let aside = self.inner.plugins_dir.join(install::INCOMING_DIR).join(format!("{id}-reinstall-{}", crate::new_id()));
-        {
+        let aside = {
             let _scan = self.inner.scan_lock.lock().await;
+            let incoming = self.ensure_incoming_dir(false)?;
+            let aside = incoming.join(format!("{id}-reinstall-{}", crate::new_id()));
             std::fs::rename(&dir, &aside).map_err(|_| failed("Couldn't replace the installed one"))?;
-        }
+            aside
+        };
         self.update_state(|state| {
             state.decisions.remove(id);
         })?;

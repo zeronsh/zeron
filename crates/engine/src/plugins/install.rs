@@ -330,7 +330,7 @@ pub fn install(plugins_dir: &Path, package: &Package, source: &Source, rotated_f
         None
     };
     if !zeron_update::is_real_dir(plugins_dir) {
-        return Err("Plugins folder is temporarily unavailable".to_string());
+        return Err(super::PLUGINS_ROOT_UNAVAILABLE_ERROR.to_string());
     }
     let incoming = plugins_dir.join(INCOMING_DIR);
     match std::fs::create_dir(&incoming) {
@@ -342,6 +342,9 @@ pub fn install(plugins_dir: &Path, package: &Package, source: &Source, rotated_f
     }
     let staged = incoming.join(format!("{id}-{}", crate::new_id()));
     let result = stage(&staged, package, source).and_then(|()| {
+        if !zeron_update::is_real_dir(plugins_dir) {
+            return Err(super::PLUGINS_ROOT_UNAVAILABLE_ERROR.to_string());
+        }
         // What's about to be installed is what was verified.
         let check = scan::inspect(&staged, false);
         if check.sig != SigCheck::Valid(package.key.clone()) || check.hash != package.hash {
@@ -366,15 +369,47 @@ pub fn install(plugins_dir: &Path, package: &Package, source: &Source, rotated_f
     result.map(|()| replaced)
 }
 
+/// Non-recursively create `rel_parent` component by component strictly inside
+/// an already-created real `root` directory, never invoking `create_dir_all`
+/// (which could recreate a moved-aside `plugins/` ancestor).
+fn create_rel_dirs_nofollow(root: &Path, rel_parent: &Path) -> Result<(), String> {
+    let write_error = || "Couldn't write its files".to_string();
+    if !zeron_update::is_real_dir(root) {
+        return Err(write_error());
+    }
+    let mut cur = root.to_path_buf();
+    for component in rel_parent.components() {
+        let std::path::Component::Normal(part) = component else {
+            return Err(write_error());
+        };
+        cur.push(part);
+        match std::fs::create_dir(&cur) {
+            Ok(()) => {}
+            Err(err)
+                if err.kind() == std::io::ErrorKind::AlreadyExists
+                    && zeron_update::is_real_dir(&cur) => {}
+            Err(_) => return Err(write_error()),
+        }
+    }
+    Ok(())
+}
+
 fn stage(staged: &Path, package: &Package, source: &Source) -> Result<(), String> {
     let write_error = |_| "Couldn't write its files".to_string();
-    std::fs::create_dir_all(staged).map_err(write_error)?;
+    // Non-recursive: fails with `NotFound` if `plugins/.incoming` disappeared,
+    // never recreating a moved-aside `plugins/` root.
+    std::fs::create_dir(staged).map_err(write_error)?;
     for (rel, bytes) in &package.files {
         // (Every path through the one join that keeps it inside, on every
         // system: `D:x.cmd` never leaves the staging folder.)
         let path = zeron_plugin_guard::path::join(staged, rel)?;
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(write_error)?;
+        if let Some(parent) = path.parent()
+            && parent != staged
+        {
+            let rel_parent = parent
+                .strip_prefix(staged)
+                .map_err(|_| "Couldn't write its files".to_string())?;
+            create_rel_dirs_nofollow(staged, rel_parent)?;
         }
         std::fs::write(&path, bytes).map_err(write_error)?;
     }
@@ -677,6 +712,9 @@ pub async fn git_head(url: &str, git_ref: Option<&str>) -> Result<String, String
 /// `url` at `git_ref`, cloned into `scratch`: the plugin in it (at `path`)
 /// packed, and the commit.
 pub async fn from_git(url: &str, git_ref: Option<&str>, path: Option<&str>, scratch: &Path) -> Result<(Vec<u8>, String), String> {
+    if !zeron_update::is_real_dir(scratch) {
+        return Err("Couldn't make room for it".to_string());
+    }
     let clone = scratch.join(format!("git-{}", crate::new_id()));
     let dest = clone.display().to_string();
     let mut args = vec!["clone", "--depth", "1", "--single-branch", "--no-tags"];
@@ -1151,5 +1189,33 @@ pub(crate) mod tests {
         let was = Installed { id: "focus", key: &key_public, version: "2.0.0", permissions: &perms, hash: &v2.hash, allowed: &record };
         assert!(compare(&was, &v1, source, false).unwrap().refused.unwrap().contains("isn't later"));
         assert_eq!(scan::inspect(&dir.path().join("focus"), true).hash, v2.hash);
+    }
+
+    #[test]
+    fn install_and_stage_do_not_recreate_missing_plugins_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let (key, _) = SigningKey::generate().unwrap();
+        let source = Source {
+            kind: "file".into(),
+            url: None,
+            path: None,
+            git_ref: None,
+            commit: None,
+            version: String::new(),
+            installed_at: 0,
+        };
+        let pkg = parse(signed_package(&key, "focus", "1.0.0", &[], "return 1")).unwrap();
+        let missing_plugins = dir.path().join("missing-plugins");
+        assert!(install(&missing_plugins, &pkg, &source, None).is_err());
+        assert!(
+            !missing_plugins.exists(),
+            "install must never recreate a missing plugins root"
+        );
+        let missing_staged = missing_plugins.join(INCOMING_DIR).join("focus-stage");
+        assert!(stage(&missing_staged, &pkg, &source).is_err());
+        assert!(
+            !missing_plugins.exists(),
+            "stage must never recreate a missing plugins/.incoming ancestor"
+        );
     }
 }
