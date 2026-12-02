@@ -66,6 +66,33 @@ test("the tree leaves dotfiles and ignored files out, and lists them when asked,
 	expect(app:wait('role:treeitem ".env"', { gone = true, timeout_ms = 3000 })).to_be(true)
 end)
 
+test("the tree's Show Hidden and Ignored Files tool is the same setting, so it lists them too", function()
+	local app = open_pane()
+	app:command("disk_hidden_files")
+	-- (Heard as a watch event: the folder read again.)
+	local _, before = (calls(app) .. ","):gsub("list:,", "")
+	for _ = 1, 100 do
+		local _, now = (calls(app) .. ","):gsub("list:,", "")
+		if now > before then
+			break
+		end
+		wait_ms(app, 50)
+	end
+	settle(app)
+	-- (The eye's own state would have nothing to show: with the setting
+	-- off, ignored entries never reach the tree's model.)
+	expect(app:has('role:treeitem "build"')).to_be(false)
+	expect(app:state("settings_files_show_all")).to_be(false)
+	app:click('role:button "Show Hidden and Ignored Files"')
+	expect(app:wait('role:treeitem "build"', { timeout_ms = 3000 })).to_be(true)
+	-- (The setting follows the tool, and the tool the setting.)
+	expect(app:state("settings_files_show_all")).to_be(true)
+	expect(app:has('role:treeitem ".env"')).to_be(true)
+	app:click('role:button "Show Hidden and Ignored Files"')
+	expect(app:wait('role:treeitem "build"', { gone = true, timeout_ms = 3000 })).to_be(true)
+	expect(app:state("settings_files_show_all")).to_be(false)
+end)
+
 test("Word wrap is how a file opens, and the editor follows it as it changes", function()
 	local app = open_pane()
 	app:set_state("settings_files_word_wrap", true)

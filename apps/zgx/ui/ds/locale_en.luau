@@ -82,7 +82,7 @@ return {
 	["ds.file_tree.confirm_delete_one"] = "Delete \"{name}\" for good?",
 	["ds.file_tree.confirm_delete_many"] = "Delete {n} items for good?",
 	["ds.file_tree.collapse_all_folders"] = "Collapse All Folders",
-	["ds.file_tree.show_ignored_files"] = "Show Ignored Files",
+	["ds.file_tree.show_ignored_files"] = "Show Hidden and Ignored Files",
 	["ds.file_tree.new_folder_name"] = "New folder's name",
 	["ds.file_tree.new_file_name"] = "New file's name",
 	["ds.file_tree.rename_named"] = "Rename {name}",
