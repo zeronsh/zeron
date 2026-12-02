@@ -328,7 +328,7 @@ pub async fn handle_request(tools: &Tools, id: Value, method: &str, params: Valu
                 Ok(value) => ok_response(
                     id,
                     json!({
-                        "content": [{ "type": "text", "text": pretty(&value) }],
+                        "content": [{ "type": "text", "text": compact(&value) }],
                         "structuredContent": wrap_structured(value),
                         "isError": false,
                     }),
@@ -410,10 +410,10 @@ fn wrap_structured(value: Value) -> Value {
     }
 }
 
-fn pretty(value: &Value) -> String {
+fn compact(value: &Value) -> String {
     match value {
         Value::String(text) => text.clone(),
-        other => serde_json::to_string_pretty(other).unwrap_or_default(),
+        other => serde_json::to_string(other).unwrap_or_default(),
     }
 }
 
@@ -461,6 +461,9 @@ mod tests {
                         .boxed(),
                 )),
                 methods::LIST_PLUGIN_TOOLS => Ok(RpcReply::Value(item(&["p__one"]))),
+                methods::CALL_PLUGIN_TOOL => Ok(RpcReply::Value(
+                    json!({ "ok": true, "value": { "a": 1, "b": [2, 3] } }),
+                )),
                 other => Err(RpcError::UnknownMethod(other.into())),
             }
         }
@@ -574,5 +577,23 @@ mod tests {
         let both = instructions(true, true, crate::Delegation::Off);
         assert!(both.contains("call `wait_on_background`"));
         assert!(both.ends_with("with `create_chats` (or `create_chat`)."));
+    }
+
+    #[tokio::test]
+    async fn tool_call_text_is_compact_json_and_strings_stay_plain() {
+        assert_eq!(compact(&json!({ "a": 1, "b": [2, 3] })), "{\"a\":1,\"b\":[2,3]}");
+        assert_eq!(compact(&Value::String("line1\nline2".into())), "line1\nline2");
+
+        let tools = watching_tools();
+        let reply = handle_request(
+            &tools,
+            json!(9),
+            "tools/call",
+            json!({ "name": "p__one", "arguments": {} }),
+        )
+        .await;
+        assert_eq!(reply["result"]["isError"], false);
+        assert_eq!(reply["result"]["content"][0]["text"], "{\"a\":1,\"b\":[2,3]}");
+        assert_eq!(reply["result"]["structuredContent"], json!({ "a": 1, "b": [2, 3] }));
     }
 }
