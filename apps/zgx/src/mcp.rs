@@ -762,6 +762,8 @@ mod tests {
                 "mcp.cancel_auth",
                 "mcp.disconnect_auth",
                 "mcp.resolve_request",
+                "computer.get",
+                "computer.set",
             ] {
                 host.async_action(name, |_| async { Ok(Value::Nil) });
             }
