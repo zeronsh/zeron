@@ -66,61 +66,61 @@ interface SettingsPageProps {
 
 export const FALLBACK_REVIEW_MODELS: readonly ReviewModelOption[] = [
   {
-    id: "gpt-6.1-sol",
-    label: "GPT-6.1-Sol",
-    description: "Latest workhorse model across coding, planning, and review.",
-    defaultEffort: "medium",
+    id: "gpt-6.2-sol",
+    label: "GPT-6.2-Sol",
+    description: "Fast, go-to model for coding and everyday work.",
+    defaultEffort: "high",
     efforts: ["low", "medium", "high", "xhigh", "max", "ultra"],
     isDefault: true,
   },
   {
+    id: "gpt-6.2-astra",
+    label: "GPT-6.2-Astra",
+    description: "Our most capable model for complex coding and professional work.",
+    defaultEffort: "high",
+    efforts: ["low", "medium", "high", "xhigh", "max", "ultra"],
+  },
+  {
+    id: "gpt-6.1-terra",
+    label: "GPT-6.1 Terra",
+    description: "Efficient model that excels at visual understanding and computer use.",
+    defaultEffort: "high",
+    efforts: ["low", "medium", "high", "xhigh", "max", "ultra"],
+  },
+  {
+    id: "gpt-6.1-sol",
+    label: "GPT-6.1-Sol",
+    description: "Previous generation model for coding and everyday work.",
+    defaultEffort: "high",
+    efforts: ["low", "medium", "high", "xhigh", "max", "ultra"],
+  },
+  {
     id: "gpt-6-astra",
     label: "GPT-6-Astra",
-    description: "Frontier intelligence for the hardest architectural & security reviews.",
-    defaultEffort: "medium",
+    description: "Previous generation model for complex coding and professional work.",
+    defaultEffort: "high",
     efforts: ["low", "medium", "high", "xhigh", "max", "ultra"],
   },
   {
     id: "gpt-6-sol",
     label: "GPT-6-Sol",
-    description: "Previous generation workhorse model.",
-    defaultEffort: "medium",
+    description: "Legacy model for coding and everyday work.",
+    defaultEffort: "high",
     efforts: ["low", "medium", "high", "xhigh", "max", "ultra"],
   },
   {
     id: "gpt-6-luna",
     label: "GPT-6-Luna",
-    description: "Fast and affordable for high-throughput PR triage.",
+    description: "Fast and affordable model for easier tasks.",
     defaultEffort: "medium",
     efforts: ["low", "medium", "high", "xhigh", "max"],
-  },
-  {
-    id: "gpt-5.6-sol",
-    label: "GPT-5.6-Sol",
-    description: "Older generation workhorse model.",
-    defaultEffort: "medium",
-    efforts: ["low", "medium", "high", "xhigh", "max", "ultra"],
-  },
-  {
-    id: "gpt-5.6-terra",
-    label: "GPT-5.6-Terra",
-    description: "Older balanced speed and intelligence.",
-    defaultEffort: "medium",
-    efforts: ["low", "medium", "high", "xhigh", "max", "ultra"],
   },
   {
     id: "gpt-5.6-luna",
     label: "GPT-5.6-Luna",
-    description: "Older fast and affordable model.",
+    description: "Legacy fast model for simpler tasks.",
     defaultEffort: "medium",
     efforts: ["low", "medium", "high", "xhigh", "max"],
-  },
-  {
-    id: "gpt-daybreak-blue-latest",
-    label: "Daybreak Blue",
-    description: "Defensive cybersecurity specialist model.",
-    defaultEffort: "medium",
-    efforts: ["low", "medium", "high", "xhigh", "max", "ultra"],
   },
 ];
 
@@ -263,9 +263,8 @@ export function SettingsPage(props: SettingsPageProps) {
 
   const availableEfforts = createMemo<ReasoningEffort[]>(() => {
     const meta = selectedModelMeta();
-    return meta && meta.efforts.length > 0
-      ? meta.efforts
-      : ["low", "medium", "high", "xhigh", "max", "ultra"];
+    const list = Array.isArray(meta?.efforts) ? meta.efforts : [];
+    return list.length > 0 ? list : ["low", "medium", "high", "xhigh", "max", "ultra"];
   });
 
   const modelSelectItems = createMemo(() => {
@@ -280,9 +279,12 @@ export function SettingsPage(props: SettingsPageProps) {
 
   const handleSelectModel = (modelId: string) => {
     const meta = modelCatalog().find((m) => m.id === modelId);
-    const curEffort = draft()?.defaultReasoningEffort ?? "medium";
+    const curEffort = draft()?.defaultReasoningEffort ?? "high";
+    const supported = Array.isArray(meta?.efforts) ? meta.efforts : [];
     const nextEffort =
-      meta && !meta.efforts.includes(curEffort) ? meta.defaultEffort : curEffort;
+      meta && supported.length > 0 && !supported.includes(curEffort)
+        ? (meta.defaultEffort ?? "high")
+        : curEffort;
     updateDraft({ defaultModel: modelId, defaultReasoningEffort: nextEffort });
   };
 
@@ -763,7 +765,7 @@ export function SettingsPage(props: SettingsPageProps) {
                           Object analyzer, domain specialists, and adversarial verifier.
                         </p>
                       </div>
-                      <span class="badge-muted mono">Codex 0.163 catalog</span>
+                      <span class="badge-muted mono">Codex 0.169 catalog</span>
                     </div>
 
                     <div class="settings-card settings-list">
@@ -786,7 +788,7 @@ export function SettingsPage(props: SettingsPageProps) {
                               id="settings-default-model"
                               type="text"
                               class="field-input mono"
-                              placeholder="e.g. gpt-6.1-sol"
+                              placeholder="e.g. gpt-6.2-sol"
                               value={d().defaultModel}
                               onInput={(e) => updateDraft({ defaultModel: e.currentTarget.value })}
                             />
@@ -846,17 +848,17 @@ export function SettingsPage(props: SettingsPageProps) {
                               <span>
                                 Saved model <code class="mono">{d().defaultModel}</code> is
                                 outdated or custom. Switch to{" "}
-                                <strong>{modelCatalog()[0]?.label ?? "GPT-6.1-Sol"}</strong> for
+                                <strong>{modelCatalog()[0]?.label ?? "GPT-6.2-Sol"}</strong> for
                                 best results.
                               </span>
                               <button
                                 type="button"
                                 class="btn btn-xs btn-primary"
                                 onClick={() =>
-                                  handleSelectModel(modelCatalog()[0]?.id ?? "gpt-6.1-sol")
+                                  handleSelectModel(modelCatalog()[0]?.id ?? "gpt-6.2-sol")
                                 }
                               >
-                                Upgrade to {modelCatalog()[0]?.label ?? "GPT-6.1-Sol"}
+                                Upgrade to {modelCatalog()[0]?.label ?? "GPT-6.2-Sol"}
                               </button>
                             </div>
                           </Show>

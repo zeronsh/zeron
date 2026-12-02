@@ -3,7 +3,7 @@
  * engine of its own) shows in a Cloud chat's model picker. Kept by hand, so a
  * new model ships with an edge deploy, not an app release. Match it to the
  * CLIs Cloud machines install (last checked: Claude Code 2.1.307, Codex
- * 0.163.0). Each agent's first model is its default.
+ * 0.169.0). Each agent's first model is its default.
  */
 
 export interface ModelOption {
@@ -58,6 +58,17 @@ const serviceTier: ModelOption = {
   defaultChoice: "default",
 };
 
+const serviceTierUltrafast: ModelOption = {
+  id: "serviceTier",
+  label: "Service Tier",
+  choices: [
+    { id: "default", label: "Standard" },
+    { id: "fast", label: "Fast" },
+    { id: "ultrafast", label: "Ultrafast" },
+  ],
+  defaultChoice: "default",
+};
+
 const model = (
   id: string,
   label: string,
@@ -79,14 +90,14 @@ export const CLOUD_MODELS: Readonly<Record<CloudHarness, readonly CloudModel[]>>
     model("claude-haiku-4-5", "Haiku 4.5", "Previous generation Haiku", [], [toggle("thinking", "Thinking")]),
   ],
   codex: [
-    model("gpt-6.1-sol", "GPT-6.1-Sol", "Latest workhorse model for coding and everyday work.", CODEX_ULTRA, [serviceTier]),
-    model("gpt-6-astra", "GPT-6-Astra", "Frontier intelligence for the most demanding work.", CODEX_ULTRA, [serviceTier]),
-    model("gpt-6-sol", "GPT-6-Sol", "Previous generation workhorse model.", CODEX_ULTRA, [serviceTier]),
+    model("gpt-6.2-sol", "GPT-6.2-Sol", "Fast, go-to model for coding and everyday work.", CODEX_ULTRA, [serviceTierUltrafast]),
+    model("gpt-6.2-astra", "GPT-6.2-Astra", "Our most capable model for complex coding and professional work.", CODEX_ULTRA, [serviceTier]),
+    model("gpt-6.1-terra", "GPT-6.1 Terra", "Efficient model that excels at visual understanding and computer use.", CODEX_ULTRA, [serviceTier]),
+    model("gpt-6.1-sol", "GPT-6.1-Sol", "Previous generation model for coding and everyday work.", CODEX_ULTRA, [serviceTier]),
+    model("gpt-6-astra", "GPT-6-Astra", "Previous generation model for complex coding and professional work.", CODEX_ULTRA, [serviceTier]),
+    model("gpt-6-sol", "GPT-6-Sol", "Legacy model for coding and everyday work.", CODEX_ULTRA, [serviceTier]),
     model("gpt-6-luna", "GPT-6-Luna", "Fast and affordable model for easier tasks.", CODEX_MAX, [serviceTier]),
-    model("gpt-5.6-sol", "GPT-5.6-Sol", "Older generation workhorse model.", CODEX_ULTRA, [serviceTier]),
-    model("gpt-5.6-terra", "GPT-5.6-Terra", "Older balanced model for straightforward work.", CODEX_ULTRA, [serviceTier]),
-    model("gpt-5.6-luna", "GPT-5.6-Luna", "Older fast and efficient model.", CODEX_MAX, [serviceTier]),
-    model("gpt-daybreak-blue-latest", "Daybreak Blue", "Latest frontier agentic coding model for broad defensive cybersecurity work.", CODEX_ULTRA),
+    model("gpt-5.6-luna", "GPT-5.6-Luna", "Legacy fast model for simpler tasks.", CODEX_MAX, [serviceTier]),
   ],
 };
 

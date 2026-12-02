@@ -868,7 +868,7 @@ export class PrReviewer extends DurableObject<Env> {
           `-H ${shellQuote(`authorization: Bearer ${cred.accessToken}`)}`,
           `-H 'OpenAI-Beta: responses=experimental'`,
           `-H 'originator: codex_cli_rs'`,
-          `-H 'user-agent: codex_cli_rs/0.163.0'`,
+          `-H 'user-agent: codex_cli_rs/0.169.0'`,
           ...(cred.accountId ? [`-H ${shellQuote(`chatgpt-account-id: ${cred.accountId}`)}`] : []),
           `--data-binary @/tmp/.req.json`
         ].join(" ");
@@ -963,7 +963,7 @@ export class PrReviewer extends DurableObject<Env> {
               authorization: `Bearer ${cred.accessToken}`,
               "OpenAI-Beta": "responses=experimental",
               originator: "codex_cli_rs",
-              "user-agent": "codex_cli_rs/0.163.0",
+              "user-agent": "codex_cli_rs/0.169.0",
               ...(cred.accountId ? { "chatgpt-account-id": cred.accountId } : {})
             }
           : {

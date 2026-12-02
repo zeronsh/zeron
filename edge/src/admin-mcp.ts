@@ -657,7 +657,7 @@ const TOOLS: readonly McpToolDefinition[] = [
         prNumber: { type: "integer", minimum: 1, description: "Pull request number." },
         mode: { type: "string", enum: ["quick", "full", "deep"], description: "Review depth (defaults to admin settings)." },
         focus: { type: "string", description: "Optional focus instruction for the reviewer." },
-        model: { type: "string", description: "Optional model override (e.g. 'gpt-6.1-sol', 'gpt-6-astra')." },
+        model: { type: "string", description: "Optional model override (e.g. 'gpt-6.2-sol', 'gpt-6.2-astra')." },
         reasoningEffort: {
           type: "string",
           enum: ["low", "medium", "high", "xhigh", "max", "ultra"],

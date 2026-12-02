@@ -237,7 +237,7 @@ export const createAdminReviewFake = () => {
 
   const handleLlm = async (request: Request, url: URL, body: unknown): Promise<Response> => {
     if (request.method === "GET" && url.pathname === "/v1/models") {
-      return json({ data: [{ id: "gpt-6.1-sol" }, { id: "gpt-6-astra" }] });
+      return json({ data: [{ id: "gpt-6.2-sol" }, { id: "gpt-6.2-astra" }] });
     }
     const req = (body ?? {}) as {
       instructions?: string;

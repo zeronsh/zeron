@@ -129,7 +129,7 @@ export function PullRequestDetailView(props: PullRequestDetailViewProps) {
     ...FALLBACK_REVIEW_MODELS,
   ]);
   const [selectedModel, setSelectedModel] = createSignal<string>(
-    FALLBACK_REVIEW_MODELS[0]?.id ?? "gpt-6.1-sol",
+    FALLBACK_REVIEW_MODELS[0]?.id ?? "gpt-6.2-sol",
   );
   const [reviewFocus, setReviewFocus] = createSignal("");
   const [useBoatVm, setUseBoatVm] = createSignal(true);

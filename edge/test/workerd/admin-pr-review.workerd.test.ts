@@ -210,13 +210,16 @@ describe("PR Review Dashboard, Settings, ChatGPT & GitHub Connections, PrReviewe
     expect(getSettings.status).toBe(200);
     const initial = (await getSettings.json()) as {
       settings: { syncedRepos: string[]; defaultModel: string; defaultReasoningEffort: string; enableBoatVm: boolean };
-      models: { id: string; label: string; reasoningLevels: string[] }[];
+      models: { id: string; label: string; defaultEffort: string; efforts: string[]; reasoningLevels: string[]; isDefault?: boolean }[];
       environment: { boatConfigured: boolean };
     };
     expect(initial.settings.syncedRepos).toContain("zeronsh/zeron");
-    expect(initial.settings.defaultModel).toBe("gpt-6.1-sol");
-    expect(initial.models.some((m) => m.id === "gpt-6.1-sol")).toBe(true);
-    expect(initial.models.some((m) => m.id === "gpt-6-astra")).toBe(true);
+    expect(initial.settings.defaultModel).toBe("gpt-6.2-sol");
+    expect(initial.models[0]?.id).toBe("gpt-6.2-sol");
+    expect(initial.models[0]?.isDefault).toBe(true);
+    expect(initial.models[0]?.efforts).toContain("ultra");
+    expect(initial.models.some((m) => m.id === "gpt-6.2-astra")).toBe(true);
+    expect(initial.models.some((m) => m.id === "gpt-6.1-terra")).toBe(true);
     expect(initial.environment.boatConfigured).toBe(true);
 
     const patchSettings = await callAdmin(
@@ -226,7 +229,7 @@ describe("PR Review Dashboard, Settings, ChatGPT & GitHub Connections, PrReviewe
         headers: authHeaders({ "content-type": "application/json" }),
         body: JSON.stringify({
           syncedRepos: ["zeronsh/zeron", "zeronsh/docs"],
-          defaultModel: "gpt-6-astra",
+          defaultModel: "gpt-6.2-astra",
           defaultReasoningEffort: "xhigh",
           enableBoatVm: true,
           customInstructions: "Flag any non-constant-time token check."
@@ -239,7 +242,7 @@ describe("PR Review Dashboard, Settings, ChatGPT & GitHub Connections, PrReviewe
       settings: { syncedRepos: string[]; defaultModel: string; defaultReasoningEffort: string; customInstructions: string };
     };
     expect(patched.settings.syncedRepos).toEqual(["zeronsh/zeron", "zeronsh/docs"]);
-    expect(patched.settings.defaultModel).toBe("gpt-6-astra");
+    expect(patched.settings.defaultModel).toBe("gpt-6.2-astra");
     expect(patched.settings.defaultReasoningEffort).toBe("xhigh");
     expect(patched.settings.customInstructions).toContain("constant-time");
 
