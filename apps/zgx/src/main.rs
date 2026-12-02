@@ -59,6 +59,8 @@ mod math;
 mod mcp;
 mod menu_bar;
 mod mermaid;
+#[cfg(target_os = "macos")]
+mod keep_awake;
 mod plugins;
 mod previews;
 mod projects;
@@ -388,6 +390,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Quitting with "Keep Zeron running after you quit" off: the engine
     // stops once its work is done, asking first about any still running
     // (src/quit_prompt.rs). (Not for a relaunch: the app is coming back.)
+    #[cfg(target_os = "macos")]
+    keep_awake::shutdown();
     if !relaunch::asked() {
         quit_prompt::after_quit();
     }
@@ -883,6 +887,18 @@ fn script_host_at(cx: &mut WindowContext, path: PathBuf, entry: &str) -> ScriptH
         visuals::install(cx, &host);
         // Settings' account, organization and engine calls (src/settings.rs).
         settings::install(cx, &host);
+        #[cfg(target_os = "macos")]
+        keep_awake::install(cx, &host);
+        #[cfg(not(target_os = "macos"))]
+        {
+            host.shared(
+                "app.awake",
+                Value::record([("supported", Value::Bool(false))]),
+            );
+            host.async_action("app.awake.get", |_| async {
+                Ok(Value::record([("supported", Value::Bool(false))]))
+            });
+        }
         // The installed fonts, for Settings → Appearance's font pickers
         // (src/fonts.rs).
         fonts::install(&host);
