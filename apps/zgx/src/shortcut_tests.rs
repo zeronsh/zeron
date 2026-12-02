@@ -723,11 +723,8 @@ fn a_rebound_shortcut_takes_effect_at_once() {
     assert_eq!(w.app.error(), None);
 }
 
-/// A recorder listening shows the modifiers held before any key comes
-/// (⌃, then ⌃⌥), so a press of Control or Option is seen to land; with a
-/// key, Control and Option combinations record as ⌘ ones do.
 #[test]
-fn a_recorder_shows_the_modifiers_held_and_records_control_and_option() {
+fn recorder_shows_held_modifiers_and_records_control_option_and_punctuation_keys() {
     let mut w = mount();
     w.app.host.run_command("shell.settings");
     w.app.frames(20);
@@ -735,51 +732,46 @@ fn a_recorder_shows_the_modifiers_held_and_records_control_and_option() {
     w.app.frames(30);
     let recorder = "#settings-page >> role:button ~\"Change Toggle terminal\"";
     let mac = cfg!(target_os = "macos");
-    // (Control on a Mac; Super elsewhere, where Ctrl is the command key.)
-    let other = |alt: bool| zgx::input::Modifiers { control: mac, meta: !mac, alt, ..Default::default() };
+    // Off a Mac, Ctrl is the command key, so Super takes Control's place in this test.
+    let control_or_super = |alt: bool| zgx::input::Modifiers { control: mac, meta: !mac, alt, ..Default::default() };
     let (alone, with_alt) = if mac { ("⌃…", "⌃⌥…") } else { ("Super…", "Alt+Super…") };
 
     w.app.click(recorder);
     w.app.frames(5);
-    zgx::input::set_held_modifiers(&w.app.ui.runtime, other(false));
+    zgx::input::set_held_modifiers(&w.app.ui.runtime, control_or_super(false));
     w.app.frames(2);
     assert!(w.app.texts().iter().any(|t| t.contains(alone)), "{alone} shows: {:?}", w.app.texts());
-    zgx::input::set_held_modifiers(&w.app.ui.runtime, other(true));
+    zgx::input::set_held_modifiers(&w.app.ui.runtime, control_or_super(true));
     w.app.frames(2);
     assert!(w.app.texts().iter().any(|t| t.contains(with_alt)), "{with_alt} shows: {:?}", w.app.texts());
     zgx::input::set_held_modifiers(&w.app.ui.runtime, zgx::input::Modifiers::default());
     w.app.frames(2);
-    assert!(w.app.texts().iter().any(|t| t.contains("Press a shortcut…")), "let go: the prompt again");
+    assert!(w.app.texts().iter().any(|t| t.contains("Press a shortcut…")), "the prompt shows once the modifiers are released");
 
-    let (control_k, option_k) = if mac { ("ctrl+k", "alt+k") } else { ("meta+k", "alt+k") };
+    let control_k = if mac { "ctrl+k" } else { "meta+k" };
     w.app.keys(control_k);
     w.app.frames(10);
     assert_eq!(published(&w, "shell.toggle_terminal").as_deref(), Some(control_k));
-    // (Option alone isn't enough off a Mac, where Alt+K types: with ⌘.)
     w.app.click(recorder);
     w.app.frames(5);
-    let option_k = if mac { option_k } else { "alt+cmd+k" };
-    w.app.keys(option_k);
+    w.app.keys("alt+k");
     w.app.frames(10);
-    assert_eq!(published(&w, "shell.toggle_terminal").as_deref(), Some(option_k));
+    assert_eq!(published(&w, "shell.toggle_terminal").as_deref(), Some("alt+k"));
 
-    // A punctuation key: ⌃` records, and then runs the command.
     let grave = if mac { "ctrl+`" } else { "meta+`" };
     w.app.click(recorder);
     w.app.frames(5);
     w.app.keys(grave);
     w.app.frames(10);
     assert_eq!(published(&w, "shell.toggle_terminal").as_deref(), Some(grave), "a punctuation key records");
-    // The menu bar takes it as a shortcut, and pressed it runs the command.
-    // (`mount` binds the menus' keys once; the app's menu bar follows the
-    // published commands, so the new key is bound here as it binds it.)
-    let accelerator = crate::menu_bar::accelerator(grave).expect("the menu bar takes ⌃`");
+    // `mount` binds the menu keys once, at startup, so bind the new key the way the menu bar does.
+    let accelerator = crate::menu_bar::accelerator(grave).expect("the menu bar accepts ⌃`");
     let root = w.app.ui.scene.borrow().root();
     let _rebound = w.app.ui.input.bind_keys(
         root,
         Keymap::new().bind(KeyBinding::new([accelerator.0], Action::new(MenuAction("shell.toggle_terminal".into()))).expect("a shortcut")),
     );
-    assert_eq!(w.press(grave).as_deref(), Some("shell.toggle_terminal"), "and runs its command");
+    assert_eq!(w.press(grave).as_deref(), Some("shell.toggle_terminal"), "pressing it runs the command");
     assert_eq!(w.app.error(), None);
 }
 

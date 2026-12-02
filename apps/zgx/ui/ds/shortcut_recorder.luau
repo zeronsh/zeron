@@ -42,9 +42,9 @@ local NAMED: { [string]: string } = {
 	PageUp = "pageup",
 	PageDown = "pagedown",
 }
--- The punctuation keys, by the physical key (`e.code`): the character a US
--- layout puts there, unshifted, so ⌃⇧` is `ctrl+shift+``, not `~`. (`+`
--- never: it's the combination's separator; that key is `=`.)
+-- Keyed by `e.code`, each mapped to the unshifted US-layout character, so ⌃⇧`
+-- records as `ctrl+shift+``, not `~`. `+` is left out because it separates the
+-- parts of a combination; that key records as `=`.
 local PUNCTUATION: { [string]: string } = {
 	Backquote = "`",
 	Minus = "-",
@@ -79,7 +79,7 @@ function M.combo_of(e: KeyEvent): string?
 	if not key and string.match(e.key, "^%w$") then
 		key = string.lower(e.key)
 	end
-	-- (No physical key given: a punctuation character as typed.)
+	-- `e.code` is nil when the platform doesn't report the physical key.
 	if not key and not e.code and string.match(e.key, "^%p$") and e.key ~= "+" then
 		key = e.key
 	end
@@ -112,28 +112,27 @@ function M.combo_of(e: KeyEvent): string?
 	return table.concat(parts, "+")
 end
 
--- The modifiers held now, followed from here on. (Read at load: the host
--- follows the keys only once something has.)
-local held = ui.modifiers
+-- Read at load: the host updates `ui.modifiers` only after a script has read it.
+local modifiers = ui.modifiers
 local mac = string.find(ui.shortcut_text("cmd"), "⌘", 1, true) ~= nil
 
--- The modifiers held now, as a combination with no key yet (`ctrl+alt`,
--- "" for none), tracked: named as `combo_of` names them.
-function M.held(): string
+-- Returns the held modifiers as a combination without a key, such as `ctrl+alt`,
+-- or "" when none are held. A function that calls it reruns when they change.
+function M.held_combo(): string
 	local parts = {}
-	if held.control:get() then
+	if modifiers.control:get() then
 		table.insert(parts, if mac then "ctrl" else "cmd")
 	end
-	if held.meta:get() and not mac then
+	if modifiers.meta:get() and not mac then
 		table.insert(parts, "meta")
 	end
-	if held.alt:get() then
+	if modifiers.alt:get() then
 		table.insert(parts, "alt")
 	end
-	if held.shift:get() then
+	if modifiers.shift:get() then
 		table.insert(parts, "shift")
 	end
-	if held.meta:get() and mac then
+	if modifiers.meta:get() and mac then
 		table.insert(parts, "cmd")
 	end
 	return table.concat(parts, "+")
@@ -203,9 +202,9 @@ M.Recorder = ui.component(function(props: Props): Node
 					if not listening:get() then
 						return M.shown(props.value())
 					end
-					-- The modifiers held so far (⌃⌥…), so a press shows it was
-					-- heard before its key comes; none yet, the prompt.
-					local keys = M.held()
+					-- Shows held modifiers before the key arrives, so pressing
+					-- Control or Option alone visibly registers.
+					local keys = M.held_combo()
 					return if keys == "" then locale.s("ds.shortcut_recorder.press_waiting") else `{ui.shortcut_text(keys)}…`
 				end,
 			},
