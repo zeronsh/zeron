@@ -17,6 +17,16 @@ export type Quote = { text: string, who: string, from: string? }
 -- An excerpt's most characters.
 local EXCERPT = 72
 
+-- The first `bytes` of `text`, whole characters only: a cut in the middle of
+-- a character shows as the replacement character.
+local function first_bytes(text: string, bytes: number): string
+	local e = bytes
+	while e > 0 and bit32.band(string.byte(text, e + 1) or 0, 0xC0) == 0x80 do
+		e -= 1
+	end
+	return string.sub(text, 1, e)
+end
+
 -- `text` on one line, cut at a word to a short excerpt.
 function M.excerpt(text: string, most: number?): string
 	local line = string.gsub(string.gsub(text, "%s+", " "), "^ ", "")
@@ -34,7 +44,7 @@ end
 -- detail at its own edge, as the others do.
 function M.flat(text: string): string
 	local line = string.gsub(string.gsub(text, "%s+", " "), "^ ", "")
-	return string.sub(line, 1, 240)
+	return first_bytes(line, 240)
 end
 
 -- What of a selection's first word it missed, from `source`, the text it
@@ -45,8 +55,10 @@ function M.lead(selected: string, source: string): string
 		return ""
 	end
 	-- (The few characters that open it: past them, markdown's markers may
-	-- part the source from what shows.)
-	local at = string.find(source, string.sub(head, 1, 12), 1, true)
+	-- part the source from what shows. Whole characters only: half of one
+	-- is no word, and a source cut in the middle of one shows as the
+	-- replacement character.)
+	local at = string.find(source, first_bytes(head, 12), 1, true)
 	if not at then
 		return ""
 	end

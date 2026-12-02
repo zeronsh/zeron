@@ -55,6 +55,36 @@ local look = require("@self/look")
 
 -- A link's context menu entry (ds/links, ds/context_menu's).
 export type LinkEntry = Links.Entry
+
+-- A wide character (Chinese, Japanese, Korean, an emoji): two columns as it
+-- is drawn, where the others are one.
+local function wide(c: number): boolean
+	return (c >= 0x1100 and c <= 0x115F)
+		or (c >= 0x2E80 and c <= 0x303E)
+		or (c >= 0x3041 and c <= 0x33FF)
+		or (c >= 0x3400 and c <= 0x4DBF)
+		or (c >= 0x4E00 and c <= 0x9FFF)
+		or (c >= 0xA000 and c <= 0xA4CF)
+		or (c >= 0xAC00 and c <= 0xD7A3)
+		or (c >= 0xF900 and c <= 0xFAFF)
+		or (c >= 0xFE30 and c <= 0xFE6F)
+		or (c >= 0xFF00 and c <= 0xFF60)
+		or (c >= 0xFFE0 and c <= 0xFFE6)
+		or (c >= 0x1F300 and c <= 0x1FAFF)
+		or (c >= 0x20000 and c <= 0x3FFFD)
+end
+
+-- The columns a text takes as it is drawn: a character each, a wide one two.
+-- (Bytes are no columns: a Chinese character is three of them, and would
+-- take a third of the room it does.)
+local function columns(text: string): number
+	local n = 0
+	for _, c in utf8.codes(text) do
+		n += if wide(c) then 2 else 1
+	end
+	return n
+end
+
 export type Props = {
 	veil: boolean?,
 	veil_seed: boolean?,
@@ -143,6 +173,10 @@ local VEIL_MIN, VEIL_MAX, VEIL_EMA_SEED, VEIL_GAP_MAX = 120, 400, 160, 1000
 local VEIL_SETTLE = 50
 type VeilChunk = { from: number, to: number, started: number, ms: number, boost: number }
 type VeilElem = { text: string, chunks: { VeilChunk }, ema: number, last: number? }
+-- A stretch two texts share, as the mender moved the markers between them:
+-- where it starts in the old one (`o`), in the new one (`n`), and how many
+-- bytes long it is (`l`).
+type Sync = { o: number, n: number, l: number }
 type Veil = {
 	elems: { [string]: VeilElem },
 	seeding: boolean,
@@ -212,15 +246,24 @@ local function is_md_syntax(b: number): boolean
 end
 -- When `new` diverges from `old` before `#old` only because unclosed inline
 -- markdown markers (like `2**3` or `[INFO`) appeared or vanished as a block
--- settled, return the byte index in `new` up to which `old` was already shown.
-local function syntax_covered(old: string, new: string, p: number): number?
+-- settled, the two texts hold the same words: a marker is not a word. So
+-- where they differ is only where the markers went.
+-- `syntax_sync` returns the stretches the two texts share (each: where it
+-- starts in `old`, in `new`, and how many bytes long it is) and where in
+-- `new` `old`'s words end. A word's place in `old` is then found in `new`
+-- through `place`.
+local function syntax_sync(old: string, new: string, p: number): ({ Sync }?, number?)
 	local i, j = p + 1, p + 1
 	local olen, nlen = #old, #new
+	local runs: { Sync } = {}
+	-- (The stretch they share so far: from the start, the words are the same.)
+	local ro, rn = 0, 0
 	while i <= olen and j <= nlen do
 		if string.byte(old, i) == string.byte(new, j) then
 			i += 1
 			j += 1
 		else
+			table.insert(runs, { o = ro, n = rn, l = i - 1 - ro })
 			local skipped = 0
 			while skipped < 4 and j + skipped <= nlen and is_md_syntax(string.byte(new, j + skipped)) do
 				skipped += 1
@@ -238,19 +281,36 @@ local function syntax_covered(old: string, new: string, p: number): number?
 					return nil
 				end
 			end
+			-- (The words go on, the markers having gone or come.)
+			ro, rn = i - 1, j - 1
 		end
 	end
+	table.insert(runs, { o = ro, n = rn, l = i - 1 - ro })
 	while i <= olen and is_md_syntax(string.byte(old, i)) do
 		i += 1
 	end
 	if i <= olen then
 		return nil
 	end
-	local covered = j - 1
+	local covered = rn + (i - 1 - ro)
 	while covered > 0 and covered < nlen and bit32.band(string.byte(new, covered + 1), 0xC0) == 0x80 do
 		covered -= 1
 	end
-	return covered
+	return runs, covered
+end
+-- A byte offset in `old` as one in `new`: the stretch the words are in says
+-- where they went (and a word the mender took away is nowhere).
+local function place(runs: { Sync }, at: number): number
+	for _, r in runs do
+		if at <= r.o + r.l then
+			if at < r.o then
+				return r.n
+			end
+			return r.n + (at - r.o)
+		end
+	end
+	local last = runs[#runs]
+	return last.n + last.l
 end
 -- What of `text` is still fading, after what's newly arrived is added.
 -- `id` identifies the element by its stable tree path, independent of deferred
@@ -274,30 +334,27 @@ local function veil_chunks(v: Veil, id: string, text: string, seed: boolean?): {
 		end
 		local covered = p
 		local shifted = false
+		local runs: { Sync }? = nil
 		if p < #e.text then
-			local repaired = syntax_covered(e.text, text, p)
-			if repaired then
-				covered = repaired
+			local synced, upto = syntax_sync(e.text, text, p)
+			if synced then
+				runs = synced
+				covered = upto
 				shifted = true
 			end
 		end
 		local kept: { VeilChunk } = {}
-		if shifted then
-			local delta = covered - #e.text
+		if shifted and runs then
+			-- The words moved (the markers went or came): a chunk's place in
+			-- the new text is where its words are now, which is not one shift
+			-- for all of them (the markers went at more than one place).
 			for _, c in e.chunks do
-				if c.to <= p then
+				local from = math.clamp(place(runs, c.from), 0, covered)
+				local to = math.clamp(place(runs, c.to), from, covered)
+				c.from = from
+				c.to = to
+				if c.from < c.to then
 					table.insert(kept, c)
-				elseif c.from < p then
-					c.to = math.clamp(c.to + delta, p, covered)
-					if c.from < c.to then
-						table.insert(kept, c)
-					end
-				else
-					c.from = math.clamp(c.from + delta, p, covered)
-					c.to = math.clamp(c.to + delta, p, covered)
-					if c.from < c.to then
-						table.insert(kept, c)
-					end
 				end
 			end
 		else
@@ -1043,11 +1100,11 @@ local TableBlock = ui.component(function(props: { b: any, ctx: Ctx?, veil_id: st
 	for c, head in b.head do
 		local htext = cell_text(head)
 		heads[c] = htext
-		local longest = #htext
+		local longest = columns(htext)
 		local numbers, filled = true, 0
 		for _, row in b.rows do
 			local text = cell_text(row[c] or {})
-			longest = math.max(longest, #text)
+			longest = math.max(longest, columns(text))
 			if text ~= "" then
 				filled += 1
 				numbers = numbers and is_number(text)
@@ -1870,7 +1927,7 @@ local function estimate(b: any): number
 	local function chars(runs: any): number
 		local n = 0
 		for _, r in runs or {} do
-			n += #(r.x or "")
+			n += columns(r.x or "")
 		end
 		return n
 	end
@@ -1908,7 +1965,7 @@ local function estimate(b: any): number
 		for _, row in b.rows or {} do
 			local longest = 0
 			for _, cell in row do
-				longest = math.max(longest, #cell_text(cell))
+				longest = math.max(longest, columns(cell_text(cell)))
 			end
 			h += 17 + 20 * math.max(1, math.ceil(longest / 64))
 		end
