@@ -602,17 +602,24 @@ fn reconcile_list(
         {
             // If `.source.json` hit a transient read failure (e.g. after an
             // engine restart before the engine has its own cached source, or if
-            // the root moved mid-scan), preserve desktop's last known source so
-            // `gone()` does not misclassify the plugin as replaced and erase
-            // persisted UI state. Once a known prior source is restored, clear
-            // `source_indeterminate` on the merged row so a genuine future
-            // origin change is still detected; on a cold start where `old` also
-            // had no source, keep `source_indeterminate: true` until resolved.
+            // the root moved mid-scan), preserve desktop's last known origin
+            // (whether a non-null external source OR a confirmed absent/local
+            // source) so `gone()` neither forgets a live plugin nor loses a
+            // confirmed local origin if a different plugin later replaces it.
+            // On a cold start where `old` itself had `source_indeterminate`,
+            // keep `source_indeterminate: true` until resolved.
+            let old_source_known = !old.json["source_indeterminate"].as_bool().unwrap_or(false);
             if existing.json["source_indeterminate"].as_bool().unwrap_or(false)
                 && existing.json["source"].is_null()
-                && !old.json["source"].is_null()
+                && old_source_known
             {
-                existing.json["source"] = old.json["source"].clone();
+                if old.json["source"].is_null() {
+                    if let Some(obj) = existing.json.as_object_mut() {
+                        obj.remove("source");
+                    }
+                } else {
+                    existing.json["source"] = old.json["source"].clone();
+                }
                 existing.json["source_indeterminate"] = json!(false);
             }
             // Similarly, if `.updates/<id>.json` hit a transient read failure
@@ -5010,7 +5017,7 @@ mod tests {
         assert_eq!(cold_first[0].json["source_indeterminate"], json!(true));
         let (_, cold_gone_2) = reconcile_list(
             &cold_first,
-            vec![focus_with_update],
+            vec![focus_with_update.clone()],
             true,
             true,
             false,
@@ -5020,6 +5027,50 @@ mod tests {
             cold_gone_2.is_empty(),
             "recovering a cold-start indeterminate source must NOT call forget(): {cold_gone_2:?}"
         );
+
+        // 11. Confirmed local/absent source (`source: null, source_indeterminate: false`)
+        //     passing through an indeterminate frame MUST retain its confirmed local
+        //     origin so replacing it with a Git plugin DOES call `forget()`.
+        let local_confirmed = item(json!({
+            "id": "focus", "name": "Focus", "builtin": false, "status": "on",
+            "hash": "h-local"
+        }));
+        let local_indeterminate = item(json!({
+            "id": "focus", "name": "Focus", "builtin": false, "status": "on",
+            "hash": "h-local",
+            "source_indeterminate": true
+        }));
+        let (after_local_indet, gone_local_1) = reconcile_list(
+            &[local_confirmed],
+            vec![local_indeterminate],
+            true,
+            true,
+            false,
+            false,
+        );
+        assert!(
+            gone_local_1.is_empty(),
+            "transient indeterminate read on confirmed local plugin must NOT forget: {gone_local_1:?}"
+        );
+        assert_eq!(
+            after_local_indet[0].json["source_indeterminate"],
+            json!(false),
+            "confirmed local origin must be preserved across indeterminate frame"
+        );
+        let (_, gone_local_to_git) = reconcile_list(
+            &after_local_indet,
+            vec![focus_with_update],
+            true,
+            true,
+            false,
+            false,
+        );
+        assert_eq!(
+            gone_local_to_git.len(),
+            1,
+            "replacing a confirmed local plugin with a Git plugin after an indeterminate frame MUST forget old state"
+        );
+        assert_eq!(gone_local_to_git[0].0, "focus");
 
         // 9. Restarted engine with unreadable `.state.json` AND unready roots MUST withhold
         //    previously running user and built-in plugins (unloading VMs and stripping grants)

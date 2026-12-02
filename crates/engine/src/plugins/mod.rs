@@ -3040,33 +3040,41 @@ impl Plugins {
         }
     }
 
-    /// Persist a state change strictly atomically under `state_io`: does NOT
-    /// mutate in-memory `State` or leave `state_dirty` set unless the updated
-    /// `.state.json` is actually written to disk. Used by `NewPlugin` so a
-    /// failed creation never leaves an orphan `own` grant in memory.
-    fn update_state_strict(&self, change: impl FnOnce(&mut State)) -> Result<(), RpcError> {
+    /// Persist a state change strictly atomically inside `created`'s pinned
+    /// root handle under `state_io`: verifies the live `plugins_dir` still
+    /// matches `created`'s pinned root identity and that `created`'s child
+    /// directory still matches its creation identity both before and after
+    /// writing `.state.json`, never committing `own` in memory if the root or
+    /// child was concurrently replaced.
+    fn update_state_strict_in_created(
+        &self,
+        created: &snapshot::CreatedDir,
+        change: impl FnOnce(&mut State),
+    ) -> Result<(), RpcError> {
         let io = lock(&self.inner.state_io);
         if !self.try_reload_unreadable_state_locked(&io) {
             return Err(failed(STATE_UNREADABLE_ERROR));
         }
-        let was_dirty = self.inner.state_dirty.load(Ordering::SeqCst);
-        let mut next = lock(&self.inner.state).clone();
-        change(&mut next);
-        match self.persist_state_locked(&io, &next, true) {
-            Ok(true) => {
-                *lock(&self.inner.state) = next;
-                self.inner.state_gen.fetch_add(1, Ordering::SeqCst);
-                Ok(())
-            }
-            Ok(false) => {
-                self.inner.state_dirty.store(was_dirty, Ordering::SeqCst);
-                Err(failed(PLUGINS_ROOT_UNAVAILABLE_ERROR))
-            }
-            Err(err) => {
-                self.inner.state_dirty.store(was_dirty, Ordering::SeqCst);
-                Err(failed(err))
-            }
+        if !created.root_matches_path(&self.inner.plugins_dir) || !created.child_still_present() {
+            return Err(failed(PLUGINS_ROOT_UNAVAILABLE_ERROR));
         }
+        let previous = lock(&self.inner.state).clone();
+        let mut next = previous.clone();
+        change(&mut next);
+        let bytes = serde_json::to_vec_pretty(&next).unwrap_or_default();
+        created
+            .write_private_in_root(status::STATE_FILE, &bytes)
+            .map_err(|_| failed("Couldn't save your plugin choices"))?;
+        if !created.root_matches_path(&self.inner.plugins_dir) || !created.child_still_present() {
+            let prev_bytes = serde_json::to_vec_pretty(&previous).unwrap_or_default();
+            let _ = created.write_private_in_root(status::STATE_FILE, &prev_bytes);
+            return Err(failed(PLUGINS_ROOT_UNAVAILABLE_ERROR));
+        }
+        *lock(&self.inner.state) = next;
+        self.inner.state_dirty.store(false, Ordering::SeqCst);
+        self.inner.state_gen.fetch_add(1, Ordering::SeqCst);
+        self.inner.user_root_initialized.store(true, Ordering::SeqCst);
+        Ok(())
     }
 
     /// Native MCP servers for a local run: plugins `on`, with `native`
@@ -3449,7 +3457,7 @@ impl Plugins {
                         &key,
                     )?;
                     lock(&this.inner.written).insert(id.clone(), signed_bytes);
-                    if let Err(err) = this.update_state_strict(|state| {
+                    if let Err(err) = this.update_state_strict_in_created(&created, |state| {
                         state.own.insert(id.clone());
                     }) {
                         lock(&this.inner.written).remove(&id);

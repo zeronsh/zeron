@@ -4802,4 +4802,69 @@ async fn plugins_new_plugin_rollback_clears_ownership_and_preserves_replacement_
             .load(std::sync::atomic::Ordering::SeqCst),
         "failed NewPlugin must NOT leave state_dirty=true"
     );
+    std::fs::remove_dir_all(&state_blocker).unwrap();
+
+    // Test 3: `create_dir_tree_nofollow` refuses to replace an existing empty
+    // directory (`AlreadyExists`), leaving no private `.new-*` temp dir behind.
+    std::fs::create_dir(f.plugins.plugins_dir().join("existing-empty")).unwrap();
+    assert_eq!(
+        super::snapshot::create_dir_tree_nofollow(
+            f.plugins.plugins_dir(),
+            "existing-empty",
+            &[("init.luau", b"return 1")],
+        )
+        .err(),
+        Some(super::snapshot::CreateDirTreeError::AlreadyExists),
+        "create_dir_tree_nofollow must refuse to overwrite an existing empty directory"
+    );
+    assert!(
+        std::fs::read_dir(f.plugins.plugins_dir())
+            .unwrap()
+            .flatten()
+            .all(|e| !e.file_name().to_string_lossy().starts_with(".new-")),
+        "failed create_dir_tree_nofollow must clean up its private staging directory"
+    );
+
+    // Test 4: If `plugins_dir` is swapped for a different real directory
+    // between scaffold creation and `update_state_strict_in_created`, state
+    // persistence is refused, `state.own` is NOT granted in memory, the
+    // replacement root's `.state.json` is untouched, and `created.rollback()`
+    // cleans up only the original pinned root.
+    let created2 = super::snapshot::create_dir_tree_nofollow(
+        f.plugins.plugins_dir(),
+        "swapped-root",
+        &[("init.luau", b"return 1")],
+    )
+    .unwrap();
+    let orig_root = f.data.join("plugins-orig-swap");
+    let other_root = f.data.join("plugins-other-swap");
+    std::fs::create_dir_all(&other_root).unwrap();
+    std::fs::write(other_root.join(super::status::STATE_FILE), "{}").unwrap();
+    std::fs::rename(f.plugins.plugins_dir(), &orig_root).unwrap();
+    std::fs::rename(&other_root, f.plugins.plugins_dir()).unwrap();
+
+    let commit_err = f
+        .plugins
+        .update_state_strict_in_created(&created2, |state| {
+            state.own.insert("swapped-root".into());
+        })
+        .unwrap_err();
+    assert!(
+        commit_err.to_string().contains("temporarily unavailable"),
+        "expected unavailable root refusal on swapped root, got: {commit_err}"
+    );
+    created2.rollback();
+    assert!(
+        !lock(&f.plugins.inner.state).own.contains("swapped-root"),
+        "swapped plugins root must NOT commit own[id] in memory"
+    );
+    assert_eq!(
+        std::fs::read_to_string(f.plugins.plugins_dir().join(super::status::STATE_FILE)).unwrap(),
+        "{}",
+        "replacement root's .state.json must NOT be modified"
+    );
+    assert!(
+        !orig_root.join("swapped-root").exists(),
+        "rollback must clean up the created directory inside the original pinned root"
+    );
 }

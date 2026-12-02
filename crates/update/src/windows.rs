@@ -396,29 +396,37 @@ fn install_version_files(
 
 mod win_nofollow_rename {
     use std::ffi::OsStr;
-    use std::io;
+    use std::io::{self, Read as _};
     use std::os::windows::ffi::OsStrExt as _;
     use std::os::windows::io::{AsHandle as _, AsRawHandle as _, BorrowedHandle, FromRawHandle as _, OwnedHandle};
     use std::path::Path;
     use std::ptr;
     use std::sync::atomic::{AtomicU32, Ordering};
 
+    use sha2::{Digest as _, Sha256};
     use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, CreateFileW, DELETE, FILE_ATTRIBUTE_DIRECTORY,
         FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-        FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
-        FILE_SHARE_WRITE, GetFileInformationByHandle, OPEN_EXISTING, SYNCHRONIZE,
+        FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileInformationByHandle, OPEN_EXISTING, SYNCHRONIZE,
     };
 
     const OBJ_DONT_REPARSE: u32 = 0x0000_1000;
     const FILE_DIRECTORY_FILE: u32 = 0x0000_0001;
     const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x0000_0020;
+    const FILE_NON_DIRECTORY_FILE: u32 = 0x0000_0040;
     const FILE_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
     const FILE_RENAME_INFORMATION_CLASS: u32 = 10;
+    const FILE_DISPOSITION_INFORMATION_CLASS: u32 = 13;
     const STATUS_INVALID_PARAMETER: i32 = 0xC000_000Du32 as i32;
     const STATUS_REPARSE_POINT_ENCOUNTERED: i32 = 0xC000_050Bu32 as i32;
     const ERROR_REPARSE_POINT_ENCOUNTERED: i32 = 4395;
+
+    #[repr(C)]
+    struct FileDispositionInformation {
+        delete_file: u8,
+    }
 
     #[repr(C)]
     struct UnicodeString {
@@ -635,56 +643,312 @@ mod win_nofollow_rename {
         }
     }
 
-    /// Move `<directory>\beta\<version>` back into `<stage_dir>\package\beta\<version>`
-    /// strictly relative to verified nofollow directory handles at every parent
-    /// (`directory` -> `beta` -> `<version>` and `stage_dir` -> `package` -> `beta`),
-    /// never traversing a junction or symlink anywhere in either tree.
-    pub(super) fn move_version_dir_back_nofollow(
+    fn is_real_file_handle(handle: BorrowedHandle<'_>) -> io::Result<bool> {
+        let mut info = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::zeroed();
+        // SAFETY: `handle` is valid and `info` is writable.
+        let ok = unsafe { GetFileInformationByHandle(handle.as_raw_handle(), info.as_mut_ptr()) };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `GetFileInformationByHandle` initialized `info` on success.
+        let attrs = unsafe { info.assume_init() }.dwFileAttributes;
+        Ok((attrs & FILE_ATTRIBUTE_DIRECTORY) == 0 && (attrs & FILE_ATTRIBUTE_REPARSE_POINT) == 0)
+    }
+
+    pub(super) enum ReadChildFileError {
+        NotFound,
+        NotRealFile,
+        Io(io::Error),
+    }
+
+    fn open_child_nofollow_raw(
+        parent: BorrowedHandle<'_>,
+        name: &str,
+        access: u32,
+        extra_options: u32,
+    ) -> io::Result<OwnedHandle> {
+        static ATTRS: AtomicU32 = AtomicU32::new(OBJ_DONT_REPARSE);
+        let name_u16: Vec<u16> = OsStr::new(name).encode_wide().collect();
+        let byte_len = validate_child_name(&name_u16)?;
+        let uname = UnicodeString {
+            length: byte_len,
+            maximum_length: byte_len,
+            buffer: name_u16.as_ptr() as *mut u16,
+        };
+        let share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+        let open_options = FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT | extra_options;
+
+        let try_open = |attrs: u32| -> Result<OwnedHandle, i32> {
+            let obj = ObjectAttributes {
+                length: std::mem::size_of::<ObjectAttributes>() as u32,
+                root_directory: parent.as_raw_handle(),
+                object_name: &uname,
+                attributes: attrs,
+                security_descriptor: ptr::null_mut(),
+                security_quality_of_service: ptr::null_mut(),
+            };
+            let mut raw: HANDLE = ptr::null_mut();
+            let mut iosb = IoStatusBlock { status: 0, information: 0 };
+            // SAFETY: `obj` and `uname` live across the synchronous `NtOpenFile` call.
+            let status = unsafe { NtOpenFile(&mut raw, access, &obj, &mut iosb, share, open_options) };
+            if status >= 0 {
+                // SAFETY: `raw` is a newly created kernel handle on NT_SUCCESS.
+                Ok(unsafe { OwnedHandle::from_raw_handle(raw) })
+            } else {
+                Err(status)
+            }
+        };
+
+        let cur = ATTRS.load(Ordering::Relaxed);
+        match try_open(cur) {
+            Err(STATUS_INVALID_PARAMETER) if cur == OBJ_DONT_REPARSE => {
+                ATTRS.store(0, Ordering::Relaxed);
+                try_open(0)
+            }
+            other => other,
+        }
+        .map_err(ntstatus_to_io_error)
+    }
+
+    pub(super) fn open_child_real_file_nofollow(
+        parent: BorrowedHandle<'_>,
+        name: &str,
+    ) -> Result<std::fs::File, ReadChildFileError> {
+        let handle = match open_child_nofollow_raw(
+            parent,
+            name,
+            FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            FILE_NON_DIRECTORY_FILE,
+        ) {
+            Ok(h) => h,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                return Err(ReadChildFileError::NotFound);
+            }
+            Err(err)
+                if err.raw_os_error() == Some(ERROR_REPARSE_POINT_ENCOUNTERED)
+                    || err.kind() == io::ErrorKind::IsADirectory =>
+            {
+                return Err(ReadChildFileError::NotRealFile);
+            }
+            Err(err) => return Err(ReadChildFileError::Io(err)),
+        };
+        match is_real_file_handle(handle.as_handle()) {
+            Ok(true) => Ok(std::fs::File::from(handle)),
+            Ok(false) => Err(ReadChildFileError::NotRealFile),
+            Err(err) => Err(ReadChildFileError::Io(err)),
+        }
+    }
+
+    pub(super) fn read_child_real_file_string_nofollow(
+        parent: BorrowedHandle<'_>,
+        name: &str,
+    ) -> Result<String, ReadChildFileError> {
+        let mut file = open_child_real_file_nofollow(parent, name)?;
+        let mut text = String::new();
+        file.read_to_string(&mut text)
+            .map_err(ReadChildFileError::Io)?;
+        Ok(text)
+    }
+
+    pub(super) fn delete_child_real_file_nofollow(parent: BorrowedHandle<'_>, name: &str) {
+        let Ok(handle) = open_child_nofollow_raw(
+            parent,
+            name,
+            DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            FILE_NON_DIRECTORY_FILE,
+        ) else {
+            return;
+        };
+        let info = FileDispositionInformation { delete_file: 1 };
+        let mut iosb = IoStatusBlock { status: 0, information: 0 };
+        // SAFETY: `handle` is open with `DELETE`, `info` matches `FileDispositionInformation`.
+        let _ = unsafe {
+            NtSetInformationFile(
+                handle.as_raw_handle(),
+                &mut iosb,
+                (&raw const info).cast(),
+                std::mem::size_of::<FileDispositionInformation>() as u32,
+                FILE_DISPOSITION_INFORMATION_CLASS,
+            )
+        };
+    }
+
+    pub(super) enum VerifyStageError {
+        Transient(io::Error),
+        Invalid,
+    }
+
+    /// Verify `sha256` + `zeron.exe` strictly relative to the already-open
+    /// `stage_h` handle, distinguishing transient OS read/sharing errors from
+    /// missing or mismatched checksums.
+    pub(super) fn verify_staged_exe_in_handle(
+        stage_h: BorrowedHandle<'_>,
+    ) -> Result<(), VerifyStageError> {
+        let expected_raw = match read_child_real_file_string_nofollow(stage_h, "sha256") {
+            Ok(text) => text,
+            Err(ReadChildFileError::Io(err))
+                if super::super::is_transient_io_error(&err) =>
+            {
+                return Err(VerifyStageError::Transient(err));
+            }
+            Err(_) => return Err(VerifyStageError::Invalid),
+        };
+        let expected = expected_raw.trim();
+        if expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(VerifyStageError::Invalid);
+        }
+        let mut exe = match open_child_real_file_nofollow(stage_h, "zeron.exe") {
+            Ok(file) => file,
+            Err(ReadChildFileError::Io(err))
+                if super::super::is_transient_io_error(&err) =>
+            {
+                return Err(VerifyStageError::Transient(err));
+            }
+            Err(_) => return Err(VerifyStageError::Invalid),
+        };
+        let mut hasher = Sha256::new();
+        let mut buf = [0u8; 65536];
+        loop {
+            match exe.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => hasher.update(&buf[..n]),
+                Err(err) if super::super::is_transient_io_error(&err) => {
+                    return Err(VerifyStageError::Transient(err));
+                }
+                Err(_) => return Err(VerifyStageError::Invalid),
+            }
+        }
+        let actual = format!("{:x}", hasher.finalize());
+        if actual == expected.to_ascii_lowercase() {
+            Ok(())
+        } else {
+            Err(VerifyStageError::Invalid)
+        }
+    }
+
+    pub(super) enum MoveBackError {
+        /// `<directory>\beta` or `<directory>\beta\<version>` does not exist.
+        SourceMissing,
+        /// `package\beta\<version>` already exists inside the pinned `stage_h`.
+        DestinationAlreadyExists,
+        /// Any other failure (missing destination `package`/`beta`, junction,
+        /// sharing violation, etc.) while `<directory>\beta\<version>` still exists.
+        Failed(io::Error),
+    }
+
+    /// Open `directory` and its direct child staging directory `stage_dir`
+    /// strictly relative to `directory_h` so every subsequent check and rename
+    /// shares the exact same pinned handles.
+    pub(super) fn open_stage_handles(
         staged: &Path,
         directory: &Path,
-        version: &str,
-    ) -> io::Result<()> {
+    ) -> io::Result<(OwnedHandle, OwnedHandle)> {
         let stage_dir = staged
             .parent()
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "staged update has no parent"))?;
+        let stage_parent = stage_dir
+            .parent()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "stage has no parent"))?;
+        let same_parent = stage_parent == directory
+            || (std::fs::canonicalize(stage_parent).ok() == std::fs::canonicalize(directory).ok()
+                && std::fs::canonicalize(directory).is_ok());
+        if !same_parent {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "staged update is not inside the installation directory",
+            ));
+        }
+        let stage_name = stage_dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid stage folder name"))?;
         let directory_h = open_real_dir_nofollow(directory)?;
-        let installed_beta_h = open_child_real_dir_nofollow(
+        let stage_h = open_child_real_dir_nofollow(
             directory_h.as_handle(),
-            super::BETA,
+            stage_name,
             FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
         )?;
-        let target_h = open_child_real_dir_nofollow(
+        Ok((directory_h, stage_h))
+    }
+
+    /// Move `<directory_h>\beta\<version>` back into `<stage_h>\package\beta\<version>`
+    /// strictly relative to the already-pinned `directory_h` and `stage_h` handles,
+    /// distinguishing `SourceMissing` from destination errors.
+    pub(super) fn move_version_dir_back_from_handles(
+        directory_h: BorrowedHandle<'_>,
+        stage_h: BorrowedHandle<'_>,
+        version: &str,
+    ) -> Result<(), MoveBackError> {
+        let installed_beta_h = match open_child_real_dir_nofollow(
+            directory_h,
+            super::BETA,
+            FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+        ) {
+            Ok(h) => h,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                return Err(MoveBackError::SourceMissing);
+            }
+            Err(err) => return Err(MoveBackError::Failed(err)),
+        };
+        let target_h = match open_child_real_dir_nofollow(
             installed_beta_h.as_handle(),
             version,
             DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
-        )?;
-        let stage_dir_h = open_real_dir_nofollow(stage_dir)?;
+        ) {
+            Ok(h) => h,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                return Err(MoveBackError::SourceMissing);
+            }
+            Err(err) => return Err(MoveBackError::Failed(err)),
+        };
         let package_h = open_child_real_dir_nofollow(
-            stage_dir_h.as_handle(),
+            stage_h,
             super::PACKAGE,
             FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
-        )?;
+        )
+        .map_err(MoveBackError::Failed)?;
         let incoming_beta_h = open_child_real_dir_nofollow(
             package_h.as_handle(),
             super::BETA,
             FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
-        )?;
-        rename_open_dir_into(target_h.as_handle(), incoming_beta_h.as_handle(), version)
+        )
+        .map_err(MoveBackError::Failed)?;
+        match rename_open_dir_into(target_h.as_handle(), incoming_beta_h.as_handle(), version) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                Err(MoveBackError::DestinationAlreadyExists)
+            }
+            Err(err) => Err(MoveBackError::Failed(err)),
+        }
     }
 }
 
 /// Move a version folder back from `<install>\beta\<version>` into
-/// `package\beta\<version>` strictly via verified nofollow handles when a
-/// subsequent apply step (such as [`swap_into_place`]) fails, keeping the
-/// staged update intact for retry.
+/// `package\beta\<version>` strictly via verified nofollow handles pinned under
+/// `directory_h` when a subsequent apply step (such as [`swap_into_place`])
+/// fails, keeping the staged update intact for retry.
 ///
-/// Clears [`MOVED_VERSION_FILES`] ONLY when the rename back succeeds; if a
-/// transient sharing lock blocks rollback, the marker stays on disk so
-/// [`recover_moved_staged_version_files`] completes the rollback on the next
-/// retry before validating the stage.
+/// Clears [`MOVED_VERSION_FILES`] strictly relative to `stage_h` ONLY when the
+/// rename back succeeds; if a transient sharing lock blocks rollback, the
+/// marker stays on disk so [`recover_moved_staged_version_files`] completes
+/// rollback on retry before validating the stage.
 fn restore_staged_version_files(staged: &Path, directory: &Path, version: &str) -> bool {
-    if win_nofollow_rename::move_version_dir_back_nofollow(staged, directory, version).is_ok() {
-        let _ = std::fs::remove_file(staged.with_file_name(MOVED_VERSION_FILES));
+    use std::os::windows::io::AsHandle as _;
+    let Ok((directory_h, stage_h)) = win_nofollow_rename::open_stage_handles(staged, directory)
+    else {
+        return false;
+    };
+    if win_nofollow_rename::move_version_dir_back_from_handles(
+        directory_h.as_handle(),
+        stage_h.as_handle(),
+        version,
+    )
+    .is_ok()
+    {
+        win_nofollow_rename::delete_child_real_file_nofollow(
+            stage_h.as_handle(),
+            MOVED_VERSION_FILES,
+        );
         let _ = std::fs::remove_dir(directory.join(BETA));
         true
     } else {
@@ -695,56 +959,67 @@ fn restore_staged_version_files(staged: &Path, directory: &Path, version: &str) 
 /// Complete any interrupted rollback recorded by [`MOVED_VERSION_FILES`]
 /// before [`super::validate_windows_apply_stage`] inspects `package\beta\<version>`.
 ///
-/// Binds every parent directory (`directory` -> `beta` -> `<version>` and
-/// `<stage_dir>` -> `package` -> `beta`) to verified nofollow handles before
-/// moving anything, and only acts when the recorded version matches
-/// `probed_exe_version` (bound to the checksum-verified `staged --version`).
+/// Opens `directory_h` and its direct child `stage_h` ONCE and performs every
+/// marker read, rename, and marker deletion strictly through those pinned
+/// handles. Never moves the currently running version's own `beta\<version>`
+/// folder back into staging.
 fn recover_moved_staged_version_files(
     staged: &Path,
     directory: &Path,
     probed_exe_version: &str,
 ) -> anyhow::Result<()> {
-    let Some(stage_dir) = staged.parent() else {
-        return Ok(());
-    };
-    if !super::is_real_dir(stage_dir) {
-        bail!("staged update directory {} is not a real directory", stage_dir.display());
-    }
-    let marker = staged.with_file_name(MOVED_VERSION_FILES);
-    match std::fs::symlink_metadata(&marker) {
-        Ok(_) if super::is_real_file(&marker) => {}
-        Ok(_) => {
-            let _ = std::fs::remove_file(&marker);
+    use std::os::windows::io::AsHandle as _;
+    let (directory_h, stage_h) = win_nofollow_rename::open_stage_handles(staged, directory)
+        .with_context(|| format!("opening staged update handles in {}", directory.display()))?;
+    let recorded = match win_nofollow_rename::read_child_real_file_string_nofollow(
+        stage_h.as_handle(),
+        MOVED_VERSION_FILES,
+    ) {
+        Ok(text) => text.trim().to_owned(),
+        Err(win_nofollow_rename::ReadChildFileError::NotFound) => return Ok(()),
+        Err(win_nofollow_rename::ReadChildFileError::NotRealFile) => {
+            win_nofollow_rename::delete_child_real_file_nofollow(
+                stage_h.as_handle(),
+                MOVED_VERSION_FILES,
+            );
             return Ok(());
         }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(err) => {
-            return Err(err).with_context(|| format!("checking {}", marker.display()));
-        }
-    }
-    let recorded = match std::fs::read_to_string(&marker) {
-        Ok(text) => text.trim().to_owned(),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(err) => {
-            return Err(err).with_context(|| format!("reading {}", marker.display()));
+        Err(win_nofollow_rename::ReadChildFileError::Io(err)) => {
+            return Err(err).context("reading staged move marker");
         }
     };
-    if recorded != probed_exe_version.trim() || !valid_version(&recorded) {
-        let _ = std::fs::remove_file(&marker);
+    if recorded != probed_exe_version.trim()
+        || !valid_version(&recorded)
+        || recorded == super::app_version()
+    {
+        win_nofollow_rename::delete_child_real_file_nofollow(
+            stage_h.as_handle(),
+            MOVED_VERSION_FILES,
+        );
         return Ok(());
     }
-    match win_nofollow_rename::move_version_dir_back_nofollow(staged, directory, &recorded) {
+    match win_nofollow_rename::move_version_dir_back_from_handles(
+        directory_h.as_handle(),
+        stage_h.as_handle(),
+        &recorded,
+    ) {
         Ok(()) => {
-            let _ = std::fs::remove_file(&marker);
+            win_nofollow_rename::delete_child_real_file_nofollow(
+                stage_h.as_handle(),
+                MOVED_VERSION_FILES,
+            );
             let _ = std::fs::remove_dir(directory.join(BETA));
             Ok(())
         }
-        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-            let _ = std::fs::remove_file(&marker);
+        Err(win_nofollow_rename::MoveBackError::DestinationAlreadyExists) => {
+            win_nofollow_rename::delete_child_real_file_nofollow(
+                stage_h.as_handle(),
+                MOVED_VERSION_FILES,
+            );
             Ok(())
         }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(err).with_context(|| {
+        Err(win_nofollow_rename::MoveBackError::SourceMissing) => Ok(()),
+        Err(win_nofollow_rename::MoveBackError::Failed(err)) => Err(err).with_context(|| {
             format!(
                 "restoring {}\\{BETA}\\{recorded} back to staging before retrying update",
                 directory.display(),
@@ -883,74 +1158,145 @@ fn remove_version_files_preserving(
     let _ = std::fs::remove_dir(&installed);
 }
 
-/// Recover any interrupted staged-package version moves inside `directory`
-/// (from a crashed `apply` before `swap_into_place`) back into their
-/// `.zeron-update-*\package\beta\<version>` staging folder so startup cleanup
-/// never deletes the only recoverable copy. Any version whose rollback fails
-/// transiently (e.g. a sharing lock) is returned in the preserve set so
-/// [`remove_version_files_preserving`] leaves it intact until retry.
-fn recover_or_preserve_pending_staged_moves(directory: &Path) -> std::collections::HashSet<String> {
-    let mut preserve = std::collections::HashSet::new();
-    if !super::is_real_dir(directory) {
-        return preserve;
-    }
-    let Ok(entries) = std::fs::read_dir(directory) else {
-        return preserve;
+enum PendingMovesOutcome {
+    Preserve(std::collections::HashSet<String>),
+    /// A stage directory or its `MOVED_VERSION_FILES` marker could not be read
+    /// cleanly (e.g. sharing violation), so we cannot safely identify which
+    /// version folder is pending recovery: skip destructive cleanup this launch.
+    SkipCleanup,
+}
+
+/// Recover any interrupted pre-swap staged-package version moves inside
+/// `directory` back into their `.zeron-update-*\package\beta\<version>` folder
+/// using a single pinned `(directory_h, stage_h)` handle pair per stage.
+///
+/// - If `keep == Some(recorded)`, the executable swap already committed for the
+///   running release: deletes the stale move marker without moving `keep`'s own
+///   `beta\<recorded>` resources away.
+/// - If a stage or marker hits a transient read failure before its version can
+///   be identified, returns [`PendingMovesOutcome::SkipCleanup`].
+/// - If checksum verification or move-back fails while `<install>\beta\<recorded>`
+///   may still exist (including transient sharing locks or missing destination
+///   parent), preserves `recorded` in [`PendingMovesOutcome::Preserve`].
+fn recover_or_preserve_pending_staged_moves(
+    directory: &Path,
+    keep: Option<&str>,
+) -> PendingMovesOutcome {
+    use std::os::windows::io::AsHandle as _;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, SYNCHRONIZE,
     };
-    for entry in entries.flatten() {
+
+    let Ok(directory_h) = win_nofollow_rename::open_real_dir_nofollow(directory) else {
+        return PendingMovesOutcome::SkipCleanup;
+    };
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return PendingMovesOutcome::SkipCleanup;
+    };
+    let mut preserve = std::collections::HashSet::new();
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return PendingMovesOutcome::SkipCleanup;
+        };
         let name = entry.file_name();
-        if !name.to_string_lossy().starts_with(".zeron-update-") {
-            continue;
-        }
-        let stage_dir = entry.path();
-        if !super::is_real_dir(&stage_dir) {
-            continue;
-        }
-        let marker = stage_dir.join(MOVED_VERSION_FILES);
-        if !super::is_real_file(&marker) {
-            continue;
-        }
-        let Ok(recorded) = std::fs::read_to_string(&marker) else {
+        let Some(stage_name) = name.to_str() else {
             continue;
         };
-        let recorded = recorded.trim();
-        if !valid_version(recorded) {
+        if !stage_name.starts_with(".zeron-update-") {
             continue;
         }
-        let version_file = stage_dir.join("version");
-        if !super::is_real_file(&version_file)
-            || std::fs::read_to_string(&version_file)
-                .ok()
-                .is_none_or(|v| v.trim() != recorded)
-        {
-            continue;
-        }
-        let staged_exe = stage_dir.join("zeron.exe");
-        if verify(&staged_exe).is_err() {
-            continue;
-        }
-        match win_nofollow_rename::move_version_dir_back_nofollow(&staged_exe, directory, recorded) {
-            Ok(()) => {
-                let _ = std::fs::remove_file(&marker);
+        let stage_h = match win_nofollow_rename::open_child_real_dir_nofollow(
+            directory_h.as_handle(),
+            stage_name,
+            FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+        ) {
+            Ok(h) => h,
+            Err(err) if super::is_transient_io_error(&err) => {
+                return PendingMovesOutcome::SkipCleanup;
             }
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                let _ = std::fs::remove_file(&marker);
+            Err(_) => continue,
+        };
+        let recorded = match win_nofollow_rename::read_child_real_file_string_nofollow(
+            stage_h.as_handle(),
+            MOVED_VERSION_FILES,
+        ) {
+            Ok(text) => text.trim().to_owned(),
+            Err(win_nofollow_rename::ReadChildFileError::NotFound)
+            | Err(win_nofollow_rename::ReadChildFileError::NotRealFile) => continue,
+            Err(win_nofollow_rename::ReadChildFileError::Io(_)) => {
+                return PendingMovesOutcome::SkipCleanup;
             }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(_) => {
-                preserve.insert(recorded.to_owned());
+        };
+        if !valid_version(&recorded) {
+            continue;
+        }
+        // If we are already running `recorded`, the executable swap committed
+        // before the move marker could be cleared: NEVER move the running
+        // release's `beta\<recorded>` back into staging!
+        if keep == Some(recorded.as_str()) {
+            win_nofollow_rename::delete_child_real_file_nofollow(
+                stage_h.as_handle(),
+                MOVED_VERSION_FILES,
+            );
+            continue;
+        }
+        match win_nofollow_rename::read_child_real_file_string_nofollow(
+            stage_h.as_handle(),
+            "version",
+        ) {
+            Ok(v) if v.trim() == recorded => {}
+            Err(win_nofollow_rename::ReadChildFileError::Io(err))
+                if super::is_transient_io_error(&err) =>
+            {
+                preserve.insert(recorded);
+                continue;
+            }
+            _ => continue,
+        }
+        match win_nofollow_rename::verify_staged_exe_in_handle(stage_h.as_handle()) {
+            Ok(()) => {}
+            Err(win_nofollow_rename::VerifyStageError::Transient(_)) => {
+                preserve.insert(recorded);
+                continue;
+            }
+            Err(win_nofollow_rename::VerifyStageError::Invalid) => continue,
+        }
+        match win_nofollow_rename::move_version_dir_back_from_handles(
+            directory_h.as_handle(),
+            stage_h.as_handle(),
+            &recorded,
+        ) {
+            Ok(())
+            | Err(win_nofollow_rename::MoveBackError::DestinationAlreadyExists) => {
+                win_nofollow_rename::delete_child_real_file_nofollow(
+                    stage_h.as_handle(),
+                    MOVED_VERSION_FILES,
+                );
+            }
+            Err(win_nofollow_rename::MoveBackError::SourceMissing) => {}
+            Err(win_nofollow_rename::MoveBackError::Failed(_)) => {
+                preserve.insert(recorded);
             }
         }
     }
-    preserve
+    PendingMovesOutcome::Preserve(preserve)
 }
 
 /// Startup version-folder cleanup (called with the completion lock held): first
 /// recovers or preserves any pending staged-update version move so a normal
-/// launch after a crashed apply never deletes the only copy of a staged update.
+/// launch after a crashed apply never deletes the only copy of a staged update
+/// and never moves the running release's own `beta\<keep>` folder away.
 fn cleanup_installation_directory(directory: &Path, keep: Option<&str>) {
-    let preserved = recover_or_preserve_pending_staged_moves(directory);
-    remove_version_files_preserving(directory, keep, &preserved);
+    match recover_or_preserve_pending_staged_moves(directory, keep) {
+        PendingMovesOutcome::Preserve(preserved) => {
+            remove_version_files_preserving(directory, keep, &preserved);
+        }
+        PendingMovesOutcome::SkipCleanup => {
+            tracing::debug!(
+                "skipping Windows version-folder cleanup while a staged move marker is unreadable"
+            );
+        }
+    }
 }
 
 /// Download next to the installation, verifying its mandatory checksum.
@@ -2267,9 +2613,30 @@ mod tests {
         assert_eq!(std::fs::read(&installed).unwrap(), b"new-0.3.25");
         assert!(files_complete(&version_files(install.path(), "0.3.25")));
 
+        // Post-commit crash test: if `swap_into_place` committed `0.3.25` and
+        // crashed before clearing `MOVED_VERSION_FILES`, the next launch of
+        // `0.3.25` (`keep = Some("0.3.25")`) MUST keep `<install>\beta\0.3.25`
+        // in place and clear the stale marker instead of moving the running
+        // release's resources back into staging!
+        std::fs::write(stage2.join(MOVED_VERSION_FILES), "0.3.25").unwrap();
+        cleanup_installation_directory(install.path(), Some("0.3.25"));
+        assert!(
+            files_complete(&version_files(install.path(), "0.3.25")),
+            "startup cleanup must NEVER move the running release's beta\\<keep> back into staging"
+        );
+        assert!(
+            !stage2.join(MOVED_VERSION_FILES).exists(),
+            "stale move marker for the already-running version should be cleared"
+        );
+        assert!(
+            !staged_pkg2.exists(),
+            "running release's version folder must stay installed, not moved into stage2"
+        );
+
         // Also verify direct `recover_moved_staged_version_files` recovers a
-        // pending move when no intervening launch ran, and refuses to move
-        // across an NTFS junction at `package` when `mklink /J` is available.
+        // pending move when no intervening launch ran, preserves `<install>\beta\0.3.26`
+        // if destination `package\beta` is missing during startup cleanup, and refuses
+        // to move across an NTFS junction at `package` when `mklink /J` is available.
         let stage3 = install.path().join(".zeron-update-direct-recover");
         let staged_exe3 = stage3.join("zeron.exe");
         let staged_pkg3 = stage3.join(PACKAGE).join(BETA).join("0.3.26");
@@ -2290,6 +2657,15 @@ mod tests {
             install_version_files(&staged_exe3, install.path(), "0.3.26").unwrap(),
             InstalledVersionFiles::MovedFromStage
         );
+        // If destination `package\beta` is temporarily missing while `<install>\beta\0.3.26`
+        // still exists, startup cleanup for `0.3.25` must preserve `0.3.26` instead of deleting it!
+        std::fs::remove_dir(stage3.join(PACKAGE).join(BETA)).unwrap();
+        cleanup_installation_directory(install.path(), Some("0.3.25"));
+        assert!(
+            files_complete(&version_files(install.path(), "0.3.26")),
+            "missing destination parent must preserve <install>\\beta\\0.3.26 rather than deleting it"
+        );
+        std::fs::create_dir(stage3.join(PACKAGE).join(BETA)).unwrap();
         recover_moved_staged_version_files(&staged_exe3, install.path(), "0.3.26").unwrap();
         assert!(!stage3.join(MOVED_VERSION_FILES).exists());
         assert!(files_complete(&staged_pkg3));
