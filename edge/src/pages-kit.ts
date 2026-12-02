@@ -249,13 +249,18 @@ table,
   white-space: nowrap;
 }
 
-/* Top utility bar (optional light/dark toggle) */
+/* Optional utility bar (theme toggle is controlled by the viewer header when embedded) */
 .page-controls {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
   margin-bottom: 24px;
+}
+
+:root[data-host-theme="1"] .page-controls,
+:root[data-host-theme="1"] [data-theme-toggle] {
+  display: none !important;
 }
 
 .theme-toggle {
@@ -895,11 +900,6 @@ export const ZERON_PAGE_BASE_HTML = `<!doctype html>
   <div class="layout has-ticks">
     <nav class="tick-nav" aria-label="On this page"></nav>
     <article class="article">
-      <div class="page-controls">
-        <span class="eyebrow">Brief · Zeron</span>
-        <button type="button" class="theme-toggle" data-theme-toggle>Light mode</button>
-      </div>
-
       <header class="hero">
         <h1>Clear, specific title stating the finding</h1>
         <p class="lede">One or two concise sentences giving the core takeaway before the reader scrolls.</p>
@@ -956,10 +956,11 @@ Zeron Pages are self-contained HTML artifacts published through the Zeron Admin 
 
 ## Visual Craft & Anti-Slop Rules
 - **Editorial restraint**: monochrome neutral surfaces (\`--bg\`, \`--surface\`, \`--surface-2\`), hairline \`1px\` borders, zero dark-mode drop shadows, and a single subtle accent (\`--accent\`).
-- **Lead with the verdict**: open with a crisp \`<h1>\`, a 1–2 sentence \`.lede\`, and a \`.verdict\` callout before diving into supporting evidence.
+- **Lead with the verdict**: open directly with a crisp \`<h1>\`, a 1–2 sentence \`.lede\`, and a \`.verdict\` callout before diving into supporting evidence.
+- **No duplicate chrome or branding hairlines**: **never** add a \`"Zeron Admin"\` or \`"Zeron"\` eyebrow/kicker/top-bar hairline, and **never** add an in-page light/dark mode toggle button. Both the admin and public viewer headers already provide shell chrome and a light/dark mode switch that automatically syncs \`html[data-theme="dark" | "light"]\` into your page.
 - **Typography**: Inter variable font (\`opsz,wght@14..32,300..650\`) + JetBrains Mono. Never put \`tabular-nums\` on \`body\` — keep it on \`.tabular\`, tables, stats, and dates.
 - **Structure**: use \`.layout.has-ticks\` + \`<nav class="tick-nav">\` + \`<section id="..." data-nav="...">\` for automatic precision scroll-spy navigation.
-- **Primitives included in \`zeron-page.css\`**: \`.hero\`, \`.eyebrow\`, \`.lede\`, \`.meta\`, \`.verdict\` (\`.ok\`/\`.warn\`/\`.bad\`), \`.stats\`/\`.stat\`, \`.delta\` (\`.up\`/\`.down\`/\`.warn\`), \`.figure-out\`, \`.compare\`/\`.compare-card\`, \`.table-wrap\`, \`.bars\`/\`.bar-row\`, \`.flow\`/\`.flow-step\`, \`.diff\`/\`.diff-line\`, \`.checks\`, \`.aside\`, \`.quote\`, \`details.agent-context\`, and \`.theme-toggle\`.
+- **Primitives included in \`zeron-page.css\`**: \`.hero\`, \`.eyebrow\`, \`.lede\`, \`.meta\`, \`.verdict\` (\`.ok\`/\`.warn\`/\`.bad\`), \`.stats\`/\`.stat\`, \`.delta\` (\`.up\`/\`.down\`/\`.warn\`), \`.figure-out\`, \`.compare\`/\`.compare-card\`, \`.table-wrap\`, \`.bars\`/\`.bar-row\`, \`.flow\`/\`.flow-step\`, \`.diff\`/\`.diff-line\`, \`.checks\`, \`.aside\`, \`.quote\`, and \`details.agent-context\`.
 - **Zero fluff**: no decorative emojis in headings, no em-dash overuse, no generic hero gradients or glowing cards, and never embed \`admin.zeron.sh\` URLs inside a page that might later be shared publicly.
 
 ## Sandbox & CSP Constraints

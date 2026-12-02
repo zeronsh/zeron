@@ -90,6 +90,9 @@ const renderNotFoundHtml = (): string => `<!doctype html>
 </body>
 </html>`;
 
+const SUN_SVG = `<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="2.75"/><path d="M8 2v1.25M8 12.75V14M2 8h1.25M12.75 8H14M3.76 3.76l.88.88M11.36 11.36l.88.88M12.24 3.76l-.88.88M4.64 11.36l-.88.88"/></svg>`;
+const MOON_SVG = `<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12.75 9.85A5.25 5.25 0 0 1 6.15 3.25a5.25 5.25 0 1 0 6.6 6.6Z"/></svg>`;
+
 const renderPublicViewerHtml = (page: PublicPageRow): string => {
   const safeTitle = escapeHtml(page.title);
   const safeDesc = escapeHtml(page.description || page.title);
@@ -97,7 +100,7 @@ const renderPublicViewerHtml = (page: PublicPageRow): string => {
   const updatedLabel = formatPublicDate(page.updated_at);
 
   return `<!doctype html>
-<html lang="en">
+<html lang="en" data-theme="dark">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -111,24 +114,53 @@ const renderPublicViewerHtml = (page: PublicPageRow): string => {
   <meta name="twitter:title" content="${safeTitle}">
   <meta name="twitter:description" content="${safeDesc}">
   <style>
-    :root { color-scheme: dark; }
+    :root {
+      color-scheme: dark;
+      --bg: #09090b;
+      --bar-bg: #0b0b0e;
+      --border: rgba(255,255,255,0.08);
+      --border-strong: rgba(255,255,255,0.16);
+      --ink: #f4f4f6;
+      --ink-2: rgba(244,244,246,0.82);
+      --ink-3: rgba(244,244,246,0.44);
+      --btn-bg: rgba(255,255,255,0.04);
+      --btn-hover: rgba(255,255,255,0.09);
+      --zen-bg: rgba(11,11,14,0.86);
+    }
+    :root[data-theme="light"] {
+      color-scheme: light;
+      --bg: #fafaf9;
+      --bar-bg: #ffffff;
+      --border: rgba(17,17,20,0.09);
+      --border-strong: rgba(17,17,20,0.18);
+      --ink: #111114;
+      --ink-2: rgba(17,17,20,0.78);
+      --ink-3: rgba(17,17,20,0.48);
+      --btn-bg: rgba(17,17,20,0.03);
+      --btn-hover: rgba(17,17,20,0.07);
+      --zen-bg: rgba(255,255,255,0.88);
+    }
     * { box-sizing: border-box; }
-    html, body { height: 100%; margin: 0; background: #09090b; color: #f4f4f6; font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif; -webkit-font-smoothing: antialiased; overflow: hidden; }
+    html, body { height: 100%; margin: 0; background: var(--bg); color: var(--ink); font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif; -webkit-font-smoothing: antialiased; overflow: hidden; }
     .shell { display: flex; flex-direction: column; height: 100vh; height: 100dvh; width: 100%; }
-    .bar { flex: none; height: 46px; padding: 0 14px; display: flex; align-items: center; justify-content: space-between; gap: 12px; border-bottom: 1px solid rgba(255,255,255,0.08); background: #0b0b0e; }
+    .bar { flex: none; height: 46px; padding: 0 14px; display: flex; align-items: center; justify-content: space-between; gap: 12px; border-bottom: 1px solid var(--border); background: var(--bar-bg); transition: background-color 140ms ease, border-color 140ms ease; }
     .bar-left { display: flex; align-items: center; gap: 10px; min-width: 0; }
-    .brand { display: inline-flex; align-items: center; gap: 7px; color: #f4f4f6; text-decoration: none; font-size: 13px; font-weight: 560; letter-spacing: -0.02em; flex: none; opacity: 0.92; transition: opacity 120ms ease; }
+    .brand { display: inline-flex; align-items: center; gap: 7px; color: var(--ink); text-decoration: none; font-size: 13px; font-weight: 560; letter-spacing: -0.02em; flex: none; opacity: 0.92; transition: opacity 120ms ease; }
     .brand:hover { opacity: 1; }
-    .sep { width: 1px; height: 14px; background: rgba(255,255,255,0.12); flex: none; }
-    .title { font-size: 13px; font-weight: 500; color: rgba(244,244,246,0.88); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-    .bar-right { display: flex; align-items: center; gap: 8px; flex: none; }
-    .date { font-size: 11.5px; color: rgba(244,244,246,0.44); font-variant-numeric: tabular-nums; }
-    .btn { height: 28px; padding: 0 10px; border-radius: 6px; border: 1px solid rgba(255,255,255,0.10); background: rgba(255,255,255,0.04); color: rgba(244,244,246,0.82); font-family: inherit; font-size: 12px; font-weight: 500; cursor: pointer; display: inline-flex; align-items: center; gap: 5px; transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease; }
-    .btn:hover { background: rgba(255,255,255,0.09); border-color: rgba(255,255,255,0.18); color: #fff; }
-    .frame-wrap { flex: 1; min-height: 0; position: relative; background: #09090b; }
-    iframe { width: 100%; height: 100%; border: 0; display: block; background: #09090b; }
+    .sep { width: 1px; height: 14px; background: var(--border-strong); flex: none; }
+    .title { font-size: 13px; font-weight: 500; color: var(--ink-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .bar-right { display: flex; align-items: center; gap: 6px; flex: none; }
+    .date { font-size: 11.5px; color: var(--ink-3); font-variant-numeric: tabular-nums; margin-right: 4px; }
+    .btn { height: 28px; padding: 0 10px; border-radius: 6px; border: 1px solid var(--border); background: var(--btn-bg); color: var(--ink-2); font-family: inherit; font-size: 12px; font-weight: 500; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; gap: 5px; transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease; }
+    .btn:hover { background: var(--btn-hover); border-color: var(--border-strong); color: var(--ink); }
+    .btn-icon { width: 28px; padding: 0; }
+    .icon-moon { display: none; }
+    :root[data-theme="light"] .icon-sun { display: none; }
+    :root[data-theme="light"] .icon-moon { display: inline-flex; }
+    .frame-wrap { flex: 1; min-height: 0; position: relative; background: var(--bg); transition: background-color 140ms ease; }
+    iframe { width: 100%; height: 100%; border: 0; display: block; background: transparent; }
     .shell.zen .bar { display: none; }
-    .zen-exit { display: none; position: fixed; top: 12px; right: 12px; z-index: 20; height: 28px; padding: 0 10px; border-radius: 999px; border: 1px solid rgba(255,255,255,0.14); background: rgba(11,11,14,0.86); color: rgba(244,244,246,0.86); font-family: inherit; font-size: 11.5px; cursor: pointer; backdrop-filter: blur(8px); }
+    .zen-exit { display: none; position: fixed; top: 12px; right: 12px; z-index: 20; height: 28px; padding: 0 10px; border-radius: 999px; border: 1px solid var(--border-strong); background: var(--zen-bg); color: var(--ink); font-family: inherit; font-size: 11.5px; cursor: pointer; backdrop-filter: blur(8px); }
     .shell.zen .zen-exit { display: inline-flex; align-items: center; }
     @media (max-width: 600px) {
       .date { display: none; }
@@ -146,6 +178,7 @@ const renderPublicViewerHtml = (page: PublicPageRow): string => {
       </div>
       <div class="bar-right">
         ${updatedLabel ? `<span class="date">Updated ${escapeHtml(updatedLabel)}</span>` : ""}
+        <button type="button" class="btn btn-icon" id="themeBtn" aria-label="Switch color mode" title="Toggle light/dark mode"><span class="icon-sun">${SUN_SVG}</span><span class="icon-moon">${MOON_SVG}</span></button>
         <button type="button" class="btn" id="copyBtn">Copy link</button>
         <button type="button" class="btn" id="zenBtn" title="Hide top bar">Expand</button>
       </div>
@@ -153,6 +186,7 @@ const renderPublicViewerHtml = (page: PublicPageRow): string => {
     <button type="button" class="zen-exit" id="zenExitBtn">Show header</button>
     <div class="frame-wrap">
       <iframe
+        id="pageFrame"
         src="/r/${encodedSlug}"
         title="${safeTitle}"
         sandbox="allow-scripts allow-popups allow-popups-to-escape-sandbox"
@@ -162,10 +196,42 @@ const renderPublicViewerHtml = (page: PublicPageRow): string => {
   </div>
   <script>
     (function(){
+      var root = document.documentElement;
       var shell = document.getElementById("shell");
+      var frame = document.getElementById("pageFrame");
+      var themeBtn = document.getElementById("themeBtn");
       var copyBtn = document.getElementById("copyBtn");
       var zenBtn = document.getElementById("zenBtn");
       var zenExitBtn = document.getElementById("zenExitBtn");
+      var theme = "dark";
+      try {
+        var saved = localStorage.getItem("zeron-page-theme");
+        if (saved === "light" || saved === "dark") theme = saved;
+      } catch (_) {}
+      function applyTheme(next) {
+        theme = next;
+        root.dataset.theme = next;
+        if (themeBtn) themeBtn.title = next === "light" ? "Switch to dark mode" : "Switch to light mode";
+        if (frame && frame.contentWindow) {
+          try { frame.contentWindow.postMessage({ type: "zeron-page-theme", theme: next, hostToggle: true }, "*"); } catch (_) {}
+        }
+      }
+      applyTheme(theme);
+      if (frame) {
+        frame.addEventListener("load", function(){ applyTheme(theme); });
+      }
+      window.addEventListener("message", function(e){
+        if (frame && e.source === frame.contentWindow && e.data && e.data.type === "zeron-page-ready") {
+          applyTheme(theme);
+        }
+      });
+      if (themeBtn) {
+        themeBtn.addEventListener("click", function(){
+          var next = theme === "light" ? "dark" : "light";
+          try { localStorage.setItem("zeron-page-theme", next); } catch (_) {}
+          applyTheme(next);
+        });
+      }
       if (copyBtn) {
         copyBtn.addEventListener("click", function(){
           if (!navigator.clipboard) return;

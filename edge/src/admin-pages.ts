@@ -1122,8 +1122,8 @@ export const uploadPageAsset = async (
   };
 };
 
-/** Small snippet appended to sandboxed HTML so external links open safely in a new tab. */
-const LINK_RETARGET_SNIPPET = `<script>(function(){document.addEventListener("click",function(e){var a=e.target&&e.target.closest?e.target.closest("a[href]"):null;if(!a)return;var h=a.getAttribute("href")||"";if(h.startsWith("#"))return;if(/^https?:\\/\\//i.test(h)){a.setAttribute("target","_blank");a.setAttribute("rel","noopener noreferrer");}},true);})();</script>`;
+/** Small snippet appended to sandboxed HTML for safe external links and host header theme sync. */
+const SANDBOX_BRIDGE_SNIPPET = `<script>(function(){document.addEventListener("click",function(e){var a=e.target&&e.target.closest?e.target.closest("a[href]"):null;if(!a)return;var h=a.getAttribute("href")||"";if(h.startsWith("#"))return;if(/^https?:\\/\\//i.test(h)){a.setAttribute("target","_blank");a.setAttribute("rel","noopener noreferrer");}},true);window.addEventListener("message",function(e){var d=e&&e.data;if(!d||typeof d!=="object"||d.type!=="zeron-page-theme")return;if(d.theme!=="light"&&d.theme!=="dark")return;var r=document.documentElement;r.dataset.theme=d.theme;r.style.colorScheme=d.theme;if(d.hostToggle)r.dataset.hostTheme="1";try{window.dispatchEvent(new CustomEvent("zeron-theme-change",{detail:{theme:d.theme}}));}catch(_){}});try{if(window.parent&&window.parent!==window){window.parent.postMessage({type:"zeron-page-ready"},"*");}}catch(_){}})();</script>`;
 
 /**
  * Serve raw page HTML with structural sandbox isolation:
@@ -1154,7 +1154,7 @@ export const serveSandboxedPageHtml = (
     "frame-ancestors 'self'"
   ].join("; ");
 
-  const body = status === 200 ? `${html}\n${LINK_RETARGET_SNIPPET}` : html;
+  const body = status === 200 ? `${html}\n${SANDBOX_BRIDGE_SNIPPET}` : html;
   return new Response(method === "HEAD" ? null : body, {
     status,
     headers: {

@@ -7,7 +7,7 @@ import {
   MenuTrigger,
 } from "@ui-sdk/solid/menu";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@ui-sdk/solid/tooltip";
-import { createEffect, createMemo, createSignal, For, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, For, onSettled, Show } from "solid-js";
 import {
   copyText,
   formatAuthorName,
@@ -28,9 +28,11 @@ import {
   MaximizeIcon,
   MenuIcon,
   MinimizeIcon,
+  MoonIcon,
   MoreIcon,
   RefreshIcon,
   RotateCcwIcon,
+  SunIcon,
   TrashIcon,
   UserIcon,
 } from "../icons";
@@ -81,6 +83,17 @@ function formatAuditSummary(entry: AdminPageAuditEntry): string {
   }
 }
 
+const PAGE_THEME_STORAGE_KEY = "zeron-admin-page-theme";
+
+function loadSavedPageTheme(): "dark" | "light" {
+  try {
+    const v = localStorage.getItem(PAGE_THEME_STORAGE_KEY);
+    return v === "light" ? "light" : "dark";
+  } catch {
+    return "dark";
+  }
+}
+
 export function PageDetailView(props: PageDetailViewProps) {
   const [openPanel, setOpenPanel] = createSignal<OpenPanel>(null);
   const [historyTab, setHistoryTab] = createSignal<"versions" | "activity">("versions");
@@ -89,6 +102,41 @@ export function PageDetailView(props: PageDetailViewProps) {
   const [iframeTick, setIframeTick] = createSignal(0);
   const [busyAction, setBusyAction] = createSignal(false);
   const [confirmDelete, setConfirmDelete] = createSignal(false);
+  const [pageTheme, setPageTheme] = createSignal<"dark" | "light">(loadSavedPageTheme());
+  let iframeRef: HTMLIFrameElement | undefined;
+
+  const postThemeToFrame = (theme: "dark" | "light") => {
+    try {
+      iframeRef?.contentWindow?.postMessage(
+        { type: "zeron-page-theme", theme, hostToggle: true },
+        "*",
+      );
+    } catch {
+      // ignore cross-frame postMessage errors
+    }
+  };
+
+  const togglePageTheme = () => {
+    const next = pageTheme() === "light" ? "dark" : "light";
+    setPageTheme(next);
+    try {
+      localStorage.setItem(PAGE_THEME_STORAGE_KEY, next);
+    } catch {
+      // ignore storage errors
+    }
+    postThemeToFrame(next);
+  };
+
+  onSettled(() => {
+    const onMessage = (e: MessageEvent) => {
+      if (!iframeRef || e.source !== iframeRef.contentWindow) return;
+      if (e.data && typeof e.data === "object" && (e.data as { type?: string }).type === "zeron-page-ready") {
+        postThemeToFrame(pageTheme());
+      }
+    };
+    window.addEventListener("message", onMessage);
+    return () => window.removeEventListener("message", onMessage);
+  });
 
   // Reset preview version and popovers whenever navigating to a different page
   createEffect(
@@ -511,6 +559,28 @@ export function PageDetailView(props: PageDetailViewProps) {
 
               <span class="header-divider desktop-only" aria-hidden="true" />
 
+              {/* Page light/dark mode toggle */}
+              <Tooltip delay={300}>
+                <TooltipTrigger
+                  render={(tProps) => (
+                    <button
+                      {...tProps}
+                      type="button"
+                      class="btn btn-ghost btn-icon"
+                      aria-label={pageTheme() === "light" ? "Switch page to dark mode" : "Switch page to light mode"}
+                      onClick={() => togglePageTheme()}
+                    >
+                      <Show when={pageTheme() === "light"} fallback={<SunIcon size={14} />}>
+                        <MoonIcon size={14} />
+                      </Show>
+                    </button>
+                  )}
+                />
+                <TooltipContent side="bottom">
+                  {pageTheme() === "light" ? "Dark mode" : "Light mode"}
+                </TooltipContent>
+              </Tooltip>
+
               {/* Fullscreen toggle */}
               <Tooltip delay={300}>
                 <TooltipTrigger
@@ -631,7 +701,7 @@ export function PageDetailView(props: PageDetailViewProps) {
       </Show>
 
       {/* Sandboxed page content frame */}
-      <div class="pages-frame-stage">
+      <div class={{ "pages-frame-stage": true, "is-light": pageTheme() === "light" }}>
         <Show when={fullscreen()}>
           <button
             type="button"
@@ -669,11 +739,15 @@ export function PageDetailView(props: PageDetailViewProps) {
           >
             {(p) => (
               <iframe
+                ref={(el) => {
+                  iframeRef = el;
+                }}
                 class="pages-iframe"
                 src={iframeSrc()}
                 title={p().title}
                 sandbox="allow-scripts allow-popups allow-popups-to-escape-sandbox"
                 referrerpolicy="no-referrer"
+                onLoad={() => postThemeToFrame(pageTheme())}
               />
             )}
           </Show>

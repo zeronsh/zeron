@@ -3678,6 +3678,11 @@
   display: flex;
   flex-direction: column;
   background: #09090b;
+  transition: background-color 140ms ease;
+}
+
+.pages-frame-stage.is-light {
+  background: #fafaf9;
 }
 
 .pages-iframe {
@@ -3686,7 +3691,7 @@
   flex: 1;
   border: 0;
   display: block;
-  background: #09090b;
+  background: transparent;
 }
 
 .pages-fullscreen-exit {
