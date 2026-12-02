@@ -715,12 +715,25 @@ impl SessionsEngine {
         service: Arc<dyn zeron_rpc::RpcService>,
         external: Option<Arc<dyn zeron_mcp::http::ExternalMcpProxy>>,
     ) -> std::io::Result<()> {
+        let data_dir = self.inner.mcp_data_dir();
         let factory: zeron_mcp::http::ToolsFactory = Arc::new(move |origin: &zeron_mcp::Origin| {
             let chat = origin.chat_id.clone().unwrap_or_default();
-            Arc::new(zeron_mcp::Tools::new(Arc::new(zeron_mcp::Zeron::with_client(
+            let zeron = Arc::new(zeron_mcp::Zeron::with_client(
                 zeron_rpc::memory_client(zeron_rpc::agent_service(service.clone(), chat)),
                 origin.clone(),
-            ))))
+            ));
+            let tools = zeron_mcp::Tools::new(zeron);
+            // Attach Computer Use only when opted in, so disabled runs pay zero cost.
+            let tools = if zeron_proto::computer_settings::computer_enabled(data_dir.as_deref()) {
+                tools.with_computer(Arc::new(
+                    zeron_mcp::Computer::new()
+                        .with_data_dir(data_dir.clone())
+                        .with_chat_id(origin.chat_id.clone()),
+                ))
+            } else {
+                tools
+            };
+            Arc::new(tools)
         });
         let endpoint = zeron_mcp::http::McpHttpServer::bind_with_external(factory, external).await?;
         *lock(&self.inner.mcp_endpoint) = Some(Arc::new(endpoint));
@@ -3531,6 +3544,13 @@ impl Inner {
             })
     }
 
+    fn mcp_data_dir(&self) -> Option<std::path::PathBuf> {
+        lock(&self.ipc_token_file)
+            .as_deref()?
+            .parent()
+            .map(std::path::Path::to_owned)
+    }
+
     /// How a run of `chat_id` is told to delegate (Settings → General).
     pub(super) fn delegation(&self, chat_id: &str) -> zeron_mcp::Delegation {
         if !self.async_delegation.get().is_some_and(|setting| setting.enabled())
@@ -3597,6 +3617,7 @@ impl Inner {
         side_chats_only: bool,
         waits: bool,
     ) -> Option<(zeron_proto::McpServer, Option<zeron_mcp::http::Grant>)> {
+        let data_dir = self.mcp_data_dir();
         let command = crate::managed::mcp_executable()?.to_str()?.to_owned();
         let mut env: std::collections::BTreeMap<String, String> = [
             (zeron_proto::McpServer::CHAT_ID_ENV.to_owned(), chat_id.to_owned()),
@@ -3609,6 +3630,10 @@ impl Inner {
                 zeron_proto::McpServer::SIDE_CHATS_ONLY_ENV.to_owned(),
                 "1".to_owned(),
             );
+        }
+        // Let the stdio bridge read computer-use preferences from the engine data dir.
+        if let Some(dir) = data_dir.as_deref().and_then(std::path::Path::to_str) {
+            env.insert("ZERON_DATA_DIR".to_owned(), dir.into());
         }
         if waits {
             env.insert(
