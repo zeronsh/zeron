@@ -273,6 +273,17 @@ fn route(
     }
 }
 
+pub(crate) fn instructions_for(tools: &Tools) -> std::borrow::Cow<'static, str> {
+    if !tools.zeron_enabled() {
+        return "".into();
+    }
+    instructions(
+        tools.waits_on_background(),
+        tools.side_chats_only(),
+        tools.delegation(),
+    )
+}
+
 /// Answer one request. Public for tests and for embedding the dispatcher
 /// behind another transport.
 pub async fn handle_request(tools: &Tools, id: Value, method: &str, params: Value) -> Value {
@@ -296,7 +307,7 @@ pub async fn handle_request(tools: &Tools, id: Value, method: &str, params: Valu
                         "name": "zeron",
                         "version": env!("CARGO_PKG_VERSION"),
                     },
-                    "instructions": instructions(tools.waits_on_background(), tools.side_chats_only(), tools.delegation()),
+                    "instructions": instructions_for(tools),
                 }),
             )
         }

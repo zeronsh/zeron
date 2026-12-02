@@ -715,12 +715,19 @@ impl SessionsEngine {
         service: Arc<dyn zeron_rpc::RpcService>,
         external: Option<Arc<dyn zeron_mcp::http::ExternalMcpProxy>>,
     ) -> std::io::Result<()> {
+        let data_dir = self.inner.mcp_data_dir();
         let factory: zeron_mcp::http::ToolsFactory = Arc::new(move |origin: &zeron_mcp::Origin| {
             let chat = origin.chat_id.clone().unwrap_or_default();
-            Arc::new(zeron_mcp::Tools::new(Arc::new(zeron_mcp::Zeron::with_client(
+            let zeron = Arc::new(zeron_mcp::Zeron::with_client(
                 zeron_rpc::memory_client(zeron_rpc::agent_service(service.clone(), chat)),
                 origin.clone(),
-            ))))
+            ));
+            let settings = zeron_proto::mcp_settings::McpSettings::load(data_dir.as_deref());
+            Arc::new(
+                zeron_mcp::Tools::new(zeron)
+                    .with_zeron_enabled(settings.user_enabled)
+                    .with_customizations_enabled(settings.customizations_enabled),
+            )
         });
         let endpoint = zeron_mcp::http::McpHttpServer::bind_with_external(factory, external).await?;
         *lock(&self.inner.mcp_endpoint) = Some(Arc::new(endpoint));
@@ -3531,6 +3538,37 @@ impl Inner {
             })
     }
 
+    fn mcp_data_dir(&self) -> Option<std::path::PathBuf> {
+        lock(&self.ipc_token_file)
+            .as_deref()?
+            .parent()
+            .map(std::path::Path::to_owned)
+    }
+
+    pub(super) fn inject_zeron_mcp(&self, chat_id: &str) -> bool {
+        zeron_proto::mcp_settings::inject_in_chat(self.mcp_data_dir().as_deref(), chat_id, || {
+            self.workspace()
+                .and_then(|ws| ws.chat(chat_id).ok().flatten())
+                .is_some_and(|chat| chat.child_kind.is_some())
+        })
+    }
+
+    /// When Zeron's own MCP server is switched off, managed external MCP
+    /// servers configured in Settings → MCP still authenticate to the loopback
+    /// gateway with a per-run grant token.
+    pub(super) fn mcp_gateway_grant(&self, chat_id: &str) -> Option<zeron_mcp::http::Grant> {
+        self.mcp_servers.get()?;
+        let endpoint = lock(&self.mcp_endpoint).clone()?;
+        let origin = zeron_mcp::Origin {
+            chat_id: Some(chat_id.to_owned()),
+            device_id: Some(self.device_id.clone()),
+            side_chats_only: false,
+            waits_on_background: false,
+            delegation: zeron_mcp::Delegation::Off,
+        };
+        endpoint.grant(origin).ok()
+    }
+
     /// How a run of `chat_id` is told to delegate (Settings → General).
     pub(super) fn delegation(&self, chat_id: &str) -> zeron_mcp::Delegation {
         if !self.async_delegation.get().is_some_and(|setting| setting.enabled())
@@ -3597,6 +3635,7 @@ impl Inner {
         side_chats_only: bool,
         waits: bool,
     ) -> Option<(zeron_proto::McpServer, Option<zeron_mcp::http::Grant>)> {
+        let data_dir = self.mcp_data_dir();
         let command = crate::managed::mcp_executable()?.to_str()?.to_owned();
         let mut env: std::collections::BTreeMap<String, String> = [
             (zeron_proto::McpServer::CHAT_ID_ENV.to_owned(), chat_id.to_owned()),
@@ -3609,6 +3648,9 @@ impl Inner {
                 zeron_proto::McpServer::SIDE_CHATS_ONLY_ENV.to_owned(),
                 "1".to_owned(),
             );
+        }
+        if let Some(dir) = data_dir.as_deref().and_then(std::path::Path::to_str) {
+            env.insert("ZERON_DATA_DIR".to_owned(), dir.into());
         }
         if waits {
             env.insert(
@@ -5150,9 +5192,12 @@ async fn drive_run(
     };
     // Launched with native subagents or Code Mode switched otherwise than now:
     // its Zeron server and the CLI's flags are another runtime's.
+    let inject_mcp = inner.inject_zeron_mcp(&chat_id);
     if let Some(reason) = warm.as_ref().and_then(|taken| {
         if taken.parked.side_chats_only != side_chats_only {
             Some("native subagents switched")
+        } else if inject_mcp != taken.parked.inject_mcp {
+            Some("Zeron MCP switched")
         } else if taken.parked.delegation != inner.delegation(&chat_id) {
             Some("background delegation switched")
         } else if taken.parked.code_mode != code_mode {
@@ -5178,19 +5223,26 @@ async fn drive_run(
     // woke) starts its run while the engine is still being assembled: the run
     // waits for the tools it's about to serve. Without them it went out with
     // no Zeron tools and no MCP servers, and its session kept running so.
-    if request.mcp.is_none() && inner.ipc_expected.load(std::sync::atomic::Ordering::Acquire) {
+    if request.mcp.is_none()
+        && _mcp_grant.is_none()
+        && inner.ipc_expected.load(std::sync::atomic::Ordering::Acquire)
+    {
         tokio::select! {
             biased;
             _ = controls.interrupt.cancelled() => {}
             () = inner.ipc_port_ready(std::time::Duration::from_secs(10)) => {}
         }
     }
-    if request.mcp.is_none()
+    if inject_mcp
+        && request.mcp.is_none()
         && let Some((server, grant)) =
             inner.zeron_mcp(&chat_id, side_chats_only, harness.wakes_on_background())
     {
         request.mcp = Some(server);
         _mcp_grant = grant;
+    }
+    if _mcp_grant.is_none() {
+        _mcp_grant = inner.mcp_gateway_grant(&chat_id);
     }
     // Plugins' native MCP servers and managed external MCP servers come from
     // this host's own configuration — never from what a sender put here.

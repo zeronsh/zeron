@@ -751,11 +751,7 @@ async fn handle(inner: Arc<Inner>, request: Request<hyper::body::Incoming>) -> R
                                 "supportedVersions": MODERN_VERSIONS,
                                 "capabilities": { "tools": { "listChanged": true } },
                                 "_meta": { META_SERVER_INFO: server_info() },
-                                "instructions": crate::jsonrpc::instructions(
-                                    tools.waits_on_background(),
-                                    tools.side_chats_only(),
-                                    tools.delegation(),
-                                ),
+                                "instructions": crate::jsonrpc::instructions_for(&tools),
                                 "ttlMs": TOOLS_TTL_MS,
                                 "cacheScope": "private",
                             },
