@@ -395,11 +395,11 @@ fn install_version_files(
 }
 
 mod win_nofollow_rename {
-    use std::ffi::OsStr;
+    use std::ffi::{OsStr, OsString};
     use std::io::{self, Read as _};
-    use std::os::windows::ffi::OsStrExt as _;
+    use std::os::windows::ffi::{OsStrExt as _, OsStringExt as _};
     use std::os::windows::io::{AsHandle as _, AsRawHandle as _, BorrowedHandle, FromRawHandle as _, OwnedHandle};
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::ptr;
     use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -409,7 +409,8 @@ mod win_nofollow_rename {
         BY_HANDLE_FILE_INFORMATION, CreateFileW, DELETE, FILE_ATTRIBUTE_DIRECTORY,
         FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
         FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_DELETE,
-        FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileInformationByHandle, OPEN_EXISTING, SYNCHRONIZE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileInformationByHandle, GetFinalPathNameByHandleW,
+        OPEN_EXISTING, SYNCHRONIZE, VOLUME_NAME_DOS,
     };
 
     const OBJ_DONT_REPARSE: u32 = 0x0000_1000;
@@ -537,6 +538,37 @@ mod win_nofollow_rename {
         handle_file_id(handle.as_handle())
     }
 
+    pub(super) fn path_file_id_nofollow(path: &Path) -> io::Result<WinFileId> {
+        let wide: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+        let flags = FILE_FLAG_OPEN_REPARSE_POINT;
+        // SAFETY: `wide` is NUL-terminated UTF-16.
+        let raw = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                share,
+                ptr::null(),
+                OPEN_EXISTING,
+                flags,
+                ptr::null_mut(),
+            )
+        };
+        if raw == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `raw` is a newly created valid Windows handle.
+        let handle = unsafe { OwnedHandle::from_raw_handle(raw) };
+        if !is_real_file_handle(handle.as_handle())? {
+            return Err(io::Error::other("not a regular file"));
+        }
+        handle_file_id(handle.as_handle())
+    }
+
     pub(super) fn child_file_id_nofollow(
         parent: BorrowedHandle<'_>,
         name: &str,
@@ -547,6 +579,23 @@ mod win_nofollow_rename {
             ReadChildFileError::Io(e) => e,
         })?;
         handle_file_id(file.as_handle())
+    }
+
+    pub(super) fn installed_version_dir_id(
+        directory_h: BorrowedHandle<'_>,
+        version: &str,
+    ) -> io::Result<WinFileId> {
+        let beta_h = open_child_real_dir_nofollow(
+            directory_h,
+            super::BETA,
+            FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+        )?;
+        let version_h = open_child_real_dir_nofollow(
+            beta_h.as_handle(),
+            version,
+            FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+        )?;
+        handle_file_id(version_h.as_handle())
     }
 
     pub(super) fn stage_package_version_dir_id(
@@ -705,7 +754,34 @@ mod win_nofollow_rename {
         }
     }
 
-    fn is_real_file_handle(handle: BorrowedHandle<'_>) -> io::Result<bool> {
+    /// Resolve the real, symlink/junction-free volume path of an already-open
+    /// handle via `GetFinalPathNameByHandleW` so `CreateProcessW` launches the
+    /// exact pinned file even if an ancestor directory above `directory` was a
+    /// junction.
+    pub(super) fn handle_final_path(handle: BorrowedHandle<'_>) -> io::Result<PathBuf> {
+        let mut buf = vec![0u16; 260];
+        loop {
+            // SAFETY: `handle` is valid and `buf` holds `buf.len()` UTF-16 code units.
+            let len = unsafe {
+                GetFinalPathNameByHandleW(
+                    handle.as_raw_handle(),
+                    buf.as_mut_ptr(),
+                    buf.len() as u32,
+                    VOLUME_NAME_DOS,
+                )
+            } as usize;
+            if len == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if len < buf.len() {
+                let raw = OsString::from_wide(&buf[..len]);
+                return Ok(super::super::strip_verbatim_prefix(PathBuf::from(raw)));
+            }
+            buf.resize(len + 1, 0);
+        }
+    }
+
+    pub(super) fn is_real_file_handle(handle: BorrowedHandle<'_>) -> io::Result<bool> {
         let mut info = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::zeroed();
         // SAFETY: `handle` is valid and `info` is writable.
         let ok = unsafe { GetFileInformationByHandle(handle.as_raw_handle(), info.as_mut_ptr()) };
@@ -723,10 +799,11 @@ mod win_nofollow_rename {
         Io(io::Error),
     }
 
-    fn open_child_nofollow_raw(
+    fn open_child_nofollow_raw_with_share(
         parent: BorrowedHandle<'_>,
         name: &str,
         access: u32,
+        share: u32,
         extra_options: u32,
     ) -> io::Result<OwnedHandle> {
         static ATTRS: AtomicU32 = AtomicU32::new(OBJ_DONT_REPARSE);
@@ -737,7 +814,6 @@ mod win_nofollow_rename {
             maximum_length: byte_len,
             buffer: name_u16.as_ptr() as *mut u16,
         };
-        let share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
         let open_options = FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT | extra_options;
 
         let try_open = |attrs: u32| -> Result<OwnedHandle, i32> {
@@ -772,14 +848,31 @@ mod win_nofollow_rename {
         .map_err(ntstatus_to_io_error)
     }
 
-    pub(super) fn open_child_real_file_nofollow(
+    fn open_child_nofollow_raw(
         parent: BorrowedHandle<'_>,
         name: &str,
+        access: u32,
+        extra_options: u32,
+    ) -> io::Result<OwnedHandle> {
+        open_child_nofollow_raw_with_share(
+            parent,
+            name,
+            access,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            extra_options,
+        )
+    }
+
+    fn open_child_real_file_nofollow_with_share(
+        parent: BorrowedHandle<'_>,
+        name: &str,
+        share: u32,
     ) -> Result<std::fs::File, ReadChildFileError> {
-        let handle = match open_child_nofollow_raw(
+        let handle = match open_child_nofollow_raw_with_share(
             parent,
             name,
             FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            share,
             FILE_NON_DIRECTORY_FILE,
         ) {
             Ok(h) => h,
@@ -799,6 +892,17 @@ mod win_nofollow_rename {
             Ok(false) => Err(ReadChildFileError::NotRealFile),
             Err(err) => Err(ReadChildFileError::Io(err)),
         }
+    }
+
+    pub(super) fn open_child_real_file_nofollow(
+        parent: BorrowedHandle<'_>,
+        name: &str,
+    ) -> Result<std::fs::File, ReadChildFileError> {
+        open_child_real_file_nofollow_with_share(
+            parent,
+            name,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        )
     }
 
     pub(super) fn read_child_real_file_string_nofollow(
@@ -840,14 +944,16 @@ mod win_nofollow_rename {
         Invalid,
     }
 
-    /// Verify `sha256` + `zeron.exe` strictly relative to the already-open
-    /// `stage_h` handle, distinguishing transient OS read/sharing errors from
-    /// missing or mismatched checksums, and returning BOTH the open verified
-    /// `zeron.exe` file handle and its NTFS [`WinFileId`] so callers can keep
-    /// the identity pinned across version probing and recovery.
-    pub(super) fn verify_staged_exe_in_handle(
+    pub(super) struct VerifiedStagedExe {
+        pub(super) file: std::fs::File,
+        pub(super) file_id: WinFileId,
+        pub(super) sha256: String,
+    }
+
+    fn verify_staged_exe_in_handle_with_share(
         stage_h: BorrowedHandle<'_>,
-    ) -> Result<(std::fs::File, WinFileId), VerifyStageError> {
+        exe_share: u32,
+    ) -> Result<VerifiedStagedExe, VerifyStageError> {
         let expected_raw = match read_child_real_file_string_nofollow(stage_h, "sha256") {
             Ok(text) => text,
             Err(ReadChildFileError::Io(err))
@@ -861,7 +967,8 @@ mod win_nofollow_rename {
         if expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(VerifyStageError::Invalid);
         }
-        let mut exe = match open_child_real_file_nofollow(stage_h, "zeron.exe") {
+        let mut exe = match open_child_real_file_nofollow_with_share(stage_h, "zeron.exe", exe_share)
+        {
             Ok(file) => file,
             Err(ReadChildFileError::Io(err))
                 if super::super::is_transient_io_error(&err) =>
@@ -870,7 +977,7 @@ mod win_nofollow_rename {
             }
             Err(_) => return Err(VerifyStageError::Invalid),
         };
-        let exe_id = match handle_file_id(exe.as_handle()) {
+        let file_id = match handle_file_id(exe.as_handle()) {
             Ok(id) => id,
             Err(err) if super::super::is_transient_io_error(&err) => {
                 return Err(VerifyStageError::Transient(err));
@@ -891,10 +998,36 @@ mod win_nofollow_rename {
         }
         let actual = format!("{:x}", hasher.finalize());
         if actual == expected.to_ascii_lowercase() {
-            Ok((exe, exe_id))
+            Ok(VerifiedStagedExe {
+                file: exe,
+                file_id,
+                sha256: actual,
+            })
         } else {
             Err(VerifyStageError::Invalid)
         }
+    }
+
+    /// Verify `sha256` + `zeron.exe` strictly relative to the already-open
+    /// `stage_h` handle with normal sharing (used by startup cleanup).
+    pub(super) fn verify_staged_exe_in_handle(
+        stage_h: BorrowedHandle<'_>,
+    ) -> Result<VerifiedStagedExe, VerifyStageError> {
+        verify_staged_exe_in_handle_with_share(
+            stage_h,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        )
+    }
+
+    /// Verify `sha256` + `zeron.exe` strictly relative to `stage_h` while
+    /// holding `zeron.exe` open with `FILE_SHARE_READ` ONLY (denying ALL write
+    /// and delete/rename access to `zeron.exe` and preventing renames of
+    /// `stage_h` and its ancestors while the handle remains open across
+    /// version probing, recovery, validation, and binary swap).
+    pub(super) fn verify_staged_exe_in_handle_read_locked(
+        stage_h: BorrowedHandle<'_>,
+    ) -> Result<VerifiedStagedExe, VerifyStageError> {
+        verify_staged_exe_in_handle_with_share(stage_h, FILE_SHARE_READ)
     }
 
     pub(super) enum MoveBackError {
@@ -1027,13 +1160,82 @@ fn restore_staged_version_files(staged: &Path, directory: &Path, version: &str) 
     }
 }
 
+/// Recursively collect `(relative_path -> sha256_bytes)` for every real
+/// regular file under `dir` without following symlinks or Windows reparse
+/// points. Returns `Err(())` on any symlink/reparse point, non-UTF-8/invalid
+/// entry, depth/count cap, or I/O error.
+fn collect_dir_sha256_inventory_nofollow(
+    dir: &Path,
+    prefix: &str,
+    depth: usize,
+    out: &mut std::collections::BTreeMap<String, [u8; 32]>,
+) -> Result<(), ()> {
+    const MAX_DEPTH: usize = 32;
+    const MAX_FILES: usize = 20_000;
+    if depth > MAX_DEPTH || !super::is_real_dir(dir) {
+        return Err(());
+    }
+    let entries = std::fs::read_dir(dir).map_err(|_| ())?;
+    for entry in entries {
+        let entry = entry.map_err(|_| ())?;
+        let name = entry.file_name().into_string().map_err(|_| ())?;
+        if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\', '\0']) {
+            return Err(());
+        }
+        let rel = if prefix.is_empty() {
+            name
+        } else {
+            format!("{prefix}/{name}")
+        };
+        let path = entry.path();
+        if super::is_real_dir(&path) {
+            collect_dir_sha256_inventory_nofollow(&path, &rel, depth + 1, out)?;
+        } else if super::is_real_file(&path) {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            use std::os::windows::io::AsHandle as _;
+            use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+            if out.len() >= MAX_FILES {
+                return Err(());
+            }
+            let mut file = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(&path)
+                .map_err(|_| ())?;
+            if !win_nofollow_rename::is_real_file_handle(file.as_handle()).unwrap_or(false) {
+                return Err(());
+            }
+            let mut hasher = Sha256::new();
+            let mut buf = [0u8; 65536];
+            loop {
+                let n = file.read(&mut buf).map_err(|_| ())?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&buf[..n]);
+            }
+            let digest: [u8; 32] = hasher.finalize().into();
+            if out.insert(rel, digest).is_some() {
+                return Err(());
+            }
+        } else {
+            return Err(());
+        }
+    }
+    Ok(())
+}
+
 /// Verify that `<stage_h>\package\beta\<version>` is a complete, real version
-/// directory strictly belonging to the pinned `stage_h` (`stage_id`), so a
+/// directory strictly belonging to `stage_h` (`stage_id`) AND is byte-for-byte
+/// identical (every file's SHA-256, including `engine\zeron.exe` and `ui\*`)
+/// to `<directory_h>\beta\<version>`, so a
 /// [`win_nofollow_rename::MoveBackError::DestinationAlreadyExists`] collision
-/// only clears [`MOVED_VERSION_FILES`] and permits deleting
-/// `<install>\beta\<version>` when the staged destination already holds a
-/// verified complete copy.
-fn staged_version_dir_is_complete_in_stage(
+/// NEVER clears [`MOVED_VERSION_FILES`] or permits deleting
+/// `<install>\beta\<version>` when the staged copy has a truncated engine or
+/// damaged UI file.
+fn staged_version_dir_matches_installed_in_stage(
+    directory: &Path,
+    directory_h: std::os::windows::io::BorrowedHandle<'_>,
     stage_dir: &Path,
     stage_h: std::os::windows::io::BorrowedHandle<'_>,
     stage_id: win_nofollow_rename::WinFileId,
@@ -1043,11 +1245,17 @@ fn staged_version_dir_is_complete_in_stage(
     let Ok(dest_id) = win_nofollow_rename::stage_package_version_dir_id(stage_h, version) else {
         return false;
     };
+    let Ok(src_id) = win_nofollow_rename::installed_version_dir_id(directory_h, version) else {
+        return false;
+    };
     if win_nofollow_rename::path_dir_file_id_nofollow(stage_dir).ok() != Some(stage_id) {
         return false;
     }
     let dest = stage_dir.join(PACKAGE).join(BETA).join(version);
-    if win_nofollow_rename::path_dir_file_id_nofollow(&dest).ok() != Some(dest_id) {
+    let src = version_files(directory, version);
+    if win_nofollow_rename::path_dir_file_id_nofollow(&dest).ok() != Some(dest_id)
+        || win_nofollow_rename::path_dir_file_id_nofollow(&src).ok() != Some(src_id)
+    {
         return false;
     }
     if !super::windows_version_files_complete_for_release_from(
@@ -1058,10 +1266,20 @@ fn staged_version_dir_is_complete_in_stage(
     ) {
         return false;
     }
+    let mut dest_hashes = std::collections::BTreeMap::new();
+    let mut src_hashes = std::collections::BTreeMap::new();
+    if collect_dir_sha256_inventory_nofollow(&dest, "", 0, &mut dest_hashes).is_err()
+        || collect_dir_sha256_inventory_nofollow(&src, "", 0, &mut src_hashes).is_err()
+        || dest_hashes.is_empty()
+        || dest_hashes != src_hashes
+    {
+        return false;
+    }
     win_nofollow_rename::path_dir_file_id_nofollow(stage_dir).ok() == Some(stage_id)
         && win_nofollow_rename::path_dir_file_id_nofollow(&dest).ok() == Some(dest_id)
-        && win_nofollow_rename::stage_package_version_dir_id(stage_h, version).ok()
-            == Some(dest_id)
+        && win_nofollow_rename::path_dir_file_id_nofollow(&src).ok() == Some(src_id)
+        && win_nofollow_rename::stage_package_version_dir_id(stage_h, version).ok() == Some(dest_id)
+        && win_nofollow_rename::installed_version_dir_id(directory_h, version).ok() == Some(src_id)
 }
 
 /// Complete any interrupted rollback recorded by [`MOVED_VERSION_FILES`]
@@ -1070,7 +1288,8 @@ fn staged_version_dir_is_complete_in_stage(
 /// `package\beta\<version>`. Never moves the currently running version's own
 /// `beta\<version>` folder back into staging, and never clears
 /// [`MOVED_VERSION_FILES`] on a destination collision unless the existing
-/// destination passes full package verification.
+/// destination passes full package verification AND matches the installed copy
+/// byte-for-byte.
 fn recover_moved_staged_version_files_in_handles(
     directory_h: std::os::windows::io::BorrowedHandle<'_>,
     stage_h: std::os::windows::io::BorrowedHandle<'_>,
@@ -1107,7 +1326,9 @@ fn recover_moved_staged_version_files_in_handles(
             Ok(())
         }
         Err(win_nofollow_rename::MoveBackError::DestinationAlreadyExists) => {
-            if staged_version_dir_is_complete_in_stage(
+            if staged_version_dir_matches_installed_in_stage(
+                directory,
+                directory_h,
                 stage_dir,
                 stage_h,
                 stage_id,
@@ -1118,7 +1339,7 @@ fn recover_moved_staged_version_files_in_handles(
                 Ok(())
             } else {
                 bail!(
-                    "cannot restore {}\\{BETA}\\{recorded} back to staging: destination already exists and is incomplete",
+                    "cannot restore {}\\{BETA}\\{recorded} back to staging: destination already exists and does not match the complete installed copy",
                     directory.display(),
                 )
             }
@@ -1158,15 +1379,19 @@ fn recover_moved_staged_version_files(
 }
 
 /// Install a packaged update's `beta\<version>` folder (when `packaged_update`
-/// is true) and swap `staged` onto `installed`, rolling back a newly moved
-/// `beta\<version>` folder back into the staging directory if verification or
-/// [`swap_into_place`] fails so retrying `apply` on the same stage succeeds.
-fn install_version_files_and_swap(
+/// is true) and swap the already-verified, read-locked `exe_file` onto
+/// `installed` using `exe_sha256` (never reopening `staged` or `sha256` by
+/// pathname), rolling back a newly moved `beta\<version>` folder back into the
+/// staging directory if verification or [`swap_into_place_from_handle`] fails
+/// so retrying `apply` on the same stage succeeds.
+fn install_version_files_and_swap_verified(
     staged: &Path,
     directory: &Path,
     installed: &Path,
     version: &str,
     packaged_update: bool,
+    exe_file: &mut std::fs::File,
+    exe_sha256: &str,
 ) -> anyhow::Result<()> {
     let outcome = if packaged_update {
         let incoming_has_manifest = staged
@@ -1192,7 +1417,7 @@ fn install_version_files_and_swap(
     } else {
         InstalledVersionFiles::NoneIncoming
     };
-    if let Err(err) = swap_into_place(staged, installed) {
+    if let Err(err) = swap_into_place_from_handle(exe_file, exe_sha256, installed) {
         if outcome == InstalledVersionFiles::MovedFromStage {
             let _ = restore_staged_version_files(staged, directory, version);
         }
@@ -1202,6 +1427,29 @@ fn install_version_files_and_swap(
         let _ = std::fs::remove_file(staged.with_file_name(MOVED_VERSION_FILES));
     }
     Ok(())
+}
+
+#[cfg(test)]
+fn install_version_files_and_swap(
+    staged: &Path,
+    directory: &Path,
+    installed: &Path,
+    version: &str,
+    packaged_update: bool,
+) -> anyhow::Result<()> {
+    use std::os::windows::io::AsHandle as _;
+    let (_directory_h, stage_h) = win_nofollow_rename::open_stage_handles(staged, directory)
+        .with_context(|| format!("opening staged update handles in {}", directory.display()))?;
+    let mut verified = verify_staged_exe_in_handle_read_locked_strict(stage_h.as_handle())?;
+    install_version_files_and_swap_verified(
+        staged,
+        directory,
+        installed,
+        version,
+        packaged_update,
+        &mut verified.file,
+        &verified.sha256,
+    )
 }
 
 /// A version's folder has all it runs on: its engine, required UI entry
@@ -1389,7 +1637,7 @@ fn recover_or_preserve_pending_staged_moves(
             _ => continue,
         }
         match win_nofollow_rename::verify_staged_exe_in_handle(stage_h.as_handle()) {
-            Ok((_exe_file, _exe_id)) => {}
+            Ok(_verified) => {}
             Err(win_nofollow_rename::VerifyStageError::Transient(_)) => {
                 preserve.insert(recorded);
                 continue;
@@ -1409,7 +1657,9 @@ fn recover_or_preserve_pending_staged_moves(
             }
             Err(win_nofollow_rename::MoveBackError::DestinationAlreadyExists) => {
                 let running_version = keep.unwrap_or(super::app_version());
-                if staged_version_dir_is_complete_in_stage(
+                if staged_version_dir_matches_installed_in_stage(
+                    directory,
+                    directory_h.as_handle(),
                     &stage_dir,
                     stage_h.as_handle(),
                     stage_id,
@@ -1772,10 +2022,10 @@ pub fn apply(staged: &Path, directory: &Path, relaunch: bool) -> anyhow::Result<
     apply_locked(staged, directory, relaunch)
 }
 
-fn verify_staged_exe_in_handle_strict(
+fn verify_staged_exe_in_handle_read_locked_strict(
     stage_h: std::os::windows::io::BorrowedHandle<'_>,
-) -> anyhow::Result<(std::fs::File, win_nofollow_rename::WinFileId)> {
-    match win_nofollow_rename::verify_staged_exe_in_handle(stage_h) {
+) -> anyhow::Result<win_nofollow_rename::VerifiedStagedExe> {
+    match win_nofollow_rename::verify_staged_exe_in_handle_read_locked(stage_h) {
         Ok(res) => Ok(res),
         Err(win_nofollow_rename::VerifyStageError::Transient(err)) => {
             Err(err).context("verifying staged update")
@@ -1786,17 +2036,30 @@ fn verify_staged_exe_in_handle_strict(
     }
 }
 
-/// Open `(directory_h, stage_h)` ONCE up front, verify `sha256` + `zeron.exe`
-/// strictly through `stage_h`, pin the verified `zeron.exe` handle and stage
-/// identity across `probe`, complete any pending `MOVED_VERSION_FILES`
-/// recovery through the EXACT SAME handle pair, and validate the stage before
-/// releasing the handles for [`install_version_files_and_swap`].
+/// Verified stage ready for [`install_version_files_and_swap_verified`],
+/// keeping the SHA-256-verified `zeron.exe` file handle open with
+/// `FILE_SHARE_READ` ONLY so neither the executable nor its parent staging
+/// directory can be modified, deleted, or swapped before the copy completes.
+struct VerifiedStageApply {
+    version: String,
+    stage_kind: super::WindowsStageKind,
+    exe_file: std::fs::File,
+    exe_sha256: String,
+}
+
+/// Open `(directory_h, stage_h)` ONCE up front, open and SHA-256-verify
+/// `zeron.exe` strictly through `stage_h` with `FILE_SHARE_READ` ONLY (denying
+/// write and delete/rename access to `zeron.exe` and preventing renames of
+/// `stage_dir`, `directory`, and their ancestors), verify path identities
+/// before `probe`, complete any pending `MOVED_VERSION_FILES` recovery through
+/// the EXACT SAME handle pair, validate the stage, and return the live
+/// read-locked executable handle + digest for [`swap_into_place_from_handle`].
 fn verify_probe_and_recover_stage<F>(
     staged: &Path,
     directory: &Path,
     is_zgx_install: bool,
     probe: F,
-) -> anyhow::Result<(String, super::WindowsStageKind)>
+) -> anyhow::Result<VerifiedStageApply>
 where
     F: FnOnce(&Path) -> anyhow::Result<String>,
 {
@@ -1809,31 +2072,41 @@ where
     );
     let (directory_h, stage_h) = win_nofollow_rename::open_stage_handles(staged, directory)
         .with_context(|| format!("opening staged update handles in {}", directory.display()))?;
+    let directory_id = win_nofollow_rename::handle_file_id(directory_h.as_handle())
+        .context("reading installation directory identity")?;
     let stage_id = win_nofollow_rename::handle_file_id(stage_h.as_handle())
         .context("reading staged directory identity")?;
-    let (verified_exe_file, verified_exe_id) =
-        verify_staged_exe_in_handle_strict(stage_h.as_handle())?;
+    let verified = verify_staged_exe_in_handle_read_locked_strict(stage_h.as_handle())?;
     let stage_dir = staged
         .parent()
         .context("staged update has no parent directory")?;
+    // Because `verified.file` is held open with `FILE_SHARE_READ` ONLY (no
+    // write or delete sharing), once these nofollow path identities match our
+    // pinned handles and `verified_exe_path` is resolved directly from the
+    // handle via `GetFinalPathNameByHandleW`, Windows prevents modifying,
+    // deleting, or renaming `verified_exe_path` or any real directory along
+    // its path for the entire duration of `probe` and installation.
     ensure!(
-        win_nofollow_rename::path_dir_file_id_nofollow(stage_dir).ok() == Some(stage_id),
-        "staged update directory changed before version probe"
+        win_nofollow_rename::path_dir_file_id_nofollow(directory).ok() == Some(directory_id)
+            && win_nofollow_rename::path_dir_file_id_nofollow(stage_dir).ok() == Some(stage_id)
+            && win_nofollow_rename::path_file_id_nofollow(staged).ok() == Some(verified.file_id),
+        "staged update path changed before version probe"
     );
-    let exe_version = probe(staged)?;
+    let verified_exe_path = win_nofollow_rename::handle_final_path(verified.file.as_handle())
+        .context("resolving verified staged executable path")?;
     ensure!(
-        win_nofollow_rename::path_dir_file_id_nofollow(stage_dir).ok() == Some(stage_id)
+        win_nofollow_rename::path_file_id_nofollow(&verified_exe_path).ok()
+            == Some(verified.file_id),
+        "verified staged executable path did not resolve to pinned handle"
+    );
+    let exe_version = probe(&verified_exe_path)?;
+    ensure!(
+        win_nofollow_rename::path_dir_file_id_nofollow(directory).ok() == Some(directory_id)
+            && win_nofollow_rename::path_dir_file_id_nofollow(stage_dir).ok() == Some(stage_id)
             && win_nofollow_rename::child_file_id_nofollow(stage_h.as_handle(), "zeron.exe").ok()
-                == Some(verified_exe_id),
+                == Some(verified.file_id),
         "staged update changed during version probe"
     );
-    let (reverified_exe, reverified_id) =
-        verify_staged_exe_in_handle_strict(stage_h.as_handle())?;
-    ensure!(
-        reverified_id == verified_exe_id,
-        "staged executable changed during version probe"
-    );
-    drop(reverified_exe);
     recover_moved_staged_version_files_in_handles(
         directory_h.as_handle(),
         stage_h.as_handle(),
@@ -1849,15 +2122,20 @@ where
         Some(&exe_version),
     )?;
     ensure!(
-        win_nofollow_rename::path_dir_file_id_nofollow(stage_dir).ok() == Some(stage_id)
+        win_nofollow_rename::path_dir_file_id_nofollow(directory).ok() == Some(directory_id)
+            && win_nofollow_rename::path_dir_file_id_nofollow(stage_dir).ok() == Some(stage_id)
             && win_nofollow_rename::child_file_id_nofollow(stage_h.as_handle(), "zeron.exe").ok()
-                == Some(verified_exe_id),
+                == Some(verified.file_id),
         "staged update changed during validation"
     );
-    drop(verified_exe_file);
     drop(stage_h);
     drop(directory_h);
-    Ok((version, stage_kind))
+    Ok(VerifiedStageApply {
+        version,
+        stage_kind,
+        exe_file: verified.file,
+        exe_sha256: verified.sha256,
+    })
 }
 
 /// [`apply`], the completion lock held already.
@@ -1868,15 +2146,27 @@ fn apply_locked(staged: &Path, directory: &Path, relaunch: bool) -> anyhow::Resu
         "update must run from its installation"
     );
     let is_zgx_install = packaged() || version_files(directory, super::app_version()).is_dir();
-    let (version, stage_kind) = verify_probe_and_recover_stage(
+    let mut verified = verify_probe_and_recover_stage(
         staged,
         directory,
         is_zgx_install,
         probe_staged_version_blocking,
     )?;
     recover_from_backup(&installed)?;
-    let packaged_update = stage_kind == super::WindowsStageKind::Packaged;
-    install_version_files_and_swap(staged, directory, &installed, &version, packaged_update)?;
+    let packaged_update = verified.stage_kind == super::WindowsStageKind::Packaged;
+    let version = verified.version.clone();
+    install_version_files_and_swap_verified(
+        staged,
+        directory,
+        &installed,
+        &version,
+        packaged_update,
+        &mut verified.exe_file,
+        &verified.exe_sha256,
+    )?;
+    // Release the read-locked staged executable handle only after the verified
+    // copy has been swapped into `installed`, before cleaning up the stage dir.
+    drop(verified);
     // The old app (a single executable) reads no folder; the zgx app only
     // its own version's. Use pending-move-aware cleanup so another stage's
     // blocked rollback is still recovered or preserved.
@@ -1945,23 +2235,48 @@ fn recover_from_backup(installed: &Path) -> anyhow::Result<()> {
         .context("restoring the installation from its pre-update backup")
 }
 
-/// Move `staged` onto `installed` through a verified copy, keeping the old
-/// image as a recoverable backup until the new one is in place.
-fn swap_into_place(staged: &Path, installed: &Path) -> anyhow::Result<()> {
+/// Copy bytes directly from the already-verified, read-locked `exe_file`
+/// handle into `incoming`, verify against `expected` SHA-256, and swap onto
+/// `installed` (never reopening `staged` or `sha256` by pathname).
+fn swap_into_place_from_handle(
+    exe_file: &mut std::fs::File,
+    expected: &str,
+    installed: &Path,
+) -> anyhow::Result<()> {
+    use std::io::{Seek as _, Write as _};
     let directory = installed
         .parent()
         .context("installation has no parent directory")?;
     let backup = directory.join(BACKUP);
     let incoming = directory.join(INCOMING);
-    let expected = std::fs::read_to_string(staged.with_file_name("sha256"))
-        .context("reading the staged checksum")?;
-    let expected = expected.trim().to_owned();
 
-    // Copy and re-verify before touching the installation: an error here, or
-    // a corrupt copy, leaves the launch path alone.
-    if let Err(err) = std::fs::copy(staged, &incoming)
-        .and_then(|_| verify_digest(&incoming, &expected).map_err(std::io::Error::other))
-    {
+    // Copy directly from the verified handle and re-verify before touching the
+    // installation: an error here, or a corrupt copy, leaves the launch path alone.
+    let copy_and_verify = (|| -> std::io::Result<()> {
+        if let Ok(meta) = std::fs::symlink_metadata(&incoming)
+            && !super::is_real_file(&incoming)
+        {
+            return Err(std::io::Error::other(format!(
+                "{} is not a real file ({:?})",
+                incoming.display(),
+                meta.file_type()
+            )));
+        }
+        exe_file.seek(std::io::SeekFrom::Start(0))?;
+        let mut dst = std::fs::File::create(&incoming)?;
+        let mut buf = [0u8; 65536];
+        loop {
+            let n = exe_file.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            dst.write_all(&buf[..n])?;
+        }
+        dst.sync_all()?;
+        drop(dst);
+        verify_digest(&incoming, expected).map_err(std::io::Error::other)
+    })();
+    if let Err(err) = copy_and_verify {
         let _ = std::fs::remove_file(&incoming);
         return Err(err).context("copying the staged update into the installation directory");
     }
@@ -1980,6 +2295,15 @@ fn swap_into_place(staged: &Path, installed: &Path) -> anyhow::Result<()> {
         return Err(err).context("installing the updated executable");
     }
     Ok(())
+}
+
+#[cfg(test)]
+fn swap_into_place(staged: &Path, installed: &Path) -> anyhow::Result<()> {
+    let expected = std::fs::read_to_string(staged.with_file_name("sha256"))
+        .context("reading the staged checksum")?;
+    let mut exe_file = std::fs::File::open(staged)
+        .context("copying the staged update into the installation directory")?;
+    swap_into_place_from_handle(&mut exe_file, expected.trim(), installed)
 }
 
 /// The version the last update installed in `directory`, if one recorded it.
@@ -2962,18 +3286,38 @@ mod tests {
             !version_files(post_apply_install.path(), "0.3.24").exists(),
             "post-apply cleanup must still remove unrelated stale version 0.3.24"
         );
-        // Once a genuinely COMPLETE package exists at `stage_a\package\beta\0.3.26`,
-        // cleanup clears the marker and removes the duplicate installed copy.
+        // A destination collision whose `engine\zeron.exe` is truncated (even
+        // though the file inventory and built-in plugin digests match) MUST NOT
+        // clear `MOVED_VERSION_FILES` or delete the intact installed copy!
+        write_complete_windows_pkg_for_test(&stage_a_pkg, "0.3.26");
+        std::fs::write(stage_a_pkg.join("engine/zeron.exe"), b"").unwrap();
+        cleanup_installation_directory(post_apply_install.path(), Some("0.3.27"));
+        assert!(
+            stage_a.join(MOVED_VERSION_FILES).is_file(),
+            "destination collision with truncated engine\\zeron.exe must keep MOVED_VERSION_FILES"
+        );
+        assert_eq!(
+            std::fs::read(version_files(post_apply_install.path(), "0.3.26").join("engine/zeron.exe"))
+                .unwrap(),
+            b"engine",
+            "destination collision with truncated engine\\zeron.exe must preserve the intact installed copy"
+        );
+        // Once a genuinely COMPLETE, byte-for-byte identical package exists at
+        // `stage_a\package\beta\0.3.26`, cleanup clears the marker and removes
+        // the duplicate installed copy.
         write_complete_windows_pkg_for_test(&stage_a_pkg, "0.3.26");
         cleanup_installation_directory(post_apply_install.path(), Some("0.3.27"));
         assert!(!stage_a.join(MOVED_VERSION_FILES).exists());
         assert!(files_complete(&stage_a_pkg));
         assert!(!version_files(post_apply_install.path(), "0.3.26").exists());
 
-        // Verify handle-bound apply-retry (`verify_probe_and_recover_stage`)
-        // refuses an executable replacement mid-probe without clearing
-        // `MOVED_VERSION_FILES` or moving resources into the modified stage.
+        // Verify read-locked apply-retry (`verify_probe_and_recover_stage`)
+        // prevents modifying, deleting, or renaming `zeron.exe` OR its parent
+        // staging directory during `probe` AND carries the verified handle and
+        // digest directly into `install_version_files_and_swap_verified`.
         let swap_install = tempfile::tempdir().unwrap();
+        let swap_installed_exe = swap_install.path().join("zeron.exe");
+        std::fs::write(&swap_installed_exe, b"old-0.3.23").unwrap();
         let stage_orig = swap_install.path().join(".zeron-update-swap");
         let stage_orig_exe = stage_orig.join("zeron.exe");
         std::fs::create_dir_all(stage_orig.join(PACKAGE).join(BETA)).unwrap();
@@ -2984,34 +3328,63 @@ mod tests {
         )
         .unwrap();
         std::fs::write(stage_orig.join("version"), "0.3.28").unwrap();
+        std::fs::write(
+            stage_orig.join(super::super::WINDOWS_STAGE_KIND_FILE),
+            super::super::WindowsStageKind::Packaged.as_str(),
+        )
+        .unwrap();
         std::fs::write(stage_orig.join(MOVED_VERSION_FILES), "0.3.28").unwrap();
         write_complete_windows_pkg_for_test(&version_files(swap_install.path(), "0.3.28"), "0.3.28");
         let exe_aside = stage_orig.join("zeron.exe.aside");
-        let probe_err = verify_probe_and_recover_stage(
+        let dir_aside = swap_install.path().join(".zeron-update-aside");
+        let mut verified = verify_probe_and_recover_stage(
             &stage_orig_exe,
             swap_install.path(),
             true,
             |_| {
-                // `verified_exe_file` is open with `FILE_SHARE_DELETE`, so
-                // renaming `zeron.exe` aside and placing a new executable
-                // simulates a concurrent stage swap mid-probe.
-                std::fs::rename(&stage_orig_exe, &exe_aside).unwrap();
-                std::fs::write(&stage_orig_exe, b"unverified-other").unwrap();
+                // `FILE_SHARE_READ` ONLY prevents write, exe rename, and stage
+                // dir rename BEFORE `CreateProcessW` launches the binary.
+                assert!(
+                    std::fs::OpenOptions::new()
+                        .write(true)
+                        .open(&stage_orig_exe)
+                        .is_err(),
+                    "staged zeron.exe must not be writable during version probe"
+                );
+                assert!(
+                    std::fs::rename(&stage_orig_exe, &exe_aside).is_err(),
+                    "staged zeron.exe must not be renameable during version probe"
+                );
+                assert!(
+                    std::fs::rename(&stage_orig, &dir_aside).is_err(),
+                    "staging directory must not be renameable during version probe"
+                );
                 Ok("0.3.28".to_owned())
             },
-        );
-        assert!(
-            probe_err.is_err(),
-            "executable replacement during probe must be rejected"
-        );
-        assert!(
-            stage_orig.join(MOVED_VERSION_FILES).is_file(),
-            "rejected probe must NOT clear MOVED_VERSION_FILES"
-        );
-        assert!(
-            !stage_orig.join(PACKAGE).join(BETA).join("0.3.28").exists(),
-            "recovery must NEVER move resources into a modified/unverified stage"
-        );
+        )
+        .unwrap();
+        assert_eq!(verified.version, "0.3.28");
+        assert_eq!(verified.stage_kind, super::super::WindowsStageKind::Packaged);
+        // Even if the `sha256` sidecar on disk is modified after verification,
+        // `install_version_files_and_swap_verified` uses the verified handle
+        // and digest carried from `verify_probe_and_recover_stage`.
+        std::fs::write(
+            stage_orig.join("sha256"),
+            format!("{:x}", Sha256::digest(b"different")),
+        )
+        .unwrap();
+        install_version_files_and_swap_verified(
+            &stage_orig_exe,
+            swap_install.path(),
+            &swap_installed_exe,
+            &verified.version,
+            true,
+            &mut verified.exe_file,
+            &verified.exe_sha256,
+        )
+        .unwrap();
+        drop(verified);
+        assert_eq!(std::fs::read(&swap_installed_exe).unwrap(), b"exe-0.3.28");
         assert!(files_complete(&version_files(swap_install.path(), "0.3.28")));
 
         // Junction test: replacing `stage\package` with a junction must cause

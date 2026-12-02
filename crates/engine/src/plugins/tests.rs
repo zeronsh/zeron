@@ -4529,7 +4529,7 @@ fn plugins_large_state_over_8mib_saves_and_reloads() {
     assert!(len > 8 * 1024 * 1024, "expected >8 MiB state file, got {len}");
 
     match super::status::State::load_checked(&plugins_dir) {
-        super::status::LoadState::Loaded(reloaded) => assert_eq!(reloaded, state),
+        super::status::LoadState::Loaded { state: reloaded, .. } => assert_eq!(reloaded, state),
         super::status::LoadState::RootMissing => panic!("expected Loaded, got RootMissing"),
         super::status::LoadState::Unreadable(err) => {
             panic!("engine must reload any state it saved, got Unreadable({err})")
@@ -4754,9 +4754,9 @@ async fn plugins_new_plugin_rollback_clears_ownership_and_preserves_replacement_
     use std::os::unix::fs::PermissionsExt as _;
 
     let f = fixture();
-    // Test 1: `StagedDirTree::cleanup` removes ONLY the exact files and empty
-    // subdirectories created by THIS call, never enumerating or deleting
-    // foreign files placed inside the staging directory.
+    // Test 1: On Unix, `StagedDirTree::cleanup` leaves the private dot-prefixed
+    // staging residue untouched so even a replacement placed at a tracked name
+    // (`init.luau`, `locales/en.json`) can never be unlinked by a TOCTOU race.
     let staged = super::snapshot::stage_dir_tree_nofollow(
         f.plugins.plugins_dir(),
         "raced",
@@ -4764,33 +4764,26 @@ async fn plugins_new_plugin_rollback_clears_ownership_and_preserves_replacement_
     )
     .unwrap();
     let temp_dir = f.plugins.plugins_dir().join(staged.temp_name());
+    std::fs::remove_file(temp_dir.join("init.luau")).unwrap();
+    std::fs::write(temp_dir.join("init.luau"), "replaced-at-tracked-name").unwrap();
     std::fs::write(temp_dir.join("foreign.txt"), "keep-me").unwrap();
-    std::fs::write(temp_dir.join("locales/foreign-sub.txt"), "keep-sub").unwrap();
     staged.cleanup();
-    assert!(
-        !temp_dir.join("init.luau").exists(),
-        "cleanup must remove files created by this call"
-    );
-    assert!(
-        !temp_dir.join("locales/en.json").exists(),
-        "cleanup must remove nested files created by this call"
+    assert_eq!(
+        std::fs::read_to_string(temp_dir.join("init.luau")).unwrap(),
+        "replaced-at-tracked-name",
+        "Unix StagedDirTree::cleanup must NEVER unlink a replaced file at a tracked name"
     );
     assert_eq!(
         std::fs::read_to_string(temp_dir.join("foreign.txt")).unwrap(),
         "keep-me",
-        "StagedDirTree::cleanup must NEVER delete foreign files inside a staging dir"
-    );
-    assert_eq!(
-        std::fs::read_to_string(temp_dir.join("locales/foreign-sub.txt")).unwrap(),
-        "keep-sub",
-        "StagedDirTree::cleanup must NEVER delete foreign nested files"
+        "Unix StagedDirTree::cleanup must NEVER delete foreign files inside a staging dir"
     );
     std::fs::remove_dir_all(&temp_dir).unwrap();
 
     // Test 2: When `NewPlugin` fails to persist `.state.json` (simulated by
     // blocking atomic rename with a non-empty directory at `.state.json`),
-    // `<plugins>/fail-own` is never published, `.state.json.rollback` and
-    // `.new-*` are cleaned up, and `state.own` + `state_dirty` stay clean.
+    // `<plugins>/fail-own` is never published, `.state.json.rollback` is
+    // cleaned up, and `state.own` + `state_dirty` stay clean.
     let state_blocker = f.plugins.plugins_dir().join(super::status::STATE_FILE);
     std::fs::create_dir(&state_blocker).unwrap();
     std::fs::write(state_blocker.join("block"), "1").unwrap();
@@ -4828,7 +4821,12 @@ async fn plugins_new_plugin_rollback_clears_ownership_and_preserves_replacement_
 
     // Test 3: `create_dir_tree_nofollow` refuses to replace an existing empty
     // directory (`AlreadyExists`), leaving the existing directory intact and
-    // leaving no private `.new-*` temp dir behind.
+    // never even creating a private `.new-*` temp dir.
+    for entry in std::fs::read_dir(f.plugins.plugins_dir()).unwrap().flatten() {
+        if entry.file_name().to_string_lossy().starts_with(".new-") {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
     let existing_empty = f.plugins.plugins_dir().join("existing-empty");
     std::fs::create_dir(&existing_empty).unwrap();
     assert_eq!(
@@ -4850,7 +4848,7 @@ async fn plugins_new_plugin_rollback_clears_ownership_and_preserves_replacement_
             .unwrap()
             .flatten()
             .all(|e| !e.file_name().to_string_lossy().starts_with(".new-")),
-        "failed create_dir_tree_nofollow must clean up its private staging directory"
+        "AlreadyExists pre-check must not create a private staging directory"
     );
 
     // Test 4: If a concurrent empty directory appears at `<plugins>/<id>`
@@ -4885,17 +4883,26 @@ async fn plugins_new_plugin_rollback_clears_ownership_and_preserves_replacement_
             .exists()
     );
 
-    // Test 5: Durable rollback journal recovery (`STATE_ROLLBACK_FILE`): if a
-    // failed `NewPlugin` wrote `own["ghost"]` to `.state.json` and could not
-    // restore it before crash (e.g. EROFS), `State::load_checked` recovers the
-    // pre-commit state even while the directory is read-only, heals disk once
-    // writable again, and fails closed on a corrupt rollback journal without
-    // overwriting `.state.json`.
+    // Test 5: Durable transaction journal (`StateRollbackJournal`) distinguishes
+    // failed/colliding publish from committed publish across crashes & RO FS:
+    // 5a. Unpublished or colliding folder -> rolls back to `previous` (drops `ghost`).
     let mut prev_state = super::status::State::default();
     prev_state.own.insert("existing-own".into());
     let mut dirty_state = prev_state.clone();
     dirty_state.own.insert("ghost".into());
     let rb_dir = tempfile::tempdir().unwrap();
+    let ghost_manifest = br#"{"id":"ghost","name":"Ghost","version":"0.1.0","entry":"init.luau"}"#;
+    let ghost_journal = super::status::StateRollbackJournal {
+        previous: prev_state.clone(),
+        committed: dirty_state.clone(),
+        pending_id: "ghost".into(),
+        staged_dir_dev: 999_999,
+        staged_dir_ino: 888_888,
+        manifest_sha256: super::signing::sha256_hex(ghost_manifest),
+    };
+    // Place a stranger's colliding directory at `ghost` (different OS identity + manifest).
+    std::fs::create_dir(rb_dir.path().join("ghost")).unwrap();
+    std::fs::write(rb_dir.path().join("ghost/zeron-plugin.json"), b"{}").unwrap();
     std::fs::write(
         rb_dir.path().join(super::status::STATE_FILE),
         serde_json::to_vec_pretty(&dirty_state).unwrap(),
@@ -4903,14 +4910,18 @@ async fn plugins_new_plugin_rollback_clears_ownership_and_preserves_replacement_
     .unwrap();
     std::fs::write(
         rb_dir.path().join(super::status::STATE_ROLLBACK_FILE),
-        serde_json::to_vec_pretty(&prev_state).unwrap(),
+        serde_json::to_vec_pretty(&ghost_journal).unwrap(),
     )
     .unwrap();
-    // Read-only directory: recovery STILL drops `ghost` and keeps the journal
-    // on disk so subsequent restarts also recover `prev_state`.
+    // Read-only directory: recovery STILL drops `ghost`, flags `journal_pending=true`,
+    // and keeps the journal on disk so subsequent restarts also recover `prev_state`.
     std::fs::set_permissions(rb_dir.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
     match super::status::State::load_checked(rb_dir.path()) {
-        super::status::LoadState::Loaded(recovered) => {
+        super::status::LoadState::Loaded {
+            state: recovered,
+            journal_pending,
+        } => {
+            assert!(journal_pending, "RO FS recovery must report journal_pending=true");
             assert!(recovered.own.contains("existing-own"));
             assert!(
                 !recovered.own.contains("ghost"),
@@ -4923,18 +4934,71 @@ async fn plugins_new_plugin_rollback_clears_ownership_and_preserves_replacement_
     // Writable again: recovery heals `.state.json` and clears `.state.json.rollback`.
     std::fs::set_permissions(rb_dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
     match super::status::State::load_checked(rb_dir.path()) {
-        super::status::LoadState::Loaded(recovered) => {
+        super::status::LoadState::Loaded {
+            state: recovered,
+            journal_pending,
+        } => {
+            assert!(!journal_pending, "writable recovery should heal journal");
             assert_eq!(recovered, prev_state);
         }
         _ => panic!("expected LoadState::Loaded from rollback journal"),
     }
     assert!(
         !rb_dir.path().join(super::status::STATE_ROLLBACK_FILE).exists(),
-        "writable recovery must atomically rename rollback journal onto .state.json"
+        "writable recovery must clear rollback journal after healing .state.json"
     );
     let healed_disk = std::fs::read_to_string(rb_dir.path().join(super::status::STATE_FILE)).unwrap();
     assert!(!healed_disk.contains("ghost"));
-    // Corrupt rollback journal must fail closed (`Unreadable`) without clobbering `.state.json`.
+
+    // 5b. Committed publish followed by crash BEFORE journal unlink (or RO FS):
+    // when `<plugins>/<pending_id>` matches BOTH the recorded OS directory
+    // identity AND the signed manifest SHA-256, recovery commits `committed`
+    // and KEEPS `own[pending_id]`!
+    let pub_dir = tempfile::tempdir().unwrap();
+    let pub_plugin = pub_dir.path().join("published-own");
+    std::fs::create_dir(&pub_plugin).unwrap();
+    let pub_manifest = br#"{"id":"published-own","name":"Published","version":"0.1.0","entry":"init.luau"}"#;
+    std::fs::write(pub_plugin.join("zeron-plugin.json"), pub_manifest).unwrap();
+    let (pub_dev, pub_ino) = super::snapshot::dir_identity_nofollow(&pub_plugin)
+        .unwrap()
+        .to_pair();
+    let mut committed_state = prev_state.clone();
+    committed_state.own.insert("published-own".into());
+    let pub_journal = super::status::StateRollbackJournal {
+        previous: prev_state.clone(),
+        committed: committed_state.clone(),
+        pending_id: "published-own".into(),
+        staged_dir_dev: pub_dev,
+        staged_dir_ino: pub_ino,
+        manifest_sha256: super::signing::sha256_hex(pub_manifest),
+    };
+    std::fs::write(
+        pub_dir.path().join(super::status::STATE_FILE),
+        serde_json::to_vec_pretty(&committed_state).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        pub_dir.path().join(super::status::STATE_ROLLBACK_FILE),
+        serde_json::to_vec_pretty(&pub_journal).unwrap(),
+    )
+    .unwrap();
+    match super::status::State::load_checked(pub_dir.path()) {
+        super::status::LoadState::Loaded {
+            state: recovered,
+            journal_pending,
+        } => {
+            assert!(!journal_pending);
+            assert!(
+                recovered.own.contains("published-own"),
+                "restart after successful publish before journal unlink MUST preserve own[published-own]"
+            );
+            assert_eq!(recovered, committed_state);
+        }
+        _ => panic!("expected LoadState::Loaded preserving published ownership"),
+    }
+    assert!(!pub_dir.path().join(super::status::STATE_ROLLBACK_FILE).exists());
+
+    // 5c. Corrupt rollback journal must fail closed (`Unreadable`) without clobbering `.state.json`.
     std::fs::write(
         rb_dir.path().join(super::status::STATE_ROLLBACK_FILE),
         b"{not valid json",
@@ -4953,11 +5017,62 @@ async fn plugins_new_plugin_rollback_clears_ownership_and_preserves_replacement_
         "corrupt rollback journal must NOT overwrite .state.json"
     );
 
-    // Test 6: If `plugins_dir` is swapped for a different real directory
+    // Test 6: A second failed `NewPlugin` while `.state.json` cannot be written
+    // MUST NOT overwrite or unlink a pre-existing unresolved rollback journal.
+    let f2 = fixture();
+    let f2_prev = lock(&f2.plugins.inner.state).clone();
+    let mut f2_uncommitted = f2_prev.clone();
+    f2_uncommitted.own.insert("first-collided".into());
+    let f2_journal = super::status::StateRollbackJournal {
+        previous: f2_prev.clone(),
+        committed: f2_uncommitted.clone(),
+        pending_id: "first-collided".into(),
+        staged_dir_dev: 111,
+        staged_dir_ino: 222,
+        manifest_sha256: super::signing::sha256_hex(b"{}"),
+    };
+    let f2_journal_bytes = serde_json::to_vec_pretty(&f2_journal).unwrap();
+    std::fs::write(
+        f2.plugins.plugins_dir().join(super::status::STATE_ROLLBACK_FILE),
+        &f2_journal_bytes,
+    )
+    .unwrap();
+    // Simulate `.state.json` being unwritable (e.g. Windows sharing lock) via a non-empty dir blocker.
+    let f2_blocker = f2.plugins.plugins_dir().join(super::status::STATE_FILE);
+    let _ = std::fs::remove_file(&f2_blocker);
+    std::fs::create_dir(&f2_blocker).unwrap();
+    std::fs::write(f2_blocker.join("locked"), "1").unwrap();
+    let second_err = call(
+        &f2.plugins,
+        methods::NEW_PLUGIN,
+        serde_json::json!({ "id": "second-attempt", "name": "Second Attempt" }),
+    )
+    .await
+    .unwrap_err();
+    assert!(!second_err.is_empty());
+    assert_eq!(
+        std::fs::read(
+            f2.plugins
+                .plugins_dir()
+                .join(super::status::STATE_ROLLBACK_FILE)
+        )
+        .unwrap(),
+        f2_journal_bytes,
+        "a second failed NewPlugin MUST retain the pre-existing rollback journal untouched"
+    );
+    assert!(
+        f2.plugins
+            .inner
+            .state_dirty
+            .load(std::sync::atomic::Ordering::SeqCst),
+        "failed pre-commit journal reconciliation must keep state_dirty=true"
+    );
+    std::fs::remove_dir_all(&f2_blocker).unwrap();
+
+    // Test 7: If `plugins_dir` is swapped for a different real directory
     // between staging and `commit_staged_new_plugin`, state persistence is
     // refused, `state.own` is NOT granted in memory, the replacement root's
-    // `.state.json` is untouched, and the private temp dir in the original
-    // pinned root is cleaned up without publishing `swapped-root`.
+    // `.state.json` is untouched, and `swapped-root` is never published.
     let staged2 = super::snapshot::stage_dir_tree_nofollow(
         f.plugins.plugins_dir(),
         "swapped-root",
@@ -4991,12 +5106,5 @@ async fn plugins_new_plugin_rollback_clears_ownership_and_preserves_replacement_
     assert!(
         !orig_root.join("swapped-root").exists(),
         "swapped root commit must never publish swapped-root into original root"
-    );
-    assert!(
-        std::fs::read_dir(&orig_root)
-            .unwrap()
-            .flatten()
-            .all(|e| !e.file_name().to_string_lossy().starts_with(".new-")),
-        "swapped root commit must clean up its private staging dir inside the original pinned root"
     );
 }

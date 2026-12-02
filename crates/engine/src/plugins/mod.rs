@@ -1118,15 +1118,18 @@ impl Plugins {
     ) -> Self {
         let plugins_dir = data_dir.join(PLUGINS_DIR);
         let storage = plugins_dir.join(".storage");
-        let (state, state_unreadable) = match State::load_checked(&plugins_dir) {
-            status::LoadState::Loaded(state) => (state, false),
-            status::LoadState::RootMissing => (State::default(), false),
+        let (state, state_unreadable, state_dirty) = match State::load_checked(&plugins_dir) {
+            status::LoadState::Loaded {
+                state,
+                journal_pending,
+            } => (state, false, journal_pending),
+            status::LoadState::RootMissing => (State::default(), false, false),
             status::LoadState::Unreadable(err) => {
                 tracing::warn!(
                     error = %err,
                     "plugins: couldn't read .state.json at startup; preserving existing file until readable"
                 );
-                (State::default(), true)
+                (State::default(), true, false)
             }
         };
         let cache = KeyCache::load(data_dir);
@@ -1181,7 +1184,7 @@ impl Plugins {
                 state: Mutex::new(state),
                 state_gen: AtomicU64::new(0),
                 user_root_initialized: AtomicBool::new(user_root_initialized),
-                state_dirty: AtomicBool::new(false),
+                state_dirty: AtomicBool::new(state_dirty),
                 state_unreadable: AtomicBool::new(state_unreadable),
                 cache: Mutex::new(cache),
                 lookup_failed: Mutex::new(HashMap::new()),
@@ -2401,9 +2404,15 @@ impl Plugins {
             return true;
         }
         match State::load_checked(&self.inner.plugins_dir) {
-            status::LoadState::Loaded(loaded) => {
+            status::LoadState::Loaded {
+                state: loaded,
+                journal_pending,
+            } => {
                 *lock(&self.inner.state) = loaded;
                 self.inner.state_unreadable.store(false, Ordering::SeqCst);
+                if journal_pending {
+                    self.inner.state_dirty.store(true, Ordering::SeqCst);
+                }
                 self.inner.state_gen.fetch_add(1, Ordering::SeqCst);
                 true
             }
@@ -3044,21 +3053,28 @@ impl Plugins {
     /// `own[id]` grant atomically under `state_io`:
     /// 1. Verifies the live `plugins_dir` still resolves to `staged`'s pinned
     ///    root and that `id` does not yet exist inside that root.
-    /// 2. Writes `STATE_ROLLBACK_FILE` (`previous`) BEFORE updating
-    ///    `STATE_FILE` (`next`) inside `staged.root()`.
-    /// 3. Atomically publishes `.new-<id>-<uuid>` -> `<id>` via strict
+    /// 2. If any prior unresolved rollback journal (`.state.json.rollback`) or
+    ///    `state_dirty` flag exists, flushes the authoritative in-memory
+    ///    `previous` state to `.state.json` (synced) and unlinks the prior
+    ///    journal (synced) FIRST; if that flush fails (e.g. a persistent
+    ///    Windows sharing lock on `.state.json`), aborts immediately WITHOUT
+    ///    overwriting or unlinking the existing rollback journal.
+    /// 3. Writes a structured [`status::StateRollbackJournal`] containing BOTH
+    ///    `previous` and `committed` together with `staged.temp_identity()` and
+    ///    `sha256(signed_bytes)` to `.state.json.rollback` (synced with a
+    ///    directory durability barrier) BEFORE updating `.state.json` (synced).
+    /// 4. Atomically publishes `.new-<id>-<uuid>` -> `<id>` via strict
     ///    no-replace rename (`RENAME_EXCL` / `RENAME_NOREPLACE` /
     ///    `ReplaceIfExists = 0`).
-    /// 4. On publish failure, restores `STATE_FILE` from `STATE_ROLLBACK_FILE`
-    ///    (zero disk allocation) and cleans up ONLY the exact files/dirs
-    ///    created in the private staging directory (never unlinking public
-    ///    `<id>`). Even if restoring `STATE_FILE` fails (e.g. `EROFS`),
-    ///    `STATE_ROLLBACK_FILE` remains on disk and `State::load_checked`
-    ///    recovers `previous` on restart so a failed `NewPlugin` never leaves
-    ///    a durable `own[id]` grant.
-    /// 5. On publish success, unlinks `STATE_ROLLBACK_FILE` and commits `next`
-    ///    to in-memory state only if the live `plugins_dir` still matches the
-    ///    pinned root.
+    /// 5. On publish failure, writes `previous` back to `.state.json` (synced)
+    ///    and unlinks `.state.json.rollback` ONLY IF restoring `.state.json`
+    ///    succeeded; otherwise retains `.state.json.rollback` on disk and
+    ///    schedules retry so recovery on restart rolls back to `previous`.
+    /// 6. On publish success, syncs the pinned root directory and unlinks
+    ///    `.state.json.rollback` (synced); even if crash or `EROFS` prevents
+    ///    unlinking the journal, restart verifies `(<id>'s OS identity,
+    ///    zeron-plugin.json sha256)` against the journal and preserves
+    ///    `own[id]`.
     fn commit_staged_new_plugin(
         &self,
         staged: snapshot::StagedDirTree,
@@ -3086,13 +3102,57 @@ impl Plugins {
             }
         }
         let previous = lock(&self.inner.state).clone();
+        let prev_bytes = serde_json::to_vec_pretty(&previous).unwrap_or_default();
+
+        // Layer 1: Never overwrite or discard a pre-existing unresolved
+        // rollback journal (or dirty state) before `.state.json` itself has
+        // been durably reconciled with `previous`.
+        let journal_exists = match staged
+            .root()
+            .file_exists_in_root(status::STATE_ROLLBACK_FILE)
+        {
+            Ok(exists) => exists,
+            Err(_) => {
+                self.inner.state_dirty.store(true, Ordering::SeqCst);
+                self.schedule_transient_retry();
+                staged.cleanup();
+                return Err(failed("Couldn't save your plugin choices"));
+            }
+        };
+        if journal_exists || self.inner.state_dirty.load(Ordering::SeqCst) {
+            if staged
+                .root()
+                .write_private_in_root(status::STATE_FILE, &prev_bytes)
+                .is_err()
+                || staged
+                    .root()
+                    .unlink_file_in_root(status::STATE_ROLLBACK_FILE)
+                    .is_err()
+            {
+                self.inner.state_dirty.store(true, Ordering::SeqCst);
+                self.schedule_transient_retry();
+                staged.cleanup();
+                return Err(failed("Couldn't save your plugin choices"));
+            }
+            self.inner.state_dirty.store(false, Ordering::SeqCst);
+        }
+
         let mut next = previous.clone();
         next.own.insert(id.to_owned());
-        let prev_bytes = serde_json::to_vec_pretty(&previous).unwrap_or_default();
         let next_bytes = serde_json::to_vec_pretty(&next).unwrap_or_default();
+        let (staged_dir_dev, staged_dir_ino) = staged.temp_identity().to_pair();
+        let journal = status::StateRollbackJournal {
+            previous,
+            committed: next.clone(),
+            pending_id: id.to_owned(),
+            staged_dir_dev,
+            staged_dir_ino,
+            manifest_sha256: signing::sha256_hex(&signed_bytes),
+        };
+        let journal_bytes = serde_json::to_vec_pretty(&journal).unwrap_or_default();
         if staged
             .root()
-            .write_private_in_root(status::STATE_ROLLBACK_FILE, &prev_bytes)
+            .write_private_in_root(status::STATE_ROLLBACK_FILE, &journal_bytes)
             .is_err()
         {
             staged.cleanup();
@@ -3103,6 +3163,10 @@ impl Plugins {
             .write_private_in_root(status::STATE_FILE, &next_bytes)
             .is_err()
         {
+            // `.state.json` was not modified (atomic write failed) and Layer 1
+            // ensured no prior journal was pending; best-effort remove the
+            // journal we just wrote (even if removal fails, recovery sees
+            // `<id>` unpublished and still resolves to `previous`).
             let _ = staged
                 .root()
                 .unlink_file_in_root(status::STATE_ROLLBACK_FILE);
@@ -3110,17 +3174,24 @@ impl Plugins {
             return Err(failed("Couldn't save your plugin choices"));
         }
         if !staged.root().root_matches_path(&self.inner.plugins_dir) {
-            let _ = staged
+            if staged
                 .root()
-                .rename_file_in_root(status::STATE_ROLLBACK_FILE, status::STATE_FILE);
+                .write_private_in_root(status::STATE_FILE, &prev_bytes)
+                .is_ok()
+            {
+                let _ = staged
+                    .root()
+                    .unlink_file_in_root(status::STATE_ROLLBACK_FILE);
+            }
             staged.cleanup();
             return Err(failed(PLUGINS_ROOT_UNAVAILABLE_ERROR));
         }
         match staged.publish() {
             Ok(pinned_root) => {
-                let cleared_rollback = pinned_root
-                    .unlink_file_in_root(status::STATE_ROLLBACK_FILE)
-                    .is_ok();
+                let cleared_rollback = pinned_root.sync_root().is_ok()
+                    && pinned_root
+                        .unlink_file_in_root(status::STATE_ROLLBACK_FILE)
+                        .is_ok();
                 if !pinned_root.root_matches_path(&self.inner.plugins_dir) {
                     return Err(failed(PLUGINS_ROOT_UNAVAILABLE_ERROR));
                 }
@@ -3139,8 +3210,12 @@ impl Plugins {
             Err((staged, err)) => {
                 let rollback_restored = staged
                     .root()
-                    .rename_file_in_root(status::STATE_ROLLBACK_FILE, status::STATE_FILE)
-                    .is_ok();
+                    .write_private_in_root(status::STATE_FILE, &prev_bytes)
+                    .is_ok()
+                    && staged
+                        .root()
+                        .unlink_file_in_root(status::STATE_ROLLBACK_FILE)
+                        .is_ok();
                 if !rollback_restored && staged.root().root_matches_path(&self.inner.plugins_dir) {
                     self.inner.state_dirty.store(true, Ordering::SeqCst);
                     self.schedule_transient_retry();

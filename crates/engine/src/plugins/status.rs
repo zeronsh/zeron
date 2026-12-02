@@ -120,9 +120,32 @@ impl Decision {
 ///   must preserve the file untouched and withhold runnable plugins until
 ///   readable again.
 pub enum LoadState {
-    Loaded(State),
+    Loaded {
+        state: State,
+        /// `true` when startup recovered from a pending transaction journal
+        /// (`.state.json.rollback`) that could not yet be healed on disk (e.g.
+        /// read-only filesystem or Windows sharing lock).
+        journal_pending: bool,
+    },
     RootMissing,
     Unreadable(String),
+}
+
+/// Durable pre-commit transaction journal written to `.state.json.rollback`
+/// during `NewPlugin`: records BOTH the pre-transaction state (`previous`) and
+/// post-transaction state (`committed`) together with the exact staged
+/// directory identity and signed manifest digest, so crash/restart recovery
+/// commits `committed` if and only if THIS exact staged directory was published
+/// at `<plugins>/<pending_id>`, and rolls back to `previous` otherwise.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StateRollbackJournal {
+    pub previous: State,
+    pub committed: State,
+    pub pending_id: String,
+    pub staged_dir_dev: u64,
+    pub staged_dir_ino: u64,
+    pub manifest_sha256: String,
 }
 
 /// Reject duplicate keys inside any JSON object at any nesting depth (including
@@ -207,40 +230,106 @@ fn reject_duplicate_json_keys(bytes: &[u8]) -> Result<(), String> {
         .map_err(|err| format!("invalid {STATE_FILE}: {err}"))
 }
 
-fn parse_state_strict(bytes: &[u8]) -> Result<State, String> {
-    reject_duplicate_json_keys(bytes)?;
-    let value: serde_json::Value =
-        serde_json::from_slice(bytes).map_err(|err| format!("invalid {STATE_FILE}: {err}"))?;
+fn validate_state_json_object(value: &serde_json::Value, label: &str) -> Result<(), String> {
     let Some(root) = value.as_object() else {
-        return Err(format!("invalid {STATE_FILE}: expected JSON object"));
+        return Err(format!("invalid {label}: expected JSON object"));
     };
     if let Some(decisions) = root.get("decisions") {
         let Some(map) = decisions.as_object() else {
             return Err(format!(
-                "invalid {STATE_FILE}: expected `decisions` to be a JSON object"
+                "invalid {label}: expected `decisions` to be a JSON object"
             ));
         };
         for (id, entry) in map {
             if !entry.is_object() {
                 return Err(format!(
-                    "invalid {STATE_FILE}: expected decision for `{id}` to be a JSON object"
+                    "invalid {label}: expected decision for `{id}` to be a JSON object"
                 ));
             }
         }
     }
+    Ok(())
+}
+
+fn parse_state_strict(bytes: &[u8]) -> Result<State, String> {
+    reject_duplicate_json_keys(bytes)?;
+    let value: serde_json::Value =
+        serde_json::from_slice(bytes).map_err(|err| format!("invalid {STATE_FILE}: {err}"))?;
+    validate_state_json_object(&value, STATE_FILE)?;
     serde_json::from_slice::<State>(bytes).map_err(|err| format!("invalid {STATE_FILE}: {err}"))
+}
+
+fn parse_rollback_journal_strict(
+    bytes: &[u8],
+) -> Result<(super::snapshot::JournalProbe, State, State, Vec<u8>, Vec<u8>), String> {
+    reject_duplicate_json_keys(bytes)?;
+    let value: serde_json::Value = serde_json::from_slice(bytes)
+        .map_err(|err| format!("invalid {STATE_ROLLBACK_FILE}: {err}"))?;
+    let Some(root) = value.as_object() else {
+        return Err(format!("invalid {STATE_ROLLBACK_FILE}: expected JSON object"));
+    };
+    let Some(prev_val) = root.get("previous") else {
+        return Err(format!(
+            "invalid {STATE_ROLLBACK_FILE}: missing `previous`"
+        ));
+    };
+    validate_state_json_object(prev_val, STATE_ROLLBACK_FILE)?;
+    let Some(comm_val) = root.get("committed") else {
+        return Err(format!(
+            "invalid {STATE_ROLLBACK_FILE}: missing `committed`"
+        ));
+    };
+    validate_state_json_object(comm_val, STATE_ROLLBACK_FILE)?;
+    let journal: StateRollbackJournal = serde_json::from_slice(bytes)
+        .map_err(|err| format!("invalid {STATE_ROLLBACK_FILE}: {err}"))?;
+    super::manifest::check_id(&journal.pending_id)
+        .map_err(|err| format!("invalid {STATE_ROLLBACK_FILE}: {err}"))?;
+    if journal.manifest_sha256.len() != 64
+        || !journal
+            .manifest_sha256
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err(format!(
+            "invalid {STATE_ROLLBACK_FILE}: invalid manifest_sha256"
+        ));
+    }
+    let prev_bytes = serde_json::to_vec_pretty(&journal.previous).unwrap_or_default();
+    let committed_bytes = serde_json::to_vec_pretty(&journal.committed).unwrap_or_default();
+    let probe = super::snapshot::JournalProbe {
+        pending_id: journal.pending_id,
+        staged_identity: (journal.staged_dir_dev, journal.staged_dir_ino),
+        manifest_sha256: journal.manifest_sha256,
+    };
+    Ok((
+        probe,
+        journal.previous,
+        journal.committed,
+        prev_bytes,
+        committed_bytes,
+    ))
 }
 
 impl State {
     pub fn load_checked(plugins_dir: &Path) -> LoadState {
-        match super::snapshot::load_and_recover_file_in_real_dir(
+        match super::snapshot::load_and_recover_state_in_real_dir(
             plugins_dir,
             STATE_FILE,
             STATE_ROLLBACK_FILE,
             parse_state_strict,
+            parse_rollback_journal_strict,
         ) {
-            super::snapshot::LoadRecovered::Loaded(state) => LoadState::Loaded(state),
-            super::snapshot::LoadRecovered::FileMissing => LoadState::Loaded(State::default()),
+            super::snapshot::LoadRecovered::Loaded {
+                value: state,
+                journal_pending,
+            } => LoadState::Loaded {
+                state,
+                journal_pending,
+            },
+            super::snapshot::LoadRecovered::FileMissing => LoadState::Loaded {
+                state: State::default(),
+                journal_pending: false,
+            },
             super::snapshot::LoadRecovered::DirMissing => LoadState::RootMissing,
             super::snapshot::LoadRecovered::Error(err) => LoadState::Unreadable(err),
         }
@@ -248,7 +337,7 @@ impl State {
 
     pub fn load(plugins_dir: &Path) -> Self {
         match Self::load_checked(plugins_dir) {
-            LoadState::Loaded(state) => state,
+            LoadState::Loaded { state, .. } => state,
             LoadState::RootMissing | LoadState::Unreadable(_) => Self::default(),
         }
     }
