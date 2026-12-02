@@ -932,7 +932,7 @@ pub const REQUIRED_UI_FILES: &[&str] = &[
 ];
 
 /// Required built-in plugins shipped with a packaged desktop release when
-/// validating a pre-manifest package (e.g. 0.3.23) that lacks
+/// validating a pre-manifest package (e.g. 0.3.24) that lacks
 /// [`PACKAGE_MANIFEST_FILE`].
 pub const REQUIRED_BUILTIN_PLUGINS: &[&str] = &[
     "git",
@@ -947,6 +947,10 @@ pub const REQUIRED_BUILTIN_PLUGINS: &[&str] = &[
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
 pub struct PackageManifest {
     pub engine_version: String,
+    /// Optional SHA-256 hex digest of `engine/zeron.exe` on Windows packages;
+    /// verified whenever present in `package-manifest.json`.
+    #[serde(default)]
+    pub engine_sha256: Option<String>,
     #[serde(default)]
     pub ui: Vec<String>,
     /// Exact map of shipped built-in plugin folder IDs to their staged
@@ -1174,7 +1178,7 @@ fn is_hex_sha256(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-fn sha256_real_file_hex_checked(path: &Path) -> Result<String, PackageVerifyError> {
+pub(crate) fn sha256_real_file_hex_checked(path: &Path) -> Result<String, PackageVerifyError> {
     use sha2::Digest as _;
     use std::io::Read as _;
     check_real_file_typed(path)?;
@@ -1225,6 +1229,13 @@ pub fn read_package_manifest_checked(
     parse_version(manifest.engine_version.trim()).ok_or_else(|| {
         PackageVerifyError::Integrity("package manifest has invalid engine_version".into())
     })?;
+    if let Some(ref engine_sha) = manifest.engine_sha256
+        && !is_hex_sha256(engine_sha)
+    {
+        return Err(PackageVerifyError::Integrity(
+            "package manifest has invalid engine_sha256".into(),
+        ));
+    }
     if manifest.ui.is_empty() || !manifest.ui.iter().all(|rel| safe_relative_package_path(rel)) {
         return Err(PackageVerifyError::Integrity(
             "package manifest has invalid ui list".into(),
@@ -1590,23 +1601,46 @@ pub fn verify_windows_version_files(
         }
     }
     let engine_dir = files.join("engine");
+    let engine_exe = engine_dir.join("zeron.exe");
     check_real_dir_typed(files)?;
     check_real_dir_typed(&engine_dir)?;
-    check_real_file_typed(&engine_dir.join("zeron.exe"))?;
-    verify_packaged_resources(files, policy)
+    check_real_file_typed(&engine_exe)?;
+    let engine_meta =
+        std::fs::symlink_metadata(&engine_exe).map_err(|e| classify_io_err(&engine_exe, e))?;
+    if !engine_meta.is_file() || is_reparse_point(&engine_meta) || engine_meta.len() == 0 {
+        return Err(PackageVerifyError::Integrity(format!(
+            "{} is empty or not a real file",
+            engine_exe.display()
+        )));
+    }
+    let manifest = verify_packaged_resources(files, policy)?;
+    if let Some(expected_sha) = manifest
+        .as_ref()
+        .and_then(|m| m.engine_sha256.as_deref())
+    {
+        let actual_sha = sha256_real_file_hex_checked(&engine_exe)?;
+        if actual_sha != expected_sha {
+            return Err(PackageVerifyError::Integrity(format!(
+                "{} checksum mismatch",
+                engine_exe.display()
+            )));
+        }
+    }
+    Ok(manifest)
 }
 
 /// Whether a packaged Windows `beta\<version>\` folder has every required
 /// component for a current manifest-bearing release: a real `engine` directory
-/// with `zeron.exe`, `package-manifest.json`, complete UI files, and the exact
-/// digest-verified built-in plugin inventory.
+/// with non-empty `zeron.exe`, `package-manifest.json`, complete UI files, and
+/// the exact digest-verified built-in plugin inventory (plus `engine_sha256`
+/// when present in the manifest).
 pub fn windows_version_files_complete(files: &Path) -> bool {
     verify_windows_version_files(files, ManifestPolicy::Required).is_ok()
 }
 
 /// Whether `release_version` is a strictly older pre-manifest Windows release
-/// (`< running_version` AND `<= 0.3.23`) that predates [`PACKAGE_MANIFEST_FILE`]
-/// while still requiring its `beta\<version>\` resource folder (e.g. `0.3.22`).
+/// (`< running_version` AND `<= 0.3.24`) that predates [`PACKAGE_MANIFEST_FILE`]
+/// while still requiring its `beta\<version>\` resource folder (e.g. `0.3.24`).
 pub fn is_supported_pre_manifest_windows_release(
     release_version: &str,
     running_version: &str,
@@ -1617,7 +1651,7 @@ pub fn is_supported_pre_manifest_windows_release(
     let Some(running) = parse_version(running_version) else {
         return false;
     };
-    let Some(cutoff) = parse_version("0.3.23") else {
+    let Some(cutoff) = parse_version("0.3.24") else {
         return false;
     };
     candidate < running && candidate <= cutoff
@@ -1646,7 +1680,7 @@ pub fn is_supported_pre_zgx_windows_release(
 
 /// Whether an installed/downloaded Windows `beta\<version>\` folder for
 /// `release_version` is complete relative to `running_version`. Only strictly
-/// older pre-manifest releases (`< running_version` and `<= 0.3.23`) may use
+/// older pre-manifest releases (`< running_version` and `<= 0.3.24`) may use
 /// [`ManifestPolicy::AllowLegacy`]; the current release and newer releases
 /// always require [`PACKAGE_MANIFEST_FILE`].
 pub fn windows_version_files_complete_for_release_from(
@@ -1687,7 +1721,7 @@ pub fn windows_version_files_complete_for_release(
 /// Every zgx release (`0.3.0+` and every beta) requires a complete
 /// `beta\<release_version>\` folder (with `package-manifest.json` required for
 /// current/newer releases and `AllowLegacy` allowed only for pre-manifest
-/// `<= 0.3.23` releases strictly older than `running_version`). Only a strictly
+/// `<= 0.3.24` releases strictly older than `running_version`). Only a strictly
 /// older pre-zgx stable release (`< 0.3.0`, going back to the old non-zgx
 /// single-executable app) may omit the `beta\` folder altogether.
 pub fn windows_unpacked_package_complete(
@@ -5331,7 +5365,7 @@ mod tests {
         std::fs::create_dir_all(pkg.join("engine")).unwrap();
         std::fs::create_dir_all(pkg.join("ui")).unwrap();
         std::fs::create_dir_all(pkg.join("plugins-builtin/git")).unwrap();
-        std::fs::write(pkg.join("engine/zeron.exe"), "").unwrap();
+        std::fs::write(pkg.join("engine/zeron.exe"), "engine").unwrap();
         // Only app.luau present (partial extraction missing intro.luau and consent scripts)
         std::fs::write(pkg.join("ui/app.luau"), "return {}").unwrap();
         std::fs::write(pkg.join("plugins-builtin/git/zeron-plugin.json"), r#"{"id":"git","entry":"init.luau"}"#).unwrap();
@@ -5411,6 +5445,26 @@ mod tests {
         std::fs::write(pkg.join(PACKAGE_MANIFEST_FILE), valid_manifest.to_string()).unwrap();
         assert!(windows_version_files_complete(&pkg));
 
+        // Zero-byte `engine/zeron.exe` is REJECTED even when `package-manifest.json`
+        // and every UI + built-in plugin file match.
+        std::fs::write(pkg.join("engine/zeron.exe"), "").unwrap();
+        assert!(!windows_version_files_complete(&pkg));
+        std::fs::write(pkg.join("engine/zeron.exe"), "engine").unwrap();
+        assert!(windows_version_files_complete(&pkg));
+
+        // When `engine_sha256` is present in `package-manifest.json`, a mismatched
+        // `engine/zeron.exe` is rejected while the matching binary passes.
+        let mut with_engine_sha = valid_manifest.clone();
+        with_engine_sha["engine_sha256"] =
+            serde_json::json!(sha256_real_file_hex(&pkg.join("engine/zeron.exe")).unwrap());
+        std::fs::write(pkg.join(PACKAGE_MANIFEST_FILE), with_engine_sha.to_string()).unwrap();
+        assert!(windows_version_files_complete(&pkg));
+        std::fs::write(pkg.join("engine/zeron.exe"), "corrupt-engine").unwrap();
+        assert!(!windows_version_files_complete(&pkg));
+        std::fs::write(pkg.join("engine/zeron.exe"), "engine").unwrap();
+        assert!(windows_version_files_complete(&pkg));
+        std::fs::write(pkg.join(PACKAGE_MANIFEST_FILE), valid_manifest.to_string()).unwrap();
+
         // Explicitly empty `builtins_sha256: {}` is REJECTED (never disables digest checks).
         let mut empty_digests = valid_manifest.clone();
         empty_digests["builtins_sha256"] = serde_json::json!({});
@@ -5473,7 +5527,7 @@ mod tests {
             // complete version tree: startup/repair verification must reject it!
             std::fs::remove_file(pkg.join("engine")).unwrap();
             std::fs::create_dir_all(pkg.join("engine")).unwrap();
-            std::fs::write(pkg.join("engine/zeron.exe"), "").unwrap();
+            std::fs::write(pkg.join("engine/zeron.exe"), "engine").unwrap();
             assert!(windows_version_files_complete(&pkg));
             let external_beta = dir.path().join("external-beta");
             std::fs::rename(dir.path().join("beta"), &external_beta).unwrap();
@@ -5690,18 +5744,23 @@ mod tests {
 
     #[test]
     fn windows_legacy_predicate_and_unpacked_package_completeness() {
-        // Pre-manifest eligibility (`<= 0.3.23` AND `< running`):
-        // strictly older zgx releases (like 0.3.22 on 0.3.23, or 0.3.23 on 0.3.24)
-        // may lack `package-manifest.json`, while current, newer (including stable
-        // 0.3.23 vs running 0.3.23-beta.2), and post-0.3.23 releases require it.
+        // Pre-manifest eligibility (`<= 0.3.24` AND `< running`):
+        // strictly older zgx releases (like 0.3.22 on 0.3.23, 0.3.23 on 0.3.24,
+        // or 0.3.24 on 0.3.25) may lack `package-manifest.json`, while current,
+        // newer (including stable 0.3.24 vs running 0.3.24-beta.2), and
+        // post-0.3.24 releases require it.
         assert!(!is_supported_pre_manifest_windows_release("0.3.23", "0.3.23"));
         assert!(!is_supported_pre_manifest_windows_release("0.3.23", "0.3.23-beta.2"));
         assert!(!is_supported_pre_manifest_windows_release("0.3.24", "0.3.23"));
-        assert!(!is_supported_pre_manifest_windows_release("0.3.24", "0.3.25"));
+        assert!(!is_supported_pre_manifest_windows_release("0.3.24", "0.3.24"));
+        assert!(!is_supported_pre_manifest_windows_release("0.3.24", "0.3.24-beta.2"));
+        assert!(!is_supported_pre_manifest_windows_release("0.3.25", "0.3.26"));
         assert!(is_supported_pre_manifest_windows_release("0.3.22", "0.3.23"));
         assert!(is_supported_pre_manifest_windows_release("0.3.23-beta.1", "0.3.23"));
         assert!(is_supported_pre_manifest_windows_release("0.3.23", "0.3.24"));
         assert!(is_supported_pre_manifest_windows_release("0.3.23", "0.3.24-beta.1"));
+        assert!(is_supported_pre_manifest_windows_release("0.3.24", "0.3.25"));
+        assert!(is_supported_pre_manifest_windows_release("0.3.24", "0.3.25-beta.1"));
         assert!(is_supported_pre_manifest_windows_release("0.2.139", "0.3.23"));
 
         // Pre-zgx eligibility (omitting `beta/` completely): ONLY strictly older
@@ -5727,9 +5786,9 @@ mod tests {
 
         // Pre-manifest legacy beta\<ver>\ without package-manifest.json is rejected
         // when candidate >= running (0.3.23 from 0.3.23-beta.2), accepted when older (0.3.23 from 0.3.24).
-        let legacy_ver = unpacked.path().join("beta/0.3.23");
+        let legacy_ver = unpacked.path().join("beta/0.3.24");
         std::fs::create_dir_all(legacy_ver.join("engine")).unwrap();
-        std::fs::write(legacy_ver.join("engine/zeron.exe"), "").unwrap();
+        std::fs::write(legacy_ver.join("engine/zeron.exe"), "engine").unwrap();
         std::fs::create_dir_all(legacy_ver.join("ui")).unwrap();
         for f in REQUIRED_UI_FILES {
             std::fs::write(legacy_ver.join("ui").join(f), "return {}").unwrap();
@@ -5742,18 +5801,26 @@ mod tests {
         }
         assert!(!windows_version_files_complete_for_release_from(
             &legacy_ver,
-            "0.3.23",
-            "0.3.23-beta.2",
+            "0.3.24",
+            "0.3.24-beta.2",
             true,
         ));
-        assert!(!windows_unpacked_package_complete(unpacked.path(), "0.3.23", "0.3.23-beta.2"));
+        assert!(!windows_unpacked_package_complete(unpacked.path(), "0.3.24", "0.3.24-beta.2"));
         assert!(windows_version_files_complete_for_release_from(
             &legacy_ver,
-            "0.3.23",
             "0.3.24",
+            "0.3.25",
             true,
         ));
-        assert!(windows_unpacked_package_complete(unpacked.path(), "0.3.23", "0.3.24"));
+        assert!(windows_unpacked_package_complete(unpacked.path(), "0.3.24", "0.3.25"));
+        // Zero-byte `engine/zeron.exe` must be rejected even when UI/built-ins
+        // (and manifest, if present) are otherwise complete.
+        std::fs::write(legacy_ver.join("engine/zeron.exe"), "").unwrap();
+        assert!(
+            !windows_version_files_complete_for_release_from(&legacy_ver, "0.3.24", "0.3.25", true),
+            "zero-byte engine/zeron.exe must be rejected"
+        );
+        std::fs::write(legacy_ver.join("engine/zeron.exe"), "engine").unwrap();
     }
 
     #[test]
@@ -5823,7 +5890,7 @@ mod tests {
 
         let write_complete_ver = |root: &Path, ver: &str| {
             std::fs::create_dir_all(root.join("engine")).unwrap();
-            std::fs::write(root.join("engine/zeron.exe"), "").unwrap();
+            std::fs::write(root.join("engine/zeron.exe"), "engine").unwrap();
             std::fs::create_dir_all(root.join("ui")).unwrap();
             for f in REQUIRED_UI_FILES {
                 std::fs::write(root.join("ui").join(f), "return {}").unwrap();

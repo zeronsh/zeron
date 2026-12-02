@@ -337,29 +337,6 @@ fn check_verified_hash_walk(walked: WalkedSnapshot, hash: &str) -> Result<FileHa
 /// ALREADY-EXISTING real directory `dir` without ever calling `create_dir_all`
 /// or following symlinks/junctions.
 pub fn write_private_in_existing_dir(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), String> {
-    write_private_in_existing_dir_opt_clear(dir, name, bytes, None)
-}
-
-/// Like [`write_private_in_existing_dir`], and after atomically publishing
-/// `name`, unlinks any leftover non-directory `clear_name` (e.g.
-/// `.state.json.rollback`) inside the SAME open directory handle. Returns `Err`
-/// if removing an existing `clear_name` fails so callers keep retry state.
-pub fn write_private_and_clear_in_existing_dir(
-    dir: &Path,
-    name: &str,
-    bytes: &[u8],
-    clear_name: &str,
-) -> Result<(), String> {
-    validate_component(clear_name, "file name")?;
-    write_private_in_existing_dir_opt_clear(dir, name, bytes, Some(clear_name))
-}
-
-fn write_private_in_existing_dir_opt_clear(
-    dir: &Path,
-    name: &str,
-    bytes: &[u8],
-    clear_name: Option<&str>,
-) -> Result<(), String> {
     validate_component(name, "file name")?;
     let temp_name = format!(".{name}.tmp-{}", crate::new_id());
     #[cfg(unix)]
@@ -373,8 +350,14 @@ fn write_private_in_existing_dir_opt_clear(
         let mut created_temp = false;
         let mut renamed = false;
         let res = (|| -> std::io::Result<()> {
-            unix_nofollow::create_file_mode_at(dir_fd.as_fd(), &temp_cstr, bytes, 0o600, true)?;
-            created_temp = true;
+            unix_nofollow::create_temp_file_mode_at(
+                dir_fd.as_fd(),
+                &temp_cstr,
+                bytes,
+                0o600,
+                true,
+                &mut created_temp,
+            )?;
             unix_nofollow::rename_at(dir_fd.as_fd(), &temp_cstr, &name_cstr)?;
             renamed = true;
             unix_nofollow::sync_dir_fd(dir_fd.as_fd())
@@ -384,13 +367,6 @@ fn write_private_in_existing_dir_opt_clear(
                 let _ = unix_nofollow::unlink_non_dir_at(dir_fd.as_fd(), &temp_cstr);
             }
             return res.map_err(|e| e.to_string());
-        }
-        if let Some(clear) = clear_name {
-            let clear_cstr = unix_nofollow::cstr_name(std::ffi::OsStr::new(clear))
-                .map_err(|e| e.to_string())?;
-            unix_nofollow::unlink_non_dir_at(dir_fd.as_fd(), &clear_cstr)
-                .map_err(|e| e.to_string())?;
-            unix_nofollow::sync_dir_fd(dir_fd.as_fd()).map_err(|e| e.to_string())?;
         }
         Ok(())
     }
@@ -416,11 +392,6 @@ fn write_private_in_existing_dir_opt_clear(
         if res.is_err() {
             let _ = win_nofollow::delete_child_non_dir_or_reparse(dir_h.as_handle(), &temp_u16);
             return res.map_err(|e| e.to_string());
-        }
-        if let Some(clear) = clear_name {
-            let clear_u16 = win_nofollow::encode_name(std::ffi::OsStr::new(clear));
-            win_nofollow::delete_child_non_dir_or_reparse(dir_h.as_handle(), &clear_u16)
-                .map_err(|e| e.to_string())?;
         }
         Ok(())
     }
@@ -463,64 +434,17 @@ pub fn file_exists_in_existing_real_dir(dir: &Path, name: &str) -> Result<bool, 
     }
 }
 
-/// Best-effort unlink a non-directory file `file_name` inside real directory
-/// `<dir>/<child_dir>` without following symlinks or junctions at either level.
-pub fn unlink_child_file_in_real_dir(
-    dir: &Path,
-    child_dir: &str,
-    file_name: &str,
-) -> Result<(), String> {
-    validate_component(child_dir, "child directory")?;
-    validate_component(file_name, "file name")?;
-    #[cfg(unix)]
-    {
-        use std::os::fd::AsFd as _;
-        let dir_fd = unix_nofollow::open_dir_nofollow(dir).map_err(|e| e.to_string())?;
-        let child_cstr =
-            unix_nofollow::cstr_name(std::ffi::OsStr::new(child_dir)).map_err(|e| e.to_string())?;
-        let child_fd = match unix_nofollow::openat_dir_nofollow_classified(dir_fd.as_fd(), &child_cstr)
-            .map_err(|e| e.to_string())?
-        {
-            unix_nofollow::OpenChildDir::RealDir(fd) => fd,
-            unix_nofollow::OpenChildDir::NotFound
-            | unix_nofollow::OpenChildDir::NotDirOrLink => return Ok(()),
-        };
-        let file_cstr =
-            unix_nofollow::cstr_name(std::ffi::OsStr::new(file_name)).map_err(|e| e.to_string())?;
-        unix_nofollow::unlink_non_dir_at(child_fd.as_fd(), &file_cstr)
-            .map_err(|e| e.to_string())
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::io::AsHandle as _;
-        let dir_h = win_nofollow::open_dir_nofollow(dir).map_err(|e| e.to_string())?;
-        let child_u16 = win_nofollow::encode_name(std::ffi::OsStr::new(child_dir));
-        let child_h = match win_nofollow::open_child_dir_nofollow_classified(
-            dir_h.as_handle(),
-            &child_u16,
-        )
-        .map_err(|e| e.to_string())?
-        {
-            win_nofollow::OpenChildDir::RealDir(h) => h,
-            win_nofollow::OpenChildDir::NotFound
-            | win_nofollow::OpenChildDir::NotDirOrReparse => return Ok(()),
-        };
-        let file_u16 = win_nofollow::encode_name(std::ffi::OsStr::new(file_name));
-        win_nofollow::delete_child_non_dir_or_reparse(child_h.as_handle(), &file_u16)
-            .map_err(|e| e.to_string())
-    }
-}
-
 /// Identifying details recorded in a `NewPlugin` transaction journal so
 /// recovery can distinguish a committed publication of the exact staged tree
 /// from an unpublished or colliding failure even after normal user edits or
-/// auto-resigns.
+/// auto-resigns (and remains backwards-compatible with journals written by the
+/// preceding schema lacking `publish_token` / `signing_key`).
 pub struct JournalProbe {
     pub pending_id: String,
     pub staged_identity: (u64, u64),
-    pub publish_token: String,
+    pub publish_token: Option<String>,
     pub manifest_sha256: String,
-    pub signing_key: String,
+    pub signing_key: Option<String>,
 }
 
 /// Outcome of loading a state file from an existing real directory while
@@ -566,9 +490,10 @@ fn published_evidence_matches_in_dir_fd(
     child_fd: std::os::fd::BorrowedFd<'_>,
     probe: &JournalProbe,
 ) -> Result<bool, String> {
-    if let Some(token_bytes) =
-        read_child_file_bytes_in_dir_fd(child_fd, PUBLISH_TOKEN_FILE, MAX_PUBLISH_TOKEN_BYTES)?
-        && token_bytes == probe.publish_token.as_bytes()
+    if let Some(expected_token) = probe.publish_token.as_deref()
+        && let Some(token_bytes) =
+            read_child_file_bytes_in_dir_fd(child_fd, PUBLISH_TOKEN_FILE, MAX_PUBLISH_TOKEN_BYTES)?
+        && token_bytes == expected_token.as_bytes()
     {
         return Ok(true);
     }
@@ -577,12 +502,12 @@ fn published_evidence_matches_in_dir_fd(
     else {
         return Ok(false);
     };
-    Ok(super::signing::sha256_hex(&manifest_bytes) == probe.manifest_sha256
-        || super::signing::manifest_signed_by_key(
-            &manifest_bytes,
-            &probe.pending_id,
-            &probe.signing_key,
-        ))
+    if super::signing::sha256_hex(&manifest_bytes) == probe.manifest_sha256 {
+        return Ok(true);
+    }
+    Ok(probe.signing_key.as_deref().is_some_and(|key| {
+        super::signing::manifest_signed_by_key(&manifest_bytes, &probe.pending_id, key)
+    }))
 }
 
 #[cfg(windows)]
@@ -609,9 +534,10 @@ fn published_evidence_matches_in_dir_handle(
     child_h: std::os::windows::io::BorrowedHandle<'_>,
     probe: &JournalProbe,
 ) -> Result<bool, String> {
-    if let Some(token_bytes) =
-        read_child_file_bytes_in_dir_handle(child_h, PUBLISH_TOKEN_FILE, MAX_PUBLISH_TOKEN_BYTES)?
-        && token_bytes == probe.publish_token.as_bytes()
+    if let Some(expected_token) = probe.publish_token.as_deref()
+        && let Some(token_bytes) =
+            read_child_file_bytes_in_dir_handle(child_h, PUBLISH_TOKEN_FILE, MAX_PUBLISH_TOKEN_BYTES)?
+        && token_bytes == expected_token.as_bytes()
     {
         return Ok(true);
     }
@@ -620,12 +546,12 @@ fn published_evidence_matches_in_dir_handle(
     else {
         return Ok(false);
     };
-    Ok(super::signing::sha256_hex(&manifest_bytes) == probe.manifest_sha256
-        || super::signing::manifest_signed_by_key(
-            &manifest_bytes,
-            &probe.pending_id,
-            &probe.signing_key,
-        ))
+    if super::signing::sha256_hex(&manifest_bytes) == probe.manifest_sha256 {
+        return Ok(true);
+    }
+    Ok(probe.signing_key.as_deref().is_some_and(|key| {
+        super::signing::manifest_signed_by_key(&manifest_bytes, &probe.pending_id, key)
+    }))
 }
 
 /// Open `dir` strictly as a real directory (nofollow) ONCE, inspect
@@ -729,14 +655,14 @@ pub fn load_and_recover_state_in_real_dir<T>(
                     let mut created_temp = false;
                     let mut renamed = false;
                     let write_res = (|| -> std::io::Result<()> {
-                        unix_nofollow::create_file_mode_at(
+                        unix_nofollow::create_temp_file_mode_at(
                             dir_fd.as_fd(),
                             &temp_cstr,
                             &chosen_bytes,
                             0o600,
                             true,
+                            &mut created_temp,
                         )?;
-                        created_temp = true;
                         unix_nofollow::rename_at(dir_fd.as_fd(), &temp_cstr, &name_cstr)?;
                         renamed = true;
                         unix_nofollow::sync_dir_fd(dir_fd.as_fd())
@@ -1235,11 +1161,32 @@ pub struct PinnedRoot {
     root_identity: DirIdentity,
 }
 
+/// Result of checking whether a path currently resolves (nofollow) to a
+/// [`PinnedRoot`]'s directory identity, distinguishing a confirmed replacement
+/// root (`DifferentRoot`) from an indeterminate lookup failure (`Indeterminate`,
+/// e.g. `EIO`, `EACCES`, or temporary disappearance).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RootPathMatch {
+    Matches,
+    DifferentRoot,
+    Indeterminate,
+}
+
 impl PinnedRoot {
+    /// Classify whether `path` currently resolves (without following links) to
+    /// the exact same real directory object pinned by this handle.
+    pub fn check_root_path(&self, path: &Path) -> RootPathMatch {
+        match dir_identity_nofollow(path) {
+            Ok(id) if id == self.root_identity => RootPathMatch::Matches,
+            Ok(_) => RootPathMatch::DifferentRoot,
+            Err(_) => RootPathMatch::Indeterminate,
+        }
+    }
+
     /// Whether `path` currently resolves (without following links) to the exact
     /// same real directory object pinned by this handle.
     pub fn root_matches_path(&self, path: &Path) -> bool {
-        dir_identity_nofollow(path).ok() == Some(self.root_identity)
+        self.check_root_path(path) == RootPathMatch::Matches
     }
 
     /// Whether direct child `child` is currently absent inside this pinned root.
@@ -1326,14 +1273,14 @@ impl PinnedRoot {
             let mut created_temp = false;
             let mut renamed = false;
             let res = (|| -> std::io::Result<()> {
-                unix_nofollow::create_file_mode_at(
+                unix_nofollow::create_temp_file_mode_at(
                     self.root.as_fd(),
                     &temp_cstr,
                     bytes,
                     0o600,
                     true,
+                    &mut created_temp,
                 )?;
-                created_temp = true;
                 unix_nofollow::rename_at(self.root.as_fd(), &temp_cstr, &name_cstr)?;
                 renamed = true;
                 unix_nofollow::sync_dir_fd(self.root.as_fd())
@@ -2670,12 +2617,17 @@ mod unix_nofollow {
         }
     }
 
-    pub(super) fn create_file_mode_at(
+    /// Create a new exclusive (`O_CREAT | O_EXCL | O_NOFOLLOW`) file inside
+    /// `dir_fd`, setting `*created = true` immediately upon successful `openat`
+    /// so callers managing randomized temporary files can unlink the file if
+    /// `write_all`, `sync_all`, or `fchmod` subsequently fails (e.g. `ENOSPC`).
+    pub(super) fn create_temp_file_mode_at(
         dir_fd: BorrowedFd<'_>,
         name: &CStr,
         bytes: &[u8],
         mode: libc::mode_t,
         sync: bool,
+        created: &mut bool,
     ) -> io::Result<()> {
         let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
         // SAFETY: `dir_fd` is valid and `name` is NUL-terminated.
@@ -2683,6 +2635,7 @@ mod unix_nofollow {
         if fd < 0 {
             return Err(io::Error::last_os_error());
         }
+        *created = true;
         // SAFETY: `fd` is a newly created owned descriptor.
         let owned = unsafe { OwnedFd::from_raw_fd(fd) };
         let mut file = std::fs::File::from(owned);
@@ -2695,6 +2648,17 @@ mod unix_nofollow {
             return Err(io::Error::last_os_error());
         }
         Ok(())
+    }
+
+    pub(super) fn create_file_mode_at(
+        dir_fd: BorrowedFd<'_>,
+        name: &CStr,
+        bytes: &[u8],
+        mode: libc::mode_t,
+        sync: bool,
+    ) -> io::Result<()> {
+        let mut created = false;
+        create_temp_file_mode_at(dir_fd, name, bytes, mode, sync, &mut created)
     }
 
     pub(super) fn create_file_readonly_at(
@@ -3854,8 +3818,11 @@ mod win_nofollow {
             return Err(io::Error::other("created file is not regular"));
         }
         let mut file = std::fs::File::from(handle);
-        file.write_all(bytes)?;
-        file.sync_all()?;
+        if let Err(err) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+            let owned = OwnedHandle::from(file);
+            let _ = delete_open_handle(owned, attrs);
+            return Err(err);
+        }
         Ok(OwnedHandle::from(file))
     }
 

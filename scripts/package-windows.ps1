@@ -187,6 +187,7 @@ try {
         New-Item -ItemType Directory -Force -Path (Join-Path $files 'engine') | Out-Null
         Copy-Item -LiteralPath $ZgxEngine -Destination (Join-Path $files 'engine/zeron.exe')
         $engineVersion = Get-ZeronVersion $ZgxEngine
+        $engineSha256 = (Get-FileHash -LiteralPath (Join-Path $files 'engine/zeron.exe') -Algorithm SHA256).Hash.ToLowerInvariant()
         $uiRoot = ((Resolve-Path -LiteralPath (Join-Path $files 'ui')).Path).TrimEnd('\', '/')
         $uiFiles = @(Get-ChildItem -File -Force -Recurse -LiteralPath $uiRoot | ForEach-Object {
             $_.FullName.Substring($uiRoot.Length + 1).Replace('\', '/')
@@ -207,6 +208,7 @@ try {
         }
         [ordered]@{
             engine_version = $engineVersion
+            engine_sha256 = $engineSha256
             ui = $uiFiles
             builtins = $builtinsMap
             builtins_sha256 = $builtinsSha256
@@ -238,6 +240,10 @@ try {
             if (-not (Test-Path -LiteralPath (Join-Path $extractedRoot 'engine/zeron.exe') -PathType Leaf)) { throw 'ZIP missing engine/zeron.exe' }
             if (-not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) { throw 'ZIP missing package-manifest.json' }
             $manifest = Get-Content -Raw -LiteralPath $manifestPath | ConvertFrom-Json
+            $extEngineSha = (Get-FileHash -LiteralPath (Join-Path $extractedRoot 'engine/zeron.exe') -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($extEngineSha -ne $manifest.engine_sha256) {
+                throw 'Extracted ZIP engine/zeron.exe SHA-256 does not match package-manifest.json'
+            }
             $extUiRoot = ((Resolve-Path -LiteralPath (Join-Path $extractedRoot 'ui')).Path).TrimEnd('\', '/')
             $extUi = @(Get-ChildItem -File -Force -Recurse -LiteralPath $extUiRoot | ForEach-Object {
                 $_.FullName.Substring($extUiRoot.Length + 1).Replace('\', '/')

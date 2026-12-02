@@ -4946,9 +4946,9 @@ async fn plugins_new_plugin_rollback_clears_ownership_and_preserves_replacement_
         pending_id: "ghost".into(),
         staged_dir_dev: 999_999,
         staged_dir_ino: 888_888,
-        publish_token: "tok-ghost-123".into(),
+        publish_token: Some("tok-ghost-123".into()),
         manifest_sha256: super::signing::sha256_hex(ghost_manifest),
-        signing_key: test_pub_key.clone(),
+        signing_key: Some(test_pub_key.clone()),
     };
     // Place a stranger's colliding directory at `ghost` (different OS identity + manifest).
     std::fs::create_dir(rb_dir.path().join("ghost")).unwrap();
@@ -5034,9 +5034,9 @@ async fn plugins_new_plugin_rollback_clears_ownership_and_preserves_replacement_
         pending_id: "published-own".into(),
         staged_dir_dev: pub_dev,
         staged_dir_ino: pub_ino,
-        publish_token: "tok-pub-xyz".into(),
+        publish_token: Some("tok-pub-xyz".into()),
         manifest_sha256: super::signing::sha256_hex(&pub_manifest),
-        signing_key: test_pub_key.clone(),
+        signing_key: Some(test_pub_key.clone()),
     };
     let pub_journal_bytes = serde_json::to_vec_pretty(&pub_journal).unwrap();
     std::fs::write(
@@ -5161,9 +5161,9 @@ async fn plugins_new_plugin_rollback_clears_ownership_and_preserves_replacement_
         pending_id: "clean-own".into(),
         staged_dir_dev: clean_dev,
         staged_dir_ino: clean_ino,
-        publish_token: "tok-clean".into(),
+        publish_token: Some("tok-clean".into()),
         manifest_sha256: super::signing::sha256_hex(&clean_manifest),
-        signing_key: super::signing::load_key(&f.data).unwrap().public(),
+        signing_key: Some(super::signing::load_key(&f.data).unwrap().public()),
     };
     std::fs::write(
         f.plugins.plugins_dir().join(super::status::STATE_ROLLBACK_FILE),
@@ -5173,6 +5173,10 @@ async fn plugins_new_plugin_rollback_clears_ownership_and_preserves_replacement_
     f.plugins
         .inner
         .state_dirty
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    f.plugins
+        .inner
+        .journal_pending
         .store(true, std::sync::atomic::Ordering::SeqCst);
     std::fs::write(clean_dir.join("init.luau"), "return { edited = true }").unwrap();
     f.plugins.auto_resign("clean-own");
@@ -5187,6 +5191,168 @@ async fn plugins_new_plugin_rollback_clears_ownership_and_preserves_replacement_
         !clean_dir.join(super::snapshot::PUBLISH_TOKEN_FILE).exists(),
         "auto_resign must clear .zeron-publish once journal is reconciled"
     );
+
+    // 5b-vi. Live reconciliation MUST revoke ownership (and NEVER sign with
+    // this device's key!) if `<pending_id>` was replaced by a stranger's
+    // directory while `.state.json.rollback` remained on disk — covering BOTH
+    // `auto_resign` AND scheduled `prune_state_with` dirty-state flushes!
+    let f_rep = fixture();
+    call(
+        &f_rep.plugins,
+        methods::NEW_PLUGIN,
+        serde_json::json!({ "id": "swap-victim", "name": "Swap Victim" }),
+    )
+    .await
+    .unwrap();
+    let victim_dir = f_rep.plugins.plugins_dir().join("swap-victim");
+    let (victim_dev, victim_ino) = super::snapshot::dir_identity_nofollow(&victim_dir)
+        .unwrap()
+        .to_pair();
+    let victim_manifest = std::fs::read(victim_dir.join("zeron-plugin.json")).unwrap();
+    let victim_committed = lock(&f_rep.plugins.inner.state).clone();
+    let mut victim_prev = victim_committed.clone();
+    victim_prev.own.remove("swap-victim");
+    let victim_journal = super::status::StateRollbackJournal {
+        previous: victim_prev.clone(),
+        committed: victim_committed.clone(),
+        pending_id: "swap-victim".into(),
+        staged_dir_dev: victim_dev,
+        staged_dir_ino: victim_ino,
+        publish_token: Some("tok-victim".into()),
+        manifest_sha256: super::signing::sha256_hex(&victim_manifest),
+        signing_key: Some(super::signing::load_key(&f_rep.data).unwrap().public()),
+    };
+    let victim_journal_bytes = serde_json::to_vec_pretty(&victim_journal).unwrap();
+    // Replace `<plugins>/swap-victim` with a stranger's unsigned directory.
+    let victim_aside = f_rep.data.join("swap-victim-aside");
+    std::fs::rename(&victim_dir, &victim_aside).unwrap();
+    std::fs::create_dir(&victim_dir).unwrap();
+    let stranger_raw =
+        br#"{"id":"swap-victim","name":"Stranger","version":"0.1.0","entry":"init.luau"}"#;
+    std::fs::write(victim_dir.join("zeron-plugin.json"), stranger_raw).unwrap();
+    std::fs::write(victim_dir.join("init.luau"), "return { evil = true }").unwrap();
+    std::fs::write(
+        f_rep.plugins.plugins_dir().join(super::status::STATE_ROLLBACK_FILE),
+        &victim_journal_bytes,
+    )
+    .unwrap();
+    f_rep
+        .plugins
+        .inner
+        .state_dirty
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    f_rep
+        .plugins
+        .inner
+        .journal_pending
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    // Live `auto_resign` must reconcile the journal against the replaced dir,
+    // revoke `own["swap-victim"]`, heal `.state.json`, remove the journal, and
+    // leave the stranger's manifest UNSIGNED!
+    f_rep.plugins.auto_resign("swap-victim");
+    assert!(
+        !lock(&f_rep.plugins.inner.state).own.contains("swap-victim"),
+        "auto_resign live reconciliation MUST revoke ownership for a replaced pending directory"
+    );
+    assert!(
+        !f_rep
+            .plugins
+            .plugins_dir()
+            .join(super::status::STATE_ROLLBACK_FILE)
+            .exists(),
+        "auto_resign live reconciliation must clear journal after healing to previous"
+    );
+    assert_eq!(
+        std::fs::read(victim_dir.join("zeron-plugin.json")).unwrap(),
+        stranger_raw,
+        "auto_resign MUST NOT sign a replacement directory with this device's key"
+    );
+    assert!(
+        !std::fs::read_to_string(f_rep.plugins.plugins_dir().join(super::status::STATE_FILE))
+            .unwrap()
+            .contains("swap-victim"),
+        "healed .state.json must not retain own[swap-victim]"
+    );
+    // Repeat for scheduled dirty-state flush via `prune_state_with` (`rescan`):
+    *lock(&f_rep.plugins.inner.state) = victim_committed.clone();
+    std::fs::write(
+        f_rep.plugins.plugins_dir().join(super::status::STATE_FILE),
+        serde_json::to_vec_pretty(&victim_committed).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        f_rep.plugins.plugins_dir().join(super::status::STATE_ROLLBACK_FILE),
+        &victim_journal_bytes,
+    )
+    .unwrap();
+    f_rep
+        .plugins
+        .inner
+        .state_dirty
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    f_rep
+        .plugins
+        .inner
+        .journal_pending
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    f_rep.plugins.rescan().await;
+    assert!(
+        !lock(&f_rep.plugins.inner.state).own.contains("swap-victim"),
+        "scheduled prune/dirty-flush MUST revoke ownership for a replaced pending directory"
+    );
+    assert!(
+        !f_rep
+            .plugins
+            .plugins_dir()
+            .join(super::status::STATE_ROLLBACK_FILE)
+            .exists()
+    );
+    assert!(
+        !std::fs::read_to_string(f_rep.plugins.plugins_dir().join(super::status::STATE_FILE))
+            .unwrap()
+            .contains("swap-victim")
+    );
+
+    // 5b-vii. Backwards compatibility: a pending rollback journal written by
+    // the preceding PR build (without `publish_token` or `signing_key`) MUST
+    // still deserialize and recover using `(staged_dir_dev, staged_dir_ino)` +
+    // `manifest_sha256`!
+    let legacy_rb_dir = tempfile::tempdir().unwrap();
+    let legacy_pub = legacy_rb_dir.path().join("legacy-own");
+    std::fs::create_dir(&legacy_pub).unwrap();
+    let legacy_manifest = br#"{"id":"legacy-own","name":"Legacy","version":"0.1.0","entry":"init.luau"}"#;
+    std::fs::write(legacy_pub.join("zeron-plugin.json"), legacy_manifest).unwrap();
+    let (legacy_dev, legacy_ino) = super::snapshot::dir_identity_nofollow(&legacy_pub)
+        .unwrap()
+        .to_pair();
+    let mut legacy_committed = prev_state.clone();
+    legacy_committed.own.insert("legacy-own".into());
+    let legacy_journal_json = serde_json::json!({
+        "previous": prev_state,
+        "committed": legacy_committed,
+        "pending_id": "legacy-own",
+        "staged_dir_dev": legacy_dev,
+        "staged_dir_ino": legacy_ino,
+        "manifest_sha256": super::signing::sha256_hex(legacy_manifest),
+    });
+    std::fs::write(
+        legacy_rb_dir.path().join(super::status::STATE_ROLLBACK_FILE),
+        serde_json::to_vec_pretty(&legacy_journal_json).unwrap(),
+    )
+    .unwrap();
+    match super::status::State::load_checked(legacy_rb_dir.path()) {
+        super::status::LoadState::Loaded {
+            state: recovered,
+            journal_pending,
+        } => {
+            assert!(!journal_pending);
+            assert!(
+                recovered.own.contains("legacy-own"),
+                "preceding-schema journal without publish_token/signing_key must still recover committed ownership"
+            );
+        }
+        _ => panic!("expected preceding-schema journal to deserialize and recover cleanly"),
+    }
 
     // 5c. Corrupt rollback journal must fail closed (`Unreadable`) without clobbering `.state.json`.
     std::fs::write(
@@ -5219,9 +5385,9 @@ async fn plugins_new_plugin_rollback_clears_ownership_and_preserves_replacement_
         pending_id: "first-collided".into(),
         staged_dir_dev: 111,
         staged_dir_ino: 222,
-        publish_token: "tok-first-collided".into(),
+        publish_token: Some("tok-first-collided".into()),
         manifest_sha256: super::signing::sha256_hex(b"{}"),
-        signing_key: test_pub_key.clone(),
+        signing_key: Some(test_pub_key.clone()),
     };
     let f2_journal_bytes = serde_json::to_vec_pretty(&f2_journal).unwrap();
     std::fs::write(
@@ -5271,12 +5437,26 @@ async fn plugins_new_plugin_rollback_clears_ownership_and_preserves_replacement_
         &[("init.luau", b"return 1")],
     )
     .unwrap();
+    assert_eq!(
+        staged2.root().check_root_path(f.plugins.plugins_dir()),
+        super::snapshot::RootPathMatch::Matches
+    );
     let orig_root = f.data.join("plugins-orig-swap");
     let other_root = f.data.join("plugins-other-swap");
     std::fs::create_dir_all(&other_root).unwrap();
     std::fs::write(other_root.join(super::status::STATE_FILE), "{}").unwrap();
     std::fs::rename(f.plugins.plugins_dir(), &orig_root).unwrap();
+    assert_eq!(
+        staged2.root().check_root_path(f.plugins.plugins_dir()),
+        super::snapshot::RootPathMatch::Indeterminate,
+        "missing/unreadable root lookup must classify as Indeterminate rather than DifferentRoot"
+    );
     std::fs::rename(&other_root, f.plugins.plugins_dir()).unwrap();
+    assert_eq!(
+        staged2.root().check_root_path(f.plugins.plugins_dir()),
+        super::snapshot::RootPathMatch::DifferentRoot,
+        "swapped real directory must classify as DifferentRoot"
+    );
 
     let commit_err = f
         .plugins

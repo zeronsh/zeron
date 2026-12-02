@@ -149,9 +149,11 @@ pub struct StateRollbackJournal {
     pub pending_id: String,
     pub staged_dir_dev: u64,
     pub staged_dir_ino: u64,
-    pub publish_token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publish_token: Option<String>,
     pub manifest_sha256: String,
-    pub signing_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signing_key: Option<String>,
 }
 
 /// Reject duplicate keys inside any JSON object at any nesting depth (including
@@ -290,12 +292,10 @@ fn parse_rollback_journal_strict(
         .map_err(|err| format!("invalid {STATE_ROLLBACK_FILE}: {err}"))?;
     super::manifest::check_id(&journal.pending_id)
         .map_err(|err| format!("invalid {STATE_ROLLBACK_FILE}: {err}"))?;
-    if journal.publish_token.is_empty()
-        || journal.publish_token.len() > 128
-        || !journal
-            .publish_token
-            .bytes()
-            .all(|b| b.is_ascii_graphic())
+    if let Some(ref publish_token) = journal.publish_token
+        && (publish_token.is_empty()
+            || publish_token.len() > 128
+            || !publish_token.bytes().all(|b| b.is_ascii_graphic()))
     {
         return Err(format!(
             "invalid {STATE_ROLLBACK_FILE}: invalid publish_token"
@@ -311,7 +311,9 @@ fn parse_rollback_journal_strict(
             "invalid {STATE_ROLLBACK_FILE}: invalid manifest_sha256"
         ));
     }
-    if !super::signing::is_valid_public_key(&journal.signing_key) {
+    if let Some(ref signing_key) = journal.signing_key
+        && !super::signing::is_valid_public_key(signing_key)
+    {
         return Err(format!(
             "invalid {STATE_ROLLBACK_FILE}: invalid signing_key"
         ));
@@ -376,17 +378,14 @@ impl State {
 
     /// Persist state strictly inside an ALREADY-EXISTING real `plugins_dir`
     /// without ever calling `create_dir_all` (used by `prune_state_with` so
-    /// pruning can never recreate a temporarily missing user root empty),
-    /// clearing any deferred rollback journal inside the same directory handle.
+    /// pruning can never recreate a temporarily missing user root empty).
+    /// Never removes `.state.json.rollback` directly: pending transaction
+    /// journals must always be reconciled via [`State::load_checked`] against
+    /// their recorded directory identity and publication evidence first.
     pub fn save_in_existing_dir(&self, plugins_dir: &Path) -> Result<(), String> {
         let bytes = serde_json::to_vec_pretty(self).unwrap_or_default();
-        super::snapshot::write_private_and_clear_in_existing_dir(
-            plugins_dir,
-            STATE_FILE,
-            &bytes,
-            STATE_ROLLBACK_FILE,
-        )
-        .map_err(|_| "Couldn't save your plugin choices".to_string())
+        super::snapshot::write_private_in_existing_dir(plugins_dir, STATE_FILE, &bytes)
+            .map_err(|_| "Couldn't save your plugin choices".to_string())
     }
 
     /// Forget own ids and decisions whose plugin is gone (`present`: the

@@ -376,11 +376,22 @@ fn install_version_files(
             );
         } else {
             let incoming_has_manifest = incoming.join(super::PACKAGE_MANIFEST_FILE).exists();
-            if super::windows_version_files_complete_for_release(
-                &target,
-                version,
-                !incoming_has_manifest,
+            let target_engine = target.join("engine").join("zeron.exe");
+            let incoming_engine = incoming.join("engine").join("zeron.exe");
+            let engine_matches = match (
+                super::sha256_real_file_hex_checked(&target_engine),
+                super::sha256_real_file_hex_checked(&incoming_engine),
             ) {
+                (Ok(existing_sha), Ok(incoming_sha)) => existing_sha == incoming_sha,
+                _ => false,
+            };
+            if engine_matches
+                && super::windows_version_files_complete_for_release(
+                    &target,
+                    version,
+                    !incoming_has_manifest,
+                )
+            {
                 return Ok(InstalledVersionFiles::KeptExisting);
             }
             ensure!(remove_whole(&target), "{} is in use and incomplete", target.display());
@@ -2665,7 +2676,7 @@ mod tests {
     fn write_complete_version_files(dir: &Path) {
         std::fs::create_dir_all(dir.join("engine")).unwrap();
         std::fs::create_dir_all(dir.join("ui")).unwrap();
-        std::fs::write(dir.join("engine").join("zeron.exe"), "").unwrap();
+        std::fs::write(dir.join("engine").join("zeron.exe"), "engine").unwrap();
         for file in super::super::REQUIRED_UI_FILES {
             std::fs::write(dir.join("ui").join(file), "return {}").unwrap();
         }
@@ -2815,6 +2826,56 @@ mod tests {
         assert_eq!(incomplete_install(&exe, "0.3.23"), None);
         assert!(damaged.join("ui").join("intro.luau").is_file());
         assert!(damaged.join("plugins-builtin").join("git").join("init.luau").is_file());
+
+        // An existing target folder with a zero-byte OR mismatched `engine\zeron.exe`
+        // (even with a valid `package-manifest.json` and matching UI/built-ins)
+        // MUST be replaced by the incoming package rather than returning `KeptExisting`!
+        let bad_engine_target = version_files(install.path(), "0.3.25");
+        write_complete_version_files(&bad_engine_target);
+        std::fs::write(bad_engine_target.join("engine").join("zeron.exe"), b"").unwrap();
+        let stage2 = tempfile::tempdir().unwrap();
+        let staged2 = stage2.path().join("zeron.exe");
+        let incoming2 = stage2.path().join(PACKAGE).join(BETA).join("0.3.25");
+        write_complete_version_files(&incoming2);
+        std::fs::write(incoming2.join("engine").join("zeron.exe"), b"good-engine-bin").unwrap();
+        assert_eq!(
+            install_version_files(&staged2, install.path(), "0.3.25").unwrap(),
+            InstalledVersionFiles::MovedFromStage,
+            "zero-byte installed engine must be replaced rather than KeptExisting"
+        );
+        assert_eq!(
+            std::fs::read(bad_engine_target.join("engine").join("zeron.exe")).unwrap(),
+            b"good-engine-bin"
+        );
+
+        // Non-empty but corrupted/different installed engine must also be replaced.
+        std::fs::write(bad_engine_target.join("engine").join("zeron.exe"), b"corrupt-engine").unwrap();
+        let stage3 = tempfile::tempdir().unwrap();
+        let staged3 = stage3.path().join("zeron.exe");
+        let incoming3 = stage3.path().join(PACKAGE).join(BETA).join("0.3.25");
+        write_complete_version_files(&incoming3);
+        std::fs::write(incoming3.join("engine").join("zeron.exe"), b"good-engine-bin").unwrap();
+        assert_eq!(
+            install_version_files(&staged3, install.path(), "0.3.25").unwrap(),
+            InstalledVersionFiles::MovedFromStage,
+            "mismatched installed engine must be replaced rather than KeptExisting"
+        );
+        assert_eq!(
+            std::fs::read(bad_engine_target.join("engine").join("zeron.exe")).unwrap(),
+            b"good-engine-bin"
+        );
+
+        // When the installed engine matches byte-for-byte and all resources are
+        // complete, `KeptExisting` leaves a potentially running engine untouched.
+        let stage4 = tempfile::tempdir().unwrap();
+        let staged4 = stage4.path().join("zeron.exe");
+        let incoming4 = stage4.path().join(PACKAGE).join(BETA).join("0.3.25");
+        write_complete_version_files(&incoming4);
+        std::fs::write(incoming4.join("engine").join("zeron.exe"), b"good-engine-bin").unwrap();
+        assert_eq!(
+            install_version_files(&staged4, install.path(), "0.3.25").unwrap(),
+            InstalledVersionFiles::KeptExisting
+        );
     }
 
     #[test]

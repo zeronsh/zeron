@@ -1722,7 +1722,7 @@ mod bundled_ui_tests {
 
     fn write_complete_windows_pkg(version_dir: &std::path::Path) {
         std::fs::create_dir_all(version_dir.join("engine")).unwrap();
-        std::fs::write(version_dir.join("engine/zeron.exe"), "").unwrap();
+        std::fs::write(version_dir.join("engine/zeron.exe"), "engine").unwrap();
         write_complete_ui(&version_dir.join("ui"));
         let mut builtins = serde_json::Map::new();
         let mut builtins_sha256 = serde_json::Map::new();
