@@ -42,6 +42,7 @@ mod dictation;
 mod completion;
 mod desktop_blur;
 mod engine;
+mod energy;
 mod engine_update;
 mod editor_menu;
 mod errors;
@@ -883,6 +884,7 @@ fn script_host_at(cx: &mut WindowContext, path: PathBuf, entry: &str) -> ScriptH
         visuals::install(cx, &host);
         // Settings' account, organization and engine calls (src/settings.rs).
         settings::install(cx, &host);
+        energy::install(cx, &host);
         // The installed fonts, for Settings → Appearance's font pickers
         // (src/fonts.rs).
         fonts::install(&host);
