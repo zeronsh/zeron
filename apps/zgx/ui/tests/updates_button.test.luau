@@ -187,31 +187,47 @@ test("an update waiting says why in the engine's words, or its own", function()
 	expect(app:has('"Waiting for the current run"')).to_be(true)
 end)
 
-test("a ready restart counts only this device's running chats", function()
+test("counts running chats only on the device being updated", function()
+	local function zeron(device: string): any
+		return {
+			id = `{device}:zeron`,
+			device = device,
+			device_name = device,
+			here = false,
+			connected = true,
+			kind = "zeron",
+			phase = "available",
+			installed = "1.0",
+			latest = "1.1",
+			action = "update",
+			active = false,
+		}
+	end
 	local app = mount("updates_fixture.luau")
 	app:resize(900, 700)
-	local function chat(id: string, device: string): any
-		return { id = id, device = device, status = "working", title = id }
-	end
 	app:set_state("sessions", {
 		state = "ready",
 		here = "mac",
 		devices = {},
 		projects = {},
-		chats = { chat("a", "mac"), chat("b", "phone"), chat("c", "phone") },
+		chats = {
+			{ id = "a", title = "a", device = "mac", status = "working", updated = 0, created = 0 },
+			{ id = "b", title = "b", device = "metal", status = "working", updated = 0, created = 0 },
+		},
 		archived = {},
 		places = { pinned = {}, sections = {} },
 		places_ready = true,
 	})
-	local ready = row("here", "Zeron", "zeron", "restart")
-	ready.kind = "zeron"
-	ready.phase = "ready"
-	app:set_state("updates", { rows = { ready } })
+	app:set_state("about", { app_version = "0.2.0", moved_on_to = "0.3.0", flow = "idle" })
+	app:set_state("updates", { rows = { zeron("metal"), zeron("idle") } })
 	app:frames(10)
 	app:click("#updates-button")
-	app:frames(10)
+	app:frames(20)
+	-- This Mac and metal each have one running chat.
 	expect(app:has('"Stops 1 running chat, which picks up again after"')).to_be(true)
-	expect(app:has('"Stops 3 running chats, which pick up again after"')).to_be(false)
+	expect(app:has('"Stops 2 running chats, which pick up again after"')).to_be(false)
+	expect(app:has('role:button "Update anyway · Zeron"')).to_be(true)
+	expect(app:has('role:button "Update · Zeron"')).to_be(true)
 end)
 
 test("a Mac another device updated offers to reopen on the new version", function()
