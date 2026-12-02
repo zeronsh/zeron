@@ -8882,6 +8882,158 @@ mod tests {
         assert_eq!(select_antigravity_install_target(None, None), None);
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn antigravity_paste_login_complete_surfaces_stdout_failure_without_leaking_url() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let gemini_home = dir.path().join("gemini");
+        std::fs::create_dir_all(&gemini_home).unwrap();
+
+        let write_script = |name: &str, body: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+
+        // Failure output printed only to stdout after pasting code must surface,
+        // without leaking the OAuth URL/state printed during startup.
+        let exe = write_script(
+            "antigravity",
+            r#"printf 'Open this link in a browser to log in with Google:\n\n  https://accounts.google.com/o/oauth2/auth?client_id=cid&state=oauth-secret-state-999\n\nThen paste the authorization code:\n'
+read -r pasted
+printf 'Exchanging authorization code...\nError: invalid_grant: code has expired\n'
+exit 1"#,
+        );
+        let paste = AcpHarness::antigravity()
+            .with_executable(&exe)
+            .start_antigravity_paste_login(&gemini_home)
+            .await
+            .unwrap();
+        assert_eq!(
+            paste.url(),
+            "https://accounts.google.com/o/oauth2/auth?client_id=cid&state=oauth-secret-state-999"
+        );
+        let err = paste.complete("4/0A-bad-code").await.unwrap_err().to_string();
+        assert!(
+            err.contains("Error: invalid_grant: code has expired"),
+            "expected stdout failure line in error, got: {err}"
+        );
+        assert!(
+            !err.contains("oauth-secret-state-999") && !err.contains("accounts.google.com"),
+            "OAuth URL/state leaked into error: {err}"
+        );
+
+        // Silent failure after pasting code clears the pre-paste prompt and
+        // falls back to exit status without leaking the URL/state.
+        let silent_fail = write_script(
+            "agy",
+            r#"printf 'https://accounts.google.com/o/oauth2/auth?client_id=cid&state=oauth-secret-state-999\nThen paste the authorization code:\n'
+read -r pasted
+exit 1"#,
+        );
+        let paste = AcpHarness::antigravity()
+            .with_executable(&silent_fail)
+            .start_antigravity_paste_login(&gemini_home)
+            .await
+            .unwrap();
+        let err = paste.complete("4/0A-bad-code").await.unwrap_err().to_string();
+        assert!(
+            err.contains("exit status"),
+            "expected exit status fallback, got: {err}"
+        );
+        assert!(
+            !err.contains("Then paste the authorization code"),
+            "pre-paste prompt leaked into error: {err}"
+        );
+        assert!(
+            !err.contains("oauth-secret-state-999") && !err.contains("accounts.google.com"),
+            "OAuth URL/state leaked into error: {err}"
+        );
+
+        // Startup exit before URL also surfaces stdout error text.
+        let startup_fail = write_script(
+            "cli_startup_fail",
+            r#"printf 'failed to initialize oauth client\n'
+exit 1"#,
+        );
+        let err = AcpHarness::antigravity()
+            .with_executable(&startup_fail)
+            .start_antigravity_paste_login(&gemini_home)
+            .await
+            .err()
+            .expect("startup failure")
+            .to_string();
+        assert!(
+            err.contains("failed to initialize oauth client"),
+            "expected stdout startup error, got: {err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn antigravity_spawn_agent_sets_force_file_token_storage_when_token_file_exists() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let gemini_home = dir.path().join("gemini");
+        let token_path = antigravity_oauth_token_file(&gemini_home);
+        std::fs::create_dir_all(token_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &token_path,
+            r#"{"token":{"access_token":"at","token_type":"Bearer","refresh_token":"1//rt","expiry":"2099-01-01T00:00:00Z"},"auth_method":"consumer"}"#,
+        )
+        .unwrap();
+
+        let exe = dir.path().join("antigravity");
+        std::fs::write(
+            &exe,
+            r#"#!/bin/sh
+while read -r line; do
+  id=$(printf '%s' "$line" | sed 's/.*"id":\([0-9]*\).*/\1/')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"_meta":{"forceFileTokenStorage":"%s","sshConnection":"%s"}}}\n' \
+        "$id" "$AGY_CLI_FORCE_FILE_TOKEN_STORAGE" "$SSH_CONNECTION" ;;
+  esac
+done
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let harness = AcpHarness::antigravity().with_executable(&exe);
+        let mut env = std::collections::BTreeMap::new();
+        env.insert(
+            "GEMINI_HOME".to_owned(),
+            gemini_home.to_string_lossy().into_owned(),
+        );
+        let (_guards, mut child, _stderr_tail, _prompted) = harness
+            .spawn_agent(None, false, &[], None, &env, false, None)
+            .await
+            .unwrap();
+        let (client, _incoming) =
+            RpcClient::new(child.stdin.take().unwrap(), child.stdout.take().unwrap());
+        let init = client
+            .request("initialize", initialize_params(HarnessId::Antigravity))
+            .await
+            .unwrap();
+        client.close_stdin_for_teardown();
+        child.shutdown(harness.kill_grace).await;
+
+        assert_eq!(
+            init["_meta"]["forceFileTokenStorage"],
+            json!("1"),
+            "spawn_agent must set AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 when antigravity-oauth-token exists: {init}"
+        );
+        assert_eq!(
+            init["_meta"]["sshConnection"],
+            json!(ANTIGRAVITY_SSH_FILE_STORAGE_VALUE)
+        );
+    }
+
     #[test]
     fn restore_prefers_what_the_agent_advertises() {
         let init = |load: bool, resume: bool| {

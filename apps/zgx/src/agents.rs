@@ -2359,6 +2359,23 @@ mod tests {
         assert!(!openable("file:///etc/passwd"));
         assert!(!openable("javascript:alert(1)"));
     }
+
+    #[test]
+    fn settle_clears_login_note_on_success() {
+        let agents = Agents::new();
+        agents.logins.borrow_mut().insert(
+            "antigravity".into(),
+            Login {
+                generation: 2,
+                waiting: true,
+                code: true,
+                note: Some("previous error".into()),
+                ..Default::default()
+            },
+        );
+        agents.settle("antigravity", 2, false);
+        assert_eq!(agents.logins.borrow()["antigravity"].note, None);
+    }
 }
 
 /// The device Providers shows (none: this Mac), for the registry's calls.

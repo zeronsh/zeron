@@ -213,4 +213,29 @@ mod tests {
         assert!(discover_with(&script("empty", "echo '[]'"), HarnessId::Grok, env.clone()).await.is_none());
         assert!(discover_with(&script("junk", "echo nope"), HarnessId::Grok, env).await.is_none());
     }
+
+    #[test]
+    fn antigravity_home_env_includes_file_token_storage_env() {
+        let env = home_env(HarnessId::Antigravity, Path::new("/tmp/gemini"));
+        let map: std::collections::BTreeMap<&str, &std::ffi::OsStr> =
+            env.iter().map(|(k, v)| (k.as_str(), v.as_os_str())).collect();
+        assert_eq!(
+            map.get("GEMINI_HOME").copied(),
+            Some(std::ffi::OsStr::new("/tmp/gemini"))
+        );
+        assert_eq!(
+            map.get("AGY_ACP_FORCE_FILE_STORAGE").copied(),
+            Some(std::ffi::OsStr::new("1"))
+        );
+        assert_eq!(
+            map.get("AGY_CLI_FORCE_FILE_TOKEN_STORAGE").copied(),
+            Some(std::ffi::OsStr::new("1"))
+        );
+        assert_eq!(
+            map.get("SSH_CONNECTION").copied(),
+            Some(std::ffi::OsStr::new(
+                zeron_harness::acp::ANTIGRAVITY_SSH_FILE_STORAGE_VALUE
+            ))
+        );
+    }
 }
