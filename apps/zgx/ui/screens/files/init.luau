@@ -334,6 +334,9 @@ local function folder(w: Workspace, v: View, props: Props, here: () -> Where?): 
 			offset = w.offset,
 			folds = w.folds,
 			filter = w.filter,
+			-- (The head's eye is Settings → Files' "Show hidden and ignored
+			-- files": the workspace lists dotfiles and ignored files by it.)
+			show_ignored = prefs.show_all_files,
 			revision = w.revision,
 			trash = false,
 			hooks = { tools = "files.tree.tools" },

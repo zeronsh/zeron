@@ -95,7 +95,7 @@
       "confirm_delete_one": "永久删除“{name}”？",
       "confirm_delete_many": "永久删除 {n} 个项目？",
       "collapse_all_folders": "收起所有文件夹",
-      "show_ignored_files": "显示已忽略的文件",
+      "show_ignored_files": "显示隐藏和已忽略的文件",
       "new_folder_name": "新文件夹名称",
       "new_file_name": "新文件名称",
       "rename_named": "重命名 {name}",
