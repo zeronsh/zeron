@@ -629,15 +629,12 @@ async fn error_codes_map_to_readable_messages() {
             _ => None,
         })
         .collect();
-    assert!(
-        errors.contains(&"Claude usage limit reached — try again after the limit resets."),
-        "assistant error code not mapped: {errors:?}"
-    );
-    assert!(
-        errors.contains(
-            &"Claude 5-hour limit reached — the turn was blocked. Try again after it resets."
-        ),
-        "rejected rate_limit_event not mapped: {errors:?}"
+    // The assistant's error code shows the limit; the rejected
+    // rate_limit_event after it is the same limit, so it is not shown again.
+    assert_eq!(
+        errors,
+        ["Claude usage limit reached — try again after the limit resets."],
+        "usage limit not shown exactly once: {errors:?}"
     );
 
     // Empty `errors` array on the result falls back to subtype wording.
