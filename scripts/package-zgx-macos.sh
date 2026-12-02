@@ -162,6 +162,22 @@ json_files_array() {
   done < <(cd "$base" && find . -type f | sed 's|^\./||' | LC_ALL=C sort)
   printf ']'
 }
+json_files_sha256_object() {
+  local base="$1"
+  local first=1
+  printf '{'
+  while IFS= read -r rel; do
+    [[ -n "$rel" ]] || continue
+    local esc="${rel//\\/\\\\}"
+    esc="${esc//\"/\\\"}"
+    local digest
+    digest="$(shasum -a 256 "$base/$rel" | awk '{print $1}')"
+    if [[ "$first" -eq 0 ]]; then printf ', '; fi
+    first=0
+    printf '"%s": "%s"' "$esc" "$digest"
+  done < <(cd "$base" && find . -type f | sed 's|^\./||' | LC_ALL=C sort)
+  printf '}'
+}
 {
   printf '{\n  "engine_version": "%s",\n  "ui": ' "$ENGINE_VERSION"
   json_files_array "$APP/Contents/Resources/ui"
@@ -173,6 +189,15 @@ json_files_array() {
     first_plugin=0
     printf '    "%s": ' "$name"
     json_files_array "$dir"
+  done
+  printf '\n  },\n  "builtins_sha256": {\n'
+  first_plugin=1
+  for dir in "$APP/Contents/Resources/plugins-builtin/"*/; do
+    name="$(basename "$dir")"
+    if [[ "$first_plugin" -eq 0 ]]; then printf ',\n'; fi
+    first_plugin=0
+    printf '    "%s": ' "$name"
+    json_files_sha256_object "$dir"
   done
   printf '\n  }\n}\n'
 } >"$APP/Contents/Resources/package-manifest.json"

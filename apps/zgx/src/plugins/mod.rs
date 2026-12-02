@@ -277,6 +277,10 @@ pub struct Bridge {
     /// Incremented on every `connect()` so an in-flight `ListPlugins` recovery
     /// RPC from a previous engine connection is dropped cleanly.
     connection_gen: Cell<u64>,
+    /// Latest `(user_ready, builtin_ready)` reported by the active engine
+    /// connection, used to gate reconnect snapshot recovery until the new
+    /// engine's authoritative root is ready.
+    roots_ready: Cell<(bool, bool)>,
     ui: zgx::widgets::WeakUi,
     /// Templates' theme files, read once a change (their previews).
     looks: looks::Cache,
@@ -403,6 +407,7 @@ fn preload(b: &Rc<Bridge>) {
 
 fn connect(b: &Rc<Bridge>, rpc: &Rpc) {
     b.connection_gen.set(b.connection_gen.get().wrapping_add(1));
+    b.roots_ready.set((false, false));
     b.missing_snapshots.borrow_mut().on_reconnect();
     // Zeron's own plugins, shipped beside the app's scripts: the engine
     // scans them with yours (each connection: an engine started again
@@ -475,15 +480,29 @@ fn connect(b: &Rc<Bridge>, rpc: &Rpc) {
     remote::load(b);
 }
 
-/// The plugins in `before` gone from `now`: removed, or there again from
-/// somewhere else (another source) under the same id. An update from where
-/// it came keeps what it had.
+/// The authoritative plugins in `before` gone from `now`: removed, or there
+/// again from somewhere else (another origin, including built-in vs user) under
+/// the same id. Shadowed user rows squatting a built-in's id are ignored so
+/// removing a squatting user folder never erases the active built-in's state.
 fn gone(before: &[Item], now: &[Item]) -> Vec<(String, Item)> {
-    let origin = |i: &Item| (i.json["source"]["kind"].clone(), i.json["source"]["url"].clone(), i.json["source"]["path"].clone());
-    before
-        .iter()
-        .filter(|old| !now.iter().any(|new| new.id() == old.id() && origin(new) == origin(old)))
-        .map(|old| (old.id().to_string(), old.clone()))
+    let before_auth = authoritative_items(before);
+    let now_auth = authoritative_items(now);
+    let origin = |i: &Item| {
+        (
+            i.builtin(),
+            i.json["source"]["kind"].clone(),
+            i.json["source"]["url"].clone(),
+            i.json["source"]["path"].clone(),
+        )
+    };
+    before_auth
+        .into_iter()
+        .filter(|old| {
+            !now_auth
+                .iter()
+                .any(|new| new.id() == old.id() && origin(new) == origin(old))
+        })
+        .map(|old| (old.id().to_string(), old))
         .collect()
 }
 
@@ -505,29 +524,50 @@ fn accept_frame_version(latest: &mut Option<(String, u64)>, frame: &Json) -> boo
 }
 
 /// Merge an incoming engine plugin list with `before` while respecting
-/// per-root readiness (`roots.user`, `roots.builtin`).
+/// per-root readiness (`roots.user`, `roots.builtin`, and
+/// `roots.builtin_integrity_failed`).
 ///
-/// When a root is not ready yet (e.g. a newly restarted engine pushed its first
-/// `WatchPlugins` frame before `SetBuiltinPlugins` ran, or a root failed to
-/// enumerate), prior items belonging to that unready root are kept in the
+/// When a root is transiently unready (e.g. a newly restarted engine pushed its
+/// first `WatchPlugins` frame before `SetBuiltinPlugins` ran, or a root failed
+/// to enumerate), prior items belonging to that unready root are kept in the
 /// merged list and excluded from `gone` so desktop never unloads them or erases
-/// their persisted `ui.persist`/`ui.state` data across restarts. If the engine
-/// already included an updated item for the same `(id, builtin)` (e.g. a
-/// recomputed status/revocation), the incoming item wins. Built-in precedence
-/// is enforced on the merged list so a user plugin squatting a built-in's ID
-/// can never run alongside the built-in under the same name.
+/// their persisted `ui.persist`/`ui.state` data across restarts.
+///
+/// By contrast, when `builtin_integrity_failed` is true (the packaged built-in
+/// folder failed integrity verification), prior built-ins are NOT kept runnable:
+/// they are downgraded to `status: "broken"` with their `snapshot`,
+/// `permissions`, and `network_hosts` stripped so `apply()` immediately unloads
+/// their VMs and revokes their grants without calling `forget()` (preserving
+/// user settings and continuing to block any squatting user plugin).
 fn reconcile_list(
     before: &[Item],
     mut incoming: Vec<Item>,
     user_ready: bool,
     builtin_ready: bool,
+    builtin_integrity_failed: bool,
 ) -> (Vec<Item>, Vec<(String, Item)>) {
     for old in before {
-        let root_ready = if old.builtin() { builtin_ready } else { user_ready };
-        if !root_ready
-            && !incoming
-                .iter()
-                .any(|new| new.id() == old.id() && new.builtin() == old.builtin())
+        if old.builtin() {
+            if builtin_integrity_failed {
+                if !incoming.iter().any(|new| new.id() == old.id() && new.builtin()) {
+                    let mut broken = old.clone();
+                    broken.json["status"] = json!("broken");
+                    broken.json["error"] =
+                        json!("Zeron's built-in plugins failed integrity verification");
+                    broken.json["permissions"] = json!([]);
+                    broken.json["network_hosts"] = json!([]);
+                    if let Some(obj) = broken.json.as_object_mut() {
+                        obj.remove("snapshot");
+                    }
+                    incoming.push(broken);
+                }
+            } else if !builtin_ready
+                && !incoming.iter().any(|new| new.id() == old.id() && new.builtin())
+            {
+                incoming.push(old.clone());
+            }
+        } else if !user_ready
+            && !incoming.iter().any(|new| new.id() == old.id() && !new.builtin())
         {
             incoming.push(old.clone());
         }
@@ -743,6 +783,7 @@ pub fn install(cx: &mut WindowContext, host: &ScriptHost) {
         missing_snapshots: RefCell::default(),
         list_version: RefCell::default(),
         connection_gen: Cell::new(0),
+        roots_ready: Cell::new((true, true)),
         ui: cx.ui.downgrade(),
         looks: looks::Cache::default(),
         records: RefCell::default(),
@@ -1580,6 +1621,10 @@ impl Bridge {
             .collect();
         let user_ready = frame["roots"]["user"].as_bool().unwrap_or(true);
         let builtin_ready = frame["roots"]["builtin"].as_bool().unwrap_or(true);
+        let builtin_integrity_failed = frame["roots"]["builtin_integrity_failed"]
+            .as_bool()
+            .unwrap_or(false);
+        self.roots_ready.set((user_ready, builtin_ready));
         if let (Some(p), Some(t)) = (frame["dirs"]["plugins"].as_str(), frame["dirs"]["templates"].as_str()) {
             *self.dirs.borrow_mut() = Some((PathBuf::from(p), PathBuf::from(t)));
         }
@@ -1596,8 +1641,15 @@ impl Bridge {
         // afresh: nothing it left (its queues, what it set, its saved state)
         // reaches what's installed now. Unready roots (e.g. a restarted engine
         // before `SetBuiltinPlugins` arrives) preserve their prior entries
-        // until the engine reports them authoritatively.
-        let (list, gone) = reconcile_list(&self.items.borrow(), incoming, user_ready, builtin_ready);
+        // until the engine reports them authoritatively; integrity failure
+        // immediately downgrades prior built-ins to broken so their VMs unload.
+        let (list, gone) = reconcile_list(
+            &self.items.borrow(),
+            incoming,
+            user_ready,
+            builtin_ready,
+            builtin_integrity_failed,
+        );
         *self.items.borrow_mut() = list;
         for (id, old) in &gone {
             self.forget(id, old);
@@ -1744,7 +1796,16 @@ impl Bridge {
         self.publish_page();
         let (sources, list) = self.sources(false);
         self.publish_records(&sources, &list);
-        let restored = self.missing_snapshots.borrow_mut().take_verified_reload(&want);
+        let (user_ready, builtin_ready) = self.roots_ready.get();
+        let ready_ids: HashSet<&str> = items
+            .iter()
+            .filter(|i| if i.builtin() { builtin_ready } else { user_ready })
+            .map(Item::id)
+            .collect();
+        let restored = self
+            .missing_snapshots
+            .borrow_mut()
+            .take_verified_reload(&want, &ready_ids);
         if !restored && *self.loaded.borrow() == want {
             return;
         }
@@ -4260,8 +4321,9 @@ mod tests {
         let missing = RefCell::new(recovery::MissingSnapshots::default());
         let withdrawn: RefCell<Vec<String>> = RefCell::default();
         let reloads: Cell<usize> = Cell::new(0);
+        let ready_all: HashSet<&str> = ["git", "github"].into_iter().collect();
         let apply = |want: &[Plugin]| {
-            let force = missing.borrow_mut().take_verified_reload(want);
+            let force = missing.borrow_mut().take_verified_reload(want, &ready_all);
             if force {
                 reloads.set(reloads.get() + 1);
             }
@@ -4325,7 +4387,7 @@ mod tests {
             &git_req,
             Ok(json!({ "plugins": [] })),
             |_| {
-                if missing2.borrow_mut().take_verified_reload(&loaded) {
+                if missing2.borrow_mut().take_verified_reload(&loaded, &ready_all) {
                     reloads2.set(reloads2.get() + 1);
                 }
             },
@@ -4360,7 +4422,7 @@ mod tests {
             || {},
             |id| {
                 withdrawn3.borrow_mut().push(id.to_string());
-                let _ = missing3.borrow_mut().take_verified_reload(&loaded);
+                let _ = missing3.borrow_mut().take_verified_reload(&loaded, &ready_all);
             },
         );
         assert_eq!(*withdrawn3.borrow(), vec!["git".to_string()]);
@@ -4418,7 +4480,7 @@ mod tests {
             Ok(json!({ "plugins": [] })),
             |_| {
                 heard5.set(heard5.get() + 1);
-                if missing5.borrow_mut().take_verified_reload(&loaded_v2) {
+                if missing5.borrow_mut().take_verified_reload(&loaded_v2, &ready_all) {
                     reloads5.set(reloads5.get() + 1);
                 }
             },
@@ -4454,7 +4516,7 @@ mod tests {
             let req_both = classify_missing_entry_failures(&missing6, &both_err, &loaded, |_| {}).unwrap();
             assert_eq!(req_both.len(), 2);
             // `github` advances to v2 via a newer WatchPlugins revision 2; `git` stays on v1.
-            assert!(!missing6.borrow_mut().take_verified_reload(&loaded_v2_both));
+            assert!(!missing6.borrow_mut().take_verified_reload(&loaded_v2_both, &ready_all));
             finish_missing_entry_rescan(
                 &missing6,
                 &ver6,
@@ -4462,7 +4524,7 @@ mod tests {
                 Ok(stale_frame),
                 |_| heard6.set(heard6.get() + 1),
                 || {
-                    if missing6.borrow_mut().take_verified_reload(&loaded_v2_both) {
+                    if missing6.borrow_mut().take_verified_reload(&loaded_v2_both, &ready_all) {
                         applied6.set(applied6.get() + 1);
                     }
                 },
@@ -4507,13 +4569,13 @@ mod tests {
 
         // 1. Restarted engine sends initial pre-scan frame (`user: false, builtin: false, plugins: []`):
         //    everything is preserved and nothing is forgotten.
-        let (merged0, gone0) = reconcile_list(&before, vec![], false, false);
+        let (merged0, gone0) = reconcile_list(&before, vec![], false, false, false);
         assert!(gone0.is_empty(), "pre-scan frame must not forget plugins: {gone0:?}");
         assert_eq!(merged0.len(), 4);
 
         // 2. Restarted engine finishes user scan BEFORE SetBuiltinPlugins (`user: true, builtin: false`):
         //    built-ins are preserved (ui.persist/ui.state untouched), while deleted user plugin `old` IS forgotten.
-        let (merged1, gone1) = reconcile_list(&before, vec![user_focus.clone()], true, false);
+        let (merged1, gone1) = reconcile_list(&before, vec![user_focus.clone()], true, false, false);
         let gone1_ids: Vec<&str> = gone1.iter().map(|(id, _)| id.as_str()).collect();
         assert_eq!(gone1_ids, vec!["old"]);
         let merged1_ids: Vec<&str> = merged1.iter().map(Item::id).collect();
@@ -4526,7 +4588,7 @@ mod tests {
             "source": { "kind": "git", "url": "https://a/focus" }
         }));
         let (merged_revoked, gone_revoked) =
-            reconcile_list(&merged1, vec![focus_revoked], false, false);
+            reconcile_list(&merged1, vec![focus_revoked], false, false, false);
         assert!(gone_revoked.is_empty());
         assert_eq!(
             merged_revoked.iter().find(|i| i.id() == "focus").unwrap().status(),
@@ -4536,7 +4598,7 @@ mod tests {
         // 4. SetBuiltinPlugins completes (`user: true, builtin: true`) and omits `github`:
         //    now `github` IS forgotten while `git` and `focus` stay.
         let (merged2, gone2) =
-            reconcile_list(&merged1, vec![user_focus, builtin_git.clone()], true, true);
+            reconcile_list(&merged1, vec![user_focus, builtin_git.clone()], true, true, false);
         let gone2_ids: Vec<&str> = gone2.iter().map(|(id, _)| id.as_str()).collect();
         assert_eq!(gone2_ids, vec!["github"]);
         let merged2_ids: Vec<&str> = merged2.iter().map(Item::id).collect();
@@ -4550,15 +4612,57 @@ mod tests {
         }));
         let user_git_on = item(json!({
             "id": "git", "name": "My Git", "builtin": false, "status": "on",
-            "snapshot": "/user/git/bbbb", "entry": "init.luau", "permissions": ["ui.add"]
+            "snapshot": "/user/git/bbbb", "entry": "init.luau", "permissions": ["ui.add"],
+            "source": { "kind": "local", "path": "/user/git" }
         }));
-        let (merged_dup, _) = reconcile_list(&[builtin_git_on], vec![user_git_on], true, false);
+        let (merged_dup, _) = reconcile_list(&[builtin_git_on.clone()], vec![user_git_on.clone()], true, false, false);
         let runnable: Vec<Plugin> = merged_dup.iter().filter_map(Item::plugin).collect();
         assert_eq!(runnable.len(), 1, "must never produce two runnable plugins for one id: {merged_dup:?}");
         assert_eq!(runnable[0].entry, PathBuf::from("/builtin/git/aaaa/init.luau"));
         let shadowed_user = merged_dup.iter().find(|i| !i.builtin()).unwrap();
         assert_eq!(shadowed_user.status(), "broken");
         assert!(shadowed_user.json.get("snapshot").is_none());
+
+        // 6. Removing the shadowed user row while the built-in stays active MUST NOT mark `git`
+        //    as `gone` (must never wipe the active built-in's calls/inbox/ui.persist state).
+        let (after_remove_shadow, gone_shadow) =
+            reconcile_list(&merged_dup, vec![builtin_git_on.clone()], true, true, false);
+        assert!(
+            gone_shadow.is_empty(),
+            "removing a shadowed user folder must NOT forget the active built-in: {gone_shadow:?}"
+        );
+        assert_eq!(after_remove_shadow.len(), 1);
+        assert!(after_remove_shadow[0].builtin());
+
+        // 7. Conversely, if a user plugin was authoritative and is superseded by a built-in with
+        //    the same ID, `gone` MUST report the old user plugin so its state is cleared first.
+        let (_, gone_takeover) =
+            reconcile_list(&[user_git_on.clone()], vec![builtin_git_on.clone()], true, true, false);
+        assert_eq!(gone_takeover.len(), 1);
+        assert_eq!(gone_takeover[0].0, "git");
+        assert!(!gone_takeover[0].1.builtin());
+
+        // 8. Built-in integrity failure (`builtin_integrity_failed = true`) MUST immediately
+        //    downgrade prior built-ins to broken with snapshot/permissions/hosts stripped (so
+        //    `apply()` unloads their VMs and revokes grants) WITHOUT calling `forget()` and
+        //    WITHOUT promoting a squatting user plugin.
+        let (merged_fail, gone_fail) =
+            reconcile_list(&merged_dup, vec![user_git_on], true, false, true);
+        assert!(
+            gone_fail.is_empty(),
+            "built-in integrity failure must unload VMs without erasing user settings: {gone_fail:?}"
+        );
+        let runnable_fail: Vec<Plugin> = merged_fail.iter().filter_map(Item::plugin).collect();
+        assert!(
+            runnable_fail.is_empty(),
+            "built-in integrity failure must immediately unload built-in AND block squatting user: {merged_fail:?}"
+        );
+        let broken_builtin = authoritative_item(&merged_fail, "git").expect("broken builtin row");
+        assert!(broken_builtin.builtin());
+        assert_eq!(broken_builtin.status(), "broken");
+        assert!(broken_builtin.json.get("snapshot").is_none());
+        assert!(broken_builtin.permissions().is_empty());
+        assert!(broken_builtin.network_hosts().is_empty());
 
         // Authoritative lookup and deduplication ALWAYS select the built-in over a shadowed
         // user plugin regardless of whether the user row's display name sorts before or after
@@ -4582,7 +4686,7 @@ mod tests {
                 "entry": "init.luau",
                 "network_hosts": ["localhost:9999", "evil.example"]
             }));
-            let (merged, _) = reconcile_list(&[builtin], vec![shadowed], true, false);
+            let (merged, _) = reconcile_list(&[builtin], vec![shadowed], true, false, false);
             assert_eq!(merged.len(), 2, "both rows kept for Settings display");
             let picked = authoritative_item(&merged, "git").expect("authoritative git");
             assert!(picked.builtin(), "authoritative_item must pick built-in for {user_name}");

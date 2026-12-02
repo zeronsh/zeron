@@ -952,6 +952,10 @@ pub struct PackageManifest {
     /// relative file paths (forward-slash separated).
     #[serde(default)]
     pub builtins: std::collections::BTreeMap<String, Vec<String>>,
+    /// Exact map of shipped built-in plugin folder IDs to `{ rel_path -> hex_sha256 }`
+    /// digests covering `zeron-plugin.json` and every staged file.
+    #[serde(default)]
+    pub builtins_sha256: std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
 }
 
 /// Strip Windows' extended-length verbatim prefix strictly from short
@@ -1055,6 +1059,35 @@ fn real_file_within(
     false
 }
 
+fn is_hex_sha256(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn sha256_real_file_hex(path: &Path) -> Option<String> {
+    use sha2::Digest as _;
+    use std::io::Read as _;
+    if !is_real_file(path) {
+        return None;
+    }
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut hasher = sha2::Sha256::new();
+    let mut buf = [0u8; 16 * 1024];
+    loop {
+        let n = file.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    Some(out)
+}
+
 /// Read [`PACKAGE_MANIFEST_FILE`] from `resource_root` if present.
 ///
 /// Returns `Ok(None)` when absent (pre-manifest packages such as 0.3.23),
@@ -1083,6 +1116,23 @@ pub fn read_package_manifest(resource_root: &Path) -> Result<Option<PackageManif
     {
         return Err(());
     }
+    if !manifest.builtins_sha256.is_empty() {
+        if manifest.builtins_sha256.len() != manifest.builtins.len() {
+            return Err(());
+        }
+        for (id, files) in &manifest.builtins {
+            let Some(digests) = manifest.builtins_sha256.get(id) else {
+                return Err(());
+            };
+            if digests.len() != files.len()
+                || !files
+                    .iter()
+                    .all(|rel| digests.get(rel).is_some_and(|hex| is_hex_sha256(hex)))
+            {
+                return Err(());
+            }
+        }
+    }
     Ok(Some(manifest))
 }
 
@@ -1099,9 +1149,14 @@ pub fn bundled_ui_complete(ui: &Path) -> bool {
 fn collect_real_files(
     dir: &Path,
     prefix: &str,
+    depth: usize,
     out: &mut std::collections::BTreeSet<String>,
 ) -> bool {
     const MAX_PACKAGE_FILES: usize = 20_000;
+    const MAX_PACKAGE_DEPTH: usize = 32;
+    if depth > MAX_PACKAGE_DEPTH {
+        return false;
+    }
     let Ok(entries) = std::fs::read_dir(dir) else {
         return false;
     };
@@ -1128,7 +1183,7 @@ fn collect_real_files(
             return false;
         }
         if meta.is_dir() {
-            if !collect_real_files(&path, &rel, out) {
+            if !collect_real_files(&path, &rel, depth + 1, out) {
                 return false;
             }
         } else if meta.is_file() {
@@ -1145,7 +1200,11 @@ fn collect_real_files(
 /// Verify `root` is a real directory whose recursive real-file set matches
 /// `expected` **bidirectionally** (every listed file exists and no unlisted
 /// file or symlink/reparse point is present anywhere under `root`).
-fn exact_file_inventory(root: &Path, expected: &[String]) -> bool {
+fn exact_file_inventory(
+    root: &Path,
+    expected: &[String],
+    expected_digests: Option<&std::collections::BTreeMap<String, String>>,
+) -> bool {
     if !is_real_dir(root) || expected.is_empty() {
         return false;
     }
@@ -1156,15 +1215,33 @@ fn exact_file_inventory(root: &Path, expected: &[String]) -> bool {
         }
     }
     let mut actual = std::collections::BTreeSet::new();
-    if !collect_real_files(root, "", &mut actual) {
+    if !collect_real_files(root, "", 0, &mut actual) {
         return false;
     }
-    actual.len() == want.len() && actual.iter().all(|rel| want.contains(rel.as_str()))
+    if actual.len() != want.len() || !actual.iter().all(|rel| want.contains(rel.as_str())) {
+        return false;
+    }
+    if let Some(digests) = expected_digests {
+        for rel in &actual {
+            let Some(expected_hex) = digests.get(rel) else {
+                return false;
+            };
+            let mut file_path = root.to_path_buf();
+            for part in rel.split('/') {
+                file_path.push(part);
+            }
+            if sha256_real_file_hex(&file_path).as_deref() != Some(expected_hex.as_str()) {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 fn bundled_plugins_complete_exact(
     dir: &Path,
     expected: &std::collections::BTreeMap<String, Vec<String>>,
+    expected_digests: Option<&std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>>,
     exact_files: bool,
 ) -> bool {
     if !is_real_dir(dir) || expected.is_empty() {
@@ -1222,7 +1299,8 @@ fn bundled_plugins_complete_exact(
         if !real_file_within(&path, entry_name, &mut verified_dirs) {
             return false;
         }
-        if exact_files && !exact_file_inventory(&path, expected_files) {
+        let plugin_digests = expected_digests.and_then(|m| m.get(&name));
+        if exact_files && !exact_file_inventory(&path, expected_files, plugin_digests) {
             return false;
         }
         present.insert(name);
@@ -1238,7 +1316,7 @@ pub fn bundled_plugins_complete(dir: &Path) -> bool {
         .iter()
         .map(|id| ((*id).to_owned(), Vec::new()))
         .collect();
-    bundled_plugins_complete_exact(dir, &expected, false)
+    bundled_plugins_complete_exact(dir, &expected, None, false)
 }
 
 /// Whether a packaged desktop resource root (`Contents/Resources`,
@@ -1260,8 +1338,9 @@ pub fn packaged_resources_complete(resource_root: &Path) -> bool {
     let plugins = resource_root.join("plugins-builtin");
     match manifest {
         Some(m) => {
-            exact_file_inventory(&ui, &m.ui)
-                && bundled_plugins_complete_exact(&plugins, &m.builtins, true)
+            let digests = (!m.builtins_sha256.is_empty()).then_some(&m.builtins_sha256);
+            exact_file_inventory(&ui, &m.ui, None)
+                && bundled_plugins_complete_exact(&plugins, &m.builtins, digests, true)
         }
         None => bundled_plugins_complete(&plugins),
     }
@@ -4983,5 +5062,66 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn packaged_resources_complete_verifies_builtins_sha256_digests() {
+        let root = tempfile::tempdir().unwrap();
+        let ui = root.path().join("ui");
+        std::fs::create_dir_all(&ui).unwrap();
+        for f in REQUIRED_UI_FILES {
+            std::fs::write(ui.join(f), "return {}").unwrap();
+        }
+        let mut builtins = serde_json::Map::new();
+        let mut builtins_sha256 = serde_json::Map::new();
+        for id in REQUIRED_BUILTIN_PLUGINS {
+            let dir = root.path().join("plugins-builtin").join(id);
+            std::fs::create_dir_all(&dir).unwrap();
+            let manifest_path = dir.join("zeron-plugin.json");
+            let init_path = dir.join("init.luau");
+            std::fs::write(&manifest_path, format!(r#"{{"id":"{id}","entry":"init.luau"}}"#)).unwrap();
+            std::fs::write(&init_path, "return {}").unwrap();
+            builtins.insert((*id).to_owned(), serde_json::json!(["init.luau", "zeron-plugin.json"]));
+            builtins_sha256.insert(
+                (*id).to_owned(),
+                serde_json::json!({
+                    "init.luau": sha256_real_file_hex(&init_path).unwrap(),
+                    "zeron-plugin.json": sha256_real_file_hex(&manifest_path).unwrap(),
+                }),
+            );
+        }
+        let manifest_file = root.path().join(PACKAGE_MANIFEST_FILE);
+        let valid_manifest = serde_json::json!({
+            "engine_version": "0.3.24",
+            "ui": REQUIRED_UI_FILES,
+            "builtins": builtins,
+            "builtins_sha256": builtins_sha256,
+        });
+        std::fs::write(&manifest_file, valid_manifest.to_string()).unwrap();
+        assert!(packaged_resources_complete(root.path()));
+
+        // In-place edit of a built-in script fails digest verification immediately.
+        let git_init = root.path().join("plugins-builtin/git/init.luau");
+        std::fs::write(&git_init, "return 'tampered'").unwrap();
+        assert!(!packaged_resources_complete(root.path()));
+        std::fs::write(&git_init, "return {}").unwrap();
+        assert!(packaged_resources_complete(root.path()));
+
+        // Malformed hex digest in builtins_sha256 is rejected by read_package_manifest.
+        let mut bad_hex = valid_manifest.clone();
+        bad_hex["builtins_sha256"]["git"]["init.luau"] = serde_json::json!("not-hex");
+        std::fs::write(&manifest_file, bad_hex.to_string()).unwrap();
+        assert!(read_package_manifest(root.path()).is_err());
+        assert!(!packaged_resources_complete(root.path()));
+
+        // Mismatched file key-set between builtins and builtins_sha256 is rejected.
+        let mut missing_key = valid_manifest;
+        missing_key["builtins_sha256"]["git"]
+            .as_object_mut()
+            .unwrap()
+            .remove("init.luau");
+        std::fs::write(&manifest_file, missing_key.to_string()).unwrap();
+        assert!(read_package_manifest(root.path()).is_err());
+        assert!(!packaged_resources_complete(root.path()));
     }
 }

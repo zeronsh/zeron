@@ -1708,18 +1708,26 @@ fn write_packaged_desktop_resources(resource_root: &Path, manifest_engine_versio
         std::fs::write(ui.join(file), "return {}").unwrap();
     }
     let mut builtins_map = serde_json::Map::new();
+    let mut builtins_sha256_map = serde_json::Map::new();
     for id in zeron_update::REQUIRED_BUILTIN_PLUGINS {
         let dir = resource_root.join("plugins-builtin").join(id);
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(
-            dir.join("zeron-plugin.json"),
-            format!(r#"{{"id":"{id}","entry":"init.luau"}}"#),
-        )
-        .unwrap();
-        std::fs::write(dir.join("init.luau"), "return {}").unwrap();
+        let manifest_bytes = format!(
+            r#"{{"id":"{id}","name":"{id}","version":"1.0.0","entry":"init.luau","permissions":["ui.add"]}}"#
+        );
+        let init_bytes = "return {}";
+        std::fs::write(dir.join("zeron-plugin.json"), &manifest_bytes).unwrap();
+        std::fs::write(dir.join("init.luau"), init_bytes).unwrap();
         builtins_map.insert(
             (*id).to_owned(),
             serde_json::json!(["init.luau", "zeron-plugin.json"]),
+        );
+        builtins_sha256_map.insert(
+            (*id).to_owned(),
+            serde_json::json!({
+                "init.luau": super::signing::sha256_hex(init_bytes.as_bytes()),
+                "zeron-plugin.json": super::signing::sha256_hex(manifest_bytes.as_bytes()),
+            }),
         );
     }
     if let Some(ver) = manifest_engine_version {
@@ -1729,6 +1737,7 @@ fn write_packaged_desktop_resources(resource_root: &Path, manifest_engine_versio
                 "engine_version": ver,
                 "ui": zeron_update::REQUIRED_UI_FILES,
                 "builtins": builtins_map,
+                "builtins_sha256": builtins_sha256_map,
             })
             .to_string(),
         )
@@ -2248,13 +2257,9 @@ async fn plugins_set_builtin_enforces_packaged_verification_and_gates_dev_roots(
         "loose directory outside desktop package layout must be rejected"
     );
 
-    // 1. Valid platform desktop package (matching exact engine_version + exact file inventory) succeeds without `dev: true`.
+    // 1. Valid platform desktop package (matching exact engine_version + exact file inventory + digests) succeeds without `dev: true`.
     let pkg = make_host_package("ZeronValid", cur);
     let builtins = pkg.join("plugins-builtin");
-    // Overwrite plugin manifests with full `version` field so scan marks them valid/on.
-    for id in zeron_update::REQUIRED_BUILTIN_PLUGINS {
-        write_plugin(&builtins, id, serde_json::json!({ "name": id, "permissions": ["ui.add"] }), None);
-    }
     let list = call(&f.plugins, methods::SET_BUILTIN_PLUGINS, serde_json::json!({ "dir": builtins }))
         .await
         .unwrap();
@@ -2314,11 +2319,13 @@ async fn plugins_set_builtin_enforces_packaged_verification_and_gates_dev_roots(
     let dev_dir = f.data.join("dev-builtins");
     std::fs::create_dir_all(&dev_dir).unwrap();
     assert!(
-        super::resolve_builtin_registration(&dev_dir, true, false, "macos", cur).is_err(),
+        super::resolve_builtin_registration(&dev_dir, true, false, "macos", cur, None, None)
+            .is_err(),
         "release builds must refuse dev built-in roots"
     );
     assert!(
-        super::resolve_builtin_registration(&dev_dir, false, true, "macos", cur).is_err(),
+        super::resolve_builtin_registration(&dev_dir, false, true, "macos", cur, None, None)
+            .is_err(),
         "unverified plain directory must be rejected when dev=false"
     );
     let mac_legacy = f.data.join("Legacy.app");
@@ -2336,12 +2343,71 @@ async fn plugins_set_builtin_enforces_packaged_verification_and_gates_dev_roots(
         false,
         "macos",
         cur,
+        None,
+        None,
     )
     .unwrap();
     assert_eq!(
         legacy_res.packaged.as_ref().map(|p| p.allowlist.len()),
         Some(zeron_update::REQUIRED_BUILTIN_PLUGINS.len()),
         "pre-manifest packaged registration must enforce legacy built-in allowlist"
+    );
+
+    // 7. When an engine was launched from its own packaged bundle (`bundled_package = Some(own)`),
+    //    `resolve_builtin_registration` refuses switching to a forged lookalike bundle elsewhere
+    //    and refuses re-pinning mutated files inside the bundle.
+    let mac_forged = f.data.join("Forged.app");
+    std::fs::create_dir_all(mac_forged.join("Contents/MacOS")).unwrap();
+    std::fs::write(mac_forged.join("Contents/MacOS/zeron"), "").unwrap();
+    std::fs::write(
+        mac_forged.join("Contents/Info.plist"),
+        format!("<plist><dict><key>ZeronEngineVersion</key><string>{cur}</string></dict></plist>"),
+    )
+    .unwrap();
+    write_packaged_desktop_resources(&mac_forged.join("Contents/Resources"), Some(cur));
+    assert!(
+        super::resolve_builtin_registration(
+            &mac_forged.join("Contents/Resources/plugins-builtin"),
+            false,
+            false,
+            "macos",
+            cur,
+            Some(&legacy_res),
+            None,
+        )
+        .is_err(),
+        "packaged engine must refuse SetBuiltinPlugins targeting a different bundle"
+    );
+    assert!(
+        super::resolve_builtin_registration(
+            &mac_legacy.join("Contents/Resources/plugins-builtin"),
+            false,
+            false,
+            "macos",
+            cur,
+            Some(&legacy_res),
+            None,
+        )
+        .is_ok(),
+        "packaged engine must accept SetBuiltinPlugins matching its own unmodified bundle"
+    );
+    std::fs::write(
+        mac_legacy.join("Contents/Resources/plugins-builtin/git/init.luau"),
+        "return 'tampered'",
+    )
+    .unwrap();
+    assert!(
+        super::resolve_builtin_registration(
+            &mac_legacy.join("Contents/Resources/plugins-builtin"),
+            false,
+            false,
+            "macos",
+            cur,
+            Some(&legacy_res),
+            None,
+        )
+        .is_err(),
+        "packaged engine must refuse re-pinning mutated built-in files"
     );
 }
 
@@ -2487,14 +2553,12 @@ async fn plugins_packaged_builtin_integrity_is_rechecked_on_every_rescan() {
         }
     };
     let builtins = pkg.join("plugins-builtin");
-    for id in zeron_update::REQUIRED_BUILTIN_PLUGINS {
-        write_plugin(&builtins, id, serde_json::json!({ "name": id, "permissions": ["ui.add"] }), None);
-    }
 
     let ok_list = call(&f.plugins, methods::SET_BUILTIN_PLUGINS, serde_json::json!({ "dir": builtins }))
         .await
         .unwrap();
     assert_eq!(ok_list["roots"]["builtin"], true);
+    assert_eq!(ok_list["roots"]["builtin_integrity_failed"], false);
     assert_eq!(ok_list["plugins"].as_array().unwrap().len(), 3);
 
     // 1. Adding an unlisted file inside an existing built-in invalidates the packaged root on rescan.
@@ -2502,6 +2566,10 @@ async fn plugins_packaged_builtin_integrity_is_rechecked_on_every_rescan() {
     f.plugins.rescan().await;
     let tampered = call(&f.plugins, methods::LIST_PLUGINS, serde_json::json!({})).await.unwrap();
     assert_eq!(tampered["roots"]["builtin"], false, "unlisted file must invalidate packaged root: {tampered}");
+    assert_eq!(
+        tampered["roots"]["builtin_integrity_failed"], true,
+        "unlisted file must signal builtin_integrity_failed: {tampered}"
+    );
     assert!(
         tampered["plugins"].as_array().unwrap().is_empty(),
         "tampered packaged built-ins must NOT be trusted as Author::Zeron: {tampered}"
@@ -2512,9 +2580,53 @@ async fn plugins_packaged_builtin_integrity_is_rechecked_on_every_rescan() {
     f.plugins.rescan().await;
     let recovered = call(&f.plugins, methods::LIST_PLUGINS, serde_json::json!({})).await.unwrap();
     assert_eq!(recovered["roots"]["builtin"], true);
+    assert_eq!(recovered["roots"]["builtin_integrity_failed"], false);
     assert_eq!(recovered["plugins"].as_array().unwrap().len(), 3);
 
-    // 2. Replacing `plugins-builtin` with a symlink to a moved copy invalidates it on rescan.
+    // 2. Editing an existing built-in file in place (same filename, same directory identity)
+    //    fails SHA-256 verification on rescan AND signals builtin_integrity_failed.
+    let orig_init = std::fs::read(builtins.join("git/init.luau")).unwrap();
+    let orig_manifest = std::fs::read(pkg.join(zeron_update::PACKAGE_MANIFEST_FILE)).unwrap();
+    std::fs::write(builtins.join("git/init.luau"), "return 'in-place-edit'").unwrap();
+    f.plugins.rescan().await;
+    let edited = call(&f.plugins, methods::LIST_PLUGINS, serde_json::json!({})).await.unwrap();
+    assert_eq!(edited["roots"]["builtin"], false);
+    assert_eq!(edited["roots"]["builtin_integrity_failed"], true);
+    assert!(
+        edited["plugins"].as_array().unwrap().is_empty(),
+        "in-place script edit must revoke Author::Zeron grants: {edited}"
+    );
+    // Even updating package-manifest.json to match the edited file cannot bypass pinned digests,
+    // nor can re-calling SetBuiltinPlugins re-pin the mutated folder.
+    let mut mf: serde_json::Value = serde_json::from_slice(&orig_manifest).unwrap();
+    mf["builtins_sha256"]["git"]["init.luau"] =
+        serde_json::json!(super::signing::sha256_hex(b"return 'in-place-edit'"));
+    std::fs::write(
+        pkg.join(zeron_update::PACKAGE_MANIFEST_FILE),
+        mf.to_string(),
+    )
+    .unwrap();
+    f.plugins.rescan().await;
+    let rehashed = call(&f.plugins, methods::LIST_PLUGINS, serde_json::json!({})).await.unwrap();
+    assert_eq!(rehashed["roots"]["builtin_integrity_failed"], true);
+    assert!(rehashed["plugins"].as_array().unwrap().is_empty());
+    assert!(
+        call(&f.plugins, methods::SET_BUILTIN_PLUGINS, serde_json::json!({ "dir": builtins }))
+            .await
+            .is_err(),
+        "re-calling SetBuiltinPlugins must NOT re-pin mutated built-in bytes"
+    );
+
+    // Restoring original bytes recovers cleanly.
+    std::fs::write(builtins.join("git/init.luau"), &orig_init).unwrap();
+    std::fs::write(pkg.join(zeron_update::PACKAGE_MANIFEST_FILE), &orig_manifest).unwrap();
+    f.plugins.rescan().await;
+    let restored = call(&f.plugins, methods::LIST_PLUGINS, serde_json::json!({})).await.unwrap();
+    assert_eq!(restored["roots"]["builtin"], true);
+    assert_eq!(restored["roots"]["builtin_integrity_failed"], false);
+    assert_eq!(restored["plugins"].as_array().unwrap().len(), 3);
+
+    // 3. Replacing `plugins-builtin` with a symlink to a moved copy invalidates it on rescan.
     #[cfg(unix)]
     {
         let elsewhere = f.data.join("elsewhere-builtins");
@@ -2523,6 +2635,7 @@ async fn plugins_packaged_builtin_integrity_is_rechecked_on_every_rescan() {
         f.plugins.rescan().await;
         let linked = call(&f.plugins, methods::LIST_PLUGINS, serde_json::json!({})).await.unwrap();
         assert_eq!(linked["roots"]["builtin"], false, "symlinked plugins-builtin must fail integrity check: {linked}");
+        assert_eq!(linked["roots"]["builtin_integrity_failed"], true);
         assert!(
             linked["plugins"].as_array().unwrap().is_empty(),
             "symlinked plugins-builtin must NOT emit Author::Zeron entries: {linked}"
@@ -2600,4 +2713,73 @@ async fn plugins_builtin_prune_while_user_root_missing_does_not_recreate_user_ro
         !on_disk.builtin_off.contains("github"),
         "deferred builtin_off prune must flush to disk once user root returns"
     );
+}
+
+#[tokio::test]
+async fn plugins_update_state_while_user_root_missing_does_not_recreate_user_root() {
+    let f = fixture();
+    let shipped = f.data.join("shipped-update-state");
+    std::fs::create_dir_all(&shipped).unwrap();
+    write_plugin(&shipped, "git", serde_json::json!({ "name": "Git", "permissions": ["ui.add"] }), None);
+    write_plugin(
+        f.plugins.plugins_dir(),
+        "focus",
+        serde_json::json!({ "name": "Focus", "permissions": ["ui.add"] }),
+        None,
+    );
+    call(&f.plugins, methods::SET_BUILTIN_PLUGINS, serde_json::json!({ "dir": shipped, "dev": true }))
+        .await
+        .unwrap();
+    let hash = item(&f.plugins, "focus").await["hash"].as_str().unwrap().to_string();
+    let review = call(
+        &f.plugins,
+        methods::REVIEW_PLUGIN,
+        serde_json::json!({ "id": "focus", "hash": hash }),
+    )
+    .await
+    .unwrap()["review"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    call(
+        &f.plugins,
+        methods::DECIDE_PLUGIN,
+        serde_json::json!({ "id": "focus", "allow": true, "hash": hash, "review": review }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(item(&f.plugins, "focus").await["status"], "on");
+
+    // Temporarily move the initialized `<data>/plugins` root away, then toggle
+    // built-in `git` off (calls `update_state`).
+    let away = f.data.join("plugins-away-update");
+    std::fs::rename(f.plugins.plugins_dir(), &away).unwrap();
+    let toggled = call(
+        &f.plugins,
+        methods::SET_PLUGIN_OFF,
+        serde_json::json!({ "id": "git", "off": true }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(toggled["status"], "off");
+    assert!(
+        !f.plugins.plugins_dir().exists(),
+        "update_state must NOT recreate an initialized missing <data>/plugins root"
+    );
+
+    // Subsequent rescans while missing keep `focus` grants intact.
+    f.plugins.rescan().await;
+    assert!(
+        lock(&f.plugins.inner.state).decisions.contains_key("focus"),
+        "user grants must survive update_state while user root is temporarily missing"
+    );
+
+    // When `<data>/plugins` returns, both the deferred `git` off toggle and `focus` grant flush cleanly.
+    std::fs::rename(&away, f.plugins.plugins_dir()).unwrap();
+    f.plugins.rescan().await;
+    assert_eq!(item(&f.plugins, "focus").await["status"], "on");
+    assert_eq!(item(&f.plugins, "git").await["status"], "off");
+    let on_disk = super::status::State::load(f.plugins.plugins_dir());
+    assert!(on_disk.decisions.contains_key("focus"));
+    assert!(on_disk.builtin_off.contains("git"));
 }

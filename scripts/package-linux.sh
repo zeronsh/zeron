@@ -60,9 +60,9 @@ if [[ -n "$ZGX_VERSION" ]]; then
   LC_ALL=C grep -aq "Multi-device controller for coding agents" "$ENGINE_BIN" ||
     { echo "the engine predates the shared command line" >&2; exit 1; }
   if command -v timeout >/dev/null 2>&1; then
-    ENGINE_VERSION="$(timeout 10 "$ENGINE_BIN" --version | sed -n 's/^zeron-engine //p')"
+    ENGINE_VERSION="$(timeout -s KILL 10 "$ENGINE_BIN" --version | sed -n 's/^zeron-engine //p')"
   elif command -v gtimeout >/dev/null 2>&1; then
-    ENGINE_VERSION="$(gtimeout 10 "$ENGINE_BIN" --version | sed -n 's/^zeron-engine //p')"
+    ENGINE_VERSION="$(gtimeout -s KILL 10 "$ENGINE_BIN" --version | sed -n 's/^zeron-engine //p')"
   elif command -v python3 >/dev/null 2>&1; then
     ENGINE_VERSION="$(python3 -c 'import subprocess, sys
 r = subprocess.run(sys.argv[1:], capture_output=True, text=True, timeout=10)
@@ -157,6 +157,29 @@ if [[ -n "$ZGX_VERSION" ]]; then
     done < <(cd "$base" && find . -type f | sed 's|^\./||' | LC_ALL=C sort)
     printf ']'
   }
+  file_sha256() {
+    if command -v sha256sum >/dev/null 2>&1; then
+      sha256sum "$1" | awk '{print $1}'
+    else
+      shasum -a 256 "$1" | awk '{print $1}'
+    fi
+  }
+  json_files_sha256_object() {
+    local base="$1"
+    local first=1
+    printf '{'
+    while IFS= read -r rel; do
+      [[ -n "$rel" ]] || continue
+      local esc="${rel//\\/\\\\}"
+      esc="${esc//\"/\\\"}"
+      local digest
+      digest="$(file_sha256 "$base/$rel")"
+      if [[ "$first" -eq 0 ]]; then printf ', '; fi
+      first=0
+      printf '"%s": "%s"' "$esc" "$digest"
+    done < <(cd "$base" && find . -type f | sed 's|^\./||' | LC_ALL=C sort)
+    printf '}'
+  }
   {
     printf '{\n  "engine_version": "%s",\n  "ui": ' "$ENGINE_VERSION"
     json_files_array "$STAGE/ui"
@@ -168,6 +191,15 @@ if [[ -n "$ZGX_VERSION" ]]; then
       first_plugin=0
       printf '    "%s": ' "$name"
       json_files_array "$dir"
+    done
+    printf '\n  },\n  "builtins_sha256": {\n'
+    first_plugin=1
+    for dir in "$STAGE/plugins-builtin/"*/; do
+      name="$(basename "$dir")"
+      if [[ "$first_plugin" -eq 0 ]]; then printf ',\n'; fi
+      first_plugin=0
+      printf '    "%s": ' "$name"
+      json_files_sha256_object "$dir"
     done
     printf '\n  }\n}\n'
   } >"$STAGE/package-manifest.json"

@@ -203,7 +203,10 @@ pub struct MissingSnapshots {
 impl MissingSnapshots {
     /// Record a direct missing-entry failure for `(id, entry)`.
     pub fn note_missing(&mut self, id: &str, entry: PathBuf) -> MissingDisposition {
-        if self.pending.get(id) == Some(&entry) || self.verified_reload.get(id) == Some(&entry) {
+        if self.pending.get(id) == Some(&entry)
+            || self.reconnect_reissue.get(id) == Some(&entry)
+            || self.verified_reload.get(id) == Some(&entry)
+        {
             return MissingDisposition::PendingRescan;
         }
         if self.exhausted.contains(&(id.to_owned(), entry.clone())) {
@@ -275,14 +278,16 @@ impl MissingSnapshots {
     /// Clear any verified restorations that are now back on disk and return
     /// whether at least one wanted plugin needs a forced reload even if
     /// `loaded == want`. Never consumes `pending` rescans before `ListPlugins`
-    /// has answered.
-    pub fn take_verified_reload(&mut self, want: &[Plugin]) -> bool {
-        self.take_verified_reload_with(want, |path| path.is_file())
+    /// has answered, and only consumes `reconnect_reissue` entries once their
+    /// root has reported ready (`ready_ids`).
+    pub fn take_verified_reload(&mut self, want: &[Plugin], ready_ids: &HashSet<&str>) -> bool {
+        self.take_verified_reload_with(want, ready_ids, |path| path.is_file())
     }
 
     pub(crate) fn take_verified_reload_with(
         &mut self,
         want: &[Plugin],
+        ready_ids: &HashSet<&str>,
         exists: impl Fn(&Path) -> bool,
     ) -> bool {
         let mut restored = false;
@@ -295,6 +300,7 @@ impl MissingSnapshots {
                 restored = true;
             } else if let Some(missing_entry) = self.reconnect_reissue.get(&plugin.name)
                 && missing_entry == &plugin.entry
+                && ready_ids.contains(plugin.name.as_str())
                 && exists(&plugin.entry)
             {
                 self.reconnect_reissue.remove(&plugin.name);
@@ -536,6 +542,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("zeron-missing-snap-{}", std::process::id()));
         let entry = dir.join("git/c93beb96069425cf/init.luau");
         let want = vec![Plugin { name: "git".into(), entry: entry.clone(), grants: vec![] }];
+        let ready_git: HashSet<&str> = ["git"].into_iter().collect();
 
         let mut tracker = MissingSnapshots::default();
         // First failure triggers one verified rescan request.
@@ -544,7 +551,7 @@ mod tests {
         assert_eq!(tracker.note_missing("git", entry.clone()), MissingDisposition::PendingRescan);
         // An unrelated apply() before ListPlugins answers does NOT consume pending,
         // even if the file has already reappeared on disk.
-        assert!(!tracker.take_verified_reload_with(&want, |p| p == entry));
+        assert!(!tracker.take_verified_reload_with(&want, &ready_git, |p| p == entry));
         assert_eq!(tracker.note_missing("git", entry.clone()), MissingDisposition::PendingRescan);
         let req = vec![("git".to_string(), entry.clone())];
         // Once ListPlugins succeeds, take_verified_reload signals a forced same-hash reload.
@@ -552,10 +559,10 @@ mod tests {
             tracker.rescan_succeeded(&req),
             RescanPromotion { promoted_any: true, all_current: true }
         );
-        assert!(tracker.take_verified_reload_with(&want, |p| p == entry));
+        assert!(tracker.take_verified_reload_with(&want, &ready_git, |p| p == entry));
         assert!(tracker.drain_unresolved_for(&req).is_empty());
         // Subsequent apply with no new failure does not trigger another reload.
-        assert!(!tracker.take_verified_reload_with(&want, |p| p == entry));
+        assert!(!tracker.take_verified_reload_with(&want, &ready_git, |p| p == entry));
         // If the reloaded exact same entry STILL fails again, it is now Exhausted.
         assert_eq!(tracker.note_missing("git", entry.clone()), MissingDisposition::Exhausted);
 
@@ -569,7 +576,7 @@ mod tests {
         let unresolved = cell.borrow_mut().drain_unresolved_for(&req);
         assert_eq!(unresolved, vec!["git".to_string()]);
         for _id in unresolved {
-            assert!(!cell.borrow_mut().take_verified_reload_with(&want, |_| false));
+            assert!(!cell.borrow_mut().take_verified_reload_with(&want, &ready_git, |_| false));
         }
         assert_eq!(
             cell.borrow_mut().note_missing("git", entry),
@@ -583,6 +590,7 @@ mod tests {
         let v1 = dir.join("git/1111111111111111/init.luau");
         let v2 = dir.join("git/2222222222222222/init.luau");
         let want_v2 = vec![Plugin { name: "git".into(), entry: v2.clone(), grants: vec![] }];
+        let ready_git: HashSet<&str> = ["git"].into_iter().collect();
 
         let mut tracker = MissingSnapshots::default();
         assert_eq!(tracker.note_missing("git", v1.clone()), MissingDisposition::RequestRescan);
@@ -606,13 +614,15 @@ mod tests {
             tracker.rescan_succeeded(&req_v2),
             RescanPromotion { promoted_any: true, all_current: true }
         );
-        assert!(tracker.take_verified_reload_with(&want_v2, |p| p == v2));
+        assert!(tracker.take_verified_reload_with(&want_v2, &ready_git, |p| p == v2));
         assert!(tracker.drain_unresolved_for(&req_v2).is_empty());
 
         // Partial supersession: A and B both request rescan; B advances to v2 while A stays pending.
         let a_v1 = dir.join("alpha/1111111111111111/init.luau");
         let b_v1 = dir.join("beta/1111111111111111/init.luau");
         let b_v2 = dir.join("beta/2222222222222222/init.luau");
+        let ready_ab: HashSet<&str> = ["alpha", "beta"].into_iter().collect();
+        let ready_none: HashSet<&str> = HashSet::new();
         let mut two = MissingSnapshots::default();
         assert_eq!(two.note_missing("alpha", a_v1.clone()), MissingDisposition::RequestRescan);
         assert_eq!(two.note_missing("beta", b_v1.clone()), MissingDisposition::RequestRescan);
@@ -622,24 +632,29 @@ mod tests {
             Plugin { name: "alpha".into(), entry: a_v1.clone(), grants: vec![] },
             Plugin { name: "beta".into(), entry: b_v2.clone(), grants: vec![] },
         ];
-        assert!(!two.take_verified_reload_with(&want_b2, |_| false));
+        assert!(!two.take_verified_reload_with(&want_b2, &ready_ab, |_| false));
         // Old rescan for (A, B v1) promotes only A and signals all_current = false!
         assert_eq!(
             two.rescan_succeeded(&req_ab),
             RescanPromotion { promoted_any: true, all_current: false }
         );
-        assert!(two.take_verified_reload_with(&want_b2, |p| p == a_v1));
+        assert!(two.take_verified_reload_with(&want_b2, &ready_ab, |p| p == a_v1));
         assert!(two.drain_unresolved_for(&req_ab).is_empty());
 
-        // Reconnect while rescan is in flight must NEVER strand the plugin in PendingRescan.
+        // Reconnect while rescan is in flight must NEVER strand the plugin in PendingRescan,
+        // nor consume its single retry before the new engine's root reports ready.
         let mut recon = MissingSnapshots::default();
         assert_eq!(recon.note_missing("alpha", a_v1.clone()), MissingDisposition::RequestRescan);
         recon.on_reconnect();
-        // Old gen-1 completion is ignored (conn_gen mismatch); on gen-2 list:
-        // Case A: while the plugin's root is still unready (`ready_want` empty), it stays
-        // queued; once its root reports ready and the file is still missing -> reissued on gen 2!
         let want_a1 = vec![Plugin { name: "alpha".into(), entry: a_v1.clone(), grants: vec![] }];
-        assert!(!recon.take_verified_reload_with(&want_a1, |_| false));
+        let ready_alpha: HashSet<&str> = ["alpha"].into_iter().collect();
+        // Duplicate missing-entry report while waiting for gen-2 root coalesces as PendingRescan
+        // instead of launching a premature ListPlugins RPC before SetBuiltinPlugins finishes.
+        assert_eq!(recon.note_missing("alpha", a_v1.clone()), MissingDisposition::PendingRescan);
+        // Case A: while the plugin's root is still unready (`ready_ids` empty), neither
+        // take_verified_reload nor take_reconnect_reissues consumes it; once its root reports
+        // ready and the file is still missing -> reissued on gen 2!
+        assert!(!recon.take_verified_reload_with(&want_a1, &ready_none, |_| false));
         assert!(recon.take_reconnect_reissues(&[]).is_empty());
         let reissued = recon.take_reconnect_reissues(&want_a1);
         assert_eq!(reissued, vec![("alpha".to_string(), a_v1.clone())]);
@@ -648,20 +663,27 @@ mod tests {
             recon.rescan_succeeded(&reissued),
             RescanPromotion { promoted_any: true, all_current: true }
         );
-        assert!(recon.take_verified_reload_with(&want_a1, |p| p == a_v1));
+        assert!(recon.take_verified_reload_with(&want_a1, &ready_alpha, |p| p == a_v1));
 
-        // Case B: file is already restored on disk when gen-2 list arrives -> reloads directly!
+        // Case B: file exists on disk while gen-2 root is STILL unready -> must NOT consume
+        // reconnect_reissue yet; once gen-2 root reports ready -> reloads directly!
         let mut recon2 = MissingSnapshots::default();
         assert_eq!(recon2.note_missing("alpha", a_v1.clone()), MissingDisposition::RequestRescan);
         recon2.on_reconnect();
-        assert!(recon2.take_verified_reload_with(&want_a1, |p| p == a_v1));
+        assert!(
+            !recon2.take_verified_reload_with(&want_a1, &ready_none, |p| p == a_v1),
+            "must not consume reconnect_reissue before new root is ready"
+        );
+        assert!(recon2.take_verified_reload_with(&want_a1, &ready_alpha, |p| p == a_v1));
         assert!(recon2.take_reconnect_reissues(&want_a1).is_empty());
 
-        // Case C: another error fires before gen-2 list arrives -> requests fresh rescan (never PendingRescan).
+        // Case C: a NEWER superseded entry failing during reconnect still requests a fresh rescan.
+        let a_v2 = dir.join("alpha/2222222222222222/init.luau");
         let mut recon3 = MissingSnapshots::default();
         assert_eq!(recon3.note_missing("alpha", a_v1.clone()), MissingDisposition::RequestRescan);
         recon3.on_reconnect();
-        assert_eq!(recon3.note_missing("alpha", a_v1.clone()), MissingDisposition::RequestRescan);
+        assert_eq!(recon3.note_missing("alpha", a_v1), MissingDisposition::PendingRescan);
+        assert_eq!(recon3.note_missing("alpha", a_v2), MissingDisposition::RequestRescan);
         assert!(recon3.take_reconnect_reissues(&want_a1).is_empty());
     }
 }

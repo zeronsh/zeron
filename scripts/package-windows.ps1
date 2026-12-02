@@ -174,18 +174,25 @@ try {
             $_.FullName.Substring($uiRoot.Length + 1).Replace('\', '/')
         } | Sort-Object)
         $builtinsMap = [ordered]@{}
+        $builtinsSha256 = [ordered]@{}
         foreach ($dir in Get-ChildItem -Directory -Force -LiteralPath (Join-Path $files 'plugins-builtin') | Sort-Object Name) {
             $pluginRoot = $dir.FullName.TrimEnd('\', '/')
-            $pluginFiles = @(Get-ChildItem -File -Force -Recurse -LiteralPath $pluginRoot | ForEach-Object {
-                $_.FullName.Substring($pluginRoot.Length + 1).Replace('\', '/')
-            } | Sort-Object)
-            $builtinsMap[$dir.Name] = $pluginFiles
+            $pluginFiles = @()
+            $pluginDigests = [ordered]@{}
+            foreach ($fileObj in (Get-ChildItem -File -Force -Recurse -LiteralPath $pluginRoot | Sort-Object FullName)) {
+                $rel = $fileObj.FullName.Substring($pluginRoot.Length + 1).Replace('\', '/')
+                $pluginFiles += $rel
+                $pluginDigests[$rel] = (Get-FileHash -LiteralPath $fileObj.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            }
+            $builtinsMap[$dir.Name] = @($pluginFiles | Sort-Object)
+            $builtinsSha256[$dir.Name] = $pluginDigests
         }
         [ordered]@{
             engine_version = $engineVersion
             ui = $uiFiles
             builtins = $builtinsMap
-        } | ConvertTo-Json -Depth 4 | Set-Content -Encoding utf8NoBOM -LiteralPath (Join-Path $files 'package-manifest.json')
+            builtins_sha256 = $builtinsSha256
+        } | ConvertTo-Json -Depth 5 | Set-Content -Encoding utf8NoBOM -LiteralPath (Join-Path $files 'package-manifest.json')
         Copy-Item -Path 'apps/zgx/fonts/*-OFL.txt' -Destination $licenses
     }
     # Build the portable ZIP with .NET ZipFile rather than Compress-Archive:
@@ -238,6 +245,13 @@ try {
                 $wantFiles = @($prop.Value | Sort-Object)
                 if (@(Compare-Object $wantFiles $extFiles -CaseSensitive).Count -ne 0) {
                     throw "Extracted ZIP plugins-builtin/$($prop.Name) files do not match package-manifest.json"
+                }
+                $wantDigests = $manifest.builtins_sha256.($prop.Name)
+                foreach ($rel in $wantFiles) {
+                    $actualHash = (Get-FileHash -LiteralPath (Join-Path $pRoot $rel) -Algorithm SHA256).Hash.ToLowerInvariant()
+                    if ($actualHash -ne $wantDigests.$rel) {
+                        throw "Extracted ZIP plugins-builtin/$($prop.Name)/$rel digest mismatch"
+                    }
                 }
             }
         } finally {

@@ -26,6 +26,8 @@ pub const LOADED_DIR: &str = ".loaded";
 /// How long a superseded snapshot stays for an app that's still reloading.
 pub const KEEP_PREVIOUS: Duration = Duration::from_secs(60);
 const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
+const MAX_SNAPSHOT_DEPTH: usize = 32;
+const MAX_SNAPSHOT_ENTRIES: usize = MAX_SNAPSHOT_FILES * 2 + 16;
 
 /// Platform-specific filesystem identity of an already-open real directory
 /// handle, used to confirm that a published snapshot or registered built-in
@@ -120,6 +122,7 @@ struct WalkedSnapshot {
     manifest: Option<Vec<u8>>,
     files: FileHashes,
     total_bytes: u64,
+    entries_seen: usize,
 }
 
 fn read_bounded(
@@ -649,7 +652,7 @@ pub fn verify_hash_under(
         use std::os::fd::AsFd as _;
         let snap_fd = unix_nofollow::open_snapshot_under(plugins_dir, id, hash_dir)?;
         let mut walked = WalkedSnapshot::default();
-        unix_nofollow::walk_fd(snap_fd.as_fd(), "", &mut walked)?;
+        unix_nofollow::walk_fd(snap_fd.as_fd(), "", 0, &mut walked)?;
         let files = check_verified_hash_walk(walked, hash)?;
         Ok(VerifiedSnapshot { dir: snap_fd, files })
     }
@@ -658,7 +661,7 @@ pub fn verify_hash_under(
         use std::os::windows::io::AsHandle as _;
         let snap_h = win_nofollow::open_snapshot_under(plugins_dir, id, hash_dir)?;
         let mut walked = WalkedSnapshot::default();
-        win_nofollow::walk_handle(snap_h.as_handle(), "", &mut walked)?;
+        win_nofollow::walk_handle(snap_h.as_handle(), "", 0, &mut walked)?;
         let files = check_verified_hash_walk(walked, hash)?;
         Ok(VerifiedSnapshot { dir: snap_h, files })
     }
@@ -734,8 +737,8 @@ mod unix_nofollow {
 
     use super::{
         DirIdentity, FileHashes, LOADED_DIR, MANIFEST_FILE, MAX_MANIFEST_BYTES,
-        MAX_SNAPSHOT_BYTES, MAX_SNAPSHOT_FILES, WalkedSnapshot, check_verified_walk,
-        hash_file_bounded, read_bounded,
+        MAX_SNAPSHOT_BYTES, MAX_SNAPSHOT_DEPTH, MAX_SNAPSHOT_ENTRIES, MAX_SNAPSHOT_FILES,
+        WalkedSnapshot, check_verified_walk, hash_file_bounded, read_bounded,
     };
 
     fn clear_errno() {
@@ -985,36 +988,47 @@ mod unix_nofollow {
     }
 
     /// Walk `dir_fd` strictly via `*at` calls without ever following symlinks,
-    /// rejecting dot entries, symlinks, and non-regular files, hashing each
-    /// file incrementally within the plugin file-count and byte budgets.
+    /// streaming directory entries one by one and enforcing recursion depth,
+    /// total entry count, file count, and total byte budgets before allocating
+    /// or descending.
     pub(super) fn walk_fd(
         dir_fd: BorrowedFd<'_>,
         prefix: &str,
+        depth: usize,
         out: &mut WalkedSnapshot,
     ) -> Result<(), String> {
-        for cname in list_dir_fd(dir_fd).map_err(|e| e.to_string())? {
+        if depth > MAX_SNAPSHOT_DEPTH {
+            return Err("snapshot directory depth exceeds limit".into());
+        }
+        for_each_dir_entry_fd(dir_fd, |cname| {
+            out.entries_seen = out.entries_seen.saturating_add(1);
+            if out.entries_seen > MAX_SNAPSHOT_ENTRIES {
+                return Err("too many files".into());
+            }
             let name = cname
                 .to_str()
-                .map_err(|_| "a name that isn't text".to_string())?
-                .to_owned();
+                .map_err(|_| "a name that isn't text".to_string())?;
             let rel = if prefix.is_empty() {
-                name.clone()
+                name.to_owned()
             } else {
                 format!("{prefix}/{name}")
             };
             if name.starts_with('.') {
                 return Err(format!("{rel} isn't part of it"));
             }
-            let st = lstat_at(dir_fd, &cname).map_err(|e| e.to_string())?;
+            let st = lstat_at(dir_fd, cname).map_err(|e| e.to_string())?;
             let kind = st.st_mode as u32 & libc::S_IFMT as u32;
             if kind == libc::S_IFLNK as u32 {
                 return Err(format!("{rel} isn't part of it"));
             }
             if kind == libc::S_IFDIR as u32 {
-                let sub = openat_dir_nofollow(dir_fd, &cname).map_err(|e| e.to_string())?;
-                walk_fd(sub.as_fd(), &rel, out)?;
+                if depth >= MAX_SNAPSHOT_DEPTH {
+                    return Err("snapshot directory depth exceeds limit".into());
+                }
+                let sub = openat_dir_nofollow(dir_fd, cname).map_err(|e| e.to_string())?;
+                walk_fd(sub.as_fd(), &rel, depth + 1, out)?;
             } else if kind == libc::S_IFREG as u32 {
-                let mut file = openat_file_nofollow(dir_fd, &cname).map_err(|e| e.to_string())?;
+                let mut file = openat_file_nofollow(dir_fd, cname).map_err(|e| e.to_string())?;
                 if rel == MANIFEST_FILE {
                     let bytes = read_bounded(
                         &mut file,
@@ -1033,8 +1047,8 @@ mod unix_nofollow {
             } else {
                 return Err(format!("{rel} isn't a file"));
             }
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     pub(super) fn verify_fd(
@@ -1043,7 +1057,7 @@ mod unix_nofollow {
         files: &FileHashes,
     ) -> Result<(), String> {
         let mut walked = WalkedSnapshot::default();
-        walk_fd(dir_fd, "", &mut walked)?;
+        walk_fd(dir_fd, "", 0, &mut walked)?;
         check_verified_walk(walked, manifest_bytes, files)
     }
 
@@ -1145,6 +1159,57 @@ mod unix_nofollow {
         u64::try_from(st.st_mtime)
             .ok()
             .map(|secs| UNIX_EPOCH + Duration::from_secs(secs))
+    }
+
+    struct DirGuard(*mut libc::DIR);
+
+    impl Drop for DirGuard {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` is a valid open `DIR*` owned by this guard.
+            unsafe { libc::closedir(self.0) };
+        }
+    }
+
+    /// Stream non-`.`/`..` entry names directly from an already-opened directory
+    /// fd, stopping early if `visit` returns `Err` and propagating `readdir`
+    /// I/O errors rather than treating them as EOF.
+    fn for_each_dir_entry_fd(
+        dir_fd: BorrowedFd<'_>,
+        mut visit: impl FnMut(&CStr) -> Result<(), String>,
+    ) -> Result<(), String> {
+        // SAFETY: dup `dir_fd` so `fdopendir`/`closedir` owns its own handle.
+        let dup = unsafe { libc::fcntl(dir_fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+        if dup < 0 {
+            return Err(io::Error::last_os_error().to_string());
+        }
+        // SAFETY: rewind the duplicated directory stream before reading.
+        unsafe { libc::lseek(dup, 0, libc::SEEK_SET) };
+        // SAFETY: `dup` is a valid directory descriptor; on error we close it.
+        let dirp = unsafe { libc::fdopendir(dup) };
+        if dirp.is_null() {
+            let err = io::Error::last_os_error();
+            unsafe { libc::close(dup) };
+            return Err(err.to_string());
+        }
+        let _guard = DirGuard(dirp);
+        loop {
+            clear_errno();
+            // SAFETY: `dirp` is a valid open `DIR*` kept alive by `_guard`.
+            let ent = unsafe { libc::readdir(dirp) };
+            if ent.is_null() {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error().is_some_and(|code| code != 0) {
+                    return Err(err.to_string());
+                }
+                break;
+            }
+            // SAFETY: `d_name` is a NUL-terminated C string within `dirent`.
+            let name = unsafe { CStr::from_ptr((*ent).d_name.as_ptr()) };
+            if name.to_bytes() != b"." && name.to_bytes() != b".." {
+                visit(name)?;
+            }
+        }
+        Ok(())
     }
 
     /// Read all non-`.`/`..` entry names from an already-opened directory fd,
@@ -1266,8 +1331,8 @@ mod win_nofollow {
 
     use super::{
         DirIdentity, FileHashes, LOADED_DIR, MANIFEST_FILE, MAX_MANIFEST_BYTES,
-        MAX_SNAPSHOT_BYTES, MAX_SNAPSHOT_FILES, WalkedSnapshot, check_verified_walk,
-        hash_file_bounded, read_bounded,
+        MAX_SNAPSHOT_BYTES, MAX_SNAPSHOT_DEPTH, MAX_SNAPSHOT_ENTRIES, MAX_SNAPSHOT_FILES,
+        WalkedSnapshot, check_verified_walk, hash_file_bounded, read_bounded,
     };
 
     const OBJ_DONT_REPARSE: u32 = 0x0000_1000;
@@ -1825,37 +1890,47 @@ mod win_nofollow {
         read_bounded(&mut file, max_bytes, too_big_msg)
     }
 
-    /// Walk `dir` strictly relative to open handles, rejecting dot entries,
-    /// symlinks, junctions/reparse points, and non-regular files, hashing each
-    /// file incrementally within the plugin file-count and byte budgets.
+    /// Walk `dir` strictly relative to open handles, streaming entries in fixed
+    /// 16 KiB batches and enforcing recursion depth, total entry count, file
+    /// count, and total byte budgets before allocating or descending.
     pub(super) fn walk_handle(
         dir: BorrowedHandle<'_>,
         prefix: &str,
+        depth: usize,
         out: &mut WalkedSnapshot,
     ) -> Result<(), String> {
-        for entry in list_dir_handle(dir).map_err(|e| e.to_string())? {
-            let name = entry
-                .name
-                .ok_or_else(|| "a name that isn't text".to_string())?;
+        if depth > MAX_SNAPSHOT_DEPTH {
+            return Err("snapshot directory depth exceeds limit".into());
+        }
+        for_each_dir_entry_handle(dir, |name_u16, attrs| {
+            out.entries_seen = out.entries_seen.saturating_add(1);
+            if out.entries_seen > MAX_SNAPSHOT_ENTRIES {
+                return Err("too many files".into());
+            }
+            let name = String::from_utf16(name_u16)
+                .map_err(|_| "a name that isn't text".to_string())?;
             let rel = if prefix.is_empty() {
                 name.clone()
             } else {
                 format!("{prefix}/{name}")
             };
-            if name.starts_with('.') || (entry.attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            if name.starts_with('.') || (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
                 return Err(format!("{rel} isn't part of it"));
             }
-            if attrs_is_real_dir(entry.attrs) {
-                let sub = match open_child_dir_nofollow_classified(dir, &entry.name_u16)
+            if attrs_is_real_dir(attrs) {
+                if depth >= MAX_SNAPSHOT_DEPTH {
+                    return Err("snapshot directory depth exceeds limit".into());
+                }
+                let sub = match open_child_dir_nofollow_classified(dir, name_u16)
                     .map_err(|e| e.to_string())?
                 {
                     OpenChildDir::RealDir(h) => h,
                     _ => return Err(format!("{rel} isn't part of it")),
                 };
-                walk_handle(sub.as_handle(), &rel, out)?;
-            } else if attrs_is_real_file(entry.attrs) {
+                walk_handle(sub.as_handle(), &rel, depth + 1, out)?;
+            } else if attrs_is_real_file(attrs) {
                 let mut file =
-                    open_child_file_nofollow(dir, &entry.name_u16).map_err(|e| e.to_string())?;
+                    open_child_file_nofollow(dir, name_u16).map_err(|e| e.to_string())?;
                 if rel == MANIFEST_FILE {
                     let bytes = read_bounded(
                         &mut file,
@@ -1874,8 +1949,8 @@ mod win_nofollow {
             } else {
                 return Err(format!("{rel} isn't a file"));
             }
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     pub(super) fn verify_handle(
@@ -1884,7 +1959,7 @@ mod win_nofollow {
         files: &FileHashes,
     ) -> Result<(), String> {
         let mut walked = WalkedSnapshot::default();
-        walk_handle(dir, "", &mut walked)?;
+        walk_handle(dir, "", 0, &mut walked)?;
         check_verified_walk(walked, manifest_bytes, files)
     }
 
@@ -1990,6 +2065,66 @@ mod win_nofollow {
         let secs = unix_100ns / 10_000_000;
         let nanos = ((unix_100ns % 10_000_000) * 100) as u32;
         Some(UNIX_EPOCH + Duration::new(secs, nanos))
+    }
+
+    /// Stream non-`.`/`..` entries directly from an open directory handle in
+    /// bounded 16 KiB batches, stopping early if `visit` returns `Err`.
+    fn for_each_dir_entry_handle(
+        handle: BorrowedHandle<'_>,
+        mut visit: impl FnMut(&[u16], u32) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let mut buf = vec![0u64; 2048]; // 16 KiB, 8-byte aligned
+        let mut restart = true;
+        loop {
+            let class = if restart {
+                FileIdBothDirectoryRestartInfo
+            } else {
+                FileIdBothDirectoryInfo
+            };
+            restart = false;
+            // SAFETY: `handle` is an open directory handle and `buf` is 8-byte aligned.
+            let ok = unsafe {
+                GetFileInformationByHandleEx(
+                    handle.as_raw_handle(),
+                    class,
+                    buf.as_mut_ptr().cast(),
+                    (buf.len() * std::mem::size_of::<u64>()) as u32,
+                )
+            };
+            if ok == 0 {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() == Some(ERROR_NO_MORE_FILES as i32) {
+                    break;
+                }
+                return Err(err.to_string());
+            }
+            let base = buf.as_ptr() as *const u8;
+            let total_bytes = buf.len() * std::mem::size_of::<u64>();
+            let mut offset = 0usize;
+            loop {
+                if offset + std::mem::size_of::<FILE_ID_BOTH_DIR_INFO>() > total_bytes {
+                    break;
+                }
+                // SAFETY: `offset` is aligned per NTFS `NextEntryOffset` contract and within `buf`.
+                let entry = unsafe { &*(base.add(offset) as *const FILE_ID_BOTH_DIR_INFO) };
+                let name_units = (entry.FileNameLength as usize) / 2;
+                let name_offset = offset + std::mem::offset_of!(FILE_ID_BOTH_DIR_INFO, FileName);
+                if name_offset.saturating_add(name_units.saturating_mul(2)) > total_bytes {
+                    return Err("invalid directory entry length".into());
+                }
+                let name_ptr = std::ptr::addr_of!(entry.FileName) as *const u16;
+                // SAFETY: `FileName` holds `name_units` UTF-16 code units within the buffer.
+                let slice = unsafe { std::slice::from_raw_parts(name_ptr, name_units) };
+                if slice != [b'.' as u16] && slice != [b'.' as u16, b'.' as u16] {
+                    visit(slice, entry.FileAttributes)?;
+                }
+                if entry.NextEntryOffset == 0 {
+                    break;
+                }
+                offset = offset.saturating_add(entry.NextEntryOffset as usize);
+            }
+        }
+        Ok(())
     }
 
     /// Enumerate all non-`.`/`..` entries directly from an open directory handle.
@@ -2366,7 +2501,6 @@ impl Retention {
                             self.seeded.insert((id.to_owned(), hash.to_owned()));
                         }
                         Ok(_) => {}
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                         Err(_) => {
                             self.unseeded_ids.insert(id.to_owned());
                         }
@@ -2585,7 +2719,6 @@ impl Retention {
                                 }
                             }
                             Ok(_) => {}
-                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                             Err(_) => {
                                 had_lstat_err = true;
                             }
@@ -3285,6 +3418,35 @@ mod tests {
         drop(big);
         let err = verify(&snap, b"{}", &files).unwrap_err();
         assert!(err.contains("size limit"), "unexpected error for oversized file: {err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verify_enforces_depth_and_directory_entry_budgets() {
+        let dir = tempfile::tempdir().unwrap();
+        let plugins = dir.path().join("plugins");
+        let files = focus(&plugins);
+        let hash = "0123456789abcdef0000";
+        let snap = ensure(&plugins, "focus", &plugins.join("focus"), hash, b"{}", &files).unwrap();
+
+        // 1. Deeply nested subdirectories (> MAX_SNAPSHOT_DEPTH) are rejected before descending further.
+        let mut deep = snap.clone();
+        for i in 0..=MAX_SNAPSHOT_DEPTH {
+            deep = deep.join(format!("d{i}"));
+        }
+        std::fs::create_dir_all(&deep).unwrap();
+        let err = verify(&snap, b"{}", &files).unwrap_err();
+        assert!(err.contains("depth"), "expected depth error, got: {err}");
+        std::fs::remove_dir_all(snap.join("d0")).unwrap();
+
+        // 2. Thousands of empty subdirectories exceed MAX_SNAPSHOT_ENTRIES without unbounded allocation.
+        let flood = snap.join("flood");
+        std::fs::create_dir_all(&flood).unwrap();
+        for i in 0..=MAX_SNAPSHOT_ENTRIES {
+            std::fs::create_dir(flood.join(format!("e{i}"))).unwrap();
+        }
+        let err = verify(&snap, b"{}", &files).unwrap_err();
+        assert!(err.contains("too many files"), "expected entry limit error, got: {err}");
     }
 
     #[cfg(windows)]
