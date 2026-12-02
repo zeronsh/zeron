@@ -99,9 +99,16 @@ pub(super) struct WarmStart {
 
 /// What a parked warm start hands its run.
 pub(super) struct Parked {
+    /// How Zeron's own tools were attached at launch (CLI-only, 2-tool compact
+    /// bridge for sandboxed Codex, or legacy 58-tool MCP).
+    pub(super) tools_mode: super::ZeronToolsMode,
     /// The runtime's MCP server and its token's grant (dead once dropped).
     pub(super) mcp: Option<zeron_proto::McpServer>,
     pub(super) grant: Option<zeron_mcp::http::Grant>,
+    /// Developer/system instructions stamped at launch.
+    pub(super) system_instructions: Option<String>,
+    /// Native subagent tools disabled at launch.
+    pub(super) disable_native_subagents: bool,
     /// Held from before the launch: no CLI update under it.
     pub(super) execution_lease: Arc<tokio::sync::OwnedRwLockReadGuard<()>>,
     /// The credential and binary it launched with (see
@@ -339,16 +346,22 @@ impl SessionsEngine {
             // servers, the chat's origin and the host's credentials.
             let side_chats_only = self.inner.side_chats_only(chat_id, harness_id);
             let delegation = self.inner.delegation(chat_id);
-            let (mcp, grant) =
-                match self
-                    .inner
-                    .zeron_mcp(chat_id, side_chats_only, harness.wakes_on_background())
-                {
-                    Some((server, grant)) => (Some(server), grant),
-                    None => (None, None),
-                };
-            request.mcp = mcp.clone();
             self.inner.refresh_mcp_servers_for_run().await;
+            let setup = self.inner.build_zeron_tools(
+                chat_id,
+                harness_id,
+                &request,
+                side_chats_only,
+                harness.wakes_on_background(),
+            );
+            let tools_mode = setup.mode;
+            let mcp = setup.mcp;
+            let grant = setup.grant;
+            let system_instructions = setup.system_instructions;
+            let disable_native_subagents = setup.disable_native_subagents;
+            request.mcp = mcp.clone();
+            request.system_instructions = system_instructions.clone();
+            request.disable_native_subagents = disable_native_subagents;
             request.extra_mcp = self.inner.extra_mcp_servers(grant.as_ref());
             request.env.insert(
                 zeron_proto::ORIGIN_ENV.into(),
@@ -385,8 +398,11 @@ impl SessionsEngine {
                 .await
                 .map_err(|e| e.to_string())?;
             Ok::<_, String>(Some(Parked {
+                tools_mode,
                 mcp,
                 grant,
+                system_instructions,
+                disable_native_subagents,
                 execution_lease: Arc::new(execution_lease),
                 credential,
                 binary,

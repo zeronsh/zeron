@@ -118,14 +118,52 @@ struct ClientEndpoint {
 
 impl ClientEndpoint {
     fn from_env() -> anyhow::Result<Self> {
+        if let Ok(path) = std::env::var(zeron_proto::McpServer::RUN_FILE_ENV)
+            && !path.trim().is_empty()
+        {
+            return Self::from_run_file(path.trim());
+        }
         let url = std::env::var(zeron_proto::McpServer::URL_ENV).map_err(|_| {
             anyhow::anyhow!(
-                "{} is not set — run this from a Zeron agent session (or use `zeron mcp list` to manage configured servers)",
-                zeron_proto::McpServer::URL_ENV
+                "neither {} nor {} is set — run this from a Zeron agent session (or use `zeron mcp list` to manage configured servers)",
+                zeron_proto::McpServer::RUN_FILE_ENV,
+                zeron_proto::McpServer::URL_ENV,
             )
         })?;
         let token = read_token_from_env()?;
         Self::parse(&url, token)
+    }
+
+    fn from_run_file(path: &str) -> anyhow::Result<Self> {
+        let raw = std::fs::read_to_string(path).map_err(|err| {
+            anyhow::anyhow!(
+                "could not read {} ({path}): {err}",
+                zeron_proto::McpServer::RUN_FILE_ENV
+            )
+        })?;
+        let val: Value = serde_json::from_str(raw.trim()).map_err(|err| {
+            anyhow::anyhow!(
+                "invalid JSON in {} ({path}): {err}",
+                zeron_proto::McpServer::RUN_FILE_ENV
+            )
+        })?;
+        let url = val
+            .get("url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                anyhow::anyhow!("{} missing `url`", zeron_proto::McpServer::RUN_FILE_ENV)
+            })?;
+        let token = val
+            .get("token")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                anyhow::anyhow!("{} missing `token`", zeron_proto::McpServer::RUN_FILE_ENV)
+            })?;
+        Self::parse(url, token.to_owned())
     }
 
     fn parse(url: &str, token: String) -> anyhow::Result<Self> {
@@ -170,7 +208,7 @@ impl ClientEndpoint {
 
         let payload = body.unwrap_or("");
         let mut head = format!(
-            "{method} {path} HTTP/1.1\r\nHost: {}:{}\r\nAuthorization: Bearer {}\r\nAccept: application/json\r\nConnection: close\r\n",
+            "{method} {path} HTTP/1.1\r\nHost: {}:{}\r\nAuthorization: Bearer {}\r\nAccept: application/json\r\nX-Zeron-Cli: 1\r\nConnection: close\r\n",
             self.host, self.port, self.token
         );
         if body.is_some() {
@@ -1076,5 +1114,149 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn run_file_and_compact_bridge_expose_two_mcp_tools_while_cli_keeps_full_catalog() {
+        // Env var name must never match Codex's default `*KEY*`/`*SECRET*`/`*TOKEN*` filter.
+        let env_name = zeron_proto::McpServer::RUN_FILE_ENV;
+        assert!(!env_name.contains("KEY"));
+        assert!(!env_name.contains("SECRET"));
+        assert!(!env_name.contains("TOKEN"));
+
+        let engine = Arc::new(FakeEngine);
+        let pool: Arc<dyn crate::pool::ExternalMcpPool> = Arc::new(FakePool);
+        let factory_pool = pool.clone();
+        let factory: ToolsFactory = Arc::new(move |origin: &Origin| {
+            let service = zeron_rpc::agent_service(
+                engine.clone(),
+                origin.chat_id.clone().unwrap_or_default(),
+            );
+            Arc::new(Tools::with_pool(
+                Arc::new(Zeron::with_client(
+                    memory_client(service),
+                    origin.clone(),
+                )),
+                Some(factory_pool.clone()),
+            ))
+        });
+        let server = McpHttpServer::bind_with_backends(factory, None, Some(pool))
+            .await
+            .unwrap();
+        let grant = server
+            .grant(Origin {
+                chat_id: Some("chat-99".into()),
+                device_id: Some("dev-1".into()),
+                compact_bridge: true,
+                ..Default::default()
+            })
+            .unwrap();
+
+        // Memoized 0600 run file holds loopback url + token, removed on drop.
+        let run_file = grant.run_file().unwrap();
+        assert_eq!(run_file, grant.run_file().unwrap());
+        let endpoint = ClientEndpoint::from_run_file(run_file.to_str().unwrap()).unwrap();
+
+        // 1. Standard MCP client (no X-Zeron-Cli header) sees ONLY 2 compact bridge tools.
+        let ep_for_mcp = endpoint.clone();
+        tokio::task::spawn_blocking(move || {
+            let post_mcp = |payload: Value| -> Value {
+                let addr = ("127.0.0.1", ep_for_mcp.port);
+                let mut stream = TcpStream::connect(addr).unwrap();
+                let body = payload.to_string();
+                let head = format!(
+                    "POST {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\nAccept: application/json\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    ep_for_mcp.mcp_path, ep_for_mcp.port, ep_for_mcp.token, body.len()
+                );
+                stream.write_all(head.as_bytes()).unwrap();
+                stream.write_all(body.as_bytes()).unwrap();
+                let (status, _, raw) = read_http_response(stream).unwrap();
+                assert_eq!(status, 200, "{raw}");
+                serde_json::from_str(&raw).unwrap()
+            };
+
+            let list_resp = post_mcp(json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} }));
+            let tools_arr = list_resp["result"]["tools"].as_array().unwrap();
+            let names: Vec<&str> = tools_arr
+                .iter()
+                .map(|t| t["name"].as_str().unwrap())
+                .collect();
+            assert_eq!(names, vec!["zeron_discover", "zeron_call"]);
+            let serialized_len = serde_json::to_string(tools_arr).unwrap().len();
+            assert!(
+                serialized_len < 1_800,
+                "compact bridge should stay tiny (<1.8 KB), got {serialized_len} bytes"
+            );
+
+            // 2. zeron_discover lists Zeron tools + externalServers, fetches show_visual guide,
+            //    and routes external MCP discovery when `server` is provided.
+            let discover_zeron = post_mcp(json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": { "name": "zeron_discover", "arguments": { "search": "whoami" } }
+            }));
+            assert_eq!(discover_zeron["result"]["isError"], false);
+            assert_eq!(
+                discover_zeron["result"]["structuredContent"]["tools"][0]["name"],
+                "whoami"
+            );
+            assert_eq!(
+                discover_zeron["result"]["structuredContent"]["externalServers"],
+                json!(["slack"])
+            );
+
+            let discover_visual = post_mcp(json!({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": { "name": "zeron_discover", "arguments": { "tool": "show_visual" } }
+            }));
+            assert!(
+                discover_visual["result"]["structuredContent"]["guide"]
+                    .as_str()
+                    .is_some_and(|g| g.contains("ui.column")),
+                "{discover_visual}"
+            );
+
+            // 3. zeron_call invokes Zeron tools (`whoami`) and external MCP tools (`slack`).
+            let call_whoami = post_mcp(json!({
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": { "name": "zeron_call", "arguments": { "tool": "whoami" } }
+            }));
+            assert_eq!(call_whoami["result"]["isError"], false);
+            assert!(
+                call_whoami["result"]["content"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("chat-99")
+            );
+
+            let call_slack = post_mcp(json!({
+                "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                "params": {
+                    "name": "zeron_call",
+                    "arguments": { "server": "slack", "tool": "slack_send_message", "arguments": { "channel": "C7" } }
+                }
+            }));
+            assert_eq!(call_slack["result"]["isError"], false);
+            assert!(
+                call_slack["result"]["content"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("sent to C7")
+            );
+
+            // 4. Stateless CLI (`X-Zeron-Cli: 1`) on the SAME compact_bridge grant
+            //    still gets the full Zeron tool list via `zeron tool list`.
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            exec_tool(&ep_for_mcp, &["list".into()], Some(""), &mut out, &mut err).unwrap();
+            let text = String::from_utf8(out).unwrap();
+            assert!(text.contains("whoami"), "{text}");
+            assert!(text.contains("list_devices"), "{text}");
+            assert!(!text.contains("zeron_discover"), "{text}");
+        })
+        .await
+        .unwrap();
+
+        drop(grant);
+        assert!(!run_file.exists());
     }
 }

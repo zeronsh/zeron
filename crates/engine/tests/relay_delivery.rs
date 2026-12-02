@@ -262,6 +262,8 @@ async fn rows_dark_command_delivers_over_the_peer_relay_exactly_once() {
             resume: None,
             env: Default::default(),
             extra_mcp: Vec::new(),
+            system_instructions: None,
+            disable_native_subagents: false,
         },
         message_id: "msg-relay-1".into(),
     })

@@ -675,6 +675,30 @@ pub struct RunRequest {
     /// sender can never inject environment into a host's agents.
     #[serde(skip)]
     pub env: std::collections::BTreeMap<String, String>,
+    /// Host-stamped developer/system instructions (stateless `zeron` CLI usage,
+    /// connected external MCP servers, delegation and background-wait rules).
+    /// `serde(skip)` in both directions, like [`Self::env`]: a remote sender
+    /// can never inject system instructions, and they never ride the command
+    /// plane or session doc.
+    #[serde(skip)]
+    pub system_instructions: Option<String>,
+    /// Host-stamped flag turning the provider's native subagent tools off for
+    /// this run (Settings → Providers, top-level chats). Kept independent of
+    /// [`Self::mcp`] so CLI-only runs still disable native subagents.
+    /// `serde(skip)` in both directions, like [`Self::env`].
+    #[serde(skip)]
+    pub disable_native_subagents: bool,
+}
+
+impl RunRequest {
+    /// Effective access mode after legacy `auto_approve` compatibility.
+    pub fn effective_access(&self) -> AccessMode {
+        if self.auto_approve {
+            AccessMode::FullAccess
+        } else {
+            self.access
+        }
+    }
 }
 
 /// Hand-written so a `{:?}` can never print a credential: `env` shows its
@@ -701,6 +725,8 @@ impl std::fmt::Debug for RunRequest {
             mcp,
             env,
             extra_mcp,
+            system_instructions,
+            disable_native_subagents,
         } = self;
         f.debug_struct("RunRequest")
             .field("prompt", prompt)
@@ -721,6 +747,11 @@ impl std::fmt::Debug for RunRequest {
             .field("mcp", mcp)
             .field("extra_mcp", extra_mcp)
             .field("env", &env.keys().collect::<Vec<_>>())
+            .field(
+                "system_instructions",
+                &system_instructions.as_ref().map(|s| format!("<{} bytes>", s.len())),
+            )
+            .field("disable_native_subagents", disable_native_subagents)
             .finish()
     }
 }
@@ -815,9 +846,16 @@ impl McpServer {
     /// revoked when the run ends.
     pub const TOKEN_ENV: &'static str = "ZERON_MCP_TOKEN";
     /// Path to a `0600` file holding the run's bearer token (scoped to its
-    /// chat, deleted and revoked when the run ends). Used by the stateless
-    /// `zeron mcp` / `zeron tool` CLI so the bearer never sits in process env.
+    /// chat, deleted and revoked when the run ends). Legacy fallback; prefer
+    /// [`Self::RUN_FILE_ENV`], whose name avoids shell-env secret filters.
     pub const TOKEN_FILE_ENV: &'static str = "ZERON_MCP_TOKEN_FILE";
+    /// Path to a `0600` JSON file (`{"url":"...","token":"..."}`) holding the
+    /// run's loopback endpoint and chat-scoped bearer token (deleted and
+    /// revoked when the run ends). Intentionally omits `KEY`/`SECRET`/`TOKEN`
+    /// from its env var name so harnesses like Codex (whose default shell env
+    /// policy filters `*KEY*`/`*SECRET*`/`*TOKEN*`) pass the path through to
+    /// the stateless `zeron tool` / `zeron mcp` CLI.
+    pub const RUN_FILE_ENV: &'static str = "ZERON_RUN_FILE";
 
     /// Set to `1` on Zeron's own server when its host turned the provider's
     /// native subagents off (Settings → Providers) and the chat has no

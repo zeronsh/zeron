@@ -308,7 +308,11 @@ impl Runner {
                 self.request.prompt
             )
         } else {
-            self.request.prompt.clone()
+            crate::with_system_instructions(
+                self.request.system_instructions.as_deref(),
+                self.request.resume.is_none() || self.lost_context.is_some(),
+                &self.request.prompt,
+            )
         };
         let attachments = self.request.attachments.clone();
         let turn = self.submit(&prompt, &attachments, "queue").await?;

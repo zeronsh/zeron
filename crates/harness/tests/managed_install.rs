@@ -55,6 +55,8 @@ async fn managed_install_reaches_session_started() {
         resume: None,
         env: Default::default(),
         extra_mcp: Vec::new(),
+        system_instructions: None,
+        disable_native_subagents: false,
     };
 
     let mut stream = tokio::time::timeout(

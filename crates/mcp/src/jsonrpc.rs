@@ -73,6 +73,85 @@ const SIDE_CHATS_ONLY: &str = "\n\n\
 Your own subagent tools are turned off in Zeron's settings: where you would start a \
 subagent, delegate through Zeron chats instead, with `create_chats` (or `create_chat`).";
 
+/// Compact developer/system instructions for CLI-first Zeron runs (or
+/// sandboxed Codex runs using the 2-tool compact MCP bridge).
+///
+/// Kept around ~150 tokens instead of injecting 58 tool schemas (~12,000+ tokens).
+pub fn cli_instructions(
+    waits: bool,
+    side_chats_only: bool,
+    delegation: crate::Delegation,
+    external_servers: &[String],
+    sandboxed_bridge: bool,
+) -> String {
+    let mut out = if sandboxed_bridge {
+        String::from(
+            "You are running in a Zeron chat (your sandboxed shell cannot reach Zeron's loopback endpoint directly). \
+             Use the two Zeron MCP tools `zeron_discover` and `zeron_call` for Zeron tools (chats, devices, projects, remote commands, visuals, images, themes, plugins) and connected external MCP servers:\n\
+             - `zeron_discover` with `{ \"kind\": \"zeron\", \"search\"?, \"tool\"? }` — list Zeron tools or fetch one tool's full schema (fetch `show_visual` before using it)\n\
+             - `zeron_call` with `{ \"kind\": \"zeron\", \"tool\": \"<name>\", \"arguments\": {...} }` — run a Zeron tool as this chat (e.g. `{\"tool\":\"whoami\"}`)\n\
+             - `zeron_discover` / `zeron_call` with `{ \"kind\": \"mcp\", \"server\"?, \"tool\"?, \"arguments\"? }` — discover and call external MCP server tools\n\
+             Chats are named by id, unique id prefix, or exact title; `whoami` gives yours. \
+             Show charts, tables, diagrams, dashboards, or 3D views with `show_visual` (inspect its schema first) and image files with `show_image`, before your final reply.",
+        )
+    } else {
+        String::from(
+            "You are running in a Zeron chat. Use the `zeron` CLI in your shell for Zeron tools (chats, devices, projects, remote commands, visuals, images, themes, plugins) and connected external MCP servers — fast and stateless, automatically authenticated as this chat:\n\
+             - `zeron tool list [--search <q>]` — list available Zeron tools\n\
+             - `zeron tool schema <name>` — inspect a tool's full schema and guide (run before `show_visual`)\n\
+             - `zeron tool call <name> '<json>'` (or `--stdin`) — run a Zeron tool (e.g. `zeron tool call whoami`)\n\
+             - `zeron mcp servers` / `zeron mcp tools [server] [--search <q>]` / `zeron mcp schema <server> <tool>` / `zeron mcp call <server> <tool> '<json>'` — discover and call external MCP server tools\n\
+             Chats are named by id, unique id prefix, or exact title; `whoami` gives yours. \
+             Show charts, tables, diagrams, dashboards, or 3D views with `show_visual` (inspect its schema first) and image files with `show_image`, before your final reply.",
+        )
+    };
+    if !external_servers.is_empty() {
+        out.push_str("\n\nConnected external MCP servers: ");
+        out.push_str(&external_servers.join(", "));
+        out.push('.');
+    }
+    match delegation {
+        crate::Delegation::Off => {}
+        crate::Delegation::Parent => {
+            out.push_str("\n\n");
+            out.push_str(DELEGATES);
+        }
+        crate::Delegation::Child => {
+            out.push_str("\n\n");
+            out.push_str(DELEGATE);
+        }
+    }
+    if waits {
+        out.push_str("\n\nBefore ending a turn while background work you'll come back to is still running (tests, a build, a long check), call `wait_on_background` with its task id");
+        if sandboxed_bridge {
+            out.push_str(" (`zeron_call { tool: \"wait_on_background\", arguments: { task_ids: [...] } }`)");
+        } else {
+            out.push_str(" (`zeron tool call wait_on_background '{\"task_ids\":[...]}'`)");
+        }
+        out.push_str(" so this chat reads as waiting rather than finished; never for a dev server or a watcher.");
+    }
+    if side_chats_only {
+        out.push_str(SIDE_CHATS_ONLY);
+    }
+    out
+}
+
+/// Instructions for MCP `initialize` / `server/discover`: compact bridge
+/// instructions when `compact_bridge` is set, else full MCP instructions.
+pub(crate) fn instructions_for_mode(
+    waits: bool,
+    side_chats_only: bool,
+    delegation: crate::Delegation,
+    external_servers: &[String],
+    compact_bridge: bool,
+) -> std::borrow::Cow<'static, str> {
+    if compact_bridge {
+        cli_instructions(waits, side_chats_only, delegation, external_servers, true).into()
+    } else {
+        instructions(waits, side_chats_only, delegation, external_servers)
+    }
+}
+
 /// What `initialize` tells the agent: with when to say it waits where it's
 /// offered `wait_on_background`, the side-chat rule when its host turned
 /// the agent's own subagents off, and the compact external MCP CLI + fallback
@@ -294,6 +373,19 @@ fn route(
 /// Answer one request. Public for tests and for embedding the dispatcher
 /// behind another transport.
 pub async fn handle_request(tools: &Tools, id: Value, method: &str, params: Value) -> Value {
+    handle_request_with_options(tools, id, method, params, false).await
+}
+
+/// Answer one request; when `full_tool_list` is true (e.g. CLI requests
+/// carrying `X-Zeron-Cli: 1`), `tools/list` returns the full Zeron tool
+/// catalog even if the grant uses `compact_bridge`.
+pub async fn handle_request_with_options(
+    tools: &Tools,
+    id: Value,
+    method: &str,
+    params: Value,
+    full_tool_list: bool,
+) -> Value {
     match method {
         "initialize" => {
             let requested = params
@@ -314,17 +406,18 @@ pub async fn handle_request(tools: &Tools, id: Value, method: &str, params: Valu
                         "name": "zeron",
                         "version": env!("CARGO_PKG_VERSION"),
                     },
-                    "instructions": instructions(
+                    "instructions": instructions_for_mode(
                         tools.waits_on_background(),
                         tools.side_chats_only(),
                         tools.delegation(),
                         &tools.external_server_names(),
+                        tools.is_compact_bridge(),
                     ),
                 }),
             )
         }
         "ping" => ok_response(id, json!({})),
-        "tools/list" => ok_response(id, json!({ "tools": tools.list_all().await })),
+        "tools/list" => ok_response(id, json!({ "tools": tools.list_for_mcp(full_tool_list).await })),
         "tools/call" => {
             let Some(name) = params.get("name").and_then(Value::as_str) else {
                 return error_response(id, INVALID_PARAMS, "tools/call needs a tool name");

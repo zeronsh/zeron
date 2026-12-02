@@ -6894,9 +6894,13 @@ async fn run_session(session: Session) {
     // The prompt in flight (re-sent by a preempt when the agent drops an
     // unstarted cancelled prompt). When an unrestorable resumed session fell
     // back to a fresh one, send the host's transcript-wrapped recovery prompt.
-    let initial_prompt = recovered_prompt.as_deref().unwrap_or(&request.prompt);
+    let initial_prompt = crate::with_system_instructions(
+        request.system_instructions.as_deref(),
+        request.resume.is_none() || recovered_prompt.is_some(),
+        recovered_prompt.as_deref().unwrap_or(&request.prompt),
+    );
     let mut current_prompt = PromptInput::new(
-        prompt_transform(request.reasoning, initial_prompt),
+        prompt_transform(request.reasoning, &initial_prompt),
         &request.attachments,
         inline_images,
     )

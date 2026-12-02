@@ -219,6 +219,8 @@ impl TitleGenerator {
                 worktree: None,
                 env: Default::default(),
                 extra_mcp: Vec::new(),
+                system_instructions: None,
+                disable_native_subagents: false,
             };
             // A Cloud device's credential broker supplies the CLI's login;
             // without one there is no title to generate.
@@ -454,6 +456,8 @@ mod tests {
             worktree: None,
             env: Default::default(),
             extra_mcp: Vec::new(),
+            system_instructions: None,
+            disable_native_subagents: false,
         };
         let result = collect_text(&harness, request, None).await;
         assert!(

@@ -453,9 +453,14 @@ impl Harness for CursorHarness {
         tokio::spawn(stdin_writer(stdin, stdin_rx));
         // The SDK takes images with the text; the path refs ride the text too.
         let images = load_images(&request.attachments).await;
+        let initial_prompt = crate::with_system_instructions(
+            request.system_instructions.as_deref(),
+            request.resume.is_none(),
+            &request.prompt,
+        );
         let first = json!({
             "op": "run",
-            "prompt": request.prompt,
+            "prompt": initial_prompt,
             "cwd": request.cwd,
             "model": request.model,
             // Typed parameter picks (thinking/context/effort/fast/…) — the

@@ -259,25 +259,99 @@ pub enum DelegatingKind {
     Message,
 }
 
-/// The Zeron tool `call` is, and its arguments.
-fn zeron_tool(call: &crate::ToolCall) -> Option<(&str, Option<&serde_json::Value>)> {
+fn unwrap_mcp<'a>(
+    tool: &'a str,
+    input: Option<&'a serde_json::Value>,
+) -> Option<(
+    std::borrow::Cow<'a, str>,
+    Option<std::borrow::Cow<'a, serde_json::Value>>,
+)> {
+    use std::borrow::Cow;
+    if tool == "zeron_call" {
+        let input = input?;
+        let has_server = input
+            .get("server")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
+        if has_server || input.get("kind").and_then(serde_json::Value::as_str) == Some("mcp") {
+            return None;
+        }
+        let inner = input.get("tool").and_then(serde_json::Value::as_str)?;
+        return Some((Cow::Borrowed(inner), input.get("arguments").map(Cow::Borrowed)));
+    }
+    Some((Cow::Borrowed(tool), input.map(Cow::Borrowed)))
+}
+
+/// The Zeron tool `call` is, and its arguments (supporting direct MCP tools,
+/// the 2-tool `zeron_call` compact bridge, and `zeron tool call …` shell
+/// invocations).
+fn zeron_tool(
+    call: &crate::ToolCall,
+) -> Option<(std::borrow::Cow<'_, str>, Option<std::borrow::Cow<'_, serde_json::Value>>)> {
     match call {
-        crate::ToolCall::Mcp { server, tool, input } if server == "zeron" => Some((tool, input.as_ref())),
+        crate::ToolCall::Mcp { server, tool, input } if server == "zeron" => {
+            unwrap_mcp(tool, input.as_ref())
+        }
         // (Drivers that don't split an MCP tool's name.)
         crate::ToolCall::Unknown { name, input } => ["mcp__zeron__", "zeron__", "zeron.", "zeron/"]
             .iter()
             .find_map(|prefix| name.strip_prefix(prefix))
-            .map(|tool| (tool, input.as_ref())),
+            .and_then(|tool| unwrap_mcp(tool, input.as_ref())),
+        crate::ToolCall::Exec { command } => parse_zeron_cli_call(command),
         _ => None,
     }
+}
+
+/// Extract `(tool, args)` from a `zeron tool call <name> [<json>]` shell command.
+fn parse_zeron_cli_call(
+    command: &str,
+) -> Option<(std::borrow::Cow<'static, str>, Option<std::borrow::Cow<'static, serde_json::Value>>)> {
+    use std::borrow::Cow;
+    let rest = command
+        .trim()
+        .strip_prefix("zeron")
+        .or_else(|| command.trim().split_once("/zeron").map(|(_, r)| r))?;
+    if !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let rest = rest.trim_start().strip_prefix("tool")?;
+    if !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let rest = rest.trim_start().strip_prefix("call")?;
+    if !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let rest = rest.trim_start();
+    let (tool, tail) = match rest.find(char::is_whitespace) {
+        Some(idx) => (&rest[..idx], rest[idx..].trim()),
+        None => (rest, ""),
+    };
+    if tool.is_empty()
+        || !tool
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return None;
+    }
+    let args = if let (Some(start), Some(end)) = (tail.find('{'), tail.rfind('}'))
+        && start < end
+    {
+        serde_json::from_str::<serde_json::Value>(&tail[start..=end])
+            .ok()
+            .map(Cow::Owned)
+    } else {
+        None
+    };
+    Some((Cow::Owned(tool.to_owned()), args))
 }
 
 /// What a `create_chat(s)` or `send_message(s)` call starts. `None` for any
 /// other call, and until its arguments have come.
 pub fn delegating(call: &crate::ToolCall) -> Option<(DelegatingKind, Vec<Delegating>)> {
     let (tool, input) = zeron_tool(call)?;
-    let input = input?;
-    let requests: Vec<&serde_json::Value> = match tool {
+    let input = input.as_deref()?;
+    let requests: Vec<&serde_json::Value> = match tool.as_ref() {
         "create_chat" | "send_message" => vec![input],
         "create_chats" | "send_messages" => input.get("requests")?.as_array()?.iter().collect(),
         _ => return None,
@@ -337,7 +411,7 @@ pub fn badge(call: &crate::ToolCall) -> Option<serde_json::Value> {
             .collect();
         serde_json::Value::Object(kept)
     };
-    let input = input?;
+    let input = input.as_deref()?;
     Some(if tool.ends_with('s') {
         serde_json::json!({ "requests": input.get("requests")?.as_array()?.iter().map(keep).collect::<Vec<_>>() })
     } else {
@@ -397,11 +471,12 @@ pub fn is_blocking_wait(call: &crate::ToolCall) -> bool {
     let Some((tool, input)) = zeron_tool(call) else {
         return false;
     };
+    let input = input.as_deref();
     let waits = |args: &serde_json::Value| {
         args.get("mode").and_then(serde_json::Value::as_str) == Some("wait")
             || args.get("wait").and_then(serde_json::Value::as_bool) == Some(true)
     };
-    match tool {
+    match tool.as_ref() {
         "wait_for_turn" => true,
         "create_chat" | "send_message" => input.is_some_and(waits),
         "create_chats" | "send_messages" => input
@@ -530,5 +605,46 @@ mod tests {
         assert!(!task.holds_parent());
         task.delivery_state = DeliveryState::Disposed;
         assert!(!task.holds_parent());
+    }
+
+    #[test]
+    fn compact_bridge_and_cli_calls_decode_delegation_and_blocking_waits() {
+        let bridge_create = crate::ToolCall::Mcp {
+            server: "zeron".into(),
+            tool: "zeron_call".into(),
+            input: Some(serde_json::json!({
+                "kind": "zeron",
+                "tool": "create_chat",
+                "arguments": { "title": "Audit", "harness": "codex", "mode": "wait" }
+            })),
+        };
+        let (kind, started) = delegating(&bridge_create).unwrap();
+        assert_eq!(kind, DelegatingKind::Subagents);
+        assert_eq!(started[0].title.as_deref(), Some("Audit"));
+        assert!(is_blocking_wait(&bridge_create));
+
+        let bridge_ext = crate::ToolCall::Mcp {
+            server: "zeron".into(),
+            tool: "zeron_call".into(),
+            input: Some(serde_json::json!({
+                "server": "linear",
+                "tool": "wait_for_turn",
+                "arguments": {}
+            })),
+        };
+        assert!(!is_blocking_wait(&bridge_ext));
+
+        let cli_wait = crate::ToolCall::Exec {
+            command: r#"zeron tool call wait_for_turn '{"chat":"c1"}'"#.into(),
+        };
+        assert!(is_blocking_wait(&cli_wait));
+
+        let cli_create = crate::ToolCall::Exec {
+            command: r#"zeron tool call create_chat '{"title":"Checks","harness":"claude-code"}'"#.into(),
+        };
+        let (kind, started) = delegating(&cli_create).unwrap();
+        assert_eq!(kind, DelegatingKind::Subagents);
+        assert_eq!(started[0].title.as_deref(), Some("Checks"));
+        assert!(!is_blocking_wait(&cli_create));
     }
 }

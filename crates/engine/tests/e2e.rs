@@ -45,6 +45,8 @@ fn run_request(prompt: &str) -> RunRequest {
         resume: None,
         env: Default::default(),
         extra_mcp: Vec::new(),
+        system_instructions: None,
+        disable_native_subagents: false,
     }
 }
 
@@ -2661,6 +2663,8 @@ async fn real_claude_sees_uploaded_image_inline() {
         worktree: None,
         env: Default::default(),
         extra_mcp: Vec::new(),
+        system_instructions: None,
+        disable_native_subagents: false,
     };
     core.doc_host
         .queue_command(

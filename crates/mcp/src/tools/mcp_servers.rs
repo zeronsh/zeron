@@ -172,24 +172,24 @@ fn plain(error: RpcError) -> String {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct McpToolsArgs {
+pub(super) struct McpToolsArgs {
     #[serde(default)]
-    server: Option<String>,
+    pub(super) server: Option<String>,
     #[serde(default)]
-    search: Option<String>,
+    pub(super) search: Option<String>,
     #[serde(default)]
-    tool: Option<String>,
+    pub(super) tool: Option<String>,
     #[serde(default)]
-    refresh: bool,
+    pub(super) refresh: bool,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct McpCallArgs {
-    server: String,
-    tool: String,
+pub(super) struct McpCallArgs {
+    pub(super) server: String,
+    pub(super) tool: String,
     #[serde(default)]
-    arguments: Value,
+    pub(super) arguments: Value,
 }
 
 impl Tools {
@@ -217,7 +217,7 @@ impl Tools {
         }
     }
 
-    async fn mcp_tools(&self, args: McpToolsArgs) -> Result<Value, String> {
+    pub(super) async fn mcp_tools(&self, args: McpToolsArgs) -> Result<Value, String> {
         let Some(pool) = self.pool.as_ref() else {
             return Err("external MCP tool pool is not available on this connection".into());
         };
@@ -241,7 +241,7 @@ impl Tools {
         }))
     }
 
-    async fn mcp_call(&self, args: McpCallArgs) -> Result<Value, String> {
+    pub(super) async fn mcp_call(&self, args: McpCallArgs) -> Result<Value, String> {
         let Some(pool) = self.pool.as_ref() else {
             return Err("external MCP tool pool is not available on this connection".into());
         };

@@ -53,6 +53,12 @@ pub struct Origin {
     /// How the host wants this agent to delegate
     /// ([`zeron_proto::McpServer::ASYNC_DELEGATION_ENV`]).
     pub delegation: Delegation,
+    /// When true, `tools/list` on the MCP endpoint exposes only the 2-tool
+    /// compact discovery/call bridge (`zeron_discover` + `zeron_call`, ~850 B
+    /// total instead of 58 tools / ~45 KB). Used for sandboxed harnesses whose
+    /// shell cannot reach loopback TCP directly (e.g. Codex under Seatbelt).
+    /// CLI callers sending `X-Zeron-Cli: 1` always receive the full tool list.
+    pub compact_bridge: bool,
 }
 
 /// How an agent works with others (Settings → General).
@@ -105,6 +111,7 @@ impl Origin {
             delegation: Delegation::from_env_value(
                 read(zeron_proto::McpServer::ASYNC_DELEGATION_ENV).as_deref(),
             ),
+            compact_bridge: false,
         }
     }
 }

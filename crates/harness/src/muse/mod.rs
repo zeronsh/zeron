@@ -290,9 +290,11 @@ impl Harness for MuseHarness {
     /// for the title as quoted data.
     async fn run_title(
         &self,
-        request: RunRequest,
+        mut request: RunRequest,
         controls: RunControls,
     ) -> Result<BoxStream<'static, Result<AgentEvent, HarnessError>>, HarnessError> {
+        request.system_instructions = None;
+        request.disable_native_subagents = false;
         self.start(request, controls, true)
     }
     async fn run(

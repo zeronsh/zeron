@@ -99,6 +99,8 @@ fn request(prompt: &str, cwd: &Path, env: &[(&str, &str)]) -> RunRequest {
             .iter()
             .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
             .collect(),
+            system_instructions: None,
+            disable_native_subagents: false,
     }
 }
 

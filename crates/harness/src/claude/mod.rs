@@ -711,17 +711,28 @@ impl ClaudeHarness {
             // connectors go, which the environment switch also covers.
             if request.zeron_mcp_only {
                 if !managed_mcp_config() {
+                    // `--strict-mcp-config` expects an explicit `--mcp-config`;
+                    // in CLI-first mode (`mcp: None`, `extra_mcp: []`) pass an
+                    // empty server table just like `title_only`.
+                    if config.args.is_empty() {
+                        cmd.args(["--mcp-config", "{\"mcpServers\":{}}"]);
+                    }
                     cmd.arg("--strict-mcp-config");
                 }
                 cmd.env("ENABLE_CLAUDEAI_MCP_SERVERS", "false");
             }
-            // When to say it waits on background work (the Zeron tool
-            // `wait_on_background`), where that tool is offered. Its own
-            // description and the server's instructions say so too, but
-            // neither reaches the model before it decides to end a turn:
-            // live-probed on 2.1.319, Sonnet never called it with those
-            // alone, and Sonnet and Opus both did with this note.
-            if !config.zeron_left_out
+            // Host-stamped developer/CLI instructions (including background-wait
+            // and side-chats-only guidance when enabled). Falls back to the
+            // legacy `WAIT_ON_BACKGROUND_NOTE` when only `request.mcp` carries
+            // `waits_on_background` (legacy MCP mode / unit tests).
+            if let Some(instr) = request
+                .system_instructions
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                cmd.args(["--append-system-prompt", instr]);
+            } else if !config.zeron_left_out
                 && request
                     .mcp
                     .as_ref()
@@ -729,18 +740,19 @@ impl ClaudeHarness {
             {
                 cmd.args(["--append-system-prompt", WAIT_ON_BACKGROUND_NOTE]);
             }
-            // Delegation goes through that server's side chats only. A bare
-            // tool name "removes the matching tools from Claude's context"
+            // Delegation goes through Zeron chats only. A bare tool name
+            // "removes the matching tools from Claude's context"
             // (https://code.claude.com/docs/en/cli-reference), so the model
             // never calls them: a call refused at run time would stay
             // running (#893). The model calls the spawn tool `Agent`, the
             // init frame lists it as `Task`, and `Workflow` runs agents of
             // its own; with the rule, the init frame lists neither `Task`
             // nor `Workflow` (live-verified 2.1.310).
-            if request
-                .mcp
-                .as_ref()
-                .is_some_and(|mcp| mcp.side_chats_only())
+            if request.disable_native_subagents
+                || request
+                    .mcp
+                    .as_ref()
+                    .is_some_and(|mcp| mcp.side_chats_only())
             {
                 cmd.arg("--disallowedTools=Agent,Task,Workflow");
             }
@@ -1077,6 +1089,8 @@ impl Harness for ClaudeHarness {
             && Self::launch_args(live) == Self::launch_args(next)
             && caps_context_at_200k(live) == caps_context_at_200k(next)
             && access(live) == access(next)
+            && live.system_instructions == next.system_instructions
+            && live.disable_native_subagents == next.disable_native_subagents
     }
     /// Model, context window, effort, fast mode, thinking, ultracode, the
     /// access mode and plan mode all change on the live process
@@ -1300,6 +1314,8 @@ impl Harness for ClaudeHarness {
         // Its tools are off and denied: the chat's modes do not apply.
         request.access = AccessMode::default();
         request.plan = false;
+        request.system_instructions = None;
+        request.disable_native_subagents = false;
         self.run_with_mode(request, controls, true, None).await
     }
 }
@@ -1325,6 +1341,8 @@ fn launches_alike(warm: &RunRequest, request: &RunRequest) -> bool {
             == request.mcp.as_ref().is_some_and(McpServer::waits_on_background)
         && warm.mcp.as_ref().is_some_and(|m| m.side_chats_only())
             == request.mcp.as_ref().is_some_and(|m| m.side_chats_only())
+        && warm.system_instructions == request.system_instructions
+        && warm.disable_native_subagents == request.disable_native_subagents
         && warm.zeron_mcp_only == request.zeron_mcp_only
 }
 
@@ -2706,6 +2724,8 @@ mod tests {
             resume: None,
             env: Default::default(),
             extra_mcp: Vec::new(),
+            system_instructions: None,
+            disable_native_subagents: false,
         };
         for title_only in [false, true] {
             let mut cmd =
@@ -2747,6 +2767,8 @@ mod tests {
             resume: None,
             env: Default::default(),
             extra_mcp: Vec::new(),
+            system_instructions: None,
+            disable_native_subagents: false,
         };
         for only in [false, true] {
             let mut cmd =
@@ -2790,6 +2812,8 @@ mod tests {
             resume: None,
             env: Default::default(),
             extra_mcp: Vec::new(),
+            system_instructions: None,
+            disable_native_subagents: false,
         };
         let mut cmd = ClaudeHarness::build_command(std::path::Path::new("claude"), &request, false);
         let value = cmd
@@ -2822,6 +2846,8 @@ mod tests {
                 resume: None,
                 env: Default::default(),
                 extra_mcp: Vec::new(),
+                system_instructions: None,
+                disable_native_subagents: false,
             };
             let cmd = ClaudeHarness::build_command(std::path::Path::new("claude"), &request, false);
             let args: Vec<String> = cmd
@@ -2845,6 +2871,44 @@ mod tests {
             appended(Some(server(&[(McpServer::CHAT_ID_ENV, "c1"), waits]))).as_deref(),
             Some(WAIT_ON_BACKGROUND_NOTE)
         );
+        // CLI-first mode: `mcp: None` still carries `--append-system-prompt`,
+        // `--disallowedTools`, and `--strict-mcp-config` with empty `--mcp-config`.
+        let cli_req = RunRequest {
+            mcp: None,
+            prompt: "hi".into(),
+            harness: None,
+            model: None,
+            reasoning: None,
+            model_options: serde_json::Map::new(),
+            cwd: String::new(),
+            sandbox: zeron_proto::SandboxLevel::WorkspaceWrite,
+            auto_approve: true,
+            access: AccessMode::FullAccess,
+            plan: false,
+            code_mode: false,
+            zeron_mcp_only: true,
+            attachments: Vec::new(),
+            worktree: None,
+            resume: None,
+            env: Default::default(),
+            extra_mcp: Vec::new(),
+            system_instructions: Some("use zeron tool".into()),
+            disable_native_subagents: true,
+        };
+        let cmd = ClaudeHarness::build_command(std::path::Path::new("claude"), &cli_req, false);
+        let args: Vec<String> = cmd
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let prompt_idx = args.iter().position(|a| a == "--append-system-prompt").unwrap();
+        assert_eq!(args[prompt_idx + 1], "use zeron tool");
+        assert!(args.iter().any(|a| a == "--disallowedTools=Agent,Task,Workflow"));
+        if !managed_mcp_config() {
+            let cfg_idx = args.iter().position(|a| a == "--mcp-config").unwrap();
+            assert_eq!(args[cfg_idx + 1], "{\"mcpServers\":{}}");
+            assert!(args.iter().any(|a| a == "--strict-mcp-config"));
+        }
         // The tool not offered (no chat's server, or not one that waits):
         // nothing is said of it.
         assert_eq!(appended(Some(server(&[(McpServer::CHAT_ID_ENV, "c1")]))), None);
@@ -2879,6 +2943,8 @@ mod access_tests {
             resume: None,
             env: Default::default(),
             extra_mcp: Vec::new(),
+            system_instructions: None,
+            disable_native_subagents: false,
         }
     }
 
@@ -3274,6 +3340,8 @@ mod mcp_injection_tests {
             resume: None,
             env: Default::default(),
             extra_mcp: Vec::new(),
+            system_instructions: None,
+            disable_native_subagents: false,
         }
     }
 

@@ -41,6 +41,10 @@ struct Ledger {
     turn: Mutex<Option<TurnControl>>,
     /// Each spawn's Zeron MCP server, as the host stamped it.
     mcp: Mutex<Vec<Option<zeron_proto::McpServer>>>,
+    /// Each spawn's host-stamped env (`ZERON_RUN_FILE`, etc.).
+    envs: Mutex<Vec<std::collections::BTreeMap<String, String>>>,
+    /// Each spawn's host-stamped `system_instructions`.
+    instructions: Mutex<Vec<Option<String>>>,
     /// The real process standing in for the agent CLI, told to the host.
     process: Mutex<Option<u32>>,
     /// Starts a wake turn (one nobody sent) with this prompt.
@@ -139,6 +143,12 @@ impl Harness for Agent {
         ledger.spawns.fetch_add(1, Ordering::SeqCst);
         ledger.resumes.lock().unwrap().push(request.resume.clone());
         ledger.mcp.lock().unwrap().push(request.mcp.clone());
+        ledger.envs.lock().unwrap().push(request.env.clone());
+        ledger
+            .instructions
+            .lock()
+            .unwrap()
+            .push(request.system_instructions.clone());
         *ledger.turn.lock().unwrap() = Some(controls.turn.clone());
         controls.turn.set_agent_pid(*ledger.process.lock().unwrap());
         let (tx, rx) = mpsc::channel::<Result<AgentEvent, HarnessError>>(64);
@@ -317,6 +327,8 @@ fn request(prompt: &str) -> RunRequest {
         worktree: None,
         resume: None,
         extra_mcp: Vec::new(),
+        system_instructions: None,
+        disable_native_subagents: false,
     }
 }
 
@@ -577,23 +589,28 @@ async fn a_run_s_zeron_tools_come_from_the_engine_on_a_token_that_dies_with_it()
         .await
         .unwrap();
     rig.send("hello").await;
-    let mcp = rig.ledger.mcp.lock().unwrap()[0]
-        .clone()
-        .expect("the host stamps Zeron's server");
-    let http = mcp.http.clone().expect("served over HTTP by the engine");
-    assert!(http.url.starts_with("http://127.0.0.1:"), "{}", http.url);
-    let token = http.bearer_token().expect("a bearer token").to_owned();
-    // Agents that speak only stdio get the small forwarder, not the engine.
-    assert_eq!(mcp.args, ["mcp-proxy"]);
-    assert_eq!(mcp.env.get(zeron_proto::McpServer::TOKEN_ENV), Some(&token));
-    assert_eq!(
-        mcp.env.get(zeron_proto::McpServer::URL_ENV),
-        Some(&http.url)
-    );
+    // CLI-first default: zero 58-tool MCP server injected; the run gets a
+    // `0600` `ZERON_RUN_FILE` JSON holding its loopback URL + chat bearer and
+    // compact CLI instructions.
     assert!(
-        !format!("{mcp:?}").contains(&token),
-        "a token never reaches a log line"
+        rig.ledger.mcp.lock().unwrap()[0].is_none(),
+        "CLI-first runs must not inject Zeron's 58-tool MCP server"
     );
+    let instructions = rig.ledger.instructions.lock().unwrap()[0]
+        .clone()
+        .expect("CLI-first runs carry compact CLI instructions");
+    assert!(instructions.contains("zeron tool list"), "{instructions}");
+    assert!(instructions.contains("zeron mcp"), "{instructions}");
+
+    let run_file_path = rig.ledger.envs.lock().unwrap()[0]
+        .get(zeron_proto::McpServer::RUN_FILE_ENV)
+        .cloned()
+        .expect("ZERON_RUN_FILE stamped on run env");
+    let run_file: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&run_file_path).unwrap()).unwrap();
+    let url = run_file["url"].as_str().expect("url in ZERON_RUN_FILE").to_owned();
+    let token = run_file["token"].as_str().expect("token in ZERON_RUN_FILE").to_owned();
+    assert!(url.starts_with("http://127.0.0.1:"), "{url}");
 
     // The token speaks as its run's chat.
     let call = serde_json::json!({
@@ -601,29 +618,38 @@ async fn a_run_s_zeron_tools_come_from_the_engine_on_a_token_that_dies_with_it()
         "params": { "name": "whoami", "arguments": {} },
     })
     .to_string();
-    let (status, body) = post(&http.url, &token, &call).await;
+    let (status, body) = post(&url, &token, &call).await;
     assert_eq!(status, 200, "{body}");
     assert!(body.contains(CHAT), "whoami names the run's chat: {body}");
-    let (status, _) = post(&http.url, "not-a-token", &call).await;
+    let (status, _) = post(&url, "not-a-token", &call).await;
     assert_eq!(status, 401);
 
-    // The run ends: its token with it.
+    // The run ends: its token and `ZERON_RUN_FILE` die with it.
     rig.core.sessions.terminate(CHAT).await.unwrap();
     wait_for(|| !rig.live(), "the run to end").await;
     let mut refused = 0;
     for _ in 0..100 {
-        if post(&http.url, &token, &call).await.0 == 401 {
+        if post(&url, &token, &call).await.0 == 401 {
             refused += 1;
             break;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert_eq!(refused, 1, "an ended run's token still worked");
+    assert!(
+        !std::path::Path::new(&run_file_path).exists(),
+        "ZERON_RUN_FILE must be removed when the run ends"
+    );
 
-    // The next run gets a token of its own.
+    // The next run gets a token and run file of its own.
     rig.send("again").await;
-    let next = rig.ledger.mcp.lock().unwrap()[1].clone().unwrap();
-    let next_token = next.http.unwrap().bearer_token().unwrap().to_owned();
+    let next_file_path = rig.ledger.envs.lock().unwrap()[1]
+        .get(zeron_proto::McpServer::RUN_FILE_ENV)
+        .cloned()
+        .expect("next run gets ZERON_RUN_FILE");
+    let next_file: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&next_file_path).unwrap()).unwrap();
+    let next_token = next_file["token"].as_str().unwrap().to_owned();
     assert_ne!(next_token, token);
     rig.core.sessions.shutdown().await;
 }

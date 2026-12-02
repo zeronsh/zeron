@@ -26,7 +26,7 @@ mod transcript;
 mod zeron;
 
 pub use http::{ExternalMcpProxy, ExternalProxyRequest, ExternalProxyResponse};
-pub use jsonrpc::serve_stdio;
+pub use jsonrpc::{cli_instructions, serve_stdio};
 pub use pool::{
     ExternalMcpPool, PoolFuture, PooledCallResult, PooledServerInfo, PooledToolSchema,
     PooledToolSummary,

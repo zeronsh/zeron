@@ -54,10 +54,14 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::mpsc;
 
-use crate::jsonrpc::{cap_reply, error_response, handle_request};
+use crate::jsonrpc::{cap_reply, error_response, handle_request_with_options};
 use crate::pool::ExternalMcpPool;
 use crate::tools::Tools;
 use crate::zeron::Origin;
+
+/// Request header sent by the stateless `zeron tool` CLI so `tools/list`
+/// always returns the full catalog even when a grant uses `compact_bridge`.
+pub const CLI_HEADER: &str = "x-zeron-cli";
 
 /// The modern revisions served statelessly.
 pub const MODERN_VERSIONS: [&str; 1] = ["2026-07-28"];
@@ -222,9 +226,13 @@ fn create_private_token_dir() -> std::io::Result<TokenDirGuard> {
     Ok(TokenDirGuard { dir })
 }
 
-fn write_private_token_file(dir: &std::path::Path, token: &str) -> std::io::Result<TokenFileGuard> {
+fn write_private_file(
+    dir: &std::path::Path,
+    prefix: &str,
+    contents: &[u8],
+) -> std::io::Result<TokenFileGuard> {
     use std::io::Write as _;
-    let path = dir.join(format!("grant-{}", uuid::Uuid::new_v4()));
+    let path = dir.join(format!("{prefix}-{}", uuid::Uuid::new_v4()));
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
@@ -233,7 +241,7 @@ fn write_private_token_file(dir: &std::path::Path, token: &str) -> std::io::Resu
         opts.mode(0o600);
     }
     let mut file = opts.open(&path)?;
-    file.write_all(token.as_bytes())?;
+    file.write_all(contents)?;
     // No `sync_all`: grant files only live for this in-memory engine run, and
     // bytes are immediately visible to child processes via the OS page cache.
     Ok(TokenFileGuard { path })
@@ -254,12 +262,25 @@ pub struct Grant {
     inner: Weak<Inner>,
     state: Arc<GrantState>,
     token_file: Mutex<Option<TokenFileGuard>>,
+    run_file: Mutex<Option<TokenFileGuard>>,
 }
 
 impl Grant {
     /// The bearer token (`Authorization: Bearer …`).
     pub fn token(&self) -> &str {
         &self.state.token
+    }
+
+    fn ensure_token_dir(inner: &Inner) -> std::io::Result<PathBuf> {
+        let _guard = lock(&inner.token_dir_lock);
+        if let Some(existing) = inner.token_dir.get() {
+            Ok(existing.dir.clone())
+        } else {
+            let created = create_private_token_dir()?;
+            let path = created.dir.clone();
+            let _ = inner.token_dir.set(created);
+            Ok(path)
+        }
     }
 
     /// Path to a `0600` file holding this grant's bearer token, created lazily
@@ -275,18 +296,35 @@ impl Grant {
             .inner
             .upgrade()
             .ok_or_else(|| std::io::Error::other("MCP HTTP server is closed"))?;
-        let dir = {
-            let _guard = lock(&inner.token_dir_lock);
-            if let Some(existing) = inner.token_dir.get() {
-                existing.dir.clone()
-            } else {
-                let created = create_private_token_dir()?;
-                let path = created.dir.clone();
-                let _ = inner.token_dir.set(created);
-                path
-            }
-        };
-        let guard = write_private_token_file(&dir, &self.state.token)?;
+        let dir = Self::ensure_token_dir(&inner)?;
+        let guard = write_private_file(&dir, "grant", self.state.token.as_bytes())?;
+        let path = guard.path.clone();
+        *slot = Some(guard);
+        Ok(path)
+    }
+
+    /// Path to a `0600` JSON file (`{"url":"http://127.0.0.1:<port>/mcp","token":"<token>"}`)
+    /// created lazily inside this endpoint's private `0700` directory and
+    /// removed when the [`Grant`] drops. Memoized per [`Grant`] so warm-start
+    /// env comparisons match. Passed via `ZERON_RUN_FILE` (which contains no
+    /// `KEY`/`SECRET`/`TOKEN` substring so harness shell env policies preserve
+    /// it).
+    pub fn run_file(&self) -> std::io::Result<PathBuf> {
+        let mut slot = lock(&self.run_file);
+        if let Some(guard) = slot.as_ref() {
+            return Ok(guard.path.clone());
+        }
+        let inner = self
+            .inner
+            .upgrade()
+            .ok_or_else(|| std::io::Error::other("MCP HTTP server is closed"))?;
+        let dir = Self::ensure_token_dir(&inner)?;
+        let payload = json!({
+            "url": format!("http://127.0.0.1:{}/mcp", inner.port),
+            "token": &self.state.token,
+        })
+        .to_string();
+        let guard = write_private_file(&dir, "run", payload.as_bytes())?;
         let path = guard.path.clone();
         *slot = Some(guard);
         Ok(path)
@@ -433,6 +471,7 @@ impl McpHttpServer {
             inner: Arc::downgrade(&self.inner),
             state,
             token_file: Mutex::new(None),
+            run_file: Mutex::new(None),
         })
     }
 
@@ -1176,6 +1215,8 @@ async fn handle(inner: Arc<Inner>, request: Request<hyper::body::Incoming>) -> R
         return empty(StatusCode::ACCEPTED);
     };
 
+    let from_cli = header(&headers, CLI_HEADER) == Some("1");
+
     match era {
         Era::Modern(version) => {
             if !MODERN_VERSIONS.contains(&version) {
@@ -1210,11 +1251,12 @@ async fn handle(inner: Arc<Inner>, request: Request<hyper::body::Incoming>) -> R
                                 "supportedVersions": MODERN_VERSIONS,
                                 "capabilities": { "tools": { "listChanged": true } },
                                 "_meta": { META_SERVER_INFO: server_info() },
-                                "instructions": crate::jsonrpc::instructions(
+                                "instructions": crate::jsonrpc::instructions_for_mode(
                                     tools.waits_on_background(),
                                     tools.side_chats_only(),
                                     tools.delegation(),
                                     &tools.external_server_names(),
+                                    tools.is_compact_bridge(),
                                 ),
                                 "ttlMs": TOOLS_TTL_MS,
                                 "cacheScope": "private",
@@ -1231,7 +1273,8 @@ async fn handle(inner: Arc<Inner>, request: Request<hyper::body::Incoming>) -> R
                 "tools/call" => call(&inner, &grant, &headers, id, method, params, true),
                 _ => {
                     let tools = tools_for(&inner, &grant);
-                    let response = handle_request(&tools, id, &method, params).await;
+                    let response =
+                        handle_request_with_options(&tools, id, &method, params, from_cli).await;
                     let status = if response["error"]["code"] == METHOD_NOT_FOUND {
                         StatusCode::NOT_FOUND
                     } else {
@@ -1257,7 +1300,10 @@ async fn handle(inner: Arc<Inner>, request: Request<hyper::body::Incoming>) -> R
                 // client sends none (and one sent anyway is ignored).
                 _ => {
                     let tools = tools_for(&inner, &grant);
-                    json_response(StatusCode::OK, &handle_request(&tools, id, &method, params).await)
+                    json_response(
+                        StatusCode::OK,
+                        &handle_request_with_options(&tools, id, &method, params, from_cli).await,
+                    )
                 }
             }
         }
@@ -1346,7 +1392,7 @@ fn call(
     let done_key = key.clone();
     let mut in_flight = lock(&grant.in_flight);
     let task = tokio::spawn(async move {
-        let work = handle_request(&tools, id, &method, params);
+        let work = handle_request_with_options(&tools, id, &method, params, false);
         tokio::pin!(work);
         let mut progress = tokio::time::interval_at(
             tokio::time::Instant::now() + PROGRESS_EVERY,

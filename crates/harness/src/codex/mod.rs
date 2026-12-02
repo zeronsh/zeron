@@ -894,6 +894,8 @@ impl Harness for CodexHarness {
             && live.plan == next.plan
             && live.code_mode == next.code_mode
             && live.zeron_mcp_only == next.zeron_mcp_only
+            && live.system_instructions == next.system_instructions
+            && live.disable_native_subagents == next.disable_native_subagents
     }
     /// `turn/start` carries model, effort, service tier, approval policy,
     /// sandbox and collaboration mode, and each sticks for later turns — so
@@ -1083,6 +1085,8 @@ impl Harness for CodexHarness {
         request.auto_approve = false;
         request.access = AccessMode::Supervised;
         request.plan = false;
+        request.system_instructions = None;
+        request.disable_native_subagents = false;
         self.run_with_mode(request, controls, true, false, None).await
     }
 }
@@ -1668,6 +1672,15 @@ async fn run_session(session: Session) {
             p.insert("config".into(), config);
         }
         p.insert("cwd".into(), Value::String(request.cwd.clone()));
+        if let Some(instr) = request
+            .system_instructions
+            .as_deref()
+            .filter(|_| !title_only)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            p.insert("developerInstructions".into(), Value::String(instr.to_owned()));
+        }
         if let Some(mcp) = request.mcp.as_ref().filter(|_| !title_only) {
             // Zeron's own MCP server as dotted config overrides on top of the
             // user's `mcp_servers` table (the same layer the title run uses
@@ -1678,12 +1691,21 @@ async fn run_session(session: Session) {
                 .as_object_mut()
                 .expect("thread/start config overrides are an object");
             overrides.extend(codex_mcp_overrides(mcp));
-            // Delegation goes through that server's side chats only. The
-            // engine doesn't ask this of Codex yet: see
-            // `crate::switches_native_subagents`.
-            if mcp.side_chats_only() {
-                overrides.extend(agent_tools_off());
-            }
+        }
+        // Delegation goes through Zeron chats only. The engine doesn't ask this
+        // of Codex yet: see `crate::switches_native_subagents`.
+        if !title_only
+            && (request.disable_native_subagents
+                || request
+                    .mcp
+                    .as_ref()
+                    .is_some_and(zeron_proto::McpServer::side_chats_only))
+        {
+            p.entry("config")
+                .or_insert_with(|| json!({}))
+                .as_object_mut()
+                .expect("thread/start config overrides are an object")
+                .extend(agent_tools_off());
         }
         if !title_only && !request.extra_mcp.is_empty() {
             p.entry("config")
@@ -3437,6 +3459,8 @@ mod tests {
             resume: None,
             env: Default::default(),
             extra_mcp: Vec::new(),
+            system_instructions: None,
+            disable_native_subagents: false,
         }
     }
 

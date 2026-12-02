@@ -89,7 +89,7 @@ enum Command {
         command: Option<McpCommand>,
     },
     /// Call Zeron's own agent tools statelessly (`list`, `schema`, `call`) from
-    /// an agent shell using `ZERON_MCP_URL` + `ZERON_MCP_TOKEN_FILE`.
+    /// an agent shell using `ZERON_RUN_FILE` (or `ZERON_MCP_URL` + token).
     Tool {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,

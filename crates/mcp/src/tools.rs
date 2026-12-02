@@ -340,6 +340,72 @@ fn catalog() -> Vec<ToolDef> {
     tools
 }
 
+/// Compact 2-tool MCP bridge names (exposed by `tools/list` when
+/// `Origin::compact_bridge` is set, e.g. for sandboxed Codex runs whose shell
+/// cannot reach `127.0.0.1`).
+pub const ZERON_DISCOVER: &str = "zeron_discover";
+pub const ZERON_CALL: &str = "zeron_call";
+
+fn compact_bridge_catalog() -> Vec<ToolDef> {
+    vec![
+        ToolDef {
+            name: ZERON_DISCOVER,
+            description: "Discover Zeron tools (chats, devices, commands, visuals, themes, plugins) or connected external MCP server tools, or inspect one tool's full inputSchema. Pass `tool` (plus `server` for external MCP) for full schema; otherwise lists/searches compact summaries.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "kind": { "type": "string", "enum": ["zeron", "mcp"], "description": "Target catalog: zeron (default) or mcp (auto-selected when server is set)." },
+                    "server": { "type": "string", "description": "External MCP server agentName or id." },
+                    "search": { "type": "string", "description": "Case-insensitive filter over tool names and descriptions." },
+                    "tool": { "type": "string", "description": "Return this tool's full description and inputSchema." },
+                    "refresh": { "type": "boolean", "description": "Bypass cached external MCP tool list." }
+                }
+            }),
+        },
+        ToolDef {
+            name: ZERON_CALL,
+            description: "Call a Zeron tool or connected external MCP server tool. Use `zeron_discover` first if unsure of parameters.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "kind": { "type": "string", "enum": ["zeron", "mcp"], "description": "Target: zeron (default) or mcp (auto-selected when server is set)." },
+                    "server": { "type": "string", "description": "External MCP server agentName or id (required for mcp)." },
+                    "tool": { "type": "string", "description": "Tool name." },
+                    "arguments": { "type": "object", "description": "Tool arguments object." }
+                },
+                "required": ["tool"]
+            }),
+        },
+    ]
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ZeronDiscoverArgs {
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
+    server: Option<String>,
+    #[serde(default)]
+    search: Option<String>,
+    #[serde(default)]
+    tool: Option<String>,
+    #[serde(default)]
+    refresh: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ZeronCallArgs {
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
+    server: Option<String>,
+    tool: String,
+    #[serde(default)]
+    arguments: Value,
+}
+
 /// Shows a page in the CALLING chat, so it is offered only to an agent that
 /// Zeron launched (`ZERON_CHAT_ID` set).
 const SHOW_VISUAL: &str = "show_visual";
@@ -947,8 +1013,28 @@ impl Tools {
             .collect()
     }
 
+    /// Whether this server exposes only the 2-tool compact discovery/call
+    /// bridge (`zeron_discover` + `zeron_call`) on MCP `tools/list`.
+    pub fn is_compact_bridge(&self) -> bool {
+        self.zeron.origin().compact_bridge
+    }
+
+    /// Tool definitions returned for MCP `tools/list`. When `compact_bridge`
+    /// is enabled and `full_override` is false, returns only the 2 compact
+    /// bridge tools (~850 bytes total) instead of the full 58-tool catalog.
+    /// CLI callers pass `full_override = true` (`X-Zeron-Cli: 1`).
+    pub async fn list_for_mcp(&self, full_override: bool) -> Vec<ListedTool> {
+        if self.is_compact_bridge() && !full_override {
+            return compact_bridge_catalog()
+                .into_iter()
+                .map(ListedTool::from)
+                .collect();
+        }
+        self.list_all().await
+    }
+
     pub fn has(&self, name: &str) -> bool {
-        self.list().iter().any(|t| t.name == name)
+        matches!(name, ZERON_DISCOVER | ZERON_CALL) || self.list().iter().any(|t| t.name == name)
     }
 
     /// `Ok` is the tool's structured result; `Err` is a message the model
@@ -957,6 +1043,8 @@ impl Tools {
         // (Boxed: one frame held every tool's future, and the largest of them
         // set how deep a debug build's 2 MB test thread went.)
         let result = match name {
+            ZERON_DISCOVER => return Box::pin(self.zeron_discover(args)).await,
+            ZERON_CALL => return Box::pin(self.zeron_call(args)).await,
             "whoami" => self.whoami().await,
             "list_devices" => self.list_devices().await,
             DEVICE_STATS => self.device_stats(parse(args)?).await,
@@ -1012,6 +1100,133 @@ impl Tools {
             other => return Err(format!("unknown tool: {other}")),
         };
         result.map_err(|e| format!("{e:#}"))
+    }
+
+    async fn zeron_discover(&self, raw: Value) -> Result<Value, String> {
+        let args: ZeronDiscoverArgs =
+            serde_json::from_value(if raw.is_null() { json!({}) } else { raw })
+                .map_err(|e| format!("invalid arguments: {e}"))?;
+        let has_server = args
+            .server
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+        let kind = match args.kind.as_deref().map(str::trim) {
+            Some("mcp") => "mcp",
+            Some("zeron") => "zeron",
+            Some("") | None => {
+                if has_server {
+                    "mcp"
+                } else {
+                    "zeron"
+                }
+            }
+            Some(other) => return Err(format!("unknown kind: {other:?} (expected \"zeron\" or \"mcp\")")),
+        };
+        if kind == "mcp" {
+            return self
+                .mcp_tools(mcp_servers::McpToolsArgs {
+                    server: args.server,
+                    search: args.search,
+                    tool: args.tool,
+                    refresh: args.refresh,
+                })
+                .await;
+        }
+        let all = self.list_all().await;
+        if let Some(target) = args.tool.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+            let found = all
+                .iter()
+                .find(|t| t.name == target)
+                .or_else(|| all.iter().find(|t| t.name.eq_ignore_ascii_case(target)))
+                .ok_or_else(|| format!("Zeron tool '{target}' not found"))?;
+            let mut out = serde_json::to_value(found).map_err(|e| e.to_string())?;
+            if found.name == SHOW_VISUAL
+                && let Some(obj) = out.as_object_mut()
+            {
+                obj.insert("guide".into(), Value::String(SHOW_VISUAL_GUIDE.to_owned()));
+            }
+            return Ok(out);
+        }
+        let needle = args
+            .search
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase);
+        let tools: Vec<Value> = all
+            .iter()
+            .filter_map(|t| {
+                // `mcp_tools`/`mcp_call` are redundant with `zeron_discover`/`zeron_call`.
+                if matches!(t.name.as_str(), mcp_servers::MCP_TOOLS | mcp_servers::MCP_CALL) {
+                    return None;
+                }
+                if let Some(ref q) = needle
+                    && !t.name.to_ascii_lowercase().contains(q)
+                    && !t.description.to_ascii_lowercase().contains(q)
+                {
+                    return None;
+                }
+                Some(json!({
+                    "name": t.name,
+                    "description": crate::pool::summarize_description(&t.description, 140),
+                }))
+            })
+            .collect();
+        Ok(json!({
+            "tools": tools,
+            "externalServers": self.external_server_names(),
+        }))
+    }
+
+    async fn zeron_call(&self, raw: Value) -> Result<Value, String> {
+        let args: ZeronCallArgs =
+            serde_json::from_value(if raw.is_null() { json!({}) } else { raw })
+                .map_err(|e| format!("invalid arguments: {e}"))?;
+        let tool = args.tool.trim().to_owned();
+        if tool.is_empty() {
+            return Err("`tool` is required".into());
+        }
+        let server = args
+            .server
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let kind = match args.kind.as_deref().map(str::trim) {
+            Some("mcp") => "mcp",
+            Some("zeron") => "zeron",
+            Some("") | None => {
+                if server.is_some() {
+                    "mcp"
+                } else {
+                    "zeron"
+                }
+            }
+            Some(other) => return Err(format!("unknown kind: {other:?} (expected \"zeron\" or \"mcp\")")),
+        };
+        let arguments = if args.arguments.is_null() {
+            json!({})
+        } else {
+            args.arguments
+        };
+        if kind == "mcp" {
+            let server = server
+                .ok_or_else(|| "calling an external MCP tool requires `server`".to_owned())?;
+            return self
+                .mcp_call(mcp_servers::McpCallArgs {
+                    server,
+                    tool,
+                    arguments,
+                })
+                .await;
+        }
+        if matches!(tool.as_str(), ZERON_DISCOVER | ZERON_CALL) {
+            return Err(format!("call `{tool}` directly rather than recursively"));
+        }
+        if !self.has(&tool) && !is_plugin_tool_name(&tool) {
+            return Err(format!("unknown Zeron tool: {tool}"));
+        }
+        Box::pin(self.call(&tool, arguments)).await
     }
 
     /// Poll every request together, including its optional wait. A waiting
@@ -1994,6 +2209,8 @@ impl Tools {
                     worktree: None,
                     env: Default::default(),
                     extra_mcp: Vec::new(),
+                    system_instructions: None,
+                    disable_native_subagents: false,
                 };
                 let id = self
                     .zeron

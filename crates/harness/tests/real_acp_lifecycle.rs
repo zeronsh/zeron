@@ -37,6 +37,8 @@ async fn live_run(cancel: bool) {
         attachments: Vec::new(), worktree: None, resume: None,
         env: Default::default(),
         extra_mcp: Vec::new(),
+        system_instructions: None,
+        disable_native_subagents: false,
     };
     let mut stream = zeron_harness::PiHarness::new()
         .run(request, controls)

@@ -441,22 +441,30 @@ first, then collect replies with `wait_for_turn`. Waiting on each individual
 launch before issuing the next serializes work at the caller, even though
 both the MCP transport and engine support concurrent chat runs.
 
-## External MCP pool & stateless agent CLI
+## CLI-first tools, 2-tool sandboxed bridge & external MCP pool
 
-Managed external MCP servers (Linear, Slack, Notion, Sentry, custom remote HTTP/SSE servers, and local stdio servers configured in **Settings → MCP**) are owned by one engine-hosted `McpClientPool` (`crates/engine/src/mcp_servers/pool.rs`) instead of injecting every external server's raw schema and spawning per-chat `mcp-proxy` processes into each harness:
+By default, Zeron runs **CLI-first** (`RunRequest.mcp = None`) instead of injecting 58 `mcp__zeron__*` tool schemas (~45 KB / ~12,000+ tokens) and per-chat MCP connections into every agent:
 
-- **One shared upstream client per server**: Streamable HTTP (persistent connection pool, tracked `Mcp-Session-Id` + `MCP-Protocol-Version`, transparent `404` expired-session recovery, and generation-aware single-flight `401` OAuth refresh), legacy SSE (shared `GET` stream + same-origin `event: endpoint` POST), and local stdio (single lazily spawned child process reaped after idle TTL).
-- **Paginated & cached `tools/list`**: follows `nextCursor` across all pages so large servers never lose tools, caches per server with TTL, and invalidates on `notifications/tools/list_changed` or server edits/auth changes.
-- **Run-scoped stateless CLI**: every agent run receives `ZERON_MCP_URL` (`http://127.0.0.1:<port>/mcp`) and `ZERON_MCP_TOKEN_FILE` (a `0600` file inside a `0700` per-engine directory, revoked and unlinked when the run's `Grant` drops), plus `{data_dir}/bin` on `PATH` so `zeron` resolves to the running engine binary. Fast-path std-only subcommands (`crates/mcp/src/cli.rs`) short-circuit before clap/tokio/engine setup (~2 ms startup):
+- **Run-scoped stateless CLI (`ZERON_RUN_FILE`)**: every agent run receives `ZERON_RUN_FILE` pointing to a `0600` JSON file (`{"url":"http://127.0.0.1:<port>/mcp","token":"<run-token>"}`) inside a private `0700` per-engine directory (revoked and unlinked when the run's `Grant` drops; the env var name intentionally omits `KEY`/`SECRET`/`TOKEN` so Codex's default shell env policy preserves it), plus `{data_dir}/bin` on `PATH` so `zeron` resolves to the running engine binary. Fast-path std-only subcommands (`crates/mcp/src/cli.rs`) short-circuit before clap/tokio/engine setup (~2–3 ms startup, zero persistent child processes):
+  - `zeron tool list [--search <query>] [--json]`
+  - `zeron tool schema <name> [--json]` (includes full `show_visual` Luau guide)
+  - `zeron tool call <name> [<json_args>] [--stdin] [--json]`
   - `zeron mcp servers [--json]`
   - `zeron mcp tools [<server>] [--search <query>] [--refresh] [--json]`
   - `zeron mcp schema <server> <tool> [--json]`
   - `zeron mcp call <server> <tool> [<json_args>] [--stdin] [--json]`
-  - `zeron tool list [--search <query>] [--json]`
-  - `zeron tool schema <name> [--json]`
-  - `zeron tool call <name> [<json_args>] [--stdin] [--json]`
-- **Minimal token footprint + no-shell fallback**: `initialize` / `server/discover` `instructions` list currently connected external server names plus the concise `zeron mcp` CLI commands, and two compact fallback tools (`mcp_tools` and `mcp_call`) expose the same pool directly over MCP when an agent cannot run shell commands. Keeping Zeron's own tool catalog compact (moving `show_visual`'s full Luau API guide to `show_visual { guide: true }` / `zeron tool schema show_visual`) ensures the entire toolset fits comfortably under strict harness eager-tool caps (such as Antigravity's ~60 KiB limit).
-- **Legacy direct injection escape hatch**: set `ZERON_DIRECT_MCP=1` on the engine if you explicitly want managed external servers stamped directly into `RunRequest.extra_mcp` (per-server loopback gateway `/mcp/server/{id}` + `mcp-proxy` fallback) instead of pooled discovery.
+- **Compact developer instructions (~150 tokens)**: injected via native system/developer channels (`--append-system-prompt` on Claude Code and Pi, `developerInstructions` on Codex `thread/start` and `thread/resume`, and a first-turn `<zeron_cli>` block on ACP/Cursor/OpenCode/Muse), listing the CLI commands, connected external MCP server names, delegation rules, and `wait_on_background` guidance.
+- **2-tool compact MCP bridge for sandboxed Codex**: macOS Seatbelt blocks loopback TCP in Codex `Auto` / `AutoAcceptEdits` / `Supervised` modes (`access != FullAccess`). For those sandboxed Codex runs only, Zeron attaches its loopback MCP server in `compact_bridge` mode, exposing **only 2 tiny tools** (~1.2 KB total instead of 58 tools / ~45 KB):
+  - `zeron_discover { kind?: "zeron"|"mcp", server?, search?, tool?, refresh? }`
+  - `zeron_call { kind?: "zeron"|"mcp", server?, tool, arguments? }`
+  Switching a parked Codex chat between `FullAccess` (CLI-only) and sandboxed modes (2-tool bridge) replaces the parked runtime automatically.
+- **One shared upstream client per external MCP server (`McpClientPool`)**: managed external MCP servers (Linear, Slack, Notion, Sentry, custom HTTP/SSE servers, and local stdio servers in **Settings → MCP**) are owned by one engine-hosted `McpClientPool` (`crates/engine/src/mcp_servers/pool.rs`):
+  - Persistent Streamable HTTP connection pool with `Mcp-Session-Id` + `MCP-Protocol-Version` tracking, transparent `404` expired-session recovery, and generation-aware single-flight `401` OAuth refresh.
+  - Legacy SSE (`GET` stream + same-origin `event: endpoint` POST) and lazily spawned local stdio child processes reaped by a deadline-driven, zero-idle-CPU reaper.
+  - Paginated `tools/list` (following `nextCursor` across all pages) cached in `Arc` with TTL and invalidated on `notifications/tools/list_changed` or server edits/auth changes.
+- **Legacy escape hatches**:
+  - `ZERON_LEGACY_MCP=1` restores full 58-tool `RunRequest.mcp` injection for Zeron's own tools.
+  - `ZERON_DIRECT_MCP=1` restores direct per-server stamping of managed external MCP servers into `RunRequest.extra_mcp`.
 
 ## Smoke recipe
 

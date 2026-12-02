@@ -154,6 +154,8 @@ async fn steer_now_interrupts_a_streaming_answer() {
                     resume: None,
                     env: Default::default(),
                     extra_mcp: Vec::new(),
+                    system_instructions: None,
+                    disable_native_subagents: false,
                 },
             },
         )

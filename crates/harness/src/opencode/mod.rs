@@ -2288,12 +2288,17 @@ async fn run_session(session: Session) {
     // The live prompt's delivery: a stop or interrupt cancels it, so a
     // retry can never post the stopped prompt again.
     let mut delivery = tokio_util::sync::CancellationToken::new();
+    let initial_prompt = crate::with_system_instructions(
+        request.system_instructions.as_deref(),
+        request.resume.is_none(),
+        &request.prompt,
+    );
     let first_post = post_prompt(
         &server,
         &session_id,
         dir,
         &commands,
-        &request.prompt,
+        &initial_prompt,
         initial_native_command_selected,
         turn_generation,
         &updates_tx,
