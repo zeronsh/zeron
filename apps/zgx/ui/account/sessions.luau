@@ -268,6 +268,18 @@ function M.delete(id: string): any
 	return ui.call("sessions.delete", id)
 end
 
+function M.search_messages(query: string, opts: { limit: number?, per_chat: number? }?): any
+	return ui.call("sessions.search_messages", {
+		query = query,
+		limit = if opts then opts.limit else nil,
+		per_chat = if opts then opts.per_chat else nil,
+	})
+end
+
+function M.warm_search()
+	pcall(ui.invoke, "sessions.warm_search")
+end
+
 function M.deleted_with(id: string): any
 	return ui.call("sessions.deleted_with", id)
 end

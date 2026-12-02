@@ -28,6 +28,8 @@ local host = require("@app/screens/settings/host")
 
 -- What was used lately, by id, the latest first (kept across launches).
 local recent = ui.persist("shell_palette_recent", {} :: { string })
+-- Monotonic generation for async search retries so stale timers drop silently.
+local search_gen = 0
 
 type Item = any
 
@@ -301,36 +303,155 @@ local function opened_files(session: any, project: any): { string }
 	return out
 end
 
--- The open session's files, found by name, the workspace's own search
--- (Zeron's palette Files): a promise of rows, best first; a file opens in
--- the session's panel. Nothing typed: its recent files, those its panel
--- has open first, then what the workspace changed lately (the search's
--- answer to nothing), each once. No session open: none.
-local function search_files(query: string): any
-	local project, session = route.project:peek(), route.session:peek()
-	local target = if session then paths.target_of(project, session) else nil
-	if not target then
+-- Convert 0-based UTF-8 byte ranges `[from, to)` from the engine into the
+-- 1-based byte positions `CommandPalette` highlights.
+local function byte_positions(ranges: any): { number }?
+	if type(ranges) ~= "table" or #ranges == 0 then
 		return nil
 	end
-	local opener: any = boundary.load("@app/screens/panel")
+	local out: { number } = {}
+	for _, r in ranges do
+		if type(r) == "table" and type(r.from) == "number" and type(r.to) == "number" then
+			local from = math.floor(r.from) + 1
+			local to = math.floor(r.to)
+			for b = from, to do
+				table.insert(out, b)
+			end
+		end
+	end
+	return if #out > 0 then out else nil
+end
+
+-- Build a lookup of all known chats (active + archived), projects and devices
+-- so message hits render with their chat's title, agent, project and status.
+local function chat_lookup(): ({ [string]: { chat: sessions.Chat, archived: boolean } }, { [string]: sessions.Project })
+	local now = sessions.now:peek()
+	local chats: { [string]: { chat: sessions.Chat, archived: boolean } } = {}
+	for _, c in now.chats do
+		chats[c.id] = { chat = c, archived = false }
+	end
+	for _, c in now.archived or {} do
+		chats[c.id] = { chat = c, archived = true }
+	end
+	local projects: { [string]: sessions.Project } = {}
+	for _, p in now.projects do
+		projects[p.id] = p
+	end
+	return chats, projects
+end
+
+-- Async palette search: chat message contents across all local chats, plus the
+-- open session's files by name and content. With nothing typed, warms the chat
+-- message index and lists recent workspace files if a session is open.
+local function search_palette(query: string): any
+	search_gen += 1
+	local gen = search_gen
+	local project, session = route.project:peek(), route.session:peek()
+	local target = if session then paths.target_of(project, session) else nil
 	local recent = query == ""
+	if recent then
+		if sessions.warm_search then
+			sessions.warm_search()
+		end
+		if not target then
+			return nil
+		end
+	end
+	local opener: any = boundary.load("@app/screens/panel")
 	local function open_at(path: string, at: { line: number, column: number }?)
 		if opener and opener.open_file and session then
 			opener.open_file(session, path, project, at)
 		end
 	end
 	return {
-		-- (Told again as more comes: the names at once, then what's in the
-		-- files, as Zeron's palette fills its In Files.)
+		-- (Told again as more comes: chat messages, file names, and file lines.)
 		after = function(_, ok: (any) -> (), fail: ((any) -> ())?)
+			local chat_hits: { Item } = {}
 			local names: { Item } = {}
 			local inside: { Item } = {}
 			local function tell()
-				local out = table.clone(names)
+				if gen ~= search_gen then
+					return
+				end
+				local out = table.clone(chat_hits)
+				for _, it in names do
+					table.insert(out, it)
+				end
 				for _, it in inside do
 					table.insert(out, it)
 				end
 				ok(out)
+			end
+			local waits = { 500, 1000, 2000 }
+			if not recent and sessions.search_messages then
+				local function look_chats(tries: number)
+					sessions.search_messages(query, { limit = 50, per_chat = 1 }):after(function(found: any)
+						chat_hits = {}
+						local chats, projects = chat_lookup()
+						local rows = if type(found) == "table" and type(found.matches) == "table" then found.matches else {}
+						for _, m in rows do
+							if type(m.chat_id) == "string" and type(m.message_id) == "string" and type(m.snippet) == "string" then
+								local meta = chats[m.chat_id]
+								if meta then
+									local c = meta.chat
+									local archived = meta.archived
+									local p = if c.project then projects[c.project] else nil
+									local pos = byte_positions(m.ranges)
+									local created = if type(m.created_at) == "number" and m.created_at > 0
+										then math.floor(m.created_at / 1000)
+										else c.updated
+									table.insert(chat_hits, {
+										id = `chat-msg:{m.chat_id}:{m.message_id}`,
+										label = c.title,
+										section = locale.s("shell.palette.in_chats"),
+										scope = "sessions",
+										session = {
+											status = c.status,
+											time = created,
+											agent = c.agent,
+											project = if p then p.name else nil,
+											project_id = if p then p.id else nil,
+											hue = if p then (route.look(p.id) or { hue = route.hue(p.id) }).hue else nil,
+											src = if p then (route.look(p.id) or {}).src else nil,
+											emoji = if p then (route.look(p.id) or {}).emoji else nil,
+											archived = archived,
+											snippet = m.snippet,
+										},
+										matches = if pos then { snippet = pos } else nil,
+										verb = locale.s("shell.palette.open"),
+										run = function()
+											route.open_session(m.chat_id)
+											local find: any = boundary.load("@app/screens/chat/find")
+											if find and type(find.reveal) == "function" then
+												find.reveal(query, m.message_id)
+											end
+										end,
+										alt = if archived
+											then {
+												label = locale.s("shell.palette.unarchive"),
+												run = function()
+													sessions.unarchive(m.chat_id)
+												end,
+											}
+											else nil,
+									})
+								end
+							end
+						end
+						tell()
+						if type(found) == "table" and found.indexing and waits[tries] then
+							ui.after(waits[tries], function()
+								if gen == search_gen then
+									look_chats(tries + 1)
+								end
+							end)
+						end
+					end, function() end)
+				end
+				look_chats(1)
+			end
+			if not target then
+				return
 			end
 			files_api.search(target, query):after(function(found: any)
 				local listed: { [string]: boolean } = {}
@@ -375,7 +496,6 @@ local function search_files(query: string): any
 			if recent or not files_api.search_content then
 				return
 			end
-			local waits = { 500, 1000, 2000 }
 			local function look(tries: number)
 				files_api.search_content(target, query, { limit = 100, per_file = 3 }):after(function(found: any)
 					inside = {}
@@ -400,7 +520,9 @@ local function search_files(query: string): any
 					tell()
 					if type(found) == "table" and found.indexing and waits[tries] then
 						ui.after(waits[tries], function()
-							look(tries + 1)
+							if gen == search_gen then
+								look(tries + 1)
+							end
 						end)
 					end
 				end, function() end)
@@ -549,6 +671,11 @@ local function root(): { Item }
 end
 
 return function(): Node
+	ui.effect(function()
+		if not view.palette:get() then
+			search_gen += 1
+		end
+	end)
 	return ui.div {
 		id = "shell-palette",
 		hook = "shell.palette",
@@ -556,7 +683,7 @@ return function(): Node
 			open = view.palette,
 			recent = recent,
 			-- (Its placeholder read as it's drawn: the locale shown then.)
-			root = setmetatable({ id = "root", title = "Zeron", items = root, search = search_files, scopes = true }, {
+			root = setmetatable({ id = "root", title = "Zeron", items = root, search = search_palette, scopes = true }, {
 				__index = function(_, field: string): any
 					return if field == "placeholder" then locale.s("shell.palette.search") else nil
 				end,

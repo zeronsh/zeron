@@ -68,6 +68,8 @@ export type Session = {
 	device: string?,
 	pr: { number: number, state: ("open" | "merged" | "closed" | "draft")? }?,
 	archived: boolean?,
+	-- A message excerpt matched inside this chat (shown on the second line).
+	snippet: string?,
 }
 -- Its second action (⌘Enter): what the footer calls it, and what it does.
 export type Alt = { label: string, run: () -> () }
@@ -105,6 +107,9 @@ export type Item = {
 	checked: (() -> boolean)?,
 	-- Listed first while nothing is typed.
 	pinned: boolean?,
+	-- Precomputed 1-based byte positions to highlight on async search hits,
+	-- keyed by field name ("label", "snippet").
+	matches: { [string]: { number } }?,
 	-- What Enter does (the palette closes first), and what the footer calls
 	-- it ("Open", "Run"); ⌘Enter's.
 	run: (() -> ())?,
@@ -867,6 +872,9 @@ local Body = ui.component(function(props: Props & { recent_state: State<{ string
 				n_kind[kind] = (n_kind[kind] or 0) + 1
 				if sc == "all" or kind == sc then
 					local fs = 150 - i * 0.01
+					if item.matches then
+						new_hits[item.id] = item.matches
+					end
 					-- (Nothing typed, its list heads the page, as Zeron's recent
 					-- files do; searched, it follows the rest.)
 					local order = if #terms == 0 then -1e6 + i else 1e6 + i
@@ -1824,14 +1832,29 @@ local Body = ui.component(function(props: Props & { recent_state: State<{ string
 						}
 					)
 				end
-				if s.project then
-					part(Tile { label = s.project, hue = s.hue, src = s.src, emoji = s.emoji, size = 12, project = s.project_id }, "project", s.project, s.branch == nil and s.device == nil)
-				end
-				if s.branch then
-					part(ui.div { color = "$text.tertiary", Icon { name = "git-branch", size = 11 } }, "branch", s.branch, s.device == nil)
-				end
-				if s.device then
-					part(ui.div { color = "$text.tertiary", Icon { name = if s.device == "Cloud" then "cloud" else "monitor", size = 11 } }, "device", s.device, true)
+				if s.snippet then
+					if s.project then
+						table.insert(
+							detail,
+							ui.row {
+								gap = "$space.1",
+								items = "center",
+								shrink = 0,
+								Tile { label = s.project, hue = s.hue, src = s.src, emoji = s.emoji, size = 12, project = s.project_id },
+							}
+						)
+					end
+					table.insert(detail, live(item.id, "snippet", s.snippet, { text_size = "$font.size.xs", color = "$text.secondary", grow = 1 }))
+				else
+					if s.project then
+						part(Tile { label = s.project, hue = s.hue, src = s.src, emoji = s.emoji, size = 12, project = s.project_id }, "project", s.project, s.branch == nil and s.device == nil)
+					end
+					if s.branch then
+						part(ui.div { color = "$text.tertiary", Icon { name = "git-branch", size = 11 } }, "branch", s.branch, s.device == nil)
+					end
+					if s.device then
+						part(ui.div { color = "$text.tertiary", Icon { name = if s.device == "Cloud" then "cloud" else "monitor", size = 11 } }, "device", s.device, true)
+					end
 				end
 				table.insert(content, glyph(item))
 				local detail_row: { [any]: any } = { w_full = true, h = 16, gap = "$space.3", items = "center", overflow = "hidden" }
