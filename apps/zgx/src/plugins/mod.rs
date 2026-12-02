@@ -128,6 +128,9 @@ impl Item {
     pub fn hash(&self) -> &str {
         self.str("hash")
     }
+    pub fn builtin(&self) -> bool {
+        self.json["builtin"].as_bool().unwrap_or(false)
+    }
     fn list(&self, at: &Json) -> Vec<String> {
         at.as_array()
             .into_iter()
@@ -466,6 +469,37 @@ fn gone(before: &[Item], now: &[Item]) -> Vec<(String, Item)> {
         .filter(|old| !now.iter().any(|new| new.id() == old.id() && origin(new) == origin(old)))
         .map(|old| (old.id().to_string(), old.clone()))
         .collect()
+}
+
+/// Merge an incoming engine plugin list with `before` while respecting
+/// per-root readiness (`roots.user`, `roots.builtin`).
+///
+/// When a root is not ready yet (e.g. a newly restarted engine pushed its first
+/// `WatchPlugins` frame before `SetBuiltinPlugins` ran, or a root failed to
+/// enumerate), prior items belonging to that unready root are kept in the
+/// merged list and excluded from `gone` so desktop never unloads them or erases
+/// their persisted `ui.persist`/`ui.state` data across restarts. If the engine
+/// already included an updated item for the same `(id, builtin)` (e.g. a
+/// recomputed status/revocation), the incoming item wins.
+fn reconcile_list(
+    before: &[Item],
+    mut incoming: Vec<Item>,
+    user_ready: bool,
+    builtin_ready: bool,
+) -> (Vec<Item>, Vec<(String, Item)>) {
+    for old in before {
+        let root_ready = if old.builtin() { builtin_ready } else { user_ready };
+        if !root_ready
+            && !incoming
+                .iter()
+                .any(|new| new.id() == old.id() && new.builtin() == old.builtin())
+        {
+            incoming.push(old.clone());
+        }
+    }
+    incoming.sort_by_key(|a| a.name().to_lowercase());
+    let removed = gone(before, &incoming);
+    (incoming, removed)
 }
 
 /// The most of a review comment's code that goes with it, as it's sent
@@ -1454,13 +1488,14 @@ impl Bridge {
 
     /// The engine's list, as it changes.
     fn heard(&self, frame: &Json) {
-        let mut list: Vec<Item> = frame["plugins"]
+        let incoming: Vec<Item> = frame["plugins"]
             .as_array()
             .into_iter()
             .flatten()
             .map(|json| Item { json: json.clone() })
             .collect();
-        list.sort_by_key(|a| a.name().to_lowercase());
+        let user_ready = frame["roots"]["user"].as_bool().unwrap_or(true);
+        let builtin_ready = frame["roots"]["builtin"].as_bool().unwrap_or(true);
         if let (Some(p), Some(t)) = (frame["dirs"]["plugins"].as_str(), frame["dirs"]["templates"].as_str()) {
             *self.dirs.borrow_mut() = Some((PathBuf::from(p), PathBuf::from(t)));
         }
@@ -1475,8 +1510,10 @@ impl Bridge {
         }
         // One removed, or put back from elsewhere under the same id, starts
         // afresh: nothing it left (its queues, what it set, its saved state)
-        // reaches what's installed now.
-        let gone = gone(&self.items.borrow(), &list);
+        // reaches what's installed now. Unready roots (e.g. a restarted engine
+        // before `SetBuiltinPlugins` arrives) preserve their prior entries
+        // until the engine reports them authoritatively.
+        let (list, gone) = reconcile_list(&self.items.borrow(), incoming, user_ready, builtin_ready);
         *self.items.borrow_mut() = list;
         for (id, old) in &gone {
             self.forget(id, old);
@@ -1660,13 +1697,13 @@ impl Bridge {
             return;
         }
         let loaded = self.loaded.borrow().clone();
-        if let Some(requested_ids) = classify_missing_entry_failures(
+        if let Some(requested) = classify_missing_entry_failures(
             &self.missing_snapshots,
             error,
             &loaded,
             |id| self.plugin_failed(id, error),
         ) {
-            if !requested_ids.is_empty() {
+            if !requested.is_empty() {
                 let me = Rc::downgrade(&self.me());
                 let error_owned = error.to_string();
                 self.tasks.spawn(async move {
@@ -1675,7 +1712,7 @@ impl Bridge {
                     let Some(b) = me.upgrade() else { return };
                     finish_missing_entry_rescan(
                         &b.missing_snapshots,
-                        &requested_ids,
+                        &requested,
                         refreshed,
                         |list| b.heard(list),
                         |id| b.plugin_failed(id, &error_owned),
@@ -3839,27 +3876,27 @@ fn reveal(dir: &Path) {
 
 /// Classify direct `<plugin.entry>: <os error>` loader diagnostics for
 /// `Bridge::blame_as`. Returns `None` if `error` does not start with a direct
-/// missing-entry diagnostic; otherwise returns the plugin ids that need a
-/// fresh verified `ListPlugins` rescan while coalescing duplicates already
-/// pending and invoking `on_exhausted` (with no `RefCell` borrow held) for any
-/// id whose single verified rescan already ran.
+/// missing-entry diagnostic; otherwise returns the exact `(id, entry)` pairs
+/// that need a fresh verified `ListPlugins` rescan while coalescing duplicates
+/// already pending and invoking `on_exhausted` (with no `RefCell` borrow held)
+/// for any id whose single verified rescan already ran.
 fn classify_missing_entry_failures(
     missing_snapshots: &RefCell<recovery::MissingSnapshots>,
     error: &str,
     loaded: &[Plugin],
     mut on_exhausted: impl FnMut(&str),
-) -> Option<Vec<String>> {
+) -> Option<Vec<(String, PathBuf)>> {
     let entry_failures = recovery::missing_entry_failures(error, loaded);
     if entry_failures.is_empty() {
         return None;
     }
-    let mut requested_ids = Vec::new();
+    let mut requested = Vec::new();
     let mut exhausted_ids = Vec::new();
     {
         let mut tracker = missing_snapshots.borrow_mut();
         for (id, entry) in entry_failures {
-            match tracker.note_missing(&id, entry) {
-                recovery::MissingDisposition::RequestRescan => requested_ids.push(id),
+            match tracker.note_missing(&id, entry.clone()) {
+                recovery::MissingDisposition::RequestRescan => requested.push((id, entry)),
                 recovery::MissingDisposition::PendingRescan => {}
                 recovery::MissingDisposition::Exhausted => exhausted_ids.push(id),
             }
@@ -3868,26 +3905,29 @@ fn classify_missing_entry_failures(
     for id in exhausted_ids {
         on_exhausted(&id);
     }
-    Some(requested_ids)
+    Some(requested)
 }
 
-/// Complete a `ListPlugins` rescan requested for `requested_ids`: promotes
-/// pending entries to verified reload right before `on_heard` runs `apply()`,
-/// then withdraws any ids still unresolved without holding a `RefCell` borrow.
+/// Complete a `ListPlugins` rescan requested for `requested`: promotes only
+/// still-current `(id, entry)` pairs to verified reload right before `on_heard`
+/// runs `apply()` (skipping `on_heard` if every requested pair was superseded),
+/// then withdraws any exact requested pairs still unresolved without holding a
+/// `RefCell` borrow or touching newer superseded plugin versions.
 fn finish_missing_entry_rescan(
     missing_snapshots: &RefCell<recovery::MissingSnapshots>,
-    requested_ids: &[String],
+    requested: &[(String, PathBuf)],
     refreshed: Result<Json, String>,
     on_heard: impl FnOnce(&Json),
     mut on_unresolved: impl FnMut(&str),
 ) {
-    if let Ok(list) = refreshed {
-        missing_snapshots.borrow_mut().rescan_succeeded(requested_ids);
+    if let Ok(list) = refreshed
+        && missing_snapshots.borrow_mut().rescan_succeeded(requested)
+    {
         on_heard(&list);
     }
     let unresolved = missing_snapshots
         .borrow_mut()
-        .drain_unresolved_for(requested_ids);
+        .drain_unresolved_for(requested);
     for id in unresolved {
         on_unresolved(&id);
     }
@@ -4096,8 +4136,9 @@ mod tests {
 
         // Ordering 1: `git` missing on disk; report 1 requests rescan, report 2 coalesces.
         let err = format!("{}: os error 3", git_entry.display());
+        let git_req = vec![("git".to_string(), git_entry.clone())];
         let req1 = classify_missing_entry_failures(&missing, &err, &loaded, fail_plugin);
-        assert_eq!(req1, Some(vec!["git".to_string()]));
+        assert_eq!(req1, Some(git_req.clone()));
         assert!(withdrawn.borrow().is_empty());
 
         let req2 = classify_missing_entry_failures(&missing, &err, &loaded, fail_plugin);
@@ -4114,7 +4155,7 @@ mod tests {
         // Now `ListPlugins` returns Ok: promotes pending -> verified reload and forces reload.
         finish_missing_entry_rescan(
             &missing,
-            &["git".to_string()],
+            &git_req,
             Ok(json!({ "plugins": [] })),
             |_| apply(&loaded),
             fail_plugin,
@@ -4135,11 +4176,11 @@ mod tests {
         let req = classify_missing_entry_failures(&missing2, &err, &loaded, |id| {
             withdrawn2.borrow_mut().push(id.to_string());
         });
-        assert_eq!(req, Some(vec!["git".to_string()]), "pre-restored entry must still run verified rescan");
+        assert_eq!(req, Some(git_req.clone()), "pre-restored entry must still run verified rescan");
         assert!(withdrawn2.borrow().is_empty());
         finish_missing_entry_rescan(
             &missing2,
-            &["git".to_string()],
+            &git_req,
             Ok(json!({ "plugins": [] })),
             |_| {
                 if missing2.borrow_mut().take_verified_reload(&loaded) {
@@ -4163,13 +4204,13 @@ mod tests {
         let req_mixed = classify_missing_entry_failures(&missing3, &mixed, &loaded, |id| {
             withdrawn3.borrow_mut().push(id.to_string());
         });
-        assert_eq!(req_mixed, Some(vec!["git".to_string()]));
+        assert_eq!(req_mixed, Some(git_req.clone()));
         assert!(withdrawn3.borrow().is_empty());
 
         // Ordering 4: Failed `ListPlugins` RPC withdraws unresolved id cleanly with RefCell re-entrancy.
         finish_missing_entry_rescan(
             &missing3,
-            &["git".to_string()],
+            &git_req,
             Err("rpc failed".into()),
             |_| {},
             |id| {
@@ -4179,7 +4220,122 @@ mod tests {
         );
         assert_eq!(*withdrawn3.borrow(), vec!["git".to_string()]);
 
+        // Ordering 5: Superseded late rescan for `git/v1` (both Err and stale Ok)
+        // never withdraws, exhausts, or overwrites newer `git/v2`.
+        let git_v2_snap = dir.join("git/cccc");
+        let git_v2_entry = git_v2_snap.join("init.luau");
+        let loaded_v2 = vec![Plugin {
+            name: "git".into(),
+            entry: git_v2_entry.clone(),
+            grants: vec![],
+        }];
+        let missing5 = RefCell::new(recovery::MissingSnapshots::default());
+        let withdrawn5: RefCell<Vec<String>> = RefCell::default();
+        let heard5: Cell<usize> = Cell::new(0);
+        let reloads5: Cell<usize> = Cell::new(0);
+        let req_v1 = classify_missing_entry_failures(&missing5, &err, &loaded, |id| {
+            withdrawn5.borrow_mut().push(id.to_string());
+        })
+        .unwrap();
+        let err_v2 = format!("{}: os error 3", git_v2_entry.display());
+        let req_v2 = classify_missing_entry_failures(&missing5, &err_v2, &loaded_v2, |id| {
+            withdrawn5.borrow_mut().push(id.to_string());
+        })
+        .unwrap();
+        // Late v1 Err and late v1 Ok are both ignored cleanly.
+        finish_missing_entry_rescan(
+            &missing5,
+            &req_v1,
+            Err("stale timeout".into()),
+            |_| heard5.set(heard5.get() + 1),
+            |id| withdrawn5.borrow_mut().push(id.to_string()),
+        );
+        finish_missing_entry_rescan(
+            &missing5,
+            &req_v1,
+            Ok(json!({ "plugins": [] })),
+            |_| heard5.set(heard5.get() + 1),
+            |id| withdrawn5.borrow_mut().push(id.to_string()),
+        );
+        assert_eq!(heard5.get(), 0, "stale superseded rescan must not invoke on_heard");
+        assert!(withdrawn5.borrow().is_empty(), "stale superseded rescan must not withdraw v2");
+        // Now v2's file appears and v2's own rescan completes -> restores & reloads v2.
+        std::fs::create_dir_all(&git_v2_snap).unwrap();
+        std::fs::write(&git_v2_entry, "return {}").unwrap();
+        finish_missing_entry_rescan(
+            &missing5,
+            &req_v2,
+            Ok(json!({ "plugins": [] })),
+            |_| {
+                heard5.set(heard5.get() + 1);
+                if missing5.borrow_mut().take_verified_reload(&loaded_v2) {
+                    reloads5.set(reloads5.get() + 1);
+                }
+            },
+            |id| withdrawn5.borrow_mut().push(id.to_string()),
+        );
+        assert_eq!(heard5.get(), 1);
+        assert_eq!(reloads5.get(), 1);
+        assert!(withdrawn5.borrow().is_empty());
+
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reconcile_list_preserves_unready_roots_across_engine_restart_without_forgetting() {
+        let builtin_git = item(json!({ "id": "git", "name": "Git", "builtin": true, "status": "on" }));
+        let builtin_gh = item(json!({ "id": "github", "name": "GitHub", "builtin": true, "status": "on" }));
+        let user_focus = item(json!({
+            "id": "focus", "name": "Focus", "builtin": false, "status": "on",
+            "source": { "kind": "git", "url": "https://a/focus" }
+        }));
+        let user_removed = item(json!({
+            "id": "old", "name": "Old", "builtin": false, "status": "on",
+            "source": { "kind": "git", "url": "https://a/old" }
+        }));
+        let before = vec![
+            user_focus.clone(),
+            builtin_git.clone(),
+            builtin_gh.clone(),
+            user_removed.clone(),
+        ];
+
+        // 1. Restarted engine sends initial pre-scan frame (`user: false, builtin: false, plugins: []`):
+        //    everything is preserved and nothing is forgotten.
+        let (merged0, gone0) = reconcile_list(&before, vec![], false, false);
+        assert!(gone0.is_empty(), "pre-scan frame must not forget plugins: {gone0:?}");
+        assert_eq!(merged0.len(), 4);
+
+        // 2. Restarted engine finishes user scan BEFORE SetBuiltinPlugins (`user: true, builtin: false`):
+        //    built-ins are preserved (ui.persist/ui.state untouched), while deleted user plugin `old` IS forgotten.
+        let (merged1, gone1) = reconcile_list(&before, vec![user_focus.clone()], true, false);
+        let gone1_ids: Vec<&str> = gone1.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(gone1_ids, vec!["old"]);
+        let merged1_ids: Vec<&str> = merged1.iter().map(Item::id).collect();
+        assert_eq!(merged1_ids, vec!["focus", "git", "github"]);
+
+        // 3. Engine recomputes an entry while its root is unready (e.g. revoked user plugin
+        //    downgraded to `pending`): incoming status wins over stale cached item.
+        let focus_revoked = item(json!({
+            "id": "focus", "name": "Focus", "builtin": false, "status": "pending",
+            "source": { "kind": "git", "url": "https://a/focus" }
+        }));
+        let (merged_revoked, gone_revoked) =
+            reconcile_list(&merged1, vec![focus_revoked], false, false);
+        assert!(gone_revoked.is_empty());
+        assert_eq!(
+            merged_revoked.iter().find(|i| i.id() == "focus").unwrap().status(),
+            "pending"
+        );
+
+        // 4. SetBuiltinPlugins completes (`user: true, builtin: true`) and omits `github`:
+        //    now `github` IS forgotten while `git` and `focus` stay.
+        let (merged2, gone2) =
+            reconcile_list(&merged1, vec![user_focus, builtin_git], true, true);
+        let gone2_ids: Vec<&str> = gone2.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(gone2_ids, vec!["github"]);
+        let merged2_ids: Vec<&str> = merged2.iter().map(Item::id).collect();
+        assert_eq!(merged2_ids, vec!["focus", "git"]);
     }
 }
 

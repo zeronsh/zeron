@@ -100,12 +100,14 @@ pub(super) fn release_url() -> anyhow::Result<Option<String>> {
         super::InstallKind::WindowsPortable { directory } => directory.join("zeron.exe"),
         _ => {
             let current = std::env::current_exe()?;
+            let canonical = std::fs::canonicalize(&current).ok().map(super::strip_verbatim_prefix);
+            let effective = canonical.as_deref().unwrap_or(&current);
             match super::validated_windows_trial_install_dir(
-                &current,
+                effective,
                 std::env::var_os(super::INSTALLED_AT_ENV).as_deref(),
-                None,
+                Some(super::current_version()),
             )
-            .or_else(|| managed_directory(&current))
+            .or_else(|| managed_directory(effective))
             {
                 Some(directory) => directory.join("zeron.exe"),
                 None => return Ok(None),

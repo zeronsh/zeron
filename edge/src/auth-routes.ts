@@ -398,20 +398,18 @@ const titleFrom = (value: unknown): string | null | undefined => {
 };
 
 /** `write` against the directory's row for the caller, recording them from
- * WorkOS first when their webhook hasn't landed yet. Undefined when there's
- * no directory, or it won't take them (deleted). */
+ * WorkOS's already-fetched profile when their webhook hasn't landed yet.
+ * Undefined when there's no directory, or it won't take them (deleted). */
 const withRecorded = async <T>(
   env: Env,
-  apiKey: string,
-  userId: string,
+  user: WireProfile,
   write: (directory: NonNullable<ReturnType<typeof userDirectoryStub>>) => Promise<T | undefined>
 ): Promise<T | undefined> => {
-  const directory = userDirectoryStub(env);
-  if (!directory) return undefined;
-  const first = await write(directory);
+  if (!env.USER_DIRECTORY) return undefined;
+  const first = await callUserDirectory(env, write, { safeToRetry: false });
   if (first !== undefined) return first;
-  await directory.upsert(await getUser(apiKey, userId));
-  return write(directory);
+  await callUserDirectory(env, (d) => d.upsert(user), { safeToRetry: false });
+  return callUserDirectory(env, write, { safeToRetry: false });
 };
 
 const unavailable = (): Response => json({ error: "unavailable" }, 503);
@@ -497,13 +495,12 @@ const deleteImage = async (env: Env, userId: string, key: string): Promise<Respo
 /** Point the caller's photo at `key` (null: none), deleting the one replaced. */
 const setPhoto = async (env: Env, url: URL, apiKey: string, userId: string, key: string | null): Promise<Response> => {
   let user: WireProfile;
-  let set: { readonly replaced: string | null } | undefined;
   try {
     user = await getUser(apiKey, userId);
-    set = await withRecorded(env, apiKey, userId, (d) => d.setPhoto(userId, key));
   } catch (e) {
     return upstream(e, "me/photo");
   }
+  const set = await withRecorded(env, user, (d) => d.setPhoto(userId, key));
   if (!set) return unavailable();
   if (set.replaced && set.replaced !== key) await env.BLOBS.delete(photoObject(set.replaced));
   return json(me(user, { ...(await ownProfile(env, userId)), photoKey: key }, url));
@@ -703,12 +700,12 @@ const patchMe = async (request: Request, env: Env, url: URL, apiKey: string, use
     } else {
       user = await getUser(apiKey, userId);
     }
-    if (hasTitle) {
-      const set = await withRecorded(env, apiKey, userId, async (d) => ((await d.setTitle(userId, title ?? null)) ? true : undefined));
-      if (!set) return unavailable();
-    }
   } catch (e) {
     return upstream(e, "me");
+  }
+  if (hasTitle) {
+    const set = await withRecorded(env, user, async (d) => ((await d.setTitle(userId, title ?? null)) ? true : undefined));
+    if (!set) return unavailable();
   }
   if (!name) return json(me(user, await ownProfile(env, userId), url));
   const directory = userDirectoryStub(env);

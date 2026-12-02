@@ -942,14 +942,16 @@ pub const REQUIRED_BUILTIN_PLUGINS: &[&str] = &[
 
 /// Per-release inventory written into a packaged desktop resource root so
 /// startup/repair checks and engine built-in discovery verify both the exact
-/// shipped component inventory and the expected engine version.
+/// shipped component files and the exact expected engine version.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
 pub struct PackageManifest {
     pub engine_version: String,
     #[serde(default)]
     pub ui: Vec<String>,
+    /// Exact map of shipped built-in plugin folder IDs to their staged
+    /// relative file paths (forward-slash separated).
     #[serde(default)]
-    pub builtins: Vec<String>,
+    pub builtins: std::collections::BTreeMap<String, Vec<String>>,
 }
 
 /// Strip Windows' extended-length verbatim prefix strictly from short
@@ -1000,11 +1002,18 @@ pub fn is_real_file(path: &Path) -> bool {
 }
 
 fn safe_relative_package_path(rel: &str) -> bool {
-    !rel.is_empty()
-        && !rel.starts_with('/')
-        && !rel.starts_with('\\')
-        && !rel.contains("..")
-        && !Path::new(rel).is_absolute()
+    if rel.is_empty()
+        || rel.starts_with('/')
+        || rel.ends_with('/')
+        || rel.contains('\\')
+        || rel.contains('\0')
+        || Path::new(rel).is_absolute()
+    {
+        return false;
+    }
+    rel.split('/').all(|part| {
+        !part.is_empty() && part != "." && part != ".." && !part.contains(':')
+    })
 }
 
 fn safe_package_component(name: &str) -> bool {
@@ -1013,6 +1022,37 @@ fn safe_package_component(name: &str) -> bool {
         && !name.contains('/')
         && !name.contains('\\')
         && !name.contains("..")
+        && !name.contains(':')
+        && !name.contains('\0')
+}
+
+/// Verify `base/rel` exists as a real file and every intermediate directory
+/// between `base` and the file is a real directory (never a symlink/junction),
+/// memoizing verified directories in `verified_dirs`.
+fn real_file_within(
+    base: &Path,
+    rel: &str,
+    verified_dirs: &mut std::collections::HashSet<PathBuf>,
+) -> bool {
+    if !safe_relative_package_path(rel) {
+        return false;
+    }
+    let mut cur = base.to_path_buf();
+    let mut parts = rel.split('/').peekable();
+    while let Some(part) = parts.next() {
+        cur.push(part);
+        if parts.peek().is_some() {
+            if !verified_dirs.contains(&cur) {
+                if !is_real_dir(&cur) {
+                    return false;
+                }
+                verified_dirs.insert(cur.clone());
+            }
+        } else {
+            return is_real_file(&cur);
+        }
+    }
+    false
 }
 
 /// Read [`PACKAGE_MANIFEST_FILE`] from `resource_root` if present.
@@ -1031,11 +1071,15 @@ pub fn read_package_manifest(resource_root: &Path) -> Result<Option<PackageManif
     let bytes = std::fs::read(&path).map_err(|_| ())?;
     let manifest: PackageManifest = serde_json::from_slice(&bytes).map_err(|_| ())?;
     parse_version(manifest.engine_version.trim()).ok_or(())?;
-    if !manifest.ui.iter().all(|rel| safe_relative_package_path(rel)) {
+    if manifest.ui.is_empty() || !manifest.ui.iter().all(|rel| safe_relative_package_path(rel)) {
         return Err(());
     }
     if manifest.builtins.is_empty()
-        || !manifest.builtins.iter().all(|id| safe_package_component(id))
+        || !manifest.builtins.iter().all(|(id, files)| {
+            safe_package_component(id)
+                && !files.is_empty()
+                && files.iter().all(|rel| safe_relative_package_path(rel))
+        })
     {
         return Err(());
     }
@@ -1048,7 +1092,10 @@ pub fn bundled_ui_complete(ui: &Path) -> bool {
     is_real_dir(ui) && REQUIRED_UI_FILES.iter().all(|file| is_real_file(&ui.join(file)))
 }
 
-fn bundled_plugins_complete_for<S: AsRef<str>>(dir: &Path, expected: &[S]) -> bool {
+fn bundled_plugins_complete_exact(
+    dir: &Path,
+    expected: &std::collections::BTreeMap<String, Vec<String>>,
+) -> bool {
     if !is_real_dir(dir) || expected.is_empty() {
         return false;
     }
@@ -1056,6 +1103,7 @@ fn bundled_plugins_complete_for<S: AsRef<str>>(dir: &Path, expected: &[S]) -> bo
         return false;
     };
     let mut present = std::collections::HashSet::new();
+    let mut verified_dirs = std::collections::HashSet::new();
     for entry in entries {
         let Ok(entry) = entry else {
             return false;
@@ -1074,6 +1122,11 @@ fn bundled_plugins_complete_for<S: AsRef<str>>(dir: &Path, expected: &[S]) -> bo
         if !meta.is_dir() {
             continue;
         }
+        // Reject any unlisted plugin folder immediately so extra or stale
+        // folders in a package can never pass completeness or gain Author::Zeron.
+        let Some(expected_files) = expected.get(&name) else {
+            return false;
+        };
         let manifest_path = path.join("zeron-plugin.json");
         if !is_real_file(&manifest_path) {
             return false;
@@ -1089,28 +1142,36 @@ fn bundled_plugins_complete_for<S: AsRef<str>>(dir: &Path, expected: &[S]) -> bo
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty())
             .unwrap_or("init.luau");
-        if !safe_relative_package_path(entry_name) {
+        if !real_file_within(&path, entry_name, &mut verified_dirs) {
             return false;
         }
-        if !is_real_file(&path.join(entry_name)) {
+        if !expected_files
+            .iter()
+            .all(|rel| real_file_within(&path, rel, &mut verified_dirs))
+        {
             return false;
         }
         present.insert(name);
     }
-    expected.iter().all(|id| present.contains(id.as_ref()))
+    present.len() == expected.len() && expected.keys().all(|id| present.contains(id))
 }
 
-/// Whether `dir` (`plugins-builtin`) is a real directory containing every
-/// shipped built-in plugin and no half-extracted or symlinked plugin folder.
+/// Whether `dir` (`plugins-builtin`) is a real directory containing the exact
+/// default shipped built-in plugins (`REQUIRED_BUILTIN_PLUGINS`) and no
+/// unlisted, half-extracted, or symlinked plugin folder.
 pub fn bundled_plugins_complete(dir: &Path) -> bool {
-    bundled_plugins_complete_for(dir, REQUIRED_BUILTIN_PLUGINS)
+    let expected: std::collections::BTreeMap<String, Vec<String>> = REQUIRED_BUILTIN_PLUGINS
+        .iter()
+        .map(|id| ((*id).to_owned(), Vec::new()))
+        .collect();
+    bundled_plugins_complete_exact(dir, &expected)
 }
 
 /// Whether a packaged desktop resource root (`Contents/Resources`,
 /// `beta/<version>`, or Linux package root) holds a complete `ui/` folder and
-/// complete `plugins-builtin/` inventory matching [`PACKAGE_MANIFEST_FILE`]
-/// when present (or [`REQUIRED_UI_FILES`] + [`REQUIRED_BUILTIN_PLUGINS`] for
-/// pre-manifest packages).
+/// exact `plugins-builtin/` inventory matching [`PACKAGE_MANIFEST_FILE`]
+/// when present (or [`REQUIRED_UI_FILES`] + exact [`REQUIRED_BUILTIN_PLUGINS`]
+/// for historical pre-manifest packages).
 pub fn packaged_resources_complete(resource_root: &Path) -> bool {
     if !is_real_dir(resource_root) {
         return false;
@@ -1125,18 +1186,20 @@ pub fn packaged_resources_complete(resource_root: &Path) -> bool {
     let plugins = resource_root.join("plugins-builtin");
     match manifest {
         Some(m) => {
-            m.ui.iter().all(|rel| is_real_file(&ui.join(rel)))
-                && bundled_plugins_complete_for(&plugins, &m.builtins)
+            let mut verified_dirs = std::collections::HashSet::new();
+            m.ui.iter()
+                .all(|rel| real_file_within(&ui, rel, &mut verified_dirs))
+                && bundled_plugins_complete_exact(&plugins, &m.builtins)
         }
         None => bundled_plugins_complete(&plugins),
     }
 }
 
 /// Whether a packaged Windows `beta\<version>\` folder has every required
-/// component: a real `engine` directory with `zeron.exe`, complete UI entry
-/// points, and the full shipped built-in plugin inventory. Shared by the
-/// Windows updater/repair flow and desktop startup checks so a partial
-/// extraction never slips past either.
+/// component: a real `engine` directory with `zeron.exe`, complete UI files,
+/// and the exact shipped built-in plugin inventory. Shared by the Windows
+/// updater/repair flow and desktop startup checks so a partial extraction or
+/// unlisted plugin never slips past either.
 pub fn windows_version_files_complete(files: &Path) -> bool {
     let engine_dir = files.join("engine");
     is_real_dir(files)
@@ -1148,25 +1211,25 @@ pub fn windows_version_files_complete(files: &Path) -> bool {
 /// Resolve the single Windows installation root for an executable at `exe`
 /// (and its optional canonicalized path `canonical_exe`).
 ///
-/// Always prefers `canonical_exe` over the raw invocation path so running
-/// Zeron via a symlink or alias resolves the real installation consistently
-/// for startup repair, UI scripts, and engine helper launch alike:
+/// Always selects `canonical_exe.unwrap_or(exe)` once (never falling back to a
+/// raw alias path after canonical trial validation fails) so running Zeron via
+/// a symlink or alias resolves the real installation consistently for startup
+/// repair, UI scripts, and engine helper launch alike:
 /// 1. Verified staged update trial inside a managed install (`ZERON_INSTALLED_AT`).
-/// 2. Parent directory of `canonical_exe` (or `exe` if canonicalization failed).
+/// 2. Parent directory of the selected executable.
 pub fn resolve_windows_install_root(
     exe: &Path,
     canonical_exe: Option<&Path>,
     installed_at_env: Option<&std::ffi::OsStr>,
     expected_version: Option<&str>,
 ) -> Option<PathBuf> {
-    for candidate in [canonical_exe, Some(exe)].into_iter().flatten() {
-        if let Some(dir) =
-            validated_windows_trial_install_dir(candidate, installed_at_env, expected_version)
-        {
-            return Some(dir);
-        }
+    let effective = canonical_exe.unwrap_or(exe);
+    if let Some(dir) =
+        validated_windows_trial_install_dir(effective, installed_at_env, expected_version)
+    {
+        return Some(dir);
     }
-    canonical_exe.unwrap_or(exe).parent().map(Path::to_path_buf)
+    effective.parent().map(Path::to_path_buf)
 }
 
 /// Validate `ZERON_INSTALLED_AT` for a Windows update trial binary at `exe`.
@@ -1226,20 +1289,20 @@ pub fn detect_install() -> InstallKind {
                 return InstallKind::Unmanaged;
             };
             // A new version on trial runs from beside the installation it's
-            // going to become. On Windows, prefer the canonical executable path
-            // and require a verified staged trial.
+            // going to become. On Windows, select the canonical executable once
+            // and require a version-matched verified staged trial.
             #[cfg(windows)]
             {
                 let canonical = std::fs::canonicalize(&exe).ok().map(strip_verbatim_prefix);
-                let env_val = std::env::var_os(INSTALLED_AT_ENV);
-                for candidate in [canonical.as_deref(), Some(exe.as_path())].into_iter().flatten() {
-                    if let Some(installed) =
-                        validated_windows_trial_install_dir(candidate, env_val.as_deref(), None)
-                    {
-                        return InstallKind::WindowsPortable { directory: installed };
-                    }
-                }
                 let effective = canonical.as_deref().unwrap_or(&exe);
+                let env_val = std::env::var_os(INSTALLED_AT_ENV);
+                if let Some(installed) = validated_windows_trial_install_dir(
+                    effective,
+                    env_val.as_deref(),
+                    Some(current_version()),
+                ) {
+                    return InstallKind::WindowsPortable { directory: installed };
+                }
                 let home = std::env::var_os("HOME").map(PathBuf::from);
                 return detect_install_from(effective, home.as_deref());
             }
@@ -4650,16 +4713,53 @@ mod tests {
         assert!(bundled_plugins_complete(&pkg.join("plugins-builtin")));
         assert!(windows_version_files_complete(&pkg));
 
-        // Per-release `package-manifest.json` enforces its listed inventory (e.g. an added built-in).
+        // An unlisted extra plugin folder in `plugins-builtin/` is REJECTED (exact inventory).
+        std::fs::create_dir_all(pkg.join("plugins-builtin/unlisted")).unwrap();
+        std::fs::write(pkg.join("plugins-builtin/unlisted/zeron-plugin.json"), r#"{"id":"unlisted","entry":"init.luau"}"#).unwrap();
+        std::fs::write(pkg.join("plugins-builtin/unlisted/init.luau"), "return {}").unwrap();
+        assert!(!bundled_plugins_complete(&pkg.join("plugins-builtin")));
+        assert!(!windows_version_files_complete(&pkg));
+        std::fs::remove_dir_all(pkg.join("plugins-builtin/unlisted")).unwrap();
+        assert!(windows_version_files_complete(&pkg));
+
+        // Per-release `package-manifest.json` enforces ALL listed UI & plugin runtime files
+        // and rejects missing boot-critical modules (`ui/ds/init.luau`, `git/repo.luau`) or extra folders.
+        std::fs::create_dir_all(pkg.join("ui/ds")).unwrap();
+        std::fs::write(pkg.join("ui/ds/init.luau"), "return {}").unwrap();
+        std::fs::write(pkg.join("plugins-builtin/git/repo.luau"), "return {}").unwrap();
         std::fs::write(
             pkg.join(PACKAGE_MANIFEST_FILE),
-            r#"{"engine_version":"0.3.24","ui":["app.luau","intro.luau","consent.luau","template_consent.luau"],"builtins":["git","github","parallax-scenes","extra"]}"#,
+            serde_json::json!({
+                "engine_version": "0.3.24",
+                "ui": ["app.luau", "intro.luau", "consent.luau", "template_consent.luau", "ds/init.luau"],
+                "builtins": {
+                    "git": ["zeron-plugin.json", "init.luau", "repo.luau"],
+                    "github": ["zeron-plugin.json", "init.luau"],
+                    "parallax-scenes": ["zeron-plugin.json", "init.luau"]
+                }
+            })
+            .to_string(),
         )
         .unwrap();
+        assert!(windows_version_files_complete(&pkg));
+
+        // Missing boot-critical UI module fails completeness.
+        std::fs::remove_file(pkg.join("ui/ds/init.luau")).unwrap();
         assert!(!windows_version_files_complete(&pkg));
-        std::fs::create_dir_all(pkg.join("plugins-builtin/extra")).unwrap();
-        std::fs::write(pkg.join("plugins-builtin/extra/zeron-plugin.json"), r#"{"id":"extra","entry":"init.luau"}"#).unwrap();
-        std::fs::write(pkg.join("plugins-builtin/extra/init.luau"), "return {}").unwrap();
+        std::fs::write(pkg.join("ui/ds/init.luau"), "return {}").unwrap();
+
+        // Missing boot-critical plugin module fails completeness.
+        std::fs::remove_file(pkg.join("plugins-builtin/git/repo.luau")).unwrap();
+        assert!(!windows_version_files_complete(&pkg));
+        std::fs::write(pkg.join("plugins-builtin/git/repo.luau"), "return {}").unwrap();
+        assert!(windows_version_files_complete(&pkg));
+
+        // Extra unlisted built-in plugin fails manifest completeness.
+        std::fs::create_dir_all(pkg.join("plugins-builtin/rogue")).unwrap();
+        std::fs::write(pkg.join("plugins-builtin/rogue/zeron-plugin.json"), r#"{"id":"rogue","entry":"init.luau"}"#).unwrap();
+        std::fs::write(pkg.join("plugins-builtin/rogue/init.luau"), "return {}").unwrap();
+        assert!(!windows_version_files_complete(&pkg));
+        std::fs::remove_dir_all(pkg.join("plugins-builtin/rogue")).unwrap();
         assert!(windows_version_files_complete(&pkg));
 
         // Corrupted package-manifest.json fails closed.
@@ -4685,21 +4785,39 @@ mod tests {
         let install = root.path().join("install");
         let alias = root.path().join("alias");
         let stage = install.join(".zeron-update-1");
+        let decoy = root.path().join("decoy");
+        let decoy_stage = decoy.join(".zeron-update-decoy");
         std::fs::create_dir_all(&stage).unwrap();
         std::fs::create_dir_all(&alias).unwrap();
+        std::fs::create_dir_all(&decoy_stage).unwrap();
         std::fs::write(install.join("zeron-update.json"), "{}").unwrap();
         std::fs::write(stage.join("version"), "0.3.24\n").unwrap();
+        std::fs::write(decoy.join("zeron-update.json"), "{}").unwrap();
+        std::fs::write(decoy_stage.join("version"), "0.3.24\n").unwrap();
 
         let install_exe = install.join("zeron.exe");
         let alias_exe = alias.join("zeron.exe");
         let staged_exe = stage.join("zeron.exe");
+        let decoy_staged_alias = decoy_stage.join("zeron.exe");
         std::fs::write(&install_exe, "").unwrap();
         std::fs::write(&alias_exe, "").unwrap();
         std::fs::write(&staged_exe, "").unwrap();
+        std::fs::write(&decoy_staged_alias, "").unwrap();
 
         // Alias invocation resolves to canonical install root, never alias dir.
         assert_eq!(
             resolve_windows_install_root(&alias_exe, Some(&install_exe), None, Some("0.3.24")),
+            Some(install.clone())
+        );
+        // Raw staging alias inside a valid-looking decoy staging dir CANNOT override
+        // a canonical executable in the real installation.
+        assert_eq!(
+            resolve_windows_install_root(
+                &decoy_staged_alias,
+                Some(&install_exe),
+                Some(decoy.as_os_str()),
+                Some("0.3.24")
+            ),
             Some(install.clone())
         );
         // Verified staged trial resolves to its managed install root.

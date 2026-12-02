@@ -169,12 +169,23 @@ try {
         New-Item -ItemType Directory -Force -Path (Join-Path $files 'engine') | Out-Null
         Copy-Item -LiteralPath $ZgxEngine -Destination (Join-Path $files 'engine/zeron.exe')
         $engineVersion = Get-ZeronVersion $ZgxEngine
-        $builtinIds = @(Get-ChildItem -Directory -LiteralPath (Join-Path $files 'plugins-builtin') | Sort-Object Name | ForEach-Object { $_.Name })
-        @{
+        $uiRoot = ((Resolve-Path -LiteralPath (Join-Path $files 'ui')).Path).TrimEnd('\', '/')
+        $uiFiles = @(Get-ChildItem -File -Recurse -LiteralPath $uiRoot | ForEach-Object {
+            $_.FullName.Substring($uiRoot.Length + 1).Replace('\', '/')
+        } | Sort-Object)
+        $builtinsMap = [ordered]@{}
+        foreach ($dir in Get-ChildItem -Directory -LiteralPath (Join-Path $files 'plugins-builtin') | Sort-Object Name) {
+            $pluginRoot = $dir.FullName.TrimEnd('\', '/')
+            $pluginFiles = @(Get-ChildItem -File -Recurse -LiteralPath $pluginRoot | ForEach-Object {
+                $_.FullName.Substring($pluginRoot.Length + 1).Replace('\', '/')
+            } | Sort-Object)
+            $builtinsMap[$dir.Name] = $pluginFiles
+        }
+        [ordered]@{
             engine_version = $engineVersion
-            ui = @('app.luau', 'intro.luau', 'consent.luau', 'template_consent.luau')
-            builtins = $builtinIds
-        } | ConvertTo-Json -Depth 3 | Set-Content -Encoding utf8NoBOM -LiteralPath (Join-Path $files 'package-manifest.json')
+            ui = $uiFiles
+            builtins = $builtinsMap
+        } | ConvertTo-Json -Depth 4 | Set-Content -Encoding utf8NoBOM -LiteralPath (Join-Path $files 'package-manifest.json')
         Copy-Item -Path 'apps/zgx/fonts/*-OFL.txt' -Destination $licenses
     }
     Compress-Archive -Path "$stage/*" -DestinationPath "$stage.zip" -Force

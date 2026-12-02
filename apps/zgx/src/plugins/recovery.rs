@@ -194,19 +194,28 @@ impl MissingSnapshots {
         if self.exhausted.contains(&(id.to_owned(), entry.clone())) {
             return MissingDisposition::Exhausted;
         }
+        self.verified_reload.remove(id);
         self.pending.insert(id.to_owned(), entry);
         MissingDisposition::RequestRescan
     }
 
-    /// Promote `ids` whose `ListPlugins` rescan succeeded so the immediately
-    /// following `apply()` forces a verified same-hash reload once on disk.
-    pub fn rescan_succeeded(&mut self, ids: &[String]) {
-        for id in ids {
-            if let Some(entry) = self.pending.remove(id) {
+    /// Promote exact `(id, entry)` pairs in `requested` that are still the
+    /// current pending missing entry so the immediately following `apply()`
+    /// forces a verified same-hash reload once on disk. Returns whether at
+    /// least one requested pair was still current (if `false`, a newer version
+    /// or reload superseded this rescan and its stale response should be
+    /// ignored).
+    pub fn rescan_succeeded(&mut self, requested: &[(String, PathBuf)]) -> bool {
+        let mut promoted_any = false;
+        for (id, entry) in requested {
+            if self.pending.get(id) == Some(entry) {
+                self.pending.remove(id);
                 self.exhausted.insert((id.clone(), entry.clone()));
-                self.verified_reload.insert(id.clone(), entry);
+                self.verified_reload.insert(id.clone(), entry.clone());
+                promoted_any = true;
             }
         }
+        promoted_any
     }
 
     /// Clear any verified restorations that are now back on disk and return
@@ -241,19 +250,27 @@ impl MissingSnapshots {
         restored
     }
 
-    /// Any plugin ids in `ids` still unresolved after the engine rescan
-    /// completed (either the RPC failed or the file was still missing after
-    /// `heard(&list)`), removing them from active tracking and marking them
-    /// exhausted so the caller can withdraw them cleanly.
-    pub fn drain_unresolved_for(&mut self, ids: &[String]) -> Vec<String> {
+    /// Any `(id, entry)` pairs in `requested` still actively unresolved after
+    /// the engine rescan completed (either the RPC failed or the file was still
+    /// missing after `heard(&list)`), removing only those exact pairs and
+    /// marking them exhausted without ever touching a newer superseded entry.
+    pub fn drain_unresolved_for(&mut self, requested: &[(String, PathBuf)]) -> Vec<String> {
         let mut unresolved = Vec::new();
-        for id in ids {
-            let still_missing = match (self.pending.remove(id), self.verified_reload.remove(id)) {
-                (Some(entry), _) | (_, Some(entry)) => Some(entry),
-                (None, None) => None,
+        for (id, entry) in requested {
+            let removed_pending = if self.pending.get(id) == Some(entry) {
+                self.pending.remove(id);
+                true
+            } else {
+                false
             };
-            if let Some(entry) = still_missing {
-                self.exhausted.insert((id.clone(), entry));
+            let removed_verified = if self.verified_reload.get(id) == Some(entry) {
+                self.verified_reload.remove(id);
+                true
+            } else {
+                false
+            };
+            if removed_pending || removed_verified {
+                self.exhausted.insert((id.clone(), entry.clone()));
                 unresolved.push(id.clone());
             }
         }
@@ -465,10 +482,11 @@ mod tests {
         // even if the file has already reappeared on disk.
         assert!(!tracker.take_verified_reload_with(&want, |p| p == entry));
         assert_eq!(tracker.note_missing("git", entry.clone()), MissingDisposition::PendingRescan);
+        let req = vec![("git".to_string(), entry.clone())];
         // Once ListPlugins succeeds, take_verified_reload signals a forced same-hash reload.
-        tracker.rescan_succeeded(&["git".to_string()]);
+        assert!(tracker.rescan_succeeded(&req));
         assert!(tracker.take_verified_reload_with(&want, |p| p == entry));
-        assert!(tracker.drain_unresolved_for(&["git".to_string()]).is_empty());
+        assert!(tracker.drain_unresolved_for(&req).is_empty());
         // Subsequent apply with no new failure does not trigger another reload.
         assert!(!tracker.take_verified_reload_with(&want, |p| p == entry));
         // If the reloaded exact same entry STILL fails again, it is now Exhausted.
@@ -481,7 +499,7 @@ mod tests {
             cell.borrow_mut().note_missing("git", entry.clone()),
             MissingDisposition::RequestRescan
         );
-        let unresolved = cell.borrow_mut().drain_unresolved_for(&["git".to_string()]);
+        let unresolved = cell.borrow_mut().drain_unresolved_for(&req);
         assert_eq!(unresolved, vec!["git".to_string()]);
         for _id in unresolved {
             assert!(!cell.borrow_mut().take_verified_reload_with(&want, |_| false));
@@ -490,5 +508,32 @@ mod tests {
             cell.borrow_mut().note_missing("git", entry),
             MissingDisposition::Exhausted
         );
+    }
+
+    #[test]
+    fn late_rescan_completion_never_withdraws_or_exhausts_newer_superseded_entry() {
+        let dir = std::env::temp_dir().join(format!("zeron-missing-superseded-{}", std::process::id()));
+        let v1 = dir.join("git/1111111111111111/init.luau");
+        let v2 = dir.join("git/2222222222222222/init.luau");
+        let want_v2 = vec![Plugin { name: "git".into(), entry: v2.clone(), grants: vec![] }];
+
+        let mut tracker = MissingSnapshots::default();
+        assert_eq!(tracker.note_missing("git", v1.clone()), MissingDisposition::RequestRescan);
+        let req_v1 = vec![("git".to_string(), v1.clone())];
+
+        // Newer version v2 arrives and also requests a rescan before v1's finishes.
+        assert_eq!(tracker.note_missing("git", v2.clone()), MissingDisposition::RequestRescan);
+        let req_v2 = vec![("git".to_string(), v2.clone())];
+
+        // Stale v1 rescan returns late (both Ok and Err paths): must NOT promote,
+        // withdraw, or exhaust v2.
+        assert!(!tracker.rescan_succeeded(&req_v1));
+        assert!(tracker.drain_unresolved_for(&req_v1).is_empty());
+        assert_eq!(tracker.note_missing("git", v2.clone()), MissingDisposition::PendingRescan);
+
+        // Now v2's own rescan succeeds and restores v2 cleanly.
+        assert!(tracker.rescan_succeeded(&req_v2));
+        assert!(tracker.take_verified_reload_with(&want_v2, |p| p == v2));
+        assert!(tracker.drain_unresolved_for(&req_v2).is_empty());
     }
 }

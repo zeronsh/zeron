@@ -26,9 +26,45 @@ pub fn snapshot_dir(plugins_dir: &Path, id: &str, hash: &str) -> PathBuf {
         .join(&hash[..hash.len().min(16)])
 }
 
+fn validate_component(name: &str, label: &str) -> Result<(), String> {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains(['/', '\\', '\0'])
+    {
+        return Err(format!("invalid {label}: {name:?}"));
+    }
+    Ok(())
+}
+
+/// Create any missing subdirectories for `rel` strictly inside `base` without
+/// ever creating missing ancestors above `base`.
+fn ensure_subdir_within(base: &Path, rel: &str) -> Result<PathBuf, String> {
+    let to = zeron_plugin_guard::path::join(base, rel)?;
+    if let Some(parent) = to.parent()
+        && let Ok(rel_parent) = parent.strip_prefix(base)
+    {
+        let mut cur = base.to_path_buf();
+        for comp in rel_parent.components() {
+            cur.push(comp);
+            match std::fs::create_dir(&cur) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+    }
+    Ok(to)
+}
+
 /// Make `<id>/<hash16>/` from the plugin's folder unless it's already there.
 /// Copies into a temp dir, checks every copy against `files`, then renames
 /// it into place: a snapshot is never modified once it exists.
+///
+/// Anchors every ancestor check, directory creation, and cleanup deletion to
+/// already-opened directory handles (`plugins_dir` → `.loaded` → `<id>`) so
+/// swapping `.loaded` or `<id>` to a symlink/junction can never redirect
+/// cleanup or snapshot writes outside `.loaded` (R25).
 pub fn ensure(
     plugins_dir: &Path,
     id: &str,
@@ -39,71 +75,184 @@ pub fn ensure(
     manifest_bytes: &[u8],
     files: &FileHashes,
 ) -> Result<PathBuf, String> {
+    let hash_dir = &hash[..hash.len().min(16)];
+    validate_component(id, "plugin id")?;
+    validate_component(hash_dir, "snapshot hash")?;
+    if matches!(
+        std::fs::symlink_metadata(plugins_dir),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound
+    ) {
+        std::fs::create_dir_all(plugins_dir).map_err(|e| e.to_string())?;
+    }
     let target = snapshot_dir(plugins_dir, id, hash);
-    // The folders above it must be real directories (a link would put it
-    // anywhere). Fail closed if an unverified ancestor cannot be removed.
-    for dir in [plugins_dir.join(LOADED_DIR), plugins_dir.join(LOADED_DIR).join(id)] {
-        match std::fs::symlink_metadata(&dir) {
-            Ok(meta) if !is_real_dir(&meta) => {
-                remove_checked(&dir)?;
-                if std::fs::symlink_metadata(&dir).is_ok() {
-                    return Err(format!("couldn't remove non-directory {}", dir.display()));
+    let parent = target.parent().ok_or("no parent")?.to_path_buf();
+    let temp_name = format!(".tmp-{}", crate::new_id());
+    let temp = parent.join(&temp_name);
+
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsFd as _;
+        let loaded_cstr = unix_nofollow::cstr_name(std::ffi::OsStr::new(LOADED_DIR))
+            .map_err(|e| e.to_string())?;
+        let id_cstr = unix_nofollow::cstr_name(std::ffi::OsStr::new(id))
+            .map_err(|e| e.to_string())?;
+        let hash_cstr = unix_nofollow::cstr_name(std::ffi::OsStr::new(hash_dir))
+            .map_err(|e| e.to_string())?;
+        let temp_cstr = unix_nofollow::cstr_name(std::ffi::OsStr::new(&temp_name))
+            .map_err(|e| e.to_string())?;
+
+        let plugins_fd = unix_nofollow::open_dir_nofollow(plugins_dir).map_err(|e| e.to_string())?;
+        let loaded_fd = unix_nofollow::ensure_child_dir_nofollow(plugins_fd.as_fd(), &loaded_cstr)
+            .map_err(|e| e.to_string())?;
+        let id_fd = unix_nofollow::ensure_child_dir_nofollow(loaded_fd.as_fd(), &id_cstr)
+            .map_err(|e| e.to_string())?;
+
+        match unix_nofollow::openat_dir_nofollow_classified(id_fd.as_fd(), &hash_cstr)
+            .map_err(|e| e.to_string())?
+        {
+            unix_nofollow::OpenChildDir::RealDir(existing) => {
+                match verify(&target, manifest_bytes, files) {
+                    Ok(()) => return Ok(target),
+                    Err(why) => {
+                        tracing::warn!(plugin = %id, %why, "plugins: a snapshot didn't match what it should hold; made again");
+                        drop(existing);
+                        unix_nofollow::remove_at_nofollow(id_fd.as_fd(), &hash_cstr)
+                            .map_err(|e| e.to_string())?;
+                    }
                 }
             }
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.to_string()),
+            unix_nofollow::OpenChildDir::NotDirOrLink => {
+                unix_nofollow::unlink_non_dir_at(id_fd.as_fd(), &hash_cstr)
+                    .map_err(|e| e.to_string())?;
+            }
+            unix_nofollow::OpenChildDir::NotFound => {}
         }
+
+        let result = (|| -> Result<(), String> {
+            unix_nofollow::mkdir_at(id_fd.as_fd(), &temp_cstr).map_err(|e| e.to_string())?;
+            let _temp_fd = unix_nofollow::openat_dir_nofollow(id_fd.as_fd(), &temp_cstr)
+                .map_err(|e| e.to_string())?;
+            for (rel, expected) in files {
+                let from = zeron_plugin_guard::path::join(source, rel)?;
+                let to = ensure_subdir_within(&temp, rel)?;
+                // Refuse a link that appeared since the scan.
+                let meta = std::fs::symlink_metadata(&from).map_err(|e| e.to_string())?;
+                if !meta.file_type().is_file() {
+                    return Err(format!("{rel} changed"));
+                }
+                std::fs::copy(&from, &to).map_err(|e| e.to_string())?;
+                let copied = std::fs::read(&to).map_err(|e| e.to_string())?;
+                if &sha256_hex(&copied) != expected {
+                    return Err(format!("{rel} changed while it was copied"));
+                }
+            }
+            std::fs::write(temp.join(MANIFEST_FILE), manifest_bytes).map_err(|e| e.to_string())?;
+            read_only(&temp);
+            drop(_temp_fd);
+            match unix_nofollow::rename_at(id_fd.as_fd(), &temp_cstr, &hash_cstr) {
+                Ok(()) => Ok(()),
+                // Another rescan made it first (and it's a real dir under `id_fd`
+                // holding exactly the signed files).
+                Err(_)
+                    if matches!(
+                        unix_nofollow::openat_dir_nofollow_classified(id_fd.as_fd(), &hash_cstr),
+                        Ok(unix_nofollow::OpenChildDir::RealDir(_))
+                    ) && verify(&target, manifest_bytes, files).is_ok() =>
+                {
+                    let _ = unix_nofollow::remove_at_nofollow(id_fd.as_fd(), &temp_cstr);
+                    Ok(())
+                }
+                Err(e) => Err(e.to_string()),
+            }
+        })();
+        if result.is_err() {
+            let _ = unix_nofollow::remove_at_nofollow(id_fd.as_fd(), &temp_cstr);
+        }
+        return result.map(|()| target);
     }
-    if std::fs::symlink_metadata(&target).is_ok() {
-        match verify(&target, manifest_bytes, files) {
-            Ok(()) => return Ok(target),
-            Err(why) => {
-                tracing::warn!(plugin = %id, %why, "plugins: a snapshot didn't match what it should hold; made again");
-                remove_checked(&target)?;
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsHandle as _;
+        let loaded_u16 = win_nofollow::encode_name(std::ffi::OsStr::new(LOADED_DIR));
+        let id_u16 = win_nofollow::encode_name(std::ffi::OsStr::new(id));
+        let hash_u16 = win_nofollow::encode_name(std::ffi::OsStr::new(hash_dir));
+        let temp_u16 = win_nofollow::encode_name(std::ffi::OsStr::new(&temp_name));
+
+        let plugins_dir_h =
+            win_nofollow::open_dir_nofollow(plugins_dir).map_err(|e| e.to_string())?;
+        let loaded_dir_h =
+            win_nofollow::ensure_child_dir_nofollow(plugins_dir_h.as_handle(), &loaded_u16)
+                .map_err(|e| e.to_string())?;
+        let id_dir_h = win_nofollow::ensure_child_dir_nofollow(loaded_dir_h.as_handle(), &id_u16)
+            .map_err(|e| e.to_string())?;
+
+        match win_nofollow::open_child_dir_nofollow_classified(id_dir_h.as_handle(), &hash_u16)
+            .map_err(|e| e.to_string())?
+        {
+            win_nofollow::OpenChildDir::RealDir(existing) => {
+                drop(existing);
+                match verify(&target, manifest_bytes, files) {
+                    Ok(()) => return Ok(target),
+                    Err(why) => {
+                        tracing::warn!(plugin = %id, %why, "plugins: a snapshot didn't match what it should hold; made again");
+                        win_nofollow::remove_child_nofollow(id_dir_h.as_handle(), &hash_u16)
+                            .map_err(|e| e.to_string())?;
+                    }
+                }
             }
+            win_nofollow::OpenChildDir::NotDirOrReparse => {
+                win_nofollow::delete_child_non_dir_or_reparse(id_dir_h.as_handle(), &hash_u16)
+                    .map_err(|e| e.to_string())?;
+            }
+            win_nofollow::OpenChildDir::NotFound => {}
         }
+
+        let result = (|| -> Result<(), String> {
+            let temp_dir_h =
+                win_nofollow::create_child_dir_nofollow(id_dir_h.as_handle(), &temp_u16)
+                    .map_err(|e| e.to_string())?;
+            drop(temp_dir_h);
+            for (rel, expected) in files {
+                let from = zeron_plugin_guard::path::join(source, rel)?;
+                let to = ensure_subdir_within(&temp, rel)?;
+                // Refuse a link that appeared since the scan.
+                let meta = std::fs::symlink_metadata(&from).map_err(|e| e.to_string())?;
+                if !meta.file_type().is_file() {
+                    return Err(format!("{rel} changed"));
+                }
+                std::fs::copy(&from, &to).map_err(|e| e.to_string())?;
+                let copied = std::fs::read(&to).map_err(|e| e.to_string())?;
+                if &sha256_hex(&copied) != expected {
+                    return Err(format!("{rel} changed while it was copied"));
+                }
+            }
+            std::fs::write(temp.join(MANIFEST_FILE), manifest_bytes).map_err(|e| e.to_string())?;
+            read_only(&temp);
+            match std::fs::rename(&temp, &target) {
+                Ok(()) => Ok(()),
+                // Another rescan made it first (and it's a real dir under `id_dir_h`
+                // holding exactly the signed files).
+                Err(_)
+                    if matches!(
+                        win_nofollow::open_child_dir_nofollow_classified(
+                            id_dir_h.as_handle(),
+                            &hash_u16,
+                        ),
+                        Ok(win_nofollow::OpenChildDir::RealDir(_))
+                    ) && verify(&target, manifest_bytes, files).is_ok() =>
+                {
+                    let _ = win_nofollow::remove_child_nofollow(id_dir_h.as_handle(), &temp_u16);
+                    Ok(())
+                }
+                Err(e) => Err(e.to_string()),
+            }
+        })();
+        if result.is_err() {
+            let _ = win_nofollow::remove_child_nofollow(id_dir_h.as_handle(), &temp_u16);
+        }
+        result.map(|()| target)
     }
-    let parent = target.parent().ok_or("no parent")?.to_path_buf();
-    std::fs::create_dir_all(&parent).map_err(|e| e.to_string())?;
-    real_dir(&plugins_dir.join(LOADED_DIR))?;
-    real_dir(&parent)?;
-    let temp = parent.join(format!(".tmp-{}", crate::new_id()));
-    let result = (|| -> Result<(), String> {
-        std::fs::create_dir_all(&temp).map_err(|e| e.to_string())?;
-        for (rel, expected) in files {
-            let from = zeron_plugin_guard::path::join(source, rel)?;
-            let to = zeron_plugin_guard::path::join(&temp, rel)?;
-            if let Some(dir) = to.parent() {
-                std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-            }
-            // Refuse a link that appeared since the scan.
-            let meta = std::fs::symlink_metadata(&from).map_err(|e| e.to_string())?;
-            if !meta.file_type().is_file() {
-                return Err(format!("{rel} changed"));
-            }
-            std::fs::copy(&from, &to).map_err(|e| e.to_string())?;
-            let copied = std::fs::read(&to).map_err(|e| e.to_string())?;
-            if &sha256_hex(&copied) != expected {
-                return Err(format!("{rel} changed while it was copied"));
-            }
-        }
-        std::fs::write(temp.join(MANIFEST_FILE), manifest_bytes).map_err(|e| e.to_string())?;
-        read_only(&temp);
-        match std::fs::rename(&temp, &target) {
-            Ok(()) => Ok(()),
-            // Another rescan made it first (and it's what it should be).
-            Err(_) if verify(&target, manifest_bytes, files).is_ok() => {
-                remove(&temp);
-                Ok(())
-            }
-            Err(e) => Err(e.to_string()),
-        }
-    })();
-    if result.is_err() {
-        remove(&temp);
-    }
-    result.map(|()| target)
 }
 
 /// Every file under `dir`, by its `/` path: refused if anything in it is
@@ -249,6 +398,12 @@ mod unix_nofollow {
         Ok(unsafe { OwnedFd::from_raw_fd(fd) })
     }
 
+    pub(super) enum OpenChildDir {
+        RealDir(OwnedFd),
+        NotDirOrLink,
+        NotFound,
+    }
+
     /// Open child `name` under `dir_fd` strictly as a real directory without
     /// following symlinks.
     pub(super) fn openat_dir_nofollow(dir_fd: BorrowedFd<'_>, name: &CStr) -> io::Result<OwnedFd> {
@@ -260,6 +415,95 @@ mod unix_nofollow {
         }
         // SAFETY: `fd` is a newly opened owned descriptor.
         Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+
+    /// Open child `name` under `dir_fd` as a real directory, distinguishing
+    /// confirmed symlink/non-directory (`ELOOP`/`ENOTDIR`) and `NotFound` from
+    /// indeterminate errors (`EACCES`, `EMFILE`, `EIO`, …).
+    pub(super) fn openat_dir_nofollow_classified(
+        dir_fd: BorrowedFd<'_>,
+        name: &CStr,
+    ) -> io::Result<OpenChildDir> {
+        match openat_dir_nofollow(dir_fd, name) {
+            Ok(fd) => Ok(OpenChildDir::RealDir(fd)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(OpenChildDir::NotFound),
+            Err(e) if matches!(e.raw_os_error(), Some(libc::ELOOP) | Some(libc::ENOTDIR)) => {
+                Ok(OpenChildDir::NotDirOrLink)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Unlink a non-directory entry (file or symlink) strictly without
+    /// `AT_REMOVEDIR`, so the kernel refuses to delete a real directory if one
+    /// was concurrently swapped into place.
+    pub(super) fn unlink_non_dir_at(dir_fd: BorrowedFd<'_>, name: &CStr) -> io::Result<()> {
+        // SAFETY: `dir_fd` is valid and `name` is NUL-terminated.
+        let rc = unsafe { libc::unlinkat(dir_fd.as_raw_fd(), name.as_ptr(), 0) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::NotFound {
+                Ok(())
+            } else {
+                Err(err)
+            }
+        }
+    }
+
+    pub(super) fn mkdir_at(dir_fd: BorrowedFd<'_>, name: &CStr) -> io::Result<()> {
+        // SAFETY: `dir_fd` is valid and `name` is NUL-terminated.
+        let rc = unsafe { libc::mkdirat(dir_fd.as_raw_fd(), name.as_ptr(), 0o755) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::AlreadyExists {
+                Ok(())
+            } else {
+                Err(err)
+            }
+        }
+    }
+
+    /// Ensure child `name` under `dir_fd` exists as a real directory (replacing
+    /// only a confirmed symlink/non-directory via non-recursive `unlinkat` and
+    /// failing closed on indeterminate errors or failed unlink).
+    pub(super) fn ensure_child_dir_nofollow(
+        dir_fd: BorrowedFd<'_>,
+        name: &CStr,
+    ) -> io::Result<OwnedFd> {
+        for _ in 0..4 {
+            match openat_dir_nofollow_classified(dir_fd, name)? {
+                OpenChildDir::RealDir(fd) => return Ok(fd),
+                OpenChildDir::NotFound => {
+                    mkdir_at(dir_fd, name)?;
+                }
+                OpenChildDir::NotDirOrLink => {
+                    unlink_non_dir_at(dir_fd, name)?;
+                    mkdir_at(dir_fd, name)?;
+                }
+            }
+        }
+        openat_dir_nofollow(dir_fd, name)
+    }
+
+    pub(super) fn rename_at(dir_fd: BorrowedFd<'_>, from: &CStr, to: &CStr) -> io::Result<()> {
+        // SAFETY: `dir_fd` is valid and `from`/`to` are NUL-terminated.
+        let rc = unsafe {
+            libc::renameat(
+                dir_fd.as_raw_fd(),
+                from.as_ptr(),
+                dir_fd.as_raw_fd(),
+                to.as_ptr(),
+            )
+        };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
     }
 
     pub(super) fn lstat_at(dir_fd: BorrowedFd<'_>, name: &CStr) -> io::Result<libc::stat> {
@@ -413,11 +657,15 @@ mod win_nofollow {
 
     const OBJ_DONT_REPARSE: u32 = 0x0000_1000;
     const FILE_DIRECTORY_FILE: u32 = 0x0000_0001;
+    const FILE_CREATE: u32 = 0x0000_0002;
     const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x0000_0020;
     const FILE_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
     const STATUS_DELETE_PENDING: i32 = 0xC000_0056u32 as i32;
     const STATUS_INVALID_PARAMETER: i32 = 0xC000_000Du32 as i32;
+    const STATUS_REPARSE_POINT_ENCOUNTERED: i32 = 0xC000_050Bu32 as i32;
+    const ERROR_DIRECTORY: i32 = 267;
     const ERROR_DELETE_PENDING: i32 = 303;
+    const ERROR_REPARSE_POINT_ENCOUNTERED: i32 = 4395;
     const MAX_DELETE_RETRIES: usize = 50;
 
     #[repr(C)]
@@ -453,7 +701,57 @@ mod win_nofollow {
             share_access: u32,
             open_options: u32,
         ) -> i32;
+        fn NtCreateFile(
+            file_handle: *mut HANDLE,
+            desired_access: u32,
+            object_attributes: *const ObjectAttributes,
+            io_status_block: *mut IoStatusBlock,
+            allocation_size: *const i64,
+            file_attributes: u32,
+            share_access: u32,
+            create_disposition: u32,
+            create_options: u32,
+            ea_buffer: *mut core::ffi::c_void,
+            ea_length: u32,
+        ) -> i32;
         fn RtlNtStatusToDosError(status: i32) -> u32;
+    }
+
+    pub(super) enum OpenChildDir {
+        RealDir(OwnedHandle),
+        NotDirOrReparse,
+        NotFound,
+    }
+
+    fn validate_child_name(name: &[u16]) -> io::Result<u16> {
+        if name.is_empty()
+            || name == [b'.' as u16]
+            || name == [b'.' as u16, b'.' as u16]
+            || name
+                .iter()
+                .any(|&c| c == 0 || c == b'\\' as u16 || c == b'/' as u16)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid single-component child name",
+            ));
+        }
+        name.len()
+            .checked_mul(2)
+            .and_then(|n| u16::try_from(n).ok())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "name too long"))
+    }
+
+    fn ntstatus_to_io_error(status: i32) -> io::Error {
+        if status == STATUS_DELETE_PENDING {
+            io::Error::from_raw_os_error(ERROR_DELETE_PENDING)
+        } else if status == STATUS_REPARSE_POINT_ENCOUNTERED {
+            io::Error::from_raw_os_error(ERROR_REPARSE_POINT_ENCOUNTERED)
+        } else {
+            // SAFETY: pure status-code conversion.
+            let dos = unsafe { RtlNtStatusToDosError(status) };
+            io::Error::from_raw_os_error(dos as i32)
+        }
     }
 
     pub(super) struct DirEntry {
@@ -522,11 +820,7 @@ mod win_nofollow {
         options: u32,
     ) -> io::Result<OwnedHandle> {
         static ATTRS: AtomicU32 = AtomicU32::new(OBJ_DONT_REPARSE);
-        let byte_len = name
-            .len()
-            .checked_mul(2)
-            .and_then(|n| u16::try_from(n).ok())
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "name too long"))?;
+        let byte_len = validate_child_name(name)?;
         let uname = UnicodeString {
             length: byte_len,
             maximum_length: byte_len,
@@ -564,32 +858,176 @@ mod win_nofollow {
             }
             other => other,
         };
-        res.map_err(|status| {
-            if status == STATUS_DELETE_PENDING {
-                io::Error::from_raw_os_error(ERROR_DELETE_PENDING)
-            } else {
-                // SAFETY: pure status-code conversion.
-                let dos = unsafe { RtlNtStatusToDosError(status) };
-                io::Error::from_raw_os_error(dos as i32)
-            }
-        })
+        res.map_err(ntstatus_to_io_error)
     }
 
-    pub(super) fn open_child_dir_nofollow(
+    /// Create child directory `name` strictly inside an already-open `parent`
+    /// directory handle via `NtCreateFile(FILE_CREATE | FILE_DIRECTORY_FILE)`,
+    /// never resolving an ancestor path.
+    pub(super) fn create_child_dir_nofollow(
         parent: BorrowedHandle<'_>,
         name: &[u16],
     ) -> io::Result<OwnedHandle> {
-        let handle = open_child_nofollow(
+        static ATTRS: AtomicU32 = AtomicU32::new(OBJ_DONT_REPARSE);
+        let byte_len = validate_child_name(name)?;
+        let uname = UnicodeString {
+            length: byte_len,
+            maximum_length: byte_len,
+            buffer: name.as_ptr() as *mut u16,
+        };
+        let access = FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+        let share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+        let create_options =
+            FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT;
+
+        let try_create = |attrs: u32| -> Result<OwnedHandle, i32> {
+            let obj = ObjectAttributes {
+                length: std::mem::size_of::<ObjectAttributes>() as u32,
+                root_directory: parent.as_raw_handle(),
+                object_name: &uname,
+                attributes: attrs,
+                security_descriptor: ptr::null_mut(),
+                security_quality_of_service: ptr::null_mut(),
+            };
+            let mut raw: HANDLE = ptr::null_mut();
+            let mut iosb = IoStatusBlock { status: 0, information: 0 };
+            // SAFETY: `obj` and `uname` live across the synchronous `NtCreateFile` call.
+            let status = unsafe {
+                NtCreateFile(
+                    &mut raw,
+                    access,
+                    &obj,
+                    &mut iosb,
+                    ptr::null(),
+                    FILE_ATTRIBUTE_DIRECTORY,
+                    share,
+                    FILE_CREATE,
+                    create_options,
+                    ptr::null_mut(),
+                    0,
+                )
+            };
+            if status >= 0 {
+                // SAFETY: `raw` is a newly created kernel handle on NT_SUCCESS.
+                Ok(unsafe { OwnedHandle::from_raw_handle(raw) })
+            } else {
+                Err(status)
+            }
+        };
+
+        let cur = ATTRS.load(Ordering::Relaxed);
+        let handle = match try_create(cur) {
+            Err(STATUS_INVALID_PARAMETER) if cur == OBJ_DONT_REPARSE => {
+                ATTRS.store(0, Ordering::Relaxed);
+                try_create(0)
+            }
+            other => other,
+        }
+        .map_err(ntstatus_to_io_error)?;
+        let attrs = handle_attrs(handle.as_handle())?;
+        if !attrs_is_real_dir(attrs) {
+            return Err(io::Error::other("created child is not a real directory"));
+        }
+        Ok(handle)
+    }
+
+    /// Open child `name` under `parent` as a real directory, distinguishing
+    /// confirmed non-directory / reparse point and `NotFound` from
+    /// indeterminate errors (`ERROR_ACCESS_DENIED` on an unreadable real
+    /// directory, sharing violations, handle limits, …).
+    pub(super) fn open_child_dir_nofollow_classified(
+        parent: BorrowedHandle<'_>,
+        name: &[u16],
+    ) -> io::Result<OpenChildDir> {
+        match open_child_nofollow(
             parent,
             name,
             FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
             FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
-        )?;
-        let attrs = handle_attrs(handle.as_handle())?;
-        if !attrs_is_real_dir(attrs) {
-            return Err(io::Error::other("not a real directory"));
+        ) {
+            Ok(handle) => {
+                let attrs = handle_attrs(handle.as_handle())?;
+                if attrs_is_real_dir(attrs) {
+                    Ok(OpenChildDir::RealDir(handle))
+                } else {
+                    drop(handle);
+                    Ok(OpenChildDir::NotDirOrReparse)
+                }
+            }
+            Err(e)
+                if e.kind() == io::ErrorKind::NotFound
+                    || e.raw_os_error() == Some(ERROR_DELETE_PENDING) =>
+            {
+                Ok(OpenChildDir::NotFound)
+            }
+            Err(e)
+                if matches!(
+                    e.raw_os_error(),
+                    Some(ERROR_DIRECTORY) | Some(ERROR_REPARSE_POINT_ENCOUNTERED)
+                ) =>
+            {
+                Ok(OpenChildDir::NotDirOrReparse)
+            }
+            Err(e) if e.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) => {
+                // Probe attributes only to tell a non-directory / reparse point
+                // apart from an unreadable real directory; stay indeterminate
+                // (Err) if attributes cannot be read or confirm a real dir.
+                match open_child_nofollow(parent, name, FILE_READ_ATTRIBUTES, 0) {
+                    Ok(probe) => {
+                        let attrs = handle_attrs(probe.as_handle())?;
+                        if !attrs_is_real_dir(attrs) {
+                            Ok(OpenChildDir::NotDirOrReparse)
+                        } else {
+                            Err(e)
+                        }
+                    }
+                    Err(pe)
+                        if pe.kind() == io::ErrorKind::NotFound
+                            || pe.raw_os_error() == Some(ERROR_DELETE_PENDING) =>
+                    {
+                        Ok(OpenChildDir::NotFound)
+                    }
+                    Err(pe)
+                        if pe.raw_os_error() == Some(ERROR_REPARSE_POINT_ENCOUNTERED) =>
+                    {
+                        Ok(OpenChildDir::NotDirOrReparse)
+                    }
+                    Err(_) => Err(e),
+                }
+            }
+            Err(e) => Err(e),
         }
-        Ok(handle)
+    }
+
+    /// Ensure child `name` under `parent` exists as a real directory, replacing
+    /// only a confirmed non-directory / reparse point via non-recursive handle
+    /// deletion and failing closed on indeterminate errors.
+    pub(super) fn ensure_child_dir_nofollow(
+        parent: BorrowedHandle<'_>,
+        name: &[u16],
+    ) -> io::Result<OwnedHandle> {
+        for _ in 0..4 {
+            match open_child_dir_nofollow_classified(parent, name)? {
+                OpenChildDir::RealDir(handle) => return Ok(handle),
+                OpenChildDir::NotFound => match create_child_dir_nofollow(parent, name) {
+                    Ok(handle) => return Ok(handle),
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => return Err(e),
+                },
+                OpenChildDir::NotDirOrReparse => {
+                    delete_child_non_dir_or_reparse(parent, name)?;
+                    match create_child_dir_nofollow(parent, name) {
+                        Ok(handle) => return Ok(handle),
+                        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
+        }
+        match open_child_dir_nofollow_classified(parent, name)? {
+            OpenChildDir::RealDir(handle) => Ok(handle),
+            _ => Err(io::Error::other("not a real directory")),
+        }
     }
 
     fn windows_time_to_system_time(ticks_100ns: i64) -> Option<SystemTime> {
@@ -767,35 +1205,59 @@ mod win_nofollow {
         unreachable!()
     }
 
+    /// Delete child `name` under `parent` ONLY if the opened handle confirms it
+    /// is a non-directory or reparse point (never a real directory, even if
+    /// swapped concurrently).
+    pub(super) fn delete_child_non_dir_or_reparse(
+        parent: BorrowedHandle<'_>,
+        name: &[u16],
+    ) -> io::Result<()> {
+        retry_delete(|| {
+            let handle = match open_child_nofollow(
+                parent,
+                name,
+                DELETE | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
+                0,
+            ) {
+                Ok(h) => h,
+                Err(e) if e.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) => {
+                    open_child_nofollow(parent, name, DELETE | FILE_READ_ATTRIBUTES, 0)?
+                }
+                Err(e)
+                    if e.kind() == io::ErrorKind::NotFound
+                        || e.raw_os_error() == Some(ERROR_DELETE_PENDING) =>
+                {
+                    return Ok(());
+                }
+                Err(e) => return Err(e),
+            };
+            let attrs = handle_attrs(handle.as_handle())?;
+            if attrs_is_real_dir(attrs) {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "entry became a real directory",
+                ));
+            }
+            delete_open_handle(handle, attrs)
+        })
+    }
+
     /// Recursively remove child `name` under already-open `parent` handle
     /// without ever following a symlink or NTFS junction (R25): reparse points
     /// and files are unlinked via their own open handle; real directories are
     /// traversed via `GetFileInformationByHandleEx` + `NtOpenFile(RootDirectory,
     /// OBJ_DONT_REPARSE | FILE_OPEN_REPARSE_POINT)` and emptied before removal.
     pub(super) fn remove_child_nofollow(parent: BorrowedHandle<'_>, name: &[u16]) -> io::Result<()> {
-        match open_child_nofollow(
-            parent,
-            name,
-            FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
-            FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
-        ) {
-            Ok(child_dir) => {
-                let attrs = handle_attrs(child_dir.as_handle())?;
-                if attrs_is_real_dir(attrs) {
-                    for entry in list_dir_handle(child_dir.as_handle())? {
-                        remove_child_nofollow(child_dir.as_handle(), &entry.name_u16)?;
-                    }
+        match open_child_dir_nofollow_classified(parent, name)? {
+            OpenChildDir::RealDir(child_dir) => {
+                for entry in list_dir_handle(child_dir.as_handle())? {
+                    remove_child_nofollow(child_dir.as_handle(), &entry.name_u16)?;
                 }
                 drop(child_dir);
                 retry_delete(|| delete_child_once(parent, name))
             }
-            Err(e)
-                if e.kind() == io::ErrorKind::NotFound
-                    || e.raw_os_error() == Some(ERROR_DELETE_PENDING) =>
-            {
-                Ok(())
-            }
-            Err(_) => retry_delete(|| delete_child_once(parent, name)),
+            OpenChildDir::NotDirOrReparse => delete_child_non_dir_or_reparse(parent, name),
+            OpenChildDir::NotFound => Ok(()),
         }
     }
 
@@ -873,11 +1335,18 @@ impl Retention {
     /// are never seeded or traversed (R25).
     pub fn from_existing(plugins_dir: &Path, _now: Instant) -> Self {
         let mut retention = Self::default();
-        let loaded = plugins_dir.join(LOADED_DIR);
         #[cfg(unix)]
         {
             use std::os::fd::AsFd as _;
-            let Ok(loaded_fd) = unix_nofollow::open_dir_nofollow(&loaded) else {
+            let Ok(plugins_fd) = unix_nofollow::open_dir_nofollow(plugins_dir) else {
+                return retention;
+            };
+            let Ok(loaded_cstr) = unix_nofollow::cstr_name(std::ffi::OsStr::new(LOADED_DIR)) else {
+                return retention;
+            };
+            let Ok(unix_nofollow::OpenChildDir::RealDir(loaded_fd)) =
+                unix_nofollow::openat_dir_nofollow_classified(plugins_fd.as_fd(), &loaded_cstr)
+            else {
                 return retention;
             };
             let Ok(ids) = unix_nofollow::list_dir_fd(loaded_fd.as_fd()) else {
@@ -888,7 +1357,9 @@ impl Retention {
                 if id.starts_with('.') {
                     continue;
                 }
-                let Ok(id_fd) = unix_nofollow::openat_dir_nofollow(loaded_fd.as_fd(), &id_cstr) else {
+                let Ok(unix_nofollow::OpenChildDir::RealDir(id_fd)) =
+                    unix_nofollow::openat_dir_nofollow_classified(loaded_fd.as_fd(), &id_cstr)
+                else {
                     continue;
                 };
                 let Ok(hashes) = unix_nofollow::list_dir_fd(id_fd.as_fd()) else {
@@ -910,7 +1381,16 @@ impl Retention {
         #[cfg(windows)]
         {
             use std::os::windows::io::AsHandle as _;
-            let Ok(loaded_dir) = win_nofollow::open_dir_nofollow(&loaded) else {
+            let Ok(plugins_dir_h) = win_nofollow::open_dir_nofollow(plugins_dir) else {
+                return retention;
+            };
+            let loaded_u16 = win_nofollow::encode_name(std::ffi::OsStr::new(LOADED_DIR));
+            let Ok(win_nofollow::OpenChildDir::RealDir(loaded_dir)) =
+                win_nofollow::open_child_dir_nofollow_classified(
+                    plugins_dir_h.as_handle(),
+                    &loaded_u16,
+                )
+            else {
                 return retention;
             };
             let Ok(ids) = win_nofollow::list_dir_handle(loaded_dir.as_handle()) else {
@@ -920,8 +1400,11 @@ impl Retention {
                 if id_entry.name.starts_with('.') || !win_nofollow::attrs_is_real_dir(id_entry.attrs) {
                     continue;
                 }
-                let Ok(id_dir) =
-                    win_nofollow::open_child_dir_nofollow(loaded_dir.as_handle(), &id_entry.name_u16)
+                let Ok(win_nofollow::OpenChildDir::RealDir(id_dir)) =
+                    win_nofollow::open_child_dir_nofollow_classified(
+                        loaded_dir.as_handle(),
+                        &id_entry.name_u16,
+                    )
                 else {
                     continue;
                 };
@@ -995,27 +1478,48 @@ impl Retention {
             now.saturating_duration_since(*since) < KEEP_PREVIOUS && current.get(id) != Some(hash)
         });
         self.current = current;
-        let loaded = plugins_dir.join(LOADED_DIR);
-        // Never through a link: `.loaded`, an id's folder, or a snapshot that
-        // is a link goes as the link itself, and what it points to stays (R25).
-        if std::fs::symlink_metadata(&loaded).is_ok_and(|m| !is_real_dir(&m)) {
-            remove(&loaded);
-            return !self.previous.is_empty();
-        }
+        // Never through a link: descend strictly from an open handle on
+        // `plugins_dir` → `.loaded` → `<id>`. Confirmed non-directories /
+        // symlinks / junctions are unlinked non-recursively; indeterminate
+        // open errors (`EACCES`, `EMFILE`, sharing violations) are skipped so
+        // real directories holding current snapshots are never deleted (R25).
         #[cfg(unix)]
         {
             use std::os::fd::AsFd as _;
-            let Ok(loaded_fd) = unix_nofollow::open_dir_nofollow(&loaded) else {
+            let Ok(plugins_fd) = unix_nofollow::open_dir_nofollow(plugins_dir) else {
                 return !self.previous.is_empty();
+            };
+            let Ok(loaded_cstr) = unix_nofollow::cstr_name(std::ffi::OsStr::new(LOADED_DIR)) else {
+                return !self.previous.is_empty();
+            };
+            let loaded_fd = match unix_nofollow::openat_dir_nofollow_classified(
+                plugins_fd.as_fd(),
+                &loaded_cstr,
+            ) {
+                Ok(unix_nofollow::OpenChildDir::RealDir(fd)) => fd,
+                Ok(unix_nofollow::OpenChildDir::NotDirOrLink) => {
+                    let _ = unix_nofollow::unlink_non_dir_at(plugins_fd.as_fd(), &loaded_cstr);
+                    return !self.previous.is_empty();
+                }
+                Ok(unix_nofollow::OpenChildDir::NotFound) | Err(_) => {
+                    return !self.previous.is_empty();
+                }
             };
             let Ok(ids) = unix_nofollow::list_dir_fd(loaded_fd.as_fd()) else {
                 return !self.previous.is_empty();
             };
             for id_cstr in ids {
                 let id = id_cstr.to_string_lossy().into_owned();
-                let Ok(id_fd) = unix_nofollow::openat_dir_nofollow(loaded_fd.as_fd(), &id_cstr) else {
-                    let _ = unix_nofollow::remove_at_nofollow(loaded_fd.as_fd(), &id_cstr);
-                    continue;
+                let id_fd = match unix_nofollow::openat_dir_nofollow_classified(
+                    loaded_fd.as_fd(),
+                    &id_cstr,
+                ) {
+                    Ok(unix_nofollow::OpenChildDir::RealDir(fd)) => fd,
+                    Ok(unix_nofollow::OpenChildDir::NotDirOrLink) => {
+                        let _ = unix_nofollow::unlink_non_dir_at(loaded_fd.as_fd(), &id_cstr);
+                        continue;
+                    }
+                    Ok(unix_nofollow::OpenChildDir::NotFound) | Err(_) => continue,
                 };
                 let Ok(hashes) = unix_nofollow::list_dir_fd(id_fd.as_fd()) else {
                     continue;
@@ -1039,10 +1543,15 @@ impl Retention {
                     let name = hash_cstr.to_string_lossy().into_owned();
                     let st = match unix_nofollow::lstat_at(id_fd.as_fd(), &hash_cstr) {
                         Ok(st) => st,
-                        Err(_) => continue,
+                        Err(_) => {
+                            empty = false;
+                            continue;
+                        }
                     };
                     if !unix_nofollow::stat_is_dir(&st) {
-                        let _ = unix_nofollow::remove_at_nofollow(id_fd.as_fd(), &hash_cstr);
+                        if unix_nofollow::unlink_non_dir_at(id_fd.as_fd(), &hash_cstr).is_err() {
+                            empty = false;
+                        }
                         continue;
                     }
                     if keep.contains(name.as_str()) {
@@ -1058,7 +1567,9 @@ impl Retention {
                             continue;
                         }
                     }
-                    let _ = unix_nofollow::remove_at_nofollow(id_fd.as_fd(), &hash_cstr);
+                    if unix_nofollow::remove_at_nofollow(id_fd.as_fd(), &hash_cstr).is_err() {
+                        empty = false;
+                    }
                 }
                 drop(id_fd);
                 if empty {
@@ -1069,22 +1580,44 @@ impl Retention {
         #[cfg(windows)]
         {
             use std::os::windows::io::AsHandle as _;
-            let Ok(loaded_dir) = win_nofollow::open_dir_nofollow(&loaded) else {
+            let Ok(plugins_dir_h) = win_nofollow::open_dir_nofollow(plugins_dir) else {
                 return !self.previous.is_empty();
+            };
+            let loaded_u16 = win_nofollow::encode_name(std::ffi::OsStr::new(LOADED_DIR));
+            let loaded_dir = match win_nofollow::open_child_dir_nofollow_classified(
+                plugins_dir_h.as_handle(),
+                &loaded_u16,
+            ) {
+                Ok(win_nofollow::OpenChildDir::RealDir(dir)) => dir,
+                Ok(win_nofollow::OpenChildDir::NotDirOrReparse) => {
+                    let _ = win_nofollow::delete_child_non_dir_or_reparse(
+                        plugins_dir_h.as_handle(),
+                        &loaded_u16,
+                    );
+                    return !self.previous.is_empty();
+                }
+                Ok(win_nofollow::OpenChildDir::NotFound) | Err(_) => {
+                    return !self.previous.is_empty();
+                }
             };
             let Ok(ids) = win_nofollow::list_dir_handle(loaded_dir.as_handle()) else {
                 return !self.previous.is_empty();
             };
             for id_entry in ids {
                 let id = &id_entry.name;
-                let Ok(id_dir) =
-                    win_nofollow::open_child_dir_nofollow(loaded_dir.as_handle(), &id_entry.name_u16)
-                else {
-                    let _ = win_nofollow::remove_child_nofollow(
-                        loaded_dir.as_handle(),
-                        &id_entry.name_u16,
-                    );
-                    continue;
+                let id_dir = match win_nofollow::open_child_dir_nofollow_classified(
+                    loaded_dir.as_handle(),
+                    &id_entry.name_u16,
+                ) {
+                    Ok(win_nofollow::OpenChildDir::RealDir(dir)) => dir,
+                    Ok(win_nofollow::OpenChildDir::NotDirOrReparse) => {
+                        let _ = win_nofollow::delete_child_non_dir_or_reparse(
+                            loaded_dir.as_handle(),
+                            &id_entry.name_u16,
+                        );
+                        continue;
+                    }
+                    Ok(win_nofollow::OpenChildDir::NotFound) | Err(_) => continue,
                 };
                 let Ok(hashes) = win_nofollow::list_dir_handle(id_dir.as_handle()) else {
                     continue;
@@ -1106,10 +1639,14 @@ impl Retention {
                 let mut empty = true;
                 for hash_entry in hashes {
                     if !win_nofollow::attrs_is_real_dir(hash_entry.attrs) {
-                        let _ = win_nofollow::remove_child_nofollow(
+                        if win_nofollow::delete_child_non_dir_or_reparse(
                             id_dir.as_handle(),
                             &hash_entry.name_u16,
-                        );
+                        )
+                        .is_err()
+                        {
+                            empty = false;
+                        }
                         continue;
                     }
                     if keep.contains(hash_entry.name.as_str()) {
@@ -1126,10 +1663,14 @@ impl Retention {
                             continue;
                         }
                     }
-                    let _ = win_nofollow::remove_child_nofollow(
+                    if win_nofollow::remove_child_nofollow(
                         id_dir.as_handle(),
                         &hash_entry.name_u16,
-                    );
+                    )
+                    .is_err()
+                    {
+                        empty = false;
+                    }
                 }
                 drop(id_dir);
                 if empty {
@@ -1417,6 +1958,41 @@ mod tests {
             assert!(result.is_err(), "ensure must fail closed when unlinking .loaded fails");
             assert!(!outside.join("focus").exists(), "ensure wrote through .loaded symlink");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sweep_and_ensure_skip_unreadable_id_directory_without_deleting_it() {
+        use std::os::unix::fs::PermissionsExt as _;
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let plugins = dir.path();
+        let files = focus(plugins);
+        let hash = "0123456789abcdef0000";
+        let snap = ensure(plugins, "focus", &plugins.join("focus"), hash, b"{}", &files).unwrap();
+        let id_dir = plugins.join(LOADED_DIR).join("focus");
+
+        // Make `.loaded/focus` unreadable (EACCES) — an indeterminate open error,
+        // NOT a symlink or non-directory. Neither sweep nor ensure may delete it.
+        let mut locked = std::fs::metadata(&id_dir).unwrap().permissions();
+        locked.set_mode(0o000);
+        std::fs::set_permissions(&id_dir, locked).unwrap();
+
+        let mut retention = Retention::default();
+        retention.sweep(plugins, HashMap::new(), Instant::now());
+        let ensure_res = ensure(plugins, "focus", &plugins.join("focus"), hash, b"{}", &files);
+
+        let mut restored = std::fs::metadata(&id_dir).unwrap().permissions();
+        restored.set_mode(0o755);
+        std::fs::set_permissions(&id_dir, restored).unwrap();
+
+        assert!(ensure_res.is_err(), "ensure must fail closed on unreadable id directory");
+        assert!(
+            snap.join("init.luau").is_file(),
+            "sweep or ensure deleted contents of an unreadable real snapshot directory"
+        );
     }
 
     #[cfg(windows)]

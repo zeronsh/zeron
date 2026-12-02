@@ -128,20 +128,37 @@ if [[ -n "$ZGX_VERSION" ]]; then
   rsync -a --exclude '.zgx/' --exclude '.DS_Store' \
     "$ROOT/apps/zgx/plugins-builtin/" "$STAGE/plugins-builtin/"
   # Each ships the canonical SDK, as scripts/package-zgx-macos.sh.
-  BUILTINS_JSON=""
   for dir in "$STAGE/plugins-builtin/"*/; do
     cp "$ROOT/apps/zgx/plugins-sdk/zeron.luau" "$dir/zeron.luau"
-    name="$(basename "$dir")"
-    [[ -n "$BUILTINS_JSON" ]] && BUILTINS_JSON+=", "
-    BUILTINS_JSON+="\"$name\""
   done
-  cat >"$STAGE/package-manifest.json" <<MANIFEST
-{
-  "engine_version": "$ENGINE_VERSION",
-  "ui": ["app.luau", "intro.luau", "consent.luau", "template_consent.luau"],
-  "builtins": [$BUILTINS_JSON]
-}
-MANIFEST
+  json_files_array() {
+    local base="$1"
+    local first=1
+    printf '['
+    while IFS= read -r rel; do
+      [[ -n "$rel" ]] || continue
+      local esc="${rel//\\/\\\\}"
+      esc="${esc//\"/\\\"}"
+      if [[ "$first" -eq 0 ]]; then printf ', '; fi
+      first=0
+      printf '"%s"' "$esc"
+    done < <(cd "$base" && find . -type f | sed 's|^\./||' | LC_ALL=C sort)
+    printf ']'
+  }
+  {
+    printf '{\n  "engine_version": "%s",\n  "ui": ' "$ENGINE_VERSION"
+    json_files_array "$STAGE/ui"
+    printf ',\n  "builtins": {\n'
+    first_plugin=1
+    for dir in "$STAGE/plugins-builtin/"*/; do
+      name="$(basename "$dir")"
+      if [[ "$first_plugin" -eq 0 ]]; then printf ',\n'; fi
+      first_plugin=0
+      printf '    "%s": ' "$name"
+      json_files_array "$dir"
+    done
+    printf '\n  }\n}\n'
+  } >"$STAGE/package-manifest.json"
   cp "$ROOT/apps/zgx/fonts/"*-OFL.txt "$STAGE/licenses/fonts/"
   rm -rf "$OUT_DIR/.stable"
 fi

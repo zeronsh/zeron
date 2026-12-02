@@ -145,20 +145,37 @@ rsync -a --exclude '.zgx/' --exclude '.DS_Store' \
   "$ROOT/apps/zgx/plugins-builtin/" "$APP/Contents/Resources/plugins-builtin/"
 # Each ships the canonical SDK, whatever copy sits in its folder (examples_tests
 # `sdk_copies_match_canonical` keeps those equal too).
-BUILTINS_JSON=""
 for dir in "$APP/Contents/Resources/plugins-builtin/"*/; do
   cp "$ROOT/apps/zgx/plugins-sdk/zeron.luau" "$dir/zeron.luau"
-  name="$(basename "$dir")"
-  [[ -n "$BUILTINS_JSON" ]] && BUILTINS_JSON+=", "
-  BUILTINS_JSON+="\"$name\""
 done
-cat >"$APP/Contents/Resources/package-manifest.json" <<MANIFEST
-{
-  "engine_version": "$ENGINE_VERSION",
-  "ui": ["app.luau", "intro.luau", "consent.luau", "template_consent.luau"],
-  "builtins": [$BUILTINS_JSON]
+json_files_array() {
+  local base="$1"
+  local first=1
+  printf '['
+  while IFS= read -r rel; do
+    [[ -n "$rel" ]] || continue
+    local esc="${rel//\\/\\\\}"
+    esc="${esc//\"/\\\"}"
+    if [[ "$first" -eq 0 ]]; then printf ', '; fi
+    first=0
+    printf '"%s"' "$esc"
+  done < <(cd "$base" && find . -type f | sed 's|^\./||' | LC_ALL=C sort)
+  printf ']'
 }
-MANIFEST
+{
+  printf '{\n  "engine_version": "%s",\n  "ui": ' "$ENGINE_VERSION"
+  json_files_array "$APP/Contents/Resources/ui"
+  printf ',\n  "builtins": {\n'
+  first_plugin=1
+  for dir in "$APP/Contents/Resources/plugins-builtin/"*/; do
+    name="$(basename "$dir")"
+    if [[ "$first_plugin" -eq 0 ]]; then printf ',\n'; fi
+    first_plugin=0
+    printf '    "%s": ' "$name"
+    json_files_array "$dir"
+  done
+  printf '\n  }\n}\n'
+} >"$APP/Contents/Resources/package-manifest.json"
 
 mkdir -p "$APP/Contents/Resources/licenses/fonts"
 cp "$ROOT/assets/fonts/licenses/"* "$ROOT/apps/zgx/fonts/"*-OFL.txt "$APP/Contents/Resources/licenses/fonts/"

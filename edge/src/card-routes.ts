@@ -158,8 +158,10 @@ export const handleUsernameRoute = async (
     const username = foldUsername(url.searchParams.get("username"));
     if (!username) return json({ available: false, reason: "invalid" });
     if (isReservedUsername(username)) return json({ available: false, reason: "reserved" });
+    // `checkUsername` increments the per-user attempt counter before checking
+    // availability, so a lost reply must not be retried automatically.
     const available = await callUserDirectory(env, (d) => d.checkUsername(auth.userId, username), {
-      safeToRetry: true
+      safeToRetry: false
     });
     if (available === undefined) return tooManyAttempts();
     return json(available ? { available } : { available, reason: "taken" });

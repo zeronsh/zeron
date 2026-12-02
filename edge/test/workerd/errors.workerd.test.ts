@@ -714,6 +714,35 @@ describe("error telemetry D1 + FTS5 + admin.zeron.sh", () => {
       expect(await res.json()).toEqual({ error: "unavailable" });
     }
 
+    // 10. Quota-consuming GET /username/check must NOT retry on DO disconnect (safeToRetry: false).
+    {
+      const { ctx, flush } = makeCtx();
+      let checkCalls = 0;
+      const testEnv = {
+        ...env,
+        AUTH_MODE: "dev",
+        USER_DIRECTORY: {
+          idFromName: (n: string) => n,
+          get: () => ({
+            checkUsername: async () => {
+              checkCalls += 1;
+              throw new Error("Network connection lost.");
+            }
+          })
+        }
+      } as unknown as Env;
+      const res = await worker.fetch(
+        new Request("https://edge.zeron.sh/username/check?username=alice", { headers: devAuthHeader }),
+        testEnv,
+        ctx
+      );
+      await flush();
+      expect(checkCalls).toBe(1);
+      expect(res.status).toBe(503);
+      expect(res.headers.get("retry-after")).toBeNull();
+      expect(await res.json()).toEqual({ error: "unavailable" });
+    }
+
     const listRes = await SELF.fetch("https://admin.zeron.sh/api/errors/issues?status=all", {
       headers: { authorization: `Bearer ${env.ADMIN_TOKEN}` }
     });
@@ -743,6 +772,10 @@ describe("error telemetry D1 + FTS5 + admin.zeron.sh", () => {
     const pluginKeyDelete = byFp.get("worker_error|edge|DELETE /plugin-keys/:key|Error: Network connection lost.");
     expect(pluginKeyDelete?.severity).toBe("warning");
     expect(pluginKeyDelete?.eventCount).toBe(1);
-    expect(list.total).toBe(7);
+    // Quota-consuming GET /username/check captured as grouped warning (eventCount 1):
+    const usernameCheck = byFp.get("worker_error|edge|GET /username/check|Error: Network connection lost.");
+    expect(usernameCheck?.severity).toBe("warning");
+    expect(usernameCheck?.eventCount).toBe(1);
+    expect(list.total).toBe(8);
   });
 });

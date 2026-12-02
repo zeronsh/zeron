@@ -1707,6 +1707,7 @@ fn write_packaged_desktop_resources(resource_root: &Path, manifest_engine_versio
     for file in zeron_update::REQUIRED_UI_FILES {
         std::fs::write(ui.join(file), "return {}").unwrap();
     }
+    let mut builtins_map = serde_json::Map::new();
     for id in zeron_update::REQUIRED_BUILTIN_PLUGINS {
         let dir = resource_root.join("plugins-builtin").join(id);
         std::fs::create_dir_all(&dir).unwrap();
@@ -1716,6 +1717,10 @@ fn write_packaged_desktop_resources(resource_root: &Path, manifest_engine_versio
         )
         .unwrap();
         std::fs::write(dir.join("init.luau"), "return {}").unwrap();
+        builtins_map.insert(
+            (*id).to_owned(),
+            serde_json::json!(["init.luau", "zeron-plugin.json"]),
+        );
     }
     if let Some(ver) = manifest_engine_version {
         std::fs::write(
@@ -1723,7 +1728,7 @@ fn write_packaged_desktop_resources(resource_root: &Path, manifest_engine_versio
             serde_json::json!({
                 "engine_version": ver,
                 "ui": zeron_update::REQUIRED_UI_FILES,
-                "builtins": zeron_update::REQUIRED_BUILTIN_PLUGINS,
+                "builtins": builtins_map,
             })
             .to_string(),
         )
@@ -1868,14 +1873,54 @@ fn plugins_bundled_builtin_dir_resolves_only_verified_packaged_layouts() {
     );
     // Mismatched engine version is rejected.
     assert_eq!(super::bundled_builtin_dir_for(&win_exe, "windows", "0.3.24"), None);
-    // Beta directory matching core engine version is accepted.
+    // Beta directory matching exact manifest engine version is accepted;
+    // a different beta engine version is REJECTED.
     std::fs::create_dir_all(win_install.join("beta/0.3.23-beta.4/engine")).unwrap();
-    write_packaged_desktop_resources(&win_install.join("beta/0.3.23-beta.4"), Some("0.3.23"));
+    write_packaged_desktop_resources(&win_install.join("beta/0.3.23-beta.4"), Some("0.3.23-beta.4"));
     let win_beta_exe = win_install.join("beta/0.3.23-beta.4/engine/zeron.exe");
     std::fs::write(&win_beta_exe, "").unwrap();
     assert_eq!(
-        super::bundled_builtin_dir_for(&win_beta_exe, "windows", "0.3.23"),
+        super::bundled_builtin_dir_for(&win_beta_exe, "windows", "0.3.23-beta.4"),
         Some(win_install.join("beta/0.3.23-beta.4/plugins-builtin"))
+    );
+    assert_eq!(
+        super::bundled_builtin_dir_for(&win_beta_exe, "windows", "0.3.23-beta.1"),
+        None,
+        "different beta engine version must be rejected"
+    );
+    assert_eq!(
+        super::bundled_builtin_dir_for(&win_beta_exe, "windows", "0.3.23"),
+        None,
+        "stable engine must not match beta engine manifest"
+    );
+    // Beta UI folder shipping an earlier beta engine matches that exact engine version only.
+    std::fs::create_dir_all(win_install.join("beta/0.3.23-beta.5/engine")).unwrap();
+    write_packaged_desktop_resources(&win_install.join("beta/0.3.23-beta.5"), Some("0.3.23-beta.3"));
+    let win_mixed_beta_exe = win_install.join("beta/0.3.23-beta.5/engine/zeron.exe");
+    std::fs::write(&win_mixed_beta_exe, "").unwrap();
+    assert_eq!(
+        super::bundled_builtin_dir_for(&win_mixed_beta_exe, "windows", "0.3.23-beta.3"),
+        Some(win_install.join("beta/0.3.23-beta.5/plugins-builtin"))
+    );
+    assert_eq!(
+        super::bundled_builtin_dir_for(&win_mixed_beta_exe, "windows", "0.3.23-beta.5"),
+        None
+    );
+
+    // Unlisted extra plugin folder in packaged plugins-builtin is REJECTED.
+    let rogue_dir = win_install.join("beta/0.3.23/plugins-builtin/rogue");
+    std::fs::create_dir_all(&rogue_dir).unwrap();
+    std::fs::write(rogue_dir.join("zeron-plugin.json"), r#"{"id":"rogue","entry":"init.luau"}"#).unwrap();
+    std::fs::write(rogue_dir.join("init.luau"), "return {}").unwrap();
+    assert_eq!(
+        super::bundled_builtin_dir_for(&win_exe, "windows", "0.3.23"),
+        None,
+        "unlisted plugin folder in packaged plugins-builtin must be rejected"
+    );
+    std::fs::remove_dir_all(&rogue_dir).unwrap();
+    assert_eq!(
+        super::bundled_builtin_dir_for(&win_exe, "windows", "0.3.23"),
+        Some(win_install.join("beta/0.3.23/plugins-builtin"))
     );
 
     // Standalone Windows CLI/headless executable with unrelated ../plugins-builtin is REJECTED.
@@ -1906,6 +1951,24 @@ fn plugins_bundled_builtin_dir_resolves_only_verified_packaged_layouts() {
         Some(mac_bundle.join("Contents/Resources/plugins-builtin"))
     );
     assert_eq!(super::bundled_builtin_dir_for(&mac_exe, "macos", "0.3.24"), None);
+    // macOS beta bundle matches exact engine version only (not another beta of the same core version).
+    let mac_beta = root.join("ZeronBeta.app");
+    std::fs::create_dir_all(mac_beta.join("Contents/MacOS")).unwrap();
+    std::fs::write(mac_beta.join("Contents/MacOS/zeron"), "").unwrap();
+    let mac_beta_exe = mac_beta.join("Contents/MacOS/Zeron Engine");
+    std::fs::write(&mac_beta_exe, "").unwrap();
+    std::fs::write(
+        mac_beta.join("Contents/Info.plist"),
+        "<plist><dict><key>ZeronEngineVersion</key><string>0.3.23-beta.4</string></dict></plist>",
+    )
+    .unwrap();
+    write_packaged_desktop_resources(&mac_beta.join("Contents/Resources"), Some("0.3.23-beta.4"));
+    assert_eq!(
+        super::bundled_builtin_dir_for(&mac_beta_exe, "macos", "0.3.23-beta.4"),
+        Some(mac_beta.join("Contents/Resources/plugins-builtin"))
+    );
+    assert_eq!(super::bundled_builtin_dir_for(&mac_beta_exe, "macos", "0.3.23-beta.1"), None);
+    assert_eq!(super::bundled_builtin_dir_for(&mac_beta_exe, "macos", "0.3.23"), None);
 
     // Valid Linux desktop package with package-manifest.json vs version mismatch vs unversioned
     let linux_pkg = root.join("linux-pkg");
@@ -1919,8 +1982,22 @@ fn plugins_bundled_builtin_dir_resolves_only_verified_packaged_layouts() {
         super::bundled_builtin_dir_for(&linux_exe, "linux", "0.3.23"),
         Some(linux_pkg.join("plugins-builtin"))
     );
-    // Mismatched engine_version in Linux package-manifest.json is REJECTED.
+    // Mismatched engine_version (or different beta) in Linux package-manifest.json is REJECTED.
     assert_eq!(super::bundled_builtin_dir_for(&linux_exe, "linux", "0.3.24"), None);
+    assert_eq!(super::bundled_builtin_dir_for(&linux_exe, "linux", "0.3.23-beta.1"), None);
+    let linux_beta = root.join("linux-beta");
+    std::fs::create_dir_all(&linux_beta).unwrap();
+    std::fs::write(linux_beta.join("zeron"), "").unwrap();
+    std::fs::write(linux_beta.join("zeron.desktop"), "").unwrap();
+    let linux_beta_exe = linux_beta.join("zeron-engine");
+    std::fs::write(&linux_beta_exe, "").unwrap();
+    write_packaged_desktop_resources(&linux_beta, Some("0.3.23-beta.4"));
+    assert_eq!(
+        super::bundled_builtin_dir_for(&linux_beta_exe, "linux", "0.3.23-beta.4"),
+        Some(linux_beta.join("plugins-builtin"))
+    );
+    assert_eq!(super::bundled_builtin_dir_for(&linux_beta_exe, "linux", "0.3.23-beta.1"), None);
+    assert_eq!(super::bundled_builtin_dir_for(&linux_beta_exe, "linux", "0.3.23"), None);
     // Pre-manifest unversioned Linux folder without package-manifest.json is REJECTED.
     std::fs::remove_file(linux_pkg.join(zeron_update::PACKAGE_MANIFEST_FILE)).unwrap();
     assert_eq!(super::bundled_builtin_dir_for(&linux_exe, "linux", "0.3.23"), None);
@@ -1973,4 +2050,179 @@ fn plugins_bundled_builtin_dir_resolves_only_verified_packaged_layouts() {
             None
         );
     }
+}
+
+#[tokio::test]
+async fn plugins_list_reports_per_root_readiness_before_and_after_set_builtin() {
+    let f = fixture();
+    let before = call(&f.plugins, methods::LIST_PLUGINS, serde_json::json!({})).await.unwrap();
+    assert_eq!(before["roots"]["user"], true);
+    assert_eq!(before["roots"]["builtin"], false);
+
+    let shipped = f.data.join("app-plugins");
+    std::fs::create_dir_all(&shipped).unwrap();
+    write_plugin(&shipped, "git", serde_json::json!({ "name": "Git", "permissions": ["ui.add"] }), None);
+    let after = call(&f.plugins, methods::SET_BUILTIN_PLUGINS, serde_json::json!({ "dir": shipped }))
+        .await
+        .unwrap();
+    assert_eq!(after["roots"]["user"], true);
+    assert_eq!(after["roots"]["builtin"], true);
+}
+
+#[tokio::test]
+async fn plugins_unavailable_builtin_root_clears_snapshot_when_cached_snapshot_is_tampered() {
+    let f = fixture();
+    let shipped = f.data.join("app-plugins");
+    std::fs::create_dir_all(&shipped).unwrap();
+    write_plugin(&shipped, "git", serde_json::json!({ "name": "Git", "permissions": ["ui.add"] }), None);
+    call(&f.plugins, methods::SET_BUILTIN_PLUGINS, serde_json::json!({ "dir": shipped }))
+        .await
+        .unwrap();
+    let git_snapshot = PathBuf::from(item(&f.plugins, "git").await["snapshot"].as_str().unwrap());
+    assert!(git_snapshot.join("init.luau").is_file());
+
+    // Move the built-in root away, then tamper with the cached snapshot on disk.
+    let away = f.data.join("app-plugins-away");
+    std::fs::rename(&shipped, &away).unwrap();
+    let init_path = git_snapshot.join("init.luau");
+    let mut perms = std::fs::metadata(&init_path).unwrap().permissions();
+    #[allow(clippy::permissions_set_readonly_false)]
+    perms.set_readonly(false);
+    std::fs::set_permissions(&init_path, perms).unwrap();
+    std::fs::write(&init_path, "return 'tampered'").unwrap();
+
+    f.plugins.rescan().await;
+    let during = call(&f.plugins, methods::LIST_PLUGINS, serde_json::json!({})).await.unwrap();
+    assert_eq!(during["roots"]["builtin"], false);
+    let git = during["plugins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "git")
+        .expect("git entry preserved");
+    assert!(
+        git.get("snapshot").is_none() || git["snapshot"].is_null(),
+        "tampered snapshot must never be published while root is unavailable: {git}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn plugins_unavailable_user_root_recomputes_key_revocation_and_clears_snapshot() {
+    use std::os::unix::fs::PermissionsExt as _;
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let f = fixture();
+    let fake = Arc::new(FakeDirectory::default());
+    let (ada, _) = SigningKey::generate().unwrap();
+    fake.keys.lock().unwrap().insert(
+        ada.public(),
+        Lookup::Found {
+            username: Some("ada".into()),
+            mine: false,
+            revoked: false,
+            verified: None,
+        },
+    );
+    f.plugins.set_directory(fake.clone());
+    f.plugins.set_account(|| Some("user-1".into()));
+    write_plugin(
+        f.plugins.plugins_dir(),
+        "focus",
+        serde_json::json!({ "permissions": ["ui.add"] }),
+        Some(&ada),
+    );
+    f.plugins.rescan().await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let known = item(&f.plugins, "focus").await;
+    assert_eq!(known["status"], "pending");
+    call(
+        &f.plugins,
+        methods::DECIDE_PLUGIN,
+        serde_json::json!({ "id": "focus", "allow": true, "hash": known["hash"] }),
+    )
+    .await
+    .unwrap();
+    let active = item(&f.plugins, "focus").await;
+    assert_eq!(active["status"], "on");
+    assert!(active["snapshot"].as_str().is_some());
+
+    // Revoke Ada's key in cache, then make `<data>/plugins` unreadable (0o000).
+    // Preserved user entries MUST recompute authorization and clear snapshot.
+    lock(&f.plugins.inner.cache).0.insert(
+        ada.public(),
+        keys::CachedKey::from_lookup(
+            &Lookup::Found {
+                username: Some("ada".into()),
+                mine: false,
+                revoked: true,
+                verified: Some(false),
+            },
+            "user-1",
+            now_secs(),
+        ),
+    );
+    let mut locked = std::fs::metadata(f.plugins.plugins_dir()).unwrap().permissions();
+    locked.set_mode(0o000);
+    std::fs::set_permissions(f.plugins.plugins_dir(), locked).unwrap();
+    f.plugins.rescan().await;
+    let during = call(&f.plugins, methods::LIST_PLUGINS, serde_json::json!({})).await.unwrap();
+    let mut restored = std::fs::metadata(f.plugins.plugins_dir()).unwrap().permissions();
+    restored.set_mode(0o755);
+    std::fs::set_permissions(f.plugins.plugins_dir(), restored).unwrap();
+
+    assert_eq!(during["roots"]["user"], false);
+    let focus = during["plugins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "focus")
+        .expect("focus preserved");
+    assert_eq!(focus["status"], "tampered", "revoked plugin must drop to tampered during unavailable-root scan: {focus}");
+    assert_eq!(focus["author"]["kind"], "unknown", "{focus}");
+    assert!(
+        focus.get("snapshot").is_none() || focus["snapshot"].is_null(),
+        "revoked plugin kept snapshot during unavailable-root scan: {focus}"
+    );
+}
+
+#[tokio::test]
+async fn plugins_set_builtin_respects_package_manifest_allowlist_and_rejects_corrupt_manifest() {
+    let f = fixture();
+    let pkg = f.data.join("packaged-root");
+    let builtins = pkg.join("plugins-builtin");
+    std::fs::create_dir_all(&builtins).unwrap();
+    write_plugin(&builtins, "git", serde_json::json!({ "name": "Git", "permissions": ["ui.add"] }), None);
+    write_plugin(&builtins, "rogue", serde_json::json!({ "name": "Rogue", "permissions": ["ui.add"] }), None);
+    std::fs::write(
+        pkg.join(zeron_update::PACKAGE_MANIFEST_FILE),
+        serde_json::json!({
+            "engine_version": "0.3.23",
+            "ui": zeron_update::REQUIRED_UI_FILES,
+            "builtins": {
+                "git": ["init.luau", "zeron-plugin.json"]
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let list = call(&f.plugins, methods::SET_BUILTIN_PLUGINS, serde_json::json!({ "dir": builtins }))
+        .await
+        .unwrap();
+    let ids: Vec<&str> = list["plugins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|p| p["id"].as_str())
+        .collect();
+    assert_eq!(ids, vec!["git"], "unlisted rogue plugin must be ignored when package-manifest.json is present");
+
+    // Corrupt package-manifest.json beside plugins-builtin must fail closed.
+    std::fs::write(pkg.join(zeron_update::PACKAGE_MANIFEST_FILE), "{not valid json").unwrap();
+    let err = call(&f.plugins, methods::SET_BUILTIN_PLUGINS, serde_json::json!({ "dir": builtins }))
+        .await
+        .unwrap_err();
+    assert!(err.contains("package manifest"), "{err}");
 }
