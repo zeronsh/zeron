@@ -1320,11 +1320,8 @@ local function ask_delete(ids: { string })
 	end
 end
 
--- Fork chat from a session's menu: the session opened, then forked as the
--- panel home's Fork chat forks it (screens/chat/lanes), a side chat in its
--- panel. The panel that opens is the chat on screen's, so the fork waits
--- for the route to reach the session. (Lanes is loaded when chosen, as the
--- plugins' menus are, so the sidebar doesn't load the chat screens.)
+-- `lanes.fork` adds the tab to `id`'s panel but opens the panel of the chat
+-- on screen, so `id` has to be on screen first.
 local function fork(id: string)
 	local lanes: any = boundary.load("@app/screens/chat/lanes")
 	if not lanes then
@@ -1387,7 +1384,8 @@ local function menu_of(wanted: { string }): { any }?
 			icon = "copy",
 			submenu = copies_menu(one),
 		},
-		-- (A side chat's own fork is its panel's.)
+		-- Not for side chats: a fork's parent is its source, so the copy would
+		-- be listed under the side chat instead of next to it.
 		one ~= nil and not side and {
 			label = locale.s("shell.sidebar.menu.fork"),
 			icon = "git-branch",
