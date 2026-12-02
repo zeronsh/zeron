@@ -66,7 +66,7 @@ test("the tree leaves dotfiles and ignored files out, and lists them when asked,
 	expect(app:wait('role:treeitem ".env"', { gone = true, timeout_ms = 3000 })).to_be(true)
 end)
 
-test("the tree's eye is the same setting: it lists dotfiles and ignored files, and hides them again", function()
+test("the tree header's Show Hidden and Ignored Files button turns the Files setting on and off", function()
 	local app = open_pane()
 	app:command("disk_hidden_files")
 	expect(app:wait('role:treeitem "zeta.txt"', { timeout_ms = 15000 })).to_be(true)
