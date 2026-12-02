@@ -19,6 +19,7 @@ local Menu = require("@ds/menu")
 local progress = require("@ds/progress")
 local toast = require("@ds/toast")
 local mcp = require("@account/mcp")
+local computer_use = require("@app/screens/settings/computer_use")
 local host = require("@app/screens/settings/host")
 local search = require("@app/screens/settings/search")
 local sessions = require("@account/sessions")
@@ -33,6 +34,11 @@ search.index(M.ID, ui.t("settings.mcp.title"), ui.t("settings.mcp.terms"), {
 	{ key = "requests", title = ui.t("settings.mcp.requests.title"), terms = ui.t("settings.mcp.requests.terms") },
 	{ key = "servers", title = ui.t("settings.mcp.servers.title"), terms = ui.t("settings.mcp.servers.terms") },
 	{ key = "add", title = ui.t("settings.mcp.add.title"), terms = ui.t("settings.mcp.add.terms") },
+	{
+		key = "computer_use",
+		title = "Computer use",
+		terms = "computer use cua driver macos agent cursor automation browser",
+	},
 })
 
 -- The engine's word for a server whose OAuth can't register a client
@@ -2168,6 +2174,7 @@ function M.view(): Node
 		waiting,
 		yours,
 		add,
+		search.anchor("computer_use", computer_use.Section()),
 		connect_dialog(),
 		form_dialog(),
 		remove_dialog(),

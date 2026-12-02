@@ -37,6 +37,7 @@ mod auth;
 mod carried_settings;
 mod chat;
 mod cloud;
+mod computer_use;
 mod dev;
 mod dictation;
 mod completion;
@@ -851,6 +852,7 @@ fn script_host_at(cx: &mut WindowContext, path: PathBuf, entry: &str) -> ScriptH
         auth::install(cx, &host);
         agents::install(&host);
         mcp::install(&host);
+        computer_use::install(&host);
         acp_registry::install(cx, &host);
         github::install(cx, &host);
         // Cloud and Billing (src/cloud.rs): Settings' pages, the new chat's

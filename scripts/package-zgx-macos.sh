@@ -157,6 +157,21 @@ cp "$ROOT/crates/voice/NOTICE.md" "$APP/Contents/Resources/licenses/speech-model
 # Zeron's icon.
 "$ROOT/scripts/macos-app-icon.sh" "$APP/Contents/Resources"
 
+# Stage the optional signed CuaDriver bundle and its cursor theme together.
+if [[ -x "$ROOT/vendor/cua-driver/CuaDriver.app/Contents/MacOS/cua-driver" ]]; then
+  ditto "$ROOT/vendor/cua-driver" "$APP/Contents/Resources/cua-driver"
+fi
+"$ROOT/scripts/build-window-indicator.sh" >/dev/null
+for helper in zeron-window-indicator zeron-escape-monitor; do
+  path="$APP/Contents/Resources/$helper"
+  install -m 755 "$ROOT/target/computer-helpers/$helper" "$path"
+  if [[ -n "${CODESIGN_IDENTITY:-}" ]]; then
+    codesign --force --options runtime --timestamp --sign "$CODESIGN_IDENTITY" "$path"
+  else
+    codesign --force --sign - "$path"
+  fi
+done
+
 # Signed inside out: the engine (its identifier), then the bundle that seals
 # it. Hardened runtime and a secure timestamp are notarization's requirements.
 if [[ -n "${CODESIGN_IDENTITY:-}" ]]; then
