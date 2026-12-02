@@ -2259,7 +2259,18 @@ impl<'a> SegmentWriter<'a> {
 
     /// Finish the stream: sync final parts, stamp a terminal status, and
     /// record how long the turn ran (`now - createdAt`).
-    pub fn finish(mut self, folded: &[MessagePart], status: MessageStatus) -> Result<(), DocError> {
+    pub fn finish(self, folded: &[MessagePart], status: MessageStatus) -> Result<(), DocError> {
+        self.finish_returning_state(folded, status).map(|_| ())
+    }
+
+    /// Like [`Self::finish`], returning `(entry_index, written)` so the caller
+    /// can re-attach with [`Self::resume`] to reveal withheld parts once
+    /// run-level privacy provenance settles.
+    pub fn finish_returning_state(
+        mut self,
+        folded: &[MessagePart],
+        status: MessageStatus,
+    ) -> Result<(usize, Vec<MessagePart>), DocError> {
         self.sync(folded)?;
         let map = self.entry_map()?;
         map.insert("status", status_str(status))?;
@@ -2271,7 +2282,7 @@ impl<'a> SegmentWriter<'a> {
             map.insert("durationMs", (now - self.duration_from).max(0))?;
         }
         self.doc.commit();
-        Ok(())
+        Ok((self.entry_index, self.written))
     }
 }
 

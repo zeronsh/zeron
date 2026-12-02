@@ -437,11 +437,73 @@ impl LocalImporter {
 /// Atomically copy `src` to `dst` without ever exposing a partial destination
 /// file or clobbering an already-published destination.
 ///
+/// Atomically rename `src` to `dst` ONLY if `dst` does not already exist
+/// (never overwriting a concurrently published destination file). Returns
+/// `Ok(true)` if renamed, `Ok(false)` if `dst` already exists, or `Err` if
+/// atomic no-replace rename is unavailable or fails.
+#[cfg(target_os = "linux")]
+fn rename_noreplace(src: &Path, dst: &Path) -> std::io::Result<bool> {
+    use std::os::unix::ffi::OsStrExt;
+    let src_c = std::ffi::CString::new(src.as_os_str().as_bytes())
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+    let dst_c = std::ffi::CString::new(dst.as_os_str().as_bytes())
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            libc::AT_FDCWD,
+            src_c.as_ptr(),
+            libc::AT_FDCWD,
+            dst_c.as_ptr(),
+            libc::RENAME_NOREPLACE as libc::c_uint,
+        )
+    };
+    if rc == 0 {
+        return Ok(true);
+    }
+    let err = std::io::Error::last_os_error();
+    if err.raw_os_error() == Some(libc::EEXIST) {
+        return Ok(false);
+    }
+    Err(err)
+}
+
+#[cfg(target_os = "macos")]
+fn rename_noreplace(src: &Path, dst: &Path) -> std::io::Result<bool> {
+    use std::os::unix::ffi::OsStrExt;
+    let src_c = std::ffi::CString::new(src.as_os_str().as_bytes())
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+    let dst_c = std::ffi::CString::new(dst.as_os_str().as_bytes())
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+    let rc = unsafe { libc::renamex_np(src_c.as_ptr(), dst_c.as_ptr(), libc::RENAME_EXCL) };
+    if rc == 0 {
+        return Ok(true);
+    }
+    let err = std::io::Error::last_os_error();
+    if err.raw_os_error() == Some(libc::EEXIST) {
+        return Ok(false);
+    }
+    Err(err)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn rename_noreplace(_src: &Path, _dst: &Path) -> std::io::Result<bool> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "atomic no-replace rename is unavailable on this platform",
+    ))
+}
+
+/// Atomically copy `src` to `dst` without overwriting an existing destination
+/// and without ever exposing a partial file at `dst`.
+///
 /// Writes into a short temporary sibling file in `dst`'s parent directory,
 /// `sync_all()`s it, and publishes via `hard_link` + `remove_file` (falling
-/// back to `rename` only if hardlinks are unsupported and `dst` does not exist).
-/// Returns `Ok(true)` if a new file was published, `Ok(false)` if `src` does
-/// not exist or `dst` was already published.
+/// back strictly to a platform atomic no-replace rename — NEVER ordinary
+/// overwriting `rename` — and returning a retryable error if atomic no-clobber
+/// publication is unavailable). Returns `Ok(true)` if a new file was
+/// published, `Ok(false)` if `src` does not exist or `dst` was already
+/// published.
 fn copy_file_atomically(src: &Path, dst: &Path) -> std::io::Result<bool> {
     if !src.is_file() || dst.exists() {
         return Ok(false);
@@ -479,17 +541,17 @@ fn copy_file_atomically(src: &Path, dst: &Path) -> std::io::Result<bool> {
             let _ = std::fs::remove_file(&tmp);
             Ok(false)
         }
-        Err(_) => {
-            if dst.exists() {
+        Err(hard_link_err) => match rename_noreplace(&tmp, dst) {
+            Ok(true) => Ok(true),
+            Ok(false) => {
                 let _ = std::fs::remove_file(&tmp);
-                return Ok(false);
+                Ok(false)
             }
-            if let Err(err) = std::fs::rename(&tmp, dst) {
+            Err(_) => {
                 let _ = std::fs::remove_file(&tmp);
-                return Err(err);
+                Err(hard_link_err)
             }
-            Ok(true)
-        }
+        },
     }
 }
 
@@ -522,6 +584,27 @@ mod tests {
         })
         .expect("serialize");
         assert_eq!(chat["chatId"], "c1", "fields must be camelCase: {chat}");
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn rename_noreplace_never_clobbers_existing_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let src_new = dir.path().join("src_new");
+        let dst_new = dir.path().join("dst_new");
+        std::fs::write(&src_new, b"fresh").unwrap();
+        assert!(super::rename_noreplace(&src_new, &dst_new).unwrap());
+        assert!(!src_new.exists());
+        assert_eq!(std::fs::read(&dst_new).unwrap(), b"fresh");
+
+        let src_race = dir.path().join("src_race");
+        std::fs::write(&src_race, b"stale-overwrite").unwrap();
+        assert!(
+            !super::rename_noreplace(&src_race, &dst_new).unwrap(),
+            "rename_noreplace must refuse to overwrite an already-present destination"
+        );
+        assert_eq!(std::fs::read(&dst_new).unwrap(), b"fresh");
+        assert!(src_race.exists());
     }
 }
 

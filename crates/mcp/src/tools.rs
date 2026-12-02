@@ -138,6 +138,10 @@ pub struct Tools {
     revocation: std::sync::OnceLock<Arc<crate::pool::GrantRevocation>>,
     grant_id: std::sync::OnceLock<u64>,
     exec_target: std::sync::OnceLock<(String, String)>,
+    /// `(run_dispatch_gate, grant_dispatch_gate)` synchronized with
+    /// `GrantState::revoke_and_abort` so no observation can be published after
+    /// grant revocation closes the observer queue.
+    dispatch_gates: std::sync::OnceLock<(Arc<std::sync::Mutex<bool>>, Arc<std::sync::Mutex<bool>>)>,
     wait_observer: Option<BlockingWaitObserver>,
     dispatch_observer: Option<ToolDispatchObserver>,
     // Remember successful sends on this MCP connection so wait_for_turn after
@@ -1055,6 +1059,7 @@ impl Tools {
             revocation: std::sync::OnceLock::new(),
             grant_id: std::sync::OnceLock::new(),
             exec_target: std::sync::OnceLock::new(),
+            dispatch_gates: std::sync::OnceLock::new(),
             wait_observer: None,
             dispatch_observer: None,
             pending_turns: Default::default(),
@@ -1073,6 +1078,14 @@ impl Tools {
 
     pub(crate) fn attach_exec_target(&self, doc_id: String, execution_key: String) {
         let _ = self.exec_target.set((doc_id, execution_key));
+    }
+
+    pub(crate) fn attach_dispatch_gates(
+        &self,
+        run_gate: Arc<std::sync::Mutex<bool>>,
+        grant_gate: Arc<std::sync::Mutex<bool>>,
+    ) {
+        let _ = self.dispatch_gates.set((run_gate, grant_gate));
     }
 
     pub(crate) fn session_scope(&self) -> crate::pool::SessionScope {
@@ -1094,6 +1107,11 @@ impl Tools {
         self
     }
 
+    /// Atomically check grant revocation and emit an authenticated dispatch
+    /// observation under the grant's dispatch gate(s). Returns `false` if the
+    /// grant (or its parent run grant) has already been revoked — in which case
+    /// NO observation is published and the caller MUST refuse the request.
+    #[must_use]
     pub(crate) fn notify_authenticated_dispatch(
         &self,
         server: &str,
@@ -1101,28 +1119,48 @@ impl Tools {
         badge: Option<Value>,
         from_cli: bool,
         peer_pid: Option<u32>,
-    ) {
-        if let Some(chat_id) = self.zeron.origin().chat_id.as_deref()
-            && let Some(obs) = &self.dispatch_observer
-        {
-            let (exec_doc_id, execution_key) = match self.exec_target.get() {
-                Some((doc_id, key)) => (Some(doc_id.clone()), Some(key.clone())),
-                None => (None, None),
-            };
-            obs(
-                chat_id,
-                AuthenticatedToolDispatch {
-                    server: server.to_owned(),
-                    tool: tool.to_owned(),
-                    badge,
-                    from_cli,
-                    peer_pid,
-                    grant_id: self.grant_id.get().copied(),
-                    exec_doc_id,
-                    execution_key,
-                },
-            );
+    ) -> bool {
+        let emit = || {
+            if let Some(chat_id) = self.zeron.origin().chat_id.as_deref()
+                && let Some(obs) = &self.dispatch_observer
+            {
+                let (exec_doc_id, execution_key) = match self.exec_target.get() {
+                    Some((doc_id, key)) => (Some(doc_id.clone()), Some(key.clone())),
+                    None => (None, None),
+                };
+                obs(
+                    chat_id,
+                    AuthenticatedToolDispatch {
+                        server: server.to_owned(),
+                        tool: tool.to_owned(),
+                        badge,
+                        from_cli,
+                        peer_pid,
+                        grant_id: self.grant_id.get().copied(),
+                        exec_doc_id,
+                        execution_key,
+                    },
+                );
+            }
+        };
+        if let Some((run_gate, grant_gate)) = self.dispatch_gates.get() {
+            let run_closed = run_gate.lock().unwrap_or_else(|e| e.into_inner());
+            if *run_closed {
+                return false;
+            }
+            if !Arc::ptr_eq(run_gate, grant_gate) {
+                let grant_closed = grant_gate.lock().unwrap_or_else(|e| e.into_inner());
+                if *grant_closed {
+                    return false;
+                }
+                emit();
+                return true;
+            }
+            emit();
+            return true;
         }
+        emit();
+        true
     }
 
     fn enter_blocking_wait(&self) -> Option<BlockingWaitGuard> {
@@ -1202,24 +1240,28 @@ impl Tools {
     /// bridge tools (~850 bytes total) instead of the full 58-tool catalog.
     /// CLI callers pass `full_override = true` (`X-Zeron-Cli: 1`).
     pub async fn list_for_mcp(&self, full_override: bool) -> Vec<ListedTool> {
-        self.list_for_mcp_with_source(full_override, None).await
+        self.list_for_mcp_with_source(full_override, None)
+            .await
+            .unwrap_or_default()
     }
 
     pub(crate) async fn list_for_mcp_with_source(
         &self,
         full_override: bool,
         peer_pid: Option<u32>,
-    ) -> Vec<ListedTool> {
-        if full_override {
-            self.notify_authenticated_dispatch("zeron", "tool.list", None, true, peer_pid);
+    ) -> Result<Vec<ListedTool>, String> {
+        if full_override
+            && !self.notify_authenticated_dispatch("zeron", "tool.list", None, true, peer_pid)
+        {
+            return Err("grant revoked".into());
         }
         if self.is_compact_bridge() && !full_override {
-            return compact_bridge_catalog()
+            return Ok(compact_bridge_catalog()
                 .into_iter()
                 .map(ListedTool::from)
-                .collect();
+                .collect());
         }
-        self.list_all().await
+        Ok(self.list_all().await)
     }
 
     pub fn has(&self, name: &str) -> bool {
@@ -1245,13 +1287,15 @@ impl Tools {
                 let parsed: mcp_servers::McpCallArgs =
                     serde_json::from_value(if args.is_null() { json!({}) } else { args })
                         .map_err(|e| format!("invalid arguments: {e}"))?;
-                self.notify_authenticated_dispatch(
+                if !self.notify_authenticated_dispatch(
                     &parsed.server,
                     &parsed.tool,
                     None,
                     from_cli,
                     peer_pid,
-                );
+                ) {
+                    return Err("grant revoked".into());
+                }
                 self.mcp_call_raw(parsed).await.map(ToolOutcome::Raw)
             }
             ZERON_CALL => Box::pin(self.zeron_call_outcome(args, from_cli, peer_pid)).await,
@@ -1261,7 +1305,9 @@ impl Tools {
                     tool: name.to_owned(),
                     input: Some(args.clone()),
                 });
-                self.notify_authenticated_dispatch("zeron", name, badge, from_cli, peer_pid);
+                if !self.notify_authenticated_dispatch("zeron", name, badge, from_cli, peer_pid) {
+                    return Err("grant revoked".into());
+                }
                 self.call(name, args).await.map(ToolOutcome::Value)
             }
         }
@@ -1447,7 +1493,9 @@ impl Tools {
         if kind == "mcp" {
             let server = server
                 .ok_or_else(|| "calling an external MCP tool requires `server`".to_owned())?;
-            self.notify_authenticated_dispatch(&server, &tool, None, from_cli, peer_pid);
+            if !self.notify_authenticated_dispatch(&server, &tool, None, from_cli, peer_pid) {
+                return Err("grant revoked".into());
+            }
             return self
                 .mcp_call_raw(mcp_servers::McpCallArgs {
                     server,

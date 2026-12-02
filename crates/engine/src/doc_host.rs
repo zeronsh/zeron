@@ -284,12 +284,75 @@ pub struct DocHostConfig {
     pub edge: Option<EdgeConfig>,
 }
 
+/// Maximum R2 tool-sidecar payload bytes (matches edge `MAX_TOOL_BLOB_BYTES`).
+const MAX_TOOL_SIDECAR_BYTES: usize = 1024 * 1024;
+
 struct QueuedSidecarUpload {
     url: String,
+    part_id: String,
     content_type: String,
     rev: u64,
     body: Vec<u8>,
     durable: bool,
+    is_tombstone: bool,
+}
+
+/// Small bounded replacement published when a durable privacy correction
+/// exceeds the edge's sidecar size limit (`MAX_TOOL_SIDECAR_BYTES`) so stale
+/// R2 content is still overwritten instead of retrying HTTP 413 forever.
+fn sidecar_tombstone_body(part_id: &str, content_type: &str) -> Vec<u8> {
+    if part_id.contains("--sub--") {
+        let entry = zeron_doc::SessionMessageEntry {
+            id: "redacted".into(),
+            role: zeron_doc::MessageRole::Assistant,
+            parts: vec![zeron_doc::MessagePart::Text {
+                id: "t0".into(),
+                text: "[Transcript withheld: exceeded sidecar size limit]".into(),
+            }],
+            created_at: 0,
+            device_id: String::new(),
+            status: Some(zeron_doc::MessageStatus::Complete),
+            continuation_of: None,
+            duration_ms: None,
+        };
+        serde_json::to_vec(&vec![entry])
+            .unwrap_or_else(|_| b"[]".to_vec())
+    } else if part_id.ends_with(".diff") || content_type.starts_with("application/json") {
+        b"{}".to_vec()
+    } else {
+        b"[Output withheld: exceeded sidecar size limit]".to_vec()
+    }
+}
+
+/// Bound a sidecar payload to [`MAX_TOOL_SIDECAR_BYTES`]: returns
+/// `Some((body, is_tombstone))`, or `None` to skip an oversized non-durable
+/// snapshot rather than enqueueing a guaranteed HTTP 413.
+fn bound_sidecar_body(
+    part_id: &str,
+    content_type: &str,
+    body: Vec<u8>,
+    durable: bool,
+) -> Option<(Vec<u8>, bool)> {
+    if body.len() <= MAX_TOOL_SIDECAR_BYTES {
+        return Some((body, false));
+    }
+    if durable {
+        tracing::warn!(
+            part_id,
+            bytes = body.len(),
+            limit = MAX_TOOL_SIDECAR_BYTES,
+            "durable sidecar upload exceeded size limit; publishing bounded redacted tombstone"
+        );
+        Some((sidecar_tombstone_body(part_id, content_type), true))
+    } else {
+        tracing::warn!(
+            part_id,
+            bytes = body.len(),
+            limit = MAX_TOOL_SIDECAR_BYTES,
+            "routine sidecar upload exceeded size limit; skipping"
+        );
+        None
+    }
 }
 
 struct SidecarUploadSlot {
@@ -6236,7 +6299,12 @@ impl DocHost {
                 json,
             ));
         }
-        for (blob_key, part_id, content_type, body) in items {
+        for (blob_key, part_id, content_type, raw_body) in items {
+            let Some((body, is_tombstone)) =
+                bound_sidecar_body(&part_id, content_type, raw_body, durable)
+            else {
+                continue;
+            };
             let rev = match self.inner.store.next_sidecar_rev(
                 &blob_key,
                 chat_id,
@@ -6260,10 +6328,12 @@ impl DocHost {
                 blob_key,
                 QueuedSidecarUpload {
                     url,
+                    part_id,
                     content_type: content_type.to_owned(),
                     rev,
                     body,
                     durable,
+                    is_tombstone,
                 },
             );
         }
@@ -6284,6 +6354,11 @@ impl DocHost {
             }
         };
         for row in pending {
+            let Some((body, is_tombstone)) =
+                bound_sidecar_body(&row.part_id, &row.content_type, row.body, true)
+            else {
+                continue;
+            };
             let url = format!(
                 "{}/blob/{}/{}",
                 edge.url.trim_end_matches('/'),
@@ -6294,10 +6369,12 @@ impl DocHost {
                 row.blob_key,
                 QueuedSidecarUpload {
                     url,
+                    part_id: row.part_id,
                     content_type: row.content_type,
                     rev: row.rev,
-                    body: row.body,
+                    body,
                     durable: true,
+                    is_tombstone,
                 },
             );
         }
@@ -6313,10 +6390,15 @@ impl DocHost {
         let (should_spawn, wake) = {
             let mut queues = lock(&self.inner.sidecar_queue);
             let slot = queues.entry(blob_key.clone()).or_default();
-            let replace = slot
-                .pending
-                .as_ref()
-                .is_none_or(|cur| item.rev > cur.rev || (item.rev == cur.rev && item.durable));
+            let replace = slot.pending.as_ref().is_none_or(|cur| {
+                // Never allow a routine non-durable upload to evict a pending
+                // durable privacy correction from memory.
+                if cur.durable && !item.durable {
+                    false
+                } else {
+                    item.rev > cur.rev || (item.rev == cur.rev && item.durable)
+                }
+            });
             if replace {
                 slot.pending = Some(item);
             }
@@ -6334,14 +6416,23 @@ impl DocHost {
         }
         let inner = self.inner.clone();
         self.spawn_worker_on(&runtime, async move {
+            enum UploadResult {
+                Acked,
+                RetryTransient,
+                RetryWithTombstone,
+                TerminalDrop,
+            }
+
             let mut current: Option<QueuedSidecarUpload> = None;
             let mut backoff = std::time::Duration::from_millis(100);
             loop {
-                let next = {
+                let mut next = {
                     let mut queues = lock(&inner.sidecar_queue);
                     let newer = queues.get_mut(&blob_key).and_then(|slot| {
                         let take = match (&current, &slot.pending) {
-                            (Some(cur), Some(pend)) => pend.rev > cur.rev,
+                            (Some(cur), Some(pend)) => {
+                                pend.rev > cur.rev && (!cur.durable || pend.durable)
+                            }
                             (None, Some(_)) => true,
                             _ => false,
                         };
@@ -6363,7 +6454,7 @@ impl DocHost {
                     }
                 };
 
-                let sent_ok = match edge.bearer().await {
+                let outcome = match edge.bearer().await {
                     Ok(bearer) => {
                         let sent = inner
                             .http
@@ -6375,11 +6466,72 @@ impl DocHost {
                             .send()
                             .await;
                         match sent {
+                            Ok(res) if res.status().is_success() => UploadResult::Acked,
+                            Ok(res) if res.status() == reqwest::StatusCode::CONFLICT => {
+                                // Only acknowledge a 409 when the edge proves
+                                // verified supersession (`stale: true` with an
+                                // authoritative `currentRev >= next.rev`).
+                                let verified_superseded = match res.json::<serde_json::Value>().await
+                                {
+                                    Ok(val) => {
+                                        val.get("stale").and_then(serde_json::Value::as_bool)
+                                            == Some(true)
+                                            && val
+                                                .get("currentRev")
+                                                .and_then(serde_json::Value::as_str)
+                                                .and_then(|s| s.parse::<u64>().ok())
+                                                .is_some_and(|cur| cur >= next.rev)
+                                    }
+                                    Err(_) => false,
+                                };
+                                if verified_superseded {
+                                    UploadResult::Acked
+                                } else {
+                                    tracing::warn!(
+                                        url = %next.url,
+                                        rev = next.rev,
+                                        durable = next.durable,
+                                        "tool sidecar upload returned unverified 409; retrying"
+                                    );
+                                    UploadResult::RetryTransient
+                                }
+                            }
+                            Ok(res) if res.status() == reqwest::StatusCode::PAYLOAD_TOO_LARGE => {
+                                if next.durable && !next.is_tombstone {
+                                    tracing::warn!(
+                                        url = %next.url,
+                                        rev = next.rev,
+                                        "tool sidecar upload rejected 413; falling back to bounded tombstone"
+                                    );
+                                    UploadResult::RetryWithTombstone
+                                } else {
+                                    tracing::error!(
+                                        url = %next.url,
+                                        rev = next.rev,
+                                        durable = next.durable,
+                                        "tool sidecar upload permanently rejected with 413; dropping"
+                                    );
+                                    UploadResult::TerminalDrop
+                                }
+                            }
                             Ok(res)
-                                if res.status().is_success()
-                                    || res.status() == reqwest::StatusCode::CONFLICT =>
+                                if res.status().is_client_error()
+                                    && !matches!(
+                                        res.status(),
+                                        reqwest::StatusCode::UNAUTHORIZED
+                                            | reqwest::StatusCode::FORBIDDEN
+                                            | reqwest::StatusCode::REQUEST_TIMEOUT
+                                            | reqwest::StatusCode::TOO_MANY_REQUESTS
+                                    ) =>
                             {
-                                true
+                                tracing::error!(
+                                    url = %next.url,
+                                    rev = next.rev,
+                                    status = res.status().as_u16(),
+                                    durable = next.durable,
+                                    "tool sidecar upload permanently rejected; dropping"
+                                );
+                                UploadResult::TerminalDrop
                             }
                             Ok(res) => {
                                 tracing::warn!(
@@ -6387,9 +6539,9 @@ impl DocHost {
                                     rev = next.rev,
                                     status = res.status().as_u16(),
                                     durable = next.durable,
-                                    "tool sidecar upload rejected"
+                                    "tool sidecar upload rejected transiently"
                                 );
-                                false
+                                UploadResult::RetryTransient
                             }
                             Err(err) => {
                                 let err = describe_http_error(err);
@@ -6400,22 +6552,32 @@ impl DocHost {
                                     durable = next.durable,
                                     "tool sidecar upload failed"
                                 );
-                                false
+                                UploadResult::RetryTransient
                             }
                         }
                     }
-                    Err(_) => false,
+                    Err(_) => UploadResult::RetryTransient,
                 };
 
-                if sent_ok {
-                    if next.durable {
-                        let _ = inner.store.ack_sidecar_correction(&blob_key, next.rev);
+                match outcome {
+                    UploadResult::Acked | UploadResult::TerminalDrop => {
+                        if next.durable {
+                            let _ = inner.store.ack_sidecar_correction(&blob_key, next.rev);
+                        }
+                        backoff = std::time::Duration::from_millis(100);
+                        continue;
                     }
-                    backoff = std::time::Duration::from_millis(100);
-                    continue;
-                }
-                if !next.durable {
-                    continue;
+                    UploadResult::RetryWithTombstone => {
+                        next.body = sidecar_tombstone_body(&next.part_id, &next.content_type);
+                        next.is_tombstone = true;
+                        current = Some(next);
+                        continue;
+                    }
+                    UploadResult::RetryTransient => {
+                        if !next.durable {
+                            continue;
+                        }
+                    }
                 }
                 // Durable privacy correction failed transiently: keep it in
                 // DocsStore and retry with bounded exponential backoff, waking
@@ -8998,6 +9160,231 @@ mod publication_eviction_tests {
             Some(&(3, "redacted-v3-after-restart".to_owned()))
         );
         restarted.shutdown_workers().await;
+        srv_task.abort();
+    }
+
+    /// Findings #4 & #6 (Round 7):
+    /// - Unverified `409` (e.g. contention without `stale: true` + `currentRev >= rev`)
+    ///   must NOT clear the SQLite durable correction outbox and must retry;
+    ///   verified supersession (`stale: true`, `currentRev >= rev`) clears it.
+    /// - Oversized (> 1 MiB) durable subagent privacy corrections publish a
+    ///   bounded valid JSON tombstone (never looping on HTTP 413); oversized
+    ///   routine uploads are skipped; terminal 4xx clears the outbox cleanly.
+    #[tokio::test]
+    async fn sidecar_privacy_correction_verifies_409_supersession_and_bounds_oversized_uploads() {
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        #[derive(Default)]
+        struct ServerState {
+            attempts: Vec<(String, u64, usize, String)>,
+            responses: std::collections::VecDeque<(u16, String)>,
+        }
+
+        let state = Arc::new(std::sync::Mutex::new(ServerState {
+            attempts: Vec::new(),
+            responses: std::collections::VecDeque::from([
+                // 1a. Unverified 409 contention -> MUST retry, NOT ack!
+                (409, r#"{"error":"concurrent_conflict"}"#.into()),
+                // 1b. Verified 409 supersession (currentRev >= rev) -> MUST ack!
+                (409, r#"{"ok":false,"stale":true,"currentRev":"1"}"#.into()),
+                // 2. Oversized durable subagent -> arrives as bounded tombstone -> 200 OK
+                (200, r#"{"ok":true}"#.into()),
+                // 3. Terminal 400 -> MUST clear outbox instead of retrying forever
+                (400, r#"{"error":"bad blob revision"}"#.into()),
+            ]),
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_state = state.clone();
+        let srv_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let srv_state = srv_state.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let header_end = loop {
+                        let n = stream.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+                    let path = head
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("")
+                        .to_owned();
+                    let content_len = head
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    let rev = head
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("x-zeron-blob-rev")
+                                .then(|| v.trim().parse::<u64>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    while buf.len() < header_end + content_len {
+                        let n = stream.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                    }
+                    let body =
+                        String::from_utf8_lossy(&buf[header_end..header_end + content_len])
+                            .into_owned();
+                    let (status, resp_body) = {
+                        let mut st = lock(&srv_state);
+                        st.attempts.push((path, rev, content_len, body));
+                        st.responses
+                            .pop_front()
+                            .unwrap_or((200, r#"{"ok":true}"#.into()))
+                    };
+                    let reason = match status {
+                        200 => "OK",
+                        400 => "Bad Request",
+                        409 => "Conflict",
+                        _ => "Error",
+                    };
+                    let raw = format!(
+                        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                        resp_body.len()
+                    );
+                    let _ = stream.write_all(raw.as_bytes()).await;
+                });
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(DocsStore::open(dir.path()).unwrap());
+        let host = DocHost::new(
+            store.clone(),
+            DocHostConfig {
+                device_id: "host".into(),
+                default_harness: HarnessId::Codex,
+                edge: Some(EdgeConfig::with_static_token(
+                    format!("http://{addr}"),
+                    "test-token",
+                )),
+            },
+        );
+
+        // 1. Unverified 409 retries and then verified 409 clears outbox.
+        host.upload_tool_sidecar_durable(
+            "c1",
+            zeron_doc::SidecarPayload {
+                part_id: "p-conflict".into(),
+                output: Some("redacted".into()),
+                diff: None,
+            },
+        );
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if lock(&state).attempts.len() >= 2
+                    && store.list_pending_sidecar_corrections().unwrap().is_empty()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(lock(&state).attempts.len(), 2);
+        assert_eq!(lock(&state).attempts[0].1, 1);
+        assert_eq!(lock(&state).attempts[1].1, 1);
+
+        // 2a. Oversized routine upload is skipped without hitting the edge.
+        let huge = "x".repeat(MAX_TOOL_SIDECAR_BYTES + 128);
+        host.upload_tool_sidecar(
+            "c1",
+            zeron_doc::SidecarPayload {
+                part_id: "c1--sub--routine-huge".into(),
+                output: Some(huge.clone()),
+                diff: None,
+            },
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            lock(&state).attempts.len(),
+            2,
+            "oversized routine upload must be skipped before network/SQLite"
+        );
+
+        // 2b. Oversized durable subagent correction publishes a valid bounded JSON tombstone.
+        host.upload_tool_sidecar_durable(
+            "c1",
+            zeron_doc::SidecarPayload {
+                part_id: "c1--sub--durable-huge".into(),
+                output: Some(huge),
+                diff: None,
+            },
+        );
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if lock(&state).attempts.len() >= 3
+                    && store.list_pending_sidecar_corrections().unwrap().is_empty()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let (_, _, tombstone_len, tombstone_body) = lock(&state).attempts[2].clone();
+        assert!(tombstone_len <= 1024, "tombstone must be small: {tombstone_len}");
+        let parsed: Vec<zeron_doc::SessionMessageEntry> =
+            serde_json::from_str(&tombstone_body).expect("subagent tombstone must be valid entries JSON");
+        assert_eq!(parsed.len(), 1);
+
+        // 3. Terminal 400 clears the SQLite outbox without spinning forever.
+        host.upload_tool_sidecar_durable(
+            "c1",
+            zeron_doc::SidecarPayload {
+                part_id: "p-terminal".into(),
+                output: Some("bad".into()),
+                diff: None,
+            },
+        );
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if lock(&state).attempts.len() >= 4
+                    && store.list_pending_sidecar_corrections().unwrap().is_empty()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert_eq!(
+            lock(&state).attempts.len(),
+            4,
+            "terminal 400 must NOT retry after clearing outbox"
+        );
+
+        host.shutdown_workers().await;
         srv_task.abort();
     }
 }

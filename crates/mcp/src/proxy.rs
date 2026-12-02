@@ -483,9 +483,10 @@ struct Reply {
 }
 
 /// Parse an HTTP/1.x status line strictly per RFC 9112 §4:
-/// `status-line = ("HTTP/1.0" / "HTTP/1.1") SP 3DIGIT [ SP *( HTAB / SP / VCHAR / obs-text ) ]`
-/// Rejects malformed versions, non-SP delimiters, non-3-digit codes, stray CR,
-/// or garbage tokens that could otherwise spoof a 2xx handshake reply.
+/// `status-line = ("HTTP/1.0" / "HTTP/1.1") SP 3DIGIT SP [ *( HTAB / SP / VCHAR / obs-text ) ]`
+/// Rejects malformed versions, non-SP delimiters (including missing trailing
+/// SP when the reason phrase is empty), non-3-digit codes, stray CR, or
+/// garbage tokens that could otherwise spoof a 2xx handshake reply.
 fn parse_http1_status_line(raw_line: &str) -> std::io::Result<u16> {
     let trimmed = raw_line
         .strip_suffix('\n')
@@ -521,23 +522,23 @@ fn parse_http1_status_line(raw_line: &str) -> std::io::Result<u16> {
             format!("HTTP status code out of range: {status}"),
         ));
     }
-    if bytes.len() > 3 {
-        if bytes[3] != b' ' {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!("malformed delimiter after HTTP status code: {raw_line:?}"),
-            ));
-        }
-        // RFC 9112 §4 reason-phrase = 1*( HTAB / SP / VCHAR / obs-text )
-        if !bytes[4..]
-            .iter()
-            .all(|&b| b == b'\t' || b == b' ' || (0x21..=0x7e).contains(&b) || b >= 0x80)
-        {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!("invalid character in HTTP reason phrase: {raw_line:?}"),
-            ));
-        }
+    // RFC 9112 §4 requires SP after the 3-digit status-code even when the
+    // optional reason-phrase is empty.
+    if bytes.len() < 4 || bytes[3] != b' ' {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("missing or malformed delimiter after HTTP status code: {raw_line:?}"),
+        ));
+    }
+    // RFC 9112 §4 reason-phrase = 1*( HTAB / SP / VCHAR / obs-text )
+    if !bytes[4..]
+        .iter()
+        .all(|&b| b == b'\t' || b == b' ' || (0x21..=0x7e).contains(&b) || b >= 0x80)
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("invalid character in HTTP reason phrase: {raw_line:?}"),
+        ));
     }
     Ok(status)
 }
@@ -1765,6 +1766,7 @@ mod tests {
             "HTTP/1.1 20 OK\r\nContent-Length: 0\r\n\r\n",
             "HTTP/1.1 999 OK\r\nContent-Length: 0\r\n\r\n",
             "HTTP/1.1 200OK\r\nContent-Length: 0\r\n\r\n",
+            "HTTP/1.1 202\r\nContent-Length: 0\r\n\r\n",
             "HTTP/1.1 200 OK\rExtra\r\nContent-Length: 0\r\n\r\n",
         ] {
             let err = read_reply(std::io::Cursor::new(bad_headers.as_bytes().to_vec()))
@@ -1776,10 +1778,10 @@ mod tests {
                 "expected InvalidData for {bad_headers:?}"
             );
         }
-        // Valid HTTP/1.0 and bare HTTP/1.1 status lines still parse cleanly.
+        // Valid HTTP/1.0 and empty-reason HTTP/1.1 (with required trailing SP) status lines parse cleanly.
         for valid in [
             "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
-            "HTTP/1.1 202\r\nContent-Length: 0\r\n\r\n",
+            "HTTP/1.1 202 \r\nContent-Length: 0\r\n\r\n",
             "HTTP/1.0 200 OK\r\nContent-Length: 0\r\n\r\n",
         ] {
             let reply = read_reply(std::io::Cursor::new(valid.as_bytes().to_vec())).unwrap();

@@ -186,6 +186,14 @@ struct GrantState {
     revoked: AtomicBool,
     revoked_notify: Arc<tokio::sync::Notify>,
     revocation: Arc<crate::pool::GrantRevocation>,
+    /// Shared run-level dispatch observation gate (closed atomically when the
+    /// root run grant revokes, blocking observations from both the root grant
+    /// and every child grant derived from it).
+    run_dispatch_gate: Arc<Mutex<bool>>,
+    /// Per-grant dispatch observation gate (equals `run_dispatch_gate` on root
+    /// run grants; distinct on child grants so individual child revocation
+    /// closes only that child).
+    dispatch_gate: Arc<Mutex<bool>>,
     /// Monotonic UDS-only peer-identity policy shared directly across a parent
     /// run grant and every child grant derived from it (zero race window when
     /// `require_uds_peer_identity` races with `child_for_exec`).
@@ -211,6 +219,15 @@ impl GrantState {
             for (_, call) in in_flight.drain() {
                 call.abort.abort();
             }
+        }
+        // Atomically close the dispatch observer gate: any in-progress
+        // `notify_authenticated_dispatch` finishes pushing its observation
+        // BEFORE we acquire this lock, and any request reaching
+        // `notify_authenticated_dispatch` afterward sees `closed == true`,
+        // publishes NOTHING, and refuses execution.
+        {
+            let mut closed = lock(&self.dispatch_gate);
+            *closed = true;
         }
         // Synchronously cancel queued stdio claims and drop backpressured
         // gateway upstream streams BEFORE returning.
@@ -1053,6 +1070,8 @@ impl Grant {
             revoked: AtomicBool::new(false),
             revoked_notify: Arc::new(tokio::sync::Notify::new()),
             revocation: crate::pool::GrantRevocation::new(),
+            run_dispatch_gate: Arc::clone(&self.state.run_dispatch_gate),
+            dispatch_gate: Arc::new(Mutex::new(false)),
             // Share the parent's atomic restriction directly so any concurrent
             // or later `require_uds_peer_identity()` applies instantaneously.
             uds_only: Arc::clone(&self.state.uds_only),
@@ -1432,6 +1451,7 @@ impl McpHttpServer {
     fn mint_grant(&self, origin: Origin, scope: GrantScope) -> std::io::Result<Grant> {
         let token = zeron_rpc::ipc_auth::generate_token()?;
         let id = NEXT_GRANT_ID.fetch_add(1, Ordering::Relaxed);
+        let run_dispatch_gate = Arc::new(Mutex::new(false));
         let state = Arc::new(GrantState {
             id,
             run_grant_id: id,
@@ -1444,6 +1464,8 @@ impl McpHttpServer {
             revoked: AtomicBool::new(false),
             revoked_notify: Arc::new(tokio::sync::Notify::new()),
             revocation: crate::pool::GrantRevocation::new(),
+            dispatch_gate: Arc::clone(&run_dispatch_gate),
+            run_dispatch_gate,
             uds_only: Arc::new(AtomicBool::new(false)),
             in_flight: Mutex::new(HashMap::new()),
             next_call_seq: std::sync::atomic::AtomicU64::new(1),
@@ -2048,6 +2070,10 @@ fn tools_for(inner: &Inner, grant: &GrantState) -> Arc<Tools> {
             let tools = (inner.factory)(&grant.origin);
             tools.attach_revocation(grant.revocation.clone());
             tools.attach_grant_id(grant.run_grant_id);
+            tools.attach_dispatch_gates(
+                Arc::clone(&grant.run_dispatch_gate),
+                Arc::clone(&grant.dispatch_gate),
+            );
             if let Some((doc_id, execution_key)) = &grant.exec_target {
                 tools.attach_exec_target(doc_id.clone(), execution_key.clone());
             }
@@ -2085,19 +2111,42 @@ fn is_hop_by_hop_response_header(name: &hyper::header::HeaderName) -> bool {
     )
 }
 
-/// Collect a bounded HTTP request body under [`BODY_READ_TIMEOUT`].
-async fn collect_body_bounded(
+fn revoked_response(message: &str) -> Response<Body> {
+    let mut response = refusal(StatusCode::UNAUTHORIZED, message);
+    response
+        .headers_mut()
+        .insert("www-authenticate", HeaderValue::from_static("Bearer"));
+    response
+}
+
+/// Collect a bounded HTTP request body under [`BODY_READ_TIMEOUT`], aborting
+/// immediately with `401 Unauthorized` if `grant` is revoked mid-read.
+async fn collect_body_bounded_for_grant(
+    grant: &GrantState,
     body: hyper::body::Incoming,
 ) -> Result<Bytes, Response<Body>> {
-    match tokio::time::timeout(
-        BODY_READ_TIMEOUT,
-        http_body_util::Limited::new(body, MAX_BODY).collect(),
-    )
-    .await
-    {
-        Ok(Ok(collected)) => Ok(collected.to_bytes()),
-        Ok(Err(_)) => Err(refusal(StatusCode::PAYLOAD_TOO_LARGE, "request too large")),
-        Err(_) => Err(refusal(StatusCode::REQUEST_TIMEOUT, "request body timed out")),
+    let mut revoked = Box::pin(grant.revoked_notify.notified());
+    revoked.as_mut().enable();
+    if grant.revoked.load(Ordering::Acquire) {
+        return Err(revoked_response("token revoked"));
+    }
+    tokio::select! {
+        biased;
+        _ = &mut revoked => Err(revoked_response("token revoked")),
+        res = tokio::time::timeout(
+            BODY_READ_TIMEOUT,
+            http_body_util::Limited::new(body, MAX_BODY).collect(),
+        ) => match res {
+            Ok(Ok(collected)) => {
+                if grant.revoked.load(Ordering::Acquire) {
+                    Err(revoked_response("token revoked"))
+                } else {
+                    Ok(collected.to_bytes())
+                }
+            }
+            Ok(Err(_)) => Err(refusal(StatusCode::PAYLOAD_TOO_LARGE, "request too large")),
+            Err(_) => Err(refusal(StatusCode::REQUEST_TIMEOUT, "request body timed out")),
+        }
     }
 }
 
@@ -2249,7 +2298,7 @@ async fn handle_external(
         return empty(StatusCode::NOT_FOUND);
     };
     let body = if method == Method::POST {
-        match collect_body_bounded(request.into_body()).await {
+        match collect_body_bounded_for_grant(&grant, request.into_body()).await {
             Ok(bytes) => bytes,
             Err(resp) => return resp,
         }
@@ -2368,20 +2417,26 @@ async fn handle_pool(
     let method = request.method().clone();
     match (method, path) {
         (Method::GET, "/mcp/pool/servers") => {
-            tools_for(inner, &grant)
-                .notify_authenticated_dispatch("mcp", "servers", None, true, peer_pid);
+            if !tools_for(inner, &grant)
+                .notify_authenticated_dispatch("mcp", "servers", None, true, peer_pid)
+            {
+                return revoked_response("token revoked");
+            }
             match run_under_grant(&grant, async move { pool.list_servers().await }).await {
                 Ok(servers) => json_response(StatusCode::OK, &json!({ "servers": servers })),
                 Err(resp) => resp,
             }
         }
         (Method::POST, "/mcp/pool/tools") => {
-            let body = match read_json_body(request).await {
+            let body = match read_json_body_for_grant(&grant, request).await {
                 Ok(v) => v,
                 Err(resp) => return resp,
             };
-            tools_for(inner, &grant)
-                .notify_authenticated_dispatch("mcp", "tools", None, true, peer_pid);
+            if !tools_for(inner, &grant)
+                .notify_authenticated_dispatch("mcp", "tools", None, true, peer_pid)
+            {
+                return revoked_response("token revoked");
+            }
             let server = body
                 .get("server")
                 .and_then(Value::as_str)
@@ -2409,7 +2464,7 @@ async fn handle_pool(
             }
         }
         (Method::POST, "/mcp/pool/schema") => {
-            let body = match read_json_body(request).await {
+            let body = match read_json_body_for_grant(&grant, request).await {
                 Ok(v) => v,
                 Err(resp) => return resp,
             };
@@ -2419,8 +2474,11 @@ async fn handle_pool(
             let Some(tool) = body.get("tool").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned) else {
                 return json_response(StatusCode::BAD_REQUEST, &json!({ "error": "missing `tool`" }));
             };
-            tools_for(inner, &grant)
-                .notify_authenticated_dispatch("mcp", "schema", None, true, peer_pid);
+            if !tools_for(inner, &grant)
+                .notify_authenticated_dispatch("mcp", "schema", None, true, peer_pid)
+            {
+                return revoked_response("token revoked");
+            }
             match run_under_grant(&grant, async move { pool.tool_schema(&scope, server, tool).await }).await {
                 Ok(Ok(schema)) => json_response(
                     StatusCode::OK,
@@ -2439,7 +2497,7 @@ async fn handle_pool(
                     }),
                 );
             }
-            let body = match read_json_body(request).await {
+            let body = match read_json_body_for_grant(&grant, request).await {
                 Ok(v) => v,
                 Err(resp) => return resp,
             };
@@ -2450,8 +2508,11 @@ async fn handle_pool(
                 return json_response(StatusCode::BAD_REQUEST, &json!({ "error": "missing `tool`" }));
             };
             let arguments = body.get("arguments").cloned().unwrap_or_else(|| json!({}));
-            tools_for(inner, &grant)
-                .notify_authenticated_dispatch(&server, &tool, None, true, peer_pid);
+            if !tools_for(inner, &grant)
+                .notify_authenticated_dispatch(&server, &tool, None, true, peer_pid)
+            {
+                return revoked_response("token revoked");
+            }
             match run_under_grant(&grant, async move {
                 pool.call_tool(&scope, server, tool, arguments).await
             })
@@ -2479,8 +2540,11 @@ async fn handle_pool(
     }
 }
 
-async fn read_json_body(request: Request<hyper::body::Incoming>) -> Result<Value, Response<Body>> {
-    let bytes = collect_body_bounded(request.into_body()).await?;
+async fn read_json_body_for_grant(
+    grant: &GrantState,
+    request: Request<hyper::body::Incoming>,
+) -> Result<Value, Response<Body>> {
+    let bytes = collect_body_bounded_for_grant(grant, request.into_body()).await?;
     if bytes.is_empty() {
         return Ok(json!({}));
     }
@@ -2621,17 +2685,10 @@ async fn handle(
             "external server gateway capability cannot access Zeron MCP endpoint",
         );
     }
-    let body = match collect_body_bounded(request.into_body()).await {
+    let body = match collect_body_bounded_for_grant(&grant, request.into_body()).await {
         Ok(bytes) => bytes,
         Err(resp) => return resp,
     };
-    if grant.revoked.load(Ordering::Acquire) {
-        let mut response = refusal(StatusCode::UNAUTHORIZED, "token revoked");
-        response
-            .headers_mut()
-            .insert("www-authenticate", HeaderValue::from_static("Bearer"));
-        return response;
-    }
     let message: Value = match serde_json::from_slice(&body) {
         Ok(message) => message,
         Err(err) => {
@@ -2758,6 +2815,9 @@ async fn handle(
                         &tools, id, &method, params, from_cli, peer_pid,
                     )
                     .await;
+                    if response["error"]["message"] == "grant revoked" {
+                        return revoked_response("token revoked");
+                    }
                     let status = if response["error"]["code"] == METHOD_NOT_FOUND {
                         StatusCode::NOT_FOUND
                     } else {
@@ -2785,13 +2845,14 @@ async fn handle(
                 // client sends none (and one sent anyway is ignored).
                 _ => {
                     let tools = tools_for(&inner, &grant);
-                    json_response(
-                        StatusCode::OK,
-                        &handle_request_with_context(
-                            &tools, id, &method, params, from_cli, peer_pid,
-                        )
-                        .await,
+                    let response = handle_request_with_context(
+                        &tools, id, &method, params, from_cli, peer_pid,
                     )
+                    .await;
+                    if response["error"]["message"] == "grant revoked" {
+                        return revoked_response("token revoked");
+                    }
+                    json_response(StatusCode::OK, &response)
                 }
             }
         }

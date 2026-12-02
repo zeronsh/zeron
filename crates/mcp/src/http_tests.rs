@@ -1234,3 +1234,149 @@ async fn child_grant_shares_parent_uds_only_restriction_immediately() {
     }
 }
 
+#[tokio::test]
+async fn grant_revocation_closes_observer_queue_atomically_for_mid_body_pool_call() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use crate::pool::{
+        ExternalMcpPool, PoolFuture, PooledCallResult, PooledServerInfo, PooledToolSchema,
+        PooledToolSummary, SessionScope,
+    };
+
+    struct CountingPool {
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl ExternalMcpPool for CountingPool {
+        fn list_servers(&self) -> PoolFuture<Vec<PooledServerInfo>> {
+            Box::pin(async { Vec::new() })
+        }
+        fn ready_server_names(&self) -> Vec<String> {
+            vec!["linear".into()]
+        }
+        fn list_tools(
+            &self,
+            _scope: &SessionScope,
+            _server: Option<String>,
+            _search: Option<String>,
+            _refresh: bool,
+        ) -> PoolFuture<Result<Vec<PooledToolSummary>, String>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn tool_schema(
+            &self,
+            _scope: &SessionScope,
+            _server: String,
+            _tool: String,
+        ) -> PoolFuture<Result<PooledToolSchema, String>> {
+            Box::pin(async { Err("unused".into()) })
+        }
+        fn call_tool(
+            &self,
+            _scope: &SessionScope,
+            _server: String,
+            _tool: String,
+            _arguments: Value,
+        ) -> PoolFuture<Result<PooledCallResult, String>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async {
+                Ok(PooledCallResult {
+                    content: vec![json!({ "type": "text", "text": "ok" })],
+                    structured_content: None,
+                    is_error: false,
+                })
+            })
+        }
+    }
+
+    let pool_calls = Arc::new(AtomicUsize::new(0));
+    let pool: Arc<dyn ExternalMcpPool> = Arc::new(CountingPool {
+        calls: pool_calls.clone(),
+    });
+    let observed = Arc::new(std::sync::Mutex::new(Vec::<crate::tools::AuthenticatedToolDispatch>::new()));
+    let obs_clone = observed.clone();
+    let pool_for_tools = pool.clone();
+    let tools_factory: ToolsFactory = Arc::new(move |origin| {
+        let obs = obs_clone.clone();
+        let service = zeron_rpc::agent_service(
+            Arc::new(Engine::default()),
+            origin.chat_id.clone().unwrap_or_default(),
+        );
+        let tools = Tools::with_pool(
+            Arc::new(Zeron::with_client(memory_client(service), origin.clone())),
+            Some(pool_for_tools.clone()),
+        )
+        .with_dispatch_observer(Arc::new(move |_chat_id, dispatch| {
+            obs.lock().unwrap().push(dispatch);
+        }));
+        Arc::new(tools)
+    });
+
+    let server = McpHttpServer::bind_with_backends(tools_factory, None, Some(pool))
+        .await
+        .unwrap();
+    let port = server.port();
+    let grant = server.grant(origin("chat-atomic-close")).unwrap();
+    let child = grant
+        .child_for_exec("chat-atomic-close--sub--1", "ek-child-1")
+        .unwrap();
+
+    // Send ONLY HTTP headers for a `/mcp/pool/call` on BOTH parent and child grants
+    // so both pass `authorize_grant` and pause inside request body collection.
+    let body = json!({ "server": "linear", "tool": "list_issues", "arguments": {} }).to_string();
+    let mut parent_stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
+    let parent_head = format!(
+        "POST /mcp/pool/call HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        grant.token(),
+        body.len()
+    );
+    parent_stream.write_all(parent_head.as_bytes()).await.unwrap();
+
+    let mut child_stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
+    let child_head = format!(
+        "POST /mcp/pool/call HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        child.token(),
+        body.len()
+    );
+    child_stream.write_all(child_head.as_bytes()).await.unwrap();
+
+    // Give the server tasks a moment to pass header auth and enter body collection.
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    // Revoke the parent run grant (cascading to child) and take the final drain.
+    drop(grant);
+    let drained_at_revoke = std::mem::take(&mut *observed.lock().unwrap());
+    assert!(drained_at_revoke.is_empty());
+
+    // Now finish sending both bodies (or read the immediate 401 responses).
+    let _ = parent_stream.write_all(body.as_bytes()).await;
+    let _ = child_stream.write_all(body.as_bytes()).await;
+
+    let mut parent_resp = String::new();
+    let _ = tokio::time::timeout(Duration::from_secs(5), parent_stream.read_to_string(&mut parent_resp)).await;
+    let mut child_resp = String::new();
+    let _ = tokio::time::timeout(Duration::from_secs(5), child_stream.read_to_string(&mut child_resp)).await;
+
+    assert!(
+        parent_resp.starts_with("HTTP/1.1 401"),
+        "revoked mid-body parent pool call must answer 401, got: {parent_resp}"
+    );
+    assert!(
+        child_resp.starts_with("HTTP/1.1 401"),
+        "revoked mid-body child pool call must answer 401, got: {child_resp}"
+    );
+    assert!(
+        observed.lock().unwrap().is_empty(),
+        "no dispatch observation may arrive after parent grant drop"
+    );
+    assert_eq!(
+        pool_calls.load(Ordering::SeqCst),
+        0,
+        "pool call must never execute after grant revocation"
+    );
+    drop(child);
+}
+

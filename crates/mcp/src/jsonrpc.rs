@@ -472,10 +472,10 @@ pub(crate) async fn handle_request_with_context(
             )
         }
         "ping" => ok_response(id, json!({})),
-        "tools/list" => ok_response(
-            id,
-            json!({ "tools": tools.list_for_mcp_with_source(full_tool_list, peer_pid).await }),
-        ),
+        "tools/list" => match tools.list_for_mcp_with_source(full_tool_list, peer_pid).await {
+            Ok(listed) => ok_response(id, json!({ "tools": listed })),
+            Err(message) => error_response(id, INVALID_REQUEST, &message),
+        },
         "tools/call" => {
             let Some(name) = params.get("name").and_then(Value::as_str) else {
                 return error_response(id, INVALID_PARAMS, "tools/call needs a tool name");
