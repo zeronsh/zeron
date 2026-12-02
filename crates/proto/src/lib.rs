@@ -10,6 +10,7 @@ pub mod chat_mentions;
 pub mod delegation;
 pub mod change_request_assessment;
 pub mod cloud;
+pub mod computer_settings;
 pub mod device_paths;
 pub mod entities;
 pub mod annotation;
