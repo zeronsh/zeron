@@ -219,10 +219,19 @@ async fn stage_package(
         "the package's {BETA}\\{} folder is incomplete",
         manifest.version
     );
+    let stage_kind = if unpacked.join(BETA).is_dir() {
+        super::WindowsStageKind::Packaged
+    } else {
+        super::WindowsStageKind::LegacyPackaged
+    };
     let staged = temporary.path().join("zeron.exe");
     std::fs::rename(unpacked.join("zeron.exe"), &staged).context("the package has no zeron.exe")?;
     std::fs::write(temporary.path().join("sha256"), digest(&staged)?)?;
     std::fs::write(temporary.path().join("version"), &manifest.version)?;
+    std::fs::write(
+        temporary.path().join(super::WINDOWS_STAGE_KIND_FILE),
+        stage_kind.as_str(),
+    )?;
     verify_staged_version(&staged, &manifest.version).await?;
     let _ = temporary.keep();
     Ok(staged)
@@ -353,6 +362,10 @@ pub async fn stage(
     super::download_release_file(edge_url, manifest, &file, &staged).await?;
     std::fs::write(temporary.path().join("sha256"), expected)?;
     std::fs::write(temporary.path().join("version"), &manifest.version)?;
+    std::fs::write(
+        temporary.path().join(super::WINDOWS_STAGE_KIND_FILE),
+        super::WindowsStageKind::SingleExe.as_str(),
+    )?;
     verify(&staged)?;
     verify_staged_version(&staged, &manifest.version).await?;
     let _ = temporary.keep();
@@ -645,31 +658,29 @@ fn apply_locked(staged: &Path, directory: &Path, relaunch: bool) -> anyhow::Resu
     );
     verify(staged)?;
     recover_from_backup(&installed)?;
-    let version = std::fs::read_to_string(staged.with_file_name("version")).ok();
-    let version = version.as_deref().map(str::trim);
-    let packaged_update = staged.with_file_name(PACKAGE).join(BETA).is_dir();
-    install_version_files(staged, directory)?;
-    if let Some(ver) = version {
-        let allow_legacy = super::is_supported_legacy_windows_release(ver, super::app_version());
-        if packaged_update || !allow_legacy {
-            ensure!(
-                super::windows_version_files_complete_for_release(
-                    &version_files(directory, ver),
-                    ver,
-                    allow_legacy,
-                ),
-                "installed {BETA}\\{ver} folder is incomplete"
-            );
-        }
+    let is_zgx_install = packaged() || version_files(directory, super::app_version()).is_dir();
+    let (version, stage_kind) =
+        super::validate_windows_apply_stage(staged, is_zgx_install, super::app_version())?;
+    let packaged_update = stage_kind == super::WindowsStageKind::Packaged;
+    if packaged_update {
+        install_version_files(staged, directory)?;
+        let allow_legacy =
+            super::is_supported_legacy_windows_release(&version, super::app_version());
+        ensure!(
+            super::windows_version_files_complete_for_release(
+                &version_files(directory, &version),
+                &version,
+                allow_legacy,
+            ),
+            "installed {BETA}\\{version} folder is incomplete"
+        );
     }
     swap_into_place(staged, &installed)?;
     // The old app (a single executable) reads no folder; the zgx app only
     // its own version's. Others' go, except while an engine still runs them.
-    remove_version_files(directory, version.filter(|_| packaged_update));
-    if let Some(version) = version {
-        refresh_installer_version(directory, version);
-        let _ = std::fs::write(directory.join(VERSION_FILE), version);
-    }
+    remove_version_files(directory, packaged_update.then_some(version.as_str()));
+    refresh_installer_version(directory, &version);
+    let _ = std::fs::write(directory.join(VERSION_FILE), &version);
     if relaunch {
         std::process::Command::new(&installed)
             .args(["--wait-for-exit", &std::process::id().to_string()])
@@ -683,6 +694,7 @@ fn apply_locked(staged: &Path, directory: &Path, relaunch: bool) -> anyhow::Resu
     let _ = std::fs::remove_file(staged);
     let _ = std::fs::remove_file(staged.with_file_name("sha256"));
     let _ = std::fs::remove_file(staged.with_file_name("version"));
+    let _ = std::fs::remove_file(staged.with_file_name(super::WINDOWS_STAGE_KIND_FILE));
     let _ = std::fs::remove_dir_all(staged.with_file_name(PACKAGE));
     if let Some(parent) = staged.parent() {
         let _ = std::fs::remove_dir(parent);

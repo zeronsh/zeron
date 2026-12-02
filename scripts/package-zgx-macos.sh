@@ -141,7 +141,9 @@ plutil -lint "$PLIST" >/dev/null
 # plugins live in the data dir). Not zgx's generated types or the tests.
 rsync -a --exclude '.zgx/' --exclude '/tests/' --exclude '.lock' --exclude '.DS_Store' \
   "$ROOT/apps/zgx/ui/" "$APP/Contents/Resources/ui/"
-rsync -a --exclude '.zgx/' --exclude '.DS_Store' \
+# Exclude all dot-named files and directories in built-in plugins to match
+# runtime plugin hashing/snapshot inspection (`crates/engine/src/plugins/files.rs`).
+rsync -a --exclude '.*' \
   "$ROOT/apps/zgx/plugins-builtin/" "$APP/Contents/Resources/plugins-builtin/"
 # Each ships the canonical SDK, whatever copy sits in its folder (examples_tests
 # `sdk_copies_match_canonical` keeps those equal too).

@@ -308,6 +308,18 @@ fn detect_bundled_install_for(
             {
                 return None;
             }
+            // Distinguish zgx Linux desktop packages from legacy (non-zgx)
+            // Linux packages built without `ZGX_VERSION`, which also ship
+            // `zeron`, `zeron-engine`, and `zeron.desktop` but no zgx assets.
+            // Any one of these markers survives partial damage (such as
+            // deleting `package-manifest.json` or `plugins-builtin/`).
+            let is_zgx_package = zeron_update::is_real_file(&dir.join("zgx-package"))
+                || dir.join("ui").exists()
+                || dir.join("plugins-builtin").exists()
+                || dir.join(zeron_update::PACKAGE_MANIFEST_FILE).exists();
+            if !is_zgx_package {
+                return None;
+            }
             Some(BundledInstallSpec {
                 builtins_dir: dir.join("plugins-builtin"),
                 resource_root: dir.to_path_buf(),
@@ -759,6 +771,12 @@ struct Inner {
     lookups: Mutex<HashSet<String>>,
     /// Latest atomic scan result (`revision`, `entries`, `roots_ready`).
     snapshot: Mutex<ScanSnapshot>,
+    /// Built-in plugin IDs learned for the current packaged installation (from
+    /// verified allowlists or best-effort manifest reads during damaged startup)
+    /// so repeated failed scans can never drop a reserved ID even if the
+    /// manifest is subsequently removed. Replaced only by a successful
+    /// authoritative built-in verification.
+    reserved_builtin_ids: Mutex<HashSet<String>>,
     scanned: AtomicBool,
     list_tx: watch::Sender<serde_json::Value>,
     tools_tx: watch::Sender<serde_json::Value>,
@@ -1078,6 +1096,19 @@ impl Plugins {
         let (tools_tx, _) = watch::channel(serde_json::Value::Null);
         let retention = Retention::from_existing(&plugins_dir, Instant::now());
         let user_root_initialized = zeron_update::is_real_dir(&plugins_dir);
+        let mut initial_reserved_builtins: HashSet<String> = HashSet::new();
+        if let Some(spec) = bundled_package.as_ref().and_then(|r| r.packaged.as_ref()) {
+            initial_reserved_builtins.extend(spec.allowlist.iter().cloned());
+        } else if let Some(install) = bundled_install.as_ref() {
+            initial_reserved_builtins.extend(
+                zeron_update::REQUIRED_BUILTIN_PLUGINS
+                    .iter()
+                    .map(|id| (*id).to_owned()),
+            );
+            initial_reserved_builtins.extend(
+                zeron_update::read_package_manifest_builtin_ids_best_effort(&install.resource_root),
+            );
+        }
         let plugins = Self {
             inner: Arc::new(Inner {
                 data_dir: data_dir.to_path_buf(),
@@ -1107,6 +1138,7 @@ impl Plugins {
                     builtin_integrity_failed: false,
                     key_notices: Vec::new(),
                 }),
+                reserved_builtin_ids: Mutex::new(initial_reserved_builtins),
                 scanned: AtomicBool::new(false),
                 list_tx,
                 tools_tx,
@@ -1987,11 +2019,12 @@ impl Plugins {
             }
         };
 
-        // Collect reserved built-in IDs unconditionally from any configured or
-        // startup-discovered packaged root so an integrity failure or transient
-        // error can NEVER release a reserved built-in ID to a squatting user
-        // plugin.
-        let mut reserved_builtin_ids: HashSet<String> = HashSet::new();
+        // Collect reserved built-in IDs unconditionally, retaining IDs already
+        // learned for this installation across repeated failed scans (e.g. if a
+        // damaged manifest is subsequently removed) until a successful
+        // authoritative verification replaces them.
+        let mut reserved_builtin_ids: HashSet<String> =
+            lock(&self.inner.reserved_builtin_ids).clone();
         if let Some(spec) = builtin_root.as_ref().and_then(|r| r.packaged.as_ref()) {
             reserved_builtin_ids.extend(spec.allowlist.iter().cloned());
         } else if let Some(install) = self.inner.bundled_install.as_ref() {
@@ -2088,12 +2121,17 @@ impl Plugins {
                 }
                 match outcome {
                     InspectOutcome::Ok => {
+                        let mut authoritative_ids: HashSet<String> = packaged
+                            .map(|spec| spec.allowlist.clone())
+                            .unwrap_or_default();
                         for inspected in staged_builtins {
                             let id = inspected.folder.clone();
-                            reserved_builtin_ids.insert(id.clone());
+                            authoritative_ids.insert(id.clone());
                             let off = builtin_off_for(&id, &entries);
                             entries.push(scan::builtin_entry(inspected, off));
                         }
+                        reserved_builtin_ids = authoritative_ids.clone();
+                        *lock(&self.inner.reserved_builtin_ids) = authoritative_ids;
                         (true, false)
                     }
                     InspectOutcome::Transient(error) => {
@@ -2123,6 +2161,10 @@ impl Plugins {
             }
             None => (false, false),
         };
+
+        if !builtin_ok && (builtin_root.is_some() || self.inner.bundled_install.is_some()) {
+            lock(&self.inner.reserved_builtin_ids).extend(reserved_builtin_ids.iter().cloned());
+        }
 
         // Enforce reserved built-in IDs across ALL user rows unconditionally
         // (including when built-ins failed integrity verification or had a
@@ -2171,10 +2213,15 @@ impl Plugins {
                     current.insert(entry.item.id.clone(), inspected.hash[..16].to_owned());
                     entry.item.snapshot = Some(path.display().to_string());
                 }
-                // It changed while it was copied or failed verification: leave
-                // `entry.item.snapshot = None` so desktop never loads an
-                // unverified copy.
+                // It changed while it was copied or failed verification (or
+                // hit a transient cache-read error): withhold `snapshot = None`
+                // so desktop never loads an unverified copy, while keeping the
+                // hash in `current` so retention never sweeps a temporarily
+                // unreadable cached snapshot directory.
                 Err(error) => {
+                    if inspected.hash.len() >= 16 {
+                        current.insert(entry.item.id.clone(), inspected.hash[..16].to_owned());
+                    }
                     tracing::debug!(plugin = %entry.item.id, %error, "plugins: no snapshot yet")
                 }
             }
@@ -2872,6 +2919,7 @@ impl Plugins {
                 let existing_packaged = lock(&self.inner.builtin_root)
                     .as_ref()
                     .and_then(|r| r.packaged.clone());
+                let had_existing_packaged = existing_packaged.is_some();
                 let dev = p.dev;
                 let resolved = tokio::task::spawn_blocking(move || {
                     resolve_builtin_registration(
@@ -2890,10 +2938,13 @@ impl Plugins {
                 let root = match resolved {
                     Ok(root) => root,
                     Err(err) => {
-                        if self.inner.bundled_install.is_some() {
+                        if self.inner.bundled_install.is_some() || had_existing_packaged {
                             // Publish a corrective `builtin_integrity_failed`
                             // frame so any already-open desktop window unloads
-                            // stale built-ins immediately instead of waiting.
+                            // stale built-ins immediately instead of waiting
+                            // (including standalone engines whose registered
+                            // package's manifest outside `plugins-builtin/`
+                            // was damaged).
                             self.rescan_locked(&guard).await;
                         }
                         return Err(failed(err));

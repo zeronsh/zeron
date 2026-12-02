@@ -94,6 +94,24 @@ function Copy-Scripts([string]$From, [string]$To) {
     $global:LASTEXITCODE = 0
 }
 
+function Copy-BuiltinPlugins([string]$From, [string]$To) {
+    # Exclude all dot-named files and directories in built-in plugins to match
+    # runtime plugin hashing/snapshot inspection (`crates/engine/src/plugins/files.rs`).
+    robocopy $From $To /E /NFL /NDL /NJH /NJS /NP /XD .zgx /XF .lock .DS_Store | Out-Null
+    if ($LASTEXITCODE -ge 8) { throw "Copying $From failed ($LASTEXITCODE)" }
+    $global:LASTEXITCODE = 0
+    # Deterministically strip every dot-named file or folder at any depth
+    # (e.g. nested `.editorconfig` or `.hidden/`) before manifest hashing.
+    Get-ChildItem -Force -Recurse -LiteralPath $To |
+        Where-Object { $_.Name.StartsWith('.') } |
+        Sort-Object { $_.FullName.Length } -Descending |
+        ForEach-Object {
+            if (Test-Path -LiteralPath $_.FullName) {
+                Remove-Item -LiteralPath $_.FullName -Recurse -Force
+            }
+        }
+}
+
 Push-Location $root
 try {
     if ($ZgxVersion) {
@@ -161,7 +179,7 @@ try {
         $files = Join-Path $stage "beta/$version"
         Copy-Scripts 'apps/zgx/ui' (Join-Path $files 'ui')
         Remove-Item -LiteralPath (Join-Path $files 'ui/tests') -Recurse -Force
-        Copy-Scripts 'apps/zgx/plugins-builtin' (Join-Path $files 'plugins-builtin')
+        Copy-BuiltinPlugins 'apps/zgx/plugins-builtin' (Join-Path $files 'plugins-builtin')
         # Each ships the canonical SDK, as scripts/package-zgx-macos.sh.
         foreach ($dir in Get-ChildItem -Directory -LiteralPath (Join-Path $files 'plugins-builtin')) {
             Copy-Item -LiteralPath 'apps/zgx/plugins-sdk/zeron.luau' -Destination (Join-Path $dir.FullName 'zeron.luau') -Force

@@ -1133,6 +1133,12 @@ fn safe_package_component(name: &str) -> bool {
         && !name.contains('\0')
 }
 
+/// Built-in plugin relative paths must also exclude any dot-named file or
+/// directory component, matching `crates/engine/src/plugins/{files,snapshot}.rs`.
+fn safe_relative_builtin_path(rel: &str) -> bool {
+    safe_relative_package_path(rel) && rel.split('/').all(|part| !part.starts_with('.'))
+}
+
 /// Verify `base/rel` exists as a real file and every intermediate directory
 /// between `base` and the file is a real directory (never a symlink/junction),
 /// memoizing verified directories in `verified_dirs`.
@@ -1228,7 +1234,7 @@ pub fn read_package_manifest_checked(
         || !manifest.builtins.iter().all(|(id, files)| {
             safe_package_component(id)
                 && !files.is_empty()
-                && files.iter().all(|rel| safe_relative_package_path(rel))
+                && files.iter().all(|rel| safe_relative_builtin_path(rel))
         })
     {
         return Err(PackageVerifyError::Integrity(
@@ -1658,6 +1664,113 @@ pub fn windows_unpacked_package_complete(
     }
     is_supported_legacy_windows_release(release_version, running_version)
         && !unpacked.join("beta").exists()
+}
+
+/// Sidecar file inside a Windows `.zeron-update-*` staging directory recording
+/// how `windows::stage` / `windows::stage_package` staged the payload so
+/// `apply` can distinguish an intentional single-executable update from a
+/// damaged packaged update.
+pub const WINDOWS_STAGE_KIND_FILE: &str = "stage-kind";
+
+/// How a Windows update directory was staged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowsStageKind {
+    /// Packaged ZIP containing `package\beta\<version>\` resources.
+    Packaged,
+    /// Packaged ZIP for a strictly older pre-zgx legacy release without `beta\`.
+    LegacyPackaged,
+    /// Single-executable update staged for a non-zgx (`apps/zeron`) install.
+    SingleExe,
+}
+
+impl WindowsStageKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Packaged => "packaged",
+            Self::LegacyPackaged => "legacy-packaged",
+            Self::SingleExe => "single-exe",
+        }
+    }
+}
+
+pub fn valid_windows_version(version: &str) -> bool {
+    let digits = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+    let (core, beta) = match version.split_once("-beta.") {
+        Some((core, beta)) => (core, Some(beta)),
+        None => (version, None),
+    };
+    core.split('.').all(digits) && beta.is_none_or(digits)
+}
+
+/// Validate a staged Windows update's `version` and `stage-kind` sidecars
+/// BEFORE moving any files or swapping `zeron.exe`.
+///
+/// - Requires a readable, syntactically valid `version` sidecar so an
+///   unreadable sidecar can never skip verification or cause cleanup to delete
+///   the newly installed version folder.
+/// - Preserves the staging decision (`SingleExe` vs `Packaged` vs
+///   `LegacyPackaged`) so a managed single-executable `apps/zeron` update to a
+///   newer stable release succeeds while a zgx install or damaged ZIP without
+///   `beta\<version>\` is rejected.
+pub fn validate_windows_apply_stage(
+    staged: &Path,
+    is_zgx_install: bool,
+    running_version: &str,
+) -> anyhow::Result<(String, WindowsStageKind)> {
+    let version_raw = std::fs::read_to_string(staged.with_file_name("version"))
+        .context("reading the staged update's version")?;
+    let version = version_raw.trim();
+    anyhow::ensure!(
+        valid_windows_version(version),
+        "invalid staged Windows release version"
+    );
+    let package_dir = staged.with_file_name("package");
+    let has_package_beta = package_dir.join("beta").is_dir();
+    let allow_legacy = is_supported_legacy_windows_release(version, running_version);
+    let kind_path = staged.with_file_name(WINDOWS_STAGE_KIND_FILE);
+    let explicit_kind = match std::fs::read_to_string(&kind_path) {
+        Ok(text) => Some(text.trim().to_owned()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => {
+            return Err(err).context("reading the staged update's kind");
+        }
+    };
+    let kind = match explicit_kind.as_deref() {
+        Some("single-exe") => {
+            anyhow::ensure!(
+                !is_zgx_install && !package_dir.exists(),
+                "a single-executable update cannot replace a packaged Zeron installation"
+            );
+            WindowsStageKind::SingleExe
+        }
+        Some("packaged") => {
+            anyhow::ensure!(
+                has_package_beta,
+                "staged packaged update is missing its beta\\{version} folder"
+            );
+            WindowsStageKind::Packaged
+        }
+        Some("legacy-packaged") => {
+            anyhow::ensure!(
+                allow_legacy && !has_package_beta,
+                "staged legacy package is not valid for Zeron {version}"
+            );
+            WindowsStageKind::LegacyPackaged
+        }
+        Some(other) => bail!("unrecognized staged Windows update kind: {other:?}"),
+        None => {
+            if has_package_beta {
+                WindowsStageKind::Packaged
+            } else if !is_zgx_install && !package_dir.exists() {
+                WindowsStageKind::SingleExe
+            } else if allow_legacy && !package_dir.join("beta").exists() {
+                WindowsStageKind::LegacyPackaged
+            } else {
+                bail!("staged update is missing its beta\\{version} folder");
+            }
+        }
+    };
+    Ok((version.to_owned(), kind))
 }
 
 /// Resolve the single Windows installation root for an executable at `exe`
@@ -5594,5 +5707,148 @@ mod tests {
             matches!(err, PackageVerifyError::Transient(_)),
             "unreadable Info.plist should be Transient, got: {err:?}"
         );
+    }
+
+    #[test]
+    fn windows_apply_stage_requires_valid_version_and_distinguishes_single_exe_from_packaged() {
+        let dir = tempfile::tempdir().unwrap();
+        let stage = dir.path().join(".zeron-update-test");
+        std::fs::create_dir_all(&stage).unwrap();
+        let staged_exe = stage.join("zeron.exe");
+        std::fs::write(&staged_exe, "").unwrap();
+
+        // 1. Missing `version` sidecar is rejected before moving anything.
+        assert!(validate_windows_apply_stage(&staged_exe, true, "0.3.23").is_err());
+        assert!(validate_windows_apply_stage(&staged_exe, false, "0.3.23").is_err());
+
+        // 2. Invalid `version` sidecar is rejected.
+        std::fs::write(stage.join("version"), "../evil\n").unwrap();
+        assert!(validate_windows_apply_stage(&staged_exe, true, "0.3.23").is_err());
+
+        // 3. Unreadable `version` sidecar is rejected (Unix non-root).
+        #[cfg(unix)]
+        if unsafe { libc::geteuid() } != 0 {
+            use std::os::unix::fs::PermissionsExt as _;
+            let vpath = stage.join("version");
+            std::fs::write(&vpath, "0.3.24\n").unwrap();
+            let orig = std::fs::metadata(&vpath).unwrap().permissions().mode();
+            std::fs::set_permissions(&vpath, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let res = validate_windows_apply_stage(&staged_exe, true, "0.3.23");
+            std::fs::set_permissions(&vpath, std::fs::Permissions::from_mode(orig)).unwrap();
+            assert!(res.is_err(), "unreadable version sidecar must fail apply validation");
+        }
+
+        // 4. Single-executable update to a newer stable release succeeds on a non-zgx install,
+        //    and is rejected on a zgx install.
+        std::fs::write(stage.join("version"), "0.3.24\n").unwrap();
+        std::fs::write(stage.join(WINDOWS_STAGE_KIND_FILE), WindowsStageKind::SingleExe.as_str())
+            .unwrap();
+        assert_eq!(
+            validate_windows_apply_stage(&staged_exe, false, "0.3.23").unwrap(),
+            ("0.3.24".to_string(), WindowsStageKind::SingleExe)
+        );
+        assert!(
+            validate_windows_apply_stage(&staged_exe, true, "0.3.23").is_err(),
+            "single-exe stage must not replace a packaged zgx install"
+        );
+
+        // 5. Packaged stage missing `package/beta` is rejected for current/newer release.
+        std::fs::write(stage.join(WINDOWS_STAGE_KIND_FILE), WindowsStageKind::Packaged.as_str())
+            .unwrap();
+        assert!(validate_windows_apply_stage(&staged_exe, true, "0.3.23").is_err());
+        std::fs::create_dir_all(stage.join("package/beta/0.3.24")).unwrap();
+        assert_eq!(
+            validate_windows_apply_stage(&staged_exe, true, "0.3.23").unwrap(),
+            ("0.3.24".to_string(), WindowsStageKind::Packaged)
+        );
+
+        // 6. Legacy-packaged stage omitting `beta/` is accepted ONLY for strictly older legacy releases.
+        std::fs::remove_dir_all(stage.join("package")).unwrap();
+        std::fs::write(
+            stage.join(WINDOWS_STAGE_KIND_FILE),
+            WindowsStageKind::LegacyPackaged.as_str(),
+        )
+        .unwrap();
+        assert!(validate_windows_apply_stage(&staged_exe, true, "0.3.23").is_err());
+        std::fs::write(stage.join("version"), "0.2.139\n").unwrap();
+        assert_eq!(
+            validate_windows_apply_stage(&staged_exe, true, "0.3.23").unwrap(),
+            ("0.2.139".to_string(), WindowsStageKind::LegacyPackaged)
+        );
+    }
+
+    #[test]
+    fn package_manifest_rejects_dotfiles_in_builtins_while_allowing_ui_dotfiles() {
+        let root = tempfile::tempdir().unwrap();
+        let ui = root.path().join("ui");
+        std::fs::create_dir_all(ui.join("templates/zeron-v2")).unwrap();
+        for f in REQUIRED_UI_FILES {
+            std::fs::write(ui.join(f), "return {}").unwrap();
+        }
+        std::fs::write(ui.join(".luaurc"), "{}").unwrap();
+        std::fs::write(ui.join("templates/zeron-v2/.base.json"), "{}").unwrap();
+
+        let mut builtins = serde_json::Map::new();
+        let mut builtins_sha256 = serde_json::Map::new();
+        for id in REQUIRED_BUILTIN_PLUGINS {
+            let dir = root.path().join("plugins-builtin").join(id);
+            std::fs::create_dir_all(&dir).unwrap();
+            let mp = dir.join("zeron-plugin.json");
+            let ip = dir.join("init.luau");
+            std::fs::write(&mp, format!(r#"{{"id":"{id}","entry":"init.luau"}}"#)).unwrap();
+            std::fs::write(&ip, "return {}").unwrap();
+            builtins.insert((*id).to_owned(), serde_json::json!(["init.luau", "zeron-plugin.json"]));
+            builtins_sha256.insert(
+                (*id).to_owned(),
+                serde_json::json!({
+                    "init.luau": sha256_real_file_hex(&ip).unwrap(),
+                    "zeron-plugin.json": sha256_real_file_hex(&mp).unwrap(),
+                }),
+            );
+        }
+        let mut ui_list: Vec<&str> = REQUIRED_UI_FILES.to_vec();
+        ui_list.push(".luaurc");
+        ui_list.push("templates/zeron-v2/.base.json");
+
+        let manifest_path = root.path().join(PACKAGE_MANIFEST_FILE);
+        std::fs::write(
+            &manifest_path,
+            serde_json::json!({
+                "engine_version": "0.3.23",
+                "ui": ui_list,
+                "builtins": builtins,
+                "builtins_sha256": builtins_sha256,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(packaged_resources_complete(root.path()));
+
+        // Adding a nested dotfile (`sub/.editorconfig`) inside a built-in is rejected
+        // both when listed in the manifest and when present unlisted on disk.
+        let dotfile = root.path().join("plugins-builtin/git/sub/.editorconfig");
+        std::fs::create_dir_all(dotfile.parent().unwrap()).unwrap();
+        std::fs::write(&dotfile, "root = true\n").unwrap();
+        assert!(!packaged_resources_complete(root.path()));
+
+        builtins["git"] = serde_json::json!(["init.luau", "sub/.editorconfig", "zeron-plugin.json"]);
+        builtins_sha256["git"]["sub/.editorconfig"] =
+            serde_json::json!(sha256_real_file_hex(&dotfile).unwrap());
+        std::fs::write(
+            &manifest_path,
+            serde_json::json!({
+                "engine_version": "0.3.23",
+                "ui": ui_list,
+                "builtins": builtins,
+                "builtins_sha256": builtins_sha256,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(
+            read_package_manifest_checked(root.path()).is_err(),
+            "builtins manifest must reject nested dotfile paths to match engine inspection"
+        );
+        assert!(!packaged_resources_complete(root.path()));
     }
 }

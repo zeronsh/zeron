@@ -137,8 +137,13 @@ if [[ -n "$ZGX_VERSION" ]]; then
   # beside the binary. Not zgx's generated types or the tests.
   rsync -a --exclude '.zgx/' --exclude '/tests/' --exclude '.lock' --exclude '.DS_Store' \
     "$ROOT/apps/zgx/ui/" "$STAGE/ui/"
-  rsync -a --exclude '.zgx/' --exclude '.DS_Store' \
+  # Exclude all dot-named files and directories in built-in plugins to match
+  # runtime plugin hashing/snapshot inspection (`crates/engine/src/plugins/files.rs`).
+  rsync -a --exclude '.*' \
     "$ROOT/apps/zgx/plugins-builtin/" "$STAGE/plugins-builtin/"
+  # Marker distinguishing a zgx Linux desktop package from a legacy (non-zgx)
+  # Linux package even if `package-manifest.json` or `plugins-builtin/` is damaged.
+  printf '%s\n' "$ZGX_VERSION" >"$STAGE/zgx-package"
   # Each ships the canonical SDK, as scripts/package-zgx-macos.sh.
   for dir in "$STAGE/plugins-builtin/"*/; do
     cp "$ROOT/apps/zgx/plugins-sdk/zeron.luau" "$dir/zeron.luau"

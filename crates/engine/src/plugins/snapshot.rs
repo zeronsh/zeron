@@ -130,41 +130,75 @@ struct WalkedSnapshot {
     entries_seen: usize,
 }
 
-fn read_bounded(
+/// Typed result of walking/verifying an existing cached snapshot so transient
+/// OS read errors (e.g. temporary `EACCES`, `EMFILE`, Windows sharing locks)
+/// withhold the snapshot path for that scan WITHOUT deleting the cached
+/// directory, while confirmed mismatches/symlinks/corruption trigger rebuild.
+enum CacheVerifyError {
+    Invalid(String),
+    Transient(String),
+}
+
+impl CacheVerifyError {
+    fn from_io(err: std::io::Error) -> Self {
+        let msg = err.to_string();
+        if zeron_update::is_transient_io_error(&err) {
+            Self::Transient(msg)
+        } else {
+            Self::Invalid(msg)
+        }
+    }
+
+    fn into_string(self) -> String {
+        match self {
+            Self::Invalid(msg) | Self::Transient(msg) => msg,
+        }
+    }
+}
+
+fn read_bounded_checked(
     file: &mut std::fs::File,
     limit: usize,
     too_big_msg: &str,
-) -> Result<Vec<u8>, String> {
+) -> Result<Vec<u8>, CacheVerifyError> {
     let mut out = Vec::new();
     let mut chunk = [0u8; 16 * 1024];
     loop {
-        let n = file.read(&mut chunk).map_err(|e| e.to_string())?;
+        let n = file.read(&mut chunk).map_err(CacheVerifyError::from_io)?;
         if n == 0 {
             break;
         }
         if out.len().saturating_add(n) > limit {
-            return Err(too_big_msg.to_owned());
+            return Err(CacheVerifyError::Invalid(too_big_msg.to_owned()));
         }
         out.extend_from_slice(&chunk[..n]);
     }
     Ok(out)
 }
 
-fn hash_file_bounded(
+fn read_bounded(
+    file: &mut std::fs::File,
+    limit: usize,
+    too_big_msg: &str,
+) -> Result<Vec<u8>, String> {
+    read_bounded_checked(file, limit, too_big_msg).map_err(CacheVerifyError::into_string)
+}
+
+fn hash_file_bounded_checked(
     file: &mut std::fs::File,
     total: &mut u64,
     limit: u64,
-) -> Result<String, String> {
+) -> Result<String, CacheVerifyError> {
     let mut hasher = sha2::Sha256::new();
     let mut chunk = [0u8; 16 * 1024];
     loop {
-        let n = file.read(&mut chunk).map_err(|e| e.to_string())?;
+        let n = file.read(&mut chunk).map_err(CacheVerifyError::from_io)?;
         if n == 0 {
             break;
         }
         *total = total.saturating_add(n as u64);
         if *total > limit {
-            return Err("snapshot exceeds size limit".into());
+            return Err(CacheVerifyError::Invalid("snapshot exceeds size limit".into()));
         }
         hasher.update(&chunk[..n]);
     }
@@ -337,7 +371,13 @@ pub fn ensure(
                     files,
                 ) {
                     Ok(()) => return Ok(target),
-                    Err(why) => {
+                    Err(CacheVerifyError::Transient(why)) => {
+                        // Withhold the snapshot path for this scan WITHOUT
+                        // deleting/quarantining the cached directory so it can
+                        // recover once the transient read lock clears.
+                        return Err(why);
+                    }
+                    Err(CacheVerifyError::Invalid(why)) => {
                         tracing::warn!(plugin = %id, %why, "plugins: a snapshot didn't match what it should hold; made again");
                         drop(existing);
                         unix_nofollow::remove_or_quarantine_at_nofollow(id_fd.as_fd(), &hash_cstr)
@@ -480,9 +520,16 @@ pub fn ensure(
             .map_err(|e| e.to_string())?
         {
             win_nofollow::OpenChildDir::RealDir(existing) => {
-                match win_nofollow::verify_handle(existing.as_handle(), manifest_bytes, files) {
+                match win_nofollow::verify_handle_checked(
+                    existing.as_handle(),
+                    manifest_bytes,
+                    files,
+                ) {
                     Ok(()) => return Ok(target),
-                    Err(why) => {
+                    Err(CacheVerifyError::Transient(why)) => {
+                        return Err(why);
+                    }
+                    Err(CacheVerifyError::Invalid(why)) => {
                         tracing::warn!(plugin = %id, %why, "plugins: a snapshot didn't match what it should hold; made again");
                         drop(existing);
                         win_nofollow::remove_or_quarantine_child_nofollow(
@@ -688,7 +735,8 @@ pub fn verify_hash_under(
         use std::os::fd::AsFd as _;
         let snap_fd = unix_nofollow::open_snapshot_under(plugins_dir, id, hash_dir)?;
         let mut walked = WalkedSnapshot::default();
-        unix_nofollow::walk_fd(snap_fd.as_fd(), "", 0, &mut walked)?;
+        unix_nofollow::walk_fd(snap_fd.as_fd(), "", 0, &mut walked)
+            .map_err(CacheVerifyError::into_string)?;
         let files = check_verified_hash_walk(walked, hash)?;
         Ok(VerifiedSnapshot { dir: snap_fd, files })
     }
@@ -697,7 +745,8 @@ pub fn verify_hash_under(
         use std::os::windows::io::AsHandle as _;
         let snap_h = win_nofollow::open_snapshot_under(plugins_dir, id, hash_dir)?;
         let mut walked = WalkedSnapshot::default();
-        win_nofollow::walk_handle(snap_h.as_handle(), "", 0, &mut walked)?;
+        win_nofollow::walk_handle(snap_h.as_handle(), "", 0, &mut walked)
+            .map_err(CacheVerifyError::into_string)?;
         let files = check_verified_hash_walk(walked, hash)?;
         Ok(VerifiedSnapshot { dir: snap_h, files })
     }
@@ -772,10 +821,11 @@ mod unix_nofollow {
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     use super::{
-        DirIdentity, FileHashes, LOADED_DIR, MANIFEST_FILE, MAX_MANIFEST_BYTES,
+        CacheVerifyError, DirIdentity, FileHashes, LOADED_DIR, MANIFEST_FILE, MAX_MANIFEST_BYTES,
         MAX_REMOVE_DEPTH, MAX_REMOVE_ENTRIES, MAX_SNAPSHOT_BYTES, MAX_SNAPSHOT_DEPTH,
         MAX_SNAPSHOT_ENTRIES, MAX_SNAPSHOT_FILES, REMOVE_BATCH_SIZE, WalkedSnapshot,
-        check_verified_walk, hash_file_bounded, read_bounded, split_rel_parts,
+        check_verified_walk, hash_file_bounded_checked, read_bounded, read_bounded_checked,
+        split_rel_parts,
     };
 
     fn clear_errno() {
@@ -1100,42 +1150,46 @@ mod unix_nofollow {
         prefix: &str,
         depth: usize,
         out: &mut WalkedSnapshot,
-    ) -> Result<(), String> {
+    ) -> Result<(), CacheVerifyError> {
         if depth > MAX_SNAPSHOT_DEPTH {
-            return Err("snapshot directory depth exceeds limit".into());
+            return Err(CacheVerifyError::Invalid(
+                "snapshot directory depth exceeds limit".into(),
+            ));
         }
         for_each_dir_entry_fd(dir_fd, |cname| {
             out.entries_seen = out.entries_seen.saturating_add(1);
             if out.entries_seen > MAX_SNAPSHOT_ENTRIES {
-                return Err("too many files".into());
+                return Err(CacheVerifyError::Invalid("too many files".into()));
             }
             let name = cname
                 .to_str()
-                .map_err(|_| "a name that isn't text".to_string())?;
+                .map_err(|_| CacheVerifyError::Invalid("a name that isn't text".to_string()))?;
             let rel = if prefix.is_empty() {
                 name.to_owned()
             } else {
                 format!("{prefix}/{name}")
             };
             if name.starts_with('.') {
-                return Err(format!("{rel} isn't part of it"));
+                return Err(CacheVerifyError::Invalid(format!("{rel} isn't part of it")));
             }
-            let st = lstat_at(dir_fd, cname).map_err(|e| e.to_string())?;
+            let st = lstat_at(dir_fd, cname).map_err(CacheVerifyError::from_io)?;
             let kind = st.st_mode as u32 & libc::S_IFMT as u32;
             if kind == libc::S_IFLNK as u32 {
-                return Err(format!("{rel} isn't part of it"));
+                return Err(CacheVerifyError::Invalid(format!("{rel} isn't part of it")));
             }
             if kind == libc::S_IFDIR as u32 {
                 if depth >= MAX_SNAPSHOT_DEPTH {
-                    return Err("snapshot directory depth exceeds limit".into());
+                    return Err(CacheVerifyError::Invalid(
+                        "snapshot directory depth exceeds limit".into(),
+                    ));
                 }
-                let sub = openat_dir_nofollow(dir_fd, cname).map_err(|e| e.to_string())?;
+                let sub = openat_dir_nofollow(dir_fd, cname).map_err(CacheVerifyError::from_io)?;
                 walk_fd(sub.as_fd(), &rel, depth + 1, out)?;
             } else if kind == libc::S_IFREG as u32 {
                 let (mut file, mode) =
-                    openat_file_with_mode_nofollow(dir_fd, cname).map_err(|e| e.to_string())?;
+                    openat_file_with_mode_nofollow(dir_fd, cname).map_err(CacheVerifyError::from_io)?;
                 if rel == MANIFEST_FILE {
-                    let bytes = read_bounded(
+                    let bytes = read_bounded_checked(
                         &mut file,
                         MAX_MANIFEST_BYTES,
                         "manifest exceeds size limit",
@@ -1143,15 +1197,18 @@ mod unix_nofollow {
                     out.manifest = Some(bytes);
                 } else {
                     if out.files.len() >= MAX_SNAPSHOT_FILES {
-                        return Err("too many files".into());
+                        return Err(CacheVerifyError::Invalid("too many files".into()));
                     }
-                    let digest =
-                        hash_file_bounded(&mut file, &mut out.total_bytes, MAX_SNAPSHOT_BYTES)?;
+                    let digest = hash_file_bounded_checked(
+                        &mut file,
+                        &mut out.total_bytes,
+                        MAX_SNAPSHOT_BYTES,
+                    )?;
                     out.file_exec_modes.insert(rel.clone(), mode & 0o111);
                     out.files.insert(rel, digest);
                 }
             } else {
-                return Err(format!("{rel} isn't a file"));
+                return Err(CacheVerifyError::Invalid(format!("{rel} isn't a file")));
             }
             Ok(())
         })
@@ -1163,7 +1220,7 @@ mod unix_nofollow {
         files: &FileHashes,
     ) -> Result<(), String> {
         let mut walked = WalkedSnapshot::default();
-        walk_fd(dir_fd, "", 0, &mut walked)?;
+        walk_fd(dir_fd, "", 0, &mut walked).map_err(CacheVerifyError::into_string)?;
         check_verified_walk(walked, manifest_bytes, files)
     }
 
@@ -1176,7 +1233,7 @@ mod unix_nofollow {
         expected_exec_modes: &std::collections::HashMap<String, u32>,
     ) -> Result<(), String> {
         let mut walked = WalkedSnapshot::default();
-        walk_fd(dir_fd, "", 0, &mut walked)?;
+        walk_fd(dir_fd, "", 0, &mut walked).map_err(CacheVerifyError::into_string)?;
         let exec_modes = std::mem::take(&mut walked.file_exec_modes);
         check_verified_walk(walked, manifest_bytes, files)?;
         for (rel, want_exec) in expected_exec_modes {
@@ -1190,19 +1247,21 @@ mod unix_nofollow {
 
     /// Verify a cached snapshot's files AND confirm that every readable source
     /// file's Unix execute bits (`0o111`) still match (so a snapshot cached
-    /// before execute-bit preservation is automatically rebuilt), while
-    /// preserving an already-verified cached snapshot if reading the source
-    /// hits a transient OS error (e.g. temporary `EACCES`/`EMFILE`/`NotFound`).
+    /// before execute-bit preservation is automatically rebuilt), while:
+    /// - returning `CacheVerifyError::Transient` if reading the cached snapshot
+    ///   itself hits a transient OS error (preserving the cached directory), and
+    /// - preserving an already-verified cached snapshot (`Ok(())`) if reading
+    ///   the source hits a transient OS error (`EACCES`/`EMFILE`/`NotFound`).
     pub(super) fn verify_fd_with_source_exec(
         dir_fd: BorrowedFd<'_>,
         source: &Path,
         manifest_bytes: &[u8],
         files: &FileHashes,
-    ) -> Result<(), String> {
+    ) -> Result<(), CacheVerifyError> {
         let mut walked = WalkedSnapshot::default();
         walk_fd(dir_fd, "", 0, &mut walked)?;
         let exec_modes = std::mem::take(&mut walked.file_exec_modes);
-        check_verified_walk(walked, manifest_bytes, files)?;
+        check_verified_walk(walked, manifest_bytes, files).map_err(CacheVerifyError::Invalid)?;
         let source_fd = match open_dir_nofollow(source) {
             Ok(fd) => fd,
             Err(err)
@@ -1211,11 +1270,12 @@ mod unix_nofollow {
             {
                 return Ok(());
             }
-            Err(err) => return Err(err.to_string()),
+            Err(err) => return Err(CacheVerifyError::Invalid(err.to_string())),
         };
         for rel in files.keys() {
-            let (dirs, file_name) = split_rel_parts(rel)?;
-            let Some(want_exec) = rel_file_exec_bits_checked(source_fd.as_fd(), &dirs, file_name)?
+            let (dirs, file_name) = split_rel_parts(rel).map_err(CacheVerifyError::Invalid)?;
+            let Some(want_exec) = rel_file_exec_bits_checked(source_fd.as_fd(), &dirs, file_name)
+                .map_err(CacheVerifyError::Invalid)?
             else {
                 // Indeterminate/transient source read error: preserve the
                 // content-verified cached snapshot rather than deleting it and
@@ -1224,7 +1284,9 @@ mod unix_nofollow {
             };
             let got_exec = exec_modes.get(rel).copied().unwrap_or(0);
             if got_exec != want_exec {
-                return Err(format!("{rel} execute permissions changed"));
+                return Err(CacheVerifyError::Invalid(format!(
+                    "{rel} execute permissions changed"
+                )));
             }
         }
         Ok(())
@@ -1344,12 +1406,12 @@ mod unix_nofollow {
     /// I/O errors rather than treating them as EOF.
     fn for_each_dir_entry_fd(
         dir_fd: BorrowedFd<'_>,
-        mut visit: impl FnMut(&CStr) -> Result<(), String>,
-    ) -> Result<(), String> {
+        mut visit: impl FnMut(&CStr) -> Result<(), CacheVerifyError>,
+    ) -> Result<(), CacheVerifyError> {
         // SAFETY: dup `dir_fd` so `fdopendir`/`closedir` owns its own handle.
         let dup = unsafe { libc::fcntl(dir_fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
         if dup < 0 {
-            return Err(io::Error::last_os_error().to_string());
+            return Err(CacheVerifyError::from_io(io::Error::last_os_error()));
         }
         // SAFETY: rewind the duplicated directory stream before reading.
         unsafe { libc::lseek(dup, 0, libc::SEEK_SET) };
@@ -1358,7 +1420,7 @@ mod unix_nofollow {
         if dirp.is_null() {
             let err = io::Error::last_os_error();
             unsafe { libc::close(dup) };
-            return Err(err.to_string());
+            return Err(CacheVerifyError::from_io(err));
         }
         let _guard = DirGuard(dirp);
         loop {
@@ -1368,7 +1430,7 @@ mod unix_nofollow {
             if ent.is_null() {
                 let err = io::Error::last_os_error();
                 if err.raw_os_error().is_some_and(|code| code != 0) {
-                    return Err(err.to_string());
+                    return Err(CacheVerifyError::from_io(err));
                 }
                 break;
             }
@@ -1581,10 +1643,10 @@ mod win_nofollow {
     };
 
     use super::{
-        DirIdentity, FileHashes, LOADED_DIR, MANIFEST_FILE, MAX_MANIFEST_BYTES,
+        CacheVerifyError, DirIdentity, FileHashes, LOADED_DIR, MANIFEST_FILE, MAX_MANIFEST_BYTES,
         MAX_REMOVE_DEPTH, MAX_REMOVE_ENTRIES, MAX_SNAPSHOT_BYTES, MAX_SNAPSHOT_DEPTH,
         MAX_SNAPSHOT_ENTRIES, MAX_SNAPSHOT_FILES, REMOVE_BATCH_SIZE, WalkedSnapshot,
-        check_verified_walk, hash_file_bounded, read_bounded,
+        check_verified_walk, hash_file_bounded_checked, read_bounded, read_bounded_checked,
     };
 
     const OBJ_DONT_REPARSE: u32 = 0x0000_1000;
@@ -2150,41 +2212,45 @@ mod win_nofollow {
         prefix: &str,
         depth: usize,
         out: &mut WalkedSnapshot,
-    ) -> Result<(), String> {
+    ) -> Result<(), CacheVerifyError> {
         if depth > MAX_SNAPSHOT_DEPTH {
-            return Err("snapshot directory depth exceeds limit".into());
+            return Err(CacheVerifyError::Invalid(
+                "snapshot directory depth exceeds limit".into(),
+            ));
         }
         for_each_dir_entry_handle(dir, |name_u16, attrs| {
             out.entries_seen = out.entries_seen.saturating_add(1);
             if out.entries_seen > MAX_SNAPSHOT_ENTRIES {
-                return Err("too many files".into());
+                return Err(CacheVerifyError::Invalid("too many files".into()));
             }
             let name = String::from_utf16(name_u16)
-                .map_err(|_| "a name that isn't text".to_string())?;
+                .map_err(|_| CacheVerifyError::Invalid("a name that isn't text".to_string()))?;
             let rel = if prefix.is_empty() {
                 name.clone()
             } else {
                 format!("{prefix}/{name}")
             };
             if name.starts_with('.') || (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-                return Err(format!("{rel} isn't part of it"));
+                return Err(CacheVerifyError::Invalid(format!("{rel} isn't part of it")));
             }
             if attrs_is_real_dir(attrs) {
                 if depth >= MAX_SNAPSHOT_DEPTH {
-                    return Err("snapshot directory depth exceeds limit".into());
+                    return Err(CacheVerifyError::Invalid(
+                        "snapshot directory depth exceeds limit".into(),
+                    ));
                 }
                 let sub = match open_child_dir_nofollow_classified(dir, name_u16)
-                    .map_err(|e| e.to_string())?
+                    .map_err(CacheVerifyError::from_io)?
                 {
                     OpenChildDir::RealDir(h) => h,
-                    _ => return Err(format!("{rel} isn't part of it")),
+                    _ => return Err(CacheVerifyError::Invalid(format!("{rel} isn't part of it"))),
                 };
                 walk_handle(sub.as_handle(), &rel, depth + 1, out)?;
             } else if attrs_is_real_file(attrs) {
-                let mut file =
-                    open_child_file_nofollow(dir, name_u16).map_err(|e| e.to_string())?;
+                let mut file = open_child_file_nofollow(dir, name_u16)
+                    .map_err(CacheVerifyError::from_io)?;
                 if rel == MANIFEST_FILE {
-                    let bytes = read_bounded(
+                    let bytes = read_bounded_checked(
                         &mut file,
                         MAX_MANIFEST_BYTES,
                         "manifest exceeds size limit",
@@ -2192,17 +2258,30 @@ mod win_nofollow {
                     out.manifest = Some(bytes);
                 } else {
                     if out.files.len() >= MAX_SNAPSHOT_FILES {
-                        return Err("too many files".into());
+                        return Err(CacheVerifyError::Invalid("too many files".into()));
                     }
-                    let digest =
-                        hash_file_bounded(&mut file, &mut out.total_bytes, MAX_SNAPSHOT_BYTES)?;
+                    let digest = hash_file_bounded_checked(
+                        &mut file,
+                        &mut out.total_bytes,
+                        MAX_SNAPSHOT_BYTES,
+                    )?;
                     out.files.insert(rel, digest);
                 }
             } else {
-                return Err(format!("{rel} isn't a file"));
+                return Err(CacheVerifyError::Invalid(format!("{rel} isn't a file")));
             }
             Ok(())
         })
+    }
+
+    pub(super) fn verify_handle_checked(
+        dir: BorrowedHandle<'_>,
+        manifest_bytes: &[u8],
+        files: &FileHashes,
+    ) -> Result<(), CacheVerifyError> {
+        let mut walked = WalkedSnapshot::default();
+        walk_handle(dir, "", 0, &mut walked)?;
+        check_verified_walk(walked, manifest_bytes, files).map_err(CacheVerifyError::Invalid)
     }
 
     pub(super) fn verify_handle(
@@ -2210,9 +2289,7 @@ mod win_nofollow {
         manifest_bytes: &[u8],
         files: &FileHashes,
     ) -> Result<(), String> {
-        let mut walked = WalkedSnapshot::default();
-        walk_handle(dir, "", 0, &mut walked)?;
-        check_verified_walk(walked, manifest_bytes, files)
+        verify_handle_checked(dir, manifest_bytes, files).map_err(CacheVerifyError::into_string)
     }
 
     /// Open child `name` under `parent` as a real directory, distinguishing
@@ -2323,8 +2400,8 @@ mod win_nofollow {
     /// bounded 16 KiB batches, stopping early if `visit` returns `Err`.
     fn for_each_dir_entry_handle(
         handle: BorrowedHandle<'_>,
-        mut visit: impl FnMut(&[u16], u32) -> Result<(), String>,
-    ) -> Result<(), String> {
+        mut visit: impl FnMut(&[u16], u32) -> Result<(), CacheVerifyError>,
+    ) -> Result<(), CacheVerifyError> {
         let mut buf = vec![0u64; 2048]; // 16 KiB, 8-byte aligned
         let mut restart = true;
         loop {
@@ -2348,7 +2425,7 @@ mod win_nofollow {
                 if err.raw_os_error() == Some(ERROR_NO_MORE_FILES as i32) {
                     break;
                 }
-                return Err(err.to_string());
+                return Err(CacheVerifyError::from_io(err));
             }
             let base = buf.as_ptr() as *const u8;
             let total_bytes = buf.len() * std::mem::size_of::<u64>();
@@ -2362,7 +2439,9 @@ mod win_nofollow {
                 let name_units = (entry.FileNameLength as usize) / 2;
                 let name_offset = offset + std::mem::offset_of!(FILE_ID_BOTH_DIR_INFO, FileName);
                 if name_offset.saturating_add(name_units.saturating_mul(2)) > total_bytes {
-                    return Err("invalid directory entry length".into());
+                    return Err(CacheVerifyError::Invalid(
+                        "invalid directory entry length".into(),
+                    ));
                 }
                 let name_ptr = std::ptr::addr_of!(entry.FileName) as *const u16;
                 // SAFETY: `FileName` holds `name_units` UTF-16 code units within the buffer.
@@ -3908,6 +3987,31 @@ mod tests {
                 kept_out.status.success(),
                 "cached executable snapshot must stay intact and runnable during transient source EACCES"
             );
+
+            // A transient read error INSIDE the cached snapshot itself (while
+            // `source` is unavailable) must withhold the snapshot (`Err`)
+            // WITHOUT deleting or quarantining the cached directory so it
+            // recovers once permissions clear.
+            let away_src = dir.path().join("src-away");
+            std::fs::rename(&src, &away_src).unwrap();
+            let snap_init = snap.join("init.luau");
+            std::fs::set_permissions(&snap_init, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let during_cache_err = ensure(&plugins, "native-mcp", &src, hash, raw, &files);
+            let snap_still_exists = snap_init.exists();
+            std::fs::set_permissions(&snap_init, std::fs::Permissions::from_mode(0o444)).unwrap();
+            assert!(
+                during_cache_err.is_err(),
+                "transient cache-read error must withhold the snapshot for that scan"
+            );
+            assert!(
+                snap_still_exists,
+                "transient cache-read error must NOT delete or quarantine the cached snapshot"
+            );
+            // Once permissions clear, the preserved cache recovers cleanly even
+            // while source is still unavailable!
+            let recovered = ensure(&plugins, "native-mcp", &src, hash, raw, &files).unwrap();
+            assert_eq!(recovered, snap);
+            std::fs::rename(&away_src, &src).unwrap();
         }
     }
 

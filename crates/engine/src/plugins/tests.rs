@@ -3158,6 +3158,237 @@ async fn plugins_cold_start_damaged_manifest_still_reserves_release_specific_bui
         extra.get("snapshot").is_none() || extra["snapshot"].is_null(),
         "reserved user plugin must not publish a snapshot: {extra}"
     );
+
+    // Moving the damaged manifest aside completely and scanning a second time
+    // must STILL retain `"extra-shipped"` in the reservation set until an
+    // authoritative verification succeeds.
+    std::fs::remove_file(pkg.join(zeron_update::PACKAGE_MANIFEST_FILE)).unwrap();
+    let second = call(&plugins, methods::LIST_PLUGINS, serde_json::json!({})).await.unwrap();
+    assert_eq!(second["roots"]["builtin_integrity_failed"], true);
+    let extra2 = second["plugins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "extra-shipped")
+        .unwrap();
+    assert_eq!(
+        extra2["status"], "broken",
+        "second failed scan after removing manifest must NOT release learned built-in ID: {extra2}"
+    );
+    assert!(
+        extra2.get("snapshot").is_none() || extra2["snapshot"].is_null(),
+        "reserved user plugin must still have no snapshot on second failed scan: {extra2}"
+    );
+}
+
+#[tokio::test]
+async fn plugins_standalone_rejected_set_builtin_publishes_corrective_integrity_failure() {
+    let f = fixture();
+    let cur = zeron_update::current_version();
+    let pkg = match std::env::consts::OS {
+        "macos" => {
+            let app = f.data.join("StandaloneCorrective.app");
+            std::fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
+            std::fs::write(app.join("Contents/MacOS/zeron"), "").unwrap();
+            std::fs::write(
+                app.join("Contents/Info.plist"),
+                format!("<plist><dict><key>ZeronEngineVersion</key><string>{cur}</string></dict></plist>"),
+            )
+            .unwrap();
+            let res = app.join("Contents/Resources");
+            write_packaged_desktop_resources(&res, Some(cur));
+            res
+        }
+        "windows" => {
+            let install = f.data.join("StandaloneWin");
+            let res = install.join("beta").join(cur);
+            std::fs::create_dir_all(res.join("engine")).unwrap();
+            std::fs::write(install.join("zeron.exe"), "").unwrap();
+            std::fs::write(install.join("zeron-update.json"), "{}").unwrap();
+            std::fs::write(res.join("engine/zeron.exe"), "").unwrap();
+            write_packaged_desktop_resources(&res, Some(cur));
+            res
+        }
+        _ => {
+            let res = f.data.join("standalone-linux");
+            std::fs::create_dir_all(&res).unwrap();
+            std::fs::write(res.join("zeron"), "").unwrap();
+            std::fs::write(res.join("zeron.desktop"), "").unwrap();
+            std::fs::write(res.join("zeron-engine"), "").unwrap();
+            write_packaged_desktop_resources(&res, Some(cur));
+            res
+        }
+    };
+    let builtins = pkg.join("plugins-builtin");
+    call(&f.plugins, methods::SET_BUILTIN_PLUGINS, serde_json::json!({ "dir": builtins }))
+        .await
+        .unwrap();
+    let healthy = f.plugins.list_value();
+    assert_eq!(healthy["roots"]["builtin"], true);
+    assert_eq!(healthy["roots"]["builtin_integrity_failed"], false);
+
+    // Damage ONLY package-manifest.json (outside the watched `plugins-builtin/` directory),
+    // then re-send SetBuiltinPlugins for the same root: must fail AND immediately publish a
+    // corrective `builtin_integrity_failed = true` frame to subscribers.
+    std::fs::write(pkg.join(zeron_update::PACKAGE_MANIFEST_FILE), "{broken").unwrap();
+    assert!(
+        call(&f.plugins, methods::SET_BUILTIN_PLUGINS, serde_json::json!({ "dir": builtins }))
+            .await
+            .is_err()
+    );
+    let after = f.plugins.list_value();
+    assert_eq!(
+        after["roots"]["builtin_integrity_failed"], true,
+        "standalone engine must publish corrective builtin_integrity_failed after rejecting registered root: {after}"
+    );
+    assert_eq!(after["roots"]["builtin"], false);
+    assert!(
+        after["plugins"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|p| !p["builtin"].as_bool().unwrap_or(false)),
+        "stale built-ins must be unloaded from published list immediately: {after}"
+    );
+}
+
+#[tokio::test]
+async fn plugins_legacy_linux_package_not_misclassified_as_damaged_zgx_package() {
+    let dir = tempfile::tempdir().unwrap();
+    let cur = zeron_update::current_version();
+
+    // 1. Healthy legacy (non-zgx) Linux package: has `zeron`, `zeron-engine`, and
+    //    `zeron.desktop`, with NO `zgx-package`, `ui/`, `plugins-builtin/`, or manifest.
+    let legacy_pkg = dir.path().join("legacy-linux");
+    std::fs::create_dir_all(&legacy_pkg).unwrap();
+    std::fs::write(legacy_pkg.join("zeron"), "").unwrap();
+    std::fs::write(legacy_pkg.join("zeron.desktop"), "").unwrap();
+    let legacy_exe = legacy_pkg.join("zeron-engine");
+    std::fs::write(&legacy_exe, "").unwrap();
+    assert!(
+        super::detect_bundled_install_for(&legacy_exe, "linux", cur).is_none(),
+        "healthy legacy non-zgx Linux package must not be classified as a damaged zgx install"
+    );
+    let legacy_data = dir.path().join("legacy-data");
+    std::fs::create_dir_all(legacy_data.join("plugins")).unwrap();
+    write_plugin(
+        &legacy_data.join("plugins"),
+        "git",
+        serde_json::json!({ "name": "My Git", "permissions": [] }),
+        None,
+    );
+    let key = super::signing::load_or_create_key(&legacy_data).unwrap();
+    let _ = super::sign_folder(&legacy_data.join("plugins/git"), &key).unwrap();
+    let mut state = super::status::State::load(&legacy_data.join("plugins"));
+    state.own.insert("git".into());
+    state.save(&legacy_data.join("plugins")).unwrap();
+
+    let legacy_plugins = Plugins::with_discovered_exe(&legacy_data, "dev-l", &legacy_exe, "linux", cur);
+    let legacy_list = call(&legacy_plugins, methods::LIST_PLUGINS, serde_json::json!({})).await.unwrap();
+    assert_eq!(legacy_list["roots"]["builtin_integrity_failed"], false);
+    let user_git = legacy_list["plugins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "git")
+        .unwrap();
+    assert_eq!(
+        user_git["status"], "on",
+        "legacy Linux package must NOT reserve built-in IDs against user plugins: {user_git}"
+    );
+    assert!(user_git["snapshot"].as_str().is_some());
+
+    // 2. Damaged zgx Linux package carrying `zgx-package` marker (even with ui/,
+    //    plugins-builtin/, AND package-manifest.json all missing) IS still detected
+    //    as a damaged packaged install.
+    let damaged_zgx = dir.path().join("damaged-zgx-linux");
+    std::fs::create_dir_all(&damaged_zgx).unwrap();
+    std::fs::write(damaged_zgx.join("zeron"), "").unwrap();
+    std::fs::write(damaged_zgx.join("zeron.desktop"), "").unwrap();
+    std::fs::write(damaged_zgx.join("zgx-package"), format!("{cur}\n")).unwrap();
+    let zgx_exe = damaged_zgx.join("zeron-engine");
+    std::fs::write(&zgx_exe, "").unwrap();
+    assert!(super::detect_bundled_install_for(&zgx_exe, "linux", cur).is_some());
+
+    let zgx_data = dir.path().join("zgx-data");
+    std::fs::create_dir_all(zgx_data.join("plugins")).unwrap();
+    write_plugin(
+        &zgx_data.join("plugins"),
+        "git",
+        serde_json::json!({ "name": "Squat", "permissions": [] }),
+        None,
+    );
+    let zgx_plugins = Plugins::with_discovered_exe(&zgx_data, "dev-z", &zgx_exe, "linux", cur);
+    let zgx_list = call(&zgx_plugins, methods::LIST_PLUGINS, serde_json::json!({})).await.unwrap();
+    assert_eq!(zgx_list["roots"]["builtin_integrity_failed"], true);
+    let squat = zgx_list["plugins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "git")
+        .unwrap();
+    assert_eq!(squat["status"], "broken");
+}
+
+#[tokio::test]
+async fn plugins_packaged_builtin_dotfile_policy_matches_packaging_and_inspection() {
+    let f = fixture();
+    let cur = zeron_update::current_version();
+    let pkg = match std::env::consts::OS {
+        "macos" => {
+            let app = f.data.join("Dotfile.app");
+            std::fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
+            std::fs::write(app.join("Contents/MacOS/zeron"), "").unwrap();
+            std::fs::write(
+                app.join("Contents/Info.plist"),
+                format!("<plist><dict><key>ZeronEngineVersion</key><string>{cur}</string></dict></plist>"),
+            )
+            .unwrap();
+            let res = app.join("Contents/Resources");
+            write_packaged_desktop_resources(&res, Some(cur));
+            res
+        }
+        "windows" => {
+            let install = f.data.join("DotfileWin");
+            let res = install.join("beta").join(cur);
+            std::fs::create_dir_all(res.join("engine")).unwrap();
+            std::fs::write(install.join("zeron.exe"), "").unwrap();
+            std::fs::write(install.join("zeron-update.json"), "{}").unwrap();
+            std::fs::write(res.join("engine/zeron.exe"), "").unwrap();
+            write_packaged_desktop_resources(&res, Some(cur));
+            res
+        }
+        _ => {
+            let res = f.data.join("dotfile-linux");
+            std::fs::create_dir_all(&res).unwrap();
+            std::fs::write(res.join("zeron"), "").unwrap();
+            std::fs::write(res.join("zeron.desktop"), "").unwrap();
+            std::fs::write(res.join("zeron-engine"), "").unwrap();
+            write_packaged_desktop_resources(&res, Some(cur));
+            res
+        }
+    };
+    let builtins = pkg.join("plugins-builtin");
+
+    // Clean packaged built-ins (with dotfiles excluded by packaging) pass both
+    // package verification and engine scan cleanly.
+    assert!(zeron_update::packaged_resources_complete(&pkg));
+    call(&f.plugins, methods::SET_BUILTIN_PLUGINS, serde_json::json!({ "dir": builtins }))
+        .await
+        .unwrap();
+    let ok_list = call(&f.plugins, methods::LIST_PLUGINS, serde_json::json!({})).await.unwrap();
+    assert_eq!(ok_list["roots"]["builtin"], true);
+    assert_eq!(ok_list["roots"]["builtin_integrity_failed"], false);
+
+    // Introducing a nested dotfile (`sub/.editorconfig`) inside a built-in is
+    // rejected consistently by package verification and engine rescan.
+    let nested_dot = builtins.join("git/sub/.editorconfig");
+    std::fs::create_dir_all(nested_dot.parent().unwrap()).unwrap();
+    std::fs::write(&nested_dot, "root = true\n").unwrap();
+    assert!(!zeron_update::packaged_resources_complete(&pkg));
+    f.plugins.rescan().await;
+    let bad_list = call(&f.plugins, methods::LIST_PLUGINS, serde_json::json!({})).await.unwrap();
+    assert_eq!(bad_list["roots"]["builtin_integrity_failed"], true);
 }
 
 #[cfg(unix)]
