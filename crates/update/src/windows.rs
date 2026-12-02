@@ -214,7 +214,11 @@ async fn stage_package(
     // The zgx app's package has its version's folder; the old app's (a
     // release going back to it) has no such folder at all.
     ensure!(
-        files_complete(&version_files(&unpacked, &manifest.version)) || !unpacked.join(BETA).exists(),
+        super::windows_version_files_complete_for_release(
+            &version_files(&unpacked, &manifest.version),
+            &manifest.version,
+            true,
+        ) || !unpacked.join(BETA).exists(),
         "the package's {BETA}\\{} folder is incomplete",
         manifest.version
     );
@@ -242,7 +246,13 @@ fn install_version_files(staged: &Path, directory: &Path) -> anyhow::Result<()> 
         let entry = entry?;
         let target = installed.join(entry.file_name());
         if target.exists() {
-            if files_complete(&target) {
+            let incoming_has_manifest = entry.path().join(super::PACKAGE_MANIFEST_FILE).exists();
+            let ver_name = entry.file_name().to_string_lossy().into_owned();
+            if super::windows_version_files_complete_for_release(
+                &target,
+                &ver_name,
+                !incoming_has_manifest,
+            ) {
                 continue;
             }
             ensure!(remove_whole(&target), "{} is in use and incomplete", target.display());
@@ -1070,16 +1080,39 @@ mod tests {
         for file in super::super::REQUIRED_UI_FILES {
             std::fs::write(dir.join("ui").join(file), "return {}").unwrap();
         }
+        let mut builtins = serde_json::Map::new();
+        let mut builtins_sha256 = serde_json::Map::new();
         for plugin in super::super::REQUIRED_BUILTIN_PLUGINS {
             let plugin_dir = dir.join("plugins-builtin").join(plugin);
             std::fs::create_dir_all(&plugin_dir).unwrap();
-            std::fs::write(
-                plugin_dir.join("zeron-plugin.json"),
-                format!(r#"{{"id":"{plugin}","entry":"init.luau"}}"#),
-            )
-            .unwrap();
-            std::fs::write(plugin_dir.join("init.luau"), "return {}").unwrap();
+            let manifest_path = plugin_dir.join("zeron-plugin.json");
+            let init_path = plugin_dir.join("init.luau");
+            std::fs::write(&manifest_path, format!(r#"{{"id":"{plugin}","entry":"init.luau"}}"#))
+                .unwrap();
+            std::fs::write(&init_path, "return {}").unwrap();
+            builtins.insert(
+                (*plugin).to_owned(),
+                serde_json::json!(["init.luau", "zeron-plugin.json"]),
+            );
+            builtins_sha256.insert(
+                (*plugin).to_owned(),
+                serde_json::json!({
+                    "init.luau": digest(&init_path).unwrap(),
+                    "zeron-plugin.json": digest(&manifest_path).unwrap(),
+                }),
+            );
         }
+        std::fs::write(
+            dir.join(super::super::PACKAGE_MANIFEST_FILE),
+            serde_json::json!({
+                "engine_version": "0.2.139",
+                "ui": super::super::REQUIRED_UI_FILES,
+                "builtins": builtins,
+                "builtins_sha256": builtins_sha256,
+            })
+            .to_string(),
+        )
+        .unwrap();
     }
 
     #[test]

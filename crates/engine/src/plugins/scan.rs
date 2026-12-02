@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 
 use super::capability;
-use super::files::hash_files;
+use super::files::hash_files_checked;
 use super::manifest::{MANIFEST_FILE, Manifest, McpSpec, ToolSpec, UiSpec, check_id};
 use super::signing::{FileHashes, SigCheck, check, content_hash};
 use super::status::{Author, Decision, Facts, State, Status, Verdict, decide};
@@ -28,6 +28,10 @@ pub struct Inspected {
     pub hash: String,
     pub sig: SigCheck,
     pub error: Option<String>,
+    /// True when `error` came from an indeterminate/transient OS read error
+    /// (e.g. Windows sharing lock, `EACCES`, `EMFILE`) rather than a confirmed
+    /// missing, symlinked, or malformed file.
+    pub transient_io: bool,
 }
 
 impl Inspected {
@@ -75,8 +79,14 @@ pub fn inspect(dir: &Path, under_plugins: bool) -> Inspected {
         hash: String::new(),
         sig: SigCheck::Unsigned,
         error: None,
+        transient_io: false,
     };
     let fail = |mut inspected: Inspected, error: String| {
+        inspected.error = Some(error);
+        inspected
+    };
+    let fail_transient = |mut inspected: Inspected, error: String| {
+        inspected.transient_io = true;
         inspected.error = Some(error);
         inspected
     };
@@ -89,10 +99,17 @@ pub fn inspect(dir: &Path, under_plugins: bool) -> Inspected {
             return fail(inspected, super::files::LINK_ERROR.into());
         }
         Ok(meta) if meta.is_file() => {}
+        Err(e) if zeron_update::is_transient_io_error(&e) => {
+            return fail_transient(inspected, "Its zeron-plugin.json can't be read".into());
+        }
         _ => return fail(inspected, "It has no zeron-plugin.json".into()),
     }
-    let Ok(bytes) = std::fs::read(&manifest_path) else {
-        return fail(inspected, "Its zeron-plugin.json can't be read".into());
+    let bytes = match std::fs::read(&manifest_path) {
+        Ok(bytes) => bytes,
+        Err(e) if zeron_update::is_transient_io_error(&e) => {
+            return fail_transient(inspected, "Its zeron-plugin.json can't be read".into());
+        }
+        Err(_) => return fail(inspected, "Its zeron-plugin.json can't be read".into()),
     };
     inspected.manifest_bytes = bytes;
     let manifest = match Manifest::parse(&inspected.manifest_bytes) {
@@ -117,9 +134,10 @@ pub fn inspect(dir: &Path, under_plugins: bool) -> Inspected {
             format!("Its id doesn't match its folder's name ({folder})"),
         );
     }
-    match hash_files(dir) {
+    match hash_files_checked(dir) {
         Ok(files) => inspected.files = files,
-        Err(error) => return fail(inspected, error),
+        Err((error, true)) => return fail_transient(inspected, error),
+        Err((error, false)) => return fail(inspected, error),
     }
     let manifest = inspected.manifest.as_ref().expect("parsed above");
     inspected.hash = content_hash(manifest, &inspected.files);

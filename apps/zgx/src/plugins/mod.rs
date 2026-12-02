@@ -1877,6 +1877,18 @@ impl Bridge {
                 &b.list_version,
                 &requested,
                 refreshed,
+                |id, list| {
+                    let builtin =
+                        authoritative_item(&b.items.borrow(), id).is_some_and(Item::builtin);
+                    if builtin {
+                        list["roots"]["builtin"].as_bool().unwrap_or(true)
+                            || list["roots"]["builtin_integrity_failed"]
+                                .as_bool()
+                                .unwrap_or(false)
+                    } else {
+                        list["roots"]["user"].as_bool().unwrap_or(true)
+                    }
+                },
                 |list| b.heard(list),
                 || b.apply(),
                 |id| b.plugin_failed(id, &error_owned),
@@ -1891,10 +1903,20 @@ impl Bridge {
             return;
         }
         let loaded = self.loaded.borrow().clone();
+        let (user_ready, builtin_ready) = self.roots_ready.get();
         if let Some(requested) = classify_missing_entry_failures(
             &self.missing_snapshots,
             error,
             &loaded,
+            |id| {
+                authoritative_item(&self.items.borrow(), id).map_or(true, |i| {
+                    if i.builtin() {
+                        builtin_ready
+                    } else {
+                        user_ready
+                    }
+                })
+            },
             |id| self.plugin_failed(id, error),
         ) {
             if !requested.is_empty() {
@@ -4067,6 +4089,7 @@ fn classify_missing_entry_failures(
     missing_snapshots: &RefCell<recovery::MissingSnapshots>,
     error: &str,
     loaded: &[Plugin],
+    is_root_ready: impl Fn(&str) -> bool,
     mut on_exhausted: impl FnMut(&str),
 ) -> Option<Vec<(String, PathBuf)>> {
     let entry_failures = recovery::missing_entry_failures(error, loaded);
@@ -4078,7 +4101,7 @@ fn classify_missing_entry_failures(
     {
         let mut tracker = missing_snapshots.borrow_mut();
         for (id, entry) in entry_failures {
-            match tracker.note_missing(&id, entry.clone()) {
+            match tracker.note_missing_with_readiness(&id, entry.clone(), is_root_ready(&id)) {
                 recovery::MissingDisposition::RequestRescan => requested.push((id, entry)),
                 recovery::MissingDisposition::PendingRescan => {}
                 recovery::MissingDisposition::Exhausted => exhausted_ids.push(id),
@@ -4091,42 +4114,68 @@ fn classify_missing_entry_failures(
     Some(requested)
 }
 
-/// Complete a `ListPlugins` rescan requested for `requested`: promotes only
-/// still-current `(id, entry)` pairs to verified reload, applies `list` via
-/// `on_heard` ONLY if the frame is not stale (never rolling back newer plugins
-/// when another requested pair advanced while this RPC was in flight; falls
-/// back to `on_apply` against the already-newer latest list so still-pending
-/// pairs can still reload), then withdraws any exact requested pairs still
-/// unresolved without holding a `RefCell` borrow.
+/// Complete a `ListPlugins` rescan requested for `requested`: defers any pairs
+/// whose root reported unready in `list` back to `reconnect_reissue` without
+/// exhausting them, promotes still-current ready pairs to verified reload,
+/// applies `list` via `on_heard` ONLY if the frame is not stale, then withdraws
+/// any exact ready requested pairs still unresolved without holding a `RefCell`
+/// borrow.
+#[allow(clippy::too_many_arguments)]
 fn finish_missing_entry_rescan(
     missing_snapshots: &RefCell<recovery::MissingSnapshots>,
     list_version: &RefCell<Option<(String, u64)>>,
     requested: &[(String, PathBuf)],
     refreshed: Result<Json, String>,
+    is_root_ready_in_frame: impl Fn(&str, &Json) -> bool,
     on_heard: impl FnOnce(&Json),
     on_apply: impl FnOnce(),
     mut on_unresolved: impl FnMut(&str),
 ) {
+    let mut to_drain: Vec<(String, PathBuf)> = requested.to_vec();
     if let Ok(list) = refreshed {
-        let promotion = missing_snapshots.borrow_mut().rescan_succeeded(requested);
-        if promotion.promoted_any {
-            let has_version =
-                list["instance"].as_str().is_some() && list["revision"].as_u64().is_some();
-            let fresh = if has_version {
-                frame_is_not_stale(&list_version.borrow(), &list)
+        let mut ready_req = Vec::new();
+        let mut unready_req = Vec::new();
+        for pair in requested {
+            if is_root_ready_in_frame(&pair.0, &list) {
+                ready_req.push(pair.clone());
             } else {
-                promotion.all_current
-            };
+                unready_req.push(pair.clone());
+            }
+        }
+        if !unready_req.is_empty() {
+            missing_snapshots
+                .borrow_mut()
+                .defer_pending_until_ready(&unready_req);
+        }
+        let promotion = if ready_req.is_empty() {
+            recovery::RescanPromotion {
+                promoted_any: false,
+                all_current: true,
+            }
+        } else {
+            missing_snapshots.borrow_mut().rescan_succeeded(&ready_req)
+        };
+        let has_version =
+            list["instance"].as_str().is_some() && list["revision"].as_u64().is_some();
+        let fresh = if has_version {
+            frame_is_not_stale(&list_version.borrow(), &list)
+        } else {
+            promotion.all_current
+        };
+        if promotion.promoted_any {
             if fresh {
                 on_heard(&list);
             } else {
                 on_apply();
             }
+        } else if !unready_req.is_empty() && has_version && fresh {
+            on_heard(&list);
         }
+        to_drain = ready_req;
     }
     let unresolved = missing_snapshots
         .borrow_mut()
-        .drain_unresolved_for(requested);
+        .drain_unresolved_for(&to_drain);
     for id in unresolved {
         on_unresolved(&id);
     }
@@ -4337,11 +4386,11 @@ mod tests {
         // Ordering 1: `git` missing on disk; report 1 requests rescan, report 2 coalesces.
         let err = format!("{}: os error 3", git_entry.display());
         let git_req = vec![("git".to_string(), git_entry.clone())];
-        let req1 = classify_missing_entry_failures(&missing, &err, &loaded, fail_plugin);
+        let req1 = classify_missing_entry_failures(&missing, &err, &loaded, |_| true, fail_plugin);
         assert_eq!(req1, Some(git_req.clone()));
         assert!(withdrawn.borrow().is_empty());
 
-        let req2 = classify_missing_entry_failures(&missing, &err, &loaded, fail_plugin);
+        let req2 = classify_missing_entry_failures(&missing, &err, &loaded, |_| true, fail_plugin);
         assert_eq!(req2, Some(vec![]), "duplicate report while pending must coalesce");
         assert!(withdrawn.borrow().is_empty(), "duplicate report while pending must not withdraw");
 
@@ -4359,6 +4408,7 @@ mod tests {
             &list_version,
             &git_req,
             Ok(json!({ "plugins": [] })),
+            |_, _| true,
             |_| apply(&loaded),
             || apply(&loaded),
             fail_plugin,
@@ -4367,7 +4417,7 @@ mod tests {
         assert!(withdrawn.borrow().is_empty(), "restored plugin must not be withdrawn");
 
         // Post-reload repeat failure on the exact same entry is Exhausted -> withdraws cleanly.
-        let req3 = classify_missing_entry_failures(&missing, &err, &loaded, fail_plugin);
+        let req3 = classify_missing_entry_failures(&missing, &err, &loaded, |_| true, fail_plugin);
         assert_eq!(req3, Some(vec![]));
         assert_eq!(*withdrawn.borrow(), vec!["git".to_string()]);
 
@@ -4376,9 +4426,15 @@ mod tests {
         let withdrawn2: RefCell<Vec<String>> = RefCell::default();
         let reloads2: Cell<usize> = Cell::new(0);
         assert!(git_entry.is_file(), "file already exists before blame runs");
-        let req = classify_missing_entry_failures(&missing2, &err, &loaded, |id| {
-            withdrawn2.borrow_mut().push(id.to_string());
-        });
+        let req = classify_missing_entry_failures(
+            &missing2,
+            &err,
+            &loaded,
+            |_| true,
+            |id| {
+                withdrawn2.borrow_mut().push(id.to_string());
+            },
+        );
         assert_eq!(req, Some(git_req.clone()), "pre-restored entry must still run verified rescan");
         assert!(withdrawn2.borrow().is_empty());
         finish_missing_entry_rescan(
@@ -4386,6 +4442,7 @@ mod tests {
             &list_version,
             &git_req,
             Ok(json!({ "plugins": [] })),
+            |_, _| true,
             |_| {
                 if missing2.borrow_mut().take_verified_reload(&loaded, &ready_all) {
                     reloads2.set(reloads2.get() + 1);
@@ -4406,9 +4463,15 @@ mod tests {
             git_entry.display(),
             gh_entry.display()
         );
-        let req_mixed = classify_missing_entry_failures(&missing3, &mixed, &loaded, |id| {
-            withdrawn3.borrow_mut().push(id.to_string());
-        });
+        let req_mixed = classify_missing_entry_failures(
+            &missing3,
+            &mixed,
+            &loaded,
+            |_| true,
+            |id| {
+                withdrawn3.borrow_mut().push(id.to_string());
+            },
+        );
         assert_eq!(req_mixed, Some(git_req.clone()));
         assert!(withdrawn3.borrow().is_empty());
 
@@ -4418,6 +4481,7 @@ mod tests {
             &list_version,
             &git_req,
             Err("rpc failed".into()),
+            |_, _| true,
             |_| {},
             || {},
             |id| {
@@ -4440,14 +4504,26 @@ mod tests {
         let withdrawn5: RefCell<Vec<String>> = RefCell::default();
         let heard5: Cell<usize> = Cell::new(0);
         let reloads5: Cell<usize> = Cell::new(0);
-        let req_v1 = classify_missing_entry_failures(&missing5, &err, &loaded, |id| {
-            withdrawn5.borrow_mut().push(id.to_string());
-        })
+        let req_v1 = classify_missing_entry_failures(
+            &missing5,
+            &err,
+            &loaded,
+            |_| true,
+            |id| {
+                withdrawn5.borrow_mut().push(id.to_string());
+            },
+        )
         .unwrap();
         let err_v2 = format!("{}: os error 3", git_v2_entry.display());
-        let req_v2 = classify_missing_entry_failures(&missing5, &err_v2, &loaded_v2, |id| {
-            withdrawn5.borrow_mut().push(id.to_string());
-        })
+        let req_v2 = classify_missing_entry_failures(
+            &missing5,
+            &err_v2,
+            &loaded_v2,
+            |_| true,
+            |id| {
+                withdrawn5.borrow_mut().push(id.to_string());
+            },
+        )
         .unwrap();
         // Late v1 Err and late v1 Ok are both ignored cleanly.
         finish_missing_entry_rescan(
@@ -4455,6 +4531,7 @@ mod tests {
             &list_version,
             &req_v1,
             Err("stale timeout".into()),
+            |_, _| true,
             |_| heard5.set(heard5.get() + 1),
             || {},
             |id| withdrawn5.borrow_mut().push(id.to_string()),
@@ -4464,6 +4541,7 @@ mod tests {
             &list_version,
             &req_v1,
             Ok(json!({ "plugins": [] })),
+            |_, _| true,
             |_| heard5.set(heard5.get() + 1),
             || {},
             |id| withdrawn5.borrow_mut().push(id.to_string()),
@@ -4478,6 +4556,7 @@ mod tests {
             &list_version,
             &req_v2,
             Ok(json!({ "plugins": [] })),
+            |_, _| true,
             |_| {
                 heard5.set(heard5.get() + 1);
                 if missing5.borrow_mut().take_verified_reload(&loaded_v2, &ready_all) {
@@ -4513,7 +4592,7 @@ mod tests {
             let applied6 = Cell::new(0usize);
             let withdrawn6: RefCell<Vec<String>> = RefCell::default();
             let both_err = format!("{}: os error 3\n{}: os error 3", git_entry.display(), gh_entry.display());
-            let req_both = classify_missing_entry_failures(&missing6, &both_err, &loaded, |_| {}).unwrap();
+            let req_both = classify_missing_entry_failures(&missing6, &both_err, &loaded, |_| true, |_| {}).unwrap();
             assert_eq!(req_both.len(), 2);
             // `github` advances to v2 via a newer WatchPlugins revision 2; `git` stays on v1.
             assert!(!missing6.borrow_mut().take_verified_reload(&loaded_v2_both, &ready_all));
@@ -4522,6 +4601,7 @@ mod tests {
                 &ver6,
                 &req_both,
                 Ok(stale_frame),
+                |_, _| true,
                 |_| heard6.set(heard6.get() + 1),
                 || {
                     if missing6.borrow_mut().take_verified_reload(&loaded_v2_both, &ready_all) {
@@ -4534,6 +4614,54 @@ mod tests {
             assert_eq!(applied6.get(), 1, "still-pending A must still reload against latest list");
             assert!(withdrawn6.borrow().is_empty());
         }
+
+        // Ordering 7: A first missing-entry report observed while the root is unready defers
+        // without dispatching an early ListPlugins RPC, AND a ListPlugins response whose root is
+        // still unready defers back into reconnect_reissue instead of exhausting/withdrawing.
+        let missing7 = RefCell::new(recovery::MissingSnapshots::default());
+        let withdrawn7: RefCell<Vec<String>> = RefCell::default();
+        let req_unready = classify_missing_entry_failures(
+            &missing7,
+            &err,
+            &loaded,
+            |_| false,
+            |id| withdrawn7.borrow_mut().push(id.to_string()),
+        );
+        assert_eq!(req_unready, Some(vec![]), "unready root must defer without dispatching early ListPlugins");
+        assert!(withdrawn7.borrow().is_empty());
+        let empty_ready: HashSet<&str> = HashSet::new();
+        assert!(!missing7.borrow_mut().take_verified_reload(&loaded, &empty_ready));
+        assert!(missing7.borrow_mut().take_verified_reload(&loaded, &ready_all));
+
+        let missing8 = RefCell::new(recovery::MissingSnapshots::default());
+        let withdrawn8: RefCell<Vec<String>> = RefCell::default();
+        let req_early = classify_missing_entry_failures(
+            &missing8,
+            &err,
+            &loaded,
+            |_| true,
+            |id| withdrawn8.borrow_mut().push(id.to_string()),
+        )
+        .unwrap();
+        assert_eq!(req_early, git_req);
+        finish_missing_entry_rescan(
+            &missing8,
+            &list_version,
+            &req_early,
+            Ok(json!({ "instance": "eng-3", "revision": 1, "roots": { "user": true, "builtin": false }, "plugins": [] })),
+            |_id, list| list["roots"]["builtin"].as_bool().unwrap_or(true),
+            |_| {},
+            || {},
+            |id| withdrawn8.borrow_mut().push(id.to_string()),
+        );
+        assert!(
+            withdrawn8.borrow().is_empty(),
+            "ListPlugins returning an unready built-in root must NOT exhaust or withdraw git"
+        );
+        assert!(
+            missing8.borrow_mut().take_verified_reload(&loaded, &ready_all),
+            "deferred git must still reload once built-in root becomes ready"
+        );
 
         // Monotonic frame version check: rejects older rev from same engine instance,
         // accepts newer rev, and resets cleanly on a new engine instance (restart).

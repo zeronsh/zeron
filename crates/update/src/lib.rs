@@ -941,8 +941,9 @@ pub const REQUIRED_BUILTIN_PLUGINS: &[&str] = &[
 ];
 
 /// Per-release inventory written into a packaged desktop resource root so
-/// startup/repair checks and engine built-in discovery verify both the exact
-/// shipped component files and the exact expected engine version.
+/// startup/repair checks and engine built-in discovery verify the exact
+/// shipped component files, their SHA-256 digests, and the exact expected
+/// engine version.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
 pub struct PackageManifest {
     pub engine_version: String,
@@ -953,9 +954,111 @@ pub struct PackageManifest {
     #[serde(default)]
     pub builtins: std::collections::BTreeMap<String, Vec<String>>,
     /// Exact map of shipped built-in plugin folder IDs to `{ rel_path -> hex_sha256 }`
-    /// digests covering `zeron-plugin.json` and every staged file.
-    #[serde(default)]
+    /// digests covering `zeron-plugin.json` and every staged file. Required in
+    /// every `package-manifest.json`.
     pub builtins_sha256: std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
+}
+
+/// Whether `package-manifest.json` is strictly required for a package check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ManifestPolicy {
+    /// Require `package-manifest.json` with exact UI/built-in inventories and
+    /// `builtins_sha256` digests. Used for the running binary's own release
+    /// and all manifest-bearing releases.
+    Required,
+    /// Allow pre-manifest legacy packages when `package-manifest.json` is
+    /// absent (`NotFound`), while still enforcing full manifest + digest checks
+    /// whenever `package-manifest.json` exists. Used only when inspecting an
+    /// older pre-manifest release (e.g. leaving beta for an older stable).
+    AllowLegacy,
+}
+
+/// Typed outcome of packaged resource verification so callers can distinguish
+/// confirmed tampering/corruption from transient OS read errors (e.g. Windows
+/// sharing violations or temporary permission/handle pressure).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PackageVerifyError {
+    Integrity(String),
+    Transient(String),
+}
+
+impl std::fmt::Display for PackageVerifyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Integrity(msg) | Self::Transient(msg) => f.write_str(msg),
+        }
+    }
+}
+
+/// Whether an I/O error represents an indeterminate/transient condition (e.g.
+/// AV sharing lock, temporary permission error, fd limit) rather than a
+/// confirmed missing/corrupt/symlinked file.
+pub fn is_transient_io_error(err: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+    if matches!(
+        err.kind(),
+        ErrorKind::PermissionDenied
+            | ErrorKind::WouldBlock
+            | ErrorKind::Interrupted
+            | ErrorKind::TimedOut
+    ) {
+        return true;
+    }
+    #[cfg(unix)]
+    if let Some(code) = err.raw_os_error() {
+        return matches!(
+            code,
+            libc::EACCES
+                | libc::EAGAIN
+                | libc::EBUSY
+                | libc::EINTR
+                | libc::EIO
+                | libc::EMFILE
+                | libc::ENFILE
+                | libc::ENOMEM
+        );
+    }
+    #[cfg(windows)]
+    if let Some(code) = err.raw_os_error() {
+        // ERROR_TOO_MANY_OPEN_FILES (4), ERROR_ACCESS_DENIED (5),
+        // ERROR_SHARING_VIOLATION (32), ERROR_LOCK_VIOLATION (33),
+        // ERROR_NOT_ENOUGH_MEMORY (8).
+        return matches!(code, 4 | 5 | 8 | 32 | 33);
+    }
+    false
+}
+
+fn classify_io_err(path: &Path, err: std::io::Error) -> PackageVerifyError {
+    let msg = format!("{}: {err}", path.display());
+    if is_transient_io_error(&err) {
+        PackageVerifyError::Transient(msg)
+    } else {
+        PackageVerifyError::Integrity(msg)
+    }
+}
+
+fn check_real_dir_typed(path: &Path) -> Result<(), PackageVerifyError> {
+    let meta = std::fs::symlink_metadata(path).map_err(|e| classify_io_err(path, e))?;
+    if meta.is_dir() && !is_reparse_point(&meta) {
+        Ok(())
+    } else {
+        Err(PackageVerifyError::Integrity(format!(
+            "{} is not a real directory",
+            path.display()
+        )))
+    }
+}
+
+fn check_real_file_typed(path: &Path) -> Result<(), PackageVerifyError> {
+    let meta = std::fs::symlink_metadata(path).map_err(|e| classify_io_err(path, e))?;
+    if meta.is_file() && !is_reparse_point(&meta) {
+        Ok(())
+    } else {
+        Err(PackageVerifyError::Integrity(format!(
+            "{} is not a real file",
+            path.display()
+        )))
+    }
 }
 
 /// Strip Windows' extended-length verbatim prefix strictly from short
@@ -1033,13 +1136,15 @@ fn safe_package_component(name: &str) -> bool {
 /// Verify `base/rel` exists as a real file and every intermediate directory
 /// between `base` and the file is a real directory (never a symlink/junction),
 /// memoizing verified directories in `verified_dirs`.
-fn real_file_within(
+fn real_file_within_typed(
     base: &Path,
     rel: &str,
     verified_dirs: &mut std::collections::HashSet<PathBuf>,
-) -> bool {
+) -> Result<(), PackageVerifyError> {
     if !safe_relative_package_path(rel) {
-        return false;
+        return Err(PackageVerifyError::Integrity(format!(
+            "unsafe package relative path: {rel:?}"
+        )));
     }
     let mut cur = base.to_path_buf();
     let mut parts = rel.split('/').peekable();
@@ -1047,33 +1152,31 @@ fn real_file_within(
         cur.push(part);
         if parts.peek().is_some() {
             if !verified_dirs.contains(&cur) {
-                if !is_real_dir(&cur) {
-                    return false;
-                }
+                check_real_dir_typed(&cur)?;
                 verified_dirs.insert(cur.clone());
             }
         } else {
-            return is_real_file(&cur);
+            return check_real_file_typed(&cur);
         }
     }
-    false
+    Err(PackageVerifyError::Integrity(format!(
+        "empty package relative path: {rel:?}"
+    )))
 }
 
 fn is_hex_sha256(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-fn sha256_real_file_hex(path: &Path) -> Option<String> {
+fn sha256_real_file_hex_checked(path: &Path) -> Result<String, PackageVerifyError> {
     use sha2::Digest as _;
     use std::io::Read as _;
-    if !is_real_file(path) {
-        return None;
-    }
-    let mut file = std::fs::File::open(path).ok()?;
+    check_real_file_typed(path)?;
+    let mut file = std::fs::File::open(path).map_err(|e| classify_io_err(path, e))?;
     let mut hasher = sha2::Sha256::new();
     let mut buf = [0u8; 16 * 1024];
     loop {
-        let n = file.read(&mut buf).ok()?;
+        let n = file.read(&mut buf).map_err(|e| classify_io_err(path, e))?;
         if n == 0 {
             break;
         }
@@ -1085,27 +1188,41 @@ fn sha256_real_file_hex(path: &Path) -> Option<String> {
         use std::fmt::Write as _;
         let _ = write!(&mut out, "{b:02x}");
     }
-    Some(out)
+    Ok(out)
 }
 
-/// Read [`PACKAGE_MANIFEST_FILE`] from `resource_root` if present.
-///
-/// Returns `Ok(None)` when absent (pre-manifest packages such as 0.3.23),
-/// and `Err(())` when present as a non-regular file/reparse point or malformed
-/// JSON/version so callers fail closed on a tampered or half-written manifest.
-pub fn read_package_manifest(resource_root: &Path) -> Result<Option<PackageManifest>, ()> {
+#[cfg(test)]
+fn sha256_real_file_hex(path: &Path) -> Option<String> {
+    sha256_real_file_hex_checked(path).ok()
+}
+
+/// Read and validate [`PACKAGE_MANIFEST_FILE`] from `resource_root` if present,
+/// distinguishing transient I/O errors from confirmed integrity/format failures.
+pub fn read_package_manifest_checked(
+    resource_root: &Path,
+) -> Result<Option<PackageManifest>, PackageVerifyError> {
     let path = resource_root.join(PACKAGE_MANIFEST_FILE);
     match std::fs::symlink_metadata(&path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(_) => return Err(()),
-        Ok(meta) if !meta.is_file() || is_reparse_point(&meta) => return Err(()),
+        Err(e) => return Err(classify_io_err(&path, e)),
+        Ok(meta) if !meta.is_file() || is_reparse_point(&meta) => {
+            return Err(PackageVerifyError::Integrity(format!(
+                "{} is not a real file",
+                path.display()
+            )));
+        }
         Ok(_) => {}
     }
-    let bytes = std::fs::read(&path).map_err(|_| ())?;
-    let manifest: PackageManifest = serde_json::from_slice(&bytes).map_err(|_| ())?;
-    parse_version(manifest.engine_version.trim()).ok_or(())?;
+    let bytes = std::fs::read(&path).map_err(|e| classify_io_err(&path, e))?;
+    let manifest: PackageManifest = serde_json::from_slice(&bytes)
+        .map_err(|e| PackageVerifyError::Integrity(format!("invalid package manifest: {e}")))?;
+    parse_version(manifest.engine_version.trim()).ok_or_else(|| {
+        PackageVerifyError::Integrity("package manifest has invalid engine_version".into())
+    })?;
     if manifest.ui.is_empty() || !manifest.ui.iter().all(|rel| safe_relative_package_path(rel)) {
-        return Err(());
+        return Err(PackageVerifyError::Integrity(
+            "package manifest has invalid ui list".into(),
+        ));
     }
     if manifest.builtins.is_empty()
         || !manifest.builtins.iter().all(|(id, files)| {
@@ -1114,61 +1231,85 @@ pub fn read_package_manifest(resource_root: &Path) -> Result<Option<PackageManif
                 && files.iter().all(|rel| safe_relative_package_path(rel))
         })
     {
-        return Err(());
+        return Err(PackageVerifyError::Integrity(
+            "package manifest has invalid builtins list".into(),
+        ));
     }
-    if !manifest.builtins_sha256.is_empty() {
-        if manifest.builtins_sha256.len() != manifest.builtins.len() {
-            return Err(());
-        }
-        for (id, files) in &manifest.builtins {
-            let Some(digests) = manifest.builtins_sha256.get(id) else {
-                return Err(());
-            };
-            if digests.len() != files.len()
-                || !files
-                    .iter()
-                    .all(|rel| digests.get(rel).is_some_and(|hex| is_hex_sha256(hex)))
-            {
-                return Err(());
-            }
+    // Every `package-manifest.json` must provide exact SHA-256 digests covering
+    // every listed built-in plugin file (never accepting an empty map).
+    if manifest.builtins_sha256.len() != manifest.builtins.len() {
+        return Err(PackageVerifyError::Integrity(
+            "package manifest builtins_sha256 plugins do not match builtins".into(),
+        ));
+    }
+    for (id, files) in &manifest.builtins {
+        let Some(digests) = manifest.builtins_sha256.get(id) else {
+            return Err(PackageVerifyError::Integrity(format!(
+                "package manifest missing builtins_sha256 for {id}"
+            )));
+        };
+        if digests.len() != files.len()
+            || !files
+                .iter()
+                .all(|rel| digests.get(rel).is_some_and(|hex| is_hex_sha256(hex)))
+        {
+            return Err(PackageVerifyError::Integrity(format!(
+                "package manifest has invalid or incomplete builtins_sha256 for {id}"
+            )));
         }
     }
     Ok(Some(manifest))
 }
 
+/// Read [`PACKAGE_MANIFEST_FILE`] from `resource_root` if present.
+///
+/// Returns `Ok(None)` when absent, and `Err(())` when present as a non-regular
+/// file/reparse point, unreadable, or malformed JSON/version/digests.
+pub fn read_package_manifest(resource_root: &Path) -> Result<Option<PackageManifest>, ()> {
+    read_package_manifest_checked(resource_root).map_err(|_| ())
+}
+
+fn bundled_ui_complete_typed(ui: &Path) -> Result<(), PackageVerifyError> {
+    check_real_dir_typed(ui)?;
+    for file in REQUIRED_UI_FILES {
+        check_real_file_typed(&ui.join(file))?;
+    }
+    Ok(())
+}
+
 /// Whether `ui` is a real directory containing every required packaged entry
 /// script (`app.luau`, `intro.luau`, `consent.luau`, `template_consent.luau`).
 pub fn bundled_ui_complete(ui: &Path) -> bool {
-    is_real_dir(ui) && REQUIRED_UI_FILES.iter().all(|file| is_real_file(&ui.join(file)))
+    bundled_ui_complete_typed(ui).is_ok()
 }
 
 /// Recursively collect every real regular file under `dir` (forward-slash
 /// relative paths) without following any symlink or Windows reparse point.
-/// Returns `false` if any entry is a symlink/reparse point, non-regular
-/// non-directory node, unreadable, or exceeds the file count bound.
 fn collect_real_files(
     dir: &Path,
     prefix: &str,
     depth: usize,
     out: &mut std::collections::BTreeSet<String>,
-) -> bool {
+) -> Result<(), PackageVerifyError> {
     const MAX_PACKAGE_FILES: usize = 20_000;
     const MAX_PACKAGE_DEPTH: usize = 32;
     if depth > MAX_PACKAGE_DEPTH {
-        return false;
+        return Err(PackageVerifyError::Integrity(
+            "package directory depth exceeds limit".into(),
+        ));
     }
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return false;
-    };
+    let entries = std::fs::read_dir(dir).map_err(|e| classify_io_err(dir, e))?;
     for entry in entries {
-        let Ok(entry) = entry else {
-            return false;
-        };
+        let entry = entry.map_err(|e| classify_io_err(dir, e))?;
         let Ok(name) = entry.file_name().into_string() else {
-            return false;
+            return Err(PackageVerifyError::Integrity(
+                "package contains non-UTF-8 file name".into(),
+            ));
         };
         if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\', '\0']) {
-            return false;
+            return Err(PackageVerifyError::Integrity(
+                "package contains invalid file name".into(),
+            ));
         }
         let rel = if prefix.is_empty() {
             name
@@ -1176,66 +1317,82 @@ fn collect_real_files(
             format!("{prefix}/{name}")
         };
         let path = entry.path();
-        let Ok(meta) = std::fs::symlink_metadata(&path) else {
-            return false;
-        };
+        let meta = std::fs::symlink_metadata(&path).map_err(|e| classify_io_err(&path, e))?;
         if meta.file_type().is_symlink() || is_reparse_point(&meta) {
-            return false;
+            return Err(PackageVerifyError::Integrity(format!(
+                "package contains symlink or reparse point: {}",
+                path.display()
+            )));
         }
         if meta.is_dir() {
-            if !collect_real_files(&path, &rel, depth + 1, out) {
-                return false;
-            }
+            collect_real_files(&path, &rel, depth + 1, out)?;
         } else if meta.is_file() {
             if !out.insert(rel) || out.len() > MAX_PACKAGE_FILES {
-                return false;
+                return Err(PackageVerifyError::Integrity(
+                    "package exceeds file inventory limit".into(),
+                ));
             }
         } else {
-            return false;
+            return Err(PackageVerifyError::Integrity(format!(
+                "package contains non-regular file: {}",
+                path.display()
+            )));
         }
     }
-    true
+    Ok(())
 }
 
 /// Verify `root` is a real directory whose recursive real-file set matches
-/// `expected` **bidirectionally** (every listed file exists and no unlisted
-/// file or symlink/reparse point is present anywhere under `root`).
+/// `expected` **bidirectionally** (every listed file exists, no unlisted file
+/// or symlink/reparse point exists, and every digest matches when provided).
 fn exact_file_inventory(
     root: &Path,
     expected: &[String],
     expected_digests: Option<&std::collections::BTreeMap<String, String>>,
-) -> bool {
-    if !is_real_dir(root) || expected.is_empty() {
-        return false;
+) -> Result<(), PackageVerifyError> {
+    check_real_dir_typed(root)?;
+    if expected.is_empty() {
+        return Err(PackageVerifyError::Integrity(
+            "expected package inventory is empty".into(),
+        ));
     }
     let mut want = std::collections::BTreeSet::new();
     for rel in expected {
         if !safe_relative_package_path(rel) || !want.insert(rel.as_str()) {
-            return false;
+            return Err(PackageVerifyError::Integrity(format!(
+                "invalid or duplicate manifest entry: {rel:?}"
+            )));
         }
     }
     let mut actual = std::collections::BTreeSet::new();
-    if !collect_real_files(root, "", 0, &mut actual) {
-        return false;
-    }
+    collect_real_files(root, "", 0, &mut actual)?;
     if actual.len() != want.len() || !actual.iter().all(|rel| want.contains(rel.as_str())) {
-        return false;
+        return Err(PackageVerifyError::Integrity(format!(
+            "directory inventory mismatch under {}",
+            root.display()
+        )));
     }
     if let Some(digests) = expected_digests {
         for rel in &actual {
             let Some(expected_hex) = digests.get(rel) else {
-                return false;
+                return Err(PackageVerifyError::Integrity(format!(
+                    "missing expected digest for {rel}"
+                )));
             };
             let mut file_path = root.to_path_buf();
             for part in rel.split('/') {
                 file_path.push(part);
             }
-            if sha256_real_file_hex(&file_path).as_deref() != Some(expected_hex.as_str()) {
-                return false;
+            let actual_hex = sha256_real_file_hex_checked(&file_path)?;
+            if actual_hex != *expected_hex {
+                return Err(PackageVerifyError::Integrity(format!(
+                    "SHA-256 digest mismatch for {}",
+                    file_path.display()
+                )));
             }
         }
     }
-    true
+    Ok(())
 }
 
 fn bundled_plugins_complete_exact(
@@ -1243,69 +1400,80 @@ fn bundled_plugins_complete_exact(
     expected: &std::collections::BTreeMap<String, Vec<String>>,
     expected_digests: Option<&std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>>,
     exact_files: bool,
-) -> bool {
-    if !is_real_dir(dir) || expected.is_empty() {
-        return false;
+) -> Result<(), PackageVerifyError> {
+    check_real_dir_typed(dir)?;
+    if expected.is_empty() {
+        return Err(PackageVerifyError::Integrity(
+            "expected built-in plugin list is empty".into(),
+        ));
     }
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return false;
-    };
+    let entries = std::fs::read_dir(dir).map_err(|e| classify_io_err(dir, e))?;
     let mut present = std::collections::HashSet::new();
     let mut verified_dirs = std::collections::HashSet::new();
     for entry in entries {
-        let Ok(entry) = entry else {
-            return false;
-        };
+        let entry = entry.map_err(|e| classify_io_err(dir, e))?;
         let name = entry.file_name().to_string_lossy().into_owned();
         if name.starts_with('.') {
             if exact_files {
-                return false;
+                return Err(PackageVerifyError::Integrity(format!(
+                    "unexpected hidden entry in plugins-builtin: {name}"
+                )));
             }
             continue;
         }
         let path = entry.path();
-        let Ok(meta) = std::fs::symlink_metadata(&path) else {
-            return false;
-        };
+        let meta = std::fs::symlink_metadata(&path).map_err(|e| classify_io_err(&path, e))?;
         if is_reparse_point(&meta) || meta.file_type().is_symlink() {
-            return false;
+            return Err(PackageVerifyError::Integrity(format!(
+                "symlink or reparse point in plugins-builtin: {}",
+                path.display()
+            )));
         }
         if !meta.is_dir() {
             if exact_files {
-                return false;
+                return Err(PackageVerifyError::Integrity(format!(
+                    "unexpected non-directory in plugins-builtin: {}",
+                    path.display()
+                )));
             }
             continue;
         }
         // Reject any unlisted plugin folder immediately so extra or stale
         // folders in a package can never pass completeness or gain Author::Zeron.
         let Some(expected_files) = expected.get(&name) else {
-            return false;
+            return Err(PackageVerifyError::Integrity(format!(
+                "unlisted built-in plugin folder: {name}"
+            )));
         };
         let manifest_path = path.join("zeron-plugin.json");
-        if !is_real_file(&manifest_path) {
-            return false;
-        }
-        let Ok(manifest_bytes) = std::fs::read(&manifest_path) else {
-            return false;
-        };
-        let Ok(manifest) = serde_json::from_slice::<serde_json::Value>(&manifest_bytes) else {
-            return false;
-        };
+        check_real_file_typed(&manifest_path)?;
+        let manifest_bytes =
+            std::fs::read(&manifest_path).map_err(|e| classify_io_err(&manifest_path, e))?;
+        let manifest: serde_json::Value = serde_json::from_slice(&manifest_bytes).map_err(|e| {
+            PackageVerifyError::Integrity(format!(
+                "invalid built-in manifest {}: {e}",
+                manifest_path.display()
+            ))
+        })?;
         let entry_name = manifest
             .get("entry")
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty())
             .unwrap_or("init.luau");
-        if !real_file_within(&path, entry_name, &mut verified_dirs) {
-            return false;
-        }
+        real_file_within_typed(&path, entry_name, &mut verified_dirs)?;
         let plugin_digests = expected_digests.and_then(|m| m.get(&name));
-        if exact_files && !exact_file_inventory(&path, expected_files, plugin_digests) {
-            return false;
+        if exact_files {
+            exact_file_inventory(&path, expected_files, plugin_digests)?;
         }
         present.insert(name);
     }
-    present.len() == expected.len() && expected.keys().all(|id| present.contains(id))
+    if present.len() == expected.len() && expected.keys().all(|id| present.contains(id)) {
+        Ok(())
+    } else {
+        Err(PackageVerifyError::Integrity(
+            "built-in plugin folder set does not match expected inventory".into(),
+        ))
+    }
 }
 
 /// Whether `dir` (`plugins-builtin`) is a real directory containing the exact
@@ -1316,47 +1484,98 @@ pub fn bundled_plugins_complete(dir: &Path) -> bool {
         .iter()
         .map(|id| ((*id).to_owned(), Vec::new()))
         .collect();
-    bundled_plugins_complete_exact(dir, &expected, None, false)
+    bundled_plugins_complete_exact(dir, &expected, None, false).is_ok()
+}
+
+/// Verify a packaged desktop resource root (`Contents/Resources`,
+/// `beta/<version>`, or Linux package root) under `policy`, returning the
+/// parsed [`PackageManifest`] when present or a typed [`PackageVerifyError`]
+/// distinguishing confirmed integrity failures from transient OS read errors.
+pub fn verify_packaged_resources(
+    resource_root: &Path,
+    policy: ManifestPolicy,
+) -> Result<Option<PackageManifest>, PackageVerifyError> {
+    check_real_dir_typed(resource_root)?;
+    let manifest = read_package_manifest_checked(resource_root)?;
+    let ui = resource_root.join("ui");
+    bundled_ui_complete_typed(&ui)?;
+    let plugins = resource_root.join("plugins-builtin");
+    match (manifest, policy) {
+        (Some(m), _) => {
+            exact_file_inventory(&ui, &m.ui, None)?;
+            bundled_plugins_complete_exact(&plugins, &m.builtins, Some(&m.builtins_sha256), true)?;
+            Ok(Some(m))
+        }
+        (None, ManifestPolicy::Required) => Err(PackageVerifyError::Integrity(format!(
+            "missing required {PACKAGE_MANIFEST_FILE} in {}",
+            resource_root.display()
+        ))),
+        (None, ManifestPolicy::AllowLegacy) => {
+            let expected: std::collections::BTreeMap<String, Vec<String>> = REQUIRED_BUILTIN_PLUGINS
+                .iter()
+                .map(|id| ((*id).to_owned(), Vec::new()))
+                .collect();
+            bundled_plugins_complete_exact(&plugins, &expected, None, false)?;
+            Ok(None)
+        }
+    }
 }
 
 /// Whether a packaged desktop resource root (`Contents/Resources`,
-/// `beta/<version>`, or Linux package root) holds a complete `ui/` folder and
-/// exact `plugins-builtin/` inventory matching [`PACKAGE_MANIFEST_FILE`]
-/// when present (or [`REQUIRED_UI_FILES`] + exact [`REQUIRED_BUILTIN_PLUGINS`]
-/// for historical pre-manifest packages).
+/// `beta/<version>`, or Linux package root) holds a complete `ui/` folder,
+/// [`PACKAGE_MANIFEST_FILE`], and exact digest-verified `plugins-builtin/`
+/// inventory.
 pub fn packaged_resources_complete(resource_root: &Path) -> bool {
-    if !is_real_dir(resource_root) {
-        return false;
-    }
-    let Ok(manifest) = read_package_manifest(resource_root) else {
-        return false;
-    };
-    let ui = resource_root.join("ui");
-    if !bundled_ui_complete(&ui) {
-        return false;
-    }
-    let plugins = resource_root.join("plugins-builtin");
-    match manifest {
-        Some(m) => {
-            let digests = (!m.builtins_sha256.is_empty()).then_some(&m.builtins_sha256);
-            exact_file_inventory(&ui, &m.ui, None)
-                && bundled_plugins_complete_exact(&plugins, &m.builtins, digests, true)
-        }
-        None => bundled_plugins_complete(&plugins),
-    }
+    verify_packaged_resources(resource_root, ManifestPolicy::Required).is_ok()
+}
+
+/// Verify a packaged Windows `beta\<version>\` folder under `policy`.
+pub fn verify_windows_version_files(
+    files: &Path,
+    policy: ManifestPolicy,
+) -> Result<Option<PackageManifest>, PackageVerifyError> {
+    let engine_dir = files.join("engine");
+    check_real_dir_typed(files)?;
+    check_real_dir_typed(&engine_dir)?;
+    check_real_file_typed(&engine_dir.join("zeron.exe"))?;
+    verify_packaged_resources(files, policy)
 }
 
 /// Whether a packaged Windows `beta\<version>\` folder has every required
-/// component: a real `engine` directory with `zeron.exe`, complete UI files,
-/// and the exact shipped built-in plugin inventory. Shared by the Windows
-/// updater/repair flow and desktop startup checks so a partial extraction or
-/// unlisted plugin never slips past either.
+/// component for a current manifest-bearing release: a real `engine` directory
+/// with `zeron.exe`, `package-manifest.json`, complete UI files, and the exact
+/// digest-verified built-in plugin inventory.
 pub fn windows_version_files_complete(files: &Path) -> bool {
-    let engine_dir = files.join("engine");
-    is_real_dir(files)
-        && is_real_dir(&engine_dir)
-        && is_real_file(&engine_dir.join("zeron.exe"))
-        && packaged_resources_complete(files)
+    verify_windows_version_files(files, ManifestPolicy::Required).is_ok()
+}
+
+/// Whether an installed/downloaded Windows `beta\<version>\` folder for an
+/// arbitrary release `version` is complete. Only strictly older pre-manifest
+/// releases (`<= 0.3.23` when distinct from this running binary's version) may
+/// use [`ManifestPolicy::AllowLegacy`]; the current release and newer releases
+/// always require [`PACKAGE_MANIFEST_FILE`].
+pub fn windows_version_files_complete_for_release(
+    files: &Path,
+    release_version: &str,
+    allow_legacy_if_older: bool,
+) -> bool {
+    let trimmed = release_version.trim();
+    let cur = current_version();
+    let matches_current = trimmed == cur
+        || trimmed
+            .strip_prefix(cur)
+            .is_some_and(|rest| rest.starts_with('-'));
+    let is_older_pre_manifest = allow_legacy_if_older
+        && !matches_current
+        && parse_version(trimmed)
+            .zip(parse_version("0.3.23"))
+            .is_some_and(|(v, cutoff)| v <= cutoff);
+    let policy = if is_older_pre_manifest {
+        ManifestPolicy::AllowLegacy
+    } else {
+        ManifestPolicy::Required
+    };
+    verify_windows_version_files(files, policy).is_ok()
 }
 
 /// Resolve the single Windows installation root for an executable at `exe`
@@ -4859,39 +5078,67 @@ mod tests {
         assert!(!bundled_plugins_complete(&pkg.join("plugins-builtin")));
         assert!(!windows_version_files_complete(&pkg));
 
-        // Complete `github`: pre-manifest package now passes.
+        // Complete `github`: without `package-manifest.json`, legacy pre-manifest
+        // validation passes for an older pre-manifest release, while strict
+        // `windows_version_files_complete` rejects it so a damaged current
+        // install missing both the manifest and an imported UI module triggers repair.
         std::fs::write(pkg.join("plugins-builtin/github/init.luau"), "return {}").unwrap();
         assert!(bundled_plugins_complete(&pkg.join("plugins-builtin")));
-        assert!(windows_version_files_complete(&pkg));
+        assert!(verify_windows_version_files(&pkg, ManifestPolicy::AllowLegacy).is_ok());
+        assert!(windows_version_files_complete_for_release(&pkg, "0.2.139", true));
+        assert!(!windows_version_files_complete(&pkg));
+        assert!(!windows_version_files_complete_for_release(&pkg, current_version(), true));
+        assert!(!windows_version_files_complete_for_release(&pkg, "0.3.24", true));
 
-        // An unlisted extra plugin folder in `plugins-builtin/` is REJECTED (exact inventory).
+        // An unlisted extra plugin folder in `plugins-builtin/` is REJECTED even under AllowLegacy.
         std::fs::create_dir_all(pkg.join("plugins-builtin/unlisted")).unwrap();
         std::fs::write(pkg.join("plugins-builtin/unlisted/zeron-plugin.json"), r#"{"id":"unlisted","entry":"init.luau"}"#).unwrap();
         std::fs::write(pkg.join("plugins-builtin/unlisted/init.luau"), "return {}").unwrap();
         assert!(!bundled_plugins_complete(&pkg.join("plugins-builtin")));
-        assert!(!windows_version_files_complete(&pkg));
+        assert!(verify_windows_version_files(&pkg, ManifestPolicy::AllowLegacy).is_err());
         std::fs::remove_dir_all(pkg.join("plugins-builtin/unlisted")).unwrap();
-        assert!(windows_version_files_complete(&pkg));
+        assert!(verify_windows_version_files(&pkg, ManifestPolicy::AllowLegacy).is_ok());
 
         // Per-release `package-manifest.json` enforces ALL listed UI & plugin runtime files
-        // and rejects missing boot-critical modules (`ui/ds/init.luau`, `git/repo.luau`) or extra folders.
+        // AND SHA-256 digests (`builtins_sha256` is required and cannot be empty).
         std::fs::create_dir_all(pkg.join("ui/ds")).unwrap();
         std::fs::write(pkg.join("ui/ds/init.luau"), "return {}").unwrap();
         std::fs::write(pkg.join("plugins-builtin/git/repo.luau"), "return {}").unwrap();
-        std::fs::write(
-            pkg.join(PACKAGE_MANIFEST_FILE),
-            serde_json::json!({
-                "engine_version": "0.3.24",
-                "ui": ["app.luau", "intro.luau", "consent.luau", "template_consent.luau", "ds/init.luau"],
-                "builtins": {
-                    "git": ["zeron-plugin.json", "init.luau", "repo.luau"],
-                    "github": ["zeron-plugin.json", "init.luau"],
-                    "parallax-scenes": ["zeron-plugin.json", "init.luau"]
+        let sha = |rel: &str| sha256_real_file_hex(&pkg.join("plugins-builtin").join(rel)).unwrap();
+        let valid_manifest = serde_json::json!({
+            "engine_version": "0.3.24",
+            "ui": ["app.luau", "intro.luau", "consent.luau", "template_consent.luau", "ds/init.luau"],
+            "builtins": {
+                "git": ["zeron-plugin.json", "init.luau", "repo.luau"],
+                "github": ["zeron-plugin.json", "init.luau"],
+                "parallax-scenes": ["zeron-plugin.json", "init.luau"]
+            },
+            "builtins_sha256": {
+                "git": {
+                    "zeron-plugin.json": sha("git/zeron-plugin.json"),
+                    "init.luau": sha("git/init.luau"),
+                    "repo.luau": sha("git/repo.luau")
+                },
+                "github": {
+                    "zeron-plugin.json": sha("github/zeron-plugin.json"),
+                    "init.luau": sha("github/init.luau")
+                },
+                "parallax-scenes": {
+                    "zeron-plugin.json": sha("parallax-scenes/zeron-plugin.json"),
+                    "init.luau": sha("parallax-scenes/init.luau")
                 }
-            })
-            .to_string(),
-        )
-        .unwrap();
+            }
+        });
+        std::fs::write(pkg.join(PACKAGE_MANIFEST_FILE), valid_manifest.to_string()).unwrap();
+        assert!(windows_version_files_complete(&pkg));
+
+        // Explicitly empty `builtins_sha256: {}` is REJECTED (never disables digest checks).
+        let mut empty_digests = valid_manifest.clone();
+        empty_digests["builtins_sha256"] = serde_json::json!({});
+        std::fs::write(pkg.join(PACKAGE_MANIFEST_FILE), empty_digests.to_string()).unwrap();
+        assert!(read_package_manifest(&pkg).is_err());
+        assert!(!windows_version_files_complete(&pkg));
+        std::fs::write(pkg.join(PACKAGE_MANIFEST_FILE), valid_manifest.to_string()).unwrap();
         assert!(windows_version_files_complete(&pkg));
 
         // Missing boot-critical UI module fails completeness.
@@ -4930,10 +5177,11 @@ mod tests {
         std::fs::write(pkg.join(PACKAGE_MANIFEST_FILE), "{not json").unwrap();
         assert!(!windows_version_files_complete(&pkg));
 
-        // Symlinked intermediate `engine` directory is rejected.
+        // Symlinked intermediate `engine` directory is rejected even with a valid manifest.
         #[cfg(unix)]
         {
-            std::fs::remove_file(pkg.join(PACKAGE_MANIFEST_FILE)).unwrap();
+            std::fs::write(pkg.join(PACKAGE_MANIFEST_FILE), valid_manifest.to_string()).unwrap();
+            assert!(windows_version_files_complete(&pkg));
             let real_engine = dir.path().join("real-engine");
             std::fs::create_dir_all(&real_engine).unwrap();
             std::fs::write(real_engine.join("zeron.exe"), "").unwrap();
@@ -5115,7 +5363,7 @@ mod tests {
         assert!(!packaged_resources_complete(root.path()));
 
         // Mismatched file key-set between builtins and builtins_sha256 is rejected.
-        let mut missing_key = valid_manifest;
+        let mut missing_key = valid_manifest.clone();
         missing_key["builtins_sha256"]["git"]
             .as_object_mut()
             .unwrap()
@@ -5123,5 +5371,22 @@ mod tests {
         std::fs::write(&manifest_file, missing_key.to_string()).unwrap();
         assert!(read_package_manifest(root.path()).is_err());
         assert!(!packaged_resources_complete(root.path()));
+
+        // Transient permission error on a child file classifies as Transient, not Integrity.
+        #[cfg(unix)]
+        if unsafe { libc::geteuid() } != 0 {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::write(&manifest_file, valid_manifest.to_string()).unwrap();
+            assert!(packaged_resources_complete(root.path()));
+            let orig_mode = std::fs::metadata(&git_init).unwrap().permissions().mode();
+            std::fs::set_permissions(&git_init, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let err = verify_packaged_resources(root.path(), ManifestPolicy::Required).unwrap_err();
+            std::fs::set_permissions(&git_init, std::fs::Permissions::from_mode(orig_mode))
+                .unwrap();
+            assert!(
+                matches!(err, PackageVerifyError::Transient(_)),
+                "unreadable child file should classify as Transient, got: {err:?}"
+            );
+        }
     }
 }

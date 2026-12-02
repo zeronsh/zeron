@@ -1698,6 +1698,17 @@ mod bundled_ui_tests {
         dir
     }
 
+    fn sha256_hex(bytes: &[u8]) -> String {
+        use sha2::Digest as _;
+        let digest = sha2::Sha256::digest(bytes);
+        let mut out = String::with_capacity(64);
+        for b in digest {
+            use std::fmt::Write as _;
+            let _ = write!(&mut out, "{b:02x}");
+        }
+        out
+    }
+
     fn write_complete_ui(ui: &std::path::Path) {
         std::fs::create_dir_all(ui).unwrap();
         for file in zeron_update::REQUIRED_UI_FILES {
@@ -1709,16 +1720,38 @@ mod bundled_ui_tests {
         std::fs::create_dir_all(version_dir.join("engine")).unwrap();
         std::fs::write(version_dir.join("engine/zeron.exe"), "").unwrap();
         write_complete_ui(&version_dir.join("ui"));
+        let mut builtins = serde_json::Map::new();
+        let mut builtins_sha256 = serde_json::Map::new();
         for id in zeron_update::REQUIRED_BUILTIN_PLUGINS {
             let plugin = version_dir.join("plugins-builtin").join(id);
             std::fs::create_dir_all(&plugin).unwrap();
-            std::fs::write(
-                plugin.join("zeron-plugin.json"),
-                format!(r#"{{"id":"{id}","entry":"init.luau"}}"#),
-            )
-            .unwrap();
-            std::fs::write(plugin.join("init.luau"), "return {}").unwrap();
+            let manifest_json = format!(r#"{{"id":"{id}","entry":"init.luau"}}"#);
+            let init_src = "return {}";
+            std::fs::write(plugin.join("zeron-plugin.json"), &manifest_json).unwrap();
+            std::fs::write(plugin.join("init.luau"), init_src).unwrap();
+            builtins.insert(
+                (*id).to_owned(),
+                serde_json::json!(["init.luau", "zeron-plugin.json"]),
+            );
+            builtins_sha256.insert(
+                (*id).to_owned(),
+                serde_json::json!({
+                    "init.luau": sha256_hex(init_src.as_bytes()),
+                    "zeron-plugin.json": sha256_hex(manifest_json.as_bytes()),
+                }),
+            );
         }
+        std::fs::write(
+            version_dir.join(zeron_update::PACKAGE_MANIFEST_FILE),
+            serde_json::json!({
+                "engine_version": "0.3.23",
+                "ui": zeron_update::REQUIRED_UI_FILES,
+                "builtins": builtins,
+                "builtins_sha256": builtins_sha256,
+            })
+            .to_string(),
+        )
+        .unwrap();
     }
 
     #[test]
@@ -1839,18 +1872,24 @@ mod bundled_ui_tests {
             std::fs::create_dir_all(ui.join("ds")).unwrap();
             std::fs::write(ui.join("ds/transcript.luau"), "return {}").unwrap();
             let mut builtins = serde_json::Map::new();
+            let mut builtins_sha256 = serde_json::Map::new();
             for id in zeron_update::REQUIRED_BUILTIN_PLUGINS {
                 let plugin = resource_root.join("plugins-builtin").join(id);
                 std::fs::create_dir_all(&plugin).unwrap();
-                std::fs::write(
-                    plugin.join("zeron-plugin.json"),
-                    format!(r#"{{"id":"{id}","entry":"init.luau"}}"#),
-                )
-                .unwrap();
-                std::fs::write(plugin.join("init.luau"), "return {}").unwrap();
+                let manifest_json = format!(r#"{{"id":"{id}","entry":"init.luau"}}"#);
+                let init_src = "return {}";
+                std::fs::write(plugin.join("zeron-plugin.json"), &manifest_json).unwrap();
+                std::fs::write(plugin.join("init.luau"), init_src).unwrap();
                 builtins.insert(
                     (*id).to_owned(),
                     serde_json::json!(["init.luau", "zeron-plugin.json"]),
+                );
+                builtins_sha256.insert(
+                    (*id).to_owned(),
+                    serde_json::json!({
+                        "init.luau": sha256_hex(init_src.as_bytes()),
+                        "zeron-plugin.json": sha256_hex(manifest_json.as_bytes()),
+                    }),
                 );
             }
             let mut ui_files: Vec<&str> = zeron_update::REQUIRED_UI_FILES.to_vec();
@@ -1861,6 +1900,7 @@ mod bundled_ui_tests {
                     "engine_version": "0.3.23",
                     "ui": ui_files,
                     "builtins": builtins,
+                    "builtins_sha256": builtins_sha256,
                 })
                 .to_string(),
             )

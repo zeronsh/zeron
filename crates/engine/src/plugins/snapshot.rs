@@ -28,6 +28,9 @@ pub const KEEP_PREVIOUS: Duration = Duration::from_secs(60);
 const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
 const MAX_SNAPSHOT_DEPTH: usize = 32;
 const MAX_SNAPSHOT_ENTRIES: usize = MAX_SNAPSHOT_FILES * 2 + 16;
+const MAX_REMOVE_DEPTH: usize = MAX_SNAPSHOT_DEPTH + 4;
+const MAX_REMOVE_ENTRIES: usize = MAX_SNAPSHOT_ENTRIES * 2;
+const REMOVE_BATCH_SIZE: usize = 64;
 
 /// Platform-specific filesystem identity of an already-open real directory
 /// handle, used to confirm that a published snapshot or registered built-in
@@ -121,6 +124,8 @@ impl VerifiedSnapshot {
 struct WalkedSnapshot {
     manifest: Option<Vec<u8>>,
     files: FileHashes,
+    #[cfg(unix)]
+    file_exec_modes: HashMap<String, u32>,
     total_bytes: u64,
     entries_seen: usize,
 }
@@ -315,6 +320,7 @@ pub fn ensure(
         let manifest_cstr = unix_nofollow::cstr_name(std::ffi::OsStr::new(MANIFEST_FILE))
             .map_err(|e| e.to_string())?;
 
+        let source_fd = unix_nofollow::open_dir_nofollow(source).map_err(|e| e.to_string())?;
         let plugins_fd = unix_nofollow::open_dir_nofollow(plugins_dir).map_err(|e| e.to_string())?;
         let loaded_fd = unix_nofollow::ensure_child_dir_nofollow(plugins_fd.as_fd(), &loaded_cstr)
             .map_err(|e| e.to_string())?;
@@ -325,12 +331,17 @@ pub fn ensure(
             .map_err(|e| e.to_string())?
         {
             unix_nofollow::OpenChildDir::RealDir(existing) => {
-                match unix_nofollow::verify_fd(existing.as_fd(), manifest_bytes, files) {
+                match unix_nofollow::verify_fd_with_source_exec(
+                    existing.as_fd(),
+                    source_fd.as_fd(),
+                    manifest_bytes,
+                    files,
+                ) {
                     Ok(()) => return Ok(target),
                     Err(why) => {
                         tracing::warn!(plugin = %id, %why, "plugins: a snapshot didn't match what it should hold; made again");
                         drop(existing);
-                        unix_nofollow::remove_at_nofollow(id_fd.as_fd(), &hash_cstr)
+                        unix_nofollow::remove_or_quarantine_at_nofollow(id_fd.as_fd(), &hash_cstr)
                             .map_err(|e| e.to_string())?;
                     }
                 }
@@ -342,7 +353,6 @@ pub fn ensure(
             unix_nofollow::OpenChildDir::NotFound => {}
         }
 
-        let source_fd = unix_nofollow::open_dir_nofollow(source).map_err(|e| e.to_string())?;
         let result = (|| -> Result<(), String> {
             unix_nofollow::mkdir_at(id_fd.as_fd(), &temp_cstr).map_err(|e| e.to_string())?;
             let temp_fd = unix_nofollow::openat_dir_nofollow(id_fd.as_fd(), &temp_cstr)
@@ -352,7 +362,7 @@ pub fn ensure(
                 let _ = zeron_plugin_guard::path::join(source, rel)?;
                 let (dirs, file_name) = split_rel_parts(rel)?;
                 let remaining = MAX_SNAPSHOT_BYTES.saturating_sub(copied_bytes);
-                let bytes = unix_nofollow::read_rel_file_bounded_nofollow(
+                let (bytes, src_mode) = unix_nofollow::read_rel_file_bounded_with_mode_nofollow(
                     source_fd.as_fd(),
                     &dirs,
                     file_name,
@@ -366,13 +376,23 @@ pub fn ensure(
                 let file_cstr = unix_nofollow::cstr_name(std::ffi::OsStr::new(file_name))
                     .map_err(|e| e.to_string())?;
                 if dirs.is_empty() {
-                    unix_nofollow::create_file_readonly_at(temp_fd.as_fd(), &file_cstr, &bytes)
-                        .map_err(|e| e.to_string())?;
+                    unix_nofollow::create_file_readonly_with_source_mode_at(
+                        temp_fd.as_fd(),
+                        &file_cstr,
+                        &bytes,
+                        src_mode,
+                    )
+                    .map_err(|e| e.to_string())?;
                 } else {
                     let sub_fd = unix_nofollow::ensure_rel_dir_at(temp_fd.as_fd(), &dirs)
                         .map_err(|e| e.to_string())?;
-                    unix_nofollow::create_file_readonly_at(sub_fd.as_fd(), &file_cstr, &bytes)
-                        .map_err(|e| e.to_string())?;
+                    unix_nofollow::create_file_readonly_with_source_mode_at(
+                        sub_fd.as_fd(),
+                        &file_cstr,
+                        &bytes,
+                        src_mode,
+                    )
+                    .map_err(|e| e.to_string())?;
                 }
             }
             if manifest_bytes.len() > MAX_MANIFEST_BYTES {
@@ -404,13 +424,18 @@ pub fn ensure(
                     Ok(())
                 }
                 // Another rescan made it first (and it's a real dir under `id_fd`
-                // holding exactly the signed files).
+                // holding exactly the signed files and matching execute bits).
                 Err(_) => {
                     drop(temp_fd);
                     match unix_nofollow::openat_dir_nofollow_classified(id_fd.as_fd(), &hash_cstr) {
                         Ok(unix_nofollow::OpenChildDir::RealDir(existing))
-                            if unix_nofollow::verify_fd(existing.as_fd(), manifest_bytes, files)
-                                .is_ok() =>
+                            if unix_nofollow::verify_fd_with_source_exec(
+                                existing.as_fd(),
+                                source_fd.as_fd(),
+                                manifest_bytes,
+                                files,
+                            )
+                            .is_ok() =>
                         {
                             let _ = unix_nofollow::remove_at_nofollow(id_fd.as_fd(), &temp_cstr);
                             Ok(())
@@ -452,8 +477,11 @@ pub fn ensure(
                     Err(why) => {
                         tracing::warn!(plugin = %id, %why, "plugins: a snapshot didn't match what it should hold; made again");
                         drop(existing);
-                        win_nofollow::remove_child_nofollow(id_dir_h.as_handle(), &hash_u16)
-                            .map_err(|e| e.to_string())?;
+                        win_nofollow::remove_or_quarantine_child_nofollow(
+                            id_dir_h.as_handle(),
+                            &hash_u16,
+                        )
+                        .map_err(|e| e.to_string())?;
                     }
                 }
             }
@@ -737,8 +765,9 @@ mod unix_nofollow {
 
     use super::{
         DirIdentity, FileHashes, LOADED_DIR, MANIFEST_FILE, MAX_MANIFEST_BYTES,
-        MAX_SNAPSHOT_BYTES, MAX_SNAPSHOT_DEPTH, MAX_SNAPSHOT_ENTRIES, MAX_SNAPSHOT_FILES,
-        WalkedSnapshot, check_verified_walk, hash_file_bounded, read_bounded,
+        MAX_REMOVE_DEPTH, MAX_REMOVE_ENTRIES, MAX_SNAPSHOT_BYTES, MAX_SNAPSHOT_DEPTH,
+        MAX_SNAPSHOT_ENTRIES, MAX_SNAPSHOT_FILES, REMOVE_BATCH_SIZE, WalkedSnapshot,
+        check_verified_walk, hash_file_bounded, read_bounded, split_rel_parts,
     };
 
     fn clear_errno() {
@@ -887,7 +916,10 @@ mod unix_nofollow {
         }
     }
 
-    fn openat_file_nofollow(dir_fd: BorrowedFd<'_>, name: &CStr) -> io::Result<std::fs::File> {
+    fn openat_file_with_mode_nofollow(
+        dir_fd: BorrowedFd<'_>,
+        name: &CStr,
+    ) -> io::Result<(std::fs::File, u32)> {
         // `O_NONBLOCK` prevents blocking forever if a snapshot file was
         // replaced by a FIFO/named pipe before `fstat` rejects non-regular files.
         let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK;
@@ -915,7 +947,7 @@ mod unix_nofollow {
                 let _ = libc::fcntl(owned.as_raw_fd(), libc::F_SETFL, cur & !libc::O_NONBLOCK);
             }
         }
-        Ok(std::fs::File::from(owned))
+        Ok((std::fs::File::from(owned), (st.st_mode as u32) & 0o777))
     }
 
     pub(super) fn create_file_mode_at(
@@ -951,6 +983,18 @@ mod unix_nofollow {
         create_file_mode_at(dir_fd, name, bytes, 0o444, false)
     }
 
+    /// Create a read-only snapshot file preserving the opened source file's
+    /// execute bits (`0o111`) while stripping all write and special bits.
+    pub(super) fn create_file_readonly_with_source_mode_at(
+        dir_fd: BorrowedFd<'_>,
+        name: &CStr,
+        bytes: &[u8],
+        source_mode: u32,
+    ) -> io::Result<()> {
+        let mode = ((source_mode & 0o111) | 0o444) as libc::mode_t;
+        create_file_mode_at(dir_fd, name, bytes, mode, false)
+    }
+
     /// Create/open each subdirectory component in `dirs` strictly relative to
     /// `root_fd`, refusing symlinks or non-directories.
     pub(super) fn ensure_rel_dir_at(root_fd: BorrowedFd<'_>, dirs: &[&str]) -> io::Result<OwnedFd> {
@@ -966,7 +1010,31 @@ mod unix_nofollow {
     }
 
     /// Read a regular file at `dirs/file_name` relative to `source_fd` without
-    /// following any symlink at any component, enforcing `max_bytes`.
+    /// following any symlink at any component, enforcing `max_bytes` and
+    /// returning both its bytes and its `fstat` permission mode (`st_mode & 0o777`).
+    pub(super) fn read_rel_file_bounded_with_mode_nofollow(
+        source_fd: BorrowedFd<'_>,
+        dirs: &[&str],
+        file_name: &str,
+        max_bytes: usize,
+        too_big_msg: &str,
+    ) -> Result<(Vec<u8>, u32), String> {
+        let mut current: Option<OwnedFd> = None;
+        for part in dirs {
+            let cpart = cstr_name(OsStr::new(part)).map_err(|e| e.to_string())?;
+            let parent = current.as_ref().map_or(source_fd, |fd| fd.as_fd());
+            let next =
+                openat_dir_nofollow(parent, &cpart).map_err(|_| format!("{file_name} changed"))?;
+            current = Some(next);
+        }
+        let parent = current.as_ref().map_or(source_fd, |fd| fd.as_fd());
+        let cfile = cstr_name(OsStr::new(file_name)).map_err(|e| e.to_string())?;
+        let (mut file, mode) = openat_file_with_mode_nofollow(parent, &cfile)
+            .map_err(|_| format!("{file_name} changed"))?;
+        let bytes = read_bounded(&mut file, max_bytes, too_big_msg)?;
+        Ok((bytes, mode))
+    }
+
     pub(super) fn read_rel_file_bounded_nofollow(
         source_fd: BorrowedFd<'_>,
         dirs: &[&str],
@@ -974,17 +1042,28 @@ mod unix_nofollow {
         max_bytes: usize,
         too_big_msg: &str,
     ) -> Result<Vec<u8>, String> {
+        read_rel_file_bounded_with_mode_nofollow(source_fd, dirs, file_name, max_bytes, too_big_msg)
+            .map(|(bytes, _)| bytes)
+    }
+
+    fn rel_file_exec_bits_nofollow(
+        source_fd: BorrowedFd<'_>,
+        dirs: &[&str],
+        file_name: &str,
+    ) -> Result<u32, String> {
         let mut current: Option<OwnedFd> = None;
         for part in dirs {
             let cpart = cstr_name(OsStr::new(part)).map_err(|e| e.to_string())?;
             let parent = current.as_ref().map_or(source_fd, |fd| fd.as_fd());
-            let next = openat_dir_nofollow(parent, &cpart).map_err(|_| format!("{file_name} changed"))?;
+            let next =
+                openat_dir_nofollow(parent, &cpart).map_err(|_| format!("{file_name} changed"))?;
             current = Some(next);
         }
         let parent = current.as_ref().map_or(source_fd, |fd| fd.as_fd());
         let cfile = cstr_name(OsStr::new(file_name)).map_err(|e| e.to_string())?;
-        let mut file = openat_file_nofollow(parent, &cfile).map_err(|_| format!("{file_name} changed"))?;
-        read_bounded(&mut file, max_bytes, too_big_msg)
+        let (_, mode) = openat_file_with_mode_nofollow(parent, &cfile)
+            .map_err(|_| format!("{file_name} changed"))?;
+        Ok(mode & 0o111)
     }
 
     /// Walk `dir_fd` strictly via `*at` calls without ever following symlinks,
@@ -1028,7 +1107,8 @@ mod unix_nofollow {
                 let sub = openat_dir_nofollow(dir_fd, cname).map_err(|e| e.to_string())?;
                 walk_fd(sub.as_fd(), &rel, depth + 1, out)?;
             } else if kind == libc::S_IFREG as u32 {
-                let mut file = openat_file_nofollow(dir_fd, cname).map_err(|e| e.to_string())?;
+                let (mut file, mode) =
+                    openat_file_with_mode_nofollow(dir_fd, cname).map_err(|e| e.to_string())?;
                 if rel == MANIFEST_FILE {
                     let bytes = read_bounded(
                         &mut file,
@@ -1042,6 +1122,7 @@ mod unix_nofollow {
                     }
                     let digest =
                         hash_file_bounded(&mut file, &mut out.total_bytes, MAX_SNAPSHOT_BYTES)?;
+                    out.file_exec_modes.insert(rel.clone(), mode & 0o111);
                     out.files.insert(rel, digest);
                 }
             } else {
@@ -1059,6 +1140,30 @@ mod unix_nofollow {
         let mut walked = WalkedSnapshot::default();
         walk_fd(dir_fd, "", 0, &mut walked)?;
         check_verified_walk(walked, manifest_bytes, files)
+    }
+
+    /// Verify a cached snapshot's files AND confirm that every file's Unix
+    /// execute bits (`0o111`) still match its source file (so a snapshot cached
+    /// before execute-bit preservation is automatically rebuilt).
+    pub(super) fn verify_fd_with_source_exec(
+        dir_fd: BorrowedFd<'_>,
+        source_fd: BorrowedFd<'_>,
+        manifest_bytes: &[u8],
+        files: &FileHashes,
+    ) -> Result<(), String> {
+        let mut walked = WalkedSnapshot::default();
+        walk_fd(dir_fd, "", 0, &mut walked)?;
+        let exec_modes = std::mem::take(&mut walked.file_exec_modes);
+        check_verified_walk(walked, manifest_bytes, files)?;
+        for rel in files.keys() {
+            let (dirs, file_name) = split_rel_parts(rel)?;
+            let want_exec = rel_file_exec_bits_nofollow(source_fd, &dirs, file_name)?;
+            let got_exec = exec_modes.get(rel).copied().unwrap_or(0);
+            if got_exec != want_exec {
+                return Err(format!("{rel} execute permissions changed"));
+            }
+        }
+        Ok(())
     }
 
     /// Unlink a non-directory entry (file or symlink) strictly without
@@ -1254,11 +1359,61 @@ mod unix_nofollow {
         Ok(names)
     }
 
-    /// Remove child `name` under `dir_fd` without ever following a symlink
-    /// (R25): non-directories (including symlinks) are unlinked directly; real
-    /// directories are opened with `O_DIRECTORY | O_NOFOLLOW` and emptied via
-    /// `*at` calls before `unlinkat(..., AT_REMOVEDIR)`.
-    pub(super) fn remove_at_nofollow(dir_fd: BorrowedFd<'_>, name: &CStr) -> io::Result<()> {
+    /// Read at most `max_entries` non-`.`/`..` names from an open directory fd
+    /// so recursive deletion never allocates unbounded memory on wide trees.
+    fn list_dir_fd_batch(dir_fd: BorrowedFd<'_>, max_entries: usize) -> io::Result<Vec<CString>> {
+        // SAFETY: dup `dir_fd` so `fdopendir`/`closedir` owns its own handle.
+        let dup = unsafe { libc::fcntl(dir_fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+        if dup < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: rewind the duplicated directory stream before reading.
+        unsafe { libc::lseek(dup, 0, libc::SEEK_SET) };
+        // SAFETY: `dup` is a valid directory descriptor; on error we close it.
+        let dirp = unsafe { libc::fdopendir(dup) };
+        if dirp.is_null() {
+            let err = io::Error::last_os_error();
+            unsafe { libc::close(dup) };
+            return Err(err);
+        }
+        let _guard = DirGuard(dirp);
+        let mut names = Vec::with_capacity(max_entries.min(64));
+        while names.len() < max_entries {
+            clear_errno();
+            // SAFETY: `dirp` is a valid open `DIR*` kept alive by `_guard`.
+            let ent = unsafe { libc::readdir(dirp) };
+            if ent.is_null() {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error().is_some_and(|code| code != 0) {
+                    return Err(err);
+                }
+                break;
+            }
+            // SAFETY: `d_name` is a NUL-terminated C string within `dirent`.
+            let name = unsafe { CStr::from_ptr((*ent).d_name.as_ptr()) };
+            if name.to_bytes() != b"." && name.to_bytes() != b".." {
+                names.push(name.to_owned());
+            }
+        }
+        Ok(names)
+    }
+
+    /// Bounded recursive removal under `dir_fd` without ever following a
+    /// symlink (R25), streaming directory children in fixed-size batches and
+    /// enforcing depth and total-entry budgets.
+    fn remove_at_nofollow_bounded(
+        dir_fd: BorrowedFd<'_>,
+        name: &CStr,
+        depth: usize,
+        removed: &mut usize,
+    ) -> io::Result<()> {
+        if depth > MAX_REMOVE_DEPTH {
+            return Err(io::Error::other("snapshot directory depth exceeds removal budget"));
+        }
+        *removed = removed.saturating_add(1);
+        if *removed > MAX_REMOVE_ENTRIES {
+            return Err(io::Error::other("snapshot directory entries exceed removal budget"));
+        }
         let st = match lstat_at(dir_fd, name) {
             Ok(st) => st,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -1277,8 +1432,14 @@ mod unix_nofollow {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(e) => return Err(e),
         };
-        for entry in list_dir_fd(child_fd.as_fd())? {
-            remove_at_nofollow(child_fd.as_fd(), &entry)?;
+        loop {
+            let batch = list_dir_fd_batch(child_fd.as_fd(), REMOVE_BATCH_SIZE)?;
+            if batch.is_empty() {
+                break;
+            }
+            for entry in batch {
+                remove_at_nofollow_bounded(child_fd.as_fd(), &entry, depth + 1, removed)?;
+            }
         }
         drop(child_fd);
         // SAFETY: valid `dir_fd` and NUL-terminated `name`.
@@ -1288,6 +1449,32 @@ mod unix_nofollow {
         } else {
             let err = io::Error::last_os_error();
             if err.kind() == io::ErrorKind::NotFound { Ok(()) } else { Err(err) }
+        }
+    }
+
+    pub(super) fn remove_at_nofollow(dir_fd: BorrowedFd<'_>, name: &CStr) -> io::Result<()> {
+        let mut removed = 0usize;
+        remove_at_nofollow_bounded(dir_fd, name, 0, &mut removed)
+    }
+
+    /// Remove an invalid snapshot within bounded depth/entry limits; if it
+    /// exceeds the budget (or cannot be emptied inline), atomically quarantine
+    /// it via a handle-relative rename inside `dir_fd` so snapshot publication
+    /// never exhausts memory/FDs or stalls `scan_lock`.
+    pub(super) fn remove_or_quarantine_at_nofollow(
+        dir_fd: BorrowedFd<'_>,
+        name: &CStr,
+    ) -> io::Result<()> {
+        match remove_at_nofollow(dir_fd, name) {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                let quarantine = format!(".broken-{}", crate::new_id());
+                let quarantine_cstr = cstr_name(OsStr::new(&quarantine))?;
+                match rename_at(dir_fd, name, &quarantine_cstr) {
+                    Ok(()) => Ok(()),
+                    Err(_) => Err(err),
+                }
+            }
         }
     }
 
@@ -1331,8 +1518,9 @@ mod win_nofollow {
 
     use super::{
         DirIdentity, FileHashes, LOADED_DIR, MANIFEST_FILE, MAX_MANIFEST_BYTES,
-        MAX_SNAPSHOT_BYTES, MAX_SNAPSHOT_DEPTH, MAX_SNAPSHOT_ENTRIES, MAX_SNAPSHOT_FILES,
-        WalkedSnapshot, check_verified_walk, hash_file_bounded, read_bounded,
+        MAX_REMOVE_DEPTH, MAX_REMOVE_ENTRIES, MAX_SNAPSHOT_BYTES, MAX_SNAPSHOT_DEPTH,
+        MAX_SNAPSHOT_ENTRIES, MAX_SNAPSHOT_FILES, REMOVE_BATCH_SIZE, WalkedSnapshot,
+        check_verified_walk, hash_file_bounded, read_bounded,
     };
 
     const OBJ_DONT_REPARSE: u32 = 0x0000_1000;
@@ -2328,19 +2516,140 @@ mod win_nofollow {
         })
     }
 
-    /// Recursively remove child `name` under already-open `parent` handle
-    /// without ever following a symlink or NTFS junction (R25).
-    pub(super) fn remove_child_nofollow(parent: BorrowedHandle<'_>, name: &[u16]) -> io::Result<()> {
+    /// Read at most `max_entries` non-`.`/`..` UTF-16 names from an open
+    /// directory handle so recursive deletion never allocates unbounded memory.
+    fn list_dir_handle_batch(
+        handle: BorrowedHandle<'_>,
+        max_entries: usize,
+    ) -> io::Result<Vec<Vec<u16>>> {
+        let mut buf = vec![0u64; 2048]; // 16 KiB, 8-byte aligned
+        let mut out = Vec::with_capacity(max_entries.min(64));
+        let mut restart = true;
+        while out.len() < max_entries {
+            let class = if restart {
+                FileIdBothDirectoryRestartInfo
+            } else {
+                FileIdBothDirectoryInfo
+            };
+            restart = false;
+            // SAFETY: `handle` is an open directory handle and `buf` is 8-byte aligned.
+            let ok = unsafe {
+                GetFileInformationByHandleEx(
+                    handle.as_raw_handle(),
+                    class,
+                    buf.as_mut_ptr().cast(),
+                    (buf.len() * std::mem::size_of::<u64>()) as u32,
+                )
+            };
+            if ok == 0 {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() == Some(ERROR_NO_MORE_FILES as i32) {
+                    break;
+                }
+                return Err(err);
+            }
+            let base = buf.as_ptr() as *const u8;
+            let total_bytes = buf.len() * std::mem::size_of::<u64>();
+            let mut offset = 0usize;
+            loop {
+                if offset + std::mem::size_of::<FILE_ID_BOTH_DIR_INFO>() > total_bytes {
+                    break;
+                }
+                // SAFETY: `offset` is aligned per NTFS `NextEntryOffset` contract and within `buf`.
+                let entry = unsafe { &*(base.add(offset) as *const FILE_ID_BOTH_DIR_INFO) };
+                let name_units = (entry.FileNameLength as usize) / 2;
+                let name_offset = offset + std::mem::offset_of!(FILE_ID_BOTH_DIR_INFO, FileName);
+                if name_offset.saturating_add(name_units.saturating_mul(2)) > total_bytes {
+                    return Err(io::Error::other("invalid directory entry length"));
+                }
+                let name_ptr = std::ptr::addr_of!(entry.FileName) as *const u16;
+                // SAFETY: `FileName` holds `name_units` UTF-16 code units within `buf`.
+                let slice = unsafe { std::slice::from_raw_parts(name_ptr, name_units) };
+                if slice != [b'.' as u16] && slice != [b'.' as u16, b'.' as u16] {
+                    out.push(slice.to_vec());
+                    if out.len() >= max_entries {
+                        break;
+                    }
+                }
+                if entry.NextEntryOffset == 0 {
+                    break;
+                }
+                offset = offset.saturating_add(entry.NextEntryOffset as usize);
+            }
+        }
+        Ok(out)
+    }
+
+    fn remove_child_nofollow_bounded(
+        parent: BorrowedHandle<'_>,
+        name: &[u16],
+        depth: usize,
+        removed: &mut usize,
+    ) -> io::Result<()> {
+        if depth > MAX_REMOVE_DEPTH {
+            return Err(io::Error::other("snapshot directory depth exceeds removal budget"));
+        }
+        *removed = removed.saturating_add(1);
+        if *removed > MAX_REMOVE_ENTRIES {
+            return Err(io::Error::other("snapshot directory entries exceed removal budget"));
+        }
         match open_child_dir_nofollow_classified(parent, name)? {
             OpenChildDir::RealDir(child_dir) => {
-                for entry in list_dir_handle(child_dir.as_handle())? {
-                    remove_child_nofollow(child_dir.as_handle(), &entry.name_u16)?;
+                loop {
+                    let batch = list_dir_handle_batch(child_dir.as_handle(), REMOVE_BATCH_SIZE)?;
+                    if batch.is_empty() {
+                        break;
+                    }
+                    for child_name in batch {
+                        remove_child_nofollow_bounded(
+                            child_dir.as_handle(),
+                            &child_name,
+                            depth + 1,
+                            removed,
+                        )?;
+                    }
                 }
                 drop(child_dir);
                 retry_delete(|| delete_child_once(parent, name))
             }
             OpenChildDir::NotDirOrReparse => delete_child_non_dir_or_reparse(parent, name),
             OpenChildDir::NotFound => Ok(()),
+        }
+    }
+
+    /// Recursively remove child `name` under already-open `parent` handle
+    /// without ever following a symlink or NTFS junction (R25), enforcing
+    /// bounded batch sizes, recursion depth, and total entry limits.
+    pub(super) fn remove_child_nofollow(parent: BorrowedHandle<'_>, name: &[u16]) -> io::Result<()> {
+        let mut removed = 0usize;
+        remove_child_nofollow_bounded(parent, name, 0, &mut removed)
+    }
+
+    /// Remove an invalid snapshot within bounded depth/entry limits; if it
+    /// exceeds the budget or fails inline removal, atomically quarantine it
+    /// via handle-relative rename inside `parent` so publication can proceed.
+    pub(super) fn remove_or_quarantine_child_nofollow(
+        parent: BorrowedHandle<'_>,
+        name: &[u16],
+    ) -> io::Result<()> {
+        match remove_child_nofollow(parent, name) {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                let quarantine = format!(".broken-{}", crate::new_id());
+                let quarantine_u16 = encode_name(OsStr::new(&quarantine));
+                let Ok(handle) = open_child_nofollow(
+                    parent,
+                    name,
+                    DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                    FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
+                ) else {
+                    return Err(err);
+                };
+                match rename_open_handle(handle.as_handle(), parent, &quarantine_u16, false) {
+                    Ok(()) => Ok(()),
+                    Err(_) => Err(err),
+                }
+            }
         }
     }
 
@@ -2666,15 +2975,27 @@ impl Retention {
                 Ok(unix_nofollow::OpenChildDir::RealDir(fd)) => fd,
                 Ok(unix_nofollow::OpenChildDir::NotDirOrLink) => {
                     let _ = unix_nofollow::unlink_non_dir_at(plugins_fd.as_fd(), &loaded_cstr);
+                    self.unseeded_ids.clear();
                     return pending_retry(self);
                 }
-                Ok(unix_nofollow::OpenChildDir::NotFound) | Err(_) => {
+                Ok(unix_nofollow::OpenChildDir::NotFound) => {
+                    self.unseeded_ids.clear();
+                    return pending_retry(self);
+                }
+                Err(_) => {
                     return pending_retry(self);
                 }
             };
             let Ok(ids) = unix_nofollow::list_dir_fd(loaded_fd.as_fd()) else {
                 return pending_retry(self);
             };
+            // After an authoritative listing of `.loaded/`, any retry ID confirmed
+            // absent from `.loaded/` is gone and must not keep scheduling rescans.
+            let listed_ids: HashSet<String> = ids
+                .iter()
+                .map(|c| c.to_string_lossy().into_owned())
+                .collect();
+            self.unseeded_ids.retain(|id| listed_ids.contains(id));
             for id_cstr in ids {
                 let id = id_cstr.to_string_lossy().into_owned();
                 let id_fd = match unix_nofollow::openat_dir_nofollow_classified(
@@ -2799,15 +3120,22 @@ impl Retention {
                         plugins_dir_h.as_handle(),
                         &loaded_u16,
                     );
+                    self.unseeded_ids.clear();
                     return pending_retry(self);
                 }
-                Ok(win_nofollow::OpenChildDir::NotFound) | Err(_) => {
+                Ok(win_nofollow::OpenChildDir::NotFound) => {
+                    self.unseeded_ids.clear();
+                    return pending_retry(self);
+                }
+                Err(_) => {
                     return pending_retry(self);
                 }
             };
             let Ok(ids) = win_nofollow::list_dir_handle(loaded_dir.as_handle()) else {
                 return pending_retry(self);
             };
+            let listed_ids: HashSet<&str> = ids.iter().filter_map(|e| e.name.as_deref()).collect();
+            self.unseeded_ids.retain(|id| listed_ids.contains(id.as_str()));
             for id_entry in ids {
                 let id_opt = id_entry.name.as_deref();
                 let id_dir = match win_nofollow::open_child_dir_nofollow_classified(
@@ -3447,6 +3775,93 @@ mod tests {
         }
         let err = verify(&snap, b"{}", &files).unwrap_err();
         assert!(err.contains("too many files"), "expected entry limit error, got: {err}");
+
+        // 3. Re-running `ensure` over a too-deep invalid snapshot (exceeding MAX_REMOVE_DEPTH)
+        //    quarantines it in O(1) via handle-relative rename and publishes a clean valid snapshot.
+        std::fs::remove_dir_all(&flood).unwrap();
+        let mut too_deep = snap.clone();
+        for i in 0..=(MAX_REMOVE_DEPTH + 2) {
+            too_deep = too_deep.join(format!("q{i}"));
+        }
+        std::fs::create_dir_all(&too_deep).unwrap();
+        let republished = ensure(&plugins, "focus", &plugins.join("focus"), hash, b"{}", &files).unwrap();
+        assert_eq!(republished, snap);
+        assert!(verify(&snap, b"{}", &files).is_ok());
+        // Clean up the deep quarantined dir so TempDir drop stays clean.
+        let id_dir = plugins.join(LOADED_DIR).join("focus");
+        for entry in std::fs::read_dir(&id_dir).unwrap().flatten() {
+            if entry.file_name().to_string_lossy().starts_with(".broken-") {
+                std::fs::remove_dir_all(entry.path()).unwrap();
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_preserves_unix_execute_bits_and_rebuilds_stale_non_exec_snapshots() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let plugins = dir.path().join("plugins");
+        let src = plugins.join("native-mcp");
+        std::fs::create_dir_all(src.join("bin")).unwrap();
+        std::fs::write(src.join("init.luau"), "return {}").unwrap();
+        let bin = src.join("bin/server");
+        std::fs::write(&bin, "#!/bin/sh\necho mcp-ok\n").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let files = super::super::files::hash_files(&src).unwrap();
+        let raw = br#"{"id":"native-mcp","name":"Native","version":"1.0.0","entry":"init.luau"}"#;
+        let hash = "abcdef01234567890000";
+        let snap = ensure(&plugins, "native-mcp", &src, hash, raw, &files).unwrap();
+        let snap_bin = snap.join("bin/server");
+        let mode = std::fs::metadata(&snap_bin).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o555, "executable snapshot file must preserve x bits without write bits");
+        let init_mode = std::fs::metadata(snap.join("init.luau")).unwrap().permissions().mode() & 0o777;
+        assert_eq!(init_mode, 0o444, "non-executable file must remain 0444");
+
+        // Executing the snapshotted binary actually succeeds (no EACCES).
+        let out = std::process::Command::new(&snap_bin).output().unwrap();
+        assert!(out.status.success(), "snapshotted server failed to run: {out:?}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "mcp-ok\n");
+
+        // Simulate a stale pre-fix cached snapshot whose `bin/server` had 0o444:
+        // `ensure` must detect the execute-bit mismatch and rebuild it as 0o555.
+        std::fs::set_permissions(&snap_bin, std::fs::Permissions::from_mode(0o444)).unwrap();
+        let rebuilt = ensure(&plugins, "native-mcp", &src, hash, raw, &files).unwrap();
+        assert_eq!(rebuilt, snap);
+        let rebuilt_mode = std::fs::metadata(&snap_bin).unwrap().permissions().mode() & 0o777;
+        assert_eq!(rebuilt_mode, 0o555, "stale 0444 cached executable must be rebuilt to 0555");
+    }
+
+    #[test]
+    fn retention_clears_vanished_unseeded_id_after_authoritative_parent_listing() {
+        let dir = tempfile::tempdir().unwrap();
+        let plugins = dir.path();
+        std::fs::create_dir_all(plugins.join(LOADED_DIR).join("present").join("1111111111111111"))
+            .unwrap();
+        let t0 = Instant::now();
+        let mut retention = Retention::default();
+        retention.unseeded_ids.insert("vanished".into());
+        // Listing `.loaded/` succeeds and does not contain `vanished`:
+        // `vanished` must be cleared so sweep does not return `true` forever!
+        let needs_retry = retention.sweep_with(
+            plugins,
+            HashMap::from([("present".into(), "1111111111111111".into())]),
+            t0,
+            false,
+        );
+        assert!(
+            !needs_retry,
+            "vanished unseeded_id must be cleared after authoritative .loaded listing"
+        );
+        assert!(retention.unseeded_ids.is_empty());
+
+        // Also cleared if `.loaded/` itself is confirmed absent.
+        let mut retention2 = Retention::default();
+        retention2.unseeded_ids.insert("vanished".into());
+        let empty_dir = tempfile::tempdir().unwrap();
+        assert!(!retention2.sweep_with(empty_dir.path(), HashMap::new(), t0, false));
+        assert!(retention2.unseeded_ids.is_empty());
     }
 
     #[cfg(windows)]

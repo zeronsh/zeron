@@ -201,8 +201,23 @@ pub struct MissingSnapshots {
 }
 
 impl MissingSnapshots {
-    /// Record a direct missing-entry failure for `(id, entry)`.
+    /// Record a direct missing-entry failure for `(id, entry)` assuming its
+    /// owning root is currently ready.
+    #[cfg(test)]
     pub fn note_missing(&mut self, id: &str, entry: PathBuf) -> MissingDisposition {
+        self.note_missing_with_readiness(id, entry, true)
+    }
+
+    /// Record a direct missing-entry failure for `(id, entry)`, deferring into
+    /// `reconnect_reissue` (as `PendingRescan`) whenever `root_ready` is false
+    /// so an initial failure arriving right after reconnect never dispatches a
+    /// premature `ListPlugins` rescan before `SetBuiltinPlugins` completes.
+    pub fn note_missing_with_readiness(
+        &mut self,
+        id: &str,
+        entry: PathBuf,
+        root_ready: bool,
+    ) -> MissingDisposition {
         if self.pending.get(id) == Some(&entry)
             || self.reconnect_reissue.get(id) == Some(&entry)
             || self.verified_reload.get(id) == Some(&entry)
@@ -212,10 +227,26 @@ impl MissingSnapshots {
         if self.exhausted.contains(&(id.to_owned(), entry.clone())) {
             return MissingDisposition::Exhausted;
         }
-        self.reconnect_reissue.remove(id);
         self.verified_reload.remove(id);
+        if !root_ready {
+            self.reconnect_reissue.insert(id.to_owned(), entry);
+            return MissingDisposition::PendingRescan;
+        }
+        self.reconnect_reissue.remove(id);
         self.pending.insert(id.to_owned(), entry);
         MissingDisposition::RequestRescan
+    }
+
+    /// Move still-pending `(id, entry)` pairs whose root reported unready in a
+    /// `ListPlugins` response into `reconnect_reissue` without marking them
+    /// exhausted so recovery completes once that root becomes ready.
+    pub fn defer_pending_until_ready(&mut self, unready: &[(String, PathBuf)]) {
+        for (id, entry) in unready {
+            if self.pending.get(id) == Some(entry) {
+                self.pending.remove(id);
+                self.reconnect_reissue.insert(id.clone(), entry.clone());
+            }
+        }
     }
 
     /// Called when the desktop bridge opens a new engine connection: any
@@ -677,13 +708,26 @@ mod tests {
         assert!(recon2.take_verified_reload_with(&want_a1, &ready_alpha, |p| p == a_v1));
         assert!(recon2.take_reconnect_reissues(&want_a1).is_empty());
 
-        // Case C: a NEWER superseded entry failing during reconnect still requests a fresh rescan.
+        // Case C: a NEWER superseded entry failing during reconnect still requests a fresh rescan
+        // when its root is ready, while a FIRST failure observed while its root is unready is
+        // deferred into `reconnect_reissue` (never exhausting before registration).
         let a_v2 = dir.join("alpha/2222222222222222/init.luau");
         let mut recon3 = MissingSnapshots::default();
         assert_eq!(recon3.note_missing("alpha", a_v1.clone()), MissingDisposition::RequestRescan);
         recon3.on_reconnect();
-        assert_eq!(recon3.note_missing("alpha", a_v1), MissingDisposition::PendingRescan);
+        assert_eq!(recon3.note_missing("alpha", a_v1.clone()), MissingDisposition::PendingRescan);
         assert_eq!(recon3.note_missing("alpha", a_v2), MissingDisposition::RequestRescan);
         assert!(recon3.take_reconnect_reissues(&want_a1).is_empty());
+
+        // Case D: first missing-entry report observed right after reconnect while root is unready
+        // defers cleanly into reconnect_reissue until the root reports ready.
+        let mut recon4 = MissingSnapshots::default();
+        assert_eq!(
+            recon4.note_missing_with_readiness("alpha", a_v1.clone(), false),
+            MissingDisposition::PendingRescan
+        );
+        assert!(!recon4.take_verified_reload_with(&want_a1, &ready_none, |p| p == a_v1));
+        assert!(recon4.take_verified_reload_with(&want_a1, &ready_alpha, |p| p == a_v1));
+        assert!(recon4.take_reconnect_reissues(&want_a1).is_empty());
     }
 }
