@@ -387,6 +387,8 @@ struct DocHostInner {
     held_status: watch::Sender<Vec<zeron_proto::HeldSendStatus>>,
     /// A Cloud host's looks in the attachment store, by `pending://` ref.
     store_looks: Mutex<HashMap<String, attachment_store::StoreLook>>,
+    /// Profile-scoped FTS5 message search index (absent in bare unit tests).
+    chat_search: OnceLock<crate::ChatSearch>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -1404,6 +1406,7 @@ impl DocHost {
                 held_kick: tokio::sync::Notify::new(),
                 held_status: watch::channel(Vec::new()).0,
                 store_looks: Mutex::new(HashMap::new()),
+                chat_search: OnceLock::new(),
                 connectivity_grace: Mutex::new(DegradeGrace::default()),
                 executing: Mutex::new(HashSet::new()),
                 links: OnceLock::new(),
@@ -1635,6 +1638,10 @@ impl DocHost {
                         .any(|c| c.status == SessionCommandStatus::Pending && !is_processed(&c.id))
                 })
         })
+    }
+
+    pub fn set_chat_search(&self, chat_search: crate::ChatSearch) {
+        let _ = self.inner.chat_search.set(chat_search);
     }
 
     /// Wire the sessions engine (engine assembly; see `SessionsEngine::set_doc_host`).
@@ -2280,12 +2287,16 @@ impl DocHost {
         }
         let doc = Arc::new(doc);
         let persistence = (room_gen >= 2 && !deferred_adoption).then(|| {
-            crate::chat_persistence::ChatPersistence::new(
+            let p = crate::chat_persistence::ChatPersistence::new(
                 &doc,
                 self.inner.store.clone(),
                 chat_id.to_string(),
                 chat2_cursor,
-            )
+            );
+            if let Some(chat_search) = self.inner.chat_search.get() {
+                p.set_chat_search(chat_search.clone());
+            }
+            p
         });
         if let Some((parked_key, newest)) = parked_retirement {
             // Imports at open precede the change subscription, so nothing
@@ -4485,6 +4496,9 @@ impl DocHost {
         drop(removed);
         if let Err(err) = self.inner.store.delete_snapshot(chat_id) {
             tracing::warn!(chat = %chat_id, error = %err, "snapshot delete failed");
+        }
+        if let Some(chat_search) = self.inner.chat_search.get() {
+            chat_search.remove_chat(chat_id);
         }
     }
 
@@ -7406,6 +7420,8 @@ impl DocHost {
                 handle.snapshot_bytes.store(bytes.len(), Ordering::Relaxed);
                 if let Err(err) = self.inner.store.save_snapshot(&handle.chat_id, &bytes) {
                     tracing::warn!(chat = %handle.chat_id, error = %err, "snapshot save failed");
+                } else if let Some(chat_search) = self.inner.chat_search.get() {
+                    chat_search.index_live_doc(&handle.chat_id, &handle.doc);
                 }
             }
             Err(err) => {
@@ -7419,6 +7435,9 @@ impl DocHost {
         let bytes = handle.doc.export_snapshot()?;
         self.inner.store.save_snapshot(&handle.chat_id, &bytes)?;
         handle.snapshot_bytes.store(bytes.len(), Ordering::Relaxed);
+        if let Some(chat_search) = self.inner.chat_search.get() {
+            chat_search.index_live_doc(&handle.chat_id, &handle.doc);
+        }
         Ok(())
     }
 
