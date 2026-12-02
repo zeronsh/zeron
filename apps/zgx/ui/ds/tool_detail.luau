@@ -59,6 +59,7 @@ export type Tool = {
 	output_truncated: boolean?,
 	output_lines: number?,
 	chat: string?,
+	execution_key: string?,
 	failed: boolean?,
 	output_ref: string?,
 	output_bytes: number?,
@@ -100,9 +101,9 @@ M.fetch = function(blob_ref: string): any
 end
 
 -- How a command's whole output is read from the device that ran it, by the
--- doc it is in and its id (a test brings its own).
-M.fetch_output = function(chat: string, id: string): any
-	return ui.call("chat.tool_output", { chat = chat, id = id })
+-- doc it is in, its id, and its host execution_key (a test brings its own).
+M.fetch_output = function(chat: string, id: string, execution_key: string?): any
+	return ui.call("chat.tool_output", { chat = chat, id = id, execution_key = execution_key })
 end
 
 local function put(blob_ref: string, blob: Blob)
@@ -293,6 +294,9 @@ type Source = { text: string, more: number, earlier: boolean? }
 -- Where a command's whole output is kept here once read from its host.
 local function whole_key(t: Tool): string?
 	if t.output_truncated and t.chat then
+		if t.execution_key and t.execution_key ~= "" then
+			return `output:{t.chat}/{t.id}#{t.execution_key}`
+		end
 		return `output:{t.chat}/{t.id}`
 	end
 	return nil
@@ -334,8 +338,15 @@ local function output_view(id: string, source: () -> Source, tool: () -> Tool): 
 		local k = whole()
 		return if k then BLOBS:get()[k] else nil
 	end
+	local function open_key(): string
+		local t = tool()
+		if t.execution_key and t.execution_key ~= "" then
+			return `{id}#{t.execution_key}`
+		end
+		return id
+	end
 	local function is_open(): boolean
-		if OUTPUT_OPEN:get()[id] ~= true then
+		if OUTPUT_OPEN:get()[open_key()] ~= true then
 			return false
 		end
 		-- (Asked for from its host: open once it came.)
@@ -359,7 +370,7 @@ local function output_view(id: string, source: () -> Source, tool: () -> Tool): 
 	end
 	local function loading(): boolean
 		local b = blob()
-		return OUTPUT_OPEN:get()[id] == true and b ~= nil and b.state == "loading"
+		return OUTPUT_OPEN:get()[open_key()] == true and b ~= nil and b.state == "loading"
 	end
 	-- Why the whole output didn't come, or nil.
 	local function trouble(): string?
@@ -493,13 +504,13 @@ local function output_view(id: string, source: () -> Source, tool: () -> Tool): 
 					end
 					local opening = not is_open()
 					local all = table.clone(OUTPUT_OPEN:peek())
-					all[id] = if opening then true else nil
+					all[open_key()] = if opening then true else nil
 					OUTPUT_OPEN:set(all)
 					local k, t = whole(), tool()
 					if opening and k and t.chat then
 						local chat = t.chat
 						request(k, function(): any
-							return M.fetch_output(chat, t.id)
+							return M.fetch_output(chat, t.id, t.execution_key)
 						end)
 					end
 				end,

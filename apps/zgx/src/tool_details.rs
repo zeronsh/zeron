@@ -48,10 +48,17 @@ pub fn install(host: &ScriptHost) {
     host.async_action("chat.tool_output", |arg| async move {
         let doc = arg.field("chat").map(crate::auth::text).unwrap_or_default();
         let id = arg.field("id").map(crate::auth::text).unwrap_or_default();
+        let execution_key = arg
+            .field("execution_key")
+            .map(crate::auth::text)
+            .filter(|k| !k.is_empty());
         if doc.is_empty() || id.is_empty() {
             return Err("failed".into());
         }
         let mut params = json!({ "chatId": doc, "toolId": id, "offset": 0 });
+        if let Some(key) = execution_key {
+            params["executionKey"] = Json::String(key);
+        }
         if let Some(device) = crate::chat::host_of(&doc) {
             params["targetDeviceId"] = Json::String(device);
         }
@@ -256,6 +263,9 @@ pub fn tool_fields(part: &Json) -> Vec<(&'static str, Value)> {
         if let Some(doc) = text("chat") {
             fields.push(("chat", Value::from(doc)));
         }
+    }
+    if let Some(key) = text("executionKey") {
+        fields.push(("execution_key", Value::from(key)));
     }
     if let Some(r) = text("diffRef") {
         fields.push(("diff_ref", Value::from(r)));

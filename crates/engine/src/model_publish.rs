@@ -310,6 +310,8 @@ impl ModelPublisher {
                     worktree: None,
                     env: Default::default(),
                     extra_mcp: Vec::new(),
+                    system_instructions: None,
+                    disable_native_subagents: false,
                 };
                 // Preparing hands the publisher this agent's credentials and
                 // starts its discovery ([`CatalogPublisher::prepared`]); the

@@ -975,9 +975,10 @@ mod tests {
         }
         {
             let db = rusqlite::Connection::open(dir.path().join("docs.sqlite3")).unwrap();
+            // v8 was the last migration before `snapshot_deltas` (v9).
             db.execute_batch(
                 "DROP TABLE snapshot_deltas;
-                 DELETE FROM schema_migrations WHERE version > (SELECT MAX(version) - 4 FROM schema_migrations);",
+                 DELETE FROM schema_migrations WHERE version > 8;",
             )
             .unwrap();
         }

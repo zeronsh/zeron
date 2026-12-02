@@ -164,6 +164,14 @@ struct DocPartJson {
     review: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     chats: Option<Vec<String>>,
+    /// True when authenticated CLI privacy suppression applies to this tool
+    /// part (additive; older readers ignore it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    privacy_suppressed: Option<bool>,
+    /// Host-minted unique execution key binding this tool part to its exact
+    /// journal exchange and output-release policy record (additive).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    execution_key: Option<String>,
 }
 
 /// App parts → doc part json (mirror of `toDocParts`).
@@ -222,6 +230,8 @@ fn to_doc_part(part: &MessagePart) -> Result<DocPartJson, DocError> {
             output_lines,
             review,
             chats,
+            privacy_suppressed,
+            execution_key,
         } => DocPartJson {
             id: id.clone(),
             kind: "tool".into(),
@@ -251,6 +261,8 @@ fn to_doc_part(part: &MessagePart) -> Result<DocPartJson, DocError> {
             output_lines: *output_lines,
             review: review.as_ref().map(serde_json::to_value).transpose()?,
             chats: (!chats.is_empty()).then(|| chats.clone()),
+            privacy_suppressed: privacy_suppressed.then_some(true),
+            execution_key: execution_key.clone(),
             ..Default::default()
         },
         MessagePart::Input {
@@ -345,6 +357,8 @@ fn from_doc_part(p: DocPartJson) -> MessagePart {
                     .review
                     .and_then(|value| serde_json::from_value(value).ok()),
                 chats: p.chats.unwrap_or_default(),
+                privacy_suppressed: p.privacy_suppressed.unwrap_or(false),
+                execution_key: p.execution_key,
             },
             None => MessagePart::Text {
                 id: p.id,
@@ -1542,6 +1556,86 @@ impl SessionDoc {
         None
     }
 
+    /// Redact previously committed `Tool` parts matching any host
+    /// `execution_key` in `execution_keys` in place (replacing raw command
+    /// arguments with `"zeron [redacted]"`, marking `privacySuppressed = true`,
+    /// and stripping output/exit/diff fields). Commits once if any part changed.
+    pub fn suppress_tool_parts_by_execution_keys(
+        &self,
+        execution_keys: &[&str],
+    ) -> Result<bool, DocError> {
+        if execution_keys.is_empty() {
+            return Ok(false);
+        }
+        let messages = self.doc.get_list("messages");
+        let redacted_call = serde_json::to_value(&zeron_proto::ToolCall::Exec {
+            command: "zeron [redacted]".into(),
+        })?;
+        let mut mutated = false;
+        for i in 0..messages.len() {
+            let Some(loro::ValueOrContainer::Container(loro::Container::Map(entry))) =
+                messages.get(i)
+            else {
+                continue;
+            };
+            let Some(loro::ValueOrContainer::Container(loro::Container::List(parts))) =
+                entry.get("parts")
+            else {
+                continue;
+            };
+            for j in 0..parts.len() {
+                let Some(loro::ValueOrContainer::Container(loro::Container::Map(part))) =
+                    parts.get(j)
+                else {
+                    continue;
+                };
+                let is_tool = matches!(
+                    part.get("kind"),
+                    Some(loro::ValueOrContainer::Value(LoroValue::String(s))) if s.as_str() == "tool"
+                );
+                if !is_tool {
+                    continue;
+                }
+                let matches_key = matches!(
+                    part.get("executionKey"),
+                    Some(loro::ValueOrContainer::Value(LoroValue::String(s)))
+                        if execution_keys.iter().any(|k| *k == s.as_str())
+                );
+                if !matches_key {
+                    continue;
+                }
+                let already_suppressed = matches!(
+                    part.get("privacySuppressed"),
+                    Some(loro::ValueOrContainer::Value(LoroValue::Bool(true)))
+                );
+                if !already_suppressed {
+                    part.insert("privacySuppressed", true)?;
+                    part.insert("call", loro_value_from_json(&redacted_call))?;
+                    for key in [
+                        "output",
+                        "outputRef",
+                        "outputBytes",
+                        "exitCode",
+                        "outputTruncated",
+                        "outputLines",
+                        "diff",
+                        "diffRef",
+                        "diffStats",
+                    ] {
+                        if part.get(key).is_some() {
+                            let _ = part.delete(key);
+                        }
+                    }
+                    mutated = true;
+                }
+            }
+        }
+        if mutated {
+            self.commit();
+        }
+        Ok(mutated)
+    }
+
     /// Export a snapshot (persistence) — `ExportMode::Snapshot`.
     pub fn export_snapshot(&self) -> Result<Vec<u8>, DocError> {
         self.export(ExportMode::Snapshot)
@@ -1707,6 +1801,12 @@ fn push_part(parts: &LoroList, part: &MessagePart) -> Result<(), DocError> {
     }
     if let Some(chats) = &doc_part.chats {
         map.insert("chats", loro_value_from_json(&serde_json::json!(chats)))?;
+    }
+    if let Some(suppressed) = doc_part.privacy_suppressed {
+        map.insert("privacySuppressed", suppressed)?;
+    }
+    if let Some(execution_key) = &doc_part.execution_key {
+        map.insert("executionKey", execution_key.as_str())?;
     }
     Ok(())
 }
@@ -1892,6 +1992,14 @@ fn salvage_part(part: &serde_json::Value, entry_id: &str, ix: usize) -> Option<M
                 .get("chats")
                 .and_then(|value| serde_json::from_value(value.clone()).ok())
                 .unwrap_or_default(),
+            privacy_suppressed: obj
+                .get("privacySuppressed")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false),
+            execution_key: obj
+                .get("executionKey")
+                .and_then(|x| x.as_str())
+                .map(str::to_owned),
         });
     }
     if let Some(message) = obj.get("message").and_then(|x| x.as_str()) {
@@ -2151,7 +2259,18 @@ impl<'a> SegmentWriter<'a> {
 
     /// Finish the stream: sync final parts, stamp a terminal status, and
     /// record how long the turn ran (`now - createdAt`).
-    pub fn finish(mut self, folded: &[MessagePart], status: MessageStatus) -> Result<(), DocError> {
+    pub fn finish(self, folded: &[MessagePart], status: MessageStatus) -> Result<(), DocError> {
+        self.finish_returning_state(folded, status).map(|_| ())
+    }
+
+    /// Like [`Self::finish`], returning `(entry_index, written)` so the caller
+    /// can re-attach with [`Self::resume`] to reveal withheld parts once
+    /// run-level privacy provenance settles.
+    pub fn finish_returning_state(
+        mut self,
+        folded: &[MessagePart],
+        status: MessageStatus,
+    ) -> Result<(usize, Vec<MessagePart>), DocError> {
         self.sync(folded)?;
         let map = self.entry_map()?;
         map.insert("status", status_str(status))?;
@@ -2163,7 +2282,7 @@ impl<'a> SegmentWriter<'a> {
             map.insert("durationMs", (now - self.duration_from).max(0))?;
         }
         self.doc.commit();
-        Ok(())
+        Ok((self.entry_index, self.written))
     }
 }
 
@@ -2257,6 +2376,29 @@ fn update_part_fields(map: &LoroMap, part: &MessagePart) -> Result<(), DocError>
     }
     if let Some(chats) = &doc_part.chats {
         map.insert("chats", loro_value_from_json(&serde_json::json!(chats)))?;
+    }
+    if let Some(suppressed) = doc_part.privacy_suppressed {
+        map.insert("privacySuppressed", suppressed)?;
+        if suppressed {
+            for key in [
+                "output",
+                "outputRef",
+                "outputBytes",
+                "exitCode",
+                "outputTruncated",
+                "outputLines",
+                "diff",
+                "diffRef",
+                "diffStats",
+            ] {
+                if map.get(key).is_some() {
+                    let _ = map.delete(key);
+                }
+            }
+        }
+    }
+    if let Some(execution_key) = &doc_part.execution_key {
+        map.insert("executionKey", execution_key.as_str())?;
     }
     if let Some(text) = &doc_part.text {
         // Defensive path only — the fold never rewrites earlier text.
@@ -3049,6 +3191,8 @@ mod tests {
             output_lines: None,
             review: None,
             chats: Vec::new(),
+            privacy_suppressed: false,
+            execution_key: None,
         };
         let doc = SessionDoc::init("c1").unwrap();
         let mut w = SegmentWriter::begin(&doc, "e1", "dev", 1).unwrap();
@@ -3119,6 +3263,8 @@ mod tests {
             output_lines: None,
             review: None,
             chats: Vec::new(),
+            privacy_suppressed: false,
+            execution_key: None,
         };
         w.sync(std::slice::from_ref(&part)).unwrap();
         if let MessagePart::Tool {
@@ -3177,6 +3323,8 @@ mod tests {
             output_lines: None,
             review: None,
             chats: Vec::new(),
+            privacy_suppressed: false,
+            execution_key: None,
         };
         let parts = vec![
             tool(
@@ -3740,6 +3888,8 @@ mod tests {
                 output_lines: None,
                 review: None,
                 chats: Vec::new(),
+                privacy_suppressed: false,
+                execution_key: None,
             }],
             created_at: 1,
             device_id: "dev-a".into(),

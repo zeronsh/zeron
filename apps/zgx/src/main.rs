@@ -44,6 +44,7 @@ mod desktop_blur;
 mod engine;
 mod engine_update;
 mod editor_menu;
+mod errors;
 mod favicons;
 mod files;
 mod fonts;
@@ -278,6 +279,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             zeron_cli::Launch::Appshot => return Err("Appshots from the command line aren't in this app yet".into()),
         }
     }
+    errors::init();
     let mut screen = Screen::Intro;
     let mut asked_for_intro = false;
     let mut inspect = false;
@@ -389,6 +391,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if !relaunch::asked() {
         quit_prompt::after_quit();
     }
+    // Quitting: no speech model left loaded (Metal's device, a C++ static,
+    // aborts the app at exit if one is; zeron_voice also does this at exit,
+    // for a quit that never comes back here, as macOS's ⌘Q).
+    zeron_voice::release_models();
     // Quitting: an update downloaded and never restarted for installs now,
     // so the next launch is on it (src/about.rs).
     about::install_on_quit();
@@ -661,6 +667,14 @@ fn finished_in_zeron_app() -> bool {
         .is_some_and(|settings| settings["onboardingCompleted"].as_bool() == Some(true))
 }
 
+/// How long a window's scripts get to load; zgx's 500 ms is too short for
+/// `app.luau` on a slow machine (#1561).
+const LOAD_BUDGET: Duration = Duration::from_secs(5);
+
+fn script_limits() -> zgx_script::Limits {
+    zgx_script::Limits { load: LOAD_BUDGET, ..Default::default() }
+}
+
 /// A host for the script `entry` under `ui/`, with what every window gives
 /// its scripts.
 fn script_host(cx: &mut WindowContext, entry: &str) -> ScriptHost {
@@ -675,7 +689,11 @@ fn script_host_at(cx: &mut WindowContext, path: PathBuf, entry: &str) -> ScriptH
     // A long chat's heap, past 32 MB, collected aiming for 150% of what's in
     // use rather than Luau's double: its rows' nodes, which the collector
     // can't see the size of, go sooner (zgx #1837, the carry it replaces).
-    let host = plugins::lend_design_system(ScriptHost::new(&cx.ui.runtime, path).app_id(APP_ID).large_heap_goal(150), &lent);
+    let host = plugins::lend_design_system(
+        ScriptHost::new(&cx.ui.runtime, path).app_id(APP_ID).large_heap_goal(150).limits(script_limits()),
+        &lent,
+    );
+    errors::attach_host(&host, entry);
     // The network, for `ui.fetch` and remote images: the app's scripts, and
     // plugins granted "network" (zgx's own transport; a plugin without the
     // grant reaches none).

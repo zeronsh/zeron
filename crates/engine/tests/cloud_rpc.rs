@@ -1303,6 +1303,8 @@ async fn a_message_that_waited_days_for_its_machine_goes_once_when_woken() {
             resume: None,
             env: Default::default(),
             extra_mcp: Vec::new(),
+            system_instructions: None,
+            disable_native_subagents: false,
         },
         message_id: message.into(),
     };

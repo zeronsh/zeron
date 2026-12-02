@@ -387,12 +387,18 @@ export const handleVaultRoute = async (
     if (rest.length === 2 && rest[1] === "grant" && method === "POST") {
       const b = await body();
       if (b instanceof Response) return b;
-      const { id, deviceId, ts, sig, forceRefresh } = b;
+      const { id, deviceId, ts, sig, forceRefresh, failedGeneration } = b;
       if (typeof id !== "string" || !CONNECTION_ID_RE.test(id)) return bad("Bad connection id.");
       if (typeof deviceId !== "string" || !ID_RE.test(deviceId)) return bad("Bad deviceId.");
       if (typeof ts !== "number" || !Number.isSafeInteger(ts)) return bad("Bad ts.");
       if (typeof sig !== "string" || !KEY_RE.test(sig)) return bad("Bad sig.");
       if (forceRefresh !== undefined && typeof forceRefresh !== "boolean") return bad("Bad forceRefresh.");
+      if (
+        failedGeneration !== undefined &&
+        (typeof failedGeneration !== "number" || !Number.isSafeInteger(failedGeneration) || failedGeneration < 0)
+      ) {
+        return bad("Bad failedGeneration.");
+      }
       if (auth.kind === "runner" && deviceId !== auth.deviceId) {
         return json({ error: "forbidden", message: "A runner may only request grants for itself." }, 403);
       }
@@ -401,7 +407,8 @@ export const handleVaultRoute = async (
         deviceId,
         ts,
         sig,
-        ...(forceRefresh !== undefined ? { forceRefresh } : {})
+        ...(forceRefresh !== undefined ? { forceRefresh } : {}),
+        ...(failedGeneration !== undefined ? { failedGeneration } : {})
       };
       return call(() => vault.grantConnection(caller, req));
     }

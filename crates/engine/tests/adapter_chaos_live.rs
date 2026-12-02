@@ -135,6 +135,8 @@ impl Suite {
             worktree: None,
             resume: None,
             extra_mcp: Vec::new(),
+            system_instructions: None,
+            disable_native_subagents: false,
         }
     }
 
@@ -1207,6 +1209,8 @@ fn restart_request(name: &str, cwd: &str, prompt: &str) -> RunRequest {
         worktree: None,
         resume: None,
         extra_mcp: Vec::new(),
+        system_instructions: None,
+        disable_native_subagents: false,
     }
 }
 

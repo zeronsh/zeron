@@ -50,7 +50,21 @@ const TOKEN_TIMEOUT_MS = 10_000;
 const MAX_TOKEN_RESPONSE_BYTES = 64 * 1024;
 
 const MAX_NAME_LENGTH = 128;
-const OAUTH_ERROR_RE = /^[A-Za-z0-9_.-]{1,64}$/;
+/** Finite allowlist of recognized RFC 6749 / RFC 6750 OAuth error codes surfaced
+ * into persisted status/diagnostics. Any unrecognized provider string maps to HTTP status. */
+const RECOGNIZED_OAUTH_ERRORS: Readonly<Record<string, string>> = {
+  invalid_request: "invalid_request",
+  invalid_client: "invalid_client",
+  invalid_grant: "invalid_grant",
+  unauthorized_client: "unauthorized_client",
+  unsupported_grant_type: "unsupported_grant_type",
+  invalid_scope: "invalid_scope",
+  access_denied: "access_denied",
+  server_error: "server_error",
+  temporarily_unavailable: "temporarily_unavailable",
+  invalid_token: "invalid_token",
+  insufficient_scope: "insufficient_scope"
+};
 const MAX_PRESET_LENGTH = 64;
 const MAX_LABEL_LENGTH = 200;
 const MAX_AUTHORIZED_DEVICES = 32;
@@ -85,6 +99,7 @@ type ConnectionRow = {
   account_label: string | null;
   authorized_devices: string;
   generation: number;
+  config_revision: number;
   envelope: string | null;
   expires_at: number | null;
   last_refresh_at: number | null;
@@ -316,6 +331,8 @@ const toView = (row: ConnectionRow): VaultConnectionView => ({
   scopes: parseStringArray(row.scopes),
   ...(row.account_label ? { accountLabel: row.account_label } : {}),
   authorizedDevices: parseStringArray(row.authorized_devices),
+  generation: row.generation,
+  configRevision: row.config_revision,
   updatedAt: row.updated_at,
   ...(row.expires_at !== null ? { expiresAt: row.expires_at } : {}),
   ...(row.last_error ? { lastError: row.last_error } : {})
@@ -365,6 +382,7 @@ export class VaultConnections extends DurableObject<Env> {
         account_label TEXT,
         authorized_devices TEXT NOT NULL DEFAULT '["*"]',
         generation INTEGER NOT NULL DEFAULT 0,
+        config_revision INTEGER NOT NULL DEFAULT 1,
         envelope TEXT,
         expires_at INTEGER,
         last_refresh_at INTEGER,
@@ -375,6 +393,12 @@ export class VaultConnections extends DurableObject<Env> {
         updated_at INTEGER NOT NULL
       )`
     );
+    const tableSql = this.sql
+      .exec<{ sql: string }>("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'connections'")
+      .toArray()[0]?.sql;
+    if (tableSql && !/\bconfig_revision\b/i.test(tableSql)) {
+      this.sql.exec("ALTER TABLE connections ADD COLUMN config_revision INTEGER NOT NULL DEFAULT 1");
+    }
   }
 
   // ── RPC surface (called only by Vault / VaultApi) ────────────────────────
@@ -484,17 +508,18 @@ export class VaultConnections extends DurableObject<Env> {
           return fail("bad_request", `at most ${MAX_CONNECTIONS} connections per user; delete one first`);
         }
         const generation = this.lastGeneration() + 1;
+        const configRevision = this.allocateConfigRevision();
         const envelope =
           material !== null && keyring ? await sealJson(keyring, material, connectionAad(userId, id, generation)) : null;
         const now = Date.now();
         this.sql.exec(
           `INSERT INTO connections (
              id, kind, name, preset, url, transport, enabled, auth_kind, status,
-             header_keys, scopes, account_label, authorized_devices, generation,
+             header_keys, scopes, account_label, authorized_devices, generation, config_revision,
              envelope, expires_at, last_refresh_at, last_attempt_at, last_error,
              failures, created_at, updated_at
            )
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, 0, ?, ?)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, 0, ?, ?)
            ON CONFLICT(id) DO UPDATE SET
              kind = excluded.kind,
              name = excluded.name,
@@ -509,6 +534,7 @@ export class VaultConnections extends DurableObject<Env> {
              account_label = excluded.account_label,
              authorized_devices = excluded.authorized_devices,
              generation = excluded.generation,
+             config_revision = excluded.config_revision,
              envelope = excluded.envelope,
              expires_at = excluded.expires_at,
              last_refresh_at = NULL,
@@ -530,6 +556,7 @@ export class VaultConnections extends DurableObject<Env> {
           accountLabel,
           JSON.stringify(authorizedDevices),
           generation,
+          configRevision,
           envelope,
           expiresAt,
           existing?.created_at ?? now,
@@ -626,9 +653,17 @@ export class VaultConnections extends DurableObject<Env> {
       );
       this.setMeta("last_generation", String(generation));
     }
+    const configChanged =
+      urlHref !== existing.url ||
+      transport !== existing.transport ||
+      enabled !== existing.enabled ||
+      authorizedDevicesJson !== existing.authorized_devices ||
+      accountLabel !== existing.account_label;
+    const nextConfigRevision = configChanged ? this.allocateConfigRevision() : existing.config_revision;
     this.sql.exec(
       `UPDATE connections
-       SET name = ?, url = ?, transport = ?, enabled = ?, authorized_devices = ?, account_label = ?, updated_at = ?
+       SET name = ?, url = ?, transport = ?, enabled = ?, authorized_devices = ?, account_label = ?,
+           config_revision = ?, updated_at = ?
        WHERE id = ?`,
       name,
       urlHref,
@@ -636,6 +671,7 @@ export class VaultConnections extends DurableObject<Env> {
       enabled,
       authorizedDevicesJson,
       accountLabel,
+      nextConfigRevision,
       now,
       id
     );
@@ -646,6 +682,13 @@ export class VaultConnections extends DurableObject<Env> {
     const owner = this.claim(userId);
     if (owner) return owner;
     if (!CONNECTION_ID_RE.test(id)) return fail("bad_request", "malformed connection id");
+    // Persist the high-water mark before removing the row so deleting and
+    // recreating a connection with the same ID/URL can never reuse an earlier
+    // `configRevision`.
+    const floor = this.lastConfigRevision();
+    if (floor > 0) {
+      this.setMeta("last_config_revision", String(floor));
+    }
     const removed = this.sql.exec("DELETE FROM connections WHERE id = ?", id).rowsWritten > 0;
     return ok({ deleted: removed });
   }
@@ -658,14 +701,16 @@ export class VaultConnections extends DurableObject<Env> {
       const existing = this.row(id);
       if (!existing) return fail("not_found", "no such connection");
       const generation = this.lastGeneration() + 1;
+      const nextConfigRevision = this.allocateConfigRevision();
       const now = Date.now();
       this.sql.exec(
         `UPDATE connections
-         SET generation = ?, status = 'needs_auth', envelope = NULL, header_keys = '[]',
+         SET generation = ?, config_revision = ?, status = 'needs_auth', envelope = NULL, header_keys = '[]',
              expires_at = NULL, last_refresh_at = NULL, last_attempt_at = NULL,
              last_error = NULL, failures = 0, updated_at = ?
          WHERE id = ?`,
         generation,
+        nextConfigRevision,
         now,
         id
       );
@@ -679,11 +724,12 @@ export class VaultConnections extends DurableObject<Env> {
     id: string,
     deviceId: string,
     parentId?: string,
-    forceRefresh?: boolean
+    forceRefresh?: boolean,
+    failedGeneration?: number
   ): Promise<VaultResult<ConnectionGrant>> {
     const owner = this.claim(userId);
     if (owner) return Promise.resolve(owner);
-    return this.guard(() => this.grantOne(id, deviceId, parentId, Boolean(forceRefresh)));
+    return this.guard(() => this.grantOne(id, deviceId, parentId, Boolean(forceRefresh), failedGeneration));
   }
 
   grantMany(
@@ -704,8 +750,57 @@ export class VaultConnections extends DurableObject<Env> {
       const grants: ConnectionGrant[] = [];
       const missing: { id: string; error: VaultFailure["error"]; message: string }[] = [];
       for (const { id, result } of results) {
-        if (result.ok) grants.push(result.value);
-        else missing.push({ id, error: result.error, message: result.message });
+        if (!result.ok) {
+          missing.push({ id, error: result.error, message: result.message });
+          continue;
+        }
+        // Re-read and re-validate every successful batch member immediately
+        // before assembling the outgoing reply so a slow sibling OAuth refresh
+        // cannot extend release of a connection that was disabled, edited,
+        // rotated, or had this device's authorization removed in the meantime.
+        const latest = this.row(id);
+        if (!latest) {
+          missing.push({ id, error: "not_found", message: "no such connection" });
+          continue;
+        }
+        if (latest.enabled !== 1) {
+          missing.push({ id, error: "not_authorized", message: "connection is disabled" });
+          continue;
+        }
+        const authorized = parseStringArray(latest.authorized_devices);
+        if (!isDeviceAuthorizedForConnection(authorized, deviceId, parentId)) {
+          missing.push({ id, error: "not_authorized", message: "device is not authorized for this connection" });
+          continue;
+        }
+        if (latest.status === "reauth_required" || latest.status === "needs_auth") {
+          missing.push({
+            id,
+            error: "needs_reconnect",
+            message: latest.last_error
+              ? `connection requires re-authentication: ${latest.last_error}`
+              : "connection requires authentication"
+          });
+          continue;
+        }
+        if (latest.status === "error") {
+          missing.push({ id, error: "upstream", message: latest.last_error ?? "connection is in an error state" });
+          continue;
+        }
+        if (latest.auth_kind === "none" && latest.status !== "connected") {
+          missing.push({ id, error: "needs_reconnect", message: "connection needs authentication" });
+          continue;
+        }
+        const latestTransport: VaultConnectionTransport = latest.transport === "sse" ? "sse" : "http";
+        if (
+          latest.generation !== result.value.generation ||
+          latest.config_revision !== result.value.configRevision ||
+          latest.url !== result.value.url ||
+          latestTransport !== result.value.transport
+        ) {
+          missing.push({ id, error: "stale", message: "connection changed during batch grant" });
+          continue;
+        }
+        grants.push(result.value);
       }
       return ok({ grants, missing });
     });
@@ -717,7 +812,8 @@ export class VaultConnections extends DurableObject<Env> {
     id: string,
     deviceId: string,
     parentId: string | undefined,
-    forceRefresh: boolean
+    forceRefresh: boolean,
+    failedGeneration?: number
   ): Promise<VaultResult<ConnectionGrant>> {
     let refreshed = false;
     for (let pass = 0; pass < 4; pass++) {
@@ -732,7 +828,14 @@ export class VaultConnections extends DurableObject<Env> {
       const transport: VaultConnectionTransport = row.transport === "sse" ? "sse" : "http";
       if (row.auth_kind === "none") {
         if (row.status !== "connected") return fail("needs_reconnect", "connection needs authentication");
-        return ok({ id: row.id, url: row.url, transport, headers: {}, generation: row.generation });
+        return ok({
+          id: row.id,
+          url: row.url,
+          transport,
+          headers: {},
+          generation: row.generation,
+          configRevision: row.config_revision
+        });
       }
 
       if (row.status === "needs_auth") return fail("needs_reconnect", "connection requires authentication");
@@ -746,7 +849,19 @@ export class VaultConnections extends DurableObject<Env> {
       if (!row.envelope) return fail("needs_reconnect", "connection has no stored credentials");
 
       const material = await this.open(row);
-      if (this.row(id)?.generation !== row.generation) continue;
+      const afterOpen = this.row(id);
+      if (
+        !afterOpen ||
+        afterOpen.generation !== row.generation ||
+        afterOpen.config_revision !== row.config_revision ||
+        afterOpen.enabled !== 1 ||
+        afterOpen.status === "reauth_required" ||
+        afterOpen.url !== row.url ||
+        afterOpen.transport !== row.transport ||
+        !isDeviceAuthorizedForConnection(parseStringArray(afterOpen.authorized_devices), deviceId, parentId)
+      ) {
+        continue;
+      }
 
       if (row.auth_kind === "headers") {
         if (material.kind !== "headers") {
@@ -757,7 +872,8 @@ export class VaultConnections extends DurableObject<Env> {
           url: row.url,
           transport,
           headers: { ...material.headers },
-          generation: row.generation
+          generation: row.generation,
+          configRevision: row.config_revision
         });
       }
 
@@ -768,17 +884,25 @@ export class VaultConnections extends DurableObject<Env> {
       const now = Date.now();
       const hasRefresh = Boolean(material.refreshToken);
       const expiringSoon = material.expiresAt !== undefined && material.expiresAt - now <= OAUTH_REFRESH_LEAD_MS;
-      const shouldRefresh = !refreshed && hasRefresh && (forceRefresh || expiringSoon);
+      // If another caller or device already refreshed past the generation that
+      // got a 401, return the fresh token instead of double-refreshing (which
+      // breaks rotating refresh tokens with invalid_grant).
+      const alreadyRefreshed = forceRefresh && failedGeneration !== undefined && row.generation > failedGeneration;
+      const effectiveForceRefresh = forceRefresh && !alreadyRefreshed;
+      const shouldRefresh = !refreshed && hasRefresh && (effectiveForceRefresh || expiringSoon);
 
       const stillValid = material.expiresAt === undefined || material.expiresAt > now;
-      if (shouldRefresh && !forceRefresh && stillValid && now - (row.last_attempt_at ?? 0) < CONNECTION_REFRESH_BACKOFF_MS) {
+      if (shouldRefresh && !effectiveForceRefresh && stillValid && now - (row.last_attempt_at ?? 0) < CONNECTION_REFRESH_BACKOFF_MS) {
         return ok(this.oauthGrant(row, transport, material));
       }
 
       if (!shouldRefresh) {
-        if (material.expiresAt !== undefined && material.expiresAt <= now && !hasRefresh) {
-          this.markReauth(row.id, row.generation, "access token expired");
-          return fail("needs_reconnect", "access token expired and no refresh token is stored");
+        if ((effectiveForceRefresh || (material.expiresAt !== undefined && material.expiresAt <= now)) && !hasRefresh) {
+          const msg = effectiveForceRefresh
+            ? "access token rejected and no refresh token is stored"
+            : "access token expired and no refresh token is stored";
+          this.markReauth(row.id, row.generation, effectiveForceRefresh ? "access token rejected" : "access token expired");
+          return fail("needs_reconnect", msg);
         }
         return ok(this.oauthGrant(row, transport, material));
       }
@@ -790,9 +914,21 @@ export class VaultConnections extends DurableObject<Env> {
       }
       if (done.kind === "reauth") return fail("needs_reconnect", `oauth refresh rejected: ${done.reason}`);
       if (done.kind === "ssrf") return fail("bad_request", done.reason);
-      if (this.row(id)?.generation !== row.generation) continue;
-      if (!forceRefresh && (material.expiresAt === undefined || material.expiresAt > Date.now())) {
-        return ok(this.oauthGrant(row, transport, material));
+      const afterRefresh = this.row(id);
+      if (
+        !afterRefresh ||
+        afterRefresh.generation !== row.generation ||
+        afterRefresh.config_revision !== row.config_revision ||
+        afterRefresh.enabled !== 1 ||
+        afterRefresh.status === "reauth_required" ||
+        afterRefresh.url !== row.url ||
+        afterRefresh.transport !== row.transport ||
+        !isDeviceAuthorizedForConnection(parseStringArray(afterRefresh.authorized_devices), deviceId, parentId)
+      ) {
+        continue;
+      }
+      if (!effectiveForceRefresh && (material.expiresAt === undefined || material.expiresAt > Date.now())) {
+        return ok(this.oauthGrant(afterRefresh, transport, material));
       }
       return fail("upstream", `oauth refresh failed: ${done.reason}`);
     }
@@ -811,7 +947,8 @@ export class VaultConnections extends DurableObject<Env> {
       transport,
       headers: { Authorization: `${tokenType} ${material.accessToken}` },
       ...(material.expiresAt !== undefined ? { expiresAt: material.expiresAt } : {}),
-      generation: row.generation
+      generation: row.generation,
+      configRevision: row.config_revision
     };
   }
 
@@ -838,14 +975,126 @@ export class VaultConnections extends DurableObject<Env> {
     }
 
     const keyring = await this.keyring();
-    const params = new URLSearchParams({
-      grant_type: "refresh_token",
-      refresh_token: material.refreshToken,
-      client_id: material.clientId
-    });
-    if (material.clientSecret) params.set("client_secret", material.clientSecret);
-    if (material.scopes && material.scopes.length > 0) params.set("scope", material.scopes.join(" "));
-    if (material.resource) params.set("resource", material.resource);
+
+    const postRefresh = async (
+      includeScope: boolean,
+      basicAuth: boolean
+    ): Promise<
+      | { readonly kind: "ok"; readonly next: OAuthMaterial }
+      | { readonly kind: "reauth"; readonly reason: string; readonly status: number; readonly oauthError?: string }
+      | { readonly kind: "transient"; readonly reason: string; readonly status?: number; readonly oauthError?: string }
+    > => {
+      const params = new URLSearchParams({
+        grant_type: "refresh_token",
+        refresh_token: material.refreshToken!
+      });
+      const headers: Record<string, string> = {
+        "content-type": "application/x-www-form-urlencoded",
+        accept: "application/json"
+      };
+      if (basicAuth && material.clientSecret) {
+        // Strict RFC 6749 §2.3.1 application/x-www-form-urlencoded encoding
+        // (encodes `!`, `'`, `(`, `)`, `*` as well as reserved URI chars).
+        const formEncode = (v: string) => new URLSearchParams([["v", v]]).toString().slice(2);
+        const creds = `${formEncode(material.clientId)}:${formEncode(material.clientSecret)}`;
+        headers.authorization = `Basic ${btoa(creds)}`;
+      } else {
+        params.set("client_id", material.clientId);
+        if (material.clientSecret) params.set("client_secret", material.clientSecret);
+      }
+      if (includeScope && material.scopes && material.scopes.length > 0) {
+        params.set("scope", material.scopes.join(" "));
+      }
+      if (material.resource) params.set("resource", material.resource);
+
+      const response = await fetch(tokenUrl.href, {
+        method: "POST",
+        redirect: "manual",
+        signal: AbortSignal.timeout(TOKEN_TIMEOUT_MS),
+        headers,
+        body: params.toString()
+      });
+
+      if (response.status >= 300 && response.status < 400) {
+        return { kind: "transient", reason: `token endpoint redirect refused (${response.status})`, status: response.status };
+      }
+
+      let body: Record<string, unknown> | undefined;
+      try {
+        const parsed: unknown = JSON.parse(await textUpTo(response, MAX_TOKEN_RESPONSE_BYTES));
+        if (isPlainObject(parsed)) body = parsed;
+      } catch (error) {
+        // (Its time ran out mid-answer: not an answer at all.)
+        if (error instanceof DOMException) throw error;
+        body = undefined;
+      }
+
+      if (response.ok) {
+        const accessToken = typeof body?.access_token === "string" ? body.access_token : "";
+        if (!accessToken || accessToken.length > MAX_TOKEN_LENGTH || CRLF_RE.test(accessToken)) {
+          return { kind: "transient", reason: "token response missing valid access_token", status: response.status };
+        }
+        const nextRefresh =
+          typeof body?.refresh_token === "string" && body.refresh_token.length > 0 && body.refresh_token.length <= MAX_TOKEN_LENGTH
+            ? body.refresh_token
+            : material.refreshToken;
+        const nextTokenType =
+          typeof body?.token_type === "string" && TOKEN_TYPE_RE.test(body.token_type)
+            ? body.token_type
+            : material.tokenType;
+        const rawExpiresIn = body?.expires_in;
+        const expiresInSecs =
+          typeof rawExpiresIn === "number"
+            ? rawExpiresIn
+            : typeof rawExpiresIn === "string" && /^\d+(?:\.\d+)?$/.test(rawExpiresIn)
+              ? Number(rawExpiresIn)
+              : undefined;
+        const nextExpiresAt =
+          expiresInSecs !== undefined && Number.isFinite(expiresInSecs) && expiresInSecs > 0
+            ? Date.now() + Math.floor(expiresInSecs * 1000)
+            : undefined;
+        const nextScopes =
+          typeof body?.scope === "string" && body.scope.trim().length > 0
+            ? parseScopes(body.scope.trim().split(/\s+/)) ?? material.scopes
+            : material.scopes;
+
+        return {
+          kind: "ok",
+          next: {
+            kind: "oauth",
+            accessToken,
+            refreshToken: nextRefresh,
+            tokenEndpoint: tokenUrl.href,
+            clientId: material.clientId,
+            ...(nextTokenType !== undefined ? { tokenType: nextTokenType } : {}),
+            ...(nextExpiresAt !== undefined ? { expiresAt: nextExpiresAt } : {}),
+            ...(material.clientSecret !== undefined ? { clientSecret: material.clientSecret } : {}),
+            ...(nextScopes !== undefined ? { scopes: nextScopes } : {}),
+            ...(material.resource !== undefined ? { resource: material.resource } : {})
+          }
+        };
+      }
+
+      const rawError = typeof body?.error === "string" ? body.error.trim() : undefined;
+      // Map only the explicit finite RFC 6749/6750 error code set to constant
+      // strings; map any unrecognized provider string to HTTP status so
+      // provider-controlled identifiers/tokens never reach persisted diagnostics.
+      const oauthError =
+        rawError !== undefined && Object.prototype.hasOwnProperty.call(RECOGNIZED_OAUTH_ERRORS, rawError)
+          ? RECOGNIZED_OAUTH_ERRORS[rawError]
+          : undefined;
+      const reason = oauthError ?? `HTTP ${response.status}`;
+      const isReauth =
+        response.status === 401 ||
+        (response.status === 400 &&
+          (oauthError === "invalid_grant" ||
+            oauthError === "invalid_client" ||
+            oauthError === "unauthorized_client" ||
+            oauthError === "access_denied"));
+      return isReauth
+        ? { kind: "reauth", reason, status: response.status, ...(oauthError !== undefined ? { oauthError } : {}) }
+        : { kind: "transient", reason, status: response.status, ...(oauthError !== undefined ? { oauthError } : {}) };
+    };
 
     let outcome:
       | { readonly kind: "ok"; readonly next: OAuthMaterial }
@@ -853,87 +1102,38 @@ export class VaultConnections extends DurableObject<Env> {
       | { readonly kind: "transient"; readonly reason: string };
 
     try {
-      const response = await fetch(tokenUrl.href, {
-        method: "POST",
-        redirect: "manual",
-        signal: AbortSignal.timeout(TOKEN_TIMEOUT_MS),
-        headers: {
-          "content-type": "application/x-www-form-urlencoded",
-          accept: "application/json"
-        },
-        body: params.toString()
-      });
+      let includeScope = Boolean(material.scopes && material.scopes.length > 0);
+      let basicAuth = false;
+      let attempt = await postRefresh(includeScope, basicAuth);
 
-      if (response.status >= 300 && response.status < 400) {
-        outcome = { kind: "transient", reason: `token endpoint redirect refused (${response.status})` };
-      } else {
-        let body: Record<string, unknown> | undefined;
-        try {
-          const parsed: unknown = JSON.parse(await textUpTo(response, MAX_TOKEN_RESPONSE_BYTES));
-          if (isPlainObject(parsed)) body = parsed;
-        } catch (error) {
-          // (Its time ran out mid-answer: not an answer at all.)
-          if (error instanceof DOMException) throw error;
-          body = undefined;
+      // Retry at most twice for strict RFC 6749 providers regardless of the
+      // order in which the IdP validates client auth vs. refresh scopes:
+      // 1. RFC 6749 §2.3.1 client_secret_basic when a client secret is present.
+      // 2. RFC 6749 §6 omitting `scope` when the IdP rejects `invalid_scope`.
+      for (let retry = 0; retry < 2 && attempt.kind !== "ok"; retry++) {
+        if (
+          !basicAuth &&
+          Boolean(material.clientSecret) &&
+          (attempt.status === 401 || attempt.oauthError === "invalid_client" || attempt.oauthError === "unauthorized_client")
+        ) {
+          basicAuth = true;
+          attempt = await postRefresh(includeScope, basicAuth);
+          continue;
         }
-
-        if (response.ok) {
-          const accessToken = typeof body?.access_token === "string" ? body.access_token : "";
-          if (!accessToken || accessToken.length > MAX_TOKEN_LENGTH || CRLF_RE.test(accessToken)) {
-            outcome = { kind: "transient", reason: "token response missing valid access_token" };
-          } else {
-            const nextRefresh =
-              typeof body?.refresh_token === "string" && body.refresh_token.length > 0 && body.refresh_token.length <= MAX_TOKEN_LENGTH
-                ? body.refresh_token
-                : material.refreshToken;
-            const nextTokenType =
-              typeof body?.token_type === "string" && TOKEN_TYPE_RE.test(body.token_type)
-                ? body.token_type
-                : material.tokenType;
-            const rawExpiresIn = body?.expires_in;
-            const expiresInSecs =
-              typeof rawExpiresIn === "number"
-                ? rawExpiresIn
-                : typeof rawExpiresIn === "string" && /^\d+(?:\.\d+)?$/.test(rawExpiresIn)
-                  ? Number(rawExpiresIn)
-                  : undefined;
-            const nextExpiresAt =
-              expiresInSecs !== undefined && Number.isFinite(expiresInSecs) && expiresInSecs > 0
-                ? Date.now() + Math.floor(expiresInSecs * 1000)
-                : undefined;
-            const nextScopes =
-              typeof body?.scope === "string" && body.scope.trim().length > 0
-                ? parseScopes(body.scope.trim().split(/\s+/)) ?? material.scopes
-                : material.scopes;
-
-            outcome = {
-              kind: "ok",
-              next: {
-                kind: "oauth",
-                accessToken,
-                refreshToken: nextRefresh,
-                tokenEndpoint: tokenUrl.href,
-                clientId: material.clientId,
-                ...(nextTokenType !== undefined ? { tokenType: nextTokenType } : {}),
-                ...(nextExpiresAt !== undefined ? { expiresAt: nextExpiresAt } : {}),
-                ...(material.clientSecret !== undefined ? { clientSecret: material.clientSecret } : {}),
-                ...(nextScopes !== undefined ? { scopes: nextScopes } : {}),
-                ...(material.resource !== undefined ? { resource: material.resource } : {})
-              }
-            };
-          }
-        } else {
-          const oauthError = typeof body?.error === "string" ? body.error : undefined;
-          // (Its code alone, as RFC 6749 spells one: its description is the
-          // endpoint's free text, and this is logged and shown.)
-          const reason = oauthError !== undefined && OAUTH_ERROR_RE.test(oauthError) ? oauthError : `HTTP ${response.status}`;
-          const isReauth =
-            response.status === 401 ||
-            (response.status === 400 &&
-              (oauthError === "invalid_grant" || oauthError === "unauthorized_client" || oauthError === "access_denied"));
-          outcome = isReauth ? { kind: "reauth", reason } : { kind: "transient", reason };
+        if (includeScope && attempt.oauthError === "invalid_scope") {
+          includeScope = false;
+          attempt = await postRefresh(includeScope, basicAuth);
+          continue;
         }
+        break;
       }
+
+      outcome =
+        attempt.kind === "ok"
+          ? { kind: "ok", next: attempt.next }
+          : attempt.kind === "reauth"
+            ? { kind: "reauth", reason: attempt.reason }
+            : { kind: "transient", reason: attempt.reason };
     } catch (error) {
       outcome = { kind: "transient", reason: errorMessage(error).slice(0, 200) };
     }
@@ -942,7 +1142,9 @@ export class VaultConnections extends DurableObject<Env> {
     const done = await this.ctx.blockConcurrencyWhile(async (): Promise<RefreshOutcome> => {
       const current = this.row(row.id);
       // Superseded by a concurrent put, disconnect, or delete: drop refreshed tokens.
-      if (!current || current.generation !== row.generation) return { kind: "ok" };
+      if (!current || current.generation !== row.generation || current.config_revision !== row.config_revision) {
+        return { kind: "ok" };
+      }
       const now = Date.now();
       switch (outcome.kind) {
         case "ok": {
@@ -1096,6 +1298,22 @@ export class VaultConnections extends DurableObject<Env> {
     const raw = this.getMeta("last_generation");
     const parsed = raw ? Number.parseInt(raw, 10) : 0;
     return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : 0;
+  }
+
+  private lastConfigRevision(): number {
+    const raw = this.getMeta("last_config_revision");
+    const parsed = raw ? Number.parseInt(raw, 10) : 0;
+    const fromMeta = Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : 0;
+    const maxRow =
+      this.sql.exec<{ max_rev: number | null }>("SELECT MAX(config_revision) AS max_rev FROM connections").toArray()[0]
+        ?.max_rev ?? 0;
+    return Math.max(fromMeta, maxRow);
+  }
+
+  private allocateConfigRevision(): number {
+    const next = this.lastConfigRevision() + 1;
+    this.setMeta("last_config_revision", String(next));
+    return next;
   }
 
   private getMeta(key: string): string | undefined {

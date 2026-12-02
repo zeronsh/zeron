@@ -392,6 +392,12 @@ impl EngineCore {
         sessions.set_plugins(plugins.clone());
         let mcp_servers = mcp_servers::McpServers::new(&profile, data_dir, &device_id, edge.as_ref());
         sessions.set_mcp_servers(mcp_servers.clone());
+        if let Some(bin_dir) = managed::ensure_cli_shim(data_dir) {
+            zeron_harness::set_zeron_cli_bin_dir(bin_dir);
+            sessions.set_cli_shim_ready(true);
+        } else {
+            sessions.set_cli_shim_ready(false);
+        }
         sessions.set_doc_host(doc_host.clone());
         // Recovering clears the journals' marks of what to resume, which a
         // rollback doesn't restore: it waits with all other new work.

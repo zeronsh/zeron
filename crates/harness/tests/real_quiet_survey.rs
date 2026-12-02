@@ -75,6 +75,8 @@ async fn probe_once(harness: Box<dyn Harness>) -> ProbeOutcome {
         resume: None,
         env: Default::default(),
         extra_mcp: Vec::new(),
+        system_instructions: None,
+        disable_native_subagents: false,
     };
     let mut stream = match harness.run(req, controls).await {
         Ok(s) => s,

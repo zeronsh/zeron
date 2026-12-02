@@ -85,12 +85,19 @@ struct Ledger {
 struct State {
     dirs: Vec<PathBuf>,
     agents: Vec<Record>,
+    /// Live `(pid, start_time, origin)` tuples recorded for every spawned agent
+    /// with `ZERON_ORIGIN`, independent of whether a ledger dir is configured.
+    /// Used to verify kernel-authenticated UDS `SO_PEERCRED` / `LOCAL_PEERPID`
+    /// callers strictly descend from the owning chat's recorded process birth
+    /// identity.
+    active_origins: Vec<(i32, u64, String)>,
 }
 
 #[cfg(unix)]
 static STATE: Mutex<State> = Mutex::new(State {
     dirs: Vec::new(),
     agents: Vec::new(),
+    active_origins: Vec::new(),
 });
 
 #[cfg(unix)]
@@ -112,17 +119,29 @@ pub fn spawn(command: &mut Command) -> std::io::Result<Child> {
             .to_string_lossy()
             .into_owned();
         let claude_config = claude_config_of(command);
+        let origin = env_of(command, zeron_proto::ORIGIN_ENV);
         #[cfg(target_os = "linux")]
         let child = linux::spawn(command)?;
         #[cfg(not(target_os = "linux"))]
         let child = command.spawn()?;
         if let Some(pid) = child.id() {
-            record(pid as i32, program, cwd, claude_config);
+            record(pid as i32, program, cwd, claude_config, origin);
         }
         Ok(child)
     }
     #[cfg(not(unix))]
     command.spawn()
+}
+
+#[cfg(unix)]
+fn env_of(command: &Command, name: &str) -> Option<String> {
+    command
+        .as_std()
+        .get_envs()
+        .find(|(key, _)| *key == std::ffi::OsStr::new(name))
+        .and_then(|(_, val)| val)
+        .and_then(|v| v.to_str())
+        .map(str::to_owned)
 }
 
 /// The Claude config dir `command` will run with: its own environment over
@@ -159,24 +178,39 @@ fn ledger_name(engine: Engine) -> String {
 }
 
 #[cfg(unix)]
-fn record(pid: i32, program: String, cwd: Option<PathBuf>, claude_config: PathBuf) {
+fn record(
+    pid: i32,
+    program: String,
+    cwd: Option<PathBuf>,
+    claude_config: PathBuf,
+    origin: Option<String>,
+) {
     let mut state = state();
+    // SAFETY: getpgid only inspects our own, unreaped child.
+    let pgid = unsafe { libc::getpgid(pid) };
+    let start = super::proc_table::start_time(pid);
+    if let Some(origin) = origin {
+        if let Some(start) = start {
+            state.active_origins.retain(|(p, _, _)| *p != pid);
+            state.active_origins.push((pid, start, origin));
+        } else {
+            tracing::warn!(
+                pid,
+                "agent started with origin, but process birth time could not be read; peer auth will deny it"
+            );
+        }
+    }
     if state.dirs.is_empty() {
         // No engine in this process keeps a ledger (a CLI, a test).
         return;
     }
-    let (Some(start), Some(exe)) = (
-        super::proc_table::start_time(pid),
-        super::proc_table::exe(pid),
-    ) else {
+    let (Some(start), Some(exe)) = (start, super::proc_table::exe(pid)) else {
         tracing::warn!(
             pid,
             "agent started, but the process table can't identify it"
         );
         return;
     };
-    // SAFETY: getpgid only inspects our own, unreaped child.
-    let pgid = unsafe { libc::getpgid(pid) };
     state.agents.retain(|agent| agent.pid != pid);
     state.agents.push(Record {
         pid,
@@ -195,6 +229,7 @@ pub(crate) fn forget(pid: u32) {
     #[cfg(unix)]
     {
         let mut state = state();
+        state.active_origins.retain(|(p, _, _)| *p != pid as i32);
         let before = state.agents.len();
         state.agents.retain(|agent| agent.pid != pid as i32);
         if state.agents.len() != before {
@@ -203,6 +238,78 @@ pub(crate) fn forget(pid: u32) {
     }
     #[cfg(not(unix))]
     let _ = pid;
+}
+
+/// Verify that a kernel-authenticated peer process (`SO_PEERCRED` /
+/// `LOCAL_PEERPID`) strictly descends from a live agent spawned for `chat_id`
+/// with a matching recorded process birth time, preventing a sibling chat or
+/// same-session process group manipulation from replaying another chat's
+/// bearer file.
+///
+/// Fails closed whenever no live agent with a recorded birth identity exists
+/// for `chat_id` (in-process test fixtures inject an explicit test authorizer).
+#[cfg(unix)]
+pub fn authorize_peer_pid_for_chat(peer_pid: u32, chat_id: &str) -> bool {
+    let expected_origin = zeron_proto::chat_origin(chat_id);
+    let (own_agents, other_agents): (Vec<(i32, u64)>, Vec<(i32, u64)>) = {
+        let st = state();
+        let mut own = Vec::new();
+        let mut other = Vec::new();
+        for &(pid, start, ref origin) in &st.active_origins {
+            if *origin == expected_origin {
+                own.push((pid, start));
+            } else {
+                other.push((pid, start));
+            }
+        }
+        (own, other)
+    };
+    if own_agents.is_empty() {
+        return false;
+    }
+
+    let peer_i32 = match i32::try_from(peer_pid) {
+        Ok(p) if p > 1 => p,
+        _ => return false,
+    };
+
+    let table = super::proc_table::read();
+    let mut by_pid = std::collections::HashMap::with_capacity(table.len());
+    for entry in table {
+        by_pid.insert(entry.pid, (entry.ppid, entry.start));
+    }
+
+    // Walk strictly up the kernel parent chain (`ppid`) verifying recorded
+    // process birth identity (`start`). Never accept process-group (`pgid`)
+    // membership, which can be altered within the same OS session.
+    let mut cur = peer_i32;
+    let mut hops = 0usize;
+    while cur > 1 && hops < 64 {
+        let Some(&(ppid, cur_start)) = by_pid.get(&cur) else {
+            break;
+        };
+        if let Some(start) = cur_start {
+            if own_agents
+                .iter()
+                .any(|&(apid, astart)| apid == cur && astart == start)
+            {
+                return true;
+            }
+            if other_agents
+                .iter()
+                .any(|&(apid, astart)| apid == cur && astart == start)
+            {
+                return false;
+            }
+        }
+        if ppid > 1 && ppid != cur {
+            cur = ppid;
+            hops += 1;
+        } else {
+            break;
+        }
+    }
+    false
 }
 
 /// Rewrite this process's ledger in every data dir it serves, without the
@@ -871,5 +978,106 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn authorize_peer_pid_isolates_simultaneous_chats() {
+        // Unknown chats (or empty registry) always fail closed.
+        assert!(!authorize_peer_pid_for_chat(
+            std::process::id(),
+            "peer-chat-unregistered"
+        ));
+
+        // Use `sleep 30 & wait` instead of `sleep 30` so POSIX shells (notably
+        // macOS `/bin/sh`) cannot optimize away the child via implicit `exec`,
+        // keeping the shell parent alive at `pid_a` with a genuine descendant.
+        let mut cmd_a = Command::new("/bin/sh");
+        cmd_a
+            .args(["-c", "sleep 30 & wait"])
+            .env(zeron_proto::ORIGIN_ENV, zeron_proto::chat_origin("peer-chat-a"));
+        crate::process::owned::configure(&mut cmd_a);
+        let mut child_a = crate::process::owned::Child::new(spawn(&mut cmd_a).unwrap());
+        let pid_a = child_a.id().unwrap();
+
+        let mut cmd_b = Command::new("/bin/sh");
+        cmd_b
+            .args(["-c", "sleep 30 & wait"])
+            .env(zeron_proto::ORIGIN_ENV, zeron_proto::chat_origin("peer-chat-b"));
+        crate::process::owned::configure(&mut cmd_b);
+        let mut child_b = crate::process::owned::Child::new(spawn(&mut cmd_b).unwrap());
+        let pid_b = child_b.id().unwrap();
+
+        // Wait briefly for `sh` to spawn its `sleep 30` descendant.
+        let mut desc_a = Vec::new();
+        for _ in 0..40 {
+            desc_a = super::super::descendants(pid_a).await;
+            if !desc_a.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(!desc_a.is_empty(), "expected descendant process under chat-a");
+        let child_of_a = desc_a[0].pid as u32;
+        let child_ppid = super::super::proc_table::read()
+            .into_iter()
+            .find(|e| e.pid == child_of_a as i32)
+            .map(|e| e.ppid);
+        assert_eq!(
+            child_ppid,
+            Some(pid_a as i32),
+            "descendant must genuinely report chat-a shell as its kernel parent"
+        );
+
+        // Spawn an unrelated sibling placed directly into chat-a's process group
+        // without descending from chat-a; pgid matching MUST NOT authorize it.
+        let mut cmd_pgid_spoof = std::process::Command::new("sleep");
+        cmd_pgid_spoof.arg("30");
+        let target_pgid = pid_a as libc::pid_t;
+        // SAFETY: setpgid is async-signal-safe and targets the freshly forked child.
+        unsafe {
+            use std::os::unix::process::CommandExt as _;
+            cmd_pgid_spoof.pre_exec(move || {
+                if libc::setpgid(0, target_pgid) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut pgid_spoof = cmd_pgid_spoof.spawn().unwrap();
+        let spoof_pid = pgid_spoof.id();
+        // Verify the sibling genuinely joined chat-a's process group.
+        let spoof_pgid = unsafe { libc::getpgid(spoof_pid as libc::pid_t) };
+        assert_eq!(
+            spoof_pgid, target_pgid,
+            "spoof sibling must genuinely share chat-a's process group"
+        );
+
+        assert!(authorize_peer_pid_for_chat(pid_a, "peer-chat-a"));
+        assert!(authorize_peer_pid_for_chat(child_of_a, "peer-chat-a"));
+        assert!(!authorize_peer_pid_for_chat(pid_b, "peer-chat-a"));
+        assert!(!authorize_peer_pid_for_chat(spoof_pid, "peer-chat-a"));
+        assert!(authorize_peer_pid_for_chat(pid_b, "peer-chat-b"));
+        assert!(!authorize_peer_pid_for_chat(pid_a, "peer-chat-b"));
+        assert!(!authorize_peer_pid_for_chat(child_of_a, "peer-chat-b"));
+        assert!(!authorize_peer_pid_for_chat(std::process::id(), "peer-chat-a"));
+        assert!(!authorize_peer_pid_for_chat(pid_a, "peer-chat-unregistered"));
+
+        // Mismatched recorded birth time (simulating PID reuse) must be denied.
+        {
+            let mut st = state();
+            for entry in &mut st.active_origins {
+                if entry.0 == pid_a as i32 {
+                    entry.1 = entry.1.wrapping_add(1);
+                }
+            }
+        }
+        assert!(!authorize_peer_pid_for_chat(pid_a, "peer-chat-a"));
+        assert!(!authorize_peer_pid_for_chat(child_of_a, "peer-chat-a"));
+
+        let _ = pgid_spoof.kill();
+        let _ = pgid_spoof.wait();
+        child_a.shutdown(Duration::from_millis(100)).await;
+        child_b.shutdown(Duration::from_millis(100)).await;
     }
 }

@@ -35,6 +35,8 @@ fn request(harness: HarnessId, prompt: &str, cwd: &str) -> RunRequest {
         worktree: None,
         env: Default::default(),
         extra_mcp: Vec::new(),
+        system_instructions: None,
+        disable_native_subagents: false,
     }
 }
 

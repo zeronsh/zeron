@@ -72,6 +72,8 @@ async fn quiet_acp_prompt_stays_working_until_response() {
                 resume: None,
                 env: Default::default(),
                 extra_mcp: Vec::new(),
+                system_instructions: None,
+                disable_native_subagents: false,
             },
         },
     );

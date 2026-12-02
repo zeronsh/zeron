@@ -73,26 +73,147 @@ const SIDE_CHATS_ONLY: &str = "\n\n\
 Your own subagent tools are turned off in Zeron's settings: where you would start a \
 subagent, delegate through Zeron chats instead, with `create_chats` (or `create_chat`).";
 
+/// Compact developer/system instructions for CLI-first Zeron runs (or
+/// sandboxed Codex runs using the 2-tool compact MCP bridge).
+///
+/// Kept around ~150 tokens instead of injecting 58 tool schemas (~12,000+ tokens).
+pub fn cli_instructions(
+    waits: bool,
+    side_chats_only: bool,
+    delegation: crate::Delegation,
+    external_servers: &[String],
+    sandboxed_bridge: bool,
+    allow_external_pool_calls: bool,
+) -> String {
+    let mut out = if sandboxed_bridge {
+        if allow_external_pool_calls {
+            String::from(
+                "You are running in a Zeron chat (your sandboxed shell cannot reach Zeron's loopback endpoint directly). \
+                 Use the two Zeron MCP tools `zeron_discover` and `zeron_call` for Zeron tools (chats, devices, projects, remote commands, visuals, images, themes, plugins) and connected external MCP servers:\n\
+                 - `zeron_discover` with `{ \"kind\": \"zeron\", \"search\"?, \"tool\"? }` — list Zeron tools or fetch one tool's full schema (fetch `show_visual` before using it)\n\
+                 - `zeron_call` with `{ \"kind\": \"zeron\", \"tool\": \"<name>\", \"arguments\": {...} }` — run a Zeron tool as this chat (e.g. `{\"tool\":\"whoami\"}`)\n\
+                 - `zeron_discover` / `zeron_call` with `{ \"kind\": \"mcp\", \"server\"?, \"tool\"?, \"arguments\"? }` — discover and call external MCP server tools\n\
+                 Chats are named by id, unique id prefix, or exact title; `whoami` gives yours. \
+                 Show charts, tables, diagrams, dashboards, or 3D views with `show_visual` (inspect its schema first) and image files with `show_image`, before your final reply.",
+            )
+        } else {
+            String::from(
+                "You are running in a Zeron chat (your sandboxed shell cannot reach Zeron's loopback endpoint directly). \
+                 Use the two Zeron MCP tools `zeron_discover` and `zeron_call` for Zeron's own tools (chats, devices, projects, remote commands, visuals, images, themes, plugins):\n\
+                 - `zeron_discover` with `{ \"kind\": \"zeron\", \"search\"?, \"tool\"? }` — list Zeron tools or fetch one tool's full schema (fetch `show_visual` before using it)\n\
+                 - `zeron_call` with `{ \"kind\": \"zeron\", \"tool\": \"<name>\", \"arguments\": {...} }` — run a Zeron tool as this chat (e.g. `{\"tool\":\"whoami\"}`)\n\
+                 Connected external MCP servers are attached directly as approval-gated MCP tools — call those tools directly rather than through `zeron_call`.\n\
+                 Chats are named by id, unique id prefix, or exact title; `whoami` gives yours. \
+                 Show charts, tables, diagrams, dashboards, or 3D views with `show_visual` (inspect its schema first) and image files with `show_image`, before your final reply.",
+            )
+        }
+    } else {
+        String::from(
+            "You are running in a Zeron chat. Use the `zeron` CLI in your shell for Zeron tools (chats, devices, projects, remote commands, visuals, images, themes, plugins) and connected external MCP servers — fast and stateless, automatically authenticated as this chat:\n\
+             - `zeron tool list [--search <q>]` — list available Zeron tools\n\
+             - `zeron tool schema <name>` — inspect a tool's full schema and guide (run before `show_visual`)\n\
+             - `zeron tool call <name> --stdin` (preferred for prompts, messages, scripts, or sensitive payloads via heredoc/pipe) or `zeron tool call <name> '<json>'` for tiny calls (e.g. `zeron tool call whoami`)\n\
+             - `zeron mcp servers` / `zeron mcp tools [server] [--search <q>]` / `zeron mcp schema <server> <tool>` / `zeron mcp call <server> <tool> --stdin` — discover and call external MCP server tools\n\
+             Chats are named by id, unique id prefix, or exact title; `whoami` gives yours. \
+             Show charts, tables, diagrams, dashboards, or 3D views with `show_visual` (inspect its schema first) and image files with `show_image`, before your final reply.",
+        )
+    };
+    if !external_servers.is_empty() {
+        out.push_str("\n\nConnected external MCP servers: ");
+        out.push_str(&external_servers.join(", "));
+        out.push('.');
+    }
+    match delegation {
+        crate::Delegation::Off => {}
+        crate::Delegation::Parent => {
+            out.push_str("\n\n");
+            out.push_str(DELEGATES);
+        }
+        crate::Delegation::Child => {
+            out.push_str("\n\n");
+            out.push_str(DELEGATE);
+        }
+    }
+    if waits {
+        out.push_str("\n\nBefore ending a turn while background work you'll come back to is still running (tests, a build, a long check), call `wait_on_background` with its task id");
+        if sandboxed_bridge {
+            out.push_str(" (`zeron_call { tool: \"wait_on_background\", arguments: { task_ids: [...] } }`)");
+        } else {
+            out.push_str(" (`zeron tool call wait_on_background '{\"task_ids\":[...]}'`)");
+        }
+        out.push_str(" so this chat reads as waiting rather than finished; never for a dev server or a watcher.");
+    }
+    if side_chats_only {
+        out.push_str(SIDE_CHATS_ONLY);
+    }
+    out
+}
+
+/// Instructions for MCP `initialize` / `server/discover`: compact bridge
+/// instructions when `compact_bridge` is set, else full MCP instructions.
+pub(crate) fn instructions_for_mode(
+    waits: bool,
+    side_chats_only: bool,
+    delegation: crate::Delegation,
+    external_servers: &[String],
+    compact_bridge: bool,
+    allow_external_pool_calls: bool,
+) -> std::borrow::Cow<'static, str> {
+    if compact_bridge {
+        cli_instructions(
+            waits,
+            side_chats_only,
+            delegation,
+            external_servers,
+            true,
+            allow_external_pool_calls,
+        )
+        .into()
+    } else if allow_external_pool_calls {
+        instructions(waits, side_chats_only, delegation, external_servers)
+    } else {
+        instructions(waits, side_chats_only, delegation, &[])
+    }
+}
+
 /// What `initialize` tells the agent: with when to say it waits where it's
-/// offered `wait_on_background`, and the side-chat rule when its host turned
-/// the agent's own subagents off.
+/// offered `wait_on_background`, the side-chat rule when its host turned
+/// the agent's own subagents off, and the compact external MCP CLI + fallback
+/// discovery note whenever external MCP servers are connected.
 pub(crate) fn instructions(
     waits: bool,
     side_chats_only: bool,
     delegation: crate::Delegation,
+    external_servers: &[String],
 ) -> std::borrow::Cow<'static, str> {
     let parallel = match delegation {
         crate::Delegation::Off => PARALLEL,
         crate::Delegation::Parent => DELEGATES,
         crate::Delegation::Child => DELEGATE,
     };
-    if !waits && !side_chats_only && delegation == crate::Delegation::Off {
+    if !waits
+        && !side_chats_only
+        && delegation == crate::Delegation::Off
+        && external_servers.is_empty()
+    {
         return INSTRUCTIONS.into();
     }
     let waits = if waits { WAITS_ON_BACKGROUND } else { "" };
     let side_chats = if side_chats_only { SIDE_CHATS_ONLY } else { "" };
+    let external = if external_servers.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\n\nConnected external MCP servers: {}.\n\
+             Use the `zeron` CLI in your shell for external MCP tools (fast, stateless): \
+             `zeron mcp tools [server] [--search <q>]`, `zeron mcp schema <server> <tool>`, \
+             `zeron mcp call <server> <tool> '<json>'`. \
+             Without shell access, use `mcp_tools` and `mcp_call`.",
+            external_servers.join(", ")
+        )
+    };
     let base = INSTRUCTIONS.replace(PARALLEL, parallel);
-    format!("{base}{waits}{side_chats}").into()
+    format!("{base}{waits}{side_chats}{external}").into()
 }
 
 /// How often a call still running reports progress. Clients abort a call
@@ -103,6 +224,18 @@ const PROGRESS_EVERY: Duration = Duration::from_secs(30);
 /// The largest reply this server writes. Claude Code drops its stdio
 /// connection, for good, on a message past 16 MiB.
 const MAX_REPLY_BYTES: usize = 8 * 1024 * 1024;
+/// Maximum serialized byte length accepted for a JSON-RPC `id` at ingress so
+/// error/omission replies can never exceed [`MAX_REPLY_BYTES`] because of an
+/// oversized client-supplied request identifier.
+pub(crate) const MAX_JSONRPC_ID_BYTES: usize = 1024;
+
+/// Validate a JSON-RPC 2.0 request `id` at ingress: must be `null`, a JSON
+/// number, or a string whose serialized representation fits within
+/// [`MAX_JSONRPC_ID_BYTES`].
+pub(crate) fn validate_jsonrpc_id(id: &Value) -> bool {
+    matches!(id, Value::Null | Value::Number(_) | Value::String(_))
+        && serde_json::to_vec(id).is_ok_and(|bytes| bytes.len() <= MAX_JSONRPC_ID_BYTES)
+}
 
 /// Requests in flight, by id, so `notifications/cancelled` can stop one.
 type InFlight = Arc<Mutex<HashMap<String, tokio::task::AbortHandle>>>;
@@ -226,6 +359,13 @@ fn route(
     let params = object.get("params").cloned().unwrap_or(Value::Null);
     match (id, method) {
         (Some(id), Some(method)) => {
+            if !validate_jsonrpc_id(&id) {
+                return Some(error_response(
+                    Value::Null,
+                    INVALID_REQUEST,
+                    "invalid or oversized JSON-RPC id",
+                ));
+            }
             let tools = tools.clone();
             let out = out.clone();
             let key = id.to_string();
@@ -276,6 +416,30 @@ fn route(
 /// Answer one request. Public for tests and for embedding the dispatcher
 /// behind another transport.
 pub async fn handle_request(tools: &Tools, id: Value, method: &str, params: Value) -> Value {
+    handle_request_with_options(tools, id, method, params, false).await
+}
+
+/// Answer one request; when `full_tool_list` is true (e.g. CLI requests
+/// carrying `X-Zeron-Cli: 1`), `tools/list` returns the full Zeron tool
+/// catalog even if the grant uses `compact_bridge`.
+pub async fn handle_request_with_options(
+    tools: &Tools,
+    id: Value,
+    method: &str,
+    params: Value,
+    full_tool_list: bool,
+) -> Value {
+    handle_request_with_context(tools, id, method, params, full_tool_list, None).await
+}
+
+pub(crate) async fn handle_request_with_context(
+    tools: &Tools,
+    id: Value,
+    method: &str,
+    params: Value,
+    full_tool_list: bool,
+    peer_pid: Option<u32>,
+) -> Value {
     match method {
         "initialize" => {
             let requested = params
@@ -296,12 +460,22 @@ pub async fn handle_request(tools: &Tools, id: Value, method: &str, params: Valu
                         "name": "zeron",
                         "version": env!("CARGO_PKG_VERSION"),
                     },
-                    "instructions": instructions(tools.waits_on_background(), tools.side_chats_only(), tools.delegation()),
+                    "instructions": instructions_for_mode(
+                        tools.waits_on_background(),
+                        tools.side_chats_only(),
+                        tools.delegation(),
+                        &tools.external_server_names(),
+                        tools.is_compact_bridge(),
+                        tools.allows_external_pool_calls(),
+                    ),
                 }),
             )
         }
         "ping" => ok_response(id, json!({})),
-        "tools/list" => ok_response(id, json!({ "tools": tools.list_all().await })),
+        "tools/list" => match tools.list_for_mcp_with_source(full_tool_list, peer_pid).await {
+            Ok(listed) => ok_response(id, json!({ "tools": listed })),
+            Err(message) => error_response(id, INVALID_REQUEST, &message),
+        },
         "tools/call" => {
             let Some(name) = params.get("name").and_then(Value::as_str) else {
                 return error_response(id, INVALID_PARAMS, "tools/call needs a tool name");
@@ -313,8 +487,11 @@ pub async fn handle_request(tools: &Tools, id: Value, method: &str, params: Valu
                 .get("arguments")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
-            match tools.call(name, arguments).await {
-                Ok(value) => ok_response(
+            match tools
+                .call_mcp_with_source(name, arguments, full_tool_list, peer_pid)
+                .await
+            {
+                Ok(crate::tools::ToolOutcome::Value(value)) => ok_response(
                     id,
                     json!({
                         "content": [{ "type": "text", "text": pretty(&value) }],
@@ -322,6 +499,15 @@ pub async fn handle_request(tools: &Tools, id: Value, method: &str, params: Valu
                         "isError": false,
                     }),
                 ),
+                Ok(crate::tools::ToolOutcome::Raw(raw)) => {
+                    let mut result = serde_json::Map::new();
+                    result.insert("content".into(), Value::Array(raw.content));
+                    if let Some(structured) = raw.structured_content {
+                        result.insert("structuredContent".into(), wrap_structured(structured));
+                    }
+                    result.insert("isError".into(), Value::Bool(raw.is_error));
+                    ok_response(id, Value::Object(result))
+                }
                 Err(message) => ok_response(
                     id,
                     json!({
@@ -362,32 +548,118 @@ fn spawn_progress(token: Value, out: mpsc::Sender<String>) -> tokio::task::JoinH
     })
 }
 
-/// `response`, cut down to [`MAX_REPLY_BYTES`] when it is bigger: the
-/// structured copy goes, and the text is truncated with a pointer to paging.
-pub(crate) fn cap_reply(response: Value) -> Value {
-    if response.to_string().len() <= MAX_REPLY_BYTES {
+/// `response`, cut down to [`MAX_REPLY_BYTES`] when it is bigger:
+/// drops `structuredContent` first (preserving native media blocks if they
+/// fit), then truncates oversized text blocks without flattening image/audio
+/// blocks into text, and finally verifies the encoded JSON envelope fits
+/// strictly within [`MAX_REPLY_BYTES`].
+pub(crate) fn cap_reply(mut response: Value) -> Value {
+    let encoded_len = |v: &Value| serde_json::to_vec(v).map(|b| b.len()).unwrap_or(usize::MAX);
+    if encoded_len(&response) <= MAX_REPLY_BYTES {
         return response;
     }
-    let Some(result) = response.get("result") else {
-        return response;
-    };
-    let text = result["content"][0]["text"].as_str().unwrap_or_default();
-    let mut end = (MAX_REPLY_BYTES / 2).min(text.len());
-    while !text.is_char_boundary(end) {
-        end -= 1;
+    let is_error = response
+        .get("result")
+        .and_then(|r| r.get("isError"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    // Dropping the redundant `structuredContent` often halves the payload while
+    // preserving native `content` blocks (including image/audio/resource).
+    if let Some(result_obj) = response.get_mut("result").and_then(Value::as_object_mut) {
+        result_obj.remove("structuredContent");
     }
-    let cut = format!(
-        "{}\n… (reply cut short: too large to send whole. Ask for less, e.g. a smaller `limit` with `offset`.)",
-        &text[..end]
-    );
-    json!({
-        "jsonrpc": "2.0",
-        "id": response["id"],
-        "result": {
-            "content": [{ "type": "text", "text": cut }],
-            "isError": result["isError"],
-        },
-    })
+    if encoded_len(&response) <= MAX_REPLY_BYTES {
+        return response;
+    }
+    if let Some(result_obj) = response.get_mut("result").and_then(Value::as_object_mut) {
+        // Preserve non-text media blocks when they fit individually; trim text blocks
+        // to fit within budget.
+        if let Some(blocks) = result_obj.get_mut("content").and_then(Value::as_array_mut) {
+            let mut kept = Vec::with_capacity(blocks.len());
+            let mut budget = MAX_REPLY_BYTES.saturating_sub(2048);
+            for block in std::mem::take(blocks) {
+                let block_len = encoded_len(&block).saturating_add(1);
+                if block_len <= budget {
+                    budget = budget.saturating_sub(block_len);
+                    kept.push(block);
+                    continue;
+                }
+                if block.get("type").and_then(Value::as_str) == Some("text")
+                    && let Some(text) = block.get("text").and_then(Value::as_str)
+                {
+                    let mut end = (budget / 2).min(text.len());
+                    while !text.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    let cut = format!(
+                        "{}\n… (reply cut short: too large to send whole. Ask for less, e.g. a smaller `limit` with `offset`.)",
+                        &text[..end]
+                    );
+                    kept.push(json!({
+                        "type": "text",
+                        "text": cut,
+                    }));
+                    break;
+                }
+                let kind = block
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("content");
+                kept.push(json!({
+                    "type": "text",
+                    "text": format!("… (omitted oversized {kind} block: {block_len} bytes exceeds reply limit)")
+                }));
+                break;
+            }
+            if kept.is_empty() {
+                kept.push(json!({
+                    "type": "text",
+                    "text": "… (reply cut short: too large to send whole.)"
+                }));
+            }
+            result_obj.insert("content".into(), Value::Array(kept));
+            result_obj.insert("isError".into(), Value::Bool(is_error));
+        }
+    }
+    // Final guarantee: measure the actual encoded JSON-RPC envelope. Large
+    // sibling metadata fields or many small blocks can still push the envelope
+    // over `MAX_REPLY_BYTES`; replace with a small valid omission notice.
+    if encoded_len(&response) > MAX_REPLY_BYTES {
+        if let Some(obj) = response.as_object_mut() {
+            if obj.contains_key("result") {
+                obj.insert(
+                    "result".into(),
+                    json!({
+                        "content": [{
+                            "type": "text",
+                            "text": "… (reply omitted: serialized payload exceeded 8 MiB limit. Ask for less, e.g. a smaller `limit` with `offset`.)"
+                        }],
+                        "isError": is_error,
+                    }),
+                );
+            } else if let Some(err_obj) = obj.get("error").and_then(Value::as_object) {
+                let code = err_obj.get("code").and_then(Value::as_i64).unwrap_or(-32603);
+                obj.insert(
+                    "error".into(),
+                    json!({
+                        "code": code,
+                        "message": "error payload omitted: exceeded 8 MiB reply limit",
+                    }),
+                );
+            }
+        }
+    }
+    // Re-measure after fallback replacement: if an oversized/unrepresentable
+    // `id` (or unexpected extra top-level keys) still pushes the serialized
+    // envelope over `MAX_REPLY_BYTES`, return a bounded invalid-request reply.
+    if encoded_len(&response) > MAX_REPLY_BYTES {
+        return error_response(
+            Value::Null,
+            INVALID_REQUEST,
+            "response omitted: request id or envelope exceeded 8 MiB reply limit",
+        );
+    }
+    response
 }
 
 /// `structuredContent` must be an object; arrays and scalars are wrapped.
@@ -503,18 +775,18 @@ mod tests {
 
     #[test]
     fn side_chats_only_instructions_add_the_delegation_rule() {
-        assert_eq!(instructions(false, false, crate::Delegation::Off), INSTRUCTIONS);
-        let side_chats = instructions(false, true, crate::Delegation::Off);
+        assert_eq!(instructions(false, false, crate::Delegation::Off, &[]), INSTRUCTIONS);
+        let side_chats = instructions(false, true, crate::Delegation::Off, &[]);
         assert!(side_chats.starts_with(INSTRUCTIONS));
         assert!(side_chats.ends_with("with `create_chats` (or `create_chat`)."));
     }
 
     #[test]
     fn background_delegation_replaces_waiting_with_ending_the_turn() {
-        let parent = instructions(false, false, crate::Delegation::Parent);
+        let parent = instructions(false, false, crate::Delegation::Parent, &[]);
         assert!(!parent.contains(PARALLEL) && parent.contains(DELEGATES));
         assert!(parent.contains("show_image"), "the rest stands");
-        let child = instructions(true, false, crate::Delegation::Child);
+        let child = instructions(true, false, crate::Delegation::Child, &[]);
         assert!(child.contains(DELEGATE) && child.ends_with(WAITS_ON_BACKGROUND));
     }
 
@@ -532,10 +804,40 @@ mod tests {
             }),
         );
         let cut = cap_reply(big);
-        assert!(cut.to_string().len() <= MAX_REPLY_BYTES);
+        assert!(serde_json::to_vec(&cut).unwrap().len() <= MAX_REPLY_BYTES);
         assert_eq!(cut["id"], 2);
         assert!(cut["result"].get("structuredContent").is_none());
         assert!(cut["result"]["content"][0]["text"].as_str().unwrap().ends_with("`offset`.)"));
+
+        // Oversized metadata on result or extra fields on a text block must
+        // STILL respect the final 8 MiB serialized envelope cap and preserve isError.
+        let giant_meta = "x".repeat(MAX_REPLY_BYTES + 4096);
+        let with_meta = ok_response(
+            json!(3),
+            json!({
+                "content": [{ "type": "text", "text": "short", "extraBlob": giant_meta }],
+                "_meta": { "huge": giant_meta },
+                "isError": true,
+            }),
+        );
+        let cut_meta = cap_reply(with_meta);
+        assert!(serde_json::to_vec(&cut_meta).unwrap().len() <= MAX_REPLY_BYTES);
+        assert_eq!(cut_meta["id"], 3);
+        assert_eq!(cut_meta["result"]["isError"], true);
+        assert!(cut_meta["result"]["content"][0]["text"].as_str().is_some());
+
+        // Oversized JSON-RPC ID must be rejected at ingress AND never push the
+        // final fallback envelope past `MAX_REPLY_BYTES`.
+        let giant_id = Value::String("i".repeat(MAX_REPLY_BYTES + 1024));
+        assert!(!validate_jsonrpc_id(&giant_id));
+        assert!(!validate_jsonrpc_id(&json!({ "nested": "object" })));
+        assert!(validate_jsonrpc_id(&json!("req-123")));
+        assert!(validate_jsonrpc_id(&json!(42)));
+        let oversized_id_reply = ok_response(giant_id, json!({ "ok": true }));
+        let bounded = cap_reply(oversized_id_reply);
+        assert!(serde_json::to_vec(&bounded).unwrap().len() <= MAX_REPLY_BYTES);
+        assert_eq!(bounded["id"], Value::Null);
+        assert_eq!(bounded["error"]["code"], INVALID_REQUEST);
     }
 
     #[tokio::test(start_paused = true)]
@@ -557,11 +859,15 @@ mod tests {
     #[test]
     fn only_an_agent_offered_wait_on_background_is_told_when_to_use_it() {
         assert!(!INSTRUCTIONS.contains("wait_on_background"));
-        let waits = instructions(true, false, crate::Delegation::Off);
+        let waits = instructions(true, false, crate::Delegation::Off, &[]);
         assert!(waits.starts_with(INSTRUCTIONS));
         assert!(waits.contains("call `wait_on_background`"));
-        let both = instructions(true, true, crate::Delegation::Off);
+        let both = instructions(true, true, crate::Delegation::Off, &[]);
         assert!(both.contains("call `wait_on_background`"));
         assert!(both.ends_with("with `create_chats` (or `create_chat`)."));
+        let with_ext = instructions(false, false, crate::Delegation::Off, &["linear".into(), "slack".into()]);
+        assert!(with_ext.contains("Connected external MCP servers: linear, slack."));
+        assert!(with_ext.contains("zeron mcp tools"));
+        assert!(with_ext.contains("mcp_tools"));
     }
 }
