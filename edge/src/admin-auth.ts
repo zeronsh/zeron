@@ -12,14 +12,18 @@
 import type { Env } from "./env";
 import { exchange, listOrgs, WorkOsAuthFailed } from "./workos";
 
-const adminBearerMatches = async (request: Request, adminToken: string): Promise<boolean> => {
+export const adminBearerMatches = async (request: Request, adminToken: string): Promise<boolean> => {
   const header = request.headers.get("authorization") ?? "";
   const token = header.toLowerCase().startsWith("bearer ") ? header.slice(7).trim() : "";
   if (!token) return false;
+  return constantTimeEqualStrings(token, adminToken);
+};
+
+export const constantTimeEqualStrings = async (left: string, right: string): Promise<boolean> => {
   const enc = new TextEncoder();
   const [a, b] = await Promise.all([
-    crypto.subtle.digest("SHA-256", enc.encode(token)),
-    crypto.subtle.digest("SHA-256", enc.encode(adminToken))
+    crypto.subtle.digest("SHA-256", enc.encode(left)),
+    crypto.subtle.digest("SHA-256", enc.encode(right))
   ]);
   const av = new Uint8Array(a);
   const bv = new Uint8Array(b);
@@ -30,6 +34,30 @@ const adminBearerMatches = async (request: Request, adminToken: string): Promise
 
 export interface AdminSession {
   readonly v: 1;
+  readonly userId: string;
+  readonly email: string;
+  readonly name: string | null;
+  readonly orgIds: readonly string[];
+  readonly exp: number;
+}
+
+export interface AdminMcpAuthState {
+  readonly clientId: string;
+  readonly redirectUri: string;
+  readonly clientState: string;
+  readonly codeChallenge: string;
+  readonly resource: string;
+  readonly scope: string;
+}
+
+export interface AdminMcpAuthCodePayload {
+  readonly v: 1;
+  readonly typ: "mcp_code";
+  readonly clientId: string;
+  readonly redirectUri: string;
+  readonly codeChallenge: string;
+  readonly resource: string;
+  readonly scope: string;
   readonly userId: string;
   readonly email: string;
   readonly name: string | null;
@@ -49,16 +77,18 @@ export type AdminAuthResult =
   | { readonly ok: false; readonly status: 401 | 403; readonly reason: "unauthenticated" | "forbidden"; readonly email?: string; readonly userId?: string };
 
 const SESSION_TTL_SECONDS = 12 * 60 * 60;
-const STATE_TTL_SECONDS = 10 * 60;
-const WORKOS_AUTHORIZE_URL = "https://api.workos.com/user_management/authorize";
+export const STATE_TTL_SECONDS = 10 * 60;
+export const MCP_CODE_TTL_SECONDS = 120;
+export const MCP_CODE_PREFIX = "zmac_";
+export const WORKOS_AUTHORIZE_URL = "https://api.workos.com/user_management/authorize";
 
-const b64urlEncode = (bytes: Uint8Array): string => {
+export const b64urlEncode = (bytes: Uint8Array): string => {
   let binary = "";
   for (const b of bytes) binary += String.fromCharCode(b);
   return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 };
 
-const b64urlDecode = (str: string): Uint8Array | undefined => {
+export const b64urlDecode = (str: string): Uint8Array | undefined => {
   try {
     const padded = str.replace(/-/g, "+").replace(/_/g, "/") + "=".repeat((4 - (str.length % 4)) % 4);
     const binary = atob(padded);
@@ -70,13 +100,15 @@ const b64urlDecode = (str: string): Uint8Array | undefined => {
   }
 };
 
-const randomToken = (bytes = 32): string => {
+export const randomToken = (bytes = 32): string => {
   const buf = new Uint8Array(bytes);
   crypto.getRandomValues(buf);
   return b64urlEncode(buf);
 };
 
-const signingSecret = (env: Pick<Env, "ADMIN_SESSION_SECRET" | "WORKOS_API_KEY" | "ADMIN_TOKEN" | "AUTH_MODE">): string | undefined => {
+export const signingSecret = (
+  env: Pick<Env, "ADMIN_SESSION_SECRET" | "WORKOS_API_KEY" | "ADMIN_TOKEN" | "AUTH_MODE">
+): string | undefined => {
   if (env.ADMIN_SESSION_SECRET?.trim()) return `explicit:${env.ADMIN_SESSION_SECRET.trim()}`;
   if (env.WORKOS_API_KEY?.trim()) return `workos-derived-admin-session-v1:${env.WORKOS_API_KEY.trim()}`;
   if (env.ADMIN_TOKEN?.trim()) return `token-derived-admin-session-v1:${env.ADMIN_TOKEN.trim()}`;
@@ -134,13 +166,13 @@ const isHttps = (url: URL): boolean => url.protocol === "https:";
 export const sessionCookieName = (url: URL): string => (isHttps(url) ? "__Host-zeron_admin" : "zeron_admin");
 export const stateCookieName = (url: URL): string => (isHttps(url) ? "__Host-zeron_admin_state" : "zeron_admin_state");
 
-const formatCookie = (name: string, value: string, url: URL, maxAgeSeconds: number): string => {
+export const formatCookie = (name: string, value: string, url: URL, maxAgeSeconds: number): string => {
   const parts = [`${name}=${value}`, "Path=/", "HttpOnly", "SameSite=Lax", `Max-Age=${maxAgeSeconds}`];
   if (isHttps(url)) parts.push("Secure");
   return parts.join("; ");
 };
 
-const clearCookie = (name: string, url: URL): string => formatCookie(name, "", url, 0);
+export const clearCookie = (name: string, url: URL): string => formatCookie(name, "", url, 0);
 
 /** Parse `ADMIN_ACCESS` into normalized entries. */
 export const parseAdminAccess = (raw: string | undefined): string[] =>
@@ -235,7 +267,7 @@ const escapeHtml = (value: string): string =>
     .replace(/"/g, "&quot;")
     .replace(/'/g, "&#39;");
 
-const errorPage = (title: string, detail: string, status: number, extraHtml = "", headers: HeadersInit = {}): Response => {
+export const errorPage = (title: string, detail: string, status: number, extraHtml = "", headers: HeadersInit = {}): Response => {
   const h = new Headers({
     "content-type": "text/html; charset=utf-8",
     "cache-control": "no-store",
@@ -264,6 +296,21 @@ const errorPage = (title: string, detail: string, status: number, extraHtml = ""
   <a class="btn" href="/auth/logout">Back to sign in</a>
 </div></body></html>`;
   return new Response(body, { status, headers: h });
+};
+
+export const mcpCallbackRedirect = (
+  redirectUri: string,
+  params: Record<string, string>,
+  url: URL,
+  clearStateCookie = true
+): Response => {
+  const target = new URL(redirectUri);
+  for (const [k, v] of Object.entries(params)) {
+    if (v) target.searchParams.set(k, v);
+  }
+  const headers = new Headers({ location: target.toString(), "cache-control": "no-store" });
+  if (clearStateCookie) headers.append("set-cookie", clearCookie(stateCookieName(url), url));
+  return new Response(null, { status: 302, headers });
 };
 
 /** Handle `/auth/login`, `/auth/callback`, `/auth/logout`, and `/api/me` on the admin host. */
@@ -334,15 +381,25 @@ export const handleAdminAuthRoute = async (
     if (!secret || !env.WORKOS_API_KEY) {
       return errorPage("WorkOS not configured", "WORKOS_API_KEY is not set on this Worker.", 503);
     }
+    const cookies = parseCookies(request.headers.get("cookie"));
+    const saved = await verifyCookiePayload<{ state?: string; exp?: number; mcp?: AdminMcpAuthState }>(
+      secret,
+      cookies[stateCookieName(url)]
+    );
     const errParam = url.searchParams.get("error");
     if (errParam) {
       const desc = url.searchParams.get("error_description") ?? errParam;
+      if (saved?.mcp && saved.exp && saved.exp > nowMs) {
+        return mcpCallbackRedirect(
+          saved.mcp.redirectUri,
+          { error: "access_denied", error_description: desc, state: saved.mcp.clientState },
+          url
+        );
+      }
       return errorPage("Sign-in cancelled", desc, 400, "", { "set-cookie": clearCookie(stateCookieName(url), url) });
     }
     const code = url.searchParams.get("code");
     const state = url.searchParams.get("state");
-    const cookies = parseCookies(request.headers.get("cookie"));
-    const saved = await verifyCookiePayload<{ state?: string; exp?: number }>(secret, cookies[stateCookieName(url)]);
     if (!code || !state || !saved?.state || saved.state !== state || !saved.exp || saved.exp <= nowMs) {
       return errorPage("Sign-in expired", "The login state was missing or expired. Please try signing in again.", 400, "", {
         "set-cookie": clearCookie(stateCookieName(url), url)
@@ -354,6 +411,13 @@ export const handleAdminAuthRoute = async (
       exchanged = await exchange(env, env.WORKOS_API_KEY, code);
     } catch (e) {
       const msg = e instanceof WorkOsAuthFailed ? e.message : "Could not complete WorkOS sign-in.";
+      if (saved.mcp) {
+        return mcpCallbackRedirect(
+          saved.mcp.redirectUri,
+          { error: "access_denied", error_description: msg, state: saved.mcp.clientState },
+          url
+        );
+      }
       return errorPage("Sign-in failed", msg, 401, "", { "set-cookie": clearCookie(stateCookieName(url), url) });
     }
 
@@ -373,6 +437,17 @@ export const handleAdminAuthRoute = async (
       orgIds
     };
     if (!isAdminAllowed(env, identity)) {
+      if (saved.mcp) {
+        return mcpCallbackRedirect(
+          saved.mcp.redirectUri,
+          {
+            error: "access_denied",
+            error_description: `WorkOS account ${exchanged.user.email} is not authorized in ADMIN_ACCESS.`,
+            state: saved.mcp.clientState
+          },
+          url
+        );
+      }
       const headers = new Headers();
       headers.append("set-cookie", clearCookie(stateCookieName(url), url));
       headers.append("set-cookie", clearCookie(sessionCookieName(url), url));
@@ -386,6 +461,29 @@ export const handleAdminAuthRoute = async (
     }
 
     const fullName = [exchanged.user.firstName, exchanged.user.lastName].filter(Boolean).join(" ").trim() || null;
+    if (saved.mcp) {
+      const mcpCodePayload: AdminMcpAuthCodePayload = {
+        v: 1,
+        typ: "mcp_code",
+        clientId: saved.mcp.clientId,
+        redirectUri: saved.mcp.redirectUri,
+        codeChallenge: saved.mcp.codeChallenge,
+        resource: saved.mcp.resource,
+        scope: saved.mcp.scope,
+        userId: exchanged.user.id,
+        email: exchanged.user.email,
+        name: fullName,
+        orgIds,
+        exp: nowMs + MCP_CODE_TTL_SECONDS * 1000
+      };
+      const signedCode = `${MCP_CODE_PREFIX}${await signCookiePayload(secret, mcpCodePayload)}`;
+      return mcpCallbackRedirect(
+        saved.mcp.redirectUri,
+        { code: signedCode, state: saved.mcp.clientState },
+        url
+      );
+    }
+
     const session: AdminSession = {
       v: 1,
       userId: exchanged.user.id,

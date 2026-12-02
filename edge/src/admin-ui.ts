@@ -10,6 +10,8 @@
  */
 import { handleAdminAuthRoute } from "./admin-auth";
 import { handleAdminErrorsApi } from "./admin-errors";
+import { handleAdminMcpRoute } from "./admin-mcp";
+import { handleAdminOAuthRoute } from "./admin-oauth";
 import type { Env } from "./env";
 
 const ADMIN_HOSTS = new Set(["admin.zeron.sh", "admin-staging.zeron.sh", "admin.localhost"]);
@@ -75,6 +77,12 @@ export const handleAdminDashboard = async (
       { headers: { "content-type": "application/json", "cache-control": "no-store" } }
     );
   }
+
+  const oauth = await handleAdminOAuthRoute(request, env, url, nowMs);
+  if (oauth) return oauth;
+
+  const mcp = await handleAdminMcpRoute(request, env, url, nowMs);
+  if (mcp) return mcp;
 
   const auth = await handleAdminAuthRoute(request, env, url, nowMs);
   if (auth) return auth;

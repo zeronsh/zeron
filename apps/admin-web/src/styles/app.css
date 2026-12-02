@@ -255,7 +255,8 @@
 
 .app-shell {
   height: 100vh;
-  width: 100vw;
+  height: 100dvh;
+  width: 100%;
   display: flex;
   overflow: hidden;
   background: var(--bg-base);
@@ -1424,6 +1425,9 @@
    ============================================================================ */
 
 .inspector-pane {
+  flex: 1;
+  min-width: 0;
+  width: 100%;
   display: flex;
   flex-direction: column;
   height: 100%;
@@ -1474,6 +1478,34 @@
   white-space: pre;
 }
 
+.inspector-mobile-bar {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  height: 46px;
+  padding: 0 12px 0 8px;
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--bg-window);
+}
+
+.inspector-back-btn {
+  height: 32px;
+  padding: 0 10px 0 6px;
+  font-size: 13px;
+  font-weight: 520;
+  color: var(--ink);
+}
+
+.inspector-mobile-id {
+  font-size: 11px;
+  color: var(--ink-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .inspector-head {
   flex-shrink: 0;
   padding: 16px 20px 14px;
@@ -1488,10 +1520,12 @@
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
-  gap: 12px;
+  flex-wrap: wrap;
+  gap: 10px 12px;
 }
 
 .inspector-title-group {
+  flex: 1 1 240px;
   min-width: 0;
   display: flex;
   flex-direction: column;
@@ -1531,6 +1565,7 @@
 .inspector-actions {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 6px;
   flex-shrink: 0;
 }
@@ -1893,13 +1928,19 @@
 }
 
 /* Impact: Affected Users & Breakdowns */
+.users-table-wrap {
+  width: 100%;
+  overflow-x: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-recessed);
+  -webkit-overflow-scrolling: touch;
+}
+
 .users-table {
   width: 100%;
   border-collapse: collapse;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-md);
-  overflow: hidden;
-  background: var(--bg-recessed);
+  background: transparent;
   font-size: 12px;
 }
 
@@ -2698,6 +2739,11 @@
     display: inline-flex;
   }
 
+  .desktop-only,
+  .inline-search .kbd {
+    display: none !important;
+  }
+
   .app-rail {
     position: fixed;
     top: 0;
@@ -2736,20 +2782,74 @@
     border: 0;
   }
 
-  .page-header,
-  .overview-band,
-  .filter-bar,
-  .ledger-cols-head,
-  .issue-row-wide,
-  .ledger-foot {
-    padding-left: 16px;
-    padding-right: 16px;
+  /* Natural page-level scroll when browsing the issue list on mobile */
+  .errors-page:not(.mobile-inspecting) {
+    overflow-y: auto;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  .errors-page:not(.mobile-inspecting) .errors-body {
+    flex: 1 0 auto;
+    overflow: visible;
+  }
+
+  .errors-page:not(.mobile-inspecting) .ledger-pane {
+    height: auto;
+  }
+
+  .errors-page:not(.mobile-inspecting) .ledger-scroll {
+    overflow-y: visible;
+    padding-bottom: calc(16px + env(safe-area-inset-bottom));
+  }
+
+  /* Single-pane mobile inspector with sticky back bar and full-height scroll */
+  .errors-page.mobile-inspecting .inspector-pane {
+    overflow-y: auto;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  .errors-page.mobile-inspecting .inspector-mobile-bar {
+    position: sticky;
+    top: 0;
+    z-index: 15;
+  }
+
+  .errors-page.mobile-inspecting .inspector-tabs {
+    flex: 1 0 auto;
+  }
+
+  .errors-page.mobile-inspecting .inspector-tabs [data-slot="tabs-panel"] {
+    overflow-y: visible;
+    padding: 14px 14px calc(28px + env(safe-area-inset-bottom));
+  }
+
+  .page-header {
+    position: sticky;
+    top: 0;
+    z-index: 12;
+    background: var(--bg-window);
+    height: auto;
+    min-height: 48px;
+    padding: 8px 14px;
+    flex-wrap: wrap;
+    row-gap: 8px;
   }
 
   .overview-band {
     flex-direction: column;
     align-items: stretch;
-    gap: 18px;
+    padding: 14px;
+    gap: 14px;
+  }
+
+  .metrics-row {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 10px 14px;
+  }
+
+  .metric-value {
+    font-size: 20px;
   }
 
   .activity-chart {
@@ -2757,16 +2857,126 @@
     min-width: 0;
   }
 
-  .ledger-cols-head,
-  .issue-row-wide {
-    grid-template-columns: minmax(0, 1fr) 64px 72px;
+  .filter-bar {
+    padding: 10px 14px;
+    gap: 8px;
   }
 
-  .ledger-cols-head > :nth-child(2),
-  .ledger-cols-head > :nth-child(4),
-  .issue-row-wide .issue-col-tags,
-  .issue-row-wide > :nth-child(4) {
+  .filter-bar-left {
+    width: 100%;
+  }
+
+  .inline-search {
+    width: 100%;
+    height: 36px;
+  }
+
+  /* 16px prevents iOS Safari automatic viewport zoom on input focus */
+  .inline-search-input,
+  .notes-textarea {
+    font-size: 16px;
+  }
+
+  .facet-select-trigger,
+  .sort-select-trigger {
+    height: 32px;
+  }
+
+  .filter-bar-right {
+    width: 100%;
+    justify-content: space-between;
+  }
+
+  .issue-row-compact {
+    padding: 12px 14px;
+    gap: 10px;
+  }
+
+  .issue-row-compact .issue-row-title {
+    white-space: normal;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    line-height: 1.35;
+    word-break: break-word;
+  }
+
+  .ledger-foot,
+  .ledger-compact .ledger-foot {
+    padding: 10px 14px calc(10px + env(safe-area-inset-bottom));
+  }
+
+  .inspector-head {
+    padding: 12px 14px;
+  }
+
+  .inspector-actions .btn {
+    height: 32px;
+  }
+
+  .occurrence-bar {
+    padding: 8px 14px;
+    flex-wrap: wrap;
+  }
+
+  .inspector-tabs [data-slot="tabs-list"] {
+    padding: 0 10px;
+    overflow-x: auto;
+    scrollbar-width: none;
+    white-space: nowrap;
+  }
+
+  .inspector-tabs [data-slot="tabs-list"]::-webkit-scrollbar {
     display: none;
+  }
+
+  .inspector-tabs [data-slot="tabs-tab"] {
+    flex-shrink: 0;
+  }
+}
+
+@media (max-width: 600px) {
+  .page-header-right {
+    width: 100%;
+    justify-content: space-between;
+  }
+
+  .page-header-right [data-slot="segmented-control"] {
+    flex: 1;
+    height: 32px;
+  }
+
+  .page-header-right [data-slot="segmented-control-item"] {
+    flex: 1;
+    padding: 0 4px;
+    font-size: 11.5px;
+  }
+
+  .metrics-row {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px 16px;
+  }
+
+  .kv-row {
+    grid-template-columns: 1fr;
+    gap: 2px;
+    padding: 8px 11px;
+  }
+
+  .crumb-row {
+    grid-template-columns: auto minmax(0, 1fr);
+    gap: 4px 8px;
+  }
+
+  .crumb-msg {
+    grid-column: 1 / -1;
+  }
+
+  [data-slot="toast-viewport"] {
+    left: 12px;
+    right: 12px;
+    bottom: calc(12px + env(safe-area-inset-bottom));
+    width: auto;
   }
 }
 
