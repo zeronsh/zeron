@@ -267,13 +267,18 @@ local function name_of(r: any): string
 	return if r.kind == "zeron" then "Zeron" else r.name or ""
 end
 
--- Running chats on its device: updating its Zeron restarts its engine, which
--- stops them, and they carry on after. (One waiting on background work counts:
--- the restart ends that work too.)
-local function running_on(device: string, here: boolean): number
+-- Counts the chats that restarting this row's Zeron would stop: chats on the
+-- row's device that are working, asking for input, or waiting on background
+-- work. This Mac's row has an empty `device`, so it uses this device's id.
+local function running_on(r: any): number
+	local now = sessions.now:get()
+	local device = if r.here then now.here else r.device
+	if device == nil or device == "" then
+		return 0
+	end
 	local n = 0
-	for _, c in sessions.now:get().chats or {} do
-		if (c.device == device or (here and device == "")) and (c.status == "working" or c.status == "input" or c.status == "waiting") then
+	for _, c in now.chats or {} do
+		if c.device == device and (c.status == "working" or c.status == "input" or c.status == "waiting") then
 			n += 1
 		end
 	end
@@ -299,7 +304,7 @@ local function line_of(r: any): string
 	elseif p == "verifying" then
 		return locale.s("shell.updates.verifying")
 	elseif p == "ready" then
-		local n = running_on("", true)
+		local n = running_on(r)
 		if n > 0 then
 			return locale.s("shell.updates.stops_chats", { n = n })
 		end
@@ -320,7 +325,7 @@ local function line_of(r: any): string
 		if r.action == nil then
 			return locale.s("shell.updates.update_there", { versions = versions })
 		end
-		local n = running_on(r.device, false)
+		local n = running_on(r)
 		if n > 0 then
 			return locale.s("shell.updates.stops_chats", { n = n })
 		end
@@ -331,7 +336,7 @@ end
 local function label_of(r: any): string
 	local a = r.action
 	if a == "update" then
-		if r.kind == "zeron" and not r.here and running_on(r.device, false) > 0 then
+		if r.kind == "zeron" and not r.here and running_on(r) > 0 then
 			return locale.s("shell.updates.update_anyway")
 		end
 		return locale.s("shell.updates.update")
@@ -508,7 +513,7 @@ local function signature(): string
 			r.installed or "",
 			r.latest or "",
 			tostring(r.connected),
-			tostring(if r.kind == "zeron" and not r.here then running_on(r.device, false) else 0),
+			tostring(if r.kind == "zeron" then running_on(r) else 0),
 		}, "\0"))
 	end
 	return table.concat(parts, "\n")
@@ -526,7 +531,7 @@ local function plan(list: { any }): any
 			out.here = r
 		elseif go then
 			table.insert(out.zerons, r)
-			out.chats += running_on(r.device, false)
+			out.chats += running_on(r)
 		elseif r.phase == "available" and not r.connected then
 			table.insert(out.skipped, { r = r, why = locale.s("shell.updates.offline") })
 		elseif r.phase == "available" and r.action == "steps" then
