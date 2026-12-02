@@ -281,13 +281,13 @@ const rowToReviewView = (row: ReviewRow): PrReviewRunView => ({
   completedAt: row.completed_at
 });
 
-export const upsertSyncedPr = async (
+const buildUpsertSyncedPrStmt = (
   db: D1Database,
   repo: string,
   pr: GitHubPrSummary,
   nowMs: number
-): Promise<void> => {
-  await db
+): D1PreparedStatement =>
+  db
     .prepare(
       `INSERT INTO admin_pull_requests
          (repo, pr_number, github_id, title, body, state, draft, author_login, author_avatar,
@@ -336,8 +336,22 @@ export const upsertSyncedPr = async (
       pr.createdAt,
       pr.updatedAt,
       nowMs
-    )
-    .run();
+    );
+
+export const upsertSyncedPr = async (
+  db: D1Database,
+  repo: string,
+  pr: GitHubPrSummary,
+  nowMs: number
+): Promise<void> => {
+  await buildUpsertSyncedPrStmt(db, repo, pr, nowMs).run();
+};
+
+const runBatchedD1 = async (db: D1Database, stmts: readonly D1PreparedStatement[]): Promise<void> => {
+  const chunkSize = 40;
+  for (let i = 0; i < stmts.length; i += chunkSize) {
+    await db.batch([...stmts.slice(i, i + chunkSize)]);
+  }
 };
 
 const syncPrCommentsToD1 = async (
@@ -347,9 +361,10 @@ const syncPrCommentsToD1 = async (
   prNumber: number
 ): Promise<void> => {
   const comments = await listPullRequestComments(token, repo, prNumber);
-  for (const c of comments) {
+  if (comments.length === 0) return;
+  const stmts = comments.map((c) => {
     const id = `gh_${c.kind}_${c.githubCommentId}`;
-    await db
+    return db
       .prepare(
         `INSERT INTO admin_pr_comments
            (id, repo, pr_number, github_comment_id, kind, author_login, author_avatar, body, path, line, review_state, html_url, posted_via_admin, created_at, updated_at)
@@ -374,10 +389,9 @@ const syncPrCommentsToD1 = async (
         c.htmlUrl,
         c.createdAt,
         c.updatedAt
-      )
-      .run()
-      .catch(() => undefined);
-  }
+      );
+  });
+  await runBatchedD1(db, stmts).catch(() => undefined);
 };
 
 // ── Shared Service Functions (HTTP + MCP) ────────────────────────────────────
@@ -420,8 +434,10 @@ export const syncPullRequestsService = async (
         errors.push({ repo, error: single.error });
         continue;
       }
-      await upsertSyncedPr(env.ERRORS_DB, repo, single.pr, nowMs);
-      await syncPrCommentsToD1(env.ERRORS_DB, bot.token, repo, options.prNumber);
+      await Promise.all([
+        upsertSyncedPr(env.ERRORS_DB, repo, single.pr, nowMs),
+        syncPrCommentsToD1(env.ERRORS_DB, bot.token, repo, options.prNumber)
+      ]);
       syncedCount++;
       syncedRepos.push(repo);
       continue;
@@ -438,7 +454,7 @@ export const syncPullRequestsService = async (
       continue;
     }
 
-    // Fetch full diff stats (additions/deletions/changed_files) for the top 8 open PRs
+    // Fetch full diff stats (additions/deletions/changed_files) for the top 8 open PRs in parallel
     const openTop = listed.prs.filter((p) => p.state === "open").slice(0, 8);
     const enriched = new Map<number, GitHubPrSummary>();
     await Promise.all(
@@ -448,9 +464,12 @@ export const syncPullRequestsService = async (
       })
     );
 
-    for (const pr of listed.prs) {
-      await upsertSyncedPr(env.ERRORS_DB, repo, enriched.get(pr.number) ?? pr, nowMs);
-      syncedCount++;
+    const stmts = listed.prs.map((pr) =>
+      buildUpsertSyncedPrStmt(env.ERRORS_DB!, repo, enriched.get(pr.number) ?? pr, nowMs)
+    );
+    if (stmts.length > 0) {
+      await runBatchedD1(env.ERRORS_DB, stmts);
+      syncedCount += stmts.length;
     }
     syncedRepos.push(repo);
   }
@@ -530,9 +549,13 @@ export const listPullRequestsService = async (
   const limit = Math.min(100, Math.max(1, params.limit ?? 50));
   const offset = Math.max(0, params.offset ?? 0);
 
-  const [rows, countRow, repoRows, metricsRow, activeRow] = await Promise.all([
+  const [rows, countRow, repoRows, metricsRow, activeRow, settings] = await Promise.all([
     env.ERRORS_DB.prepare(
-      `SELECT * FROM admin_pull_requests ${whereSql} ORDER BY ${orderSql} LIMIT ? OFFSET ?`
+      `SELECT repo, pr_number, github_id, title, '' AS body, state, draft, author_login, author_avatar,
+              head_ref, head_sha, base_ref, base_sha, additions, deletions, changed_files,
+              labels_json, review_decision, html_url, latest_review_id, latest_score, latest_grade,
+              open_p0_count, open_p1_count, open_p2_count, created_at, updated_at, synced_at
+       FROM admin_pull_requests ${whereSql} ORDER BY ${orderSql} LIMIT ? OFFSET ?`
     )
       .bind(...binds, limit, offset)
       .all<PrRow>(),
@@ -557,10 +580,10 @@ export const listPullRequestsService = async (
     }>(),
     env.ERRORS_DB.prepare(
       `SELECT COUNT(*) AS cnt FROM admin_pr_reviews WHERE status IN ('queued', 'running')`
-    ).first<{ cnt: number }>()
+    ).first<{ cnt: number }>(),
+    loadAdminSettings(env)
   ]);
 
-  const settings = await loadAdminSettings(env);
   const repoSet = new Set<string>([...settings.syncedRepos, ...repoRows.results.map((r) => r.repo)]);
 
   return {
@@ -580,6 +603,35 @@ export const listPullRequestsService = async (
   };
 };
 
+export const getPullRequestFilesService = async (
+  env: Env,
+  repo: string,
+  prNumber: number
+): Promise<{ readonly files: readonly PrFileSummary[] }> => {
+  const bot = await getBotTokenForRepo(env, { repo, permissions: "read" });
+  if (!bot.ok) return { files: [] };
+  const files = await listPullRequestFiles(bot.token, repo, prNumber);
+  return { files };
+};
+
+interface CommentRow {
+  id: string;
+  repo: string;
+  pr_number: number;
+  github_comment_id: number | null;
+  kind: string;
+  author_login: string;
+  author_avatar: string | null;
+  body: string;
+  path: string | null;
+  line: number | null;
+  review_state: string | null;
+  html_url: string | null;
+  posted_via_admin: number;
+  created_at: number;
+  updated_at: number;
+}
+
 export const getPullRequestDetailService = async (
   env: Env,
   repo: string,
@@ -598,63 +650,65 @@ export const getPullRequestDetailService = async (
   };
 } | null> => {
   if (!env.ERRORS_DB) throw new Error("ERRORS_DB is not configured.");
+  const db = env.ERRORS_DB;
+  const wantFiles = options.includeFiles !== false;
+  const wantRefresh = Boolean(options.refreshFromGitHub);
 
-  let prRow = await env.ERRORS_DB.prepare(
-    `SELECT * FROM admin_pull_requests WHERE repo = ? AND pr_number = ?`
-  )
-    .bind(repo, prNumber)
-    .first<PrRow>();
+  // Run D1 reads + connection status lookups in parallel immediately (zero GitHub wait on warm cache)
+  const [initialPrRow, reviewRows, initialCommentRows, chatgptConn, githubConn] = await Promise.all([
+    db
+      .prepare(`SELECT * FROM admin_pull_requests WHERE repo = ? AND pr_number = ?`)
+      .bind(repo, prNumber)
+      .first<PrRow>(),
+    db
+      .prepare(`SELECT * FROM admin_pr_reviews WHERE repo = ? AND pr_number = ? ORDER BY created_at DESC LIMIT 20`)
+      .bind(repo, prNumber)
+      .all<ReviewRow>(),
+    db
+      .prepare(`SELECT * FROM admin_pr_comments WHERE repo = ? AND pr_number = ? ORDER BY created_at ASC LIMIT 200`)
+      .bind(repo, prNumber)
+      .all<CommentRow>(),
+    options.userId ? getChatGptConnectionStatus(env) : Promise.resolve(null),
+    options.userId ? getAdminGithubConnectionStatus(env, options.userId) : Promise.resolve(null)
+  ]);
 
+  let prRow = initialPrRow;
+  let commentRows = initialCommentRows;
   let files: readonly PrFileSummary[] = [];
-  const bot = await getBotTokenForRepo(env, { repo, permissions: "read" });
 
-  if ((!prRow || options.refreshFromGitHub) && bot.ok) {
-    const fetched = await fetchSinglePullRequest(bot.token, repo, prNumber);
-    if (fetched.ok) {
-      await upsertSyncedPr(env.ERRORS_DB, repo, fetched.pr, nowMs);
-      await syncPrCommentsToD1(env.ERRORS_DB, bot.token, repo, prNumber);
-      prRow = await env.ERRORS_DB.prepare(
-        `SELECT * FROM admin_pull_requests WHERE repo = ? AND pr_number = ?`
-      )
-        .bind(repo, prNumber)
-        .first<PrRow>();
+  // Only call GitHub / Vault when PR is missing from D1, explicit refresh requested, or diff files requested
+  if (!prRow || wantRefresh || wantFiles) {
+    const bot = await getBotTokenForRepo(env, { repo, permissions: "read" });
+    if (bot.ok) {
+      const needPrRefresh = !prRow || wantRefresh;
+      const [fetchedPr, fetchedFiles] = await Promise.all([
+        needPrRefresh ? fetchSinglePullRequest(bot.token, repo, prNumber) : Promise.resolve(null),
+        wantFiles ? listPullRequestFiles(bot.token, repo, prNumber) : Promise.resolve<readonly PrFileSummary[]>([])
+      ]);
+      files = fetchedFiles;
+
+      if (fetchedPr && fetchedPr.ok) {
+        await Promise.all([
+          upsertSyncedPr(db, repo, fetchedPr.pr, nowMs),
+          syncPrCommentsToD1(db, bot.token, repo, prNumber)
+        ]);
+        const [refreshedPr, refreshedComments] = await Promise.all([
+          db
+            .prepare(`SELECT * FROM admin_pull_requests WHERE repo = ? AND pr_number = ?`)
+            .bind(repo, prNumber)
+            .first<PrRow>(),
+          db
+            .prepare(`SELECT * FROM admin_pr_comments WHERE repo = ? AND pr_number = ? ORDER BY created_at ASC LIMIT 200`)
+            .bind(repo, prNumber)
+            .all<CommentRow>()
+        ]);
+        prRow = refreshedPr;
+        commentRows = refreshedComments;
+      }
     }
   }
 
   if (!prRow) return null;
-
-  if (options.includeFiles !== false && bot.ok) {
-    files = await listPullRequestFiles(bot.token, repo, prNumber);
-  }
-
-  const [reviewRows, commentRows] = await Promise.all([
-    env.ERRORS_DB.prepare(
-      `SELECT * FROM admin_pr_reviews WHERE repo = ? AND pr_number = ? ORDER BY created_at DESC LIMIT 20`
-    )
-      .bind(repo, prNumber)
-      .all<ReviewRow>(),
-    env.ERRORS_DB.prepare(
-      `SELECT * FROM admin_pr_comments WHERE repo = ? AND pr_number = ? ORDER BY created_at ASC LIMIT 200`
-    )
-      .bind(repo, prNumber)
-      .all<{
-        id: string;
-        repo: string;
-        pr_number: number;
-        github_comment_id: number | null;
-        kind: string;
-        author_login: string;
-        author_avatar: string | null;
-        body: string;
-        path: string | null;
-        line: number | null;
-        review_state: string | null;
-        html_url: string | null;
-        posted_via_admin: number;
-        created_at: number;
-        updated_at: number;
-      }>()
-  ]);
 
   const comments: PrCommentView[] = commentRows.results.map((c) => ({
     id: c.id,
@@ -674,13 +728,14 @@ export const getPullRequestDetailService = async (
     updatedAt: c.updated_at
   }));
 
-  const connections = options.userId
-    ? {
-        chatgpt: await getChatGptConnectionStatus(env),
-        github: await getAdminGithubConnectionStatus(env, options.userId),
-        boatConfigured: Boolean(env.BOAT_API_KEY)
-      }
-    : undefined;
+  const connections =
+    options.userId && chatgptConn && githubConn
+      ? {
+          chatgpt: chatgptConn,
+          github: githubConn,
+          boatConfigured: Boolean(env.BOAT_API_KEY)
+        }
+      : undefined;
 
   return {
     pr: rowToPrView(prRow),
@@ -1211,6 +1266,10 @@ export const handleAdminPrsApi = async (
 
   // GET /api/prs/:owner/:repo/:number
   if (parts.length === 3 && request.method === "GET") {
+    if (url.searchParams.get("onlyFiles") === "1") {
+      const filesRes = await getPullRequestFilesService(env, repo, prNumber);
+      return json(filesRes);
+    }
     const refresh = url.searchParams.get("refresh") === "1";
     const includeFiles = url.searchParams.get("files") !== "0";
     const detail = await getPullRequestDetailService(

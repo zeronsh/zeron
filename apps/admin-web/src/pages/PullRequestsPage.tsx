@@ -408,7 +408,10 @@ export function PullRequestsPage(props: PullRequestsPageProps) {
             <span class="pr-cols-right">AI review</span>
           </div>
 
-          <div class="pr-list" role="list">
+          <div
+            class={{ "pr-list": true, "is-reloading": props.loading && props.items.length > 0 }}
+            role="list"
+          >
             <For each={props.items}>
               {(pr) => (
                 <div

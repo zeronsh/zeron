@@ -674,6 +674,24 @@ export async function fetchPullRequestDetail(
   return res.data as import("./types").PullRequestDetailResponse;
 }
 
+export async function fetchPullRequestFiles(
+  owner: string,
+  repo: string,
+  prNumber: number,
+  signal?: AbortSignal,
+): Promise<import("./types").PrFileSummary[]> {
+  const res = await requestJson<
+    { files?: import("./types").PrFileSummary[]; error?: string; message?: string }
+  >(
+    `/api/prs/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/${prNumber}?onlyFiles=1`,
+    { signal },
+  );
+  if (res.status >= 400) {
+    throw new ApiError(res.status, res.data?.error ?? `http_${res.status}`, res.data?.message);
+  }
+  return res.data?.files ?? [];
+}
+
 export async function triggerPrReviewApi(
   owner: string,
   repo: string,

@@ -411,6 +411,111 @@ export const fetchRepoFileContent = async (
   return text !== undefined && text.length <= 350_000 ? text : text?.slice(0, 350_000);
 };
 
+export interface RepoDirEntry {
+  readonly name: string;
+  readonly path: string;
+  readonly type: string;
+  readonly size: number;
+}
+
+export const listRepoDirectory = async (
+  token: string,
+  repo: string,
+  path: string,
+  ref: string
+): Promise<readonly RepoDirEntry[] | undefined> => {
+  const cleanPath = path.replace(/^\/+|\/+$/g, "");
+  const suffix = cleanPath ? `/${cleanPath.split("/").map(encodeURIComponent).join("/")}` : "";
+  const resp = await fetch(
+    `${GITHUB_API}/repos/${repo}/contents${suffix}?ref=${encodeURIComponent(ref)}`,
+    { headers: ghHeaders(token) }
+  );
+  if (!resp.ok) return undefined;
+  const body = (await resp.json().catch(() => null)) as unknown;
+  if (!Array.isArray(body)) return undefined;
+  return body
+    .filter((item): item is Record<string, unknown> => typeof item === "object" && item !== null)
+    .slice(0, 120)
+    .map((item) => ({
+      name: String(item.name ?? ""),
+      path: String(item.path ?? ""),
+      type: String(item.type ?? "file"),
+      size: typeof item.size === "number" ? item.size : 0
+    }));
+};
+
+export interface RepoCodeSearchMatch {
+  readonly path: string;
+  readonly fragments: readonly string[];
+}
+
+export const searchRepoCode = async (
+  token: string,
+  repo: string,
+  query: string,
+  limit = 15
+): Promise<readonly RepoCodeSearchMatch[]> => {
+  const clean = query.trim().slice(0, 160);
+  if (!clean) return [];
+  const q = encodeURIComponent(`${clean} repo:${repo}`);
+  const resp = await fetch(
+    `${GITHUB_API}/search/code?q=${q}&per_page=${Math.min(25, Math.max(1, limit))}`,
+    {
+      headers: ghHeaders(token, { accept: "application/vnd.github.text-match+json" })
+    }
+  ).catch(() => null);
+  if (!resp?.ok) return [];
+  const body = (await resp.json().catch(() => null)) as { items?: unknown[] } | null;
+  if (!Array.isArray(body?.items)) return [];
+  return body.items
+    .filter((item): item is Record<string, unknown> => typeof item === "object" && item !== null)
+    .map((item) => {
+      const textMatches = Array.isArray(item.text_matches) ? item.text_matches : [];
+      const fragments = textMatches
+        .filter((tm): tm is Record<string, unknown> => typeof tm === "object" && tm !== null)
+        .map((tm) => (typeof tm.fragment === "string" ? tm.fragment.trim() : ""))
+        .filter(Boolean)
+        .slice(0, 3);
+      return {
+        path: String(item.path ?? ""),
+        fragments
+      };
+    })
+    .filter((m) => m.path.length > 0);
+};
+
+export interface CommitCheckRunSummary {
+  readonly name: string;
+  readonly status: string;
+  readonly conclusion: string | null;
+  readonly summary: string | null;
+}
+
+export const listCommitChecks = async (
+  token: string,
+  repo: string,
+  ref: string
+): Promise<readonly CommitCheckRunSummary[]> => {
+  const resp = await fetch(
+    `${GITHUB_API}/repos/${repo}/commits/${encodeURIComponent(ref)}/check-runs?per_page=50`,
+    { headers: ghHeaders(token) }
+  ).catch(() => null);
+  if (!resp?.ok) return [];
+  const body = (await resp.json().catch(() => null)) as { check_runs?: unknown[] } | null;
+  if (!Array.isArray(body?.check_runs)) return [];
+  return body.check_runs
+    .filter((r): r is Record<string, unknown> => typeof r === "object" && r !== null)
+    .map((r) => {
+      const output = typeof r.output === "object" && r.output !== null ? (r.output as Record<string, unknown>) : null;
+      return {
+        name: String(r.name ?? "check"),
+        status: String(r.status ?? "unknown"),
+        conclusion: typeof r.conclusion === "string" ? r.conclusion : null,
+        summary: typeof output?.summary === "string" ? output.summary.slice(0, 400) : null
+      };
+    });
+};
+
 export const listPullRequestComments = async (
   token: string,
   repo: string,

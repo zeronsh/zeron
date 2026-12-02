@@ -156,8 +156,14 @@ export const createAdminReviewFake = () => {
       return json(sampleFiles42);
     }
 
-    if (request.method === "GET" && p.startsWith("/repos/zeronsh/zeron/contents/")) {
-      const filePath = decodeURIComponent(p.slice("/repos/zeronsh/zeron/contents/".length));
+    if (request.method === "GET" && p.startsWith("/repos/zeronsh/zeron/contents")) {
+      const filePath = decodeURIComponent(p.slice("/repos/zeronsh/zeron/contents".length).replace(/^\/+/, ""));
+      if (filePath === "" || filePath === "edge/src") {
+        return json([
+          { name: "auth.ts", path: "edge/src/auth.ts", type: "file", size: 140 },
+          { name: "admin-prs.ts", path: "edge/src/admin-prs.ts", type: "file", size: 42000 }
+        ]);
+      }
       if (filePath === "AGENTS.md") {
         return json({
           encoding: "base64",
@@ -173,6 +179,31 @@ export const createAdminReviewFake = () => {
         });
       }
       return json({ message: "Not Found" }, 404);
+    }
+
+    if (request.method === "GET" && p === "/search/code") {
+      return json({
+        items: [
+          {
+            path: "edge/src/auth.ts",
+            text_matches: [{ fragment: "export const verifyToken = (presented: string, expected: string)" }]
+          }
+        ]
+      });
+    }
+
+    if (request.method === "GET" && p.includes("/check-runs")) {
+      return json({
+        check_runs: [
+          {
+            name: "edge-typecheck",
+            status: "completed",
+            conclusion: "success",
+            html_url: "https://github.com/zeronsh/zeron/runs/1",
+            output: { title: "Typecheck passed", summary: "0 errors" }
+          }
+        ]
+      });
     }
 
     if (request.method === "GET" && p === "/repos/zeronsh/zeron/issues/42/comments") {
@@ -334,11 +365,37 @@ export const createAdminReviewFake = () => {
       });
     }
 
-    // Main review pass: if `run_in_boat_vm` tool is offered and not yet invoked, call it once!
+    // Main review pass: test either static-only DO repo tools (no Boat VM) or agent-requested Boat VM
     const hasBoatTool = Array.isArray(req.tools) && req.tools.some((t) => t.name === "run_in_boat_vm");
     const hasToolOutput = inputArr.some(
       (item) => typeof item === "object" && item !== null && (item as { type?: string }).type === "function_call_output"
     );
+
+    if (inputText.includes("static-only") && !hasToolOutput) {
+      return json({
+        id: "resp_static_tools",
+        output: [
+          {
+            type: "function_call",
+            call_id: "call_dir_1",
+            name: "list_directory",
+            arguments: JSON.stringify({ path: "edge/src" })
+          },
+          {
+            type: "function_call",
+            call_id: "call_search_1",
+            name: "search_code",
+            arguments: JSON.stringify({ query: "verifyToken" })
+          },
+          {
+            type: "function_call",
+            call_id: "call_checks_1",
+            name: "get_pr_checks",
+            arguments: JSON.stringify({})
+          }
+        ]
+      });
+    }
 
     if (hasBoatTool && !hasToolOutput) {
       return json({

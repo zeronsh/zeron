@@ -567,4 +567,119 @@ describe("PR Review Dashboard, Settings, ChatGPT & GitHub Connections, PrReviewe
     expect(mcpReviewObj.grade).toBe("C+");
     expect(mcpReviewObj.boatVmStatus).toBe("cleaned");
   });
+
+  it("loads cached PR detail with zero GitHub calls (?files=0), lazy-loads diff (?onlyFiles=1), and lets the DO agent skip Boat VM when static repo tools suffice", async () => {
+    const customEnv = makeEnv();
+
+    await callAdmin(
+      "https://admin.zeron.sh/api/connections/chatgpt/api-key",
+      {
+        method: "POST",
+        headers: authHeaders({ "content-type": "application/json" }),
+        body: JSON.stringify({ apiKey: "sk-test-review-runner-1234567890" })
+      },
+      customEnv
+    );
+
+    // Seed PR #42 into D1
+    const syncRes = await callAdmin(
+      "https://admin.zeron.sh/api/prs/sync",
+      {
+        method: "POST",
+        headers: authHeaders({ "content-type": "application/json" }),
+        body: JSON.stringify({ repos: ["zeronsh/zeron"], state: "open" })
+      },
+      customEnv
+    );
+    expect(syncRes.status).toBe(200);
+
+    // Reset recorded GitHub calls so we can prove ?files=0 hits D1 only
+    await fetch("https://api.github.com/__reset", { method: "POST" });
+
+    const fastDetailRes = await callAdmin(
+      "https://admin.zeron.sh/api/prs/zeronsh/zeron/42?files=0",
+      { headers: authHeaders() },
+      customEnv
+    );
+    expect(fastDetailRes.status).toBe(200);
+    const fastDetail = (await fastDetailRes.json()) as {
+      pr: { prNumber: number; changedFiles: number };
+      files: unknown[];
+    };
+    expect(fastDetail.pr.prNumber).toBe(42);
+    expect(fastDetail.pr.changedFiles).toBe(2);
+    expect(fastDetail.files).toEqual([]);
+
+    const ghStateAfterFast = (await (await fetch("https://api.github.com/__state")).json()) as {
+      calls: { host: string; path: string }[];
+    };
+    expect(ghStateAfterFast.calls.filter((c) => c.host === "api.github.com")).toHaveLength(0);
+
+    // Lazy-load diff files via ?onlyFiles=1
+    const lazyFilesRes = await callAdmin(
+      "https://admin.zeron.sh/api/prs/zeronsh/zeron/42?onlyFiles=1",
+      { headers: authHeaders() },
+      customEnv
+    );
+    expect(lazyFilesRes.status).toBe(200);
+    const lazyFiles = (await lazyFilesRes.json()) as { files: { filename: string }[] };
+    expect(lazyFiles.files.length).toBe(2);
+
+    const triggerRes = await callAdmin(
+      "https://admin.zeron.sh/api/prs/zeronsh/zeron/42/reviews",
+      {
+        method: "POST",
+        headers: authHeaders({ "content-type": "application/json" }),
+        body: JSON.stringify({
+          mode: "deep",
+          useBoatVm: true,
+          boatMachine: "default",
+          focus: "static-only inspection using DO repo tools"
+        })
+      },
+      customEnv
+    );
+    expect(triggerRes.status).toBe(202);
+    const triggered = (await triggerRes.json()) as { review: { id: string } };
+    const reviewId = triggered.review.id;
+
+    let reviewState: {
+      status: string;
+      grade: string | null;
+      boatSandboxId: string | null;
+      boatVmStatus: string;
+      boatLogs: unknown[];
+      steps: { message: string }[];
+      errorMessage: string | null;
+    } | null = null;
+
+    for (let i = 0; i < 60; i++) {
+      const pollRes = await callAdmin(
+        `https://admin.zeron.sh/api/prs/zeronsh/zeron/42/reviews/${reviewId}`,
+        { headers: authHeaders() },
+        customEnv
+      );
+      const pollBody = (await pollRes.json()) as { review: typeof reviewState };
+      reviewState = pollBody.review;
+      if (reviewState && ["completed", "failed", "canceled"].includes(reviewState.status)) break;
+      await new Promise((r) => setTimeout(r, 120));
+    }
+
+    expect(reviewState?.errorMessage).toBeNull();
+    expect(reviewState?.status).toBe("completed");
+    expect(reviewState?.grade).toBe("C+");
+    // Agent used list_directory, search_code, get_pr_checks in the DO and NEVER started a Boat VM!
+    expect(reviewState?.steps.some((s) => s.message.includes("list_directory"))).toBe(true);
+    expect(reviewState?.steps.some((s) => s.message.includes("search_code"))).toBe(true);
+    expect(reviewState?.steps.some((s) => s.message.includes("get_pr_checks"))).toBe(true);
+    expect(reviewState?.boatSandboxId).toBeNull();
+    expect(reviewState?.boatVmStatus).toBe("unused");
+    expect(reviewState?.boatLogs).toEqual([]);
+
+    const boatAfter = (await (await fetch("https://boat.test/__state")).json()) as {
+      sandboxes: { id: string; env?: Record<string, string> }[];
+    };
+    expect(boatAfter.sandboxes.filter((s) => s.env?.ZERON_REVIEW_ID === reviewId)).toHaveLength(0);
+  });
 });
+

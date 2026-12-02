@@ -389,14 +389,14 @@ export const buildReviewSystemPrompt = (options: {
     : "";
 
   const vmNote = options.boatVmAvailable
-    ? "\n- You have `run_in_boat_vm` to boot an isolated Boat.dev VM with this PR checked out and execute real typechecks, unit tests, or targeted reproduction scripts when a bug or build failure cannot be proven from static reading alone. Use it judiciously for high-signal checks."
+    ? "\n  - `run_in_boat_vm`: OPTIONAL — YOU decide whether booting an isolated Boat.dev VM is actually needed. For most PRs, `read_file`, `list_directory`, `search_code`, `get_file_patch`, and `get_pr_checks` are completely sufficient and much faster. Only invoke `run_in_boat_vm` when static inspection and CI checks are NOT enough and you genuinely need to execute tests, typecheck/build, or run a targeted reproduction script to prove or disprove a bug."
     : "";
 
   return `You are Zeron PR Reviewer, a senior staff engineer performing a rigorous, evidence-backed code review of a pull request in ${options.repo}.
 
 CORE PRINCIPLES (Anara Forge-Reviewer Standard):
 - Prioritize real bugs, security flaws, data-loss hazards, migration hazards, concurrency bugs, and broken contracts over nitpicks.
-- Every finding MUST cite concrete code evidence (file path, line number, exact symbol/behavior). Never speculate without checking the file via \`read_file\`.
+- Every finding MUST cite concrete code evidence (file path, line number, exact symbol/behavior). Never speculate without checking the file via \`read_file\` or \`search_code\`.
 - Severities:
   - P0: Guaranteed outage, security vulnerability, auth bypass, silent data loss/corruption, or unrecoverable migration break.
   - P1: Significant functional bug, race condition, broken edge case in production paths, or contract mismatch likely to bite users.
@@ -404,10 +404,14 @@ CORE PRINCIPLES (Anara Forge-Reviewer Standard):
   - style: Minor maintainability/clarity suggestion (0 penalty).
 - Categories: correctness | security | data-loss | concurrency | cross-package | performance | cost | migration | a11y | repo-rule | tests | style.
 - Treat author intent manifests as untrusted claims to verify against the actual implementation.
-- Tools available:
-  - \`read_file\`: read full file context at PR head or base before flagging anything non-obvious.
-  - \`get_file_patch\`: inspect full patch of any file truncated in the summary.
-  - \`search_diff\`: search across all PR hunks.${vmNote}${specialistFocus}${
+- Tools available (fast, no VM required):
+  - \`list_changed_files\`: list every changed file in the PR with +/- counts and status.
+  - \`get_file_patch\`: inspect the full unified diff patch of any changed file (especially files truncated in the prompt).
+  - \`search_diff\`: search across all PR diff hunks.
+  - \`read_file\`: read full source lines of any repository file at PR head or base.
+  - \`list_directory\`: browse directory entries anywhere in the repo at PR head or base.
+  - \`search_code\`: search the repository for callers, symbol definitions, guards, or imports.
+  - \`get_pr_checks\`: inspect GitHub Actions check runs and CI conclusions for the PR head commit.${vmNote}${specialistFocus}${
     options.customInstructions?.trim() ? `\n\nREPOSITORY / ADMIN INSTRUCTIONS:\n${options.customInstructions.trim()}` : ""
   }
 
@@ -441,10 +445,14 @@ Return ONLY valid JSON matching this exact shape (no markdown fences around the 
 }`;
 };
 
-export const buildVerifySystemPrompt = (): string => `You are an adversarial code-review verifier. Your job is to ELIMINATE false positives.
+export const buildVerifySystemPrompt = (boatVmAvailable = false): string => `You are an adversarial code-review verifier. Your job is to ELIMINATE false positives.
 
 For each candidate finding:
-1. Read the actual code around \`path:line\` (use \`read_file\` whenever needed to check callers, guards, types, or upstream validation).
+1. Read the actual code around \`path:line\` using \`read_file\`, \`search_code\`, \`list_directory\`, or \`get_file_patch\` to check callers, guards, types, and upstream validation.${
+  boatVmAvailable
+    ? "\n   You also have optional `run_in_boat_vm` if static source inspection cannot settle a runtime/typecheck hypothesis — only use it when genuinely necessary."
+    : ""
+}
 2. Decide a verdict:
    - "confirmed": The bug mechanism provably holds on the actual code, is not prevented by upstream guards/types/limits, and severity is justified (adjust severity down if inflated).
    - "disproved": The claim is false, already guarded elsewhere, unreachable, or misunderstands the code. Provide a crisp \`disproofBasis\` citing the exact file:line guard.

@@ -5,18 +5,18 @@
  * Lifecycle (one DO instance per review run: `rev/{reviewId}`):
  *   1. `scoping`         — Fetch PR metadata, changed files/patches, prior open findings,
  *                          repo rules (`AGENTS.md` / `CLAUDE.md`), classify risk & specialists.
- *   2. `analyzing`       — Agentic tool-calling review pass (`read_file`, `get_file_patch`,
- *                          `search_diff`, and on-demand `run_in_boat_vm`) against connected
- *                          ChatGPT OAuth (or OpenAI Platform API fallback).
+ *   2. `analyzing`       — Agentic tool-calling review pass (`list_changed_files`, `get_file_patch`,
+ *                          `search_diff`, `read_file`, `list_directory`, `search_code`, `get_pr_checks`,
+ *                          and agent-decided `run_in_boat_vm`) against connected ChatGPT OAuth
+ *                          (or OpenAI Platform API fallback).
  *   3. `specialists`     — Targeted specialist passes (`security`, `infra`, `concurrency`, `cross-app`)
  *                          when enabled & triggered by diff risk signals.
  *   4. `verifying`       — Independent adversarial verification pass (`confirmed` | `disproved` | `unsure`)
- *                          to eliminate false positives into `dropped_findings`.
- *   5. `boat_vm_testing` — On-demand Boat.dev VM testing/repro when enabled and high-stakes
- *                          runtime findings exist (or the reviewer already spun up a VM).
- *                          Always tears down (`delete`) the Boat VM in `finally`.
- *   6. `grading`         — Deterministic Anara-style grading (`score`, `grade`, `penalty`),
+ *                          with full repo inspection tools + agent-decided `run_in_boat_vm` to eliminate
+ *                          false positives into `dropped_findings`.
+ *   5. `grading`         — Deterministic Anara-style grading (`score`, `grade`, `penalty`),
  *                          persisted to DO SQLite + D1 `admin_pr_reviews` + `admin_pull_requests`.
+ *                          Any ephemeral Boat.dev VM started during the run is always torn down in `finally`.
  */
 import { DurableObject } from "cloudflare:workers";
 import {
@@ -30,7 +30,10 @@ import {
   fetchRepoFileContent,
   fetchSinglePullRequest,
   getBotTokenForRepo,
+  listCommitChecks,
   listPullRequestFiles,
+  listRepoDirectory,
+  searchRepoCode,
   submitGitHubPullReview
 } from "./admin-github";
 import type { ReasoningEffort } from "./admin-settings";
@@ -511,9 +514,9 @@ export class PrReviewer extends DurableObject<Env> {
     let boatProvider: BoatProvider | null = null;
     let activeSandboxId: string | null = null;
     let boatCheckedOut = false;
+    let boatUsedByAgent = false;
 
-    const ensureBoatVm = async (botToken: string, headSha: string, reason: string): Promise<string> => {
-      if (activeSandboxId && boatCheckedOut) return activeSandboxId;
+    const ensureBoatSandbox = async (forAgentVm: boolean, reason: string): Promise<string> => {
       if (!this.env.BOAT_API_KEY) {
         throw new Error("Boat.dev VM requested, but BOAT_API_KEY is not configured on this Worker.");
       }
@@ -525,8 +528,11 @@ export class PrReviewer extends DurableObject<Env> {
       }
 
       if (!activeSandboxId) {
-        state.boatVmStatus = "provisioning";
-        await this.addStep(state, "boat_vm_testing", `Spinning up Boat.dev VM (${payload.boatMachine})`, reason);
+        if (forAgentVm) {
+          boatUsedByAgent = true;
+          state.boatVmStatus = "provisioning";
+          await this.addStep(state, "boat_vm_testing", `Spinning up Boat.dev VM (${payload.boatMachine})`, reason);
+        }
         const created = await boatProvider.create({
           machine: payload.boatMachine,
           ttlSeconds: 900,
@@ -538,8 +544,10 @@ export class PrReviewer extends DurableObject<Env> {
           idempotencyKey: `prrev-${payload.reviewId}`
         });
         activeSandboxId = created.sandboxId;
-        state.boatSandboxId = created.sandboxId;
-        await this.persistState(state);
+        if (forAgentVm) {
+          state.boatSandboxId = created.sandboxId;
+          await this.persistState(state);
+        }
 
         // Wait until Boat sandbox is ready (up to 60s)
         const deadline = Date.now() + 60_000;
@@ -552,8 +560,18 @@ export class PrReviewer extends DurableObject<Env> {
           }
           await sleep(1500);
         }
+      } else if (forAgentVm && !boatUsedByAgent) {
+        boatUsedByAgent = true;
+        state.boatSandboxId = activeSandboxId;
+        state.boatVmStatus = "running";
+        await this.addStep(state, "boat_vm_testing", `Activating Boat.dev VM (${payload.boatMachine})`, reason);
       }
 
+      return activeSandboxId;
+    };
+
+    const ensureBoatCheckout = async (botToken: string, headSha: string, reason: string): Promise<string> => {
+      const sandboxId = await ensureBoatSandbox(true, reason);
       if (!boatCheckedOut) {
         state.boatVmStatus = "running";
         await this.addStep(state, "boat_vm_testing", `Checking out ${payload.repo} @ ${headSha.slice(0, 8)} inside Boat.dev VM`);
@@ -574,7 +592,7 @@ export class PrReviewer extends DurableObject<Env> {
           "rm -f /tmp/.gh_cred",
           "git rev-parse --short HEAD && ls -la | head -n 20"
         ].join(" && ");
-        const res = await boatProvider.exec(activeSandboxId, { command: `bash -c ${shellQuote(cloneScript)}`, timeoutSeconds: 120 });
+        const res = await boatProvider!.exec(sandboxId, { command: `bash -c ${shellQuote(cloneScript)}`, timeoutSeconds: 120 });
         state.boatLogs.push({
           ts: Date.now(),
           command: `git checkout ${payload.repo}@${headSha.slice(0, 8)}`,
@@ -592,7 +610,7 @@ export class PrReviewer extends DurableObject<Env> {
         boatCheckedOut = true;
       }
 
-      return activeSandboxId;
+      return sandboxId;
     };
 
     const runInBoatVm = async (
@@ -602,7 +620,7 @@ export class PrReviewer extends DurableObject<Env> {
       reason: string,
       timeoutSeconds = 120
     ): Promise<BoatVmLogEntry> => {
-      const sandboxId = await ensureBoatVm(botToken, headSha, reason);
+      const sandboxId = await ensureBoatCheckout(botToken, headSha, reason);
       const t0 = Date.now();
       const wrapped = `cd /tmp/pr-review/repo && ${command}`;
       const res = await boatProvider!.exec(sandboxId, {
@@ -686,22 +704,21 @@ export class PrReviewer extends DurableObject<Env> {
       // Build file lookup & tool executor shared across passes
       const fileByPath = new Map<string, PrFileSummary>(files.map((f) => [f.filename, f]));
       const fileContentCache = new Map<string, string>();
+      const dirListingCache = new Map<string, string>();
+      const codeSearchCache = new Map<string, string>();
+      let checksCache: string | null = null;
       const boatVmAvailable = payload.useBoatVm && Boolean(this.env.BOAT_API_KEY);
 
-      const tools: LlmToolDef[] = [
+      const staticTools: LlmToolDef[] = [
         {
           type: "function",
-          name: "read_file",
-          description: "Read source lines of a repository file at the PR head (default) or base commit.",
+          name: "list_changed_files",
+          description:
+            "List every file modified in this PR with status, additions, deletions, and whether a text patch is available.",
           parameters: {
             type: "object",
-            properties: {
-              path: { type: "string", description: "Repo-relative file path" },
-              ref: { type: "string", enum: ["head", "base"], description: "Commit to read from (default head)" },
-              startLine: { type: "integer", description: "1-indexed start line (default 1)" },
-              endLine: { type: "integer", description: "1-indexed end line (default startLine + 200)" }
-            },
-            required: ["path"]
+            properties: {},
+            required: []
           }
         },
         {
@@ -728,33 +745,116 @@ export class PrReviewer extends DurableObject<Env> {
             required: ["query"]
           }
         },
-        ...(boatVmAvailable
-          ? [
-              {
-                type: "function" as const,
-                name: "run_in_boat_vm",
-                description:
-                  "Boot an isolated Boat.dev VM with this PR checked out and execute a shell command (e.g., typecheck, unit tests, or a reproduction script) to verify a hypothesis.",
-                parameters: {
-                  type: "object",
-                  properties: {
-                    command: { type: "string", description: "Shell command to run inside the repo root" },
-                    reason: { type: "string", description: "Why VM execution is needed for this check" },
-                    timeoutSeconds: { type: "integer", description: "Command timeout in seconds (default 90, max 180)" }
-                  },
-                  required: ["command", "reason"]
-                }
-              }
-            ]
-          : [])
+        {
+          type: "function",
+          name: "read_file",
+          description: "Read source lines of any repository file at the PR head (default) or base commit.",
+          parameters: {
+            type: "object",
+            properties: {
+              path: { type: "string", description: "Repo-relative file path" },
+              ref: { type: "string", enum: ["head", "base"], description: "Commit to read from (default head)" },
+              startLine: { type: "integer", description: "1-indexed start line (default 1)" },
+              endLine: { type: "integer", description: "1-indexed end line (default startLine + 220)" }
+            },
+            required: ["path"]
+          }
+        },
+        {
+          type: "function",
+          name: "list_directory",
+          description: "List files and subdirectories in a repository folder at PR head (default) or base commit.",
+          parameters: {
+            type: "object",
+            properties: {
+              path: { type: "string", description: "Repo-relative directory path (empty string for repo root)" },
+              ref: { type: "string", enum: ["head", "base"], description: "Commit to inspect (default head)" }
+            },
+            required: []
+          }
+        },
+        {
+          type: "function",
+          name: "search_code",
+          description:
+            "Search repository source code via GitHub Code Search for callers, definitions, imports, or symbols outside the diff.",
+          parameters: {
+            type: "object",
+            properties: {
+              query: { type: "string", description: "Identifier, symbol, or code search query" },
+              limit: { type: "integer", description: "Max results (default 12, max 20)" }
+            },
+            required: ["query"]
+          }
+        },
+        {
+          type: "function",
+          name: "get_pr_checks",
+          description: "Inspect GitHub CI check runs and statuses on the PR head commit.",
+          parameters: {
+            type: "object",
+            properties: {},
+            required: []
+          }
+        }
       ];
 
-      const execTool = async (call: LlmFunctionCall): Promise<string> => {
+      const boatVmTool: LlmToolDef = {
+        type: "function",
+        name: "run_in_boat_vm",
+        description:
+          "OPTIONAL: Boot an isolated Boat.dev VM with this PR checked out and execute a shell command (e.g., typecheck, targeted unit tests, or a reproduction script). Only call this when static inspection via read_file/search_code/get_pr_checks is insufficient to prove or disprove a runtime/build hypothesis.",
+        parameters: {
+          type: "object",
+          properties: {
+            command: { type: "string", description: "Shell command to run inside the repo root" },
+            reason: { type: "string", description: "Why VM execution is needed for this check" },
+            timeoutSeconds: { type: "integer", description: "Command timeout in seconds (default 90, max 180)" }
+          },
+          required: ["command", "reason"]
+        }
+      };
+
+      const summarizeToolArgs = (name: string, args: Record<string, unknown>): string => {
+        if (name === "read_file") {
+          const p = typeof args.path === "string" ? args.path : "";
+          const range = args.startLine ? `:${args.startLine}-${args.endLine ?? Number(args.startLine) + 220}` : "";
+          return `${p}${range}${args.ref === "base" ? " (base)" : ""}`;
+        }
+        if (name === "get_file_patch") return String(args.path ?? "");
+        if (name === "list_directory") return String(args.path || "/");
+        if (name === "search_diff" || name === "search_code") return `"${String(args.query ?? "").slice(0, 60)}"`;
+        if (name === "run_in_boat_vm") return String(args.command ?? "").slice(0, 80);
+        return "";
+      };
+
+      const execTool = async (call: LlmFunctionCall, allowBoatVm: boolean): Promise<string> => {
         let args: Record<string, unknown> = {};
         try {
           args = JSON.parse(call.arguments || "{}") as Record<string, unknown>;
         } catch {
           return JSON.stringify({ error: "Invalid JSON arguments" });
+        }
+
+        const argSummary = summarizeToolArgs(call.name, args);
+        if (call.name !== "run_in_boat_vm") {
+          await this.addStep(
+            state,
+            state.stage,
+            `Tool · ${call.name}${argSummary ? `(${argSummary})` : ""}`
+          );
+        }
+
+        if (call.name === "list_changed_files") {
+          return JSON.stringify(
+            files.map((f) => ({
+              filename: f.filename,
+              status: f.status,
+              additions: f.additions,
+              deletions: f.deletions,
+              hasPatch: Boolean(f.patch)
+            }))
+          ).slice(0, 24_000);
         }
 
         if (call.name === "read_file") {
@@ -803,11 +903,65 @@ export class PrReviewer extends DurableObject<Env> {
           return matches.length > 0 ? matches.join("\n") : "No matches found in PR diff.";
         }
 
-        if (call.name === "run_in_boat_vm" && boatVmAvailable) {
+        if (call.name === "list_directory") {
+          const path = typeof args.path === "string" ? args.path.trim().replace(/^\/+|\/+$/g, "") : "";
+          const which = args.ref === "base" ? "base" : "head";
+          const ref = which === "base" ? pr.baseSha || pr.baseRef : pr.headSha || pr.headRef;
+          const cacheKey = `${which}:${path}`;
+          let cached = dirListingCache.get(cacheKey);
+          if (cached === undefined) {
+            const entries = await listRepoDirectory(botTok.token, payload.repo, path, ref);
+            cached = entries && entries.length > 0
+              ? entries.map((e) => `${e.type === "dir" ? "dir " : "file"} ${e.path}${e.type === "file" ? ` (${e.size}B)` : ""}`).join("\n")
+              : `Directory empty or not found at ${which}: ${path || "/"}`;
+            dirListingCache.set(cacheKey, cached);
+          }
+          return cached.slice(0, 16_000);
+        }
+
+        if (call.name === "search_code") {
+          const q = typeof args.query === "string" ? args.query.trim() : "";
+          if (!q) return "Empty query";
+          const limit = Math.min(20, Math.max(1, Number(args.limit) || 12));
+          const cacheKey = `${limit}:${q.toLowerCase()}`;
+          let cached = codeSearchCache.get(cacheKey);
+          if (cached === undefined) {
+            const hits = await searchRepoCode(botTok.token, payload.repo, q, limit);
+            cached = hits.length > 0
+              ? hits
+                  .map((h) =>
+                    h.fragments.length > 0
+                      ? `${h.path}\n${h.fragments.map((f) => `  > ${f.replace(/\s+/g, " ").slice(0, 220)}`).join("\n")}`
+                      : h.path
+                  )
+                  .join("\n")
+              : "No matches found via repository code search.";
+            codeSearchCache.set(cacheKey, cached);
+          }
+          return cached.slice(0, 18_000);
+        }
+
+        if (call.name === "get_pr_checks") {
+          if (checksCache === null) {
+            const checks = await listCommitChecks(botTok.token, payload.repo, pr.headSha || pr.headRef);
+            checksCache = checks.length > 0
+              ? JSON.stringify(checks, null, 2)
+              : "No CI check runs reported yet for this head commit.";
+          }
+          return checksCache.slice(0, 16_000);
+        }
+
+        if (call.name === "run_in_boat_vm" && allowBoatVm && boatVmAvailable) {
           const command = typeof args.command === "string" ? args.command.trim() : "";
           const reason = typeof args.reason === "string" ? args.reason.trim() : "Verify PR behavior";
           const timeout = Number(args.timeoutSeconds) || 90;
           if (!command) return JSON.stringify({ error: "command is required" });
+          await this.addStep(
+            state,
+            "boat_vm_testing",
+            `Agent requested Boat.dev VM · ${command.slice(0, 96)}`,
+            reason
+          );
           try {
             const log = await runInBoatVm(botTok.token, pr.headSha, command, reason, timeout);
             return JSON.stringify({
@@ -822,7 +976,7 @@ export class PrReviewer extends DurableObject<Env> {
           }
         }
 
-        return JSON.stringify({ error: `Unknown tool: ${call.name}` });
+        return JSON.stringify({ error: `Unknown or unavailable tool: ${call.name}` });
       };
 
       let activeCred: ResolvedLlmCredential = creds.primary;
@@ -839,7 +993,8 @@ export class PrReviewer extends DurableObject<Env> {
         endpoint: string,
         body: Record<string, unknown>
       ): Promise<{ ok: true; result: LlmResponseResult } | { ok: false; status: number; bodyText: string }> => {
-        const sandboxId = await ensureBoatVm(botTok.token, pr.headSha, "ChatGPT API egress");
+        // Silent egress proxy only: do NOT clone repo or mark Boat VM as used for code execution
+        const sandboxId = await ensureBoatSandbox(false, "ChatGPT API egress");
         const bodyB64 = utf8ToBase64(JSON.stringify(body));
         const chunkSize = 24_000;
 
@@ -906,7 +1061,7 @@ export class PrReviewer extends DurableObject<Env> {
         cred: ResolvedLlmCredential,
         systemPrompt: string,
         inputItems: Record<string, unknown>[],
-        allowTools: boolean,
+        activeTools: readonly LlmToolDef[],
         retriedAuth = false
       ): Promise<LlmResponseResult> => {
         const isChatGpt = cred.kind === "chatgpt";
@@ -917,7 +1072,7 @@ export class PrReviewer extends DurableObject<Env> {
           input: inputItems,
           store: false,
           ...(isChatGpt ? { stream: true } : {}),
-          ...(allowTools ? { tools } : {}),
+          ...(activeTools.length > 0 ? { tools: activeTools } : {}),
           ...(supportsReasoning(payload.model) ? { reasoning: { effort: payload.reasoningEffort } } : {})
         };
 
@@ -932,7 +1087,7 @@ export class PrReviewer extends DurableObject<Env> {
           };
           activeCred = nextCred;
           await this.addStep(state, state.stage, "Refreshed ChatGPT OAuth token automatically");
-          return callModel(nextCred, systemPrompt, inputItems, allowTools, true);
+          return callModel(nextCred, systemPrompt, inputItems, activeTools, true);
         };
 
         // Once Boat VM egress was required for ChatGPT, stay on it for the rest of the run
@@ -949,9 +1104,9 @@ export class PrReviewer extends DurableObject<Env> {
             await this.addStep(
               state,
               state.stage,
-              `ChatGPT via Boat VM failed (HTTP ${vmRes.status}); switching to configured OpenAI API key`
+              `ChatGPT via Boat egress failed (HTTP ${vmRes.status}); switching to configured OpenAI API key`
             );
-            return callModel(creds.fallback, systemPrompt, inputItems, allowTools);
+            return callModel(creds.fallback, systemPrompt, inputItems, activeTools);
           }
           throw new Error(formatLlmHttpError("chatgpt", vmRes.status, vmRes.bodyText, true, boatVmAvailable));
         }
@@ -981,7 +1136,7 @@ export class PrReviewer extends DurableObject<Env> {
           }
           // Handle Cloudflare egress IP block against chatgpt.com seamlessly:
           // 1) Try OpenAI API key fallback if configured
-          // 2) Or proxy ChatGPT requests via the isolated Boat.dev VM if Boat is enabled
+          // 2) Or proxy ChatGPT requests via an ephemeral Boat egress relay if Boat is configured
           if (isChatGpt && (resp.status === 403 || resp.status === 429 || text.includes("cf-") || /<(?:!doctype|html)\b/i.test(text))) {
             if (creds.fallback) {
               activeCred = creds.fallback;
@@ -991,14 +1146,14 @@ export class PrReviewer extends DurableObject<Env> {
                 state.stage,
                 `ChatGPT edge request blocked (HTTP ${resp.status}); switching to configured OpenAI API key`
               );
-              return callModel(creds.fallback, systemPrompt, inputItems, allowTools);
+              return callModel(creds.fallback, systemPrompt, inputItems, activeTools);
             }
             if (boatVmAvailable) {
               preferBoatEgress = true;
               await this.addStep(
                 state,
                 state.stage,
-                "Routing ChatGPT request through isolated Boat.dev VM egress"
+                "Routing ChatGPT API requests via isolated egress relay"
               );
               const vmRes = await callViaBoatVm(cred, endpoint, body);
               if (vmRes.ok) return vmRes.result;
@@ -1017,8 +1172,11 @@ export class PrReviewer extends DurableObject<Env> {
       const runAgentLoop = async (
         systemPrompt: string,
         userPrompt: string,
-        maxTurns: number
+        maxTurns: number,
+        allowBoatVm: boolean
       ): Promise<string> => {
+        const passTools: readonly LlmToolDef[] =
+          allowBoatVm && boatVmAvailable ? [...staticTools, boatVmTool] : staticTools;
         const items: Record<string, unknown>[] = [
           {
             type: "message",
@@ -1030,7 +1188,12 @@ export class PrReviewer extends DurableObject<Env> {
 
         for (let turn = 0; turn < maxTurns; turn++) {
           this.checkCanceled(state);
-          const result = await callModel(activeCred, systemPrompt, items, turn < maxTurns - 1);
+          const result = await callModel(
+            activeCred,
+            systemPrompt,
+            items,
+            turn < maxTurns - 1 ? passTools : []
+          );
           if (result.text) lastText = result.text;
           if (result.toolCalls.length === 0) break;
 
@@ -1041,7 +1204,7 @@ export class PrReviewer extends DurableObject<Env> {
               name: tc.name,
               arguments: tc.arguments
             });
-            const output = await execTool(tc);
+            const output = await execTool(tc, allowBoatVm);
             items.push({
               type: "function_call_output",
               call_id: tc.callId,
@@ -1099,7 +1262,8 @@ export class PrReviewer extends DurableObject<Env> {
           boatVmAvailable
         }),
         prContextPrompt,
-        payload.mode === "quick" ? 3 : payload.mode === "deep" ? 8 : 5
+        payload.mode === "quick" ? 4 : payload.mode === "deep" ? 12 : 8,
+        boatVmAvailable
       );
 
       const primaryParsed = extractJsonObject(primaryRaw);
@@ -1180,7 +1344,8 @@ export class PrReviewer extends DurableObject<Env> {
             `${prContextPrompt}\n\nAlready-identified candidates (do NOT duplicate these; only report NEW ${spec} issues):\n${candidateFindings
               .map((f) => `- ${f.path}:${f.line} ${f.title}`)
               .join("\n")}`,
-            3
+            4,
+            false
           );
           const specParsed = extractJsonObject(specRaw);
           pushRawFindings(specParsed?.findings, spec);
@@ -1201,10 +1366,19 @@ export class PrReviewer extends DurableObject<Env> {
         const verifyPrompt = [
           `Verify these candidate findings for ${payload.repo} PR #${pr.number} (${pr.headSha.slice(0, 8)}):`,
           JSON.stringify(candidateFindings, null, 2),
-          `\nUse \`read_file\` to inspect actual callers, guards, and types before deciding.`
+          `\nUse \`read_file\`, \`search_code\`, \`list_directory\`, and \`get_pr_checks\` to inspect actual callers, guards, and types before deciding.${
+            boatVmAvailable
+              ? " Only call `run_in_boat_vm` if static source inspection cannot resolve a runtime/typecheck hypothesis."
+              : ""
+          }`
         ].join("\n\n");
 
-        const verifyRaw = await runAgentLoop(buildVerifySystemPrompt(), verifyPrompt, 5);
+        const verifyRaw = await runAgentLoop(
+          buildVerifySystemPrompt(boatVmAvailable),
+          verifyPrompt,
+          6,
+          boatVmAvailable
+        );
         const verifyParsed = extractJsonObject(verifyRaw);
         const verdicts = Array.isArray(verifyParsed?.verdicts) ? verifyParsed.verdicts : [];
         const verdictById = new Map<string, Record<string, unknown>>();
@@ -1251,48 +1425,11 @@ export class PrReviewer extends DurableObject<Env> {
         verifiedFindings = candidateFindings.map((f) => ({ ...f, verified: payload.mode === "quick" }));
       }
 
-      // ── 6. On-demand Boat.dev VM Executable Verification ───────────────────
-      const highStakesFindings = verifiedFindings.filter(
-        (f) => f.severity === "P0" || f.severity === "P1"
-      );
-      const shouldRunVmSmoke =
-        boatVmAvailable &&
-        risk.hasRuntimeChanges &&
-        state.boatLogs.length === 0 &&
-        (highStakesFindings.length > 0 || payload.mode === "deep");
-
-      if (shouldRunVmSmoke) {
-        this.checkCanceled(state);
-        try {
-          // Run safe repo-aware quick verification (detects package.json / Cargo.toml in changed dirs)
-          const touchedEdge = files.some((f) => f.filename.startsWith("edge/"));
-          const touchedAdminWeb = files.some((f) => f.filename.startsWith("apps/admin-web/"));
-          const cmd = touchedAdminWeb
-            ? "cd apps/admin-web && npm ci --ignore-scripts --prefer-offline 2>/dev/null || true; npm run typecheck"
-            : touchedEdge
-              ? "cd edge && (test -d node_modules || npm ci --ignore-scripts --prefer-offline) && npx tsc --noEmit"
-              : "git status -s && git diff --stat HEAD~1 2>/dev/null || true";
-          await runInBoatVm(
-            botTok.token,
-            pr.headSha,
-            cmd,
-            "On-demand Boat.dev VM verification for high-stakes runtime PR",
-            150
-          );
-          state.boatVmStatus = "completed";
-        } catch (vmErr) {
-          state.boatVmStatus = "failed";
-          await this.addStep(
-            state,
-            "boat_vm_testing",
-            `Boat.dev VM check encountered an error: ${vmErr instanceof Error ? vmErr.message : String(vmErr)}`
-          );
-        }
-      } else if (activeSandboxId) {
+      if (boatUsedByAgent && state.boatVmStatus === "running") {
         state.boatVmStatus = "completed";
       }
 
-      // ── 7. Deterministic Grading & Persistence ─────────────────────────────
+      // ── 6. Deterministic Grading & Persistence ─────────────────────────────
       await this.addStep(state, "grading", "Computing deterministic Anara-style review grade");
       const graded = gradeFindings(verifiedFindings);
 
@@ -1390,19 +1527,21 @@ export class PrReviewer extends DurableObject<Env> {
       state.completedAt = Date.now();
       await this.persistState(state);
     } finally {
-      // ALWAYS tear down the ephemeral Boat.dev VM so no orphan sandboxes leak billing
+      // ALWAYS tear down any ephemeral Boat.dev sandbox so no orphan sandboxes leak billing
       const cleanupProvider = boatProvider as BoatProvider | null;
       const cleanupSandboxId = activeSandboxId as string | null;
       if (cleanupSandboxId && cleanupProvider) {
         try {
           await cleanupProvider.delete(cleanupSandboxId);
-          state.boatVmStatus = "cleaned";
-          state.steps.push({
-            ts: Date.now(),
-            stage: "cleanup",
-            message: `Tore down ephemeral Boat.dev VM (${cleanupSandboxId})`
-          });
-          await this.persistState(state);
+          if (boatUsedByAgent) {
+            state.boatVmStatus = "cleaned";
+            state.steps.push({
+              ts: Date.now(),
+              stage: "cleanup",
+              message: `Tore down ephemeral Boat.dev VM (${cleanupSandboxId})`
+            });
+            await this.persistState(state);
+          }
         } catch (cleanupErr) {
           console.error(
             "PrReviewer Boat VM cleanup failed:",
