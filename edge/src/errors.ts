@@ -215,9 +215,14 @@ export const normalizeLocationForFingerprint = (location: string): string => {
 };
 
 /** True ONLY for known Cloudflare Durable Object runtime disconnect and
- * deploy-time code-update reset errors. Must only be consulted at a Durable
- * Object call boundary (never as a blanket top-level router catch). */
+ * deploy-time code-update reset errors. Explicitly excludes `overloaded`
+ * errors (which Cloudflare documents must NOT be retried). Must only be
+ * consulted at a Durable Object call boundary (never as a blanket top-level
+ * router catch). */
 export const isTransientDurableObjectError = (err: unknown): boolean => {
+  if (err && typeof err === "object" && (err as { overloaded?: unknown }).overloaded === true) {
+    return false;
+  }
   const raw = err instanceof Error ? err.message : typeof err === "string" ? err : "";
   const msg = raw.trim();
   if (!msg) return false;
@@ -225,8 +230,7 @@ export const isTransientDurableObjectError = (err: unknown): boolean => {
     /^Network connection lost\.?$/i.test(msg) ||
     /^Durable Object reset because its code was updated\.?$/i.test(msg) ||
     /^The Durable Object's code has been updated\b/i.test(msg) ||
-    /^Cannot resolve Durable Object due to transient issue\.?$/i.test(msg) ||
-    /^Durable Object is overloaded\b/i.test(msg)
+    /^Cannot resolve Durable Object due to transient issue\.?$/i.test(msg)
   );
 };
 

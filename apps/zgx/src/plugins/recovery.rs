@@ -423,5 +423,15 @@ mod tests {
         assert!(tracker.take_restored_with(&want, |p| p == entry));
         // Subsequent apply with no missing entries does not trigger another reload.
         assert!(!tracker.take_restored_with(&want, |p| p == entry));
+
+        // Unresolved drain can be iterated while re-borrowing the RefCell
+        // (as Bridge::plugin_failed -> apply() does).
+        let cell = std::cell::RefCell::new(MissingSnapshots::default());
+        assert!(cell.borrow_mut().note_missing("git", entry.clone()));
+        let unresolved = cell.borrow_mut().drain_unresolved_for(&["git".to_string()]);
+        assert_eq!(unresolved, vec!["git".to_string()]);
+        for _id in unresolved {
+            assert!(!cell.borrow_mut().take_restored_with(&want, |_| false));
+        }
     }
 }

@@ -1641,6 +1641,66 @@ async fn plugins_engine_restart_keeps_builtin_snapshots_and_off_decisions_while_
     assert_eq!(item(&restarted, "github").await["status"], "off");
 }
 
+#[tokio::test]
+async fn plugins_legacy_0_3_23_builtin_off_migrates_without_loss_before_set_builtin() {
+    let f = fixture();
+    let shipped = f.data.join("app-plugins");
+    std::fs::create_dir_all(&shipped).unwrap();
+    write_plugin(&shipped, "git", serde_json::json!({ "name": "Git", "permissions": ["ui.add"] }), None);
+    write_plugin(&shipped, "github", serde_json::json!({ "name": "GitHub", "permissions": ["ui.add"] }), None);
+
+    // Seed a legacy 0.3.23 `.state.json` (no `builtin_off`, `builtin_off_migrated = false`):
+    // - `github` turned off in `decisions` (off: true, author_key: None)
+    // - `stale-active` deleted user plugin with active grant (off: false)
+    let mut legacy = State::default();
+    legacy.decisions.insert(
+        "github".into(),
+        status::Decision {
+            allowed: true,
+            author_key: None,
+            permissions: vec!["ui.add".into()],
+            content_hash: Some("deadbeef".into()),
+            off: true,
+            grants: None,
+            reask: false,
+        },
+    );
+    legacy.decisions.insert(
+        "stale-active".into(),
+        status::Decision {
+            allowed: true,
+            author_key: None,
+            permissions: vec!["ui.add".into()],
+            content_hash: Some("cafebabe".into()),
+            off: false,
+            grants: None,
+            reask: false,
+        },
+    );
+    std::fs::create_dir_all(f.plugins.plugins_dir()).unwrap();
+    legacy.save(f.plugins.plugins_dir()).unwrap();
+
+    // First scan after upgrade, BEFORE SetBuiltinPlugins arrives:
+    // active grant for deleted user plugin is pruned immediately, while the
+    // legacy built-in off preference is preserved pending migration.
+    let upgraded = Plugins::new(&f.data, "dev-1");
+    upgraded.rescan().await;
+    let mid = State::load(upgraded.plugins_dir());
+    assert!(!mid.decisions.contains_key("stale-active"), "stale active grant must prune immediately");
+    assert!(mid.decisions.get("github").is_some_and(|d| d.off), "legacy 0.3.23 builtin off must survive until SetBuiltinPlugins");
+    assert!(!mid.builtin_off_migrated);
+
+    // Once SetBuiltinPlugins arrives, `github` stays off and migrates to `builtin_off`.
+    call(&upgraded, methods::SET_BUILTIN_PLUGINS, serde_json::json!({ "dir": shipped }))
+        .await
+        .unwrap();
+    assert_eq!(item(&upgraded, "github").await["status"], "off");
+    let migrated = State::load(upgraded.plugins_dir());
+    assert!(migrated.builtin_off.contains("github"));
+    assert!(migrated.builtin_off_migrated);
+    assert!(!migrated.decisions.contains_key("github"));
+}
+
 fn write_packaged_desktop_resources(resource_root: &Path) {
     let ui = resource_root.join("ui");
     std::fs::create_dir_all(&ui).unwrap();

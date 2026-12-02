@@ -143,7 +143,11 @@ describe("error scrubbing & fingerprinting", () => {
     expect(
       isTransientDurableObjectError(new Error("Cannot resolve Durable Object due to transient issue."))
     ).toBe(true);
-    // Genuine errors that must NOT be misclassified as transient DO disconnects:
+    // Genuine errors and overload errors (which Cloudflare documents must NOT be retried):
+    expect(isTransientDurableObjectError(new Error("Durable Object is overloaded. Requests queued for too long."))).toBe(false);
+    expect(
+      isTransientDurableObjectError(Object.assign(new Error("Network connection lost."), { overloaded: true }))
+    ).toBe(false);
     expect(isTransientDurableObjectError(new Error("The Durable Object metadata was not updated"))).toBe(false);
     expect(isTransientDurableObjectError(new Error("Network connection lost while reading R2"))).toBe(false);
     expect(

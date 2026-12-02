@@ -29,6 +29,12 @@ pub struct State {
     /// setup delays before `SetBuiltinPlugins` arrives (or unreadable dirs).
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub builtin_off: BTreeSet<String>,
+    /// Whether any legacy ≤0.3.23 built-in `off` switches stored in `decisions`
+    /// have been migrated into `builtin_off`. Until migrated once against an
+    /// authoritative `builtin_dir`, legacy `off: true` / `author_key: None`
+    /// entries are retained across startup before `SetBuiltinPlugins` arrives.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub builtin_off_migrated: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

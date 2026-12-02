@@ -1078,17 +1078,26 @@ pub fn detect_install() -> InstallKind {
     static INSTALL: std::sync::OnceLock<InstallKind> = std::sync::OnceLock::new();
     INSTALL
         .get_or_init(|| {
-            // A new version on trial runs from beside the installation it's
-            // going to become.
-            if let Some(installed) = std::env::var_os(INSTALLED_AT_ENV).map(PathBuf::from) {
-                #[cfg(windows)]
-                return InstallKind::WindowsPortable { directory: installed };
-                #[cfg(not(windows))]
-                return InstallKind::MacApp { bundle: installed };
-            }
             let Ok(exe) = std::env::current_exe() else {
                 return InstallKind::Unmanaged;
             };
+            // A new version on trial runs from beside the installation it's
+            // going to become. On Windows, require a verified staged trial.
+            #[cfg(windows)]
+            if let Some(installed) = validated_windows_trial_install_dir(
+                &exe,
+                std::env::var_os(INSTALLED_AT_ENV).as_deref(),
+                None,
+            ) {
+                return InstallKind::WindowsPortable { directory: installed };
+            }
+            #[cfg(not(windows))]
+            if let Some(installed) = std::env::var_os(INSTALLED_AT_ENV)
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+            {
+                return InstallKind::MacApp { bundle: installed };
+            }
             let home = std::env::var_os("HOME").map(PathBuf::from);
             detect_install_from(&exe, home.as_deref())
         })

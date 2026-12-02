@@ -281,7 +281,7 @@ mod unix_nofollow {
     }
 
     pub(super) fn stat_is_dir(st: &libc::stat) -> bool {
-        (st.st_mode & libc::S_IFMT) == libc::S_IFDIR
+        (st.st_mode as u32 & libc::S_IFMT as u32) == libc::S_IFDIR as u32
     }
 
     pub(super) fn stat_mtime(st: &libc::stat) -> Option<SystemTime> {

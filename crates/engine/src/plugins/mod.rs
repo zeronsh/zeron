@@ -1419,8 +1419,9 @@ impl Plugins {
             let mut state = lock(&self.inner.state);
             let before = state.clone();
             if let Some(builtins) = &builtin_present {
-                // Migrate any legacy built-in `off` decision recorded before
-                // `builtin_off` was separated from user-plugin trust grants.
+                // Migrate any legacy ≤0.3.23 built-in `off` decision recorded
+                // in `decisions` before `builtin_off` was separated from
+                // user-plugin trust grants.
                 for id in builtins {
                     if user_present.as_ref().is_none_or(|u| !u.contains(id))
                         && state.decisions.get(id).is_some_and(|d| d.off)
@@ -1429,11 +1430,17 @@ impl Plugins {
                         state.decisions.remove(id);
                     }
                 }
+                state.builtin_off_migrated = true;
                 state.builtin_off.retain(|id| builtins.contains(id));
             }
             if let Some(users) = &user_present {
                 state.own.retain(|id| users.contains(id));
-                state.decisions.retain(|id, _| users.contains(id));
+                let hold_legacy_builtin_off =
+                    !state.builtin_off_migrated && builtin_present.is_none();
+                state.decisions.retain(|id, d| {
+                    users.contains(id)
+                        || (hold_legacy_builtin_off && d.off && d.author_key.is_none())
+                });
             }
             (*state != before).then(|| state.clone())
         };

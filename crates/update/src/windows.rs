@@ -94,18 +94,23 @@ pub(super) fn managed_directory(exe: &Path) -> Option<PathBuf> {
 }
 
 pub(super) fn release_url() -> anyhow::Result<Option<String>> {
-    // A new version on trial runs from a verified staging folder inside the installation.
-    let current = std::env::current_exe()?;
-    let exe = match super::validated_windows_trial_install_dir(
-        &current,
-        std::env::var_os(super::INSTALLED_AT_ENV).as_deref(),
-        None,
-    ) {
-        Some(directory) => directory.join("zeron.exe"),
-        None => match managed_directory(&current) {
-            Some(directory) => directory.join("zeron.exe"),
-            None => return Ok(None),
-        },
+    // Prefer the cached install kind (settled before trial cleanup deletes
+    // `.zeron-update-*`), else validate a running trial or managed exe path.
+    let exe = match super::detect_install() {
+        super::InstallKind::WindowsPortable { directory } => directory.join("zeron.exe"),
+        _ => {
+            let current = std::env::current_exe()?;
+            match super::validated_windows_trial_install_dir(
+                &current,
+                std::env::var_os(super::INSTALLED_AT_ENV).as_deref(),
+                None,
+            )
+            .or_else(|| managed_directory(&current))
+            {
+                Some(directory) => directory.join("zeron.exe"),
+                None => return Ok(None),
+            }
+        }
     };
     if !is_managed(&exe) {
         return Ok(None);
@@ -651,6 +656,9 @@ fn apply_locked(staged: &Path, directory: &Path, relaunch: bool) -> anyhow::Resu
 /// running as. A running image can be renamed, so it simply moves into place; the
 /// old one moves aside first and goes on running until it exits.
 pub(super) fn commit_trial(incoming: &Path, directory: &Path, version: &str) -> anyhow::Result<()> {
+    // Cache `InstallKind::WindowsPortable` while `.zeron-update-*\version`
+    // still exists on disk (before `tidy` removes the staging folder).
+    let _ = super::detect_install();
     let installed = directory.join("zeron.exe");
     recover_from_backup(&installed)?;
     let backup = directory.join(BACKUP);

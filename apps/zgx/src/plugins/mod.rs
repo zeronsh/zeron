@@ -1664,7 +1664,9 @@ impl Bridge {
         if !entry_failures.is_empty() {
             let mut requested_ids = Vec::new();
             for (id, entry) in entry_failures {
-                if !entry.is_file() && self.missing_snapshots.borrow_mut().note_missing(&id, entry) {
+                let should_recover =
+                    !entry.is_file() && self.missing_snapshots.borrow_mut().note_missing(&id, entry);
+                if should_recover {
                     requested_ids.push(id);
                 } else {
                     self.plugin_failed(&id, error);
@@ -1680,7 +1682,8 @@ impl Bridge {
                     if let Ok(list) = refreshed {
                         b.heard(&list);
                     }
-                    for id in b.missing_snapshots.borrow_mut().drain_unresolved_for(&requested_ids) {
+                    let unresolved = b.missing_snapshots.borrow_mut().drain_unresolved_for(&requested_ids);
+                    for id in unresolved {
                         b.plugin_failed(&id, &error_owned);
                     }
                 });
