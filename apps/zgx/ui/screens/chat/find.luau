@@ -64,6 +64,7 @@ local function bind(name: string, messages: any, can_open: () -> boolean, bar_id
 	-- Which match is current (its place among them, from 1; 0 before any).
 	M.at = ui.shared(`{name}.at`, 0)
 	local focus = ui.shared(`{name}.focus`, 0)
+	local target_message: string? = nil
 
 	-- Each text's blocks, parsed once while its text stays the same.
 	local parsed: { [string]: { text: string, blocks: { MarkdownBlock } } } = {}
@@ -97,7 +98,7 @@ local function bind(name: string, messages: any, can_open: () -> boolean, bar_id
 		return out
 	end)
 
-	-- A new search starts at the newest match.
+	-- A new search starts at the newest match (or a specific message requested by reveal).
 	ui.effect(function()
 		local list = M.matches:get()
 		local at = M.at:peek()
@@ -105,7 +106,19 @@ local function bind(name: string, messages: any, can_open: () -> boolean, bar_id
 			if at ~= 0 then
 				M.at:set(0)
 			end
-		elseif at < 1 or at > #list then
+			return
+		end
+		if target_message ~= nil then
+			local prefix = target_message .. ":"
+			for i, m in list do
+				if string.sub(m.key, 1, #prefix) == prefix then
+					target_message = nil
+					M.at:set(i)
+					return
+				end
+			end
+		end
+		if at < 1 or at > #list then
 			M.at:set(#list)
 		end
 	end)
@@ -114,8 +127,10 @@ local function bind(name: string, messages: any, can_open: () -> boolean, bar_id
 		local q = M.query:get()
 		if q ~= last_query then
 			last_query = q
-			local n = #M.matches:peek()
-			M.at:set(n)
+			if target_message == nil then
+				local n = #M.matches:peek()
+				M.at:set(n)
+			end
 		end
 	end)
 
@@ -144,7 +159,27 @@ local function bind(name: string, messages: any, can_open: () -> boolean, bar_id
 	end
 
 	function M.close()
+		target_message = nil
 		M.shown:set(false)
+	end
+
+	-- Open the find bar on a specific query (and jump to `message_id` once its
+	-- messages load, e.g. when opening a chat hit from the command palette).
+	function M.reveal(q: string, message_id: string?)
+		target_message = message_id
+		M.query:set(q)
+		M.shown:set(true)
+		if message_id ~= nil then
+			local list = M.matches:peek()
+			local prefix = message_id .. ":"
+			for i, m in list do
+				if string.sub(m.key, 1, #prefix) == prefix then
+					target_message = nil
+					M.at:set(i)
+					return
+				end
+			end
+		end
 	end
 
 	-- What ds.Transcript's `find` reads.

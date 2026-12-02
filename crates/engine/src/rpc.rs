@@ -982,6 +982,8 @@ pub struct EngineRpc {
     plugins: Option<crate::plugins::Plugins>,
     /// Managed external MCP servers (absent in bare test assemblies).
     mcp_servers: Option<std::sync::Arc<crate::mcp_servers::McpServers>>,
+    /// Profile-scoped chat message full-text search (absent in bare test assemblies).
+    chat_search: Option<crate::ChatSearch>,
     engine_info: EngineInfo,
 }
 
@@ -1045,6 +1047,7 @@ impl EngineRpc {
             viewport_focus: Default::default(),
             plugins: None,
             mcp_servers: None,
+            chat_search: None,
             engine_info,
         }
     }
@@ -1052,6 +1055,12 @@ impl EngineRpc {
     /// Attach the plugins service (the Plugin* methods).
     pub fn with_plugins(mut self, plugins: crate::plugins::Plugins) -> Self {
         self.plugins = Some(plugins);
+        self
+    }
+
+    /// Attach the profile-scoped chat message search service.
+    pub fn with_chat_search(mut self, chat_search: crate::ChatSearch) -> Self {
+        self.chat_search = Some(chat_search);
         self
     }
 
@@ -5872,6 +5881,30 @@ impl RpcService for EngineRpc {
                 .map_err(|_| RpcError::Failed("workspace search warm-up timed out".into()))?
                 .map_err(RpcError::from)?;
                 RpcReply::value(&result)
+            }
+            methods::SEARCH_CHAT_MESSAGES => {
+                let request: zeron_proto::SearchChatMessagesRequest = parse_params(params)?;
+                let Some(chat_search) = self.chat_search.as_ref() else {
+                    return RpcReply::value(&zeron_proto::ChatMessageSearchResult {
+                        matches: Vec::new(),
+                        truncated: false,
+                        indexing: false,
+                    });
+                };
+                let result = tokio::time::timeout(
+                    crate::chat_search::CHAT_SEARCH_RPC_TIMEOUT,
+                    chat_search.search(request),
+                )
+                .await
+                .map_err(|_| RpcError::Failed("chat message search timed out".into()))?
+                .map_err(RpcError::Failed)?;
+                RpcReply::value(&result)
+            }
+            methods::WARM_CHAT_SEARCH => {
+                if let Some(chat_search) = self.chat_search.as_ref() {
+                    chat_search.warm();
+                }
+                RpcReply::value(&serde_json::json!({ "ok": true }))
             }
             methods::READ_WORKSPACE_IMAGE => {
                 let request: zeron_proto::ReadWorkspaceImageRequest = parse_params(params)?;

@@ -1114,6 +1114,44 @@ pub enum WorkspaceSearchIndexState {
     Ready,
 }
 
+/// Full-text search over locally stored chat messages.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchChatMessagesRequest {
+    pub query: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub per_chat: Option<u16>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatMessageSearchMatch {
+    pub chat_id: String,
+    pub message_id: String,
+    pub role: String,
+    /// Unix epoch milliseconds when the message was created.
+    pub created_at: i64,
+    /// Compact single-line excerpt around the first match.
+    pub snippet: String,
+    /// `[start, end)` UTF-8 byte ranges of matched terms within `snippet`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ranges: Vec<(u32, u32)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatMessageSearchResult {
+    pub matches: Vec<ChatMessageSearchMatch>,
+    /// More matches exist, or the host's time budget ran out.
+    #[serde(default)]
+    pub truncated: bool,
+    /// The host's message index is still backfilling; results may be incomplete.
+    #[serde(default)]
+    pub indexing: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WarmWorkspaceSearchResult {

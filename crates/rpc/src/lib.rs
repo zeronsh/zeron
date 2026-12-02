@@ -280,6 +280,10 @@ pub mod methods {
     pub const WARM_WORKSPACE_SEARCH: &str = "WarmWorkspaceSearch";
     /// Plain-text search over a workspace's file contents.
     pub const SEARCH_WORKSPACE_CONTENT: &str = "SearchWorkspaceContent";
+    /// Full-text search over locally stored chat messages.
+    pub const SEARCH_CHAT_MESSAGES: &str = "SearchChatMessages";
+    /// Start or refresh the local chat message search index in the background.
+    pub const WARM_CHAT_SEARCH: &str = "WarmChatSearch";
     pub const READ_WORKSPACE_IMAGE: &str = "ReadWorkspaceImage";
     pub const READ_WORKSPACE_FILE: &str = "ReadWorkspaceFile";
     pub const MOVE_WORKSPACE_ENTRY: &str = "MoveWorkspaceEntry";

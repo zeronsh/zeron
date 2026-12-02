@@ -92,6 +92,7 @@ mod transcript_history;
 mod update_trial;
 pub mod uploads;
 pub mod voice;
+pub mod chat_search;
 pub mod workspace_files;
 pub mod workspace_host;
 pub mod workspace_search;
@@ -126,6 +127,7 @@ pub use spaces::SpacesSync;
 pub use terminals::Terminals;
 pub use titles::TitleGenerator;
 pub use uploads::{AttachmentChunk, Uploads};
+pub use chat_search::ChatSearch;
 pub use workspace_files::WorkspaceFiles;
 pub use workspace_host::{
     DEFAULT_ORG_ID, DEFAULT_USER_ID, WORKSPACE_DOC_ID, WorkspaceHost, WorkspaceHostConfig,
@@ -191,6 +193,7 @@ pub struct EngineCore {
     pub registry: Arc<HarnessRegistry>,
     pub repos: Repos,
     pub workspace_files: WorkspaceFiles,
+    pub chat_search: ChatSearch,
     pub terminals: Terminals,
     /// Agents' shell commands on this device ([`commands`]).
     pub commands: commands::Commands,
@@ -319,6 +322,8 @@ impl EngineCore {
                 edge: edge.clone(),
             },
         );
+        let chat_search = ChatSearch::new(profile.store_root(), store.clone());
+        doc_host.set_chat_search(chat_search.clone());
         // A new version on trial may yet be undone, and a Cloud machine looking
         // for a release would cut off whatever started now: neither starts
         // work until it's decided (`update_trial`, `wake_update`). Said before
@@ -536,6 +541,7 @@ impl EngineCore {
             registry,
             repos,
             workspace_files,
+            chat_search,
             terminals,
             commands,
             remote_terminals: Default::default(),
@@ -723,7 +729,8 @@ impl EngineCore {
         .with_harness_updates(self.harness_updates.clone())
         .with_viewport_focus(self.viewport_focus.clone())
         .with_plugins(self.plugins.clone())
-        .with_mcp_servers(self.mcp_servers.clone());
+        .with_mcp_servers(self.mcp_servers.clone())
+        .with_chat_search(self.chat_search.clone());
         if let Some(links) = self.links() {
             rpc = rpc.with_links(links);
         }
@@ -836,6 +843,7 @@ impl EngineCore {
         self.spaces_sync.shutdown().await;
         self.doc_host.shutdown_workers().await;
         self.doc_host.flush_all();
+        self.chat_search.shutdown().await;
         self.workspace.shutdown();
         // Last: the WAL into the database file, so a stopped engine leaves one
         // self-contained file (a Cloud machine's disk is snapshotted next).

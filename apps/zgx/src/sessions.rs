@@ -161,6 +161,8 @@ struct Sessions {
     /// When `shown_live` was judged (Unix seconds).
     shown_at: Cell<Option<i64>>,
     shown_devices: RefCell<Option<Value>>,
+    /// Generation counter so superseded chat message searches drop quietly.
+    message_searches: Cell<u64>,
     /// Publishes so far (for tests).
     #[cfg(test)]
     published: Cell<u32>,
@@ -239,6 +241,45 @@ fn forget_changed(rows: &mut HashMap<String, Row>, old: &Json, new: &Json) {
         (Some(&a), Some(&b)) => old[a] == new[b],
         _ => false,
     });
+}
+
+/// `SearchChatMessages` reply as the scripts read it (0-based UTF-8 byte ranges).
+fn chat_message_matches(found: &Json) -> Value {
+    let matches: Vec<Value> = found["matches"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|m| {
+            let ranges: Vec<Value> = m["ranges"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|r| {
+                    let (a, b) = (r.get(0)?.as_u64()?, r.get(1)?.as_u64()?);
+                    Some(Value::record([
+                        ("from", Value::Num(a as f64)),
+                        ("to", Value::Num(b as f64)),
+                    ]))
+                })
+                .collect();
+            Value::record([
+                ("chat_id", m["chatId"].as_str().map_or(Value::Nil, Value::from)),
+                ("message_id", m["messageId"].as_str().map_or(Value::Nil, Value::from)),
+                ("role", m["role"].as_str().map_or(Value::Nil, Value::from)),
+                (
+                    "created_at",
+                    m["createdAt"].as_i64().map_or(Value::Nil, |v| Value::Num(v as f64)),
+                ),
+                ("snippet", m["snippet"].as_str().map_or(Value::Nil, Value::from)),
+                ("ranges", Value::List(std::rc::Rc::from(ranges))),
+            ])
+        })
+        .collect();
+    Value::record([
+        ("matches", Value::List(std::rc::Rc::from(matches))),
+        ("truncated", Value::Bool(found["truncated"].as_bool().unwrap_or(false))),
+        ("indexing", Value::Bool(found["indexing"].as_bool().unwrap_or(false))),
+    ])
 }
 
 /// When `chat` last moved, for Settings → Archived's order.
@@ -980,6 +1021,16 @@ pub fn install(cx: &mut WindowContext, host: &ScriptHost) {
         });
     });
     let a = s.clone();
+    host.async_action("sessions.search_messages", move |args| {
+        let a = a.clone();
+        async move { a.search_messages(args).await }
+    });
+    host.action("sessions.warm_search", |_| {
+        engine::get().spawn(async move {
+            let _ = engine::get().call("WarmChatSearch", json!({})).await;
+        });
+    });
+    let a = s.clone();
     delete_action(host, a);
     let a = s.clone();
     host.action("sessions.collapse", move |args| {
@@ -1501,6 +1552,35 @@ impl Sessions {
             .await
             .map(|_| Value::Nil)
             .map_err(|error| fail(&error))
+    }
+
+    async fn search_messages(&self, args: Value) -> Result<Value, String> {
+        let mine = self.message_searches.get() + 1;
+        self.message_searches.set(mine);
+        let query = args.field("query").map(text).unwrap_or_default();
+        if query.trim().is_empty() {
+            return Ok(chat_message_matches(
+                &json!({ "matches": [], "truncated": false, "indexing": false }),
+            ));
+        }
+        let cap = |key: &str, fallback: u64, most: u64| {
+            args.field(key)
+                .and_then(Value::as_f64)
+                .map_or(fallback, |n| (n.max(1.) as u64).min(most))
+        };
+        let params = json!({
+            "query": query,
+            "limit": cap("limit", 50, 200),
+            "perChat": cap("per_chat", 1, 10),
+        });
+        let found = engine::get()
+            .call("SearchChatMessages", params)
+            .await
+            .map_err(|error| fail(&error).to_string())?;
+        if self.message_searches.get() != mine {
+            return Err("superseded".into());
+        }
+        Ok(chat_message_matches(&found))
     }
 
     async fn create(&self, args: Value) -> Result<Value, Outcome> {
@@ -3156,6 +3236,38 @@ mod bench {
         assert_eq!(s.published.get(), before + 1, "a's run shows");
         assert_eq!(*s.shown_live.borrow(), live_states(&live, now));
         CLOCK.with(|c| c.set(None));
+    }
+
+    #[test]
+    fn chat_message_matches_maps_ranges_and_flags() {
+        let raw = json!({
+            "matches": [{
+                "chatId": "c1",
+                "messageId": "m2",
+                "role": "assistant",
+                "createdAt": 1700000000000i64,
+                "snippet": "Hello world snippet",
+                "ranges": [[6, 11]]
+            }],
+            "truncated": true,
+            "indexing": true
+        });
+        let val = chat_message_matches(&raw);
+        assert_eq!(val.field("truncated"), Some(&Value::Bool(true)));
+        assert_eq!(val.field("indexing"), Some(&Value::Bool(true)));
+        let Some(Value::List(list)) = val.field("matches") else {
+            panic!("expected matches list");
+        };
+        assert_eq!(list.len(), 1);
+        assert_eq!(text(list[0].field("chat_id").unwrap()), "c1");
+        assert_eq!(text(list[0].field("message_id").unwrap()), "m2");
+        assert_eq!(text(list[0].field("snippet").unwrap()), "Hello world snippet");
+        let Some(Value::List(ranges)) = list[0].field("ranges") else {
+            panic!("expected ranges list");
+        };
+        assert_eq!(ranges.len(), 1);
+        assert_eq!(ranges[0].field("from").and_then(Value::as_f64), Some(6.0));
+        assert_eq!(ranges[0].field("to").and_then(Value::as_f64), Some(11.0));
     }
 
     /// `cargo test --release -p zeron-zgx bench::per_update -- --ignored --nocapture`

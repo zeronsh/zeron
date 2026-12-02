@@ -63,6 +63,7 @@ pub(crate) struct ChatPersistence {
     /// repair is once per legacy snapshot, never once per rejoin. The thin
     /// client reads the same flag from the store (client/src/live/room.rs).
     cursor_verified: AtomicBool,
+    chat_search: std::sync::OnceLock<crate::ChatSearch>,
     #[cfg(test)]
     writes: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
@@ -127,6 +128,7 @@ impl ChatPersistence {
             write: Mutex::new(()),
             wake: runtime.as_ref().map(|_| tx),
             cursor_verified: AtomicBool::new(verified),
+            chat_search: std::sync::OnceLock::new(),
             #[cfg(test)]
             writes: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
@@ -144,6 +146,10 @@ impl ChatPersistence {
             runtime.spawn(Self::run(Arc::downgrade(&this), rx));
         }
         this
+    }
+
+    pub(crate) fn set_chat_search(&self, chat_search: crate::ChatSearch) {
+        let _ = self.chat_search.set(chat_search);
     }
 
     pub(crate) fn cursor(&self) -> u64 {
@@ -391,6 +397,9 @@ impl ChatPersistence {
                         }
                         self.cursor_verified.store(true, Ordering::Release);
                         self.saved.store(generation, Ordering::Release);
+                        if let Some(chat_search) = self.chat_search.get() {
+                            chat_search.index_live_doc(&self.chat_id, &doc);
+                        }
                         return;
                     }
                     // Another full write replaced our base: save in full.
@@ -437,6 +446,9 @@ impl ChatPersistence {
                     });
                     self.cursor_verified.store(true, Ordering::Release);
                     self.saved.store(generation, Ordering::Release);
+                    if let Some(chat_search) = self.chat_search.get() {
+                        chat_search.index_live_doc(&self.chat_id, &doc);
+                    }
                 }
                 Err(error) => {
                     tracing::warn!(chat = %self.chat_id, %error, "chat snapshot failed; retrying")
