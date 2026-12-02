@@ -344,3 +344,132 @@ export function MoonIcon(props: IconProps) {
     </Svg>
   );
 }
+
+export function GitPullRequestIcon(props: IconProps) {
+  return (
+    <Svg size={props.size} class={props.class}>
+      <circle cx="4.5" cy="3.75" r="1.75" />
+      <circle cx="4.5" cy="12.25" r="1.75" />
+      <circle cx="11.5" cy="12.25" r="1.75" />
+      <path d="M4.5 5.5v5" />
+      <path d="M8.5 3.75h1.5a1.5 1.5 0 0 1 1.5 1.5v5.25" />
+      <path d="m9.5 2.25-1.5 1.5 1.5 1.5" />
+    </Svg>
+  );
+}
+
+export function SettingsIcon(props: IconProps) {
+  return (
+    <Svg size={props.size} class={props.class}>
+      <circle cx="8" cy="8" r="2.25" />
+      <path d="M8 2.25v1.3M8 12.45v1.3M2.25 8h1.3M12.45 8h1.3M3.93 3.93l.92.92M11.15 11.15l.92.92M12.07 3.93l-.92.92M4.85 11.15l-.92.92" />
+    </Svg>
+  );
+}
+
+export function SparklesIcon(props: IconProps) {
+  return (
+    <Svg size={props.size} class={props.class}>
+      <path d="M8 2.25 9.35 6.65 13.75 8 9.35 9.35 8 13.75 6.65 9.35 2.25 8 6.65 6.65 8 2.25Z" />
+    </Svg>
+  );
+}
+
+export function GitHubIcon(props: IconProps) {
+  return (
+    <svg
+      width={props.size ?? 14}
+      height={props.size ?? 14}
+      viewBox="0 0 16 16"
+      fill="currentColor"
+      aria-hidden="true"
+      class={props.class}
+      style={{ display: "block", flex: "none" }}
+    >
+      <path
+        fill-rule="evenodd"
+        clip-rule="evenodd"
+        d="M8 1.5a6.5 6.5 0 0 0-2.05 12.67c.32.06.44-.14.44-.31v-1.1c-1.81.39-2.19-.87-2.19-.87-.3-.75-.72-.95-.72-.95-.59-.4.04-.4.04-.4.65.05 1 .67 1 .67.58 1 1.53.71 1.9.54.06-.42.23-.71.41-.87-1.45-.16-2.97-.72-2.97-3.22 0-.71.26-1.29.67-1.75-.07-.16-.29-.83.06-1.72 0 0 .55-.18 1.8.67a6.25 6.25 0 0 1 3.26 0c1.25-.85 1.8-.67 1.8-.67.35.89.13 1.56.06 1.72.42.46.67 1.04.67 1.75 0 2.5-1.52 3.06-2.98 3.22.24.2.44.6.44 1.21v1.8c0 .17.12.37.45.31A6.5 6.5 0 0 0 8 1.5Z"
+      />
+    </svg>
+  );
+}
+
+export function CpuIcon(props: IconProps) {
+  return (
+    <Svg size={props.size} class={props.class}>
+      <rect x="4.25" y="4.25" width="7.5" height="7.5" rx="1.25" />
+      <rect x="6.5" y="6.5" width="3" height="3" rx="0.5" />
+      <path d="M6.25 2v2.25M9.75 2v2.25M6.25 11.75V14M9.75 11.75V14M2 6.25h2.25M2 9.75h2.25M11.75 6.25H14M11.75 9.75H14" />
+    </Svg>
+  );
+}
+
+export function MessageSquareIcon(props: IconProps) {
+  return (
+    <Svg size={props.size} class={props.class}>
+      <path d="M13.25 9.75a1.5 1.5 0 0 1-1.5 1.5H5.75L3 13.75V4.25a1.5 1.5 0 0 1 1.5-1.5h7.25a1.5 1.5 0 0 1 1.5 1.5v5.5Z" />
+    </Svg>
+  );
+}
+
+export function PlayIcon(props: IconProps) {
+  return (
+    <Svg size={props.size} class={props.class}>
+      <path d="M4.75 3.25 12.25 8l-7.5 4.75V3.25Z" />
+    </Svg>
+  );
+}
+
+export function StopIcon(props: IconProps) {
+  return (
+    <Svg size={props.size} class={props.class}>
+      <rect x="4" y="4" width="8" height="8" rx="1.25" />
+    </Svg>
+  );
+}
+
+export function ShieldIcon(props: IconProps) {
+  return (
+    <Svg size={props.size} class={props.class}>
+      <path d="M8 2.25 12.75 4.2v3.55c0 2.95-2 5.05-4.75 6-2.75-.95-4.75-3.05-4.75-6V4.2L8 2.25Z" />
+    </Svg>
+  );
+}
+
+export function SendIcon(props: IconProps) {
+  return (
+    <Svg size={props.size} class={props.class}>
+      <path d="M13.5 2.5 7.25 8.75" />
+      <path d="M13.5 2.5 9.75 13.5 7.25 8.75 2.5 6.25 13.5 2.5Z" />
+    </Svg>
+  );
+}
+
+export function PlusIcon(props: IconProps) {
+  return (
+    <Svg size={props.size} class={props.class}>
+      <path d="M8 3.25v9.5M3.25 8h9.5" />
+    </Svg>
+  );
+}
+
+export function UploadIcon(props: IconProps) {
+  return (
+    <Svg size={props.size} class={props.class}>
+      <path d="M8 10.5V3.25" />
+      <path d="m5 6 3-3 3 3" />
+      <path d="M2.75 11.25v1a1.25 1.25 0 0 0 1.25 1.25h8a1.25 1.25 0 0 0 1.25-1.25v-1" />
+    </Svg>
+  );
+}
+
+export function KeyIcon(props: IconProps) {
+  return (
+    <Svg size={props.size} class={props.class}>
+      <circle cx="5.5" cy="8.5" r="2.75" />
+      <path d="M8.25 8.5h5.25M11.25 8.5v2M13.5 8.5v1.5" />
+    </Svg>
+  );
+}
+

@@ -1,0 +1,503 @@
+import {
+  SegmentedControl,
+  SegmentedControlIndicator,
+  SegmentedControlItem,
+} from "@ui-sdk/solid/segmented-control";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectItemIndicator,
+  SelectTrigger,
+  SelectValue,
+} from "@ui-sdk/solid/select";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@ui-sdk/solid/tooltip";
+import { createMemo, For, Show } from "solid-js";
+import { formatCount, formatRelativeTime, formatUtcTimestamp } from "../format";
+import {
+  CheckIcon,
+  ChevronDownIcon,
+  CloseIcon,
+  ExternalLinkIcon,
+  GitHubIcon,
+  GitPullRequestIcon,
+  MenuIcon,
+  RefreshIcon,
+  SearchIcon,
+  SparklesIcon,
+} from "../icons";
+import type {
+  PrFilters,
+  PrSort,
+  PrStateFilter,
+  PullRequestsMetrics,
+  SyncedPullRequest,
+} from "../types";
+
+interface PullRequestsPageProps {
+  items: SyncedPullRequest[];
+  total: number;
+  repos: string[];
+  metrics: PullRequestsMetrics;
+  loading: boolean;
+  syncing: boolean;
+  error: string | null;
+  filters: PrFilters;
+  searchDraft: string;
+  onSearchDraftChange: (val: string) => void;
+  onUpdateFilters: (patch: Partial<PrFilters>) => void;
+  onResetFilters: () => void;
+  onSync: (repo?: string) => void;
+  onOpenPr: (repo: string, prNumber: number) => void;
+  onOpenSettings: () => void;
+  onRefresh: () => void;
+  onOpenMobileNav: () => void;
+}
+
+const ALL_SENTINEL = "__all__";
+
+const SORT_OPTIONS: { value: PrSort; label: string }[] = [
+  { value: "updated", label: "Last updated" },
+  { value: "created", label: "Newest" },
+  { value: "score_asc", label: "Lowest score first" },
+];
+
+export function gradeToneClass(grade: string | null | undefined): string {
+  if (!grade) return "grade-none";
+  if (grade.startsWith("A")) return "grade-a";
+  if (grade.startsWith("B")) return "grade-b";
+  if (grade.startsWith("C")) return "grade-c";
+  return "grade-df";
+}
+
+export function PullRequestsPage(props: PullRequestsPageProps) {
+  const hasActiveFilters = createMemo(() =>
+    Boolean(
+      props.filters.q.trim() ||
+        props.filters.repo ||
+        props.filters.reviewFilter !== "all" ||
+        props.filters.author,
+    ),
+  );
+
+  const repoOptions = createMemo(() => {
+    const opts = [{ value: ALL_SENTINEL, label: "All repositories" }];
+    for (const r of props.repos) {
+      opts.push({ value: r, label: r });
+    }
+    return opts;
+  });
+
+  const filterSubtitle = createMemo(() => {
+    switch (props.filters.reviewFilter) {
+      case "needs_review":
+        return "Needs review";
+      case "reviewed":
+        return "Reviewed";
+      case "blocking":
+        return "Blocking P0/P1";
+      default:
+        return "All";
+    }
+  });
+
+  return (
+    <div class="page-view prs-view">
+      {/* 52px Page Header */}
+      <header class="page-header">
+        <div class="page-header-left">
+          <button
+            type="button"
+            class="btn btn-ghost btn-icon mobile-nav-btn"
+            aria-label="Open navigation"
+            onClick={() => props.onOpenMobileNav()}
+          >
+            <MenuIcon size={15} />
+          </button>
+
+          <div class="page-breadcrumb">
+            <h1 class="page-title">Pull Requests</h1>
+            <span class="page-crumb-sep" aria-hidden="true">/</span>
+            <span class="page-crumb-sub">{filterSubtitle()}</span>
+          </div>
+        </div>
+
+        <div class="page-header-right">
+          <button
+            type="button"
+            class="btn btn-primary"
+            disabled={props.syncing}
+            onClick={() => props.onSync(props.filters.repo || undefined)}
+          >
+            <RefreshIcon size={13} class={props.syncing ? "spin" : undefined} />
+            <span>{props.syncing ? "Syncing PRs…" : "Sync PRs"}</span>
+          </button>
+
+          <Tooltip delay={350}>
+            <TooltipTrigger
+              render={(tProps) => (
+                <button
+                  {...tProps}
+                  type="button"
+                  class="btn btn-ghost btn-icon"
+                  aria-label="Refresh list"
+                  onClick={() => props.onRefresh()}
+                >
+                  <RefreshIcon size={14} class={props.loading ? "spin" : undefined} />
+                </button>
+              )}
+            />
+            <TooltipContent side="bottom">Refresh</TooltipContent>
+          </Tooltip>
+        </div>
+      </header>
+
+      {/* Open Typographic Overview Band */}
+      <section class="overview-band" aria-label="PR Review overview">
+        <div class="metrics-row">
+          <button
+            type="button"
+            class={{
+              "metric-item": true,
+              "metric-interactive": true,
+              active: props.filters.state === "open" && props.filters.reviewFilter === "all",
+            }}
+            onClick={() =>
+              props.onUpdateFilters({ state: "open", reviewFilter: "all", offset: 0 })
+            }
+          >
+            <span class="metric-label">Open PRs</span>
+            <span class="metric-value tabular">{formatCount(props.metrics.open)}</span>
+          </button>
+
+          <button
+            type="button"
+            class={{
+              "metric-item": true,
+              "metric-interactive": true,
+              active: props.filters.reviewFilter === "needs_review",
+            }}
+            onClick={() =>
+              props.onUpdateFilters({ state: "open", reviewFilter: "needs_review", offset: 0 })
+            }
+          >
+            <span class="metric-label">Needs review</span>
+            <span class="metric-value tabular">{formatCount(props.metrics.needsReview)}</span>
+          </button>
+
+          <button
+            type="button"
+            class={{
+              "metric-item": true,
+              "metric-interactive": true,
+              active: props.filters.reviewFilter === "blocking",
+            }}
+            onClick={() =>
+              props.onUpdateFilters({ state: "open", reviewFilter: "blocking", offset: 0 })
+            }
+          >
+            <span class="metric-label">Blocking P0/P1</span>
+            <span
+              class={{
+                "metric-value": true,
+                tabular: true,
+                "metric-danger": props.metrics.blockingP0P1 > 0,
+              }}
+            >
+              {formatCount(props.metrics.blockingP0P1)}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            class={{
+              "metric-item": true,
+              "metric-interactive": true,
+              active: props.filters.reviewFilter === "reviewed",
+            }}
+            onClick={() => props.onUpdateFilters({ reviewFilter: "reviewed", offset: 0 })}
+          >
+            <span class="metric-label">Avg AI score</span>
+            <span class="metric-value tabular">
+              {props.metrics.avgScore !== null ? `${props.metrics.avgScore.toFixed(1)} / 5` : "—"}
+            </span>
+          </button>
+
+          <div class="metric-item">
+            <span class="metric-label">Active runs</span>
+            <span
+              class={{
+                "metric-value": true,
+                tabular: true,
+                "metric-accent": props.metrics.activeRuns > 0,
+              }}
+            >
+              {formatCount(props.metrics.activeRuns)}
+            </span>
+          </div>
+        </div>
+      </section>
+
+      {/* Toolbar */}
+      <div class="toolbar">
+        <div class="toolbar-left">
+          <div class="inline-search">
+            <SearchIcon size={13} class="inline-search-icon" />
+            <input
+              type="text"
+              class="inline-search-input"
+              placeholder="Filter PRs, repo, author, #number…"
+              value={props.searchDraft}
+              onInput={(e) => props.onSearchDraftChange(e.currentTarget.value)}
+            />
+            <Show when={props.searchDraft}>
+              <button
+                type="button"
+                class="inline-search-clear"
+                aria-label="Clear search"
+                onClick={() => props.onSearchDraftChange("")}
+              >
+                <CloseIcon size={12} />
+              </button>
+            </Show>
+          </div>
+
+          <SegmentedControl
+            value={props.filters.state}
+            onValueChange={(v) => {
+              if (v) props.onUpdateFilters({ state: v as PrStateFilter, offset: 0 });
+            }}
+          >
+            <SegmentedControlIndicator />
+            <SegmentedControlItem value="open">Open</SegmentedControlItem>
+            <SegmentedControlItem value="merged">Merged</SegmentedControlItem>
+            <SegmentedControlItem value="closed">Closed</SegmentedControlItem>
+            <SegmentedControlItem value="all">All</SegmentedControlItem>
+          </SegmentedControl>
+
+          <Select
+            value={props.filters.repo || ALL_SENTINEL}
+            onValueChange={(v) =>
+              props.onUpdateFilters({
+                repo: !v || v === ALL_SENTINEL ? "" : v,
+                offset: 0,
+              })
+            }
+          >
+            <SelectTrigger class="filter-select-trigger">
+              <GitHubIcon size={12} />
+              <SelectValue>
+                {props.filters.repo || "All repositories"}
+              </SelectValue>
+              <ChevronDownIcon size={12} />
+            </SelectTrigger>
+            <SelectContent>
+              <For each={repoOptions()}>
+                {(opt) => (
+                  <SelectItem value={opt.value}>
+                    <SelectItemIndicator>
+                      <CheckIcon size={12} />
+                    </SelectItemIndicator>
+                    <span>{opt.label}</span>
+                  </SelectItem>
+                )}
+              </For>
+            </SelectContent>
+          </Select>
+
+          <Show when={hasActiveFilters()}>
+            <button
+              type="button"
+              class="btn btn-ghost btn-xs"
+              onClick={() => props.onResetFilters()}
+            >
+              Reset
+            </button>
+          </Show>
+        </div>
+
+        <div class="toolbar-right">
+          <span class="toolbar-count tabular">
+            {formatCount(props.total)} {props.total === 1 ? "PR" : "PRs"}
+          </span>
+
+          <Select
+            value={props.filters.sort}
+            onValueChange={(v) => {
+              if (v) props.onUpdateFilters({ sort: v as PrSort, offset: 0 });
+            }}
+          >
+            <SelectTrigger class="filter-select-trigger">
+              <SelectValue>
+                {SORT_OPTIONS.find((s) => s.value === props.filters.sort)?.label ?? "Last updated"}
+              </SelectValue>
+              <ChevronDownIcon size={12} />
+            </SelectTrigger>
+            <SelectContent>
+              <For each={SORT_OPTIONS}>
+                {(opt) => (
+                  <SelectItem value={opt.value}>
+                    <SelectItemIndicator>
+                      <CheckIcon size={12} />
+                    </SelectItemIndicator>
+                    <span>{opt.label}</span>
+                  </SelectItem>
+                )}
+              </For>
+            </SelectContent>
+          </Select>
+        </div>
+      </div>
+
+      {/* PR Ledger */}
+      <div class="pr-ledger-scroll">
+        <Show when={props.error}>
+          {(err) => <div class="inline-alert inline-alert-danger m-16">{err()}</div>}
+        </Show>
+
+        <Show
+          when={props.items.length > 0}
+          fallback={
+            <div class="empty-state-block">
+              <div class="empty-state-icon">
+                <GitPullRequestIcon size={20} />
+              </div>
+              <div class="empty-state-title">
+                {props.loading ? "Loading pull requests…" : "No synced pull requests"}
+              </div>
+              <p class="empty-state-desc">
+                Sync pull requests from your Zeron Bot repositories to inspect diffs, run Durable
+                Object AI reviews with on-demand Boat.dev VMs, and comment directly on GitHub.
+              </p>
+              <Show when={!props.loading}>
+                <div class="row-gap">
+                  <button
+                    type="button"
+                    class="btn btn-primary"
+                    disabled={props.syncing}
+                    onClick={() => props.onSync()}
+                  >
+                    <RefreshIcon size={13} class={props.syncing ? "spin" : undefined} />
+                    <span>{props.syncing ? "Syncing…" : "Sync PRs via Zeron Bot"}</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="btn"
+                    onClick={() => props.onOpenSettings()}
+                  >
+                    Configure repos
+                  </button>
+                </div>
+              </Show>
+            </div>
+          }
+        >
+          <div class="pr-list" role="list">
+            <For each={props.items}>
+              {(pr) => (
+                <div
+                  role="listitem"
+                  class="pr-row"
+                  tabindex="0"
+                  onClick={() => props.onOpenPr(pr.repo, pr.prNumber)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" || e.key === " ") {
+                      e.preventDefault();
+                      props.onOpenPr(pr.repo, pr.prNumber);
+                    }
+                  }}
+                >
+                  <div class="pr-row-main">
+                    <div class="pr-row-top">
+                      <span class={`pr-state-dot pr-state-${pr.draft ? "draft" : pr.state}`} />
+                      <span class="pr-row-repo mono">
+                        {pr.repo}#{pr.prNumber}
+                      </span>
+                      <span class="pr-row-title">{pr.title}</span>
+                      <Show when={pr.draft}>
+                        <span class="badge-muted">draft</span>
+                      </Show>
+                      <Show when={pr.state === "merged"}>
+                        <span class="badge-accent">merged</span>
+                      </Show>
+                      <Show when={pr.state === "closed"}>
+                        <span class="badge-muted">closed</span>
+                      </Show>
+                    </div>
+
+                    <div class="pr-row-meta">
+                      <span class="pr-meta-author">
+                        <Show when={pr.authorAvatar}>
+                          {(src) => <img src={src()} alt="" class="pr-mini-avatar" />}
+                        </Show>
+                        <span>@{pr.authorLogin}</span>
+                      </span>
+                      <span class="pr-meta-sep">·</span>
+                      <span class="mono pr-meta-branch">
+                        {pr.baseRef} ← {pr.headRef}
+                      </span>
+                      <Show when={pr.additions > 0 || pr.deletions > 0 || pr.changedFiles > 0}>
+                        <span class="pr-meta-sep">·</span>
+                        <span class="mono tabular pr-diff-stat">
+                          <span class="diff-add">+{pr.additions}</span>{" "}
+                          <span class="diff-del">-{pr.deletions}</span>
+                          {pr.changedFiles > 0 ? ` (${pr.changedFiles}f)` : ""}
+                        </span>
+                      </Show>
+                      <span class="pr-meta-sep">·</span>
+                      <span class="tabular" title={formatUtcTimestamp(pr.updatedAt)}>
+                        {formatRelativeTime(pr.updatedAt)}
+                      </span>
+                    </div>
+                  </div>
+
+                  <div class="pr-row-right">
+                    <Show when={pr.openP0Count > 0}>
+                      <span class="sev-pill sev-p0">{pr.openP0Count} P0</span>
+                    </Show>
+                    <Show when={pr.openP1Count > 0}>
+                      <span class="sev-pill sev-p1">{pr.openP1Count} P1</span>
+                    </Show>
+                    <Show when={pr.openP2Count > 0 && pr.openP0Count === 0 && pr.openP1Count === 0}>
+                      <span class="sev-pill sev-p2">{pr.openP2Count} P2</span>
+                    </Show>
+
+                    <Show
+                      when={pr.latestGrade}
+                      fallback={
+                        <span class="grade-pill grade-none">
+                          <SparklesIcon size={11} />
+                          <span>Unreviewed</span>
+                        </span>
+                      }
+                    >
+                      {(grade) => (
+                        <span class={`grade-pill ${gradeToneClass(grade())}`}>
+                          <strong>{grade()}</strong>
+                          <Show when={pr.latestScore !== null}>
+                            <span class="tabular">{pr.latestScore!.toFixed(1)}</span>
+                          </Show>
+                        </span>
+                      )}
+                    </Show>
+
+                    <a
+                      href={pr.htmlUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      class="btn btn-ghost btn-icon btn-xs pr-ext-link"
+                      aria-label="Open on GitHub"
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      <ExternalLinkIcon size={12} />
+                    </a>
+                  </div>
+                </div>
+              )}
+            </For>
+          </div>
+        </Show>
+      </div>
+    </div>
+  );
+}

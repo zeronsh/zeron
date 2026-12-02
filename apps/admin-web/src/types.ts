@@ -234,3 +234,295 @@ export interface PageFilters {
   sort: PageSort;
   offset: number;
 }
+
+// ── Settings & Connections ───────────────────────────────────────────────────
+
+export type BoatMachineClass = "small" | "default" | "large";
+export type ReasoningEffort = "low" | "medium" | "high";
+export type ReviewDepth = "quick" | "full" | "deep";
+
+export interface AdminSettings {
+  syncedRepos: string[];
+  autoSyncEnabled: boolean;
+  defaultModel: string;
+  defaultReasoningEffort: ReasoningEffort;
+  reviewDepth: ReviewDepth;
+  enableSpecialists: boolean;
+  enableBoatVm: boolean;
+  boatMachine: BoatMachineClass;
+  autoPostReviews: boolean;
+  customInstructions: string;
+  updatedBy: string | null;
+  updatedAt: number;
+}
+
+export interface ChatGptConnectionStatus {
+  connected: boolean;
+  status: "connected" | "needs_reconnect" | "error" | "disconnected";
+  email: string | null;
+  accountId: string | null;
+  plan: string | null;
+  expiresAt: number | null;
+  lastRefreshAt: number | null;
+  lastError: string | null;
+  updatedAt: number | null;
+  hasRefreshToken: boolean;
+  openaiApiKey: {
+    configured: boolean;
+    hint: string | null;
+    updatedAt: number | null;
+  };
+}
+
+export interface AdminGithubConnectionStatus {
+  connected: boolean;
+  status: "connected" | "needs_reconnect" | "error" | "disconnected";
+  kind: "device_oauth" | "pat" | null;
+  login: string | null;
+  avatarUrl: string | null;
+  expiresAt: number | null;
+  updatedAt: number | null;
+  lastError: string | null;
+}
+
+export interface AdminEnvironmentInfo {
+  origin: string;
+  mcpUrl: string;
+  webhookUrl: string;
+  boatConfigured: boolean;
+  boatApiBase: string;
+  vaultConfigured: boolean;
+  prReviewerConfigured: boolean;
+  dbConfigured: boolean;
+  authMode: string;
+  adminAccessCount: number;
+  webhookSecretConfigured: boolean;
+}
+
+export interface AdminSettingsResponse {
+  settings: AdminSettings;
+  environment: AdminEnvironmentInfo;
+  connections: {
+    chatgpt: ChatGptConnectionStatus;
+    github: AdminGithubConnectionStatus;
+  };
+}
+
+export interface BotAppRepo {
+  fullName: string;
+  private: boolean;
+  defaultBranch?: string;
+  installationId: number;
+  owner: string;
+}
+
+export interface BotAppReposResponse {
+  configured: boolean;
+  slug: string | null;
+  installUrl: string | null;
+  installations: {
+    id: number;
+    target: string;
+    targetType: string;
+    repositorySelection: string;
+    repos: { fullName: string; private: boolean; defaultBranch?: string }[];
+  }[];
+  repos: BotAppRepo[];
+}
+
+// ── PR Review Dashboard & Harness ────────────────────────────────────────────
+
+export type PrStateFilter = "open" | "merged" | "closed" | "all";
+export type PrReviewFilter = "all" | "needs_review" | "reviewed" | "blocking";
+export type PrSort = "updated" | "created" | "score_asc";
+
+export interface PrFilters {
+  repo: string;
+  state: PrStateFilter;
+  reviewFilter: PrReviewFilter;
+  author: string;
+  q: string;
+  sort: PrSort;
+  offset: number;
+}
+
+export interface SyncedPullRequest {
+  repo: string;
+  prNumber: number;
+  githubId: number | null;
+  title: string;
+  body: string;
+  state: "open" | "closed" | "merged";
+  draft: boolean;
+  authorLogin: string;
+  authorAvatar: string | null;
+  headRef: string;
+  headSha: string;
+  baseRef: string;
+  baseSha: string;
+  additions: number;
+  deletions: number;
+  changedFiles: number;
+  labels: string[];
+  reviewDecision: string | null;
+  htmlUrl: string;
+  latestReviewId: string | null;
+  latestScore: number | null;
+  latestGrade: string | null;
+  openP0Count: number;
+  openP1Count: number;
+  openP2Count: number;
+  createdAt: number;
+  updatedAt: number;
+  syncedAt: number;
+}
+
+export interface PullRequestsMetrics {
+  open: number;
+  needsReview: number;
+  reviewed: number;
+  blockingP0P1: number;
+  activeRuns: number;
+  avgScore: number | null;
+}
+
+export interface PullRequestsListResponse {
+  items: SyncedPullRequest[];
+  total: number;
+  repos: string[];
+  metrics: PullRequestsMetrics;
+}
+
+export interface PrFileSummary {
+  filename: string;
+  status: string;
+  additions: number;
+  deletions: number;
+  patch?: string;
+}
+
+export type FindingSeverity = "P0" | "P1" | "P2" | "style";
+
+export interface ReviewFinding {
+  id: string;
+  path: string;
+  line: number;
+  severity: FindingSeverity;
+  category: string;
+  title: string;
+  impact: string;
+  scenario: string;
+  fix: string;
+  suggestion?: string;
+  evidence: string;
+  verified: boolean;
+  specialist?: string;
+  reproStatus?: "reproduced" | "passed" | "errored";
+  reproOutput?: string;
+  alsoAt?: { path: string; line: number }[];
+}
+
+export interface DroppedFinding {
+  id: string;
+  path: string;
+  line: number;
+  severity: FindingSeverity;
+  category: string;
+  title: string;
+  disproofBasis: string;
+  reason: string;
+}
+
+export interface ResolvedFinding {
+  priorId: string;
+  title: string;
+  status: "fixed" | "still_open" | "withdrawn";
+  note: string;
+}
+
+export interface ReviewStepEntry {
+  ts: number;
+  stage: string;
+  message: string;
+  detail?: string;
+}
+
+export interface BoatVmLogEntry {
+  ts: number;
+  command: string;
+  reason: string;
+  exitCode: number | null;
+  durationMs: number;
+  timedOut: boolean;
+  stdout: string;
+  stderr: string;
+}
+
+export interface PrReviewRun {
+  id: string;
+  repo: string;
+  prNumber: number;
+  headSha: string;
+  baseSha: string;
+  status: "queued" | "running" | "completed" | "failed" | "canceled";
+  stage: string;
+  mode: ReviewDepth;
+  focus: string | null;
+  model: string;
+  provider: string;
+  riskTier: string | null;
+  specialists: string[];
+  useBoatVm: boolean;
+  boatSandboxId: string | null;
+  boatVmStatus: string | null;
+  boatLogs: BoatVmLogEntry[];
+  summary: string | null;
+  prImpact: string | null;
+  score: number | null;
+  grade: string | null;
+  penalty: number | null;
+  findings: ReviewFinding[];
+  droppedFindings: DroppedFinding[];
+  resolved: ResolvedFinding[];
+  steps: ReviewStepEntry[];
+  errorMessage: string | null;
+  triggeredByUserId: string;
+  triggeredByEmail: string;
+  postedToGithubAt: number | null;
+  postedReviewId: string | null;
+  postedBy: string | null;
+  createdAt: number;
+  startedAt: number | null;
+  completedAt: number | null;
+}
+
+export interface PrComment {
+  id: string;
+  repo: string;
+  prNumber: number;
+  githubCommentId: number | null;
+  kind: "issue" | "inline" | "review";
+  authorLogin: string;
+  authorAvatar: string | null;
+  body: string;
+  path: string | null;
+  line: number | null;
+  reviewState: string | null;
+  htmlUrl: string | null;
+  postedViaAdmin: boolean;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface PullRequestDetailResponse {
+  pr: SyncedPullRequest;
+  files: PrFileSummary[];
+  reviews: PrReviewRun[];
+  comments: PrComment[];
+  connections?: {
+    chatgpt: ChatGptConnectionStatus;
+    github: AdminGithubConnectionStatus;
+    boatConfigured: boolean;
+  };
+}
+

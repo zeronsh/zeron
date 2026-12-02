@@ -26,12 +26,28 @@ import {
   updatePageSettings,
   uploadPageAsset
 } from "./admin-pages";
+import {
+  getPrReviewService,
+  getPullRequestDetailService,
+  listPullRequestsService,
+  postPrCommentService,
+  submitPrReviewService,
+  syncPullRequestsService,
+  triggerPrReviewService
+} from "./admin-prs";
+import {
+  loadAdminSettings,
+  saveAdminSettings,
+  type BoatMachineClass,
+  type ReasoningEffort
+} from "./admin-settings";
 import type { Env } from "./env";
 import { PAGES_KIT_VERSION, ZERON_PAGE_BASE_HTML, ZERON_PAGE_GUIDE_MD } from "./pages-kit";
+import type { ReviewDepth } from "./pr-review-grade";
 
 const SERVER_INFO = {
   name: "zeron-admin",
-  version: "1.1.0"
+  version: "1.2.0"
 } as const;
 
 const SUPPORTED_PROTOCOL_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"] as const;
@@ -40,10 +56,10 @@ const DEFAULT_PROTOCOL_VERSION = "2025-06-18";
 const MAX_BODY_BYTES = 5 * 1024 * 1024; // 5 MiB (supports up to 3.5 MB HTML pages & 3 MB base64 assets)
 
 const MCP_INSTRUCTIONS = [
-  "Zeron Admin MCP server for admin.zeron.sh: (1) querying and triaging production/staging errors and crashes, and (2) authoring, versioning, and sharing Zeron Pages.",
+  "Zeron Admin MCP server for admin.zeron.sh: (1) querying and triaging production/staging errors and crashes, (2) authoring, versioning, and sharing Zeron Pages, and (3) syncing GitHub PRs via Zeron Bot, triggering Durable Object AI PR reviews with on-demand Boat.dev VM testing, posting PR comments/reviews, and managing admin settings.",
   "For errors: start with get_error_stats or list_error_issues, inspect details with get_error_issue / get_error_event, and triage with update_error_issue.",
   "For pages: ALWAYS call get_pages_guide first before building HTML so your page uses the standardized Zeron Pages Kit (zeron-page.css / zeron-page.js) and editorial craft.",
-  "Publish private-by-default pages with publish_page (re-publishing with pageId creates a new immutable revision), upload images/video with upload_page_asset, toggle public sharing on pages.zeron.sh with update_page, inspect history with get_page, and restore earlier versions with rollback_page."
+  "For PR reviews: sync_pull_requests pulls PRs via Zeron Bot into D1; list_pull_requests / get_pull_request inspect PRs and diffs; trigger_pr_review starts an async Durable Object review harness (with optional Boat.dev VM testing); get_pr_review polls live stage progress, findings, dropped false positives, and Boat VM logs; post_pr_comment and submit_pr_review post directly to GitHub."
 ].join(" ");
 
 const CORS_HEADERS: Record<string, string> = {
@@ -568,6 +584,198 @@ const TOOLS: readonly McpToolDefinition[] = [
       idempotentHint: false,
       openWorldHint: false
     }
+  },
+  {
+    name: "list_pull_requests",
+    description:
+      "List pull requests synced into Zeron Admin by Zeron Bot, with filters for repo, state, review status, author, search query, and aggregate review metrics.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        repo: { type: "string", description: "Filter by repo (owner/name) or 'all'." },
+        state: { type: "string", enum: ["open", "closed", "merged", "all"], description: "PR state filter (default 'open')." },
+        reviewStatus: {
+          type: "string",
+          enum: ["all", "needs_review", "reviewed", "blocking"],
+          description: "Filter by AI review coverage or blocking P0/P1 findings."
+        },
+        author: { type: "string", description: "Filter by GitHub author login." },
+        q: { type: "string", description: "Substring search across title, repo, author, or PR number." },
+        sort: { type: "string", enum: ["updated", "created", "score_asc"], description: "Sort order." },
+        limit: { type: "integer", minimum: 1, maximum: 100, description: "Max rows to return (default 30)." },
+        offset: { type: "integer", minimum: 0, description: "Pagination offset." }
+      },
+      additionalProperties: false
+    },
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false }
+  },
+  {
+    name: "sync_pull_requests",
+    description:
+      "Sync pull requests from GitHub into Zeron Admin's D1 database using Zeron Bot (the zeronsh GitHub App).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        repos: {
+          type: "array",
+          items: { type: "string" },
+          description: "List of owner/name repos to sync (defaults to configured syncedRepos in admin settings)."
+        },
+        state: { type: "string", enum: ["open", "closed", "all"], description: "GitHub PR states to sync (default 'all')." },
+        prNumber: { type: "integer", minimum: 1, description: "Sync a single specific PR number (requires a single repo)." },
+        limitPerRepo: { type: "integer", minimum: 1, maximum: 50, description: "Max PRs to fetch per repo (default 30)." }
+      },
+      additionalProperties: false
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true }
+  },
+  {
+    name: "get_pull_request",
+    description:
+      "Fetch full PR metadata, changed files/patches, AI review runs history, and GitHub/admin comments for a specific PR.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        repo: { type: "string", description: "Repository full name (owner/name, e.g. 'zeronsh/zeron')." },
+        prNumber: { type: "integer", minimum: 1, description: "Pull request number." },
+        includeFiles: { type: "boolean", description: "Include changed files and diff patches (default true)." },
+        refresh: { type: "boolean", description: "Refresh PR metadata and comments live from GitHub via Zeron Bot (default false)." }
+      },
+      required: ["repo", "prNumber"],
+      additionalProperties: false
+    },
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true }
+  },
+  {
+    name: "trigger_pr_review",
+    description:
+      "Trigger a Durable Object PR review harness (Anara-style multi-stage review + adversarial verification + optional on-demand Boat.dev VM test execution). Returns immediately with the queued reviewId; poll progress with get_pr_review.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        repo: { type: "string", description: "Repository full name (owner/name)." },
+        prNumber: { type: "integer", minimum: 1, description: "Pull request number." },
+        mode: { type: "string", enum: ["quick", "full", "deep"], description: "Review depth (defaults to admin settings)." },
+        focus: { type: "string", description: "Optional focus instruction for the reviewer." },
+        model: { type: "string", description: "Optional model override (e.g. 'gpt-5.4')." },
+        reasoningEffort: { type: "string", enum: ["low", "medium", "high"], description: "Reasoning effort override." },
+        enableSpecialists: { type: "boolean", description: "Enable specialist passes (security/infra/concurrency/cross-app)." },
+        useBoatVm: { type: "boolean", description: "Allow the harness to spin up an isolated Boat.dev VM on demand for testing/repro." },
+        boatMachine: { type: "string", enum: ["small", "default", "large"], description: "Boat.dev VM machine class." },
+        autoPostReviews: { type: "boolean", description: "Automatically post the finished review to GitHub via Zeron Bot." }
+      },
+      required: ["repo", "prNumber"],
+      additionalProperties: false
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true }
+  },
+  {
+    name: "get_pr_review",
+    description:
+      "Fetch live status, stage timeline, Boat.dev VM execution logs, verified findings, dropped false positives, and deterministic score/grade for a PR review run.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        reviewId: { type: "string", description: "Review run ID (rev_...)." }
+      },
+      required: ["reviewId"],
+      additionalProperties: false
+    },
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false }
+  },
+  {
+    name: "list_pr_reviews",
+    description: "List recent AI PR review runs across all PRs or for a specific repo/PR.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        repo: { type: "string", description: "Optional repo filter (owner/name)." },
+        prNumber: { type: "integer", minimum: 1, description: "Optional PR number filter." },
+        status: { type: "string", enum: ["queued", "running", "completed", "failed", "canceled"], description: "Optional status filter." },
+        limit: { type: "integer", minimum: 1, maximum: 50, description: "Max runs to return (default 20)." }
+      },
+      additionalProperties: false
+    },
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false }
+  },
+  {
+    name: "post_pr_comment",
+    description:
+      "Post a top-level or inline diff comment on a GitHub pull request using the caller's connected GitHub account (or Zeron Bot when postAs='bot' or 'auto').",
+    inputSchema: {
+      type: "object",
+      properties: {
+        repo: { type: "string", description: "Repository full name (owner/name)." },
+        prNumber: { type: "integer", minimum: 1, description: "Pull request number." },
+        body: { type: "string", description: "Markdown comment body." },
+        path: { type: "string", description: "Optional file path for an inline diff comment." },
+        line: { type: "integer", minimum: 1, description: "Optional 1-indexed line number for an inline diff comment." },
+        side: { type: "string", enum: ["LEFT", "RIGHT"], description: "Diff side for inline comments (default RIGHT)." },
+        postAs: {
+          type: "string",
+          enum: ["user", "bot", "auto"],
+          description: "Post as connected GitHub user ('user'), Zeron Bot ('bot'), or user-with-bot-fallback ('auto', default)."
+        }
+      },
+      required: ["repo", "prNumber", "body"],
+      additionalProperties: false
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true }
+  },
+  {
+    name: "submit_pr_review",
+    description:
+      "Submit a GitHub pull request review (APPROVE, REQUEST_CHANGES, or COMMENT), optionally publishing findings from an AI review run as inline comments.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        repo: { type: "string", description: "Repository full name (owner/name)." },
+        prNumber: { type: "integer", minimum: 1, description: "Pull request number." },
+        event: { type: "string", enum: ["APPROVE", "REQUEST_CHANGES", "COMMENT"], description: "GitHub review event." },
+        body: { type: "string", description: "Optional review summary markdown (auto-formatted from reviewId if omitted)." },
+        reviewId: { type: "string", description: "Optional AI review run ID whose findings should be attached." },
+        includeFindingIds: {
+          type: "array",
+          items: { type: "string" },
+          description: "Subset of finding IDs from reviewId to publish inline."
+        },
+        postAs: {
+          type: "string",
+          enum: ["user", "bot", "auto"],
+          description: "Submit as connected GitHub user ('user'), Zeron Bot ('bot'), or 'auto' (default)."
+        }
+      },
+      required: ["repo", "prNumber", "event"],
+      additionalProperties: false
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true }
+  },
+  {
+    name: "get_admin_settings",
+    description: "Read current Zeron Admin settings (synced repos, PR review harness defaults, Boat.dev VM settings).",
+    inputSchema: { type: "object", properties: {}, additionalProperties: false },
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false }
+  },
+  {
+    name: "update_admin_settings",
+    description: "Update Zeron Admin workspace settings (synced repos, reviewer model/depth, Boat.dev VM defaults, custom instructions).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        syncedRepos: { type: "array", items: { type: "string" }, description: "Repositories synced by Zeron Bot (owner/name)." },
+        autoSyncEnabled: { type: "boolean" },
+        defaultModel: { type: "string" },
+        defaultReasoningEffort: { type: "string", enum: ["low", "medium", "high"] },
+        reviewDepth: { type: "string", enum: ["quick", "full", "deep"] },
+        enableSpecialists: { type: "boolean" },
+        enableBoatVm: { type: "boolean" },
+        boatMachine: { type: "string", enum: ["small", "default", "large"] },
+        autoPostReviews: { type: "boolean" },
+        customInstructions: { type: "string" }
+      },
+      additionalProperties: false
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false }
   }
 ];
 
@@ -665,7 +873,17 @@ const executeTool = async (
     name === "update_page" ||
     name === "rollback_page" ||
     name === "delete_page" ||
-    name === "upload_page_asset";
+    name === "upload_page_asset" ||
+    name === "list_pull_requests" ||
+    name === "sync_pull_requests" ||
+    name === "get_pull_request" ||
+    name === "trigger_pr_review" ||
+    name === "get_pr_review" ||
+    name === "list_pr_reviews" ||
+    name === "post_pr_comment" ||
+    name === "submit_pr_review" ||
+    name === "get_admin_settings" ||
+    name === "update_admin_settings";
 
   if (!requiresDb) return { unknownTool: true };
   if (!env.ERRORS_DB) {
@@ -837,6 +1055,198 @@ const executeTool = async (
       const res = await uploadPageAsset(env.ERRORS_DB, env.BLOBS, url, actor, { contentType, dataBase64 }, nowMs);
       if (!res.ok) return { result: toolError(res.error, res.message) };
       return { result: toolOk(res as unknown as Record<string, unknown>) };
+    }
+    case "list_pull_requests": {
+      const res = await listPullRequestsService(env, {
+        repo: strArg(args, "repo"),
+        state: (strArg(args, "state") as "open" | "closed" | "merged" | "all" | undefined) ?? "open",
+        reviewFilter: (strArg(args, "reviewStatus") as "all" | "needs_review" | "reviewed" | "blocking" | undefined) ?? "all",
+        author: strArg(args, "author"),
+        q: strArg(args, "q"),
+        sort: (strArg(args, "sort") as "updated" | "created" | "score_asc" | undefined) ?? "updated",
+        limit: numArg(args, "limit") ?? 30,
+        offset: numArg(args, "offset") ?? 0
+      });
+      return { result: toolOk(res as unknown as Record<string, unknown>) };
+    }
+    case "sync_pull_requests": {
+      const repos = Array.isArray(args.repos)
+        ? args.repos.filter((r): r is string => typeof r === "string")
+        : undefined;
+      const res = await syncPullRequestsService(
+        env,
+        {
+          repos,
+          state: (strArg(args, "state") as "open" | "closed" | "all" | undefined) ?? "all",
+          prNumber: numArg(args, "prNumber"),
+          limitPerRepo: numArg(args, "limitPerRepo") ?? 30
+        },
+        nowMs
+      );
+      return { result: toolOk(res as unknown as Record<string, unknown>) };
+    }
+    case "get_pull_request": {
+      const repo = strArg(args, "repo")?.trim();
+      const prNumber = numArg(args, "prNumber");
+      if (!repo || !prNumber) {
+        return { result: toolError("invalid_arguments", "Both repo and prNumber are required.") };
+      }
+      const detail = await getPullRequestDetailService(
+        env,
+        repo,
+        prNumber,
+        {
+          includeFiles: boolArg(args, "includeFiles") ?? true,
+          refreshFromGitHub: boolArg(args, "refresh") ?? false,
+          userId: actor.userId
+        },
+        nowMs
+      );
+      if (!detail) return { result: toolError("not_found", `Pull request ${repo}#${prNumber} not found.`) };
+      return { result: toolOk(detail as unknown as Record<string, unknown>) };
+    }
+    case "trigger_pr_review": {
+      const repo = strArg(args, "repo")?.trim();
+      const prNumber = numArg(args, "prNumber");
+      if (!repo || !prNumber) {
+        return { result: toolError("invalid_arguments", "Both repo and prNumber are required.") };
+      }
+      const started = await triggerPrReviewService(
+        env,
+        actor,
+        url.origin,
+        {
+          repo,
+          prNumber,
+          mode: strArg(args, "mode") as ReviewDepth | undefined,
+          focus: strArg(args, "focus"),
+          model: strArg(args, "model"),
+          reasoningEffort: strArg(args, "reasoningEffort") as ReasoningEffort | undefined,
+          enableSpecialists: boolArg(args, "enableSpecialists"),
+          useBoatVm: boolArg(args, "useBoatVm"),
+          boatMachine: strArg(args, "boatMachine") as BoatMachineClass | undefined,
+          autoPostReviews: boolArg(args, "autoPostReviews")
+        },
+        nowMs
+      );
+      if (!started.ok) return { result: toolError("trigger_failed", started.error) };
+      return { result: toolOk(started as unknown as Record<string, unknown>) };
+    }
+    case "get_pr_review": {
+      const reviewId = strArg(args, "reviewId")?.trim();
+      if (!reviewId) return { result: toolError("invalid_arguments", "reviewId is required.") };
+      const review = await getPrReviewService(env, reviewId);
+      if (!review) return { result: toolError("not_found", `Review ${reviewId} not found.`) };
+      return { result: toolOk({ review } as unknown as Record<string, unknown>) };
+    }
+    case "list_pr_reviews": {
+      const repo = strArg(args, "repo")?.trim();
+      const prNumber = numArg(args, "prNumber");
+      const status = strArg(args, "status")?.trim();
+      const limit = Math.min(50, Math.max(1, numArg(args, "limit") ?? 20));
+      const where: string[] = [];
+      const binds: unknown[] = [];
+      if (repo) {
+        where.push("repo = ?");
+        binds.push(repo);
+      }
+      if (prNumber) {
+        where.push("pr_number = ?");
+        binds.push(prNumber);
+      }
+      if (status) {
+        where.push("status = ?");
+        binds.push(status);
+      }
+      const whereSql = where.length > 0 ? `WHERE ${where.join(" AND ")}` : "";
+      const rows = await env.ERRORS_DB.prepare(
+        `SELECT id, repo, pr_number, head_sha, status, stage, mode, model, risk_tier,
+                use_boat_vm, boat_vm_status, score, grade, penalty, error_message,
+                triggered_by_email, posted_to_github_at, created_at, completed_at
+         FROM admin_pr_reviews ${whereSql} ORDER BY created_at DESC LIMIT ?`
+      )
+        .bind(...binds, limit)
+        .all();
+      return { result: toolOk({ items: rows.results }) };
+    }
+    case "post_pr_comment": {
+      const repo = strArg(args, "repo")?.trim();
+      const prNumber = numArg(args, "prNumber");
+      const body = strArg(args, "body");
+      if (!repo || !prNumber || !body) {
+        return { result: toolError("invalid_arguments", "repo, prNumber, and body are required.") };
+      }
+      const res = await postPrCommentService(
+        env,
+        actor,
+        {
+          repo,
+          prNumber,
+          body,
+          path: strArg(args, "path"),
+          line: numArg(args, "line"),
+          side: strArg(args, "side") as "LEFT" | "RIGHT" | undefined,
+          postAs: (strArg(args, "postAs") as "user" | "bot" | "auto" | undefined) ?? "auto"
+        },
+        nowMs
+      );
+      if (!res.ok) return { result: toolError("comment_failed", res.error) };
+      return { result: toolOk(res as unknown as Record<string, unknown>) };
+    }
+    case "submit_pr_review": {
+      const repo = strArg(args, "repo")?.trim();
+      const prNumber = numArg(args, "prNumber");
+      const event = strArg(args, "event") as "APPROVE" | "REQUEST_CHANGES" | "COMMENT" | undefined;
+      if (!repo || !prNumber || !event) {
+        return { result: toolError("invalid_arguments", "repo, prNumber, and event are required.") };
+      }
+      const includeFindingIds = Array.isArray(args.includeFindingIds)
+        ? args.includeFindingIds.filter((x): x is string => typeof x === "string")
+        : undefined;
+      const res = await submitPrReviewService(
+        env,
+        actor,
+        url.origin,
+        {
+          repo,
+          prNumber,
+          event,
+          body: strArg(args, "body"),
+          reviewId: strArg(args, "reviewId"),
+          includeFindingIds,
+          postAs: (strArg(args, "postAs") as "user" | "bot" | "auto" | undefined) ?? "auto"
+        },
+        nowMs
+      );
+      if (!res.ok) return { result: toolError("review_submit_failed", res.error) };
+      return { result: toolOk(res as unknown as Record<string, unknown>) };
+    }
+    case "get_admin_settings": {
+      const settings = await loadAdminSettings(env);
+      return { result: toolOk({ settings } as unknown as Record<string, unknown>) };
+    }
+    case "update_admin_settings": {
+      const syncedRepos = Array.isArray(args.syncedRepos)
+        ? args.syncedRepos.filter((r): r is string => typeof r === "string")
+        : undefined;
+      const settings = await saveAdminSettings(
+        env,
+        {
+          syncedRepos,
+          autoSyncEnabled: boolArg(args, "autoSyncEnabled"),
+          defaultModel: strArg(args, "defaultModel"),
+          defaultReasoningEffort: strArg(args, "defaultReasoningEffort") as ReasoningEffort | undefined,
+          reviewDepth: strArg(args, "reviewDepth") as ReviewDepth | undefined,
+          enableSpecialists: boolArg(args, "enableSpecialists"),
+          enableBoatVm: boolArg(args, "enableBoatVm"),
+          boatMachine: strArg(args, "boatMachine") as BoatMachineClass | undefined,
+          autoPostReviews: boolArg(args, "autoPostReviews"),
+          customInstructions: strArg(args, "customInstructions")
+        },
+        actor,
+        nowMs
+      );
+      return { result: toolOk({ ok: true, settings } as unknown as Record<string, unknown>) };
     }
     default:
       return { unknownTool: true };

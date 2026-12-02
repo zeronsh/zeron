@@ -242,3 +242,579 @@ export async function deletePageApi(idOrSlug: string): Promise<void> {
     throw new ApiError(res.status, res.data?.error ?? `http_${res.status}`, res.data?.message);
   }
 }
+
+// ── Admin Settings & Connections ─────────────────────────────────────────────
+
+export async function fetchAdminSettings(
+  signal?: AbortSignal,
+): Promise<import("./types").AdminSettingsResponse> {
+  const res = await requestJson<import("./types").AdminSettingsResponse | { error?: string; message?: string }>(
+    "/api/settings",
+    { signal },
+  );
+  if (res.status >= 400) {
+    const err = res.data as { error?: string; message?: string } | null;
+    throw new ApiError(res.status, err?.error ?? `http_${res.status}`, err?.message);
+  }
+  return res.data as import("./types").AdminSettingsResponse;
+}
+
+export async function patchAdminSettings(
+  patch: Partial<import("./types").AdminSettings>,
+): Promise<import("./types").AdminSettings> {
+  const res = await requestJson<{ ok?: boolean; settings?: import("./types").AdminSettings; error?: string; message?: string }>(
+    "/api/settings",
+    { method: "PATCH", body: JSON.stringify(patch) },
+  );
+  if (res.status >= 400 || !res.data?.settings) {
+    throw new ApiError(res.status, res.data?.error ?? `http_${res.status}`, res.data?.message);
+  }
+  return res.data.settings;
+}
+
+export async function fetchBotAppRepos(
+  signal?: AbortSignal,
+): Promise<import("./types").BotAppReposResponse> {
+  const res = await requestJson<import("./types").BotAppReposResponse | { error?: string; message?: string }>(
+    "/api/github/app/repos",
+    { signal },
+  );
+  if (res.status >= 400) {
+    const err = res.data as { error?: string; message?: string } | null;
+    throw new ApiError(res.status, err?.error ?? `http_${res.status}`, err?.message);
+  }
+  return res.data as import("./types").BotAppReposResponse;
+}
+
+// ── ChatGPT Connection ───────────────────────────────────────────────────────
+
+export async function fetchChatGptConnection(
+  signal?: AbortSignal,
+): Promise<import("./types").ChatGptConnectionStatus> {
+  const res = await requestJson<import("./types").ChatGptConnectionStatus | { error?: string; message?: string }>(
+    "/api/connections/chatgpt",
+    { signal },
+  );
+  if (res.status >= 400) {
+    const err = res.data as { error?: string; message?: string } | null;
+    throw new ApiError(res.status, err?.error ?? `http_${res.status}`, err?.message);
+  }
+  return res.data as import("./types").ChatGptConnectionStatus;
+}
+
+export async function startChatGptOAuth(): Promise<{
+  authorizeUrl: string;
+  redirectUri: string;
+  stateToken: string;
+  expiresAt: number;
+}> {
+  const res = await requestJson<{
+    authorizeUrl?: string;
+    redirectUri?: string;
+    stateToken?: string;
+    expiresAt?: number;
+    error?: string;
+    message?: string;
+  }>("/api/connections/chatgpt/oauth/start", { method: "POST" });
+  if (res.status >= 400 || !res.data?.authorizeUrl || !res.data?.stateToken) {
+    throw new ApiError(res.status, res.data?.error ?? `http_${res.status}`, res.data?.message);
+  }
+  return {
+    authorizeUrl: res.data.authorizeUrl,
+    redirectUri: res.data.redirectUri ?? "http://localhost:1455/auth/callback",
+    stateToken: res.data.stateToken,
+    expiresAt: res.data.expiresAt ?? Date.now() + 600_000,
+  };
+}
+
+export async function completeChatGptOAuth(
+  callbackUrl: string,
+  stateToken: string,
+): Promise<import("./types").ChatGptConnectionStatus> {
+  const res = await requestJson<{
+    ok?: boolean;
+    connection?: import("./types").ChatGptConnectionStatus;
+    error?: string;
+    message?: string;
+  }>("/api/connections/chatgpt/oauth/complete", {
+    method: "POST",
+    body: JSON.stringify({ callbackUrl, stateToken }),
+  });
+  if (res.status >= 400 || !res.data?.connection) {
+    throw new ApiError(res.status, res.data?.error ?? `http_${res.status}`, res.data?.message);
+  }
+  return res.data.connection;
+}
+
+export async function startChatGptDevice(): Promise<{
+  deviceAuthId: string;
+  userCode: string;
+  verificationUri: string;
+  intervalSecs: number;
+}> {
+  const res = await requestJson<{
+    deviceAuthId?: string;
+    userCode?: string;
+    verificationUri?: string;
+    intervalSecs?: number;
+    error?: string;
+    message?: string;
+  }>("/api/connections/chatgpt/device/start", { method: "POST" });
+  if (res.status >= 400 || !res.data?.deviceAuthId || !res.data?.userCode) {
+    throw new ApiError(res.status, res.data?.error ?? `http_${res.status}`, res.data?.message);
+  }
+  return {
+    deviceAuthId: res.data.deviceAuthId,
+    userCode: res.data.userCode,
+    verificationUri: res.data.verificationUri ?? "https://auth.openai.com/codex/device",
+    intervalSecs: res.data.intervalSecs ?? 5,
+  };
+}
+
+export async function pollChatGptDevice(
+  deviceAuthId: string,
+  userCode: string,
+): Promise<{
+  state: "pending" | "connected" | "failed";
+  connection?: import("./types").ChatGptConnectionStatus;
+  error?: string;
+}> {
+  const res = await requestJson<{
+    state?: "pending" | "connected" | "failed";
+    connection?: import("./types").ChatGptConnectionStatus;
+    error?: string;
+    message?: string;
+  }>("/api/connections/chatgpt/device/poll", {
+    method: "POST",
+    body: JSON.stringify({ deviceAuthId, userCode }),
+  });
+  if (res.status >= 400) {
+    throw new ApiError(res.status, res.data?.error ?? `http_${res.status}`, res.data?.message);
+  }
+  return {
+    state: res.data?.state ?? "pending",
+    connection: res.data?.connection,
+    error: res.data?.error,
+  };
+}
+
+export async function uploadChatGptAuthJson(
+  authJson: string,
+): Promise<import("./types").ChatGptConnectionStatus> {
+  const res = await requestJson<{
+    ok?: boolean;
+    connection?: import("./types").ChatGptConnectionStatus;
+    error?: string;
+    message?: string;
+  }>("/api/connections/chatgpt/upload", {
+    method: "POST",
+    body: JSON.stringify({ authJson }),
+  });
+  if (res.status >= 400 || !res.data?.connection) {
+    throw new ApiError(res.status, res.data?.error ?? `http_${res.status}`, res.data?.message);
+  }
+  return res.data.connection;
+}
+
+export async function saveOpenAiApiKey(
+  apiKey: string,
+): Promise<import("./types").ChatGptConnectionStatus> {
+  const res = await requestJson<{
+    ok?: boolean;
+    connection?: import("./types").ChatGptConnectionStatus;
+    error?: string;
+    message?: string;
+  }>("/api/connections/chatgpt/api-key", {
+    method: "POST",
+    body: JSON.stringify({ apiKey }),
+  });
+  if (res.status >= 400 || !res.data?.connection) {
+    throw new ApiError(res.status, res.data?.error ?? `http_${res.status}`, res.data?.message);
+  }
+  return res.data.connection;
+}
+
+export async function refreshChatGptConnection(): Promise<import("./types").ChatGptConnectionStatus> {
+  const res = await requestJson<{
+    ok?: boolean;
+    connection?: import("./types").ChatGptConnectionStatus;
+    error?: string;
+    message?: string;
+  }>("/api/connections/chatgpt/refresh", { method: "POST" });
+  if (res.status >= 400 || !res.data?.connection) {
+    throw new ApiError(res.status, res.data?.error ?? `http_${res.status}`, res.data?.message);
+  }
+  return res.data.connection;
+}
+
+export async function testChatGptConnection(): Promise<{
+  ok: boolean;
+  provider?: string;
+  status?: number;
+  message: string;
+}> {
+  const res = await requestJson<{
+    ok?: boolean;
+    provider?: string;
+    status?: number;
+    message?: string;
+    error?: string;
+  }>("/api/connections/chatgpt/test", { method: "POST" });
+  if (res.status >= 400 && !res.data?.message) {
+    throw new ApiError(res.status, res.data?.error ?? `http_${res.status}`);
+  }
+  return {
+    ok: Boolean(res.data?.ok),
+    provider: res.data?.provider,
+    status: res.data?.status,
+    message: res.data?.message ?? res.data?.error ?? "Test completed",
+  };
+}
+
+export async function disconnectChatGpt(
+  target: "chatgpt" | "openai_api" | "all" = "chatgpt",
+): Promise<import("./types").ChatGptConnectionStatus> {
+  const res = await requestJson<{
+    ok?: boolean;
+    connection?: import("./types").ChatGptConnectionStatus;
+    error?: string;
+    message?: string;
+  }>(`/api/connections/chatgpt?target=${encodeURIComponent(target)}`, { method: "DELETE" });
+  if (res.status >= 400 || !res.data?.connection) {
+    throw new ApiError(res.status, res.data?.error ?? `http_${res.status}`, res.data?.message);
+  }
+  return res.data.connection;
+}
+
+// ── Admin Personal GitHub Connection ─────────────────────────────────────────
+
+export async function fetchAdminGithubConnection(
+  signal?: AbortSignal,
+): Promise<import("./types").AdminGithubConnectionStatus> {
+  const res = await requestJson<import("./types").AdminGithubConnectionStatus | { error?: string; message?: string }>(
+    "/api/connections/github",
+    { signal },
+  );
+  if (res.status >= 400) {
+    const err = res.data as { error?: string; message?: string } | null;
+    throw new ApiError(res.status, err?.error ?? `http_${res.status}`, err?.message);
+  }
+  return res.data as import("./types").AdminGithubConnectionStatus;
+}
+
+export async function startAdminGithubDevice(): Promise<{
+  flowToken: string;
+  userCode: string;
+  verificationUri: string;
+  intervalSecs: number;
+  expiresAt: number;
+}> {
+  const res = await requestJson<{
+    flowToken?: string;
+    userCode?: string;
+    verificationUri?: string;
+    intervalSecs?: number;
+    expiresAt?: number;
+    error?: string;
+    message?: string;
+  }>("/api/connections/github/device/start", { method: "POST" });
+  if (res.status >= 400 || !res.data?.flowToken || !res.data?.userCode) {
+    throw new ApiError(res.status, res.data?.error ?? `http_${res.status}`, res.data?.message);
+  }
+  return {
+    flowToken: res.data.flowToken,
+    userCode: res.data.userCode,
+    verificationUri: res.data.verificationUri ?? "https://github.com/login/device",
+    intervalSecs: res.data.intervalSecs ?? 5,
+    expiresAt: res.data.expiresAt ?? Date.now() + 900_000,
+  };
+}
+
+export async function pollAdminGithubDevice(flowToken: string): Promise<{
+  state: "pending" | "connected" | "expired" | "denied" | "failed";
+  intervalSecs?: number;
+  connection?: import("./types").AdminGithubConnectionStatus;
+  error?: string;
+}> {
+  const res = await requestJson<{
+    state?: "pending" | "connected" | "expired" | "denied" | "failed";
+    intervalSecs?: number;
+    connection?: import("./types").AdminGithubConnectionStatus;
+    error?: string;
+    message?: string;
+  }>("/api/connections/github/device/poll", {
+    method: "POST",
+    body: JSON.stringify({ flowToken }),
+  });
+  if (res.status >= 400) {
+    throw new ApiError(res.status, res.data?.error ?? `http_${res.status}`, res.data?.message);
+  }
+  return {
+    state: res.data?.state ?? "pending",
+    intervalSecs: res.data?.intervalSecs,
+    connection: res.data?.connection,
+    error: res.data?.error,
+  };
+}
+
+export async function saveAdminGithubPat(
+  token: string,
+): Promise<import("./types").AdminGithubConnectionStatus> {
+  const res = await requestJson<{
+    ok?: boolean;
+    connection?: import("./types").AdminGithubConnectionStatus;
+    error?: string;
+    message?: string;
+  }>("/api/connections/github/pat", {
+    method: "POST",
+    body: JSON.stringify({ token }),
+  });
+  if (res.status >= 400 || !res.data?.connection) {
+    throw new ApiError(res.status, res.data?.error ?? `http_${res.status}`, res.data?.message);
+  }
+  return res.data.connection;
+}
+
+export async function disconnectAdminGithub(): Promise<import("./types").AdminGithubConnectionStatus> {
+  const res = await requestJson<{
+    ok?: boolean;
+    connection?: import("./types").AdminGithubConnectionStatus;
+    error?: string;
+    message?: string;
+  }>("/api/connections/github", { method: "DELETE" });
+  if (res.status >= 400 || !res.data?.connection) {
+    throw new ApiError(res.status, res.data?.error ?? `http_${res.status}`, res.data?.message);
+  }
+  return res.data.connection;
+}
+
+// ── PR Review Dashboard API ──────────────────────────────────────────────────
+
+export async function fetchPullRequests(
+  filters: Partial<import("./types").PrFilters> = {},
+  limit = 50,
+  signal?: AbortSignal,
+): Promise<import("./types").PullRequestsListResponse> {
+  const qs = new URLSearchParams();
+  if (filters.repo && filters.repo !== "all") qs.set("repo", filters.repo);
+  if (filters.state) qs.set("state", filters.state);
+  if (filters.reviewFilter && filters.reviewFilter !== "all") {
+    qs.set("reviewStatus", filters.reviewFilter);
+  }
+  if (filters.author?.trim()) qs.set("author", filters.author.trim());
+  if (filters.q?.trim()) qs.set("q", filters.q.trim());
+  if (filters.sort) qs.set("sort", filters.sort);
+  qs.set("limit", String(limit));
+  if (filters.offset && filters.offset > 0) qs.set("offset", String(filters.offset));
+
+  const res = await requestJson<import("./types").PullRequestsListResponse | { error?: string; message?: string }>(
+    `/api/prs?${qs.toString()}`,
+    { signal },
+  );
+  if (res.status >= 400) {
+    const err = res.data as { error?: string; message?: string } | null;
+    throw new ApiError(res.status, err?.error ?? `http_${res.status}`, err?.message);
+  }
+  return res.data as import("./types").PullRequestsListResponse;
+}
+
+export async function syncPullRequestsApi(options: {
+  repos?: string[];
+  repo?: string;
+  state?: "open" | "closed" | "all";
+  prNumber?: number;
+  limitPerRepo?: number;
+} = {}): Promise<{
+  ok: true;
+  syncedRepos: string[];
+  syncedCount: number;
+  errors: { repo: string; error: string }[];
+}> {
+  const res = await requestJson<{
+    ok?: true;
+    syncedRepos?: string[];
+    syncedCount?: number;
+    errors?: { repo: string; error: string }[];
+    error?: string;
+    message?: string;
+  }>("/api/prs/sync", {
+    method: "POST",
+    body: JSON.stringify(options),
+  });
+  if (res.status >= 400 || !res.data?.ok) {
+    throw new ApiError(res.status, res.data?.error ?? `http_${res.status}`, res.data?.message);
+  }
+  return {
+    ok: true,
+    syncedRepos: res.data.syncedRepos ?? [],
+    syncedCount: res.data.syncedCount ?? 0,
+    errors: res.data.errors ?? [],
+  };
+}
+
+export async function fetchPullRequestDetail(
+  owner: string,
+  repo: string,
+  prNumber: number,
+  options: { refresh?: boolean; files?: boolean } = {},
+  signal?: AbortSignal,
+): Promise<import("./types").PullRequestDetailResponse> {
+  const qs = new URLSearchParams();
+  if (options.refresh) qs.set("refresh", "1");
+  if (options.files === false) qs.set("files", "0");
+  const suffix = qs.toString() ? `?${qs.toString()}` : "";
+  const res = await requestJson<import("./types").PullRequestDetailResponse | { error?: string; message?: string }>(
+    `/api/prs/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/${prNumber}${suffix}`,
+    { signal },
+  );
+  if (res.status >= 400) {
+    const err = res.data as { error?: string; message?: string } | null;
+    throw new ApiError(res.status, err?.error ?? `http_${res.status}`, err?.message);
+  }
+  return res.data as import("./types").PullRequestDetailResponse;
+}
+
+export async function triggerPrReviewApi(
+  owner: string,
+  repo: string,
+  prNumber: number,
+  options: {
+    mode?: import("./types").ReviewDepth;
+    focus?: string;
+    model?: string;
+    reasoningEffort?: import("./types").ReasoningEffort;
+    enableSpecialists?: boolean;
+    useBoatVm?: boolean;
+    boatMachine?: import("./types").BoatMachineClass;
+    autoPostReviews?: boolean;
+  } = {},
+): Promise<import("./types").PrReviewRun> {
+  const res = await requestJson<{
+    ok?: boolean;
+    review?: import("./types").PrReviewRun;
+    error?: string;
+    message?: string;
+  }>(`/api/prs/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/${prNumber}/reviews`, {
+    method: "POST",
+    body: JSON.stringify(options),
+  });
+  if (res.status >= 400 || !res.data?.review) {
+    throw new ApiError(res.status, res.data?.error ?? `http_${res.status}`, res.data?.message);
+  }
+  return res.data.review;
+}
+
+export async function fetchPrReviewRun(
+  owner: string,
+  repo: string,
+  prNumber: number,
+  reviewId: string,
+  signal?: AbortSignal,
+): Promise<import("./types").PrReviewRun> {
+  const res = await requestJson<{
+    review?: import("./types").PrReviewRun;
+    error?: string;
+    message?: string;
+  }>(
+    `/api/prs/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/${prNumber}/reviews/${encodeURIComponent(reviewId)}`,
+    { signal },
+  );
+  if (res.status >= 400 || !res.data?.review) {
+    throw new ApiError(res.status, res.data?.error ?? `http_${res.status}`, res.data?.message);
+  }
+  return res.data.review;
+}
+
+export async function cancelPrReviewRun(
+  owner: string,
+  repo: string,
+  prNumber: number,
+  reviewId: string,
+): Promise<void> {
+  const res = await requestJson<{ ok?: boolean; error?: string; message?: string }>(
+    `/api/prs/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/${prNumber}/reviews/${encodeURIComponent(reviewId)}/cancel`,
+    { method: "POST" },
+  );
+  if (res.status >= 400) {
+    throw new ApiError(res.status, res.data?.error ?? `http_${res.status}`, res.data?.message);
+  }
+}
+
+export async function postPrCommentApi(
+  owner: string,
+  repo: string,
+  prNumber: number,
+  payload: {
+    body: string;
+    path?: string;
+    line?: number;
+    side?: "LEFT" | "RIGHT";
+    postAs?: "auto" | "user" | "bot";
+  },
+): Promise<{
+  ok: true;
+  comment: import("./types").PrComment;
+  postedAs: string;
+}> {
+  const res = await requestJson<{
+    ok?: true;
+    comment?: import("./types").PrComment;
+    postedAs?: string;
+    error?: string;
+    message?: string;
+  }>(`/api/prs/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/${prNumber}/comments`, {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+  if (res.status >= 400 || !res.data?.comment) {
+    throw new ApiError(res.status, res.data?.error ?? `http_${res.status}`, res.data?.message);
+  }
+  return {
+    ok: true,
+    comment: res.data.comment,
+    postedAs: res.data.postedAs ?? "github",
+  };
+}
+
+export async function submitPrGithubReviewApi(
+  owner: string,
+  repo: string,
+  prNumber: number,
+  payload: {
+    event: "APPROVE" | "REQUEST_CHANGES" | "COMMENT";
+    body?: string;
+    reviewId?: string;
+    includeFindingIds?: string[];
+    postAs?: "auto" | "user" | "bot";
+  },
+): Promise<{
+  ok: true;
+  githubReviewId: number;
+  htmlUrl: string;
+  postedAs: string;
+  fallbackWithoutInline?: boolean;
+}> {
+  const res = await requestJson<{
+    ok?: true;
+    githubReviewId?: number;
+    htmlUrl?: string;
+    postedAs?: string;
+    fallbackWithoutInline?: boolean;
+    error?: string;
+    message?: string;
+  }>(`/api/prs/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/${prNumber}/github-review`, {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+  if (res.status >= 400 || !res.data?.ok) {
+    throw new ApiError(res.status, res.data?.error ?? `http_${res.status}`, res.data?.message);
+  }
+  return {
+    ok: true,
+    githubReviewId: res.data.githubReviewId ?? 0,
+    htmlUrl: res.data.htmlUrl ?? "",
+    postedAs: res.data.postedAs ?? "github",
+    fallbackWithoutInline: res.data.fallbackWithoutInline,
+  };
+}
+

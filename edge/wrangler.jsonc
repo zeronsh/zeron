@@ -70,7 +70,9 @@
       // index1 — every user who ever had Cloud (billing walk list).
       { "name": "CLOUD_INDEX", "class_name": "CloudIndex" },
       // users1 — every WorkOS user and organization (user-directory.ts).
-      { "name": "USER_DIRECTORY", "class_name": "UserDirectory" }
+      { "name": "USER_DIRECTORY", "class_name": "UserDirectory" },
+      // rev/{reviewId} — PR review harness DO with on-demand Boat.dev VM (pr-reviewer-do.ts).
+      { "name": "PR_REVIEWERS", "class_name": "PrReviewer" }
     ]
   },
   "migrations": [
@@ -92,7 +94,8 @@
     },
     { "tag": "v4", "new_sqlite_classes": ["PreviewRoom"] },
     { "tag": "v5", "new_sqlite_classes": ["CloudAccount", "CloudIndex"] },
-    { "tag": "v6", "new_sqlite_classes": ["UserDirectory"] }
+    { "tag": "v6", "new_sqlite_classes": ["UserDirectory"] },
+    { "tag": "v7", "new_sqlite_classes": ["PrReviewer"] }
   ],
   // Cloud device lifecycle (src/cloud/workflows.ts). Workflow names are
   // account-wide: the dev/test wrangler configs must never reuse them.
@@ -282,7 +285,8 @@
           { "name": "CHAT_ROOMS", "class_name": "ChatRoom" },
           { "name": "CLOUD_ACCOUNTS", "class_name": "CloudAccount" },
           { "name": "CLOUD_INDEX", "class_name": "CloudIndex" },
-          { "name": "USER_DIRECTORY", "class_name": "UserDirectory" }
+          { "name": "USER_DIRECTORY", "class_name": "UserDirectory" },
+          { "name": "PR_REVIEWERS", "class_name": "PrReviewer" }
         ]
       },
       "workflows": [

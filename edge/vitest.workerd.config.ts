@@ -2,6 +2,7 @@ import { generateKeyPairSync } from "node:crypto";
 import { kCurrentWorker } from "miniflare";
 import { defineConfig } from "vitest/config";
 import { cloudflareTest } from "@cloudflare/vitest-pool-workers";
+import { createAdminReviewFake } from "./test/workerd/admin-review-fake.ts";
 import { createBoatFake } from "./test/workerd/boat-fake.ts";
 import { createStripeFake } from "./test/workerd/stripe-fake.ts";
 import { createWorkOsFake } from "./test/workerd/workos-fake.ts";
@@ -25,14 +26,20 @@ import { createWorkOsFake } from "./test/workerd/workos-fake.ts";
 // throwaway ES256 pair so runner JWTs are real.
 const runnerKeys = generateKeyPairSync("ec", { namedCurve: "P-256" });
 
-/** Boat, Stripe and WorkOS fakes behind Miniflare's one outbound service. */
+/** Boat, Stripe, WorkOS, and Admin PR Review (GitHub/OpenAI) fakes behind Miniflare's one outbound service. */
 const outbound = () => {
   const boat = createBoatFake();
   const stripe = createStripeFake();
   const workos = createWorkOsFake();
+  const adminReview = createAdminReviewFake();
   return (request: Parameters<typeof boat>[0]) => {
     const host = new URL(request.url).hostname;
-    return host === "stripe.test" ? stripe(request) : host === "api.workos.com" ? workos(request) : boat(request);
+    if (host === "stripe.test") return stripe(request);
+    if (host === "api.workos.com") return workos(request);
+    if (host === "api.github.com" || host === "api.openai.com" || host === "chatgpt.com") {
+      return adminReview(request);
+    }
+    return boat(request);
   };
 };
 
@@ -57,7 +64,8 @@ export default defineConfig({
           REGISTRY_ROOMS: { className: "RegistryRoom", useSQLite: true },
           CLOUD_ACCOUNTS: { className: "CloudAccount", useSQLite: true },
           CLOUD_INDEX: { className: "CloudIndex", useSQLite: true },
-          USER_DIRECTORY: { className: "UserDirectory", useSQLite: true }
+          USER_DIRECTORY: { className: "UserDirectory", useSQLite: true },
+          PR_REVIEWERS: { className: "PrReviewer", useSQLite: true }
         },
         workflows: {
           CLOUD_PROVISION: { name: "test-cloud-provision", className: "ProvisionWorkflow" },

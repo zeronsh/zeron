@@ -1,0 +1,1330 @@
+/**
+ * PR Review Dashboard API & shared service operations (used by both the
+ * `admin.zeron.sh` web UI and the `admin.zeron.sh/mcp` server).
+ *
+ * Routes:
+ *   GET  /api/prs
+ *   POST /api/prs/sync
+ *   GET  /api/prs/:owner/:repo/:number
+ *   POST /api/prs/:owner/:repo/:number/reviews
+ *   GET  /api/prs/:owner/:repo/:number/reviews/:reviewId
+ *   POST /api/prs/:owner/:repo/:number/reviews/:reviewId/cancel
+ *   POST /api/prs/:owner/:repo/:number/comments
+ *   POST /api/prs/:owner/:repo/:number/github-review
+ *   POST /webhooks/github
+ */
+import { checkAdminCsrf, constantTimeEqualStrings, randomToken, resolveAdminAuth, type AdminActor } from "./admin-auth";
+import { getChatGptConnectionStatus } from "./admin-chatgpt";
+import {
+  fetchSinglePullRequest,
+  getAdminGithubConnectionStatus,
+  getBotTokenForRepo,
+  isValidRepoName,
+  listPullRequestComments,
+  listPullRequestFiles,
+  listRepoPullRequests,
+  postGitHubInlineComment,
+  postGitHubIssueComment,
+  resolveCommentPostingToken,
+  submitGitHubPullReview,
+  type GitHubPrSummary
+} from "./admin-github";
+import { loadAdminSettings, type BoatMachineClass, type ReasoningEffort } from "./admin-settings";
+import type { Env } from "./env";
+import {
+  formatGitHubReviewMarkdown,
+  type DroppedFinding,
+  type PrFileSummary,
+  type ResolvedFinding,
+  type ReviewDepth,
+  type ReviewFinding
+} from "./pr-review-grade";
+import type { BoatVmLogEntry, ReviewStepEntry, StartReviewPayload } from "./pr-reviewer-do";
+
+export interface SyncedPullRequestView {
+  readonly repo: string;
+  readonly prNumber: number;
+  readonly githubId: number | null;
+  readonly title: string;
+  readonly body: string;
+  readonly state: "open" | "closed" | "merged";
+  readonly draft: boolean;
+  readonly authorLogin: string;
+  readonly authorAvatar: string | null;
+  readonly headRef: string;
+  readonly headSha: string;
+  readonly baseRef: string;
+  readonly baseSha: string;
+  readonly additions: number;
+  readonly deletions: number;
+  readonly changedFiles: number;
+  readonly labels: readonly string[];
+  readonly reviewDecision: string | null;
+  readonly htmlUrl: string;
+  readonly latestReviewId: string | null;
+  readonly latestScore: number | null;
+  readonly latestGrade: string | null;
+  readonly openP0Count: number;
+  readonly openP1Count: number;
+  readonly openP2Count: number;
+  readonly createdAt: number;
+  readonly updatedAt: number;
+  readonly syncedAt: number;
+}
+
+export interface PrReviewRunView {
+  readonly id: string;
+  readonly repo: string;
+  readonly prNumber: number;
+  readonly headSha: string;
+  readonly baseSha: string;
+  readonly status: "queued" | "running" | "completed" | "failed" | "canceled";
+  readonly stage: string;
+  readonly mode: ReviewDepth;
+  readonly focus: string | null;
+  readonly model: string;
+  readonly provider: string;
+  readonly riskTier: string | null;
+  readonly specialists: readonly string[];
+  readonly useBoatVm: boolean;
+  readonly boatSandboxId: string | null;
+  readonly boatVmStatus: string | null;
+  readonly boatLogs: readonly BoatVmLogEntry[];
+  readonly summary: string | null;
+  readonly prImpact: string | null;
+  readonly score: number | null;
+  readonly grade: string | null;
+  readonly penalty: number | null;
+  readonly findings: readonly ReviewFinding[];
+  readonly droppedFindings: readonly DroppedFinding[];
+  readonly resolved: readonly ResolvedFinding[];
+  readonly steps: readonly ReviewStepEntry[];
+  readonly errorMessage: string | null;
+  readonly triggeredByUserId: string;
+  readonly triggeredByEmail: string;
+  readonly postedToGithubAt: number | null;
+  readonly postedReviewId: string | null;
+  readonly postedBy: string | null;
+  readonly createdAt: number;
+  readonly startedAt: number | null;
+  readonly completedAt: number | null;
+}
+
+export interface PrCommentView {
+  readonly id: string;
+  readonly repo: string;
+  readonly prNumber: number;
+  readonly githubCommentId: number | null;
+  readonly kind: "issue" | "inline" | "review";
+  readonly authorLogin: string;
+  readonly authorAvatar: string | null;
+  readonly body: string;
+  readonly path: string | null;
+  readonly line: number | null;
+  readonly reviewState: string | null;
+  readonly htmlUrl: string | null;
+  readonly postedViaAdmin: boolean;
+  readonly createdAt: number;
+  readonly updatedAt: number;
+}
+
+const json = (body: unknown, status = 200): Response =>
+  new Response(JSON.stringify(body), {
+    status,
+    headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" }
+  });
+
+const safeJson = <T>(raw: string | null | undefined, fallback: T): T => {
+  if (!raw) return fallback;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+};
+
+interface PrRow {
+  repo: string;
+  pr_number: number;
+  github_id: number | null;
+  title: string;
+  body: string;
+  state: string;
+  draft: number;
+  author_login: string;
+  author_avatar: string | null;
+  head_ref: string;
+  head_sha: string;
+  base_ref: string;
+  base_sha: string;
+  additions: number;
+  deletions: number;
+  changed_files: number;
+  labels_json: string;
+  review_decision: string | null;
+  html_url: string;
+  latest_review_id: string | null;
+  latest_score: number | null;
+  latest_grade: string | null;
+  open_p0_count: number;
+  open_p1_count: number;
+  open_p2_count: number;
+  created_at: number;
+  updated_at: number;
+  synced_at: number;
+}
+
+const rowToPrView = (row: PrRow): SyncedPullRequestView => ({
+  repo: row.repo,
+  prNumber: row.pr_number,
+  githubId: row.github_id,
+  title: row.title,
+  body: row.body,
+  state: row.state === "merged" ? "merged" : row.state === "closed" ? "closed" : "open",
+  draft: row.draft !== 0,
+  authorLogin: row.author_login,
+  authorAvatar: row.author_avatar,
+  headRef: row.head_ref,
+  headSha: row.head_sha,
+  baseRef: row.base_ref,
+  baseSha: row.base_sha,
+  additions: row.additions,
+  deletions: row.deletions,
+  changedFiles: row.changed_files,
+  labels: safeJson<string[]>(row.labels_json, []),
+  reviewDecision: row.review_decision,
+  htmlUrl: row.html_url,
+  latestReviewId: row.latest_review_id,
+  latestScore: row.latest_score,
+  latestGrade: row.latest_grade,
+  openP0Count: row.open_p0_count,
+  openP1Count: row.open_p1_count,
+  openP2Count: row.open_p2_count,
+  createdAt: row.created_at,
+  updatedAt: row.updated_at,
+  syncedAt: row.synced_at
+});
+
+interface ReviewRow {
+  id: string;
+  repo: string;
+  pr_number: number;
+  head_sha: string;
+  base_sha: string;
+  status: string;
+  stage: string;
+  mode: string;
+  focus: string | null;
+  model: string;
+  provider: string;
+  risk_tier: string | null;
+  specialists_json: string;
+  use_boat_vm: number;
+  boat_sandbox_id: string | null;
+  boat_vm_status: string | null;
+  boat_logs_json: string;
+  summary: string | null;
+  pr_impact: string | null;
+  score: number | null;
+  grade: string | null;
+  penalty: number | null;
+  findings_json: string;
+  dropped_findings_json: string;
+  resolved_json: string;
+  steps_json: string;
+  error_message: string | null;
+  triggered_by_user_id: string;
+  triggered_by_email: string;
+  posted_to_github_at: number | null;
+  posted_review_id: string | null;
+  posted_by: string | null;
+  created_at: number;
+  started_at: number | null;
+  completed_at: number | null;
+}
+
+const rowToReviewView = (row: ReviewRow): PrReviewRunView => ({
+  id: row.id,
+  repo: row.repo,
+  prNumber: row.pr_number,
+  headSha: row.head_sha,
+  baseSha: row.base_sha,
+  status: row.status as PrReviewRunView["status"],
+  stage: row.stage,
+  mode: (row.mode === "quick" || row.mode === "deep" ? row.mode : "full") as ReviewDepth,
+  focus: row.focus,
+  model: row.model,
+  provider: row.provider,
+  riskTier: row.risk_tier,
+  specialists: safeJson<string[]>(row.specialists_json, []),
+  useBoatVm: row.use_boat_vm !== 0,
+  boatSandboxId: row.boat_sandbox_id,
+  boatVmStatus: row.boat_vm_status,
+  boatLogs: safeJson<BoatVmLogEntry[]>(row.boat_logs_json, []),
+  summary: row.summary,
+  prImpact: row.pr_impact,
+  score: row.score,
+  grade: row.grade,
+  penalty: row.penalty,
+  findings: safeJson<ReviewFinding[]>(row.findings_json, []),
+  droppedFindings: safeJson<DroppedFinding[]>(row.dropped_findings_json, []),
+  resolved: safeJson<ResolvedFinding[]>(row.resolved_json, []),
+  steps: safeJson<ReviewStepEntry[]>(row.steps_json, []),
+  errorMessage: row.error_message,
+  triggeredByUserId: row.triggered_by_user_id,
+  triggeredByEmail: row.triggered_by_email,
+  postedToGithubAt: row.posted_to_github_at,
+  postedReviewId: row.posted_review_id,
+  postedBy: row.posted_by,
+  createdAt: row.created_at,
+  startedAt: row.started_at,
+  completedAt: row.completed_at
+});
+
+export const upsertSyncedPr = async (
+  db: D1Database,
+  repo: string,
+  pr: GitHubPrSummary,
+  nowMs: number
+): Promise<void> => {
+  await db
+    .prepare(
+      `INSERT INTO admin_pull_requests
+         (repo, pr_number, github_id, title, body, state, draft, author_login, author_avatar,
+          head_ref, head_sha, base_ref, base_sha, additions, deletions, changed_files,
+          labels_json, html_url, created_at, updated_at, synced_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(repo, pr_number) DO UPDATE SET
+         github_id = excluded.github_id,
+         title = excluded.title,
+         body = excluded.body,
+         state = excluded.state,
+         draft = excluded.draft,
+         author_login = excluded.author_login,
+         author_avatar = excluded.author_avatar,
+         head_ref = excluded.head_ref,
+         head_sha = excluded.head_sha,
+         base_ref = excluded.base_ref,
+         base_sha = excluded.base_sha,
+         additions = CASE WHEN excluded.additions > 0 OR excluded.deletions > 0 OR excluded.changed_files > 0 THEN excluded.additions ELSE admin_pull_requests.additions END,
+         deletions = CASE WHEN excluded.additions > 0 OR excluded.deletions > 0 OR excluded.changed_files > 0 THEN excluded.deletions ELSE admin_pull_requests.deletions END,
+         changed_files = CASE WHEN excluded.additions > 0 OR excluded.deletions > 0 OR excluded.changed_files > 0 THEN excluded.changed_files ELSE admin_pull_requests.changed_files END,
+         labels_json = excluded.labels_json,
+         html_url = excluded.html_url,
+         updated_at = excluded.updated_at,
+         synced_at = excluded.synced_at`
+    )
+    .bind(
+      repo,
+      pr.number,
+      pr.id,
+      pr.title,
+      pr.body.slice(0, 30_000),
+      pr.state,
+      pr.draft ? 1 : 0,
+      pr.authorLogin,
+      pr.authorAvatar,
+      pr.headRef,
+      pr.headSha,
+      pr.baseRef,
+      pr.baseSha,
+      pr.additions,
+      pr.deletions,
+      pr.changedFiles,
+      JSON.stringify(pr.labels),
+      pr.htmlUrl,
+      pr.createdAt,
+      pr.updatedAt,
+      nowMs
+    )
+    .run();
+};
+
+const syncPrCommentsToD1 = async (
+  db: D1Database,
+  token: string,
+  repo: string,
+  prNumber: number
+): Promise<void> => {
+  const comments = await listPullRequestComments(token, repo, prNumber);
+  for (const c of comments) {
+    const id = `gh_${c.kind}_${c.githubCommentId}`;
+    await db
+      .prepare(
+        `INSERT INTO admin_pr_comments
+           (id, repo, pr_number, github_comment_id, kind, author_login, author_avatar, body, path, line, review_state, html_url, posted_via_admin, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           body = excluded.body,
+           review_state = excluded.review_state,
+           updated_at = excluded.updated_at`
+      )
+      .bind(
+        id,
+        repo,
+        prNumber,
+        c.githubCommentId,
+        c.kind,
+        c.authorLogin,
+        c.authorAvatar,
+        c.body.slice(0, 20_000),
+        c.path,
+        c.line,
+        c.reviewState,
+        c.htmlUrl,
+        c.createdAt,
+        c.updatedAt
+      )
+      .run()
+      .catch(() => undefined);
+  }
+};
+
+// ── Shared Service Functions (HTTP + MCP) ────────────────────────────────────
+
+export const syncPullRequestsService = async (
+  env: Env,
+  options: {
+    readonly repos?: readonly string[];
+    readonly state?: "open" | "closed" | "all";
+    readonly prNumber?: number;
+    readonly limitPerRepo?: number;
+  } = {},
+  nowMs = Date.now()
+): Promise<{
+  readonly ok: true;
+  readonly syncedRepos: readonly string[];
+  readonly syncedCount: number;
+  readonly errors: readonly { readonly repo: string; readonly error: string }[];
+}> => {
+  if (!env.ERRORS_DB) throw new Error("ERRORS_DB is not configured.");
+  const settings = await loadAdminSettings(env);
+  const targetRepos = (options.repos && options.repos.length > 0 ? options.repos : settings.syncedRepos)
+    .map((r) => r.trim())
+    .filter((r) => isValidRepoName(r));
+
+  const syncedRepos: string[] = [];
+  const errors: { repo: string; error: string }[] = [];
+  let syncedCount = 0;
+
+  for (const repo of targetRepos) {
+    const bot = await getBotTokenForRepo(env, { repo, permissions: "read" });
+    if (!bot.ok) {
+      errors.push({ repo, error: bot.error });
+      continue;
+    }
+
+    if (options.prNumber) {
+      const single = await fetchSinglePullRequest(bot.token, repo, options.prNumber);
+      if (!single.ok) {
+        errors.push({ repo, error: single.error });
+        continue;
+      }
+      await upsertSyncedPr(env.ERRORS_DB, repo, single.pr, nowMs);
+      await syncPrCommentsToD1(env.ERRORS_DB, bot.token, repo, options.prNumber);
+      syncedCount++;
+      syncedRepos.push(repo);
+      continue;
+    }
+
+    const listed = await listRepoPullRequests(
+      bot.token,
+      repo,
+      options.state ?? "all",
+      options.limitPerRepo ?? 30
+    );
+    if (!listed.ok) {
+      errors.push({ repo, error: listed.error });
+      continue;
+    }
+
+    // Fetch full diff stats (additions/deletions/changed_files) for the top 8 open PRs
+    const openTop = listed.prs.filter((p) => p.state === "open").slice(0, 8);
+    const enriched = new Map<number, GitHubPrSummary>();
+    await Promise.all(
+      openTop.map(async (p) => {
+        const full = await fetchSinglePullRequest(bot.token, repo, p.number);
+        if (full.ok) enriched.set(p.number, full.pr);
+      })
+    );
+
+    for (const pr of listed.prs) {
+      await upsertSyncedPr(env.ERRORS_DB, repo, enriched.get(pr.number) ?? pr, nowMs);
+      syncedCount++;
+    }
+    syncedRepos.push(repo);
+  }
+
+  return { ok: true, syncedRepos, syncedCount, errors };
+};
+
+export const listPullRequestsService = async (
+  env: Env,
+  params: {
+    readonly repo?: string;
+    readonly state?: "open" | "closed" | "merged" | "all";
+    readonly reviewFilter?: "all" | "needs_review" | "reviewed" | "blocking";
+    readonly author?: string;
+    readonly q?: string;
+    readonly sort?: "updated" | "created" | "score_asc";
+    readonly limit?: number;
+    readonly offset?: number;
+  } = {}
+): Promise<{
+  readonly items: readonly SyncedPullRequestView[];
+  readonly total: number;
+  readonly repos: readonly string[];
+  readonly metrics: {
+    readonly open: number;
+    readonly needsReview: number;
+    readonly reviewed: number;
+    readonly blockingP0P1: number;
+    readonly activeRuns: number;
+    readonly avgScore: number | null;
+  };
+}> => {
+  if (!env.ERRORS_DB) {
+    return {
+      items: [],
+      total: 0,
+      repos: [],
+      metrics: { open: 0, needsReview: 0, reviewed: 0, blockingP0P1: 0, activeRuns: 0, avgScore: null }
+    };
+  }
+
+  const where: string[] = [];
+  const binds: unknown[] = [];
+
+  if (params.repo && params.repo !== "all") {
+    where.push("repo = ?");
+    binds.push(params.repo);
+  }
+  if (params.state && params.state !== "all") {
+    where.push("state = ?");
+    binds.push(params.state);
+  }
+  if (params.reviewFilter === "needs_review") {
+    where.push("latest_review_id IS NULL");
+  } else if (params.reviewFilter === "reviewed") {
+    where.push("latest_review_id IS NOT NULL");
+  } else if (params.reviewFilter === "blocking") {
+    where.push("(open_p0_count > 0 OR open_p1_count > 0)");
+  }
+  if (params.author?.trim()) {
+    where.push("LOWER(author_login) = LOWER(?)");
+    binds.push(params.author.trim());
+  }
+  if (params.q?.trim()) {
+    const like = `%${params.q.trim()}%`;
+    where.push("(title LIKE ? OR repo LIKE ? OR author_login LIKE ? OR CAST(pr_number AS TEXT) LIKE ?)");
+    binds.push(like, like, like, like);
+  }
+
+  const whereSql = where.length > 0 ? `WHERE ${where.join(" AND ")}` : "";
+  const orderSql =
+    params.sort === "created"
+      ? "created_at DESC"
+      : params.sort === "score_asc"
+        ? "CASE WHEN latest_score IS NULL THEN 99 ELSE latest_score END ASC, updated_at DESC"
+        : "updated_at DESC";
+  const limit = Math.min(100, Math.max(1, params.limit ?? 50));
+  const offset = Math.max(0, params.offset ?? 0);
+
+  const [rows, countRow, repoRows, metricsRow, activeRow] = await Promise.all([
+    env.ERRORS_DB.prepare(
+      `SELECT * FROM admin_pull_requests ${whereSql} ORDER BY ${orderSql} LIMIT ? OFFSET ?`
+    )
+      .bind(...binds, limit, offset)
+      .all<PrRow>(),
+    env.ERRORS_DB.prepare(`SELECT COUNT(*) AS cnt FROM admin_pull_requests ${whereSql}`)
+      .bind(...binds)
+      .first<{ cnt: number }>(),
+    env.ERRORS_DB.prepare(`SELECT DISTINCT repo FROM admin_pull_requests ORDER BY repo ASC`).all<{ repo: string }>(),
+    env.ERRORS_DB.prepare(
+      `SELECT
+         SUM(CASE WHEN state = 'open' THEN 1 ELSE 0 END) AS open_cnt,
+         SUM(CASE WHEN state = 'open' AND latest_review_id IS NULL THEN 1 ELSE 0 END) AS needs_review_cnt,
+         SUM(CASE WHEN latest_review_id IS NOT NULL THEN 1 ELSE 0 END) AS reviewed_cnt,
+         SUM(CASE WHEN state = 'open' AND (open_p0_count > 0 OR open_p1_count > 0) THEN 1 ELSE 0 END) AS blocking_cnt,
+         AVG(CASE WHEN latest_score IS NOT NULL THEN latest_score END) AS avg_score
+       FROM admin_pull_requests`
+    ).first<{
+      open_cnt: number | null;
+      needs_review_cnt: number | null;
+      reviewed_cnt: number | null;
+      blocking_cnt: number | null;
+      avg_score: number | null;
+    }>(),
+    env.ERRORS_DB.prepare(
+      `SELECT COUNT(*) AS cnt FROM admin_pr_reviews WHERE status IN ('queued', 'running')`
+    ).first<{ cnt: number }>()
+  ]);
+
+  const settings = await loadAdminSettings(env);
+  const repoSet = new Set<string>([...settings.syncedRepos, ...repoRows.results.map((r) => r.repo)]);
+
+  return {
+    items: rows.results.map(rowToPrView),
+    total: countRow?.cnt ?? 0,
+    repos: [...repoSet].sort(),
+    metrics: {
+      open: metricsRow?.open_cnt ?? 0,
+      needsReview: metricsRow?.needs_review_cnt ?? 0,
+      reviewed: metricsRow?.reviewed_cnt ?? 0,
+      blockingP0P1: metricsRow?.blocking_cnt ?? 0,
+      activeRuns: activeRow?.cnt ?? 0,
+      avgScore: metricsRow?.avg_score !== null && metricsRow?.avg_score !== undefined
+        ? Math.round(metricsRow.avg_score * 10) / 10
+        : null
+    }
+  };
+};
+
+export const getPullRequestDetailService = async (
+  env: Env,
+  repo: string,
+  prNumber: number,
+  options: { readonly includeFiles?: boolean; readonly refreshFromGitHub?: boolean; readonly userId?: string } = {},
+  nowMs = Date.now()
+): Promise<{
+  readonly pr: SyncedPullRequestView;
+  readonly files: readonly PrFileSummary[];
+  readonly reviews: readonly PrReviewRunView[];
+  readonly comments: readonly PrCommentView[];
+  readonly connections?: {
+    readonly chatgpt: Awaited<ReturnType<typeof getChatGptConnectionStatus>>;
+    readonly github: Awaited<ReturnType<typeof getAdminGithubConnectionStatus>>;
+    readonly boatConfigured: boolean;
+  };
+} | null> => {
+  if (!env.ERRORS_DB) throw new Error("ERRORS_DB is not configured.");
+
+  let prRow = await env.ERRORS_DB.prepare(
+    `SELECT * FROM admin_pull_requests WHERE repo = ? AND pr_number = ?`
+  )
+    .bind(repo, prNumber)
+    .first<PrRow>();
+
+  let files: readonly PrFileSummary[] = [];
+  const bot = await getBotTokenForRepo(env, { repo, permissions: "read" });
+
+  if ((!prRow || options.refreshFromGitHub) && bot.ok) {
+    const fetched = await fetchSinglePullRequest(bot.token, repo, prNumber);
+    if (fetched.ok) {
+      await upsertSyncedPr(env.ERRORS_DB, repo, fetched.pr, nowMs);
+      await syncPrCommentsToD1(env.ERRORS_DB, bot.token, repo, prNumber);
+      prRow = await env.ERRORS_DB.prepare(
+        `SELECT * FROM admin_pull_requests WHERE repo = ? AND pr_number = ?`
+      )
+        .bind(repo, prNumber)
+        .first<PrRow>();
+    }
+  }
+
+  if (!prRow) return null;
+
+  if (options.includeFiles !== false && bot.ok) {
+    files = await listPullRequestFiles(bot.token, repo, prNumber);
+  }
+
+  const [reviewRows, commentRows] = await Promise.all([
+    env.ERRORS_DB.prepare(
+      `SELECT * FROM admin_pr_reviews WHERE repo = ? AND pr_number = ? ORDER BY created_at DESC LIMIT 20`
+    )
+      .bind(repo, prNumber)
+      .all<ReviewRow>(),
+    env.ERRORS_DB.prepare(
+      `SELECT * FROM admin_pr_comments WHERE repo = ? AND pr_number = ? ORDER BY created_at ASC LIMIT 200`
+    )
+      .bind(repo, prNumber)
+      .all<{
+        id: string;
+        repo: string;
+        pr_number: number;
+        github_comment_id: number | null;
+        kind: string;
+        author_login: string;
+        author_avatar: string | null;
+        body: string;
+        path: string | null;
+        line: number | null;
+        review_state: string | null;
+        html_url: string | null;
+        posted_via_admin: number;
+        created_at: number;
+        updated_at: number;
+      }>()
+  ]);
+
+  const comments: PrCommentView[] = commentRows.results.map((c) => ({
+    id: c.id,
+    repo: c.repo,
+    prNumber: c.pr_number,
+    githubCommentId: c.github_comment_id,
+    kind: c.kind === "inline" ? "inline" : c.kind === "review" ? "review" : "issue",
+    authorLogin: c.author_login,
+    authorAvatar: c.author_avatar,
+    body: c.body,
+    path: c.path,
+    line: c.line,
+    reviewState: c.review_state,
+    htmlUrl: c.html_url,
+    postedViaAdmin: c.posted_via_admin !== 0,
+    createdAt: c.created_at,
+    updatedAt: c.updated_at
+  }));
+
+  const connections = options.userId
+    ? {
+        chatgpt: await getChatGptConnectionStatus(env),
+        github: await getAdminGithubConnectionStatus(env, options.userId),
+        boatConfigured: Boolean(env.BOAT_API_KEY)
+      }
+    : undefined;
+
+  return {
+    pr: rowToPrView(prRow),
+    files,
+    reviews: reviewRows.results.map(rowToReviewView),
+    comments,
+    ...(connections ? { connections } : {})
+  };
+};
+
+export const triggerPrReviewService = async (
+  env: Env,
+  actor: AdminActor,
+  adminOrigin: string,
+  options: {
+    readonly repo: string;
+    readonly prNumber: number;
+    readonly mode?: ReviewDepth;
+    readonly focus?: string;
+    readonly model?: string;
+    readonly reasoningEffort?: ReasoningEffort;
+    readonly enableSpecialists?: boolean;
+    readonly useBoatVm?: boolean;
+    readonly boatMachine?: BoatMachineClass;
+    readonly autoPostReviews?: boolean;
+  },
+  nowMs = Date.now()
+): Promise<{ readonly ok: true; readonly review: PrReviewRunView } | { readonly ok: false; readonly status: number; readonly error: string }> => {
+  if (!env.ERRORS_DB) return { ok: false, status: 503, error: "ERRORS_DB is not configured." };
+  if (!env.PR_REVIEWERS) return { ok: false, status: 503, error: "PR_REVIEWERS Durable Object is not configured." };
+  if (!isValidRepoName(options.repo)) return { ok: false, status: 400, error: "Invalid repo name (expected owner/name)." };
+
+  const settings = await loadAdminSettings(env);
+  const reviewId = `rev_${randomToken(12).replace(/[^A-Za-z0-9]/g, "").slice(0, 16)}`;
+  const mode: ReviewDepth =
+    options.mode === "quick" || options.mode === "full" || options.mode === "deep"
+      ? options.mode
+      : settings.reviewDepth;
+  const model = options.model?.trim() || settings.defaultModel;
+  const reasoningEffort: ReasoningEffort =
+    options.reasoningEffort === "low" || options.reasoningEffort === "medium" || options.reasoningEffort === "high"
+      ? options.reasoningEffort
+      : settings.defaultReasoningEffort;
+  const enableSpecialists =
+    typeof options.enableSpecialists === "boolean" ? options.enableSpecialists : settings.enableSpecialists;
+  const useBoatVm =
+    typeof options.useBoatVm === "boolean" ? options.useBoatVm : settings.enableBoatVm;
+  const boatMachine: BoatMachineClass =
+    options.boatMachine === "small" || options.boatMachine === "default" || options.boatMachine === "large"
+      ? options.boatMachine
+      : settings.boatMachine;
+  const autoPostReviews =
+    typeof options.autoPostReviews === "boolean" ? options.autoPostReviews : settings.autoPostReviews;
+
+  // Ensure PR exists in DB (sync on-the-fly if not present yet)
+  let prRow = await env.ERRORS_DB.prepare(
+    `SELECT head_sha, base_sha FROM admin_pull_requests WHERE repo = ? AND pr_number = ?`
+  )
+    .bind(options.repo, options.prNumber)
+    .first<{ head_sha: string; base_sha: string }>();
+
+  if (!prRow) {
+    const bot = await getBotTokenForRepo(env, { repo: options.repo, permissions: "read" });
+    if (bot.ok) {
+      const fetched = await fetchSinglePullRequest(bot.token, options.repo, options.prNumber);
+      if (fetched.ok) {
+        await upsertSyncedPr(env.ERRORS_DB, options.repo, fetched.pr, nowMs);
+        prRow = { head_sha: fetched.pr.headSha, base_sha: fetched.pr.baseSha };
+      }
+    }
+  }
+
+  await env.ERRORS_DB.prepare(
+    `INSERT INTO admin_pr_reviews
+       (id, repo, pr_number, head_sha, base_sha, status, stage, mode, focus, model, provider,
+        use_boat_vm, boat_vm_status, steps_json, triggered_by_user_id, triggered_by_email, created_at)
+     VALUES (?, ?, ?, ?, ?, 'queued', 'queued', ?, ?, ?, 'chatgpt', ?, 'unused', ?, ?, ?, ?)`
+  )
+    .bind(
+      reviewId,
+      options.repo,
+      options.prNumber,
+      prRow?.head_sha ?? "",
+      prRow?.base_sha ?? "",
+      mode,
+      options.focus?.trim() || null,
+      model,
+      useBoatVm ? 1 : 0,
+      JSON.stringify([{ ts: nowMs, stage: "queued", message: `Queued by ${actor.email}` }]),
+      actor.userId,
+      actor.email,
+      nowMs
+    )
+    .run();
+
+  const stub = env.PR_REVIEWERS.get(env.PR_REVIEWERS.idFromName(`rev/${reviewId}`));
+  const startPayload: StartReviewPayload = {
+    reviewId,
+    repo: options.repo,
+    prNumber: options.prNumber,
+    mode,
+    ...(options.focus?.trim() ? { focus: options.focus.trim() } : {}),
+    model,
+    reasoningEffort,
+    enableSpecialists,
+    useBoatVm,
+    boatMachine,
+    autoPostReviews,
+    customInstructions: settings.customInstructions,
+    adminOrigin,
+    triggeredByUserId: actor.userId,
+    triggeredByEmail: actor.email
+  };
+
+  const startRes = await stub.fetch("https://pr-reviewer.internal/start", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(startPayload)
+  });
+  if (!startRes.ok) {
+    return { ok: false, status: 500, error: `Failed to start PrReviewer DO (HTTP ${startRes.status})` };
+  }
+
+  const saved = await env.ERRORS_DB.prepare(`SELECT * FROM admin_pr_reviews WHERE id = ?`)
+    .bind(reviewId)
+    .first<ReviewRow>();
+  return { ok: true, review: rowToReviewView(saved!) };
+};
+
+export const getPrReviewService = async (env: Env, reviewId: string): Promise<PrReviewRunView | null> => {
+  if (!env.ERRORS_DB) return null;
+  const row = await env.ERRORS_DB.prepare(`SELECT * FROM admin_pr_reviews WHERE id = ?`)
+    .bind(reviewId)
+    .first<ReviewRow>();
+  if (!row) return null;
+  const view = rowToReviewView(row);
+
+  // If actively running, overlay fresh live progress from the Durable Object
+  if ((view.status === "queued" || view.status === "running") && env.PR_REVIEWERS) {
+    try {
+      const stub = env.PR_REVIEWERS.get(env.PR_REVIEWERS.idFromName(`rev/${reviewId}`));
+      const res = await stub.fetch("https://pr-reviewer.internal/status");
+      if (res.ok) {
+        const live = (await res.json()) as Partial<PrReviewRunView>;
+        return {
+          ...view,
+          status: live.status ?? view.status,
+          stage: live.stage ?? view.stage,
+          riskTier: live.riskTier ?? view.riskTier,
+          specialists: live.specialists ?? view.specialists,
+          boatSandboxId: live.boatSandboxId ?? view.boatSandboxId,
+          boatVmStatus: live.boatVmStatus ?? view.boatVmStatus,
+          boatLogs: live.boatLogs ?? view.boatLogs,
+          summary: live.summary ?? view.summary,
+          prImpact: live.prImpact ?? view.prImpact,
+          score: live.score ?? view.score,
+          grade: live.grade ?? view.grade,
+          penalty: live.penalty ?? view.penalty,
+          findings: live.findings ?? view.findings,
+          droppedFindings: live.droppedFindings ?? view.droppedFindings,
+          resolved: live.resolved ?? view.resolved,
+          steps: live.steps ?? view.steps,
+          errorMessage: live.errorMessage ?? view.errorMessage,
+          startedAt: live.startedAt ?? view.startedAt,
+          completedAt: live.completedAt ?? view.completedAt
+        };
+      }
+    } catch {
+      // fall back to D1 snapshot
+    }
+  }
+  return view;
+};
+
+export const postPrCommentService = async (
+  env: Env,
+  actor: AdminActor,
+  options: {
+    readonly repo: string;
+    readonly prNumber: number;
+    readonly body: string;
+    readonly path?: string;
+    readonly line?: number;
+    readonly side?: "LEFT" | "RIGHT";
+    readonly postAs?: "user" | "bot" | "auto";
+  },
+  nowMs = Date.now()
+): Promise<
+  | { readonly ok: true; readonly comment: PrCommentView; readonly postedAs: string }
+  | { readonly ok: false; readonly status: number; readonly error: string }
+> => {
+  if (!env.ERRORS_DB) return { ok: false, status: 503, error: "ERRORS_DB is not configured." };
+  const text = options.body.trim();
+  if (!text) return { ok: false, status: 400, error: "Comment body cannot be empty." };
+
+  const tok = await resolveCommentPostingToken(env, actor, options.repo, options.postAs ?? "user", nowMs);
+  if (!tok.ok) return { ok: false, status: 400, error: tok.error };
+
+  let kind: "issue" | "inline" = "issue";
+  let result:
+    | { readonly ok: true; readonly id: number; readonly htmlUrl: string; readonly login: string; readonly avatarUrl: string | null }
+    | { readonly ok: false; readonly error: string };
+
+  if (options.path && options.line) {
+    kind = "inline";
+    const prRow = await env.ERRORS_DB.prepare(
+      `SELECT head_sha FROM admin_pull_requests WHERE repo = ? AND pr_number = ?`
+    )
+      .bind(options.repo, options.prNumber)
+      .first<{ head_sha: string }>();
+    let headSha = prRow?.head_sha ?? "";
+    if (!headSha) {
+      const fetched = await fetchSinglePullRequest(tok.token, options.repo, options.prNumber);
+      if (fetched.ok) headSha = fetched.pr.headSha;
+    }
+    const inline = await postGitHubInlineComment(tok.token, options.repo, options.prNumber, {
+      body: text,
+      commitId: headSha,
+      path: options.path,
+      line: options.line,
+      side: options.side ?? "RIGHT"
+    });
+    if (!inline.ok && inline.status === 422) {
+      // Fallback to issue comment referencing file:line if line is outside diff hunk
+      kind = "issue";
+      result = await postGitHubIssueComment(
+        tok.token,
+        options.repo,
+        options.prNumber,
+        `> \`${options.path}:${options.line}\`\n\n${text}`
+      );
+    } else {
+      result = inline;
+    }
+  } else {
+    result = await postGitHubIssueComment(tok.token, options.repo, options.prNumber, text);
+  }
+
+  if (!result.ok) return { ok: false, status: 502, error: result.error };
+
+  const id = `gh_${kind}_${result.id}`;
+  await env.ERRORS_DB.prepare(
+    `INSERT INTO admin_pr_comments
+       (id, repo, pr_number, github_comment_id, kind, author_login, author_avatar, body, path, line, html_url, posted_via_admin, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+     ON CONFLICT(id) DO UPDATE SET body = excluded.body, updated_at = excluded.updated_at`
+  )
+    .bind(
+      id,
+      options.repo,
+      options.prNumber,
+      result.id,
+      kind,
+      result.login,
+      result.avatarUrl,
+      text,
+      kind === "inline" ? options.path ?? null : null,
+      kind === "inline" ? options.line ?? null : null,
+      result.htmlUrl,
+      nowMs,
+      nowMs
+    )
+    .run();
+
+  return {
+    ok: true,
+    postedAs: tok.label,
+    comment: {
+      id,
+      repo: options.repo,
+      prNumber: options.prNumber,
+      githubCommentId: result.id,
+      kind,
+      authorLogin: result.login,
+      authorAvatar: result.avatarUrl,
+      body: text,
+      path: kind === "inline" ? options.path ?? null : null,
+      line: kind === "inline" ? options.line ?? null : null,
+      reviewState: null,
+      htmlUrl: result.htmlUrl,
+      postedViaAdmin: true,
+      createdAt: nowMs,
+      updatedAt: nowMs
+    }
+  };
+};
+
+export const submitPrReviewService = async (
+  env: Env,
+  actor: AdminActor,
+  adminOrigin: string,
+  options: {
+    readonly repo: string;
+    readonly prNumber: number;
+    readonly event: "APPROVE" | "REQUEST_CHANGES" | "COMMENT";
+    readonly body?: string;
+    readonly reviewId?: string;
+    readonly includeFindingIds?: readonly string[];
+    readonly postAs?: "user" | "bot" | "auto";
+  },
+  nowMs = Date.now()
+): Promise<
+  | { readonly ok: true; readonly githubReviewId: number; readonly htmlUrl: string; readonly postedAs: string; readonly fallbackWithoutInline?: boolean }
+  | { readonly ok: false; readonly status: number; readonly error: string }
+> => {
+  if (!env.ERRORS_DB) return { ok: false, status: 503, error: "ERRORS_DB is not configured." };
+  const tok = await resolveCommentPostingToken(env, actor, options.repo, options.postAs ?? "user", nowMs);
+  if (!tok.ok) return { ok: false, status: 400, error: tok.error };
+
+  let bodyText = options.body?.trim() ?? "";
+  let inlineComments: { path: string; line: number; body: string }[] = [];
+  let headSha: string | undefined;
+
+  if (options.reviewId) {
+    const rev = await getPrReviewService(env, options.reviewId);
+    if (!rev) return { ok: false, status: 404, error: `Review ${options.reviewId} not found.` };
+    headSha = rev.headSha || undefined;
+    const chosen =
+      options.includeFindingIds && options.includeFindingIds.length > 0
+        ? rev.findings.filter((f) => options.includeFindingIds!.includes(f.id))
+        : rev.findings.filter((f) => f.severity !== "style");
+
+    if (!bodyText) {
+      bodyText = formatGitHubReviewMarkdown({
+        grade: rev.grade ?? "—",
+        score: rev.score ?? 0,
+        penalty: rev.penalty ?? 0,
+        riskTier: rev.riskTier,
+        summary: rev.summary ?? "",
+        findings: chosen,
+        droppedCount: rev.droppedFindings.length,
+        boatVmUsed: rev.boatLogs.length > 0,
+        adminUrl: `${adminOrigin}/prs/${options.repo}/${options.prNumber}`
+      });
+    }
+    inlineComments = chosen.slice(0, 15).map((f) => ({
+      path: f.path,
+      line: f.line,
+      body: [
+        `**[${f.severity} · ${f.category}] ${f.title}**`,
+        "",
+        f.impact,
+        f.scenario ? `\n**Scenario:** ${f.scenario}` : "",
+        f.fix ? `\n**Fix:** ${f.fix}` : "",
+        f.suggestion ? `\n\`\`\`suggestion\n${f.suggestion}\n\`\`\`` : ""
+      ]
+        .filter(Boolean)
+        .join("\n")
+    }));
+  }
+
+  if (!bodyText && options.event !== "APPROVE") {
+    return { ok: false, status: 400, error: "Review body is required for COMMENT or REQUEST_CHANGES." };
+  }
+
+  const submitted = await submitGitHubPullReview(tok.token, options.repo, options.prNumber, {
+    ...(headSha ? { commitId: headSha } : {}),
+    body: bodyText,
+    event: options.event,
+    comments: inlineComments
+  });
+  if (!submitted.ok) return { ok: false, status: 502, error: submitted.error };
+
+  const id = `gh_review_${submitted.id}`;
+  await env.ERRORS_DB.prepare(
+    `INSERT INTO admin_pr_comments
+       (id, repo, pr_number, github_comment_id, kind, author_login, author_avatar, body, review_state, html_url, posted_via_admin, created_at, updated_at)
+     VALUES (?, ?, ?, ?, 'review', ?, ?, ?, ?, ?, 1, ?, ?)
+     ON CONFLICT(id) DO UPDATE SET body = excluded.body, updated_at = excluded.updated_at`
+  )
+    .bind(
+      id,
+      options.repo,
+      options.prNumber,
+      submitted.id,
+      submitted.login,
+      submitted.avatarUrl,
+      bodyText || `Submitted review: ${options.event}`,
+      options.event,
+      submitted.htmlUrl,
+      nowMs,
+      nowMs
+    )
+    .run();
+
+  if (options.reviewId) {
+    await env.ERRORS_DB.prepare(
+      `UPDATE admin_pr_reviews SET posted_to_github_at = ?, posted_review_id = ?, posted_by = ? WHERE id = ?`
+    )
+      .bind(nowMs, String(submitted.id), tok.label, options.reviewId)
+      .run();
+  }
+
+  return {
+    ok: true,
+    githubReviewId: submitted.id,
+    htmlUrl: submitted.htmlUrl,
+    postedAs: tok.label,
+    ...(submitted.fallbackWithoutInline ? { fallbackWithoutInline: true } : {})
+  };
+};
+
+// ── GitHub Webhook (`POST /webhooks/github`) ─────────────────────────────────
+
+const verifyGitHubWebhookSig = async (secret: string, rawBody: string, header: string | null): Promise<boolean> => {
+  if (!header || !header.startsWith("sha256=")) return false;
+  const key = await crypto.subtle.importKey(
+    "raw",
+    new TextEncoder().encode(secret),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"]
+  );
+  const sig = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(rawBody));
+  const hex = Array.from(new Uint8Array(sig))
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+  return constantTimeEqualStrings(`sha256=${hex}`, header);
+};
+
+export const handleGitHubWebhook = async (
+  request: Request,
+  env: Env,
+  url: URL,
+  nowMs = Date.now()
+): Promise<Response | undefined> => {
+  if (url.pathname !== "/webhooks/github" || request.method !== "POST") return undefined;
+  if (!env.ERRORS_DB) return json({ error: "db_not_configured" }, 503);
+
+  const rawBody = await request.text();
+  if (env.GITHUB_WEBHOOK_SECRET) {
+    const valid = await verifyGitHubWebhookSig(
+      env.GITHUB_WEBHOOK_SECRET,
+      rawBody,
+      request.headers.get("x-hub-signature-256")
+    );
+    if (!valid) return json({ error: "invalid_signature" }, 401);
+  } else {
+    return json({ error: "webhook_secret_not_configured" }, 503);
+  }
+
+  const event = request.headers.get("x-github-event") ?? "";
+  let payload: Record<string, unknown>;
+  try {
+    payload = JSON.parse(rawBody) as Record<string, unknown>;
+  } catch {
+    return json({ error: "bad_json" }, 400);
+  }
+
+  const repoObj = payload.repository as Record<string, unknown> | undefined;
+  const fullName = typeof repoObj?.full_name === "string" ? repoObj.full_name : "";
+  if (event === "pull_request" && fullName && isValidRepoName(fullName)) {
+    const pr = payload.pull_request as Record<string, unknown> | undefined;
+    if (pr && typeof pr.number === "number") {
+      await syncPullRequestsService(env, { repos: [fullName], prNumber: pr.number }, nowMs).catch(() => undefined);
+    }
+  }
+  return json({ ok: true, event });
+};
+
+// ── HTTP Router (`/api/prs*`) ────────────────────────────────────────────────
+
+export const handleAdminPrsApi = async (
+  request: Request,
+  env: Env,
+  url: URL,
+  nowMs = Date.now()
+): Promise<Response | undefined> => {
+  if (url.pathname === "/webhooks/github") {
+    return handleGitHubWebhook(request, env, url, nowMs);
+  }
+  if (!url.pathname.startsWith("/api/prs")) return undefined;
+
+  const auth = await resolveAdminAuth(request, env, url, nowMs);
+  if (!auth.ok) return json({ error: auth.reason }, auth.status);
+  if (!checkAdminCsrf(request, url, auth.actor)) return json({ error: "csrf_failed" }, 403);
+  if (!env.ERRORS_DB) return json({ error: "db_not_configured" }, 503);
+
+  const sub = url.pathname.slice("/api/prs".length);
+
+  // GET /api/prs
+  if ((sub === "" || sub === "/") && request.method === "GET") {
+    const data = await listPullRequestsService(env, {
+      repo: url.searchParams.get("repo") ?? undefined,
+      state: (url.searchParams.get("state") as "open" | "closed" | "merged" | "all") ?? "open",
+      reviewFilter: (url.searchParams.get("reviewStatus") as "all" | "needs_review" | "reviewed" | "blocking") ?? "all",
+      author: url.searchParams.get("author") ?? undefined,
+      q: url.searchParams.get("q") ?? undefined,
+      sort: (url.searchParams.get("sort") as "updated" | "created" | "score_asc") ?? "updated",
+      limit: Number(url.searchParams.get("limit") ?? 50) || 50,
+      offset: Number(url.searchParams.get("offset") ?? 0) || 0
+    });
+    return json(data);
+  }
+
+  // POST /api/prs/sync
+  if (sub === "/sync" && request.method === "POST") {
+    const body = (await request.json().catch(() => ({}))) as {
+      readonly repos?: string[];
+      readonly repo?: string;
+      readonly state?: "open" | "closed" | "all";
+      readonly prNumber?: number;
+      readonly limitPerRepo?: number;
+    };
+    const repos = body.repos ?? (body.repo ? [body.repo] : undefined);
+    const result = await syncPullRequestsService(
+      env,
+      {
+        repos,
+        state: body.state ?? "all",
+        prNumber: typeof body.prNumber === "number" ? body.prNumber : undefined,
+        limitPerRepo: typeof body.limitPerRepo === "number" ? body.limitPerRepo : 30
+      },
+      nowMs
+    );
+    return json(result);
+  }
+
+  // Match /api/prs/:owner/:repo/:number[/...]
+  const parts = sub.split("/").filter(Boolean);
+  if (parts.length < 3) return undefined;
+  const owner = decodeURIComponent(parts[0]!);
+  const repoName = decodeURIComponent(parts[1]!);
+  const repo = `${owner}/${repoName}`;
+  const prNumber = Number(parts[2]);
+  if (!isValidRepoName(repo) || !Number.isInteger(prNumber) || prNumber <= 0) {
+    return json({ error: "bad_request", message: "Invalid repository or PR number." }, 400);
+  }
+
+  // GET /api/prs/:owner/:repo/:number
+  if (parts.length === 3 && request.method === "GET") {
+    const refresh = url.searchParams.get("refresh") === "1";
+    const includeFiles = url.searchParams.get("files") !== "0";
+    const detail = await getPullRequestDetailService(
+      env,
+      repo,
+      prNumber,
+      { includeFiles, refreshFromGitHub: refresh, userId: auth.actor.userId },
+      nowMs
+    );
+    if (!detail) return json({ error: "not_found", message: `PR ${repo}#${prNumber} not found.` }, 404);
+    return json(detail);
+  }
+
+  // POST /api/prs/:owner/:repo/:number/reviews
+  if (parts.length === 4 && parts[3] === "reviews" && request.method === "POST") {
+    const body = (await request.json().catch(() => ({}))) as {
+      readonly mode?: ReviewDepth;
+      readonly focus?: string;
+      readonly model?: string;
+      readonly reasoningEffort?: ReasoningEffort;
+      readonly enableSpecialists?: boolean;
+      readonly useBoatVm?: boolean;
+      readonly boatMachine?: BoatMachineClass;
+      readonly autoPostReviews?: boolean;
+    };
+    const started = await triggerPrReviewService(
+      env,
+      auth.actor,
+      url.origin,
+      { repo, prNumber, ...body },
+      nowMs
+    );
+    if (!started.ok) return json({ error: "trigger_failed", message: started.error }, started.status);
+    return json({ ok: true, review: started.review }, 202);
+  }
+
+  // GET /api/prs/:owner/:repo/:number/reviews/:reviewId
+  if (parts.length === 5 && parts[3] === "reviews" && request.method === "GET") {
+    const rev = await getPrReviewService(env, decodeURIComponent(parts[4]!));
+    if (!rev || rev.repo !== repo || rev.prNumber !== prNumber) {
+      return json({ error: "not_found" }, 404);
+    }
+    return json({ review: rev });
+  }
+
+  // POST /api/prs/:owner/:repo/:number/reviews/:reviewId/cancel
+  if (parts.length === 6 && parts[3] === "reviews" && parts[5] === "cancel" && request.method === "POST") {
+    const reviewId = decodeURIComponent(parts[4]!);
+    if (!env.PR_REVIEWERS) return json({ error: "unavailable" }, 503);
+    const stub = env.PR_REVIEWERS.get(env.PR_REVIEWERS.idFromName(`rev/${reviewId}`));
+    const res = await stub.fetch("https://pr-reviewer.internal/cancel", { method: "POST" });
+    return json({ ok: res.ok });
+  }
+
+  // POST /api/prs/:owner/:repo/:number/comments
+  if (parts.length === 4 && parts[3] === "comments" && request.method === "POST") {
+    const body = (await request.json().catch(() => null)) as {
+      readonly body?: string;
+      readonly path?: string;
+      readonly line?: number;
+      readonly side?: "LEFT" | "RIGHT";
+      readonly postAs?: "user" | "bot" | "auto";
+    } | null;
+    if (!body?.body) return json({ error: "bad_request", message: "body is required" }, 400);
+    const posted = await postPrCommentService(
+      env,
+      auth.actor,
+      {
+        repo,
+        prNumber,
+        body: body.body,
+        path: body.path,
+        line: typeof body.line === "number" ? body.line : undefined,
+        side: body.side,
+        postAs: body.postAs ?? "user"
+      },
+      nowMs
+    );
+    if (!posted.ok) return json({ error: "comment_failed", message: posted.error }, posted.status);
+    return json(posted, 201);
+  }
+
+  // POST /api/prs/:owner/:repo/:number/github-review
+  if (parts.length === 4 && parts[3] === "github-review" && request.method === "POST") {
+    const body = (await request.json().catch(() => null)) as {
+      readonly event?: "APPROVE" | "REQUEST_CHANGES" | "COMMENT";
+      readonly body?: string;
+      readonly reviewId?: string;
+      readonly includeFindingIds?: string[];
+      readonly postAs?: "user" | "bot" | "auto";
+    } | null;
+    const event =
+      body?.event === "APPROVE" || body?.event === "REQUEST_CHANGES" || body?.event === "COMMENT"
+        ? body.event
+        : "COMMENT";
+    const submitted = await submitPrReviewService(
+      env,
+      auth.actor,
+      url.origin,
+      {
+        repo,
+        prNumber,
+        event,
+        body: body?.body,
+        reviewId: body?.reviewId,
+        includeFindingIds: body?.includeFindingIds,
+        postAs: body?.postAs ?? "user"
+      },
+      nowMs
+    );
+    if (!submitted.ok) return json({ error: "review_submit_failed", message: submitted.error }, submitted.status);
+    return json(submitted, 201);
+  }
+
+  return undefined;
+};

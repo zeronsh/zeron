@@ -152,6 +152,10 @@ export interface Env {
   /** D1 database storing error/crash issues, events, and FTS5 search index
    * (migrations/0001_errors.sql). Optional until provisioned. */
   ERRORS_DB?: D1Database;
+  /** Per-review Durable Object running the custom PR review harness + on-demand Boat.dev VM. */
+  PR_REVIEWERS?: DurableObjectNamespace<import("./pr-reviewer-do").PrReviewer>;
+  /** Optional GitHub App webhook HMAC-SHA256 secret for POST /webhooks/github auto-sync. */
+  GITHUB_WEBHOOK_SECRET?: string;
   /** Error ingest rate limit per client IP (POST /telemetry/errors). Unset ⇒ unlimited. */
   ERROR_INGEST?: RateLimit;
   /** Days to retain raw `error_events` rows in D1 (default 90). */

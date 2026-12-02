@@ -387,7 +387,17 @@ describe("admin.zeron.sh MCP server + WorkOS OAuth 2.1", () => {
       "update_page",
       "rollback_page",
       "delete_page",
-      "upload_page_asset"
+      "upload_page_asset",
+      "list_pull_requests",
+      "sync_pull_requests",
+      "get_pull_request",
+      "trigger_pr_review",
+      "get_pr_review",
+      "list_pr_reviews",
+      "post_pr_comment",
+      "submit_pr_review",
+      "get_admin_settings",
+      "update_admin_settings"
     ]);
 
     // 9. Call whoami, get_error_stats, list_error_issues, get_error_issue, get_error_event, update_error_issue, delete_error_issue.

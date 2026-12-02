@@ -9,10 +9,14 @@
  * sync/relay routes.
  */
 import { handleAdminAuthRoute } from "./admin-auth";
+import { handleAdminChatGptApi } from "./admin-chatgpt";
 import { handleAdminErrorsApi } from "./admin-errors";
+import { handleAdminGithubConnectionApi } from "./admin-github";
 import { handleAdminMcpRoute } from "./admin-mcp";
 import { handleAdminOAuthRoute } from "./admin-oauth";
 import { handleAdminPagesApi } from "./admin-pages";
+import { handleAdminPrsApi } from "./admin-prs";
+import { handleAdminSettingsApi } from "./admin-settings";
 import type { Env } from "./env";
 
 const ADMIN_HOSTS = new Set(["admin.zeron.sh", "admin-staging.zeron.sh", "admin.localhost"]);
@@ -66,10 +70,19 @@ const serveDashboardHtml = async (env: Env, url: URL): Promise<Response> => {
 };
 
 const isAdminSpaPath = (pathname: string): boolean => {
-  if (pathname === "/" || pathname === "/errors" || pathname === "/admin" || pathname === "/pages") {
+  if (
+    pathname === "/" ||
+    pathname === "/errors" ||
+    pathname === "/admin" ||
+    pathname === "/pages" ||
+    pathname === "/prs" ||
+    pathname === "/settings" ||
+    pathname === "/connections/chatgpt" ||
+    pathname === "/connections/github"
+  ) {
     return true;
   }
-  return pathname.startsWith("/pages/");
+  return pathname.startsWith("/pages/") || pathname.startsWith("/prs/") || pathname.startsWith("/settings/");
 };
 
 /** Exclusive router for the `admin.zeron.sh` origin. */
@@ -100,6 +113,18 @@ export const handleAdminDashboard = async (
 
   const pagesApi = await handleAdminPagesApi(request, env, url, nowMs);
   if (pagesApi) return pagesApi;
+
+  const settingsApi = await handleAdminSettingsApi(request, env, url, nowMs);
+  if (settingsApi) return settingsApi;
+
+  const chatGptApi = await handleAdminChatGptApi(request, env, url, nowMs);
+  if (chatGptApi) return chatGptApi;
+
+  const githubConnApi = await handleAdminGithubConnectionApi(request, env, url, nowMs);
+  if (githubConnApi) return githubConnApi;
+
+  const prsApi = await handleAdminPrsApi(request, env, url, nowMs);
+  if (prsApi) return prsApi;
 
   if ((request.method === "GET" || request.method === "HEAD") && url.pathname.startsWith("/admin/") && env.ASSETS) {
     const assetRes = await env.ASSETS.fetch(request);

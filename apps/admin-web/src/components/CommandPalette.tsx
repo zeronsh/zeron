@@ -24,13 +24,16 @@ import {
   CopyIcon,
   FileTextIcon,
   FilterIcon,
+  GitPullRequestIcon,
   KeyboardIcon,
   LinkIcon,
   LogOutIcon,
   RefreshIcon,
   RotateCcwIcon,
   SearchIcon,
+  SettingsIcon,
   SlashCircleIcon,
+  SparklesIcon,
 } from "../icons";
 import { ADMIN_NAV_GROUPS, type AdminPageId } from "../nav";
 import type { AdminPageSummary, ErrorIssue, IssueStatusFilter, TimeRange } from "../types";
@@ -202,9 +205,17 @@ export function CommandPalette(props: CommandPaletteProps) {
                 {(item) => (
                   <CommandItem value={`page:${item.id}`} keywords={item.keywords}>
                     <CommandItemIcon>
-                      <Show when={item.id === "pages"} fallback={<AlertCircleIcon size={13} />}>
+                      {item.id === "pages" ? (
                         <FileTextIcon size={13} />
-                      </Show>
+                      ) : item.id === "prs" ? (
+                        <GitPullRequestIcon size={13} />
+                      ) : item.id === "chatgpt" ? (
+                        <SparklesIcon size={13} />
+                      ) : item.id === "settings" ? (
+                        <SettingsIcon size={13} />
+                      ) : (
+                        <AlertCircleIcon size={13} />
+                      )}
                     </CommandItemIcon>
                     <CommandItemText>{`Go to ${item.label}`}</CommandItemText>
                   </CommandItem>

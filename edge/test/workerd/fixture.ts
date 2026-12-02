@@ -33,6 +33,7 @@ export { RegistryRoom } from "../../src/registry-room";
 export { CloudAccount } from "../../src/cloud/cloud-account";
 export { CloudIndex } from "../../src/cloud/cloud-index";
 export { UserDirectory } from "../../src/user-directory";
+export { PrReviewer } from "../../src/pr-reviewer-do";
 export { DeleteWorkflow, ProvisionWorkflow, SleepWorkflow, WakeWorkflow } from "../../src/cloud/workflows";
 
 /** Bare SQLite-backed DO; tests reach its real `ctx.storage.sql` via
@@ -196,6 +197,81 @@ export class VaultStub extends WorkerEntrypoint {
       })),
       missing: []
     });
+  }
+  adminGithubAppInfo() {
+    vaultCalls.push({ method: "adminGithubAppInfo", args: [] });
+    return {
+      ok: true,
+      value: {
+        configured: true,
+        slug: "zeronsh",
+        installUrl: "https://github.com/apps/zeronsh/installations/new",
+        installations: [
+          {
+            id: 174087877,
+            target: "zeronsh",
+            targetType: "Organization",
+            repos: [
+              { fullName: "zeronsh/zeron", defaultBranch: "main", private: true, pushedAt: Date.now() }
+            ]
+          }
+        ]
+      }
+    };
+  }
+  adminGithubBotToken(request: { repo?: string; owner?: string }) {
+    vaultCalls.push({ method: "adminGithubBotToken", args: [request] });
+    return {
+      ok: true,
+      value: {
+        token: "ghs_test_bot_token",
+        expiresAt: Date.now() + 3600_000,
+        installationId: 174087877,
+        owner: request.owner ?? "zeronsh",
+        appSlug: "zeronsh"
+      }
+    };
+  }
+  adminGithubDeviceStart() {
+    vaultCalls.push({ method: "adminGithubDeviceStart", args: [] });
+    return {
+      ok: true,
+      value: {
+        deviceCode: "dev_code_123",
+        userCode: "ZRN1-2345",
+        verificationUri: "https://github.com/login/device",
+        expiresInSecs: 900,
+        intervalSecs: 5
+      }
+    };
+  }
+  adminGithubDevicePoll(deviceCode: string, intervalSecs: number) {
+    vaultCalls.push({ method: "adminGithubDevicePoll", args: [deviceCode, intervalSecs] });
+    if (deviceCode === "dev_code_done") {
+      return {
+        ok: true,
+        value: {
+          state: "connected",
+          tokens: {
+            accessToken: "ghu_test_admin_user",
+            login: "admin-gh",
+            avatarUrl: "https://avatars.githubusercontent.com/u/1?v=4"
+          }
+        }
+      };
+    }
+    return { ok: true, value: { state: "pending" } };
+  }
+  adminGithubRefreshUserToken(refreshToken: string) {
+    vaultCalls.push({ method: "adminGithubRefreshUserToken", args: [refreshToken] });
+    return {
+      ok: true,
+      value: {
+        accessToken: "ghu_refreshed_user",
+        expiresAt: Date.now() + 8 * 3600_000,
+        refreshToken: "ghr_new_refresh"
+      }
+    };
   }
   calls() { return vaultCalls; }
 }

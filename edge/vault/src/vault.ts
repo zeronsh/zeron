@@ -18,6 +18,13 @@
  */
 import {
   VAULT_PROVIDERS,
+  type AdminGithubAppInfo,
+  type AdminGithubAppInstallation,
+  type AdminGithubBotToken,
+  type AdminGithubBotTokenRequest,
+  type AdminGithubDevicePoll,
+  type AdminGithubDeviceStart,
+  type AdminGithubUserTokens,
   type ConnectionGrant,
   type ConnectionGrantManyReply,
   type ConnectionGrantManyRequest,
@@ -49,7 +56,15 @@ import {
 import type { AuditEntry } from "./devices";
 import type { Env } from "./env";
 import { accountStub, connectionsStub, devicesStub } from "./names";
-import { installUrl, isRepoFullName } from "./providers/github-app";
+import { parseGithubToken, pollDeviceFlow, refreshGithub, startDeviceFlow } from "./providers/github";
+import {
+  appJwt,
+  installUrl,
+  isRepoFullName,
+  listAppInstallations,
+  listInstallationRepos,
+  mintBotInstallationToken
+} from "./providers/github-app";
 import { fail, ok, type VaultFailure } from "./result";
 import {
   isCaller,
@@ -558,6 +573,170 @@ export class Vault implements VaultRpc {
     });
   }
 
+  // ── Admin-only GitHub App helpers ────────────────────────────────────────
+
+  async adminGithubAppInfo(): Promise<VaultResult<AdminGithubAppInfo>> {
+    if (this.env.VAULT_DISABLED === "1") return fail("disabled", "the vault is disabled", 503);
+    const clientId = this.env.GITHUB_APP_CLIENT_ID;
+    const pem = this.env.GITHUB_APP_PRIVATE_KEY;
+    const slug = this.env.GITHUB_APP_SLUG;
+    if (!clientId || !pem) {
+      return ok({
+        configured: false,
+        ...(slug ? { slug, installUrl: installUrl(slug) } : {}),
+        installations: []
+      });
+    }
+    try {
+      const jwt = await appJwt(clientId, pem, Date.now());
+      const listed = await listAppInstallations(jwt, fetch);
+      if (!listed.ok) return fail("upstream", listed.reason, 502);
+      const installations: AdminGithubAppInstallation[] = await Promise.all(
+        listed.installations.map(async (inst) => {
+          const tok = await mintBotInstallationToken(jwt, inst.id, { readOnly: true }, fetch);
+          const repos = tok.kind === "ok" ? await listInstallationRepos(tok.token, fetch) : [];
+          return {
+            id: inst.id,
+            target: inst.target,
+            targetType: inst.targetType,
+            repos
+          };
+        })
+      );
+      return ok({
+        configured: true,
+        ...(slug ? { slug, installUrl: installUrl(slug) } : {}),
+        installations
+      });
+    } catch (error) {
+      return fail("upstream", error instanceof Error ? error.message : String(error), 502);
+    }
+  }
+
+  async adminGithubBotToken(request: AdminGithubBotTokenRequest): Promise<VaultResult<AdminGithubBotToken>> {
+    if (this.env.VAULT_DISABLED === "1") return fail("disabled", "the vault is disabled", 503);
+    const clientId = this.env.GITHUB_APP_CLIENT_ID;
+    const pem = this.env.GITHUB_APP_PRIVATE_KEY;
+    if (!clientId || !pem) {
+      return fail("unavailable", "GitHub App credentials are not configured on vault", 503);
+    }
+    const repo = request?.repo?.trim();
+    if (repo && !isRepoFullName(repo)) {
+      return fail("bad_request", "repo must be owner/name");
+    }
+    const owner = (repo ? repo.split("/")[0]! : request?.owner?.trim() || "zeronsh").toLowerCase();
+    const repoName = repo ? repo.split("/")[1]! : undefined;
+    try {
+      const jwt = await appJwt(clientId, pem, Date.now());
+      const listed = await listAppInstallations(jwt, fetch);
+      if (!listed.ok) return fail("upstream", listed.reason, 502);
+      const match =
+        listed.installations.find((i) => i.target.toLowerCase() === owner) ??
+        (listed.installations.length === 1 && !request?.owner && !repo ? listed.installations[0] : undefined);
+      if (!match) {
+        return fail("not_found", `Zeron GitHub App is not installed on "${owner}"`, 404);
+      }
+      const minted = await mintBotInstallationToken(
+        jwt,
+        match.id,
+        {
+          ...(repoName ? { repository: repoName } : {}),
+          readOnly: request?.permissions === "read"
+        },
+        fetch
+      );
+      if (minted.kind === "gone") return fail("not_found", "GitHub App installation was removed", 404);
+      if (minted.kind !== "ok") return fail("upstream", minted.reason, 502);
+      return ok({
+        token: minted.token,
+        expiresAt: minted.expiresAt,
+        installationId: match.id,
+        owner: match.target,
+        ...(this.env.GITHUB_APP_SLUG ? { appSlug: this.env.GITHUB_APP_SLUG } : {})
+      });
+    } catch (error) {
+      return fail("upstream", error instanceof Error ? error.message : String(error), 502);
+    }
+  }
+
+  async adminGithubDeviceStart(): Promise<VaultResult<AdminGithubDeviceStart>> {
+    if (this.env.VAULT_DISABLED === "1") return fail("disabled", "the vault is disabled", 503);
+    const clientId = this.env.GITHUB_APP_CLIENT_ID;
+    if (!clientId) return fail("unavailable", "GitHub App client ID is not configured", 503);
+    const started = await startDeviceFlow(clientId, fetch);
+    if (!started.ok) return fail("upstream", started.reason, 502);
+    return ok(started.start);
+  }
+
+  async adminGithubDevicePoll(
+    deviceCode: string,
+    intervalSecs: number
+  ): Promise<VaultResult<AdminGithubDevicePoll>> {
+    if (this.env.VAULT_DISABLED === "1") return fail("disabled", "the vault is disabled", 503);
+    const clientId = this.env.GITHUB_APP_CLIENT_ID;
+    if (!clientId) return fail("unavailable", "GitHub App client ID is not configured", 503);
+    if (!deviceCode || typeof deviceCode !== "string") return fail("bad_request", "deviceCode is required");
+    const polled = await pollDeviceFlow(clientId, deviceCode, Math.max(1, intervalSecs || 5), fetch);
+    switch (polled.kind) {
+      case "pending":
+        return ok({ state: "pending" });
+      case "slow_down":
+        return ok({ state: "pending", intervalSecs: polled.intervalSecs });
+      case "expired":
+        return ok({ state: "failed", error: "Device code expired. Start sign-in again." });
+      case "denied":
+        return ok({ state: "failed", error: "Authorization was cancelled on GitHub." });
+      case "failed":
+        return ok({ state: "failed", error: polled.error });
+      case "transient":
+        return ok({ state: "pending" });
+      case "token": {
+        const parsed = parseGithubToken(polled.body, Date.now(), undefined);
+        if (!parsed) return ok({ state: "failed", error: "GitHub returned an invalid token response." });
+        const profile = await fetchGithubUserProfile(parsed.accessToken);
+        return ok({
+          state: "connected",
+          tokens: {
+            accessToken: parsed.accessToken,
+            ...(parsed.expiresAt !== undefined ? { expiresAt: parsed.expiresAt } : {}),
+            ...(parsed.refreshToken ? { refreshToken: parsed.refreshToken } : {}),
+            ...(parsed.refreshTokenExpiresAt !== undefined ? { refreshTokenExpiresAt: parsed.refreshTokenExpiresAt } : {}),
+            ...(profile?.login ? { login: profile.login } : {}),
+            ...(profile?.avatarUrl ? { avatarUrl: profile.avatarUrl } : {})
+          }
+        });
+      }
+    }
+  }
+
+  async adminGithubRefreshUserToken(refreshToken: string): Promise<VaultResult<AdminGithubUserTokens>> {
+    if (this.env.VAULT_DISABLED === "1") return fail("disabled", "the vault is disabled", 503);
+    const clientId = this.env.GITHUB_APP_CLIENT_ID;
+    const clientSecret = this.env.GITHUB_APP_CLIENT_SECRET;
+    if (!clientId || !clientSecret) {
+      return fail("unavailable", "GitHub App client credentials are not configured", 503);
+    }
+    if (!refreshToken || typeof refreshToken !== "string") return fail("bad_request", "refreshToken is required");
+    const refreshed = await refreshGithub(
+      { accessToken: "", refreshToken, lastRefresh: 0 },
+      {
+        fetch,
+        now: Date.now(),
+        githubClientId: clientId,
+        githubClientSecret: clientSecret
+      }
+    );
+    if (refreshed.kind === "reconnect") return fail("needs_reconnect", refreshed.reason, 409);
+    if (refreshed.kind === "transient") return fail("upstream", refreshed.reason, 502);
+    const s = refreshed.secret;
+    return ok({
+      accessToken: s.accessToken,
+      ...(s.expiresAt !== undefined ? { expiresAt: s.expiresAt } : {}),
+      ...(s.refreshToken ? { refreshToken: s.refreshToken } : {}),
+      ...(s.refreshTokenExpiresAt !== undefined ? { refreshTokenExpiresAt: s.refreshTokenExpiresAt } : {})
+    });
+  }
+
   // ── internals ────────────────────────────────────────────────────────────
 
   /** Steps 1–2 of the check order, plus a last-resort catch so a bug answers
@@ -618,3 +797,28 @@ export class Vault implements VaultRpc {
     }
   }
 }
+
+const fetchGithubUserProfile = async (
+  accessToken: string
+): Promise<{ readonly login?: string; readonly avatarUrl?: string } | undefined> => {
+  try {
+    const response = await fetch("https://api.github.com/user", {
+      headers: {
+        accept: "application/vnd.github+json",
+        authorization: `Bearer ${accessToken}`,
+        "user-agent": "zeron-vault",
+        "x-github-api-version": "2022-11-28"
+      }
+    });
+    if (!response.ok) return undefined;
+    const body = (await response.json().catch(() => undefined)) as Record<string, unknown> | undefined;
+    if (!body) return undefined;
+    return {
+      ...(typeof body.login === "string" && body.login ? { login: body.login } : {}),
+      ...(typeof body.avatar_url === "string" && body.avatar_url ? { avatarUrl: body.avatar_url } : {})
+    };
+  } catch {
+    return undefined;
+  }
+};
+

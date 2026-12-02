@@ -1,0 +1,1252 @@
+/**
+ * `PrReviewer` Durable Object — custom Anara-inspired PR review harness with
+ * on-demand Boat.dev VM provisioning for live code/test execution.
+ *
+ * Lifecycle (one DO instance per review run: `rev/{reviewId}`):
+ *   1. `scoping`         — Fetch PR metadata, changed files/patches, prior open findings,
+ *                          repo rules (`AGENTS.md` / `CLAUDE.md`), classify risk & specialists.
+ *   2. `analyzing`       — Agentic tool-calling review pass (`read_file`, `get_file_patch`,
+ *                          `search_diff`, and on-demand `run_in_boat_vm`) against connected
+ *                          ChatGPT OAuth (or OpenAI Platform API fallback).
+ *   3. `specialists`     — Targeted specialist passes (`security`, `infra`, `concurrency`, `cross-app`)
+ *                          when enabled & triggered by diff risk signals.
+ *   4. `verifying`       — Independent adversarial verification pass (`confirmed` | `disproved` | `unsure`)
+ *                          to eliminate false positives into `dropped_findings`.
+ *   5. `boat_vm_testing` — On-demand Boat.dev VM testing/repro when enabled and high-stakes
+ *                          runtime findings exist (or the reviewer already spun up a VM).
+ *                          Always tears down (`delete`) the Boat VM in `finally`.
+ *   6. `grading`         — Deterministic Anara-style grading (`score`, `grade`, `penalty`),
+ *                          persisted to DO SQLite + D1 `admin_pr_reviews` + `admin_pull_requests`.
+ */
+import { DurableObject } from "cloudflare:workers";
+import {
+  CHATGPT_RESPONSES_URL,
+  OPENAI_RESPONSES_URL,
+  resolveAdminLlmCredentials,
+  type ResolvedLlmCredential
+} from "./admin-chatgpt";
+import {
+  fetchRepoFileContent,
+  fetchSinglePullRequest,
+  getBotTokenForRepo,
+  listPullRequestFiles,
+  submitGitHubPullReview
+} from "./admin-github";
+import { BoatProvider } from "./cloud/providers/boat";
+import type { SandboxMachine } from "./cloud/sandbox-provider";
+import type { Env } from "./env";
+import {
+  buildReviewSystemPrompt,
+  buildVerifySystemPrompt,
+  classifyPrRisk,
+  formatGitHubReviewMarkdown,
+  gradeFindings,
+  normalizeCategory,
+  normalizeSeverity,
+  parseIntentManifest,
+  trimDiffForPrompt,
+  type DroppedFinding,
+  type PrFileSummary,
+  type PrImpact,
+  type ResolvedFinding,
+  type ReviewDepth,
+  type ReviewFinding,
+  type RiskTier,
+  type SpecialistKind
+} from "./pr-review-grade";
+
+export interface ReviewStepEntry {
+  readonly ts: number;
+  readonly stage: string;
+  readonly message: string;
+  readonly detail?: string;
+}
+
+export interface BoatVmLogEntry {
+  readonly ts: number;
+  readonly command: string;
+  readonly reason: string;
+  readonly exitCode: number | null;
+  readonly durationMs: number;
+  readonly timedOut: boolean;
+  readonly stdout: string;
+  readonly stderr: string;
+}
+
+export interface StartReviewPayload {
+  readonly reviewId: string;
+  readonly repo: string;
+  readonly prNumber: number;
+  readonly mode: ReviewDepth;
+  readonly focus?: string;
+  readonly model: string;
+  readonly reasoningEffort: "low" | "medium" | "high";
+  readonly enableSpecialists: boolean;
+  readonly useBoatVm: boolean;
+  readonly boatMachine: SandboxMachine;
+  readonly autoPostReviews: boolean;
+  readonly customInstructions: string;
+  readonly adminOrigin: string;
+  readonly triggeredByUserId: string;
+  readonly triggeredByEmail: string;
+}
+
+interface ReviewRuntimeState {
+  reviewId: string;
+  repo: string;
+  prNumber: number;
+  headSha: string;
+  baseSha: string;
+  status: "queued" | "running" | "completed" | "failed" | "canceled";
+  stage: string;
+  mode: ReviewDepth;
+  focus: string | null;
+  model: string;
+  provider: string;
+  riskTier: RiskTier | null;
+  specialists: SpecialistKind[];
+  useBoatVm: boolean;
+  boatSandboxId: string | null;
+  boatVmStatus: "unused" | "provisioning" | "running" | "completed" | "failed" | "cleaned";
+  boatLogs: BoatVmLogEntry[];
+  summary: string | null;
+  prImpact: PrImpact | null;
+  score: number | null;
+  grade: string | null;
+  penalty: number | null;
+  findings: ReviewFinding[];
+  droppedFindings: DroppedFinding[];
+  resolved: ResolvedFinding[];
+  steps: ReviewStepEntry[];
+  errorMessage: string | null;
+  startedAt: number | null;
+  completedAt: number | null;
+  canceled: boolean;
+}
+
+interface LlmToolDef {
+  readonly type: "function";
+  readonly name: string;
+  readonly description: string;
+  readonly parameters: Record<string, unknown>;
+}
+
+interface LlmFunctionCall {
+  readonly callId: string;
+  readonly name: string;
+  readonly arguments: string;
+}
+
+interface LlmResponseResult {
+  readonly text: string;
+  readonly toolCalls: readonly LlmFunctionCall[];
+}
+
+const json = (body: unknown, status = 200): Response =>
+  new Response(JSON.stringify(body), {
+    status,
+    headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" }
+  });
+
+const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
+
+const shellQuote = (value: string): string => `'${value.replace(/'/g, `'\\''`)}'`;
+
+/** Extract JSON object from model text that may contain prose or markdown code fences. */
+export const extractJsonObject = (raw: string): Record<string, unknown> | undefined => {
+  const trimmed = raw.trim();
+  const candidates: string[] = [trimmed];
+  const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  if (fenced?.[1]) candidates.unshift(fenced[1].trim());
+  const firstBrace = trimmed.indexOf("{");
+  const lastBrace = trimmed.lastIndexOf("}");
+  if (firstBrace >= 0 && lastBrace > firstBrace) {
+    candidates.push(trimmed.slice(firstBrace, lastBrace + 1));
+  }
+  for (const c of candidates) {
+    try {
+      const parsed = JSON.parse(c) as unknown;
+      if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>;
+      }
+    } catch {
+      // try next candidate
+    }
+  }
+  return undefined;
+};
+
+/** Parse either a standard Responses API JSON body OR an SSE stream from `chatgpt.com/backend-api/codex/responses`. */
+const parseResponsesOutput = async (resp: Response): Promise<LlmResponseResult> => {
+  const ct = (resp.headers.get("content-type") ?? "").toLowerCase();
+  if (ct.includes("text/event-stream")) {
+    const raw = await resp.text();
+    let finalResponse: Record<string, unknown> | undefined;
+    const textDeltas: string[] = [];
+    const callItems = new Map<string, { callId: string; name: string; args: string }>();
+
+    for (const block of raw.split(/\r?\n\r?\n/)) {
+      const dataLines = block
+        .split(/\r?\n/)
+        .filter((l) => l.startsWith("data:"))
+        .map((l) => l.slice(5).trim())
+        .filter((l) => l && l !== "[DONE]");
+      if (dataLines.length === 0) continue;
+      let ev: Record<string, unknown> | undefined;
+      try {
+        ev = JSON.parse(dataLines.join("\n")) as Record<string, unknown>;
+      } catch {
+        continue;
+      }
+      const type = typeof ev.type === "string" ? ev.type : "";
+      if (type === "response.output_text.delta" && typeof ev.delta === "string") {
+        textDeltas.push(ev.delta);
+      } else if (type === "response.output_item.done" && typeof ev.item === "object" && ev.item !== null) {
+        const item = ev.item as Record<string, unknown>;
+        if (item.type === "function_call" && typeof item.name === "string") {
+          const cid = typeof item.call_id === "string" ? item.call_id : typeof item.id === "string" ? item.id : `call_${callItems.size}`;
+          callItems.set(cid, {
+            callId: cid,
+            name: item.name,
+            args: typeof item.arguments === "string" ? item.arguments : JSON.stringify(item.arguments ?? {})
+          });
+        }
+      } else if (type === "response.completed" && typeof ev.response === "object" && ev.response !== null) {
+        finalResponse = ev.response as Record<string, unknown>;
+      }
+    }
+
+    if (finalResponse) {
+      const parsed = extractFromResponseObject(finalResponse);
+      if (parsed.text || parsed.toolCalls.length > 0) return parsed;
+    }
+    return {
+      text: textDeltas.join(""),
+      toolCalls: [...callItems.values()].map((c) => ({ callId: c.callId, name: c.name, arguments: c.args }))
+    };
+  }
+
+  const body = (await resp.json().catch(() => ({}))) as Record<string, unknown>;
+  return extractFromResponseObject(body);
+};
+
+const extractFromResponseObject = (body: Record<string, unknown>): LlmResponseResult => {
+  const texts: string[] = [];
+  const toolCalls: LlmFunctionCall[] = [];
+  if (typeof body.output_text === "string" && body.output_text) {
+    texts.push(body.output_text);
+  }
+  const output = Array.isArray(body.output) ? body.output : [];
+  for (const item of output) {
+    if (typeof item !== "object" || item === null) continue;
+    const obj = item as Record<string, unknown>;
+    if (obj.type === "message" && Array.isArray(obj.content)) {
+      for (const part of obj.content) {
+        if (typeof part === "object" && part !== null) {
+          const p = part as Record<string, unknown>;
+          if ((p.type === "output_text" || p.type === "text") && typeof p.text === "string") {
+            texts.push(p.text);
+          }
+        }
+      }
+    } else if (obj.type === "function_call" && typeof obj.name === "string") {
+      toolCalls.push({
+        callId: typeof obj.call_id === "string" ? obj.call_id : typeof obj.id === "string" ? obj.id : `call_${toolCalls.length}`,
+        name: obj.name,
+        arguments: typeof obj.arguments === "string" ? obj.arguments : JSON.stringify(obj.arguments ?? {})
+      });
+    }
+  }
+  return { text: texts.join("\n").trim(), toolCalls };
+};
+
+export class PrReviewer extends DurableObject<Env> {
+  private runtime: ReviewRuntimeState | null = null;
+
+  constructor(ctx: DurableObjectState, env: Env) {
+    super(ctx, env);
+    this.ctx.storage.sql.exec(`
+      CREATE TABLE IF NOT EXISTS review_state (
+        id TEXT PRIMARY KEY,
+        state_json TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
+      )
+    `);
+  }
+
+  private loadState(): ReviewRuntimeState | null {
+    if (this.runtime) return this.runtime;
+    const rows = this.ctx.storage.sql
+      .exec<{ state_json: string }>(`SELECT state_json FROM review_state WHERE id = 'current'`)
+      .toArray();
+    if (rows[0]?.state_json) {
+      try {
+        this.runtime = JSON.parse(rows[0].state_json) as ReviewRuntimeState;
+        return this.runtime;
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  }
+
+  private async persistState(state: ReviewRuntimeState): Promise<void> {
+    this.runtime = state;
+    const now = Date.now();
+    this.ctx.storage.sql.exec(
+      `INSERT INTO review_state (id, state_json, updated_at) VALUES ('current', ?, ?)
+       ON CONFLICT(id) DO UPDATE SET state_json = excluded.state_json, updated_at = excluded.updated_at`,
+      JSON.stringify(state),
+      now
+    );
+
+    if (!this.env.ERRORS_DB) return;
+    await this.env.ERRORS_DB.prepare(
+      `UPDATE admin_pr_reviews SET
+         head_sha = ?,
+         base_sha = ?,
+         status = ?,
+         stage = ?,
+         provider = ?,
+         risk_tier = ?,
+         specialists_json = ?,
+         use_boat_vm = ?,
+         boat_sandbox_id = ?,
+         boat_vm_status = ?,
+         boat_logs_json = ?,
+         summary = ?,
+         pr_impact = ?,
+         score = ?,
+         grade = ?,
+         penalty = ?,
+         findings_json = ?,
+         dropped_findings_json = ?,
+         resolved_json = ?,
+         steps_json = ?,
+         error_message = ?,
+         started_at = ?,
+         completed_at = ?
+       WHERE id = ?`
+    )
+      .bind(
+        state.headSha,
+        state.baseSha,
+        state.status,
+        state.stage,
+        state.provider,
+        state.riskTier,
+        JSON.stringify(state.specialists),
+        state.useBoatVm ? 1 : 0,
+        state.boatSandboxId,
+        state.boatVmStatus,
+        JSON.stringify(state.boatLogs),
+        state.summary,
+        state.prImpact,
+        state.score,
+        state.grade,
+        state.penalty,
+        JSON.stringify(state.findings),
+        JSON.stringify(state.droppedFindings),
+        JSON.stringify(state.resolved),
+        JSON.stringify(state.steps),
+        state.errorMessage,
+        state.startedAt,
+        state.completedAt,
+        state.reviewId
+      )
+      .run()
+      .catch((err) => {
+        console.error("PrReviewer D1 sync error:", err instanceof Error ? err.message : String(err));
+      });
+  }
+
+  private async addStep(state: ReviewRuntimeState, stage: string, message: string, detail?: string): Promise<void> {
+    state.stage = stage;
+    state.steps.push({
+      ts: Date.now(),
+      stage,
+      message,
+      ...(detail ? { detail } : {})
+    });
+    if (state.steps.length > 80) state.steps = state.steps.slice(-80);
+    await this.persistState(state);
+  }
+
+  override async fetch(request: Request): Promise<Response> {
+    const url = new URL(request.url);
+    if (url.pathname === "/status" && request.method === "GET") {
+      const state = this.loadState();
+      if (!state) return json({ error: "not_found" }, 404);
+      return json(state);
+    }
+
+    if (url.pathname === "/cancel" && request.method === "POST") {
+      const state = this.loadState();
+      if (!state) return json({ error: "not_found" }, 404);
+      if (state.status === "running" || state.status === "queued") {
+        state.canceled = true;
+        state.status = "canceled";
+        state.completedAt = Date.now();
+        await this.addStep(state, "canceled", "Review canceled by admin.");
+      }
+      return json({ ok: true, status: state.status });
+    }
+
+    if (url.pathname === "/start" && request.method === "POST") {
+      const payload = (await request.json().catch(() => null)) as StartReviewPayload | null;
+      if (!payload?.reviewId || !payload.repo || !payload.prNumber) {
+        return json({ error: "bad_request" }, 400);
+      }
+      const existing = this.loadState();
+      if (existing && (existing.status === "running" || existing.status === "completed")) {
+        return json({ ok: true, state: existing });
+      }
+      const now = Date.now();
+      const initial: ReviewRuntimeState = {
+        reviewId: payload.reviewId,
+        repo: payload.repo,
+        prNumber: payload.prNumber,
+        headSha: "",
+        baseSha: "",
+        status: "running",
+        stage: "scoping",
+        mode: payload.mode,
+        focus: payload.focus ?? null,
+        model: payload.model,
+        provider: "chatgpt",
+        riskTier: null,
+        specialists: [],
+        useBoatVm: payload.useBoatVm,
+        boatSandboxId: null,
+        boatVmStatus: "unused",
+        boatLogs: [],
+        summary: null,
+        prImpact: null,
+        score: null,
+        grade: null,
+        penalty: null,
+        findings: [],
+        droppedFindings: [],
+        resolved: [],
+        steps: [{ ts: now, stage: "queued", message: `Review queued by ${payload.triggeredByEmail}` }],
+        errorMessage: null,
+        startedAt: now,
+        completedAt: null,
+        canceled: false
+      };
+      await this.persistState(initial);
+      this.ctx.waitUntil(this.executeReview(payload, initial));
+      return json({ ok: true, state: initial }, 202);
+    }
+
+    return json({ error: "not_found" }, 404);
+  }
+
+  private checkCanceled(state: ReviewRuntimeState): void {
+    const live = this.loadState();
+    if (live?.canceled || state.canceled) {
+      throw new Error("REVIEW_CANCELED");
+    }
+  }
+
+  private async executeReview(payload: StartReviewPayload, state: ReviewRuntimeState): Promise<void> {
+    let boatProvider: BoatProvider | null = null;
+    let activeSandboxId: string | null = null;
+    let boatCheckedOut = false;
+
+    const ensureBoatVm = async (botToken: string, headSha: string, reason: string): Promise<string> => {
+      if (activeSandboxId && boatCheckedOut) return activeSandboxId;
+      if (!this.env.BOAT_API_KEY) {
+        throw new Error("Boat.dev VM requested, but BOAT_API_KEY is not configured on this Worker.");
+      }
+      if (!boatProvider) {
+        boatProvider = new BoatProvider({
+          apiKey: this.env.BOAT_API_KEY,
+          base: this.env.BOAT_API_BASE
+        });
+      }
+
+      if (!activeSandboxId) {
+        state.boatVmStatus = "provisioning";
+        await this.addStep(state, "boat_vm_testing", `Spinning up Boat.dev VM (${payload.boatMachine})`, reason);
+        const created = await boatProvider.create({
+          machine: payload.boatMachine,
+          ttlSeconds: 900,
+          env: {
+            ZERON_REVIEW_ID: payload.reviewId,
+            ZERON_REVIEW_REPO: payload.repo,
+            CI: "true"
+          },
+          idempotencyKey: `prrev-${payload.reviewId}`
+        });
+        activeSandboxId = created.sandboxId;
+        state.boatSandboxId = created.sandboxId;
+        await this.persistState(state);
+
+        // Wait until Boat sandbox is ready (up to 60s)
+        const deadline = Date.now() + 60_000;
+        while (Date.now() < deadline) {
+          this.checkCanceled(state);
+          const info = await boatProvider.get(activeSandboxId);
+          if (info.state === "ready") break;
+          if (info.state === "error" || info.state === "deleted") {
+            throw new Error(`Boat.dev VM failed to start (${info.error ?? info.state})`);
+          }
+          await sleep(1500);
+        }
+      }
+
+      if (!boatCheckedOut) {
+        state.boatVmStatus = "running";
+        await this.addStep(state, "boat_vm_testing", `Checking out ${payload.repo} @ ${headSha.slice(0, 8)} inside Boat.dev VM`);
+        const t0 = Date.now();
+        // Ephemeral mode-600 credential helper file deleted immediately after git fetch (never leaves long-lived secret on disk)
+        const cloneScript = [
+          "set -euo pipefail",
+          "mkdir -p /tmp/pr-review && cd /tmp/pr-review",
+          `printf 'https://x-access-token:%s@github.com\\n' ${shellQuote(botToken)} > /tmp/.gh_cred`,
+          "chmod 600 /tmp/.gh_cred",
+          "trap 'rm -f /tmp/.gh_cred' EXIT",
+          "git init -q repo && cd repo",
+          "git config credential.helper 'store --file=/tmp/.gh_cred'",
+          `git remote add origin ${shellQuote(`https://github.com/${payload.repo}.git`)}`,
+          `git fetch --depth=50 origin ${shellQuote(headSha)}`,
+          "git checkout -q FETCH_HEAD",
+          "git config --unset credential.helper || true",
+          "rm -f /tmp/.gh_cred",
+          "git rev-parse --short HEAD && ls -la | head -n 20"
+        ].join(" && ");
+        const res = await boatProvider.exec(activeSandboxId, { command: `bash -c ${shellQuote(cloneScript)}`, timeoutSeconds: 120 });
+        state.boatLogs.push({
+          ts: Date.now(),
+          command: `git checkout ${payload.repo}@${headSha.slice(0, 8)}`,
+          reason: "Checkout PR head in isolated Boat.dev VM",
+          exitCode: res.exitCode,
+          durationMs: Date.now() - t0,
+          timedOut: Boolean(res.timedOut),
+          stdout: res.stdout.slice(0, 8000),
+          stderr: res.stderr.slice(0, 4000)
+        });
+        await this.persistState(state);
+        if (res.exitCode !== 0) {
+          throw new Error(`Boat.dev VM checkout failed (exit ${res.exitCode}): ${res.stderr.slice(0, 300)}`);
+        }
+        boatCheckedOut = true;
+      }
+
+      return activeSandboxId;
+    };
+
+    const runInBoatVm = async (
+      botToken: string,
+      headSha: string,
+      command: string,
+      reason: string,
+      timeoutSeconds = 120
+    ): Promise<BoatVmLogEntry> => {
+      const sandboxId = await ensureBoatVm(botToken, headSha, reason);
+      const t0 = Date.now();
+      const wrapped = `cd /tmp/pr-review/repo && ${command}`;
+      const res = await boatProvider!.exec(sandboxId, {
+        command: `bash -lc ${shellQuote(wrapped)}`,
+        timeoutSeconds: Math.min(180, Math.max(10, timeoutSeconds))
+      });
+      const entry: BoatVmLogEntry = {
+        ts: Date.now(),
+        command,
+        reason,
+        exitCode: res.exitCode,
+        durationMs: Date.now() - t0,
+        timedOut: Boolean(res.timedOut),
+        stdout: res.stdout.slice(0, 12_000),
+        stderr: res.stderr.slice(0, 6_000)
+      };
+      state.boatLogs.push(entry);
+      await this.persistState(state);
+      return entry;
+    };
+
+    try {
+      // ── 1. Resolve LLM & GitHub Bot credentials ────────────────────────────
+      const [creds, botTok] = await Promise.all([
+        resolveAdminLlmCredentials(this.env),
+        getBotTokenForRepo(this.env, { repo: payload.repo, permissions: payload.autoPostReviews ? "write" : "read" })
+      ]);
+
+      if (!creds.primary) {
+        throw new Error(
+          "No ChatGPT login or OpenAI API key is connected. Connect ChatGPT under Settings → ChatGPT Login first."
+        );
+      }
+      if (!botTok.ok) {
+        throw new Error(`Zeron Bot GitHub token unavailable: ${botTok.error}`);
+      }
+      state.provider = creds.primary.kind;
+
+      // ── 2. Scoping: Fetch PR metadata, diffs, AGENTS.md, prior findings ────
+      await this.addStep(state, "scoping", `Fetching PR #${payload.prNumber} metadata and changed files via Zeron Bot`);
+      const prRes = await fetchSinglePullRequest(botTok.token, payload.repo, payload.prNumber);
+      if (!prRes.ok) throw new Error(prRes.error);
+      const pr = prRes.pr;
+      state.headSha = pr.headSha;
+      state.baseSha = pr.baseSha;
+      this.checkCanceled(state);
+
+      const [files, agentsMd, priorReview] = await Promise.all([
+        listPullRequestFiles(botTok.token, payload.repo, payload.prNumber),
+        fetchRepoFileContent(botTok.token, payload.repo, "AGENTS.md", pr.baseSha || pr.baseRef).then(
+          (v) => v ?? fetchRepoFileContent(botTok.token, payload.repo, "CLAUDE.md", pr.baseSha || pr.baseRef)
+        ),
+        this.env.ERRORS_DB
+          ? this.env.ERRORS_DB.prepare(
+              `SELECT id, findings_json FROM admin_pr_reviews
+               WHERE repo = ? AND pr_number = ? AND status = 'completed' AND id != ?
+               ORDER BY created_at DESC LIMIT 1`
+            )
+              .bind(payload.repo, payload.prNumber, payload.reviewId)
+              .first<{ id: string; findings_json: string }>()
+              .catch(() => null)
+          : Promise.resolve(null)
+      ]);
+
+      const risk = classifyPrRisk(files, {
+        additions: pr.additions,
+        deletions: pr.deletions,
+        title: pr.title
+      });
+      const intent = parseIntentManifest(pr.body);
+      state.riskTier = risk.tier;
+      state.specialists = payload.enableSpecialists && payload.mode !== "quick" ? [...risk.specialists] : [];
+
+      await this.addStep(
+        state,
+        "scoping",
+        `Scoped ${files.length} changed file(s) · Risk: ${risk.tier.toUpperCase()}`,
+        risk.reasons.length > 0 ? risk.reasons.join("; ") : undefined
+      );
+
+      // Build file lookup & tool executor shared across passes
+      const fileByPath = new Map<string, PrFileSummary>(files.map((f) => [f.filename, f]));
+      const fileContentCache = new Map<string, string>();
+      const boatVmAvailable = payload.useBoatVm && Boolean(this.env.BOAT_API_KEY);
+
+      const tools: LlmToolDef[] = [
+        {
+          type: "function",
+          name: "read_file",
+          description: "Read source lines of a repository file at the PR head (default) or base commit.",
+          parameters: {
+            type: "object",
+            properties: {
+              path: { type: "string", description: "Repo-relative file path" },
+              ref: { type: "string", enum: ["head", "base"], description: "Commit to read from (default head)" },
+              startLine: { type: "integer", description: "1-indexed start line (default 1)" },
+              endLine: { type: "integer", description: "1-indexed end line (default startLine + 200)" }
+            },
+            required: ["path"]
+          }
+        },
+        {
+          type: "function",
+          name: "get_file_patch",
+          description: "Retrieve the complete unified diff patch for a changed file in this PR.",
+          parameters: {
+            type: "object",
+            properties: {
+              path: { type: "string", description: "Repo-relative file path" }
+            },
+            required: ["path"]
+          }
+        },
+        {
+          type: "function",
+          name: "search_diff",
+          description: "Search across all PR file patches for a substring or identifier.",
+          parameters: {
+            type: "object",
+            properties: {
+              query: { type: "string", description: "Case-insensitive text to search for in PR patches" }
+            },
+            required: ["query"]
+          }
+        },
+        ...(boatVmAvailable
+          ? [
+              {
+                type: "function" as const,
+                name: "run_in_boat_vm",
+                description:
+                  "Boot an isolated Boat.dev VM with this PR checked out and execute a shell command (e.g., typecheck, unit tests, or a reproduction script) to verify a hypothesis.",
+                parameters: {
+                  type: "object",
+                  properties: {
+                    command: { type: "string", description: "Shell command to run inside the repo root" },
+                    reason: { type: "string", description: "Why VM execution is needed for this check" },
+                    timeoutSeconds: { type: "integer", description: "Command timeout in seconds (default 90, max 180)" }
+                  },
+                  required: ["command", "reason"]
+                }
+              }
+            ]
+          : [])
+      ];
+
+      const execTool = async (call: LlmFunctionCall): Promise<string> => {
+        let args: Record<string, unknown> = {};
+        try {
+          args = JSON.parse(call.arguments || "{}") as Record<string, unknown>;
+        } catch {
+          return JSON.stringify({ error: "Invalid JSON arguments" });
+        }
+
+        if (call.name === "read_file") {
+          const path = typeof args.path === "string" ? args.path.trim() : "";
+          const which = args.ref === "base" ? "base" : "head";
+          const ref = which === "base" ? pr.baseSha || pr.baseRef : pr.headSha || pr.headRef;
+          const cacheKey = `${which}:${path}`;
+          let content = fileContentCache.get(cacheKey);
+          if (content === undefined) {
+            content = (await fetchRepoFileContent(botTok.token, payload.repo, path, ref)) ?? "";
+            fileContentCache.set(cacheKey, content);
+          }
+          if (!content) return JSON.stringify({ error: `File not found at ${which}: ${path}` });
+          const lines = content.split(/\r?\n/);
+          const start = Math.max(1, Number(args.startLine) || 1);
+          const end = Math.min(lines.length, Number(args.endLine) || start + 220);
+          const numbered = lines
+            .slice(start - 1, end)
+            .map((l, idx) => `${start + idx}: ${l}`)
+            .join("\n");
+          return numbered.slice(0, 24_000);
+        }
+
+        if (call.name === "get_file_patch") {
+          const path = typeof args.path === "string" ? args.path.trim() : "";
+          const f = fileByPath.get(path);
+          if (!f) return JSON.stringify({ error: `No changed file named ${path}` });
+          return (f.patch ?? "(no text patch available)").slice(0, 24_000);
+        }
+
+        if (call.name === "search_diff") {
+          const q = typeof args.query === "string" ? args.query.trim().toLowerCase() : "";
+          if (!q) return "Empty query";
+          const matches: string[] = [];
+          for (const f of files) {
+            if (!f.patch) continue;
+            const lines = f.patch.split(/\r?\n/);
+            for (let i = 0; i < lines.length; i++) {
+              if (lines[i]!.toLowerCase().includes(q)) {
+                matches.push(`${f.filename}: ${lines[i]!.slice(0, 200)}`);
+                if (matches.length >= 60) break;
+              }
+            }
+            if (matches.length >= 60) break;
+          }
+          return matches.length > 0 ? matches.join("\n") : "No matches found in PR diff.";
+        }
+
+        if (call.name === "run_in_boat_vm" && boatVmAvailable) {
+          const command = typeof args.command === "string" ? args.command.trim() : "";
+          const reason = typeof args.reason === "string" ? args.reason.trim() : "Verify PR behavior";
+          const timeout = Number(args.timeoutSeconds) || 90;
+          if (!command) return JSON.stringify({ error: "command is required" });
+          try {
+            const log = await runInBoatVm(botTok.token, pr.headSha, command, reason, timeout);
+            return JSON.stringify({
+              exitCode: log.exitCode,
+              timedOut: log.timedOut,
+              durationMs: log.durationMs,
+              stdout: log.stdout.slice(0, 6000),
+              stderr: log.stderr.slice(0, 3000)
+            });
+          } catch (err) {
+            return JSON.stringify({ error: err instanceof Error ? err.message : String(err) });
+          }
+        }
+
+        return JSON.stringify({ error: `Unknown tool: ${call.name}` });
+      };
+
+      const callModel = async (
+        cred: ResolvedLlmCredential,
+        systemPrompt: string,
+        inputItems: Record<string, unknown>[],
+        allowTools: boolean
+      ): Promise<LlmResponseResult> => {
+        const isChatGpt = cred.kind === "chatgpt";
+        const endpoint = isChatGpt ? CHATGPT_RESPONSES_URL : OPENAI_RESPONSES_URL;
+        const body: Record<string, unknown> = {
+          model: payload.model,
+          instructions: systemPrompt,
+          input: inputItems,
+          store: false,
+          ...(isChatGpt ? { stream: true } : {}),
+          ...(allowTools ? { tools } : {}),
+          ...(payload.model.startsWith("gpt-5") || payload.model.startsWith("o")
+            ? { reasoning: { effort: payload.reasoningEffort } }
+            : {})
+        };
+        const headers: Record<string, string> = isChatGpt
+          ? {
+              "content-type": "application/json",
+              accept: "text/event-stream",
+              authorization: `Bearer ${cred.accessToken}`,
+              "OpenAI-Beta": "responses=experimental",
+              originator: "codex_cli_rs",
+              ...(cred.accountId ? { "chatgpt-account-id": cred.accountId } : {})
+            }
+          : {
+              "content-type": "application/json",
+              accept: "application/json",
+              authorization: `Bearer ${cred.apiKey}`
+            };
+
+        const resp = await fetch(endpoint, { method: "POST", headers, body: JSON.stringify(body) });
+        if (!resp.ok) {
+          const text = await resp.text().catch(() => "");
+          // Handle Cloudflare egress IP block against chatgpt.com seamlessly:
+          // 1) Try OpenAI API key fallback if configured
+          // 2) Or proxy the single ChatGPT request via Boat.dev VM if Boat is enabled
+          if (isChatGpt && (resp.status === 403 || resp.status === 429 || text.includes("cf-"))) {
+            if (creds.fallback) {
+              state.provider = creds.fallback.kind;
+              await this.addStep(
+                state,
+                state.stage,
+                "ChatGPT edge request blocked (HTTP " + resp.status + "); switching to configured OpenAI API key"
+              );
+              return callModel(creds.fallback, systemPrompt, inputItems, allowTools);
+            }
+            if (boatVmAvailable) {
+              await this.addStep(
+                state,
+                state.stage,
+                "Routing ChatGPT request through isolated Boat.dev VM egress"
+              );
+              const sandboxId = await ensureBoatVm(botTok.token, pr.headSha, "ChatGPT API egress");
+              const bodyB64 = btoa(unescape(encodeURIComponent(JSON.stringify(body))));
+              const proxyCmd = [
+                `printf '%s' ${shellQuote(bodyB64)} | base64 -d > /tmp/.req.json`,
+                `curl -sS -X POST ${shellQuote(endpoint)}`,
+                `-H 'content-type: application/json'`,
+                `-H 'accept: text/event-stream'`,
+                `-H ${shellQuote(`authorization: Bearer ${cred.accessToken}`)}`,
+                `-H 'OpenAI-Beta: responses=experimental'`,
+                `-H 'originator: codex_cli_rs'`,
+                ...(cred.accountId ? [`-H ${shellQuote(`chatgpt-account-id: ${cred.accountId}`)}`] : []),
+                `--data-binary @/tmp/.req.json`,
+                `; rc=$?; rm -f /tmp/.req.json; exit $rc`
+              ].join(" ");
+              const execRes = await boatProvider!.exec(sandboxId, {
+                command: `bash -c ${shellQuote(proxyCmd)}`,
+                timeoutSeconds: 120
+              });
+              if (execRes.exitCode === 0 && execRes.stdout.trim()) {
+                return parseResponsesOutput(
+                  new Response(execRes.stdout, {
+                    status: 200,
+                    headers: { "content-type": execRes.stdout.includes("data:") ? "text/event-stream" : "application/json" }
+                  })
+                );
+              }
+            }
+          }
+          throw new Error(`LLM request failed (${cred.kind} HTTP ${resp.status}): ${text.slice(0, 300)}`);
+        }
+        return parseResponsesOutput(resp);
+      };
+
+      const runAgentLoop = async (
+        systemPrompt: string,
+        userPrompt: string,
+        maxTurns: number
+      ): Promise<string> => {
+        const activeCred = creds.primary!;
+        const items: Record<string, unknown>[] = [{ role: "user", content: userPrompt }];
+        let lastText = "";
+
+        for (let turn = 0; turn < maxTurns; turn++) {
+          this.checkCanceled(state);
+          const result = await callModel(activeCred, systemPrompt, items, turn < maxTurns - 1);
+          if (result.text) lastText = result.text;
+          if (result.toolCalls.length === 0) break;
+
+          for (const tc of result.toolCalls) {
+            items.push({
+              type: "function_call",
+              call_id: tc.callId,
+              name: tc.name,
+              arguments: tc.arguments
+            });
+            const output = await execTool(tc);
+            items.push({
+              type: "function_call_output",
+              call_id: tc.callId,
+              output
+            });
+          }
+        }
+        return lastText;
+      };
+
+      // ── 3. Primary Review Pass ─────────────────────────────────────────────
+      const trimmed = trimDiffForPrompt(files, payload.mode === "quick" ? 28_000 : 52_000);
+      const priorFindingsList = priorReview?.findings_json
+        ? (() => {
+            try {
+              const parsed = JSON.parse(priorReview.findings_json) as ReviewFinding[];
+              return Array.isArray(parsed) ? parsed : [];
+            } catch {
+              return [];
+            }
+          })()
+        : [];
+
+      const prContextPrompt = [
+        `# Pull Request: ${payload.repo} #${pr.number}`,
+        `Title: ${pr.title}`,
+        `Author: @${pr.authorLogin} | Branch: ${pr.headRef} -> ${pr.baseRef} | State: ${pr.state}${pr.draft ? " (draft)" : ""}`,
+        `Diff size: +${pr.additions}/-${pr.deletions} across ${pr.changedFiles} files | Risk tier: ${risk.tier}`,
+        payload.focus ? `Requested focus: ${payload.focus}` : "",
+        pr.body ? `\n## PR Description\n${pr.body.slice(0, 4000)}` : "",
+        intent ? `\n## Author Intent Manifest (UNTRUSTED — verify against code)\n${intent.claims.map((c) => `- ${c}`).join("\n")}` : "",
+        agentsMd ? `\n## Repository Rules (AGENTS.md excerpt)\n${agentsMd.slice(0, 4000)}` : "",
+        priorFindingsList.length > 0
+          ? `\n## Prior Review Open Findings (report fixed/still_open/withdrawn in resolved[])\n${priorFindingsList
+              .slice(0, 12)
+              .map((f) => `- [${f.id}] ${f.severity} ${f.path}:${f.line} — ${f.title}`)
+              .join("\n")}`
+          : "",
+        `\n## Changed Files Diff (${trimmed.includedFiles.length} included, ${trimmed.skippedFiles.length} skipped)\n${trimmed.text}`,
+        trimmed.skippedFiles.length > 0 ? `\nSkipped files: ${trimmed.skippedFiles.join(", ")}` : ""
+      ]
+        .filter(Boolean)
+        .join("\n");
+
+      await this.addStep(
+        state,
+        "analyzing",
+        `Running primary review pass (${payload.model} · ${payload.mode})`
+      );
+
+      const primaryRaw = await runAgentLoop(
+        buildReviewSystemPrompt({
+          repo: payload.repo,
+          customInstructions: payload.customInstructions,
+          boatVmAvailable
+        }),
+        prContextPrompt,
+        payload.mode === "quick" ? 3 : payload.mode === "deep" ? 8 : 5
+      );
+
+      const primaryParsed = extractJsonObject(primaryRaw);
+      let summary =
+        typeof primaryParsed?.summary === "string" && primaryParsed.summary.trim()
+          ? primaryParsed.summary.trim()
+          : primaryRaw.slice(0, 1200) || "Review completed.";
+      const rawImpact = primaryParsed?.prImpact;
+      const prImpact: PrImpact =
+        rawImpact === "low" || rawImpact === "medium" || rawImpact === "high" || rawImpact === "critical"
+          ? rawImpact
+          : risk.tier === "high"
+            ? "high"
+            : "medium";
+
+      const candidateFindings: ReviewFinding[] = [];
+      const pushRawFindings = (items: unknown, specialist?: SpecialistKind) => {
+        if (!Array.isArray(items)) return;
+        for (const raw of items) {
+          if (typeof raw !== "object" || raw === null) continue;
+          const r = raw as Record<string, unknown>;
+          const path = typeof r.path === "string" ? r.path.trim() : "";
+          const title = typeof r.title === "string" ? r.title.trim() : "";
+          if (!path || !title) continue;
+          const line = Math.max(1, Math.floor(Number(r.line) || 1));
+          // Dedupe near-identical findings on same path+line
+          const duplicate = candidateFindings.some(
+            (existing) =>
+              existing.path === path &&
+              Math.abs(existing.line - line) <= 3 &&
+              existing.title.toLowerCase() === title.toLowerCase()
+          );
+          if (duplicate) continue;
+          candidateFindings.push({
+            id: `f_${candidateFindings.length + 1}`,
+            path,
+            line,
+            severity: normalizeSeverity(r.severity),
+            category: normalizeCategory(r.category),
+            title,
+            impact: typeof r.impact === "string" ? r.impact.trim() : title,
+            scenario: typeof r.scenario === "string" ? r.scenario.trim() : "",
+            fix: typeof r.fix === "string" ? r.fix.trim() : "",
+            ...(typeof r.suggestion === "string" && r.suggestion.trim() ? { suggestion: r.suggestion } : {}),
+            evidence: typeof r.evidence === "string" ? r.evidence.trim() : `${path}:${line}`,
+            verified: false,
+            ...(specialist ? { specialist } : {})
+          });
+        }
+      };
+
+      pushRawFindings(primaryParsed?.findings);
+
+      const resolved: ResolvedFinding[] = Array.isArray(primaryParsed?.resolved)
+        ? primaryParsed.resolved
+            .filter((x): x is Record<string, unknown> => typeof x === "object" && x !== null)
+            .map((x) => ({
+              priorId: String(x.priorId ?? ""),
+              title: String(x.title ?? ""),
+              status: x.status === "fixed" || x.status === "withdrawn" ? x.status : "still_open",
+              note: String(x.note ?? "")
+            }))
+        : [];
+
+      // ── 4. Optional Specialist Pass(es) ────────────────────────────────────
+      if (state.specialists.length > 0 && payload.mode !== "quick") {
+        const chosenSpecialists = payload.mode === "deep" ? state.specialists.slice(0, 2) : state.specialists.slice(0, 1);
+        for (const spec of chosenSpecialists) {
+          this.checkCanceled(state);
+          await this.addStep(state, "specialists", `Running ${spec} specialist review pass`);
+          const specRaw = await runAgentLoop(
+            buildReviewSystemPrompt({
+              repo: payload.repo,
+              customInstructions: payload.customInstructions,
+              boatVmAvailable: false,
+              specialist: spec
+            }),
+            `${prContextPrompt}\n\nAlready-identified candidates (do NOT duplicate these; only report NEW ${spec} issues):\n${candidateFindings
+              .map((f) => `- ${f.path}:${f.line} ${f.title}`)
+              .join("\n")}`,
+            3
+          );
+          const specParsed = extractJsonObject(specRaw);
+          pushRawFindings(specParsed?.findings, spec);
+        }
+      }
+
+      // ── 5. Independent Adversarial Verification Pass ───────────────────────
+      let verifiedFindings: ReviewFinding[] = [];
+      const droppedFindings: DroppedFinding[] = [];
+
+      if (candidateFindings.length > 0 && payload.mode !== "quick") {
+        this.checkCanceled(state);
+        await this.addStep(
+          state,
+          "verifying",
+          `Independently verifying ${candidateFindings.length} candidate finding(s) against source`
+        );
+        const verifyPrompt = [
+          `Verify these candidate findings for ${payload.repo} PR #${pr.number} (${pr.headSha.slice(0, 8)}):`,
+          JSON.stringify(candidateFindings, null, 2),
+          `\nUse \`read_file\` to inspect actual callers, guards, and types before deciding.`
+        ].join("\n\n");
+
+        const verifyRaw = await runAgentLoop(buildVerifySystemPrompt(), verifyPrompt, 5);
+        const verifyParsed = extractJsonObject(verifyRaw);
+        const verdicts = Array.isArray(verifyParsed?.verdicts) ? verifyParsed.verdicts : [];
+        const verdictById = new Map<string, Record<string, unknown>>();
+        for (const v of verdicts) {
+          if (typeof v === "object" && v !== null && typeof (v as Record<string, unknown>).id === "string") {
+            verdictById.set((v as Record<string, unknown>).id as string, v as Record<string, unknown>);
+          }
+        }
+
+        for (const f of candidateFindings) {
+          const v = verdictById.get(f.id);
+          const verdict = v?.verdict;
+          if (verdict === "disproved") {
+            droppedFindings.push({
+              id: f.id,
+              path: f.path,
+              line: f.line,
+              severity: f.severity,
+              category: f.category,
+              title: f.title,
+              disproofBasis: typeof v?.disproofBasis === "string" ? v.disproofBasis : "Disproved by verification pass",
+              reason: typeof v?.evidence === "string" ? v.evidence : "Not reproducible against actual source"
+            });
+          } else if (verdict === "unsure") {
+            // Anara rule: unverified findings are capped at P2 (0.6x penalty weight)
+            const cappedSeverity = f.severity === "P0" || f.severity === "P1" ? "P2" : f.severity;
+            verifiedFindings.push({
+              ...f,
+              severity: cappedSeverity,
+              verified: false,
+              evidence: typeof v?.evidence === "string" && v.evidence.trim() ? v.evidence.trim() : f.evidence
+            });
+          } else {
+            const adjusted = v?.adjustedSeverity ? normalizeSeverity(v.adjustedSeverity) : f.severity;
+            verifiedFindings.push({
+              ...f,
+              severity: adjusted,
+              verified: true,
+              evidence: typeof v?.evidence === "string" && v.evidence.trim() ? v.evidence.trim() : f.evidence
+            });
+          }
+        }
+      } else {
+        verifiedFindings = candidateFindings.map((f) => ({ ...f, verified: payload.mode === "quick" }));
+      }
+
+      // ── 6. On-demand Boat.dev VM Executable Verification ───────────────────
+      const highStakesFindings = verifiedFindings.filter(
+        (f) => f.severity === "P0" || f.severity === "P1"
+      );
+      const shouldRunVmSmoke =
+        boatVmAvailable &&
+        risk.hasRuntimeChanges &&
+        state.boatLogs.length === 0 &&
+        (highStakesFindings.length > 0 || payload.mode === "deep");
+
+      if (shouldRunVmSmoke) {
+        this.checkCanceled(state);
+        try {
+          // Run safe repo-aware quick verification (detects package.json / Cargo.toml in changed dirs)
+          const touchedEdge = files.some((f) => f.filename.startsWith("edge/"));
+          const touchedAdminWeb = files.some((f) => f.filename.startsWith("apps/admin-web/"));
+          const cmd = touchedAdminWeb
+            ? "cd apps/admin-web && npm ci --ignore-scripts --prefer-offline 2>/dev/null || true; npm run typecheck"
+            : touchedEdge
+              ? "cd edge && (test -d node_modules || npm ci --ignore-scripts --prefer-offline) && npx tsc --noEmit"
+              : "git status -s && git diff --stat HEAD~1 2>/dev/null || true";
+          await runInBoatVm(
+            botTok.token,
+            pr.headSha,
+            cmd,
+            "On-demand Boat.dev VM verification for high-stakes runtime PR",
+            150
+          );
+          state.boatVmStatus = "completed";
+        } catch (vmErr) {
+          state.boatVmStatus = "failed";
+          await this.addStep(
+            state,
+            "boat_vm_testing",
+            `Boat.dev VM check encountered an error: ${vmErr instanceof Error ? vmErr.message : String(vmErr)}`
+          );
+        }
+      } else if (activeSandboxId) {
+        state.boatVmStatus = "completed";
+      }
+
+      // ── 7. Deterministic Grading & Persistence ─────────────────────────────
+      await this.addStep(state, "grading", "Computing deterministic Anara-style review grade");
+      const graded = gradeFindings(verifiedFindings);
+
+      state.summary = summary;
+      state.prImpact = prImpact;
+      state.score = graded.score;
+      state.grade = graded.grade;
+      state.penalty = graded.penalty;
+      state.findings = verifiedFindings;
+      state.droppedFindings = droppedFindings;
+      state.resolved = resolved;
+      state.status = "completed";
+      state.stage = "completed";
+      state.completedAt = Date.now();
+      state.steps.push({
+        ts: Date.now(),
+        stage: "completed",
+        message: `Review completed: ${graded.grade} (${graded.score}/5) · ${verifiedFindings.length} finding(s), ${droppedFindings.length} filtered`
+      });
+      await this.persistState(state);
+
+      // Update cached PR summary metrics in D1
+      if (this.env.ERRORS_DB) {
+        await this.env.ERRORS_DB.prepare(
+          `UPDATE admin_pull_requests SET
+             latest_review_id = ?,
+             latest_score = ?,
+             latest_grade = ?,
+             open_p0_count = ?,
+             open_p1_count = ?,
+             open_p2_count = ?
+           WHERE repo = ? AND pr_number = ?`
+        )
+          .bind(
+            payload.reviewId,
+            graded.score,
+            graded.grade,
+            graded.counts.p0,
+            graded.counts.p1,
+            graded.counts.p2,
+            payload.repo,
+            payload.prNumber
+          )
+          .run()
+          .catch(() => undefined);
+      }
+
+      // Optional auto-post review via Zeron Bot
+      if (payload.autoPostReviews) {
+        const md = formatGitHubReviewMarkdown({
+          grade: graded.grade,
+          score: graded.score,
+          penalty: graded.penalty,
+          riskTier: state.riskTier,
+          summary,
+          findings: verifiedFindings,
+          droppedCount: droppedFindings.length,
+          boatVmUsed: state.boatLogs.length > 0,
+          adminUrl: `${payload.adminOrigin}/prs/${payload.repo}/${payload.prNumber}`
+        });
+        const inlineComments = verifiedFindings
+          .filter((f) => f.severity !== "style")
+          .slice(0, 12)
+          .map((f) => ({
+            path: f.path,
+            line: f.line,
+            body: `**[${f.severity} · ${f.category}] ${f.title}**\n\n${f.impact}\n\n${f.fix ? `**Fix:** ${f.fix}` : ""}`
+          }));
+        const posted = await submitGitHubPullReview(botTok.token, payload.repo, payload.prNumber, {
+          commitId: pr.headSha,
+          body: md,
+          event: graded.counts.p0 > 0 ? "REQUEST_CHANGES" : "COMMENT",
+          comments: inlineComments
+        });
+        if (posted.ok && this.env.ERRORS_DB) {
+          await this.env.ERRORS_DB.prepare(
+            `UPDATE admin_pr_reviews SET posted_to_github_at = ?, posted_review_id = ?, posted_by = ? WHERE id = ?`
+          )
+            .bind(Date.now(), String(posted.id), "zeronsh[bot]", payload.reviewId)
+            .run()
+            .catch(() => undefined);
+        }
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg === "REVIEW_CANCELED") {
+        state.status = "canceled";
+        state.stage = "canceled";
+      } else {
+        state.status = "failed";
+        state.stage = "failed";
+        state.errorMessage = msg;
+        state.steps.push({ ts: Date.now(), stage: "failed", message: msg });
+      }
+      state.completedAt = Date.now();
+      await this.persistState(state);
+    } finally {
+      // ALWAYS tear down the ephemeral Boat.dev VM so no orphan sandboxes leak billing
+      const cleanupProvider = boatProvider as BoatProvider | null;
+      const cleanupSandboxId = activeSandboxId as string | null;
+      if (cleanupSandboxId && cleanupProvider) {
+        try {
+          await cleanupProvider.delete(cleanupSandboxId);
+          state.boatVmStatus = "cleaned";
+          state.steps.push({
+            ts: Date.now(),
+            stage: "cleanup",
+            message: `Tore down ephemeral Boat.dev VM (${cleanupSandboxId})`
+          });
+          await this.persistState(state);
+        } catch (cleanupErr) {
+          console.error(
+            "PrReviewer Boat VM cleanup failed:",
+            cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr)
+          );
+        }
+      }
+    }
+  }
+}

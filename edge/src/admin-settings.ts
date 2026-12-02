@@ -1,0 +1,307 @@
+/**
+ * Admin Settings & Connections overview API (`/api/settings`, `/api/connections`,
+ * `/api/github/app/repos`) backed by D1 `admin_settings`.
+ */
+import { checkAdminCsrf, parseAdminAccess, resolveAdminAuth, type AdminActor } from "./admin-auth";
+import { getChatGptConnectionStatus } from "./admin-chatgpt";
+import { getAdminGithubConnectionStatus, isValidRepoName } from "./admin-github";
+import type { Env } from "./env";
+import type { ReviewDepth } from "./pr-review-grade";
+
+export type BoatMachineClass = "small" | "default" | "large";
+export type ReasoningEffort = "low" | "medium" | "high";
+
+export interface AdminSettings {
+  readonly syncedRepos: readonly string[];
+  readonly autoSyncEnabled: boolean;
+  readonly defaultModel: string;
+  readonly defaultReasoningEffort: ReasoningEffort;
+  readonly reviewDepth: ReviewDepth;
+  readonly enableSpecialists: boolean;
+  readonly enableBoatVm: boolean;
+  readonly boatMachine: BoatMachineClass;
+  readonly autoPostReviews: boolean;
+  readonly customInstructions: string;
+  readonly updatedBy: string | null;
+  readonly updatedAt: number;
+}
+
+export const DEFAULT_ADMIN_SETTINGS: AdminSettings = {
+  syncedRepos: ["zeronsh/zeron"],
+  autoSyncEnabled: true,
+  defaultModel: "gpt-5.4",
+  defaultReasoningEffort: "high",
+  reviewDepth: "full",
+  enableSpecialists: true,
+  enableBoatVm: true,
+  boatMachine: "default",
+  autoPostReviews: false,
+  customInstructions: "",
+  updatedBy: null,
+  updatedAt: 0
+};
+
+interface SettingsRow {
+  synced_repos_json: string;
+  auto_sync_enabled: number;
+  default_model: string;
+  default_reasoning_effort: string;
+  review_depth: string;
+  enable_specialists: number;
+  enable_boat_vm: number;
+  boat_machine: string;
+  auto_post_reviews: number;
+  custom_instructions: string;
+  updated_by: string | null;
+  updated_at: number;
+}
+
+const json = (body: unknown, status = 200): Response =>
+  new Response(JSON.stringify(body), {
+    status,
+    headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" }
+  });
+
+const parseReposJson = (raw: string): string[] => {
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [...DEFAULT_ADMIN_SETTINGS.syncedRepos];
+    const clean = parsed.filter((r): r is string => typeof r === "string" && isValidRepoName(r.trim())).map((r) => r.trim());
+    return clean.length > 0 ? [...new Set(clean)] : [...DEFAULT_ADMIN_SETTINGS.syncedRepos];
+  } catch {
+    return [...DEFAULT_ADMIN_SETTINGS.syncedRepos];
+  }
+};
+
+export const loadAdminSettings = async (env: Env): Promise<AdminSettings> => {
+  if (!env.ERRORS_DB) return DEFAULT_ADMIN_SETTINGS;
+  const row = await env.ERRORS_DB.prepare(
+    `SELECT synced_repos_json, auto_sync_enabled, default_model, default_reasoning_effort,
+            review_depth, enable_specialists, enable_boat_vm, boat_machine,
+            auto_post_reviews, custom_instructions, updated_by, updated_at
+     FROM admin_settings WHERE id = 'default'`
+  )
+    .first<SettingsRow>()
+    .catch(() => null);
+
+  if (!row) return DEFAULT_ADMIN_SETTINGS;
+  const effort: ReasoningEffort =
+    row.default_reasoning_effort === "low" || row.default_reasoning_effort === "medium" || row.default_reasoning_effort === "high"
+      ? row.default_reasoning_effort
+      : "high";
+  const depth: ReviewDepth =
+    row.review_depth === "quick" || row.review_depth === "full" || row.review_depth === "deep"
+      ? row.review_depth
+      : "full";
+  const machine: BoatMachineClass =
+    row.boat_machine === "small" || row.boat_machine === "default" || row.boat_machine === "large"
+      ? row.boat_machine
+      : "default";
+
+  return {
+    syncedRepos: parseReposJson(row.synced_repos_json),
+    autoSyncEnabled: row.auto_sync_enabled !== 0,
+    defaultModel: row.default_model || DEFAULT_ADMIN_SETTINGS.defaultModel,
+    defaultReasoningEffort: effort,
+    reviewDepth: depth,
+    enableSpecialists: row.enable_specialists !== 0,
+    enableBoatVm: row.enable_boat_vm !== 0,
+    boatMachine: machine,
+    autoPostReviews: row.auto_post_reviews !== 0,
+    customInstructions: row.custom_instructions ?? "",
+    updatedBy: row.updated_by,
+    updatedAt: row.updated_at
+  };
+};
+
+export interface AdminSettingsPatch {
+  readonly syncedRepos?: readonly string[];
+  readonly autoSyncEnabled?: boolean;
+  readonly defaultModel?: string;
+  readonly defaultReasoningEffort?: ReasoningEffort;
+  readonly reviewDepth?: ReviewDepth;
+  readonly enableSpecialists?: boolean;
+  readonly enableBoatVm?: boolean;
+  readonly boatMachine?: BoatMachineClass;
+  readonly autoPostReviews?: boolean;
+  readonly customInstructions?: string;
+}
+
+export const saveAdminSettings = async (
+  env: Env,
+  patch: AdminSettingsPatch,
+  actor: AdminActor,
+  nowMs = Date.now()
+): Promise<AdminSettings> => {
+  if (!env.ERRORS_DB) throw new Error("ERRORS_DB is not configured.");
+  const current = await loadAdminSettings(env);
+
+  let syncedRepos = [...current.syncedRepos];
+  if (Array.isArray(patch.syncedRepos)) {
+    const clean = patch.syncedRepos
+      .map((r) => (typeof r === "string" ? r.trim() : ""))
+      .filter((r) => isValidRepoName(r));
+    syncedRepos = [...new Set(clean)].slice(0, 30);
+  }
+
+  const next: AdminSettings = {
+    syncedRepos,
+    autoSyncEnabled: typeof patch.autoSyncEnabled === "boolean" ? patch.autoSyncEnabled : current.autoSyncEnabled,
+    defaultModel:
+      typeof patch.defaultModel === "string" && patch.defaultModel.trim().length > 0 && patch.defaultModel.trim().length <= 80
+        ? patch.defaultModel.trim()
+        : current.defaultModel,
+    defaultReasoningEffort:
+      patch.defaultReasoningEffort === "low" || patch.defaultReasoningEffort === "medium" || patch.defaultReasoningEffort === "high"
+        ? patch.defaultReasoningEffort
+        : current.defaultReasoningEffort,
+    reviewDepth:
+      patch.reviewDepth === "quick" || patch.reviewDepth === "full" || patch.reviewDepth === "deep"
+        ? patch.reviewDepth
+        : current.reviewDepth,
+    enableSpecialists: typeof patch.enableSpecialists === "boolean" ? patch.enableSpecialists : current.enableSpecialists,
+    enableBoatVm: typeof patch.enableBoatVm === "boolean" ? patch.enableBoatVm : current.enableBoatVm,
+    boatMachine:
+      patch.boatMachine === "small" || patch.boatMachine === "default" || patch.boatMachine === "large"
+        ? patch.boatMachine
+        : current.boatMachine,
+    autoPostReviews: typeof patch.autoPostReviews === "boolean" ? patch.autoPostReviews : current.autoPostReviews,
+    customInstructions:
+      typeof patch.customInstructions === "string"
+        ? patch.customInstructions.slice(0, 8000)
+        : current.customInstructions,
+    updatedBy: actor.email,
+    updatedAt: nowMs
+  };
+
+  await env.ERRORS_DB.prepare(
+    `INSERT INTO admin_settings
+       (id, synced_repos_json, auto_sync_enabled, default_model, default_reasoning_effort,
+        review_depth, enable_specialists, enable_boat_vm, boat_machine,
+        auto_post_reviews, custom_instructions, updated_by, updated_at)
+     VALUES ('default', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(id) DO UPDATE SET
+       synced_repos_json = excluded.synced_repos_json,
+       auto_sync_enabled = excluded.auto_sync_enabled,
+       default_model = excluded.default_model,
+       default_reasoning_effort = excluded.default_reasoning_effort,
+       review_depth = excluded.review_depth,
+       enable_specialists = excluded.enable_specialists,
+       enable_boat_vm = excluded.enable_boat_vm,
+       boat_machine = excluded.boat_machine,
+       auto_post_reviews = excluded.auto_post_reviews,
+       custom_instructions = excluded.custom_instructions,
+       updated_by = excluded.updated_by,
+       updated_at = excluded.updated_at`
+  )
+    .bind(
+      JSON.stringify(next.syncedRepos),
+      next.autoSyncEnabled ? 1 : 0,
+      next.defaultModel,
+      next.defaultReasoningEffort,
+      next.reviewDepth,
+      next.enableSpecialists ? 1 : 0,
+      next.enableBoatVm ? 1 : 0,
+      next.boatMachine,
+      next.autoPostReviews ? 1 : 0,
+      next.customInstructions,
+      next.updatedBy,
+      next.updatedAt
+    )
+    .run();
+
+  return next;
+};
+
+export const handleAdminSettingsApi = async (
+  request: Request,
+  env: Env,
+  url: URL,
+  nowMs = Date.now()
+): Promise<Response | undefined> => {
+  const isSettings = url.pathname === "/api/settings";
+  const isConnections = url.pathname === "/api/connections";
+  const isBotRepos = url.pathname === "/api/github/app/repos";
+  if (!isSettings && !isConnections && !isBotRepos) return undefined;
+
+  const auth = await resolveAdminAuth(request, env, url, nowMs);
+  if (!auth.ok) return json({ error: auth.reason }, auth.status);
+  if (!checkAdminCsrf(request, url, auth.actor)) return json({ error: "csrf_failed" }, 403);
+
+  if (isSettings && request.method === "GET") {
+    const [settings, chatgpt, github] = await Promise.all([
+      loadAdminSettings(env),
+      getChatGptConnectionStatus(env),
+      getAdminGithubConnectionStatus(env, auth.actor.userId)
+    ]);
+    const accessEntries = parseAdminAccess(env.ADMIN_ACCESS);
+    return json({
+      settings,
+      environment: {
+        origin: url.origin,
+        mcpUrl: `${url.origin}/mcp`,
+        webhookUrl: `${url.origin}/webhooks/github`,
+        boatConfigured: Boolean(env.BOAT_API_KEY),
+        boatApiBase: env.BOAT_API_BASE ?? "https://boat.dev/api/v1",
+        vaultConfigured: Boolean(env.VAULT),
+        prReviewerConfigured: Boolean(env.PR_REVIEWERS),
+        dbConfigured: Boolean(env.ERRORS_DB),
+        authMode: env.AUTH_MODE,
+        adminAccessCount: accessEntries.length,
+        webhookSecretConfigured: Boolean(env.GITHUB_WEBHOOK_SECRET)
+      },
+      connections: {
+        chatgpt,
+        github
+      }
+    });
+  }
+
+  if (isSettings && (request.method === "PATCH" || request.method === "PUT")) {
+    if (!env.ERRORS_DB) return json({ error: "db_not_configured" }, 503);
+    const body = (await request.json().catch(() => null)) as AdminSettingsPatch | null;
+    if (!body || typeof body !== "object") return json({ error: "bad_request", message: "Invalid JSON body" }, 400);
+    const updated = await saveAdminSettings(env, body, auth.actor, nowMs);
+    return json({ ok: true, settings: updated });
+  }
+
+  if (isConnections && request.method === "GET") {
+    const [chatgpt, github, botInfo] = await Promise.all([
+      getChatGptConnectionStatus(env),
+      getAdminGithubConnectionStatus(env, auth.actor.userId),
+      env.VAULT ? env.VAULT.adminGithubAppInfo().catch(() => null) : Promise.resolve(null)
+    ]);
+    return json({
+      chatgpt,
+      github,
+      zeronBot:
+        botInfo && botInfo.ok
+          ? botInfo.value
+          : { configured: false, installations: [], error: botInfo && !botInfo.ok ? botInfo.message : undefined },
+      boatVm: {
+        configured: Boolean(env.BOAT_API_KEY),
+        apiBase: env.BOAT_API_BASE ?? "https://boat.dev/api/v1"
+      }
+    });
+  }
+
+  if (isBotRepos && request.method === "GET") {
+    if (!env.VAULT) {
+      return json({ configured: false, installations: [], repos: [] });
+    }
+    const info = await env.VAULT.adminGithubAppInfo();
+    if (!info.ok) return json({ error: info.error, message: info.message }, info.status);
+    const repos = info.value.installations.flatMap((inst) =>
+      inst.repos.map((r) => ({ ...r, installationId: inst.id, owner: inst.target }))
+    );
+    return json({
+      configured: info.value.configured,
+      slug: info.value.slug ?? null,
+      installUrl: info.value.installUrl ?? null,
+      installations: info.value.installations,
+      repos
+    });
+  }
+
+  return undefined;
+};

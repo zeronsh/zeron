@@ -9,23 +9,28 @@ import {
   createEffect,
   createMemo,
   createSignal,
+  Match,
   onCleanup,
   onSettled,
   Show,
+  Switch,
 } from "solid-js";
 import {
   ApiError,
   deleteIssue,
   deletePageApi,
+  fetchChatGptConnection,
   fetchIssueDetail,
   fetchIssues,
   fetchMe,
   fetchPageDetail,
   fetchPages,
+  fetchPullRequests,
   fetchStats,
   patchIssue,
   patchPage,
   rollbackPageApi,
+  syncPullRequestsApi,
 } from "./api";
 import { AppShell, type ShellSubNavItem } from "./components/AppShell";
 import { AuthGate } from "./components/AuthGate";
@@ -36,14 +41,23 @@ import {
   ADMIN_NAV_GROUPS,
   resolveAdminPage,
   resolvePageSlug,
+  resolvePrRoute,
+  resolveSettingsTab,
   type AdminPageId,
+  type PrRouteTarget,
+  type SettingsTabId,
 } from "./nav";
+import { ChatGptConnectionPage } from "./pages/ChatGptConnectionPage";
 import { ErrorsPage } from "./pages/ErrorsPage";
 import { PageDetailView } from "./pages/PageDetailView";
 import { PagesDirectoryPage } from "./pages/PagesDirectoryPage";
+import { PullRequestDetailView } from "./pages/PullRequestDetailView";
+import { PullRequestsPage } from "./pages/PullRequestsPage";
+import { SettingsPage } from "./pages/SettingsPage";
 import type {
   AdminPageSummary,
   AuthMeResponse,
+  ChatGptConnectionStatus,
   ErrorIssue,
   IssueDetailResponse,
   IssueFilters,
@@ -54,7 +68,10 @@ import type {
   PageDetailResponse,
   PageFilters,
   PageVisibility,
+  PrFilters,
+  PullRequestsMetrics,
   StatsResponse,
+  SyncedPullRequest,
   TimeRange,
 } from "./types";
 
@@ -67,6 +84,8 @@ const VALID_SORTS: readonly IssueSort[] = ["last_seen", "events", "users", "firs
 function readInitialUrlState(): {
   page: AdminPageId;
   pageSlug: string | null;
+  prTarget: PrRouteTarget | null;
+  settingsTab: SettingsTabId;
   filters: IssueFilters;
   selectedId: string | null;
 } {
@@ -79,6 +98,8 @@ function readInitialUrlState(): {
   return {
     page: resolveAdminPage(window.location.pathname),
     pageSlug: resolvePageSlug(window.location.pathname),
+    prTarget: resolvePrRoute(window.location.pathname),
+    settingsTab: resolveSettingsTab(window.location.pathname),
     filters: {
       status: rawStatus && VALID_STATUSES.includes(rawStatus) ? rawStatus : "open",
       range: rawRange && VALID_RANGES.includes(rawRange) ? rawRange : "7d",
@@ -114,6 +135,38 @@ export function App() {
   const [authLoading, setAuthLoading] = createSignal(true);
   const [activePage, setActivePage] = createSignal<AdminPageId>(initial.page);
   const [activePageSlug, setActivePageSlug] = createSignal<string | null>(initial.pageSlug);
+  const [activePrTarget, setActivePrTarget] = createSignal<PrRouteTarget | null>(initial.prTarget);
+  const [settingsTab, setSettingsTab] = createSignal<SettingsTabId>(initial.settingsTab);
+
+  // Pull Requests Dashboard state
+  const [prFilters, setPrFilters] = createSignal<PrFilters>({
+    repo: "",
+    state: "open",
+    reviewFilter: "all",
+    author: "",
+    q: "",
+    sort: "updated",
+    offset: 0,
+  });
+  const [prSearchDraft, setPrSearchDraft] = createSignal("");
+  const [prItems, setPrItems] = createSignal<SyncedPullRequest[]>([]);
+  const [prTotal, setPrTotal] = createSignal(0);
+  const [prRepos, setPrRepos] = createSignal<string[]>([]);
+  const [prMetrics, setPrMetrics] = createSignal<PullRequestsMetrics>({
+    open: 0,
+    needsReview: 0,
+    reviewed: 0,
+    blockingP0P1: 0,
+    activeRuns: 0,
+    avgScore: null,
+  });
+  const [prLoading, setPrLoading] = createSignal(false);
+  const [prSyncing, setPrSyncing] = createSignal(false);
+  const [prError, setPrError] = createSignal<string | null>(null);
+  const [prRefreshTick, setPrRefreshTick] = createSignal(0);
+
+  // Connection badge status for sidebar tree
+  const [chatgptStatus, setChatgptStatus] = createSignal<ChatGptConnectionStatus | null>(null);
 
   const [filters, setFilters] = createSignal<IssueFilters>(initial.filters);
   const [searchDraft, setSearchDraft] = createSignal<string>(initial.filters.q);
@@ -185,10 +238,14 @@ export function App() {
   const navigateTo = (page: AdminPageId) => {
     setActivePage(page);
     setActivePageSlug(null);
+    setActivePrTarget(null);
+    if (page === "settings") {
+      setSettingsTab("general");
+    }
     const navItem = ADMIN_NAV_GROUPS.flatMap((g) => g.items).find((i) => i.id === page);
     if (navItem) {
       const targetPath = navItem.path;
-      if (window.location.pathname !== targetPath || (page === "pages" && window.location.search)) {
+      if (window.location.pathname !== targetPath || (page !== "errors" && window.location.search)) {
         history.pushState(null, "", targetPath);
       }
     }
@@ -197,9 +254,75 @@ export function App() {
   const openPageBySlug = (slug: string) => {
     setActivePage("pages");
     setActivePageSlug(slug);
+    setActivePrTarget(null);
     const targetPath = `/pages/${encodeURIComponent(slug)}`;
     if (window.location.pathname !== targetPath) {
       history.pushState(null, "", targetPath);
+    }
+  };
+
+  const openPrTarget = (repoFullName: string, prNumber: number) => {
+    const [owner, repo] = repoFullName.split("/");
+    if (!owner || !repo) return;
+    setActivePage("prs");
+    setActivePageSlug(null);
+    setActivePrTarget({ owner, repo, prNumber });
+    const targetPath = `/prs/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/${prNumber}`;
+    if (window.location.pathname !== targetPath) {
+      history.pushState(null, "", targetPath);
+    }
+  };
+
+  const navigateSettingsTab = (tab: SettingsTabId) => {
+    setActivePage("settings");
+    setActivePageSlug(null);
+    setActivePrTarget(null);
+    setSettingsTab(tab);
+    const targetPath = tab === "general" ? "/settings" : `/settings/${tab}`;
+    if (window.location.pathname !== targetPath) {
+      history.pushState(null, "", targetPath);
+    }
+  };
+
+  const updatePrFilters = (patch: Partial<PrFilters>) => {
+    setPrFilters((prev) => ({ ...prev, ...patch }));
+  };
+
+  const resetPrFilters = () => {
+    setPrSearchDraft("");
+    setPrFilters({
+      repo: "",
+      state: "open",
+      reviewFilter: "all",
+      author: "",
+      q: "",
+      sort: "updated",
+      offset: 0,
+    });
+  };
+
+  const handleSyncPrs = async (repo?: string) => {
+    setPrSyncing(true);
+    try {
+      const res = await syncPullRequestsApi(repo ? { repo } : {});
+      setPrRefreshTick((n) => n + 1);
+      if (res.errors.length > 0 && res.syncedCount === 0) {
+        notify("error", "PR sync failed", res.errors[0]?.error);
+      } else {
+        notify(
+          "success",
+          `Synced ${res.syncedCount} pull ${res.syncedCount === 1 ? "request" : "requests"}`,
+          res.syncedRepos.length > 0 ? res.syncedRepos.join(", ") : undefined,
+        );
+      }
+    } catch (err) {
+      notify(
+        "error",
+        "PR sync failed",
+        err instanceof Error ? err.message : String(err),
+      );
+    } finally {
+      setPrSyncing(false);
     }
   };
 
@@ -240,6 +363,7 @@ export function App() {
   const triggerRefresh = () => {
     setRefreshTick((n) => n + 1);
     setPagesRefreshTick((n) => n + 1);
+    setPrRefreshTick((n) => n + 1);
   };
 
   const triggerPagesRefresh = () => {
@@ -257,11 +381,14 @@ export function App() {
     return issues().find((item) => item.id === id) ?? null;
   });
 
-  // Handle browser back/forward navigation across admin pages and individual Zeron pages
+  // Handle browser back/forward navigation across all admin surfaces
   onSettled(() => {
     const onPopState = () => {
-      setActivePage(resolveAdminPage(window.location.pathname));
-      setActivePageSlug(resolvePageSlug(window.location.pathname));
+      const pathname = window.location.pathname;
+      setActivePage(resolveAdminPage(pathname));
+      setActivePageSlug(resolvePageSlug(pathname));
+      setActivePrTarget(resolvePrRoute(pathname));
+      setSettingsTab(resolveSettingsTab(pathname));
     };
     window.addEventListener("popstate", onPopState);
     return () => window.removeEventListener("popstate", onPopState);
@@ -687,18 +814,83 @@ export function App() {
     },
   );
 
+  // Debounce prSearchDraft -> prFilters.q
+  createEffect(
+    () => prSearchDraft(),
+    (draft) => {
+      if (draft === prFilters().q) return;
+      const timer = setTimeout(() => {
+        setPrFilters((prev) => (prev.q === draft ? prev : { ...prev, q: draft, offset: 0 }));
+      }, 220);
+      return () => clearTimeout(timer);
+    },
+  );
+
+  // Load ChatGPT connection status once authenticated (for sidebar status indicator)
+  createEffect(
+    () => ({ authed: isAuthenticated(), hasDb: dbConfigured() }),
+    ({ authed, hasDb }) => {
+      if (!authed || !hasDb) return;
+      const controller = new AbortController();
+      fetchChatGptConnection(controller.signal)
+        .then((res) => setChatgptStatus(res))
+        .catch(() => undefined);
+      return () => controller.abort();
+    },
+  );
+
+  // Load Pull Requests ledger & metrics whenever authenticated (keeps sidebar PR counts fresh)
+  createEffect(
+    () => ({
+      authed: isAuthenticated(),
+      hasDb: dbConfigured(),
+      f: prFilters(),
+      tick: prRefreshTick(),
+    }),
+    ({ authed, hasDb, f }) => {
+      if (!authed || !hasDb) return;
+      const controller = new AbortController();
+      setPrLoading(true);
+      setPrError(null);
+      fetchPullRequests(f, PAGE_LIMIT, controller.signal)
+        .then((res) => {
+          setPrItems(res.items);
+          setPrTotal(res.total);
+          setPrRepos(res.repos);
+          setPrMetrics(res.metrics);
+        })
+        .catch((err) => {
+          if (err instanceof DOMException && err.name === "AbortError") return;
+          setPrError(err instanceof Error ? err.message : String(err));
+        })
+        .finally(() => {
+          if (!controller.signal.aborted) setPrLoading(false);
+        });
+      return () => controller.abort();
+    },
+  );
+
   // Keep document.title synchronized with active admin surface
   createEffect(
     () => ({
       page: activePage(),
       slug: activePageSlug(),
+      pr: activePrTarget(),
       title: pageDetail()?.page.title ?? null,
     }),
-    ({ page, slug, title }) => {
+    ({ page, slug, pr, title }) => {
       if (page === "pages") {
         document.title = slug
           ? `${title ?? slug} — Pages · Zeron Admin`
           : "Pages — Zeron Admin";
+      } else if (page === "prs") {
+        document.title = pr
+          ? `${pr.owner}/${pr.repo}#${pr.prNumber} — Pull Requests · Zeron Admin`
+          : "Pull Requests — Zeron Admin";
+      } else if (page === "chatgpt") {
+        document.title = "ChatGPT Connection — Zeron Admin";
+      } else if (page === "settings") {
+        document.title = "Settings — Zeron Admin";
       } else {
         document.title = "Errors — Zeron Admin";
       }
@@ -756,7 +948,7 @@ export function App() {
     }
   };
 
-  // Contextual sub-navigation rendered under Errors in AppShell
+  // Contextual sub-navigation rendered under Errors in AppShell Tree
   const errorsSubNav = createMemo<ShellSubNavItem[]>(() => {
     const s = stats();
     const curStatus = filters().status;
@@ -766,37 +958,102 @@ export function App() {
         label: "Open",
         dotClass: "dot-error",
         count: s ? formatCount(s.openIssues) : null,
-        active: curStatus === "open",
-        onSelect: () => updateFilters({ status: "open", offset: 0 }),
+        active: activePage() === "errors" && curStatus === "open",
+        onSelect: () => {
+          if (activePage() !== "errors") navigateTo("errors");
+          updateFilters({ status: "open", offset: 0 });
+        },
       },
       {
         id: "resolved",
         label: "Resolved",
         dotClass: "dot-resolved",
         count: null,
-        active: curStatus === "resolved",
-        onSelect: () => updateFilters({ status: "resolved", offset: 0 }),
+        active: activePage() === "errors" && curStatus === "resolved",
+        onSelect: () => {
+          if (activePage() !== "errors") navigateTo("errors");
+          updateFilters({ status: "resolved", offset: 0 });
+        },
       },
       {
         id: "ignored",
         label: "Ignored",
         dotClass: "dot-ignored",
         count: null,
-        active: curStatus === "ignored",
-        onSelect: () => updateFilters({ status: "ignored", offset: 0 }),
+        active: activePage() === "errors" && curStatus === "ignored",
+        onSelect: () => {
+          if (activePage() !== "errors") navigateTo("errors");
+          updateFilters({ status: "ignored", offset: 0 });
+        },
       },
       {
         id: "all",
         label: "All issues",
         dotClass: "dot-neutral",
         count: s ? formatCount(s.totalIssues) : null,
-        active: curStatus === "all",
-        onSelect: () => updateFilters({ status: "all", offset: 0 }),
+        active: activePage() === "errors" && curStatus === "all",
+        onSelect: () => {
+          if (activePage() !== "errors") navigateTo("errors");
+          updateFilters({ status: "all", offset: 0 });
+        },
       },
     ];
   });
 
-  // Nested 5 most recent pages + "Show more" rendered under Pages in AppShell
+  // Contextual sub-navigation rendered under Pull Requests in AppShell Tree
+  const prsSubNav = createMemo<ShellSubNavItem[]>(() => {
+    const m = prMetrics();
+    const f = prFilters();
+    const onPrList = activePage() === "prs" && activePrTarget() === null;
+    return [
+      {
+        id: "open",
+        label: "Open",
+        dotClass: "dot-public",
+        count: m.open > 0 ? formatCount(m.open) : null,
+        active: onPrList && f.state === "open" && f.reviewFilter === "all",
+        onSelect: () => {
+          navigateTo("prs");
+          updatePrFilters({ state: "open", reviewFilter: "all", offset: 0 });
+        },
+      },
+      {
+        id: "needs_review",
+        label: "Needs review",
+        dotClass: "dot-warning",
+        count: m.needsReview > 0 ? formatCount(m.needsReview) : null,
+        active: onPrList && f.reviewFilter === "needs_review",
+        onSelect: () => {
+          navigateTo("prs");
+          updatePrFilters({ state: "open", reviewFilter: "needs_review", offset: 0 });
+        },
+      },
+      {
+        id: "blocking",
+        label: "Blocking P0/P1",
+        dotClass: "dot-error",
+        count: m.blockingP0P1 > 0 ? formatCount(m.blockingP0P1) : null,
+        active: onPrList && f.reviewFilter === "blocking",
+        onSelect: () => {
+          navigateTo("prs");
+          updatePrFilters({ state: "open", reviewFilter: "blocking", offset: 0 });
+        },
+      },
+      {
+        id: "reviewed",
+        label: "Reviewed",
+        dotClass: "dot-resolved",
+        count: m.reviewed > 0 ? formatCount(m.reviewed) : null,
+        active: onPrList && f.reviewFilter === "reviewed",
+        onSelect: () => {
+          navigateTo("prs");
+          updatePrFilters({ reviewFilter: "reviewed", offset: 0 });
+        },
+      },
+    ];
+  });
+
+  // Nested 5 most recent pages + "Show more" rendered under Pages in AppShell Tree
   const pagesSubNav = createMemo<ShellSubNavItem[]>(() => {
     const items = recentPages();
     const curSlug = activePage() === "pages" ? activePageSlug() : null;
@@ -823,17 +1080,64 @@ export function App() {
     return nav;
   });
 
+  // Nested tabs under Settings in AppShell Tree
+  const settingsSubNav = createMemo<ShellSubNavItem[]>(() => {
+    const curTab = settingsTab();
+    const onSettings = activePage() === "settings";
+    return [
+      {
+        id: "general",
+        label: "General & Sync",
+        active: onSettings && curTab === "general",
+        onSelect: () => navigateSettingsTab("general"),
+      },
+      {
+        id: "reviewer",
+        label: "Reviewer & Boat VM",
+        active: onSettings && curTab === "reviewer",
+        onSelect: () => navigateSettingsTab("reviewer"),
+      },
+      {
+        id: "connections",
+        label: "Connections",
+        active: onSettings && curTab === "connections",
+        onSelect: () => navigateSettingsTab("connections"),
+      },
+      {
+        id: "access",
+        label: "Access & MCP",
+        active: onSettings && curTab === "access",
+        onSelect: () => navigateSettingsTab("access"),
+      },
+    ];
+  });
+
   const itemSubNav = createMemo<Partial<Record<AdminPageId, ShellSubNavItem[]>>>(() => ({
-    errors: activePage() === "errors" ? errorsSubNav() : [],
+    errors: errorsSubNav(),
+    prs: prsSubNav(),
     pages: pagesSubNav(),
+    settings: settingsSubNav(),
   }));
 
   const pageBadges = createMemo<Partial<Record<AdminPageId, string | null>>>(() => {
     const open = stats()?.openIssues ?? 0;
+    const openPrs = prMetrics().open;
     const totalPages = recentPagesTotal();
     return {
-      errors: activePage() === "errors" ? null : open > 0 ? formatCount(open) : null,
+      errors: open > 0 ? formatCount(open) : null,
+      prs: openPrs > 0 ? formatCount(openPrs) : null,
       pages: totalPages > 0 ? formatCount(totalPages) : null,
+    };
+  });
+
+  const pageDots = createMemo<Partial<Record<AdminPageId, string | null>>>(() => {
+    const cg = chatgptStatus();
+    return {
+      chatgpt: cg
+        ? cg.connected || cg.openaiApiKey.configured
+          ? "dot-public"
+          : "dot-warning"
+        : null,
     };
   });
 
@@ -871,10 +1175,14 @@ export function App() {
               <>
                 <AppShell
                   activePage={activePage()}
-                  activePageExact={activePage() !== "pages" || activePageSlug() === null}
+                  activePageExact={
+                    (activePage() !== "pages" || activePageSlug() === null) &&
+                    (activePage() !== "prs" || activePrTarget() === null)
+                  }
                   onNavigate={navigateTo}
                   user={user()}
                   pageBadges={pageBadges()}
+                  pageDots={pageDots()}
                   itemSubNav={itemSubNav()}
                   mobileOpen={mobileNavOpen()}
                   onCloseMobile={() => setMobileNavOpen(false)}
@@ -893,8 +1201,7 @@ export function App() {
                     </Show>
                   }
                 >
-                  <Show
-                    when={activePage() === "pages"}
+                  <Switch
                     fallback={
                       <ErrorsPage
                         stats={stats()}
@@ -937,50 +1244,114 @@ export function App() {
                       />
                     }
                   >
-                    <Show
-                      when={activePageSlug()}
-                      fallback={
-                        <PagesDirectoryPage
-                          pages={dirPages()}
-                          total={dirTotal()}
-                          publicCount={dirPublicCount()}
-                          privateCount={dirPrivateCount()}
-                          totalVersions={dirTotalVersions()}
-                          authors={dirAuthors()}
-                          loading={dirLoading()}
-                          error={dirError()}
-                          filters={pagesFilters()}
-                          searchDraft={pagesSearchDraft()}
-                          onSearchDraftChange={setPagesSearchDraft}
-                          onUpdateFilters={updatePagesFilters}
-                          onResetFilters={resetPagesFilters}
-                          onOpenPage={openPageBySlug}
-                          onRefresh={() => {
-                            triggerPagesRefresh();
-                            notify("default", "Refreshed");
-                          }}
-                          onOpenMobileNav={() => setMobileNavOpen((v) => !v)}
-                          onNotify={notify}
-                        />
-                      }
-                    >
-                      {(slug) => (
-                        <PageDetailView
-                          slug={slug()}
-                          detail={pageDetail()}
-                          loading={pageDetailLoading()}
-                          error={pageDetailError()}
-                          onBackToDirectory={() => navigateTo("pages")}
-                          onUpdateVisibility={handleUpdatePageVisibility}
-                          onRollback={handleRollbackPage}
-                          onDelete={handleDeletePage}
-                          onRefresh={triggerPagesRefresh}
-                          onOpenMobileNav={() => setMobileNavOpen((v) => !v)}
-                          onNotify={notify}
-                        />
-                      )}
-                    </Show>
-                  </Show>
+                    <Match when={activePage() === "prs"}>
+                      <Show
+                        when={activePrTarget()}
+                        fallback={
+                          <PullRequestsPage
+                            items={prItems()}
+                            total={prTotal()}
+                            repos={prRepos()}
+                            metrics={prMetrics()}
+                            loading={prLoading()}
+                            syncing={prSyncing()}
+                            error={prError()}
+                            filters={prFilters()}
+                            searchDraft={prSearchDraft()}
+                            onSearchDraftChange={setPrSearchDraft}
+                            onUpdateFilters={updatePrFilters}
+                            onResetFilters={resetPrFilters}
+                            onSync={(repo) => void handleSyncPrs(repo)}
+                            onOpenPr={openPrTarget}
+                            onOpenSettings={() => navigateSettingsTab("general")}
+                            onRefresh={() => {
+                              setPrRefreshTick((n) => n + 1);
+                              notify("default", "Refreshed");
+                            }}
+                            onOpenMobileNav={() => setMobileNavOpen((v) => !v)}
+                          />
+                        }
+                      >
+                        {(target) => (
+                          <PullRequestDetailView
+                            owner={target().owner}
+                            repo={target().repo}
+                            prNumber={target().prNumber}
+                            onBack={() => navigateTo("prs")}
+                            onOpenChatGptSettings={() => navigateTo("chatgpt")}
+                            onOpenGithubSettings={() => navigateSettingsTab("connections")}
+                            onOpenMobileNav={() => setMobileNavOpen((v) => !v)}
+                            onNotify={notify}
+                          />
+                        )}
+                      </Show>
+                    </Match>
+
+                    <Match when={activePage() === "pages"}>
+                      <Show
+                        when={activePageSlug()}
+                        fallback={
+                          <PagesDirectoryPage
+                            pages={dirPages()}
+                            total={dirTotal()}
+                            publicCount={dirPublicCount()}
+                            privateCount={dirPrivateCount()}
+                            totalVersions={dirTotalVersions()}
+                            authors={dirAuthors()}
+                            loading={dirLoading()}
+                            error={dirError()}
+                            filters={pagesFilters()}
+                            searchDraft={pagesSearchDraft()}
+                            onSearchDraftChange={setPagesSearchDraft}
+                            onUpdateFilters={updatePagesFilters}
+                            onResetFilters={resetPagesFilters}
+                            onOpenPage={openPageBySlug}
+                            onRefresh={() => {
+                              triggerPagesRefresh();
+                              notify("default", "Refreshed");
+                            }}
+                            onOpenMobileNav={() => setMobileNavOpen((v) => !v)}
+                            onNotify={notify}
+                          />
+                        }
+                      >
+                        {(slug) => (
+                          <PageDetailView
+                            slug={slug()}
+                            detail={pageDetail()}
+                            loading={pageDetailLoading()}
+                            error={pageDetailError()}
+                            onBackToDirectory={() => navigateTo("pages")}
+                            onUpdateVisibility={handleUpdatePageVisibility}
+                            onRollback={handleRollbackPage}
+                            onDelete={handleDeletePage}
+                            onRefresh={triggerPagesRefresh}
+                            onOpenMobileNav={() => setMobileNavOpen((v) => !v)}
+                            onNotify={notify}
+                          />
+                        )}
+                      </Show>
+                    </Match>
+
+                    <Match when={activePage() === "chatgpt"}>
+                      <ChatGptConnectionPage
+                        onStatusChange={setChatgptStatus}
+                        onOpenMobileNav={() => setMobileNavOpen((v) => !v)}
+                        onNotify={notify}
+                      />
+                    </Match>
+
+                    <Match when={activePage() === "settings"}>
+                      <SettingsPage
+                        activeTab={settingsTab()}
+                        onSelectTab={navigateSettingsTab}
+                        onOpenChatGpt={() => navigateTo("chatgpt")}
+                        onConnectionsUpdated={(c) => setChatgptStatus(c.chatgpt)}
+                        onOpenMobileNav={() => setMobileNavOpen((v) => !v)}
+                        onNotify={notify}
+                      />
+                    </Match>
+                  </Switch>
                 </AppShell>
 
                 <CommandPalette

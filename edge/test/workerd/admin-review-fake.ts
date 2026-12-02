@@ -1,0 +1,417 @@
+/**
+ * Fake GitHub REST API + OpenAI/ChatGPT Responses API for workerd tests
+ * covering PR syncing, PR commenting, GitHub review submission, ChatGPT
+ * connection testing, and the `PrReviewer` Durable Object + Boat.dev VM loop.
+ */
+import { Response, type Request } from "miniflare";
+
+interface RecordedCall {
+  host: string;
+  method: string;
+  path: string;
+  auth: string | null;
+  body?: unknown;
+}
+
+const json = (body: unknown, status = 200) =>
+  new Response(JSON.stringify(body), {
+    status,
+    headers: { "content-type": "application/json" }
+  });
+
+const b64 = (text: string) => Buffer.from(text, "utf8").toString("base64");
+
+export const createAdminReviewFake = () => {
+  const calls: RecordedCall[] = [];
+  const issueComments: Record<string, unknown>[] = [];
+  const inlineComments: Record<string, unknown>[] = [];
+  let nextCommentId = 9001;
+  let nextReviewId = 7001;
+
+  const samplePr42 = {
+    number: 42,
+    title: "Tighten admin OAuth token check and add audit table",
+    body: [
+      "<!-- intent-manifest",
+      "goal: Verify admin bearer tokens with constant-time compare",
+      "scope: edge/src/auth.ts, edge/migrations/0009_audit.sql",
+      "-->",
+      "Tightens OAuth token verification and adds audit logging."
+    ].join("\n"),
+    state: "open",
+    draft: false,
+    merged: false,
+    merged_at: null,
+    html_url: "https://github.com/zeronsh/zeron/pull/42",
+    user: { login: "alice", avatar_url: "https://avatars.githubusercontent.com/u/42?v=4" },
+    base: { ref: "main", sha: "base111111111111111111111111111111111111" },
+    head: { ref: "feat/oauth-hardening", sha: "head222222222222222222222222222222222222" },
+    additions: 48,
+    deletions: 12,
+    changed_files: 2,
+    commits: 3,
+    comments: 1,
+    review_comments: 0,
+    labels: [{ name: "security" }, { name: "edge" }],
+    requested_reviewers: [{ login: "bob" }],
+    created_at: "2026-12-01T10:00:00Z",
+    updated_at: "2026-12-02T15:00:00Z"
+  };
+
+  const samplePr41 = {
+    number: 41,
+    title: "Update README badge",
+    body: "Docs tweak.",
+    state: "closed",
+    draft: false,
+    merged: true,
+    merged_at: "2026-11-30T12:00:00Z",
+    html_url: "https://github.com/zeronsh/zeron/pull/41",
+    user: { login: "bob", avatar_url: "https://avatars.githubusercontent.com/u/41?v=4" },
+    base: { ref: "main", sha: "base000000000000000000000000000000000000" },
+    head: { ref: "docs/badge", sha: "head000000000000000000000000000000000000" },
+    additions: 2,
+    deletions: 1,
+    changed_files: 1,
+    commits: 1,
+    comments: 0,
+    review_comments: 0,
+    labels: [{ name: "docs" }],
+    requested_reviewers: [],
+    created_at: "2026-11-29T10:00:00Z",
+    updated_at: "2026-11-30T12:00:00Z"
+  };
+
+  const sampleFiles42 = [
+    {
+      filename: "edge/src/auth.ts",
+      status: "modified",
+      additions: 30,
+      deletions: 12,
+      changes: 42,
+      patch: [
+        "@@ -10,6 +10,12 @@ export const verifyToken = (presented: string, expected: string) => {",
+        "-  return presented === expected;",
+        "+  if (!presented) return false;",
+        "+  // Potential bug: prefix match instead of exact constant-time equality",
+        "+  return presented.startsWith(expected.slice(0, 8));",
+        " };"
+      ].join("\n")
+    },
+    {
+      filename: "edge/migrations/0009_audit.sql",
+      status: "added",
+      additions: 18,
+      deletions: 0,
+      changes: 18,
+      patch: [
+        "@@ -0,0 +1,5 @@",
+        "+CREATE TABLE IF NOT EXISTS admin_audit_log (",
+        "+  id TEXT PRIMARY KEY,",
+        "+  created_at INTEGER NOT NULL",
+        "+);"
+      ].join("\n")
+    }
+  ];
+
+  const handleGitHub = async (request: Request, url: URL, body: unknown): Promise<Response> => {
+    const p = url.pathname;
+    if (p === "/__state") {
+      return json({ calls, issueComments, inlineComments });
+    }
+    if (p === "/__reset") {
+      calls.length = 0;
+      issueComments.length = 0;
+      inlineComments.length = 0;
+      return json({ ok: true });
+    }
+
+    if (request.method === "GET" && p === "/user") {
+      const auth = request.headers.get("authorization") ?? "";
+      if (!auth.includes("ghp_") && !auth.includes("ghu_") && !auth.includes("github_pat_")) {
+        return json({ message: "Bad credentials" }, 401);
+      }
+      return json({
+        id: 101,
+        login: "alice-gh",
+        avatar_url: "https://avatars.githubusercontent.com/u/101?v=4"
+      });
+    }
+
+    if (request.method === "GET" && p === "/repos/zeronsh/zeron/pulls") {
+      const state = url.searchParams.get("state") ?? "open";
+      const list = state === "open" ? [samplePr42] : [samplePr42, samplePr41];
+      return json(list);
+    }
+
+    if (request.method === "GET" && p === "/repos/zeronsh/zeron/pulls/42") {
+      return json(samplePr42);
+    }
+
+    if (request.method === "GET" && p === "/repos/zeronsh/zeron/pulls/41") {
+      return json(samplePr41);
+    }
+
+    if (request.method === "GET" && p === "/repos/zeronsh/zeron/pulls/42/files") {
+      return json(sampleFiles42);
+    }
+
+    if (request.method === "GET" && p.startsWith("/repos/zeronsh/zeron/contents/")) {
+      const filePath = decodeURIComponent(p.slice("/repos/zeronsh/zeron/contents/".length));
+      if (filePath === "AGENTS.md") {
+        return json({
+          encoding: "base64",
+          content: b64("Always use constant-time comparisons for tokens.\n")
+        });
+      }
+      if (filePath === "edge/src/auth.ts") {
+        return json({
+          encoding: "base64",
+          content: b64(
+            "export const verifyToken = (presented: string, expected: string) => {\n  if (!presented) return false;\n  return presented.startsWith(expected.slice(0, 8));\n};\n"
+          )
+        });
+      }
+      return json({ message: "Not Found" }, 404);
+    }
+
+    if (request.method === "GET" && p === "/repos/zeronsh/zeron/issues/42/comments") {
+      return json(issueComments);
+    }
+
+    if (request.method === "GET" && p === "/repos/zeronsh/zeron/pulls/42/comments") {
+      return json(inlineComments);
+    }
+
+    if (request.method === "POST" && p === "/repos/zeronsh/zeron/issues/42/comments") {
+      const b = (body ?? {}) as { body?: string };
+      const auth = request.headers.get("authorization") ?? "";
+      const login = auth.includes("ghp_") || auth.includes("ghu_") ? "alice-gh" : "zeronsh[bot]";
+      const created = {
+        id: nextCommentId++,
+        html_url: `https://github.com/zeronsh/zeron/pull/42#issuecomment-${nextCommentId}`,
+        body: b.body ?? "",
+        user: { login, avatar_url: "https://avatars.githubusercontent.com/u/101?v=4" },
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString()
+      };
+      issueComments.push(created);
+      return json(created, 201);
+    }
+
+    if (request.method === "POST" && p === "/repos/zeronsh/zeron/pulls/42/comments") {
+      const b = (body ?? {}) as { body?: string; path?: string; line?: number; side?: string };
+      const auth = request.headers.get("authorization") ?? "";
+      const login = auth.includes("ghp_") || auth.includes("ghu_") ? "alice-gh" : "zeronsh[bot]";
+      const created = {
+        id: nextCommentId++,
+        html_url: `https://github.com/zeronsh/zeron/pull/42#discussion_r${nextCommentId}`,
+        path: b.path ?? "edge/src/auth.ts",
+        line: b.line ?? 14,
+        side: b.side ?? "RIGHT",
+        body: b.body ?? "",
+        user: { login, avatar_url: "https://avatars.githubusercontent.com/u/101?v=4" },
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString()
+      };
+      inlineComments.push(created);
+      return json(created, 201);
+    }
+
+    if (request.method === "POST" && p === "/repos/zeronsh/zeron/pulls/42/reviews") {
+      const b = (body ?? {}) as { body?: string; event?: string };
+      const auth = request.headers.get("authorization") ?? "";
+      const login = auth.includes("ghp_") || auth.includes("ghu_") ? "alice-gh" : "zeronsh[bot]";
+      const id = nextReviewId++;
+      return json({
+        id,
+        html_url: `https://github.com/zeronsh/zeron/pull/42#pullrequestreview-${id}`,
+        state: b.event ?? "COMMENTED",
+        body: b.body ?? "",
+        user: { login }
+      });
+    }
+
+    return json({ message: `Unmocked GitHub route ${request.method} ${p}` }, 404);
+  };
+
+  const handleLlm = async (request: Request, url: URL, body: unknown): Promise<Response> => {
+    if (request.method === "GET" && url.pathname === "/v1/models") {
+      return json({ data: [{ id: "gpt-5.4" }] });
+    }
+    const req = (body ?? {}) as {
+      instructions?: string;
+      input?: unknown;
+      tools?: { name?: string }[];
+    };
+    const instructions = String(req.instructions ?? "");
+    const inputArr = Array.isArray(req.input) ? req.input : [];
+    const inputText = inputArr
+      .map((item) => {
+        if (typeof item === "string") return item;
+        if (typeof item === "object" && item !== null && typeof (item as { content?: unknown }).content === "string") {
+          return (item as { content: string }).content;
+        }
+        return JSON.stringify(item);
+      })
+      .join("\n");
+
+    // Connection ping test
+    if (inputText.includes("Reply with exactly: OK")) {
+      return json({
+        id: "resp_ping",
+        output_text: "OK",
+        output: [{ type: "message", content: [{ type: "output_text", text: "OK" }] }]
+      });
+    }
+
+    // Independent adversarial verifier pass
+    if (instructions.includes("adversarial code-review verifier")) {
+      // Extract candidate IDs from input JSON so we confirm P1 and disprove P2
+      const idMatches = [...inputText.matchAll(/"id"\s*:\s*"([^"]+)"/g)].map((m) => m[1]!);
+      const verdicts = idMatches.map((id, idx) =>
+        idx === 0
+          ? {
+              id,
+              verdict: "confirmed",
+              adjustedSeverity: "P1",
+              evidence: "Confirmed in edge/src/auth.ts:14 — startsWith(expected.slice(0, 8)) truncates secret comparison."
+            }
+          : {
+              id,
+              verdict: "disproved",
+              disproofBasis: "edge/migrations/0009_audit.sql uses IF NOT EXISTS so migration is already idempotent."
+            }
+      );
+      return json({
+        id: "resp_verify",
+        output: [
+          {
+            type: "message",
+            content: [{ type: "output_text", text: JSON.stringify({ verdicts }) }]
+          }
+        ]
+      });
+    }
+
+    // Specialist pass
+    if (instructions.includes("SPECIALIST FOCUS")) {
+      return json({
+        id: "resp_spec",
+        output: [
+          {
+            type: "message",
+            content: [
+              {
+                type: "output_text",
+                text: JSON.stringify({
+                  summary: "Security specialist confirmed prefix comparison bug.",
+                  prImpact: "high",
+                  findings: []
+                })
+              }
+            ]
+          }
+        ]
+      });
+    }
+
+    // Main review pass: if `run_in_boat_vm` tool is offered and not yet invoked, call it once!
+    const hasBoatTool = Array.isArray(req.tools) && req.tools.some((t) => t.name === "run_in_boat_vm");
+    const hasToolOutput = inputArr.some(
+      (item) => typeof item === "object" && item !== null && (item as { type?: string }).type === "function_call_output"
+    );
+
+    if (hasBoatTool && !hasToolOutput) {
+      return json({
+        id: "resp_tool_call",
+        output: [
+          {
+            type: "function_call",
+            call_id: "call_boat_1",
+            name: "run_in_boat_vm",
+            arguments: JSON.stringify({
+              command: "npm test -- --run edge/src/auth.test.ts",
+              reason: "Verify token comparison behavior in isolated Boat.dev VM"
+            })
+          }
+        ]
+      });
+    }
+
+    // Final structured review JSON (1 real P1 + 1 P2 that verifier will disprove)
+    return json({
+      id: "resp_review_final",
+      output: [
+        {
+          type: "message",
+          content: [
+            {
+              type: "output_text",
+              text: JSON.stringify({
+                summary:
+                  "PR introduces an 8-character prefix match in verifyToken instead of full constant-time equality, allowing spoofed tokens.",
+                prImpact: "high",
+                findings: [
+                  {
+                    path: "edge/src/auth.ts",
+                    line: 14,
+                    severity: "P1",
+                    category: "security",
+                    title: "verifyToken only checks an 8-character prefix instead of full token",
+                    impact: "Any token sharing the first 8 characters bypasses authentication.",
+                    scenario: "Attacker supplies expected.slice(0, 8) + 'garbage' and passes verifyToken.",
+                    fix: "Use constant-time comparison over the full SHA-256 digest of presented and expected.",
+                    suggestion: "return timingSafeEqual(presented, expected);",
+                    evidence: "edge/src/auth.ts:14 uses presented.startsWith(expected.slice(0, 8))"
+                  },
+                  {
+                    path: "edge/migrations/0009_audit.sql",
+                    line: 1,
+                    severity: "P2",
+                    category: "migration",
+                    title: "Non-idempotent table creation",
+                    impact: "Re-running migration could fail.",
+                    scenario: "Applying SQL twice.",
+                    fix: "Add IF NOT EXISTS.",
+                    evidence: "edge/migrations/0009_audit.sql:1"
+                  }
+                ],
+                resolved: []
+              })
+            }
+          ]
+        }
+      ]
+    });
+  };
+
+  return async (request: Request): Promise<Response> => {
+    const url = new URL(request.url);
+    const text = request.method === "GET" || request.method === "HEAD" ? "" : await request.text();
+    let body: unknown;
+    try {
+      body = text ? JSON.parse(text) : undefined;
+    } catch {
+      body = text;
+    }
+
+    if (!url.pathname.startsWith("/__")) {
+      calls.push({
+        host: url.hostname,
+        method: request.method,
+        path: url.pathname + url.search,
+        auth: request.headers.get("authorization"),
+        ...(body === undefined ? {} : { body })
+      });
+    }
+
+    if (url.hostname === "api.github.com") {
+      return handleGitHub(request, url, body);
+    }
+    if (url.hostname === "api.openai.com" || url.hostname === "chatgpt.com") {
+      return handleLlm(request, url, body);
+    }
+    return json({ error: `unexpected host ${url.hostname}` }, 599);
+  };
+};
