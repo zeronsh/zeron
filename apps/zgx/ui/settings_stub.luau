@@ -156,9 +156,17 @@ local answers: { [string]: (arg: any) -> any } = {
 				models = {
 					{ id = "parakeet-ultra-q8", name = "Parakeet Ultra", size = 740363168, memory = 1150000000, installed = true, present = true, marks = { "nvidia", "moondream" }, languages = table.create(25, "") },
 					{ id = "cohere-transcribe-q5", name = "Cohere Transcribe", size = 1796963840, memory = 2800000000, installed = v.cohere == "installed", present = v.cohere ~= "absent", slow = true, marks = { "cohere" }, languages = table.create(14, "") },
+					-- Online: ready once it has a key (`v.eleven`, the key kept).
+					{ id = "elevenlabs-scribe", name = "ElevenLabs Scribe", size = 0, memory = 0, installed = v.eleven == true, present = v.eleven == true, cloud = "elevenlabs", marks = {}, languages = {} },
 				},
 			}
 			elseif arg.op == "inputs" then {}
+			elseif arg.op == "key" then (function()
+				local next = table.clone(v)
+				next.eleven = true
+				voice:set(next)
+				return nil
+			end)()
 			else nil)
 	end,
 	["account.rename"] = function(name: string)

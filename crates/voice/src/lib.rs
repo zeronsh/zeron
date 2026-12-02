@@ -1,5 +1,5 @@
-//! Desktop-local speech recognition (transcribe.cpp, one model from
-//! `models.json`). No engine, document, RPC or audio persistence.
+//! Desktop dictation with a local model or an opt-in online provider.
+//! No engine, document, RPC or audio persistence.
 use anyhow::{Context, Result, bail};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use sha2::{Digest, Sha256};
@@ -13,7 +13,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod cloud;
 mod resample;
+pub use cloud::save_key;
 
 pub const MAX_SECONDS: usize = 60;
 #[derive(serde::Deserialize, Clone)]
@@ -31,7 +33,7 @@ pub struct Artifact {
     #[serde(default)]
     pub revision: Option<String>,
 }
-/// One model Zeron can download: pinned bytes, where they come from, what they speak.
+/// A dictation model Zeron offers, including where it runs and what it needs.
 #[derive(serde::Deserialize, Clone)]
 pub struct Manifest {
     /// Its folder under `<data>/models`.
@@ -54,6 +56,10 @@ pub struct Manifest {
     /// Much slower where it runs on the CPU (Linux, Windows).
     #[serde(default)]
     pub cpu_slow: bool,
+    /// An online model: the provider the recording goes to ("elevenlabs"),
+    /// with the person's own API key in place of downloaded files.
+    #[serde(default)]
+    pub cloud: Option<String>,
 }
 /// The models on offer, the default first.
 pub fn models() -> Vec<Manifest> {
@@ -119,6 +125,9 @@ impl Manifest {
     /// Downloaded and verified: each file was hashed as it arrived, and
     /// `verified` names the revision they matched.
     pub fn installed(&self, dir: &Path) -> bool {
+        if self.cloud.is_some() {
+            return cloud::key(dir).is_some();
+        }
         self.files
             .iter()
             .all(|f| std::fs::metadata(dir.join(&f.name)).is_ok_and(|m| m.len() == f.size))
@@ -141,6 +150,9 @@ impl Manifest {
         cancel: &AtomicBool,
         mut progress: impl FnMut(u64),
     ) -> Result<()> {
+        if self.cloud.is_some() {
+            bail!("{} runs online: add its API key instead", self.name)
+        }
         let result = self.fetch(dir, cancel, &mut progress);
         if cancel.load(Ordering::Acquire) {
             let _ = std::fs::remove_dir_all(dir);
@@ -235,6 +247,35 @@ async fn cancelled(cancel: &AtomicBool) {
     while !cancel.load(Ordering::Acquire) {
         tokio::time::sleep(std::time::Duration::from_millis(40)).await;
     }
+}
+async fn cancelled_token(cancel: &Cancel) {
+    while !cancel.is_cancelled() {
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+    }
+}
+
+/// Whatever transcribes for a model's folder: weights loaded here, or an
+/// online provider.
+pub enum Engine {
+    Local(Recognizer),
+    Cloud(cloud::Cloud),
+}
+impl Engine {
+    pub fn load(dir: &Path) -> Result<Self> {
+        let m = model_for(dir).context("No such speech model")?;
+        if m.cloud.is_some() {
+            return Ok(Self::Cloud(cloud::Cloud::load(dir, &m)?));
+        }
+        Recognizer::load(dir).map(Self::Local)
+    }
+    pub fn transcribe(&mut self, samples: Vec<f32>, rate: u32) -> Result<String> {
+        Model::transcribe(self, samples, rate, &Cancel::new())
+    }
+}
+/// Whether the model in `dir` runs online (needs no processor support,
+/// sends the recording away).
+pub fn is_cloud(dir: &Path) -> bool {
+    model_for(dir).is_some_and(|m| m.cloud.is_some())
 }
 
 pub struct Recognizer {
@@ -801,6 +842,22 @@ impl Model for Recognizer {
         self.transcribe_until(samples, rate, cancel)
     }
 }
+impl Model for Engine {
+    fn transcribe(&mut self, samples: Vec<f32>, rate: u32, cancel: &Cancel) -> Result<String> {
+        match self {
+            Self::Local(r) => r.transcribe_until(samples, rate, cancel),
+            Self::Cloud(c) => {
+                if !(8_000..=192_000).contains(&rate) {
+                    bail!("Unsupported microphone sample rate")
+                }
+                if samples.len() < rate as usize / 5 || samples.iter().all(|s| s.abs() < SILENT) {
+                    return Ok(String::new());
+                }
+                c.transcribe(samples, rate, cancel)
+            }
+        }
+    }
+}
 
 /// The worker: one job at a time, the model kept between them for `keep`
 /// after the last, one model in memory at a time.
@@ -906,7 +963,7 @@ impl Session {
                     &KEEP_MS,
                     &RUNNING,
                     |job| Capture::start(job.device.as_deref(), job.level.clone()),
-                    |dir| Recognizer::load(dir),
+                    |dir| Engine::load(dir),
                 )
             });
             tx
@@ -1097,6 +1154,11 @@ mod tests {
     #[test]
     fn models_pin_exact_bytes_and_ultra_is_the_default() {
         for m in models() {
+            // (An online model downloads nothing.)
+            assert_eq!(m.cloud.is_some(), m.files.is_empty());
+            if m.cloud.is_some() {
+                continue;
+            }
             assert_eq!(m.revision.len(), 40);
             assert!(!m.languages.is_empty() && !RETIRED.contains(&m.id.as_str()));
             assert!(
@@ -1116,6 +1178,21 @@ mod tests {
         let locales = ["fr-FR", "en_GB.UTF-8", "fr-CA", "uk-UA"].map(String::from);
         assert_eq!(spoken(locales, &cohere), ["fr", "en"]);
         assert_eq!(spoken(["uk-UA".to_string()], &cohere), ["en"]);
+    }
+    #[test]
+    fn an_online_model_is_ready_once_it_has_a_key() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("elevenlabs-scribe");
+        assert!(is_cloud(&dir));
+        assert!(!installed(&dir));
+        assert!(Engine::load(&dir).is_err(), "no key, no model");
+        assert!(download(&dir, &AtomicBool::new(false), |_| {}).is_err());
+        save_key(&dir, "sk_test").unwrap();
+        assert!(installed(&dir));
+        assert!(matches!(Engine::load(&dir), Ok(Engine::Cloud(_))));
+        // Silence never leaves the device.
+        let mut engine = Engine::load(&dir).unwrap();
+        assert_eq!(engine.transcribe(vec![0.0; 16_000], 16_000).unwrap(), "");
     }
     #[test]
     fn cancelled_download_never_establishes_readiness() {

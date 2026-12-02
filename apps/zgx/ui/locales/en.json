@@ -2385,7 +2385,7 @@
     },
     "voice": {
       "title": "Voice",
-      "terms": "speech dictation microphone model parakeet cohere",
+      "terms": "speech dictation microphone model parakeet cohere elevenlabs online api key",
       "description": "Speak into the composer. Transcription runs on this device; audio is never saved or sent.",
       "couldnt": "Voice couldn't do that",
       "microphone": "Microphone",
@@ -2394,11 +2394,19 @@
       "dictation": {
         "label": "Dictation",
         "description": "Hold the microphone, speak, and let go. You edit the words before sending.",
-        "needs_download": "Turning this on downloads a {total} speech model."
+        "description_toggle": "Click the microphone, speak, and click it again. You edit the words before sending.",
+        "needs_download": "Turning this on downloads a {total} speech model.",
+        "needs_key": "Add your {name} API key to turn this on."
       },
       "shortcut": {
         "label": "Shortcut",
-        "description": "Hold to talk, release to transcribe."
+        "description": "Hold to talk, release to transcribe.",
+        "description_toggle": "Press to start talking, press again to transcribe."
+      },
+      "mode": {
+        "label": "Talk",
+        "hold": "Hold to talk",
+        "toggle": "Click to start and stop"
       },
       "keep": {
         "label": "Keep the model ready",
@@ -2422,7 +2430,16 @@
         "download": "Download",
         "use": "Use",
         "in_use": "In use",
-        "remove": "Remove"
+        "remove": "Remove",
+        "about_cloud": "Online · Recordings are sent to {name}",
+        "add_key": "Add key"
+      },
+      "description_cloud": "Speak into the composer. Recordings go to {name} to be transcribed and are never saved on this device.",
+      "key": {
+        "title": "{name} API key",
+        "body": "Paste a key from your {name} account. Zeron keeps the key on this device and sends your dictation recordings to {name} for transcription.",
+        "label": "API key",
+        "save": "Save"
       }
     },
     "mcp": {
@@ -3255,6 +3272,8 @@
     "dictation": {
       "failed": "Dictation stopped",
       "hold": "Hold to dictate",
+      "toggle": "Dictate",
+      "toggle_stop": "Stop dictating",
       "hold_hint": "Hold the microphone or shortcut while speaking.",
       "no_speech": "No speech recognized. Your draft is unchanged.",
       "late": "Still transcribing",

@@ -37,6 +37,9 @@ M.dictation = ui.persist("settings_dictation", false)
 M.dictation_input = ui.persist("settings_dictation_input", "system")
 -- The speech model dictation uses, by id ("" for the default, the first).
 M.dictation_model = ui.persist("settings_dictation_model", "")
+-- How the microphone and its shortcut record: "hold" (hold, speak, let go)
+-- or "toggle" (press once to start, again to stop: hands free).
+M.dictation_mode = ui.persist("settings_dictation_mode", "hold")
 -- How long the model stays ready after a dictation, in seconds: 0 released
 -- at once, -1 while Zeron is open.
 M.dictation_keep = ui.persist("settings_dictation_keep", 300)

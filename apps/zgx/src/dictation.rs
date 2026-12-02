@@ -257,6 +257,7 @@ impl Service {
                     "present":models.join(&m.id).exists(),
                     "memory":m.memory,
                     "marks":m.marks,
+                    "cloud":m.cloud,
                     "slow":m.cpu_slow && cfg!(not(target_os = "macos"))})
             })
             .collect();
@@ -264,7 +265,7 @@ impl Service {
     }
     fn start(&mut self, args: &Json) -> Result<Json, String> {
         let dir = self.dir(args)?;
-        if !zeron_voice::cpu_supported() {
+        if !zeron_voice::cpu_supported() && !zeron_voice::is_cloud(&dir) {
             return Err(zeron_voice::CPU_UNSUPPORTED.into());
         }
         if self.needs_poll() || DOWNLOADING.load(Ordering::Acquire) {
@@ -334,6 +335,18 @@ impl Service {
         self.download = Some(DownloadJob { cancel, events });
         self.state = json!({"phase":"downloading", "bytes":0, "total":total});
         Ok(self.state.clone())
+    }
+    fn set_key(&mut self, args: &Json) -> Result<(), String> {
+        let dir = self.dir(args)?;
+        if !zeron_voice::is_cloud(&dir) {
+            return Err("This model runs on this device and takes no key".into());
+        }
+        self.idle()?;
+        zeron_voice::save_key(&dir, args["key"].as_str().unwrap_or(""))
+            .map_err(|e| e.to_string())?;
+        // (A key changed: the next dictation reads it again.)
+        zeron_voice::unload(&dir);
+        Ok(())
     }
     fn remove(&mut self, args: &Json) -> Result<(), String> {
         let dir = self.dir(args)?;
@@ -543,6 +556,11 @@ pub fn install(cx: &mut WindowContext, host: &ScriptHost) {
                 Some("status") => me.service.borrow().status()?,
                 Some("start") => me.service.borrow_mut().start(&args)?,
                 Some("download") => me.service.borrow_mut().download(&args)?,
+                // An online model's API key (`key`), kept on this device.
+                Some("key") => {
+                    me.service.borrow_mut().set_key(&args)?;
+                    Json::Null
+                }
                 Some("remove") => {
                     me.service.borrow_mut().remove(&args)?;
                     Json::Null
@@ -1038,6 +1056,52 @@ mod tests {
         // A fresh press of D after it came up types, as ever.
         press(&mut app, Modifiers::default(), false);
         assert_eq!(editor.editor.borrow().text().as_ref(), "你好 🌎d");
+    }
+    #[test]
+    fn hands_free_records_from_one_press_to_the_next() {
+        use zgx::input::Modifiers;
+        let (mut app, ops) = fixture();
+        assert!(app.host.run_command("hands_free"));
+        app.click("role:textbox \"Message\"");
+        let (_, chord) = zgx_script::driver::parse_keys("cmd+d").unwrap();
+        // ⌘D pressed and let go at once: recording, nothing stopped.
+        zgx::input::set_held_modifiers(&app.ui.runtime, chord);
+        assert!(app.host.run_command("shell.dictate"));
+        app.settle();
+        zgx::input::set_held_modifiers(&app.ui.runtime, Modifiers::default());
+        app.settle();
+        app.frames(2);
+        assert_eq!(*ops.borrow(), ["start"]);
+        // Pressed again: the words are on their way, and they land.
+        zgx::input::set_held_modifiers(&app.ui.runtime, chord);
+        assert!(app.host.run_command("shell.dictate"));
+        app.settle();
+        zgx::input::set_held_modifiers(&app.ui.runtime, Modifiers::default());
+        app.settle();
+        assert_eq!(*ops.borrow(), ["start", "stop"]);
+        app.host.run_command("final");
+        app.settle();
+        app.frames(5);
+        assert_eq!(app.error(), None);
+        let editor = app.ui.focused_editor().unwrap();
+        assert_eq!(editor.editor.borrow().text().as_ref(), "你好 🌎");
+        // The microphone the same way: a click starts, the next one stops.
+        ops.borrow_mut().clear();
+        app.click("#dictation-microphone");
+        app.settle();
+        app.frames(2);
+        assert_eq!(*ops.borrow(), ["start"]);
+        app.click("#dictation-microphone");
+        app.settle();
+        app.frames(2);
+        assert_eq!(*ops.borrow(), ["start", "stop"]);
+        // (The press took the focus; the draft has it back, the words land.)
+        app.host.run_command("final");
+        app.settle();
+        app.frames(5);
+        assert_eq!(app.error(), None);
+        let editor = app.ui.focused_editor().unwrap();
+        assert_eq!(editor.editor.borrow().text().as_ref(), "你好 🌎你好 🌎");
     }
     #[test]
     fn dictation_overdue_is_still_under_way_and_its_words_land() {
