@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 
 /// Run the background engine until it's stopped.
 pub fn run() -> anyhow::Result<()> {
+    crate::crash::install_panic_hook();
     crate::init_logging(true, "engine", false);
     crate::long_running_setup();
     let config = crate::engine_config_from_env();
@@ -47,7 +48,15 @@ fn open_in_app(app: Option<&Path>, target: &str) {
 #[cfg(not(target_os = "macos"))]
 fn run_engine(config: zeron_engine::EngineConfig) -> anyhow::Result<()> {
     let runtime = tokio::runtime::Runtime::new()?;
-    runtime.block_on(zeron_engine::Engine::new(config).run_managed())
+    runtime.block_on(async {
+        if std::env::var_os(zeron_engine::managed::APP_ENV).is_none() {
+            crate::crash::maybe_spawn_startup_upload(
+                config.data_dir.clone(),
+                config.edge_url.clone(),
+            );
+        }
+        zeron_engine::Engine::new(config).run_managed().await
+    })
 }
 
 /// macOS: the engine runs on Tokio threads while the main thread runs a
@@ -64,7 +73,15 @@ fn run_engine(config: zeron_engine::EngineConfig) -> anyhow::Result<()> {
             let result = tokio::runtime::Runtime::new()
                 .map_err(anyhow::Error::from)
                 .and_then(|runtime| {
-                    runtime.block_on(zeron_engine::Engine::new(config).run_managed())
+                    runtime.block_on(async {
+                        if std::env::var_os(zeron_engine::managed::APP_ENV).is_none() {
+                            crate::crash::maybe_spawn_startup_upload(
+                                config.data_dir.clone(),
+                                config.edge_url.clone(),
+                            );
+                        }
+                        zeron_engine::Engine::new(config).run_managed().await
+                    })
                 });
             main_loop::finish();
             result

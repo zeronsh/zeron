@@ -24,6 +24,8 @@ import { handleVaultRoute } from "../../src/vault-routes";
 import { handleUserDirectoryRoute } from "../../src/user-directory";
 import { handleOnboardingRoute } from "../../src/onboarding-routes";
 import { handlePluginKeyRoute } from "../../src/plugin-keys";
+import { handleAdminDashboard, isAdminHost } from "../../src/admin-ui";
+import { handleErrorIngest } from "../../src/errors";
 export { DeviceRoom } from "../../src/device-room";
 export { ChatRoom } from "../../src/chat-room";
 export { PreviewRoom } from "../../src/preview-room";
@@ -211,10 +213,13 @@ const json = (value: unknown, status = 200) =>
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
+    if (isAdminHost(url)) return handleAdminDashboard(request, env, url);
     const release = await releaseRoute(request, env, url);
     if (release) return release;
     const modelList = await modelListRoute(request, env, url);
     if (modelList) return modelList;
+    const errorIngest = await handleErrorIngest(request, env, url);
+    if (errorIngest) return errorIngest;
     const admin = await handleAdminRoute(request, env, url);
     if (admin) return admin;
     const billing = await handleBillingPublicRoute(request, env, url);

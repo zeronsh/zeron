@@ -1,0 +1,609 @@
+/**
+ * Error & crash telemetry ingest (`POST /telemetry/errors`), normalization,
+ * fingerprinting, D1 persistence, FTS5 query building, and retention cleanup.
+ *
+ * Clients (desktop `apps/zgx`, `zeron-engine`, mobile, Cloud runners) post
+ * single events or batches (`{ events: [...] }`, up to 20 per request).
+ * A WorkOS/runner bearer is optional: signed-in errors are attributed to the
+ * verified JWT's `userId` / `orgId` (never trusting client-claimed ids) and
+ * enriched with email from `USER_DIRECTORY`; pre-login or stale-token crashes
+ * are still captured with their `installId`.
+ */
+import { authenticate } from "./auth";
+import type { Env } from "./env";
+import { readCapped } from "./read-capped";
+
+const USER_DIRECTORY_DO_NAME = "users1";
+
+export const ERROR_KINDS = [
+  "panic",
+  "native_crash",
+  "luau_error",
+  "zgx_issue",
+  "zgx_degraded",
+  "ui_error",
+  "engine_panic",
+  "engine_error",
+  "mobile_crash",
+  "worker_error",
+  "other"
+] as const;
+export type ErrorKind = (typeof ERROR_KINDS)[number];
+
+export const ERROR_SEVERITIES = ["fatal", "error", "warning"] as const;
+export type ErrorSeverity = (typeof ERROR_SEVERITIES)[number];
+
+export const ERROR_SOURCES = ["desktop", "engine", "ios", "android", "cloud", "edge", "cli", "other"] as const;
+export type ErrorSource = (typeof ERROR_SOURCES)[number];
+
+export const ISSUE_STATUSES = ["open", "resolved", "ignored"] as const;
+export type IssueStatus = (typeof ISSUE_STATUSES)[number];
+
+export interface Breadcrumb {
+  readonly at?: number;
+  readonly category: string;
+  readonly message: string;
+}
+
+export interface IncomingErrorEvent {
+  readonly kind?: unknown;
+  readonly severity?: unknown;
+  readonly source?: unknown;
+  readonly message?: unknown;
+  readonly location?: unknown;
+  readonly stack?: unknown;
+  readonly appVersion?: unknown;
+  readonly app_version?: unknown;
+  readonly engineVersion?: unknown;
+  readonly engine_version?: unknown;
+  readonly platform?: unknown;
+  readonly arch?: unknown;
+  readonly osVersion?: unknown;
+  readonly os_version?: unknown;
+  readonly screen?: unknown;
+  readonly deviceId?: unknown;
+  readonly device_id?: unknown;
+  readonly installId?: unknown;
+  readonly install_id?: unknown;
+  readonly breadcrumbs?: unknown;
+  readonly context?: unknown;
+  readonly createdAt?: unknown;
+  readonly created_at?: unknown;
+  readonly fingerprint?: unknown;
+}
+
+export interface NormalizedErrorEvent {
+  readonly id: string;
+  readonly issueId: string;
+  readonly fingerprint: string;
+  readonly title: string;
+  readonly kind: ErrorKind;
+  readonly severity: ErrorSeverity;
+  readonly source: ErrorSource;
+  readonly message: string;
+  readonly location: string | null;
+  readonly stack: string | null;
+  readonly appVersion: string | null;
+  readonly engineVersion: string | null;
+  readonly platform: string | null;
+  readonly arch: string | null;
+  readonly osVersion: string | null;
+  readonly screen: string | null;
+  readonly userId: string | null;
+  readonly userEmail: string | null;
+  readonly orgId: string | null;
+  readonly deviceId: string | null;
+  readonly installId: string | null;
+  readonly breadcrumbsJson: string | null;
+  readonly contextJson: string | null;
+  readonly createdAt: number;
+}
+
+const MAX_INGEST_BODY_BYTES = 128 * 1024;
+const MAX_BATCH_EVENTS = 20;
+const MAX_MESSAGE_LEN = 4_000;
+const MAX_STACK_LEN = 16_000;
+const MAX_LOCATION_LEN = 500;
+const MAX_SHORT_LEN = 128;
+const MAX_CONTEXT_JSON_LEN = 4_000;
+const MAX_BREADCRUMBS = 40;
+const DEFAULT_RETENTION_DAYS = 90;
+const MAX_CLOCK_SKEW_MS = 24 * 60 * 60 * 1000;
+const MAX_AGE_BACKDATE_MS = 30 * 24 * 60 * 60 * 1000;
+
+const KIND_SET = new Set<string>(ERROR_KINDS);
+const SEVERITY_SET = new Set<string>(ERROR_SEVERITIES);
+const SOURCE_SET = new Set<string>(ERROR_SOURCES);
+
+const json = (value: unknown, status = 200, extra: Record<string, string> = {}): Response =>
+  new Response(JSON.stringify(value), {
+    status,
+    headers: { "content-type": "application/json", "cache-control": "no-store", ...extra }
+  });
+
+const clampStr = (value: unknown, max: number): string | null => {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  return trimmed.length > max ? trimmed.slice(0, max) : trimmed;
+};
+
+/** Strip home-directory usernames and obvious secrets/tokens as a belt-and-suspenders
+ * defense in case an unredacted client sends raw paths or headers. */
+export const scrubText = (input: string): string =>
+  input
+    .replace(/\/Users\/[^/\s"'`<>]+/g, "/Users/<redacted>")
+    .replace(/\/home\/[^/\s"'`<>]+/g, "/home/<redacted>")
+    .replace(/([A-Za-z]:\\Users\\)[^\\\s"'`<>]+/g, "$1<redacted>")
+    .replace(/\b(Bearer\s+)[A-Za-z0-9._~+/=-]{12,}/gi, "$1<redacted>")
+    .replace(/\b(sk_(?:live|test)_[A-Za-z0-9]{12,}|gh[pousr]_[A-Za-z0-9]{12,}|eyJ[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{10,})\b/g, "<redacted>");
+
+/** Normalize volatile tokens (UUIDs, hex pointers, timestamps, large ints, temp paths)
+ * so recurring instances of the same crash group into one issue. */
+export const normalizeMessageForFingerprint = (message: string): string => {
+  const firstLine = message.split(/\r?\n/, 1)[0] ?? "";
+  return firstLine
+    .replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi, "<uuid>")
+    .replace(/\b0x[0-9a-f]+\b/gi, "<hex>")
+    .replace(/\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?\b/g, "<ts>")
+    .replace(/\/(?:tmp|var\/folders)\/[^\s:,)"']+/g, "<tmp>")
+    .replace(/\b\d{5,}\b/g, "<n>")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 240);
+};
+
+/** Extract the first meaningful application frame from a Rust or Luau stack trace
+ * when no explicit `location` was supplied. */
+export const primaryLocationFromStack = (stack: string | null): string | null => {
+  if (!stack) return null;
+  for (const rawLine of stack.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    // Rust backtrace `at crates/.../foo.rs:123:45` or `at apps/.../foo.rs:123`
+    const rustAt = line.match(/\bat\s+((?:apps|crates|src)\/[^\s:]+\.rs:\d+)/);
+    if (rustAt) return rustAt[1]!;
+    // zgx checkout `.../crates/zgx.../src/foo.rs:123`
+    const zgxAt = line.match(/(crates\/zgx[^/\s]*\/src\/[^\s:]+\.rs:\d+)/);
+    if (zgxAt) return zgxAt[1]!;
+    // Luau frame `ui/.../foo.luau:123`
+    const luauAt = line.match(/([A-Za-z0-9_./-]+\.luau:\d+)/);
+    if (luauAt) return luauAt[1]!;
+    // JS/TS Worker frame `at foo (src/bar.ts:12:3)` or `at index.js:12:3`
+    const jsAt = line.match(/\bat\s+(?:[^(]+\()?(?:file:\/\/\/[^\s)]*\/)?([A-Za-z0-9_./-]+\.(?:[cm]?[jt]sx?):\d+)/);
+    if (jsAt) return jsAt[1]!;
+  }
+  return null;
+};
+
+const sha256Hex = async (text: string): Promise<string> => {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
+};
+
+export const computeFingerprint = (kind: ErrorKind, source: ErrorSource, message: string, location: string | null): string => {
+  const normMsg = normalizeMessageForFingerprint(message);
+  const normLoc = location
+    ? location
+        .replace(/^.*\/(apps|crates|ui|edge)\//, "$1/")
+        .replace(/:\d+:\d+$/, (m) => m.replace(/:\d+$/, ""))
+        .trim()
+    : "";
+  return `${kind}|${source}|${normLoc}|${normMsg}`;
+};
+
+export const issueIdFromFingerprint = async (fingerprint: string): Promise<string> =>
+  `err_${(await sha256Hex(fingerprint)).slice(0, 16)}`;
+
+/** Build a safe SQLite FTS5 MATCH expression from free-text user input.
+ * Every whitespace-separated token is quoted and given a prefix wildcard so
+ * punctuation like `:`, `-`, `/`, `@`, `.` never triggers an FTS5 syntax error. */
+export const buildFtsQuery = (raw: string): string | null => {
+  const tokens = raw
+    .trim()
+    .split(/\s+/)
+    .map((token) => token.replace(/["*]/g, "").trim())
+    .filter((token) => token.length > 0)
+    .slice(0, 12);
+  if (tokens.length === 0) return null;
+  return tokens.map((token) => `"${token}"*`).join(" AND ");
+};
+
+const normalizeBreadcrumbs = (raw: unknown): string | null => {
+  if (!Array.isArray(raw)) return null;
+  const out: Breadcrumb[] = [];
+  for (const item of raw.slice(-MAX_BREADCRUMBS)) {
+    if (!item || typeof item !== "object") continue;
+    const obj = item as Record<string, unknown>;
+    const category = clampStr(obj.category, 64) ?? "app";
+    const message = clampStr(obj.message, 400);
+    if (!message) continue;
+    const at = typeof obj.at === "number" && Number.isFinite(obj.at) ? Math.floor(obj.at) : undefined;
+    out.push({ ...(at !== undefined ? { at } : {}), category, message: scrubText(message) });
+  }
+  return out.length > 0 ? JSON.stringify(out) : null;
+};
+
+const normalizeContext = (raw: unknown): string | null => {
+  if (raw === undefined || raw === null) return null;
+  if (typeof raw !== "object" || Array.isArray(raw)) return null;
+  let serialized: string;
+  try {
+    serialized = JSON.stringify(raw);
+  } catch {
+    return null;
+  }
+  if (!serialized || serialized === "{}") return null;
+  const scrubbed = scrubText(serialized);
+  if (scrubbed.length <= MAX_CONTEXT_JSON_LEN) return scrubbed;
+  return JSON.stringify({ _truncated: true, preview: scrubbed.slice(0, MAX_CONTEXT_JSON_LEN - 64) });
+};
+
+const resolveTimestamp = (raw: unknown, nowMs: number): number => {
+  let ts = nowMs;
+  if (typeof raw === "number" && Number.isFinite(raw)) {
+    // Accept epoch seconds or epoch milliseconds.
+    ts = raw < 10_000_000_000 ? Math.floor(raw * 1000) : Math.floor(raw);
+  } else if (typeof raw === "string") {
+    const parsed = Date.parse(raw);
+    if (Number.isFinite(parsed)) ts = parsed;
+  }
+  if (ts > nowMs + MAX_CLOCK_SKEW_MS) return nowMs;
+  if (ts < nowMs - MAX_AGE_BACKDATE_MS) return nowMs;
+  return ts;
+};
+
+export const normalizeEvent = async (
+  raw: IncomingErrorEvent,
+  identity: { userId: string | null; userEmail: string | null; orgId: string | null; runnerDeviceId: string | null },
+  nowMs: number
+): Promise<NormalizedErrorEvent | undefined> => {
+  const rawMessage = clampStr(raw.message, MAX_MESSAGE_LEN);
+  if (!rawMessage) return undefined;
+  const message = scrubText(rawMessage);
+  const rawKind = typeof raw.kind === "string" ? raw.kind.trim().toLowerCase() : "other";
+  const kind: ErrorKind = KIND_SET.has(rawKind) ? (rawKind as ErrorKind) : "other";
+  const rawSeverity = typeof raw.severity === "string" ? raw.severity.trim().toLowerCase() : "";
+  const severity: ErrorSeverity = SEVERITY_SET.has(rawSeverity)
+    ? (rawSeverity as ErrorSeverity)
+    : kind === "zgx_degraded"
+      ? "warning"
+      : kind === "engine_panic" || kind === "mobile_crash" || kind === "native_crash"
+        ? "fatal"
+        : "error";
+  const rawSource = typeof raw.source === "string" ? raw.source.trim().toLowerCase() : "desktop";
+  const source: ErrorSource = SOURCE_SET.has(rawSource) ? (rawSource as ErrorSource) : "other";
+
+  const rawStack = clampStr(raw.stack, MAX_STACK_LEN);
+  const stack = rawStack ? scrubText(rawStack) : null;
+  const rawLocation = clampStr(raw.location, MAX_LOCATION_LEN);
+  const location = rawLocation ? scrubText(rawLocation) : primaryLocationFromStack(stack);
+
+  const customFp = clampStr(raw.fingerprint, 256);
+  const fingerprint = customFp ? `${kind}|${source}|${customFp}` : computeFingerprint(kind, source, message, location);
+  const issueId = await issueIdFromFingerprint(fingerprint);
+  const title = (message.split(/\r?\n/, 1)[0] ?? message).trim().slice(0, 240) || kind;
+
+  const appVersion = clampStr(raw.appVersion ?? raw.app_version, MAX_SHORT_LEN);
+  const engineVersion = clampStr(raw.engineVersion ?? raw.engine_version, MAX_SHORT_LEN);
+  const platform = clampStr(raw.platform, 64)?.toLowerCase() ?? null;
+  const arch = clampStr(raw.arch, 64)?.toLowerCase() ?? null;
+  const osVersion = clampStr(raw.osVersion ?? raw.os_version, MAX_SHORT_LEN);
+  const screen = clampStr(raw.screen, MAX_SHORT_LEN);
+  const deviceId = identity.runnerDeviceId ?? clampStr(raw.deviceId ?? raw.device_id, MAX_SHORT_LEN);
+  const installId = clampStr(raw.installId ?? raw.install_id, MAX_SHORT_LEN);
+
+  return {
+    id: `ev_${crypto.randomUUID().replace(/-/g, "")}`,
+    issueId,
+    fingerprint,
+    title,
+    kind,
+    severity,
+    source,
+    message,
+    location,
+    stack,
+    appVersion,
+    engineVersion,
+    platform,
+    arch,
+    osVersion,
+    screen,
+    userId: identity.userId,
+    userEmail: identity.userEmail,
+    orgId: identity.orgId,
+    deviceId,
+    installId,
+    breadcrumbsJson: normalizeBreadcrumbs(raw.breadcrumbs),
+    contextJson: normalizeContext(raw.context),
+    createdAt: resolveTimestamp(raw.createdAt ?? raw.created_at, nowMs)
+  };
+};
+
+/** Persist a normalized batch of events to D1, grouping into issues, tracking
+ * per-issue affected users, and auto-reopening resolved issues that regress on
+ * a different app version. */
+export const recordErrorEvents = async (db: D1Database, events: readonly NormalizedErrorEvent[]): Promise<void> => {
+  if (events.length === 0) return;
+  const statements: D1PreparedStatement[] = [];
+  for (const ev of events) {
+    statements.push(
+      db
+        .prepare(
+          `INSERT INTO error_issues (
+             id, fingerprint, title, kind, severity, source, status,
+             first_seen, last_seen, event_count, affected_users,
+             last_version, last_platform, sample_message, sample_location, sample_stack
+           ) VALUES (?, ?, ?, ?, ?, ?, 'open', ?, ?, 1, 0, ?, ?, ?, ?, ?)
+           ON CONFLICT(fingerprint) DO UPDATE SET
+             last_seen = MAX(error_issues.last_seen, excluded.last_seen),
+             first_seen = MIN(error_issues.first_seen, excluded.first_seen),
+             event_count = error_issues.event_count + 1,
+             severity = CASE
+               WHEN excluded.severity = 'fatal' OR error_issues.severity = 'fatal' THEN 'fatal'
+               WHEN excluded.severity = 'error' OR error_issues.severity = 'error' THEN 'error'
+               ELSE 'warning'
+             END,
+             last_version = COALESCE(excluded.last_version, error_issues.last_version),
+             last_platform = COALESCE(excluded.last_platform, error_issues.last_platform),
+             sample_message = excluded.sample_message,
+             sample_location = COALESCE(excluded.sample_location, error_issues.sample_location),
+             sample_stack = COALESCE(excluded.sample_stack, error_issues.sample_stack),
+             status = CASE
+               WHEN error_issues.status = 'resolved'
+                 AND excluded.app_version_check IS NOT NULL
+                 AND (error_issues.resolved_version IS NULL OR error_issues.resolved_version != excluded.app_version_check)
+               THEN 'open'
+               ELSE error_issues.status
+             END`
+            // Note: SQLite doesn't support virtual excluded columns; use excluded.last_version directly.
+            .replace(/excluded\.app_version_check/g, "excluded.last_version")
+        )
+        .bind(
+          ev.issueId,
+          ev.fingerprint,
+          ev.title,
+          ev.kind,
+          ev.severity,
+          ev.source,
+          ev.createdAt,
+          ev.createdAt,
+          ev.appVersion,
+          ev.platform,
+          ev.message,
+          ev.location,
+          ev.stack
+        )
+    );
+
+    const actorKey = ev.userId ? `user:${ev.userId}` : ev.installId ? `anon:${ev.installId}` : null;
+    if (actorKey) {
+      statements.push(
+        db
+          .prepare(
+            `INSERT INTO error_issue_users (issue_id, actor_key, user_id, user_email, first_seen, last_seen, event_count)
+             VALUES (?, ?, ?, ?, ?, ?, 1)
+             ON CONFLICT(issue_id, actor_key) DO UPDATE SET
+               user_id = COALESCE(excluded.user_id, error_issue_users.user_id),
+               user_email = COALESCE(excluded.user_email, error_issue_users.user_email),
+               last_seen = MAX(error_issue_users.last_seen, excluded.last_seen),
+               event_count = error_issue_users.event_count + 1`
+          )
+          .bind(ev.issueId, actorKey, ev.userId, ev.userEmail, ev.createdAt, ev.createdAt)
+      );
+      statements.push(
+        db
+          .prepare(
+            `UPDATE error_issues
+             SET affected_users = (SELECT COUNT(*) FROM error_issue_users WHERE issue_id = ?)
+             WHERE id = ?`
+          )
+          .bind(ev.issueId, ev.issueId)
+      );
+    }
+
+    statements.push(
+      db
+        .prepare(
+          `INSERT INTO error_events (
+             id, issue_id, kind, severity, source, message, location, stack,
+             app_version, engine_version, platform, arch, os_version, screen,
+             user_id, user_email, org_id, device_id, install_id,
+             breadcrumbs_json, context_json, created_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .bind(
+          ev.id,
+          ev.issueId,
+          ev.kind,
+          ev.severity,
+          ev.source,
+          ev.message,
+          ev.location,
+          ev.stack,
+          ev.appVersion,
+          ev.engineVersion,
+          ev.platform,
+          ev.arch,
+          ev.osVersion,
+          ev.screen,
+          ev.userId,
+          ev.userEmail,
+          ev.orgId,
+          ev.deviceId,
+          ev.installId,
+          ev.breadcrumbsJson,
+          ev.contextJson,
+          ev.createdAt
+        )
+    );
+  }
+  await db.batch(statements);
+};
+
+/** `POST /telemetry/errors` — pre-bearer ingest endpoint (optional WorkOS/runner
+ * JWT, IP rate-limited, body-capped). Returns `undefined` for non-matching paths. */
+export const handleErrorIngest = async (
+  request: Request,
+  env: Env,
+  url: URL
+): Promise<Response | undefined> => {
+  if (url.pathname !== "/telemetry/errors") return undefined;
+  if (request.method !== "POST") return json({ error: "method_not_allowed" }, 405);
+  if (!env.ERRORS_DB) return json({ error: "errors_db_not_configured" }, 503);
+
+  const ip = request.headers.get("cf-connecting-ip");
+  if (ip && env.ERROR_INGEST && !(await env.ERROR_INGEST.limit({ key: ip })).success) {
+    return json({ error: "rate_limited" }, 429, { "retry-after": "60" });
+  }
+
+  const rawBytes = await readCapped(request, MAX_INGEST_BODY_BYTES);
+  if (!rawBytes) return json({ error: "payload_too_large" }, 413);
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(new TextDecoder().decode(rawBytes));
+  } catch {
+    return json({ error: "invalid_json" }, 400);
+  }
+  if (!parsed || typeof parsed !== "object") return json({ error: "invalid_payload" }, 400);
+
+  const rawItems: IncomingErrorEvent[] = Array.isArray((parsed as { events?: unknown }).events)
+    ? ((parsed as { events: unknown[] }).events.filter((e): e is IncomingErrorEvent => Boolean(e && typeof e === "object")))
+    : [parsed as IncomingErrorEvent];
+
+  if (rawItems.length === 0) return json({ error: "no_events" }, 400);
+  if (rawItems.length > MAX_BATCH_EVENTS) {
+    return json({ error: "too_many_events", max: MAX_BATCH_EVENTS }, 400);
+  }
+
+  // Optional auth: if a valid bearer is present, attribute the event to that
+  // verified user; if absent or expired, still accept the report anonymously.
+  const verified = await authenticate(env, request).catch(() => undefined);
+  let userEmail: string | null = null;
+  if (verified?.userId) {
+    const directory = env.USER_DIRECTORY
+      ? env.USER_DIRECTORY.get(env.USER_DIRECTORY.idFromName(USER_DIRECTORY_DO_NAME))
+      : undefined;
+    if (directory) {
+      try {
+        const profiles = await directory.profiles([verified.userId]);
+        userEmail = profiles[verified.userId]?.email ?? null;
+      } catch {
+        // Non-fatal: still record the event with userId.
+      }
+    }
+  }
+
+  const nowMs = Date.now();
+  const identity = {
+    userId: verified?.userId ?? null,
+    userEmail,
+    orgId: verified?.orgId ?? null,
+    runnerDeviceId: verified?.kind === "runner" ? (verified.deviceId ?? null) : null
+  };
+
+  const normalized: NormalizedErrorEvent[] = [];
+  for (const item of rawItems) {
+    const ev = await normalizeEvent(item, identity, nowMs);
+    if (ev) normalized.push(ev);
+  }
+  if (normalized.length === 0) return json({ error: "no_valid_events" }, 400);
+
+  try {
+    await recordErrorEvents(env.ERRORS_DB, normalized);
+  } catch (e) {
+    console.error("telemetry/errors: D1 write failed", String(e));
+    return json({ error: "storage_unavailable" }, 503);
+  }
+
+  return json(
+    {
+      ok: true,
+      accepted: normalized.length,
+      ids: normalized.map((e) => e.id),
+      issueIds: [...new Set(normalized.map((e) => e.issueId))]
+    },
+    202
+  );
+};
+
+/** Daily retention cleanup: prune raw `error_events` older than `ERROR_RETENTION_DAYS`
+ * (default 90). Issue summaries remain in `error_issues`. Safe to call from hourly cron
+ * (only deletes at UTC hour 0 unless `force` is true). */
+export const runErrorRetentionCron = async (
+  env: Pick<Env, "ERRORS_DB" | "ERROR_RETENTION_DAYS">,
+  nowMs: number,
+  force = false
+): Promise<{ deleted: number }> => {
+  if (!env.ERRORS_DB) return { deleted: 0 };
+  if (!force && new Date(nowMs).getUTCHours() !== 0) return { deleted: 0 };
+  const days = Math.max(1, Number(env.ERROR_RETENTION_DAYS ?? DEFAULT_RETENTION_DAYS) || DEFAULT_RETENTION_DAYS);
+  const cutoff = nowMs - days * 86_400_000;
+  try {
+    const res = await env.ERRORS_DB.prepare(
+      `DELETE FROM error_events WHERE id IN (
+         SELECT id FROM error_events WHERE created_at < ? ORDER BY created_at ASC LIMIT 5000
+       ) RETURNING id`
+    )
+      .bind(cutoff)
+      .all<{ id: string }>();
+    return { deleted: res.results?.length ?? 0 };
+  } catch (e) {
+    console.error("telemetry/errors: retention prune failed", String(e));
+    return { deleted: 0 };
+  }
+};
+
+export interface WorkerErrorContext {
+  readonly handler: "fetch" | "scheduled";
+  readonly method?: string;
+  readonly path?: string;
+  readonly host?: string;
+}
+
+/** Capture an unhandled Worker or Cron exception directly into `ERRORS_DB`.
+ * Never throws; intended for `ctx.waitUntil(...)` inside top-level `catch`
+ * blocks so normal requests pay zero overhead. */
+export const captureWorkerError = async (
+  env: Pick<Env, "ERRORS_DB">,
+  err: unknown,
+  context: WorkerErrorContext
+): Promise<void> => {
+  if (!env.ERRORS_DB) return;
+  try {
+    const name = err instanceof Error && err.name ? err.name : "Error";
+    const rawMsg = err instanceof Error ? err.message : String(err);
+    const message = rawMsg ? `${name}: ${rawMsg}` : name;
+    const stack = err instanceof Error ? (err.stack ?? null) : null;
+    const cleanPath = context.path ? context.path.split("?", 1)[0] : undefined;
+    const location = cleanPath
+      ? `${context.method ? `${context.method.toUpperCase()} ` : ""}${cleanPath}`
+      : `worker:${context.handler}`;
+    const ev = await normalizeEvent(
+      {
+        kind: "worker_error",
+        severity: "error",
+        source: "edge",
+        message,
+        location,
+        stack,
+        platform: "cloudflare-workers",
+        context: {
+          handler: context.handler,
+          ...(context.method ? { method: context.method } : {}),
+          ...(cleanPath ? { path: cleanPath } : {}),
+          ...(context.host ? { host: context.host } : {})
+        }
+      },
+      { userId: null, userEmail: null, orgId: null, runnerDeviceId: null },
+      Date.now()
+    );
+    if (ev) {
+      await recordErrorEvents(env.ERRORS_DB, [ev]);
+    }
+  } catch (captureErr) {
+    console.error("telemetry/errors: worker self-capture failed", String(captureErr));
+  }
+};

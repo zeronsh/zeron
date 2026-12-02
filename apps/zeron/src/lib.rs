@@ -8,6 +8,7 @@
 pub mod allocator;
 pub mod auth_cli;
 pub mod background;
+pub mod crash;
 pub mod engine_commands;
 pub mod ipc_cli;
 pub mod mcp_cli;

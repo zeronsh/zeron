@@ -10,9 +10,15 @@ use crate::{auth_cli, engine_config_from_env, ipc_cli, mcp_cli, plugin_cli};
 pub fn run_engine_command(command: EngineCommand) -> anyhow::Result<()> {
     match command {
         EngineCommand::Headless => {
+            crate::crash::install_panic_hook();
+            let config = engine_config_from_env();
             let runtime = tokio::runtime::Runtime::new()?;
             runtime.block_on(async {
-                let engine = zeron_engine::Engine::new(engine_config_from_env());
+                crate::crash::maybe_spawn_startup_upload(
+                    config.data_dir.clone(),
+                    config.edge_url.clone(),
+                );
+                let engine = zeron_engine::Engine::new(config);
                 engine.run().await
             })
         }

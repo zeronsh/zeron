@@ -10,7 +10,8 @@ node_modules
 .wrangler
 build/
 edge/dist/
-# the card pages' static files, copied in by `npm -C edge run card-assets`
+apps/admin-web/dist/
+# the card and admin pages' static files, copied in by edge scripts
 edge/public/
 .agents
 .claude
