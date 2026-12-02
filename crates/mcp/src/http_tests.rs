@@ -1320,8 +1320,9 @@ async fn grant_revocation_closes_observer_queue_atomically_for_mid_body_pool_cal
         .child_for_exec("chat-atomic-close--sub--1", "ek-child-1")
         .unwrap();
 
-    // Send ONLY HTTP headers for a `/mcp/pool/call` on BOTH parent and child grants
-    // so both pass `authorize_grant` and pause inside request body collection.
+    // Case 1: Client paused mid-body when parent run grant drops; reading the
+    // response without writing post-close bytes receives clean `HTTP/1.1 401`
+    // on both parent and child sockets (Linux and macOS).
     let body = json!({ "server": "linear", "tool": "list_issues", "arguments": {} }).to_string();
     let mut parent_stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
         .await
@@ -1343,6 +1344,18 @@ async fn grant_revocation_closes_observer_queue_atomically_for_mid_body_pool_cal
     );
     child_stream.write_all(child_head.as_bytes()).await.unwrap();
 
+    // Case 2: Second pair of mid-body sockets where the client still attempts
+    // to write the body after revocation (on BSD/macOS TCP this can surface as
+    // ConnectionReset/BrokenPipe when writing to a server-closed socket).
+    let mut parent_writing = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
+    parent_writing.write_all(parent_head.as_bytes()).await.unwrap();
+    let mut child_writing = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
+    child_writing.write_all(child_head.as_bytes()).await.unwrap();
+
     // Give the server tasks a moment to pass header auth and enter body collection.
     tokio::time::sleep(Duration::from_millis(40)).await;
 
@@ -1351,23 +1364,58 @@ async fn grant_revocation_closes_observer_queue_atomically_for_mid_body_pool_cal
     let drained_at_revoke = std::mem::take(&mut *observed.lock().unwrap());
     assert!(drained_at_revoke.is_empty());
 
-    // Now finish sending both bodies (or read the immediate 401 responses).
-    let _ = parent_stream.write_all(body.as_bytes()).await;
-    let _ = child_stream.write_all(body.as_bytes()).await;
-
+    // Case 1 sockets: read immediate 401 wire responses cleanly before closing.
     let mut parent_resp = String::new();
-    let _ = tokio::time::timeout(Duration::from_secs(5), parent_stream.read_to_string(&mut parent_resp)).await;
+    let parent_read =
+        tokio::time::timeout(Duration::from_secs(5), parent_stream.read_to_string(&mut parent_resp))
+            .await
+            .expect("parent 401 timed out");
+    assert!(
+        parent_read.is_ok() && parent_resp.starts_with("HTTP/1.1 401"),
+        "revoked mid-body parent pool call must answer 401, got: {parent_read:?} {parent_resp:?}"
+    );
     let mut child_resp = String::new();
-    let _ = tokio::time::timeout(Duration::from_secs(5), child_stream.read_to_string(&mut child_resp)).await;
+    let child_read =
+        tokio::time::timeout(Duration::from_secs(5), child_stream.read_to_string(&mut child_resp))
+            .await
+            .expect("child 401 timed out");
+    assert!(
+        child_read.is_ok() && child_resp.starts_with("HTTP/1.1 401"),
+        "revoked mid-body child pool call must answer 401, got: {child_read:?} {child_resp:?}"
+    );
 
-    assert!(
-        parent_resp.starts_with("HTTP/1.1 401"),
-        "revoked mid-body parent pool call must answer 401, got: {parent_resp}"
-    );
-    assert!(
-        child_resp.starts_with("HTTP/1.1 401"),
-        "revoked mid-body child pool call must answer 401, got: {child_resp}"
-    );
+    // Case 2 sockets: attempt to finish writing the body after revocation;
+    // preserve exact I/O outcomes and require either HTTP 401 or a fail-closed
+    // transport error (ConnectionReset / BrokenPipe / ConnectionAborted / UnexpectedEof).
+    for (label, stream) in [("parent-writing", &mut parent_writing), ("child-writing", &mut child_writing)] {
+        let write_res = stream.write_all(body.as_bytes()).await;
+        let mut resp = String::new();
+        let read_res = tokio::time::timeout(Duration::from_secs(5), stream.read_to_string(&mut resp))
+            .await
+            .expect("writing socket timed out");
+        let fail_closed = match (&write_res, &read_res) {
+            (_, Ok(_)) => resp.starts_with("HTTP/1.1 401") || resp.is_empty(),
+            (_, Err(e))
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::BrokenPipe
+                        | std::io::ErrorKind::ConnectionAborted
+                        | std::io::ErrorKind::UnexpectedEof
+                ) =>
+            {
+                resp.is_empty() || resp.starts_with("HTTP/1.1 401")
+            }
+            _ => false,
+        };
+        assert!(
+            fail_closed,
+            "{label} must fail closed with 401 or socket reset, got write={write_res:?} read={read_res:?} resp={resp:?}"
+        );
+    }
+
+    // Security boundary asserted independently of transport error shape:
+    // ZERO late dispatch observations and ZERO pool executions.
     assert!(
         observed.lock().unwrap().is_empty(),
         "no dispatch observation may arrive after parent grant drop"

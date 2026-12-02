@@ -158,17 +158,26 @@ const MIGRATIONS: &[&str] = &[
     // Monotonic R2 tool-sidecar revision counter and durable privacy-redaction
     // correction outbox (persisted until acknowledged by the edge so a late
     // correction survives transient failures/restarts and can never lose a race
-    // to an earlier upload). `pending_rev` tracks the exact revision of
-    // `pending_body` independently of the monotonic allocation counter `rev`.
+    // to an earlier upload).
     "CREATE TABLE IF NOT EXISTS sidecar_blobs (
         blob_key     TEXT PRIMARY KEY,
         chat_id      TEXT NOT NULL,
         part_id      TEXT NOT NULL,
         content_type TEXT NOT NULL,
         rev          INTEGER NOT NULL,
-        pending_rev  INTEGER,
         pending_body BLOB
      ) STRICT;",
+    // Track the exact revision of `pending_body` independently of the monotonic
+    // allocation counter `rev` so a routine enqueue never relabels or blocks
+    // acknowledging a durable privacy correction.
+    "ADD COLUMN IF MISSING sidecar_blobs pending_rev INTEGER",
+    // Reconcile any legacy `sidecar_blobs` rows upgraded from v13 whose
+    // `pending_body` lacked `pending_rev`: allocate a fresh authoritative
+    // correction revision (`rev + 1`) so restart delivery strictly supersedes
+    // any earlier routine or partial revision.
+    "UPDATE sidecar_blobs
+     SET rev = rev + 1, pending_rev = rev + 1
+     WHERE pending_body IS NOT NULL AND pending_rev IS NULL;",
 ];
 
 const STORE_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -2554,5 +2563,123 @@ mod maintenance_tests {
             .next_sidecar_rev(key, "chat1", "chat1--sub--t1", "text/plain; charset=utf-8", None)
             .unwrap();
         assert_eq!(r5, 5);
+    }
+
+    #[test]
+    fn sidecar_blobs_upgrades_from_prior_v13_schema_and_reconciles_pending_bodies() {
+        // Shape 1: Prior PR head (`5141a34f`) — v13 recorded with the 6-column
+        // `sidecar_blobs` table (no `pending_rev`), containing BOTH an unacked
+        // legacy correction (`rev = 3`) and an already-acked row (`rev = 5`).
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let store = DocsStore::open(dir.path()).unwrap();
+            let conn = store.conn();
+            conn.execute_batch(
+                "DROP TABLE sidecar_blobs;
+                 CREATE TABLE sidecar_blobs (
+                     blob_key     TEXT PRIMARY KEY,
+                     chat_id      TEXT NOT NULL,
+                     part_id      TEXT NOT NULL,
+                     content_type TEXT NOT NULL,
+                     rev          INTEGER NOT NULL,
+                     pending_body BLOB
+                 ) STRICT;
+                 DELETE FROM schema_migrations WHERE version > 13;",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO sidecar_blobs (blob_key, chat_id, part_id, content_type, rev, pending_body)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    "chat1/chat1--sub--legacy",
+                    "chat1",
+                    "chat1--sub--legacy",
+                    "text/plain; charset=utf-8",
+                    3i64,
+                    &b"legacy-redacted"[..],
+                ],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO sidecar_blobs (blob_key, chat_id, part_id, content_type, rev, pending_body)
+                 VALUES (?1, ?2, ?3, ?4, ?5, NULL)",
+                params![
+                    "chat1/chat1--sub--acked",
+                    "chat1",
+                    "chat1--sub--acked",
+                    "text/plain; charset=utf-8",
+                    5i64,
+                ],
+            )
+            .unwrap();
+        }
+
+        // Reopen: v14 adds `pending_rev` and v15 reconciles the legacy pending
+        // body at a fresh authoritative revision (`3 + 1 = 4`).
+        let store = DocsStore::open(dir.path()).unwrap();
+        let pending = store.list_pending_sidecar_corrections().unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].blob_key, "chat1/chat1--sub--legacy");
+        assert_eq!(pending[0].rev, 4);
+        assert_eq!(pending[0].body, b"legacy-redacted");
+
+        // Acking the reconciled revision clears it; subsequent durable enqueue
+        // allocates rev 5 and acks cleanly.
+        store
+            .ack_sidecar_correction("chat1/chat1--sub--legacy", 4)
+            .unwrap();
+        assert!(store.list_pending_sidecar_corrections().unwrap().is_empty());
+        let next_legacy = store
+            .next_sidecar_rev(
+                "chat1/chat1--sub--legacy",
+                "chat1",
+                "chat1--sub--legacy",
+                "text/plain; charset=utf-8",
+                Some(b"fresh-v5"),
+            )
+            .unwrap();
+        assert_eq!(next_legacy, 5);
+        store
+            .ack_sidecar_correction("chat1/chat1--sub--legacy", 5)
+            .unwrap();
+        assert!(store.list_pending_sidecar_corrections().unwrap().is_empty());
+
+        // Already-acked legacy row keeps its monotonic counter without being re-queued.
+        let next_acked = store
+            .next_sidecar_rev(
+                "chat1/chat1--sub--acked",
+                "chat1",
+                "chat1--sub--acked",
+                "text/plain; charset=utf-8",
+                None,
+            )
+            .unwrap();
+        assert_eq!(next_acked, 6);
+
+        // Shape 2: Interim v13 database that ALREADY had `pending_rev` column
+        // upgrades cleanly without bumping existing `pending_rev`.
+        let dir2 = tempfile::tempdir().unwrap();
+        {
+            let store2 = DocsStore::open(dir2.path()).unwrap();
+            let rev = store2
+                .next_sidecar_rev(
+                    "chat2/p1",
+                    "chat2",
+                    "p1",
+                    "text/plain; charset=utf-8",
+                    Some(b"already-keyed"),
+                )
+                .unwrap();
+            assert_eq!(rev, 1);
+            store2
+                .conn()
+                .execute("DELETE FROM schema_migrations WHERE version > 13", [])
+                .unwrap();
+        }
+        let store2 = DocsStore::open(dir2.path()).unwrap();
+        let pending2 = store2.list_pending_sidecar_corrections().unwrap();
+        assert_eq!(pending2.len(), 1);
+        assert_eq!(pending2[0].rev, 1);
+        assert_eq!(pending2[0].body, b"already-keyed");
     }
 }

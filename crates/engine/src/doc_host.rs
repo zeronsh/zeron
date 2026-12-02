@@ -9387,6 +9387,176 @@ mod publication_eviction_tests {
         host.shutdown_workers().await;
         srv_task.abort();
     }
+
+    /// Finding #1 (Round 8): Reopening a prior-head (`5141a34f`, schema v13
+    /// without `pending_rev`) SQLite database upgrades via v14+v15, delivers
+    /// the legacy pending correction at a fresh authoritative revision (`rev + 1`),
+    /// clears the outbox, and then enqueues + acknowledges a new correction.
+    #[tokio::test]
+    async fn sidecar_privacy_correction_upgrades_prior_v13_store_and_delivers_reconciled_body() {
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        {
+            // Seed a real database and roll `sidecar_blobs` + `schema_migrations`
+            // back to the exact prior-head (`5141a34f`) v13 6-column schema.
+            let _seed = DocsStore::open(dir.path()).unwrap();
+        }
+        {
+            let conn = rusqlite::Connection::open(dir.path().join("docs.sqlite3")).unwrap();
+            conn.execute_batch(
+                "DROP TABLE sidecar_blobs;
+                 CREATE TABLE sidecar_blobs (
+                     blob_key     TEXT PRIMARY KEY,
+                     chat_id      TEXT NOT NULL,
+                     part_id      TEXT NOT NULL,
+                     content_type TEXT NOT NULL,
+                     rev          INTEGER NOT NULL,
+                     pending_body BLOB
+                 ) STRICT;
+                 DELETE FROM schema_migrations WHERE version > 13;",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO sidecar_blobs (blob_key, chat_id, part_id, content_type, rev, pending_body)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                rusqlite::params![
+                    "c1/c1--sub--legacy",
+                    "c1",
+                    "c1--sub--legacy",
+                    "text/plain; charset=utf-8",
+                    3i64,
+                    &b"legacy-v13-redacted"[..],
+                ],
+            )
+            .unwrap();
+        }
+
+        let puts = Arc::new(std::sync::Mutex::new(Vec::<(u64, String)>::new()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_puts = puts.clone();
+        let srv_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let srv_puts = srv_puts.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let header_end = loop {
+                        let n = stream.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+                    let content_len = head
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    let rev = head
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("x-zeron-blob-rev")
+                                .then(|| v.trim().parse::<u64>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    while buf.len() < header_end + content_len {
+                        let n = stream.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                    }
+                    let body =
+                        String::from_utf8_lossy(&buf[header_end..header_end + content_len])
+                            .into_owned();
+                    lock(&srv_puts).push((rev, body));
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                        .await;
+                });
+            }
+        });
+
+        // Reopen upgraded store and start DocHost: it must automatically deliver
+        // the reconciled legacy correction at fresh authoritative rev 4 (`3 + 1`).
+        let store = Arc::new(DocsStore::open(dir.path()).unwrap());
+        let host = DocHost::new(
+            store.clone(),
+            DocHostConfig {
+                device_id: "host".into(),
+                default_harness: HarnessId::Codex,
+                edge: Some(EdgeConfig::with_static_token(
+                    format!("http://{addr}"),
+                    "test-token",
+                )),
+            },
+        );
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if !lock(&puts).is_empty()
+                    && store.list_pending_sidecar_corrections().unwrap().is_empty()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            *lock(&puts),
+            vec![(4, "legacy-v13-redacted".to_owned())],
+            "upgraded legacy pending body must deliver at fresh authoritative rev 4"
+        );
+
+        // Now enqueue and acknowledge a brand new durable correction (rev 5).
+        host.upload_tool_sidecar_durable(
+            "c1",
+            zeron_doc::SidecarPayload {
+                part_id: "c1--sub--legacy".into(),
+                output: Some("fresh-v5-after-upgrade".into()),
+                diff: None,
+            },
+        );
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if lock(&puts).len() >= 2
+                    && store.list_pending_sidecar_corrections().unwrap().is_empty()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            *lock(&puts),
+            vec![
+                (4, "legacy-v13-redacted".to_owned()),
+                (5, "fresh-v5-after-upgrade".to_owned()),
+            ]
+        );
+
+        host.shutdown_workers().await;
+        srv_task.abort();
+    }
 }
 
 #[cfg(test)]
