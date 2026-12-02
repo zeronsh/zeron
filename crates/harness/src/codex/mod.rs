@@ -183,10 +183,11 @@ fn codex_mcp_overrides(mcp: &zeron_proto::McpServer) -> Vec<(String, Value)> {
 }
 
 /// Dotted `thread/start` config overrides for extra MCP servers
-/// ([`RunRequest::extra_mcp`], plugins and managed servers). Unlike Zeron's own
-/// server they get no `default_tools_approval_mode` or custom timeout: their
-/// tools are approved (or refused) under the chat's access mode like any
-/// user-configured server.
+/// ([`RunRequest::extra_mcp`], plugins and opt-in direct servers). Unlike
+/// Zeron's own server they get no `default_tools_approval_mode` or custom
+/// `tool_timeout_sec` (their tools are approved or refused under the chat's
+/// access mode), but they do get a 30 s `startup_timeout_sec` so cold starts
+/// and upstream OAuth refreshes don't trip Codex's 10 s handshake default.
 fn codex_extra_mcp_overrides(extras: &[zeron_proto::McpServer]) -> Vec<(String, Value)> {
     extras
         .iter()
@@ -196,11 +197,13 @@ fn codex_extra_mcp_overrides(extras: &[zeron_proto::McpServer]) -> Vec<(String, 
                 Some(http) => vec![
                     (key("url"), http.url.clone().into()),
                     (key("http_headers"), json!(http.headers)),
+                    (key("startup_timeout_sec"), 30.into()),
                 ],
                 None => vec![
                     (key("command"), mcp.command.clone().into()),
                     (key("args"), json!(mcp.args)),
                     (key("env"), json!(mcp.env)),
+                    (key("startup_timeout_sec"), 30.into()),
                 ],
             }
         })
@@ -3828,11 +3831,12 @@ mod mcp_injection_tests {
                 .any(|k| k.ends_with("default_tools_approval_mode")),
             "a plugin's tools are never pre-approved"
         );
-        assert_eq!(overrides.len(), 3);
+        assert_eq!(overrides["mcp_servers.plugin-focus.startup_timeout_sec"], 30);
+        assert_eq!(overrides.len(), 4);
     }
 
     #[test]
-    fn codex_extra_mcp_overrides_emit_http_url_and_headers_without_auto_approve_or_custom_timeout() {
+    fn codex_extra_mcp_overrides_emit_http_url_headers_and_startup_timeout_without_auto_approve() {
         let http_extra = zeron_proto::McpServer {
             name: "linear".into(),
             command: "/opt/zeron/zeron".into(),
@@ -3853,11 +3857,11 @@ mod mcp_injection_tests {
             overrides["mcp_servers.linear.http_headers"],
             json!({ "Authorization": "Bearer run-token" })
         );
+        assert_eq!(overrides["mcp_servers.linear.startup_timeout_sec"], 30);
         assert!(!overrides.contains_key("mcp_servers.linear.command"));
         assert!(!overrides.contains_key("mcp_servers.linear.default_tools_approval_mode"));
         assert!(!overrides.contains_key("mcp_servers.linear.tool_timeout_sec"));
-        assert!(!overrides.contains_key("mcp_servers.linear.startup_timeout_sec"));
-        assert_eq!(overrides.len(), 2);
+        assert_eq!(overrides.len(), 3);
     }
 }
 

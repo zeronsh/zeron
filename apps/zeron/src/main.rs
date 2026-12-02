@@ -11,9 +11,13 @@ use zeron_cli::{Engines, Launch};
 
 fn main() -> anyhow::Result<()> {
     // The engine runs its own executable as an agent's stdio MCP forwarder
-    // (`zeron headless`'s agents): first, before any setup, to stay tiny.
+    // (`zeron headless`'s agents) and stateless agent CLI (`zeron mcp tools|...`,
+    // `zeron tool ...`): first, before any setup, to stay tiny and ~2 ms fast.
     if std::env::args().nth(1).as_deref() == Some("mcp-proxy") {
         return zeron_mcp::proxy::run();
+    }
+    if let Some(result) = zeron_mcp::cli::try_fast_path() {
+        return result;
     }
     match zeron_cli::run(zeron_update::current_version(), Engines::InProcess) {
         Launch::Done(result) => result,

@@ -14,7 +14,7 @@
 //! went with it) is answered with an error, never left hanging.
 
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpStream;
+use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -22,6 +22,10 @@ use serde_json::{Value, json};
 
 /// The modern revision the change stream is opened with.
 const LISTEN_VERSION: &str = "2026-07-28";
+/// Connect timeout for loopback MCP HTTP requests.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Write timeout so a stalled socket cannot wedge a worker thread forever.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Clone)]
 struct Endpoint {
@@ -30,14 +34,36 @@ struct Endpoint {
     path: String,
     token: String,
     session_id: Arc<Mutex<Option<String>>>,
+    protocol_version: Arc<Mutex<Option<String>>>,
+    init_body: Arc<Mutex<Option<String>>>,
+    initialized_body: Arc<Mutex<Option<String>>>,
+    reinit_lock: Arc<Mutex<()>>,
+}
+
+fn read_token_from_env() -> anyhow::Result<String> {
+    if let Ok(path) = std::env::var(zeron_proto::McpServer::TOKEN_FILE_ENV)
+        && !path.trim().is_empty()
+    {
+        let raw = std::fs::read_to_string(path.trim()).map_err(|err| {
+            anyhow::anyhow!(
+                "could not read {} ({path}): {err}",
+                zeron_proto::McpServer::TOKEN_FILE_ENV
+            )
+        })?;
+        let token = raw.trim().to_owned();
+        if !token.is_empty() {
+            return Ok(token);
+        }
+    }
+    std::env::var(zeron_proto::McpServer::TOKEN_ENV)
+        .map_err(|_| anyhow::anyhow!("{} is not set", zeron_proto::McpServer::TOKEN_ENV))
 }
 
 impl Endpoint {
     fn from_env() -> anyhow::Result<Self> {
         let url = std::env::var(zeron_proto::McpServer::URL_ENV)
             .map_err(|_| anyhow::anyhow!("{} is not set", zeron_proto::McpServer::URL_ENV))?;
-        let token = std::env::var(zeron_proto::McpServer::TOKEN_ENV)
-            .map_err(|_| anyhow::anyhow!("{} is not set", zeron_proto::McpServer::TOKEN_ENV))?;
+        let token = read_token_from_env()?;
         Self::parse(&url, token)
     }
 
@@ -62,6 +88,10 @@ impl Endpoint {
             path: path.to_owned(),
             token,
             session_id: Arc::new(Mutex::new(None)),
+            protocol_version: Arc::new(Mutex::new(None)),
+            init_body: Arc::new(Mutex::new(None)),
+            initialized_body: Arc::new(Mutex::new(None)),
+            reinit_lock: Arc::new(Mutex::new(())),
         })
     }
 
@@ -70,10 +100,102 @@ impl Endpoint {
         self.path == "/mcp"
     }
 
+    fn current_session_id(&self) -> Option<String> {
+        self.session_id
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn set_protocol_version(&self, version: String) {
+        if !version.is_empty() {
+            *self
+                .protocol_version
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(version);
+        }
+    }
+
+    fn remember_init(&self, body: &str) {
+        *self
+            .init_body
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(body.to_owned());
+    }
+
+    fn remember_initialized(&self, body: &str) {
+        *self
+            .initialized_body
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(body.to_owned());
+    }
+
+    /// Clear an expired `Mcp-Session-Id` (only if it still matches `expired_sid`)
+    /// and replay the saved `initialize` + `notifications/initialized` handshake
+    /// so a session-expired `HTTP 404` recovers transparently.
+    fn recover_expired_session(&self, expired_sid: &str) -> bool {
+        let _guard = self
+            .reinit_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let current = self.current_session_id();
+        if current.as_deref() != Some(expired_sid) {
+            // Another worker already re-initialized and obtained a new session id.
+            return current.is_some();
+        }
+        let init_body = self
+            .init_body
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let Some(init_body) = init_body else {
+            return false;
+        };
+        *self
+            .session_id
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        *self
+            .protocol_version
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+
+        let Ok(reply) = self.post(&init_body, &[]) else {
+            return false;
+        };
+        if reply.status != 200 {
+            return false;
+        }
+        let _ = messages(reply, |msg| {
+            if let Some(version) = msg
+                .get("result")
+                .and_then(|r| r.get("protocolVersion"))
+                .and_then(Value::as_str)
+            {
+                self.set_protocol_version(version.to_owned());
+            }
+        });
+        let initialized_body = self
+            .initialized_body
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+            .unwrap_or_else(|| r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#.to_owned());
+        if let Ok(reply) = self.post(&initialized_body, &[]) {
+            let _ = messages(reply, |_| {});
+        }
+        true
+    }
+
     /// POST `body`; the response's status, content type and body reader.
     fn post(&self, body: &str, extra: &[(&str, String)]) -> std::io::Result<Reply> {
-        let mut stream = TcpStream::connect((self.host.as_str(), self.port))?;
+        let addr = (self.host.as_str(), self.port)
+            .to_socket_addrs()?
+            .next()
+            .ok_or_else(|| std::io::Error::other("could not resolve loopback MCP endpoint"))?;
+        let mut stream = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)?;
         let _ = stream.set_nodelay(true);
+        let _ = stream.set_write_timeout(Some(WRITE_TIMEOUT));
         let mut head = format!(
             "POST {} HTTP/1.1\r\nHost: {}:{}\r\nAuthorization: Bearer {}\r\n\
              Content-Type: application/json\r\nAccept: application/json, text/event-stream\r\n\
@@ -87,15 +209,22 @@ impl Endpoint {
         let has_session_override = extra
             .iter()
             .any(|(name, _)| name.eq_ignore_ascii_case("mcp-session-id"));
-        if !has_session_override {
-            let session = self
-                .session_id
+        if !has_session_override
+            && let Some(session_id) = self.current_session_id()
+        {
+            head.push_str(&format!("Mcp-Session-Id: {session_id}\r\n"));
+        }
+        let has_version_override = extra
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("mcp-protocol-version"));
+        if !has_version_override
+            && let Some(version) = self
+                .protocol_version
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone();
-            if let Some(session_id) = session {
-                head.push_str(&format!("Mcp-Session-Id: {session_id}\r\n"));
-            }
+                .clone()
+        {
+            head.push_str(&format!("MCP-Protocol-Version: {version}\r\n"));
         }
         for (name, value) in extra {
             head.push_str(&format!("{name}: {value}\r\n"));
@@ -266,18 +395,53 @@ fn failure(id: Value, message: String) -> Value {
 }
 
 /// Forward one request; its reply (or an error) goes to `out`.
-fn forward_request(endpoint: &Endpoint, out: &Out, id: Value, line: &str) {
+/// On HTTP 404 when a tracked `Mcp-Session-Id` expired, transparently clears
+/// the session, replays `initialize` + `notifications/initialized`, and retries once.
+fn forward_request(endpoint: &Endpoint, out: &Out, id: Value, method: &str, line: &str) {
     let mut answered = false;
-    let result = endpoint.post(line, &[]).and_then(|reply| {
+    let is_initialize = method == "initialize";
+    let sent_session = endpoint.current_session_id();
+    let mut send_once = || -> std::io::Result<u16> {
+        let reply = endpoint.post(line, &[])?;
         let status = reply.status;
+        if status == 404 && !is_initialize && sent_session.is_some() {
+            return Ok(status);
+        }
         messages(reply, |message| {
+            if is_initialize
+                && let Some(version) = message
+                    .get("result")
+                    .and_then(|r| r.get("protocolVersion"))
+                    .and_then(Value::as_str)
+            {
+                endpoint.set_protocol_version(version.to_owned());
+            }
             if message.get("id") == Some(&id) && message.get("method").is_none() {
                 answered = true;
             }
             write_line(out, &message);
-        })
-        .map(|()| status)
-    });
+        })?;
+        Ok(status)
+    };
+
+    let mut result = send_once();
+    if let Ok(404) = result
+        && !is_initialize
+        && let Some(ref expired_sid) = sent_session
+        && endpoint.recover_expired_session(expired_sid)
+    {
+        result = endpoint.post(line, &[]).and_then(|reply| {
+            let status = reply.status;
+            messages(reply, |message| {
+                if message.get("id") == Some(&id) && message.get("method").is_none() {
+                    answered = true;
+                }
+                write_line(out, &message);
+            })
+            .map(|()| status)
+        });
+    }
+
     if !answered {
         let why = match result {
             Ok(401) => "the Zeron engine no longer knows this agent's run (it restarted?)".to_owned(),
@@ -367,24 +531,37 @@ pub fn run() -> anyhow::Result<()> {
         let endpoint = endpoint.clone();
         let body = text.to_owned();
         match (id, method) {
-            (Some(id), Some(_)) => {
-                let out = out.clone();
-                std::thread::spawn(move || forward_request(&endpoint, &out, id, &body));
+            (Some(id), Some(method)) => {
+                if method == "initialize" {
+                    // Run `initialize` synchronously so the negotiated session id
+                    // and protocol version are captured before any subsequent
+                    // notification or `tools/list` runs.
+                    endpoint.remember_init(&body);
+                    forward_request(&endpoint, &out, id, &method, &body);
+                } else {
+                    let out = out.clone();
+                    std::thread::spawn(move || forward_request(&endpoint, &out, id, &method, &body));
+                }
             }
             (None, Some(method)) => {
-                if method == "notifications/initialized"
-                    && !listening
-                    && endpoint.should_listen_for_changes()
-                {
-                    listening = true;
-                    let out = out.clone();
-                    let listen = endpoint.clone();
-                    std::thread::spawn(move || listen_for_changes(listen, out));
-                }
-                // Cancels and the like: the endpoint answers 202.
-                std::thread::spawn(move || {
+                if method == "notifications/initialized" {
+                    endpoint.remember_initialized(&body);
+                    // Send `notifications/initialized` synchronously before
+                    // accepting the next stdin line (`tools/list`) so strict
+                    // servers never reject an out-of-order `tools/list`.
                     let _ = endpoint.post(&body, &[]).map(|reply| messages(reply, |_| {}));
-                });
+                    if !listening && endpoint.should_listen_for_changes() {
+                        listening = true;
+                        let out = out.clone();
+                        let listen = endpoint.clone();
+                        std::thread::spawn(move || listen_for_changes(listen, out));
+                    }
+                } else {
+                    // Cancels and the like: the endpoint answers 202.
+                    std::thread::spawn(move || {
+                        let _ = endpoint.post(&body, &[]).map(|reply| messages(reply, |_| {}));
+                    });
+                }
             }
             // A response to a server request: the endpoint sends none.
             _ => {}
@@ -522,6 +699,113 @@ mod tests {
                 Some("sess-1".to_owned()),
                 Some("sess-1".to_owned()),
                 Some("sess-2".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn recovers_from_404_expired_session_and_forwards_protocol_version() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = Arc::new(Mutex::new(Vec::<(String, Option<String>, Option<String>)>::new()));
+        let recorded = seen.clone();
+        let server = std::thread::spawn(move || {
+            // 1. initial initialize -> sess-old + protocolVersion 2025-06-18
+            // 2. tools/call with sess-old -> 404 Session Expired
+            // 3. replay initialize (no session id) -> sess-new
+            // 4. replay notifications/initialized with sess-new -> 202
+            // 5. retry tools/call with sess-new + MCP-Protocol-Version -> 200 OK
+            for step in 0..5 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                let mut content_length = 0usize;
+                let mut sid = None;
+                let mut proto = None;
+                reader.read_line(&mut line).unwrap();
+                loop {
+                    line.clear();
+                    if reader.read_line(&mut line).unwrap() == 0 {
+                        break;
+                    }
+                    let header = line.trim_end();
+                    if header.is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = header.split_once(':') {
+                        let k = k.trim().to_ascii_lowercase();
+                        let v = v.trim();
+                        match k.as_str() {
+                            "content-length" => content_length = v.parse().unwrap_or(0),
+                            "mcp-session-id" => sid = Some(v.to_owned()),
+                            "mcp-protocol-version" => proto = Some(v.to_owned()),
+                            _ => {}
+                        }
+                    }
+                }
+                let mut body_buf = vec![0u8; content_length];
+                if content_length > 0 {
+                    reader.read_exact(&mut body_buf).unwrap();
+                }
+                let msg: Value = serde_json::from_slice(&body_buf).unwrap();
+                let method = msg["method"].as_str().unwrap_or("").to_owned();
+                recorded.lock().unwrap().push((method, sid, proto));
+
+                let (status_line, reply_sid, body) = match step {
+                    0 => (
+                        "200 OK",
+                        Some("sess-old"),
+                        r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18"}}"#,
+                    ),
+                    1 => ("404 Not Found", None, r#"{"error":"session expired"}"#),
+                    2 => (
+                        "200 OK",
+                        Some("sess-new"),
+                        r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18"}}"#,
+                    ),
+                    3 => ("202 Accepted", None, ""),
+                    _ => (
+                        "200 OK",
+                        None,
+                        r#"{"jsonrpc":"2.0","id":2,"result":{"ok":true}}"#,
+                    ),
+                };
+                let mut resp = format!(
+                    "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n",
+                    body.len()
+                );
+                if let Some(s) = reply_sid {
+                    resp.push_str(&format!("Mcp-Session-Id: {s}\r\n"));
+                }
+                resp.push_str("\r\n");
+                resp.push_str(body);
+                stream.write_all(resp.as_bytes()).unwrap();
+                stream.flush().unwrap();
+            }
+        });
+
+        let endpoint = Endpoint::parse(
+            &format!("http://127.0.0.1:{port}/mcp/server/linear"),
+            "tok".into(),
+        )
+        .unwrap();
+        let out: Out = Arc::new(Mutex::new(std::io::stdout()));
+        let init_line = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"#;
+        endpoint.remember_init(init_line);
+        forward_request(&endpoint, &out, json!(1), "initialize", init_line);
+
+        let call_line = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ping"}}"#;
+        forward_request(&endpoint, &out, json!(2), "tools/call", call_line);
+
+        server.join().unwrap();
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![
+                ("initialize".into(), None, None),
+                ("tools/call".into(), Some("sess-old".into()), Some("2025-06-18".into())),
+                ("initialize".into(), None, None),
+                ("notifications/initialized".into(), Some("sess-new".into()), Some("2025-06-18".into())),
+                ("tools/call".into(), Some("sess-new".into()), Some("2025-06-18".into())),
             ]
         );
     }

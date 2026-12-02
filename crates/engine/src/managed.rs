@@ -234,6 +234,51 @@ pub(crate) fn mcp_executable() -> Option<PathBuf> {
     installed.exists().then_some(installed)
 }
 
+/// Ensure `{data_dir}/bin/zeron` (or `zeron.cmd` on Windows) points at the
+/// running engine executable (`mcp_executable`) and return `{data_dir}/bin` so
+/// every agent shell can invoke `zeron mcp …` / `zeron tool …` directly on
+/// `PATH`, including inside macOS `.app` bundles where the engine binary is
+/// named `Zeron Engine` and isn't on the default shell PATH.
+pub(crate) fn ensure_cli_shim(data_dir: &Path) -> Option<PathBuf> {
+    let exe = mcp_executable()?;
+    let bin_dir = data_dir.join("bin");
+    if let Err(err) = std::fs::create_dir_all(&bin_dir) {
+        tracing::warn!(dir = %bin_dir.display(), error = %err, "could not create Zeron CLI bin dir");
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        let link = bin_dir.join("zeron");
+        let already_same = std::fs::read_link(&link).is_ok_and(|target| target == exe);
+        if !already_same {
+            let tmp = bin_dir.join(format!(".zeron-shim-{}.tmp", std::process::id()));
+            let _ = std::fs::remove_file(&tmp);
+            if let Err(err) = std::os::unix::fs::symlink(&exe, &tmp) {
+                tracing::warn!(error = %err, "could not create Zeron CLI symlink");
+                return None;
+            }
+            if let Err(err) = std::fs::rename(&tmp, &link) {
+                let _ = std::fs::remove_file(&tmp);
+                tracing::warn!(error = %err, "could not install Zeron CLI symlink");
+                return None;
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        let shim = bin_dir.join("zeron.cmd");
+        let content = format!("@echo off\r\n\"{}\" %*\r\n", exe.display());
+        let already_same = std::fs::read_to_string(&shim).is_ok_and(|cur| cur == content);
+        if !already_same {
+            if let Err(err) = std::fs::write(&shim, content) {
+                tracing::warn!(error = %err, "could not write Zeron CLI shim");
+                return None;
+            }
+        }
+    }
+    Some(bin_dir)
+}
+
 /// The app was moved to the Trash or uninstalled: once nothing is running,
 /// stop — an engine left running from a deleted app would keep the Trash
 /// from emptying ("in use") with no app left to quit it. Updates keep the

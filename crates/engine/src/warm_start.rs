@@ -119,6 +119,9 @@ pub(super) struct Parked {
     pub(super) zeron_mcp_only: bool,
     /// How it was told to delegate (a chat not made yet has no parent).
     pub(super) delegation: zeron_mcp::Delegation,
+    /// Direct `extra_mcp` servers stamped at launch (plugin native MCP servers
+    /// or `ZERON_DIRECT_MCP=1` servers).
+    pub(super) extra_mcp_key: Vec<(String, String, Vec<String>)>,
     /// The projectless folder its launch made, removed if it ends unused
     /// and still empty.
     made_folder: Option<std::path::PathBuf>,
@@ -352,6 +355,8 @@ impl SessionsEngine {
                 zeron_proto::chat_origin(chat_id),
             );
             self.inner
+                .inject_mcp_cli_env(&mut request.env, grant.as_ref());
+            self.inner
                 .registry
                 .prepare_run(harness_id, Some(chat_id), &mut request)
                 .await
@@ -374,6 +379,7 @@ impl SessionsEngine {
             }
             let code_mode = request.code_mode;
             let zeron_mcp_only = request.zeron_mcp_only;
+            let extra_mcp_key = self.inner.extra_mcp_fingerprint();
             harness
                 .prewarm(key, request)
                 .await
@@ -388,6 +394,7 @@ impl SessionsEngine {
                 code_mode,
                 zeron_mcp_only,
                 delegation,
+                extra_mcp_key,
                 made_folder: made_folder.clone(),
             }))
         };

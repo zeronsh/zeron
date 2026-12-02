@@ -365,6 +365,8 @@ struct ConnectionGrantBody {
     sig: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     force_refresh: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    failed_generation: Option<i64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -542,6 +544,9 @@ impl CachedGrant {
     }
 }
 
+/// Maximum retries when the edge device replay fence answers `stale`.
+const MAX_STALE_RETRIES: usize = 3;
+
 /// Client for `/vault/{orgId}/connections/*` and laptop device enrollment.
 pub struct VaultClient {
     edge_url: String,
@@ -551,11 +556,14 @@ pub struct VaultClient {
     signer: VaultDeviceSigner,
     http: reqwest::Client,
     grants: Mutex<HashMap<String, CachedGrant>>,
+    /// Per-server single-flight mutexes so concurrent callers (e.g. parallel
+    /// tool calls hitting 401 together) coalesce onto one Vault grant request.
+    inflight_grants: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     enroll_lock: tokio::sync::Mutex<()>,
-    /// Held from signing a grant request until its answer: the vault's
-    /// replay fence takes only a `ts` newer than the device's last, so two
-    /// grants in flight at once (a run's servers starting together) must
-    /// reach it in the order they were signed.
+    /// Held from signing a laptop grant request until its answer: the vault's
+    /// replay fence takes only a `ts` newer than the device's last. Cloud
+    /// runners share [`RunnerIdentity::lock_grant`] with `CredentialBroker`
+    /// instead so both signers stay ordered.
     grant_lock: tokio::sync::Mutex<()>,
 }
 
@@ -576,9 +584,37 @@ impl VaultClient {
             signer,
             http,
             grants: Mutex::new(HashMap::new()),
+            inflight_grants: Mutex::new(HashMap::new()),
             enroll_lock: tokio::sync::Mutex::new(()),
             grant_lock: tokio::sync::Mutex::new(()),
         }
+    }
+
+    async fn lock_signing_order(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        match &self.signer {
+            VaultDeviceSigner::Runner(identity) => identity.lock_grant().await,
+            VaultDeviceSigner::Laptop(_) => self.grant_lock.lock().await,
+        }
+    }
+
+    fn inflight_lock_for(&self, short_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut map = lock(&self.inflight_grants);
+        map.entry(short_id.to_owned())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
+    /// Return the subset of `ids` whose cached grant is missing or expiring.
+    pub fn uncached_ids<'a>(&self, ids: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+        let now = now_ms();
+        let cache = lock(&self.grants);
+        ids.into_iter()
+            .filter_map(|id| {
+                let short = strip_mcp_prefix(id);
+                let fresh = cache.get(short).is_some_and(|c| c.is_fresh(now));
+                (!fresh).then(|| short.to_owned())
+            })
+            .collect()
     }
 
     pub fn org_id(&self) -> &str {
@@ -733,6 +769,7 @@ impl VaultClient {
             .map_err(|e| VaultClientError::other(describe_http_error(e)))?;
         let reply: DeleteReply = parse_json_response(resp).await?;
         self.invalidate_grant(id);
+        lock(&self.inflight_grants).remove(strip_mcp_prefix(id));
         Ok(reply.deleted)
     }
 
@@ -756,28 +793,68 @@ impl VaultClient {
         Ok(view)
     }
 
-    /// `POST /vault/{orgId}/connections/grant` with in-memory expiry cache and
-    /// automatic single re-enrollment retry on laptops.
+    /// `POST /vault/{orgId}/connections/grant` with in-memory expiry cache,
+    /// per-server single-flight coalescing, and automatic re-enrollment retry
+    /// on laptops.
     pub async fn grant_connection(
         &self,
         id: &str,
         force_refresh: bool,
     ) -> Result<VaultConnectionGrant, VaultClientError> {
+        self.grant_connection_with_generation(id, force_refresh, None)
+            .await
+    }
+
+    /// Like [`Self::grant_connection`], carrying `failed_generation` when
+    /// forcing a refresh after an upstream 401 so concurrent or cross-device
+    /// callers never double-refresh a connection that already advanced.
+    pub async fn grant_connection_with_generation(
+        &self,
+        id: &str,
+        force_refresh: bool,
+        failed_generation: Option<i64>,
+    ) -> Result<VaultConnectionGrant, VaultClientError> {
         let short_id = strip_mcp_prefix(id);
-        if !force_refresh {
+        let cache_hit = || {
             let now = now_ms();
-            if let Some(cached) = lock(&self.grants).get(short_id)
-                && cached.is_fresh(now)
-            {
-                return Ok(cached.grant.clone());
+            let cache = lock(&self.grants);
+            let cached = cache.get(short_id)?;
+            if !cached.is_fresh(now) {
+                return None;
             }
+            if !force_refresh {
+                return Some(cached.grant.clone());
+            }
+            if failed_generation.is_some_and(|fg| cached.grant.generation > fg) {
+                return Some(cached.grant.clone());
+            }
+            None
+        };
+
+        if let Some(hit) = cache_hit() {
+            return Ok(hit);
+        }
+
+        // Single-flight per server id: concurrent misses or 401 retries wait
+        // here, then reuse the grant fetched by the first caller.
+        let gate = self.inflight_lock_for(short_id);
+        let _inflight = gate.lock().await;
+        if let Some(hit) = cache_hit() {
+            return Ok(hit);
         }
 
         self.ensure_enrolled().await?;
         let full_id = mcp_connection_id(short_id);
-        let mut result = self.send_grant_connection(&full_id, force_refresh).await;
-        if result.as_ref().is_err_and(VaultClientError::is_stale) {
-            result = self.send_grant_connection(&full_id, force_refresh).await;
+        let mut result = self
+            .send_grant_connection(&full_id, force_refresh, failed_generation)
+            .await;
+        for _ in 0..MAX_STALE_RETRIES {
+            if !result.as_ref().is_err_and(VaultClientError::is_stale) {
+                break;
+            }
+            result = self
+                .send_grant_connection(&full_id, force_refresh, failed_generation)
+                .await;
         }
         let grant = match result {
             Ok(grant) => grant,
@@ -786,7 +863,8 @@ impl VaultClient {
                     laptop.set_enrolled(false);
                 }
                 self.ensure_enrolled().await?;
-                self.send_grant_connection(&full_id, force_refresh).await?
+                self.send_grant_connection(&full_id, force_refresh, failed_generation)
+                    .await?
             }
             Err(err) => {
                 if err.is_needs_reconnect() {
@@ -810,9 +888,10 @@ impl VaultClient {
         &self,
         full_id: &str,
         force_refresh: bool,
+        failed_generation: Option<i64>,
     ) -> Result<VaultConnectionGrant, VaultClientError> {
         let bearer = self.bearer().await?;
-        let _in_order = self.grant_lock.lock().await;
+        let _in_order = self.lock_signing_order().await;
         let subject = format!("conn:{full_id}");
         let (ts, sig) = self.signer.sign_grant(&self.user_id, &subject)?;
         let body = ConnectionGrantBody {
@@ -821,6 +900,7 @@ impl VaultClient {
             ts,
             sig,
             force_refresh: force_refresh.then_some(true),
+            failed_generation: if force_refresh { failed_generation } else { None },
         };
         let url = format!("{}/connections/grant", self.base_url());
         let resp = self
@@ -851,7 +931,10 @@ impl VaultClient {
 
         self.ensure_enrolled().await?;
         let mut result = self.send_grant_connections(&sorted).await;
-        if result.as_ref().is_err_and(VaultClientError::is_stale) {
+        for _ in 0..MAX_STALE_RETRIES {
+            if !result.as_ref().is_err_and(VaultClientError::is_stale) {
+                break;
+            }
             result = self.send_grant_connections(&sorted).await;
         }
         let reply = match result {
@@ -885,7 +968,7 @@ impl VaultClient {
         sorted_full_ids: &[String],
     ) -> Result<VaultConnectionGrantManyReply, VaultClientError> {
         let bearer = self.bearer().await?;
-        let _in_order = self.grant_lock.lock().await;
+        let _in_order = self.lock_signing_order().await;
         let subject = format!("conns:{}", sorted_full_ids.join(","));
         let (ts, sig) = self.signer.sign_grant(&self.user_id, &subject)?;
         let body = ConnectionGrantManyBody {
@@ -999,5 +1082,176 @@ mod tests {
         // Reloading from disk recovers the exact same public key.
         let reloaded = LaptopDeviceKey::new(dir.path(), "dev-laptop-1");
         assert_eq!(reloaded.public_key_b64url().unwrap(), pub_b64);
+    }
+
+    #[tokio::test]
+    async fn single_flight_coalesces_401_refresh_and_batch_prefetch_populates_cache() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        #[derive(Default)]
+        struct ServerState {
+            enrolls: AtomicUsize,
+            single_grants: AtomicUsize,
+            batch_grants: AtomicUsize,
+            last_failed_gen: Mutex<Option<i64>>,
+        }
+
+        let state = Arc::new(ServerState::default());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_state = state.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let s = srv_state.clone();
+                tokio::spawn(async move {
+                    let mut raw = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    let header_end = loop {
+                        let n = stream.read(&mut buf).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        raw.extend_from_slice(&buf[..n]);
+                        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos;
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&raw[..header_end]).into_owned();
+                    let mut lines = head.lines();
+                    let path = lines
+                        .next()
+                        .unwrap_or("")
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap_or("/")
+                        .to_owned();
+                    let mut content_len = 0usize;
+                    for line in lines {
+                        if let Some((k, v)) = line.split_once(':')
+                            && k.trim().eq_ignore_ascii_case("content-length")
+                        {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                    let mut body = raw[header_end + 4..].to_vec();
+                    while body.len() < content_len {
+                        let n = stream.read(&mut buf).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        body.extend_from_slice(&buf[..n]);
+                    }
+                    body.truncate(content_len);
+                    let parsed: serde_json::Value =
+                        serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
+
+                    let resp_json = match path.as_str() {
+                        "/vault/org-1/devices/enroll" => {
+                            s.enrolls.fetch_add(1, Ordering::SeqCst);
+                            serde_json::json!({ "ok": true })
+                        }
+                        "/vault/org-1/connections/grant" => {
+                            s.single_grants.fetch_add(1, Ordering::SeqCst);
+                            *lock(&s.last_failed_gen) =
+                                parsed.get("failedGeneration").and_then(serde_json::Value::as_i64);
+                            tokio::time::sleep(Duration::from_millis(60)).await;
+                            serde_json::json!({
+                                "id": parsed["id"],
+                                "kind": "mcp",
+                                "url": "https://slack.example/mcp",
+                                "transport": "http",
+                                "authKind": "oauth",
+                                "headers": { "Authorization": "Bearer fresh-gen-2" },
+                                "expiresAt": now_ms() + 3_600_000,
+                                "generation": 2
+                            })
+                        }
+                        "/vault/org-1/connections/grants" => {
+                            s.batch_grants.fetch_add(1, Ordering::SeqCst);
+                            let ids = parsed["ids"].as_array().unwrap();
+                            let grants: Vec<serde_json::Value> = ids
+                                .iter()
+                                .map(|id| {
+                                    serde_json::json!({
+                                        "id": id,
+                                        "kind": "mcp",
+                                        "url": "https://batch.example/mcp",
+                                        "transport": "http",
+                                        "authKind": "oauth",
+                                        "headers": { "Authorization": "Bearer batch-token" },
+                                        "expiresAt": now_ms() + 3_600_000,
+                                        "generation": 5
+                                    })
+                                })
+                                .collect();
+                            serde_json::json!({ "grants": grants, "missing": [] })
+                        }
+                        _ => serde_json::json!({ "error": "not_found" }),
+                    };
+                    let payload = resp_json.to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        payload.len(),
+                        payload
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let laptop = Arc::new(LaptopDeviceKey::new(dir.path(), "dev-laptop-sf"));
+        let client = Arc::new(VaultClient::new(
+            format!("http://{addr}"),
+            "org-1",
+            "user-1",
+            Arc::new(zeron_rpc::StaticToken("tok".into())),
+            VaultDeviceSigner::Laptop(laptop),
+            reqwest::Client::new(),
+        ));
+
+        // Two concurrent 401 refreshes for failedGeneration=1 must coalesce into 1 Vault call.
+        let (a, b) = tokio::join!(
+            client.grant_connection_with_generation("slack", true, Some(1)),
+            client.grant_connection_with_generation("slack", true, Some(1)),
+        );
+        let a = a.unwrap();
+        let b = b.unwrap();
+        assert_eq!(a.generation, 2);
+        assert_eq!(b.generation, 2);
+        assert_eq!(state.single_grants.load(Ordering::SeqCst), 1);
+        assert_eq!(*lock(&state.last_failed_gen), Some(1));
+
+        // A late 401 caller still reporting failedGeneration=1 reuses cached generation 2.
+        let c = client
+            .grant_connection_with_generation("slack", true, Some(1))
+            .await
+            .unwrap();
+        assert_eq!(c.generation, 2);
+        assert_eq!(state.single_grants.load(Ordering::SeqCst), 1);
+
+        // Batch prefetch populates both linear and notion in 1 call; uncached_ids drops to empty.
+        assert_eq!(
+            client.uncached_ids(["slack", "linear", "notion"]),
+            vec!["linear".to_owned(), "notion".to_owned()]
+        );
+        let batch = client
+            .grant_connections(&["linear".into(), "notion".into()])
+            .await
+            .unwrap();
+        assert_eq!(batch.grants.len(), 2);
+        assert_eq!(state.batch_grants.load(Ordering::SeqCst), 1);
+        assert!(client.uncached_ids(["slack", "linear", "notion"]).is_empty());
+
+        let linear = client.grant_connection("linear", false).await.unwrap();
+        assert_eq!(linear.generation, 5);
+        assert_eq!(state.single_grants.load(Ordering::SeqCst), 1);
+
+        server.abort();
     }
 }

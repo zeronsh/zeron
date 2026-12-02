@@ -814,6 +814,10 @@ impl McpServer {
     /// The stdio proxy's bearer token: the run's own, scoped to its chat and
     /// revoked when the run ends.
     pub const TOKEN_ENV: &'static str = "ZERON_MCP_TOKEN";
+    /// Path to a `0600` file holding the run's bearer token (scoped to its
+    /// chat, deleted and revoked when the run ends). Used by the stateless
+    /// `zeron mcp` / `zeron tool` CLI so the bearer never sits in process env.
+    pub const TOKEN_FILE_ENV: &'static str = "ZERON_MCP_TOKEN_FILE";
 
     /// Set to `1` on Zeron's own server when its host turned the provider's
     /// native subagents off (Settings → Providers) and the chat has no

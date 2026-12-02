@@ -62,6 +62,7 @@ pub struct ToolDef {
 
 pub struct Tools {
     zeron: Arc<Zeron>,
+    pool: Option<Arc<dyn crate::pool::ExternalMcpPool>>,
     // Remember successful sends on this MCP connection so wait_for_turn after
     // wait:false also waits for a newly created chat with no session row yet.
     pending_turns: tokio::sync::Mutex<HashMap<String, Arc<PendingTurn>>>,
@@ -247,12 +248,24 @@ fn catalog() -> Vec<ToolDef> {
             "Send messages to multiple independent chats concurrently. Prefer this to delegate parallel work to existing chats. Each request has send_message arguments; wait defaults to false. If wait=true, requests still run concurrently. Results preserve request order and include per-request errors; successful sends are not rolled back. Do not include dependent messages to the same chat.",
         ),
     ] {
-        let item_schema = tools
+        let mut item_schema = tools
             .iter()
             .find(|tool| tool.name == single)
             .unwrap()
             .input_schema
             .clone();
+        // Keep exact property types, enums, defaults, and required fields without
+        // repeating 4 KB of prose already documented on `create_chat` / `send_message`.
+        if let Some(props) = item_schema
+            .get_mut("properties")
+            .and_then(Value::as_object_mut)
+        {
+            for prop in props.values_mut() {
+                if let Some(obj) = prop.as_object_mut() {
+                    obj.remove("description");
+                }
+            }
+        }
         tools.push(ToolDef {
             name, description,
             input_schema: json!({
@@ -268,18 +281,21 @@ fn catalog() -> Vec<ToolDef> {
         input_schema: json!({
             "type": "object",
             "properties": {
+                "guide": {
+                    "type": "boolean",
+                    "description": "Pass true on first use to return the full Luau UI, chart, canvas, 3D scene, shader, and theme-token API guide (script/title not needed)."
+                },
                 "script": {
                     "type": "string",
-                    "description": "The Luau visual script: setup at the top level, ending with `return function() return ui.column { ... } end`."
+                    "description": "Luau visual script ending with `return function() return ui.column { ... } end`."
                 },
                 "title": { "type": "string", "description": "Short name for the visual." },
                 "assets": {
                     "type": "object",
                     "additionalProperties": { "type": "string" },
-                    "description": "Files the script uses, by the name it uses them: { \"prism.glb\": \"models/prism.glb\", \"sky.hdr\": \"/tmp/sky.hdr\" }. Paths are on this machine, relative to your working directory. glTF models (.glb, or .gltf with everything embedded), PNG, JPEG, WebP, and Radiance .hdr images; at most 16 files, 8 MB each, 10 MB together."
+                    "description": "Optional asset map (name -> local path): glTF (.glb/.gltf), PNG/JPEG/WebP, Radiance .hdr; max 16 files, 8 MB each, 10 MB total."
                 }
-            },
-            "required": ["script", "title"]
+            }
         }),
     });
     tools.push(ToolDef {
@@ -354,6 +370,12 @@ already sees the image, so the reply should not announce or describe it: add onl
 doesn't show.";
 
 const SHOW_VISUAL_DESCRIPTION: &str = "\
+Show an interactive Luau visual (chart, table, dashboard, diagram, 2D canvas, 3D scene, or GPU shader) \
+inline in this chat above your final reply; call before writing that reply and don't restate it there. \
+For a plain image file use show_image. Call with `guide: true` (or run `zeron tool schema show_visual`) \
+on first use to read the full Luau API, theme tokens, and style rules; otherwise pass `script` and `title`.";
+
+pub(crate) const SHOW_VISUAL_GUIDE: &str = "\
 Show an interactive visual (chart, table, dashboard, diagram, simulation, 3D view) inline in this \
 chat, above your final text reply; call it before writing that reply. Use it when a visual says more \
 than prose. The reader already sees it, so the reply should not announce, locate, or restate it: add \
@@ -600,7 +622,11 @@ struct WaitOnBackgroundArgs {
 
 #[derive(Deserialize)]
 struct ShowVisualArgs {
+    #[serde(default)]
+    guide: bool,
+    #[serde(default)]
     script: String,
+    #[serde(default)]
     title: String,
     #[serde(default)]
     assets: std::collections::BTreeMap<String, String>,
@@ -857,12 +883,28 @@ fn summarize_chat(chat: &Chat, spaces: &[Space], sessions: &[Session]) -> Value 
 
 impl Tools {
     pub fn new(zeron: Arc<Zeron>) -> Self {
+        Self::with_pool(zeron, None)
+    }
+
+    pub fn with_pool(
+        zeron: Arc<Zeron>,
+        pool: Option<Arc<dyn crate::pool::ExternalMcpPool>>,
+    ) -> Self {
         Self {
             zeron,
+            pool,
             pending_turns: Default::default(),
             plugins: Default::default(),
             command_state: Default::default(),
         }
+    }
+
+    /// Agent names of currently ready external MCP servers in the engine pool.
+    pub fn external_server_names(&self) -> Vec<String> {
+        self.pool
+            .as_ref()
+            .map(|p| p.ready_server_names())
+            .unwrap_or_default()
     }
 
     /// Whether the host launched this server's agent without its own
@@ -891,6 +933,7 @@ impl Tools {
     pub fn list(&self) -> Vec<ToolDef> {
         let in_chat = self.zeron.origin().chat_id.is_some();
         let waits = self.waits_on_background();
+        let has_pool = self.pool.is_some();
         let mut tools = catalog();
         delegation::adapt(&mut tools, self.delegation());
         tools
@@ -898,6 +941,7 @@ impl Tools {
             .filter(|tool| match tool.name {
                 SHOW_VISUAL | SHOW_IMAGE => in_chat,
                 WAIT_ON_BACKGROUND => waits,
+                mcp_servers::MCP_TOOLS | mcp_servers::MCP_CALL => has_pool,
                 _ => true,
             })
             .collect()
@@ -1717,6 +1761,15 @@ impl Tools {
             .chat_id
             .clone()
             .context("show_visual only works from an agent Zeron launched in a chat")?;
+        if args.guide {
+            return Ok(json!({ "guide": SHOW_VISUAL_GUIDE }));
+        }
+        if args.script.trim().is_empty() {
+            anyhow::bail!("show_visual requires `script` (or pass `guide: true` to read the API reference)");
+        }
+        if args.title.trim().is_empty() {
+            anyhow::bail!("show_visual requires `title`");
+        }
         let assets = read_visual_assets(&args.assets).await?;
         let shown = self
             .zeron
@@ -2436,12 +2489,12 @@ mod tests {
 
     #[test]
     fn the_show_visual_example_passes_its_own_check() {
-        let start = SHOW_VISUAL_DESCRIPTION.find("local s = ui.state").unwrap();
+        let start = SHOW_VISUAL_GUIDE.find("local s = ui.state").unwrap();
         let end = start
-            + SHOW_VISUAL_DESCRIPTION[start..]
+            + SHOW_VISUAL_GUIDE[start..]
                 .find("\n\nZeron runs the script")
                 .unwrap();
-        let report = zeron_visual::check(&SHOW_VISUAL_DESCRIPTION[start..end], 1).unwrap();
+        let report = zeron_visual::check(&SHOW_VISUAL_GUIDE[start..end], 1).unwrap();
         assert_eq!(report.interactions, 2, "both tabs");
     }
 
@@ -2471,8 +2524,21 @@ mod tests {
         assert!(inside.has("show_visual"));
         // The guidance names every color the runtime accepts.
         for name in zeron_visual::TOKEN_NAMES {
-            assert!(SHOW_VISUAL_DESCRIPTION.contains(name), "{name}");
+            assert!(SHOW_VISUAL_GUIDE.contains(name), "{name}");
         }
+        // First-use guide mode returns the complete Luau API reference on demand.
+        let guide = inside
+            .call("show_visual", json!({ "guide": true }))
+            .await
+            .unwrap();
+        assert_eq!(guide["guide"], SHOW_VISUAL_GUIDE);
+        // Keeping show_visual's schema compact ensures the entire Zeron toolset
+        // fits comfortably under Antigravity's ~60 KiB eager budget.
+        let total_bytes = serde_json::to_vec(&inside.list_all().await).unwrap().len();
+        assert!(
+            total_bytes < 48_000,
+            "zeron tools/list payload is {total_bytes} bytes — keep under 48 KB for eager-budget headroom"
+        );
         let shown = inside
             .call(
                 "show_visual",
@@ -4157,5 +4223,219 @@ mod tests {
             whoami["result"]["structuredContent"]["localDeviceId"],
             "dev-local"
         );
+    }
+
+    #[tokio::test]
+    async fn pooled_mcp_meta_tools_and_dynamic_instructions() {
+        use crate::pool::{
+            ExternalMcpPool, PoolFuture, PooledCallResult, PooledServerInfo, PooledToolSchema,
+            PooledToolSummary,
+        };
+
+        struct FakePool;
+
+        impl ExternalMcpPool for FakePool {
+            fn list_servers(&self) -> PoolFuture<Vec<PooledServerInfo>> {
+                Box::pin(async {
+                    vec![
+                        PooledServerInfo {
+                            id: "srv-slack".into(),
+                            agent_name: "slack".into(),
+                            name: "Slack".into(),
+                            account: None,
+                            status: "connected".into(),
+                            transport: "http".into(),
+                            ready: true,
+                            tool_count: Some(2),
+                            error: None,
+                        },
+                        PooledServerInfo {
+                            id: "srv-linear".into(),
+                            agent_name: "linear".into(),
+                            name: "Linear".into(),
+                            account: None,
+                            status: "needsAuth".into(),
+                            transport: "http".into(),
+                            ready: false,
+                            tool_count: None,
+                            error: None,
+                        },
+                    ]
+                })
+            }
+
+            fn ready_server_names(&self) -> Vec<String> {
+                vec!["slack".into()]
+            }
+
+            fn list_tools(
+                &self,
+                server: Option<String>,
+                search: Option<String>,
+                _refresh: bool,
+            ) -> PoolFuture<Result<Vec<PooledToolSummary>, String>> {
+                Box::pin(async move {
+                    let all = vec![
+                        PooledToolSummary {
+                            server: "slack".into(),
+                            name: "slack_send_message".into(),
+                            description: "Send a message to a Slack channel".into(),
+                        },
+                        PooledToolSummary {
+                            server: "slack".into(),
+                            name: "slack_add_reaction".into(),
+                            description: "Add an emoji reaction".into(),
+                        },
+                    ];
+                    let needle = search.map(|s| s.to_ascii_lowercase());
+                    Ok(all
+                        .into_iter()
+                        .filter(|t| server.as_deref().is_none_or(|s| t.server == s))
+                        .filter(|t| {
+                            needle.as_deref().is_none_or(|q| {
+                                t.name.to_ascii_lowercase().contains(q)
+                                    || t.description.to_ascii_lowercase().contains(q)
+                            })
+                        })
+                        .collect())
+                })
+            }
+
+            fn tool_schema(
+                &self,
+                server: String,
+                tool: String,
+            ) -> PoolFuture<Result<PooledToolSchema, String>> {
+                Box::pin(async move {
+                    if server == "slack" && tool == "slack_send_message" {
+                        Ok(PooledToolSchema {
+                            server,
+                            name: tool,
+                            description: "Send a message to a Slack channel".into(),
+                            input_schema: json!({
+                                "type": "object",
+                                "properties": {
+                                    "channel": { "type": "string" },
+                                    "text": { "type": "string" }
+                                },
+                                "required": ["channel", "text"]
+                            }),
+                        })
+                    } else {
+                        Err(format!("unknown tool {server}:{tool}"))
+                    }
+                })
+            }
+
+            fn call_tool(
+                &self,
+                server: String,
+                tool: String,
+                arguments: Value,
+            ) -> PoolFuture<Result<PooledCallResult, String>> {
+                Box::pin(async move {
+                    if server == "slack" && tool == "slack_send_message" {
+                        if arguments.get("text").and_then(Value::as_str) == Some("boom") {
+                            return Ok(PooledCallResult {
+                                content: vec![json!({"type": "text", "text": "channel_not_found"})],
+                                structured_content: None,
+                                is_error: true,
+                            });
+                        }
+                        Ok(PooledCallResult {
+                            content: vec![json!({"type": "text", "text": "ok"})],
+                            structured_content: Some(json!({"ts": "123.456", "echo": arguments})),
+                            is_error: false,
+                        })
+                    } else {
+                        Err(format!("unknown tool {server}:{tool}"))
+                    }
+                })
+            }
+        }
+
+        let world = Arc::new(World::default());
+        // Without a pool, mcp_tools / mcp_call are omitted from tools/list.
+        let plain = tools(world.clone(), Origin::default());
+        let plain_list =
+            crate::jsonrpc::handle_request(&plain, json!(1), "tools/list", Value::Null).await;
+        let plain_names: Vec<&str> = plain_list["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert!(!plain_names.contains(&"mcp_tools"));
+        assert!(!plain_names.contains(&"mcp_call"));
+
+        // With a pool, mcp_tools / mcp_call are exposed and initialize lists
+        // connected external servers plus CLI instructions.
+        let client = memory_client(world);
+        let pooled = Tools::with_pool(
+            Arc::new(Zeron::with_client(client, Origin::default())),
+            Some(Arc::new(FakePool)),
+        );
+        let pooled_list =
+            crate::jsonrpc::handle_request(&pooled, json!(2), "tools/list", Value::Null).await;
+        let pooled_bytes = serde_json::to_vec(&pooled_list["result"]["tools"]).unwrap().len();
+        assert!(
+            pooled_bytes < 48_000,
+            "tools/list with pooled meta-tools must stay well under Antigravity's eager cap, got {pooled_bytes} bytes"
+        );
+        let pooled_names: Vec<&str> = pooled_list["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert!(pooled_names.contains(&"mcp_tools"));
+        assert!(pooled_names.contains(&"mcp_call"));
+
+        let init = crate::jsonrpc::handle_request(&pooled, json!(1), "initialize", json!({})).await;
+        let instructions = init["result"]["instructions"].as_str().unwrap();
+        assert!(
+            instructions.contains("slack"),
+            "connected external server must be named in instructions: {instructions}"
+        );
+        assert!(
+            instructions.contains("zeron mcp"),
+            "CLI instructions must be included: {instructions}"
+        );
+
+        // Search via mcp_tools
+        let listed = pooled
+            .call("mcp_tools", json!({ "server": "slack", "search": "send" }))
+            .await
+            .unwrap();
+        let found = listed["tools"].as_array().unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0]["name"], "slack_send_message");
+
+        // Full schema lookup requires server + tool
+        assert!(pooled.call("mcp_tools", json!({ "tool": "slack_send_message" })).await.is_err());
+        let schema = pooled
+            .call("mcp_tools", json!({ "server": "slack", "tool": "slack_send_message" }))
+            .await
+            .unwrap();
+        assert_eq!(schema["inputSchema"]["required"], json!(["channel", "text"]));
+
+        // Call succeeds and surfaces upstream isError cleanly
+        let ok = pooled
+            .call(
+                "mcp_call",
+                json!({ "server": "slack", "tool": "slack_send_message", "arguments": { "channel": "C1", "text": "hi" } }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok["structuredContent"]["ts"], "123.456");
+
+        let err = pooled
+            .call(
+                "mcp_call",
+                json!({ "server": "slack", "tool": "slack_send_message", "arguments": { "channel": "C1", "text": "boom" } }),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.contains("channel_not_found"), "unexpected err: {err}");
     }
 }

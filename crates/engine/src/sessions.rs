@@ -224,6 +224,20 @@ struct RunHandle {
     /// they say are fixed at launch, so a parked session whose setting has
     /// since flipped is replaced before its next turn.
     delegation: zeron_mcp::Delegation,
+    /// Fingerprint of direct `extra_mcp` servers stamped at launch (plugin
+    /// native MCP servers or `ZERON_DIRECT_MCP=1` servers). Pooled external
+    /// MCP servers update live in `McpClientPool` without restarting sessions.
+    extra_mcp_key: Vec<(String, String, Vec<String>)>,
+}
+
+/// Opt-in legacy escape hatch: when `ZERON_DIRECT_MCP=1` (or `true`), stamp
+/// managed external MCP servers directly into `RunRequest::extra_mcp` instead
+/// of serving them exclusively through the engine-hosted `McpClientPool`
+/// (`zeron mcp …` CLI + `mcp_tools`/`mcp_call`).
+fn direct_mcp_enabled() -> bool {
+    std::env::var("ZERON_DIRECT_MCP")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
 }
 
 /// Which CLI binary a run of `harness` launches now: its real path, size and
@@ -704,7 +718,12 @@ impl SessionsEngine {
             .mcp_servers
             .get()
             .map(crate::mcp_servers::McpServers::gateway);
-        self.serve_mcp_endpoint_with_external(service, external)
+        let pool = self
+            .inner
+            .mcp_servers
+            .get()
+            .map(crate::mcp_servers::McpServers::external_pool);
+        self.serve_mcp_endpoint_with_backends(service, external, pool)
             .await
     }
 
@@ -715,14 +734,36 @@ impl SessionsEngine {
         service: Arc<dyn zeron_rpc::RpcService>,
         external: Option<Arc<dyn zeron_mcp::http::ExternalMcpProxy>>,
     ) -> std::io::Result<()> {
+        let pool = self
+            .inner
+            .mcp_servers
+            .get()
+            .map(crate::mcp_servers::McpServers::external_pool);
+        self.serve_mcp_endpoint_with_backends(service, external, pool)
+            .await
+    }
+
+    /// Like [`Self::serve_mcp_endpoint`], with explicit gateway proxy and
+    /// pooled external MCP backend overrides.
+    pub async fn serve_mcp_endpoint_with_backends(
+        &self,
+        service: Arc<dyn zeron_rpc::RpcService>,
+        external: Option<Arc<dyn zeron_mcp::http::ExternalMcpProxy>>,
+        pool: Option<Arc<dyn zeron_mcp::ExternalMcpPool>>,
+    ) -> std::io::Result<()> {
+        let tools_pool = pool.clone();
         let factory: zeron_mcp::http::ToolsFactory = Arc::new(move |origin: &zeron_mcp::Origin| {
             let chat = origin.chat_id.clone().unwrap_or_default();
-            Arc::new(zeron_mcp::Tools::new(Arc::new(zeron_mcp::Zeron::with_client(
-                zeron_rpc::memory_client(zeron_rpc::agent_service(service.clone(), chat)),
-                origin.clone(),
-            ))))
+            Arc::new(zeron_mcp::Tools::with_pool(
+                Arc::new(zeron_mcp::Zeron::with_client(
+                    zeron_rpc::memory_client(zeron_rpc::agent_service(service.clone(), chat)),
+                    origin.clone(),
+                )),
+                tools_pool.clone(),
+            ))
         });
-        let endpoint = zeron_mcp::http::McpHttpServer::bind_with_external(factory, external).await?;
+        let endpoint =
+            zeron_mcp::http::McpHttpServer::bind_with_backends(factory, external, pool).await?;
         *lock(&self.inner.mcp_endpoint) = Some(Arc::new(endpoint));
         Ok(())
     }
@@ -1413,6 +1454,7 @@ impl SessionsEngine {
                 h.code_mode,
                 h.zeron_mcp_only,
                 h.delegation,
+                h.extra_mcp_key.clone(),
             )
         });
         if let Some((
@@ -1430,6 +1472,7 @@ impl SessionsEngine {
             code_mode,
             zeron_mcp_only,
             delegation,
+            extra_mcp_key,
         )) = routed
         {
             if idle {
@@ -1442,8 +1485,8 @@ impl SessionsEngine {
                 };
             }
             // A parked session started with another account (Cloud), from a
-            // CLI binary since updated, or with native subagents or Code Mode
-            // since switched: replace it.
+            // CLI binary since updated, or with native subagents, Code Mode,
+            // or direct extra MCP servers since switched: replace it.
             let route = if self
                 .credential_changed(chat_id, harness_id, credential.as_deref())
                 .await
@@ -1454,6 +1497,7 @@ impl SessionsEngine {
                 || self.code_mode_changed(chat_id, harness_id, code_mode)
                 || self.zeron_mcp_only_changed(chat_id, harness_id, zeron_mcp_only)
                 || self.delegation_changed(chat_id, delegation)
+                || self.extra_mcp_changed(chat_id, &extra_mcp_key)
             {
                 None
             } else {
@@ -1779,6 +1823,7 @@ impl SessionsEngine {
                 code_mode,
                 zeron_mcp_only,
                 delegation,
+                extra_mcp_key: self.inner.extra_mcp_fingerprint(),
             },
         );
         drop(runs);
@@ -1978,6 +2023,22 @@ impl SessionsEngine {
         }
         tracing::info!(chat = %chat_id, harness = ?harness_id,
             "MCP servers switched; replacing the parked session");
+        true
+    }
+
+    fn extra_mcp_changed(
+        &self,
+        chat_id: &str,
+        started: &[(String, String, Vec<String>)],
+    ) -> bool {
+        if self.turn_in_flight(chat_id) || self.holds_background_work(chat_id) {
+            return false;
+        }
+        let current = self.inner.extra_mcp_fingerprint();
+        if current == started {
+            return false;
+        }
+        tracing::info!(chat = %chat_id, "direct extra MCP servers changed; replacing the parked session");
         true
     }
 
@@ -3696,10 +3757,46 @@ impl Inner {
         }
     }
 
-    /// Collect all extra MCP servers stamped onto an agent run: allowed
-    /// plugins' native MCP servers plus managed external MCP servers (remote
-    /// servers routed via the loopback MCP Gateway + local stdio servers).
-    /// Names are deduplicated and `"zeron"` is always reserved.
+    /// Inject run-scoped stateless MCP CLI environment variables
+    /// (`ZERON_MCP_URL` + `ZERON_MCP_TOKEN_FILE`, a `0600` file deleted when
+    /// the run's [`zeron_mcp::http::Grant`] drops) so the agent can invoke
+    /// `zeron mcp …` and `zeron tool …` in its shell with zero persistent
+    /// connections or bearer exposure in process env.
+    pub(super) fn inject_mcp_cli_env(
+        &self,
+        env: &mut std::collections::BTreeMap<String, String>,
+        grant: Option<&zeron_mcp::http::Grant>,
+    ) {
+        let Some(grant) = grant else {
+            return;
+        };
+        let Some(endpoint) = lock(&self.mcp_endpoint).clone() else {
+            return;
+        };
+        env.insert(zeron_proto::McpServer::URL_ENV.into(), endpoint.url());
+        match grant.token_file() {
+            Ok(path) => {
+                env.insert(
+                    zeron_proto::McpServer::TOKEN_FILE_ENV.into(),
+                    path.to_string_lossy().into_owned(),
+                );
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "could not create per-run MCP CLI token file");
+            }
+        }
+    }
+
+    /// Collect extra MCP servers stamped directly onto an agent run.
+    ///
+    /// By default, managed external MCP servers are served through the
+    /// engine-hosted [`crate::mcp_servers::pool::McpClientPool`] (reachable via
+    /// the fast stateless `zeron mcp` CLI and the tiny `mcp_tools`/`mcp_call`
+    /// fallback tools on the `zeron` MCP server) so harnesses stay lightweight
+    /// with minimal token overhead and zero per-chat `mcp-proxy` processes.
+    /// Setting `ZERON_DIRECT_MCP=1` opts back into direct per-server stamping.
+    /// Allowed plugins' native MCP servers remain stamped directly; `"zeron"`
+    /// is always reserved.
     pub(super) fn extra_mcp_servers(
         &self,
         grant: Option<&zeron_mcp::http::Grant>,
@@ -3715,7 +3812,9 @@ impl Inner {
             .collect();
         seen.insert("zeron".to_owned());
 
-        if let Some(mcp_servers) = self.mcp_servers.get() {
+        if direct_mcp_enabled()
+            && let Some(mcp_servers) = self.mcp_servers.get()
+        {
             let endpoint = lock(&self.mcp_endpoint).clone();
             let token = grant.map(zeron_mcp::http::Grant::token);
             for server in mcp_servers.extra_mcp_servers(endpoint.as_deref(), token) {
@@ -3724,6 +3823,46 @@ impl Inner {
                 }
             }
         }
+        out
+    }
+
+    /// Stable fingerprint of direct `extra_mcp` servers (ignoring per-run grant
+    /// tokens) used to decide when a parked session must be replaced.
+    pub(super) fn extra_mcp_fingerprint(&self) -> Vec<(String, String, Vec<String>)> {
+        let mut out: Vec<(String, String, Vec<String>)> = self
+            .plugins
+            .get()
+            .map(crate::plugins::Plugins::native_mcp_servers)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|s| (s.name, s.command, s.args))
+            .collect();
+        if direct_mcp_enabled()
+            && let Some(mcp_servers) = self.mcp_servers.get()
+        {
+            for view in mcp_servers.snapshot().servers {
+                if !view.enabled {
+                    continue;
+                }
+                let ready = match view.transport {
+                    zeron_proto::McpTransport::Stdio => {
+                        view.command.as_deref().is_some_and(|c| !c.trim().is_empty())
+                    }
+                    _ => {
+                        view.status == zeron_proto::McpServerStatus::Connected
+                            || view.auth_kind == zeron_proto::McpAuthKind::None
+                    }
+                };
+                if ready {
+                    out.push((
+                        view.agent_name,
+                        view.url.or(view.command).unwrap_or_default(),
+                        view.args,
+                    ));
+                }
+            }
+        }
+        out.sort();
         out
     }
 
@@ -5159,6 +5298,8 @@ async fn drive_run(
             Some("code mode switched")
         } else if taken.parked.zeron_mcp_only != zeron_mcp_only {
             Some("MCP servers switched")
+        } else if taken.parked.extra_mcp_key != inner.extra_mcp_fingerprint() {
+            Some("direct extra MCP servers changed")
         } else {
             None
         }
@@ -5421,11 +5562,14 @@ async fn drive_run(
                         zeron_proto::invocation::harness_prompt(&wire_request.prompt, harness_id);
                 }
                 // Everything the agent starts inherits its chat, which is how
-                // preview discovery tells its dev servers from the user's own.
+                // preview discovery tells its dev servers from the user's own,
+                // plus the run-scoped MCP CLI env (`ZERON_MCP_URL` and the
+                // `0600` `ZERON_MCP_TOKEN_FILE`).
                 wire_request.env.insert(
                     zeron_proto::ORIGIN_ENV.into(),
                     zeron_proto::chat_origin(&chat_id),
                 );
+                inner.inject_mcp_cli_env(&mut wire_request.env, _mcp_grant.as_ref());
                 // Host-resolved spawn env (a Cloud device's credential broker);
                 // `RunRequest::env` is serde-skipped, never persisted.
                 let prepared = inner
@@ -8824,5 +8968,90 @@ mod tests {
         let start = Instant::now();
         sessions.ipc_port_ready(limit).await;
         assert_eq!(start.elapsed(), Duration::ZERO);
+    }
+
+    #[tokio::test]
+    async fn mcp_cli_env_injects_stable_token_file_and_pooled_mode_skips_direct_extra_mcp() {
+        use std::collections::BTreeMap;
+
+        struct NoopService;
+        #[async_trait::async_trait]
+        impl zeron_rpc::RpcService for NoopService {
+            async fn handle(
+                &self,
+                _method: &str,
+                _params: serde_json::Value,
+            ) -> Result<zeron_rpc::RpcReply, zeron_rpc::RpcError> {
+                Ok(zeron_rpc::RpcReply::Value(serde_json::Value::Null))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let profile = crate::profile::EngineProfile::local(dir.path()).unwrap();
+        let manager = crate::mcp_servers::McpServers::new(&profile, dir.path(), "host", None);
+        manager
+            .upsert_server(zeron_proto::UpsertMcpServerRequest {
+                id: Some("docs".into()),
+                name: "Docs".into(),
+                transport: zeron_proto::McpTransport::Http,
+                url: Some("https://docs.example/mcp".into()),
+                auth_kind: zeron_proto::McpAuthKind::None,
+                enabled: Some(true),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let sessions = SessionsEngine::new(
+            "host".into(),
+            Arc::new(RunJournal::open(dir.path().join("journals")).unwrap()),
+            Arc::new(HarnessRegistry::new()),
+        );
+        sessions.set_mcp_servers(manager);
+        sessions
+            .serve_mcp_endpoint(Arc::new(NoopService))
+            .await
+            .unwrap();
+
+        let endpoint = lock(&sessions.inner.mcp_endpoint).clone().unwrap();
+        let grant = endpoint
+            .grant(zeron_mcp::Origin {
+                chat_id: Some("chat-1".into()),
+                ..Default::default()
+            })
+            .unwrap();
+
+        // Both warm-start and run dispatch inject identical ZERON_MCP_URL + ZERON_MCP_TOKEN_FILE
+        // (preserving warm.env == request.env across warm-start claims).
+        let mut warm_env = BTreeMap::new();
+        let mut run_env = BTreeMap::new();
+        sessions.inner.inject_mcp_cli_env(&mut warm_env, Some(&grant));
+        sessions.inner.inject_mcp_cli_env(&mut run_env, Some(&grant));
+        assert_eq!(warm_env, run_env);
+        assert_eq!(
+            run_env.get(zeron_proto::McpServer::URL_ENV).map(String::as_str),
+            Some(endpoint.url().as_str())
+        );
+        let token_file = std::path::PathBuf::from(
+            run_env
+                .get(zeron_proto::McpServer::TOKEN_FILE_ENV)
+                .expect("ZERON_MCP_TOKEN_FILE must be set"),
+        );
+        assert_eq!(std::fs::read_to_string(&token_file).unwrap(), grant.token());
+
+        // By default (pooled mode, ZERON_DIRECT_MCP unset), managed external
+        // servers are served via McpClientPool instead of being stamped directly
+        // into RunRequest::extra_mcp.
+        if !direct_mcp_enabled() {
+            assert!(
+                sessions.inner.extra_mcp_servers(Some(&grant)).is_empty(),
+                "managed external MCP servers must not be stamped into extra_mcp in pooled mode"
+            );
+            assert!(sessions.inner.extra_mcp_fingerprint().is_empty());
+        }
+
+        // Dropping the grant removes the private token file.
+        drop(grant);
+        assert!(!token_file.exists());
     }
 }

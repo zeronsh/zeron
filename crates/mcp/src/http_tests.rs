@@ -414,6 +414,72 @@ async fn a_connection_trickling_its_headers_is_closed() {
         .unwrap();
 }
 
+/// An idle keep-alive socket survives past HEADER_READ_TIMEOUT (e.g. a 60 s
+/// model think pause), while a trickled follow-up request still times out.
+#[tokio::test(start_paused = true)]
+async fn idle_keep_alive_survives_past_header_timeout_but_trickled_followup_closes() {
+    let server = server(Arc::default()).await;
+    let grant = server.grant(origin("chat-a")).unwrap();
+    let port = server.port();
+    let ping = json!({ "jsonrpc": "2.0", "id": 1, "method": "ping", "params": {} }).to_string();
+    let req = format!(
+        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{ping}",
+        grant.token(),
+        ping.len()
+    );
+
+    let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    stream.write_all(req.as_bytes()).await.unwrap();
+    let first = read_until(&mut stream, "\"result\":{}").await;
+    assert!(first.contains("200 OK"), "{first}");
+
+    // Sit completely idle for 6x HEADER_READ_TIMEOUT (60 s): keep-alive must stay open.
+    tokio::time::sleep(HEADER_READ_TIMEOUT * 6).await;
+
+    stream.write_all(req.as_bytes()).await.unwrap();
+    let second = read_until(&mut stream, "\"result\":{}").await;
+    assert!(second.contains("200 OK"), "{second}");
+
+    // Trickled follow-up headers must still close within HEADER_READ_TIMEOUT
+    // (well before KEEP_ALIVE_IDLE_TIMEOUT).
+    stream
+        .write_all(format!("POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n").as_bytes())
+        .await
+        .unwrap();
+    // Let the server task poll epoll and read the partial header bytes before
+    // paused-clock auto-advance evaluates the next timer deadline.
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    let mut rest = Vec::new();
+    tokio::time::timeout(HEADER_READ_TIMEOUT * 3, stream.read_to_end(&mut rest))
+        .await
+        .expect("trickled follow-up headers stayed open")
+        .unwrap();
+}
+
+#[tokio::test]
+async fn grant_token_file_is_stable_private_and_removed_on_drop() {
+    let server = server(Arc::default()).await;
+    let grant = server.grant(origin("chat-a")).unwrap();
+    let path1 = grant.token_file().unwrap();
+    let path2 = grant.token_file().unwrap();
+    assert_eq!(path1, path2, "warm-start env stability requires one path per grant");
+    assert_eq!(std::fs::read_to_string(&path1).unwrap(), grant.token());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&path1).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let dir_mode = std::fs::metadata(path1.parent().unwrap())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(dir_mode, 0o700);
+    }
+    drop(grant);
+    assert!(!path1.exists(), "token file must be removed when Grant drops");
+}
+
 /// Past the connection cap, a new connection waits until one ends.
 #[tokio::test]
 async fn connections_past_the_cap_wait_for_a_free_one() {
@@ -473,7 +539,7 @@ impl ExternalMcpProxy for RecordingProxy {
                 let stream = futures::stream::unfold(rx, |mut rx| async move {
                     rx.recv()
                         .await
-                        .map(|chunk| (Ok::<_, Infallible>(Frame::data(chunk)), rx))
+                        .map(|chunk| (Ok::<_, std::io::Error>(Frame::data(chunk)), rx))
                 });
                 return Ok(ExternalProxyResponse {
                     status: StatusCode::OK,
@@ -493,7 +559,9 @@ impl ExternalMcpProxy for RecordingProxy {
             Ok(ExternalProxyResponse {
                 status: StatusCode::OK,
                 headers,
-                body: Full::new(Bytes::from(payload)).boxed_unsync(),
+                body: Full::new(Bytes::from(payload))
+                    .map_err(|never: Infallible| match never {})
+                    .boxed_unsync(),
             })
         })
     }
@@ -660,5 +728,26 @@ async fn external_proxy_returns_404_when_no_proxy_is_registered() {
     // Unauthenticated still fails with 401 rather than leaking proxy absence.
     let (status, ..) = exchange_path(server.port(), "POST", "/mcp/server/linear", &[], "{}").await;
     assert_eq!(status, 401);
+}
+
+#[cfg(unix)]
+#[test]
+fn sweep_dead_token_dirs_removes_stale_pids_and_preserves_live_ones() {
+    let base = tempfile::tempdir().unwrap();
+    let live = base
+        .path()
+        .join(format!("{TOKEN_DIR_PREFIX}{}-live", std::process::id()));
+    let dead = base.path().join(format!("{TOKEN_DIR_PREFIX}999999999-stale"));
+    let unrelated = base.path().join("other-dir");
+    std::fs::create_dir(&live).unwrap();
+    std::fs::create_dir(&dead).unwrap();
+    std::fs::create_dir(&unrelated).unwrap();
+    std::fs::write(dead.join("grant-1"), b"tok").unwrap();
+
+    sweep_dead_token_dirs(base.path());
+
+    assert!(live.exists(), "live process grant dir must never be deleted");
+    assert!(!dead.exists(), "dead process grant dir must be swept");
+    assert!(unrelated.exists(), "unrelated temp dir must be untouched");
 }
 

@@ -15,13 +15,15 @@ const signedConnGrant = async (
   userId: string,
   id: string,
   ts = nextTs(),
-  forceRefresh?: boolean
+  forceRefresh?: boolean,
+  failedGeneration?: number
 ): Promise<ConnectionGrantRequest> => ({
   id,
   deviceId: device.deviceId,
   ts,
   sig: await device.grantSig(userId, `conn:${id}`, ts),
-  ...(forceRefresh !== undefined ? { forceRefresh } : {})
+  ...(forceRefresh !== undefined ? { forceRefresh } : {}),
+  ...(failedGeneration !== undefined ? { failedGeneration } : {})
 });
 
 const signedConnGrantMany = async (
@@ -730,5 +732,88 @@ describe("VaultConnections OAuth single-flight refresh & SSRF defense", () => {
     });
     expect(upstream.calls).toHaveLength(1);
     expect(upstream.calls[0]!.init?.redirect).toBe("manual");
+  });
+
+  it("skips redundant forceRefresh when vault generation already advanced past failedGeneration", async () => {
+    const { userId, caller, device: laptop } = await setup("laptop");
+    const cloud = await enroll(caller, "cloud");
+
+    value(
+      await vault().putConnection(caller, "mcp:dedup", {
+        name: "Dedup MCP",
+        url: "https://mcp.example.com/v1",
+        authKind: "oauth",
+        material: {
+          kind: "oauth",
+          accessToken: "at-gen1",
+          refreshToken: "rt-gen1",
+          expiresAt: Date.now() + 60 * 60_000,
+          tokenEndpoint: TOKEN_URL,
+          clientId: "cid-1"
+        }
+      })
+    );
+
+    const g1 = value(await vault().grantConnection(caller, await signedConnGrant(laptop, userId, "mcp:dedup")));
+    expect(g1.generation).toBe(1);
+
+    // Device 1 gets 401 with generation 1 -> triggers refresh -> advances to generation 2
+    const upstream = mockUpstream({
+      [TOKEN_URL]: () => json({ access_token: "at-gen2", refresh_token: "rt-gen2", expires_in: 3600 })
+    });
+    const g2 = value(
+      await vault().grantConnection(caller, await signedConnGrant(laptop, userId, "mcp:dedup", undefined, true, 1))
+    );
+    expect(g2).toMatchObject({ headers: { Authorization: "Bearer at-gen2" }, generation: 2 });
+    expect(upstream.count(TOKEN_URL)).toBe(1);
+
+    // Device 2 also got 401 with stale generation 1 -> arrives later with failedGeneration: 1 ->
+    // returns generation 2 immediately WITHOUT hitting upstream token endpoint a second time!
+    const g2FromCloud = value(
+      await vault().grantConnection(caller, await signedConnGrant(cloud, userId, "mcp:dedup", undefined, true, 1))
+    );
+    expect(g2FromCloud).toMatchObject({ headers: { Authorization: "Bearer at-gen2" }, generation: 2 });
+    expect(upstream.count(TOKEN_URL)).toBe(1);
+  });
+
+  it("retries OAuth refresh with client_secret_basic and without scope on provider rejection", async () => {
+    const { userId, caller, device } = await setup();
+
+    value(
+      await vault().putConnection(caller, "mcp:fallback", {
+        name: "Strict IdP",
+        url: "https://mcp.example.com/v1",
+        authKind: "oauth",
+        material: {
+          kind: "oauth",
+          accessToken: "at-old",
+          refreshToken: "rt-1",
+          expiresAt: Date.now() - 10_000,
+          tokenEndpoint: TOKEN_URL,
+          clientId: "cid-basic",
+          clientSecret: "sec-basic",
+          scopes: ["read", "extra:unsupported"]
+        }
+      })
+    );
+
+    const upstream = mockUpstream({
+      [TOKEN_URL]: (call) => {
+        const headers = new Headers(call.init?.headers);
+        const auth = headers.get("authorization") ?? "";
+        const params = new URLSearchParams(call.body);
+        if (!auth.startsWith("Basic ")) {
+          return json({ error: "invalid_client" }, 401);
+        }
+        if (params.has("scope")) {
+          return json({ error: "invalid_scope" }, 400);
+        }
+        return json({ access_token: "at-basic-noscope", refresh_token: "rt-2", expires_in: 3600 });
+      }
+    });
+
+    const grant = value(await vault().grantConnection(caller, await signedConnGrant(device, userId, "mcp:fallback")));
+    expect(grant).toMatchObject({ headers: { Authorization: "Bearer at-basic-noscope" }, generation: 2 });
+    expect(upstream.count(TOKEN_URL)).toBe(3);
   });
 });

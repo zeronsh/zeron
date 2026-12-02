@@ -36,9 +36,14 @@
 
 use std::collections::HashMap;
 use std::convert::Infallible;
+use std::future::Future;
 use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
-use std::time::Duration;
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, StreamBody, combinators::UnsyncBoxBody};
@@ -46,9 +51,11 @@ use hyper::body::Frame;
 use hyper::header::{HeaderMap, HeaderValue};
 use hyper::{Method, Request, Response, StatusCode};
 use serde_json::{Value, json};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::mpsc;
 
 use crate::jsonrpc::{cap_reply, error_response, handle_request};
+use crate::pool::ExternalMcpPool;
 use crate::tools::Tools;
 use crate::zeron::Origin;
 
@@ -83,13 +90,17 @@ const KEEP_ALIVE_EVERY: Duration = Duration::from_secs(15);
 const TOOLS_TTL_MS: u64 = 30_000;
 /// The most connections served at once; more wait to be accepted. Each warm
 /// agent may hold one open (its `subscriptions/listen` stream), and its
-/// long calls one each.
-const MAX_CONNECTIONS: usize = 128;
-/// How long a client has to send a request's headers once it starts one:
-/// a connection trickling them (or sending none) is closed.
+/// long calls or CLI invocations one each.
+const MAX_CONNECTIONS: usize = 512;
+/// How long a client has to send a request's headers once it connects or
+/// starts sending a new keep-alive request: a connection trickling headers
+/// (or a brand-new socket sending nothing) is closed.
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long an idle HTTP/1.1 keep-alive connection stays open between requests
+/// while an agent thinks between tool calls.
+const KEEP_ALIVE_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 
-type Body = UnsyncBoxBody<Bytes, Infallible>;
+type Body = UnsyncBoxBody<Bytes, std::io::Error>;
 
 /// Builds the tools one grant's requests run: Zeron's tools speaking for
 /// `origin`, over a connection to the engine scoped to `origin`'s chat.
@@ -108,7 +119,7 @@ pub struct ExternalProxyRequest {
 pub struct ExternalProxyResponse {
     pub status: hyper::StatusCode,
     pub headers: hyper::HeaderMap,
-    pub body: UnsyncBoxBody<bytes::Bytes, std::convert::Infallible>,
+    pub body: UnsyncBoxBody<bytes::Bytes, std::io::Error>,
 }
 
 /// Forwards authenticated `/mcp/server/{server_id}` requests to upstream MCP
@@ -136,23 +147,149 @@ struct GrantState {
     next_listen: std::sync::atomic::AtomicU64,
 }
 
+/// Deletes a per-run `0600` token file when its [`Grant`] drops.
+struct TokenFileGuard {
+    path: PathBuf,
+}
+
+impl Drop for TokenFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Deletes this endpoint's private `0700` token-file directory when the
+/// [`McpHttpServer`] drops.
+struct TokenDirGuard {
+    dir: PathBuf,
+}
+
+impl Drop for TokenDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+const TOKEN_DIR_PREFIX: &str = "zeron-mcp-grants-";
+
+/// Best-effort cleanup of stale `zeron-mcp-grants-{dead_pid}-*` directories
+/// left behind in `temp_dir` if a previous engine process exited via `SIGKILL`.
+/// Live engine processes are never touched.
+#[cfg(unix)]
+fn sweep_dead_token_dirs(base: &std::path::Path) {
+    let Ok(entries) = std::fs::read_dir(base) else {
+        return;
+    };
+    let my_pid = std::process::id();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let Some(rest) = name.strip_prefix(TOKEN_DIR_PREFIX) else {
+            continue;
+        };
+        let Some((pid_str, _)) = rest.split_once('-') else {
+            continue;
+        };
+        let Ok(pid) = pid_str.parse::<u32>() else {
+            continue;
+        };
+        if pid == 0 || pid == my_pid {
+            continue;
+        }
+        // SAFETY: `kill(pid, 0)` sends no signal and only probes existence.
+        let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+        if rc == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+fn create_private_token_dir() -> std::io::Result<TokenDirGuard> {
+    let base = std::env::temp_dir();
+    #[cfg(unix)]
+    sweep_dead_token_dirs(&base);
+    let name = format!("{TOKEN_DIR_PREFIX}{}-{}", std::process::id(), uuid::Uuid::new_v4());
+    let dir = base.join(name);
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(&dir)?;
+    Ok(TokenDirGuard { dir })
+}
+
+fn write_private_token_file(dir: &std::path::Path, token: &str) -> std::io::Result<TokenFileGuard> {
+    use std::io::Write as _;
+    let path = dir.join(format!("grant-{}", uuid::Uuid::new_v4()));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(&path)?;
+    file.write_all(token.as_bytes())?;
+    // No `sync_all`: grant files only live for this in-memory engine run, and
+    // bytes are immediately visible to child processes via the OS page cache.
+    Ok(TokenFileGuard { path })
+}
+
 struct Inner {
     port: u16,
     factory: ToolsFactory,
     external: Option<Arc<dyn ExternalMcpProxy>>,
+    pool: Option<Arc<dyn ExternalMcpPool>>,
     grants: Mutex<Vec<Arc<GrantState>>>,
+    token_dir: std::sync::OnceLock<TokenDirGuard>,
+    token_dir_lock: Mutex<()>,
 }
 
 /// A run's access to the endpoint: its token works until this drops.
 pub struct Grant {
     inner: Weak<Inner>,
     state: Arc<GrantState>,
+    token_file: Mutex<Option<TokenFileGuard>>,
 }
 
 impl Grant {
     /// The bearer token (`Authorization: Bearer …`).
     pub fn token(&self) -> &str {
         &self.state.token
+    }
+
+    /// Path to a `0600` file holding this grant's bearer token, created lazily
+    /// inside a private `0700` directory and removed when the [`Grant`] drops.
+    /// Repeated calls on the same [`Grant`] return the exact same path (so
+    /// warm-start env comparison stays identical when a run claims a warm start).
+    pub fn token_file(&self) -> std::io::Result<PathBuf> {
+        let mut slot = lock(&self.token_file);
+        if let Some(guard) = slot.as_ref() {
+            return Ok(guard.path.clone());
+        }
+        let inner = self
+            .inner
+            .upgrade()
+            .ok_or_else(|| std::io::Error::other("MCP HTTP server is closed"))?;
+        let dir = {
+            let _guard = lock(&inner.token_dir_lock);
+            if let Some(existing) = inner.token_dir.get() {
+                existing.dir.clone()
+            } else {
+                let created = create_private_token_dir()?;
+                let path = created.dir.clone();
+                let _ = inner.token_dir.set(created);
+                path
+            }
+        };
+        let guard = write_private_token_file(&dir, &self.state.token)?;
+        let path = guard.path.clone();
+        *slot = Some(guard);
+        Ok(path)
     }
 }
 
@@ -203,18 +340,29 @@ impl McpHttpServer {
         factory: ToolsFactory,
         external: Option<Arc<dyn ExternalMcpProxy>>,
     ) -> std::io::Result<Self> {
-        Self::bind_inner(factory, external, MAX_CONNECTIONS).await
+        Self::bind_inner(factory, external, None, MAX_CONNECTIONS).await
+    }
+
+    /// Bind `127.0.0.1` on a free port with both the `/mcp/server/{id}` proxy
+    /// gateway and the engine-hosted `/mcp/pool/*` external MCP client pool.
+    pub async fn bind_with_backends(
+        factory: ToolsFactory,
+        external: Option<Arc<dyn ExternalMcpProxy>>,
+        pool: Option<Arc<dyn ExternalMcpPool>>,
+    ) -> std::io::Result<Self> {
+        Self::bind_inner(factory, external, pool, MAX_CONNECTIONS).await
     }
 
     /// [`Self::bind`], serving at most `max_connections` at once.
     #[cfg(test)]
     async fn bind_with(factory: ToolsFactory, max_connections: usize) -> std::io::Result<Self> {
-        Self::bind_inner(factory, None, max_connections).await
+        Self::bind_inner(factory, None, None, max_connections).await
     }
 
     async fn bind_inner(
         factory: ToolsFactory,
         external: Option<Arc<dyn ExternalMcpProxy>>,
+        pool: Option<Arc<dyn ExternalMcpPool>>,
         max_connections: usize,
     ) -> std::io::Result<Self> {
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
@@ -223,7 +371,10 @@ impl McpHttpServer {
             port,
             factory,
             external,
+            pool,
             grants: Mutex::new(Vec::new()),
+            token_dir: std::sync::OnceLock::new(),
+            token_dir_lock: Mutex::new(()),
         });
         let weak = Arc::downgrade(&inner);
         let slots = Arc::new(tokio::sync::Semaphore::new(max_connections));
@@ -281,6 +432,7 @@ impl McpHttpServer {
         Ok(Grant {
             inner: Arc::downgrade(&self.inner),
             state,
+            token_file: Mutex::new(None),
         })
     }
 
@@ -311,19 +463,200 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// Tracks keep-alive idle vs. active header reading on one HTTP/1.1 socket.
+///
+/// Hyper's `header_read_timeout` runs between keep-alive requests as well as
+/// while reading headers. Using `HEADER_READ_TIMEOUT` directly drops idle
+/// pooled sockets after 10 s (causing `ECONNRESET` after model think pauses).
+/// This phase lets idle keep-alive sockets live for `KEEP_ALIVE_IDLE_TIMEOUT`
+/// while still closing brand-new silent/trickling sockets and trickled follow-up
+/// requests within `HEADER_READ_TIMEOUT`.
+struct ConnPhase {
+    completed: AtomicBool,
+    next_head_started: Mutex<Option<tokio::time::Instant>>,
+}
+
+impl ConnPhase {
+    fn new() -> Self {
+        Self {
+            completed: AtomicBool::new(false),
+            next_head_started: Mutex::new(None),
+        }
+    }
+}
+
+struct TrackedStream {
+    inner: tokio::net::TcpStream,
+    phase: Arc<ConnPhase>,
+}
+
+impl AsyncRead for TrackedStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        let poll = Pin::new(&mut self.inner).poll_read(cx, buf);
+        if matches!(poll, Poll::Ready(Ok(())))
+            && buf.filled().len() > before
+            && self.phase.completed.load(Ordering::Acquire)
+        {
+            let mut started = lock(&self.phase.next_head_started);
+            if started.is_none() {
+                *started = Some(tokio::time::Instant::now());
+            }
+        }
+        poll
+    }
+}
+
+impl AsyncWrite for TrackedStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write_vectored(cx, bufs)
+    }
+}
+
+#[derive(Clone)]
+struct IdleSafeTimer {
+    phase: Arc<ConnPhase>,
+}
+
+struct IdleSafeSleep {
+    inner: Pin<Box<tokio::time::Sleep>>,
+    phase: Arc<ConnPhase>,
+    tightened: bool,
+}
+
+impl Future for IdleSafeSleep {
+    type Output = ();
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        if !self.tightened {
+            let started = *lock(&self.phase.next_head_started);
+            if let Some(started) = started {
+                self.tightened = true;
+                let tightened_deadline = started + HEADER_READ_TIMEOUT;
+                if tightened_deadline < self.inner.deadline() {
+                    self.inner.as_mut().reset(tightened_deadline);
+                }
+            }
+        }
+        self.inner.as_mut().poll(cx)
+    }
+}
+
+impl hyper::rt::Sleep for IdleSafeSleep {}
+
+impl hyper::rt::Timer for IdleSafeTimer {
+    fn sleep(&self, duration: Duration) -> Pin<Box<dyn hyper::rt::Sleep>> {
+        let now = tokio::time::Instant::now();
+        let (deadline, tightened) = if self.phase.completed.load(Ordering::Acquire) {
+            if let Some(started) = *lock(&self.phase.next_head_started) {
+                (started + HEADER_READ_TIMEOUT, true)
+            } else {
+                (now + KEEP_ALIVE_IDLE_TIMEOUT, false)
+            }
+        } else {
+            (now + duration, true)
+        };
+        Box::pin(IdleSafeSleep {
+            inner: Box::pin(tokio::time::sleep_until(deadline)),
+            phase: self.phase.clone(),
+            tightened,
+        })
+    }
+
+    fn sleep_until(&self, deadline: Instant) -> Pin<Box<dyn hyper::rt::Sleep>> {
+        let (effective, tightened) = if self.phase.completed.load(Ordering::Acquire) {
+            if let Some(started) = *lock(&self.phase.next_head_started) {
+                (started + HEADER_READ_TIMEOUT, true)
+            } else {
+                (tokio::time::Instant::now() + KEEP_ALIVE_IDLE_TIMEOUT, false)
+            }
+        } else {
+            (tokio::time::Instant::from_std(deadline), true)
+        };
+        Box::pin(IdleSafeSleep {
+            inner: Box::pin(tokio::time::sleep_until(effective)),
+            phase: self.phase.clone(),
+            tightened,
+        })
+    }
+
+    fn reset(&self, sleep: &mut Pin<Box<dyn hyper::rt::Sleep>>, new_deadline: Instant) {
+        if let Some(sleep) = sleep.as_mut().downcast_mut_pin::<IdleSafeSleep>() {
+            let sleep = sleep.get_mut();
+            let (effective, tightened) = if self.phase.completed.load(Ordering::Acquire) {
+                if let Some(started) = *lock(&self.phase.next_head_started) {
+                    (started + HEADER_READ_TIMEOUT, true)
+                } else {
+                    (tokio::time::Instant::now() + KEEP_ALIVE_IDLE_TIMEOUT, false)
+                }
+            } else {
+                (tokio::time::Instant::from_std(new_deadline), true)
+            };
+            sleep.tightened = tightened;
+            sleep.inner.as_mut().reset(effective);
+        }
+    }
+
+    fn now(&self) -> Instant {
+        tokio::time::Instant::now().into_std()
+    }
+}
+
 async fn serve_socket(inner: Arc<Inner>, stream: tokio::net::TcpStream, peer: SocketAddr) {
     if !peer.ip().is_loopback() {
         return;
     }
     let _ = stream.set_nodelay(true);
+    let phase = Arc::new(ConnPhase::new());
+    let service_phase = phase.clone();
     let service = hyper::service::service_fn(move |request| {
         let inner = inner.clone();
-        async move { Ok::<_, Infallible>(handle(inner, request).await) }
+        let phase = service_phase.clone();
+        async move {
+            let response = handle(inner, request).await;
+            // Request headers + body have been consumed: clear any stale
+            // timestamp from this request so the next keep-alive idle period
+            // starts clean (and any pipelined next-request bytes arriving
+            // after this point get their own HEADER_READ_TIMEOUT).
+            *lock(&phase.next_head_started) = None;
+            phase.completed.store(true, Ordering::Release);
+            Ok::<_, Infallible>(response)
+        }
     });
-    let io = hyper_util::rt::TokioIo::new(stream);
-    // (The timer is what makes the header timeout apply.)
+    let io = hyper_util::rt::TokioIo::new(TrackedStream {
+        inner: stream,
+        phase: phase.clone(),
+    });
     if let Err(err) = hyper::server::conn::http1::Builder::new()
-        .timer(hyper_util::rt::TokioTimer::new())
+        .timer(IdleSafeTimer { phase })
         .header_read_timeout(HEADER_READ_TIMEOUT)
         .keep_alive(true)
         .serve_connection(io, service)
@@ -334,7 +667,9 @@ async fn serve_socket(inner: Arc<Inner>, stream: tokio::net::TcpStream, peer: So
 }
 
 fn full(bytes: impl Into<Bytes>) -> Body {
-    Full::new(bytes.into()).boxed_unsync()
+    Full::new(bytes.into())
+        .map_err(|never: Infallible| match never {})
+        .boxed_unsync()
 }
 
 fn empty(status: StatusCode) -> Response<Body> {
@@ -623,6 +958,119 @@ async fn handle_external(
     }
 }
 
+async fn handle_pool(
+    inner: &Inner,
+    path: &str,
+    request: Request<hyper::body::Incoming>,
+) -> Response<Body> {
+    let Some(pool) = inner.pool.as_ref() else {
+        return json_response(
+            StatusCode::NOT_FOUND,
+            &json!({ "error": "external MCP pool is not enabled on this engine" }),
+        );
+    };
+    let method = request.method().clone();
+    match (method, path) {
+        (Method::GET, "/mcp/pool/servers") => {
+            let servers = pool.list_servers().await;
+            json_response(StatusCode::OK, &json!({ "servers": servers }))
+        }
+        (Method::POST, "/mcp/pool/tools") => {
+            let body = match read_json_body(request).await {
+                Ok(v) => v,
+                Err(resp) => return resp,
+            };
+            let server = body
+                .get("server")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let search = body
+                .get("search")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let refresh = body
+                .get("refresh")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            match pool.list_tools(server, search, refresh).await {
+                Ok(tools) => json_response(StatusCode::OK, &json!({ "tools": tools })),
+                Err(err) => json_response(StatusCode::BAD_GATEWAY, &json!({ "error": err })),
+            }
+        }
+        (Method::POST, "/mcp/pool/schema") => {
+            let body = match read_json_body(request).await {
+                Ok(v) => v,
+                Err(resp) => return resp,
+            };
+            let Some(server) = body.get("server").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
+                return json_response(StatusCode::BAD_REQUEST, &json!({ "error": "missing `server`" }));
+            };
+            let Some(tool) = body.get("tool").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
+                return json_response(StatusCode::BAD_REQUEST, &json!({ "error": "missing `tool`" }));
+            };
+            match pool.tool_schema(server.to_owned(), tool.to_owned()).await {
+                Ok(schema) => json_response(
+                    StatusCode::OK,
+                    &serde_json::to_value(schema).unwrap_or_else(|_| json!({})),
+                ),
+                Err(err) => json_response(StatusCode::BAD_GATEWAY, &json!({ "error": err })),
+            }
+        }
+        (Method::POST, "/mcp/pool/call") => {
+            let body = match read_json_body(request).await {
+                Ok(v) => v,
+                Err(resp) => return resp,
+            };
+            let Some(server) = body.get("server").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
+                return json_response(StatusCode::BAD_REQUEST, &json!({ "error": "missing `server`" }));
+            };
+            let Some(tool) = body.get("tool").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
+                return json_response(StatusCode::BAD_REQUEST, &json!({ "error": "missing `tool`" }));
+            };
+            let arguments = body.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            match pool.call_tool(server.to_owned(), tool.to_owned(), arguments).await {
+                Ok(result) => json_response(
+                    StatusCode::OK,
+                    &serde_json::to_value(result).unwrap_or_else(|_| json!({})),
+                ),
+                Err(err) => json_response(StatusCode::BAD_GATEWAY, &json!({ "error": err })),
+            }
+        }
+        (_, "/mcp/pool/servers") => {
+            let mut resp = empty(StatusCode::METHOD_NOT_ALLOWED);
+            resp.headers_mut().insert("allow", HeaderValue::from_static("GET"));
+            resp
+        }
+        (_, "/mcp/pool/tools" | "/mcp/pool/schema" | "/mcp/pool/call") => {
+            let mut resp = empty(StatusCode::METHOD_NOT_ALLOWED);
+            resp.headers_mut().insert("allow", HeaderValue::from_static("POST"));
+            resp
+        }
+        _ => empty(StatusCode::NOT_FOUND),
+    }
+}
+
+async fn read_json_body(request: Request<hyper::body::Incoming>) -> Result<Value, Response<Body>> {
+    let bytes = http_body_util::Limited::new(request.into_body(), MAX_BODY)
+        .collect()
+        .await
+        .map_err(|_| json_response(StatusCode::PAYLOAD_TOO_LARGE, &json!({ "error": "request too large" })))?
+        .to_bytes();
+    if bytes.is_empty() {
+        return Ok(json!({}));
+    }
+    serde_json::from_slice::<Value>(&bytes).map_err(|err| {
+        json_response(
+            StatusCode::BAD_REQUEST,
+            &json!({ "error": format!("invalid JSON body: {err}") }),
+        )
+    })
+}
+
 async fn handle(inner: Arc<Inner>, request: Request<hyper::body::Incoming>) -> Response<Body> {
     let headers = request.headers().clone();
     // Any browser page carries `Origin`; nothing that should reach this does.
@@ -631,6 +1079,17 @@ async fn handle(inner: Arc<Inner>, request: Request<hyper::body::Incoming>) -> R
     }
     if !host_allowed(&headers, inner.port) {
         return refusal(StatusCode::FORBIDDEN, "host not allowed");
+    }
+    if request.uri().path().starts_with("/mcp/pool/") {
+        if find_grant(&inner, &headers).is_none() {
+            let mut response = refusal(StatusCode::UNAUTHORIZED, "missing or wrong token");
+            response
+                .headers_mut()
+                .insert("www-authenticate", HeaderValue::from_static("Bearer"));
+            return response;
+        }
+        let path = request.uri().path().to_owned();
+        return handle_pool(&inner, &path, request).await;
     }
     if let Some(server_id) = external_server_id(request.uri().path()).map(str::to_owned) {
         if find_grant(&inner, &headers).is_none() {
@@ -755,6 +1214,7 @@ async fn handle(inner: Arc<Inner>, request: Request<hyper::body::Incoming>) -> R
                                     tools.waits_on_background(),
                                     tools.side_chats_only(),
                                     tools.delegation(),
+                                    &tools.external_server_names(),
                                 ),
                                 "ttlMs": TOOLS_TTL_MS,
                                 "cacheScope": "private",
@@ -857,7 +1317,7 @@ fn sse_body<G: Send + 'static>(rx: mpsc::Receiver<Bytes>, guard: G) -> Body {
     let stream = futures::stream::unfold((rx, guard), |(mut rx, guard)| async move {
         rx.recv()
             .await
-            .map(|chunk| (Ok::<_, Infallible>(Frame::data(chunk)), (rx, guard)))
+            .map(|chunk| (Ok::<_, std::io::Error>(Frame::data(chunk)), (rx, guard)))
     });
     BodyExt::boxed_unsync(StreamBody::new(stream))
 }

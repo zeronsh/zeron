@@ -599,6 +599,19 @@ pub fn apply_run_env(cmd: &mut process::Command, env: &std::collections::BTreeMa
 }
 
 static PREFERRED_NODE_DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+static ZERON_CLI_BIN_DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+/// Put `dir` (containing the `zeron` CLI shim pointing at the running engine
+/// binary) on every agent child's PATH so `zeron mcp …` and `zeron tool …`
+/// work reliably in every agent shell (macOS `.app`, Linux, Windows, Cloud).
+pub fn set_zeron_cli_bin_dir(dir: std::path::PathBuf) {
+    let _ = ZERON_CLI_BIN_DIR.set(dir);
+}
+
+/// The directory [`set_zeron_cli_bin_dir`] set, if any.
+pub fn zeron_cli_bin_dir() -> Option<&'static std::path::Path> {
+    ZERON_CLI_BIN_DIR.get().map(std::path::PathBuf::as_path)
+}
 
 /// Put `dir` (a Node install's `bin`) right after an agent's own directory
 /// on every agent child's PATH and on installers' (once per process). A
@@ -636,6 +649,9 @@ fn compose_path<'a>(
 ) {
     let mut executable_dir: Vec<std::path::PathBuf> =
         executable_dir.into_iter().map(Into::into).collect();
+    if let Some(zeron_bin) = zeron_cli_bin_dir() {
+        executable_dir.push(zeron_bin.to_path_buf());
+    }
     if let Some(node) = preferred_node_dir() {
         executable_dir.push(node.to_path_buf());
     }

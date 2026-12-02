@@ -15,6 +15,7 @@
 pub mod gateway;
 pub mod local_store;
 pub mod oauth;
+pub mod pool;
 pub mod presets;
 mod requests;
 pub mod vault_client;
@@ -81,20 +82,24 @@ pub fn handles(method: &str) -> bool {
     )
 }
 
-/// Resolved upstream target and auth headers for [`McpGateway`].
+/// Resolved upstream target and auth headers for [`McpGateway`] and [`pool::McpClientPool`].
 #[derive(Clone)]
 pub struct ResolvedUpstream {
     pub url: String,
+    pub transport: McpTransport,
     pub headers: BTreeMap<String, String>,
     pub is_oauth: bool,
+    pub generation: Option<i64>,
 }
 
 impl std::fmt::Debug for ResolvedUpstream {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ResolvedUpstream")
             .field("url", &self.url)
+            .field("transport", &self.transport)
             .field("header_keys", &self.headers.keys().collect::<Vec<_>>())
             .field("is_oauth", &self.is_oauth)
+            .field("generation", &self.generation)
             .finish()
     }
 }
@@ -147,6 +152,8 @@ pub struct McpServers {
     answering: Mutex<std::collections::HashSet<String>>,
     /// This device's windows following the servers: who a request can ask.
     windows: Arc<std::sync::atomic::AtomicUsize>,
+    /// Shared upstream MCP client pool (lazily created once per engine).
+    pool: std::sync::OnceLock<Arc<pool::McpClientPool>>,
 }
 
 impl McpServers {
@@ -214,6 +221,7 @@ impl McpServers {
             requests: Mutex::new(Vec::new()),
             answering: Mutex::default(),
             windows: Arc::default(),
+            pool: std::sync::OnceLock::new(),
         });
 
         manager.publish_snapshot();
@@ -256,6 +264,7 @@ impl McpServers {
             requests: Mutex::new(Vec::new()),
             answering: Mutex::default(),
             windows: Arc::default(),
+            pool: std::sync::OnceLock::new(),
         });
         manager.publish_snapshot();
         manager
@@ -325,6 +334,29 @@ impl McpServers {
         Arc::new(McpGateway::new(self.clone()))
     }
 
+    /// Return (creating once) the engine-hosted [`pool::McpClientPool`] sharing
+    /// one upstream client per configured external MCP server.
+    pub fn pool(self: &Arc<Self>) -> Arc<pool::McpClientPool> {
+        self.pool
+            .get_or_init(|| pool::McpClientPool::new(self))
+            .clone()
+    }
+
+    /// Trait-object handle to [`Self::pool`] for `zeron-mcp`.
+    pub fn external_pool(self: &Arc<Self>) -> Arc<dyn zeron_mcp::ExternalMcpPool> {
+        self.pool()
+    }
+
+    pub(super) fn local_server(&self, id: &str) -> Option<LocalMcpServer> {
+        self.local_store.get(id)
+    }
+
+    fn invalidate_pool_server(&self, id: &str) {
+        if let Some(pool) = self.pool.get() {
+            pool.invalidate_server(id);
+        }
+    }
+
     /// Subscribe to live [`McpServersSnapshot`] updates.
     pub fn watch_snapshot(&self) -> watch::Receiver<McpServersSnapshot> {
         self.snapshot_tx.subscribe()
@@ -335,9 +367,13 @@ impl McpServers {
         self.build_snapshot()
     }
 
-    /// Cancel any pending interactive OAuth flows on engine shutdown.
+    /// Cancel any pending interactive OAuth flows and close pooled MCP
+    /// sessions (including shared local stdio child processes) on shutdown.
     pub fn shutdown(&self) {
         self.oauth_flows.shutdown();
+        if let Some(pool) = self.pool.get() {
+            pool.shutdown();
+        }
     }
 
     fn vault_client(&self) -> Option<Arc<VaultClient>> {
@@ -368,24 +404,66 @@ impl McpServers {
 
     /// Before a run: the vault's connections listed again if the last
     /// listing is older than [`RUN_REFRESH_AGE`] (another device may have
-    /// added, removed or switched a server since), waiting at most
+    /// added, removed or switched a server since), and any uncached ready
+    /// Vault connections batch-prefetched in ONE round trip (`grant_connections`)
+    /// so every MCP server is warm before the first call. Waits at most
     /// [`RUN_REFRESH_WAIT`]; past that, or offline, the run takes what's
-    /// known. Runs starting together share one listing.
+    /// known. Runs starting together share one listing/prefetch.
     pub async fn refresh_for_run(&self) {
         if self.vault_client_raw().is_none() {
             return;
         }
         let fresh = |listed: Option<Instant>| listed.is_some_and(|at| at.elapsed() < RUN_REFRESH_AGE);
-        if fresh(*lock(&self.vault_listed_at)) {
+        let needs_list = !fresh(*lock(&self.vault_listed_at));
+        let needs_prefetch = self.uncached_ready_vault_ids().is_some_and(|ids| !ids.is_empty());
+        if !needs_list && !needs_prefetch {
             return;
         }
         let _one = self.run_refresh.lock().await;
-        if fresh(*lock(&self.vault_listed_at)) {
+        if !fresh(*lock(&self.vault_listed_at))
+            && tokio::time::timeout(RUN_REFRESH_WAIT, self.refresh()).await.is_err()
+        {
+            tracing::warn!("mcp: the vault's servers didn't list in time; the run takes those known");
             return;
         }
-        if tokio::time::timeout(RUN_REFRESH_WAIT, self.refresh()).await.is_err() {
-            tracing::warn!("mcp: the vault's servers didn't list in time; the run takes those known");
+        if let Some(vault) = self.vault_client()
+            && let Some(ids) = self.uncached_ready_vault_ids()
+            && !ids.is_empty()
+        {
+            match tokio::time::timeout(RUN_REFRESH_WAIT, vault.grant_connections(&ids)).await {
+                Ok(Ok(reply)) => {
+                    for miss in reply.missing {
+                        if miss.error == "needs_reconnect" {
+                            self.mark_vault_reauth_required(strip_mcp_prefix(&miss.id), miss.message);
+                        }
+                    }
+                }
+                Ok(Err(err)) => {
+                    tracing::debug!(error = %err, "mcp: batch grant prefetch failed; falling back to per-server grants");
+                }
+                Err(_) => {
+                    tracing::debug!("mcp: batch grant prefetch timed out; falling back to per-server grants");
+                }
+            }
         }
+    }
+
+    fn uncached_ready_vault_ids(&self) -> Option<Vec<String>> {
+        let state = lock(&self.vault);
+        if state.disabled {
+            return None;
+        }
+        let client = state.client.as_ref()?;
+        let ready_ids: Vec<String> = state
+            .connections
+            .iter()
+            .filter(|c| c.enabled && (c.status == "connected" || c.auth_kind == "none"))
+            .map(|c| strip_mcp_prefix(&c.id).to_owned())
+            .collect();
+        if ready_ids.is_empty() {
+            return Some(Vec::new());
+        }
+        Some(client.uncached_ids(ready_ids.iter().map(String::as_str)))
     }
 
     /// Refresh Vault-backed MCP connections (best-effort when offline) and
@@ -527,16 +605,28 @@ impl McpServers {
         }
     }
 
-    /// Resolve upstream URL and auth headers for [`McpGateway`].
+    /// Resolve upstream URL and auth headers for [`McpGateway`] / [`pool::McpClientPool`].
     pub async fn resolve_upstream(
         &self,
         server_id: &str,
         force_refresh: bool,
     ) -> Result<ResolvedUpstream, String> {
+        self.resolve_upstream_with_generation(server_id, force_refresh, None)
+            .await
+    }
+
+    /// Like [`Self::resolve_upstream`], passing `failed_generation` on a 401
+    /// retry so already-refreshed grants aren't refreshed twice.
+    pub async fn resolve_upstream_with_generation(
+        &self,
+        server_id: &str,
+        force_refresh: bool,
+        failed_generation: Option<i64>,
+    ) -> Result<ResolvedUpstream, String> {
         if self.local_store.contains(server_id) {
             let result = self
                 .local_store
-                .resolve_upstream(server_id, force_refresh, &self.http)
+                .resolve_upstream_with_generation(server_id, force_refresh, failed_generation, &self.http)
                 .await;
             if result.is_err() {
                 self.publish_snapshot();
@@ -544,8 +634,10 @@ impl McpServers {
             let local = result?;
             return Ok(ResolvedUpstream {
                 url: local.url,
+                transport: local.transport,
                 headers: local.headers,
                 is_oauth: local.is_oauth,
+                generation: local.generation,
             });
         }
 
@@ -563,12 +655,24 @@ impl McpServers {
             .as_ref()
             .is_some_and(|c| c.auth_kind == "oauth");
 
-        match vault.grant_connection(server_id, force_refresh).await {
-            Ok(grant) => Ok(ResolvedUpstream {
-                url: grant.url,
-                headers: grant.headers,
-                is_oauth,
-            }),
+        match vault
+            .grant_connection_with_generation(server_id, force_refresh, failed_generation)
+            .await
+        {
+            Ok(grant) => {
+                let transport = if grant.transport == "sse" {
+                    McpTransport::Sse
+                } else {
+                    McpTransport::Http
+                };
+                Ok(ResolvedUpstream {
+                    url: grant.url,
+                    transport,
+                    headers: grant.headers,
+                    is_oauth,
+                    generation: Some(grant.generation),
+                })
+            }
             Err(err) => {
                 if err.is_needs_reconnect() {
                     self.mark_vault_reauth_required(server_id, err.message.clone());
@@ -859,9 +963,11 @@ impl McpServers {
                     },
                     last_error: None,
                     reauth_required: false,
+                    oauth_generation: 0,
                     updated_at: 0,
                 };
                 self.local_store.upsert(record)?;
+                self.invalidate_pool_server(&id);
                 return Ok(self.publish_snapshot());
             }
             McpTransport::Http | McpTransport::Sse => {
@@ -903,6 +1009,7 @@ impl McpServers {
                         .await?;
                     // If the server previously lived in local_store, remove the local copy.
                     let _ = self.local_store.delete(&id);
+                    self.invalidate_pool_server(&id);
                     return Ok(self.publish_snapshot());
                 }
 
@@ -915,6 +1022,7 @@ impl McpServers {
                     let _ = vault.delete_connection(&id).await;
                     self.remove_vault_cache(&id);
                 }
+                self.invalidate_pool_server(&id);
                 Ok(self.publish_snapshot())
             }
         }
@@ -1144,6 +1252,11 @@ impl McpServers {
             } else {
                 false
             },
+            oauth_generation: if same_auth {
+                existing.as_ref().map_or(0, |e| e.oauth_generation)
+            } else {
+                0
+            },
             updated_at: 0,
         };
         self.local_store.upsert(record)?;
@@ -1199,6 +1312,7 @@ impl McpServers {
         let id = strip_mcp_prefix(id.trim());
         if self.local_store.contains(id) {
             self.local_store.set_enabled(id, enabled)?;
+            self.invalidate_pool_server(id);
             return Ok(self.publish_snapshot());
         }
         if let Some(vault) = self.vault_client() {
@@ -1211,6 +1325,7 @@ impl McpServers {
                 .await
                 .map_err(|e| e.message)?;
             self.upsert_vault_cache(updated);
+            self.invalidate_pool_server(id);
             return Ok(self.publish_snapshot());
         }
         Err(format!("MCP server '{id}' not found"))
@@ -1241,6 +1356,7 @@ impl McpServers {
         if !removed {
             return Err(format!("MCP server '{id}' not found"));
         }
+        self.invalidate_pool_server(id);
         Ok(self.publish_snapshot())
     }
 
@@ -1251,11 +1367,13 @@ impl McpServers {
 
         if self.local_store.contains(id) {
             self.local_store.disconnect_auth(id)?;
+            self.invalidate_pool_server(id);
             return Ok(self.publish_snapshot());
         }
         if let Some(vault) = self.vault_client() {
             let updated = vault.disconnect_auth(id).await.map_err(|e| e.message)?;
             self.upsert_vault_cache(updated);
+            self.invalidate_pool_server(id);
             return Ok(self.publish_snapshot());
         }
         Err(format!("MCP server '{id}' not found"))
@@ -1402,6 +1520,7 @@ impl McpServers {
                 .await
                 .map_err(|e| e.message)?;
             self.upsert_vault_cache(updated);
+            self.invalidate_pool_server(server_id);
             self.publish_snapshot();
             Ok(())
         } else {
@@ -1419,6 +1538,7 @@ impl McpServers {
             self.local_store
                 .set_oauth_tokens(server_id, state, None)?
                 .ok_or_else(|| format!("MCP server '{server_id}' no longer exists"))?;
+            self.invalidate_pool_server(server_id);
             self.publish_snapshot();
             Ok(())
         }

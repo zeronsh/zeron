@@ -679,11 +679,12 @@ export class VaultConnections extends DurableObject<Env> {
     id: string,
     deviceId: string,
     parentId?: string,
-    forceRefresh?: boolean
+    forceRefresh?: boolean,
+    failedGeneration?: number
   ): Promise<VaultResult<ConnectionGrant>> {
     const owner = this.claim(userId);
     if (owner) return Promise.resolve(owner);
-    return this.guard(() => this.grantOne(id, deviceId, parentId, Boolean(forceRefresh)));
+    return this.guard(() => this.grantOne(id, deviceId, parentId, Boolean(forceRefresh), failedGeneration));
   }
 
   grantMany(
@@ -717,7 +718,8 @@ export class VaultConnections extends DurableObject<Env> {
     id: string,
     deviceId: string,
     parentId: string | undefined,
-    forceRefresh: boolean
+    forceRefresh: boolean,
+    failedGeneration?: number
   ): Promise<VaultResult<ConnectionGrant>> {
     let refreshed = false;
     for (let pass = 0; pass < 4; pass++) {
@@ -768,10 +770,15 @@ export class VaultConnections extends DurableObject<Env> {
       const now = Date.now();
       const hasRefresh = Boolean(material.refreshToken);
       const expiringSoon = material.expiresAt !== undefined && material.expiresAt - now <= OAUTH_REFRESH_LEAD_MS;
-      const shouldRefresh = !refreshed && hasRefresh && (forceRefresh || expiringSoon);
+      // If another caller or device already refreshed past the generation that
+      // got a 401, return the fresh token instead of double-refreshing (which
+      // breaks rotating refresh tokens with invalid_grant).
+      const alreadyRefreshed = forceRefresh && failedGeneration !== undefined && row.generation > failedGeneration;
+      const effectiveForceRefresh = forceRefresh && !alreadyRefreshed;
+      const shouldRefresh = !refreshed && hasRefresh && (effectiveForceRefresh || expiringSoon);
 
       const stillValid = material.expiresAt === undefined || material.expiresAt > now;
-      if (shouldRefresh && !forceRefresh && stillValid && now - (row.last_attempt_at ?? 0) < CONNECTION_REFRESH_BACKOFF_MS) {
+      if (shouldRefresh && !effectiveForceRefresh && stillValid && now - (row.last_attempt_at ?? 0) < CONNECTION_REFRESH_BACKOFF_MS) {
         return ok(this.oauthGrant(row, transport, material));
       }
 
@@ -791,7 +798,7 @@ export class VaultConnections extends DurableObject<Env> {
       if (done.kind === "reauth") return fail("needs_reconnect", `oauth refresh rejected: ${done.reason}`);
       if (done.kind === "ssrf") return fail("bad_request", done.reason);
       if (this.row(id)?.generation !== row.generation) continue;
-      if (!forceRefresh && (material.expiresAt === undefined || material.expiresAt > Date.now())) {
+      if (!effectiveForceRefresh && (material.expiresAt === undefined || material.expiresAt > Date.now())) {
         return ok(this.oauthGrant(row, transport, material));
       }
       return fail("upstream", `oauth refresh failed: ${done.reason}`);
@@ -838,14 +845,116 @@ export class VaultConnections extends DurableObject<Env> {
     }
 
     const keyring = await this.keyring();
-    const params = new URLSearchParams({
-      grant_type: "refresh_token",
-      refresh_token: material.refreshToken,
-      client_id: material.clientId
-    });
-    if (material.clientSecret) params.set("client_secret", material.clientSecret);
-    if (material.scopes && material.scopes.length > 0) params.set("scope", material.scopes.join(" "));
-    if (material.resource) params.set("resource", material.resource);
+
+    const postRefresh = async (
+      includeScope: boolean,
+      basicAuth: boolean
+    ): Promise<
+      | { readonly kind: "ok"; readonly next: OAuthMaterial }
+      | { readonly kind: "reauth"; readonly reason: string; readonly status: number; readonly oauthError?: string }
+      | { readonly kind: "transient"; readonly reason: string; readonly status?: number; readonly oauthError?: string }
+    > => {
+      const params = new URLSearchParams({
+        grant_type: "refresh_token",
+        refresh_token: material.refreshToken!
+      });
+      const headers: Record<string, string> = {
+        "content-type": "application/x-www-form-urlencoded",
+        accept: "application/json"
+      };
+      if (basicAuth && material.clientSecret) {
+        const formEncode = (v: string) => encodeURIComponent(v).replace(/%20/g, "+");
+        const creds = `${formEncode(material.clientId)}:${formEncode(material.clientSecret)}`;
+        headers.authorization = `Basic ${btoa(creds)}`;
+      } else {
+        params.set("client_id", material.clientId);
+        if (material.clientSecret) params.set("client_secret", material.clientSecret);
+      }
+      if (includeScope && material.scopes && material.scopes.length > 0) {
+        params.set("scope", material.scopes.join(" "));
+      }
+      if (material.resource) params.set("resource", material.resource);
+
+      const response = await fetch(tokenUrl.href, {
+        method: "POST",
+        redirect: "manual",
+        signal: AbortSignal.timeout(TOKEN_TIMEOUT_MS),
+        headers,
+        body: params.toString()
+      });
+
+      if (response.status >= 300 && response.status < 400) {
+        return { kind: "transient", reason: `token endpoint redirect refused (${response.status})`, status: response.status };
+      }
+
+      let body: Record<string, unknown> | undefined;
+      try {
+        const parsed: unknown = JSON.parse(await textUpTo(response, MAX_TOKEN_RESPONSE_BYTES));
+        if (isPlainObject(parsed)) body = parsed;
+      } catch (error) {
+        // (Its time ran out mid-answer: not an answer at all.)
+        if (error instanceof DOMException) throw error;
+        body = undefined;
+      }
+
+      if (response.ok) {
+        const accessToken = typeof body?.access_token === "string" ? body.access_token : "";
+        if (!accessToken || accessToken.length > MAX_TOKEN_LENGTH || CRLF_RE.test(accessToken)) {
+          return { kind: "transient", reason: "token response missing valid access_token", status: response.status };
+        }
+        const nextRefresh =
+          typeof body?.refresh_token === "string" && body.refresh_token.length > 0 && body.refresh_token.length <= MAX_TOKEN_LENGTH
+            ? body.refresh_token
+            : material.refreshToken;
+        const nextTokenType =
+          typeof body?.token_type === "string" && TOKEN_TYPE_RE.test(body.token_type)
+            ? body.token_type
+            : material.tokenType;
+        const rawExpiresIn = body?.expires_in;
+        const expiresInSecs =
+          typeof rawExpiresIn === "number"
+            ? rawExpiresIn
+            : typeof rawExpiresIn === "string" && /^\d+(?:\.\d+)?$/.test(rawExpiresIn)
+              ? Number(rawExpiresIn)
+              : undefined;
+        const nextExpiresAt =
+          expiresInSecs !== undefined && Number.isFinite(expiresInSecs) && expiresInSecs > 0
+            ? Date.now() + Math.floor(expiresInSecs * 1000)
+            : undefined;
+        const nextScopes =
+          typeof body?.scope === "string" && body.scope.trim().length > 0
+            ? parseScopes(body.scope.trim().split(/\s+/)) ?? material.scopes
+            : material.scopes;
+
+        return {
+          kind: "ok",
+          next: {
+            kind: "oauth",
+            accessToken,
+            refreshToken: nextRefresh,
+            tokenEndpoint: tokenUrl.href,
+            clientId: material.clientId,
+            ...(nextTokenType !== undefined ? { tokenType: nextTokenType } : {}),
+            ...(nextExpiresAt !== undefined ? { expiresAt: nextExpiresAt } : {}),
+            ...(material.clientSecret !== undefined ? { clientSecret: material.clientSecret } : {}),
+            ...(nextScopes !== undefined ? { scopes: nextScopes } : {}),
+            ...(material.resource !== undefined ? { resource: material.resource } : {})
+          }
+        };
+      }
+
+      const oauthError = typeof body?.error === "string" ? body.error : undefined;
+      // (Its code alone, as RFC 6749 spells one: its description is the
+      // endpoint's free text, and this is logged and shown.)
+      const reason = oauthError !== undefined && OAUTH_ERROR_RE.test(oauthError) ? oauthError : `HTTP ${response.status}`;
+      const isReauth =
+        response.status === 401 ||
+        (response.status === 400 &&
+          (oauthError === "invalid_grant" || oauthError === "unauthorized_client" || oauthError === "access_denied"));
+      return isReauth
+        ? { kind: "reauth", reason, status: response.status, ...(oauthError !== undefined ? { oauthError } : {}) }
+        : { kind: "transient", reason, status: response.status, ...(oauthError !== undefined ? { oauthError } : {}) };
+    };
 
     let outcome:
       | { readonly kind: "ok"; readonly next: OAuthMaterial }
@@ -853,87 +962,38 @@ export class VaultConnections extends DurableObject<Env> {
       | { readonly kind: "transient"; readonly reason: string };
 
     try {
-      const response = await fetch(tokenUrl.href, {
-        method: "POST",
-        redirect: "manual",
-        signal: AbortSignal.timeout(TOKEN_TIMEOUT_MS),
-        headers: {
-          "content-type": "application/x-www-form-urlencoded",
-          accept: "application/json"
-        },
-        body: params.toString()
-      });
+      let includeScope = Boolean(material.scopes && material.scopes.length > 0);
+      let basicAuth = false;
+      let attempt = await postRefresh(includeScope, basicAuth);
 
-      if (response.status >= 300 && response.status < 400) {
-        outcome = { kind: "transient", reason: `token endpoint redirect refused (${response.status})` };
-      } else {
-        let body: Record<string, unknown> | undefined;
-        try {
-          const parsed: unknown = JSON.parse(await textUpTo(response, MAX_TOKEN_RESPONSE_BYTES));
-          if (isPlainObject(parsed)) body = parsed;
-        } catch (error) {
-          // (Its time ran out mid-answer: not an answer at all.)
-          if (error instanceof DOMException) throw error;
-          body = undefined;
+      // Retry at most twice for strict RFC 6749 providers regardless of the
+      // order in which the IdP validates client auth vs. refresh scopes:
+      // 1. RFC 6749 §2.3.1 client_secret_basic when a client secret is present.
+      // 2. RFC 6749 §6 omitting `scope` when the IdP rejects `invalid_scope`.
+      for (let retry = 0; retry < 2 && attempt.kind !== "ok"; retry++) {
+        if (
+          !basicAuth &&
+          Boolean(material.clientSecret) &&
+          (attempt.status === 401 || attempt.oauthError === "invalid_client" || attempt.oauthError === "unauthorized_client")
+        ) {
+          basicAuth = true;
+          attempt = await postRefresh(includeScope, basicAuth);
+          continue;
         }
-
-        if (response.ok) {
-          const accessToken = typeof body?.access_token === "string" ? body.access_token : "";
-          if (!accessToken || accessToken.length > MAX_TOKEN_LENGTH || CRLF_RE.test(accessToken)) {
-            outcome = { kind: "transient", reason: "token response missing valid access_token" };
-          } else {
-            const nextRefresh =
-              typeof body?.refresh_token === "string" && body.refresh_token.length > 0 && body.refresh_token.length <= MAX_TOKEN_LENGTH
-                ? body.refresh_token
-                : material.refreshToken;
-            const nextTokenType =
-              typeof body?.token_type === "string" && TOKEN_TYPE_RE.test(body.token_type)
-                ? body.token_type
-                : material.tokenType;
-            const rawExpiresIn = body?.expires_in;
-            const expiresInSecs =
-              typeof rawExpiresIn === "number"
-                ? rawExpiresIn
-                : typeof rawExpiresIn === "string" && /^\d+(?:\.\d+)?$/.test(rawExpiresIn)
-                  ? Number(rawExpiresIn)
-                  : undefined;
-            const nextExpiresAt =
-              expiresInSecs !== undefined && Number.isFinite(expiresInSecs) && expiresInSecs > 0
-                ? Date.now() + Math.floor(expiresInSecs * 1000)
-                : undefined;
-            const nextScopes =
-              typeof body?.scope === "string" && body.scope.trim().length > 0
-                ? parseScopes(body.scope.trim().split(/\s+/)) ?? material.scopes
-                : material.scopes;
-
-            outcome = {
-              kind: "ok",
-              next: {
-                kind: "oauth",
-                accessToken,
-                refreshToken: nextRefresh,
-                tokenEndpoint: tokenUrl.href,
-                clientId: material.clientId,
-                ...(nextTokenType !== undefined ? { tokenType: nextTokenType } : {}),
-                ...(nextExpiresAt !== undefined ? { expiresAt: nextExpiresAt } : {}),
-                ...(material.clientSecret !== undefined ? { clientSecret: material.clientSecret } : {}),
-                ...(nextScopes !== undefined ? { scopes: nextScopes } : {}),
-                ...(material.resource !== undefined ? { resource: material.resource } : {})
-              }
-            };
-          }
-        } else {
-          const oauthError = typeof body?.error === "string" ? body.error : undefined;
-          // (Its code alone, as RFC 6749 spells one: its description is the
-          // endpoint's free text, and this is logged and shown.)
-          const reason = oauthError !== undefined && OAUTH_ERROR_RE.test(oauthError) ? oauthError : `HTTP ${response.status}`;
-          const isReauth =
-            response.status === 401 ||
-            (response.status === 400 &&
-              (oauthError === "invalid_grant" || oauthError === "unauthorized_client" || oauthError === "access_denied"));
-          outcome = isReauth ? { kind: "reauth", reason } : { kind: "transient", reason };
+        if (includeScope && attempt.oauthError === "invalid_scope") {
+          includeScope = false;
+          attempt = await postRefresh(includeScope, basicAuth);
+          continue;
         }
+        break;
       }
+
+      outcome =
+        attempt.kind === "ok"
+          ? { kind: "ok", next: attempt.next }
+          : attempt.kind === "reauth"
+            ? { kind: "reauth", reason: attempt.reason }
+            : { kind: "transient", reason: attempt.reason };
     } catch (error) {
       outcome = { kind: "transient", reason: errorMessage(error).slice(0, 200) };
     }

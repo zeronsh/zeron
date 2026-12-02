@@ -173,8 +173,10 @@ name (default: the local engine's device).
 | `archive_chat`     | `Mutate setChatArchived`                                  |
 | `task_status`      | `ListDelegatedTasks` (background delegation only)          |
 | `cancel_task`      | `UpdateDelegatedTask cancel` (background delegation only)  |
-| `show_visual`      | `PublishVisual {chatId, title, script, assets}` (origin chat only; assets base64 by name, read by the MCP server from the agent's cwd) |
+| `show_visual`      | `PublishVisual {chatId, title, script, assets}` (origin chat only; pass `guide: true` for the full Luau API reference) |
 | `show_image`       | `PublishImage {chatId, name, data}` (origin chat only; the file base64, read by the MCP server from the agent's cwd) |
+| `mcp_tools`        | Engine-hosted `McpClientPool` discovery: list/search tools or fetch one tool's full `inputSchema` (fallback when shell CLI isn't used) |
+| `mcp_call`         | Execute one tool on a connected external MCP server through `McpClientPool` |
 
 Watch streams are the engine's only read surface (there is no one-shot "get
 transcript" RPC); a snapshot is "subscribe, take the first item, drop" — drop
@@ -438,6 +440,23 @@ When using individual tools, launch **all** chats/messages with `wait: false`
 first, then collect replies with `wait_for_turn`. Waiting on each individual
 launch before issuing the next serializes work at the caller, even though
 both the MCP transport and engine support concurrent chat runs.
+
+## External MCP pool & stateless agent CLI
+
+Managed external MCP servers (Linear, Slack, Notion, Sentry, custom remote HTTP/SSE servers, and local stdio servers configured in **Settings → MCP**) are owned by one engine-hosted `McpClientPool` (`crates/engine/src/mcp_servers/pool.rs`) instead of injecting every external server's raw schema and spawning per-chat `mcp-proxy` processes into each harness:
+
+- **One shared upstream client per server**: Streamable HTTP (persistent connection pool, tracked `Mcp-Session-Id` + `MCP-Protocol-Version`, transparent `404` expired-session recovery, and generation-aware single-flight `401` OAuth refresh), legacy SSE (shared `GET` stream + same-origin `event: endpoint` POST), and local stdio (single lazily spawned child process reaped after idle TTL).
+- **Paginated & cached `tools/list`**: follows `nextCursor` across all pages so large servers never lose tools, caches per server with TTL, and invalidates on `notifications/tools/list_changed` or server edits/auth changes.
+- **Run-scoped stateless CLI**: every agent run receives `ZERON_MCP_URL` (`http://127.0.0.1:<port>/mcp`) and `ZERON_MCP_TOKEN_FILE` (a `0600` file inside a `0700` per-engine directory, revoked and unlinked when the run's `Grant` drops), plus `{data_dir}/bin` on `PATH` so `zeron` resolves to the running engine binary. Fast-path std-only subcommands (`crates/mcp/src/cli.rs`) short-circuit before clap/tokio/engine setup (~2 ms startup):
+  - `zeron mcp servers [--json]`
+  - `zeron mcp tools [<server>] [--search <query>] [--refresh] [--json]`
+  - `zeron mcp schema <server> <tool> [--json]`
+  - `zeron mcp call <server> <tool> [<json_args>] [--stdin] [--json]`
+  - `zeron tool list [--search <query>] [--json]`
+  - `zeron tool schema <name> [--json]`
+  - `zeron tool call <name> [<json_args>] [--stdin] [--json]`
+- **Minimal token footprint + no-shell fallback**: `initialize` / `server/discover` `instructions` list currently connected external server names plus the concise `zeron mcp` CLI commands, and two compact fallback tools (`mcp_tools` and `mcp_call`) expose the same pool directly over MCP when an agent cannot run shell commands. Keeping Zeron's own tool catalog compact (moving `show_visual`'s full Luau API guide to `show_visual { guide: true }` / `zeron tool schema show_visual`) ensures the entire toolset fits comfortably under strict harness eager-tool caps (such as Antigravity's ~60 KiB limit).
+- **Legacy direct injection escape hatch**: set `ZERON_DIRECT_MCP=1` on the engine if you explicitly want managed external servers stamped directly into `RunRequest.extra_mcp` (per-server loopback gateway `/mcp/server/{id}` + `mcp-proxy` fallback) instead of pooled discovery.
 
 ## Smoke recipe
 

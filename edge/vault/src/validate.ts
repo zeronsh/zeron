@@ -103,7 +103,11 @@ export const isConnectionGrantRequest = (value: unknown): value is ConnectionGra
     typeof request.sig === "string" &&
     request.sig.length > 0 &&
     request.sig.length <= MAX_SIG_CHARS &&
-    (request.forceRefresh === undefined || typeof request.forceRefresh === "boolean")
+    (request.forceRefresh === undefined || typeof request.forceRefresh === "boolean") &&
+    (request.failedGeneration === undefined ||
+      (typeof request.failedGeneration === "number" &&
+        Number.isSafeInteger(request.failedGeneration) &&
+        request.failedGeneration >= 0))
   );
 };
 

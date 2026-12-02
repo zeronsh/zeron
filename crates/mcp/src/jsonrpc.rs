@@ -74,25 +74,43 @@ Your own subagent tools are turned off in Zeron's settings: where you would star
 subagent, delegate through Zeron chats instead, with `create_chats` (or `create_chat`).";
 
 /// What `initialize` tells the agent: with when to say it waits where it's
-/// offered `wait_on_background`, and the side-chat rule when its host turned
-/// the agent's own subagents off.
+/// offered `wait_on_background`, the side-chat rule when its host turned
+/// the agent's own subagents off, and the compact external MCP CLI + fallback
+/// discovery note whenever external MCP servers are connected.
 pub(crate) fn instructions(
     waits: bool,
     side_chats_only: bool,
     delegation: crate::Delegation,
+    external_servers: &[String],
 ) -> std::borrow::Cow<'static, str> {
     let parallel = match delegation {
         crate::Delegation::Off => PARALLEL,
         crate::Delegation::Parent => DELEGATES,
         crate::Delegation::Child => DELEGATE,
     };
-    if !waits && !side_chats_only && delegation == crate::Delegation::Off {
+    if !waits
+        && !side_chats_only
+        && delegation == crate::Delegation::Off
+        && external_servers.is_empty()
+    {
         return INSTRUCTIONS.into();
     }
     let waits = if waits { WAITS_ON_BACKGROUND } else { "" };
     let side_chats = if side_chats_only { SIDE_CHATS_ONLY } else { "" };
+    let external = if external_servers.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\n\nConnected external MCP servers: {}.\n\
+             Use the `zeron` CLI in your shell for external MCP tools (fast, stateless): \
+             `zeron mcp tools [server] [--search <q>]`, `zeron mcp schema <server> <tool>`, \
+             `zeron mcp call <server> <tool> '<json>'`. \
+             Without shell access, use `mcp_tools` and `mcp_call`.",
+            external_servers.join(", ")
+        )
+    };
     let base = INSTRUCTIONS.replace(PARALLEL, parallel);
-    format!("{base}{waits}{side_chats}").into()
+    format!("{base}{waits}{side_chats}{external}").into()
 }
 
 /// How often a call still running reports progress. Clients abort a call
@@ -296,7 +314,12 @@ pub async fn handle_request(tools: &Tools, id: Value, method: &str, params: Valu
                         "name": "zeron",
                         "version": env!("CARGO_PKG_VERSION"),
                     },
-                    "instructions": instructions(tools.waits_on_background(), tools.side_chats_only(), tools.delegation()),
+                    "instructions": instructions(
+                        tools.waits_on_background(),
+                        tools.side_chats_only(),
+                        tools.delegation(),
+                        &tools.external_server_names(),
+                    ),
                 }),
             )
         }
@@ -503,18 +526,18 @@ mod tests {
 
     #[test]
     fn side_chats_only_instructions_add_the_delegation_rule() {
-        assert_eq!(instructions(false, false, crate::Delegation::Off), INSTRUCTIONS);
-        let side_chats = instructions(false, true, crate::Delegation::Off);
+        assert_eq!(instructions(false, false, crate::Delegation::Off, &[]), INSTRUCTIONS);
+        let side_chats = instructions(false, true, crate::Delegation::Off, &[]);
         assert!(side_chats.starts_with(INSTRUCTIONS));
         assert!(side_chats.ends_with("with `create_chats` (or `create_chat`)."));
     }
 
     #[test]
     fn background_delegation_replaces_waiting_with_ending_the_turn() {
-        let parent = instructions(false, false, crate::Delegation::Parent);
+        let parent = instructions(false, false, crate::Delegation::Parent, &[]);
         assert!(!parent.contains(PARALLEL) && parent.contains(DELEGATES));
         assert!(parent.contains("show_image"), "the rest stands");
-        let child = instructions(true, false, crate::Delegation::Child);
+        let child = instructions(true, false, crate::Delegation::Child, &[]);
         assert!(child.contains(DELEGATE) && child.ends_with(WAITS_ON_BACKGROUND));
     }
 
@@ -557,11 +580,15 @@ mod tests {
     #[test]
     fn only_an_agent_offered_wait_on_background_is_told_when_to_use_it() {
         assert!(!INSTRUCTIONS.contains("wait_on_background"));
-        let waits = instructions(true, false, crate::Delegation::Off);
+        let waits = instructions(true, false, crate::Delegation::Off, &[]);
         assert!(waits.starts_with(INSTRUCTIONS));
         assert!(waits.contains("call `wait_on_background`"));
-        let both = instructions(true, true, crate::Delegation::Off);
+        let both = instructions(true, true, crate::Delegation::Off, &[]);
         assert!(both.contains("call `wait_on_background`"));
         assert!(both.ends_with("with `create_chats` (or `create_chat`)."));
+        let with_ext = instructions(false, false, crate::Delegation::Off, &["linear".into(), "slack".into()]);
+        assert!(with_ext.contains("Connected external MCP servers: linear, slack."));
+        assert!(with_ext.contains("zeron mcp tools"));
+        assert!(with_ext.contains("mcp_tools"));
     }
 }

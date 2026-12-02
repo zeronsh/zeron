@@ -720,6 +720,11 @@ pub struct RunnerIdentity {
     config: RunnerConfig,
     key: Ed25519KeyPair,
     last_ts: Mutex<i64>,
+    /// Shared replay-fence serializer for every Vault grant signed by this
+    /// runner (`CredentialBroker` and `VaultClient` share one device key and
+    /// one edge replay fence, so concurrent signed grants must reach the edge
+    /// in strict `ts` order).
+    grant_lock: tokio::sync::Mutex<()>,
 }
 
 impl std::fmt::Debug for RunnerIdentity {
@@ -785,6 +790,7 @@ impl RunnerIdentity {
             config,
             key,
             last_ts: Mutex::new(0),
+            grant_lock: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -811,6 +817,13 @@ impl RunnerIdentity {
     /// The raw 32-byte public key, base64url without padding.
     pub fn public_key(&self) -> String {
         B64URL.encode(self.key.public_key().as_ref())
+    }
+
+    /// Serialize signed Vault grant requests across all callers using this
+    /// runner's device key (`CredentialBroker` and `VaultClient`), keeping
+    /// timestamps strictly ordered at the edge replay fence.
+    pub async fn lock_grant(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.grant_lock.lock().await
     }
 
     /// Unix ms, strictly greater than every `ts` this identity handed out

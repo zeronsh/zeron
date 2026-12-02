@@ -494,6 +494,10 @@ export interface ConnectionGrantRequest {
   readonly ts: number;
   readonly sig: string;
   readonly forceRefresh?: boolean;
+  /** When `forceRefresh` is true after an upstream 401, the generation of
+   * the grant that failed. If the vault has already advanced past it, the
+   * fresh grant is returned without triggering a second OAuth refresh. */
+  readonly failedGeneration?: number;
 }
 
 /** Short-lived grant for one connection. Never includes refreshToken or clientSecret. */
