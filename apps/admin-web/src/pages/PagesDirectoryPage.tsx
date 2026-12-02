@@ -111,7 +111,7 @@ export function PagesDirectoryPage(props: PagesDirectoryPageProps) {
 
   return (
     <div class="page-view pages-dir-view">
-      {/* Header */}
+      {/* 52px Page Header */}
       <header class="page-header">
         <div class="page-header-left">
           <button
@@ -125,13 +125,13 @@ export function PagesDirectoryPage(props: PagesDirectoryPageProps) {
 
           <div class="page-breadcrumb">
             <h1 class="page-title">Pages</h1>
-            <span class="page-breadcrumb-sep" aria-hidden="true">/</span>
-            <span class="page-breadcrumb-sub">Directory</span>
+            <span class="page-crumb-sep" aria-hidden="true">/</span>
+            <span class="page-crumb-sub">Directory</span>
           </div>
         </div>
 
         <div class="page-header-right">
-          <Tooltip delay={300}>
+          <Tooltip delay={350}>
             <TooltipTrigger
               render={(tProps) => (
                 <button
@@ -150,149 +150,151 @@ export function PagesDirectoryPage(props: PagesDirectoryPageProps) {
         </div>
       </header>
 
-      <div class="pages-dir-scroll">
-        {/* Open typographic overview band */}
-        <section class="overview-band" aria-label="Pages overview">
-          <div class="overview-grid pages-overview-grid">
-            <div class="overview-stat">
-              <div class="overview-label">Total pages</div>
-              <div class="overview-value" title={formatExactCount(totalAll())}>
-                {formatCount(totalAll())}
-              </div>
-            </div>
-            <div class="overview-stat">
-              <div class="overview-label">Public</div>
-              <div class="overview-value pages-stat-public" title={formatExactCount(props.publicCount)}>
-                {formatCount(props.publicCount)}
-              </div>
-            </div>
-            <div class="overview-stat">
-              <div class="overview-label">Private</div>
-              <div class="overview-value" title={formatExactCount(props.privateCount)}>
-                {formatCount(props.privateCount)}
-              </div>
-            </div>
-            <div class="overview-stat">
-              <div class="overview-label">Revisions</div>
-              <div class="overview-value" title={formatExactCount(props.totalVersions)}>
-                {formatCount(props.totalVersions)}
-              </div>
-            </div>
-          </div>
-        </section>
+      {/* Open Typographic Overview Band (matches ErrorsPage) */}
+      <section class="overview-band" aria-label="Pages overview">
+        <div class="metrics-row">
+          <button
+            type="button"
+            class={{
+              "metric-item": true,
+              "metric-interactive": true,
+              active: props.filters.visibility === "all" && !props.filters.author,
+            }}
+            onClick={() => props.onUpdateFilters({ visibility: "all", author: "", offset: 0 })}
+          >
+            <span class="metric-label">Total pages</span>
+            <span class="metric-value tabular" title={formatExactCount(totalAll())}>
+              {formatCount(totalAll())}
+            </span>
+          </button>
 
-        {/* Filter bar */}
-        <section class="filter-bar" aria-label="Filter pages">
-          <div class="filter-bar-left">
-            <div class="search-field">
-              <SearchIcon size={13} class="search-field-icon" />
-              <input
-                type="search"
-                class="search-input"
-                placeholder="Search title, slug, description, or author…"
-                aria-label="Search pages"
-                value={props.searchDraft}
-                onInput={(e) => props.onSearchDraftChange(e.currentTarget.value)}
-              />
-              <Show when={props.searchDraft.length > 0}>
-                <button
-                  type="button"
-                  class="search-clear"
-                  aria-label="Clear search"
-                  onClick={() => props.onSearchDraftChange("")}
-                >
-                  <CloseIcon size={12} />
-                </button>
-              </Show>
-            </div>
-
-            <SegmentedControl
-              value={props.filters.visibility}
-              onValueChange={(next) => {
-                if (next === "all" || next === "private" || next === "public") {
-                  props.onUpdateFilters({ visibility: next as PageVisibilityFilter, offset: 0 });
-                }
+          <button
+            type="button"
+            class={{
+              "metric-item": true,
+              "metric-interactive": true,
+              active: props.filters.visibility === "public",
+            }}
+            onClick={() =>
+              props.onUpdateFilters({
+                visibility: props.filters.visibility === "public" ? "all" : "public",
+                offset: 0,
+              })
+            }
+          >
+            <span class="metric-label">Public</span>
+            <span
+              class={{
+                "metric-value": true,
+                tabular: true,
+                "metric-success": props.publicCount > 0,
               }}
-              class="seg-control"
-              aria-label="Visibility filter"
+              title={formatExactCount(props.publicCount)}
             >
-              <SegmentedControlIndicator class="seg-indicator" />
-              <SegmentedControlItem value="all" class="seg-item">All</SegmentedControlItem>
-              <SegmentedControlItem value="private" class="seg-item">Private</SegmentedControlItem>
-              <SegmentedControlItem value="public" class="seg-item">Public</SegmentedControlItem>
-            </SegmentedControl>
+              {formatCount(props.publicCount)}
+            </span>
+          </button>
 
-            <Show when={props.authors.length > 0}>
-              <Select
-                modal={false}
-                items={authorOptions()}
-                value={props.filters.author || ALL_SENTINEL}
-                onValueChange={(next) => {
-                  if (!next) return;
-                  props.onUpdateFilters({
-                    author: next === ALL_SENTINEL ? "" : next,
-                    offset: 0,
-                  });
-                }}
-              >
-                <SelectTrigger
-                  class={{ "facet-select-trigger": true, active: Boolean(props.filters.author) }}
-                  aria-label="Filter by author"
-                >
-                  <span class="facet-select-label">{activeAuthorLabel()}</span>
-                  <ChevronDownIcon size={12} class="facet-select-chevron" />
-                </SelectTrigger>
-                <SelectContent class="select-content" sideOffset={4}>
-                  <For each={authorOptions()}>
-                    {(opt) => (
-                      <SelectItem value={opt.value} class="select-item">
-                        <span>{opt.label}</span>
-                        <SelectItemIndicator class="select-item-check">
-                          <CheckIcon size={12} />
-                        </SelectItemIndicator>
-                      </SelectItem>
-                    )}
-                  </For>
-                </SelectContent>
-              </Select>
-            </Show>
+          <button
+            type="button"
+            class={{
+              "metric-item": true,
+              "metric-interactive": true,
+              active: props.filters.visibility === "private",
+            }}
+            onClick={() =>
+              props.onUpdateFilters({
+                visibility: props.filters.visibility === "private" ? "all" : "private",
+                offset: 0,
+              })
+            }
+          >
+            <span class="metric-label">Private</span>
+            <span class="metric-value tabular" title={formatExactCount(props.privateCount)}>
+              {formatCount(props.privateCount)}
+            </span>
+          </button>
 
-            <Show when={hasActiveFilters()}>
+          <div class="metric-item">
+            <span class="metric-label">Revisions</span>
+            <span class="metric-value tabular" title={formatExactCount(props.totalVersions)}>
+              {formatCount(props.totalVersions)}
+            </span>
+          </div>
+        </div>
+      </section>
+
+      {/* Single-Row Search & Filter Bar (matches ErrorsPage) */}
+      <div class="filter-bar" role="region" aria-label="Filter pages">
+        <div class="filter-bar-left">
+          <div class="inline-search">
+            <SearchIcon size={13} class="inline-search-icon" />
+            <input
+              type="search"
+              class="inline-search-input"
+              placeholder="Search title, slug, or author…"
+              aria-label="Search pages"
+              value={props.searchDraft}
+              onInput={(e) => props.onSearchDraftChange(e.currentTarget.value)}
+            />
+            <Show when={props.searchDraft.length > 0}>
               <button
                 type="button"
-                class="btn btn-ghost btn-xs"
-                onClick={() => props.onResetFilters()}
+                class="search-clear-btn"
+                aria-label="Clear search"
+                onClick={() => props.onSearchDraftChange("")}
               >
-                Reset
+                <CloseIcon size={12} />
               </button>
             </Show>
           </div>
 
-          <div class="filter-bar-right">
-            <span class="filter-count">
-              {formatExactCount(props.total)} {props.total === 1 ? "page" : "pages"}
-            </span>
+          <SegmentedControl
+            value={props.filters.visibility}
+            onValueChange={(next) => {
+              if (next === "all" || next === "private" || next === "public") {
+                props.onUpdateFilters({ visibility: next as PageVisibilityFilter, offset: 0 });
+              }
+            }}
+            class="seg-sans"
+            aria-label="Visibility filter"
+          >
+            <SegmentedControlIndicator />
+            <SegmentedControlItem value="all">All</SegmentedControlItem>
+            <SegmentedControlItem value="private">Private</SegmentedControlItem>
+            <SegmentedControlItem value="public">Public</SegmentedControlItem>
+          </SegmentedControl>
 
+          <Show when={props.authors.length > 0}>
             <Select
               modal={false}
-              items={SORT_OPTIONS}
-              value={props.filters.sort}
+              items={authorOptions()}
+              value={props.filters.author || ALL_SENTINEL}
               onValueChange={(next) => {
-                if (next === "updated" || next === "created" || next === "title" || next === "versions") {
-                  props.onUpdateFilters({ sort: next, offset: 0 });
-                }
+                if (!next) return;
+                props.onUpdateFilters({
+                  author: next === ALL_SENTINEL ? "" : next,
+                  offset: 0,
+                });
               }}
             >
-              <SelectTrigger class="facet-select-trigger" aria-label="Sort pages">
-                <SelectValue />
-                <ChevronDownIcon size={12} class="facet-select-chevron" />
+              <SelectTrigger
+                class={{ "facet-select-trigger": true, active: Boolean(props.filters.author) }}
+                aria-label="Filter by author"
+              >
+                <span class="facet-select-text">
+                  <Show when={props.filters.author} fallback="Author">
+                    <span class="facet-select-prefix">Author:</span> {activeAuthorLabel()}
+                  </Show>
+                </span>
+                <ChevronDownIcon size={12} class="select-chevron" />
               </SelectTrigger>
-              <SelectContent class="select-content" sideOffset={4} align="end">
-                <For each={SORT_OPTIONS}>
+              <SelectContent sideOffset={4} align="start">
+                <For each={authorOptions()}>
                   {(opt) => (
-                    <SelectItem value={opt.value} class="select-item">
+                    <SelectItem value={opt.value}>
                       <span>{opt.label}</span>
-                      <SelectItemIndicator class="select-item-check">
+                      <SelectItemIndicator>
                         <CheckIcon size={12} />
                       </SelectItemIndicator>
                     </SelectItem>
@@ -300,9 +302,56 @@ export function PagesDirectoryPage(props: PagesDirectoryPageProps) {
                 </For>
               </SelectContent>
             </Select>
-          </div>
-        </section>
+          </Show>
 
+          <Show when={hasActiveFilters()}>
+            <button
+              type="button"
+              class="filter-reset-btn"
+              onClick={() => props.onResetFilters()}
+            >
+              Reset
+            </button>
+          </Show>
+        </div>
+
+        <div class="filter-bar-right">
+          <span class="filter-count tabular">
+            {formatExactCount(props.total)} {props.total === 1 ? "page" : "pages"}
+          </span>
+
+          <Select
+            modal={false}
+            items={SORT_OPTIONS}
+            value={props.filters.sort}
+            onValueChange={(next) => {
+              if (next === "updated" || next === "created" || next === "title" || next === "versions") {
+                props.onUpdateFilters({ sort: next, offset: 0 });
+              }
+            }}
+          >
+            <SelectTrigger class="sort-select-trigger" aria-label="Sort pages">
+              <SelectValue />
+              <ChevronDownIcon size={12} class="select-chevron" />
+            </SelectTrigger>
+            <SelectContent sideOffset={4} align="end">
+              <For each={SORT_OPTIONS}>
+                {(opt) => (
+                  <SelectItem value={opt.value}>
+                    <span>{opt.label}</span>
+                    <SelectItemIndicator>
+                      <CheckIcon size={12} />
+                    </SelectItemIndicator>
+                  </SelectItem>
+                )}
+              </For>
+            </SelectContent>
+          </Select>
+        </div>
+      </div>
+
+      {/* Scrollable Body */}
+      <div class="pages-dir-scroll">
         {/* Error banner */}
         <Show when={props.error}>
           {(err) => (
@@ -321,23 +370,40 @@ export function PagesDirectoryPage(props: PagesDirectoryPageProps) {
           fallback={
             <Show
               when={!props.loading}
-              fallback={<div class="pages-empty-state">Loading pages…</div>}
-            >
-              <div class="pages-empty-state">
-                <div class="pages-empty-icon">
-                  <FileTextIcon size={20} />
+              fallback={
+                <div class="empty-state">
+                  <div class="empty-desc">Loading pages…</div>
                 </div>
-                <h2 class="pages-empty-title">
+              }
+            >
+              <div class="empty-state">
+                <div class="empty-icon">
+                  <FileTextIcon size={17} />
+                </div>
+                <div class="empty-title">
                   {hasActiveFilters() ? "No matching pages" : "No pages published yet"}
-                </h2>
-                <p class="pages-empty-desc">
+                </div>
+                <div class="empty-desc">
                   {hasActiveFilters()
                     ? "Try clearing your search or visibility filters."
-                    : "Publish editorial reports, postmortems, or interactive briefs directly from any agent connected to the Zeron Admin MCP."}
-                </p>
-                <Show when={!hasActiveFilters()}>
+                    : "Publish editorial reports, postmortems, or interactive briefs from any agent connected to the Zeron Admin MCP."}
+                </div>
+                <Show
+                  when={!hasActiveFilters()}
+                  fallback={
+                    <button
+                      type="button"
+                      class="btn btn-sm pages-empty-action"
+                      onClick={() => props.onResetFilters()}
+                    >
+                      Clear filters
+                    </button>
+                  }
+                >
                   <div class="pages-empty-hint">
-                    <code>get_pages_guide</code> → <code>publish_page</code>
+                    <code>get_pages_guide</code>
+                    <span class="pages-empty-arrow">→</span>
+                    <code>publish_page</code>
                   </div>
                 </Show>
               </div>

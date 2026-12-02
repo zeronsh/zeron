@@ -203,7 +203,7 @@ export function PageDetailView(props: PageDetailViewProps) {
             <ChevronLeftIcon size={13} />
             <span>Pages</span>
           </button>
-          <span class="page-breadcrumb-sep" aria-hidden="true">/</span>
+          <span class="page-crumb-sep" aria-hidden="true">/</span>
           <h1 class="page-title pages-detail-title" title={page()?.title ?? props.slug}>
             {page()?.title ?? props.slug}
           </h1>
@@ -509,6 +509,8 @@ export function PageDetailView(props: PageDetailViewProps) {
                 </Show>
               </div>
 
+              <span class="header-divider desktop-only" aria-hidden="true" />
+
               {/* Fullscreen toggle */}
               <Tooltip delay={300}>
                 <TooltipTrigger
@@ -557,7 +559,7 @@ export function PageDetailView(props: PageDetailViewProps) {
                     Reload page
                   </MenuItem>
                   <MenuSeparator />
-                  <MenuItem value="delete" class="menu-item-danger">
+                  <MenuItem value="delete" data-danger="true">
                     <MenuItemIcon><TrashIcon size={13} /></MenuItemIcon>
                     Delete page
                   </MenuItem>
@@ -644,10 +646,14 @@ export function PageDetailView(props: PageDetailViewProps) {
         <Show
           when={!props.error}
           fallback={
-            <div class="pages-empty-state">
-              <h2 class="pages-empty-title">Page unavailable</h2>
-              <p class="pages-empty-desc">{props.error}</p>
-              <button type="button" class="btn btn-sm" onClick={() => props.onBackToDirectory()}>
+            <div class="empty-state">
+              <div class="empty-title">Page unavailable</div>
+              <div class="empty-desc">{props.error}</div>
+              <button
+                type="button"
+                class="btn btn-sm pages-empty-action"
+                onClick={() => props.onBackToDirectory()}
+              >
                 Back to Pages directory
               </button>
             </div>
@@ -655,7 +661,11 @@ export function PageDetailView(props: PageDetailViewProps) {
         >
           <Show
             when={page()}
-            fallback={<div class="pages-empty-state">Loading page…</div>}
+            fallback={
+              <div class="empty-state">
+                <div class="empty-desc">Loading page…</div>
+              </div>
+            }
           >
             {(p) => (
               <iframe
