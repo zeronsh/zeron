@@ -4780,10 +4780,15 @@ async fn plugins_new_plugin_rollback_clears_ownership_and_preserves_replacement_
     );
     std::fs::remove_dir_all(&temp_dir).unwrap();
 
+    let (test_key, _) = super::signing::SigningKey::generate().unwrap();
+    let test_pub_key = test_key.public();
+
     // Test 2: When `NewPlugin` fails to persist `.state.json` (simulated by
     // blocking atomic rename with a non-empty directory at `.state.json`),
     // `<plugins>/fail-own` is never published, `.state.json.rollback` is
-    // cleaned up, and `state.own` + `state_dirty` stay clean.
+    // RETAINED (never unlinked until `previous` has been durably restored to
+    // `.state.json`), `state.own` stays clean, and `state_dirty=true` until
+    // recovery/reconciliation heals `.state.json`.
     let state_blocker = f.plugins.plugins_dir().join(super::status::STATE_FILE);
     std::fs::create_dir(&state_blocker).unwrap();
     std::fs::write(state_blocker.join("block"), "1").unwrap();
@@ -4800,24 +4805,67 @@ async fn plugins_new_plugin_rollback_clears_ownership_and_preserves_replacement_
         "failed NewPlugin must never publish scaffold directory"
     );
     assert!(
-        !f.plugins
+        f.plugins
             .plugins_dir()
             .join(super::status::STATE_ROLLBACK_FILE)
             .exists(),
-        "failed .state.json write must remove its rollback journal"
+        "failed .state.json write must retain .state.json.rollback when previous cannot be durably restored"
     );
     assert!(
         !lock(&f.plugins.inner.state).own.contains("fail-own"),
         "failed NewPlugin must NOT leave `fail-own` in in-memory state.own"
     );
     assert!(
-        !f.plugins
+        f.plugins
             .inner
             .state_dirty
             .load(std::sync::atomic::Ordering::SeqCst),
-        "failed NewPlugin must NOT leave state_dirty=true"
+        "failed .state.json write retaining rollback journal must mark state_dirty=true"
     );
     std::fs::remove_dir_all(&state_blocker).unwrap();
+    match super::status::State::load_checked(f.plugins.plugins_dir()) {
+        super::status::LoadState::Loaded {
+            state: recovered,
+            journal_pending,
+        } => {
+            assert!(!journal_pending);
+            assert!(!recovered.own.contains("fail-own"));
+        }
+        _ => panic!("expected recovery to heal retained rollback journal cleanly"),
+    }
+    assert!(
+        !f.plugins
+            .plugins_dir()
+            .join(super::status::STATE_ROLLBACK_FILE)
+            .exists()
+    );
+    f.plugins
+        .inner
+        .state_dirty
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+
+    // Normal `NewPlugin` clears both `.state.json.rollback` and `.zeron-publish`.
+    call(
+        &f.plugins,
+        methods::NEW_PLUGIN,
+        serde_json::json!({ "id": "clean-own", "name": "Clean Own" }),
+    )
+    .await
+    .unwrap();
+    assert!(
+        !f.plugins
+            .plugins_dir()
+            .join(super::status::STATE_ROLLBACK_FILE)
+            .exists()
+    );
+    assert!(
+        !f.plugins
+            .plugins_dir()
+            .join("clean-own")
+            .join(super::snapshot::PUBLISH_TOKEN_FILE)
+            .exists(),
+        "normal NewPlugin must remove .zeron-publish once rollback journal is cleared"
+    );
 
     // Test 3: `create_dir_tree_nofollow` refuses to replace an existing empty
     // directory (`AlreadyExists`), leaving the existing directory intact and
@@ -4865,7 +4913,7 @@ async fn plugins_new_plugin_rollback_clears_ownership_and_preserves_replacement_
     std::fs::create_dir(&raced_dir).unwrap();
     let raced_err = f
         .plugins
-        .commit_staged_new_plugin(staged_race, "raced-empty", b"{}".to_vec())
+        .commit_staged_new_plugin(staged_race, "raced-empty", b"{}".to_vec(), &test_pub_key)
         .unwrap_err();
     assert!(
         raced_err.to_string().contains("already a plugin"),
@@ -4898,7 +4946,9 @@ async fn plugins_new_plugin_rollback_clears_ownership_and_preserves_replacement_
         pending_id: "ghost".into(),
         staged_dir_dev: 999_999,
         staged_dir_ino: 888_888,
+        publish_token: "tok-ghost-123".into(),
         manifest_sha256: super::signing::sha256_hex(ghost_manifest),
+        signing_key: test_pub_key.clone(),
     };
     // Place a stranger's colliding directory at `ghost` (different OS identity + manifest).
     std::fs::create_dir(rb_dir.path().join("ghost")).unwrap();
@@ -4951,14 +5001,28 @@ async fn plugins_new_plugin_rollback_clears_ownership_and_preserves_replacement_
     assert!(!healed_disk.contains("ghost"));
 
     // 5b. Committed publish followed by crash BEFORE journal unlink (or RO FS):
-    // when `<plugins>/<pending_id>` matches BOTH the recorded OS directory
-    // identity AND the signed manifest SHA-256, recovery commits `committed`
-    // and KEEPS `own[pending_id]`!
+    // when `<plugins>/<pending_id>` matches the recorded OS directory identity
+    // and publication evidence, recovery commits `committed` and KEEPS
+    // `own[pending_id]` — even after normal edits to `init.luau`, `auto_resign`
+    // rewriting `zeron-plugin.json`, or manual edits to `zeron-plugin.json`!
     let pub_dir = tempfile::tempdir().unwrap();
     let pub_plugin = pub_dir.path().join("published-own");
     std::fs::create_dir(&pub_plugin).unwrap();
-    let pub_manifest = br#"{"id":"published-own","name":"Published","version":"0.1.0","entry":"init.luau"}"#;
-    std::fs::write(pub_plugin.join("zeron-plugin.json"), pub_manifest).unwrap();
+    std::fs::write(pub_plugin.join("init.luau"), "return 1").unwrap();
+    let orig_raw = serde_json::json!({
+        "id": "published-own",
+        "name": "Published",
+        "version": "0.1.0",
+        "entry": "init.luau",
+    });
+    let orig_files = super::files::hash_files(&pub_plugin).unwrap();
+    let pub_manifest = super::signing::pretty(&test_key.sign_manifest(&orig_raw, &orig_files));
+    std::fs::write(pub_plugin.join("zeron-plugin.json"), &pub_manifest).unwrap();
+    std::fs::write(
+        pub_plugin.join(super::snapshot::PUBLISH_TOKEN_FILE),
+        "tok-pub-xyz",
+    )
+    .unwrap();
     let (pub_dev, pub_ino) = super::snapshot::dir_identity_nofollow(&pub_plugin)
         .unwrap()
         .to_pair();
@@ -4970,8 +5034,11 @@ async fn plugins_new_plugin_rollback_clears_ownership_and_preserves_replacement_
         pending_id: "published-own".into(),
         staged_dir_dev: pub_dev,
         staged_dir_ino: pub_ino,
-        manifest_sha256: super::signing::sha256_hex(pub_manifest),
+        publish_token: "tok-pub-xyz".into(),
+        manifest_sha256: super::signing::sha256_hex(&pub_manifest),
+        signing_key: test_pub_key.clone(),
     };
+    let pub_journal_bytes = serde_json::to_vec_pretty(&pub_journal).unwrap();
     std::fs::write(
         pub_dir.path().join(super::status::STATE_FILE),
         serde_json::to_vec_pretty(&committed_state).unwrap(),
@@ -4979,9 +5046,18 @@ async fn plugins_new_plugin_rollback_clears_ownership_and_preserves_replacement_
     .unwrap();
     std::fs::write(
         pub_dir.path().join(super::status::STATE_ROLLBACK_FILE),
-        serde_json::to_vec_pretty(&pub_journal).unwrap(),
+        &pub_journal_bytes,
     )
     .unwrap();
+    // Simulate a normal user edit to `init.luau` + `sign_folder` rewriting
+    // `zeron-plugin.json` while `.state.json.rollback` is still on disk.
+    std::fs::write(pub_plugin.join("init.luau"), "return 2").unwrap();
+    let resigned_bytes = super::sign_folder(&pub_plugin, &test_key).unwrap().unwrap();
+    assert_ne!(
+        super::signing::sha256_hex(&resigned_bytes),
+        pub_journal.manifest_sha256,
+        "resign must change manifest digest"
+    );
     match super::status::State::load_checked(pub_dir.path()) {
         super::status::LoadState::Loaded {
             state: recovered,
@@ -4990,13 +5066,127 @@ async fn plugins_new_plugin_rollback_clears_ownership_and_preserves_replacement_
             assert!(!journal_pending);
             assert!(
                 recovered.own.contains("published-own"),
-                "restart after successful publish before journal unlink MUST preserve own[published-own]"
+                "restart after edit+resign before journal unlink MUST preserve own[published-own]"
             );
             assert_eq!(recovered, committed_state);
         }
         _ => panic!("expected LoadState::Loaded preserving published ownership"),
     }
     assert!(!pub_dir.path().join(super::status::STATE_ROLLBACK_FILE).exists());
+    assert!(
+        !pub_plugin.join(super::snapshot::PUBLISH_TOKEN_FILE).exists(),
+        "healing recovery must remove .zeron-publish after clearing rollback journal"
+    );
+
+    // 5b-ii. Even if `.zeron-publish` was removed manually, a manifest validly
+    // re-signed by `signing_key` STILL preserves `own[published-own]`.
+    std::fs::write(
+        pub_dir.path().join(super::status::STATE_ROLLBACK_FILE),
+        &pub_journal_bytes,
+    )
+    .unwrap();
+    match super::status::State::load_checked(pub_dir.path()) {
+        super::status::LoadState::Loaded { state: recovered, .. } => {
+            assert!(
+                recovered.own.contains("published-own"),
+                "valid signature by signing_key must preserve own[published-own] even without .zeron-publish"
+            );
+        }
+        _ => panic!("expected LoadState::Loaded via signing_key verification"),
+    }
+
+    // 5b-iii. Even if the user manually edited `zeron-plugin.json` into broken
+    // half-saved JSON while `.state.json.rollback` remained on disk,
+    // `.zeron-publish` STILL preserves `own[published-own]`.
+    std::fs::write(
+        pub_plugin.join(super::snapshot::PUBLISH_TOKEN_FILE),
+        "tok-pub-xyz",
+    )
+    .unwrap();
+    std::fs::write(pub_plugin.join("zeron-plugin.json"), b"{half-edited").unwrap();
+    std::fs::write(
+        pub_dir.path().join(super::status::STATE_ROLLBACK_FILE),
+        &pub_journal_bytes,
+    )
+    .unwrap();
+    match super::status::State::load_checked(pub_dir.path()) {
+        super::status::LoadState::Loaded { state: recovered, .. } => {
+            assert!(
+                recovered.own.contains("published-own"),
+                ".zeron-publish must preserve own[published-own] even with half-edited zeron-plugin.json"
+            );
+        }
+        _ => panic!("expected LoadState::Loaded via .zeron-publish"),
+    }
+
+    // 5b-iv. Negative: a manifest signed by a STRANGER's key (without
+    // `.zeron-publish`) MUST NOT be accepted as our published scaffold even if
+    // the directory identity matched (e.g. recycled inode).
+    let (stranger_key, _) = super::signing::SigningKey::generate().unwrap();
+    let stranger_manifest =
+        super::signing::pretty(&stranger_key.sign_manifest(&orig_raw, &orig_files));
+    std::fs::write(pub_plugin.join("zeron-plugin.json"), &stranger_manifest).unwrap();
+    std::fs::write(
+        pub_dir.path().join(super::status::STATE_ROLLBACK_FILE),
+        &pub_journal_bytes,
+    )
+    .unwrap();
+    match super::status::State::load_checked(pub_dir.path()) {
+        super::status::LoadState::Loaded { state: recovered, .. } => {
+            assert!(
+                !recovered.own.contains("published-own"),
+                "stranger-signed manifest without publish token must roll back to previous"
+            );
+            assert_eq!(recovered, prev_state);
+        }
+        _ => panic!("expected rollback to previous on stranger-signed manifest"),
+    }
+
+    // 5b-v. `auto_resign` reconciles any lingering `.state.json.rollback` and
+    // removes `.zeron-publish` before re-signing an edited own plugin.
+    let clean_dir = f.plugins.plugins_dir().join("clean-own");
+    std::fs::write(
+        clean_dir.join(super::snapshot::PUBLISH_TOKEN_FILE),
+        "tok-clean",
+    )
+    .unwrap();
+    let (clean_dev, clean_ino) = super::snapshot::dir_identity_nofollow(&clean_dir)
+        .unwrap()
+        .to_pair();
+    let cur_state = lock(&f.plugins.inner.state).clone();
+    let clean_manifest = std::fs::read(clean_dir.join("zeron-plugin.json")).unwrap();
+    let clean_journal = super::status::StateRollbackJournal {
+        previous: prev_state.clone(),
+        committed: cur_state.clone(),
+        pending_id: "clean-own".into(),
+        staged_dir_dev: clean_dev,
+        staged_dir_ino: clean_ino,
+        publish_token: "tok-clean".into(),
+        manifest_sha256: super::signing::sha256_hex(&clean_manifest),
+        signing_key: super::signing::load_key(&f.data).unwrap().public(),
+    };
+    std::fs::write(
+        f.plugins.plugins_dir().join(super::status::STATE_ROLLBACK_FILE),
+        serde_json::to_vec_pretty(&clean_journal).unwrap(),
+    )
+    .unwrap();
+    f.plugins
+        .inner
+        .state_dirty
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    std::fs::write(clean_dir.join("init.luau"), "return { edited = true }").unwrap();
+    f.plugins.auto_resign("clean-own");
+    assert!(
+        !f.plugins
+            .plugins_dir()
+            .join(super::status::STATE_ROLLBACK_FILE)
+            .exists(),
+        "auto_resign must reconcile pending rollback journal before re-signing"
+    );
+    assert!(
+        !clean_dir.join(super::snapshot::PUBLISH_TOKEN_FILE).exists(),
+        "auto_resign must clear .zeron-publish once journal is reconciled"
+    );
 
     // 5c. Corrupt rollback journal must fail closed (`Unreadable`) without clobbering `.state.json`.
     std::fs::write(
@@ -5029,7 +5219,9 @@ async fn plugins_new_plugin_rollback_clears_ownership_and_preserves_replacement_
         pending_id: "first-collided".into(),
         staged_dir_dev: 111,
         staged_dir_ino: 222,
+        publish_token: "tok-first-collided".into(),
         manifest_sha256: super::signing::sha256_hex(b"{}"),
+        signing_key: test_pub_key.clone(),
     };
     let f2_journal_bytes = serde_json::to_vec_pretty(&f2_journal).unwrap();
     std::fs::write(
@@ -5088,7 +5280,7 @@ async fn plugins_new_plugin_rollback_clears_ownership_and_preserves_replacement_
 
     let commit_err = f
         .plugins
-        .commit_staged_new_plugin(staged2, "swapped-root", b"{}".to_vec())
+        .commit_staged_new_plugin(staged2, "swapped-root", b"{}".to_vec(), &test_pub_key)
         .unwrap_err();
     assert!(
         commit_err.to_string().contains("temporarily unavailable"),

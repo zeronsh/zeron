@@ -134,9 +134,13 @@ pub enum LoadState {
 /// Durable pre-commit transaction journal written to `.state.json.rollback`
 /// during `NewPlugin`: records BOTH the pre-transaction state (`previous`) and
 /// post-transaction state (`committed`) together with the exact staged
-/// directory identity and signed manifest digest, so crash/restart recovery
-/// commits `committed` if and only if THIS exact staged directory was published
-/// at `<plugins>/<pending_id>`, and rolls back to `previous` otherwise.
+/// directory identity, per-transaction publish token (written to a hidden
+/// dotfile inside the staged directory before publication so normal edits to
+/// plugin files or `zeron-plugin.json` never invalidate publication evidence),
+/// original signed manifest digest, and this device's Ed25519 public key.
+/// Crash/restart recovery commits `committed` if and only if THIS exact staged
+/// directory was published at `<plugins>/<pending_id>`, and rolls back to
+/// `previous` otherwise.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StateRollbackJournal {
@@ -145,7 +149,9 @@ pub struct StateRollbackJournal {
     pub pending_id: String,
     pub staged_dir_dev: u64,
     pub staged_dir_ino: u64,
+    pub publish_token: String,
     pub manifest_sha256: String,
+    pub signing_key: String,
 }
 
 /// Reject duplicate keys inside any JSON object at any nesting depth (including
@@ -284,6 +290,17 @@ fn parse_rollback_journal_strict(
         .map_err(|err| format!("invalid {STATE_ROLLBACK_FILE}: {err}"))?;
     super::manifest::check_id(&journal.pending_id)
         .map_err(|err| format!("invalid {STATE_ROLLBACK_FILE}: {err}"))?;
+    if journal.publish_token.is_empty()
+        || journal.publish_token.len() > 128
+        || !journal
+            .publish_token
+            .bytes()
+            .all(|b| b.is_ascii_graphic())
+    {
+        return Err(format!(
+            "invalid {STATE_ROLLBACK_FILE}: invalid publish_token"
+        ));
+    }
     if journal.manifest_sha256.len() != 64
         || !journal
             .manifest_sha256
@@ -294,12 +311,19 @@ fn parse_rollback_journal_strict(
             "invalid {STATE_ROLLBACK_FILE}: invalid manifest_sha256"
         ));
     }
+    if !super::signing::is_valid_public_key(&journal.signing_key) {
+        return Err(format!(
+            "invalid {STATE_ROLLBACK_FILE}: invalid signing_key"
+        ));
+    }
     let prev_bytes = serde_json::to_vec_pretty(&journal.previous).unwrap_or_default();
     let committed_bytes = serde_json::to_vec_pretty(&journal.committed).unwrap_or_default();
     let probe = super::snapshot::JournalProbe {
         pending_id: journal.pending_id,
         staged_identity: (journal.staged_dir_dev, journal.staged_dir_ino),
+        publish_token: journal.publish_token,
         manifest_sha256: journal.manifest_sha256,
+        signing_key: journal.signing_key,
     };
     Ok((
         probe,

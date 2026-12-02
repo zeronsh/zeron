@@ -1597,9 +1597,36 @@ impl Plugins {
     }
 
     /// Re-sign an own plugin after it changed (never one that isn't own).
+    /// Reconciles any deferred rollback journal before rewriting
+    /// `zeron-plugin.json` so `.state.json` and `.state.json.rollback` settle
+    /// as soon as the filesystem allows.
     fn auto_resign(&self, id: &str) {
         if !lock(&self.inner.state).own.contains(id) {
             return;
+        }
+        if self.inner.state_dirty.load(Ordering::SeqCst)
+            || snapshot::file_exists_in_existing_real_dir(
+                &self.inner.plugins_dir,
+                status::STATE_ROLLBACK_FILE,
+            )
+            .unwrap_or(true)
+        {
+            let io = lock(&self.inner.state_io);
+            if self.try_reload_unreadable_state_locked(&io) {
+                let current_state = lock(&self.inner.state).clone();
+                match self.persist_state_locked(&io, &current_state, false) {
+                    Ok(true) => {
+                        let _ = snapshot::unlink_child_file_in_real_dir(
+                            &self.inner.plugins_dir,
+                            id,
+                            snapshot::PUBLISH_TOKEN_FILE,
+                        );
+                    }
+                    Ok(false) | Err(_) => {
+                        self.schedule_transient_retry();
+                    }
+                }
+            }
         }
         let Some(key) = signing::load_key(&self.inner.data_dir) else {
             return;
@@ -3077,9 +3104,10 @@ impl Plugins {
     ///    `own[id]`.
     fn commit_staged_new_plugin(
         &self,
-        staged: snapshot::StagedDirTree,
+        mut staged: snapshot::StagedDirTree,
         id: &str,
         signed_bytes: Vec<u8>,
+        signing_key: &str,
     ) -> Result<(), RpcError> {
         let io = lock(&self.inner.state_io);
         if !self.try_reload_unreadable_state_locked(&io) {
@@ -3137,6 +3165,16 @@ impl Plugins {
             self.inner.state_dirty.store(false, Ordering::SeqCst);
         }
 
+        // Write and sync a hidden per-transaction provenance token inside the
+        // staged directory BEFORE recording the rollback journal so normal
+        // edits to scaffold files or `zeron-plugin.json` while `.state.json.rollback`
+        // remains on disk never invalidate publication evidence.
+        let publish_token = format!("{}{}", crate::new_id(), crate::new_id());
+        if staged.write_publish_token(&publish_token).is_err() {
+            staged.cleanup();
+            return Err(failed(format!("Couldn't make the folder for {id}")));
+        }
+
         let mut next = previous.clone();
         next.own.insert(id.to_owned());
         let next_bytes = serde_json::to_vec_pretty(&next).unwrap_or_default();
@@ -3147,7 +3185,9 @@ impl Plugins {
             pending_id: id.to_owned(),
             staged_dir_dev,
             staged_dir_ino,
+            publish_token,
             manifest_sha256: signing::sha256_hex(&signed_bytes),
+            signing_key: signing_key.to_owned(),
         };
         let journal_bytes = serde_json::to_vec_pretty(&journal).unwrap_or_default();
         if staged
@@ -3155,6 +3195,10 @@ impl Plugins {
             .write_private_in_root(status::STATE_ROLLBACK_FILE, &journal_bytes)
             .is_err()
         {
+            if staged.root().root_matches_path(&self.inner.plugins_dir) {
+                self.inner.state_dirty.store(true, Ordering::SeqCst);
+                self.schedule_transient_retry();
+            }
             staged.cleanup();
             return Err(failed("Couldn't save your plugin choices"));
         }
@@ -3163,13 +3207,22 @@ impl Plugins {
             .write_private_in_root(status::STATE_FILE, &next_bytes)
             .is_err()
         {
-            // `.state.json` was not modified (atomic write failed) and Layer 1
-            // ensured no prior journal was pending; best-effort remove the
-            // journal we just wrote (even if removal fails, recovery sees
-            // `<id>` unpublished and still resolves to `previous`).
-            let _ = staged
+            // `write_private_in_root` may have already replaced `.state.json`
+            // via `rename_at` before a directory-sync error (`EIO`), so NEVER
+            // unlink `.state.json.rollback` until `previous` has been durably
+            // restored; otherwise retain the journal on disk and mark dirty.
+            let rollback_restored = staged
                 .root()
-                .unlink_file_in_root(status::STATE_ROLLBACK_FILE);
+                .write_private_in_root(status::STATE_FILE, &prev_bytes)
+                .is_ok()
+                && staged
+                    .root()
+                    .unlink_file_in_root(status::STATE_ROLLBACK_FILE)
+                    .is_ok();
+            if !rollback_restored && staged.root().root_matches_path(&self.inner.plugins_dir) {
+                self.inner.state_dirty.store(true, Ordering::SeqCst);
+                self.schedule_transient_retry();
+            }
             staged.cleanup();
             return Err(failed("Couldn't save your plugin choices"));
         }
@@ -3187,12 +3240,16 @@ impl Plugins {
             return Err(failed(PLUGINS_ROOT_UNAVAILABLE_ERROR));
         }
         match staged.publish() {
-            Ok(pinned_root) => {
-                let cleared_rollback = pinned_root.sync_root().is_ok()
-                    && pinned_root
+            Ok(published) => {
+                let cleared_rollback = published.root().sync_root().is_ok()
+                    && published
+                        .root()
                         .unlink_file_in_root(status::STATE_ROLLBACK_FILE)
                         .is_ok();
-                if !pinned_root.root_matches_path(&self.inner.plugins_dir) {
+                if cleared_rollback {
+                    published.clear_publish_token();
+                }
+                if !published.root().root_matches_path(&self.inner.plugins_dir) {
                     return Err(failed(PLUGINS_ROOT_UNAVAILABLE_ERROR));
                 }
                 lock(&self.inner.written).insert(id.to_owned(), signed_bytes);
@@ -3616,7 +3673,7 @@ impl Plugins {
                         &readme,
                         &key,
                     )?;
-                    this.commit_staged_new_plugin(staged, &id, signed_bytes)
+                    this.commit_staged_new_plugin(staged, &id, signed_bytes, &key.public())
                         .map_err(|err| match err {
                             RpcError::Failed(msg) => msg,
                             other => other.to_string(),

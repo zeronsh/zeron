@@ -161,6 +161,42 @@ pub fn check_raw(prefix: &str, manifest: &serde_json::Value, files: &FileHashes)
     verify(prefix, manifest, key, sig, files)
 }
 
+/// Whether `key` is a syntactically valid b64url-encoded 32-byte Ed25519
+/// public key.
+pub fn is_valid_public_key(key: &str) -> bool {
+    B64URL.decode(key).is_ok_and(|bytes| bytes.len() == 32)
+}
+
+/// Whether `manifest_bytes` parses as a plugin manifest with id `expected_id`
+/// carrying a cryptographically valid Ed25519 signature made by `expected_key`
+/// (survives normal edits and auto-resigns even if plugin files changed after
+/// signing).
+pub fn manifest_signed_by_key(
+    manifest_bytes: &[u8],
+    expected_id: &str,
+    expected_key: &str,
+) -> bool {
+    let Ok(manifest) = Manifest::parse(manifest_bytes) else {
+        return false;
+    };
+    if manifest.id != expected_id {
+        return false;
+    }
+    let Some(Ok(signature)) = &manifest.signature else {
+        return false;
+    };
+    if signature.key != expected_key {
+        return false;
+    }
+    verify(
+        PAYLOAD_PREFIX,
+        &manifest.raw,
+        &signature.key,
+        &signature.sig,
+        &signature.files,
+    ) == SigCheck::Valid(expected_key.to_owned())
+}
+
 /// The ed25519 check of `sig` by `key` over `prefix`'s payload.
 fn verify(prefix: &str, manifest: &serde_json::Value, key: &str, sig: &str, files: &FileHashes) -> SigCheck {
     let (Ok(key_bytes), Ok(sig_bytes)) = (B64URL.decode(key), B64URL.decode(sig)) else {
