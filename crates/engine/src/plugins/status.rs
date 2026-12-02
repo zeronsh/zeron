@@ -16,6 +16,12 @@ use serde::{Deserialize, Serialize};
 use super::capability;
 
 pub const STATE_FILE: &str = ".state.json";
+/// Pre-commit rollback journal written beside `.state.json` during atomic
+/// `NewPlugin` publication: if publishing the new plugin directory fails (or
+/// crashes before completion) and even restoring `.state.json` cannot write to
+/// a read-only filesystem, `State::load_checked` always recovers this file
+/// first so a failed `NewPlugin` can never leave a durable `own[id]` grant.
+pub const STATE_ROLLBACK_FILE: &str = ".state.json.rollback";
 
 fn deserialize_unique_decisions<'de, D>(
     deserializer: D,
@@ -227,14 +233,16 @@ fn parse_state_strict(bytes: &[u8]) -> Result<State, String> {
 
 impl State {
     pub fn load_checked(plugins_dir: &Path) -> LoadState {
-        match super::snapshot::read_file_in_existing_real_dir(plugins_dir, STATE_FILE) {
-            super::snapshot::ReadInRealDir::Bytes(bytes) => match parse_state_strict(&bytes) {
-                Ok(state) => LoadState::Loaded(state),
-                Err(err) => LoadState::Unreadable(err),
-            },
-            super::snapshot::ReadInRealDir::FileMissing => LoadState::Loaded(State::default()),
-            super::snapshot::ReadInRealDir::DirMissing => LoadState::RootMissing,
-            super::snapshot::ReadInRealDir::Error(err) => LoadState::Unreadable(err),
+        match super::snapshot::load_and_recover_file_in_real_dir(
+            plugins_dir,
+            STATE_FILE,
+            STATE_ROLLBACK_FILE,
+            parse_state_strict,
+        ) {
+            super::snapshot::LoadRecovered::Loaded(state) => LoadState::Loaded(state),
+            super::snapshot::LoadRecovered::FileMissing => LoadState::Loaded(State::default()),
+            super::snapshot::LoadRecovered::DirMissing => LoadState::RootMissing,
+            super::snapshot::LoadRecovered::Error(err) => LoadState::Unreadable(err),
         }
     }
 
@@ -248,16 +256,24 @@ impl State {
     pub fn save(&self, plugins_dir: &Path) -> Result<(), String> {
         let bytes = serde_json::to_vec_pretty(self).unwrap_or_default();
         crate::runner::write_private_atomic(&plugins_dir.join(STATE_FILE), &bytes)
-            .map_err(|_| "Couldn't save your plugin choices".to_string())
+            .map_err(|_| "Couldn't save your plugin choices".to_string())?;
+        let _ = std::fs::remove_file(plugins_dir.join(STATE_ROLLBACK_FILE));
+        Ok(())
     }
 
     /// Persist state strictly inside an ALREADY-EXISTING real `plugins_dir`
     /// without ever calling `create_dir_all` (used by `prune_state_with` so
-    /// pruning can never recreate a temporarily missing user root empty).
+    /// pruning can never recreate a temporarily missing user root empty),
+    /// clearing any deferred rollback journal inside the same directory handle.
     pub fn save_in_existing_dir(&self, plugins_dir: &Path) -> Result<(), String> {
         let bytes = serde_json::to_vec_pretty(self).unwrap_or_default();
-        super::snapshot::write_private_in_existing_dir(plugins_dir, STATE_FILE, &bytes)
-            .map_err(|_| "Couldn't save your plugin choices".to_string())
+        super::snapshot::write_private_and_clear_in_existing_dir(
+            plugins_dir,
+            STATE_FILE,
+            &bytes,
+            STATE_ROLLBACK_FILE,
+        )
+        .map_err(|_| "Couldn't save your plugin choices".to_string())
     }
 
     /// Forget own ids and decisions whose plugin is gone (`present`: the

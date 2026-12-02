@@ -86,14 +86,18 @@ pub fn write(
         ("locales/en.json", &en),
         (MANIFEST_FILE, &manifest_bytes),
     ];
-    write_tree_in_root(parent, child, id, &files).map(|_| ())
+    map_tree_err(
+        super::snapshot::create_dir_tree_nofollow(parent, child, &files),
+        id,
+    )
 }
 
-/// Write a new plugin's scaffold files (including its README and signed
-/// `zeron-plugin.json`) strictly relative to a verified nofollow handle on
-/// `plugins_dir`, returning the signed manifest bytes and an identity-pinned
-/// [`super::snapshot::CreatedDir`] handle for safe rollback on later errors.
-pub fn write_signed_in_root(
+/// Stage a new plugin's scaffold files (including its README and signed
+/// `zeron-plugin.json`) inside a private `.new-<id>-<uuid>` directory strictly
+/// relative to a verified nofollow handle on `plugins_dir`, without publishing
+/// `<plugins>/<id>` yet. Callers commit `.state.json` (with rollback journal)
+/// and then call [`super::snapshot::StagedDirTree::publish`].
+pub fn stage_signed_in_root(
     plugins_dir: &Path,
     id: &str,
     name: &str,
@@ -101,7 +105,7 @@ pub fn write_signed_in_root(
     permissions: &[String],
     readme: &str,
     key: &super::signing::SigningKey,
-) -> Result<(Vec<u8>, super::snapshot::CreatedDir), String> {
+) -> Result<(Vec<u8>, super::snapshot::StagedDirTree), String> {
     let init = init_luau(id, name);
     let en = super::signing::pretty(&english(name));
     let mut hashes = super::signing::FileHashes::new();
@@ -121,18 +125,19 @@ pub fn write_signed_in_root(
         (super::guides::README, readme.as_bytes()),
         (MANIFEST_FILE, &signed_bytes),
     ];
-    let created = write_tree_in_root(plugins_dir, id, id, &files)?;
-    Ok((signed_bytes, created))
+    let staged = map_tree_err(
+        super::snapshot::stage_dir_tree_nofollow(plugins_dir, id, &files),
+        id,
+    )?;
+    Ok((signed_bytes, staged))
 }
 
-fn write_tree_in_root(
-    root_dir: &Path,
-    child: &str,
+fn map_tree_err<T>(
+    res: Result<T, super::snapshot::CreateDirTreeError>,
     id: &str,
-    files: &[(&str, &[u8])],
-) -> Result<super::snapshot::CreatedDir, String> {
-    match super::snapshot::create_dir_tree_nofollow(root_dir, child, files) {
-        Ok(created) => Ok(created),
+) -> Result<T, String> {
+    match res {
+        Ok(val) => Ok(val),
         Err(super::snapshot::CreateDirTreeError::AlreadyExists) => {
             Err(format!("There's already a plugin called {id}"))
         }

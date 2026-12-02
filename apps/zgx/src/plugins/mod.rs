@@ -603,12 +603,15 @@ fn reconcile_list(
             // If `.source.json` hit a transient read failure (e.g. after an
             // engine restart before the engine has its own cached source, or if
             // the root moved mid-scan), preserve desktop's last known origin
-            // (whether a non-null external source OR a confirmed absent/local
+            // (whether a non-null source — including one cached by the previous
+            // engine during a read failure — OR a confirmed absent/local
             // source) so `gone()` neither forgets a live plugin nor loses a
-            // confirmed local origin if a different plugin later replaces it.
-            // On a cold start where `old` itself had `source_indeterminate`,
-            // keep `source_indeterminate: true` until resolved.
-            let old_source_known = !old.json["source_indeterminate"].as_bool().unwrap_or(false);
+            // confirmed origin if a different plugin later replaces it.
+            // On a cold start where `old` itself had `source: null` and
+            // `source_indeterminate: true`, keep `source_indeterminate: true`
+            // until resolved.
+            let old_source_known = !old.json["source"].is_null()
+                || !old.json["source_indeterminate"].as_bool().unwrap_or(false);
             if existing.json["source_indeterminate"].as_bool().unwrap_or(false)
                 && existing.json["source"].is_null()
                 && old_source_known
@@ -5071,6 +5074,63 @@ mod tests {
             "replacing a confirmed local plugin with a Git plugin after an indeterminate frame MUST forget old state"
         );
         assert_eq!(gone_local_to_git[0].0, "focus");
+
+        // 12. Cached Git origin emitted with `source_indeterminate: true` by an
+        //     engine during a read failure MUST survive an engine restart whose
+        //     next indeterminate frame omits `source`, so subsequently replacing
+        //     it with a different Git origin STILL calls `forget()`.
+        let cached_git_a_indet = item(json!({
+            "id": "focus", "name": "Focus", "builtin": false, "status": "on",
+            "hash": "h-focus",
+            "source": { "kind": "git", "url": "https://a/focus" },
+            "source_indeterminate": true
+        }));
+        let restarted_null_indet = item(json!({
+            "id": "focus", "name": "Focus", "builtin": false, "status": "on",
+            "hash": "h-focus",
+            "source_indeterminate": true
+        }));
+        let (after_restart_indet, gone_restart_1) = reconcile_list(
+            &[cached_git_a_indet],
+            vec![restarted_null_indet],
+            true,
+            true,
+            false,
+            false,
+        );
+        assert!(
+            gone_restart_1.is_empty(),
+            "restarted engine emitting source:null + source_indeterminate:true must NOT forget live plugin: {gone_restart_1:?}"
+        );
+        assert_eq!(
+            after_restart_indet[0].json["source"],
+            json!({ "kind": "git", "url": "https://a/focus" }),
+            "cached non-null Git origin must survive engine restart indeterminate frame"
+        );
+        assert_eq!(
+            after_restart_indet[0].json["source_indeterminate"],
+            json!(false),
+            "reconciled item carrying preserved Git origin must mark source known"
+        );
+        let git_b_confirmed = item(json!({
+            "id": "focus", "name": "Focus", "builtin": false, "status": "on",
+            "hash": "h-focus-b",
+            "source": { "kind": "git", "url": "https://b/focus" }
+        }));
+        let (_, gone_git_a_to_b) = reconcile_list(
+            &after_restart_indet,
+            vec![git_b_confirmed],
+            true,
+            true,
+            false,
+            false,
+        );
+        assert_eq!(
+            gone_git_a_to_b.len(),
+            1,
+            "replacing Git origin A with Git origin B after restart indeterminate frame MUST forget origin A state"
+        );
+        assert_eq!(gone_git_a_to_b[0].0, "focus");
 
         // 9. Restarted engine with unreadable `.state.json` AND unready roots MUST withhold
         //    previously running user and built-in plugins (unloading VMs and stripping grants)

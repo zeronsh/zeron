@@ -3040,41 +3040,125 @@ impl Plugins {
         }
     }
 
-    /// Persist a state change strictly atomically inside `created`'s pinned
-    /// root handle under `state_io`: verifies the live `plugins_dir` still
-    /// matches `created`'s pinned root identity and that `created`'s child
-    /// directory still matches its creation identity both before and after
-    /// writing `.state.json`, never committing `own` in memory if the root or
-    /// child was concurrently replaced.
-    fn update_state_strict_in_created(
+    /// Commit a privately staged `NewPlugin` directory (`staged`) and its
+    /// `own[id]` grant atomically under `state_io`:
+    /// 1. Verifies the live `plugins_dir` still resolves to `staged`'s pinned
+    ///    root and that `id` does not yet exist inside that root.
+    /// 2. Writes `STATE_ROLLBACK_FILE` (`previous`) BEFORE updating
+    ///    `STATE_FILE` (`next`) inside `staged.root()`.
+    /// 3. Atomically publishes `.new-<id>-<uuid>` -> `<id>` via strict
+    ///    no-replace rename (`RENAME_EXCL` / `RENAME_NOREPLACE` /
+    ///    `ReplaceIfExists = 0`).
+    /// 4. On publish failure, restores `STATE_FILE` from `STATE_ROLLBACK_FILE`
+    ///    (zero disk allocation) and cleans up ONLY the exact files/dirs
+    ///    created in the private staging directory (never unlinking public
+    ///    `<id>`). Even if restoring `STATE_FILE` fails (e.g. `EROFS`),
+    ///    `STATE_ROLLBACK_FILE` remains on disk and `State::load_checked`
+    ///    recovers `previous` on restart so a failed `NewPlugin` never leaves
+    ///    a durable `own[id]` grant.
+    /// 5. On publish success, unlinks `STATE_ROLLBACK_FILE` and commits `next`
+    ///    to in-memory state only if the live `plugins_dir` still matches the
+    ///    pinned root.
+    fn commit_staged_new_plugin(
         &self,
-        created: &snapshot::CreatedDir,
-        change: impl FnOnce(&mut State),
+        staged: snapshot::StagedDirTree,
+        id: &str,
+        signed_bytes: Vec<u8>,
     ) -> Result<(), RpcError> {
         let io = lock(&self.inner.state_io);
         if !self.try_reload_unreadable_state_locked(&io) {
+            staged.cleanup();
             return Err(failed(STATE_UNREADABLE_ERROR));
         }
-        if !created.root_matches_path(&self.inner.plugins_dir) || !created.child_still_present() {
+        if !staged.root().root_matches_path(&self.inner.plugins_dir) {
+            staged.cleanup();
             return Err(failed(PLUGINS_ROOT_UNAVAILABLE_ERROR));
+        }
+        match staged.target_missing() {
+            Ok(true) => {}
+            Ok(false) => {
+                staged.cleanup();
+                return Err(failed(format!("There's already a plugin called {id}")));
+            }
+            Err(_) => {
+                staged.cleanup();
+                return Err(failed(format!("Couldn't make the folder for {id}")));
+            }
         }
         let previous = lock(&self.inner.state).clone();
         let mut next = previous.clone();
-        change(&mut next);
-        let bytes = serde_json::to_vec_pretty(&next).unwrap_or_default();
-        created
-            .write_private_in_root(status::STATE_FILE, &bytes)
-            .map_err(|_| failed("Couldn't save your plugin choices"))?;
-        if !created.root_matches_path(&self.inner.plugins_dir) || !created.child_still_present() {
-            let prev_bytes = serde_json::to_vec_pretty(&previous).unwrap_or_default();
-            let _ = created.write_private_in_root(status::STATE_FILE, &prev_bytes);
+        next.own.insert(id.to_owned());
+        let prev_bytes = serde_json::to_vec_pretty(&previous).unwrap_or_default();
+        let next_bytes = serde_json::to_vec_pretty(&next).unwrap_or_default();
+        if staged
+            .root()
+            .write_private_in_root(status::STATE_ROLLBACK_FILE, &prev_bytes)
+            .is_err()
+        {
+            staged.cleanup();
+            return Err(failed("Couldn't save your plugin choices"));
+        }
+        if staged
+            .root()
+            .write_private_in_root(status::STATE_FILE, &next_bytes)
+            .is_err()
+        {
+            let _ = staged
+                .root()
+                .unlink_file_in_root(status::STATE_ROLLBACK_FILE);
+            staged.cleanup();
+            return Err(failed("Couldn't save your plugin choices"));
+        }
+        if !staged.root().root_matches_path(&self.inner.plugins_dir) {
+            let _ = staged
+                .root()
+                .rename_file_in_root(status::STATE_ROLLBACK_FILE, status::STATE_FILE);
+            staged.cleanup();
             return Err(failed(PLUGINS_ROOT_UNAVAILABLE_ERROR));
         }
-        *lock(&self.inner.state) = next;
-        self.inner.state_dirty.store(false, Ordering::SeqCst);
-        self.inner.state_gen.fetch_add(1, Ordering::SeqCst);
-        self.inner.user_root_initialized.store(true, Ordering::SeqCst);
-        Ok(())
+        match staged.publish() {
+            Ok(pinned_root) => {
+                let cleared_rollback = pinned_root
+                    .unlink_file_in_root(status::STATE_ROLLBACK_FILE)
+                    .is_ok();
+                if !pinned_root.root_matches_path(&self.inner.plugins_dir) {
+                    return Err(failed(PLUGINS_ROOT_UNAVAILABLE_ERROR));
+                }
+                lock(&self.inner.written).insert(id.to_owned(), signed_bytes);
+                *lock(&self.inner.state) = next;
+                self.inner
+                    .state_dirty
+                    .store(!cleared_rollback, Ordering::SeqCst);
+                if !cleared_rollback {
+                    self.schedule_transient_retry();
+                }
+                self.inner.state_gen.fetch_add(1, Ordering::SeqCst);
+                self.inner.user_root_initialized.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+            Err((staged, err)) => {
+                let rollback_restored = staged
+                    .root()
+                    .rename_file_in_root(status::STATE_ROLLBACK_FILE, status::STATE_FILE)
+                    .is_ok();
+                if !rollback_restored && staged.root().root_matches_path(&self.inner.plugins_dir) {
+                    self.inner.state_dirty.store(true, Ordering::SeqCst);
+                    self.schedule_transient_retry();
+                }
+                staged.cleanup();
+                Err(failed(match err {
+                    snapshot::CreateDirTreeError::AlreadyExists => {
+                        format!("There's already a plugin called {id}")
+                    }
+                    snapshot::CreateDirTreeError::RootUnavailable => {
+                        PLUGINS_ROOT_UNAVAILABLE_ERROR.to_string()
+                    }
+                    snapshot::CreateDirTreeError::Failed(_) => {
+                        format!("Couldn't make the folder for {id}")
+                    }
+                }))
+            }
+        }
     }
 
     /// Native MCP servers for a local run: plugins `on`, with `native`
@@ -3442,12 +3526,13 @@ impl Plugins {
                     let key = signing::load_or_create_key(&this.inner.data_dir)?;
                     let (guide, _) = guides::ensure(&this.inner.data_dir);
                     let readme = guides::plugin_readme(p.name.trim(), &guide);
-                    // Creates `<plugins>/<id>` and every scaffold file
-                    // (including README.md and signed zeron-plugin.json)
-                    // strictly relative to a verified nofollow `plugins_dir`
-                    // handle so a missing or symlink-replaced root can never be
-                    // recreated or written through.
-                    let (signed_bytes, created) = scaffold::write_signed_in_root(
+                    // Stages every scaffold file (including README.md and
+                    // signed zeron-plugin.json) inside a private
+                    // `.new-<id>-<uuid>` folder strictly relative to a verified
+                    // nofollow `plugins_dir` handle, then atomically commits
+                    // `.state.json` (with rollback journal) and publishes `<id>`
+                    // with strict no-replace semantics.
+                    let (signed_bytes, staged) = scaffold::stage_signed_in_root(
                         &this.inner.plugins_dir,
                         &id,
                         p.name.trim(),
@@ -3456,17 +3541,11 @@ impl Plugins {
                         &readme,
                         &key,
                     )?;
-                    lock(&this.inner.written).insert(id.clone(), signed_bytes);
-                    if let Err(err) = this.update_state_strict_in_created(&created, |state| {
-                        state.own.insert(id.clone());
-                    }) {
-                        lock(&this.inner.written).remove(&id);
-                        created.rollback();
-                        return Err(match err {
+                    this.commit_staged_new_plugin(staged, &id, signed_bytes)
+                        .map_err(|err| match err {
                             RpcError::Failed(msg) => msg,
                             other => other.to_string(),
-                        });
-                    }
+                        })?;
                     Ok(())
                 })
                 .await

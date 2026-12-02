@@ -318,6 +318,29 @@ fn check_verified_hash_walk(walked: WalkedSnapshot, hash: &str) -> Result<FileHa
 /// ALREADY-EXISTING real directory `dir` without ever calling `create_dir_all`
 /// or following symlinks/junctions.
 pub fn write_private_in_existing_dir(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), String> {
+    write_private_in_existing_dir_opt_clear(dir, name, bytes, None)
+}
+
+/// Like [`write_private_in_existing_dir`], and after atomically publishing
+/// `name`, unlinks any leftover non-directory `clear_name` (e.g.
+/// `.state.json.rollback`) inside the SAME open directory handle. Returns `Err`
+/// if removing an existing `clear_name` fails so callers keep retry state.
+pub fn write_private_and_clear_in_existing_dir(
+    dir: &Path,
+    name: &str,
+    bytes: &[u8],
+    clear_name: &str,
+) -> Result<(), String> {
+    validate_component(clear_name, "file name")?;
+    write_private_in_existing_dir_opt_clear(dir, name, bytes, Some(clear_name))
+}
+
+fn write_private_in_existing_dir_opt_clear(
+    dir: &Path,
+    name: &str,
+    bytes: &[u8],
+    clear_name: Option<&str>,
+) -> Result<(), String> {
     validate_component(name, "file name")?;
     let temp_name = format!(".{name}.tmp-{}", crate::new_id());
     #[cfg(unix)]
@@ -334,8 +357,15 @@ pub fn write_private_in_existing_dir(dir: &Path, name: &str, bytes: &[u8]) -> Re
         })();
         if res.is_err() {
             let _ = unix_nofollow::unlink_non_dir_at(dir_fd.as_fd(), &temp_cstr);
+            return res.map_err(|e| e.to_string());
         }
-        res.map_err(|e| e.to_string())
+        if let Some(clear) = clear_name {
+            let clear_cstr = unix_nofollow::cstr_name(std::ffi::OsStr::new(clear))
+                .map_err(|e| e.to_string())?;
+            unix_nofollow::unlink_non_dir_at(dir_fd.as_fd(), &clear_cstr)
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
     }
     #[cfg(windows)]
     {
@@ -358,8 +388,156 @@ pub fn write_private_in_existing_dir(dir: &Path, name: &str, bytes: &[u8]) -> Re
         })();
         if res.is_err() {
             let _ = win_nofollow::delete_child_non_dir_or_reparse(dir_h.as_handle(), &temp_u16);
+            return res.map_err(|e| e.to_string());
         }
-        res.map_err(|e| e.to_string())
+        if let Some(clear) = clear_name {
+            let clear_u16 = win_nofollow::encode_name(std::ffi::OsStr::new(clear));
+            win_nofollow::delete_child_non_dir_or_reparse(dir_h.as_handle(), &clear_u16)
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+}
+
+/// Outcome of loading a state file from an existing real directory while
+/// recovering any pending `rollback_name` journal file first.
+pub enum LoadRecovered<T> {
+    Loaded(T),
+    FileMissing,
+    DirMissing,
+    Error(String),
+}
+
+/// Open `dir` strictly as a real directory (nofollow) ONCE, check
+/// `rollback_name` first (if present, read & validate via `parse` and attempt
+/// to atomically rename it over `name` inside the same handle — keeping
+/// `rollback_name` intact if the filesystem is read-only, and failing closed
+/// without overwriting `name` if `rollback_name` is corrupt, a symlink, a
+/// directory, or unreadable), and otherwise read & validate `name`.
+pub fn load_and_recover_file_in_real_dir<T>(
+    dir: &Path,
+    name: &str,
+    rollback_name: &str,
+    parse: impl FnOnce(&[u8]) -> Result<T, String>,
+) -> LoadRecovered<T> {
+    if let Err(err) = validate_component(name, "file name") {
+        return LoadRecovered::Error(err);
+    }
+    if let Err(err) = validate_component(rollback_name, "rollback file name") {
+        return LoadRecovered::Error(err);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsFd as _;
+        let dir_fd = match unix_nofollow::open_dir_nofollow(dir) {
+            Ok(fd) => fd,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return LoadRecovered::DirMissing;
+            }
+            Err(err) => return LoadRecovered::Error(err.to_string()),
+        };
+        let rb_cstr = match unix_nofollow::cstr_name(std::ffi::OsStr::new(rollback_name)) {
+            Ok(c) => c,
+            Err(err) => return LoadRecovered::Error(err.to_string()),
+        };
+        let name_cstr = match unix_nofollow::cstr_name(std::ffi::OsStr::new(name)) {
+            Ok(c) => c,
+            Err(err) => return LoadRecovered::Error(err.to_string()),
+        };
+        match unix_nofollow::openat_file_with_mode_nofollow(dir_fd.as_fd(), &rb_cstr) {
+            Ok((mut file, _)) => {
+                let rb_id = match unix_nofollow::fd_identity(file.as_fd()) {
+                    Ok(id) => id,
+                    Err(err) => return LoadRecovered::Error(err.to_string()),
+                };
+                let mut bytes = Vec::new();
+                if let Err(err) = file.read_to_end(&mut bytes) {
+                    return LoadRecovered::Error(err.to_string());
+                }
+                match parse(&bytes) {
+                    Ok(val) => {
+                        if unix_nofollow::lstat_identity(dir_fd.as_fd(), &rb_cstr).ok()
+                            == Some(rb_id)
+                        {
+                            let _ = unix_nofollow::rename_at(dir_fd.as_fd(), &rb_cstr, &name_cstr);
+                        }
+                        return LoadRecovered::Loaded(val);
+                    }
+                    Err(err) => return LoadRecovered::Error(err),
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return LoadRecovered::Error(err.to_string()),
+        }
+        match unix_nofollow::openat_file_with_mode_nofollow(dir_fd.as_fd(), &name_cstr) {
+            Ok((mut file, _)) => {
+                let mut bytes = Vec::new();
+                if let Err(err) = file.read_to_end(&mut bytes) {
+                    return LoadRecovered::Error(err.to_string());
+                }
+                match parse(&bytes) {
+                    Ok(val) => LoadRecovered::Loaded(val),
+                    Err(err) => LoadRecovered::Error(err),
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => LoadRecovered::FileMissing,
+            Err(err) => LoadRecovered::Error(err.to_string()),
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::{AsHandle as _, OwnedHandle};
+        let dir_h = match win_nofollow::open_dir_nofollow(dir) {
+            Ok(h) => h,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return LoadRecovered::DirMissing;
+            }
+            Err(err) => return LoadRecovered::Error(err.to_string()),
+        };
+        let rb_u16 = win_nofollow::encode_name(std::ffi::OsStr::new(rollback_name));
+        let name_u16 = win_nofollow::encode_name(std::ffi::OsStr::new(name));
+        match win_nofollow::open_child_file_nofollow_with_optional_delete(
+            dir_h.as_handle(),
+            &rb_u16,
+        ) {
+            Ok((mut file, can_rename)) => {
+                let mut bytes = Vec::new();
+                if let Err(err) = file.read_to_end(&mut bytes) {
+                    return LoadRecovered::Error(err.to_string());
+                }
+                match parse(&bytes) {
+                    Ok(val) => {
+                        if can_rename {
+                            let rb_handle = OwnedHandle::from(file);
+                            let _ = win_nofollow::rename_open_handle(
+                                rb_handle.as_handle(),
+                                dir_h.as_handle(),
+                                &name_u16,
+                                true,
+                            );
+                        }
+                        return LoadRecovered::Loaded(val);
+                    }
+                    Err(err) => return LoadRecovered::Error(err),
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return LoadRecovered::Error(err.to_string()),
+        }
+        match win_nofollow::open_child_file_nofollow(dir_h.as_handle(), &name_u16) {
+            Ok(mut file) => {
+                let mut bytes = Vec::new();
+                if let Err(err) = file.read_to_end(&mut bytes) {
+                    return LoadRecovered::Error(err.to_string());
+                }
+                match parse(&bytes) {
+                    Ok(val) => LoadRecovered::Loaded(val),
+                    Err(err) => LoadRecovered::Error(err),
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => LoadRecovered::FileMissing,
+            Err(err) => LoadRecovered::Error(err.to_string()),
+        }
     }
 }
 
@@ -677,60 +855,48 @@ pub fn remove_files_in_child_dir_nofollow(plugins_dir: &Path, child_dir: &str, n
     }
 }
 
-/// Handle to a newly created child directory inside a verified real root,
-/// pinning BOTH open directory handles (`root` and `child_handle`) and their OS
-/// filesystem identities so:
-/// - Inode / NTFS file-index reuse is impossible while the handle is alive.
-/// - State persistence can write directly into `root` without reopening by path.
-/// - [`Self::rollback`] deletes ONLY the exact directory object created by this
-///   operation (never deleting a replacement folder).
-pub struct CreatedDir {
+/// Pinned handle to an already-verified real root directory (such as
+/// `<data>/plugins`), carrying its OS directory identity so callers can
+/// perform state writes, renames, unlinks, and identity checks strictly inside
+/// the exact same directory object without reopening by path.
+pub struct PinnedRoot {
     #[cfg(unix)]
     root: std::os::fd::OwnedFd,
     #[cfg(windows)]
     root: std::os::windows::io::OwnedHandle,
     root_identity: DirIdentity,
-    child: String,
-    #[cfg(unix)]
-    child_handle: std::os::fd::OwnedFd,
-    #[cfg(windows)]
-    child_handle: std::os::windows::io::OwnedHandle,
-    child_identity: DirIdentity,
 }
 
-impl CreatedDir {
+impl PinnedRoot {
     /// Whether `path` currently resolves (without following links) to the exact
-    /// same real directory object pinned by this creation.
+    /// same real directory object pinned by this handle.
     pub fn root_matches_path(&self, path: &Path) -> bool {
         dir_identity_nofollow(path).ok() == Some(self.root_identity)
     }
 
-    /// Whether `self.child` inside the pinned `root` handle still refers to the
-    /// exact directory object created by this operation.
-    pub fn child_still_present(&self) -> bool {
+    /// Whether direct child `child` is currently absent inside this pinned root.
+    pub fn child_missing(&self, child: &str) -> Result<bool, String> {
+        validate_component(child, "child directory")?;
         #[cfg(unix)]
         {
             use std::os::fd::AsFd as _;
-            let Ok(child_cstr) = unix_nofollow::cstr_name(std::ffi::OsStr::new(&self.child)) else {
-                return false;
-            };
-            unix_nofollow::lstat_at(self.root.as_fd(), &child_cstr).is_ok_and(|st| {
-                DirIdentity {
-                    dev: st.st_dev as u64,
-                    ino: st.st_ino as u64,
-                } == self.child_identity
-            })
+            let child_cstr = unix_nofollow::cstr_name(std::ffi::OsStr::new(child))
+                .map_err(|e| e.to_string())?;
+            match unix_nofollow::lstat_at(self.root.as_fd(), &child_cstr) {
+                Ok(_) => Ok(false),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(true),
+                Err(err) => Err(err.to_string()),
+            }
         }
         #[cfg(windows)]
         {
             use std::os::windows::io::AsHandle as _;
-            let child_u16 = win_nofollow::encode_name(std::ffi::OsStr::new(&self.child));
-            matches!(
-                win_nofollow::open_child_dir_nofollow_classified(self.root.as_handle(), &child_u16),
-                Ok(win_nofollow::OpenChildDir::RealDir(cur_h))
-                    if win_nofollow::handle_identity(cur_h.as_handle()).ok()
-                        == Some(self.child_identity)
-            )
+            let child_u16 = win_nofollow::encode_name(std::ffi::OsStr::new(child));
+            match win_nofollow::open_child_dir_nofollow_classified(self.root.as_handle(), &child_u16) {
+                Ok(win_nofollow::OpenChildDir::NotFound) => Ok(true),
+                Ok(_) => Ok(false),
+                Err(err) => Err(err.to_string()),
+            }
         }
     }
 
@@ -789,59 +955,326 @@ impl CreatedDir {
         }
     }
 
-    /// Remove the newly created child directory and its contents ONLY if the
-    /// exact pinned `child_handle` still occupies `child` inside `root` (inode /
-    /// file-index reuse is impossible while `child_handle` remains open).
-    pub fn rollback(self) {
-        if !self.child_still_present() {
-            return;
-        }
+    /// Atomically replace regular file `to` with regular file `from` directly
+    /// inside this pinned root handle (zero new disk-block allocation).
+    pub fn rename_file_in_root(&self, from: &str, to: &str) -> Result<(), String> {
+        validate_component(from, "source file name")?;
+        validate_component(to, "target file name")?;
         #[cfg(unix)]
         {
-            use std::os::fd::{AsFd as _, AsRawFd as _};
-            let Ok(child_cstr) = unix_nofollow::cstr_name(std::ffi::OsStr::new(&self.child)) else {
-                return;
-            };
-            if let Ok(entries) = unix_nofollow::list_dir_fd(self.child_handle.as_fd()) {
-                for entry in entries {
-                    let _ = unix_nofollow::remove_at_nofollow(self.child_handle.as_fd(), &entry);
-                }
+            use std::os::fd::AsFd as _;
+            let from_cstr = unix_nofollow::cstr_name(std::ffi::OsStr::new(from))
+                .map_err(|e| e.to_string())?;
+            let to_cstr =
+                unix_nofollow::cstr_name(std::ffi::OsStr::new(to)).map_err(|e| e.to_string())?;
+            let st = unix_nofollow::lstat_at(self.root.as_fd(), &from_cstr)
+                .map_err(|e| e.to_string())?;
+            if (st.st_mode as u32 & libc::S_IFMT as u32) != libc::S_IFREG as u32 {
+                return Err("rollback source is not a regular file".into());
             }
-            // Keep `self.child_handle` open across the identity re-check and
-            // `AT_REMOVEDIR` unlink so the OS cannot reuse `(dev, ino)` in between.
-            if self.child_still_present() {
-                // SAFETY: `self.root` is an open directory fd and `child_cstr` is NUL-terminated.
-                // `AT_REMOVEDIR` removes only an empty directory.
-                unsafe {
-                    let _ = libc::unlinkat(
-                        self.root.as_raw_fd(),
-                        child_cstr.as_ptr(),
-                        libc::AT_REMOVEDIR,
-                    );
+            unix_nofollow::rename_at(self.root.as_fd(), &from_cstr, &to_cstr)
+                .map_err(|e| e.to_string())
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsHandle as _;
+            let from_u16 = win_nofollow::encode_name(std::ffi::OsStr::new(from));
+            let to_u16 = win_nofollow::encode_name(std::ffi::OsStr::new(to));
+            win_nofollow::rename_child_real_file_nofollow(
+                self.root.as_handle(),
+                &from_u16,
+                &to_u16,
+            )
+            .map_err(|e| e.to_string())
+        }
+    }
+
+    /// Unlink a non-directory file `name` directly inside this pinned root
+    /// handle (returns `Ok(())` if already missing).
+    pub fn unlink_file_in_root(&self, name: &str) -> Result<(), String> {
+        validate_component(name, "file name")?;
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsFd as _;
+            let name_cstr = unix_nofollow::cstr_name(std::ffi::OsStr::new(name))
+                .map_err(|e| e.to_string())?;
+            unix_nofollow::unlink_non_dir_at(self.root.as_fd(), &name_cstr)
+                .map_err(|e| e.to_string())
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsHandle as _;
+            let name_u16 = win_nofollow::encode_name(std::ffi::OsStr::new(name));
+            win_nofollow::delete_child_non_dir_or_reparse(self.root.as_handle(), &name_u16)
+                .map_err(|e| e.to_string())
+        }
+    }
+}
+
+/// Handle to a private staged directory tree (`.new-<child>-<id>`) inside a
+/// verified real root, pinning BOTH the open `root` handle and the private
+/// staging directory handle plus the exact OS identities of every file and
+/// subdirectory created by THIS call:
+/// - [`Self::cleanup`] removes ONLY the exact files and subdirectories created
+///   by this operation (never listing unknown directory contents and never
+///   touching the public `child` name).
+/// - [`Self::publish`] atomically renames the private staging directory to
+///   `child` with no-replace semantics (`RENAME_EXCL` / `RENAME_NOREPLACE` /
+///   `ReplaceIfExists = 0`).
+pub struct StagedDirTree {
+    root: PinnedRoot,
+    #[cfg(unix)]
+    temp_name: String,
+    child: String,
+    #[cfg(unix)]
+    temp_handle: std::os::fd::OwnedFd,
+    #[cfg(windows)]
+    temp_handle: std::os::windows::io::OwnedHandle,
+    #[cfg(unix)]
+    temp_identity: DirIdentity,
+    /// Exact subdirectories created inside `temp_handle` by this operation, in
+    /// creation order (shallowest first), each pinned to its OS identity.
+    created_dirs: Vec<(Vec<String>, DirIdentity)>,
+    /// Exact files created inside `temp_handle` by this operation, each pinned
+    /// to its OS identity (`(dev, ino)` on Unix, `(vol, idx)` on Windows).
+    created_files: Vec<(Vec<String>, String, DirIdentity)>,
+}
+
+impl StagedDirTree {
+    pub fn root(&self) -> &PinnedRoot {
+        &self.root
+    }
+
+    pub fn target_missing(&self) -> Result<bool, String> {
+        self.root.child_missing(&self.child)
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn temp_name(&self) -> &str {
+        &self.temp_name
+    }
+
+    /// Atomically publish the private staging directory to `self.child` inside
+    /// `self.root` with strict no-replace semantics (never replacing an
+    /// existing file, symlink, or empty directory). On failure, returns `self`
+    /// so the caller can restore `.state.json` and invoke [`Self::cleanup`].
+    pub fn publish(self) -> Result<PinnedRoot, (Self, CreateDirTreeError)> {
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsFd as _;
+            let temp_cstr = match unix_nofollow::cstr_name(std::ffi::OsStr::new(&self.temp_name)) {
+                Ok(c) => c,
+                Err(err) => return Err((self, CreateDirTreeError::Failed(err.to_string()))),
+            };
+            let child_cstr = match unix_nofollow::cstr_name(std::ffi::OsStr::new(&self.child)) {
+                Ok(c) => c,
+                Err(err) => return Err((self, CreateDirTreeError::Failed(err.to_string()))),
+            };
+            if unix_nofollow::lstat_identity(self.root.root.as_fd(), &temp_cstr).ok()
+                != Some(self.temp_identity)
+            {
+                return Err((
+                    self,
+                    CreateDirTreeError::Failed("staged directory changed before publish".into()),
+                ));
+            }
+            match unix_nofollow::rename_noreplace_at(
+                self.root.root.as_fd(),
+                &temp_cstr,
+                &child_cstr,
+            ) {
+                Ok(()) => {
+                    if unix_nofollow::lstat_identity(self.root.root.as_fd(), &child_cstr).ok()
+                        == Some(self.temp_identity)
+                    {
+                        Ok(self.root)
+                    } else {
+                        Err((
+                            self,
+                            CreateDirTreeError::Failed(
+                                "published directory identity mismatch".into(),
+                            ),
+                        ))
+                    }
                 }
+                Err(err)
+                    if err.kind() == std::io::ErrorKind::AlreadyExists
+                        || err.raw_os_error() == Some(libc::ENOTEMPTY) =>
+                {
+                    Err((self, CreateDirTreeError::AlreadyExists))
+                }
+                Err(err) => Err((self, CreateDirTreeError::Failed(err.to_string()))),
             }
         }
         #[cfg(windows)]
         {
             use std::os::windows::io::AsHandle as _;
-            if let Ok(entries) = win_nofollow::list_dir_handle(self.child_handle.as_handle()) {
-                for entry in entries {
-                    let _ = win_nofollow::remove_child_nofollow(
-                        self.child_handle.as_handle(),
-                        &entry.name_u16,
-                    );
+            let child_u16 = win_nofollow::encode_name(std::ffi::OsStr::new(&self.child));
+            match win_nofollow::rename_open_handle(
+                self.temp_handle.as_handle(),
+                self.root.root.as_handle(),
+                &child_u16,
+                false,
+            ) {
+                Ok(()) => Ok(self.root),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    Err((self, CreateDirTreeError::AlreadyExists))
+                }
+                Err(err) => Err((self, CreateDirTreeError::Failed(err.to_string()))),
+            }
+        }
+    }
+
+    /// Delete ONLY the exact files and subdirectories created by THIS staging
+    /// operation inside its private `.new-<child>-<id>` directory (never
+    /// enumerating unknown entries, never recursively deleting, and never
+    /// touching `self.child`).
+    pub fn cleanup(self) {
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsFd as _;
+            let open_verified_subdir = |dirs: &[String]| -> Option<std::os::fd::OwnedFd> {
+                let mut cur: Option<std::os::fd::OwnedFd> = None;
+                let mut prefix: Vec<String> = Vec::with_capacity(dirs.len());
+                for part in dirs {
+                    prefix.push(part.clone());
+                    let expected_id = self
+                        .created_dirs
+                        .iter()
+                        .find(|(p, _)| p == &prefix)
+                        .map(|(_, id)| *id)?;
+                    let parent_ref = cur
+                        .as_ref()
+                        .map_or(self.temp_handle.as_fd(), |fd| fd.as_fd());
+                    let cpart = unix_nofollow::cstr_name(std::ffi::OsStr::new(part)).ok()?;
+                    let next = unix_nofollow::openat_dir_nofollow(parent_ref, &cpart).ok()?;
+                    if unix_nofollow::fd_identity(next.as_fd()).ok() != Some(expected_id) {
+                        return None;
+                    }
+                    cur = Some(next);
+                }
+                cur
+            };
+            for (dirs, file_name, file_id) in &self.created_files {
+                let parent_owned = if dirs.is_empty() {
+                    None
+                } else {
+                    let Some(fd) = open_verified_subdir(dirs) else {
+                        continue;
+                    };
+                    Some(fd)
+                };
+                let parent_ref = parent_owned
+                    .as_ref()
+                    .map_or(self.temp_handle.as_fd(), |fd| fd.as_fd());
+                let Ok(file_cstr) = unix_nofollow::cstr_name(std::ffi::OsStr::new(file_name))
+                else {
+                    continue;
+                };
+                if unix_nofollow::lstat_identity(parent_ref, &file_cstr).ok() == Some(*file_id) {
+                    let _ = unix_nofollow::unlink_non_dir_at(parent_ref, &file_cstr);
                 }
             }
-            if self.child_still_present() {
-                // Delete the exact held directory handle directly (`FileDispositionInfoEx`):
-                // can never touch a concurrent replacement directory under `self.child`.
-                let _ = win_nofollow::delete_open_handle(self.child_handle, 0);
+            for (dirs, dir_id) in self.created_dirs.iter().rev() {
+                let Some((last, parent_dirs)) = dirs.split_last() else {
+                    continue;
+                };
+                let parent_owned = if parent_dirs.is_empty() {
+                    None
+                } else {
+                    let Some(fd) = open_verified_subdir(parent_dirs) else {
+                        continue;
+                    };
+                    Some(fd)
+                };
+                let parent_ref = parent_owned
+                    .as_ref()
+                    .map_or(self.temp_handle.as_fd(), |fd| fd.as_fd());
+                let Ok(last_cstr) = unix_nofollow::cstr_name(std::ffi::OsStr::new(last)) else {
+                    continue;
+                };
+                if unix_nofollow::lstat_identity(parent_ref, &last_cstr).ok() == Some(*dir_id) {
+                    unix_nofollow::unlink_dir_at(parent_ref, &last_cstr);
+                }
             }
+            if let Ok(temp_cstr) = unix_nofollow::cstr_name(std::ffi::OsStr::new(&self.temp_name))
+                && unix_nofollow::lstat_identity(self.root.root.as_fd(), &temp_cstr).ok()
+                    == Some(self.temp_identity)
+            {
+                unix_nofollow::unlink_dir_at(self.root.root.as_fd(), &temp_cstr);
+            }
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsHandle as _;
+            let open_verified_subdir =
+                |dirs: &[String]| -> Option<std::os::windows::io::OwnedHandle> {
+                    let mut cur: Option<std::os::windows::io::OwnedHandle> = None;
+                    let mut prefix: Vec<String> = Vec::with_capacity(dirs.len());
+                    for part in dirs {
+                        prefix.push(part.clone());
+                        let expected_id = self
+                            .created_dirs
+                            .iter()
+                            .find(|(p, _)| p == &prefix)
+                            .map(|(_, id)| *id)?;
+                        let parent_ref = cur
+                            .as_ref()
+                            .map_or(self.temp_handle.as_handle(), |h| h.as_handle());
+                        let part_u16 = win_nofollow::encode_name(std::ffi::OsStr::new(part));
+                        let next = match win_nofollow::open_child_dir_nofollow_classified(
+                            parent_ref, &part_u16,
+                        ) {
+                            Ok(win_nofollow::OpenChildDir::RealDir(h)) => h,
+                            _ => return None,
+                        };
+                        if win_nofollow::handle_identity(next.as_handle()).ok() != Some(expected_id)
+                        {
+                            return None;
+                        }
+                        cur = Some(next);
+                    }
+                    cur
+                };
+            for (dirs, file_name, file_id) in &self.created_files {
+                let parent_owned = if dirs.is_empty() {
+                    None
+                } else {
+                    let Some(h) = open_verified_subdir(dirs) else {
+                        continue;
+                    };
+                    Some(h)
+                };
+                let parent_ref = parent_owned
+                    .as_ref()
+                    .map_or(self.temp_handle.as_handle(), |h| h.as_handle());
+                let file_u16 = win_nofollow::encode_name(std::ffi::OsStr::new(file_name));
+                let _ = win_nofollow::delete_child_with_id(parent_ref, &file_u16, *file_id, false);
+            }
+            for (dirs, dir_id) in self.created_dirs.iter().rev() {
+                let Some((last, parent_dirs)) = dirs.split_last() else {
+                    continue;
+                };
+                let parent_owned = if parent_dirs.is_empty() {
+                    None
+                } else {
+                    let Some(h) = open_verified_subdir(parent_dirs) else {
+                        continue;
+                    };
+                    Some(h)
+                };
+                let parent_ref = parent_owned
+                    .as_ref()
+                    .map_or(self.temp_handle.as_handle(), |h| h.as_handle());
+                let last_u16 = win_nofollow::encode_name(std::ffi::OsStr::new(last));
+                let _ = win_nofollow::delete_child_with_id(parent_ref, &last_u16, *dir_id, true);
+            }
+            let _ = win_nofollow::delete_open_handle(self.temp_handle, 0);
         }
     }
 }
 
-/// Error returned by [`create_dir_tree_nofollow`].
+/// Error returned by [`stage_dir_tree_nofollow`] and [`create_dir_tree_nofollow`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CreateDirTreeError {
     RootUnavailable,
@@ -849,17 +1282,15 @@ pub enum CreateDirTreeError {
     Failed(String),
 }
 
-/// Create and populate a brand-new child directory `child` inside an
-/// ALREADY-EXISTING real `root_dir`, strictly relative to the verified
-/// `root_dir` handle: populates a private dot-prefixed temp directory first,
-/// then publishes it to `child` with atomic no-replace semantics (`RENAME_EXCL`
-/// / `RENAME_NOREPLACE` / `ReplaceIfExists = 0`), and retains BOTH the open
-/// `root` and `child` handles in [`CreatedDir`].
-pub fn create_dir_tree_nofollow(
+/// Stage a brand-new child directory tree inside a private `.new-<child>-<id>`
+/// directory relative to a verified nofollow handle on `root_dir`, without yet
+/// publishing `child`. Tracks the exact OS identity of every created file and
+/// subdirectory so cleanup can never delete any pre-existing or foreign files.
+pub fn stage_dir_tree_nofollow(
     root_dir: &Path,
     child: &str,
     files: &[(&str, &[u8])],
-) -> Result<CreatedDir, CreateDirTreeError> {
+) -> Result<StagedDirTree, CreateDirTreeError> {
     validate_component(child, "child directory").map_err(CreateDirTreeError::Failed)?;
     let mut parsed: Vec<(Vec<&str>, &str, &[u8])> = Vec::with_capacity(files.len());
     for (rel, bytes) in files {
@@ -870,7 +1301,8 @@ pub fn create_dir_tree_nofollow(
 
     #[cfg(unix)]
     {
-        use std::os::fd::{AsFd as _, AsRawFd as _};
+        use std::collections::HashMap;
+        use std::os::fd::AsFd as _;
         let root_fd = unix_nofollow::open_dir_nofollow(root_dir)
             .map_err(|_| CreateDirTreeError::RootUnavailable)?;
         let root_identity = unix_nofollow::fd_identity(root_fd.as_fd())
@@ -889,91 +1321,87 @@ pub fn create_dir_tree_nofollow(
             }
             Err(err) => return Err(CreateDirTreeError::Failed(err.to_string())),
         }
-        let child_fd = match unix_nofollow::openat_dir_nofollow(root_fd.as_fd(), &temp_cstr) {
-            Ok(fd) => fd,
-            Err(err) => {
-                let _ = unix_nofollow::remove_at_nofollow(root_fd.as_fd(), &temp_cstr);
-                return Err(CreateDirTreeError::Failed(err.to_string()));
-            }
+        // Open the newly created private staging directory without following
+        // symlinks and confirm it is completely empty before writing anything.
+        // Never recursively delete on failure: if another directory replaced
+        // `temp_name` between `mkdirat` and `openat`, we leave it untouched.
+        let temp_fd = unix_nofollow::openat_dir_nofollow(root_fd.as_fd(), &temp_cstr)
+            .map_err(|err| CreateDirTreeError::Failed(err.to_string()))?;
+        let temp_identity = unix_nofollow::fd_identity(temp_fd.as_fd())
+            .map_err(|err| CreateDirTreeError::Failed(err.to_string()))?;
+        if !unix_nofollow::list_dir_fd(temp_fd.as_fd()).is_ok_and(|entries| entries.is_empty()) {
+            return Err(CreateDirTreeError::Failed(
+                "private staging directory was not empty".into(),
+            ));
+        }
+        let mut staged = StagedDirTree {
+            root: PinnedRoot {
+                root: root_fd,
+                root_identity,
+            },
+            temp_name,
+            child: child.to_owned(),
+            temp_handle: temp_fd,
+            temp_identity,
+            created_dirs: Vec::new(),
+            created_files: Vec::new(),
         };
-        let child_identity = match unix_nofollow::fd_identity(child_fd.as_fd()) {
-            Ok(id) => id,
-            Err(err) => {
-                let _ = unix_nofollow::remove_at_nofollow(root_fd.as_fd(), &temp_cstr);
-                return Err(CreateDirTreeError::Failed(err.to_string()));
-            }
-        };
-        let cleanup_temp = |root_fd: std::os::fd::BorrowedFd<'_>,
-                            child_fd: std::os::fd::BorrowedFd<'_>,
-                            temp_cstr: &std::ffi::CStr| {
-            if let Ok(entries) = unix_nofollow::list_dir_fd(child_fd) {
-                for entry in entries {
-                    let _ = unix_nofollow::remove_at_nofollow(child_fd, &entry);
-                }
-            }
-            if unix_nofollow::lstat_at(root_fd, temp_cstr).is_ok_and(|st| {
-                DirIdentity {
-                    dev: st.st_dev as u64,
-                    ino: st.st_ino as u64,
-                } == child_identity
-            }) {
-                // SAFETY: `root_fd` is open and `temp_cstr` is NUL-terminated.
-                unsafe {
-                    let _ = libc::unlinkat(
-                        root_fd.as_raw_fd(),
-                        temp_cstr.as_ptr(),
-                        libc::AT_REMOVEDIR,
-                    );
-                }
-            }
-        };
+        let mut dir_handles: HashMap<Vec<String>, std::os::fd::OwnedFd> = HashMap::new();
         let write_result = (|| -> std::io::Result<()> {
             for (dirs, file_name, bytes) in parsed {
-                let mut parent_owned: Option<std::os::fd::OwnedFd> = None;
+                let mut path_so_far: Vec<String> = Vec::with_capacity(dirs.len());
                 for dir in dirs {
-                    let parent_ref = parent_owned.as_ref().map_or(child_fd.as_fd(), |fd| fd.as_fd());
-                    let dir_cstr = unix_nofollow::cstr_name(std::ffi::OsStr::new(dir))?;
-                    match unix_nofollow::mkdir_at(parent_ref, &dir_cstr) {
-                        Ok(()) => {}
-                        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
-                        Err(err) => return Err(err),
+                    let parent_ref = if path_so_far.is_empty() {
+                        staged.temp_handle.as_fd()
+                    } else {
+                        dir_handles[&path_so_far].as_fd()
+                    };
+                    path_so_far.push(dir.to_owned());
+                    if !dir_handles.contains_key(&path_so_far) {
+                        let dir_cstr = unix_nofollow::cstr_name(std::ffi::OsStr::new(dir))?;
+                        unix_nofollow::mkdir_excl_at(parent_ref, &dir_cstr)?;
+                        let next = unix_nofollow::openat_dir_nofollow(parent_ref, &dir_cstr)?;
+                        let next_id = unix_nofollow::fd_identity(next.as_fd())?;
+                        if !unix_nofollow::list_dir_fd(next.as_fd())
+                            .is_ok_and(|entries| entries.is_empty())
+                        {
+                            return Err(std::io::Error::other(
+                                "staged subdirectory was not empty",
+                            ));
+                        }
+                        staged.created_dirs.push((path_so_far.clone(), next_id));
+                        dir_handles.insert(path_so_far.clone(), next);
                     }
-                    let next = unix_nofollow::openat_dir_nofollow(parent_ref, &dir_cstr)?;
-                    parent_owned = Some(next);
                 }
-                let parent_ref = parent_owned.as_ref().map_or(child_fd.as_fd(), |fd| fd.as_fd());
+                let parent_ref = if path_so_far.is_empty() {
+                    staged.temp_handle.as_fd()
+                } else {
+                    dir_handles[&path_so_far].as_fd()
+                };
                 let file_cstr = unix_nofollow::cstr_name(std::ffi::OsStr::new(file_name))?;
-                unix_nofollow::create_file_mode_at(parent_ref, &file_cstr, bytes, 0o644, false)?;
+                let file_id = unix_nofollow::create_file_mode_at_with_id(
+                    parent_ref,
+                    &file_cstr,
+                    bytes,
+                    0o644,
+                    false,
+                )?;
+                staged
+                    .created_files
+                    .push((path_so_far, file_name.to_owned(), file_id));
             }
             Ok(())
         })();
+        drop(dir_handles);
         if let Err(err) = write_result {
-            cleanup_temp(root_fd.as_fd(), child_fd.as_fd(), &temp_cstr);
+            staged.cleanup();
             return Err(CreateDirTreeError::Failed(err.to_string()));
         }
-        match unix_nofollow::rename_noreplace_at(root_fd.as_fd(), &temp_cstr, &child_cstr) {
-            Ok(()) => Ok(CreatedDir {
-                root: root_fd,
-                root_identity,
-                child: child.to_owned(),
-                child_handle: child_fd,
-                child_identity,
-            }),
-            Err(err)
-                if err.kind() == std::io::ErrorKind::AlreadyExists
-                    || err.raw_os_error() == Some(libc::ENOTEMPTY) =>
-            {
-                cleanup_temp(root_fd.as_fd(), child_fd.as_fd(), &temp_cstr);
-                Err(CreateDirTreeError::AlreadyExists)
-            }
-            Err(err) => {
-                cleanup_temp(root_fd.as_fd(), child_fd.as_fd(), &temp_cstr);
-                Err(CreateDirTreeError::Failed(err.to_string()))
-            }
-        }
+        Ok(staged)
     }
     #[cfg(windows)]
     {
+        use std::collections::HashMap;
         use std::os::windows::io::AsHandle as _;
         let root_h = win_nofollow::open_dir_nofollow(root_dir)
             .map_err(|_| CreateDirTreeError::RootUnavailable)?;
@@ -986,7 +1414,7 @@ pub fn create_dir_tree_nofollow(
             Err(_) => {}
         }
         let temp_u16 = win_nofollow::encode_name(std::ffi::OsStr::new(&temp_name));
-        let child_h = match win_nofollow::create_child_dir_for_rename(root_h.as_handle(), &temp_u16)
+        let temp_h = match win_nofollow::create_child_dir_for_rename(root_h.as_handle(), &temp_u16)
         {
             Ok(h) => h,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -994,76 +1422,73 @@ pub fn create_dir_tree_nofollow(
             }
             Err(err) => return Err(CreateDirTreeError::Failed(err.to_string())),
         };
-        let child_identity = match win_nofollow::handle_identity(child_h.as_handle()) {
-            Ok(id) => id,
-            Err(err) => {
-                let _ = win_nofollow::delete_open_handle(child_h, 0);
-                return Err(CreateDirTreeError::Failed(err.to_string()));
-            }
+        let mut staged = StagedDirTree {
+            root: PinnedRoot {
+                root: root_h,
+                root_identity,
+            },
+            child: child.to_owned(),
+            temp_handle: temp_h,
+            created_dirs: Vec::new(),
+            created_files: Vec::new(),
         };
+        let mut dir_handles: HashMap<Vec<String>, std::os::windows::io::OwnedHandle> =
+            HashMap::new();
         let write_result = (|| -> std::io::Result<()> {
             for (dirs, file_name, bytes) in parsed {
-                let mut parent_owned: Option<std::os::windows::io::OwnedHandle> = None;
+                let mut path_so_far: Vec<String> = Vec::with_capacity(dirs.len());
                 for dir in dirs {
-                    let parent_ref = parent_owned
-                        .as_ref()
-                        .map_or(child_h.as_handle(), |h| h.as_handle());
-                    let dir_u16 = win_nofollow::encode_name(std::ffi::OsStr::new(dir));
-                    let next = match win_nofollow::create_child_dir_nofollow(parent_ref, &dir_u16) {
-                        Ok(h) => h,
-                        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                            match win_nofollow::open_child_dir_nofollow_classified(
-                                parent_ref, &dir_u16,
-                            )? {
-                                win_nofollow::OpenChildDir::RealDir(h) => h,
-                                _ => return Err(std::io::Error::other("not a real directory")),
-                            }
-                        }
-                        Err(err) => return Err(err),
+                    let parent_ref = if path_so_far.is_empty() {
+                        staged.temp_handle.as_handle()
+                    } else {
+                        dir_handles[&path_so_far].as_handle()
                     };
-                    parent_owned = Some(next);
+                    path_so_far.push(dir.to_owned());
+                    if !dir_handles.contains_key(&path_so_far) {
+                        let dir_u16 = win_nofollow::encode_name(std::ffi::OsStr::new(dir));
+                        let next = win_nofollow::create_child_dir_nofollow(parent_ref, &dir_u16)?;
+                        let next_id = win_nofollow::handle_identity(next.as_handle())?;
+                        staged.created_dirs.push((path_so_far.clone(), next_id));
+                        dir_handles.insert(path_so_far.clone(), next);
+                    }
                 }
-                let parent_ref = parent_owned
-                    .as_ref()
-                    .map_or(child_h.as_handle(), |h| h.as_handle());
+                let parent_ref = if path_so_far.is_empty() {
+                    staged.temp_handle.as_handle()
+                } else {
+                    dir_handles[&path_so_far].as_handle()
+                };
                 let file_u16 = win_nofollow::encode_name(std::ffi::OsStr::new(file_name));
-                win_nofollow::create_writable_file_child(parent_ref, &file_u16, bytes)?;
+                let file_id =
+                    win_nofollow::create_writable_file_child_with_id(parent_ref, &file_u16, bytes)?;
+                staged
+                    .created_files
+                    .push((path_so_far, file_name.to_owned(), file_id));
             }
             Ok(())
         })();
-        let cleanup_win_temp = |child_h: std::os::windows::io::OwnedHandle| {
-            if let Ok(entries) = win_nofollow::list_dir_handle(child_h.as_handle()) {
-                for entry in entries {
-                    let _ = win_nofollow::remove_child_nofollow(child_h.as_handle(), &entry.name_u16);
-                }
-            }
-            let _ = win_nofollow::delete_open_handle(child_h, 0);
-        };
+        drop(dir_handles);
         if let Err(err) = write_result {
-            cleanup_win_temp(child_h);
+            staged.cleanup();
             return Err(CreateDirTreeError::Failed(err.to_string()));
         }
-        match win_nofollow::rename_open_handle(
-            child_h.as_handle(),
-            root_h.as_handle(),
-            &child_u16,
-            false,
-        ) {
-            Ok(()) => Ok(CreatedDir {
-                root: root_h,
-                root_identity,
-                child: child.to_owned(),
-                child_handle: child_h,
-                child_identity,
-            }),
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                cleanup_win_temp(child_h);
-                Err(CreateDirTreeError::AlreadyExists)
-            }
-            Err(err) => {
-                cleanup_win_temp(child_h);
-                Err(CreateDirTreeError::Failed(err.to_string()))
-            }
+        Ok(staged)
+    }
+}
+
+/// Create, populate, and atomically publish a brand-new child directory `child`
+/// inside an ALREADY-EXISTING real `root_dir`, strictly via
+/// [`stage_dir_tree_nofollow`] + [`StagedDirTree::publish`].
+pub fn create_dir_tree_nofollow(
+    root_dir: &Path,
+    child: &str,
+    files: &[(&str, &[u8])],
+) -> Result<(), CreateDirTreeError> {
+    let staged = stage_dir_tree_nofollow(root_dir, child, files)?;
+    match staged.publish() {
+        Ok(_root) => Ok(()),
+        Err((staged, err)) => {
+            staged.cleanup();
+            Err(err)
         }
     }
 }
@@ -1820,13 +2245,13 @@ mod unix_nofollow {
         Ok((std::fs::File::from(owned), (st.st_mode as u32) & 0o777))
     }
 
-    pub(super) fn create_file_mode_at(
+    pub(super) fn create_file_mode_at_with_id(
         dir_fd: BorrowedFd<'_>,
         name: &CStr,
         bytes: &[u8],
         mode: libc::mode_t,
         sync: bool,
-    ) -> io::Result<()> {
+    ) -> io::Result<DirIdentity> {
         let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
         // SAFETY: `dir_fd` is valid and `name` is NUL-terminated.
         let fd = unsafe { libc::openat(dir_fd.as_raw_fd(), name.as_ptr(), flags, mode as libc::c_uint) };
@@ -1835,16 +2260,36 @@ mod unix_nofollow {
         }
         // SAFETY: `fd` is a newly created owned descriptor.
         let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+        let id = fd_identity(owned.as_fd())?;
         let mut file = std::fs::File::from(owned);
-        file.write_all(bytes)?;
-        if sync {
-            file.sync_all()?;
+        let write_res = (|| -> io::Result<()> {
+            file.write_all(bytes)?;
+            if sync {
+                file.sync_all()?;
+            }
+            // SAFETY: enforce mode bits on the created fd regardless of umask.
+            if unsafe { libc::fchmod(file.as_raw_fd(), mode) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        })();
+        if let Err(err) = write_res {
+            if lstat_identity(dir_fd, name).ok() == Some(id) {
+                let _ = unlink_non_dir_at(dir_fd, name);
+            }
+            return Err(err);
         }
-        // SAFETY: enforce mode bits on the created fd regardless of umask.
-        if unsafe { libc::fchmod(file.as_raw_fd(), mode) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(())
+        Ok(id)
+    }
+
+    pub(super) fn create_file_mode_at(
+        dir_fd: BorrowedFd<'_>,
+        name: &CStr,
+        bytes: &[u8],
+        mode: libc::mode_t,
+        sync: bool,
+    ) -> io::Result<()> {
+        create_file_mode_at_with_id(dir_fd, name, bytes, mode, sync).map(|_| ())
     }
 
     pub(super) fn create_file_readonly_at(
@@ -2246,23 +2691,18 @@ mod unix_nofollow {
                 )
             };
             if rc == 0 {
-                return Ok(());
+                Ok(())
+            } else {
+                Err(io::Error::last_os_error())
             }
-            let err = io::Error::last_os_error();
-            if matches!(err.raw_os_error(), Some(libc::ENOSYS | libc::EINVAL)) {
-                if lstat_at(dir_fd, to).is_ok() {
-                    return Err(io::Error::new(io::ErrorKind::AlreadyExists, "already exists"));
-                }
-                return rename_at(dir_fd, from, to);
-            }
-            Err(err)
         }
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         {
-            if lstat_at(dir_fd, to).is_ok() {
-                return Err(io::Error::new(io::ErrorKind::AlreadyExists, "already exists"));
-            }
-            rename_at(dir_fd, from, to)
+            let _ = (dir_fd, from, to);
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "atomic no-replace rename is unsupported on this platform",
+            ))
         }
     }
 
@@ -3014,15 +3454,15 @@ mod win_nofollow {
         Ok(OwnedHandle::from(file))
     }
 
-    pub(super) fn create_writable_file_child(
+    pub(super) fn create_writable_file_child_with_id(
         parent: BorrowedHandle<'_>,
         name: &[u16],
         bytes: &[u8],
-    ) -> io::Result<()> {
+    ) -> io::Result<DirIdentity> {
         let handle = create_child_nofollow(
             parent,
             name,
-            FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            DELETE | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
             FILE_ATTRIBUTE_NORMAL,
             FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
         )?;
@@ -3030,9 +3470,14 @@ mod win_nofollow {
         if !attrs_is_real_file(attrs) {
             return Err(io::Error::other("created file is not regular"));
         }
+        let id = handle_identity(handle.as_handle())?;
         let mut file = std::fs::File::from(handle);
-        file.write_all(bytes)?;
-        Ok(())
+        if let Err(err) = file.write_all(bytes) {
+            let owned = OwnedHandle::from(file);
+            let _ = delete_open_handle(owned, attrs);
+            return Err(err);
+        }
+        Ok(id)
     }
 
     pub(super) fn open_child_file_nofollow(
@@ -3050,6 +3495,100 @@ mod win_nofollow {
             return Err(io::Error::other("not a regular file"));
         }
         Ok(std::fs::File::from(handle))
+    }
+
+    /// Open regular child file `name` under `parent` requesting `DELETE` access
+    /// so the caller can atomically rename the exact verified handle, falling
+    /// back to read-only access if the file or directory is read-only.
+    pub(super) fn open_child_file_nofollow_with_optional_delete(
+        parent: BorrowedHandle<'_>,
+        name: &[u16],
+    ) -> io::Result<(std::fs::File, bool)> {
+        const ERROR_WRITE_PROTECT: i32 = 19;
+        match open_child_nofollow(
+            parent,
+            name,
+            FILE_READ_DATA | DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
+        ) {
+            Ok(handle) => {
+                let attrs = handle_attrs(handle.as_handle())?;
+                if !attrs_is_real_file(attrs) {
+                    return Err(io::Error::other("not a regular file"));
+                }
+                Ok((std::fs::File::from(handle), true))
+            }
+            Err(err)
+                if err.kind() == io::ErrorKind::PermissionDenied
+                    || err.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32)
+                    || err.raw_os_error() == Some(ERROR_WRITE_PROTECT) =>
+            {
+                let file = open_child_file_nofollow(parent, name)?;
+                Ok((file, false))
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Atomically replace child `to` with regular child file `from` directly
+    /// inside `parent` using the opened file handle.
+    pub(super) fn rename_child_real_file_nofollow(
+        parent: BorrowedHandle<'_>,
+        from: &[u16],
+        to: &[u16],
+    ) -> io::Result<()> {
+        let handle = open_child_nofollow(
+            parent,
+            from,
+            DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
+        )?;
+        let attrs = handle_attrs(handle.as_handle())?;
+        if !attrs_is_real_file(attrs) {
+            return Err(io::Error::other("rollback source is not a regular file"));
+        }
+        rename_open_handle(handle.as_handle(), parent, to, true)
+    }
+
+    /// Delete child `name` under `parent` ONLY if its opened handle matches
+    /// `expected_id` and expected file/dir type (directories are only deleted
+    /// when empty; never deletes a foreign or replaced object).
+    pub(super) fn delete_child_with_id(
+        parent: BorrowedHandle<'_>,
+        name: &[u16],
+        expected_id: DirIdentity,
+        expect_dir: bool,
+    ) -> io::Result<()> {
+        let options = if expect_dir {
+            FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT
+        } else {
+            FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT
+        };
+        let handle = match open_child_nofollow(
+            parent,
+            name,
+            DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            options,
+        ) {
+            Ok(h) => h,
+            Err(e)
+                if e.kind() == io::ErrorKind::NotFound
+                    || e.raw_os_error() == Some(ERROR_DELETE_PENDING) =>
+            {
+                return Ok(());
+            }
+            Err(e) => return Err(e),
+        };
+        let attrs = handle_attrs(handle.as_handle())?;
+        let type_ok = if expect_dir {
+            attrs_is_real_dir(attrs)
+        } else {
+            attrs_is_real_file(attrs)
+        };
+        if !type_ok || handle_identity(handle.as_handle())? != expected_id {
+            return Ok(());
+        }
+        delete_open_handle(handle, attrs)
     }
 
     pub(super) fn create_file_readonly_child(
