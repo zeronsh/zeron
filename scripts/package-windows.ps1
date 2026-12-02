@@ -168,6 +168,13 @@ try {
         }
         New-Item -ItemType Directory -Force -Path (Join-Path $files 'engine') | Out-Null
         Copy-Item -LiteralPath $ZgxEngine -Destination (Join-Path $files 'engine/zeron.exe')
+        $engineVersion = Get-ZeronVersion $ZgxEngine
+        $builtinIds = @(Get-ChildItem -Directory -LiteralPath (Join-Path $files 'plugins-builtin') | Sort-Object Name | ForEach-Object { $_.Name })
+        @{
+            engine_version = $engineVersion
+            ui = @('app.luau', 'intro.luau', 'consent.luau', 'template_consent.luau')
+            builtins = $builtinIds
+        } | ConvertTo-Json -Depth 3 | Set-Content -Encoding utf8NoBOM -LiteralPath (Join-Path $files 'package-manifest.json')
         Copy-Item -Path 'apps/zgx/fonts/*-OFL.txt' -Destination $licenses
     }
     Compress-Archive -Path "$stage/*" -DestinationPath "$stage.zip" -Force

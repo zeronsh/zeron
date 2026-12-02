@@ -10,7 +10,7 @@ import {
   scrubText,
   TransientDurableObjectError
 } from "./errors";
-import { forward } from "./forward";
+import { callDurableObjectRpc, forward } from "./forward";
 
 describe("error scrubbing & fingerprinting", () => {
   it("scrubs home directory usernames and bearer/api tokens", () => {
@@ -246,6 +246,66 @@ describe("error scrubbing & fingerprinting", () => {
     expect(postErr).toBeInstanceOf(TransientDurableObjectError);
     expect((postErr as TransientDurableObjectError).safeToRetry).toBe(false);
     expect((postErr as TransientDurableObjectError).afterRetry).toBe(false);
+  });
+
+  it("applies fresh-stub read retry and non-retryable write tagging to direct DO RPC calls", async () => {
+    let stubCount = 0;
+    let calls = 0;
+    const ok = await callDurableObjectRpc(
+      () => {
+        stubCount += 1;
+        return {
+          read: async () => {
+            calls += 1;
+            if (calls === 1) throw new Error("Network connection lost.");
+            return "recovered";
+          }
+        };
+      },
+      (stub) => stub.read(),
+      { safeToRetry: true }
+    );
+    expect(ok).toBe("recovered");
+    expect(stubCount).toBe(2);
+    expect(calls).toBe(2);
+
+    // Non-idempotent write RPC runs once and marks safeToRetry=false
+    let writeCalls = 0;
+    let writeErr: unknown;
+    try {
+      await callDurableObjectRpc(
+        () => ({
+          write: async () => {
+            writeCalls += 1;
+            throw new Error("Network connection lost.");
+          }
+        }),
+        (stub) => stub.write(),
+        { safeToRetry: false }
+      );
+    } catch (e) {
+      writeErr = e;
+    }
+    expect(writeCalls).toBe(1);
+    expect(writeErr).toBeInstanceOf(TransientDurableObjectError);
+    expect((writeErr as TransientDurableObjectError).safeToRetry).toBe(false);
+    expect((writeErr as TransientDurableObjectError).afterRetry).toBe(false);
+
+    // Overloaded DO RPC is NOT retried and NOT tagged transient
+    let overloadedCalls = 0;
+    await expect(
+      callDurableObjectRpc(
+        () => ({
+          read: async () => {
+            overloadedCalls += 1;
+            throw Object.assign(new Error("Durable Object is overloaded."), { retryable: true, overloaded: true });
+          }
+        }),
+        (stub) => stub.read(),
+        { safeToRetry: true }
+      )
+    ).rejects.toThrow("Durable Object is overloaded.");
+    expect(overloadedCalls).toBe(1);
   });
 
   it("builds safe FTS5 queries from punctuation-heavy input", () => {

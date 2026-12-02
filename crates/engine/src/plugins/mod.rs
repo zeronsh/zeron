@@ -111,26 +111,51 @@ fn package_version_matches_engine(version: &str, engine_version: &str) -> bool {
 
 /// Validate a packaged desktop resource root (`Contents/Resources`,
 /// `beta/<version>`, or Linux package root) and return its canonical non-symlink
-/// `plugins-builtin` directory. Requires complete packaged desktop `ui/` beside
-/// `plugins-builtin` so standalone CLI or headless engines never auto-discover
-/// arbitrary directories as `Author::Zeron`.
-fn verified_packaged_builtin_dir(resource_root: &Path) -> Option<PathBuf> {
-    if !zeron_update::is_real_dir(resource_root) {
+/// `plugins-builtin` directory. Requires complete packaged desktop `ui/` and
+/// full built-in plugin inventory, and verifies `package-manifest.json`'s
+/// `engine_version` when present so standalone CLI/headless engines and
+/// mismatched-version installs never auto-discover plugins as `Author::Zeron`.
+fn verified_packaged_builtin_dir(resource_root: &Path, engine_version: &str) -> Option<PathBuf> {
+    if !zeron_update::packaged_resources_complete(resource_root) {
         return None;
     }
-    if !zeron_update::bundled_ui_complete(&resource_root.join("ui")) {
+    if let Ok(Some(manifest)) = zeron_update::read_package_manifest(resource_root)
+        && !package_version_matches_engine(manifest.engine_version.trim(), engine_version)
+    {
         return None;
     }
     let candidate = resource_root.join("plugins-builtin");
-    if !zeron_update::bundled_plugins_complete(&candidate) {
-        return None;
-    }
     let canonical_root = std::fs::canonicalize(resource_root).ok()?;
     let canonical_candidate = std::fs::canonicalize(&candidate).ok()?;
     if !canonical_candidate.starts_with(&canonical_root) {
         return None;
     }
     Some(candidate)
+}
+
+/// Fallback version match for pre-manifest Linux desktop package directories:
+/// accepts only versioned install/tarball folder names matching
+/// `engine_version` (`<ver>`, `beta-<ver>`, or `zeron-<ver>-linux-<arch>`).
+fn linux_package_dir_matches_engine(dir: &Path, engine_version: &str) -> bool {
+    let Some(name) = dir.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if package_version_matches_engine(name, engine_version) {
+        return true;
+    }
+    if let Some(rest) = name.strip_prefix("beta-")
+        && package_version_matches_engine(rest, engine_version)
+    {
+        return true;
+    }
+    if let Some((ver, _arch)) = name
+        .strip_prefix("zeron-")
+        .and_then(|rest| rest.split_once("-linux-"))
+        && package_version_matches_engine(ver, engine_version)
+    {
+        return true;
+    }
+    false
 }
 
 /// Zeron's own packaged plugins folder beside this engine binary, ONLY when
@@ -141,9 +166,10 @@ fn verified_packaged_builtin_dir(resource_root: &Path) -> Option<PathBuf> {
 /// - Windows: `<install>\beta\<version>\engine\zeron.exe` with matching
 ///   `<version>`, managed `<install>\{zeron.exe,zeron-update.json}`, and
 ///   `beta\<version>\{ui,plugins-builtin}`;
-/// - Linux: `<pkg>/zeron-engine` with sibling desktop `{zeron,zeron.desktop,ui,plugins-builtin}`.
+/// - Linux: `<pkg>/zeron-engine` with sibling desktop `{zeron,zeron.desktop,ui,plugins-builtin}`
+///   and matching `package-manifest.json` `engine_version` (or versioned package folder name).
 ///
-/// Returns `None` for standalone CLI/headless engines and symlinked roots.
+/// Returns `None` for standalone CLI/headless engines, version mismatches, and symlinked roots.
 fn bundled_builtin_dir_for(exe: &Path, os: &str, engine_version: &str) -> Option<PathBuf> {
     match os {
         "macos" => {
@@ -171,7 +197,7 @@ fn bundled_builtin_dir_for(exe: &Path, os: &str, engine_version: &str) -> Option
             if !package_version_matches_engine(&bundle_ver, engine_version) {
                 return None;
             }
-            verified_packaged_builtin_dir(&contents.join("Resources"))
+            verified_packaged_builtin_dir(&contents.join("Resources"), engine_version)
         }
         "windows" => {
             if !exe.file_name()?.eq_ignore_ascii_case("zeron.exe") {
@@ -196,7 +222,7 @@ fn bundled_builtin_dir_for(exe: &Path, os: &str, engine_version: &str) -> Option
             {
                 return None;
             }
-            verified_packaged_builtin_dir(version_dir)
+            verified_packaged_builtin_dir(version_dir, engine_version)
         }
         _ => {
             if exe.file_name()?.to_str()? != "zeron-engine" {
@@ -208,7 +234,17 @@ fn bundled_builtin_dir_for(exe: &Path, os: &str, engine_version: &str) -> Option
             {
                 return None;
             }
-            verified_packaged_builtin_dir(dir)
+            let version_matches = match zeron_update::read_package_manifest(dir) {
+                Ok(Some(manifest)) => {
+                    package_version_matches_engine(manifest.engine_version.trim(), engine_version)
+                }
+                Ok(None) => linux_package_dir_matches_engine(dir, engine_version),
+                Err(()) => false,
+            };
+            if !version_matches {
+                return None;
+            }
+            verified_packaged_builtin_dir(dir, engine_version)
         }
     }
 }
@@ -1294,76 +1330,139 @@ impl Plugins {
     fn scan_blocking(&self) -> (Vec<Entry>, Vec<String>, bool) {
         #[cfg(test)]
         self.inner.scans.fetch_add(1, Ordering::SeqCst);
-        self.prune_state();
+        let folder_names = |dirs: &[PathBuf]| -> std::collections::BTreeSet<String> {
+            dirs.iter()
+                .filter_map(|d| d.file_name().map(|n| n.to_string_lossy().into_owned()))
+                .collect()
+        };
+        // Enumerate each root once and use the exact same result for state
+        // pruning, entry building, snapshot retention, and publication so a
+        // transiently unavailable root never looks like an uninstall.
+        let user_scan = scan::try_plugin_dirs(&self.inner.plugins_dir, true);
+        let builtin_dir = lock(&self.inner.builtin_dir).clone();
+        let builtin_scan = builtin_dir
+            .as_deref()
+            .map(|dir| scan::try_plugin_dirs(dir, false));
+        let user_present = user_scan.as_ref().ok().map(|dirs| folder_names(dirs));
+        let builtin_present = builtin_scan
+            .as_ref()
+            .and_then(|res| res.as_ref().ok())
+            .map(|dirs| folder_names(dirs));
+        self.prune_state_with(user_present.as_ref(), builtin_present.as_ref());
+
         let state = lock(&self.inner.state).clone();
         let cache = lock(&self.inner.cache).clone();
         let failed = lock(&self.inner.lookup_failed).clone();
+        let prior_entries = lock(&self.inner.entries).clone();
         let own_key = signing::load_key(&self.inner.data_dir).map(|k| k.public());
         let account = self.account();
         let can_look_up = self.directory().is_some() && account.is_some();
         let now = now_secs();
         let mut owed = Vec::new();
-        let (user_dirs, user_ok) = match scan::try_plugin_dirs(&self.inner.plugins_dir) {
-            Ok(dirs) => (dirs, true),
+        let mut preserved = std::collections::HashSet::new();
+
+        let (mut entries, user_ok): (Vec<Entry>, bool) = match user_scan {
+            Ok(user_dirs) => {
+                let built = user_dirs
+                    .into_iter()
+                    .map(|dir| {
+                        let inspected = scan::inspect(&dir, true);
+                        let own = state.own.contains(&inspected.folder);
+                        let author = match inspected.signature_author() {
+                            _ if own => Author::You,
+                            Ok(author) => author,
+                            Err(key) => {
+                                let gave_up = !can_look_up || failed.contains_key(&key);
+                                match keys::resolve_cached(
+                                    &cache,
+                                    &key,
+                                    own_key.as_deref(),
+                                    account.as_deref(),
+                                    now,
+                                    gave_up,
+                                ) {
+                                    Ok(author) => author,
+                                    Err(author) => {
+                                        owed.push(key);
+                                        author
+                                    }
+                                }
+                            }
+                        };
+                        scan::entry(inspected, author, &state)
+                    })
+                    .collect();
+                (built, true)
+            }
             Err(error) => {
-                tracing::warn!(%error, "plugins: couldn't read plugins folder");
-                (Vec::new(), false)
+                tracing::warn!(%error, "plugins: couldn't read plugins folder; preserving prior entries");
+                let kept: Vec<Entry> = prior_entries
+                    .iter()
+                    .filter(|e| !e.item.builtin)
+                    .cloned()
+                    .collect();
+                for e in &kept {
+                    preserved.insert((e.item.id.clone(), false));
+                }
+                (kept, false)
             }
         };
-        let mut entries: Vec<Entry> = user_dirs
-            .into_iter()
-            .map(|dir| {
-                let inspected = scan::inspect(&dir, true);
-                let own = state.own.contains(&inspected.folder);
-                let author = match inspected.signature_author() {
-                    _ if own => Author::You,
-                    Ok(author) => author,
-                    Err(key) => {
-                        let gave_up = !can_look_up || failed.contains_key(&key);
-                        match keys::resolve_cached(
-                            &cache,
-                            &key,
-                            own_key.as_deref(),
-                            account.as_deref(),
-                            now,
-                            gave_up,
-                        ) {
-                            Ok(author) => author,
-                            Err(author) => {
-                                owed.push(key);
-                                author
-                            }
-                        }
-                    }
-                };
-                scan::entry(inspected, author, &state)
-            })
-            .collect();
+
         // Zeron's own, from the app's folder of them. A folder of yours by
         // the same name gives way, said so.
-        let (builtin_dirs, builtin_ok) = match lock(&self.inner.builtin_dir).clone() {
-            Some(dir) => match scan::try_plugin_dirs(&dir) {
-                Ok(dirs) => (dirs, true),
-                Err(error) => {
-                    tracing::warn!(%error, "plugins: couldn't read built-in plugins folder");
-                    (Vec::new(), false)
+        let builtin_ok = match builtin_scan {
+            Some(Ok(builtin_dirs)) => {
+                for dir in builtin_dirs {
+                    let inspected = scan::inspect(&dir, true);
+                    let id = inspected.folder.clone();
+                    let user_has_id = user_present.as_ref().is_some_and(|u| u.contains(&id))
+                        || entries.iter().any(|e| !e.item.builtin && e.item.id == id);
+                    let off = if state.builtin_off_migrated {
+                        state.builtin_off.contains(&id)
+                    } else {
+                        state.builtin_off.contains(&id)
+                            || (!user_has_id
+                                && state
+                                    .decisions
+                                    .get(&id)
+                                    .is_some_and(|d| d.off && d.author_key.is_none()))
+                    };
+                    for theirs in entries.iter_mut().filter(|e| e.item.id == id) {
+                        theirs.item.status = Status::Broken;
+                        theirs.item.error = Some(manifest::RESERVED_ID_ERROR.to_string());
+                    }
+                    entries.push(scan::builtin_entry(inspected, off));
                 }
-            },
-            None => (Vec::new(), false),
-        };
-        for dir in builtin_dirs {
-            let inspected = scan::inspect(&dir, true);
-            let id = inspected.folder.clone();
-            let off = state.builtin_off.contains(&id)
-                || state.decisions.get(&id).is_some_and(|d| d.off);
-            for theirs in entries.iter_mut().filter(|e| e.item.id == id) {
-                theirs.item.status = Status::Broken;
-                theirs.item.error = Some(manifest::RESERVED_ID_ERROR.to_string());
+                true
             }
-            entries.push(scan::builtin_entry(inspected, off));
-        }
+            Some(Err(error)) => {
+                tracing::warn!(%error, "plugins: couldn't read built-in plugins folder; preserving prior entries");
+                for prior in prior_entries.iter().filter(|e| e.item.builtin) {
+                    let mut kept = prior.clone();
+                    if state.builtin_off_migrated && kept.item.status != Status::Broken {
+                        kept.item.status = if state.builtin_off.contains(&kept.item.id) {
+                            Status::Off
+                        } else {
+                            Status::On
+                        };
+                    }
+                    let id = kept.item.id.clone();
+                    for theirs in entries.iter_mut().filter(|e| e.item.id == id) {
+                        theirs.item.status = Status::Broken;
+                        theirs.item.error = Some(manifest::RESERVED_ID_ERROR.to_string());
+                    }
+                    preserved.insert((id, true));
+                    entries.push(kept);
+                }
+                false
+            }
+            None => false,
+        };
+
         for entry in entries.iter_mut() {
-            lifecycle::annotate(&self.inner.plugins_dir, &mut entry.item);
+            if !preserved.contains(&(entry.item.id.clone(), entry.item.builtin)) {
+                lifecycle::annotate(&self.inner.plugins_dir, &mut entry.item);
+            }
         }
         entries.sort_by(|a, b| {
             (a.item.name.to_lowercase(), &a.item.id).cmp(&(b.item.name.to_lowercase(), &b.item.id))
@@ -1384,7 +1483,14 @@ impl Plugins {
                     entry.item.snapshot = Some(path.display().to_string());
                 }
                 // It changed while it was copied: the change's own rescan follows.
+                // If this entry was preserved from an unavailable root, keep its
+                // tracked hash in `current` so retention never evicts its snapshot.
                 Err(error) => {
+                    if preserved.contains(&(entry.item.id.clone(), entry.item.builtin))
+                        && inspected.hash.len() >= 16
+                    {
+                        current.insert(entry.item.id.clone(), inspected.hash[..16].to_owned());
+                    }
                     tracing::debug!(plugin = %entry.item.id, %error, "plugins: no snapshot yet")
                 }
             }
@@ -1402,38 +1508,41 @@ impl Plugins {
     /// Forget user own ids and trust grants whose user plugin folder is gone
     /// (pruned immediately once `<data>/plugins/` enumerates cleanly), and
     /// forget built-in `off` switches ONLY once `builtin_dir` is set and
-    /// enumerates cleanly (never on I/O failure or before `SetBuiltinPlugins`).
-    fn prune_state(&self) {
-        let names = |dir: &Path| -> Option<std::collections::BTreeSet<String>> {
-            scan::try_plugin_dirs(dir).ok().map(|dirs| {
-                dirs.iter()
-                    .filter_map(|d| d.file_name().map(|n| n.to_string_lossy().into_owned()))
-                    .collect()
-            })
-        };
-        let user_present = names(&self.inner.plugins_dir);
-        let builtin_present = lock(&self.inner.builtin_dir)
-            .clone()
-            .and_then(|dir| names(&dir));
+    /// enumerates cleanly (never on I/O failure, missing root, or before
+    /// `SetBuiltinPlugins`). Migrates legacy ≤0.3.23 built-in `off` switches
+    /// once after authoritative enumeration of both roots, preserving any
+    /// same-ID user plugin decision.
+    fn prune_state_with(
+        &self,
+        user_present: Option<&std::collections::BTreeSet<String>>,
+        builtin_present: Option<&std::collections::BTreeSet<String>>,
+    ) {
         let pruned = {
             let mut state = lock(&self.inner.state);
             let before = state.clone();
-            if let Some(builtins) = &builtin_present {
-                // Migrate any legacy ≤0.3.23 built-in `off` decision recorded
-                // in `decisions` before `builtin_off` was separated from
-                // user-plugin trust grants.
+            if !state.builtin_off_migrated
+                && let (Some(users), Some(builtins)) = (user_present, builtin_present)
+            {
+                // Migrate legacy ≤0.3.23 built-in `off` decisions recorded in
+                // `decisions` before `builtin_off` was separated from user
+                // trust grants, preserving any same-ID user plugin decision.
                 for id in builtins {
-                    if user_present.as_ref().is_none_or(|u| !u.contains(id))
-                        && state.decisions.get(id).is_some_and(|d| d.off)
+                    if !users.contains(id)
+                        && state
+                            .decisions
+                            .get(id)
+                            .is_some_and(|d| d.off && d.author_key.is_none())
                     {
                         state.builtin_off.insert(id.clone());
                         state.decisions.remove(id);
                     }
                 }
                 state.builtin_off_migrated = true;
+            }
+            if let Some(builtins) = builtin_present {
                 state.builtin_off.retain(|id| builtins.contains(id));
             }
-            if let Some(users) = &user_present {
+            if let Some(users) = user_present {
                 state.own.retain(|id| users.contains(id));
                 let hold_legacy_builtin_off =
                     !state.builtin_off_migrated && builtin_present.is_none();
@@ -1959,14 +2068,17 @@ impl Plugins {
                     .ok_or_else(|| failed(format!("There's no plugin {}", p.id)))?;
                 // Zeron's own: on or off is kept apart from user-plugin grants.
                 if entry.item.builtin {
-                    let is_user_folder = self.inner.plugins_dir.join(&p.id).exists();
+                    let no_user_folder = matches!(
+                        std::fs::symlink_metadata(self.inner.plugins_dir.join(&p.id)),
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound
+                    );
                     self.update_state(|state| {
                         if p.off {
                             state.builtin_off.insert(p.id.clone());
                         } else {
                             state.builtin_off.remove(&p.id);
                         }
-                        if !is_user_folder {
+                        if !state.builtin_off_migrated && no_user_folder {
                             state.decisions.remove(&p.id);
                         }
                     })?;

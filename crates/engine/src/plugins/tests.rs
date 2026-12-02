@@ -1701,16 +1701,152 @@ async fn plugins_legacy_0_3_23_builtin_off_migrates_without_loss_before_set_buil
     assert!(!migrated.decisions.contains_key("github"));
 }
 
-fn write_packaged_desktop_resources(resource_root: &Path) {
+fn write_packaged_desktop_resources(resource_root: &Path, manifest_engine_version: Option<&str>) {
     let ui = resource_root.join("ui");
     std::fs::create_dir_all(&ui).unwrap();
     for file in zeron_update::REQUIRED_UI_FILES {
         std::fs::write(ui.join(file), "return {}").unwrap();
     }
-    let git = resource_root.join("plugins-builtin/git");
-    std::fs::create_dir_all(&git).unwrap();
-    std::fs::write(git.join("zeron-plugin.json"), r#"{"id":"git","entry":"init.luau"}"#).unwrap();
-    std::fs::write(git.join("init.luau"), "return {}").unwrap();
+    for id in zeron_update::REQUIRED_BUILTIN_PLUGINS {
+        let dir = resource_root.join("plugins-builtin").join(id);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("zeron-plugin.json"),
+            format!(r#"{{"id":"{id}","entry":"init.luau"}}"#),
+        )
+        .unwrap();
+        std::fs::write(dir.join("init.luau"), "return {}").unwrap();
+    }
+    if let Some(ver) = manifest_engine_version {
+        std::fs::write(
+            resource_root.join(zeron_update::PACKAGE_MANIFEST_FILE),
+            serde_json::json!({
+                "engine_version": ver,
+                "ui": zeron_update::REQUIRED_UI_FILES,
+                "builtins": zeron_update::REQUIRED_BUILTIN_PLUGINS,
+            })
+            .to_string(),
+        )
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn plugins_missing_or_unavailable_builtin_root_preserves_entries_snapshots_and_off_switches() {
+    let f = fixture();
+    let shipped = f.data.join("app-plugins");
+    std::fs::create_dir_all(&shipped).unwrap();
+    write_plugin(&shipped, "git", serde_json::json!({ "name": "Git", "permissions": ["ui.add"] }), None);
+    write_plugin(&shipped, "github", serde_json::json!({ "name": "GitHub", "permissions": ["ui.add"] }), None);
+    call(&f.plugins, methods::SET_BUILTIN_PLUGINS, serde_json::json!({ "dir": shipped }))
+        .await
+        .unwrap();
+    call(&f.plugins, methods::SET_PLUGIN_OFF, serde_json::json!({ "id": "github", "off": true }))
+        .await
+        .unwrap();
+    let git_snapshot = PathBuf::from(item(&f.plugins, "git").await["snapshot"].as_str().unwrap());
+    assert!(git_snapshot.join("init.luau").is_file());
+
+    // Temporarily move the configured built-in root away (NotFound!).
+    let away = f.data.join("app-plugins-away");
+    std::fs::rename(&shipped, &away).unwrap();
+    f.plugins.rescan().await;
+
+    // Published list preserves both built-ins (so desktop never treats them as uninstalled),
+    // `github` stays off in persisted state, and `git`'s snapshot stays on disk.
+    let during = call(&f.plugins, methods::LIST_PLUGINS, serde_json::json!({})).await.unwrap();
+    let ids: Vec<&str> = during["plugins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|p| p["id"].as_str())
+        .collect();
+    assert!(ids.contains(&"git") && ids.contains(&"github"), "missing root dropped published plugins: {during}");
+    assert_eq!(item(&f.plugins, "github").await["status"], "off");
+    assert!(State::load(f.plugins.plugins_dir()).builtin_off.contains("github"));
+    assert!(git_snapshot.join("init.luau").is_file());
+
+    // Bring the built-in root back with the same plugins: everything resumes seamlessly.
+    std::fs::rename(&away, &shipped).unwrap();
+    f.plugins.rescan().await;
+    assert_eq!(item(&f.plugins, "git").await["status"], "on");
+    assert_eq!(
+        item(&f.plugins, "git").await["snapshot"].as_str(),
+        Some(git_snapshot.to_string_lossy().as_ref())
+    );
+    assert_eq!(item(&f.plugins, "github").await["status"], "off");
+    assert!(State::load(f.plugins.plugins_dir()).builtin_off.contains("github"));
+}
+
+#[tokio::test]
+async fn plugins_disabled_user_plugin_sharing_builtin_id_does_not_keep_builtin_off() {
+    let f = fixture();
+    // Create a user plugin called `git`, allow it, and turn it off before a
+    // built-in `git` is ever registered.
+    write_plugin(
+        f.plugins.plugins_dir(),
+        "git",
+        serde_json::json!({ "name": "My Git", "permissions": ["ui.add"] }),
+        None,
+    );
+    f.plugins.rescan().await;
+    let hash = item(&f.plugins, "git").await["hash"].as_str().unwrap().to_string();
+    let review = call(&f.plugins, methods::REVIEW_PLUGIN, serde_json::json!({ "id": "git", "hash": hash }))
+        .await
+        .unwrap()["review"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    call(
+        &f.plugins,
+        methods::DECIDE_PLUGIN,
+        serde_json::json!({ "id": "git", "allow": true, "hash": hash, "review": review }),
+    )
+    .await
+    .unwrap();
+    call(&f.plugins, methods::SET_PLUGIN_OFF, serde_json::json!({ "id": "git", "off": true }))
+        .await
+        .unwrap();
+    assert!(State::load(f.plugins.plugins_dir()).decisions.get("git").is_some_and(|d| d.off));
+
+    // Now ship built-in `git`: migration preserves the user decision without
+    // poisoning the built-in, and built-in `git` runs on (and stays on after toggle/rescan).
+    let shipped = f.data.join("app-plugins");
+    std::fs::create_dir_all(&shipped).unwrap();
+    write_plugin(&shipped, "git", serde_json::json!({ "name": "Git", "permissions": ["ui.add"] }), None);
+    call(&f.plugins, methods::SET_BUILTIN_PLUGINS, serde_json::json!({ "dir": shipped }))
+        .await
+        .unwrap();
+
+    let list = call(&f.plugins, methods::LIST_PLUGINS, serde_json::json!({})).await.unwrap();
+    let builtin_git = list["plugins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "git" && p["builtin"] == true)
+        .expect("built-in git");
+    assert_eq!(builtin_git["status"], "on", "user decision kept built-in off: {list}");
+    let saved = State::load(f.plugins.plugins_dir());
+    assert!(saved.builtin_off_migrated);
+    assert!(saved.decisions.get("git").is_some_and(|d| d.off), "user decision must be preserved");
+
+    // Toggle built-in off then back on: stays on across rescans while user decision remains intact.
+    call(&f.plugins, methods::SET_PLUGIN_OFF, serde_json::json!({ "id": "git", "off": true }))
+        .await
+        .unwrap();
+    call(&f.plugins, methods::SET_PLUGIN_OFF, serde_json::json!({ "id": "git", "off": false }))
+        .await
+        .unwrap();
+    f.plugins.rescan().await;
+    let list_after = call(&f.plugins, methods::LIST_PLUGINS, serde_json::json!({})).await.unwrap();
+    let builtin_after = list_after["plugins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "git" && p["builtin"] == true)
+        .expect("built-in git after rescan");
+    assert_eq!(builtin_after["status"], "on", "built-in turned off again after rescan: {list_after}");
+    assert!(State::load(f.plugins.plugins_dir()).decisions.get("git").is_some_and(|d| d.off));
 }
 
 #[test]
@@ -1723,7 +1859,7 @@ fn plugins_bundled_builtin_dir_resolves_only_verified_packaged_layouts() {
     std::fs::create_dir_all(win_install.join("beta/0.3.23/engine")).unwrap();
     std::fs::write(win_install.join("zeron.exe"), "").unwrap();
     std::fs::write(win_install.join("zeron-update.json"), "{}").unwrap();
-    write_packaged_desktop_resources(&win_install.join("beta/0.3.23"));
+    write_packaged_desktop_resources(&win_install.join("beta/0.3.23"), Some("0.3.23"));
     let win_exe = win_install.join("beta/0.3.23/engine/zeron.exe");
     std::fs::write(&win_exe, "").unwrap();
     assert_eq!(
@@ -1734,7 +1870,7 @@ fn plugins_bundled_builtin_dir_resolves_only_verified_packaged_layouts() {
     assert_eq!(super::bundled_builtin_dir_for(&win_exe, "windows", "0.3.24"), None);
     // Beta directory matching core engine version is accepted.
     std::fs::create_dir_all(win_install.join("beta/0.3.23-beta.4/engine")).unwrap();
-    write_packaged_desktop_resources(&win_install.join("beta/0.3.23-beta.4"));
+    write_packaged_desktop_resources(&win_install.join("beta/0.3.23-beta.4"), Some("0.3.23"));
     let win_beta_exe = win_install.join("beta/0.3.23-beta.4/engine/zeron.exe");
     std::fs::write(&win_beta_exe, "").unwrap();
     assert_eq!(
@@ -1745,7 +1881,7 @@ fn plugins_bundled_builtin_dir_resolves_only_verified_packaged_layouts() {
     // Standalone Windows CLI/headless executable with unrelated ../plugins-builtin is REJECTED.
     let standalone_win = root.join("standalone-win");
     std::fs::create_dir_all(standalone_win.join("bin")).unwrap();
-    write_packaged_desktop_resources(&standalone_win);
+    write_packaged_desktop_resources(&standalone_win, Some("0.3.23"));
     let standalone_win_exe = standalone_win.join("bin/zeron.exe");
     std::fs::write(&standalone_win_exe, "").unwrap();
     assert_eq!(
@@ -1764,25 +1900,43 @@ fn plugins_bundled_builtin_dir_resolves_only_verified_packaged_layouts() {
         "<plist><dict><key>ZeronEngineVersion</key><string>0.3.23</string></dict></plist>",
     )
     .unwrap();
-    write_packaged_desktop_resources(&mac_bundle.join("Contents/Resources"));
+    write_packaged_desktop_resources(&mac_bundle.join("Contents/Resources"), Some("0.3.23"));
     assert_eq!(
         super::bundled_builtin_dir_for(&mac_exe, "macos", "0.3.23"),
         Some(mac_bundle.join("Contents/Resources/plugins-builtin"))
     );
     assert_eq!(super::bundled_builtin_dir_for(&mac_exe, "macos", "0.3.24"), None);
 
-    // Valid Linux desktop package vs standalone Linux engine
+    // Valid Linux desktop package with package-manifest.json vs version mismatch vs unversioned
     let linux_pkg = root.join("linux-pkg");
     std::fs::create_dir_all(&linux_pkg).unwrap();
     std::fs::write(linux_pkg.join("zeron"), "").unwrap();
     std::fs::write(linux_pkg.join("zeron.desktop"), "").unwrap();
     let linux_exe = linux_pkg.join("zeron-engine");
     std::fs::write(&linux_exe, "").unwrap();
-    write_packaged_desktop_resources(&linux_pkg);
+    write_packaged_desktop_resources(&linux_pkg, Some("0.3.23"));
     assert_eq!(
         super::bundled_builtin_dir_for(&linux_exe, "linux", "0.3.23"),
         Some(linux_pkg.join("plugins-builtin"))
     );
+    // Mismatched engine_version in Linux package-manifest.json is REJECTED.
+    assert_eq!(super::bundled_builtin_dir_for(&linux_exe, "linux", "0.3.24"), None);
+    // Pre-manifest unversioned Linux folder without package-manifest.json is REJECTED.
+    std::fs::remove_file(linux_pkg.join(zeron_update::PACKAGE_MANIFEST_FILE)).unwrap();
+    assert_eq!(super::bundled_builtin_dir_for(&linux_exe, "linux", "0.3.23"), None);
+    // Pre-manifest versioned Linux install folder (`~/.zeron/app/0.3.23`) matches only its version.
+    let linux_ver = root.join("0.3.23");
+    std::fs::create_dir_all(&linux_ver).unwrap();
+    std::fs::write(linux_ver.join("zeron"), "").unwrap();
+    std::fs::write(linux_ver.join("zeron.desktop"), "").unwrap();
+    let linux_ver_exe = linux_ver.join("zeron-engine");
+    std::fs::write(&linux_ver_exe, "").unwrap();
+    write_packaged_desktop_resources(&linux_ver, None);
+    assert_eq!(
+        super::bundled_builtin_dir_for(&linux_ver_exe, "linux", "0.3.23"),
+        Some(linux_ver.join("plugins-builtin"))
+    );
+    assert_eq!(super::bundled_builtin_dir_for(&linux_ver_exe, "linux", "0.3.24"), None);
     // Standalone Linux engine without desktop package files is REJECTED.
     let linux_standalone = root.join("linux-standalone");
     std::fs::create_dir_all(linux_standalone.join("plugins-builtin/git")).unwrap();

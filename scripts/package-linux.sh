@@ -53,6 +53,9 @@ if [[ -n "$ZGX_VERSION" ]]; then
     ENGINE_BIN="$ZGX_ENGINE"
   fi
   [[ -x "$ENGINE_BIN" ]] || { echo "no zeron-engine in $ZGX_ENGINE" >&2; exit 1; }
+  ENGINE_VERSION="$("$ENGINE_BIN" --version | sed -n 's/^zeron-engine //p')"
+  [[ "$ENGINE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-(beta|dev)\.[0-9]+)?$ ]] ||
+    { echo "$ENGINE_BIN didn't say its version" >&2; exit 1; }
   # The interface hands `zeron headless` and the engine's other subcommands to
   # this engine, as scripts/package-zgx-macos.sh requires of macOS's. (Read,
   # not run: an engine from before the shared command line starts on any
@@ -125,9 +128,20 @@ if [[ -n "$ZGX_VERSION" ]]; then
   rsync -a --exclude '.zgx/' --exclude '.DS_Store' \
     "$ROOT/apps/zgx/plugins-builtin/" "$STAGE/plugins-builtin/"
   # Each ships the canonical SDK, as scripts/package-zgx-macos.sh.
+  BUILTINS_JSON=""
   for dir in "$STAGE/plugins-builtin/"*/; do
     cp "$ROOT/apps/zgx/plugins-sdk/zeron.luau" "$dir/zeron.luau"
+    name="$(basename "$dir")"
+    [[ -n "$BUILTINS_JSON" ]] && BUILTINS_JSON+=", "
+    BUILTINS_JSON+="\"$name\""
   done
+  cat >"$STAGE/package-manifest.json" <<MANIFEST
+{
+  "engine_version": "$ENGINE_VERSION",
+  "ui": ["app.luau", "intro.luau", "consent.luau", "template_consent.luau"],
+  "builtins": [$BUILTINS_JSON]
+}
+MANIFEST
   cp "$ROOT/apps/zgx/fonts/"*-OFL.txt "$STAGE/licenses/fonts/"
   rm -rf "$OUT_DIR/.stable"
 fi

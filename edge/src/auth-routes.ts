@@ -25,7 +25,7 @@ import type { Env } from "./env";
 import { cleanImage } from "./image-check";
 import { nameProblem, orgNameProblem } from "./names";
 import { MAX_LIVE_STEP_UPS, STEP_UP_TTL_MS, newStepUpToken, stepUpHash, stepUpRequired } from "./step-up";
-import { userDirectoryStub, type MemberProfile } from "./user-directory";
+import { callUserDirectory, userDirectoryStub, type MemberProfile } from "./user-directory";
 import { deleteUserBlobs } from "./user-images";
 import {
   WorkOsAuthFailed,
@@ -168,11 +168,16 @@ export const handleAuthRoute = async (
       // Each user creates one org; invitations to others are unaffected. The
       // claim is taken before WorkOS is called, so concurrent requests (a
       // double-submit, a retry) can't both create.
-      const directory = userDirectoryStub(env);
-      const claim = directory ? await directory.claimOrgCreation(caller.userId) : undefined;
+      const claim = env.USER_DIRECTORY
+        ? await callUserDirectory(env, (d) => d.claimOrgCreation(caller.userId), { safeToRetry: false })
+        : undefined;
       if (claim && "organizationId" in claim) return orgExists(claim.organizationId);
       const release = async () => {
-        if (claim) await directory!.releaseOrgCreation(caller.userId, claim.claimId);
+        if (claim && env.USER_DIRECTORY) {
+          await callUserDirectory(env, (d) => d.releaseOrgCreation(caller.userId, claim.claimId), {
+            safeToRetry: false
+          });
+        }
       };
       let created: { organizationId: string };
       try {
@@ -188,11 +193,11 @@ export const handleAuthRoute = async (
         await release();
         return authFailed(e);
       }
-      if (claim) {
+      if (claim && env.USER_DIRECTORY) {
         // Unrecorded, the claim goes stale and the admin membership still counts.
-        await directory!
-          .finishOrgCreation(caller.userId, claim.claimId, created.organizationId)
-          .catch((e: unknown) => console.error("auth/orgs: recording a creation failed", String(e)));
+        await callUserDirectory(env, (d) => d.finishOrgCreation(caller.userId, claim.claimId, created.organizationId), {
+          safeToRetry: false
+        }).catch((e: unknown) => console.error("auth/orgs: recording a creation failed", String(e)));
       }
       return json(created);
     }
@@ -451,9 +456,8 @@ const putImage = async (request: Request, env: Env, url: URL, userId: string): P
   const key = newPhotoKey();
   // Counted against the owner's quota first (user-directory.ts `reserveImage`),
   // so it's theirs to account for, and goes with their account.
-  const directory = userDirectoryStub(env);
-  if (!directory) return unavailable();
-  switch (await directory.reserveImage(userId, key, bytes.length)) {
+  if (!env.USER_DIRECTORY) return unavailable();
+  switch (await callUserDirectory(env, (d) => d.reserveImage(userId, key, bytes.length), { safeToRetry: false })) {
     case "ok":
       break;
     case "too_many":
@@ -471,7 +475,7 @@ const putImage = async (request: Request, env: Env, url: URL, userId: string): P
       customMetadata: { owner: userId, kind: "image" }
     });
   } catch (e) {
-    await directory.dropImage(userId, key);
+    await callUserDirectory(env, (d) => d.dropImage(userId, key), { safeToRetry: false });
     throw e;
   }
   return json({ key, url: photoUrl(url, key) });
@@ -484,7 +488,9 @@ const deleteImage = async (env: Env, userId: string, key: string): Promise<Respo
   const object = await env.BLOBS.head(photoObject(key));
   if (!object || object.customMetadata?.owner !== userId || object.customMetadata?.kind !== "image") return notFound();
   await env.BLOBS.delete(photoObject(key));
-  await userDirectoryStub(env)?.dropImage(userId, key);
+  if (env.USER_DIRECTORY) {
+    await callUserDirectory(env, (d) => d.dropImage(userId, key), { safeToRetry: false });
+  }
   return json({ ok: true });
 };
 
@@ -549,9 +555,11 @@ const deleteMe = async (request: Request, env: Env, apiKey: string, userId: stri
   if (!confirms(confirm, user.email)) return invalid();
   // A bearer alone never deletes an account: a fresh sign-in's ticket
   // (step-up.ts) does. Checked here, used up by the tombstone.
-  const directory = userDirectoryStub(env);
-  if (!directory) return unavailable();
-  if (!(await directory.hasStepUp(userId, await stepUpHash(body?.stepUp)))) return stepUpRequired();
+  if (!env.USER_DIRECTORY) return unavailable();
+  const stepUp = await stepUpHash(body?.stepUp);
+  if (!(await callUserDirectory(env, (d) => d.hasStepUp(userId, stepUp), { safeToRetry: true }))) {
+    return stepUpRequired();
+  }
   let orgs: Awaited<ReturnType<typeof listOrgs>>;
   try {
     orgs = await listOrgs(apiKey, userId);
@@ -578,7 +586,7 @@ const deleteMe = async (request: Request, env: Env, apiKey: string, userId: stri
     }
     let photoKey: string | null = null;
     try {
-      photoKey = await directory.photoKey(userId);
+      photoKey = await callUserDirectory(env, (d) => d.photoKey(userId), { safeToRetry: true });
     } catch {
       // (Its object stays behind: unreachable, its key unknown.)
     }
@@ -599,16 +607,17 @@ const deleteMe = async (request: Request, env: Env, apiKey: string, userId: stri
 /** Take the role locks of `orgIds` (sorted, so two callers can't each hold
  * half), or none: undefined when one is held by someone else. */
 const lockOrgs = async (env: Env, orgIds: readonly string[]): Promise<{ release: () => Promise<void> } | undefined> => {
-  const directory = userDirectoryStub(env);
   const noop = { release: async () => {} };
-  if (!directory || orgIds.length === 0) return noop;
+  if (!env.USER_DIRECTORY || orgIds.length === 0) return noop;
   const holder = crypto.randomUUID();
   const taken: string[] = [];
   const release = async () => {
-    for (const orgId of taken) await directory.unlockOrg(orgId, holder).catch(() => undefined);
+    for (const orgId of taken) {
+      await callUserDirectory(env, (d) => d.unlockOrg(orgId, holder), { safeToRetry: false }).catch(() => undefined);
+    }
   };
   for (const orgId of [...new Set(orgIds)].sort()) {
-    if (!(await directory.lockOrg(orgId, holder))) {
+    if (!(await callUserDirectory(env, (d) => d.lockOrg(orgId, holder), { safeToRetry: false }))) {
       await release();
       return undefined;
     }
@@ -951,8 +960,12 @@ const resendOrgInvitation: OrgHandler = async (ctx) => {
   const invitation = await orgInvitation(ctx);
   if (invitation instanceof Response) return invitation;
   if (invitation.state !== "pending" && invitation.state !== "expired") return json({ error: "not_pending" }, 409);
-  const directory = userDirectoryStub(ctx.env);
-  if (directory && !(await directory.takeInviteQuota(ctx.userId, 1))) return json({ error: "rate_limited" }, 429);
+  if (
+    ctx.env.USER_DIRECTORY &&
+    !(await callUserDirectory(ctx.env, (d) => d.takeInviteQuota(ctx.userId, 1), { safeToRetry: false }))
+  ) {
+    return json({ error: "rate_limited" }, 429);
+  }
   try {
     if ((await resendInvitation(ctx.apiKey, invitation.id)) === "sent") return json({ ok: true });
     if (invitation.state === "pending") await revokeInvitation(ctx.apiKey, invitation.id);
@@ -1013,8 +1026,10 @@ const invite = async (
   } catch (e) {
     return authFailed(e);
   }
-  const directory = userDirectoryStub(env);
-  if (directory && !(await directory.takeInviteQuota(userId, emails.length))) {
+  if (
+    env.USER_DIRECTORY &&
+    !(await callUserDirectory(env, (d) => d.takeInviteQuota(userId, emails.length), { safeToRetry: false }))
+  ) {
     return json({ error: "rate_limited" }, 429);
   }
   const outcomes = await Promise.all(

@@ -1596,7 +1596,7 @@ impl Bridge {
         self.publish_page();
         let (sources, list) = self.sources(false);
         self.publish_records(&sources, &list);
-        let restored = self.missing_snapshots.borrow_mut().take_restored(&want);
+        let restored = self.missing_snapshots.borrow_mut().take_verified_reload(&want);
         if !restored && *self.loaded.borrow() == want {
             return;
         }
@@ -1660,18 +1660,12 @@ impl Bridge {
             return;
         }
         let loaded = self.loaded.borrow().clone();
-        let entry_failures = recovery::missing_entry_failures(error, &loaded);
-        if !entry_failures.is_empty() {
-            let mut requested_ids = Vec::new();
-            for (id, entry) in entry_failures {
-                let should_recover =
-                    !entry.is_file() && self.missing_snapshots.borrow_mut().note_missing(&id, entry);
-                if should_recover {
-                    requested_ids.push(id);
-                } else {
-                    self.plugin_failed(&id, error);
-                }
-            }
+        if let Some(requested_ids) = classify_missing_entry_failures(
+            &self.missing_snapshots,
+            error,
+            &loaded,
+            |id| self.plugin_failed(id, error),
+        ) {
             if !requested_ids.is_empty() {
                 let me = Rc::downgrade(&self.me());
                 let error_owned = error.to_string();
@@ -1679,13 +1673,13 @@ impl Bridge {
                     let refreshed =
                         crate::auth::after_setup(|| async { call("ListPlugins", json!({})).await }).await;
                     let Some(b) = me.upgrade() else { return };
-                    if let Ok(list) = refreshed {
-                        b.heard(&list);
-                    }
-                    let unresolved = b.missing_snapshots.borrow_mut().drain_unresolved_for(&requested_ids);
-                    for id in unresolved {
-                        b.plugin_failed(&id, &error_owned);
-                    }
+                    finish_missing_entry_rescan(
+                        &b.missing_snapshots,
+                        &requested_ids,
+                        refreshed,
+                        |list| b.heard(list),
+                        |id| b.plugin_failed(id, &error_owned),
+                    );
                 });
             }
             return;
@@ -3843,6 +3837,62 @@ fn reveal(dir: &Path) {
     }
 }
 
+/// Classify direct `<plugin.entry>: <os error>` loader diagnostics for
+/// `Bridge::blame_as`. Returns `None` if `error` does not start with a direct
+/// missing-entry diagnostic; otherwise returns the plugin ids that need a
+/// fresh verified `ListPlugins` rescan while coalescing duplicates already
+/// pending and invoking `on_exhausted` (with no `RefCell` borrow held) for any
+/// id whose single verified rescan already ran.
+fn classify_missing_entry_failures(
+    missing_snapshots: &RefCell<recovery::MissingSnapshots>,
+    error: &str,
+    loaded: &[Plugin],
+    mut on_exhausted: impl FnMut(&str),
+) -> Option<Vec<String>> {
+    let entry_failures = recovery::missing_entry_failures(error, loaded);
+    if entry_failures.is_empty() {
+        return None;
+    }
+    let mut requested_ids = Vec::new();
+    let mut exhausted_ids = Vec::new();
+    {
+        let mut tracker = missing_snapshots.borrow_mut();
+        for (id, entry) in entry_failures {
+            match tracker.note_missing(&id, entry) {
+                recovery::MissingDisposition::RequestRescan => requested_ids.push(id),
+                recovery::MissingDisposition::PendingRescan => {}
+                recovery::MissingDisposition::Exhausted => exhausted_ids.push(id),
+            }
+        }
+    }
+    for id in exhausted_ids {
+        on_exhausted(&id);
+    }
+    Some(requested_ids)
+}
+
+/// Complete a `ListPlugins` rescan requested for `requested_ids`: promotes
+/// pending entries to verified reload right before `on_heard` runs `apply()`,
+/// then withdraws any ids still unresolved without holding a `RefCell` borrow.
+fn finish_missing_entry_rescan(
+    missing_snapshots: &RefCell<recovery::MissingSnapshots>,
+    requested_ids: &[String],
+    refreshed: Result<Json, String>,
+    on_heard: impl FnOnce(&Json),
+    mut on_unresolved: impl FnMut(&str),
+) {
+    if let Ok(list) = refreshed {
+        missing_snapshots.borrow_mut().rescan_succeeded(requested_ids);
+        on_heard(&list);
+    }
+    let unresolved = missing_snapshots
+        .borrow_mut()
+        .drain_unresolved_for(requested_ids);
+    for id in unresolved {
+        on_unresolved(&id);
+    }
+}
+
 
 
 #[cfg(test)]
@@ -3997,6 +4047,139 @@ mod tests {
         assert_eq!(slug("My Plugin!"), "my-plugin");
         assert_eq!(slug("  Ping  pong "), "ping-pong");
         assert_eq!(slug("Ünïcode ok"), "n-code-ok");
+    }
+
+    /// Bridge-level missing-snapshot recovery orderings:
+    /// 1. Duplicate report while rescan is pending coalesces (no withdrawal, no duplicate rescan),
+    ///    and an unrelated `apply()` seeing the file back on disk before `ListPlugins` answers
+    ///    does NOT consume pending restoration; only `ListPlugins` Ok forces the verified reload.
+    /// 2. If the engine already restored the snapshot file before deferred `later_blame` runs,
+    ///    recovery still requests a verified rescan + reload instead of immediately withdrawing.
+    /// 3. Mixed report (`git` missing entry + `evil` VM error quoting `github`'s path) only
+    ///    recovers `git` and never withdraws `github`.
+    /// 4. Failed `ListPlugins` or post-reload repeat failure withdraws cleanly with RefCell re-entrancy.
+    #[test]
+    fn missing_snapshot_bridge_recovery_handles_duplicate_pre_restored_and_mixed_reports() {
+        let dir = std::env::temp_dir().join(format!(
+            "zgx-bridge-recovery-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let git_snap = dir.join("git/aaaa");
+        let gh_snap = dir.join("github/bbbb");
+        std::fs::create_dir_all(&gh_snap).unwrap();
+        let git_entry = git_snap.join("init.luau");
+        let gh_entry = gh_snap.join("init.luau");
+        std::fs::write(&gh_entry, "return {}").unwrap();
+
+        let loaded = vec![
+            Plugin { name: "git".into(), entry: git_entry.clone(), grants: vec![] },
+            Plugin { name: "github".into(), entry: gh_entry.clone(), grants: vec![] },
+        ];
+        let missing = RefCell::new(recovery::MissingSnapshots::default());
+        let withdrawn: RefCell<Vec<String>> = RefCell::default();
+        let reloads: Cell<usize> = Cell::new(0);
+        let apply = |want: &[Plugin]| {
+            let force = missing.borrow_mut().take_verified_reload(want);
+            if force {
+                reloads.set(reloads.get() + 1);
+            }
+        };
+        let fail_plugin = |id: &str| {
+            withdrawn.borrow_mut().push(id.to_string());
+            // Mirrors Bridge::plugin_failed calling self.apply() re-entrantly.
+            apply(&loaded);
+        };
+
+        // Ordering 1: `git` missing on disk; report 1 requests rescan, report 2 coalesces.
+        let err = format!("{}: os error 3", git_entry.display());
+        let req1 = classify_missing_entry_failures(&missing, &err, &loaded, fail_plugin);
+        assert_eq!(req1, Some(vec!["git".to_string()]));
+        assert!(withdrawn.borrow().is_empty());
+
+        let req2 = classify_missing_entry_failures(&missing, &err, &loaded, fail_plugin);
+        assert_eq!(req2, Some(vec![]), "duplicate report while pending must coalesce");
+        assert!(withdrawn.borrow().is_empty(), "duplicate report while pending must not withdraw");
+
+        // File reappears on disk, then an unrelated `apply()` runs before `ListPlugins` answers:
+        // must NOT consume pending restoration or force an unverified reload.
+        std::fs::create_dir_all(&git_snap).unwrap();
+        std::fs::write(&git_entry, "return {}").unwrap();
+        apply(&loaded);
+        assert_eq!(reloads.get(), 0, "unrelated apply must not consume pending rescan");
+
+        // Now `ListPlugins` returns Ok: promotes pending -> verified reload and forces reload.
+        finish_missing_entry_rescan(
+            &missing,
+            &["git".to_string()],
+            Ok(json!({ "plugins": [] })),
+            |_| apply(&loaded),
+            fail_plugin,
+        );
+        assert_eq!(reloads.get(), 1, "verified rescan must force same-hash reload");
+        assert!(withdrawn.borrow().is_empty(), "restored plugin must not be withdrawn");
+
+        // Post-reload repeat failure on the exact same entry is Exhausted -> withdraws cleanly.
+        let req3 = classify_missing_entry_failures(&missing, &err, &loaded, fail_plugin);
+        assert_eq!(req3, Some(vec![]));
+        assert_eq!(*withdrawn.borrow(), vec!["git".to_string()]);
+
+        // Ordering 2: Engine ALREADY restored the file on disk before deferred `later_blame` runs.
+        let missing2 = RefCell::new(recovery::MissingSnapshots::default());
+        let withdrawn2: RefCell<Vec<String>> = RefCell::default();
+        let reloads2: Cell<usize> = Cell::new(0);
+        assert!(git_entry.is_file(), "file already exists before blame runs");
+        let req = classify_missing_entry_failures(&missing2, &err, &loaded, |id| {
+            withdrawn2.borrow_mut().push(id.to_string());
+        });
+        assert_eq!(req, Some(vec!["git".to_string()]), "pre-restored entry must still run verified rescan");
+        assert!(withdrawn2.borrow().is_empty());
+        finish_missing_entry_rescan(
+            &missing2,
+            &["git".to_string()],
+            Ok(json!({ "plugins": [] })),
+            |_| {
+                if missing2.borrow_mut().take_verified_reload(&loaded) {
+                    reloads2.set(reloads2.get() + 1);
+                }
+            },
+            |id| withdrawn2.borrow_mut().push(id.to_string()),
+        );
+        assert_eq!(reloads2.get(), 1);
+        assert!(withdrawn2.borrow().is_empty());
+
+        // Ordering 3: Mixed loader report (git missing entry + evil VM error quoting github path)
+        // only recovers `git`, never touches or withdraws `github`.
+        let missing3 = RefCell::new(recovery::MissingSnapshots::default());
+        let withdrawn3: RefCell<Vec<String>> = RefCell::default();
+        let mixed = format!(
+            "{}: os error 3\nevil: runtime error: init.luau:1: oops\n{}: os error 3",
+            git_entry.display(),
+            gh_entry.display()
+        );
+        let req_mixed = classify_missing_entry_failures(&missing3, &mixed, &loaded, |id| {
+            withdrawn3.borrow_mut().push(id.to_string());
+        });
+        assert_eq!(req_mixed, Some(vec!["git".to_string()]));
+        assert!(withdrawn3.borrow().is_empty());
+
+        // Ordering 4: Failed `ListPlugins` RPC withdraws unresolved id cleanly with RefCell re-entrancy.
+        finish_missing_entry_rescan(
+            &missing3,
+            &["git".to_string()],
+            Err("rpc failed".into()),
+            |_| {},
+            |id| {
+                withdrawn3.borrow_mut().push(id.to_string());
+                let _ = missing3.borrow_mut().take_verified_reload(&loaded);
+            },
+        );
+        assert_eq!(*withdrawn3.borrow(), vec!["git".to_string()]);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

@@ -385,16 +385,16 @@ pub fn install_directory(exe: &Path) -> Option<PathBuf> {
 }
 
 /// Like [`install_directory`], also requiring the staged trial's `version`
-/// sidecar to match `expected_version` when supplied.
+/// sidecar to match `expected_version` when supplied, and always preferring
+/// the canonical executable's installation root over a raw alias/symlink path.
 pub fn install_directory_for(exe: &Path, expected_version: Option<&str>) -> Option<PathBuf> {
-    if let Some(dir) = super::validated_windows_trial_install_dir(
+    let canonical = std::fs::canonicalize(exe).ok().map(super::strip_verbatim_prefix);
+    super::resolve_windows_install_root(
         exe,
+        canonical.as_deref(),
         std::env::var_os(super::INSTALLED_AT_ENV).as_deref(),
         expected_version,
-    ) {
-        return Some(dir);
-    }
-    exe.parent().map(Path::to_path_buf)
+    )
 }
 
 /// Bring in this version's folder from the release feed (the one
@@ -1064,17 +1064,20 @@ mod tests {
     fn write_complete_version_files(dir: &Path) {
         std::fs::create_dir_all(dir.join("engine")).unwrap();
         std::fs::create_dir_all(dir.join("ui")).unwrap();
-        std::fs::create_dir_all(dir.join("plugins-builtin").join("git")).unwrap();
         std::fs::write(dir.join("engine").join("zeron.exe"), "").unwrap();
         for file in super::super::REQUIRED_UI_FILES {
             std::fs::write(dir.join("ui").join(file), "return {}").unwrap();
         }
-        std::fs::write(
-            dir.join("plugins-builtin").join("git").join("zeron-plugin.json"),
-            r#"{"id":"git","entry":"init.luau"}"#,
-        )
-        .unwrap();
-        std::fs::write(dir.join("plugins-builtin").join("git").join("init.luau"), "return {}").unwrap();
+        for plugin in super::super::REQUIRED_BUILTIN_PLUGINS {
+            let plugin_dir = dir.join("plugins-builtin").join(plugin);
+            std::fs::create_dir_all(&plugin_dir).unwrap();
+            std::fs::write(
+                plugin_dir.join("zeron-plugin.json"),
+                format!(r#"{{"id":"{plugin}","entry":"init.luau"}}"#),
+            )
+            .unwrap();
+            std::fs::write(plugin_dir.join("init.luau"), "return {}").unwrap();
+        }
     }
 
     #[test]
@@ -1152,6 +1155,15 @@ mod tests {
             std::fs::write(files.join("ui").join(file), "return {}").unwrap();
         }
         assert!(incomplete_install(&exe, "0.2.139").is_some(), "missing built-in plugins");
+        // Having only `git` (missing `github` and `parallax-scenes`) is still incomplete.
+        std::fs::create_dir_all(files.join("plugins-builtin").join("git")).unwrap();
+        std::fs::write(
+            files.join("plugins-builtin").join("git").join("zeron-plugin.json"),
+            r#"{"id":"git","entry":"init.luau"}"#,
+        )
+        .unwrap();
+        std::fs::write(files.join("plugins-builtin").join("git").join("init.luau"), "return {}").unwrap();
+        assert!(incomplete_install(&exe, "0.2.139").is_some(), "partial built-in plugin set");
         write_complete_version_files(&files);
         assert_eq!(incomplete_install(&exe, "0.2.139"), None);
         // Another version's files don't count.

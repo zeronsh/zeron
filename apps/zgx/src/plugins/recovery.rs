@@ -44,29 +44,22 @@ fn direct_entry_match(line: &str, plugins: &[Plugin]) -> Option<(String, PathBuf
     None
 }
 
-/// All plugins blamed by a direct loader entry-open diagnostic (`<entry>: <os error>`,
-/// possibly multiline when several plugins failed to open in the same load pass,
-/// e.g. localized Windows `os error 3` after an engine restart).
+/// All plugins blamed by a contiguous leading block of direct loader
+/// entry-open diagnostics (`<entry>: <os error>`, possibly multiline when
+/// several plugins failed to open in the same load pass, e.g. localized
+/// Windows `os error 3` after an engine restart).
 ///
-/// Only triggers when the very first non-empty line is itself a direct
-/// `<plugin.entry>: ` failure — never when line 1 is a plugin VM or app runtime
-/// error whose body/traceback happens to contain another plugin's path (R26).
+/// Stops at the first non-matching line so a mixed report containing a VM or
+/// app runtime error whose body/traceback happens to mention another plugin's
+/// entry path can never withdraw an unrelated plugin (R26).
 pub fn missing_entry_failures(error: &str, plugins: &[Plugin]) -> Vec<(String, PathBuf)> {
-    let mut lines = error.lines().map(str::trim).filter(|l| !l.is_empty());
-    let Some(first) = lines.next() else {
-        return Vec::new();
-    };
-    let Some(first_hit) = direct_entry_match(first, plugins) else {
-        return Vec::new();
-    };
     let mut seen = HashSet::new();
     let mut out = Vec::new();
-    seen.insert(first_hit.0.clone());
-    out.push(first_hit);
-    for line in lines {
-        if let Some((id, entry)) = direct_entry_match(line, plugins)
-            && seen.insert(id.clone())
-        {
+    for line in error.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let Some((id, entry)) = direct_entry_match(line, plugins) else {
+            break;
+        };
+        if seen.insert(id.clone()) {
             out.push((id, entry));
         }
     }
@@ -166,65 +159,101 @@ impl Failures {
     }
 }
 
+/// Outcome of recording a direct missing-entry failure for `(id, entry)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MissingDisposition {
+    /// First failure for this `(id, entry)`: caller should request one
+    /// verified `ListPlugins` rescan.
+    RequestRescan,
+    /// A verified rescan or reload is already in flight for this `(id, entry)`:
+    /// coalesce without withdrawing or spawning a duplicate rescan.
+    PendingRescan,
+    /// A verified rescan already ran for this `(id, entry)`: caller should
+    /// withdraw the plugin now.
+    Exhausted,
+}
+
 /// Tracks plugin snapshot entries that failed to open because their snapshot
 /// file disappeared on disk (e.g. an engine restart race), allowing a single
-/// verified engine rescan + reload once the same-hash snapshot reappears on
-/// disk without permanently withdrawing the plugin or looping forever.
+/// verified engine rescan + reload once `ListPlugins` confirms the same-hash
+/// snapshot is back on disk without permanently withdrawing the plugin on
+/// duplicate reports or looping forever.
 #[derive(Default)]
 pub struct MissingSnapshots {
     pending: HashMap<String, PathBuf>,
-    attempted: HashSet<(String, PathBuf)>,
+    verified_reload: HashMap<String, PathBuf>,
+    exhausted: HashSet<(String, PathBuf)>,
 }
 
 impl MissingSnapshots {
-    /// Record a missing snapshot entry for `id`. Returns `true` on the first
-    /// attempt for this `(id, entry)` (caller should request an engine rescan),
-    /// or `false` if recovery was already tried for this exact entry.
-    pub fn note_missing(&mut self, id: &str, entry: PathBuf) -> bool {
-        let key = (id.to_owned(), entry.clone());
-        if !self.attempted.insert(key) {
-            return false;
+    /// Record a direct missing-entry failure for `(id, entry)`.
+    pub fn note_missing(&mut self, id: &str, entry: PathBuf) -> MissingDisposition {
+        if self.pending.get(id) == Some(&entry) || self.verified_reload.get(id) == Some(&entry) {
+            return MissingDisposition::PendingRescan;
+        }
+        if self.exhausted.contains(&(id.to_owned(), entry.clone())) {
+            return MissingDisposition::Exhausted;
         }
         self.pending.insert(id.to_owned(), entry);
-        true
+        MissingDisposition::RequestRescan
     }
 
-    /// Clear any pending missing entries that are now back on disk and return
-    /// whether at least one wanted plugin was restored and needs a reload even
-    /// if the plugin list (`loaded == want`) did not change.
-    pub fn take_restored(&mut self, want: &[Plugin]) -> bool {
-        self.take_restored_with(want, |path| path.is_file())
+    /// Promote `ids` whose `ListPlugins` rescan succeeded so the immediately
+    /// following `apply()` forces a verified same-hash reload once on disk.
+    pub fn rescan_succeeded(&mut self, ids: &[String]) {
+        for id in ids {
+            if let Some(entry) = self.pending.remove(id) {
+                self.exhausted.insert((id.clone(), entry.clone()));
+                self.verified_reload.insert(id.clone(), entry);
+            }
+        }
     }
 
-    pub(crate) fn take_restored_with(
+    /// Clear any verified restorations that are now back on disk and return
+    /// whether at least one wanted plugin needs a forced reload even if
+    /// `loaded == want`. Never consumes `pending` rescans before `ListPlugins`
+    /// has answered.
+    pub fn take_verified_reload(&mut self, want: &[Plugin]) -> bool {
+        self.take_verified_reload_with(want, |path| path.is_file())
+    }
+
+    pub(crate) fn take_verified_reload_with(
         &mut self,
         want: &[Plugin],
         exists: impl Fn(&Path) -> bool,
     ) -> bool {
         let mut restored = false;
         for plugin in want {
-            if let Some(missing_entry) = self.pending.get(&plugin.name)
+            if let Some(missing_entry) = self.verified_reload.get(&plugin.name)
                 && missing_entry == &plugin.entry
                 && exists(&plugin.entry)
             {
-                self.pending.remove(&plugin.name);
+                self.verified_reload.remove(&plugin.name);
                 restored = true;
             }
         }
-        self.pending
-            .retain(|id, entry| want.iter().any(|p| p.name == *id && &p.entry == entry));
-        self.attempted
-            .retain(|(id, entry)| want.iter().any(|p| p.name == *id && &p.entry == entry));
+        let matches_want = |id: &String, entry: &PathBuf| {
+            want.iter().any(|p| p.name == *id && &p.entry == entry)
+        };
+        self.pending.retain(|id, entry| matches_want(id, entry));
+        self.verified_reload.retain(|id, entry| matches_want(id, entry));
+        self.exhausted.retain(|(id, entry)| matches_want(id, entry));
         restored
     }
 
-    /// Any plugin ids in `ids` whose missing snapshot was still not restored
-    /// after an engine rescan completed, removing them from `pending` so the
-    /// caller can withdraw them cleanly instead of leaving them stuck.
+    /// Any plugin ids in `ids` still unresolved after the engine rescan
+    /// completed (either the RPC failed or the file was still missing after
+    /// `heard(&list)`), removing them from active tracking and marking them
+    /// exhausted so the caller can withdraw them cleanly.
     pub fn drain_unresolved_for(&mut self, ids: &[String]) -> Vec<String> {
         let mut unresolved = Vec::new();
         for id in ids {
-            if self.pending.remove(id).is_some() {
+            let still_missing = match (self.pending.remove(id), self.verified_reload.remove(id)) {
+                (Some(entry), _) | (_, Some(entry)) => Some(entry),
+                (None, None) => None,
+            };
+            if let Some(entry) = still_missing {
+                self.exhausted.insert((id.clone(), entry));
                 unresolved.push(id.clone());
             }
         }
@@ -396,6 +425,22 @@ mod tests {
         assert!(missing_entry_failures(framed, &plugins).is_empty());
         assert_eq!(blame(framed, &plugins).as_deref(), Some("evil"));
 
+        // Mixed report: line 1 is a genuine missing entry for `git`, line 2 is a
+        // VM error from `evil`, and line 3 inside `evil`'s body quotes `github`'s
+        // exact entry path. Recovery MUST stop at the first non-matching line and
+        // never touch `github`.
+        let mixed = concat!(
+            r"C:\Users\Alice\AppData\Local\Zeron\plugins\.loaded\git\c93beb96069425cf\init.luau: os error 3",
+            "\n",
+            "evil: runtime error: init.luau:1: oops\n",
+            r"C:\Users\Alice\AppData\Local\Zeron\plugins\.loaded\github\8f26b3bf96644efb\init.luau: os error 3",
+        );
+        let mixed_hits: Vec<String> = missing_entry_failures(mixed, &plugins)
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(mixed_hits, vec!["git"]);
+
         // App error mentioning a plugin path does not trigger missing_entry_failures either.
         let app_msg = concat!(
             "app.luau: runtime error: screens/x.luau:3: failed\n",
@@ -406,32 +451,44 @@ mod tests {
     }
 
     #[test]
-    fn missing_snapshots_reloads_on_same_hash_restoration_and_caps_retries() {
+    fn missing_snapshots_coalesces_pending_verifies_rescan_and_caps_retries() {
         let dir = std::env::temp_dir().join(format!("zeron-missing-snap-{}", std::process::id()));
         let entry = dir.join("git/c93beb96069425cf/init.luau");
         let want = vec![Plugin { name: "git".into(), entry: entry.clone(), grants: vec![] }];
 
         let mut tracker = MissingSnapshots::default();
-        // First failure triggers one recovery attempt.
-        assert!(tracker.note_missing("git", entry.clone()));
-        // While file is still missing, unchanged list does not trigger a reload.
-        assert!(!tracker.take_restored_with(&want, |_| false));
-        // Duplicate failure for the same missing entry does not loop.
-        assert!(!tracker.note_missing("git", entry.clone()));
-        // Once the engine restores the exact same snapshot path/hash on disk,
-        // take_restored signals a forced reload even though `want` is unchanged.
-        assert!(tracker.take_restored_with(&want, |p| p == entry));
-        // Subsequent apply with no missing entries does not trigger another reload.
-        assert!(!tracker.take_restored_with(&want, |p| p == entry));
+        // First failure triggers one verified rescan request.
+        assert_eq!(tracker.note_missing("git", entry.clone()), MissingDisposition::RequestRescan);
+        // Duplicate report while rescan is pending coalesces (never exhausted / never withdraws).
+        assert_eq!(tracker.note_missing("git", entry.clone()), MissingDisposition::PendingRescan);
+        // An unrelated apply() before ListPlugins answers does NOT consume pending,
+        // even if the file has already reappeared on disk.
+        assert!(!tracker.take_verified_reload_with(&want, |p| p == entry));
+        assert_eq!(tracker.note_missing("git", entry.clone()), MissingDisposition::PendingRescan);
+        // Once ListPlugins succeeds, take_verified_reload signals a forced same-hash reload.
+        tracker.rescan_succeeded(&["git".to_string()]);
+        assert!(tracker.take_verified_reload_with(&want, |p| p == entry));
+        assert!(tracker.drain_unresolved_for(&["git".to_string()]).is_empty());
+        // Subsequent apply with no new failure does not trigger another reload.
+        assert!(!tracker.take_verified_reload_with(&want, |p| p == entry));
+        // If the reloaded exact same entry STILL fails again, it is now Exhausted.
+        assert_eq!(tracker.note_missing("git", entry.clone()), MissingDisposition::Exhausted);
 
-        // Unresolved drain can be iterated while re-borrowing the RefCell
-        // (as Bridge::plugin_failed -> apply() does).
+        // Unresolved drain (e.g. ListPlugins failed or file still missing) marks exhausted
+        // and can be iterated while re-borrowing the RefCell (as Bridge::plugin_failed -> apply() does).
         let cell = std::cell::RefCell::new(MissingSnapshots::default());
-        assert!(cell.borrow_mut().note_missing("git", entry.clone()));
+        assert_eq!(
+            cell.borrow_mut().note_missing("git", entry.clone()),
+            MissingDisposition::RequestRescan
+        );
         let unresolved = cell.borrow_mut().drain_unresolved_for(&["git".to_string()]);
         assert_eq!(unresolved, vec!["git".to_string()]);
         for _id in unresolved {
-            assert!(!cell.borrow_mut().take_restored_with(&want, |_| false));
+            assert!(!cell.borrow_mut().take_verified_reload_with(&want, |_| false));
         }
+        assert_eq!(
+            cell.borrow_mut().note_missing("git", entry),
+            MissingDisposition::Exhausted
+        );
     }
 }

@@ -145,9 +145,20 @@ rsync -a --exclude '.zgx/' --exclude '.DS_Store' \
   "$ROOT/apps/zgx/plugins-builtin/" "$APP/Contents/Resources/plugins-builtin/"
 # Each ships the canonical SDK, whatever copy sits in its folder (examples_tests
 # `sdk_copies_match_canonical` keeps those equal too).
+BUILTINS_JSON=""
 for dir in "$APP/Contents/Resources/plugins-builtin/"*/; do
   cp "$ROOT/apps/zgx/plugins-sdk/zeron.luau" "$dir/zeron.luau"
+  name="$(basename "$dir")"
+  [[ -n "$BUILTINS_JSON" ]] && BUILTINS_JSON+=", "
+  BUILTINS_JSON+="\"$name\""
 done
+cat >"$APP/Contents/Resources/package-manifest.json" <<MANIFEST
+{
+  "engine_version": "$ENGINE_VERSION",
+  "ui": ["app.luau", "intro.luau", "consent.luau", "template_consent.luau"],
+  "builtins": [$BUILTINS_JSON]
+}
+MANIFEST
 
 mkdir -p "$APP/Contents/Resources/licenses/fonts"
 cp "$ROOT/assets/fonts/licenses/"* "$ROOT/apps/zgx/fonts/"*-OFL.txt "$APP/Contents/Resources/licenses/fonts/"

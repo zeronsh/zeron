@@ -323,34 +323,41 @@ pub fn builtin_entry(inspected: Inspected, off: bool) -> Entry {
     entry
 }
 
-/// The plugin folders under `plugins_dir` (dot entries are not plugins),
-/// returning `Ok(vec![])` when `plugins_dir` does not exist yet and `Err` on
-/// real I/O failures (e.g. `PermissionDenied`) so callers do not mistake an
-/// unreadable directory for an empty one.
-pub fn try_plugin_dirs(plugins_dir: &Path) -> std::io::Result<Vec<PathBuf>> {
+/// The plugin folders under `plugins_dir` (dot entries are not plugins).
+///
+/// When `allow_missing` is `true` (used for `<data>/plugins/`, which may not
+/// exist yet on a fresh install), `NotFound` returns `Ok(vec![])`. When
+/// `allow_missing` is `false` (used for a configured built-in root), `NotFound`
+/// is returned as `Err` so a temporarily missing root is never mistaken for an
+/// uninstall. All directory-iteration and metadata errors propagate as `Err`.
+pub fn try_plugin_dirs(plugins_dir: &Path, allow_missing: bool) -> std::io::Result<Vec<PathBuf>> {
     let entries = match std::fs::read_dir(plugins_dir) {
         Ok(entries) => entries,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) if allow_missing && err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(Vec::new());
+        }
         Err(err) => return Err(err),
     };
-    let mut dirs: Vec<PathBuf> = entries
-        .flatten()
-        .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
-        .filter(|e| {
-            // A folder, or a link (reported broken), not a stray file.
-            std::fs::symlink_metadata(e.path())
-                .map(|m| m.is_dir() || m.file_type().is_symlink())
-                .unwrap_or(false)
-        })
-        .map(|e| e.path())
-        .collect();
+    let mut dirs = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        if entry.file_name().to_string_lossy().starts_with('.') {
+            continue;
+        }
+        let path = entry.path();
+        let meta = std::fs::symlink_metadata(&path)?;
+        // A folder, or a link (reported broken), not a stray file.
+        if meta.is_dir() || meta.file_type().is_symlink() {
+            dirs.push(path);
+        }
+    }
     dirs.sort();
     Ok(dirs)
 }
 
 /// The plugin folders under `<data>/plugins/` (dot entries are not plugins).
 pub fn plugin_dirs(plugins_dir: &Path) -> Vec<PathBuf> {
-    try_plugin_dirs(plugins_dir).unwrap_or_default()
+    try_plugin_dirs(plugins_dir, true).unwrap_or_default()
 }
 
 #[cfg(test)]

@@ -250,18 +250,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     zeron_update::set_app_follows_channels();
     // On Windows this app's engine is a whole Zeron `zeron.exe`, in this
     // version's folder (scripts/package-windows.ps1), which an older updater
-    // may not have brought: bring it in first (src/windows_install.rs).
+    // may not have brought: bring it in first (src/windows_install.rs), then
+    // resolve the single canonical/trial install root once for engine and UI.
     #[cfg(all(windows, feature = "beta"))]
     {
         windows_install::complete_if_needed(&argv)?;
-        if let Some(dir) = std::env::current_exe()
-            .ok()
-            .as_deref()
-            .and_then(|exe| zeron_update::windows::install_directory_for(exe, Some(about::APP_VERSION)))
-        {
-            zeron_launch::set_full_app_engine(
-                zeron_update::windows::version_files(&dir, about::APP_VERSION).join("engine").join("zeron.exe"),
-            );
+        if let Some(engine) = windows_engine_path() {
+            zeron_launch::set_full_app_engine(engine);
         }
     }
     if cfg!(feature = "beta") || !dev_launch(&argv[1..]) {
@@ -1399,8 +1394,15 @@ fn fallback_ui_dir() -> PathBuf {
     // `CARGO_MANIFEST_DIR` (e.g. `D:\a\zeron\zeron\apps\zgx\ui`).
     #[cfg(all(feature = "beta", not(test)))]
     {
+        #[cfg(windows)]
+        if let Some(root) = windows_install_root() {
+            return root.join("beta").join(about::APP_VERSION).join("ui");
+        }
+        #[cfg(not(windows))]
         if let Ok(exe) = std::env::current_exe() {
-            let canonical = std::fs::canonicalize(&exe).ok().map(strip_verbatim_prefix);
+            let canonical = std::fs::canonicalize(&exe)
+                .ok()
+                .map(zeron_update::strip_verbatim_prefix);
             let installed_at = windows_installed_at_env();
             if let Some(first) = bundled_ui_candidates(
                 Platform::CURRENT,
@@ -1423,6 +1425,7 @@ fn fallback_ui_dir() -> PathBuf {
     }
 }
 
+#[cfg(any(not(all(windows, feature = "beta")), test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Platform {
     MacOs,
@@ -1430,6 +1433,7 @@ enum Platform {
     Other,
 }
 
+#[cfg(any(not(all(windows, feature = "beta")), test))]
 impl Platform {
     const CURRENT: Self = if cfg!(target_os = "macos") {
         Self::MacOs
@@ -1440,29 +1444,58 @@ impl Platform {
     };
 }
 
-/// Strip Windows' extended-length verbatim prefix strictly from short
-/// drive-letter paths (`\\?\C:\...`) so scripts and logs see normal Windows
-/// paths while preserving `\\?\UNC\...`, `\\?\Volume{...}\...`, device paths,
-/// and long paths near/over `MAX_PATH`.
-fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
-    const MAX_SHORT_DRIVE_PATH: usize = 240;
-    let Some(text) = path.to_str() else {
-        return path;
-    };
-    if let Some(rest) = text.strip_prefix(r"\\?\") {
-        let bytes = rest.as_bytes();
-        if bytes.len() >= 3
-            && bytes.len() < MAX_SHORT_DRIVE_PATH
-            && bytes[0].is_ascii_alphabetic()
-            && bytes[1] == b':'
-            && bytes[2] == b'\\'
-        {
-            return PathBuf::from(rest);
-        }
-    }
-    path
+/// Resolve the single Windows install root for `exe` (preferring
+/// `canonical_exe` and validating `ZERON_INSTALLED_AT` for staged update
+/// trials) so repair, engine selection, and UI discovery always agree on one
+/// installation.
+fn resolve_windows_root_for(
+    exe: &std::path::Path,
+    canonical_exe: Option<&std::path::Path>,
+    windows_installed_at: Option<&std::ffi::OsStr>,
+    version: &str,
+) -> Option<PathBuf> {
+    zeron_update::resolve_windows_install_root(exe, canonical_exe, windows_installed_at, Some(version))
 }
 
+/// Resolve the packaged Windows engine executable path from the single
+/// resolved Windows install root (`<root>\beta\<version>\engine\zeron.exe`).
+#[cfg(test)]
+fn resolve_windows_engine_for(
+    exe: &std::path::Path,
+    canonical_exe: Option<&std::path::Path>,
+    windows_installed_at: Option<&std::ffi::OsStr>,
+    version: &str,
+) -> Option<PathBuf> {
+    let root = resolve_windows_root_for(exe, canonical_exe, windows_installed_at, version)?;
+    Some(root.join("beta").join(version).join("engine").join("zeron.exe"))
+}
+
+#[cfg(all(windows, feature = "beta"))]
+fn windows_install_root() -> Option<PathBuf> {
+    static ROOT: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    ROOT.get_or_init(|| {
+        let exe = std::env::current_exe().ok()?;
+        let canonical = std::fs::canonicalize(&exe)
+            .ok()
+            .map(zeron_update::strip_verbatim_prefix);
+        let installed_at = windows_installed_at_env();
+        resolve_windows_root_for(
+            &exe,
+            canonical.as_deref(),
+            installed_at.as_deref(),
+            about::APP_VERSION,
+        )
+    })
+    .clone()
+}
+
+#[cfg(all(windows, feature = "beta"))]
+fn windows_engine_path() -> Option<PathBuf> {
+    let root = windows_install_root()?;
+    Some(root.join("beta").join(about::APP_VERSION).join("engine").join("zeron.exe"))
+}
+
+#[cfg(any(not(all(windows, feature = "beta")), test))]
 fn bundled_ui_candidates(
     platform: Platform,
     exe: &std::path::Path,
@@ -1488,19 +1521,8 @@ fn bundled_ui_candidates(
             }
         }
         Platform::Windows => {
-            for e in exes.into_iter().flatten() {
-                if let Some(dir) = e.parent() {
-                    push(dir.join("beta").join(version).join("ui"));
-                }
-            }
-            // Only fall back to `ZERON_INSTALLED_AT` when `exe` is a verified
-            // staged update trial inside that managed install for `version`.
-            for e in exes.into_iter().flatten() {
-                if let Some(dir) =
-                    zeron_update::validated_windows_trial_install_dir(e, windows_installed_at, Some(version))
-                {
-                    push(dir.join("beta").join(version).join("ui"));
-                }
+            if let Some(root) = resolve_windows_root_for(exe, canonical_exe, windows_installed_at, version) {
+                push(root.join("beta").join(version).join("ui"));
             }
         }
         Platform::Other => {
@@ -1514,6 +1536,7 @@ fn bundled_ui_candidates(
     out
 }
 
+#[cfg(any(not(all(windows, feature = "beta")), test))]
 fn resolve_bundled_ui_for(
     platform: Platform,
     exe: &std::path::Path,
@@ -1540,16 +1563,27 @@ fn bundled_ui() -> Option<PathBuf> {
     static BUNDLED: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
     BUNDLED
         .get_or_init(|| {
-            let exe = std::env::current_exe().ok()?;
-            let canonical = std::fs::canonicalize(&exe).ok().map(strip_verbatim_prefix);
-            let installed_at = windows_installed_at_env();
-            resolve_bundled_ui_for(
-                Platform::CURRENT,
-                &exe,
-                canonical.as_deref(),
-                installed_at.as_deref(),
-                about::APP_VERSION,
-            )
+            #[cfg(all(windows, feature = "beta"))]
+            {
+                let version_dir = windows_install_root()?.join("beta").join(about::APP_VERSION);
+                return zeron_update::windows_version_files_complete(&version_dir)
+                    .then(|| version_dir.join("ui"));
+            }
+            #[cfg(not(all(windows, feature = "beta")))]
+            {
+                let exe = std::env::current_exe().ok()?;
+                let canonical = std::fs::canonicalize(&exe)
+                    .ok()
+                    .map(zeron_update::strip_verbatim_prefix);
+                let installed_at = windows_installed_at_env();
+                resolve_bundled_ui_for(
+                    Platform::CURRENT,
+                    &exe,
+                    canonical.as_deref(),
+                    installed_at.as_deref(),
+                    about::APP_VERSION,
+                )
+            }
         })
         .clone()
 }
@@ -1665,10 +1699,16 @@ mod bundled_ui_tests {
         std::fs::create_dir_all(version_dir.join("engine")).unwrap();
         std::fs::write(version_dir.join("engine/zeron.exe"), "").unwrap();
         write_complete_ui(&version_dir.join("ui"));
-        let plugin = version_dir.join("plugins-builtin/git");
-        std::fs::create_dir_all(&plugin).unwrap();
-        std::fs::write(plugin.join("zeron-plugin.json"), r#"{"id":"git","entry":"init.luau"}"#).unwrap();
-        std::fs::write(plugin.join("init.luau"), "return {}").unwrap();
+        for id in zeron_update::REQUIRED_BUILTIN_PLUGINS {
+            let plugin = version_dir.join("plugins-builtin").join(id);
+            std::fs::create_dir_all(&plugin).unwrap();
+            std::fs::write(
+                plugin.join("zeron-plugin.json"),
+                format!(r#"{{"id":"{id}","entry":"init.luau"}}"#),
+            )
+            .unwrap();
+            std::fs::write(plugin.join("init.luau"), "return {}").unwrap();
+        }
     }
 
     #[test]
@@ -1759,11 +1799,23 @@ mod bundled_ui_tests {
             None
         );
 
-        // Canonicalized symlink target resolves complete package once restored.
+        // Canonicalized symlink/alias target resolves BOTH UI and engine from
+        // the canonical install (even if a separate package exists beside the alias).
         std::fs::write(installed_pkg.join("ui/intro.luau"), "return {}").unwrap();
+        let alias_pkg = standalone_dir.join("beta/0.3.23");
+        write_complete_windows_pkg(&alias_pkg);
         assert_eq!(
             resolve_bundled_ui_for(Platform::Windows, &standalone_exe, Some(&installed_exe), None, "0.3.23"),
             Some(installed_pkg.join("ui"))
+        );
+        assert_eq!(
+            resolve_windows_engine_for(&standalone_exe, Some(&installed_exe), None, "0.3.23"),
+            Some(installed_pkg.join("engine/zeron.exe"))
+        );
+        // Verified staged trial resolves BOTH UI and engine from the managed install.
+        assert_eq!(
+            resolve_windows_engine_for(&staged_exe, Some(&staged_exe), Some(installed.as_os_str()), "0.3.23"),
+            Some(installed_pkg.join("engine/zeron.exe"))
         );
 
         let _ = std::fs::remove_dir_all(&root);
@@ -1805,28 +1857,28 @@ mod bundled_ui_tests {
     #[test]
     fn strip_verbatim_prefix_only_strips_short_drive_paths() {
         assert_eq!(
-            strip_verbatim_prefix(PathBuf::from(r"\\?\C:\Users\alice\Zeron\zeron.exe")),
+            zeron_update::strip_verbatim_prefix(PathBuf::from(r"\\?\C:\Users\alice\Zeron\zeron.exe")),
             PathBuf::from(r"C:\Users\alice\Zeron\zeron.exe")
         );
         assert_eq!(
-            strip_verbatim_prefix(PathBuf::from(r"\\?\UNC\server\share\zeron.exe")),
+            zeron_update::strip_verbatim_prefix(PathBuf::from(r"\\?\UNC\server\share\zeron.exe")),
             PathBuf::from(r"\\?\UNC\server\share\zeron.exe")
         );
         assert_eq!(
-            strip_verbatim_prefix(PathBuf::from(r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\zeron.exe")),
+            zeron_update::strip_verbatim_prefix(PathBuf::from(r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\zeron.exe")),
             PathBuf::from(r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\zeron.exe")
         );
         assert_eq!(
-            strip_verbatim_prefix(PathBuf::from(r"\\?\GLOBALROOT\Device\HarddiskVolume1\zeron.exe")),
+            zeron_update::strip_verbatim_prefix(PathBuf::from(r"\\?\GLOBALROOT\Device\HarddiskVolume1\zeron.exe")),
             PathBuf::from(r"\\?\GLOBALROOT\Device\HarddiskVolume1\zeron.exe")
         );
         let long_path = format!(r"\\?\C:\{}\zeron.exe", "a".repeat(250));
         assert_eq!(
-            strip_verbatim_prefix(PathBuf::from(&long_path)),
+            zeron_update::strip_verbatim_prefix(PathBuf::from(&long_path)),
             PathBuf::from(&long_path)
         );
         assert_eq!(
-            strip_verbatim_prefix(PathBuf::from("/Applications/Zeron.app")),
+            zeron_update::strip_verbatim_prefix(PathBuf::from("/Applications/Zeron.app")),
             PathBuf::from("/Applications/Zeron.app")
         );
     }

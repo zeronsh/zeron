@@ -14,6 +14,45 @@ const isSafeIdempotentRead = (request: Request): boolean =>
   (request.method === "GET" || request.method === "HEAD") &&
   request.headers.get("upgrade")?.toLowerCase() !== "websocket";
 
+/** Call a Durable Object RPC method with DO-boundary transient error handling:
+ * - Safe idempotent reads (`safeToRetry: true`) retry once with a fresh stub
+ *   on a known transient Cloudflare DO disconnect/reset; if the retry also
+ *   fails transiently, throws `TransientDurableObjectError({ safeToRetry: true, afterRetry: true })`.
+ * - Non-idempotent writes (`safeToRetry: false`) run once; on a transient DO
+ *   disconnect/reset, throws `TransientDurableObjectError({ safeToRetry: false, afterRetry: false })`
+ *   so the outer Worker boundary returns 503 without `retryable: true` / `Retry-After`
+ *   and records a grouped `warning`.
+ * - Non-transient errors (including Cloudflare overload errors) are rethrown untouched. */
+export const callDurableObjectRpc = async <Stub, R>(
+  getStub: () => Stub,
+  call: (stub: Stub) => R,
+  options: { readonly safeToRetry: boolean }
+): Promise<Awaited<R>> => {
+  if (!options.safeToRetry) {
+    try {
+      return await call(getStub());
+    } catch (err) {
+      if (isTransientDurableObjectError(err)) {
+        throw new TransientDurableObjectError(err, { safeToRetry: false, afterRetry: false });
+      }
+      throw err;
+    }
+  }
+  try {
+    return await call(getStub());
+  } catch (err) {
+    if (!isTransientDurableObjectError(err)) throw err;
+    try {
+      return await call(getStub());
+    } catch (retryErr) {
+      if (isTransientDurableObjectError(retryErr)) {
+        throw new TransientDurableObjectError(retryErr, { safeToRetry: true, afterRetry: true });
+      }
+      throw retryErr;
+    }
+  }
+};
+
 /** Fetch a Durable Object stub with DO-boundary transient error classification:
  * - Safe idempotent non-WebSocket reads (`GET`/`HEAD`) retry once with a fresh
  *   stub on a known transient Cloudflare DO disconnect/reset; if the retry also

@@ -608,6 +608,112 @@ describe("error telemetry D1 + FTS5 + admin.zeron.sh", () => {
       expect(res.status).toBe(500);
     }
 
+    // 7. Direct DO RPC read (GET /plugin-keys/:key) retries once with a fresh stub on transient blip -> 200.
+    const key1 = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE";
+    const key2 = "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI";
+    {
+      const { ctx, flush } = makeCtx();
+      let stubGets = 0;
+      let rpcCalls = 0;
+      const testEnv = {
+        ...env,
+        AUTH_MODE: "dev",
+        USER_DIRECTORY: {
+          idFromName: (n: string) => n,
+          get: () => {
+            stubGets += 1;
+            return {
+              pluginKey: async () => {
+                rpcCalls += 1;
+                if (rpcCalls === 1) throw new Error("Network connection lost.");
+                return {
+                  key: key1,
+                  username: "alice",
+                  mine: true,
+                  revoked: false,
+                  verified: true,
+                  fingerprint: "fp1",
+                  firstSeen: 1,
+                  revokedAt: null
+                };
+              }
+            };
+          }
+        }
+      } as unknown as Env;
+      const res = await worker.fetch(
+        new Request(`https://edge.zeron.sh/plugin-keys/${key1}`, { headers: devAuthHeader }),
+        testEnv,
+        ctx
+      );
+      await flush();
+      expect(res.status).toBe(200);
+      expect(stubGets).toBe(2);
+      expect(rpcCalls).toBe(2);
+    }
+
+    // 8. Persistent direct DO RPC read disconnects across distinct keys -> 503 retryable + ONE grouped warning.
+    for (const key of [key1, key2]) {
+      const { ctx, flush } = makeCtx();
+      let rpcCalls = 0;
+      const testEnv = {
+        ...env,
+        AUTH_MODE: "dev",
+        USER_DIRECTORY: {
+          idFromName: (n: string) => n,
+          get: () => ({
+            pluginKey: async () => {
+              rpcCalls += 1;
+              throw new Error("Network connection lost.");
+            }
+          })
+        }
+      } as unknown as Env;
+      const res = await worker.fetch(
+        new Request(`https://edge.zeron.sh/plugin-keys/${key}`, { headers: devAuthHeader }),
+        testEnv,
+        ctx
+      );
+      await flush();
+      expect(rpcCalls).toBe(2);
+      expect(res.status).toBe(503);
+      expect(res.headers.get("retry-after")).toBe("1");
+      expect(await res.json()).toEqual({ error: "unavailable", retryable: true });
+    }
+
+    // 9. Direct DO RPC write (DELETE /plugin-keys/:key) disconnect runs once, returns 503 WITHOUT
+    //    retryable:true / Retry-After, and records a grouped warning.
+    {
+      const { ctx, flush } = makeCtx();
+      let revokeCalls = 0;
+      const testEnv = {
+        ...env,
+        AUTH_MODE: "dev",
+        USER_DIRECTORY: {
+          idFromName: (n: string) => n,
+          get: () => ({
+            revokePluginKey: async () => {
+              revokeCalls += 1;
+              throw new Error("Network connection lost.");
+            }
+          })
+        }
+      } as unknown as Env;
+      const res = await worker.fetch(
+        new Request(`https://edge.zeron.sh/plugin-keys/${key1}`, {
+          method: "DELETE",
+          headers: devAuthHeader
+        }),
+        testEnv,
+        ctx
+      );
+      await flush();
+      expect(revokeCalls).toBe(1);
+      expect(res.status).toBe(503);
+      expect(res.headers.get("retry-after")).toBeNull();
+      expect(await res.json()).toEqual({ error: "unavailable" });
+    }
+
     const listRes = await SELF.fetch("https://admin.zeron.sh/api/errors/issues?status=all", {
       headers: { authorization: `Bearer ${env.ADMIN_TOKEN}` }
     });
@@ -629,6 +735,14 @@ describe("error telemetry D1 + FTS5 + admin.zeron.sh", () => {
     const postNudge = byFp.get("worker_error|edge|POST /device/cloud-:id/nudge|Error: Network connection lost.");
     expect(postNudge?.severity).toBe("warning");
     expect(postNudge?.eventCount).toBe(1);
-    expect(list.total).toBe(5);
+    // Direct DO RPC read (GET /plugin-keys/:key) grouped across distinct keys into ONE warning (eventCount 2):
+    const pluginKeyRead = byFp.get("worker_error|edge|GET /plugin-keys/:key|Error: Network connection lost.");
+    expect(pluginKeyRead?.severity).toBe("warning");
+    expect(pluginKeyRead?.eventCount).toBe(2);
+    // Direct DO RPC write (DELETE /plugin-keys/:key) captured as grouped warning (eventCount 1):
+    const pluginKeyDelete = byFp.get("worker_error|edge|DELETE /plugin-keys/:key|Error: Network connection lost.");
+    expect(pluginKeyDelete?.severity).toBe("warning");
+    expect(pluginKeyDelete?.eventCount).toBe(1);
+    expect(list.total).toBe(7);
   });
 });
