@@ -1019,6 +1019,8 @@ async fn target_device_id_routes_over_the_relay() {
             resume: None,
             env: Default::default(),
             extra_mcp: Vec::new(),
+            system_instructions: None,
+            disable_native_subagents: false,
         },
         message_id: "m-a-1".into(),
     })
@@ -2121,6 +2123,8 @@ async fn a_run_from_another_device_names_the_hosts_copy_of_its_upload() {
                 resume: None,
                 env: Default::default(),
                 extra_mcp: Vec::new(),
+                system_instructions: None,
+                disable_native_subagents: false,
             },
             message_id: "m-foreign-1".into(),
         },

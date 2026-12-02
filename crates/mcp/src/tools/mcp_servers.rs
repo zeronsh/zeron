@@ -17,7 +17,9 @@ use super::{ToolDef, Tools};
 
 pub(super) const LIST_MCP_SERVERS: &str = "list_mcp_servers";
 pub(super) const REQUEST_MCP_CHANGE: &str = "request_mcp_change";
-pub(super) const NAMES: [&str; 2] = [LIST_MCP_SERVERS, REQUEST_MCP_CHANGE];
+pub(super) const MCP_TOOLS: &str = "mcp_tools";
+pub(super) const MCP_CALL: &str = "mcp_call";
+pub(super) const NAMES: [&str; 4] = [LIST_MCP_SERVERS, REQUEST_MCP_CHANGE, MCP_TOOLS, MCP_CALL];
 
 /// How long `request_mcp_change` may wait for the person, at most.
 const MAX_WAIT: Duration = Duration::from_secs(600);
@@ -28,7 +30,7 @@ pub(super) fn catalog() -> Vec<ToolDef> {
     vec![
         ToolDef {
             name: LIST_MCP_SERVERS,
-            description: "The person's MCP servers in Zeron (Settings → MCP): each with its id, name, account (when a service is connected more than once), `agentName` (what agents see it as: their tools are mcp__<agentName>__…), status (connected, needsAuth, reauthRequired, error, disabled), whether it's on, and where it's kept (the vault syncs it to their devices and Cloud). `presets`: services that can be added by id (request_mcp_change). `requests`: changes asked for and how they were answered. No secret is listed.",
+            description: "The person's MCP servers in Zeron (Settings → MCP): id, name, account, `agentName`, status (connected, needsAuth, reauthRequired, error, disabled), enabled, storage, `presets` (addable via request_mcp_change), and `requests`. Use `zeron mcp tools` / `mcp_tools` to discover and call their tools. No secret is listed.",
             input_schema: json!({ "type": "object", "properties": {} }),
         },
         ToolDef {
@@ -38,8 +40,7 @@ pub(super) fn catalog() -> Vec<ToolDef> {
                 "Nothing changes until the person allows it in Zeron's window, which shows them what you asked and why: you can't allow it for them. ",
                 "Once allowed, a server that signs in opens its sign-in in their browser. ",
                 "A server that takes an API key can't be asked for (it would carry the key): ask the person to add it in Settings → MCP. ",
-                "With wait_secs, waits up to that long for their answer (and, for a sign-in, for them to finish it) and says how it went; otherwise returns at once with the request's id: call again with the same change to see it, or list_mcp_servers. ",
-                "New servers reach agents in chats started after they're connected."
+                "With wait_secs, waits up to that long for their answer (and, for a sign-in, for them to finish it) and says how it went; otherwise returns at once with the request's id: call again with the same change to see it, or list_mcp_servers."
             ),
             input_schema: json!({
                 "type": "object",
@@ -57,6 +58,32 @@ pub(super) fn catalog() -> Vec<ToolDef> {
                     "wait_secs": { "type": "integer", "minimum": 0, "maximum": 600, "description": "Wait up to this long for the person's answer (default 0: return at once)." }
                 },
                 "required": ["action"]
+            }),
+        },
+        ToolDef {
+            name: MCP_TOOLS,
+            description: "Discover tools on Zeron's connected external MCP servers or inspect one tool's full inputSchema. Pass `server` + `tool` for one tool's schema; otherwise list/search tools.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "server": { "type": "string", "description": "Server agentName or id (omit to search all connected servers)." },
+                    "search": { "type": "string", "description": "Case-insensitive filter over server, tool name, and description." },
+                    "tool": { "type": "string", "description": "With `server`, return this tool's full description and inputSchema." },
+                    "refresh": { "type": "boolean", "description": "Bypass cached tool list." }
+                }
+            }),
+        },
+        ToolDef {
+            name: MCP_CALL,
+            description: "Call a tool on a connected external MCP server (use `mcp_tools` or `zeron mcp` to inspect arguments first).",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "server": { "type": "string", "description": "Server agentName or id." },
+                    "tool": { "type": "string", "description": "Tool name." },
+                    "arguments": { "type": "object", "description": "Tool arguments object." }
+                },
+                "required": ["server", "tool"]
             }),
         },
     ]
@@ -143,10 +170,44 @@ fn plain(error: RpcError) -> String {
     }
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct McpToolsArgs {
+    #[serde(default)]
+    pub(super) server: Option<String>,
+    #[serde(default)]
+    pub(super) search: Option<String>,
+    #[serde(default)]
+    pub(super) tool: Option<String>,
+    #[serde(default)]
+    pub(super) refresh: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct McpCallArgs {
+    pub(super) server: String,
+    pub(super) tool: String,
+    #[serde(default)]
+    pub(super) arguments: Value,
+}
+
 impl Tools {
     pub(super) async fn mcp_servers(&self, tool: &str, args: Value) -> Result<Value, String> {
         match tool {
             LIST_MCP_SERVERS => self.list_mcp_servers().await,
+            MCP_TOOLS => {
+                let args: McpToolsArgs =
+                    serde_json::from_value(if args.is_null() { json!({}) } else { args })
+                        .map_err(|e| format!("invalid arguments: {e}"))?;
+                self.mcp_tools(args).await
+            }
+            MCP_CALL => {
+                let args: McpCallArgs =
+                    serde_json::from_value(if args.is_null() { json!({}) } else { args })
+                        .map_err(|e| format!("invalid arguments: {e}"))?;
+                self.mcp_call(args).await
+            }
             _ => {
                 let args: RequestArgs =
                     serde_json::from_value(if args.is_null() { json!({}) } else { args })
@@ -154,6 +215,80 @@ impl Tools {
                 self.request_mcp_change(args).await
             }
         }
+    }
+
+    pub(super) async fn mcp_tools(&self, args: McpToolsArgs) -> Result<Value, String> {
+        let Some(pool) = self.pool.as_ref() else {
+            return Err("external MCP tool pool is not available on this connection".into());
+        };
+        if !self.allows_external_pool_calls() {
+            return Ok(json!({
+                "servers": [],
+                "tools": [],
+                "note": "External MCP servers are attached directly as approval-gated MCP tools in this access mode; invoke their tools directly rather than through Zeron's bridge.",
+            }));
+        }
+        let scope = self.session_scope();
+        if let Some(tool) = args.tool.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+            let server = args
+                .server
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "passing `tool` requires `server`".to_owned())?;
+            let schema = pool
+                .tool_schema(&scope, server.to_owned(), tool.to_owned())
+                .await?;
+            return serde_json::to_value(schema).map_err(|e| e.to_string());
+        }
+        let servers = pool.list_servers().await;
+        let tools = pool
+            .list_tools(&scope, args.server, args.search, args.refresh)
+            .await?;
+        Ok(json!({
+            "servers": servers,
+            "tools": tools,
+        }))
+    }
+
+    pub(super) async fn mcp_call_raw(
+        &self,
+        args: McpCallArgs,
+    ) -> Result<crate::pool::PooledCallResult, String> {
+        if !self.allows_external_pool_calls() {
+            return Err(
+                "external MCP tools cannot be invoked through Zeron's pre-approved bridge in restricted access mode; use the directly attached external MCP server tool so the chat's approval policy is enforced"
+                    .into(),
+            );
+        }
+        let Some(pool) = self.pool.as_ref() else {
+            return Err("external MCP tool pool is not available on this connection".into());
+        };
+        let scope = self.session_scope();
+        pool.call_tool(&scope, args.server, args.tool, args.arguments)
+            .await
+    }
+
+    pub(super) async fn mcp_call(&self, args: McpCallArgs) -> Result<Value, String> {
+        let result = self.mcp_call_raw(args).await?;
+        if result.is_error {
+            let text: Vec<&str> = result
+                .content
+                .iter()
+                .filter_map(|c| {
+                    (c.get("type").and_then(Value::as_str) == Some("text"))
+                        .then(|| c.get("text").and_then(Value::as_str))
+                        .flatten()
+                })
+                .collect();
+            let message = if !text.is_empty() {
+                text.join("\n")
+            } else {
+                serde_json::to_string(&result.content).unwrap_or_else(|_| "MCP tool failed".into())
+            };
+            return Err(message);
+        }
+        serde_json::to_value(result).map_err(|e| e.to_string())
     }
 
     async fn list_mcp_servers(&self) -> Result<Value, String> {

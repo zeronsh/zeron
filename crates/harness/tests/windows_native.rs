@@ -221,6 +221,8 @@ fn request(cwd: &Path, prompt: &str, resume: Option<&str>) -> RunRequest {
         resume: resume.map(str::to_owned),
         env: Default::default(),
         extra_mcp: Vec::new(),
+        system_instructions: None,
+        disable_native_subagents: false,
     }
 }
 

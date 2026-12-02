@@ -99,7 +99,7 @@ import {
 import { handleAdminRoute, runCloudCron } from "./cloud/billing";
 import { sandboxProvider } from "./cloud/providers";
 import { FakeProvider } from "./cloud/providers/fake";
-import { handleAttachmentBlob } from "./attachment-blobs";
+import { handleAttachmentBlob, handleToolSidecarBlob } from "./attachment-blobs";
 import { runnerChatGate, runnerDeviceGate } from "./runner-access";
 import type { RunnerDrop } from "./runner-revocation";
 import { runnerRefusal } from "./runner-policy";
@@ -439,34 +439,7 @@ const routeFetch = async (request: Request, env: Env, ctx: ExecutionContext, url
       if (partId === undefined || !PART_RE.test(partId)) {
         return json({ error: "bad part id" }, 400);
       }
-      const admission = await runnerChatGate(env, auth, parts[1]);
-      if (admission.refused) return admission.refused;
-      const key = `blob/${auth.userId}/${parts[1]}/${partId}`;
-      if (request.method === "PUT") {
-        const body = await request.arrayBuffer();
-        // Outputs are 4KiB-capped at the harness boundary; diffs can run
-        // larger but a sidecar entry is one tool result, never a dump.
-        if (body.byteLength > MAX_TOOL_BLOB_BYTES) return json({ error: "too_large" }, 413);
-        await env.BLOBS.put(key, body, {
-          httpMetadata: {
-            contentType: request.headers.get("content-type") ?? "text/plain; charset=utf-8"
-          }
-        });
-        return json({ ok: true, bytes: body.byteLength });
-      }
-      if (request.method === "GET" || request.method === "HEAD") {
-        const object =
-          request.method === "GET" ? await env.BLOBS.get(key) : await env.BLOBS.head(key);
-        if (!object) return json({ error: "not_found" }, 404);
-        const headers = new Headers();
-        object.writeHttpMetadata(headers);
-        headers.set("etag", object.httpEtag);
-        // Re-resolved tool parts overwrite their key, so short-lived caching only.
-        headers.set("cache-control", "private, max-age=300");
-        const body =
-          request.method === "GET" && "body" in object ? (object as R2ObjectBody).body : null;
-        return new Response(body, { headers });
-      }
+      return handleToolSidecarBlob(request, env, auth, parts[1], partId, MAX_TOOL_BLOB_BYTES);
     }
 
     // ── retired attachment mirror (clients ≤0.1.62): acknowledge and discard

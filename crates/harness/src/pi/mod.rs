@@ -427,6 +427,15 @@ impl Harness for PiHarness {
                 .and_then(|exe| crate::executable::binary_version(&exe));
             args.extend(no_mcp_arg(version));
         }
+        if let Some(instr) = request
+            .system_instructions
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            args.push("--append-system-prompt".into());
+            args.push(instr.to_owned());
+        }
         let process = self.spawn(
             Path::new(&request.cwd),
             &args,

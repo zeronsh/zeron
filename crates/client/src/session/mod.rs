@@ -1209,6 +1209,8 @@ fn refresh_setup_placeholder(st: &mut CoreState, machine: MachineWait) -> bool {
                     output_lines: None,
                     review: None,
                     chats: Vec::new(),
+                    privacy_suppressed: false,
+                    execution_key: None,
                 }],
                 created_at: created_at + 1,
                 device_id: String::new(),
@@ -1516,6 +1518,8 @@ impl SessionHandle {
                     mcp: None,
                     env: Default::default(),
                     extra_mcp: Vec::new(),
+                    system_instructions: None,
+                    disable_native_subagents: false,
                 };
                 self.send_command(
                     &client,

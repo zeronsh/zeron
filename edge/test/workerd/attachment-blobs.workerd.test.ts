@@ -11,6 +11,7 @@ import {
   SHA256_HEADER,
   attachmentKey,
   handleAttachmentBlob,
+  handleToolSidecarBlob,
   quotaOf
 } from "../../src/attachment-blobs";
 import type { Env } from "../../src/env";
@@ -187,10 +188,113 @@ describe("attachment bytes", () => {
     await stored.body?.cancel();
     const read = await call("GET", `/blob/${chat}/part1`, user);
     expect(await read.text()).toBe("output");
+    // Monotonic revision enforcement: a higher rev overwrites; an older or equal rev is rejected with 409.
+    const rev2 = await SELF.fetch(`https://edge.test/blob/${chat}/part1`, {
+      method: "PUT",
+      headers: { authorization: user, "content-type": "text/plain", "x-zeron-blob-rev": "2" },
+      body: "redacted-v2"
+    });
+    expect(rev2.status).toBe(200);
+    await rev2.body?.cancel();
+    const staleRev1 = await SELF.fetch(`https://edge.test/blob/${chat}/part1`, {
+      method: "PUT",
+      headers: { authorization: user, "content-type": "text/plain", "x-zeron-blob-rev": "1" },
+      body: "stale-unredacted"
+    });
+    expect(staleRev1.status).toBe(409);
+    await staleRev1.body?.cancel();
+    const dupRev2 = await SELF.fetch(`https://edge.test/blob/${chat}/part1`, {
+      method: "PUT",
+      headers: { authorization: user, "content-type": "text/plain", "x-zeron-blob-rev": "2" },
+      body: "duplicate-v2"
+    });
+    expect(dupRev2.status).toBe(409);
+    await dupRev2.body?.cancel();
+    const badRev = await SELF.fetch(`https://edge.test/blob/${chat}/part1`, {
+      method: "PUT",
+      headers: { authorization: user, "content-type": "text/plain", "x-zeron-blob-rev": "0" },
+      body: "invalid"
+    });
+    expect(badRev.status).toBe(400);
+    await badRev.body?.cancel();
+    const afterStale = await call("GET", `/blob/${chat}/part1`, user);
+    expect(await afterStale.text()).toBe("redacted-v2");
     // Malformed ids under the new route never reach R2.
     const bad = await call("GET", `/blob/${chat}/attachments/a.b`, user);
     expect(bad.status).toBe(404);
     await bad.body?.cancel();
+  });
+
+  it("gives identical payload bytes distinct R2 ETags across revisions and returns 503 on CAS contention", async () => {
+    const owner = newUser("etag-owner");
+    const user = userBearer(owner);
+    const chat = `chat-${rand()}`;
+    const key = `blob/${owner.userId}/${chat}/same-bytes`;
+    const payload = "identical-content";
+
+    // PUT rev 1 and rev 2 with byte-for-byte IDENTICAL payload.
+    const r1 = await SELF.fetch(`https://edge.test/blob/${chat}/same-bytes`, {
+      method: "PUT",
+      headers: { authorization: user, "content-type": "text/plain", "x-zeron-blob-rev": "1" },
+      body: payload
+    });
+    expect(r1.status).toBe(200);
+    await r1.body?.cancel();
+    const head1 = await env.BLOBS.head(key);
+    expect(head1).not.toBeNull();
+    const etag1 = head1!.etag;
+
+    const r2 = await SELF.fetch(`https://edge.test/blob/${chat}/same-bytes`, {
+      method: "PUT",
+      headers: { authorization: user, "content-type": "text/plain", "x-zeron-blob-rev": "2" },
+      body: payload
+    });
+    expect(r2.status).toBe(200);
+    await r2.body?.cancel();
+    const head2 = await env.BLOBS.head(key);
+    expect(head2).not.toBeNull();
+    const etag2 = head2!.etag;
+
+    // Finding #3: Revision is framed into the R2 object bytes so ETag MUST differ.
+    expect(etag2).not.toBe(etag1);
+    // A stale conditional write armed with rev 1's ETag MUST be atomically rejected!
+    const staleOverwrite = await env.BLOBS.put(key, "stale-content", {
+      onlyIf: { etagMatches: etag1 }
+    });
+    expect(staleOverwrite).toBeNull();
+
+    // GET unwraps exact payload bytes; HEAD reports exact unwrapped content-length.
+    const got = await call("GET", `/blob/${chat}/same-bytes`, user);
+    expect(got.status).toBe(200);
+    expect(await got.text()).toBe(payload);
+    const headResp = await call("HEAD", `/blob/${chat}/same-bytes`, user);
+    expect(headResp.status).toBe(200);
+    expect(headResp.headers.get("content-length")).toBe(String(payload.length));
+    await headResp.body?.cancel();
+
+    // Finding #4: Exhausted CAS contention returns retryable 503, NEVER 409.
+    const contendedEnv = {
+      ...(env as unknown as Env),
+      BLOBS: {
+        head: async () => null,
+        put: async () => null
+      } as unknown as R2Bucket
+    };
+    const req = new Request(`https://edge.test/blob/${chat}/contended`, {
+      method: "PUT",
+      headers: { "content-type": "text/plain", "x-zeron-blob-rev": "1" },
+      body: "redacted"
+    });
+    const res = await handleToolSidecarBlob(
+      req,
+      contendedEnv,
+      { userId: owner.userId, orgId: "org1", kind: "user" },
+      chat,
+      "contended",
+      1024 * 1024
+    );
+    expect(res.status).toBe(503);
+    expect(await res.json()).toEqual({ error: "concurrent_conflict", retryable: true });
   });
 });
 

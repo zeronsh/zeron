@@ -44,6 +44,8 @@ pub(crate) fn tool(id: &str, call: ToolCall, is_error: bool, output: Option<&str
         output_lines: None,
         review: None,
         chats: Vec::new(),
+        privacy_suppressed: false,
+        execution_key: None,
     }
 }
 

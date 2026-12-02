@@ -60,6 +60,8 @@ async fn main() -> anyhow::Result<()> {
         resume: None,
         env: Default::default(),
         extra_mcp: Vec::new(),
+        system_instructions: None,
+        disable_native_subagents: false,
     };
     let controls = RunControls {
         realtime: None,

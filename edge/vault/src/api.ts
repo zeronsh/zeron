@@ -452,6 +452,11 @@ export interface VaultConnectionView {
   readonly scopes: readonly string[];
   readonly accountLabel?: string;
   readonly authorizedDevices: readonly string[];
+  readonly generation: number;
+  /** Monotonic account/configuration revision: advances on `put`, config `update`,
+   * or `disconnect`, and stays stable across ordinary OAuth token refreshes for
+   * the same account. */
+  readonly configRevision: number;
   readonly updatedAt: number;
   readonly expiresAt?: number;
   readonly lastError?: string;
@@ -494,6 +499,10 @@ export interface ConnectionGrantRequest {
   readonly ts: number;
   readonly sig: string;
   readonly forceRefresh?: boolean;
+  /** When `forceRefresh` is true after an upstream 401, the generation of
+   * the grant that failed. If the vault has already advanced past it, the
+   * fresh grant is returned without triggering a second OAuth refresh. */
+  readonly failedGeneration?: number;
 }
 
 /** Short-lived grant for one connection. Never includes refreshToken or clientSecret. */
@@ -504,6 +513,7 @@ export interface ConnectionGrant {
   readonly headers: Readonly<Record<string, string>>;
   readonly expiresAt?: number;
   readonly generation: number;
+  readonly configRevision: number;
 }
 
 /**

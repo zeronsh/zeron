@@ -284,6 +284,93 @@ pub struct DocHostConfig {
     pub edge: Option<EdgeConfig>,
 }
 
+/// Maximum R2 tool-sidecar payload bytes (matches edge `MAX_TOOL_BLOB_BYTES`).
+const MAX_TOOL_SIDECAR_BYTES: usize = 1024 * 1024;
+
+struct QueuedSidecarUpload {
+    url: String,
+    part_id: String,
+    content_type: String,
+    rev: u64,
+    body: Vec<u8>,
+    durable: bool,
+    is_tombstone: bool,
+}
+
+/// Small bounded replacement published when a durable privacy correction
+/// exceeds the edge's sidecar size limit (`MAX_TOOL_SIDECAR_BYTES`) so stale
+/// R2 content is still overwritten instead of retrying HTTP 413 forever.
+fn sidecar_tombstone_body(part_id: &str, content_type: &str) -> Vec<u8> {
+    if part_id.contains("--sub--") {
+        let entry = zeron_doc::SessionMessageEntry {
+            id: "redacted".into(),
+            role: zeron_doc::MessageRole::Assistant,
+            parts: vec![zeron_doc::MessagePart::Text {
+                id: "t0".into(),
+                text: "[Transcript withheld: exceeded sidecar size limit]".into(),
+            }],
+            created_at: 0,
+            device_id: String::new(),
+            status: Some(zeron_doc::MessageStatus::Complete),
+            continuation_of: None,
+            duration_ms: None,
+        };
+        serde_json::to_vec(&vec![entry])
+            .unwrap_or_else(|_| b"[]".to_vec())
+    } else if part_id.ends_with(".diff") || content_type.starts_with("application/json") {
+        b"{}".to_vec()
+    } else {
+        b"[Output withheld: exceeded sidecar size limit]".to_vec()
+    }
+}
+
+/// Bound a sidecar payload to [`MAX_TOOL_SIDECAR_BYTES`]: returns
+/// `Some((body, is_tombstone))`, or `None` to skip an oversized non-durable
+/// snapshot rather than enqueueing a guaranteed HTTP 413.
+fn bound_sidecar_body(
+    part_id: &str,
+    content_type: &str,
+    body: Vec<u8>,
+    durable: bool,
+) -> Option<(Vec<u8>, bool)> {
+    if body.len() <= MAX_TOOL_SIDECAR_BYTES {
+        return Some((body, false));
+    }
+    if durable {
+        tracing::warn!(
+            part_id,
+            bytes = body.len(),
+            limit = MAX_TOOL_SIDECAR_BYTES,
+            "durable sidecar upload exceeded size limit; publishing bounded redacted tombstone"
+        );
+        Some((sidecar_tombstone_body(part_id, content_type), true))
+    } else {
+        tracing::warn!(
+            part_id,
+            bytes = body.len(),
+            limit = MAX_TOOL_SIDECAR_BYTES,
+            "routine sidecar upload exceeded size limit; skipping"
+        );
+        None
+    }
+}
+
+struct SidecarUploadSlot {
+    running: bool,
+    pending: Option<QueuedSidecarUpload>,
+    wake: Arc<tokio::sync::Notify>,
+}
+
+impl Default for SidecarUploadSlot {
+    fn default() -> Self {
+        Self {
+            running: false,
+            pending: None,
+            wake: Arc::new(tokio::sync::Notify::new()),
+        }
+    }
+}
+
 struct DocHostInner {
     /// Opens direct links to other devices. Set only with the relay layer on.
     store: Arc<DocsStore>,
@@ -347,6 +434,9 @@ struct DocHostInner {
     /// deferred on in-transit attachment bytes re-checks on a cadence, and
     /// each deferral must not stack another timer.
     drain_waiting: Mutex<HashSet<String>>,
+    /// Per-blob serialized R2 sidecar upload queues so an earlier PUT can never
+    /// race with or overwrite a newer privacy-redaction revision.
+    sidecar_queue: Mutex<HashMap<String, SidecarUploadSlot>>,
     /// Uploads store (engine assembly) — resolves `pending://` attachment
     /// refs and jails transfer reads to the uploads dir.
     uploads: OnceLock<crate::uploads::Uploads>,
@@ -1394,6 +1484,7 @@ impl DocHost {
                 seeding: Mutex::new(HashSet::new()),
                 seed_waiting: Mutex::new(HashSet::new()),
                 drain_waiting: Mutex::new(HashSet::new()),
+                sidecar_queue: Mutex::new(HashMap::new()),
                 uploads: OnceLock::new(),
                 connectivity: OnceLock::new(),
                 connectivity_started: AtomicBool::new(false),
@@ -1420,6 +1511,7 @@ impl DocHost {
         if tokio::runtime::Handle::try_current().is_ok() {
             host.spawn_sync_scheduler();
             host.spawn_remote_wake_delivery();
+            host.resume_pending_sidecar_corrections();
         }
         host
     }
@@ -5281,6 +5373,17 @@ impl DocHost {
             if sessions.turn_in_flight(&handle.chat_id) {
                 return; // All queued messages wait, including rows from older clients.
             }
+            if sessions.holds_background_work(&handle.chat_id) {
+                let effective_cfg = head.config.clone().or_else(|| {
+                    self.workspace()
+                        .and_then(|ws| ws.chat_config(&handle.chat_id))
+                });
+                if let Some(cfg) = effective_cfg
+                    && sessions.config_requires_transport_restart(&handle.chat_id, cfg.harness, cfg.access)
+                {
+                    return; // Wait for background work to finish before replacing transport.
+                }
+            }
             // A row from another device names its images by `pending://` ref
             // while the bytes chase it over the peer link. Hold it (in order)
             // until they land — UploadCommit re-drains — rather than handing
@@ -6151,55 +6254,350 @@ impl DocHost {
 
     /// Upload a tool result's full output/diff to the R2 sidecar
     /// (`PUT {edge}/blob/{chatId}/{partId}[.diff]`, docs/chat2-sync.md A2).
-    /// Fire-and-forget: the doc already carries the summary, so a lost upload
-    /// degrades to "full output unavailable" — it must never block or fail
-    /// the run. Offline/edge-less engines skip silently.
+    /// Serialized per blob key with strictly monotonically increasing
+    /// `X-Zeron-Blob-Rev` headers so an earlier upload can never race with or
+    /// overwrite a newer privacy-redaction revision. Best-effort for routine
+    /// sidecars; offline/edge-less engines skip silently.
     pub fn upload_tool_sidecar(&self, chat_id: &str, payload: zeron_doc::SidecarPayload) {
+        self.enqueue_tool_sidecar(chat_id, payload, false);
+    }
+
+    /// Durably upload a privacy-redaction or finalization sidecar replacement:
+    /// persists the pending correction in [`DocsStore`] BEFORE spawning the
+    /// serialized upload worker, retries with bounded exponential backoff until
+    /// acknowledged (`2xx`) or superseded (`409`), and resumes across restarts.
+    pub fn upload_tool_sidecar_durable(&self, chat_id: &str, payload: zeron_doc::SidecarPayload) {
+        self.enqueue_tool_sidecar(chat_id, payload, true);
+    }
+
+    fn enqueue_tool_sidecar(
+        &self,
+        chat_id: &str,
+        payload: zeron_doc::SidecarPayload,
+        durable: bool,
+    ) {
+        let Some(edge) = self.inner.config.edge.clone() else {
+            return;
+        };
+        let mut items: Vec<(String, String, &'static str, Vec<u8>)> = Vec::new();
+        if let Some(output) = payload.output {
+            items.push((
+                format!("{chat_id}/{}", payload.part_id),
+                payload.part_id.clone(),
+                "text/plain; charset=utf-8",
+                output.into_bytes(),
+            ));
+        }
+        if let Some(diff) = &payload.diff
+            && let Ok(json) = serde_json::to_vec(diff)
+        {
+            let diff_part = format!("{}.diff", payload.part_id);
+            items.push((
+                format!("{chat_id}/{diff_part}"),
+                diff_part,
+                "application/json",
+                json,
+            ));
+        }
+        for (blob_key, part_id, content_type, raw_body) in items {
+            let Some((body, is_tombstone)) =
+                bound_sidecar_body(&part_id, content_type, raw_body, durable)
+            else {
+                continue;
+            };
+            let rev = match self.inner.store.next_sidecar_rev(
+                &blob_key,
+                chat_id,
+                &part_id,
+                content_type,
+                durable.then_some(body.as_slice()),
+            ) {
+                Ok(rev) => rev,
+                Err(err) => {
+                    tracing::warn!(blob_key, error = %err, "failed to persist sidecar revision");
+                    continue;
+                }
+            };
+            let url = format!(
+                "{}/blob/{}/{}",
+                edge.url.trim_end_matches('/'),
+                chat_id,
+                encode_part_segment(&part_id)
+            );
+            self.enqueue_sidecar_item(
+                blob_key,
+                QueuedSidecarUpload {
+                    url,
+                    part_id,
+                    content_type: content_type.to_owned(),
+                    rev,
+                    body,
+                    durable,
+                    is_tombstone,
+                },
+            );
+        }
+    }
+
+    /// Resume any unacknowledged durable sidecar privacy corrections left in
+    /// [`DocsStore`] before a crash or shutdown. Spawns zero tasks when empty.
+    fn resume_pending_sidecar_corrections(&self) {
+        let Some(edge) = self.inner.config.edge.clone() else {
+            return;
+        };
+        let pending = match self.inner.store.list_pending_sidecar_corrections() {
+            Ok(rows) if !rows.is_empty() => rows,
+            Ok(_) => return,
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to load pending sidecar corrections");
+                return;
+            }
+        };
+        for row in pending {
+            let Some((body, is_tombstone)) =
+                bound_sidecar_body(&row.part_id, &row.content_type, row.body, true)
+            else {
+                continue;
+            };
+            let url = format!(
+                "{}/blob/{}/{}",
+                edge.url.trim_end_matches('/'),
+                row.chat_id,
+                encode_part_segment(&row.part_id)
+            );
+            self.enqueue_sidecar_item(
+                row.blob_key,
+                QueuedSidecarUpload {
+                    url,
+                    part_id: row.part_id,
+                    content_type: row.content_type,
+                    rev: row.rev,
+                    body,
+                    durable: true,
+                    is_tombstone,
+                },
+            );
+        }
+    }
+
+    fn enqueue_sidecar_item(&self, blob_key: String, item: QueuedSidecarUpload) {
         let Some(edge) = self.inner.config.edge.clone() else {
             return;
         };
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return; // bare sync callers (unit tests) skip rather than panic
         };
-        let http = self.inner.http.clone();
-        let base = format!(
-            "{}/blob/{}/{}",
-            edge.url.trim_end_matches('/'),
-            chat_id,
-            encode_part_segment(&payload.part_id)
-        );
+        let (should_spawn, wake) = {
+            let mut queues = lock(&self.inner.sidecar_queue);
+            let slot = queues.entry(blob_key.clone()).or_default();
+            let replace = slot.pending.as_ref().is_none_or(|cur| {
+                // Never allow a routine non-durable upload to evict a pending
+                // durable privacy correction from memory.
+                if cur.durable && !item.durable {
+                    false
+                } else {
+                    item.rev > cur.rev || (item.rev == cur.rev && item.durable)
+                }
+            });
+            if replace {
+                slot.pending = Some(item);
+            }
+            let wake = slot.wake.clone();
+            if slot.running {
+                (false, wake)
+            } else {
+                slot.running = true;
+                (true, wake)
+            }
+        };
+        wake.notify_one();
+        if !should_spawn {
+            return;
+        }
+        let inner = self.inner.clone();
         self.spawn_worker_on(&runtime, async move {
-            let Ok(bearer) = edge.bearer().await else {
-                return; // token unavailable; serve the local summary
-            };
-            let mut puts: Vec<(String, &'static str, Vec<u8>)> = Vec::new();
-            if let Some(output) = &payload.output {
-                puts.push((
-                    base.clone(),
-                    "text/plain; charset=utf-8",
-                    output.clone().into_bytes(),
-                ));
+            enum UploadResult {
+                Acked,
+                RetryTransient,
+                RetryWithTombstone,
+                TerminalDrop,
             }
-            if let Some(diff) = &payload.diff
-                && let Ok(json) = serde_json::to_vec(diff)
-            {
-                puts.push((format!("{base}.diff"), "application/json", json));
-            }
-            for (url, content_type, body) in puts {
-                let sent = http
-                    .put(&url)
-                    .bearer_auth(&bearer)
-                    .header("content-type", content_type)
-                    .body(body)
-                    .send()
-                    .await;
-                match sent {
-                    Ok(res) if res.status().is_success() => {}
-                    Ok(res) => tracing::warn!(url, status = res.status().as_u16(),
-                        "tool sidecar upload rejected"),
-                    Err(err) => {
-                        let err = describe_http_error(err);
-                        tracing::warn!(url, error = %err, "tool sidecar upload failed (best-effort)")
+
+            let mut current: Option<QueuedSidecarUpload> = None;
+            let mut backoff = std::time::Duration::from_millis(100);
+            loop {
+                let mut next = {
+                    let mut queues = lock(&inner.sidecar_queue);
+                    let newer = queues.get_mut(&blob_key).and_then(|slot| {
+                        let take = match (&current, &slot.pending) {
+                            (Some(cur), Some(pend)) => {
+                                pend.rev > cur.rev && (!cur.durable || pend.durable)
+                            }
+                            (None, Some(_)) => true,
+                            _ => false,
+                        };
+                        if take { slot.pending.take() } else { None }
+                    });
+                    if let Some(item) = newer {
+                        backoff = std::time::Duration::from_millis(100);
+                        item
+                    } else if let Some(retry) = current.take() {
+                        retry
+                    } else {
+                        if let Some(slot) = queues.get_mut(&blob_key) {
+                            slot.running = false;
+                            if slot.pending.is_none() {
+                                queues.remove(&blob_key);
+                            }
+                        }
+                        break;
+                    }
+                };
+
+                let outcome = match edge.bearer().await {
+                    Ok(bearer) => {
+                        let sent = inner
+                            .http
+                            .put(&next.url)
+                            .bearer_auth(&bearer)
+                            .header("content-type", &next.content_type)
+                            .header("x-zeron-blob-rev", next.rev.to_string())
+                            .body(next.body.clone())
+                            .send()
+                            .await;
+                        match sent {
+                            Ok(res) if res.status().is_success() => UploadResult::Acked,
+                            Ok(res) if res.status() == reqwest::StatusCode::CONFLICT => {
+                                // Only acknowledge a 409 when the edge proves
+                                // verified supersession (`stale: true` with an
+                                // authoritative `currentRev >= next.rev`).
+                                let verified_superseded = match res.json::<serde_json::Value>().await
+                                {
+                                    Ok(val) => {
+                                        val.get("stale").and_then(serde_json::Value::as_bool)
+                                            == Some(true)
+                                            && val
+                                                .get("currentRev")
+                                                .and_then(serde_json::Value::as_str)
+                                                .and_then(|s| s.parse::<u64>().ok())
+                                                .is_some_and(|cur| cur >= next.rev)
+                                    }
+                                    Err(_) => false,
+                                };
+                                if verified_superseded {
+                                    UploadResult::Acked
+                                } else {
+                                    tracing::warn!(
+                                        url = %next.url,
+                                        rev = next.rev,
+                                        durable = next.durable,
+                                        "tool sidecar upload returned unverified 409; retrying"
+                                    );
+                                    UploadResult::RetryTransient
+                                }
+                            }
+                            Ok(res) if res.status() == reqwest::StatusCode::PAYLOAD_TOO_LARGE => {
+                                if next.durable && !next.is_tombstone {
+                                    tracing::warn!(
+                                        url = %next.url,
+                                        rev = next.rev,
+                                        "tool sidecar upload rejected 413; falling back to bounded tombstone"
+                                    );
+                                    UploadResult::RetryWithTombstone
+                                } else {
+                                    tracing::error!(
+                                        url = %next.url,
+                                        rev = next.rev,
+                                        durable = next.durable,
+                                        "tool sidecar upload permanently rejected with 413; dropping"
+                                    );
+                                    UploadResult::TerminalDrop
+                                }
+                            }
+                            Ok(res)
+                                if res.status().is_client_error()
+                                    && !matches!(
+                                        res.status(),
+                                        reqwest::StatusCode::UNAUTHORIZED
+                                            | reqwest::StatusCode::FORBIDDEN
+                                            | reqwest::StatusCode::REQUEST_TIMEOUT
+                                            | reqwest::StatusCode::TOO_MANY_REQUESTS
+                                    ) =>
+                            {
+                                tracing::error!(
+                                    url = %next.url,
+                                    rev = next.rev,
+                                    status = res.status().as_u16(),
+                                    durable = next.durable,
+                                    "tool sidecar upload permanently rejected; dropping"
+                                );
+                                UploadResult::TerminalDrop
+                            }
+                            Ok(res) => {
+                                tracing::warn!(
+                                    url = %next.url,
+                                    rev = next.rev,
+                                    status = res.status().as_u16(),
+                                    durable = next.durable,
+                                    "tool sidecar upload rejected transiently"
+                                );
+                                UploadResult::RetryTransient
+                            }
+                            Err(err) => {
+                                let err = describe_http_error(err);
+                                tracing::warn!(
+                                    url = %next.url,
+                                    rev = next.rev,
+                                    error = %err,
+                                    durable = next.durable,
+                                    "tool sidecar upload failed"
+                                );
+                                UploadResult::RetryTransient
+                            }
+                        }
+                    }
+                    Err(_) => UploadResult::RetryTransient,
+                };
+
+                match outcome {
+                    UploadResult::Acked | UploadResult::TerminalDrop => {
+                        if next.durable {
+                            let _ = inner.store.ack_sidecar_correction(&blob_key, next.rev);
+                        }
+                        backoff = std::time::Duration::from_millis(100);
+                        continue;
+                    }
+                    UploadResult::RetryWithTombstone => {
+                        next.body = sidecar_tombstone_body(&next.part_id, &next.content_type);
+                        next.is_tombstone = true;
+                        current = Some(next);
+                        continue;
+                    }
+                    UploadResult::RetryTransient => {
+                        if !next.durable {
+                            continue;
+                        }
+                    }
+                }
+                // Durable privacy correction failed transiently: keep it in
+                // DocsStore and retry with bounded exponential backoff, waking
+                // immediately on shutdown or a superseding newer revision.
+                current = Some(next);
+                tokio::select! {
+                    biased;
+                    _ = inner.shutdown.cancelled() => {
+                        let mut queues = lock(&inner.sidecar_queue);
+                        if let Some(slot) = queues.get_mut(&blob_key) {
+                            slot.running = false;
+                            if slot.pending.is_none() {
+                                queues.remove(&blob_key);
+                            }
+                        }
+                        break;
+                    }
+                    _ = wake.notified() => {}
+                    _ = tokio::time::sleep(backoff) => {
+                        backoff = (backoff * 2).min(std::time::Duration::from_secs(30));
                     }
                 }
             }
@@ -6722,6 +7120,16 @@ impl DocHost {
                 message_id,
             } => {
                 let mut request = request.clone();
+                // Defense-in-depth at command-plane ingress: host-owned fields
+                // are already `#[serde(skip)]`, and we clear them explicitly
+                // before routing, journaling, or warm-start matching.
+                request.mcp = None;
+                request.extra_mcp.clear();
+                request.env.clear();
+                request.system_instructions = None;
+                request.disable_native_subagents = false;
+                request.code_mode = false;
+                request.zeron_mcp_only = false;
                 // Queued-attachment refs (`pending://`) resolve to this
                 // host's absolute paths before anything persists or
                 // dispatches — the drain already gated on the bytes being
@@ -6818,6 +7226,7 @@ impl DocHost {
                     && self.live_turn_sent_earlier(handle, entry, message_id);
                 if other_provider
                     || sent_before_turn
+                    || sessions.transport_restart_blocked_by_busy(chat_id, harness, &request)
                     || sessions.defers_to_turn_end(chat_id, Some((harness, &request)))
                 {
                     self.hold_until_turn_end(
@@ -7363,6 +7772,8 @@ impl DocHost {
             worktree: None,
             env: Default::default(),
             extra_mcp: Vec::new(),
+            system_instructions: None,
+            disable_native_subagents: false,
         })
     }
 
@@ -8564,6 +8975,587 @@ mod publication_eviction_tests {
         assert_eq!(store.pending_chat_updates("evicted").unwrap(), before);
         drop(reopened);
         host.shutdown_workers().await;
+    }
+
+    #[tokio::test]
+    async fn sidecar_privacy_correction_serializes_monotonically_retries_and_survives_restart() {
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        #[derive(Default)]
+        struct ServerState {
+            puts: Vec<(u64, String)>,
+            fail_next_revs: std::collections::VecDeque<u64>,
+            delay_first_rev: bool,
+        }
+        let state = Arc::new(Mutex::new(ServerState {
+            puts: Vec::new(),
+            fail_next_revs: std::collections::VecDeque::from([2, 3]),
+            delay_first_rev: true,
+        }));
+        let rev1_in_flight = Arc::new(tokio::sync::Notify::new());
+        let rev1_in_flight_srv = rev1_in_flight.clone();
+        let srv_state = state.clone();
+        let srv_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let srv_state = srv_state.clone();
+                let rev1_in_flight_srv = rev1_in_flight_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let header_end;
+                    loop {
+                        let n = stream.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = pos + 4;
+                            break;
+                        }
+                    }
+                    let header_text = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+                    let mut content_len = 0usize;
+                    let mut rev = 0u64;
+                    for line in header_text.lines().skip(1) {
+                        if let Some((k, v)) = line.split_once(':') {
+                            if k.eq_ignore_ascii_case("content-length") {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            } else if k.eq_ignore_ascii_case("x-zeron-blob-rev") {
+                                rev = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    while buf.len() < header_end + content_len {
+                        let n = stream.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                    }
+                    let body =
+                        String::from_utf8_lossy(&buf[header_end..header_end + content_len])
+                            .into_owned();
+                    let (delay, fail) = {
+                        let mut st = lock(&srv_state);
+                        let delay = st.delay_first_rev && rev == 1;
+                        if delay {
+                            st.delay_first_rev = false;
+                        }
+                        let fail = st.fail_next_revs.front() == Some(&rev);
+                        if fail {
+                            st.fail_next_revs.pop_front();
+                        }
+                        (delay, fail)
+                    };
+                    if delay {
+                        rev1_in_flight_srv.notify_one();
+                        tokio::time::sleep(Duration::from_millis(80)).await;
+                    }
+                    if fail {
+                        let _ = stream
+                            .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                        return;
+                    }
+                    lock(&srv_state).puts.push((rev, body));
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                        .await;
+                });
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(DocsStore::open(dir.path()).unwrap());
+        let cfg = DocHostConfig {
+            device_id: "host".into(),
+            default_harness: HarnessId::Codex,
+            edge: Some(EdgeConfig::with_static_token(
+                format!("http://{addr}"),
+                "test-token",
+            )),
+        };
+        let host = DocHost::new(store.clone(), cfg.clone());
+
+        // 1. Fire initial upload (rev 1, delayed while in flight on the server),
+        //    wait until rev 1 is actively in flight, then enqueue a durable
+        //    privacy correction (rev 2, fails first attempt with 503 then succeeds).
+        host.upload_tool_sidecar(
+            "c1",
+            zeron_doc::SidecarPayload {
+                part_id: "c1--sub--t1".into(),
+                output: Some("initial-withheld".into()),
+                diff: None,
+            },
+        );
+        tokio::time::timeout(Duration::from_secs(5), rev1_in_flight.notified())
+            .await
+            .unwrap();
+        host.upload_tool_sidecar_durable(
+            "c1",
+            zeron_doc::SidecarPayload {
+                part_id: "c1--sub--t1".into(),
+                output: Some("redacted-v2".into()),
+                diff: None,
+            },
+        );
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if lock(&state).puts.len() >= 2
+                    && store.list_pending_sidecar_corrections().unwrap().is_empty()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            lock(&state).puts,
+            vec![
+                (1, "initial-withheld".to_owned()),
+                (2, "redacted-v2".to_owned()),
+            ],
+            "initial PUT must complete before durable correction PUT, never overwriting it"
+        );
+
+        // 2. Simulate crash/restart before rev 3 is acknowledged: persist rev 3
+        //    directly, construct a fresh DocHost over the same DocsStore, and
+        //    assert it automatically resumes and delivers rev 3 (retrying past 503).
+        host.shutdown_workers().await;
+        let rev3 = store
+            .next_sidecar_rev(
+                "c1/c1--sub--t1",
+                "c1",
+                "c1--sub--t1",
+                "text/plain; charset=utf-8",
+                Some(b"redacted-v3-after-restart"),
+            )
+            .unwrap();
+        assert_eq!(rev3, 3);
+        let restarted = DocHost::new(store.clone(), cfg);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if lock(&state).puts.len() >= 3
+                    && store.list_pending_sidecar_corrections().unwrap().is_empty()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            lock(&state).puts.last(),
+            Some(&(3, "redacted-v3-after-restart".to_owned()))
+        );
+        restarted.shutdown_workers().await;
+        srv_task.abort();
+    }
+
+    /// Findings #4 & #6 (Round 7):
+    /// - Unverified `409` (e.g. contention without `stale: true` + `currentRev >= rev`)
+    ///   must NOT clear the SQLite durable correction outbox and must retry;
+    ///   verified supersession (`stale: true`, `currentRev >= rev`) clears it.
+    /// - Oversized (> 1 MiB) durable subagent privacy corrections publish a
+    ///   bounded valid JSON tombstone (never looping on HTTP 413); oversized
+    ///   routine uploads are skipped; terminal 4xx clears the outbox cleanly.
+    #[tokio::test]
+    async fn sidecar_privacy_correction_verifies_409_supersession_and_bounds_oversized_uploads() {
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        #[derive(Default)]
+        struct ServerState {
+            attempts: Vec<(String, u64, usize, String)>,
+            responses: std::collections::VecDeque<(u16, String)>,
+        }
+
+        let state = Arc::new(std::sync::Mutex::new(ServerState {
+            attempts: Vec::new(),
+            responses: std::collections::VecDeque::from([
+                // 1a. Unverified 409 contention -> MUST retry, NOT ack!
+                (409, r#"{"error":"concurrent_conflict"}"#.into()),
+                // 1b. Verified 409 supersession (currentRev >= rev) -> MUST ack!
+                (409, r#"{"ok":false,"stale":true,"currentRev":"1"}"#.into()),
+                // 2. Oversized durable subagent -> arrives as bounded tombstone -> 200 OK
+                (200, r#"{"ok":true}"#.into()),
+                // 3. Terminal 400 -> MUST clear outbox instead of retrying forever
+                (400, r#"{"error":"bad blob revision"}"#.into()),
+            ]),
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_state = state.clone();
+        let srv_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let srv_state = srv_state.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let header_end = loop {
+                        let n = stream.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+                    let path = head
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("")
+                        .to_owned();
+                    let content_len = head
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    let rev = head
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("x-zeron-blob-rev")
+                                .then(|| v.trim().parse::<u64>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    while buf.len() < header_end + content_len {
+                        let n = stream.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                    }
+                    let body =
+                        String::from_utf8_lossy(&buf[header_end..header_end + content_len])
+                            .into_owned();
+                    let (status, resp_body) = {
+                        let mut st = lock(&srv_state);
+                        st.attempts.push((path, rev, content_len, body));
+                        st.responses
+                            .pop_front()
+                            .unwrap_or((200, r#"{"ok":true}"#.into()))
+                    };
+                    let reason = match status {
+                        200 => "OK",
+                        400 => "Bad Request",
+                        409 => "Conflict",
+                        _ => "Error",
+                    };
+                    let raw = format!(
+                        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                        resp_body.len()
+                    );
+                    let _ = stream.write_all(raw.as_bytes()).await;
+                });
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(DocsStore::open(dir.path()).unwrap());
+        let host = DocHost::new(
+            store.clone(),
+            DocHostConfig {
+                device_id: "host".into(),
+                default_harness: HarnessId::Codex,
+                edge: Some(EdgeConfig::with_static_token(
+                    format!("http://{addr}"),
+                    "test-token",
+                )),
+            },
+        );
+
+        // 1. Unverified 409 retries and then verified 409 clears outbox.
+        host.upload_tool_sidecar_durable(
+            "c1",
+            zeron_doc::SidecarPayload {
+                part_id: "p-conflict".into(),
+                output: Some("redacted".into()),
+                diff: None,
+            },
+        );
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if lock(&state).attempts.len() >= 2
+                    && store.list_pending_sidecar_corrections().unwrap().is_empty()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(lock(&state).attempts.len(), 2);
+        assert_eq!(lock(&state).attempts[0].1, 1);
+        assert_eq!(lock(&state).attempts[1].1, 1);
+
+        // 2a. Oversized routine upload is skipped without hitting the edge.
+        let huge = "x".repeat(MAX_TOOL_SIDECAR_BYTES + 128);
+        host.upload_tool_sidecar(
+            "c1",
+            zeron_doc::SidecarPayload {
+                part_id: "c1--sub--routine-huge".into(),
+                output: Some(huge.clone()),
+                diff: None,
+            },
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            lock(&state).attempts.len(),
+            2,
+            "oversized routine upload must be skipped before network/SQLite"
+        );
+
+        // 2b. Oversized durable subagent correction publishes a valid bounded JSON tombstone.
+        host.upload_tool_sidecar_durable(
+            "c1",
+            zeron_doc::SidecarPayload {
+                part_id: "c1--sub--durable-huge".into(),
+                output: Some(huge),
+                diff: None,
+            },
+        );
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if lock(&state).attempts.len() >= 3
+                    && store.list_pending_sidecar_corrections().unwrap().is_empty()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let (_, _, tombstone_len, tombstone_body) = lock(&state).attempts[2].clone();
+        assert!(tombstone_len <= 1024, "tombstone must be small: {tombstone_len}");
+        let parsed: Vec<zeron_doc::SessionMessageEntry> =
+            serde_json::from_str(&tombstone_body).expect("subagent tombstone must be valid entries JSON");
+        assert_eq!(parsed.len(), 1);
+
+        // 3. Terminal 400 clears the SQLite outbox without spinning forever.
+        host.upload_tool_sidecar_durable(
+            "c1",
+            zeron_doc::SidecarPayload {
+                part_id: "p-terminal".into(),
+                output: Some("bad".into()),
+                diff: None,
+            },
+        );
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if lock(&state).attempts.len() >= 4
+                    && store.list_pending_sidecar_corrections().unwrap().is_empty()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert_eq!(
+            lock(&state).attempts.len(),
+            4,
+            "terminal 400 must NOT retry after clearing outbox"
+        );
+
+        host.shutdown_workers().await;
+        srv_task.abort();
+    }
+
+    /// Finding #1 (Round 8): Reopening a prior-head (`5141a34f`, schema v13
+    /// without `pending_rev`) SQLite database upgrades via v14+v15, delivers
+    /// the legacy pending correction at a fresh authoritative revision (`rev + 1`),
+    /// clears the outbox, and then enqueues + acknowledges a new correction.
+    #[tokio::test]
+    async fn sidecar_privacy_correction_upgrades_prior_v13_store_and_delivers_reconciled_body() {
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        {
+            // Seed a real database and roll `sidecar_blobs` + `schema_migrations`
+            // back to the exact prior-head (`5141a34f`) v13 6-column schema.
+            let _seed = DocsStore::open(dir.path()).unwrap();
+        }
+        {
+            let conn = rusqlite::Connection::open(dir.path().join("docs.sqlite3")).unwrap();
+            conn.execute_batch(
+                "DROP TABLE sidecar_blobs;
+                 CREATE TABLE sidecar_blobs (
+                     blob_key     TEXT PRIMARY KEY,
+                     chat_id      TEXT NOT NULL,
+                     part_id      TEXT NOT NULL,
+                     content_type TEXT NOT NULL,
+                     rev          INTEGER NOT NULL,
+                     pending_body BLOB
+                 ) STRICT;
+                 DELETE FROM schema_migrations WHERE version > 13;",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO sidecar_blobs (blob_key, chat_id, part_id, content_type, rev, pending_body)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                rusqlite::params![
+                    "c1/c1--sub--legacy",
+                    "c1",
+                    "c1--sub--legacy",
+                    "text/plain; charset=utf-8",
+                    3i64,
+                    &b"legacy-v13-redacted"[..],
+                ],
+            )
+            .unwrap();
+        }
+
+        let puts = Arc::new(std::sync::Mutex::new(Vec::<(u64, String)>::new()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_puts = puts.clone();
+        let srv_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let srv_puts = srv_puts.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let header_end = loop {
+                        let n = stream.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+                    let content_len = head
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    let rev = head
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("x-zeron-blob-rev")
+                                .then(|| v.trim().parse::<u64>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    while buf.len() < header_end + content_len {
+                        let n = stream.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                    }
+                    let body =
+                        String::from_utf8_lossy(&buf[header_end..header_end + content_len])
+                            .into_owned();
+                    lock(&srv_puts).push((rev, body));
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                        .await;
+                });
+            }
+        });
+
+        // Reopen upgraded store and start DocHost: it must automatically deliver
+        // the reconciled legacy correction at fresh authoritative rev 4 (`3 + 1`).
+        let store = Arc::new(DocsStore::open(dir.path()).unwrap());
+        let host = DocHost::new(
+            store.clone(),
+            DocHostConfig {
+                device_id: "host".into(),
+                default_harness: HarnessId::Codex,
+                edge: Some(EdgeConfig::with_static_token(
+                    format!("http://{addr}"),
+                    "test-token",
+                )),
+            },
+        );
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if !lock(&puts).is_empty()
+                    && store.list_pending_sidecar_corrections().unwrap().is_empty()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            *lock(&puts),
+            vec![(4, "legacy-v13-redacted".to_owned())],
+            "upgraded legacy pending body must deliver at fresh authoritative rev 4"
+        );
+
+        // Now enqueue and acknowledge a brand new durable correction (rev 5).
+        host.upload_tool_sidecar_durable(
+            "c1",
+            zeron_doc::SidecarPayload {
+                part_id: "c1--sub--legacy".into(),
+                output: Some("fresh-v5-after-upgrade".into()),
+                diff: None,
+            },
+        );
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if lock(&puts).len() >= 2
+                    && store.list_pending_sidecar_corrections().unwrap().is_empty()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            *lock(&puts),
+            vec![
+                (4, "legacy-v13-redacted".to_owned()),
+                (5, "fresh-v5-after-upgrade".to_owned()),
+            ]
+        );
+
+        host.shutdown_workers().await;
+        srv_task.abort();
     }
 }
 

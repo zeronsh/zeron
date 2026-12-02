@@ -45,6 +45,8 @@ fn run_request(prompt: &str) -> RunRequest {
         resume: None,
         env: Default::default(),
         extra_mcp: Vec::new(),
+        system_instructions: None,
+        disable_native_subagents: false,
     }
 }
 
@@ -1346,6 +1348,8 @@ fn spawn_chip(id: &str, status: SubagentStatus) -> MessagePart {
         output_lines: None,
         review: None,
         chats: Vec::new(),
+        privacy_suppressed: false,
+        execution_key: None,
     }
 }
 
@@ -2661,6 +2665,8 @@ async fn real_claude_sees_uploaded_image_inline() {
         worktree: None,
         env: Default::default(),
         extra_mcp: Vec::new(),
+        system_instructions: None,
+        disable_native_subagents: false,
     };
     core.doc_host
         .queue_command(

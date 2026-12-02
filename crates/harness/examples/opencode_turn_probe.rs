@@ -60,6 +60,8 @@ async fn main() {
         worktree: None,
         env: Default::default(),
         extra_mcp: Vec::new(),
+        system_instructions: None,
+        disable_native_subagents: false,
     };
     let mut harness = OpencodeHarness::new();
     if let Some(exe) = exe {

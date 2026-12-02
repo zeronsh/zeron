@@ -1,4 +1,4 @@
-import { handleAttachmentBlob } from "../../src/attachment-blobs";
+import { handleAttachmentBlob, handleToolSidecarBlob } from "../../src/attachment-blobs";
 import { chatRoute } from "../../src/chat-route";
 import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
 import { authenticate } from "../../src/auth";
@@ -286,15 +286,7 @@ export default {
       return handleAttachmentBlob(request, env, auth, parts[1], parts[3]);
     }
     if (parts[0] === "blob" && parts[1] && parts[2] && parts.length === 3) {
-      const admission = await runnerChatGate(env, auth, parts[1]);
-      if (admission.refused) return admission.refused;
-      const key = `blob/${auth.userId}/${parts[1]}/${parts[2]}`;
-      if (request.method === "PUT") {
-        await env.BLOBS.put(key, await request.arrayBuffer());
-        return json({ ok: true });
-      }
-      const object = await env.BLOBS.get(key);
-      return object ? new Response(object.body) : json({ error: "not_found" }, 404);
+      return handleToolSidecarBlob(request, env, auth, parts[1], parts[2], 1024 * 1024);
     }
     return new Response("test fixture", { status: 404 });
   }

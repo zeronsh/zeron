@@ -40,12 +40,19 @@ pub enum JournalError {
     Io(#[from] std::io::Error),
     #[error("json: {0}")]
     Json(#[from] serde_json::Error),
+    #[error("invalid journal chat id: {0:?}")]
+    InvalidChatId(String),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct JournalLine {
     seq: u64,
     event: AgentEvent,
+    /// Host-minted unique execution key binding a tool's `ToolCall` and
+    /// `ToolResult` journal records to its exact document part and persisted
+    /// output-release decision (prevents cross-subagent / cross-run ID reuse).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    execution_key: Option<String>,
 }
 
 /// A [`JournalLine`] to write, borrowing its event.
@@ -53,6 +60,8 @@ struct JournalLine {
 struct JournalLineRef<'a> {
     seq: u64,
     event: &'a AgentEvent,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    execution_key: Option<&'a str>,
 }
 
 /// The longest an appended line waits in memory before it's written.
@@ -133,6 +142,24 @@ pub struct RunJournal {
     dir: PathBuf,
     shared: Arc<Shared>,
     flusher: Option<std::thread::JoinHandle<()>>,
+    tool_output_policy_lock: Mutex<()>,
+}
+
+/// Persisted output-release decision for one tool execution in a chat's run
+/// journal. `ReadToolOutput` fails closed (`NotAvailable`) until an affirmative
+/// `Allowed` decision is recorded, and `Suppressed` dominates permanently.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolOutputDecision {
+    Allowed,
+    Suppressed,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ToolOutputDecisionLine {
+    execution_key: String,
+    decision: ToolOutputDecision,
 }
 
 /// What the journal shares with its flusher thread.
@@ -223,6 +250,7 @@ impl RunJournal {
             dir,
             shared,
             flusher: Some(flusher),
+            tool_output_policy_lock: Mutex::new(()),
         })
     }
 
@@ -230,20 +258,20 @@ impl RunJournal {
         self.shared.lock()
     }
 
-    fn path_for(&self, chat_id: &str) -> PathBuf {
-        self.dir.join(format!("{}.jsonl", sanitize_id(chat_id)))
+    fn path_for(&self, chat_id: &str) -> Result<PathBuf, JournalError> {
+        validated_journal_path(&self.dir, chat_id, "jsonl")
     }
 
-    fn attempts_path(&self, chat_id: &str) -> PathBuf {
-        self.dir.join(format!("{}.resume", sanitize_id(chat_id)))
+    fn attempts_path(&self, chat_id: &str) -> Result<PathBuf, JournalError> {
+        validated_journal_path(&self.dir, chat_id, "resume")
     }
 
-    fn shutdown_path(&self, chat_id: &str) -> PathBuf {
-        self.dir.join(format!("{}.shutdown", sanitize_id(chat_id)))
+    fn shutdown_path(&self, chat_id: &str) -> Result<PathBuf, JournalError> {
+        validated_journal_path(&self.dir, chat_id, "shutdown")
     }
 
-    fn stop_path(&self, chat_id: &str) -> PathBuf {
-        self.dir.join(format!("{}.stopped", sanitize_id(chat_id)))
+    fn stop_path(&self, chat_id: &str) -> Result<PathBuf, JournalError> {
+        validated_journal_path(&self.dir, chat_id, "stopped")
     }
 
     /// Auto-resume revival budget (zeron `resumeAttempt`/`MAX_AUTO_RESUME`):
@@ -253,7 +281,10 @@ impl RunJournal {
     /// chain from days ago must not refuse today's crash). A bare count (the
     /// older format) never expires.
     pub fn resume_attempts(&self, chat_id: &str, since_ms: i64) -> u32 {
-        let Ok(raw) = std::fs::read_to_string(self.attempts_path(chat_id)) else {
+        let Ok(path) = self.attempts_path(chat_id) else {
+            return 0;
+        };
+        let Ok(raw) = std::fs::read_to_string(path) else {
             return 0;
         };
         let mut fields = raw.split_whitespace();
@@ -267,8 +298,12 @@ impl RunJournal {
     /// Record one revival at `at_ms`, counting on from the unexpired ledger
     /// (`since_ms` as in [`Self::resume_attempts`]); returns the new count.
     pub fn note_resume_attempt(&self, chat_id: &str, at_ms: i64, since_ms: i64) -> u32 {
+        let Ok(path) = self.attempts_path(chat_id) else {
+            tracing::warn!(chat = %chat_id, "refusing resume-attempt write for invalid chat id");
+            return 0;
+        };
         let next = self.resume_attempts(chat_id, since_ms) + 1;
-        if let Err(err) = std::fs::write(self.attempts_path(chat_id), format!("{next} {at_ms}")) {
+        if let Err(err) = std::fs::write(path, format!("{next} {at_ms}")) {
             tracing::warn!(chat = %chat_id, error = %err, "resume-attempt ledger write failed");
         }
         next
@@ -278,7 +313,11 @@ impl RunJournal {
     /// its journal closes with an ordinary `Done{interrupted}`, so this marker
     /// is what tells the next boot the turn was not the user's to end.
     pub fn note_shutdown_interrupt(&self, chat_id: &str, at_ms: i64) {
-        if let Err(err) = std::fs::write(self.shutdown_path(chat_id), at_ms.to_string()) {
+        let Ok(path) = self.shutdown_path(chat_id) else {
+            tracing::warn!(chat = %chat_id, "refusing shutdown marker write for invalid chat id");
+            return;
+        };
+        if let Err(err) = std::fs::write(path, at_ms.to_string()) {
             tracing::warn!(chat = %chat_id, error = %err, "shutdown marker write failed");
         }
     }
@@ -305,7 +344,9 @@ impl RunJournal {
     }
 
     pub fn clear_shutdown_interrupt(&self, chat_id: &str) {
-        let _ = std::fs::remove_file(self.shutdown_path(chat_id));
+        if let Ok(path) = self.shutdown_path(chat_id) {
+            let _ = std::fs::remove_file(path);
+        }
     }
 
     /// Mark a chat whose turn the user stopped. Its journal closes only once
@@ -313,28 +354,49 @@ impl RunJournal {
     /// go): an engine that dies in between leaves a journal that reads as a
     /// crash, and this marker keeps the next boot from reviving the turn.
     pub fn note_user_stop(&self, chat_id: &str) {
-        if let Err(err) = std::fs::write(self.stop_path(chat_id), b"") {
+        let Ok(path) = self.stop_path(chat_id) else {
+            tracing::warn!(chat = %chat_id, "refusing stop marker write for invalid chat id");
+            return;
+        };
+        if let Err(err) = std::fs::write(path, b"") {
             tracing::warn!(chat = %chat_id, error = %err, "stop marker write failed");
         }
     }
 
     /// Whether [`Self::note_user_stop`] marked the chat's last turn.
     pub fn user_stopped(&self, chat_id: &str) -> bool {
-        self.stop_path(chat_id).exists()
+        self.stop_path(chat_id).is_ok_and(|path| path.exists())
     }
 
     pub fn clear_user_stop(&self, chat_id: &str) {
-        let _ = std::fs::remove_file(self.stop_path(chat_id));
+        if let Ok(path) = self.stop_path(chat_id) {
+            let _ = std::fs::remove_file(path);
+        }
     }
 
     /// A cleanly completed turn resets the budget — only consecutive
     /// crash-revive-crash cycles exhaust it.
     pub fn clear_resume_attempts(&self, chat_id: &str) {
-        let _ = std::fs::remove_file(self.attempts_path(chat_id));
+        if let Ok(path) = self.attempts_path(chat_id) {
+            let _ = std::fs::remove_file(path);
+        }
     }
 
     /// Append one event; returns its journal seq.
     pub fn append(&self, chat_id: &str, event: &AgentEvent) -> Result<u64, JournalError> {
+        self.append_with_execution_key(chat_id, event, None)
+    }
+
+    /// Append one event, optionally tagging it with a host-minted unique
+    /// `execution_key` that binds tool calls/results to their document part and
+    /// output-release decision.
+    pub fn append_with_execution_key(
+        &self,
+        chat_id: &str,
+        event: &AgentEvent,
+        execution_key: Option<&str>,
+    ) -> Result<u64, JournalError> {
+        let path = self.path_for(chat_id)?;
         let mut files = self.lock();
         if !files.contains_key(chat_id) {
             // Bound the open-fd set: entries were never removed, so every chat
@@ -353,7 +415,6 @@ impl RunJournal {
                 }
                 files.clear();
             }
-            let path = self.path_for(chat_id);
             let (next_seq, needs_newline) = scan_tail(&path)?;
             let file = OpenOptions::new().create(true).append(true).open(&path)?;
             files.insert(
@@ -375,7 +436,11 @@ impl RunJournal {
             )));
         };
         let seq = journal.next_seq;
-        let line = serde_json::to_vec(&JournalLineRef { seq, event })?;
+        let line = serde_json::to_vec(&JournalLineRef {
+            seq,
+            event,
+            execution_key,
+        })?;
         if journal.pending.is_empty() {
             if std::mem::take(&mut journal.needs_newline) {
                 journal.pending.push(b'\n');
@@ -421,8 +486,8 @@ impl RunJournal {
         chat_id: &str,
         after_seq: u64,
     ) -> Result<Vec<(u64, AgentEvent)>, JournalError> {
+        let path = self.path_for(chat_id)?;
         self.flush(chat_id);
-        let path = self.path_for(chat_id);
         if !path.exists() {
             return Ok(Vec::new());
         }
@@ -434,8 +499,9 @@ impl RunJournal {
 
     /// The last event in a chat's journal, if any (ignores a torn tail line).
     pub fn last_event(&self, chat_id: &str) -> Result<Option<(u64, AgentEvent)>, JournalError> {
+        let path = self.path_for(chat_id)?;
         self.flush(chat_id);
-        last_valid_line(&self.path_for(chat_id))
+        last_valid_line(&path)
     }
 
     /// Valid events newest-first, read backwards from the end of the file — for
@@ -445,8 +511,9 @@ impl RunJournal {
         &self,
         chat_id: &str,
     ) -> Result<impl Iterator<Item = Result<(u64, AgentEvent), JournalError>>, JournalError> {
+        let path = self.path_for(chat_id)?;
         self.flush(chat_id);
-        RevEvents::open(&self.path_for(chat_id))
+        RevEvents::open(&path)
     }
 
     /// One tool's call and (once it settled) its result, as the chat's
@@ -462,24 +529,64 @@ impl RunJournal {
         chat_id: &str,
         tool_id: &str,
     ) -> Result<Option<ToolExchange>, JournalError> {
+        self.tool_exchange_impl(chat_id, tool_id, None)
+    }
+
+    /// Like [`Self::tool_exchange`], but requires BOTH the `ToolCall` and
+    /// `ToolResult` journal records to carry the exact host-minted
+    /// `execution_key`. Prevents provider-local `tool_id` reuse across
+    /// subagents or runs from mismatching a document part or release decision.
+    pub fn tool_exchange_for_key(
+        &self,
+        chat_id: &str,
+        tool_id: &str,
+        execution_key: &str,
+    ) -> Result<Option<ToolExchange>, JournalError> {
+        if execution_key.is_empty() {
+            return Ok(None);
+        }
+        self.tool_exchange_impl(chat_id, tool_id, Some(execution_key))
+    }
+
+    fn tool_exchange_impl(
+        &self,
+        chat_id: &str,
+        tool_id: &str,
+        required_execution_key: Option<&str>,
+    ) -> Result<Option<ToolExchange>, JournalError> {
+        let path = self.path_for(chat_id)?;
         self.flush(chat_id);
-        let path = self.path_for(chat_id);
         let Some(mut lines) = RevLines::open(&path)? else {
             return Ok(None);
         };
-        // The id as it is written in a line: a JSON string.
-        let needle = serde_json::to_string(tool_id)?;
+        // Fast byte prefilter: require the tool id (and execution key when
+        // pinned) to appear in the JSON line before deserializing.
+        let tool_needle = serde_json::to_string(tool_id)?;
+        let key_needle = required_execution_key
+            .map(serde_json::to_string)
+            .transpose()?;
         let mut result: Option<ToolResultRecord> = None;
         while let Some(raw) = lines.next_line()? {
-            if !contains(&raw, needle.as_bytes()) {
+            if !contains(&raw, tool_needle.as_bytes()) {
+                continue;
+            }
+            if let Some(ref kn) = key_needle
+                && !contains(&raw, kn.as_bytes())
+            {
                 continue;
             }
             let Ok(line) = std::str::from_utf8(&raw) else {
                 continue;
             };
-            let Some((_, mut event)) = parse_line(&path, line) else {
+            let Some(parsed) = parse_journal_line(&path, line) else {
                 continue;
             };
+            if let Some(expected_key) = required_execution_key
+                && parsed.execution_key.as_deref() != Some(expected_key)
+            {
+                continue;
+            }
+            let mut event = parsed.event;
             while let AgentEvent::Subagent { event: inner, .. } = event {
                 event = *inner;
             }
@@ -530,12 +637,112 @@ impl RunJournal {
         Ok(stale)
     }
 
-    /// Remove a chat's journal file entirely (tests / future compaction).
+    /// Policy sidecar path (`{stem}.tool-policy`, distinct extension from `.jsonl`
+    /// so `stale_sessions` never enumerates policy files as event journals).
+    fn tool_output_policy_path(&self, chat_id: &str) -> Result<PathBuf, JournalError> {
+        validated_journal_path(&self.dir, chat_id, "tool-policy")
+    }
+
+    /// Persist a single finalized output-release decision (`Allowed` or
+    /// `Suppressed`) for `execution_key` alongside the chat's run journal.
+    pub fn record_tool_output_decision(
+        &self,
+        chat_id: &str,
+        execution_key: &str,
+        decision: ToolOutputDecision,
+    ) -> Result<(), JournalError> {
+        self.record_tool_output_decisions(chat_id, &[(execution_key, decision)])
+    }
+
+    /// Persist a batch of finalized output-release decisions in one atomic
+    /// open/write/flush under the policy lock. Empty batches perform zero I/O.
+    pub fn record_tool_output_decisions(
+        &self,
+        chat_id: &str,
+        decisions: &[(&str, ToolOutputDecision)],
+    ) -> Result<(), JournalError> {
+        let path = self.tool_output_policy_path(chat_id)?;
+        if decisions.is_empty() {
+            return Ok(());
+        }
+        let mut buf = Vec::with_capacity(decisions.len() * 64);
+        for &(execution_key, decision) in decisions {
+            serde_json::to_writer(
+                &mut buf,
+                &ToolOutputDecisionLine {
+                    execution_key: execution_key.to_owned(),
+                    decision,
+                },
+            )?;
+            buf.push(b'\n');
+        }
+        let _guard = self
+            .tool_output_policy_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
+        file.write_all(&buf)?;
+        file.flush()?;
+        Ok(())
+    }
+
+    /// Read the finalized output-release decision for `(chat_id, execution_key)`.
+    ///
+    /// - Returns `Ok(None)` while pending / absent (caller fails closed as unavailable).
+    /// - Returns `Ok(Some(ToolOutputDecision::Suppressed))` if ANY record for
+    ///   `execution_key` suppressed it (monotone: suppression permanently dominates).
+    /// - Returns `Err` if `chat_id` is invalid or the policy file is unreadable
+    ///   or corrupt (fail closed).
+    pub fn tool_output_decision(
+        &self,
+        chat_id: &str,
+        execution_key: &str,
+    ) -> Result<Option<ToolOutputDecision>, JournalError> {
+        let path = self.tool_output_policy_path(chat_id)?;
+        if execution_key.is_empty() {
+            return Ok(None);
+        }
+        let _guard = self
+            .tool_output_policy_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let file = match File::open(&path) {
+            Ok(f) => f,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err.into()),
+        };
+        let mut decision: Option<ToolOutputDecision> = None;
+        for line in BufReader::new(file).lines() {
+            let line = line?;
+            if line.trim().is_empty() {
+                continue;
+            }
+            let parsed: ToolOutputDecisionLine = serde_json::from_str(&line).map_err(|err| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("corrupt tool output decision record: {err}"),
+                )
+            })?;
+            if parsed.execution_key == execution_key {
+                if parsed.decision == ToolOutputDecision::Suppressed {
+                    return Ok(Some(ToolOutputDecision::Suppressed));
+                }
+                decision = Some(ToolOutputDecision::Allowed);
+            }
+        }
+        Ok(decision)
+    }
+
+    /// Remove a chat's journal and policy sidecar files entirely (tests / future compaction).
     pub fn discard(&self, chat_id: &str) -> Result<(), JournalError> {
+        let path = self.path_for(chat_id)?;
+        let policy = self.tool_output_policy_path(chat_id)?;
         self.lock().remove(chat_id);
-        let path = self.path_for(chat_id);
         if path.exists() {
             std::fs::remove_file(path)?;
+        }
+        if policy.exists() {
+            std::fs::remove_file(policy)?;
         }
         Ok(())
     }
@@ -578,19 +785,25 @@ fn read_lines(path: &Path) -> Result<Vec<(u64, AgentEvent)>, JournalError> {
     Ok(out)
 }
 
-/// One journal line → `(seq, event)`; blank lines are skipped silently, malformed
-/// ones (torn tail writes) with a warning.
-fn parse_line(path: &Path, line: &str) -> Option<(u64, AgentEvent)> {
+/// One journal line → full [`JournalLine`]; blank lines are skipped silently,
+/// malformed ones (torn tail writes) with a warning.
+fn parse_journal_line(path: &Path, line: &str) -> Option<JournalLine> {
     if line.trim().is_empty() {
         return None;
     }
     match serde_json::from_str::<JournalLine>(line) {
-        Ok(parsed) => Some((parsed.seq, parsed.event)),
+        Ok(parsed) => Some(parsed),
         Err(err) => {
             tracing::warn!(path = %path.display(), error = %err, "journal: skipping malformed line");
             None
         }
     }
+}
+
+/// One journal line → `(seq, event)`; blank lines are skipped silently, malformed
+/// ones (torn tail writes) with a warning.
+fn parse_line(path: &Path, line: &str) -> Option<(u64, AgentEvent)> {
+    parse_journal_line(path, line).map(|parsed| (parsed.seq, parsed.event))
 }
 
 /// The last valid event in the file — what `read_lines(path).last()` returns, without
@@ -737,30 +950,54 @@ impl Iterator for RevEvents {
     }
 }
 
-/// Journal (`.jsonl`) and resume-budget (`.resume`) paths for `chat_id` under an
-/// arbitrary journals directory — profile import copies these files between
-/// profiles without opening a `RunJournal`.
-pub fn journal_paths(dir: &Path, chat_id: &str) -> (PathBuf, PathBuf) {
-    let stem = sanitize_id(chat_id);
-    (
-        dir.join(format!("{stem}.jsonl")),
-        dir.join(format!("{stem}.resume")),
-    )
+/// All per-chat files stored under `{data_dir}/journals/` for one chat.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JournalFilePaths {
+    pub events: PathBuf,
+    pub resume: PathBuf,
+    pub tool_policy: PathBuf,
 }
 
-/// Chat ids become file names; anything outside a conservative set is replaced so a
-/// hostile id cannot traverse paths. (Ids are uuids in practice.)
-fn sanitize_id(chat_id: &str) -> String {
-    chat_id
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect()
+/// Longest filesystem component byte limit across supported hosts (POSIX /
+/// APFS / ext4 `NAME_MAX = 255`).
+const MAX_JOURNAL_FILENAME_BYTES: usize = 255;
+
+/// Longest sidecar extension appended after `{chat_id}.`.
+const LONGEST_JOURNAL_EXT: &str = "tool-policy";
+
+/// Maximum admitted `chat_id` byte length so EVERY per-chat file (`.jsonl`,
+/// `.resume`, `.shutdown`, `.stopped`, `.tool-policy`) fits within 255 bytes.
+const MAX_JOURNAL_CHAT_ID_BYTES: usize = MAX_JOURNAL_FILENAME_BYTES - 1 - LONGEST_JOURNAL_EXT.len();
+
+/// Validate `chat_id` as a single strictly confined filename stem (non-empty
+/// ASCII `[A-Za-z0-9_-]`, complete filename `<= 255` bytes across all journal
+/// and policy suffixes, no path separators or `.`/`..` segments) and construct
+/// `{dir}/{chat_id}.{ext}`. Rejects invalid or overlong IDs at admission so
+/// neither event journals nor policy sidecars can escape `dir`, alias, or
+/// succeed for `.jsonl` while failing `ENAMETOOLONG` on `.tool-policy`.
+fn validated_journal_path(dir: &Path, chat_id: &str, ext: &str) -> Result<PathBuf, JournalError> {
+    if chat_id.is_empty()
+        || chat_id.len() > MAX_JOURNAL_CHAT_ID_BYTES
+        || chat_id.len().saturating_add(1).saturating_add(ext.len()) > MAX_JOURNAL_FILENAME_BYTES
+        || !chat_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return Err(JournalError::InvalidChatId(chat_id.to_owned()));
+    }
+    Ok(dir.join(format!("{chat_id}.{ext}")))
+}
+
+/// Validated journal (`.jsonl`), resume-budget (`.resume`), and tool-output
+/// policy (`.tool-policy`) paths for `chat_id` under an arbitrary journals
+/// directory — profile import copies these files consistently between profiles
+/// without opening a `RunJournal`.
+pub fn journal_paths(dir: &Path, chat_id: &str) -> Result<JournalFilePaths, JournalError> {
+    Ok(JournalFilePaths {
+        events: validated_journal_path(dir, chat_id, "jsonl")?,
+        resume: validated_journal_path(dir, chat_id, "resume")?,
+        tool_policy: validated_journal_path(dir, chat_id, "tool-policy")?,
+    })
 }
 
 #[cfg(test)]
@@ -970,7 +1207,12 @@ mod tests {
     }
 
     fn line(seq: u64, event: AgentEvent) -> String {
-        serde_json::to_string(&JournalLine { seq, event }).unwrap()
+        serde_json::to_string(&JournalLine {
+            seq,
+            event,
+            execution_key: None,
+        })
+        .unwrap()
     }
 
     fn rev_lines(path: &Path) -> Vec<Vec<u8>> {
@@ -1135,5 +1377,112 @@ mod tests {
             Some((1, AgentEvent::Done { .. }))
         ));
         assert!(journal.stale_sessions().unwrap().is_empty());
+    }
+
+    /// Findings #3 & #6 (Round 5):
+    /// - Invalid / path-traversal chat IDs are rejected at admission on ALL
+    ///   journal and policy paths (no file created outside `dir`).
+    /// - Policy sidecars use `.tool-policy` (not `.jsonl`) so `stale_sessions()`
+    ///   never enumerates them as event journals.
+    /// - Batched decision writes persist multiple keys in one file write and
+    ///   empty batches perform zero I/O.
+    #[test]
+    fn policy_path_confinement_batched_writes_and_stale_scan_isolation() {
+        let outer = tempfile::tempdir().unwrap();
+        let dir = outer.path().join("journals");
+        let journal = RunJournal::open(&dir).unwrap();
+
+        for bad in ["", ".", "..", "../escape", "a/b", r"a\b", "chat.jsonl", "c\0d"] {
+            assert!(
+                matches!(
+                    journal.record_tool_output_decision(bad, "ek-1", ToolOutputDecision::Allowed),
+                    Err(JournalError::InvalidChatId(_))
+                ),
+                "policy write must reject invalid id: {bad:?}"
+            );
+            assert!(
+                matches!(
+                    journal.tool_output_decision(bad, "ek-1"),
+                    Err(JournalError::InvalidChatId(_))
+                ),
+                "policy read must reject invalid id: {bad:?}"
+            );
+            assert!(
+                matches!(
+                    journal.append(bad, &text("x")),
+                    Err(JournalError::InvalidChatId(_))
+                ),
+                "append must reject invalid id: {bad:?}"
+            );
+            assert!(
+                matches!(journal_paths(&dir, bad), Err(JournalError::InvalidChatId(_))),
+                "journal_paths must reject invalid id: {bad:?}"
+            );
+        }
+        // Finding #9 (Round 6): 243-byte chat IDs fit all suffixes (`<= 255`
+        // bytes including `.tool-policy`), while 244/245-byte IDs are rejected
+        // uniformly at admission so `.jsonl` can never succeed where `.tool-policy`
+        // would exceed NAME_MAX (255 bytes).
+        let max_valid_id = "a".repeat(MAX_JOURNAL_CHAT_ID_BYTES);
+        let max_files = journal_paths(&dir, &max_valid_id).unwrap();
+        assert_eq!(
+            max_files.tool_policy.file_name().unwrap().len(),
+            MAX_JOURNAL_FILENAME_BYTES
+        );
+        for overlong in [
+            "a".repeat(MAX_JOURNAL_CHAT_ID_BYTES + 1),
+            "a".repeat(245),
+        ] {
+            assert!(matches!(
+                journal.append(&overlong, &text("x")),
+                Err(JournalError::InvalidChatId(_))
+            ));
+            assert!(matches!(
+                journal.record_tool_output_decision(&overlong, "ek-1", ToolOutputDecision::Allowed),
+                Err(JournalError::InvalidChatId(_))
+            ));
+            assert!(matches!(
+                journal_paths(&dir, &overlong),
+                Err(JournalError::InvalidChatId(_))
+            ));
+        }
+        assert!(
+            !outer.path().join("escape.tool-policy").exists(),
+            "no file may be created outside the journals directory"
+        );
+
+        // Empty batch performs zero I/O (does not even create the policy file).
+        journal.record_tool_output_decisions("chat-ok", &[]).unwrap();
+        let files = journal_paths(&dir, "chat-ok").unwrap();
+        assert!(!files.tool_policy.exists());
+
+        // Batched write persists multiple decisions into `{chat}.tool-policy`,
+        // and `stale_sessions()` ignores `.tool-policy` completely.
+        journal
+            .record_tool_output_decisions(
+                "chat-ok",
+                &[
+                    ("ek-1", ToolOutputDecision::Allowed),
+                    ("ek-2", ToolOutputDecision::Suppressed),
+                ],
+            )
+            .unwrap();
+        assert!(files.tool_policy.is_file());
+        assert_eq!(
+            files.tool_policy.extension().and_then(|e| e.to_str()),
+            Some("tool-policy")
+        );
+        assert_eq!(
+            journal.tool_output_decision("chat-ok", "ek-1").unwrap(),
+            Some(ToolOutputDecision::Allowed)
+        );
+        assert_eq!(
+            journal.tool_output_decision("chat-ok", "ek-2").unwrap(),
+            Some(ToolOutputDecision::Suppressed)
+        );
+        assert!(
+            journal.stale_sessions().unwrap().is_empty(),
+            "stale_sessions must never treat .tool-policy as an event journal"
+        );
     }
 }

@@ -118,6 +118,8 @@ fn run_payload(message_id: &str) -> SessionCommandPayload {
             resume: None,
             env: Default::default(),
             extra_mcp: Vec::new(),
+            system_instructions: None,
+            disable_native_subagents: false,
         },
         message_id: message_id.into(),
     }

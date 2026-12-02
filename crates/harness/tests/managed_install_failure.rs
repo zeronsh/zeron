@@ -64,6 +64,8 @@ async fn silent_npm_enoent_death_surfaces_decoded_error() {
         resume: None,
         env: Default::default(),
         extra_mcp: Vec::new(),
+        system_instructions: None,
+        disable_native_subagents: false,
     };
 
     let err = match harness.run(request, controls).await {

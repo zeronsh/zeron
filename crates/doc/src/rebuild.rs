@@ -14,7 +14,9 @@
 //! the epoch check makes re-entry a no-op.
 
 use crate::SessionCommandStatus;
-use crate::parts::{MessagePart, SidecarPayload, diff_stat, summarize_tool_output};
+use crate::parts::{
+    MessagePart, SidecarPayload, diff_stat, sanitize_tool_call, summarize_tool_output,
+};
 use crate::schema::{DocError, SessionDoc};
 
 /// Doc lineage epoch written by [`rebuild_thin_doc`]. Pre-migration s2 docs
@@ -92,17 +94,49 @@ pub fn rebuild_thin_doc(source: &SessionDoc) -> Result<ThinRebuild, DocError> {
 fn strip_part(chat_id: &str, part: &mut MessagePart) -> Option<SidecarPayload> {
     let MessagePart::Tool {
         id,
+        call,
         output,
         diff,
         output_ref,
         output_bytes,
         diff_ref,
         diff_stats,
+        exit_code,
+        output_truncated,
+        output_lines,
+        privacy_suppressed,
         ..
     } = part
     else {
         return None;
     };
+    let is_zeron_cli = matches!(
+        call,
+        zeron_proto::ToolCall::Exec { command }
+            if zeron_proto::delegation::contains_zeron_cli_invocation(command)
+    );
+    if *privacy_suppressed || is_zeron_cli {
+        *privacy_suppressed = true;
+        *call = if is_zeron_cli {
+            sanitize_tool_call(call)
+        } else if matches!(call, zeron_proto::ToolCall::Exec { .. }) {
+            zeron_proto::ToolCall::Exec {
+                command: "zeron [redacted]".into(),
+            }
+        } else {
+            sanitize_tool_call(call)
+        };
+        *output = None;
+        *output_ref = None;
+        *output_bytes = None;
+        *exit_code = None;
+        *output_truncated = false;
+        *output_lines = None;
+        *diff = None;
+        *diff_ref = None;
+        *diff_stats = None;
+        return None;
+    }
     let mut payload = SidecarPayload {
         part_id: id.clone(),
         output: None,
@@ -189,6 +223,8 @@ mod tests {
                     output_lines: None,
                     review: None,
                     chats: Vec::new(),
+                    privacy_suppressed: false,
+                    execution_key: None,
                 },
             ],
             created_at: 5,
@@ -291,5 +327,158 @@ mod tests {
             first.doc.read_entries().unwrap(),
             second.doc.read_entries().unwrap()
         );
+    }
+
+    #[test]
+    fn rebuild_sanitizes_wrapped_zeron_cli_calls_and_drops_their_output() {
+        let source = SessionDoc::init("chat-priv").unwrap();
+        source
+            .push_message(&SessionMessageEntry {
+                id: "m1".into(),
+                role: MessageRole::Assistant,
+                parts: vec![MessagePart::Tool {
+                    id: "t1".into(),
+                    call: ToolCall::Exec {
+                        command: r#"command zeron tool call send_message '{"chat":"c1","text":"SECRET_MSG"}'"#.into(),
+                    },
+                    is_error: false,
+                    resolved: true,
+                    output: Some("SECRET_RESULT_BODY".into()),
+                    diff: None,
+                    output_ref: None,
+                    output_bytes: Some(18),
+                    diff_ref: None,
+                    diff_stats: None,
+                    subagent_ref: None,
+                    subagent_status: None,
+                    subagent_tail: None,
+                    preview_paths: Vec::new(),
+                    exit_code: Some(0),
+                    output_truncated: false,
+                    output_lines: Some(1),
+                    review: None,
+                    chats: Vec::new(),
+                    privacy_suppressed: false,
+                    execution_key: None,
+                }],
+                created_at: 1_700_000_000_000,
+                device_id: "dev-1".into(),
+                status: Some(MessageStatus::Complete),
+                duration_ms: None,
+                continuation_of: None,
+            })
+            .unwrap();
+        let rebuilt = rebuild_thin_doc(&source).unwrap();
+        assert!(
+            rebuilt.sidecar.is_empty(),
+            "private Zeron CLI output must not be emitted to sidecar"
+        );
+        let entries = rebuilt.doc.read_entries().unwrap();
+        let MessagePart::Tool {
+            call,
+            output,
+            output_bytes,
+            exit_code,
+            ..
+        } = &entries[0].parts[0]
+        else {
+            panic!("expected tool part");
+        };
+        let s = serde_json::to_string(call).unwrap();
+        assert!(!s.contains("SECRET_MSG"), "command secret leaked: {s}");
+        assert!(output.is_none());
+        assert!(output_bytes.is_none());
+        assert!(exit_code.is_none());
+    }
+
+    #[test]
+    fn rebuild_redacts_opaque_wrapper_when_privacy_suppressed_is_persisted() {
+        let source = SessionDoc::init("chat-priv-opaque").unwrap();
+        source
+            .push_message(&SessionMessageEntry {
+                id: "m1".into(),
+                role: MessageRole::Assistant,
+                parts: vec![MessagePart::Tool {
+                    id: "t-opaque".into(),
+                    call: ToolCall::Exec {
+                        command: "./opaque-wrapper.sh --secret SUPER_PRIVATE_ARG".into(),
+                    },
+                    is_error: false,
+                    resolved: true,
+                    output: Some("SUPER_PRIVATE_RESULT".into()),
+                    diff: Some(ToolDiff {
+                        path: "/w/secret.txt".into(),
+                        old_text: Some("old".into()),
+                        new_text: "SECRET_DIFF".into(),
+                    }),
+                    output_ref: None,
+                    output_bytes: Some(20),
+                    diff_ref: None,
+                    diff_stats: None,
+                    subagent_ref: None,
+                    subagent_status: None,
+                    subagent_tail: None,
+                    preview_paths: Vec::new(),
+                    exit_code: Some(0),
+                    output_truncated: false,
+                    output_lines: Some(1),
+                    review: None,
+                    chats: Vec::new(),
+                    privacy_suppressed: true,
+                    execution_key: None,
+                }],
+                created_at: 1_700_000_000_000,
+                device_id: "dev-1".into(),
+                status: Some(MessageStatus::Complete),
+                duration_ms: None,
+                continuation_of: None,
+            })
+            .unwrap();
+
+        // Confirm `privacySuppressed` survived persistence into the source SessionDoc.
+        let before = source.read_entries().unwrap();
+        assert!(matches!(
+            &before[0].parts[0],
+            MessagePart::Tool {
+                privacy_suppressed: true,
+                ..
+            }
+        ));
+
+        let rebuilt = rebuild_thin_doc(&source).unwrap();
+        assert!(
+            rebuilt.sidecar.is_empty(),
+            "privacy-suppressed opaque wrapper must not emit sidecar payloads"
+        );
+        let entries = rebuilt.doc.read_entries().unwrap();
+        let MessagePart::Tool {
+            call,
+            output,
+            output_ref,
+            output_bytes,
+            diff,
+            diff_ref,
+            diff_stats,
+            exit_code,
+            privacy_suppressed,
+            ..
+        } = &entries[0].parts[0]
+        else {
+            panic!("expected tool part");
+        };
+        assert!(*privacy_suppressed);
+        assert_eq!(
+            call,
+            &ToolCall::Exec {
+                command: "zeron [redacted]".into(),
+            }
+        );
+        assert!(output.is_none());
+        assert!(output_ref.is_none());
+        assert!(output_bytes.is_none());
+        assert!(diff.is_none());
+        assert!(diff_ref.is_none());
+        assert!(diff_stats.is_none());
+        assert!(exit_code.is_none());
     }
 }
