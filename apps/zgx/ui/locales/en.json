@@ -1220,7 +1220,8 @@
         "in_zeron": "New worktrees go in Zeron's folder.",
         "folder": "Folder",
         "folder_hint": "Press Enter to use it.",
-        "folder_name": "Worktree folder"
+        "folder_name": "Worktree folder",
+        "choose": "Choose a folder to turn this on."
       },
       "commit_credit": {
         "label": "Credit Zeron in commits",
@@ -1243,7 +1244,12 @@
     "engine": {
       "outdated": "Update Zeron on this computer to change this.",
       "offline": "Zeron isn't running on this computer.",
-      "couldnt_save": "Couldn't save that"
+      "couldnt_save": "Couldn't save that",
+      "no_folder": "Choose a folder for the worktrees first.",
+      "not_absolute": "Choose an absolute folder path.",
+      "in_git": "Choose a folder outside Git's .git directory.",
+      "by_env": "The worktree location is set by ZERON_WORKTREES_DIR on this computer.",
+      "check_failed": "That folder couldn't be checked. Is it on a disk that's connected?"
     },
     "prefs": {
       "milliseconds": "{n} ms",

@@ -1220,7 +1220,8 @@
         "in_zeron": "新工作树将放在 Zeron 的文件夹中。",
         "folder": "文件夹",
         "folder_hint": "按 Enter 使用此位置。",
-        "folder_name": "工作树文件夹"
+        "folder_name": "工作树文件夹",
+        "choose": "选择一个文件夹以启用。"
       },
       "commit_credit": {
         "label": "在提交中注明 Zeron",
@@ -1243,7 +1244,12 @@
     "engine": {
       "outdated": "更新此电脑上的 Zeron 以更改此设置。",
       "offline": "Zeron 未在此电脑上运行。",
-      "couldnt_save": "无法保存"
+      "couldnt_save": "无法保存",
+      "no_folder": "请先选择一个工作树文件夹。",
+      "not_absolute": "请填写文件夹的绝对路径。",
+      "in_git": "请选择 Git 的 .git 目录之外的文件夹。",
+      "by_env": "此电脑上的工作树位置由 ZERON_WORKTREES_DIR 设定。",
+      "check_failed": "无法检查该文件夹。它是否在已连接的磁盘上？"
     },
     "prefs": {
       "milliseconds": "{n} 毫秒",

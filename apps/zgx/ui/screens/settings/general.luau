@@ -65,6 +65,16 @@ local function says(word: string?): Message
 		return ui.t("settings.engine.outdated")
 	elseif word == "offline" then
 		return ui.t("settings.engine.offline")
+	elseif word == "no_folder" then
+		return ui.t("settings.engine.no_folder")
+	elseif word == "not_absolute" then
+		return ui.t("settings.engine.not_absolute")
+	elseif word == "in_git" then
+		return ui.t("settings.engine.in_git")
+	elseif word == "by_env" then
+		return ui.t("settings.engine.by_env")
+	elseif word == "check_failed" then
+		return ui.t("settings.engine.check_failed")
 	end
 	return ui.t("common.something_went_wrong")
 end
@@ -206,10 +216,21 @@ end
 -- The worktree folder: off, worktrees go where Zeron puts them; on, under
 -- the folder typed (kept even while it's off).
 local folder = ui.state("settings_worktree_folder", "")
+-- The person wants the custom folder on, but the engine has none yet: the
+-- folder field is open, waiting for a path (the engine takes a custom
+-- directory only with one, so the switch opens the field rather than
+-- asking the engine for something it will refuse).
+local wanting = ui.state("settings_worktree_wanting", false)
 local function custom(): boolean
 	local w = worktrees:get()
-	return w ~= nil and w.settings.useCustomDirectory == true
+	if w ~= nil and w.settings.useCustomDirectory == true then
+		return true
+	end
+	return wanting:get()
 end
+-- Turning the custom folder on or off: the engine is asked, and what it
+-- says is what the page shows (a refusal puts the switch back where it
+-- was, and says why).
 local function set_worktrees(on: boolean, dir: string?)
 	local w = worktrees:peek()
 	if not w then
@@ -218,7 +239,19 @@ local function set_worktrees(on: boolean, dir: string?)
 	local settings = { useCustomDirectory = on, customDirectory = dir or w.settings.customDirectory }
 	local next = table.clone(w) :: any
 	next.settings = settings
-	change("worktrees", worktrees, next, "SetWorktreeSettings", settings)
+	worktrees:set(next)
+	engine("SetWorktreeSettings", settings):after(function(v: any)
+		if v == nil then
+			return
+		end
+		worktrees:set(v)
+		failed:set_key("worktrees", nil)
+		wanting:set(false)
+	end, function(err: any)
+		worktrees:set(w)
+		failed:set_key("worktrees", err.message)
+		toast.show { title = ui.t("settings.engine.couldnt_save"):get(), body = says(err.message):get(), tone = "danger" }
+	end)
 end
 ui.effect(function()
 	local w = worktrees:get()
@@ -372,6 +405,10 @@ function M.view(): Node
 							return ui.t("common.loading"):get()
 						elseif w.environmentOverride then
 							return ui.t("settings.general.worktrees.env", { path = w.environmentOverride }):get()
+						elseif wanting:get() then
+							-- (On, but the engine has no folder yet: the
+							-- field below is waiting for a path.)
+							return ui.t("settings.general.worktrees.choose"):get()
 						end
 						local dir = w.effectiveDirectory or w.defaultDirectory
 						return if dir
@@ -380,9 +417,27 @@ function M.view(): Node
 					end,
 					control = engine_switch(ui.t("settings.general.worktrees.label"), function()
 						local w = worktrees:get()
-						return if w then w.settings.useCustomDirectory == true else nil
+						if not w then
+							return nil
+						end
+						return custom()
 					end, function(on: boolean)
-						set_worktrees(on, if folder:peek() ~= "" then folder:peek() else nil)
+						if not on then
+							-- Off: the engine keeps the folder it had, for
+							-- the next time it is turned on.
+							wanting:set(false)
+							set_worktrees(false, nil)
+							return
+						end
+						local dir = folder:peek()
+						if dir == "" then
+							-- No folder yet: the engine takes a custom
+							-- directory only with one, so nothing is sent
+							-- yet and the field below opens for a path.
+							wanting:set(true)
+							return
+						end
+						set_worktrees(true, dir)
 					end, function()
 						local w = worktrees:get()
 						return w == nil or w.environmentOverride ~= nil
@@ -401,9 +456,11 @@ function M.view(): Node
 						w_full = true,
 						on_commit = function(text: string)
 							local dir = string.match(text, "^%s*(.-)%s*$") or ""
-							if dir ~= "" then
-								set_worktrees(true, dir)
+							if dir == "" then
+								return
 							end
+							folder:set(dir)
+							set_worktrees(true, dir)
 						end,
 					},
 				},
