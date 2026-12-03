@@ -59,7 +59,7 @@ return function(open: (target: string) -> (), session: () -> any?): (target: str
 			reveal = if here and s and cwd
 				then function()
 					files.reveal({ chat = s.id, device = s.device, root = cwd }, path):after(function() end, function()
-						ds.toast.show { title = ui.t("files.workspace.not_revealed", { name = base_name(path) }), tone = "danger" }
+						ds.toast.show { title = ui.t("files.workspace.not_revealed", { name = base_name(path), platform = ds.Locale.platform() }), tone = "danger" }
 					end)
 				end
 				else nil,

@@ -103,8 +103,8 @@ function M.copy(text: string)
 	end
 end
 
-local function item(key: string, icon: string, on_select: () -> ()): Entry
-	return { label = locale.s(key), icon = icon :: any, on_select = on_select }
+local function item(key: string, icon: string, on_select: () -> (), args: { [string]: any }?): Entry
+	return { label = locale.s(key, args), icon = icon :: any, on_select = on_select }
 end
 
 -- A copy entry, unless this VM may not copy.
@@ -180,7 +180,7 @@ function M.file(f: FileFacts): { Entry }
 		table.insert(out, item("ds.links.open", "document", f.open))
 	end
 	if f.reveal then
-		table.insert(out, item("ds.links.reveal", "folder", f.reveal))
+		table.insert(out, item("ds.links.reveal", "folder", f.reveal, { platform = locale.platform() }))
 	end
 	if f.path then
 		copy_item(out, "ds.links.copy_path", f.path)

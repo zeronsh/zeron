@@ -199,7 +199,7 @@ local function reveal(item: Item)
 	local ok, promise = pcall(ui.call, "image.reveal", { path = item.path or item.src })
 	if ok and promise then
 		promise:after(nil, function(err: any)
-			toast.show { title = locale.s("ds.lightbox.reveal_failed"), body = tostring(err), tone = "danger" }
+			toast.show { title = locale.s("ds.lightbox.reveal_failed", { platform = locale.platform() }), body = tostring(err), tone = "danger" }
 		end)
 	end
 end
@@ -1075,7 +1075,7 @@ local StageView = ui.component(function(st: Stage): Node
 			}
 			if it.path then
 				table.insert(items, ui.menu_item {
-					label = locale.t("ds.lightbox.show_in_finder"),
+					label = locale.t("ds.lightbox.show_in_finder", { platform = locale.platform() }),
 					on_click = function()
 						reveal(it)
 					end,

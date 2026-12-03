@@ -153,7 +153,14 @@ local function notice(w: Workspace): Node
 	-- and the file's name.)
 	local function title(): string
 		local p = w.problem:get()
-		return if p then ui.t(p.what, { name = p.name or "" }):get() else ""
+		if not p then
+			return ""
+		end
+		local args: { [string]: any } = { name = p.name or "" }
+		if p.what == "files.workspace.not_revealed" then
+			args.platform = ds.Locale.platform()
+		end
+		return ui.t(p.what, args):get()
 	end
 	local function body(): string
 		local p = w.problem:get()

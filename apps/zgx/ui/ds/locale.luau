@@ -175,6 +175,23 @@ function M.format(msg: string, args: { [string]: any }?): string
 	return format(msg, args or {}, nil)
 end
 
+-- The platform this window runs on ("macos", "linux", "windows"), as the host
+-- shares it (src/main.rs `platform`), or "" where no host says. Asked once.
+local platform: string? = nil
+function M.platform(): string
+	if platform == nil then
+		if not has_ui then
+			platform = ""
+		else
+			local ok, name = pcall(function(): any
+				return ui.shared("platform", ""):peek()
+			end)
+			platform = if ok and type(name) == "string" then name else ""
+		end
+	end
+	return platform :: string
+end
+
 -- A message to show: it follows the locale. (English text, in a VM without
 -- the catalog yet.)
 function M.t(key: string, args: { [string]: any }?): Message | string

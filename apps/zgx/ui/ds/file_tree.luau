@@ -1663,7 +1663,7 @@ local function component(props: Props): Node
 				end
 			end
 			if props.on_reveal and (props.openable == nil or props.openable()) then
-				add({ label = locale.s("ds.file_tree.reveal"), icon = "folder", shortcut = "alt+cmd+r", on_select = function()
+				add({ label = locale.s("ds.file_tree.reveal", { platform = locale.platform() }), icon = "folder", shortcut = "alt+cmd+r", on_select = function()
 					(props.on_reveal :: (string) -> ())(abs[1])
 				end })
 			end
