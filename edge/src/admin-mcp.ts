@@ -1495,7 +1495,7 @@ export const handleAdminMcpRoute = async (
       return jsonResponse(
         {
           error: auth.reason,
-          message: "Could not verify WorkOS organization memberships."
+          message: "Could not verify token revocation or admin authorization."
         },
         503
       );

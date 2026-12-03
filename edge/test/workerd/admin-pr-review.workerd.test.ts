@@ -3,14 +3,18 @@ import { beforeAll, beforeEach, describe, expect, it } from "vitest";
 import errorsMigrationSql from "../../migrations/0001_errors.sql?raw";
 import pagesMigrationSql from "../../migrations/0002_pages.sql?raw";
 import prReviewsMigrationSql from "../../migrations/0003_pr_reviews.sql?raw";
+import oauthAssetsMigrationSql from "../../migrations/0004_admin_oauth_and_assets.sql?raw";
 import prReviewUsageMigrationSql from "../../migrations/0005_pr_review_usage.sql?raw";
 import verifiedReposMigrationSql from "../../migrations/0006_verified_repos.sql?raw";
 import chatgptPoolMigrationSql from "../../migrations/0007_chatgpt_pool.sql?raw";
 import reviewCoverageRebaseMigrationSql from "../../migrations/0008_pr_review_coverage_and_rebase.sql?raw";
+import hardeningMigrationSql from "../../migrations/0009_admin_hardening.sql?raw";
 import {
   recordChatGptAccountUsage,
+  refreshStoredChatGptToken,
   resolveAdminLlmPool
 } from "../../src/admin-chatgpt";
+import { sealAdminSecret } from "../../src/admin-crypto";
 import { handleAdminDashboard } from "../../src/admin-ui";
 import type { Env } from "../../src/env";
 import { extractJsonObject } from "../../src/pr-reviewer-do";
@@ -32,7 +36,7 @@ import {
   type ReviewCoverage,
   type ReviewFinding
 } from "../../src/pr-review-grade";
-import { computeFilesPatchId, verifyPatchIdenticalRebase } from "../../src/pr-review-rebase";
+import { computeFilesPatchId, computePrRebaseSignature, verifyPatchIdenticalRebase } from "../../src/pr-review-rebase";
 
 const applySql = async (db: D1Database, sql: string) => {
   const statements: string[] = [];
@@ -67,6 +71,7 @@ const clearPrTables = async (db: D1Database) => {
     db.prepare("DELETE FROM admin_pull_requests"),
     db.prepare("DELETE FROM admin_connections"),
     db.prepare("DELETE FROM admin_chatgpt_pool_stats"),
+    db.prepare("DELETE FROM admin_refresh_locks"),
     db.prepare("DELETE FROM admin_settings"),
     db.prepare("DELETE FROM admin_verified_repos")
   ]);
@@ -126,10 +131,12 @@ describe("PR Review Dashboard, Settings, ChatGPT & GitHub Connections, PrReviewe
     await applySql(env.ERRORS_DB, errorsMigrationSql);
     await applySql(env.ERRORS_DB, pagesMigrationSql);
     await applySql(env.ERRORS_DB, prReviewsMigrationSql);
+    await applySql(env.ERRORS_DB, oauthAssetsMigrationSql);
     await applySql(env.ERRORS_DB, prReviewUsageMigrationSql);
     await applySql(env.ERRORS_DB, verifiedReposMigrationSql);
     await applySql(env.ERRORS_DB, chatgptPoolMigrationSql);
     await applySql(env.ERRORS_DB, reviewCoverageRebaseMigrationSql);
+    await applySql(env.ERRORS_DB, hardeningMigrationSql);
   });
 
   beforeEach(async () => {
@@ -2774,6 +2781,671 @@ describe("PR Review Dashboard, Settings, ChatGPT & GitHub Connections, PrReviewe
     const refusedData = mcpCarryRefused.result?.structuredContent as { carried: boolean; reason?: string };
     expect(refusedData.carried).toBe(false);
     expect(refusedData.reason).toContain("changed");
+  });
+
+  it("hardening: rejects 0-delta binary patches, serializes concurrent ChatGPT refresh rotation, and binds scoping to one PR revision", async () => {
+    const customEnv = makeEnv();
+
+    // [f_3] Binary file with additions=0, deletions=0, and missing/empty patch MUST fail closed
+    expect(
+      await computeFilesPatchId([
+        { filename: "assets/logo.png", status: "modified", additions: 0, deletions: 0, changes: 0 }
+      ])
+    ).toBeNull();
+    expect(
+      await computeFilesPatchId([
+        { filename: "assets/logo.png", status: "modified", additions: 0, deletions: 0, changes: 0, patch: "" }
+      ])
+    ).toBeNull();
+    expect(
+      await computeFilesPatchId([
+        { filename: "assets/logo.png", status: "modified", additions: 0, deletions: 0, changes: 0, patch: "@@ -0,0 +0,0 @@" }
+      ])
+    ).toBeNull();
+
+    // [f_6] computePrRebaseSignature fails closed if commits tip SHA disagrees with expectedHeadSha
+    const mismatchedSig = await computePrRebaseSignature("gh_tok", "zeronsh/zeron", 42, undefined, {
+      expectedHeadSha: "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"
+    });
+    expect(mismatchedSig.diffPatchId).toBeNull();
+    expect(mismatchedSig.commitPatchIds).toEqual([]);
+    expect(mismatchedSig.incompleteReason).toContain("head SHA changed");
+
+    // [f_7] Two concurrent refreshStoredChatGptToken calls on an expiring rotating single-use refresh token
+    // serialize via admin_refresh_locks so OpenAI only receives ONE exchange and connection stays connected.
+    const nowMs = 1_750_000_000_000;
+    const connId = "chatgpt:user_race:acc_race";
+    const initialSealed = await sealAdminSecret(customEnv, `chatgpt||${connId}`, {
+      accessToken: "expiring_tok_v1",
+      refreshToken: "single_use_rt_race_1",
+      accountId: "acc_race",
+      email: "race@zeron.sh",
+      plan: "pro",
+      expiresAt: nowMs + 60_000,
+      lastRefresh: nowMs - 3_600_000,
+      authMethod: "codex_oauth"
+    });
+    await env.ERRORS_DB.prepare(
+      `INSERT INTO admin_connections
+         (id, scope, owner_user_id, provider, status, account_label, account_email, account_id, plan, encrypted_payload, expires_at, last_refresh_at, last_error, created_at, updated_at)
+       VALUES (?1, 'user', 'user_race', 'chatgpt', 'connected', 'race@zeron.sh', 'race@zeron.sh', 'acc_race', 'pro', ?2, ?3, ?4, NULL, ?4, ?4)`
+    )
+      .bind(connId, initialSealed, nowMs + 60_000, nowMs - 10_000)
+      .run();
+
+    const [r1, r2] = await Promise.all([
+      refreshStoredChatGptToken(customEnv, nowMs, connId, { waitPollMs: 20, waitMaxAttempts: 20 }),
+      refreshStoredChatGptToken(customEnv, nowMs, connId, { waitPollMs: 20, waitMaxAttempts: 20 })
+    ]);
+    expect(r1.ok).toBe(true);
+    expect(r2.ok).toBe(true);
+    if (r1.ok && r2.ok) {
+      expect(r1.payload.accessToken).toBe("rotated_access_single_use_rt_race_1");
+      expect(r2.payload.accessToken).toBe("rotated_access_single_use_rt_race_1");
+    }
+
+    const rowAfter = await env.ERRORS_DB.prepare("SELECT status, last_error FROM admin_connections WHERE id = ?1")
+      .bind(connId)
+      .first<{ status: string; last_error: string | null }>();
+    expect(rowAfter?.status).toBe("connected");
+    expect(rowAfter?.last_error).toBeNull();
+
+    const ghStateRes = await fetch("https://api.github.com/__state");
+    const ghState = (await ghStateRes.json()) as { calls: { host: string; method: string; path: string }[] };
+    const oauthRefreshCalls = ghState.calls.filter(
+      (c) => c.host === "auth.openai.com" && c.method === "POST" && c.path === "/oauth/token"
+    );
+    expect(oauthRefreshCalls).toHaveLength(1);
+
+    // [f_6] Mid-scoping head SHA shift on PR #42 triggers automatic re-scope against the final stable SHA
+    await callAdmin(
+      "https://admin.zeron.sh/api/connections/chatgpt/api-key",
+      {
+        method: "POST",
+        headers: authHeaders({ "content-type": "application/json" }),
+        body: JSON.stringify({ apiKey: "sk-test-scoping-shift-key-1234567890" })
+      },
+      customEnv
+    );
+    await fetch("https://api.github.com/__shift_pr42_once", { method: "POST" });
+
+    const shiftTrigger = await callAdmin(
+      "https://admin.zeron.sh/api/prs/zeronsh/zeron/42/reviews",
+      {
+        method: "POST",
+        headers: authHeaders({ "content-type": "application/json" }),
+        body: JSON.stringify({
+          mode: "quick",
+          enableSpecialists: false,
+          useBoatVm: false,
+          autoPostReviews: false,
+          force: true
+        })
+      },
+      customEnv
+    );
+    expect(shiftTrigger.status).toBe(202);
+    const { review: shiftStart } = (await shiftTrigger.json()) as { review: { id: string } };
+    let shiftDone: {
+      status: string;
+      headSha: string;
+      steps: { message: string }[];
+    } | null = null;
+    for (let i = 0; i < 60; i++) {
+      const r = await callAdmin(
+        `https://admin.zeron.sh/api/prs/zeronsh/zeron/42/reviews/${shiftStart.id}`,
+        { headers: authHeaders() },
+        customEnv
+      );
+      shiftDone = ((await r.json()) as { review: typeof shiftDone }).review;
+      if (shiftDone && ["completed", "failed", "canceled"].includes(shiftDone.status)) break;
+      await new Promise((res) => setTimeout(res, 50));
+    }
+    expect(shiftDone?.status).toBe("completed");
+    expect(shiftDone?.headSha).toBe("head222222222222222222222222222222222222");
+    expect(shiftDone?.steps.some((s) => s.message.includes("PR revision moved during scoping"))).toBe(true);
+  });
+
+  it("hardening: isolates model egress relay from PR execution VM and cleans up both sandboxes", async () => {
+    const customEnv = makeEnv();
+
+    // Seed a Codex ChatGPT account whose direct Worker fetch gets blocked (403 CF challenge),
+    // forcing Boat egress relay while the agent ALSO calls run_in_boat_vm to execute PR code.
+    const nowMs = Date.now();
+    const connId = "chatgpt:user_egress:acc_egress";
+    const sealed = await sealAdminSecret(customEnv, `chatgpt||${connId}`, {
+      accessToken: "edge_blocked_tok_secret_12345",
+      accountId: "acc_egress",
+      email: "egress-admin@zeron.sh",
+      plan: "pro",
+      expiresAt: nowMs + 3_600_000,
+      lastRefresh: nowMs,
+      authMethod: "codex_oauth"
+    });
+    await env.ERRORS_DB.prepare(
+      `INSERT INTO admin_connections
+         (id, scope, owner_user_id, provider, status, account_label, account_email, account_id, plan, encrypted_payload, expires_at, last_refresh_at, last_error, created_at, updated_at)
+       VALUES (?1, 'user', 'user_egress', 'chatgpt', 'connected', 'egress-admin@zeron.sh', 'egress-admin@zeron.sh', 'acc_egress', 'pro', ?2, ?3, ?4, NULL, ?4, ?4)`
+    )
+      .bind(connId, sealed, nowMs + 3_600_000, nowMs)
+      .run();
+
+    // Queue 2 egress model turns: turn 1 calls run_in_boat_vm, turn 2 returns clean JSON summary
+    await fetch("https://boat.test/__queue_curl", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        responses: [
+          {
+            id: "resp_egress_tool_1",
+            output: [
+              {
+                type: "function_call",
+                call_id: "call_vm_iso_1",
+                name: "run_in_boat_vm",
+                arguments: JSON.stringify({ command: "echo untrusted_pr_cmd", reason: "Run repo command" })
+              }
+            ]
+          },
+          {
+            id: "resp_egress_final_2",
+            output: [
+              {
+                type: "message",
+                content: [
+                  {
+                    type: "output_text",
+                    text: JSON.stringify({
+                      summary: "Isolated VM review completed cleanly.",
+                      prImpact: "low",
+                      findings: [],
+                      resolved: []
+                    })
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      })
+    });
+
+    const triggerRes = await callAdmin(
+      "https://admin.zeron.sh/api/prs/zeronsh/zeron/42/reviews",
+      {
+        method: "POST",
+        headers: authHeaders({ "content-type": "application/json" }),
+        body: JSON.stringify({
+          mode: "quick",
+          enableSpecialists: false,
+          useBoatVm: true,
+          autoPostReviews: false,
+          force: true
+        })
+      },
+      customEnv
+    );
+    expect(triggerRes.status).toBe(202);
+    const { review: started } = (await triggerRes.json()) as { review: { id: string } };
+
+    let done: {
+      status: string;
+      boatSandboxId: string | null;
+      boatVmStatus: string;
+      boatLogs: { command: string }[];
+      errorMessage: string | null;
+    } | null = null;
+    for (let i = 0; i < 60; i++) {
+      const r = await callAdmin(
+        `https://admin.zeron.sh/api/prs/zeronsh/zeron/42/reviews/${started.id}`,
+        { headers: authHeaders() },
+        customEnv
+      );
+      done = ((await r.json()) as { review: typeof done }).review;
+      if (done && ["completed", "failed", "canceled"].includes(done.status)) break;
+      await new Promise((res) => setTimeout(res, 50));
+    }
+
+    expect(done?.errorMessage).toBeNull();
+    expect(done?.status).toBe("completed");
+    expect(done?.boatVmStatus).toBe("cleaned");
+    expect(done?.boatLogs.some((l) => l.command.includes("untrusted_pr_cmd"))).toBe(true);
+
+    const boatState = (await (await fetch("https://boat.test/__state")).json()) as {
+      sandboxes: { id: string; deleted: boolean; env: Record<string, string> }[];
+      calls: { method: string; path: string; sandboxId?: string; body?: { command?: string } }[];
+    };
+    const reviewSandboxes = boatState.sandboxes.filter((s) => s.env?.ZERON_REVIEW_ID === started.id);
+    expect(reviewSandboxes).toHaveLength(2);
+
+    const prExecVm = reviewSandboxes.find((s) => s.env?.ZERON_SANDBOX_ROLE === "pr_exec");
+    const egressVm = reviewSandboxes.find((s) => s.env?.ZERON_SANDBOX_ROLE === "model_egress");
+    expect(prExecVm).toBeTruthy();
+    expect(egressVm).toBeTruthy();
+    expect(prExecVm!.id).not.toBe(egressVm!.id);
+    // BOTH sandboxes must be deleted on completion
+    expect(prExecVm!.deleted).toBe(true);
+    expect(egressVm!.deleted).toBe(true);
+
+    // Verify zero credential/curl commands ever ran in prExecVm, and zero git/PR commands ever ran in egressVm
+    const prExecCmds = boatState.calls
+      .filter((c) => c.method === "POST" && c.path.endsWith("/commands") && c.sandboxId === prExecVm!.id)
+      .map((c) => c.body?.command ?? "");
+    const egressCmds = boatState.calls
+      .filter((c) => c.method === "POST" && c.path.endsWith("/commands") && c.sandboxId === egressVm!.id)
+      .map((c) => c.body?.command ?? "");
+
+    expect(prExecCmds.some((c) => c.includes("untrusted_pr_cmd"))).toBe(true);
+    expect(prExecCmds.some((c) => c.includes("__HTTP_STATUS__:") || c.includes(".curl.cfg"))).toBe(false);
+    expect(egressCmds.some((c) => c.includes("__HTTP_STATUS__:"))).toBe(true);
+    expect(egressCmds.some((c) => c.includes("untrusted_pr_cmd") || c.includes("/tmp/pr-review"))).toBe(false);
+  });
+
+  it("hardening: preserves cancellation on stage error, retries terminal Boat VM deletion, and retries failed terminal D1 writes", async () => {
+    const customEnv = makeEnv();
+
+    // [f_12] Seed an egress-only Boat VM + PR VM, inject transient 503 on DELETE, fail the review,
+    // verify alarm remains scheduled after terminal state and next alarm deletes BOTH VMs.
+    const { BoatProvider } = await import("../../src/cloud/providers/boat");
+    const boat = new BoatProvider({ apiKey: customEnv.BOAT_API_KEY!, base: customEnv.BOAT_API_BASE });
+    const execVm = await boat.create({ machine: "small", ttlSeconds: 600, idempotencyKey: "term-retry-exec" });
+    const egressVm = await boat.create({ machine: "small", ttlSeconds: 600, idempotencyKey: "term-retry-egress" });
+
+    const reviewId = "rev_terminal_retry_test";
+    const now = Date.now();
+    await env.ERRORS_DB.prepare(
+      `INSERT INTO admin_pr_reviews (id, repo, pr_number, head_sha, base_sha, status, stage, mode, model, provider, use_boat_vm, triggered_by_user_id, triggered_by_email, started_at, created_at)
+       VALUES (?, 'zeronsh/zeron', 42, 'head222222222222222222222222222222222222', 'base111111111111111111111111111111111111', 'running', 'analyzing', 'quick', 'gpt-6.2-sol', 'openai_api', 1, 'u1', 'alice@zeron.sh', ?, ?)`
+    )
+      .bind(reviewId, now, now)
+      .run();
+
+    // Inject 1 transient 503 failure on delete for EACH sandbox
+    await fetch("https://boat.test/__fail", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ sandboxId: execVm.sandboxId, op: "delete", status: 503, code: "transient", times: 1 })
+    });
+    await fetch("https://boat.test/__fail", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ sandboxId: egressVm.sandboxId, op: "delete", status: 503, code: "transient", times: 1 })
+    });
+
+    const stub = customEnv.PR_REVIEWERS!.get(customEnv.PR_REVIEWERS!.idFromName(`rev/${reviewId}`));
+    await runInDurableObject(stub, async (instance, state) => {
+      const doObj = instance as unknown as {
+        writeSqlJson(id: string, value: unknown, ts?: number): void;
+        markFailed(st: Record<string, unknown>, cp: Record<string, unknown> | null, reason: string, ts?: number): Promise<unknown>;
+      };
+      const runtimeState = {
+        reviewId,
+        repo: "zeronsh/zeron",
+        prNumber: 42,
+        headSha: "head222222222222222222222222222222222222",
+        baseSha: "base111111111111111111111111111111111111",
+        status: "running",
+        stage: "analyzing",
+        mode: "quick",
+        focus: null,
+        model: "gpt-6.2-sol",
+        provider: "openai_api",
+        riskTier: "low",
+        specialists: [],
+        coverage: null,
+        diffPatchId: null,
+        commitPatchIds: [],
+        carriedFromReviewId: null,
+        carriedFromHeadSha: null,
+        useBoatVm: true,
+        boatSandboxId: execVm.sandboxId,
+        boatVmStatus: "running",
+        boatLogs: [],
+        summary: null,
+        prImpact: null,
+        score: null,
+        grade: null,
+        penalty: null,
+        findings: [],
+        droppedFindings: [],
+        resolved: [],
+        steps: [],
+        usage: { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0, reasoningTokens: 0, totalTokens: 0, llmCalls: 0, estimatedCostUsd: 0 },
+        errorMessage: null,
+        postedToGithubAt: null,
+        postedReviewId: null,
+        postedBy: null,
+        startedAt: now,
+        completedAt: null,
+        lastHeartbeatAt: now,
+        canceled: false
+      };
+      const cp = {
+        nextStage: "analyzing",
+        stageAttempts: { analyzing: 1 },
+        activeSandboxId: execVm.sandboxId,
+        egressSandboxId: egressVm.sandboxId,
+        boatCheckedOut: true,
+        boatUsedByAgent: true,
+        preferBoatEgress: true
+      };
+      doObj.writeSqlJson("current", runtimeState, now);
+      doObj.writeSqlJson("checkpoint", cp, now);
+      // Mark failed while Boat delete returns 503 -> checkpoint is cleared, but pending_cleanup retains BOTH IDs and keeps alarm scheduled!
+      await doObj.markFailed(runtimeState, cp, "Simulated stage failure", now);
+      const scheduledAfterFail = await state.storage.getAlarm();
+      expect(scheduledAfterFail).not.toBeNull();
+    });
+
+    // Neither VM is deleted yet after the 503
+    const boatBeforeRetry = (await (await fetch("https://boat.test/__state")).json()) as {
+      sandboxes: { id: string; deleted: boolean }[];
+    };
+    expect(boatBeforeRetry.sandboxes.find((s) => s.id === execVm.sandboxId)?.deleted).toBe(false);
+    expect(boatBeforeRetry.sandboxes.find((s) => s.id === egressVm.sandboxId)?.deleted).toBe(false);
+
+    // Triggering the terminal retry alarm drains pending_cleanup -> BOTH VMs are now deleted and alarm is removed!
+    const ran = await runDurableObjectAlarm(stub);
+    expect(ran).toBe(true);
+    const boatAfterRetry = (await (await fetch("https://boat.test/__state")).json()) as {
+      sandboxes: { id: string; deleted: boolean }[];
+    };
+    expect(boatAfterRetry.sandboxes.find((s) => s.id === execVm.sandboxId)?.deleted).toBe(true);
+    expect(boatAfterRetry.sandboxes.find((s) => s.id === egressVm.sandboxId)?.deleted).toBe(true);
+
+    // [f_13] Seed pending_d1_sync on a terminal DO whose D1 row is still stale 'running' -> alarm drains D1 projection!
+    const d1RetryId = "rev_d1_retry_test";
+    await env.ERRORS_DB.prepare(
+      `INSERT INTO admin_pr_reviews (id, repo, pr_number, head_sha, base_sha, status, stage, mode, model, provider, use_boat_vm, triggered_by_user_id, triggered_by_email, started_at, created_at)
+       VALUES (?, 'zeronsh/zeron', 42, 'head222222222222222222222222222222222222', 'base111111111111111111111111111111111111', 'running', 'analyzing', 'quick', 'gpt-6.2-sol', 'openai_api', 0, 'u1', 'alice@zeron.sh', ?, ?)`
+    )
+      .bind(d1RetryId, now, now)
+      .run();
+
+    const d1Stub = customEnv.PR_REVIEWERS!.get(customEnv.PR_REVIEWERS!.idFromName(`rev/${d1RetryId}`));
+    await runInDurableObject(d1Stub, async (instance, state) => {
+      const doObj = instance as unknown as {
+        writeSqlJson(id: string, value: unknown, ts?: number): void;
+      };
+      doObj.writeSqlJson(
+        "current",
+        {
+          reviewId: d1RetryId,
+          repo: "zeronsh/zeron",
+          prNumber: 42,
+          headSha: "head222222222222222222222222222222222222",
+          baseSha: "base111111111111111111111111111111111111",
+          status: "failed",
+          stage: "failed",
+          mode: "quick",
+          focus: null,
+          model: "gpt-6.2-sol",
+          provider: "openai_api",
+          riskTier: "low",
+          specialists: [],
+          coverage: null,
+          diffPatchId: null,
+          commitPatchIds: [],
+          carriedFromReviewId: null,
+          carriedFromHeadSha: null,
+          useBoatVm: false,
+          boatSandboxId: null,
+          boatVmStatus: "unused",
+          boatLogs: [],
+          summary: null,
+          prImpact: null,
+          score: null,
+          grade: null,
+          penalty: null,
+          findings: [],
+          droppedFindings: [],
+          resolved: [],
+          steps: [{ ts: now, stage: "failed", message: "D1 outage recovered" }],
+          usage: { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0, reasoningTokens: 0, totalTokens: 0, llmCalls: 0, estimatedCostUsd: 0 },
+          errorMessage: "D1 outage recovered",
+          postedToGithubAt: null,
+          postedReviewId: null,
+          postedBy: null,
+          startedAt: now,
+          completedAt: now + 1000,
+          lastHeartbeatAt: now + 1000,
+          canceled: true
+        },
+        now
+      );
+      doObj.writeSqlJson("pending_d1_sync", { attempts: 0 }, now);
+      await state.storage.setAlarm(now + 1000);
+    });
+
+    await runDurableObjectAlarm(d1Stub);
+    const repairedRow = await env.ERRORS_DB.prepare("SELECT status, error_message FROM admin_pr_reviews WHERE id = ?1")
+      .bind(d1RetryId)
+      .first<{ status: string; error_message: string | null }>();
+    expect(repairedRow?.status).toBe("failed");
+    expect(repairedRow?.error_message).toBe("D1 outage recovered");
+
+    // [f_8] Preserve cancellation when an in-flight stage throws a non-transient error after /cancel
+    const cancelRaceId = "rev_cancel_race_test";
+    await env.ERRORS_DB.prepare(
+      `INSERT INTO admin_pr_reviews (id, repo, pr_number, head_sha, base_sha, status, stage, mode, model, provider, use_boat_vm, triggered_by_user_id, triggered_by_email, started_at, created_at)
+       VALUES (?, 'zeronsh/zeron', 42, '', '', 'running', 'scoping', 'quick', 'gpt-6.2-sol', 'openai_api', 0, 'u1', 'alice@zeron.sh', ?, ?)`
+    )
+      .bind(cancelRaceId, now, now)
+      .run();
+
+    const cancelStub = customEnv.PR_REVIEWERS!.get(customEnv.PR_REVIEWERS!.idFromName(`rev/${cancelRaceId}`));
+    await runInDurableObject(cancelStub, async (instance) => {
+      const doObj = instance as unknown as {
+        writeSqlJson(id: string, value: unknown, ts?: number): void;
+        executeStage: (...args: unknown[]) => Promise<void>;
+        alarm(): Promise<void>;
+      };
+      doObj.writeSqlJson(
+        "payload",
+        {
+          reviewId: cancelRaceId,
+          repo: "zeronsh/zeron",
+          prNumber: 42,
+          mode: "quick",
+          model: "gpt-6.2-sol",
+          reasoningEffort: "low",
+          enableSpecialists: false,
+          useBoatVm: false,
+          boatMachine: "small",
+          autoPostReviews: false,
+          customInstructions: "",
+          adminOrigin: "https://admin.zeron.sh",
+          triggeredByUserId: "u1",
+          triggeredByEmail: "alice@zeron.sh"
+        },
+        now
+      );
+      doObj.writeSqlJson(
+        "checkpoint",
+        {
+          nextStage: "scoping",
+          stageAttempts: {},
+          activeSandboxId: null,
+          egressSandboxId: null,
+          boatCheckedOut: false,
+          boatUsedByAgent: false,
+          preferBoatEgress: false
+        },
+        now
+      );
+      doObj.writeSqlJson(
+        "current",
+        {
+          reviewId: cancelRaceId,
+          repo: "zeronsh/zeron",
+          prNumber: 42,
+          headSha: "",
+          baseSha: "",
+          status: "running",
+          stage: "scoping",
+          mode: "quick",
+          focus: null,
+          model: "gpt-6.2-sol",
+          provider: "openai_api",
+          riskTier: null,
+          specialists: [],
+          coverage: null,
+          diffPatchId: null,
+          commitPatchIds: [],
+          carriedFromReviewId: null,
+          carriedFromHeadSha: null,
+          useBoatVm: false,
+          boatSandboxId: null,
+          boatVmStatus: "unused",
+          boatLogs: [],
+          summary: null,
+          prImpact: null,
+          score: null,
+          grade: null,
+          penalty: null,
+          findings: [],
+          droppedFindings: [],
+          resolved: [],
+          steps: [],
+          usage: { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0, reasoningTokens: 0, totalTokens: 0, llmCalls: 0, estimatedCostUsd: 0 },
+          errorMessage: null,
+          postedToGithubAt: null,
+          postedReviewId: null,
+          postedBy: null,
+          startedAt: now,
+          completedAt: null,
+          lastHeartbeatAt: now,
+          canceled: false
+        },
+        now
+      );
+
+      // Simulate admin canceling while executeStage is awaiting upstream, then upstream throws non-transient error!
+      doObj.executeStage = async () => {
+        await instance.fetch(new Request("https://do/cancel", { method: "POST" }));
+        throw new Error("Upstream GitHub 422 Unprocessable Entity");
+      };
+      await doObj.alarm();
+    });
+
+    const cancelStatusRes = await cancelStub.fetch("https://do/status");
+    const cancelStatus = (await cancelStatusRes.json()) as { status: string; errorMessage: string | null };
+    expect(cancelStatus.status).toBe("canceled");
+    expect(cancelStatus.errorMessage).toBeNull();
+
+    // [f_9] Verify retry attempt claims executingInMemory BEFORE awaiting addStep so interleaving GET /status
+    // on attempt 3/3 does NOT fail the review as repeatedly interrupted!
+    const claimRaceId = "rev_claim_race_test";
+    await env.ERRORS_DB.prepare(
+      `INSERT INTO admin_pr_reviews (id, repo, pr_number, head_sha, base_sha, status, stage, mode, model, provider, use_boat_vm, triggered_by_user_id, triggered_by_email, started_at, created_at)
+       VALUES (?, 'zeronsh/zeron', 42, '', '', 'running', 'scoping', 'quick', 'gpt-6.2-sol', 'openai_api', 0, 'u1', 'alice@zeron.sh', ?, ?)`
+    )
+      .bind(claimRaceId, now, now)
+      .run();
+
+    const claimStub = customEnv.PR_REVIEWERS!.get(customEnv.PR_REVIEWERS!.idFromName(`rev/${claimRaceId}`));
+    await runInDurableObject(claimStub, async (instance) => {
+      const doObj = instance as unknown as {
+        writeSqlJson(id: string, value: unknown, ts?: number): void;
+        addStep: (...args: unknown[]) => Promise<void>;
+        executeStage: (...args: unknown[]) => Promise<void>;
+        alarm(): Promise<void>;
+      };
+      doObj.writeSqlJson(
+        "payload",
+        {
+          reviewId: claimRaceId,
+          repo: "zeronsh/zeron",
+          prNumber: 42,
+          mode: "quick",
+          model: "gpt-6.2-sol",
+          reasoningEffort: "low",
+          enableSpecialists: false,
+          useBoatVm: false,
+          boatMachine: "small",
+          autoPostReviews: false,
+          customInstructions: "",
+          adminOrigin: "https://admin.zeron.sh",
+          triggeredByUserId: "u1",
+          triggeredByEmail: "alice@zeron.sh"
+        },
+        now
+      );
+      doObj.writeSqlJson(
+        "checkpoint",
+        {
+          nextStage: "scoping",
+          stageAttempts: { scoping: 2 }, // Next attempt is 3 === MAX_STAGE_ATTEMPTS!
+          activeSandboxId: null,
+          egressSandboxId: null,
+          boatCheckedOut: false,
+          boatUsedByAgent: false,
+          preferBoatEgress: false
+        },
+        now
+      );
+      doObj.writeSqlJson(
+        "current",
+        {
+          reviewId: claimRaceId,
+          repo: "zeronsh/zeron",
+          prNumber: 42,
+          headSha: "",
+          baseSha: "",
+          status: "running",
+          stage: "scoping",
+          mode: "quick",
+          focus: null,
+          model: "gpt-6.2-sol",
+          provider: "openai_api",
+          riskTier: null,
+          specialists: [],
+          coverage: null,
+          diffPatchId: null,
+          commitPatchIds: [],
+          carriedFromReviewId: null,
+          carriedFromHeadSha: null,
+          useBoatVm: false,
+          boatSandboxId: null,
+          boatVmStatus: "unused",
+          boatLogs: [],
+          steps: [],
+          summary: null,
+          prImpact: null,
+          score: null,
+          grade: null,
+          penalty: null,
+          findings: [],
+          droppedFindings: [],
+          resolved: [],
+          usage: { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0, reasoningTokens: 0, totalTokens: 0, llmCalls: 0, estimatedCostUsd: 0 },
+          errorMessage: null,
+          postedToGithubAt: null,
+          postedReviewId: null,
+          postedBy: null,
+          startedAt: now,
+          completedAt: null,
+          lastHeartbeatAt: now,
+          canceled: false
+        },
+        now
+      );
+
+      let pollStatusDuringResumeStep = "";
+      const origAddStep = doObj.addStep.bind(doObj);
+      doObj.addStep = async (...args: unknown[]) => {
+        // Interleave GET /status DURING the resume progress write!
+        const res = await instance.fetch(new Request("https://do/status"));
+        const body = (await res.json()) as { status: string };
+        pollStatusDuringResumeStep = body.status;
+        return origAddStep(...args);
+      };
+      doObj.executeStage = async () => {
+        // Stage runs cleanly without error
+      };
+      await doObj.alarm();
+      expect(pollStatusDuringResumeStep).toBe("running");
+    });
   });
 });
 

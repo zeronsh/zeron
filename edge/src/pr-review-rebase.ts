@@ -87,12 +87,15 @@ export const computeFilesPatchId = async (files: readonly PrFileSummary[]): Prom
 
   const blocks: string[] = [];
   for (const f of sorted) {
-    const hasLineDelta = f.additions > 0 || f.deletions > 0;
-    if (hasLineDelta && typeof f.patch !== "string") {
-      // Binary file or huge patch omitted by GitHub API — fail closed.
+    if (typeof f.patch !== "string") {
+      // Binary file, mode-only change, or huge patch omitted by GitHub API — fail closed.
       return null;
     }
-    const normalized = typeof f.patch === "string" ? normalizeUnifiedPatch(f.patch) : "";
+    const normalized = normalizeUnifiedPatch(f.patch);
+    if (normalized.trim().length === 0) {
+      // Empty patch provides no verifiable file content diff — fail closed.
+      return null;
+    }
     const renameFrom = f.previousFilename ? `${f.previousFilename} -> ` : "";
     blocks.push(`FILE ${f.status} ${renameFrom}${f.filename}\n${normalized}`);
   }
@@ -156,7 +159,8 @@ export const computePrRebaseSignature = async (
   token: string,
   repo: string,
   prNumber: number,
-  existingFiles?: readonly PrFileSummary[]
+  existingFiles?: readonly PrFileSummary[],
+  options?: { readonly expectedHeadSha?: string }
 ): Promise<PrRebaseSignature> => {
   const [commitsRes, filesRes] = await Promise.all([
     listPullRequestCommits(token, repo, prNumber, MAX_REBASE_COMMITS),
@@ -181,6 +185,17 @@ export const computePrRebaseSignature = async (
       commitPatchIds: [],
       incompleteReason: commitsRes.error
     };
+  }
+
+  if (options?.expectedHeadSha) {
+    const tipSha = commitsRes.commits[commitsRes.commits.length - 1]?.sha;
+    if (!tipSha || tipSha !== options.expectedHeadSha) {
+      return {
+        diffPatchId: null,
+        commitPatchIds: [],
+        incompleteReason: "PR head SHA changed while computing rebase signature"
+      };
+    }
   }
 
   const fps = await computeCommitFingerprints(token, repo, commitsRes.commits);

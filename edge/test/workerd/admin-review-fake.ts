@@ -28,6 +28,8 @@ export const createAdminReviewFake = () => {
   let nextCommentId = 9001;
   let nextReviewId = 7001;
   let pr74Mode: "original" | "rebased_identical" | "rebased_modified" = "original";
+  let pr42ShiftPending = false;
+  const usedSingleUseRefreshTokens = new Set<string>();
 
   const samplePr42 = {
     number: 42,
@@ -283,6 +285,12 @@ export const createAdminReviewFake = () => {
       issueComments.length = 0;
       inlineComments.length = 0;
       pr74Mode = "original";
+      pr42ShiftPending = false;
+      usedSingleUseRefreshTokens.clear();
+      return json({ ok: true });
+    }
+    if (p === "/__shift_pr42_once" && request.method === "POST") {
+      pr42ShiftPending = true;
       return json({ ok: true });
     }
     if (p === "/__set_pr74_mode" && request.method === "POST") {
@@ -430,6 +438,12 @@ export const createAdminReviewFake = () => {
     }
 
     if (request.method === "GET" && p === "/repos/zeronsh/zeron/pulls/42") {
+      if (pr42ShiftPending) {
+        return json({
+          ...samplePr42,
+          head: { ...samplePr42.head, sha: "stale11111111111111111111111111111111111" }
+        });
+      }
       return json(samplePr42);
     }
 
@@ -438,6 +452,10 @@ export const createAdminReviewFake = () => {
     }
 
     if (request.method === "GET" && p === "/repos/zeronsh/zeron/pulls/42/files") {
+      if (pr42ShiftPending) {
+        // Simulate a contributor pushing a new commit right while/after /files is fetched!
+        pr42ShiftPending = false;
+      }
       return json(sampleFiles42);
     }
 
@@ -706,6 +724,23 @@ export const createAdminReviewFake = () => {
     }
 
     if (request.method === "POST" && url.pathname === "/oauth/token") {
+      const reqBody = (body && typeof body === "object" ? body : {}) as { refresh_token?: string };
+      const rt = typeof reqBody.refresh_token === "string" ? reqBody.refresh_token : "";
+      if (rt.startsWith("single_use_rt_")) {
+        if (usedSingleUseRefreshTokens.has(rt)) {
+          return json(
+            { error: "invalid_grant", error_description: "Refresh token has already been rotated" },
+            400
+          );
+        }
+        usedSingleUseRefreshTokens.add(rt);
+        await new Promise((r) => setTimeout(r, 60));
+        return json({
+          access_token: `rotated_access_${rt}`,
+          refresh_token: `${rt}_rotated_v2`,
+          expires_in: 3600
+        });
+      }
       return json({
         access_token: "codex_refreshed_access_tok",
         refresh_token: "codex_refreshed_rt_v2",
@@ -718,6 +753,12 @@ export const createAdminReviewFake = () => {
 
   const handleLlm = async (request: Request, url: URL, body: unknown): Promise<Response> => {
     const authHeader = request.headers.get("authorization") ?? "";
+    if (authHeader.includes("edge_blocked_tok")) {
+      return new Response("<!doctype html><html><body>Cloudflare challenge cf-ray</body></html>", {
+        status: 403,
+        headers: { "content-type": "text/html; charset=utf-8" }
+      });
+    }
     if (authHeader.includes("rate_limited_tok")) {
       return json(
         {

@@ -39,7 +39,8 @@ import {
   listPullRequestFiles,
   listRepoDirectory,
   searchRepoCode,
-  submitGitHubPullReview
+  submitGitHubPullReview,
+  type GitHubPrSummary
 } from "./admin-github";
 import type { ReasoningEffort } from "./admin-settings";
 import { BoatProvider } from "./cloud/providers/boat";
@@ -143,6 +144,7 @@ export interface ReviewCheckpoint {
   nextStage: PipelineStage;
   stageAttempts: Record<string, number>;
   activeSandboxId: string | null;
+  egressSandboxId?: string | null;
   boatCheckedOut: boolean;
   boatUsedByAgent: boolean;
   preferBoatEgress: boolean;
@@ -215,8 +217,36 @@ interface ReviewRuntimeState {
   canceled: boolean;
 }
 
+interface PendingSandboxCleanupEntry {
+  readonly sandboxId: string;
+  readonly role: "pr_exec" | "egress";
+  readonly createdAt: number;
+}
+
+interface PendingSandboxCleanupState {
+  entries: PendingSandboxCleanupEntry[];
+  attempts: number;
+}
+
+interface PendingD1PrSummaryUpdate {
+  readonly reviewId: string;
+  readonly score: number;
+  readonly grade: string;
+  readonly p0: number;
+  readonly p1: number;
+  readonly p2: number;
+}
+
+interface PendingD1SyncState {
+  attempts: number;
+  prSummaryUpdate?: PendingD1PrSummaryUpdate;
+}
+
 const STAGE_ALARM_DELAY_MS = 25;
 const TRANSIENT_RETRY_DELAY_MS = 3_000;
+const TERMINAL_RETRY_DELAY_MS = 10_000;
+const MAX_TERMINAL_RETRY_ATTEMPTS = 5;
+const MAX_SCOPING_REVISION_RETRIES = 3;
 const STAGE_WATCHDOG_MS = 120_000;
 const STALE_HEARTBEAT_MS = 6 * 60_000;
 const MAX_REVIEW_RUNTIME_MS = 25 * 60_000;
@@ -828,8 +858,17 @@ const isTransientStageError = (message: string): boolean => {
     lower.includes("ended without output") ||
     lower.includes("empty http 200") ||
     lower.includes("empty json response") ||
+    lower.includes("revision moved during scoping") ||
     /\bhttp\s*(429|500|502|503|504)\b/.test(lower)
   );
+};
+
+const isBoatAlreadyDeletedError = (err: unknown): boolean => {
+  if (typeof err === "object" && err !== null && "status" in err && (err as { status?: unknown }).status === 404) {
+    return true;
+  }
+  const msg = err instanceof Error ? err.message : String(err);
+  return /\b404\b|not[_\s]+found|already\s+deleted/i.test(msg);
 };
 
 const buildPrContextPrompt = (
@@ -988,6 +1027,7 @@ export class PrReviewer extends DurableObject<Env> {
   private executingInMemory = false;
   private cachedBotToken: { token: string; expiresAt: number; permissions: "read" | "write" } | null = null;
   private verifiedSandboxIdInMemory: string | null = null;
+  private verifiedEgressSandboxIdInMemory: string | null = null;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -1088,6 +1128,67 @@ export class PrReviewer extends DurableObject<Env> {
     return { ok: true, token: tok.token };
   }
 
+  private loadPendingCleanup(): PendingSandboxCleanupState {
+    const stored = this.readSqlJson<PendingSandboxCleanupState>("pending_cleanup");
+    if (!stored || !Array.isArray(stored.entries)) {
+      return { entries: [], attempts: 0 };
+    }
+    return {
+      entries: stored.entries.filter((e) => Boolean(e && typeof e.sandboxId === "string" && e.sandboxId)),
+      attempts: typeof stored.attempts === "number" ? stored.attempts : 0
+    };
+  }
+
+  private savePendingCleanup(pending: PendingSandboxCleanupState): void {
+    if (pending.entries.length === 0) {
+      this.deleteSqlRow("pending_cleanup");
+    } else {
+      this.writeSqlJson("pending_cleanup", pending);
+    }
+  }
+
+  private trackSandboxForCleanup(sandboxId: string, role: "pr_exec" | "egress"): void {
+    if (!sandboxId) return;
+    const pending = this.loadPendingCleanup();
+    if (!pending.entries.some((e) => e.sandboxId === sandboxId)) {
+      pending.entries.push({ sandboxId, role, createdAt: Date.now() });
+      this.savePendingCleanup(pending);
+    }
+  }
+
+  private loadPendingD1Sync(): PendingD1SyncState | null {
+    const stored = this.readSqlJson<PendingD1SyncState>("pending_d1_sync");
+    if (!stored || typeof stored.attempts !== "number") return null;
+    return stored;
+  }
+
+  private savePendingD1Sync(pending: PendingD1SyncState | null): void {
+    if (!pending) {
+      this.deleteSqlRow("pending_d1_sync");
+    } else {
+      this.writeSqlJson("pending_d1_sync", pending);
+    }
+  }
+
+  private hasPendingTerminalWork(): boolean {
+    const cleanup = this.loadPendingCleanup();
+    if (cleanup.entries.length > 0 && cleanup.attempts < MAX_TERMINAL_RETRY_ATTEMPTS) {
+      return true;
+    }
+    const d1Sync = this.loadPendingD1Sync();
+    if (d1Sync && d1Sync.attempts < MAX_TERMINAL_RETRY_ATTEMPTS) {
+      return true;
+    }
+    return false;
+  }
+
+  private terminalRetryDelayMs(): number {
+    const cleanupAttempts = this.loadPendingCleanup().attempts;
+    const d1Attempts = this.loadPendingD1Sync()?.attempts ?? 0;
+    const maxAttempt = Math.max(1, cleanupAttempts, d1Attempts);
+    return TERMINAL_RETRY_DELAY_MS * Math.min(4, maxAttempt);
+  }
+
   private async syncAlarm(
     state: ReviewRuntimeState,
     now: number,
@@ -1095,7 +1196,11 @@ export class PrReviewer extends DurableObject<Env> {
   ): Promise<void> {
     try {
       if (state.status !== "running" && state.status !== "queued") {
-        await this.ctx.storage.deleteAlarm();
+        if (this.hasPendingTerminalWork()) {
+          await this.ctx.storage.setAlarm(now + this.terminalRetryDelayMs());
+        } else {
+          await this.ctx.storage.deleteAlarm();
+        }
       } else if (typeof nextAlarmMs === "number") {
         await this.ctx.storage.setAlarm(now + nextAlarmMs);
       } else if (nextAlarmMs !== null) {
@@ -1111,36 +1216,85 @@ export class PrReviewer extends DurableObject<Env> {
     checkpoint?: ReviewCheckpoint | null,
     reasonLabel = "ephemeral"
   ): Promise<void> {
-    const sandboxId = checkpoint?.activeSandboxId ?? state.boatSandboxId;
-    if (!sandboxId || !this.env.BOAT_API_KEY) return;
-    const shouldLog = Boolean(checkpoint?.boatUsedByAgent || state.boatSandboxId);
-    if (state.boatVmStatus === "cleaned" && !checkpoint?.activeSandboxId) return;
-    try {
-      const provider = new BoatProvider({
-        apiKey: this.env.BOAT_API_KEY,
-        base: this.env.BOAT_API_BASE
-      });
-      await provider.delete(sandboxId);
-      if (checkpoint) {
+    const pending = this.loadPendingCleanup();
+    const byId = new Map<string, PendingSandboxCleanupEntry>(pending.entries.map((e) => [e.sandboxId, e]));
+    const addCandidate = (id: string | null | undefined, role: "pr_exec" | "egress") => {
+      if (id && !byId.has(id)) {
+        byId.set(id, { sandboxId: id, role, createdAt: Date.now() });
+      }
+    };
+    addCandidate(checkpoint?.activeSandboxId, "pr_exec");
+    addCandidate(checkpoint?.egressSandboxId, "egress");
+    if (state.boatSandboxId && state.boatVmStatus !== "cleaned") {
+      addCandidate(state.boatSandboxId, "pr_exec");
+    }
+
+    const targets = Array.from(byId.values());
+    if (targets.length === 0) return;
+
+    if (!this.env.BOAT_API_KEY) {
+      this.savePendingCleanup({ entries: [], attempts: 0 });
+      return;
+    }
+
+    // Persist discovered targets BEFORE invoking Boat delete so a failure never loses IDs after checkpoint clear.
+    this.savePendingCleanup({ entries: targets, attempts: pending.attempts });
+
+    const provider = new BoatProvider({
+      apiKey: this.env.BOAT_API_KEY,
+      base: this.env.BOAT_API_BASE
+    });
+    const remaining: PendingSandboxCleanupEntry[] = [];
+    let checkpointChanged = false;
+
+    for (const entry of targets) {
+      try {
+        await provider.delete(entry.sandboxId);
+      } catch (err) {
+        if (!isBoatAlreadyDeletedError(err)) {
+          console.error(
+            `PrReviewer Boat VM (${entry.role}) cleanup failed:`,
+            err instanceof Error ? err.message : String(err)
+          );
+          remaining.push(entry);
+          continue;
+        }
+      }
+
+      if (checkpoint && checkpoint.activeSandboxId === entry.sandboxId) {
         checkpoint.activeSandboxId = null;
         checkpoint.boatCheckedOut = false;
-        this.saveCheckpoint(checkpoint);
+        checkpointChanged = true;
       }
-      if (this.verifiedSandboxIdInMemory === sandboxId) {
+      if (checkpoint && checkpoint.egressSandboxId === entry.sandboxId) {
+        checkpoint.egressSandboxId = null;
+        checkpointChanged = true;
+      }
+      if (this.verifiedSandboxIdInMemory === entry.sandboxId) {
         this.verifiedSandboxIdInMemory = null;
       }
-      if (shouldLog) {
+      if (this.verifiedEgressSandboxIdInMemory === entry.sandboxId) {
+        this.verifiedEgressSandboxIdInMemory = null;
+      }
+      if (
+        entry.role === "pr_exec" &&
+        (checkpoint?.boatUsedByAgent || state.boatSandboxId === entry.sandboxId) &&
+        state.boatVmStatus !== "cleaned"
+      ) {
         state.boatVmStatus = "cleaned";
         state.steps.push({
           ts: Date.now(),
           stage: "cleanup",
-          message: `Tore down ${reasonLabel} Boat.dev VM (${sandboxId})`
+          message: `Tore down ${reasonLabel} Boat.dev VM (${entry.sandboxId})`
         });
         if (state.steps.length > 80) state.steps = state.steps.slice(-80);
       }
-    } catch (err) {
-      console.error("PrReviewer Boat VM cleanup failed:", err instanceof Error ? err.message : String(err));
     }
+
+    if (checkpoint && checkpointChanged) {
+      this.saveCheckpoint(checkpoint);
+    }
+    this.savePendingCleanup({ entries: remaining, attempts: pending.attempts });
   }
 
   private async markFailed(
@@ -1158,8 +1312,7 @@ export class PrReviewer extends DurableObject<Env> {
     if (state.steps.length > 80) state.steps = state.steps.slice(-80);
     await this.cleanupBoatSandbox(state, checkpoint, "orphaned");
     this.clearCheckpoint();
-    await this.persistState(state);
-    await this.syncPrUsageRollup(state.repo, state.prNumber);
+    await this.persistTerminalState(state);
     return state;
   }
 
@@ -1225,6 +1378,38 @@ export class PrReviewer extends DurableObject<Env> {
     return state;
   }
 
+  private async drainPendingTerminalWork(state: ReviewRuntimeState): Promise<void> {
+    const pendingCleanup = this.loadPendingCleanup();
+    if (pendingCleanup.entries.length > 0 && pendingCleanup.attempts < MAX_TERMINAL_RETRY_ATTEMPTS) {
+      pendingCleanup.attempts += 1;
+      this.savePendingCleanup(pendingCleanup);
+      const prevVmStatus = state.boatVmStatus;
+      const prevStepsLen = state.steps.length;
+      await this.cleanupBoatSandbox(state, null, "orphaned");
+      if (state.boatVmStatus !== prevVmStatus || state.steps.length !== prevStepsLen) {
+        const now = Date.now();
+        state.lastHeartbeatAt = now;
+        this.runtime = state;
+        this.writeSqlJson("current", state, now);
+        if (!this.loadPendingD1Sync()) {
+          this.savePendingD1Sync({ attempts: 0 });
+        }
+      }
+    }
+
+    const pendingD1 = this.loadPendingD1Sync();
+    if (pendingD1 && pendingD1.attempts < MAX_TERMINAL_RETRY_ATTEMPTS) {
+      pendingD1.attempts += 1;
+      this.savePendingD1Sync(pendingD1);
+      const ok = await this.flushTerminalD1(state, pendingD1.prSummaryUpdate);
+      if (ok) {
+        this.savePendingD1Sync(null);
+      }
+    }
+
+    await this.syncAlarm(state, Date.now());
+  }
+
   override async alarm(): Promise<void> {
     const state = this.loadState();
     if (!state) {
@@ -1232,7 +1417,7 @@ export class PrReviewer extends DurableObject<Env> {
       return;
     }
     if (state.status !== "running" && state.status !== "queued") {
-      await this.ctx.storage.deleteAlarm().catch(() => undefined);
+      await this.drainPendingTerminalWork(state);
       return;
     }
 
@@ -1275,34 +1460,44 @@ export class PrReviewer extends DurableObject<Env> {
       return;
     }
 
-    // Persist attempt count BEFORE running stage work so an isolate eviction counts toward the cap.
+    // Persist attempt count and claim in-memory execution BEFORE any async progress write so an
+    // interleaving GET /status poll cannot mistake an active retry for an evicted isolate.
     checkpoint.stageAttempts[stageKey] = attempts;
     this.saveCheckpoint(checkpoint);
 
-    if (attempts > 1) {
-      await this.addStep(
-        state,
-        checkpoint.nextStage,
-        `Resuming '${stageKey}' after worker restart (attempt ${attempts}/${MAX_STAGE_ATTEMPTS})`
-      );
-    }
-
     this.executingInMemory = true;
     try {
+      if (attempts > 1) {
+        await this.addStep(
+          state,
+          checkpoint.nextStage,
+          `Resuming '${stageKey}' after worker restart (attempt ${attempts}/${MAX_STAGE_ATTEMPTS})`
+        );
+      }
       await this.executeStage(payload, state, checkpoint);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      if (msg === "REVIEW_CANCELED") {
-        const liveStatus = this.loadState()?.status;
-        if (liveStatus !== "failed") {
-          state.status = "canceled";
-          state.stage = "canceled";
+      const live = this.readSqlJson<ReviewRuntimeState>("current") ?? this.loadState();
+      if (
+        msg === "REVIEW_CANCELED" ||
+        live?.canceled ||
+        live?.status === "canceled" ||
+        state.canceled
+      ) {
+        const finalState = live ?? state;
+        if (finalState.status !== "failed" && finalState.status !== "completed") {
+          finalState.canceled = true;
+          finalState.status = "canceled";
+          finalState.stage = "canceled";
+          finalState.completedAt = finalState.completedAt ?? Date.now();
         }
-        state.completedAt = state.completedAt ?? Date.now();
-        await this.cleanupBoatSandbox(state, checkpoint, "ephemeral");
+        await this.cleanupBoatSandbox(finalState, checkpoint, "ephemeral");
         this.clearCheckpoint();
-        await this.persistState(state);
-        await this.syncPrUsageRollup(payload.repo, payload.prNumber);
+        await this.persistTerminalState(finalState);
+      } else if (live && (live.status === "completed" || live.status === "failed")) {
+        await this.cleanupBoatSandbox(live, checkpoint, "ephemeral");
+        this.clearCheckpoint();
+        await this.persistTerminalState(live);
       } else if (isTransientStageError(msg) && attempts < MAX_STAGE_ATTEMPTS) {
         state.steps.push({
           ts: Date.now(),
@@ -1320,120 +1515,199 @@ export class PrReviewer extends DurableObject<Env> {
     }
   }
 
-  private async persistState(
+  private async writeStateRowToD1(state: ReviewRuntimeState): Promise<boolean> {
+    if (!this.env.ERRORS_DB) return true;
+    const u = state.usage ?? emptyReviewUsage();
+    try {
+      await this.env.ERRORS_DB.prepare(
+        `UPDATE admin_pr_reviews SET
+           head_sha = ?,
+           base_sha = ?,
+           status = ?,
+           stage = ?,
+           mode = ?,
+           provider = ?,
+           risk_tier = ?,
+           specialists_json = ?,
+           coverage_json = ?,
+           diff_patch_id = ?,
+           commit_patch_ids_json = ?,
+           use_boat_vm = ?,
+           boat_sandbox_id = ?,
+           boat_vm_status = ?,
+           boat_logs_json = ?,
+           summary = ?,
+           pr_impact = ?,
+           score = ?,
+           grade = ?,
+           penalty = ?,
+           findings_json = ?,
+           dropped_findings_json = ?,
+           resolved_json = ?,
+           steps_json = ?,
+           input_tokens = ?,
+           cached_input_tokens = ?,
+           output_tokens = ?,
+           reasoning_tokens = ?,
+           total_tokens = ?,
+           llm_calls = ?,
+           estimated_cost_usd = ?,
+           error_message = ?,
+           posted_to_github_at = COALESCE(?, posted_to_github_at),
+           posted_review_id = COALESCE(?, posted_review_id),
+           posted_by = COALESCE(?, posted_by),
+           started_at = ?,
+           completed_at = ?
+         WHERE id = ?`
+      )
+        .bind(
+          state.headSha,
+          state.baseSha,
+          state.status,
+          state.stage,
+          state.mode,
+          state.provider,
+          state.riskTier,
+          JSON.stringify(state.specialists),
+          JSON.stringify(state.coverage ?? {}),
+          state.diffPatchId ?? null,
+          JSON.stringify(state.commitPatchIds ?? []),
+          state.useBoatVm ? 1 : 0,
+          state.boatSandboxId,
+          state.boatVmStatus,
+          JSON.stringify(state.boatLogs),
+          state.summary,
+          state.prImpact,
+          state.score,
+          state.grade,
+          state.penalty,
+          JSON.stringify(state.findings),
+          JSON.stringify(state.droppedFindings),
+          JSON.stringify(state.resolved),
+          JSON.stringify(state.steps),
+          u.inputTokens,
+          u.cachedInputTokens,
+          u.outputTokens,
+          u.reasoningTokens,
+          u.totalTokens,
+          u.llmCalls,
+          u.estimatedCostUsd,
+          state.errorMessage,
+          state.postedToGithubAt,
+          state.postedReviewId,
+          state.postedBy,
+          state.startedAt,
+          state.completedAt,
+          state.reviewId
+        )
+        .run();
+      return true;
+    } catch (err) {
+      console.error("PrReviewer D1 sync error:", err instanceof Error ? err.message : String(err));
+      return false;
+    }
+  }
+
+  private async syncPrUsageRollup(repo: string, prNumber: number): Promise<boolean> {
+    if (!this.env.ERRORS_DB) return true;
+    try {
+      await this.env.ERRORS_DB.prepare(
+        `UPDATE admin_pull_requests SET
+           total_review_tokens = COALESCE((SELECT SUM(total_tokens) FROM admin_pr_reviews WHERE repo = ? AND pr_number = ?), 0),
+           total_review_cost_usd = COALESCE((SELECT SUM(estimated_cost_usd) FROM admin_pr_reviews WHERE repo = ? AND pr_number = ?), 0),
+           review_count = COALESCE((SELECT COUNT(*) FROM admin_pr_reviews WHERE repo = ? AND pr_number = ?), 0)
+         WHERE repo = ? AND pr_number = ?`
+      )
+        .bind(repo, prNumber, repo, prNumber, repo, prNumber, repo, prNumber)
+        .run();
+      return true;
+    } catch (err) {
+      console.error("PrReviewer PR usage rollup error:", err instanceof Error ? err.message : String(err));
+      return false;
+    }
+  }
+
+  private async flushTerminalD1(
     state: ReviewRuntimeState,
-    options?: { readonly nextAlarmMs?: number | null }
+    prSummaryUpdate?: PendingD1PrSummaryUpdate
+  ): Promise<boolean> {
+    if (!this.env.ERRORS_DB) return true;
+    const stateOk = await this.writeStateRowToD1(state);
+    let summaryOk = true;
+    if (prSummaryUpdate) {
+      try {
+        await this.env.ERRORS_DB.prepare(
+          `UPDATE admin_pull_requests SET
+             latest_review_id = ?,
+             latest_score = ?,
+             latest_grade = ?,
+             open_p0_count = ?,
+             open_p1_count = ?,
+             open_p2_count = ?
+           WHERE repo = ? AND pr_number = ?`
+        )
+          .bind(
+            prSummaryUpdate.reviewId,
+            prSummaryUpdate.score,
+            prSummaryUpdate.grade,
+            prSummaryUpdate.p0,
+            prSummaryUpdate.p1,
+            prSummaryUpdate.p2,
+            state.repo,
+            state.prNumber
+          )
+          .run();
+      } catch (err) {
+        console.error("PrReviewer PR summary D1 sync error:", err instanceof Error ? err.message : String(err));
+        summaryOk = false;
+      }
+    }
+    const rollupOk = await this.syncPrUsageRollup(state.repo, state.prNumber);
+    return stateOk && summaryOk && rollupOk;
+  }
+
+  private async persistTerminalState(
+    state: ReviewRuntimeState,
+    prSummaryUpdate?: PendingD1PrSummaryUpdate
   ): Promise<void> {
     this.runtime = state;
     const now = Date.now();
     state.lastHeartbeatAt = now;
     this.writeSqlJson("current", state, now);
 
-    await this.syncAlarm(state, now, options?.nextAlarmMs);
-
-    if (!this.env.ERRORS_DB) return;
-    const u = state.usage ?? emptyReviewUsage();
-    await this.env.ERRORS_DB.prepare(
-      `UPDATE admin_pr_reviews SET
-         head_sha = ?,
-         base_sha = ?,
-         status = ?,
-         stage = ?,
-         mode = ?,
-         provider = ?,
-         risk_tier = ?,
-         specialists_json = ?,
-         coverage_json = ?,
-         diff_patch_id = ?,
-         commit_patch_ids_json = ?,
-         use_boat_vm = ?,
-         boat_sandbox_id = ?,
-         boat_vm_status = ?,
-         boat_logs_json = ?,
-         summary = ?,
-         pr_impact = ?,
-         score = ?,
-         grade = ?,
-         penalty = ?,
-         findings_json = ?,
-         dropped_findings_json = ?,
-         resolved_json = ?,
-         steps_json = ?,
-         input_tokens = ?,
-         cached_input_tokens = ?,
-         output_tokens = ?,
-         reasoning_tokens = ?,
-         total_tokens = ?,
-         llm_calls = ?,
-         estimated_cost_usd = ?,
-         error_message = ?,
-         posted_to_github_at = COALESCE(?, posted_to_github_at),
-         posted_review_id = COALESCE(?, posted_review_id),
-         posted_by = COALESCE(?, posted_by),
-         started_at = ?,
-         completed_at = ?
-       WHERE id = ?`
-    )
-      .bind(
-        state.headSha,
-        state.baseSha,
-        state.status,
-        state.stage,
-        state.mode,
-        state.provider,
-        state.riskTier,
-        JSON.stringify(state.specialists),
-        JSON.stringify(state.coverage ?? {}),
-        state.diffPatchId ?? null,
-        JSON.stringify(state.commitPatchIds ?? []),
-        state.useBoatVm ? 1 : 0,
-        state.boatSandboxId,
-        state.boatVmStatus,
-        JSON.stringify(state.boatLogs),
-        state.summary,
-        state.prImpact,
-        state.score,
-        state.grade,
-        state.penalty,
-        JSON.stringify(state.findings),
-        JSON.stringify(state.droppedFindings),
-        JSON.stringify(state.resolved),
-        JSON.stringify(state.steps),
-        u.inputTokens,
-        u.cachedInputTokens,
-        u.outputTokens,
-        u.reasoningTokens,
-        u.totalTokens,
-        u.llmCalls,
-        u.estimatedCostUsd,
-        state.errorMessage,
-        state.postedToGithubAt,
-        state.postedReviewId,
-        state.postedBy,
-        state.startedAt,
-        state.completedAt,
-        state.reviewId
-      )
-      .run()
-      .catch((err) => {
-        console.error("PrReviewer D1 sync error:", err instanceof Error ? err.message : String(err));
+    const existingPending = this.loadPendingD1Sync();
+    const mergedSummary = prSummaryUpdate ?? existingPending?.prSummaryUpdate;
+    if (this.env.ERRORS_DB) {
+      this.savePendingD1Sync({
+        attempts: existingPending?.attempts ?? 0,
+        ...(mergedSummary ? { prSummaryUpdate: mergedSummary } : {})
       });
+      const ok = await this.flushTerminalD1(state, mergedSummary);
+      if (ok) {
+        this.savePendingD1Sync(null);
+      }
+    } else {
+      this.savePendingD1Sync(null);
+    }
+
+    await this.syncAlarm(state, now);
   }
 
-  private async syncPrUsageRollup(repo: string, prNumber: number): Promise<void> {
-    if (!this.env.ERRORS_DB) return;
-    await this.env.ERRORS_DB.prepare(
-      `UPDATE admin_pull_requests SET
-         total_review_tokens = COALESCE((SELECT SUM(total_tokens) FROM admin_pr_reviews WHERE repo = ? AND pr_number = ?), 0),
-         total_review_cost_usd = COALESCE((SELECT SUM(estimated_cost_usd) FROM admin_pr_reviews WHERE repo = ? AND pr_number = ?), 0),
-         review_count = COALESCE((SELECT COUNT(*) FROM admin_pr_reviews WHERE repo = ? AND pr_number = ?), 0)
-       WHERE repo = ? AND pr_number = ?`
-    )
-      .bind(repo, prNumber, repo, prNumber, repo, prNumber, repo, prNumber)
-      .run()
-      .catch((err) => {
-        console.error("PrReviewer PR usage rollup error:", err instanceof Error ? err.message : String(err));
-      });
+  private async persistState(
+    state: ReviewRuntimeState,
+    options?: { readonly nextAlarmMs?: number | null }
+  ): Promise<void> {
+    if (state.status !== "running" && state.status !== "queued") {
+      await this.persistTerminalState(state);
+      return;
+    }
+    this.runtime = state;
+    const now = Date.now();
+    state.lastHeartbeatAt = now;
+    this.writeSqlJson("current", state, now);
+
+    await this.syncAlarm(state, now, options?.nextAlarmMs);
+    await this.writeStateRowToD1(state);
   }
 
   private async addStep(state: ReviewRuntimeState, stage: string, message: string, detail?: string): Promise<void> {
@@ -1465,10 +1739,11 @@ export class PrReviewer extends DurableObject<Env> {
         state.status = "canceled";
         state.stage = "canceled";
         state.completedAt = Date.now();
+        state.steps.push({ ts: Date.now(), stage: "canceled", message: "Review canceled by admin." });
+        if (state.steps.length > 80) state.steps = state.steps.slice(-80);
         await this.cleanupBoatSandbox(state, this.loadCheckpoint(), "ephemeral");
         this.clearCheckpoint();
-        await this.addStep(state, "canceled", "Review canceled by admin.");
-        await this.syncPrUsageRollup(state.repo, state.prNumber);
+        await this.persistTerminalState(state);
       }
       return json({ ok: true, status: state.status });
     }
@@ -1532,12 +1807,15 @@ export class PrReviewer extends DurableObject<Env> {
         nextStage: "scoping",
         stageAttempts: {},
         activeSandboxId: null,
+        egressSandboxId: null,
         boatCheckedOut: false,
         boatUsedByAgent: false,
         preferBoatEgress: false
       };
       this.savePayload(payload);
       this.saveCheckpoint(initialCheckpoint);
+      this.savePendingCleanup({ entries: [], attempts: 0 });
+      this.savePendingD1Sync(null);
       await this.persistState(initial, { nextAlarmMs: STAGE_ALARM_DELAY_MS });
       return json({ ok: true, state: initial }, 202);
     }
@@ -1649,36 +1927,85 @@ export class PrReviewer extends DurableObject<Env> {
     state.provider = creds.primary.kind;
 
     await this.addStep(state, "scoping", `Fetching PR #${payload.prNumber} metadata and changed files via Zeron Bot`);
-    const prRes = await fetchSinglePullRequest(botTok.token, payload.repo, payload.prNumber);
-    if (!prRes.ok) throw new Error(prRes.error);
-    const pr = prRes.pr;
-    state.headSha = pr.headSha;
-    state.baseSha = pr.baseSha;
-    this.checkCanceled(state);
 
-    const [files, agentsMd, priorReview] = await Promise.all([
-      listPullRequestFiles(botTok.token, payload.repo, payload.prNumber),
-      fetchRepoFileContent(botTok.token, payload.repo, "AGENTS.md", pr.baseSha || pr.baseRef).then(
-        (v) => v ?? fetchRepoFileContent(botTok.token, payload.repo, "CLAUDE.md", pr.baseSha || pr.baseRef)
-      ),
-      this.env.ERRORS_DB
-        ? this.env.ERRORS_DB.prepare(
-            `SELECT id, findings_json FROM admin_pr_reviews
-             WHERE repo = ? AND pr_number = ? AND status = 'completed' AND id != ?
-             ORDER BY created_at DESC LIMIT 1`
-          )
-            .bind(payload.repo, payload.prNumber, payload.reviewId)
-            .first<{ id: string; findings_json: string }>()
-            .catch(() => null)
-        : Promise.resolve(null)
-    ]);
+    // Bind PR metadata, changed files, and rebase fingerprints to a single immutable (baseSha, headSha)
+    // revision. Because GitHub's PR files and commits endpoints accept a mutable PR number, recheck both
+    // SHAs after fetching and discard/retry if a push moved the PR mid-scoping.
+    let pr: GitHubPrSummary | null = null;
+    let files: readonly PrFileSummary[] = [];
+    let agentsMd: string | undefined;
+    let priorReview: { id: string; findings_json: string } | null = null;
+    let rebaseSig: { readonly diffPatchId: string | null; readonly commitPatchIds: readonly CommitPatchFingerprint[] } = {
+      diffPatchId: null,
+      commitPatchIds: []
+    };
 
-    const rebaseSig = await computePrRebaseSignature(
-      botTok.token,
-      payload.repo,
-      payload.prNumber,
-      files
-    ).catch(() => ({ diffPatchId: null, commitPatchIds: [] as CommitPatchFingerprint[] }));
+    for (let revAttempt = 0; revAttempt < MAX_SCOPING_REVISION_RETRIES; revAttempt++) {
+      const prRes = await fetchSinglePullRequest(botTok.token, payload.repo, payload.prNumber);
+      if (!prRes.ok) throw new Error(prRes.error);
+      const candidatePr = prRes.pr;
+      state.headSha = candidatePr.headSha;
+      state.baseSha = candidatePr.baseSha;
+      this.checkCanceled(state);
+
+      const [fetchedFiles, fetchedAgentsMd, fetchedPriorReview] = await Promise.all([
+        listPullRequestFiles(botTok.token, payload.repo, payload.prNumber),
+        fetchRepoFileContent(botTok.token, payload.repo, "AGENTS.md", candidatePr.baseSha || candidatePr.baseRef).then(
+          (v) => v ?? fetchRepoFileContent(botTok.token, payload.repo, "CLAUDE.md", candidatePr.baseSha || candidatePr.baseRef)
+        ),
+        this.env.ERRORS_DB
+          ? this.env.ERRORS_DB.prepare(
+              `SELECT id, findings_json FROM admin_pr_reviews
+               WHERE repo = ? AND pr_number = ? AND status = 'completed' AND id != ?
+               ORDER BY created_at DESC LIMIT 1`
+            )
+              .bind(payload.repo, payload.prNumber, payload.reviewId)
+              .first<{ id: string; findings_json: string }>()
+              .catch(() => null)
+          : Promise.resolve(null)
+      ]);
+      this.checkCanceled(state);
+
+      const candidateRebaseSig = await computePrRebaseSignature(
+        botTok.token,
+        payload.repo,
+        payload.prNumber,
+        fetchedFiles,
+        { expectedHeadSha: candidatePr.headSha }
+      ).catch(() => ({ diffPatchId: null, commitPatchIds: [] as CommitPatchFingerprint[] }));
+      this.checkCanceled(state);
+
+      const afterPrRes = await fetchSinglePullRequest(botTok.token, payload.repo, payload.prNumber);
+      if (!afterPrRes.ok) throw new Error(afterPrRes.error);
+      const commitsTipMatches =
+        candidateRebaseSig.commitPatchIds.length === 0 ||
+        candidateRebaseSig.commitPatchIds[candidateRebaseSig.commitPatchIds.length - 1]?.sha === candidatePr.headSha;
+
+      if (
+        afterPrRes.pr.headSha === candidatePr.headSha &&
+        afterPrRes.pr.baseSha === candidatePr.baseSha &&
+        commitsTipMatches
+      ) {
+        pr = candidatePr;
+        files = fetchedFiles;
+        agentsMd = fetchedAgentsMd;
+        priorReview = fetchedPriorReview;
+        rebaseSig = candidateRebaseSig;
+        break;
+      }
+
+      if (revAttempt + 1 < MAX_SCOPING_REVISION_RETRIES) {
+        await this.addStep(
+          state,
+          "scoping",
+          `PR revision moved during scoping (${candidatePr.headSha.slice(0, 8)} → ${afterPrRes.pr.headSha.slice(0, 8)}); re-scoping against updated revision`
+        );
+      }
+    }
+
+    if (!pr) {
+      throw new Error("PR head/base revision moved during scoping; retrying automatically.");
+    }
 
     const risk = classifyPrRisk(files, {
       additions: pr.additions,
@@ -1833,10 +2160,26 @@ export class PrReviewer extends DurableObject<Env> {
       return boatProvider;
     };
 
-    const ensureBoatSandbox = async (forAgentVm: boolean, reason: string): Promise<string> => {
+    const waitForSandboxReady = async (provider: BoatProvider, sandboxId: string): Promise<void> => {
+      const deadline = Date.now() + 60_000;
+      while (Date.now() < deadline) {
+        this.checkCanceled(state);
+        const info = await provider.get(sandboxId);
+        if (info.state === "ready") {
+          return;
+        }
+        if (info.state === "error" || info.state === "deleted") {
+          throw new Error(`Boat.dev VM failed to start (${info.error ?? info.state})`);
+        }
+        await sleep(1500);
+      }
+      throw new Error(`Boat.dev VM (${sandboxId}) did not become ready within 60s`);
+    };
+
+    // Provision the PR code-execution VM ONLY (never receives pooled model bearer credentials).
+    const ensurePrExecSandbox = async (reason: string): Promise<string> => {
       const provider = getBoatProvider();
 
-      // Verify restored sandbox from an earlier stage/isolate is still alive
       if (checkpoint.activeSandboxId && this.verifiedSandboxIdInMemory !== checkpoint.activeSandboxId) {
         try {
           const info = await provider.get(checkpoint.activeSandboxId);
@@ -1855,55 +2198,86 @@ export class PrReviewer extends DurableObject<Env> {
       }
 
       if (!checkpoint.activeSandboxId) {
-        if (forAgentVm) {
-          checkpoint.boatUsedByAgent = true;
-          this.saveCheckpoint(checkpoint);
-          state.boatVmStatus = "provisioning";
-          await this.addStep(state, "boat_vm_testing", `Spinning up Boat.dev VM (${payload.boatMachine})`, reason);
-        }
+        checkpoint.boatUsedByAgent = true;
+        this.saveCheckpoint(checkpoint);
+        state.boatVmStatus = "provisioning";
+        await this.addStep(state, "boat_vm_testing", `Spinning up Boat.dev VM (${payload.boatMachine})`, reason);
         const created = await provider.create({
           machine: payload.boatMachine,
           ttlSeconds: 900,
           env: {
             ZERON_REVIEW_ID: payload.reviewId,
             ZERON_REVIEW_REPO: payload.repo,
+            ZERON_SANDBOX_ROLE: "pr_exec",
             CI: "true"
           },
           idempotencyKey: `prrev-${payload.reviewId}`
         });
+        this.trackSandboxForCleanup(created.sandboxId, "pr_exec");
+        if (checkpoint.egressSandboxId && created.sandboxId === checkpoint.egressSandboxId) {
+          throw new Error("Refusing to execute untrusted PR code inside the authenticated model egress relay.");
+        }
         checkpoint.activeSandboxId = created.sandboxId;
         this.saveCheckpoint(checkpoint);
-        if (forAgentVm) {
-          state.boatSandboxId = created.sandboxId;
-          await this.persistState(state);
-        }
+        state.boatSandboxId = created.sandboxId;
+        await this.persistState(state);
 
-        const deadline = Date.now() + 60_000;
-        while (Date.now() < deadline) {
-          this.checkCanceled(state);
-          const info = await provider.get(checkpoint.activeSandboxId);
-          if (info.state === "ready") {
-            this.verifiedSandboxIdInMemory = checkpoint.activeSandboxId;
-            break;
-          }
-          if (info.state === "error" || info.state === "deleted") {
-            throw new Error(`Boat.dev VM failed to start (${info.error ?? info.state})`);
-          }
-          await sleep(1500);
-        }
-      } else if (forAgentVm && !checkpoint.boatUsedByAgent) {
-        checkpoint.boatUsedByAgent = true;
-        this.saveCheckpoint(checkpoint);
-        state.boatSandboxId = checkpoint.activeSandboxId;
-        state.boatVmStatus = "running";
-        await this.addStep(state, "boat_vm_testing", `Activating Boat.dev VM (${payload.boatMachine})`, reason);
+        await waitForSandboxReady(provider, created.sandboxId);
+        this.verifiedSandboxIdInMemory = created.sandboxId;
       }
 
       return checkpoint.activeSandboxId;
     };
 
+    // Provision a dedicated authenticated model-egress relay VM ONLY (never checks out or runs PR code).
+    const ensureEgressRelaySandbox = async (): Promise<string> => {
+      const provider = getBoatProvider();
+
+      if (checkpoint.egressSandboxId && this.verifiedEgressSandboxIdInMemory !== checkpoint.egressSandboxId) {
+        try {
+          const info = await provider.get(checkpoint.egressSandboxId);
+          if (info.state === "ready") {
+            this.verifiedEgressSandboxIdInMemory = checkpoint.egressSandboxId;
+          } else {
+            checkpoint.egressSandboxId = null;
+            this.saveCheckpoint(checkpoint);
+          }
+        } catch {
+          checkpoint.egressSandboxId = null;
+          this.saveCheckpoint(checkpoint);
+        }
+      }
+
+      if (!checkpoint.egressSandboxId) {
+        const created = await provider.create({
+          machine: payload.boatMachine,
+          ttlSeconds: 900,
+          env: {
+            ZERON_REVIEW_ID: payload.reviewId,
+            ZERON_SANDBOX_ROLE: "model_egress"
+          },
+          idempotencyKey: `prrev-egress-${payload.reviewId}`
+        });
+        this.trackSandboxForCleanup(created.sandboxId, "egress");
+        if (checkpoint.activeSandboxId && created.sandboxId === checkpoint.activeSandboxId) {
+          throw new Error("Refusing to send model credentials into the untrusted PR execution VM.");
+        }
+        checkpoint.egressSandboxId = created.sandboxId;
+        this.saveCheckpoint(checkpoint);
+
+        await waitForSandboxReady(provider, created.sandboxId);
+        this.verifiedEgressSandboxIdInMemory = created.sandboxId;
+      }
+
+      if (checkpoint.activeSandboxId && checkpoint.egressSandboxId === checkpoint.activeSandboxId) {
+        throw new Error("Refusing to send model credentials into the untrusted PR execution VM.");
+      }
+
+      return checkpoint.egressSandboxId;
+    };
+
     const ensureBoatCheckout = async (headSha: string, baseSha: string, reason: string): Promise<string> => {
-      const sandboxId = await ensureBoatSandbox(true, reason);
+      const sandboxId = await ensurePrExecSandbox(reason);
       if (!checkpoint.boatCheckedOut) {
         state.boatVmStatus = "running";
         await this.addStep(state, "boat_vm_testing", `Checking out ${payload.repo} @ ${headSha.slice(0, 8)} inside Boat.dev VM`);
@@ -2303,7 +2677,7 @@ export class PrReviewer extends DurableObject<Env> {
       endpoint: string,
       body: Record<string, unknown>
     ): Promise<{ ok: true; result: LlmResponseResult } | { ok: false; status: number; bodyText: string }> => {
-      const sandboxId = await ensureBoatSandbox(false, "ChatGPT API egress");
+      const sandboxId = await ensureEgressRelaySandbox();
       const bodyB64 = utf8ToBase64(JSON.stringify(body));
       const chunkSize = 24_000;
 
@@ -2311,7 +2685,7 @@ export class PrReviewer extends DurableObject<Env> {
         const chunk = bodyB64.slice(offset, offset + chunkSize);
         const writeCmd =
           offset === 0
-            ? `rm -f /tmp/.req.b64 /tmp/.req.json /tmp/.resp.out && printf '%s' ${shellQuote(chunk)} > /tmp/.req.b64`
+            ? `umask 077 && rm -f /tmp/.req.b64 /tmp/.req.json /tmp/.resp.out /tmp/.curl.cfg && printf '%s' ${shellQuote(chunk)} > /tmp/.req.b64`
             : `printf '%s' ${shellQuote(chunk)} >> /tmp/.req.b64`;
         const writeRes = await getBoatProvider().exec(sandboxId, {
           command: `bash -c ${shellQuote(writeCmd)}`,
@@ -2319,24 +2693,31 @@ export class PrReviewer extends DurableObject<Env> {
         });
         if (writeRes.exitCode !== 0) {
           throw new Error(
-            `Failed to stage LLM payload in Boat VM (exit ${writeRes.exitCode}): ${writeRes.stderr.slice(0, 200)}`
+            `Failed to stage LLM payload in egress relay (exit ${writeRes.exitCode}): ${writeRes.stderr.slice(0, 200)}`
           );
         }
       }
 
-      const curlArgs = [
-        `curl -sS --max-time 165 -o /tmp/.resp.out -w '__HTTP_STATUS__:%{http_code}\\n' -X POST ${shellQuote(endpoint)}`,
-        `-H 'content-type: application/json'`,
-        `-H 'accept: text/event-stream'`,
-        `-H ${shellQuote(`authorization: Bearer ${cred.accessToken}`)}`,
-        `-H 'OpenAI-Beta: responses=experimental'`,
-        `-H 'originator: codex_cli_rs'`,
-        `-H 'user-agent: codex_cli_rs/0.169.0'`,
-        ...(cred.accountId ? [`-H ${shellQuote(`chatgpt-account-id: ${cred.accountId}`)}`] : []),
-        `--data-binary @/tmp/.req.json`
-      ].join(" ");
+      const sanitizeCurlCfg = (value: string) => value.replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/[\r\n]/g, "");
+      const curlCfgLines = [
+        `header = "content-type: application/json"`,
+        `header = "accept: text/event-stream"`,
+        `header = "authorization: Bearer ${sanitizeCurlCfg(cred.accessToken)}"`,
+        `header = "OpenAI-Beta: responses=experimental"`,
+        `header = "originator: codex_cli_rs"`,
+        `header = "user-agent: codex_cli_rs/0.169.0"`,
+        ...(cred.accountId ? [`header = "chatgpt-account-id: ${sanitizeCurlCfg(cred.accountId)}"`] : [])
+      ].join("\n");
+      const curlCfgB64 = utf8ToBase64(`${curlCfgLines}\n`);
 
-      const proxyCmd = `base64 -d /tmp/.req.b64 > /tmp/.req.json && ${curlArgs} && cat /tmp/.resp.out; rc=$?; rm -f /tmp/.req.b64 /tmp/.req.json /tmp/.resp.out; exit $rc`;
+      const proxyCmd = [
+        "umask 077",
+        "trap 'rm -f /tmp/.req.b64 /tmp/.req.json /tmp/.resp.out /tmp/.curl.cfg' EXIT",
+        `printf '%s' ${shellQuote(curlCfgB64)} | base64 -d > /tmp/.curl.cfg`,
+        "base64 -d /tmp/.req.b64 > /tmp/.req.json",
+        `curl -sS --max-time 165 -K /tmp/.curl.cfg -o /tmp/.resp.out -w '__HTTP_STATUS__:%{http_code}\\n' -X POST ${shellQuote(endpoint)} --data-binary @/tmp/.req.json`,
+        "cat /tmp/.resp.out"
+      ].join(" && ");
       const execRes = await getBoatProvider().exec(sandboxId, {
         command: `bash -c ${shellQuote(proxyCmd)}`,
         timeoutSeconds: 180
@@ -2394,7 +2775,10 @@ export class PrReviewer extends DurableObject<Env> {
 
       const tryRefreshAndRetry = async (): Promise<LlmResponseResult | null> => {
         if (!isChatGpt || retriedAuth) return null;
-        const refreshed = await refreshStoredChatGptToken(this.env, Date.now(), cred.connectionId);
+        const refreshed = await refreshStoredChatGptToken(this.env, Date.now(), cred.connectionId, {
+          force: true,
+          staleAccessToken: cred.accessToken
+        });
         if (!refreshed.ok) return null;
         const nextCred: ResolvedLlmCredential = {
           kind: "chatgpt",
@@ -3297,8 +3681,9 @@ export class PrReviewer extends DurableObject<Env> {
       }
     }
 
-    // Belt-and-suspenders cleanup for any remaining Boat VM
+    // Belt-and-suspenders cleanup for any remaining Boat VM (PR execution + egress relay)
     await this.cleanupBoatSandbox(state, checkpoint, "ephemeral");
+    this.checkCanceled(state);
 
     state.status = "completed";
     state.stage = "completed";
@@ -3314,32 +3699,13 @@ export class PrReviewer extends DurableObject<Env> {
     });
     if (state.steps.length > 80) state.steps = state.steps.slice(-80);
     this.clearCheckpoint();
-    await this.persistState(state);
-
-    if (this.env.ERRORS_DB) {
-      await this.env.ERRORS_DB.prepare(
-        `UPDATE admin_pull_requests SET
-           latest_review_id = ?,
-           latest_score = ?,
-           latest_grade = ?,
-           open_p0_count = ?,
-           open_p1_count = ?,
-           open_p2_count = ?
-         WHERE repo = ? AND pr_number = ?`
-      )
-        .bind(
-          payload.reviewId,
-          graded.score,
-          graded.grade,
-          graded.counts.p0,
-          graded.counts.p1,
-          graded.counts.p2,
-          payload.repo,
-          payload.prNumber
-        )
-        .run()
-        .catch(() => undefined);
-      await this.syncPrUsageRollup(payload.repo, payload.prNumber);
-    }
+    await this.persistTerminalState(state, {
+      reviewId: payload.reviewId,
+      score: graded.score,
+      grade: graded.grade,
+      p0: graded.counts.p0,
+      p1: graded.counts.p1,
+      p2: graded.counts.p2
+    });
   }
 }

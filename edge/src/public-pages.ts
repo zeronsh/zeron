@@ -311,13 +311,13 @@ export const handlePublicPagesHost = async (
     });
   }
 
-  // GET /a/:assetId — uploaded media assets, strictly gated by active public page ownership
+  // GET /a/:assetId — uploaded media assets, strictly gated by active public page's live version
   if (parts.length === 2 && parts[0] === "a" && parts[1] && /^as_[a-f0-9]{12,32}$/.test(parts[1])) {
     const assetRow = await env.ERRORS_DB.prepare(
       `SELECT a.id, a.content_type, a.r2_key, a.created_at
        FROM admin_page_assets a
-       INNER JOIN admin_page_asset_links l ON l.asset_id = a.id
-       INNER JOIN admin_pages p ON p.id = l.page_id
+       INNER JOIN admin_page_version_assets l ON l.asset_id = a.id
+       INNER JOIN admin_pages p ON p.id = l.page_id AND p.current_version = l.version
        WHERE a.id = ?1 AND p.deleted_at IS NULL AND p.visibility = 'public'
        LIMIT 1`
     )

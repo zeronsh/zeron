@@ -574,27 +574,22 @@ export const extractReferencedAssetIds = (html: string): string[] => {
   return Array.from(found);
 };
 
-const syncPageAssetLinks = async (
+const buildVersionAssetLinkStmts = (
   db: D1Database,
   pageId: string,
+  version: number,
   html: string,
   nowMs: number
-): Promise<void> => {
+): D1PreparedStatement[] => {
   const assetIds = extractReferencedAssetIds(html);
-  const stmts: D1PreparedStatement[] = [
-    db.prepare("DELETE FROM admin_page_asset_links WHERE page_id = ?1").bind(pageId)
-  ];
-  for (const assetId of assetIds) {
-    stmts.push(
-      db
-        .prepare(
-          `INSERT OR IGNORE INTO admin_page_asset_links (page_id, asset_id, created_at)
-           VALUES (?1, ?2, ?3)`
-        )
-        .bind(pageId, assetId, nowMs)
-    );
-  }
-  await db.batch(stmts);
+  return assetIds.map((assetId) =>
+    db
+      .prepare(
+        `INSERT OR IGNORE INTO admin_page_version_assets (page_id, version, asset_id, created_at)
+         VALUES (?1, ?2, ?3, ?4)`
+      )
+      .bind(pageId, version, assetId, nowMs)
+  );
 };
 
 interface AdminAssetPreviewPayload {
@@ -802,8 +797,8 @@ export const publishPage = async (
         }
       }
 
-      await syncPageAssetLinks(db, existing.id, input.html, nowMs);
-
+      // Unchanged content: immutable asset links for `existing.current_version` were already
+      // committed atomically with that version; never rewrite live links from a no-op publish.
       const refreshed = await findActivePageRow(db, existing.id);
       if (!refreshed) {
         return { ok: false, error: "not_found", message: `Page '${existingRef}' was deleted.`, status: 404 };
@@ -889,10 +884,9 @@ export const publishPage = async (
           actor.name,
           nowMs
         ),
+      ...buildVersionAssetLinkStmts(db, existing.id, nextVersion, input.html, nowMs),
       updatePageStmt
     ]);
-
-    await syncPageAssetLinks(db, existing.id, input.html, nowMs);
 
     await recordAudit(
       db,
@@ -985,10 +979,9 @@ export const publishPage = async (
         actor.email,
         actor.name,
         nowMs
-      )
+      ),
+    ...buildVersionAssetLinkStmts(db, pageId, 1, input.html, nowMs)
   ]);
-
-  await syncPageAssetLinks(db, pageId, input.html, nowMs);
 
   await recordAudit(
     db,
@@ -1178,34 +1171,44 @@ export const rollbackPage = async (
     return { ok: false, error: "version_not_found", message: `Version v${version} was not found for this page.`, status: 404 };
   }
 
-  await db
-    .prepare(
-      `UPDATE admin_pages
-       SET current_version = ?1, current_hash = ?2, current_size_bytes = ?3,
-           title = ?4, description = ?5,
-           updated_by_id = ?6, updated_by_email = ?7, updated_by_name = ?8, updated_at = ?9
-       WHERE id = ?10 AND deleted_at IS NULL`
-    )
-    .bind(
-      target.version,
-      target.content_hash,
-      target.size_bytes,
-      target.title,
-      target.description,
-      actor.userId,
-      actor.email,
-      actor.name,
-      nowMs,
-      existing.id
-    )
-    .run();
-
+  // Ensure legacy pre-migration versions have immutable versioned asset links populated
+  // in the same atomic transaction that switches `current_version`.
+  const rollbackStmts: D1PreparedStatement[] = [];
   if (blobs) {
-    const blob = await blobs.get(pageBlobKey(target.content_hash));
-    if (blob) {
-      await syncPageAssetLinks(db, existing.id, await blob.text(), nowMs);
+    const existingVerAsset = await db
+      .prepare("SELECT 1 AS found FROM admin_page_version_assets WHERE page_id = ?1 AND version = ?2 LIMIT 1")
+      .bind(existing.id, target.version)
+      .first<{ found: number }>();
+    if (!existingVerAsset) {
+      const blob = await blobs.get(pageBlobKey(target.content_hash));
+      if (blob) {
+        rollbackStmts.push(...buildVersionAssetLinkStmts(db, existing.id, target.version, await blob.text(), nowMs));
+      }
     }
   }
+  rollbackStmts.push(
+    db
+      .prepare(
+        `UPDATE admin_pages
+         SET current_version = ?1, current_hash = ?2, current_size_bytes = ?3,
+             title = ?4, description = ?5,
+             updated_by_id = ?6, updated_by_email = ?7, updated_by_name = ?8, updated_at = ?9
+         WHERE id = ?10 AND deleted_at IS NULL`
+      )
+      .bind(
+        target.version,
+        target.content_hash,
+        target.size_bytes,
+        target.title,
+        target.description,
+        actor.userId,
+        actor.email,
+        actor.name,
+        nowMs,
+        existing.id
+      )
+  );
+  await db.batch(rollbackStmts);
 
   await recordAudit(
     db,
@@ -1332,8 +1335,10 @@ export const uploadPageAsset = async (
     stmts.push(
       db
         .prepare(
-          `INSERT OR IGNORE INTO admin_page_asset_links (page_id, asset_id, created_at)
-           VALUES (?1, ?2, ?3)`
+          `INSERT OR IGNORE INTO admin_page_version_assets (page_id, version, asset_id, created_at)
+           SELECT id, current_version, ?2, ?3
+           FROM admin_pages
+           WHERE id = ?1 AND deleted_at IS NULL`
         )
         .bind(linkedPageId, assetId, nowMs)
     );

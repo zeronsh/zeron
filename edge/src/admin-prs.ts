@@ -1102,7 +1102,22 @@ export const tryCarryReviewAcrossRebaseService = async (
     }
   }
 
-  const currentSig = await computePrRebaseSignature(bot.token, options.repo, options.prNumber);
+  const currentSig = await computePrRebaseSignature(
+    bot.token,
+    options.repo,
+    options.prNumber,
+    undefined,
+    { expectedHeadSha: currentHeadSha }
+  );
+  // Recheck PR head/base after PR-number endpoints to ensure files and commits belong to one immutable revision.
+  const verifyPr = await fetchSinglePullRequest(bot.token, options.repo, options.prNumber);
+  if (
+    !verifyPr.ok ||
+    verifyPr.pr.headSha !== currentHeadSha ||
+    (currentBaseSha && verifyPr.pr.baseSha !== currentBaseSha)
+  ) {
+    return { carried: false, reason: "PR head or base revision moved during rebase verification." };
+  }
   const check = verifyPatchIdenticalRebase(priorSig, currentSig);
   if (!check.identical) {
     return { carried: false, reason: check.reason };

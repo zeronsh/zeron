@@ -39,6 +39,7 @@ import {
   type AdminMcpConsentPayload,
   type AdminSession
 } from "./admin-auth";
+import { openAdminSecret, sealAdminSecret } from "./admin-crypto";
 import type { Env } from "./env";
 import { getUser, listOrgs, WorkOsAuthFailed } from "./workos";
 
@@ -244,15 +245,30 @@ const mintTokenPair = async (
   };
 };
 
-const revokeRefreshFamily = async (db: D1Database, familyId: string, nowMs: number): Promise<void> => {
-  await db
-    .prepare(
-      `UPDATE admin_oauth_refresh_tokens
-       SET revoked_at = ?1
-       WHERE family_id = ?2 AND revoked_at IS NULL`
-    )
-    .bind(nowMs, familyId)
-    .run();
+const revokeRefreshFamily = async (
+  db: D1Database,
+  familyId: string,
+  nowMs: number,
+  clientId = "",
+  userId = ""
+): Promise<void> => {
+  await db.batch([
+    db
+      .prepare(
+        `INSERT INTO admin_oauth_refresh_families (family_id, client_id, user_id, revoked_at, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?4)
+         ON CONFLICT(family_id) DO UPDATE SET
+           revoked_at = COALESCE(admin_oauth_refresh_families.revoked_at, excluded.revoked_at)`
+      )
+      .bind(familyId, clientId, userId, nowMs),
+    db
+      .prepare(
+        `UPDATE admin_oauth_refresh_tokens
+         SET revoked_at = ?1
+         WHERE family_id = ?2 AND revoked_at IS NULL`
+      )
+      .bind(nowMs, familyId)
+  ]);
 };
 
 /**
@@ -297,19 +313,32 @@ export const resolveAdminMcpAuth = async (
     return { ok: false, status: 401, reason: "unauthenticated" };
   }
 
-  // If this token's refresh family has been revoked (e.g. replay detected or access revoked), reject immediately.
-  if (payload.familyId && env.ERRORS_DB) {
-    const revoked = await env.ERRORS_DB.prepare(
-      `SELECT 1 AS revoked FROM admin_oauth_refresh_tokens
+  // Require authoritative D1 revocation check before accepting any OAuth-issued MCP access token.
+  // Fail closed with 503 if D1 is unavailable or the revocation lookup fails.
+  if (!payload.familyId) {
+    return { ok: false, status: 401, reason: "unauthenticated" };
+  }
+  if (!env.ERRORS_DB) {
+    return { ok: false, status: 503, reason: "upstream_unavailable" };
+  }
+  let revoked: { revoked: number } | null;
+  try {
+    revoked = await env.ERRORS_DB.prepare(
+      `SELECT 1 AS revoked FROM admin_oauth_refresh_families
+       WHERE family_id = ?1 AND revoked_at IS NOT NULL
+       UNION ALL
+       SELECT 1 AS revoked FROM admin_oauth_refresh_tokens
        WHERE family_id = ?1 AND revoked_at IS NOT NULL
        LIMIT 1`
     )
       .bind(payload.familyId)
-      .first<{ revoked: number }>()
-      .catch(() => null);
-    if (revoked) {
-      return { ok: false, status: 401, reason: "unauthenticated" };
-    }
+      .first<{ revoked: number }>();
+  } catch (err) {
+    console.error("admin/oauth: token revocation check failed", err instanceof Error ? err.message : String(err));
+    return { ok: false, status: 503, reason: "upstream_unavailable" };
+  }
+  if (revoked) {
+    return { ok: false, status: 401, reason: "unauthenticated" };
   }
 
   const access = await verifyAdminAllowedLive(env, payload);
@@ -742,19 +771,15 @@ export const handleAdminOAuthRoute = async (
       });
     }
 
-    const codeJti = randomToken(24);
+    // Issue a purely random opaque authorization code; store only its SHA-256 digest
+    // and AES-256-GCM sealed grant payload in D1 so WorkOS identity PII never appears in callback URLs.
+    const rawCode = `${MCP_CODE_PREFIX}${randomToken(32)}`;
+    const codeDigest = await sha256B64Url(rawCode);
     const codeExp = nowMs + MCP_CODE_TTL_SECONDS * 1000;
-    await env.ERRORS_DB.prepare(
-      `INSERT INTO admin_oauth_codes (jti, client_id, user_id, expires_at, consumed_at, created_at)
-       VALUES (?1, ?2, ?3, ?4, NULL, ?5)`
-    )
-      .bind(codeJti, payload.clientId, payload.userId, codeExp, nowMs)
-      .run();
-
     const mcpCodePayload: AdminMcpAuthCodePayload = {
       v: 1,
       typ: "mcp_code",
-      jti: codeJti,
+      jti: codeDigest,
       clientId: payload.clientId,
       redirectUri: payload.redirectUri,
       codeChallenge: payload.codeChallenge,
@@ -766,10 +791,17 @@ export const handleAdminOAuthRoute = async (
       orgIds: payload.orgIds,
       exp: codeExp
     };
-    const signedCode = `${MCP_CODE_PREFIX}${await signCookiePayload(secret, mcpCodePayload, "mcp_code")}`;
+    const encryptedGrant = await sealAdminSecret(env, `oauth_code||${codeDigest}`, mcpCodePayload);
+    await env.ERRORS_DB.prepare(
+      `INSERT INTO admin_oauth_codes (jti, client_id, user_id, expires_at, consumed_at, created_at, encrypted_grant)
+       VALUES (?1, ?2, ?3, ?4, NULL, ?5, ?6)`
+    )
+      .bind(codeDigest, payload.clientId, payload.userId, codeExp, nowMs, encryptedGrant)
+      .run();
+
     return mcpCallbackRedirect(
       payload.redirectUri,
-      { code: signedCode, state: payload.clientState },
+      { code: rawCode, state: payload.clientState },
       url,
       false,
       [clearConsentHeader]
@@ -803,22 +835,50 @@ export const handleAdminOAuthRoute = async (
       if (!/^[A-Za-z0-9\-._~]{43,128}$/.test(codeVerifier)) {
         return oauthError("invalid_grant", "Invalid PKCE code_verifier format.");
       }
-      const payload = await verifyCookiePayload<AdminMcpAuthCodePayload>(
-        secret,
-        code.slice(MCP_CODE_PREFIX.length),
-        "mcp_code"
+      const codeDigest = await sha256B64Url(code);
+      const codeRow = await env.ERRORS_DB.prepare(
+        `SELECT jti, client_id, user_id, expires_at, consumed_at, encrypted_grant
+         FROM admin_oauth_codes
+         WHERE jti = ?1`
+      )
+        .bind(codeDigest)
+        .first<{
+          jti: string;
+          client_id: string;
+          user_id: string;
+          expires_at: number;
+          consumed_at: number | null;
+          encrypted_grant: string | null;
+        }>();
+      if (
+        !codeRow ||
+        codeRow.consumed_at !== null ||
+        codeRow.expires_at <= nowMs ||
+        !codeRow.encrypted_grant
+      ) {
+        return oauthError("invalid_grant", "Authorization code is invalid, already used, or expired.");
+      }
+      const payload = await openAdminSecret<AdminMcpAuthCodePayload>(
+        env,
+        `oauth_code||${codeDigest}`,
+        codeRow.encrypted_grant
       );
       if (
         !payload ||
         payload.v !== 1 ||
         payload.typ !== "mcp_code" ||
-        !payload.jti ||
+        payload.jti !== codeDigest ||
         typeof payload.exp !== "number" ||
         payload.exp <= nowMs
       ) {
         return oauthError("invalid_grant", "Authorization code is invalid or expired.");
       }
-      if (payload.clientId !== clientId || payload.redirectUri !== redirectUri) {
+      if (
+        payload.clientId !== clientId ||
+        payload.redirectUri !== redirectUri ||
+        codeRow.client_id !== clientId ||
+        codeRow.user_id !== payload.userId
+      ) {
         return oauthError("invalid_grant", "client_id or redirect_uri mismatch.");
       }
       if (params.resource && normalizeResource(params.resource) !== normalizeResource(payload.resource)) {
@@ -835,14 +895,14 @@ export const handleAdminOAuthRoute = async (
           : oauthError("invalid_grant", "Admin access has been revoked.");
       }
 
-      // Atomically consume the single-use authorization code in D1.
+      // Atomically consume the single-use authorization code and scrub its sealed grant payload in D1.
       const consumed = await env.ERRORS_DB.prepare(
         `UPDATE admin_oauth_codes
-         SET consumed_at = ?1
+         SET consumed_at = ?1, encrypted_grant = NULL
          WHERE jti = ?2 AND client_id = ?3 AND user_id = ?4
            AND consumed_at IS NULL AND expires_at > ?1`
       )
-        .bind(nowMs, payload.jti, payload.clientId, payload.userId)
+        .bind(nowMs, codeDigest, payload.clientId, payload.userId)
         .run();
       if ((consumed.meta?.changes ?? 0) !== 1) {
         return oauthError("invalid_grant", "Authorization code has already been used or expired.");
@@ -851,13 +911,17 @@ export const handleAdminOAuthRoute = async (
       const familyId = randomToken(18);
       const refreshJti = randomToken(24);
       const refreshExp = nowMs + REFRESH_TOKEN_TTL_SECONDS * 1000;
-      await env.ERRORS_DB.prepare(
-        `INSERT INTO admin_oauth_refresh_tokens
-           (jti, family_id, client_id, user_id, expires_at, rotated_at, revoked_at, replaced_by, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, NULL, NULL, NULL, ?6)`
-      )
-        .bind(refreshJti, familyId, payload.clientId, payload.userId, refreshExp, nowMs)
-        .run();
+      await env.ERRORS_DB.batch([
+        env.ERRORS_DB.prepare(
+          `INSERT INTO admin_oauth_refresh_families (family_id, client_id, user_id, revoked_at, created_at)
+           VALUES (?1, ?2, ?3, NULL, ?4)`
+        ).bind(familyId, payload.clientId, payload.userId, nowMs),
+        env.ERRORS_DB.prepare(
+          `INSERT INTO admin_oauth_refresh_tokens
+             (jti, family_id, client_id, user_id, expires_at, rotated_at, revoked_at, replaced_by, created_at)
+           VALUES (?1, ?2, ?3, ?4, ?5, NULL, NULL, NULL, ?6)`
+        ).bind(refreshJti, familyId, payload.clientId, payload.userId, refreshExp, nowMs)
+      ]);
 
       return oauthJson(
         await mintTokenPair(
@@ -918,7 +982,7 @@ export const handleAdminOAuthRoute = async (
           name = [profile.first_name, profile.last_name].filter(Boolean).join(" ").trim() || null;
         } catch (e) {
           if (e instanceof WorkOsAuthFailed && e.status === 404) {
-            await revokeRefreshFamily(env.ERRORS_DB, payload.familyId, nowMs);
+            await revokeRefreshFamily(env.ERRORS_DB, payload.familyId, nowMs, payload.clientId, payload.userId);
             return oauthError("invalid_grant", "WorkOS account no longer exists.");
           }
           return oauthError("temporarily_unavailable", "Could not verify account with WorkOS.", 503);
@@ -934,35 +998,61 @@ export const handleAdminOAuthRoute = async (
       }
 
       if (!isAdminAllowed(env, { userId: payload.userId, email, orgIds })) {
-        await revokeRefreshFamily(env.ERRORS_DB, payload.familyId, nowMs);
+        await revokeRefreshFamily(env.ERRORS_DB, payload.familyId, nowMs, payload.clientId, payload.userId);
         return oauthError("invalid_grant", "Admin access has been revoked.");
       }
 
-      // Atomically rotate the presented refresh token. If already rotated/revoked,
-      // revoke the entire token family immediately (OAuth 2.1 replay protection).
+      // Atomically rotate the presented refresh token AND insert its successor in one D1 transaction,
+      // verifying authoritative family revocation state inside the same transaction so replay revocation
+      // can never interleave and leave an unrevoked successor redeemable.
       const nextRefreshJti = randomToken(24);
-      const rotated = await env.ERRORS_DB.prepare(
-        `UPDATE admin_oauth_refresh_tokens
-         SET rotated_at = ?1, replaced_by = ?2
-         WHERE jti = ?3 AND family_id = ?4 AND client_id = ?5 AND user_id = ?6
-           AND rotated_at IS NULL AND revoked_at IS NULL AND expires_at > ?1`
-      )
-        .bind(nowMs, nextRefreshJti, payload.jti, payload.familyId, payload.clientId, payload.userId)
-        .run();
+      const nextRefreshExp = nowMs + REFRESH_TOKEN_TTL_SECONDS * 1000;
+      const [rotated, inserted] = await env.ERRORS_DB.batch([
+        env.ERRORS_DB.prepare(
+          `UPDATE admin_oauth_refresh_tokens
+           SET rotated_at = ?1, replaced_by = ?2
+           WHERE jti = ?3 AND family_id = ?4 AND client_id = ?5 AND user_id = ?6
+             AND rotated_at IS NULL AND revoked_at IS NULL AND expires_at > ?1
+             AND NOT EXISTS (
+               SELECT 1 FROM admin_oauth_refresh_families
+               WHERE family_id = ?4 AND revoked_at IS NOT NULL
+             )
+             AND NOT EXISTS (
+               SELECT 1 FROM admin_oauth_refresh_tokens
+               WHERE family_id = ?4 AND revoked_at IS NOT NULL
+             )`
+        ).bind(nowMs, nextRefreshJti, payload.jti, payload.familyId, payload.clientId, payload.userId),
+        env.ERRORS_DB.prepare(
+          `INSERT INTO admin_oauth_refresh_tokens
+             (jti, family_id, client_id, user_id, expires_at, rotated_at, revoked_at, replaced_by, created_at)
+           SELECT ?1, ?2, ?3, ?4, ?5, NULL, NULL, NULL, ?6
+           WHERE EXISTS (
+             SELECT 1 FROM admin_oauth_refresh_tokens
+             WHERE jti = ?7 AND family_id = ?2 AND rotated_at = ?6 AND replaced_by = ?1 AND revoked_at IS NULL
+           )
+           AND NOT EXISTS (
+             SELECT 1 FROM admin_oauth_refresh_families
+             WHERE family_id = ?2 AND revoked_at IS NOT NULL
+           )
+           AND NOT EXISTS (
+             SELECT 1 FROM admin_oauth_refresh_tokens
+             WHERE family_id = ?2 AND revoked_at IS NOT NULL
+           )`
+        ).bind(
+          nextRefreshJti,
+          payload.familyId,
+          payload.clientId,
+          payload.userId,
+          nextRefreshExp,
+          nowMs,
+          payload.jti
+        )
+      ]);
 
-      if ((rotated.meta?.changes ?? 0) !== 1) {
-        await revokeRefreshFamily(env.ERRORS_DB, payload.familyId, nowMs);
+      if ((rotated?.meta?.changes ?? 0) !== 1 || (inserted?.meta?.changes ?? 0) !== 1) {
+        await revokeRefreshFamily(env.ERRORS_DB, payload.familyId, nowMs, payload.clientId, payload.userId);
         return oauthError("invalid_grant", "Refresh token has already been used or revoked.");
       }
-
-      const nextRefreshExp = nowMs + REFRESH_TOKEN_TTL_SECONDS * 1000;
-      await env.ERRORS_DB.prepare(
-        `INSERT INTO admin_oauth_refresh_tokens
-           (jti, family_id, client_id, user_id, expires_at, rotated_at, revoked_at, replaced_by, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, NULL, NULL, NULL, ?6)`
-      )
-        .bind(nextRefreshJti, payload.familyId, payload.clientId, payload.userId, nextRefreshExp, nowMs)
-        .run();
 
       return oauthJson(
         await mintTokenPair(

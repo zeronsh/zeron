@@ -193,6 +193,64 @@ const buildChatGptRowId = (ownerUserId: string, payload: ChatGptSealedPayload): 
 };
 
 let ensuredPoolStatsDb: WeakSet<D1Database> | undefined;
+let ensuredRefreshLocksDb: WeakSet<D1Database> | undefined;
+
+const REFRESH_LEASE_MS = 25_000;
+const REFRESH_WAIT_POLL_MS = 250;
+const REFRESH_WAIT_MAX_ATTEMPTS = 16;
+
+const waitMs = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+
+const ensureRefreshLocksTable = async (env: Env): Promise<void> => {
+  if (!env.ERRORS_DB) return;
+  if (!ensuredRefreshLocksDb) ensuredRefreshLocksDb = new WeakSet<D1Database>();
+  if (ensuredRefreshLocksDb.has(env.ERRORS_DB)) return;
+  try {
+    await env.ERRORS_DB.prepare(
+      `CREATE TABLE IF NOT EXISTS admin_refresh_locks (
+         connection_id TEXT PRIMARY KEY,
+         owner_id TEXT NOT NULL,
+         expires_at INTEGER NOT NULL
+       )`
+    ).run();
+    ensuredRefreshLocksDb.add(env.ERRORS_DB);
+  } catch {
+    // Best-effort; migration 0009 creates this table eagerly.
+  }
+};
+
+const tryAcquireRefreshLease = async (
+  db: D1Database,
+  connectionId: string,
+  ownerId: string,
+  nowMs: number
+): Promise<boolean> => {
+  const res = await db
+    .prepare(
+      `INSERT INTO admin_refresh_locks (connection_id, owner_id, expires_at)
+       VALUES (?1, ?2, ?3)
+       ON CONFLICT(connection_id) DO UPDATE SET
+         owner_id = excluded.owner_id,
+         expires_at = excluded.expires_at
+       WHERE admin_refresh_locks.expires_at <= ?4`
+    )
+    .bind(connectionId, ownerId, nowMs + REFRESH_LEASE_MS, nowMs)
+    .run();
+  if ((res.meta?.changes ?? 0) < 1) return false;
+  const check = await db
+    .prepare(`SELECT owner_id FROM admin_refresh_locks WHERE connection_id = ?1`)
+    .bind(connectionId)
+    .first<{ owner_id: string }>();
+  return check?.owner_id === ownerId;
+};
+
+const releaseRefreshLease = async (db: D1Database, connectionId: string, ownerId: string): Promise<void> => {
+  await db
+    .prepare(`DELETE FROM admin_refresh_locks WHERE connection_id = ?1 AND owner_id = ?2`)
+    .bind(connectionId, ownerId)
+    .run()
+    .catch(() => undefined);
+};
 
 const ensurePoolStatsTable = async (env: Env): Promise<void> => {
   if (!env.ERRORS_DB) return;
@@ -663,12 +721,19 @@ export const recordChatGptAccountCooldown = async (
 export const refreshStoredChatGptToken = async (
   env: Env,
   nowMs = Date.now(),
-  connectionId?: string
+  connectionId?: string,
+  options?: {
+    readonly force?: boolean;
+    readonly staleAccessToken?: string;
+    readonly waitPollMs?: number;
+    readonly waitMaxAttempts?: number;
+  }
 ): Promise<
   | { readonly ok: true; readonly connectionId: string; readonly payload: ChatGptSealedPayload }
   | { readonly ok: false; readonly error: string }
 > => {
   if (!env.ERRORS_DB) return { ok: false, error: "ERRORS_DB not configured" };
+  await ensureRefreshLocksTable(env);
 
   let targetId = connectionId?.trim();
   if (!targetId) {
@@ -679,137 +744,220 @@ export const refreshStoredChatGptToken = async (
     targetId = firstConnected?.id ?? WORKSPACE_CHATGPT_ID;
   }
 
-  const row = await env.ERRORS_DB.prepare(
-    `SELECT id, status, encrypted_payload, updated_at FROM admin_connections WHERE id = ? AND provider = 'chatgpt'`
-  )
-    .bind(targetId)
-    .first<{ id: string; status: string; encrypted_payload: string; updated_at: number }>();
-  if (!row || row.status !== "connected") return { ok: false, error: "ChatGPT account is not connected" };
+  const readConnectionRow = () =>
+    env.ERRORS_DB!.prepare(
+      `SELECT id, status, encrypted_payload, last_error, updated_at
+       FROM admin_connections
+       WHERE id = ? AND provider = 'chatgpt'`
+    )
+      .bind(targetId)
+      .first<{
+        id: string;
+        status: string;
+        encrypted_payload: string;
+        last_error: string | null;
+        updated_at: number;
+      }>();
 
-  const aad = aadForChatGptRow(row.id);
-  const current = await openAdminSecret<ChatGptSealedPayload>(env, aad, row.encrypted_payload);
-  if (!current) return { ok: false, error: "Stored ChatGPT credentials could not be decrypted" };
-  if (!current.refreshToken) return { ok: false, error: "No refresh token available; sign in again" };
+  const initialRow = await readConnectionRow();
+  if (!initialRow || initialRow.status !== "connected") {
+    return { ok: false, error: "ChatGPT account is not connected" };
+  }
 
-  const isSiwc = current.authMethod === "siwc";
-  let resp: Response;
-  if (isSiwc) {
-    const clientId = current.siwcClientId?.trim() || env.OPENAI_SIWC_CLIENT_ID?.trim();
-    if (!clientId) {
-      return { ok: false, error: "Sign in with ChatGPT client_id is missing; reconnect this account." };
+  const aad = aadForChatGptRow(initialRow.id);
+  const ownerId = randomToken(16);
+  const pollMs = options?.waitPollMs ?? REFRESH_WAIT_POLL_MS;
+  const maxWaits = options?.waitMaxAttempts ?? REFRESH_WAIT_MAX_ATTEMPTS;
+  const startedRealMs = Date.now();
+  const currentNowMs = () => nowMs + Math.max(0, Date.now() - startedRealMs);
+
+  const isFreshEnough = (payload: ChatGptSealedPayload, refNowMs: number): boolean => {
+    if (options?.staleAccessToken && payload.accessToken !== options.staleAccessToken) {
+      return true;
     }
-    const form = new URLSearchParams({
-      grant_type: "refresh_token",
-      refresh_token: current.refreshToken,
-      client_id: clientId,
-      resource: SIWC_RESOURCE
-    });
-    if (env.OPENAI_SIWC_CLIENT_SECRET?.trim() && env.OPENAI_SIWC_CLIENT_ID?.trim() === clientId) {
-      form.set("client_secret", env.OPENAI_SIWC_CLIENT_SECRET.trim());
+    if (!options?.force && payload.expiresAt !== undefined && payload.expiresAt - refNowMs >= REFRESH_SKEW_MS) {
+      return true;
     }
-    resp = await fetch(SIWC_TOKEN_URL, {
-      method: "POST",
-      headers: { "content-type": "application/x-www-form-urlencoded", accept: "application/json" },
-      body: form.toString()
-    });
-  } else {
-    resp = await fetch(OPENAI_TOKEN_URL, {
-      method: "POST",
-      headers: { "content-type": "application/json", accept: "application/json" },
-      body: JSON.stringify({
-        client_id: OPENAI_CLIENT_ID,
+    return false;
+  };
+
+  let leaseAcquired = await tryAcquireRefreshLease(env.ERRORS_DB, initialRow.id, ownerId, currentNowMs());
+  if (!leaseAcquired) {
+    // Another worker is currently refreshing this connection; wait for its committed update
+    // rather than submitting a duplicate refresh token to OpenAI.
+    for (let attempt = 0; attempt < maxWaits; attempt++) {
+      await waitMs(pollMs);
+      const latest = await readConnectionRow();
+      if (!latest || latest.status !== "connected") {
+        return {
+          ok: false,
+          error: latest?.last_error || "ChatGPT account is not connected"
+        };
+      }
+      const tickNow = currentNowMs();
+      if (latest.updated_at !== initialRow.updated_at) {
+        const latestPayload = await openAdminSecret<ChatGptSealedPayload>(env, aad, latest.encrypted_payload);
+        if (latestPayload && (isFreshEnough(latestPayload, tickNow) || latest.updated_at > initialRow.updated_at)) {
+          return { ok: true, connectionId: latest.id, payload: latestPayload };
+        }
+      }
+      leaseAcquired = await tryAcquireRefreshLease(env.ERRORS_DB, initialRow.id, ownerId, tickNow);
+      if (leaseAcquired) break;
+    }
+  }
+
+  if (!leaseAcquired) {
+    const latest = await readConnectionRow();
+    if (latest && latest.status === "connected" && latest.updated_at !== initialRow.updated_at) {
+      const latestPayload = await openAdminSecret<ChatGptSealedPayload>(env, aad, latest.encrypted_payload);
+      if (latestPayload) {
+        return { ok: true, connectionId: latest.id, payload: latestPayload };
+      }
+    }
+    return { ok: false, error: "ChatGPT token refresh is already in progress; please retry." };
+  }
+
+  try {
+    // Re-read authoritative row under the per-connection lease so we never use a stale refresh token.
+    const row = await readConnectionRow();
+    if (!row || row.status !== "connected") {
+      return { ok: false, error: "ChatGPT account is not connected" };
+    }
+
+    const current = await openAdminSecret<ChatGptSealedPayload>(env, aad, row.encrypted_payload);
+    if (!current) return { ok: false, error: "Stored ChatGPT credentials could not be decrypted" };
+
+    // If another worker already committed a refreshed token right before we acquired the lease, reuse it.
+    if (row.updated_at !== initialRow.updated_at && isFreshEnough(current, nowMs)) {
+      return { ok: true, connectionId: row.id, payload: current };
+    }
+    if (options?.staleAccessToken && current.accessToken !== options.staleAccessToken) {
+      return { ok: true, connectionId: row.id, payload: current };
+    }
+    if (!current.refreshToken) return { ok: false, error: "No refresh token available; sign in again" };
+
+    const isSiwc = current.authMethod === "siwc";
+    let resp: Response;
+    if (isSiwc) {
+      const clientId = current.siwcClientId?.trim() || env.OPENAI_SIWC_CLIENT_ID?.trim();
+      if (!clientId) {
+        return { ok: false, error: "Sign in with ChatGPT client_id is missing; reconnect this account." };
+      }
+      const form = new URLSearchParams({
         grant_type: "refresh_token",
         refresh_token: current.refreshToken,
-        scope: "openid profile email"
-      })
-    });
-  }
+        client_id: clientId,
+        resource: SIWC_RESOURCE
+      });
+      if (env.OPENAI_SIWC_CLIENT_SECRET?.trim() && env.OPENAI_SIWC_CLIENT_ID?.trim() === clientId) {
+        form.set("client_secret", env.OPENAI_SIWC_CLIENT_SECRET.trim());
+      }
+      resp = await fetch(SIWC_TOKEN_URL, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded", accept: "application/json" },
+        body: form.toString()
+      });
+    } else {
+      resp = await fetch(OPENAI_TOKEN_URL, {
+        method: "POST",
+        headers: { "content-type": "application/json", accept: "application/json" },
+        body: JSON.stringify({
+          client_id: OPENAI_CLIENT_ID,
+          grant_type: "refresh_token",
+          refresh_token: current.refreshToken,
+          scope: "openid profile email"
+        })
+      });
+    }
 
-  const nextUpdatedAt = Math.max(nowMs, row.updated_at + 1);
-  const body = (await resp.json().catch(() => undefined)) as Record<string, unknown> | undefined;
-  if (!resp.ok || !body || typeof body.access_token !== "string") {
-    const errMsg =
-      (typeof body?.error_description === "string" && body.error_description) ||
-      (typeof body?.error === "string" && body.error) ||
-      `OpenAI token refresh failed (HTTP ${resp.status})`;
-    const permanent = resp.status === 400 || resp.status === 401;
-    await env.ERRORS_DB.prepare(
+    const nextUpdatedAt = Math.max(nowMs, row.updated_at + 1);
+    const body = (await resp.json().catch(() => undefined)) as Record<string, unknown> | undefined;
+    if (!resp.ok || !body || typeof body.access_token !== "string") {
+      const errMsg =
+        (typeof body?.error_description === "string" && body.error_description) ||
+        (typeof body?.error === "string" && body.error) ||
+        `OpenAI token refresh failed (HTTP ${resp.status})`;
+      const permanent = resp.status === 400 || resp.status === 401;
+      await env.ERRORS_DB.prepare(
+        `UPDATE admin_connections
+         SET status = ?1, last_error = ?2, updated_at = ?3
+         WHERE id = ?4 AND status = 'connected' AND updated_at = ?5`
+      )
+        .bind(permanent ? "needs_reconnect" : "error", errMsg, nextUpdatedAt, row.id, row.updated_at)
+        .run();
+      return { ok: false, error: errMsg };
+    }
+
+    const nextIdToken = typeof body.id_token === "string" ? body.id_token : current.idToken;
+    const nextAccessToken = body.access_token;
+    const nextRefreshToken = typeof body.refresh_token === "string" ? body.refresh_token : current.refreshToken;
+    const id = extractChatGptIdentity(nextIdToken, nextAccessToken);
+    const expiresIn = typeof body.expires_in === "number" ? body.expires_in * 1000 : undefined;
+    const grantedScopes =
+      typeof body.scope === "string" && body.scope.trim()
+        ? body.scope.trim().split(/\s+/)
+        : current.grantedScopes;
+    const next: ChatGptSealedPayload = {
+      accessToken: nextAccessToken,
+      refreshToken: nextRefreshToken,
+      ...(nextIdToken ? { idToken: nextIdToken } : {}),
+      accountId: id.accountId ?? current.accountId,
+      email: id.email ?? current.email,
+      plan: id.plan ?? current.plan,
+      expiresAt: id.expiresAt ?? (expiresIn ? nowMs + expiresIn : current.expiresAt),
+      lastRefresh: nextUpdatedAt,
+      ...(current.authMethod ? { authMethod: current.authMethod } : {}),
+      ...(current.siwcClientId ? { siwcClientId: current.siwcClientId } : {}),
+      ...(current.siwcHostId ? { siwcHostId: current.siwcHostId } : {}),
+      ...(grantedScopes ? { grantedScopes } : {})
+    };
+    const sealed = await sealAdminSecret(env, aad, next);
+    const updated = await env.ERRORS_DB.prepare(
       `UPDATE admin_connections
-       SET status = ?1, last_error = ?2, updated_at = ?3
-       WHERE id = ?4 AND status = 'connected' AND updated_at = ?5`
+       SET account_label = ?1,
+           account_email = ?2,
+           account_id = ?3,
+           plan = ?4,
+           encrypted_payload = ?5,
+           expires_at = ?6,
+           last_refresh_at = ?7,
+           last_error = NULL,
+           updated_at = ?8
+       WHERE id = ?9 AND status = 'connected' AND updated_at = ?10`
     )
-      .bind(permanent ? "needs_reconnect" : "error", errMsg, nextUpdatedAt, row.id, row.updated_at)
+      .bind(
+        next.email ?? next.accountId ?? "ChatGPT Account",
+        next.email ?? null,
+        next.accountId ?? null,
+        next.plan ?? null,
+        sealed,
+        next.expiresAt ?? null,
+        next.lastRefresh,
+        nextUpdatedAt,
+        row.id,
+        row.updated_at
+      )
       .run();
-    return { ok: false, error: errMsg };
-  }
 
-  const nextIdToken = typeof body.id_token === "string" ? body.id_token : current.idToken;
-  const nextAccessToken = body.access_token;
-  const nextRefreshToken = typeof body.refresh_token === "string" ? body.refresh_token : current.refreshToken;
-  const id = extractChatGptIdentity(nextIdToken, nextAccessToken);
-  const expiresIn = typeof body.expires_in === "number" ? body.expires_in * 1000 : undefined;
-  const grantedScopes =
-    typeof body.scope === "string" && body.scope.trim()
-      ? body.scope.trim().split(/\s+/)
-      : current.grantedScopes;
-  const next: ChatGptSealedPayload = {
-    accessToken: nextAccessToken,
-    refreshToken: nextRefreshToken,
-    ...(nextIdToken ? { idToken: nextIdToken } : {}),
-    accountId: id.accountId ?? current.accountId,
-    email: id.email ?? current.email,
-    plan: id.plan ?? current.plan,
-    expiresAt: id.expiresAt ?? (expiresIn ? nowMs + expiresIn : current.expiresAt),
-    lastRefresh: nextUpdatedAt,
-    ...(current.authMethod ? { authMethod: current.authMethod } : {}),
-    ...(current.siwcClientId ? { siwcClientId: current.siwcClientId } : {}),
-    ...(current.siwcHostId ? { siwcHostId: current.siwcHostId } : {}),
-    ...(grantedScopes ? { grantedScopes } : {})
-  };
-  const sealed = await sealAdminSecret(env, aad, next);
-  const updated = await env.ERRORS_DB.prepare(
-    `UPDATE admin_connections
-     SET account_label = ?1,
-         account_email = ?2,
-         account_id = ?3,
-         plan = ?4,
-         encrypted_payload = ?5,
-         expires_at = ?6,
-         last_refresh_at = ?7,
-         last_error = NULL,
-         updated_at = ?8
-     WHERE id = ?9 AND status = 'connected' AND updated_at = ?10`
-  )
-    .bind(
-      next.email ?? next.accountId ?? "ChatGPT Account",
-      next.email ?? null,
-      next.accountId ?? null,
-      next.plan ?? null,
-      sealed,
-      next.expiresAt ?? null,
-      next.lastRefresh,
-      nextUpdatedAt,
-      row.id,
-      row.updated_at
-    )
-    .run();
-
-  if ((updated.meta?.changes ?? 0) === 0) {
-    const latest = await env.ERRORS_DB.prepare(
-      `SELECT status, encrypted_payload FROM admin_connections WHERE id = ?`
-    )
-      .bind(row.id)
-      .first<{ status: string; encrypted_payload: string }>()
-      .catch(() => null);
-    if (!latest || latest.status !== "connected") {
-      return { ok: false, error: "ChatGPT account was disconnected during token refresh" };
+    if ((updated.meta?.changes ?? 0) === 0) {
+      const latest = await env.ERRORS_DB.prepare(
+        `SELECT status, encrypted_payload FROM admin_connections WHERE id = ?`
+      )
+        .bind(row.id)
+        .first<{ status: string; encrypted_payload: string }>()
+        .catch(() => null);
+      if (!latest || latest.status !== "connected") {
+        return { ok: false, error: "ChatGPT account was disconnected during token refresh" };
+      }
+      const latestPayload = await openAdminSecret<ChatGptSealedPayload>(env, aad, latest.encrypted_payload);
+      if (latestPayload) {
+        return { ok: true, connectionId: row.id, payload: latestPayload };
+      }
     }
-    const latestPayload = await openAdminSecret<ChatGptSealedPayload>(env, aad, latest.encrypted_payload);
-    if (latestPayload) {
-      return { ok: true, connectionId: row.id, payload: latestPayload };
-    }
+    return { ok: true, connectionId: row.id, payload: next };
+  } finally {
+    await releaseRefreshLease(env.ERRORS_DB, initialRow.id, ownerId);
   }
-  return { ok: true, connectionId: row.id, payload: next };
 };
 
 /**
@@ -1687,22 +1835,26 @@ export const handleAdminChatGptApi = async (
     const idParam = url.searchParams.get("id")?.trim();
     const targetParam = url.searchParams.get("target")?.trim();
     await ensurePoolStatsTable(env);
+    await ensureRefreshLocksTable(env);
     if (targetParam === "openai_api") {
       await env.ERRORS_DB.prepare(`DELETE FROM admin_connections WHERE id = ?`).bind(WORKSPACE_OPENAI_KEY_ID).run();
     } else if (idParam && idParam !== "all") {
       await env.ERRORS_DB.batch([
         env.ERRORS_DB.prepare(`DELETE FROM admin_connections WHERE id = ? AND provider = 'chatgpt'`).bind(idParam),
-        env.ERRORS_DB.prepare(`DELETE FROM admin_chatgpt_pool_stats WHERE connection_id = ?`).bind(idParam)
+        env.ERRORS_DB.prepare(`DELETE FROM admin_chatgpt_pool_stats WHERE connection_id = ?`).bind(idParam),
+        env.ERRORS_DB.prepare(`DELETE FROM admin_refresh_locks WHERE connection_id = ?`).bind(idParam)
       ]);
     } else if (targetParam === "all") {
       await env.ERRORS_DB.batch([
         env.ERRORS_DB.prepare(`DELETE FROM admin_connections WHERE provider IN ('chatgpt', 'openai_api') AND scope IN ('workspace', 'user')`),
-        env.ERRORS_DB.prepare(`DELETE FROM admin_chatgpt_pool_stats`)
+        env.ERRORS_DB.prepare(`DELETE FROM admin_chatgpt_pool_stats`),
+        env.ERRORS_DB.prepare(`DELETE FROM admin_refresh_locks`)
       ]);
     } else {
       await env.ERRORS_DB.batch([
         env.ERRORS_DB.prepare(`DELETE FROM admin_connections WHERE provider = 'chatgpt' AND scope IN ('workspace', 'user')`),
-        env.ERRORS_DB.prepare(`DELETE FROM admin_chatgpt_pool_stats`)
+        env.ERRORS_DB.prepare(`DELETE FROM admin_chatgpt_pool_stats`),
+        env.ERRORS_DB.prepare(`DELETE FROM admin_refresh_locks`)
       ]);
     }
     return json({

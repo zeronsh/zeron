@@ -3,6 +3,7 @@ import { beforeAll, beforeEach, describe, expect, it } from "vitest";
 import errorsMigrationSql from "../../migrations/0001_errors.sql?raw";
 import pagesMigrationSql from "../../migrations/0002_pages.sql?raw";
 import oauthAssetsMigrationSql from "../../migrations/0004_admin_oauth_and_assets.sql?raw";
+import hardeningMigrationSql from "../../migrations/0009_admin_hardening.sql?raw";
 import { handleAdminDashboard } from "../../src/admin-ui";
 import type { Env } from "../../src/env";
 import { handlePublicPagesHost, isPublicPagesHost } from "../../src/public-pages";
@@ -37,6 +38,7 @@ const clearPageTables = async (db: D1Database) => {
   await db.batch([
     db.prepare("DELETE FROM admin_page_audit"),
     db.prepare("DELETE FROM admin_page_versions"),
+    db.prepare("DELETE FROM admin_page_version_assets"),
     db.prepare("DELETE FROM admin_page_asset_links"),
     db.prepare("DELETE FROM admin_page_assets"),
     db.prepare("DELETE FROM admin_pages")
@@ -94,6 +96,7 @@ describe("Zeron Pages (MCP + Admin API + isolated pages.zeron.sh)", () => {
     await applySql(env.ERRORS_DB, errorsMigrationSql);
     await applySql(env.ERRORS_DB, pagesMigrationSql);
     await applySql(env.ERRORS_DB, oauthAssetsMigrationSql);
+    await applySql(env.ERRORS_DB, hardeningMigrationSql);
   });
 
   beforeEach(async () => {
@@ -473,6 +476,60 @@ describe("Zeron Pages (MCP + Admin API + isolated pages.zeron.sh)", () => {
     const updatedPage = (updated.result?.structuredContent as { page: { visibility: string } }).page;
     expect(updatedPage.visibility).toBe("private");
     expect((await callPublic("https://pages.zeron.sh/race-safe-page", { method: "GET" }, customEnv)).status).toBe(404);
+  });
+
+  it("binds public asset access atomically to the live page version across updates, rollbacks, and no-op republishes", async () => {
+    const customEnv = makeEnv();
+    const svgA = btoa('<svg xmlns="http://www.w3.org/2000/svg"><circle r="4"/></svg>');
+    const svgB = btoa('<svg xmlns="http://www.w3.org/2000/svg"><rect width="8" height="8"/></svg>');
+
+    const upA = await mcpCall(customEnv, "upload_page_asset", { contentType: "image/svg+xml", dataBase64: svgA });
+    const upB = await mcpCall(customEnv, "upload_page_asset", { contentType: "image/svg+xml", dataBase64: svgB });
+    const urlA = String(upA.result?.structuredContent?.url ?? "");
+    const urlB = String(upB.result?.structuredContent?.url ?? "");
+
+    // Publish v1 (public) referencing ONLY asset A
+    const v1 = await mcpCall(customEnv, "publish_page", {
+      slug: "versioned-assets",
+      title: "Versioned Assets v1",
+      visibility: "public",
+      html: `<!doctype html><html><body><img src="${urlA}"></body></html>`
+    });
+    const pageId = (v1.result?.structuredContent as { page: { id: string } }).page.id;
+    expect((await callPublic(urlA, { method: "GET" }, customEnv)).status).toBe(200);
+    expect((await callPublic(urlB, { method: "GET" }, customEnv)).status).toBe(404);
+
+    // Publish v2 referencing ONLY asset B -> asset A immediately becomes 404, asset B becomes 200
+    await mcpCall(customEnv, "publish_page", {
+      pageId,
+      title: "Versioned Assets v2",
+      html: `<!doctype html><html><body><img src="${urlB}"></body></html>`
+    });
+    expect((await callPublic(urlA, { method: "GET" }, customEnv)).status).toBe(404);
+    expect((await callPublic(urlB, { method: "GET" }, customEnv)).status).toBe(200);
+
+    // No-op republish with v2 HTML does not disturb live version's asset access
+    const noop = await mcpCall(customEnv, "publish_page", {
+      pageId,
+      title: "Versioned Assets v2 (meta tweak)",
+      html: `<!doctype html><html><body><img src="${urlB}"></body></html>`
+    });
+    expect(noop.result?.structuredContent?.unchanged).toBe(true);
+    expect((await callPublic(urlA, { method: "GET" }, customEnv)).status).toBe(404);
+    expect((await callPublic(urlB, { method: "GET" }, customEnv)).status).toBe(200);
+
+    // Rollback to v1 immediately restores asset A and revokes asset B
+    await mcpCall(customEnv, "rollback_page", { pageId, version: 1 });
+    expect((await callPublic(urlA, { method: "GET" }, customEnv)).status).toBe(200);
+    expect((await callPublic(urlB, { method: "GET" }, customEnv)).status).toBe(404);
+
+    // Simulate legacy pre-migration v2 missing admin_page_version_assets rows -> rollback backfills atomically from R2
+    await env.ERRORS_DB.prepare("DELETE FROM admin_page_version_assets WHERE page_id = ?1 AND version = 2")
+      .bind(pageId)
+      .run();
+    await mcpCall(customEnv, "rollback_page", { pageId, version: 2 });
+    expect((await callPublic(urlA, { method: "GET" }, customEnv)).status).toBe(404);
+    expect((await callPublic(urlB, { method: "GET" }, customEnv)).status).toBe(200);
   });
 
   it("serves admin SPA HTML with frame-src 'self' for /pages and /pages/:slug", async () => {

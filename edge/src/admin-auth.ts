@@ -595,22 +595,50 @@ export const handleAdminAuthRoute = async (
       cookies[stateCookieName(url)],
       "admin_state"
     );
+    const state = url.searchParams.get("state");
+    const hasUnexpiredState = Boolean(saved?.state && saved.exp && saved.exp > nowMs);
+    const stateMatches = Boolean(
+      hasUnexpiredState && state && saved?.state && (await constantTimeEqualStrings(saved.state, state))
+    );
+    if (!stateMatches || !saved) {
+      // Never clear a valid unexpired pending state cookie on a missing/mismatched callback state,
+      // so an unrelated or forged error callback cannot disrupt an active sign-in flow.
+      const headers: Record<string, string> = {};
+      if (!hasUnexpiredState) {
+        headers["set-cookie"] = clearCookie(stateCookieName(url), url);
+      }
+      return errorPage(
+        "Sign-in expired",
+        "The login state was missing, invalid, or expired. Please try signing in again.",
+        400,
+        "",
+        headers
+      );
+    }
+
     const errParam = url.searchParams.get("error");
     if (errParam) {
-      const desc = url.searchParams.get("error_description") ?? errParam;
-      if (saved?.mcp && saved.exp && saved.exp > nowMs) {
+      if (saved.mcp) {
         return mcpCallbackRedirect(
           saved.mcp.redirectUri,
-          { error: "access_denied", error_description: desc, state: saved.mcp.clientState },
+          { error: "access_denied", error_description: GENERIC_UNAUTHORIZED_OAUTH_DESC, state: saved.mcp.clientState },
           url
         );
       }
-      return errorPage("Sign-in cancelled", desc, 400, "", { "set-cookie": clearCookie(stateCookieName(url), url) });
+      return errorPage("Sign-in cancelled", "Sign-in was cancelled or could not be completed.", 400, "", {
+        "set-cookie": clearCookie(stateCookieName(url), url)
+      });
     }
     const code = url.searchParams.get("code");
-    const state = url.searchParams.get("state");
-    if (!code || !state || !saved?.state || saved.state !== state || !saved.exp || saved.exp <= nowMs) {
-      return errorPage("Sign-in expired", "The login state was missing or expired. Please try signing in again.", 400, "", {
+    if (!code) {
+      if (saved.mcp) {
+        return mcpCallbackRedirect(
+          saved.mcp.redirectUri,
+          { error: "access_denied", error_description: GENERIC_UNAUTHORIZED_OAUTH_DESC, state: saved.mcp.clientState },
+          url
+        );
+      }
+      return errorPage("Sign-in expired", "The authorization code was missing. Please try signing in again.", 400, "", {
         "set-cookie": clearCookie(stateCookieName(url), url)
       });
     }
@@ -620,10 +648,11 @@ export const handleAdminAuthRoute = async (
       exchanged = await exchange(env, env.WORKOS_API_KEY, code);
     } catch (e) {
       const msg = e instanceof WorkOsAuthFailed ? e.message : "Could not complete WorkOS sign-in.";
+      console.warn("admin/auth: WorkOS exchange failed", msg);
       if (saved.mcp) {
         return mcpCallbackRedirect(
           saved.mcp.redirectUri,
-          { error: "access_denied", error_description: msg, state: saved.mcp.clientState },
+          { error: "access_denied", error_description: GENERIC_UNAUTHORIZED_OAUTH_DESC, state: saved.mcp.clientState },
           url
         );
       }

@@ -1,7 +1,9 @@
 import { env, SELF } from "cloudflare:test";
 import { beforeAll, beforeEach, describe, expect, it } from "vitest";
 import migrationSql from "../../migrations/0001_errors.sql?raw";
+import pagesMigrationSql from "../../migrations/0002_pages.sql?raw";
 import oauthAssetsMigrationSql from "../../migrations/0004_admin_oauth_and_assets.sql?raw";
+import hardeningMigrationSql from "../../migrations/0009_admin_hardening.sql?raw";
 import { b64urlEncode } from "../../src/admin-auth";
 import { handleAdminDashboard } from "../../src/admin-ui";
 import type { Env } from "../../src/env";
@@ -38,6 +40,7 @@ const clearTables = async (db: D1Database) => {
     db.prepare("DELETE FROM error_issue_users"),
     db.prepare("DELETE FROM error_issues"),
     db.prepare("DELETE FROM admin_oauth_codes"),
+    db.prepare("DELETE FROM admin_oauth_refresh_families"),
     db.prepare("DELETE FROM admin_oauth_refresh_tokens")
   ]);
 };
@@ -97,7 +100,9 @@ const mcpRpc = (
 describe("admin.zeron.sh MCP server + WorkOS OAuth 2.1", () => {
   beforeAll(async () => {
     await applyMigration(env.ERRORS_DB, migrationSql);
+    await applyMigration(env.ERRORS_DB, pagesMigrationSql);
     await applyMigration(env.ERRORS_DB, oauthAssetsMigrationSql);
+    await applyMigration(env.ERRORS_DB, hardeningMigrationSql);
   });
 
   beforeEach(async () => {
@@ -856,5 +861,210 @@ describe("admin.zeron.sh MCP server + WorkOS OAuth 2.1", () => {
     );
     expect(revokedRefresh.status).toBe(400);
     expect(((await revokedRefresh.json()) as { error: string }).error).toBe("invalid_grant");
+  });
+
+  it("issues opaque authorization codes without WorkOS PII, validates callback state before errors, keeps family revocation atomic, and fails closed on D1 revocation outage", async () => {
+    await workosControl("__users", {
+      id: "user_opaque_admin",
+      email: "secret-admin-identity@zeron.sh",
+      first_name: "Ada",
+      last_name: "Lovelace"
+    });
+    await workosControl("__memberships", {
+      user_id: "user_opaque_admin",
+      organization_id: "org_opaque_staff",
+      role: "admin"
+    });
+
+    const prodEnv: Env = {
+      ...(env as unknown as Env),
+      AUTH_MODE: "workos",
+      WORKOS_CLIENT_ID: "client_test",
+      WORKOS_API_KEY: "sk_workos_test",
+      ADMIN_SESSION_SECRET: "mcp-oauth-hardening-secret",
+      ADMIN_ACCESS: "secret-admin-identity@zeron.sh"
+    };
+
+    const redirectUri = "https://client.example/oauth/cb";
+    const dcr = (await (
+      await callAdmin(
+        "https://admin.zeron.sh/oauth/register",
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ client_name: "Audit Client", redirect_uris: [redirectUri] })
+        },
+        prodEnv
+      )
+    ).json()) as { client_id: string };
+
+    const verifier = "hardening_verifier_0123456789_ABCDEFGHIJKLMNOPQRSTUVWXYZ_abcdefgh";
+    const challenge = await pkceS256(verifier);
+
+    const authUrl = new URL("https://admin.zeron.sh/oauth/authorize");
+    authUrl.searchParams.set("response_type", "code");
+    authUrl.searchParams.set("client_id", dcr.client_id);
+    authUrl.searchParams.set("redirect_uri", redirectUri);
+    authUrl.searchParams.set("code_challenge", challenge);
+    authUrl.searchParams.set("code_challenge_method", "S256");
+    authUrl.searchParams.set("state", "client-state-hardening");
+    authUrl.searchParams.set("resource", "https://admin.zeron.sh/mcp");
+
+    const authRes = await callAdmin(authUrl.toString(), undefined, prodEnv);
+    expect(authRes.status).toBe(302);
+    const workosState = new URL(authRes.headers.get("location")!).searchParams.get("state")!;
+    const stateCookie = extractCookie(authRes, "__Host-zeron_admin_state")!;
+
+    // 1. Callback error with missing/mismatched state MUST return 400 on admin host, NEVER redirect
+    // to MCP client, NEVER leak error_description, and MUST NOT clear the valid state cookie.
+    const forgedErrCb = await callAdmin(
+      "https://admin.zeron.sh/auth/callback?error=server_error&error_description=INTERNAL_WORKOS_SECRET_DETAIL&state=wrong-state",
+      { headers: { cookie: stateCookie } },
+      prodEnv
+    );
+    expect(forgedErrCb.status).toBe(400);
+    expect(forgedErrCb.headers.get("location")).toBeNull();
+    expect(forgedErrCb.headers.get("set-cookie")).toBeNull();
+
+    // 2. Callback error WITH valid state redirects to MCP client with generic description only.
+    const validErrCb = await callAdmin(
+      `https://admin.zeron.sh/auth/callback?error=server_error&error_description=INTERNAL_WORKOS_SECRET_DETAIL&state=${workosState}`,
+      { headers: { cookie: stateCookie } },
+      prodEnv
+    );
+    expect(validErrCb.status).toBe(302);
+    const validErrLoc = new URL(validErrCb.headers.get("location")!);
+    expect(validErrLoc.origin + validErrLoc.pathname).toBe(redirectUri);
+    expect(validErrLoc.searchParams.get("error")).toBe("access_denied");
+    expect(validErrLoc.searchParams.get("error_description")).not.toContain("INTERNAL_WORKOS_SECRET_DETAIL");
+
+    // 3. WorkOS exchange failure also returns generic error_description on MCP redirect.
+    const authResEx = await callAdmin(authUrl.toString(), undefined, prodEnv);
+    const workosStateEx = new URL(authResEx.headers.get("location")!).searchParams.get("state")!;
+    const stateCookieEx = extractCookie(authResEx, "__Host-zeron_admin_state")!;
+    await workosControl("__fail", { path: "/user_management/authenticate", times: 1, status: 500 });
+    const failedExCb = await callAdmin(
+      `https://admin.zeron.sh/auth/callback?code=code:user_opaque_admin&state=${workosStateEx}`,
+      { headers: { cookie: stateCookieEx } },
+      prodEnv
+    );
+    expect(failedExCb.status).toBe(302);
+    const failedExLoc = new URL(failedExCb.headers.get("location")!);
+    expect(failedExLoc.searchParams.get("error")).toBe("access_denied");
+    expect(failedExLoc.searchParams.get("error_description")).not.toContain("500");
+
+    // 4. Complete approval and inspect the issued authorization code: MUST be opaque (zero WorkOS PII).
+    const authResOk = await callAdmin(authUrl.toString(), undefined, prodEnv);
+    const workosStateOk = new URL(authResOk.headers.get("location")!).searchParams.get("state")!;
+    const stateCookieOk = extractCookie(authResOk, "__Host-zeron_admin_state")!;
+    const consentRes = await callAdmin(
+      `https://admin.zeron.sh/auth/callback?code=code:user_opaque_admin&state=${workosStateOk}`,
+      { headers: { cookie: stateCookieOk } },
+      prodEnv
+    );
+    expect(consentRes.status).toBe(200);
+    const consentCookie = extractCookie(consentRes, "__Host-zeron_admin_consent")!;
+    const consentHtml = await consentRes.text();
+    const approveRes = await callAdmin(
+      "https://admin.zeron.sh/oauth/consent",
+      {
+        method: "POST",
+        headers: {
+          origin: "https://admin.zeron.sh",
+          cookie: consentCookie,
+          "content-type": "application/x-www-form-urlencoded"
+        },
+        body: new URLSearchParams({
+          consent_token: parseHiddenInput(consentHtml, "consent_token"),
+          csrf: parseHiddenInput(consentHtml, "csrf"),
+          decision: "approve"
+        }).toString()
+      },
+      prodEnv
+    );
+    expect(approveRes.status).toBe(302);
+    const opaqueCode = new URL(approveRes.headers.get("location")!).searchParams.get("code")!;
+    expect(opaqueCode.startsWith("zmac_")).toBe(true);
+    expect(opaqueCode.length).toBeLessThan(80);
+    expect(opaqueCode).not.toContain("secret-admin-identity");
+    expect(opaqueCode).not.toContain("user_opaque_admin");
+    expect(opaqueCode).not.toContain("Ada");
+    expect(opaqueCode).not.toContain(".");
+
+    // Redeem opaque code and verify encrypted_grant is scrubbed from D1 immediately.
+    const tokenRes = await callAdmin(
+      "https://admin.zeron.sh/oauth/token",
+      {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          grant_type: "authorization_code",
+          code: opaqueCode,
+          redirect_uri: redirectUri,
+          client_id: dcr.client_id,
+          code_verifier: verifier,
+          resource: "https://admin.zeron.sh/mcp"
+        }).toString()
+      },
+      prodEnv
+    );
+    expect(tokenRes.status).toBe(200);
+    const tokens = (await tokenRes.json()) as { access_token: string; refresh_token: string };
+
+    const remainingGrant = await env.ERRORS_DB.prepare(
+      "SELECT COUNT(*) AS cnt FROM admin_oauth_codes WHERE encrypted_grant IS NOT NULL"
+    ).first<{ cnt: number }>();
+    expect(remainingGrant?.cnt).toBe(0);
+
+    // 5. Access token fails closed with 503 if ERRORS_DB is unbound OR if D1 revocation lookup throws.
+    const noDbEnv: Env = { ...prodEnv, ERRORS_DB: undefined };
+    const noDbRes = await mcpRpc(noDbEnv, tokens.access_token, { jsonrpc: "2.0", id: 1, method: "ping" });
+    expect(noDbRes.status).toBe(503);
+
+    const brokenDbEnv: Env = {
+      ...prodEnv,
+      ERRORS_DB: {
+        prepare: () => {
+          throw new Error("D1_OUTAGE_SIMULATED");
+        }
+      } as unknown as D1Database
+    };
+    const brokenDbRes = await mcpRpc(brokenDbEnv, tokens.access_token, { jsonrpc: "2.0", id: 2, method: "ping" });
+    expect(brokenDbRes.status).toBe(503);
+
+    // 6. Revoking authoritative family row blocks refresh rotation even if a token row itself has revoked_at = NULL.
+    const fam = await env.ERRORS_DB.prepare("SELECT family_id FROM admin_oauth_refresh_families LIMIT 1").first<{
+      family_id: string;
+    }>();
+    expect(fam?.family_id).toBeTruthy();
+    await env.ERRORS_DB.prepare("UPDATE admin_oauth_refresh_families SET revoked_at = ?1 WHERE family_id = ?2")
+      .bind(Date.now(), fam!.family_id)
+      .run();
+
+    const blockedRefresh = await callAdmin(
+      "https://admin.zeron.sh/oauth/token",
+      {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          grant_type: "refresh_token",
+          refresh_token: tokens.refresh_token,
+          client_id: dcr.client_id
+        }).toString()
+      },
+      prodEnv
+    );
+    expect(blockedRefresh.status).toBe(400);
+    expect(((await blockedRefresh.json()) as { error: string }).error).toBe("invalid_grant");
+
+    const tokenCountAfterBlocked = await env.ERRORS_DB.prepare(
+      "SELECT COUNT(*) AS cnt FROM admin_oauth_refresh_tokens WHERE family_id = ?1"
+    )
+      .bind(fam!.family_id)
+      .first<{ cnt: number }>();
+    expect(tokenCountAfterBlocked?.cnt).toBe(1);
+
+    const blockedAccess = await mcpRpc(prodEnv, tokens.access_token, { jsonrpc: "2.0", id: 3, method: "ping" });
+    expect(blockedAccess.status).toBe(401);
   });
 });

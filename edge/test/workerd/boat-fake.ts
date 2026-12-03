@@ -47,6 +47,7 @@ export const createBoatFake = () => {
   const byKey = new Map<string, string>();
   const calls: Call[] = [];
   const failures: Failure[] = [];
+  const curlResponses: string[] = [];
 
   const reply = (status: number, body: unknown) =>
     new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
@@ -100,6 +101,15 @@ export const createBoatFake = () => {
     if (url.pathname === "/__fail") {
       failures.push({ times: 1, ...body });
       return reply(200, { ok: true });
+    }
+    if (url.pathname === "/__queue_curl") {
+      curlResponses.length = 0;
+      if (Array.isArray(body?.responses)) {
+        for (const r of body.responses) {
+          curlResponses.push(typeof r === "string" ? r : JSON.stringify(r));
+        }
+      }
+      return reply(200, { ok: true, count: curlResponses.length });
     }
     if (url.pathname === "/__set") {
       const s = sandboxes.get(body.sandboxId);
@@ -206,7 +216,25 @@ export const createBoatFake = () => {
         if (sandbox.state === "error") return error(409, "sandbox_not_running", "No machine to run that on.");
         if (sandbox.stuck) return error(409, "sandbox_not_ready", "Sandbox is still provisioning.");
         if (sandbox.state === "provisioning") sandbox.state = "idle";
-        const quiesce = typeof body?.command === "string" && body.command.includes(" quiesce");
+        const cmd = typeof body?.command === "string" ? body.command : "";
+        if (cmd.includes("__HTTP_STATUS__:")) {
+          const payload =
+            curlResponses.shift() ??
+            JSON.stringify({
+              id: "resp_boat_egress_default",
+              output: [{ type: "message", content: [{ type: "output_text", text: JSON.stringify({ summary: "OK", prImpact: "low", findings: [], resolved: [] }) }] }]
+            });
+          return reply(200, {
+            ok: true,
+            type: "command.finished",
+            success: true,
+            exitCode: 0,
+            stdout: `__HTTP_STATUS__:200\n${payload}`,
+            stderr: "",
+            timedOut: false
+          });
+        }
+        const quiesce = cmd.includes(" quiesce");
         const exitCode = quiesce ? (sandbox.quiesceExit ?? 0) : 0;
         return reply(200, { ok: true, type: "command.finished", success: exitCode === 0, exitCode, stdout: "ok", stderr: exitCode === 0 ? "" : "busy: a turn is in flight", timedOut: false });
       }
