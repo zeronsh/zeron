@@ -340,6 +340,153 @@ async fn real_omp_ask_form_and_system_instructions() {
     }
 }
 
+async fn settle(harness: &OmpHarness, req: RunRequest) -> (Vec<AgentEvent>, String) {
+    let (c, tx, _) = controls("unused");
+    drop(tx);
+    let events: Vec<_> = tokio::time::timeout(
+        Duration::from_secs(90),
+        harness
+            .run(req, c)
+            .await
+            .unwrap()
+            .map(Result::unwrap)
+            .collect(),
+    )
+    .await
+    .expect("native OMP run must settle");
+    let text = events
+        .iter()
+        .filter_map(|e| match e {
+            AgentEvent::TextDelta { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    (events, text)
+}
+
+fn statuses(events: &[AgentEvent]) -> Vec<DoneStatus> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            AgentEvent::Done { status, .. } => Some(*status),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+#[ignore = "requires Oh My Pi >= 19.1.0 installed; uses only a local mock provider"]
+async fn real_omp_resumes_with_the_picked_model_when_the_saved_one_is_gone() {
+    let (dir, harness) = isolated_omp();
+    let cwd = dir.path();
+    let mut first = request(cwd, "which-model", None);
+    first.model = Some("zeron-probe/old".into());
+    let (events, text) = settle(&harness, first).await;
+    assert_eq!(text, "MOCK:model:old", "{events:?}");
+    let session = events.iter().find_map(|e| match e {
+        AgentEvent::Done { session_id, .. } => session_id.clone(),
+        _ => None,
+    });
+    std::fs::write(cwd.join("probe-model-gone"), "").unwrap();
+    let (events, text) = settle(&harness, request(cwd, "which-model", session.clone())).await;
+    assert_eq!(statuses(&events), vec![DoneStatus::Completed], "{events:?}");
+    assert_eq!(text, "MOCK:model:mock", "{events:?}");
+    let (events, _) = settle(&harness, request(cwd, "after", session)).await;
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::Error { message }
+            if message.contains("without the previous context"))),
+        "the resumed session keeps its history: {events:?}"
+    );
+}
+
+fn write_png(path: &std::path::Path, side: u32) {
+    use std::io::Write;
+    let chunk = |out: &mut Vec<u8>, kind: &[u8], data: &[u8]| {
+        out.extend((data.len() as u32).to_be_bytes());
+        let mut crc = flate2::Crc::new();
+        crc.update(kind);
+        crc.update(data);
+        out.extend(kind);
+        out.extend(data);
+        out.extend(crc.sum().to_be_bytes());
+    };
+    let mut header = side.to_be_bytes().to_vec();
+    header.extend(side.to_be_bytes());
+    header.extend([8, 2, 0, 0, 0]);
+    let row = 1 + 3 * side as usize;
+    let mut raw = vec![0u8; row * side as usize];
+    let mut seed = 0x9e37_79b9u32;
+    for (i, byte) in raw.iter_mut().enumerate() {
+        if i % row != 0 {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            *byte = seed as u8;
+        }
+    }
+    let mut zlib = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::none());
+    zlib.write_all(&raw).unwrap();
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    chunk(&mut png, b"IHDR", &header);
+    chunk(&mut png, b"IDAT", &zlib.finish().unwrap());
+    chunk(&mut png, b"IEND", &[]);
+    std::fs::write(path, png).unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires Oh My Pi >= 18.11.0 installed; uses only a local mock provider"]
+async fn real_omp_takes_only_the_images_that_fit_its_input_limit() {
+    let (dir, harness) = isolated_omp();
+    let cwd = dir.path();
+    let mut req = request(cwd, "images", None);
+    for i in 0..4 {
+        let path = cwd.join(format!("big-{i}.png"));
+        write_png(&path, 2400);
+        assert!(std::fs::metadata(&path).unwrap().len() > 16 * 1024 * 1024);
+        req.attachments.push(path.display().to_string());
+    }
+    let (events, text) = settle(&harness, req).await;
+    assert_eq!(statuses(&events), vec![DoneStatus::Completed], "{events:?}");
+    assert_eq!(text, "MOCK:images:2");
+}
+
+#[tokio::test]
+#[ignore = "requires Oh My Pi >= 18.11.0 installed; uses only a local mock provider"]
+async fn real_omp_rejects_an_oversized_message_and_the_turn_ends() {
+    let (dir, harness) = isolated_omp();
+    let (events, text) = settle(&harness, request(dir.path(), &"x".repeat(65 << 20), None)).await;
+    assert_eq!(
+        statuses(&events),
+        vec![DoneStatus::Errored],
+        "text: {} bytes",
+        text.len()
+    );
+    let shown = format!("{events:?}");
+    assert!(
+        shown.contains("could not read a message from Zeron"),
+        "{}",
+        &shown[shown.len().saturating_sub(2000)..]
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires Oh My Pi >= 18.11.0 installed; uses only a local mock provider"]
+async fn real_omp_rewriting_its_database_keeps_the_catalog_key() {
+    let (dir, harness) = isolated_omp();
+    let agent = dir.path().join("agent");
+    let snapshot = || ["agent.db", "agent.db-wal"].map(|name| std::fs::read(agent.join(name)).ok());
+    harness.models().await.unwrap();
+    let key = harness.model_context().unwrap().unwrap().hash;
+    let before = snapshot();
+    assert!(before[0].is_some(), "OMP creates agent.db");
+    harness.models().await.unwrap();
+    settle(&harness, request(dir.path(), "hello", None)).await;
+    assert_ne!(snapshot(), before, "OMP rewrote agent.db while it ran");
+    assert_eq!(harness.model_context().unwrap().unwrap().hash, key);
+}
+
 async fn wait_probe_lines(path: &std::path::Path, count: usize) -> Vec<serde_json::Value> {
     tokio::time::timeout(Duration::from_secs(15), async {
         loop {
