@@ -822,33 +822,31 @@ impl HarnessRegistry {
                         descriptor,
                         installed,
                         ..
-                    }) => {
-                        let mut found = installed();
-                        if !found
-                            && !shell_ready_before
-                            && zeron_harness::shell_env::has_snapshot()
-                        {
-                            found = installed();
-                        }
-                        HarnessDescriptor {
-                            installed: found,
-                            ..descriptor.clone()
-                        }
-                    }
+                    }) => HarnessDescriptor {
+                        installed: installed(),
+                        ..descriptor.clone()
+                    },
                     None => return None,
                 };
-                if !descriptor.installed
-                    && !shell_ready_before
-                    && zeron_harness::shell_env::has_snapshot()
-                    && let Some(Slot::Ready(harness)) = slots.get(id)
-                {
-                    descriptor.installed = harness.installed();
-                }
                 let allowed = auto_enabled(*id) && !disabled.contains(id);
+                let mut probe_inconclusive = false;
+                if !descriptor.installed && allowed {
+                    let inconclusive = zeron_harness::shell_env::probe_inconclusive();
+                    if !inconclusive
+                        && !shell_ready_before
+                        && zeron_harness::shell_env::has_snapshot()
+                    {
+                        descriptor.installed = match slots.get(id) {
+                            Some(Slot::Ready(harness)) => harness.installed(),
+                            Some(Slot::Lazy { installed, .. }) => installed(),
+                            None => false,
+                        };
+                    } else {
+                        probe_inconclusive = inconclusive;
+                    }
+                }
                 descriptor.enabled = Some(allowed && descriptor.installed);
-                descriptor.probe_inconclusive = !descriptor.installed
-                    && allowed
-                    && zeron_harness::shell_env::probe_inconclusive();
+                descriptor.probe_inconclusive = !descriptor.installed && allowed && probe_inconclusive;
                 descriptor.can_install = zeron_harness::install::can_install(*id);
                 if descriptor.icon.is_none()
                     && let Some(agent) = id.registry()

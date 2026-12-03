@@ -25,6 +25,14 @@ struct Snapshot {
 }
 
 #[cfg(unix)]
+enum CaptureOutcome {
+    Full(Snapshot),
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    Fallback(Snapshot),
+    Failed,
+}
+
+#[cfg(unix)]
 struct CaptureState {
     failures: usize,
     retry_at: Option<std::time::Instant>,
@@ -32,6 +40,9 @@ struct CaptureState {
 
 #[cfg(unix)]
 static CACHE: OnceLock<Snapshot> = OnceLock::new();
+
+#[cfg(unix)]
+static FALLBACK_CACHE: OnceLock<Snapshot> = OnceLock::new();
 
 #[cfg(unix)]
 static CAPTURE_RETRY: std::sync::Mutex<CaptureState> = std::sync::Mutex::new(CaptureState {
@@ -53,10 +64,11 @@ fn disabled_by_env() -> bool {
 #[cfg(unix)]
 fn snapshot_with(
     cache: &'static OnceLock<Snapshot>,
+    fallback: &'static OnceLock<Snapshot>,
     retry: &std::sync::Mutex<CaptureState>,
     cooldown: std::time::Duration,
     max_failures: usize,
-    capture: impl FnOnce() -> Option<Snapshot>,
+    capture: impl FnOnce() -> CaptureOutcome,
 ) -> Option<&'static Snapshot> {
     if let Some(snapshot) = cache.get() {
         return Some(snapshot);
@@ -68,23 +80,30 @@ fn snapshot_with(
         return Some(snapshot);
     }
     if state.failures >= max_failures {
-        return None;
+        return fallback.get();
     }
     if state.retry_at.is_some_and(|until| std::time::Instant::now() < until) {
-        return None;
+        return fallback.get();
     }
     match capture() {
-        Some(snapshot) => {
+        CaptureOutcome::Full(snapshot) => {
             let _ = cache.set(snapshot);
             state.failures = 0;
             state.retry_at = None;
             cache.get()
         }
-        None => {
+        CaptureOutcome::Fallback(snapshot) => {
+            let _ = fallback.set(snapshot);
             state.failures = state.failures.saturating_add(1);
             state.retry_at = (state.failures < max_failures)
                 .then(|| std::time::Instant::now() + cooldown);
-            None
+            fallback.get()
+        }
+        CaptureOutcome::Failed => {
+            state.failures = state.failures.saturating_add(1);
+            state.retry_at = (state.failures < max_failures)
+                .then(|| std::time::Instant::now() + cooldown);
+            fallback.get()
         }
     }
 }
@@ -111,6 +130,7 @@ fn snapshot() -> Option<&'static Snapshot> {
     }
     snapshot_with(
         &CACHE,
+        &FALLBACK_CACHE,
         &CAPTURE_RETRY,
         FAILED_CAPTURE_COOLDOWN,
         MAX_FAILED_CAPTURES,
@@ -203,7 +223,7 @@ pub fn prewarm() {
 
 #[cfg(unix)]
 mod unix {
-    use super::{CAPTURED_VARS, Snapshot};
+    use super::{CAPTURED_VARS, CaptureOutcome, Snapshot};
     use std::ffi::OsString;
     use std::io::Read;
     use std::os::fd::AsRawFd;
@@ -220,9 +240,9 @@ mod unix {
     const TOTAL_BUDGET: Duration = Duration::from_secs(10);
     const EXIT_FLUSH_GRACE: Duration = Duration::from_millis(250);
 
-    pub(super) fn capture() -> Option<Snapshot> {
+    pub(super) fn capture() -> CaptureOutcome {
         if std::env::var_os("ZERON_NO_LOGIN_SHELL").is_some_and(|v| !v.is_empty()) {
-            return None;
+            return CaptureOutcome::Failed;
         }
         let deadline = Instant::now() + TOTAL_BUDGET;
         for shell in user_shells() {
@@ -230,18 +250,18 @@ mod unix {
                 break;
             }
             if let Some(snapshot) = snapshot_shell(&shell, ATTEMPT_TIMEOUT, deadline) {
-                return Some(snapshot);
+                return CaptureOutcome::Full(snapshot);
             }
             tracing::debug!(shell = %shell.display(), "login shell produced no environment");
         }
         #[cfg(target_os = "macos")]
         if let Some(path) = launchctl_path() {
-            return Some(Snapshot {
+            return CaptureOutcome::Fallback(Snapshot {
                 path: Some(path),
                 vars: Vec::new(),
             });
         }
-        None
+        CaptureOutcome::Failed
     }
 
     fn user_shells() -> Vec<PathBuf> {
@@ -362,6 +382,7 @@ mod unix {
         let mut buf = Vec::<u8>::new();
         let deadline = Instant::now() + timeout;
         let mut exited_at: Option<Instant> = None;
+        let mut timed_out = false;
         let mut scanned = 0usize;
         let mut eof = stdout.is_none();
         let mut chunk = [0u8; 8192];
@@ -418,7 +439,10 @@ mod unix {
                 Some(_) => {}
                 None => match child.try_wait() {
                     Ok(Some(_)) => exited_at = Some(Instant::now()),
-                    Ok(None) if Instant::now() >= deadline => break,
+                    Ok(None) if Instant::now() >= deadline => {
+                        timed_out = true;
+                        break;
+                    }
                     Ok(None) => {}
                     Err(_) => break,
                 },
@@ -426,7 +450,12 @@ mod unix {
         }
         drop(stdout);
         if exited_at.is_none() {
-            kill(&mut child);
+            if timed_out {
+                kill(&mut child);
+            } else {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
         }
         buf
     }
@@ -673,32 +702,54 @@ mod tests {
     #[test]
     fn failed_capture_retries_after_cooldown_and_caches_success() {
         static TEST_CACHE: OnceLock<Snapshot> = OnceLock::new();
+        static TEST_FALLBACK: OnceLock<Snapshot> = OnceLock::new();
         let retry = std::sync::Mutex::new(CaptureState {
             failures: 0,
             retry_at: None,
         });
         let calls = std::sync::atomic::AtomicUsize::new(0);
-        let run = |succeed: bool, cooldown: std::time::Duration| {
-            snapshot_with(&TEST_CACHE, &retry, cooldown, 3, || {
+        let run = |outcome: CaptureOutcome, cooldown: std::time::Duration| {
+            snapshot_with(&TEST_CACHE, &TEST_FALLBACK, &retry, cooldown, 3, || {
                 calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                succeed.then(|| Snapshot {
-                    path: Some(OsString::from("/custom/bin")),
-                    vars: Vec::new(),
-                })
+                outcome
             })
         };
         assert!(!probe_inconclusive_with(&TEST_CACHE, &retry, 3));
-        assert!(run(false, std::time::Duration::from_secs(60)).is_none());
+        let fallback = run(
+            CaptureOutcome::Fallback(Snapshot {
+                path: Some(OsString::from("/usr/bin")),
+                vars: Vec::new(),
+            }),
+            std::time::Duration::from_secs(60),
+        )
+        .expect("fallback PATH served immediately");
+        assert_eq!(fallback.path.as_deref(), Some(OsStr::new("/usr/bin")));
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert!(probe_inconclusive_with(&TEST_CACHE, &retry, 3));
-        assert!(run(true, std::time::Duration::from_secs(60)).is_none());
+        let during_cooldown = run(
+            CaptureOutcome::Full(Snapshot {
+                path: Some(OsString::from("/custom/bin")),
+                vars: Vec::new(),
+            }),
+            std::time::Duration::from_secs(60),
+        )
+        .expect("fallback PATH reused during cooldown");
+        assert_eq!(during_cooldown.path.as_deref(), Some(OsStr::new("/usr/bin")));
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
         retry.lock().unwrap().retry_at = Some(std::time::Instant::now());
-        let found = run(true, std::time::Duration::from_secs(60)).expect("recovered after cooldown");
+        let found = run(
+            CaptureOutcome::Full(Snapshot {
+                path: Some(OsString::from("/custom/bin")),
+                vars: Vec::new(),
+            }),
+            std::time::Duration::from_secs(60),
+        )
+        .expect("recovered after cooldown");
         assert_eq!(found.path.as_deref(), Some(OsStr::new("/custom/bin")));
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
         assert!(!probe_inconclusive_with(&TEST_CACHE, &retry, 3));
-        let cached = run(false, std::time::Duration::from_secs(60)).expect("cached permanently");
+        let cached = run(CaptureOutcome::Failed, std::time::Duration::from_secs(60))
+            .expect("cached permanently");
         assert_eq!(cached.path.as_deref(), Some(OsStr::new("/custom/bin")));
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
@@ -708,6 +759,7 @@ mod tests {
     fn failed_capture_stops_retrying_after_max_attempts_and_releases_pipe_when_descendant_lingers() {
         use std::os::unix::fs::PermissionsExt;
         static EXHAUSTED_CACHE: OnceLock<Snapshot> = OnceLock::new();
+        static EXHAUSTED_FALLBACK: OnceLock<Snapshot> = OnceLock::new();
         let retry = std::sync::Mutex::new(CaptureState {
             failures: 0,
             retry_at: None,
@@ -716,12 +768,13 @@ mod tests {
         for expected in 1..=2 {
             assert!(snapshot_with(
                 &EXHAUSTED_CACHE,
+                &EXHAUSTED_FALLBACK,
                 &retry,
                 std::time::Duration::ZERO,
                 2,
                 || {
                     calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    None
+                    CaptureOutcome::Failed
                 },
             )
             .is_none());
@@ -730,12 +783,13 @@ mod tests {
         assert!(!probe_inconclusive_with(&EXHAUSTED_CACHE, &retry, 2));
         assert!(snapshot_with(
             &EXHAUSTED_CACHE,
+            &EXHAUSTED_FALLBACK,
             &retry,
             std::time::Duration::ZERO,
             2,
             || {
                 calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                Some(Snapshot::default())
+                CaptureOutcome::Full(Snapshot::default())
             },
         )
         .is_none());
@@ -749,5 +803,31 @@ mod tests {
         let captured = unix::snapshot_path(&script, std::time::Duration::from_secs(2));
         assert!(captured.is_none());
         assert!(started.elapsed() < std::time::Duration::from_secs(2));
+
+        let pid_file = dir.path().join("helper.pid");
+        let helper_shell = dir.path().join("helper-shell");
+        std::fs::write(
+            &helper_shell,
+            format!(
+                "#!/bin/sh\n\
+                 sleep 10 >/dev/null 2>&1 &\n\
+                 echo $! > '{}'\n\
+                 printf '__ZERON_SHELL_ENV_BEGIN__\\nPATH=/helper/bin\\n__ZERON_SHELL_ENV_END__\\n'\n\
+                 sleep 5\n",
+                pid_file.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&helper_shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let got = unix::snapshot_path(&helper_shell, std::time::Duration::from_secs(2));
+        assert_eq!(got.as_deref(), Some(OsStr::new("/helper/bin")));
+        let helper_pid: i32 = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let alive = unsafe { libc::kill(helper_pid, 0) } == 0;
+        unsafe { libc::kill(helper_pid, libc::SIGKILL) };
+        assert!(alive, "complete capture must not kill background helpers in shell process group");
     }
 }

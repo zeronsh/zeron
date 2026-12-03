@@ -3477,27 +3477,41 @@ impl AgentAccounts {
     async fn read_claude_credentials_with_source(
         &self,
     ) -> (Option<serde_json::Value>, Option<String>, CredentialSource) {
+        let file = self.inner.config.claude_creds_file();
         #[cfg(target_os = "macos")]
         if let Some(service) = &self.inner.config.claude_keychain_service {
             let (creds, warning, target) = keychain::read_credentials(service).await;
             if let (Some(creds), Some(target)) = (creds, target) {
                 return (Some(creds), None, CredentialSource::Keychain(target));
             }
-            let file_creds = read_json_settled(&self.inner.config.claude_creds_file()).await;
-            let source = if file_creds.is_some() {
-                CredentialSource::File
-            } else {
-                CredentialSource::Missing
-            };
-            return (file_creds, warning, source);
+            if let Some(file_creds) = read_json_settled(&file).await {
+                return (Some(file_creds), warning, CredentialSource::File);
+            }
+            if file.exists() {
+                let err = warning.unwrap_or_else(|| {
+                    "~/.claude/.credentials.json exists but could not be parsed — not switching \
+                     to avoid wiping it. Fix or remove the file and try again."
+                        .into()
+                });
+                return (None, Some(err), CredentialSource::UnreadableFile);
+            }
+            return (None, warning, CredentialSource::Missing);
         }
-        let file_creds = read_json_settled(&self.inner.config.claude_creds_file()).await;
-        let source = if file_creds.is_some() {
-            CredentialSource::File
-        } else {
-            CredentialSource::Missing
-        };
-        (file_creds, None, source)
+        if let Some(file_creds) = read_json_settled(&file).await {
+            return (Some(file_creds), None, CredentialSource::File);
+        }
+        if file.exists() {
+            return (
+                None,
+                Some(
+                    "~/.claude/.credentials.json exists but could not be parsed — not switching \
+                     to avoid wiping it. Fix or remove the file and try again."
+                        .into(),
+                ),
+                CredentialSource::UnreadableFile,
+            );
+        }
+        (None, None, CredentialSource::Missing)
     }
 
     #[cfg(all(test, target_os = "macos"))]
@@ -3530,7 +3544,18 @@ impl AgentAccounts {
         credentials: &serde_json::Value,
         source: &CredentialSource,
     ) -> Result<(), StoreWriteError> {
-        let _ = source;
+        if matches!(source, CredentialSource::UnreadableFile) {
+            return Err(StoreWriteError::Failed(EngineError::Other(
+                "~/.claude/.credentials.json exists but could not be parsed — not switching to \
+                 avoid wiping it. Fix or remove the file and try again."
+                    .into(),
+            )));
+        }
+        if matches!(source, CredentialSource::Missing)
+            && self.inner.config.claude_creds_file().exists()
+        {
+            return Err(StoreWriteError::StoreChanged);
+        }
         let json = credentials.to_string();
         #[cfg(target_os = "macos")]
         if let Some(service) = &self.inner.config.claude_keychain_service {
@@ -3588,17 +3613,24 @@ impl AgentAccounts {
                         )));
                     }
                     keychain::TargetLookup::Absent => {
-                        if !self.inner.config.claude_creds_file().exists() {
-                            match keychain::write_new_credentials(service, &json).await {
-                                Ok(()) => return Ok(()),
-                                Err(err) => {
-                                    tracing::warn!(error = %err, "Keychain write failed; using Claude Code's credentials file");
-                                }
+                        if self.inner.config.claude_creds_file().exists() {
+                            return Err(StoreWriteError::StoreChanged);
+                        }
+                        match keychain::write_new_credentials(service, &json).await {
+                            Ok(()) => return Ok(()),
+                            Err(err) => {
+                                tracing::warn!(error = %err, "Keychain write failed; using Claude Code's credentials file");
                             }
                         }
                     }
                 },
+                CredentialSource::UnreadableFile => unreachable!(),
             }
+        }
+        if matches!(source, CredentialSource::Missing)
+            && self.inner.config.claude_creds_file().exists()
+        {
+            return Err(StoreWriteError::StoreChanged);
         }
         std::fs::create_dir_all(&self.inner.config.claude_config_dir)
             .map_err(|e| StoreWriteError::Failed(e.into()))?;
@@ -4624,10 +4656,10 @@ enum CredentialSource {
     Keychain(KeychainItemTarget),
     File,
     Missing,
+    UnreadableFile,
 }
 
 enum StoreWriteError {
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     StoreChanged,
     Failed(EngineError),
 }
@@ -8107,5 +8139,41 @@ mod snapshot_watch_tests {
             b_slot.credentials["claudeAiOauth"]["accessToken"].as_str(),
             Some("at-b")
         );
+    }
+
+    #[tokio::test]
+    async fn claude_credential_writes_guard_against_newly_appeared_or_unreadable_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = AgentAccountsConfig::isolated(dir.path());
+        let accounts = AgentAccounts::new(config.clone());
+        let (read, warning, source) = accounts.read_claude_credentials_with_source().await;
+        assert!(read.is_none());
+        assert!(warning.is_none());
+        assert_eq!(source, CredentialSource::Missing);
+
+        write(
+            &config.claude_creds_file(),
+            &serde_json::json!({ "mcpOAuth": { "srv": { "token": "keep" } } }).to_string(),
+        );
+        let next = serde_json::json!({ "claudeAiOauth": { "accessToken": "at-1", "refreshToken": "rt-1" } });
+        assert!(matches!(
+            accounts
+                .write_claude_credentials_for_source(&next, &source)
+                .await,
+            Err(StoreWriteError::StoreChanged)
+        ));
+
+        write(&config.claude_creds_file(), "{broken");
+        let (bad_read, bad_warning, bad_source) =
+            accounts.read_claude_credentials_with_source().await;
+        assert!(bad_read.is_none());
+        assert!(bad_warning.is_some());
+        assert_eq!(bad_source, CredentialSource::UnreadableFile);
+        assert!(matches!(
+            accounts
+                .write_claude_credentials_for_source(&next, &bad_source)
+                .await,
+            Err(StoreWriteError::Failed(_))
+        ));
     }
 }

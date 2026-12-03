@@ -1774,7 +1774,7 @@ impl Chats {
             });
         } else {
             self.invalidate_remote(device);
-            if self.remote.borrow().as_ref().is_some_and(|r| r.device == device) {
+            if self.showing_remote(device) {
                 self.reload_remote();
             }
         }
@@ -1790,11 +1790,18 @@ impl Chats {
             }
             Some(device) => {
                 self.invalidate_remote(device);
-                if self.remote.borrow().as_ref().is_some_and(|r| r.device == device) {
+                if self.showing_remote(device) {
                     self.reload_remote();
                 }
             }
         }
+    }
+
+    fn showing_remote(&self, device: &str) -> bool {
+        self.remote
+            .borrow()
+            .as_ref()
+            .is_some_and(|r| known_key(&r.device) == known_key(device))
     }
 
     fn catalog_on(self: &Rc<Self>, device: &str) {
@@ -1861,6 +1868,10 @@ impl Chats {
         self.remote_turn.get() == turn && self.remote.borrow().as_ref().is_some_and(|r| r.device == device)
     }
 
+    fn on_remote_generation(&self, device: &str, turn: u64, generation: u64) -> bool {
+        self.on_remote(device, turn) && self.remote_generation(device) == generation
+    }
+
     async fn load_remote(self: &Rc<Self>, device: String, turn: u64) {
         let generation = self.remote_generation(&device);
         let mut tries = 0;
@@ -1868,7 +1879,7 @@ impl Chats {
             let list = engine::get()
                 .call("ListHarnesses", json!({ "targetDeviceId": device, "includeRegistry": true }))
                 .await;
-            if !self.on_remote(&device, turn) {
+            if !self.on_remote_generation(&device, turn, generation) {
                 return;
             }
             match list {
@@ -1878,7 +1889,7 @@ impl Chats {
                     self.settle_remote(&device, turn);
                     zgx::timer::sleep(RETRY_AFTER[tries.min(RETRY_AFTER.len() - 1)]).await;
                     tries += 1;
-                    if !self.on_remote(&device, turn) {
+                    if !self.on_remote_generation(&device, turn, generation) {
                         return;
                     }
                 }
@@ -1886,6 +1897,9 @@ impl Chats {
         };
         let harnesses: Vec<Json> = list.as_array().into_iter().flatten().filter(|h| offered(h, &device)).cloned().collect();
         let ids: Vec<String> = harnesses.iter().filter_map(|h| h["id"].as_str().map(Into::into)).collect();
+        if !self.on_remote_generation(&device, turn, generation) {
+            return;
+        }
         if let Some(r) = self.remote.borrow_mut().as_mut() {
             crate::agents::remember_icons(&harnesses);
             r.harnesses = harnesses;
@@ -1902,7 +1916,7 @@ impl Chats {
                     let list = engine::get()
                         .call("ListModels", json!({ "harness": id, "targetDeviceId": device }))
                         .await;
-                    if !me.on_remote(&device, turn) {
+                    if !me.on_remote_generation(&device, turn, generation) {
                         return;
                     }
                     match list {
@@ -1914,12 +1928,15 @@ impl Chats {
                             }
                             zgx::timer::sleep(RETRY_AFTER[tries]).await;
                             tries += 1;
-                            if !me.on_remote(&device, turn) {
+                            if !me.on_remote_generation(&device, turn, generation) {
                                 return;
                             }
                         }
                     }
                 };
+                if !me.on_remote_generation(&device, turn, generation) {
+                    return;
+                }
                 left.set(left.get() - 1);
                 {
                     let mut remote = me.remote.borrow_mut();
@@ -7472,6 +7489,19 @@ mod tests {
             chats.known_remotes.borrow()["laptop"].harnesses[0]["id"],
             "claude-code"
         );
+
+        *chats.remote.borrow_mut() = Some(Remote {
+            device: "cloud-123".into(),
+            harnesses: Vec::new(),
+            models: HashMap::new(),
+            ready: false,
+        });
+        chats.remote_turn.set(7);
+        let cloud_gen = chats.remote_generation("cloud-123");
+        assert!(chats.showing_remote(CLOUD));
+        assert!(chats.on_remote_generation("cloud-123", 7, cloud_gen));
+        chats.invalidate_remote(CLOUD);
+        assert!(!chats.on_remote_generation("cloud-123", 7, cloud_gen));
     }
 
     #[test]

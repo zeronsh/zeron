@@ -996,16 +996,16 @@ impl Agents {
         engine::get().spawn(async move {
             let target = (!key.is_empty()).then_some(key.as_str());
             let params = |force: bool| addressed_to(target, json!({ "forceUsage": force }));
-            let mut loaded = false;
             if paint_first && let Ok(snapshot) = engine::get().call("ListAgentAccounts", params(false)).await {
                 me.keep_device(key.clone(), &snapshot);
-                loaded = true;
             }
-            if let Ok(snapshot) = engine::get().call("ListAgentAccounts", params(force)).await {
+            let forced_ok = if let Ok(snapshot) = engine::get().call("ListAgentAccounts", params(force)).await {
                 me.keep_device(key.clone(), &snapshot);
-                loaded = true;
-            }
-            if !loaded && let Some(started_at) = forced_at {
+                true
+            } else {
+                false
+            };
+            if !forced_ok && let Some(started_at) = forced_at {
                 me.clear_failed_force(&key, started_at);
             }
         });
