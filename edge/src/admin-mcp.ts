@@ -7,6 +7,7 @@
  * backed by the exact same `admin-errors.ts` queries/mutations as the web UI.
  */
 import type { AdminActor } from "./admin-auth";
+import { getContributorProfileService, listContributorsService } from "./admin-contributors";
 import {
   deleteErrorIssue,
   getErrorEvent,
@@ -724,6 +725,10 @@ const TOOLS: readonly McpToolDefinition[] = [
           type: "string",
           enum: ["user", "bot", "auto"],
           description: "Post as connected GitHub user ('user'), Zeron Bot ('bot'), or user-with-bot-fallback ('auto', default)."
+        },
+        githubLogin: {
+          type: "string",
+          description: "Optional specific connected GitHub username to post as when multiple GitHub accounts are connected."
         }
       },
       required: ["repo", "prNumber", "body"],
@@ -752,12 +757,64 @@ const TOOLS: readonly McpToolDefinition[] = [
           type: "string",
           enum: ["user", "bot", "auto"],
           description: "Submit as connected GitHub user ('user'), Zeron Bot ('bot'), or 'auto' (default)."
+        },
+        githubLogin: {
+          type: "string",
+          description: "Optional specific connected GitHub username to submit as when multiple GitHub accounts are connected."
         }
       },
       required: ["repo", "prNumber", "event"],
       additionalProperties: false
     },
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true }
+  },
+  {
+    name: "list_pr_contributors",
+    description:
+      "List PR contributors/authors tracked in Zeron Admin with merged PR counts, total PRs, merge rates, average review score/grade, clean review rates, findings breakdown, weekly trend, and AI review token/cost spend.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        range: {
+          type: "string",
+          enum: ["7d", "30d", "90d", "all"],
+          description: "Time window filter (default 'all')."
+        },
+        repo: { type: "string", description: "Optional repository filter (owner/name) or 'all'." },
+        q: { type: "string", description: "Optional search query matching contributor login or repository." },
+        sort: {
+          type: "string",
+          enum: ["merged", "total", "score", "reviewed", "cost", "recent"],
+          description: "Sort order (default 'merged')."
+        },
+        includeBots: {
+          type: "boolean",
+          description: "Include automated bot accounts like dependabot (default false)."
+        }
+      },
+      additionalProperties: false
+    },
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false }
+  },
+  {
+    name: "get_pr_contributor",
+    description:
+      "Get a single contributor's full PR profile: merged/open/closed PR stats, average score/grade, grade distribution, score trajectory, repo breakdown, recent review findings, and their pull requests.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        login: { type: "string", description: "GitHub username (login) of the contributor." },
+        range: {
+          type: "string",
+          enum: ["7d", "30d", "90d", "all"],
+          description: "Time window filter (default 'all')."
+        },
+        repo: { type: "string", description: "Optional repository filter (owner/name)." }
+      },
+      required: ["login"],
+      additionalProperties: false
+    },
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false }
   },
   {
     name: "get_admin_settings",
@@ -891,6 +948,8 @@ const executeTool = async (
     name === "list_pr_reviews" ||
     name === "post_pr_comment" ||
     name === "submit_pr_review" ||
+    name === "list_pr_contributors" ||
+    name === "get_pr_contributor" ||
     name === "get_admin_settings" ||
     name === "update_admin_settings";
 
@@ -1204,7 +1263,8 @@ const executeTool = async (
           path: strArg(args, "path"),
           line: numArg(args, "line"),
           side: strArg(args, "side") as "LEFT" | "RIGHT" | undefined,
-          postAs: (strArg(args, "postAs") as "user" | "bot" | "auto" | undefined) ?? "auto"
+          postAs: (strArg(args, "postAs") as "user" | "bot" | "auto" | undefined) ?? "auto",
+          githubLogin: strArg(args, "githubLogin")
         },
         nowMs
       );
@@ -1232,11 +1292,43 @@ const executeTool = async (
           body: strArg(args, "body"),
           reviewId: strArg(args, "reviewId"),
           includeFindingIds,
-          postAs: (strArg(args, "postAs") as "user" | "bot" | "auto" | undefined) ?? "auto"
+          postAs: (strArg(args, "postAs") as "user" | "bot" | "auto" | undefined) ?? "auto",
+          githubLogin: strArg(args, "githubLogin")
         },
         nowMs
       );
       if (!res.ok) return { result: toolError("review_submit_failed", res.error) };
+      return { result: toolOk(res as unknown as Record<string, unknown>) };
+    }
+    case "list_pr_contributors": {
+      const res = await listContributorsService(
+        env,
+        {
+          range: strArg(args, "range") ?? "all",
+          repo: strArg(args, "repo"),
+          q: strArg(args, "q"),
+          sort: strArg(args, "sort") ?? "merged",
+          includeBots: boolArg(args, "includeBots") ?? false
+        },
+        nowMs
+      );
+      return { result: toolOk(res as unknown as Record<string, unknown>) };
+    }
+    case "get_pr_contributor": {
+      const login = strArg(args, "login")?.trim();
+      if (!login) {
+        return { result: toolError("invalid_arguments", "login is required.") };
+      }
+      const res = await getContributorProfileService(
+        env,
+        login,
+        {
+          range: strArg(args, "range") ?? "all",
+          repo: strArg(args, "repo")
+        },
+        nowMs
+      );
+      if (!res) return { result: toolError("not_found", `Contributor @${login} was not found.`) };
       return { result: toolOk(res as unknown as Record<string, unknown>) };
     }
     case "get_admin_settings": {

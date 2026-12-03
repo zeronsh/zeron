@@ -231,6 +231,14 @@ export class VaultStub extends WorkerEntrypoint {
     vaultCalls.push({ method: "adminGithubBotToken", args: [request] });
     const owner = (request.owner ?? request.repo?.split("/")[0] ?? "zeronsh").toLowerCase();
     if (owner !== "zeronsh") {
+      if (request.ownerProofToken && owner === "alice-work" && request.repo && request.ownerProofToken.includes("alice_work")) {
+        return {
+          ok: false,
+          error: "not_found",
+          message: `Zeron GitHub App is not installed on "${owner}"`,
+          status: 404
+        };
+      }
       if (request.ownerProofToken && owner === "alice-gh" && request.repo) {
         if (request.repo.toLowerCase() === "alice-gh/no-bot-app") {
           return {

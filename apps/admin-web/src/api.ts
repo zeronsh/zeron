@@ -534,12 +534,14 @@ export async function pollAdminGithubDevice(flowToken: string): Promise<{
   state: "pending" | "connected" | "expired" | "denied" | "failed";
   intervalSecs?: number;
   connection?: import("./types").AdminGithubConnectionStatus;
+  addedLogin?: string;
   error?: string;
 }> {
   const res = await requestJson<{
     state?: "pending" | "connected" | "expired" | "denied" | "failed";
     intervalSecs?: number;
     connection?: import("./types").AdminGithubConnectionStatus;
+    addedLogin?: string;
     error?: string;
     message?: string;
   }>("/api/connections/github/device/poll", {
@@ -553,16 +555,21 @@ export async function pollAdminGithubDevice(flowToken: string): Promise<{
     state: res.data?.state ?? "pending",
     intervalSecs: res.data?.intervalSecs,
     connection: res.data?.connection,
+    addedLogin: res.data?.addedLogin,
     error: res.data?.error,
   };
 }
 
 export async function saveAdminGithubPat(
   token: string,
-): Promise<import("./types").AdminGithubConnectionStatus> {
+): Promise<{
+  connection: import("./types").AdminGithubConnectionStatus;
+  addedLogin?: string;
+}> {
   const res = await requestJson<{
     ok?: boolean;
     connection?: import("./types").AdminGithubConnectionStatus;
+    addedLogin?: string;
     error?: string;
     message?: string;
   }>("/api/connections/github/pat", {
@@ -572,16 +579,42 @@ export async function saveAdminGithubPat(
   if (res.status >= 400 || !res.data?.connection) {
     throw new ApiError(res.status, res.data?.error ?? `http_${res.status}`, res.data?.message);
   }
-  return res.data.connection;
+  return {
+    connection: res.data.connection,
+    addedLogin: res.data.addedLogin,
+  };
 }
 
-export async function disconnectAdminGithub(): Promise<import("./types").AdminGithubConnectionStatus> {
+export async function setDefaultAdminGithub(
+  login: string,
+): Promise<import("./types").AdminGithubConnectionStatus> {
   const res = await requestJson<{
     ok?: boolean;
     connection?: import("./types").AdminGithubConnectionStatus;
     error?: string;
     message?: string;
-  }>("/api/connections/github", { method: "DELETE" });
+  }>("/api/connections/github/default", {
+    method: "POST",
+    body: JSON.stringify({ login }),
+  });
+  if (res.status >= 400 || !res.data?.connection) {
+    throw new ApiError(res.status, res.data?.error ?? `http_${res.status}`, res.data?.message);
+  }
+  return res.data.connection;
+}
+
+export async function disconnectAdminGithub(
+  login?: string,
+): Promise<import("./types").AdminGithubConnectionStatus> {
+  const url = login
+    ? `/api/connections/github?login=${encodeURIComponent(login)}`
+    : "/api/connections/github";
+  const res = await requestJson<{
+    ok?: boolean;
+    connection?: import("./types").AdminGithubConnectionStatus;
+    error?: string;
+    message?: string;
+  }>(url, { method: "DELETE" });
   if (res.status >= 400 || !res.data?.connection) {
     throw new ApiError(res.status, res.data?.error ?? `http_${res.status}`, res.data?.message);
   }
@@ -768,6 +801,7 @@ export async function postPrCommentApi(
     line?: number;
     side?: "LEFT" | "RIGHT";
     postAs?: "auto" | "user" | "bot";
+    githubLogin?: string;
   },
 ): Promise<{
   ok: true;
@@ -804,6 +838,7 @@ export async function submitPrGithubReviewApi(
     reviewId?: string;
     includeFindingIds?: string[];
     postAs?: "auto" | "user" | "bot";
+    githubLogin?: string;
   },
 ): Promise<{
   ok: true;
@@ -835,4 +870,60 @@ export async function submitPrGithubReviewApi(
     fallbackWithoutInline: res.data.fallbackWithoutInline,
   };
 }
+
+// ── Contributors & Review Quality Profiles API ───────────────────────────────
+
+export async function fetchContributorsApi(
+  params: {
+    range?: import("./types").ContributorRange;
+    repo?: string;
+    q?: string;
+    sort?: import("./types").ContributorSort;
+    includeBots?: boolean;
+  } = {},
+  signal?: AbortSignal,
+): Promise<import("./types").ContributorListResponse> {
+  const qs = new URLSearchParams();
+  if (params.range) qs.set("range", params.range);
+  if (params.repo && params.repo !== "all") qs.set("repo", params.repo);
+  if (params.q?.trim()) qs.set("q", params.q.trim());
+  if (params.sort) qs.set("sort", params.sort);
+  if (params.includeBots) qs.set("includeBots", "1");
+
+  const suffix = qs.toString() ? `?${qs.toString()}` : "";
+  const res = await requestJson<
+    import("./types").ContributorListResponse | { error?: string; message?: string }
+  >(`/api/contributors${suffix}`, { signal });
+  if (res.status >= 400) {
+    const err = res.data as { error?: string; message?: string } | null;
+    throw new ApiError(res.status, err?.error ?? `http_${res.status}`, err?.message);
+  }
+  return res.data as import("./types").ContributorListResponse;
+}
+
+export async function fetchContributorProfileApi(
+  login: string,
+  params: {
+    range?: import("./types").ContributorRange;
+    repo?: string;
+    state?: "all" | "open" | "merged" | "closed";
+  } = {},
+  signal?: AbortSignal,
+): Promise<import("./types").ContributorProfileResponse> {
+  const qs = new URLSearchParams();
+  if (params.range) qs.set("range", params.range);
+  if (params.repo && params.repo !== "all") qs.set("repo", params.repo);
+  if (params.state && params.state !== "all") qs.set("state", params.state);
+
+  const suffix = qs.toString() ? `?${qs.toString()}` : "";
+  const res = await requestJson<
+    import("./types").ContributorProfileResponse | { error?: string; message?: string }
+  >(`/api/contributors/${encodeURIComponent(login)}${suffix}`, { signal });
+  if (res.status >= 400) {
+    const err = res.data as { error?: string; message?: string } | null;
+    throw new ApiError(res.status, err?.error ?? `http_${res.status}`, err?.message);
+  }
+  return res.data as import("./types").ContributorProfileResponse;
+}
+
 

@@ -41,6 +41,7 @@ import {
   TerminalIcon,
 } from "../icons";
 import type {
+  AdminGithubAccountItem,
   PrComment,
   PrFileSummary,
   PrReviewRun,
@@ -54,6 +55,7 @@ interface PullRequestDetailViewProps {
   repo: string;
   prNumber: number;
   onBack: () => void;
+  onOpenContributor?: (login: string) => void;
   onOpenChatGptSettings: () => void;
   onOpenGithubSettings: () => void;
   onOpenMobileNav: () => void;
@@ -872,6 +874,7 @@ export function PullRequestDetailView(props: PullRequestDetailViewProps) {
   const [publishingId, setPublishingId] = createSignal<string | null>(null);
   const [postingFindingId, setPostingFindingId] = createSignal<string | null>(null);
   const [postAs, setPostAs] = createSignal<"auto" | "user" | "bot">("auto");
+  const [postGithubLogin, setPostGithubLogin] = createSignal<string | null>(null);
 
   // Diff viewer + inline line composer
   const [activeFile, setActiveFile] = createSignal<string | null>(null);
@@ -1156,9 +1159,49 @@ export function PullRequestDetailView(props: PullRequestDetailViewProps) {
   const llmReady = () =>
     Boolean(chatgptConn()?.connected || chatgptConn()?.openaiApiKey.configured);
 
+  const connectedGhAccounts = createMemo<AdminGithubAccountItem[]>(() => {
+    const gh = ghConn();
+    if (!gh) return [];
+    if (gh.accounts && gh.accounts.length > 0) return gh.accounts;
+    if (gh.connected && gh.login) {
+      return [
+        {
+          login: gh.login,
+          avatarUrl: gh.avatarUrl,
+          kind: gh.kind ?? "pat",
+          status: gh.status === "disconnected" ? "connected" : gh.status,
+          isDefault: true,
+          expiresAt: gh.expiresAt,
+          updatedAt: gh.updatedAt,
+          lastError: gh.lastError,
+        },
+      ];
+    }
+    return [];
+  });
+
+  const effectiveGithubLogin = createMemo<string | null>(() => {
+    const accounts = connectedGhAccounts();
+    if (accounts.length === 0) return null;
+    const explicit = postGithubLogin();
+    if (explicit) {
+      const match = accounts.find((a) => a.login.toLowerCase() === explicit.toLowerCase());
+      if (match) return match.login;
+    }
+    const ownerMatch = accounts.find(
+      (a) => a.login.toLowerCase() === props.owner.toLowerCase(),
+    );
+    if (ownerMatch) return ownerMatch.login;
+    return accounts.find((a) => a.isDefault)?.login ?? accounts[0]!.login;
+  });
+
+  const selectedGithubLoginForApi = () =>
+    postAs() === "bot" ? undefined : (effectiveGithubLogin() ?? undefined);
+
   const effectiveIdentityLabel = () => {
     if (postAs() === "bot") return "zeronsh[bot]";
-    if (ghConn()?.connected && ghConn()?.login) return `@${ghConn()!.login}`;
+    const login = effectiveGithubLogin();
+    if (login) return `@${login}`;
     return "zeronsh[bot]";
   };
 
@@ -1212,6 +1255,7 @@ export function PullRequestDetailView(props: PullRequestDetailViewProps) {
         line: finding.line,
         side: "RIGHT",
         postAs: postAs(),
+        githubLogin: selectedGithubLoginForApi(),
       });
       setDetail((prev) =>
         prev ? { ...prev, comments: [...prev.comments, res.comment] } : prev,
@@ -1236,6 +1280,7 @@ export function PullRequestDetailView(props: PullRequestDetailViewProps) {
         event: hasBlocking ? "REQUEST_CHANGES" : "COMMENT",
         reviewId: run.id,
         postAs: postAs(),
+        githubLogin: selectedGithubLoginForApi(),
       });
       props.onNotify(
         "success",
@@ -1268,6 +1313,7 @@ export function PullRequestDetailView(props: PullRequestDetailViewProps) {
         line: draft.line,
         side: draft.side,
         postAs: postAs(),
+        githubLogin: selectedGithubLoginForApi(),
       });
       setDetail((prev) =>
         prev ? { ...prev, comments: [...prev.comments, res.comment] } : prev,
@@ -1296,6 +1342,7 @@ export function PullRequestDetailView(props: PullRequestDetailViewProps) {
         const res = await postPrCommentApi(props.owner, props.repo, props.prNumber, {
           body,
           postAs: postAs(),
+          githubLogin: selectedGithubLoginForApi(),
         });
         setDetail((prev) =>
           prev ? { ...prev, comments: [...prev.comments, res.comment] } : prev,
@@ -1308,6 +1355,7 @@ export function PullRequestDetailView(props: PullRequestDetailViewProps) {
           event: mode,
           body: body || undefined,
           postAs: postAs(),
+          githubLogin: selectedGithubLoginForApi(),
         });
         setCommentBody("");
         setComposerMode("write");
@@ -1498,12 +1546,17 @@ export function PullRequestDetailView(props: PullRequestDetailViewProps) {
                 </div>
 
                 <div class="pr-hero-meta">
-                  <span class="pr-meta-author">
+                  <button
+                    type="button"
+                    class="pr-meta-author pr-author-link"
+                    onClick={() => props.onOpenContributor?.(d().pr.authorLogin)}
+                    title={`View @${d().pr.authorLogin} contributor profile`}
+                  >
                     <Show when={d().pr.authorAvatar}>
                       {(src) => <img src={src()} alt="" class="pr-mini-avatar" />}
                     </Show>
                     <span>@{d().pr.authorLogin}</span>
-                  </span>
+                  </button>
                   <span class="pr-meta-sep">·</span>
                   <span class="pr-branch-chip mono">
                     {d().pr.baseRef} ← {d().pr.headRef}
@@ -1793,7 +1846,7 @@ export function PullRequestDetailView(props: PullRequestDetailViewProps) {
 
                           <div class="pr-composer-identity">
                             <Show
-                              when={ghConn()?.connected}
+                              when={connectedGhAccounts().length > 0}
                               fallback={
                                 <button
                                   type="button"
@@ -1806,16 +1859,26 @@ export function PullRequestDetailView(props: PullRequestDetailViewProps) {
                               }
                             >
                               <span class="pr-identity-caption">as</span>
-                              <button
-                                type="button"
-                                class={{
-                                  "preset-pill": true,
-                                  active: postAs() !== "bot",
-                                }}
-                                onClick={() => setPostAs("user")}
-                              >
-                                @{ghConn()!.login}
-                              </button>
+                              <For each={connectedGhAccounts()}>
+                                {(acc) => (
+                                  <button
+                                    type="button"
+                                    class={{
+                                      "preset-pill": true,
+                                      active:
+                                        postAs() !== "bot" &&
+                                        effectiveGithubLogin()?.toLowerCase() ===
+                                          acc.login.toLowerCase(),
+                                    }}
+                                    onClick={() => {
+                                      setPostAs("user");
+                                      setPostGithubLogin(acc.login);
+                                    }}
+                                  >
+                                    @{acc.login}
+                                  </button>
+                                )}
+                              </For>
                               <button
                                 type="button"
                                 class={{
@@ -1990,11 +2053,18 @@ export function PullRequestDetailView(props: PullRequestDetailViewProps) {
                         <dl class="pr-side-kv">
                           <div class="pr-side-kv-row">
                             <dt>Author</dt>
-                            <dd class="pr-meta-author">
-                              <Show when={d().pr.authorAvatar}>
-                                {(src) => <img src={src()} alt="" class="pr-mini-avatar" />}
-                              </Show>
-                              <span>@{d().pr.authorLogin}</span>
+                            <dd>
+                              <button
+                                type="button"
+                                class="pr-meta-author pr-author-link"
+                                onClick={() => props.onOpenContributor?.(d().pr.authorLogin)}
+                                title={`View @${d().pr.authorLogin} contributor profile`}
+                              >
+                                <Show when={d().pr.authorAvatar}>
+                                  {(src) => <img src={src()} alt="" class="pr-mini-avatar" />}
+                                </Show>
+                                <span>@{d().pr.authorLogin}</span>
+                              </button>
                             </dd>
                           </div>
                           <div class="pr-side-kv-row">

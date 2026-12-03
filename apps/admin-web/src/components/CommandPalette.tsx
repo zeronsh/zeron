@@ -34,6 +34,7 @@ import {
   SettingsIcon,
   SlashCircleIcon,
   SparklesIcon,
+  UsersIcon,
 } from "../icons";
 import { ADMIN_NAV_GROUPS, type AdminPageId } from "../nav";
 import type { AdminPageSummary, ErrorIssue, IssueStatusFilter, TimeRange } from "../types";
@@ -215,6 +216,8 @@ export function CommandPalette(props: CommandPaletteProps) {
                         <FileTextIcon size={13} />
                       ) : item.id === "prs" ? (
                         <GitPullRequestIcon size={13} />
+                      ) : item.id === "contributors" ? (
+                        <UsersIcon size={13} />
                       ) : item.id === "settings" ? (
                         <SettingsIcon size={13} />
                       ) : (

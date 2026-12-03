@@ -29,6 +29,7 @@ import {
   PanelLeftIcon,
   SearchIcon,
   SettingsIcon,
+  UsersIcon,
   ZeronMark,
 } from "../icons";
 import { ADMIN_NAV_GROUPS, type AdminPageId } from "../nav";
@@ -94,6 +95,8 @@ function PageIcon(props: { id: AdminPageId }) {
       return <AlertCircleIcon size={15} />;
     case "prs":
       return <GitPullRequestIcon size={15} />;
+    case "contributors":
+      return <UsersIcon size={15} />;
     case "pages":
       return <FileTextIcon size={15} />;
     case "settings":

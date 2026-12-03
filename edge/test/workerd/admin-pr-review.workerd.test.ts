@@ -1674,6 +1674,435 @@ describe("PR Review Dashboard, Settings, ChatGPT & GitHub Connections, PrReviewe
     );
     expect(postedReviews).toHaveLength(0);
   });
+
+  it("supports connecting multiple GitHub accounts, switching default, aggregating personal repos, syncing repos owned by a secondary account, posting comments as a chosen account, and disconnecting individual accounts", async () => {
+    const customEnv = makeEnv();
+
+    // 1. Connect primary account @alice-gh
+    const pat1 = await callAdmin(
+      "https://admin.zeron.sh/api/connections/github/pat",
+      {
+        method: "POST",
+        headers: authHeaders({ "content-type": "application/json" }),
+        body: JSON.stringify({ token: "ghp_test_admin_personal_token_12345" })
+      },
+      customEnv
+    );
+    expect(pat1.status).toBe(200);
+    const pat1Body = (await pat1.json()) as {
+      addedLogin?: string;
+      connection: { login: string; accounts: { login: string; isDefault: boolean }[] };
+    };
+    expect(pat1Body.addedLogin).toBe("alice-gh");
+    expect(pat1Body.connection.login).toBe("alice-gh");
+    expect(pat1Body.connection.accounts).toHaveLength(1);
+    expect(pat1Body.connection.accounts[0]).toMatchObject({ login: "alice-gh", isDefault: true });
+
+    // 2. Connect secondary account @alice-work
+    const pat2 = await callAdmin(
+      "https://admin.zeron.sh/api/connections/github/pat",
+      {
+        method: "POST",
+        headers: authHeaders({ "content-type": "application/json" }),
+        body: JSON.stringify({ token: "ghp_test_alice_work_token_67890" })
+      },
+      customEnv
+    );
+    expect(pat2.status).toBe(200);
+    const pat2Body = (await pat2.json()) as {
+      addedLogin?: string;
+      connection: { login: string; accounts: { login: string; isDefault: boolean }[] };
+    };
+    expect(pat2Body.addedLogin).toBe("alice-work");
+    // Default remains @alice-gh while both accounts are listed
+    expect(pat2Body.connection.login).toBe("alice-gh");
+    expect(pat2Body.connection.accounts.map((a) => ({ login: a.login, isDefault: a.isDefault }))).toEqual([
+      { login: "alice-gh", isDefault: true },
+      { login: "alice-work", isDefault: false }
+    ]);
+
+    // 3. GET /api/github/app/repos aggregates personal repos from BOTH connected accounts
+    const reposRes = await callAdmin(
+      "https://admin.zeron.sh/api/github/app/repos",
+      { headers: authHeaders() },
+      customEnv
+    );
+    expect(reposRes.status).toBe(200);
+    const reposBody = (await reposRes.json()) as {
+      personalRepos?: { fullName: string; accountLogin?: string }[];
+      githubLogins?: string[];
+    };
+    expect(reposBody.githubLogins).toEqual(["alice-gh", "alice-work"]);
+    const personalMap = new Map(
+      (reposBody.personalRepos ?? []).map((r) => [r.fullName, r.accountLogin])
+    );
+    expect(personalMap.get("alice-gh/personal-app")).toBe("alice-gh");
+    expect(personalMap.get("alice-work/side-project")).toBe("alice-work");
+
+    // 4. Adding an external repo owned by secondary account @alice-work succeeds & syncs using @alice-work's token
+    const patchRes = await callAdmin(
+      "https://admin.zeron.sh/api/settings",
+      {
+        method: "PATCH",
+        headers: authHeaders({ "content-type": "application/json" }),
+        body: JSON.stringify({
+          syncedRepos: ["zeronsh/zeron", "alice-work/side-project"]
+        })
+      },
+      customEnv
+    );
+    expect(patchRes.status).toBe(200);
+
+    const verifiedRow = await env.ERRORS_DB.prepare(
+      "SELECT repo, owner_github_login FROM admin_verified_repos WHERE repo = ?"
+    )
+      .bind("alice-work/side-project")
+      .first<{ repo: string; owner_github_login: string }>();
+    expect(verifiedRow).toEqual({
+      repo: "alice-work/side-project",
+      owner_github_login: "alice-work"
+    });
+
+    await fetch("https://api.github.com/__reset", { method: "POST" });
+    const syncWorkRes = await callAdmin(
+      "https://admin.zeron.sh/api/prs/sync",
+      {
+        method: "POST",
+        headers: authHeaders({ "content-type": "application/json" }),
+        body: JSON.stringify({ repos: ["zeronsh/zeron", "alice-work/side-project"], state: "open" })
+      },
+      customEnv
+    );
+    expect(syncWorkRes.status).toBe(200);
+    const ghStateAfterSync = (await (await fetch("https://api.github.com/__state")).json()) as {
+      calls: { method: string; path: string; auth: string | null }[];
+    };
+    const workSyncCall = ghStateAfterSync.calls.find((c) =>
+      c.path.startsWith("/repos/alice-work/side-project/pulls")
+    );
+    expect(workSyncCall?.auth).toBe("Bearer ghp_test_alice_work_token_67890");
+
+    // 5. Posting a PR comment with explicit githubLogin: "alice-work" posts as @alice-work
+    const commentRes = await callAdmin(
+      "https://admin.zeron.sh/api/prs/zeronsh/zeron/42/comments",
+      {
+        method: "POST",
+        headers: authHeaders({ "content-type": "application/json" }),
+        body: JSON.stringify({
+          body: "LGTM from work account",
+          postAs: "user",
+          githubLogin: "alice-work"
+        })
+      },
+      customEnv
+    );
+    expect(commentRes.status).toBe(201);
+    const commentBody = (await commentRes.json()) as {
+      postedAs: string;
+      comment: { authorLogin: string };
+    };
+    expect(commentBody.postedAs).toBe("@alice-work");
+    expect(commentBody.comment.authorLogin).toBe("alice-work");
+
+    // 6. Switch default to @alice-work
+    const setDefRes = await callAdmin(
+      "https://admin.zeron.sh/api/connections/github/default",
+      {
+        method: "POST",
+        headers: authHeaders({ "content-type": "application/json" }),
+        body: JSON.stringify({ login: "alice-work" })
+      },
+      customEnv
+    );
+    expect(setDefRes.status).toBe(200);
+    const setDefBody = (await setDefRes.json()) as {
+      connection: { login: string; accounts: { login: string; isDefault: boolean }[] };
+    };
+    expect(setDefBody.connection.login).toBe("alice-work");
+    expect(setDefBody.connection.accounts[0]).toMatchObject({ login: "alice-work", isDefault: true });
+
+    // 7. Disconnect only @alice-work — @alice-gh remains connected and is promoted back to default
+    const delOneRes = await callAdmin(
+      "https://admin.zeron.sh/api/connections/github?login=alice-work",
+      { method: "DELETE", headers: authHeaders() },
+      customEnv
+    );
+    expect(delOneRes.status).toBe(200);
+    const delOneBody = (await delOneRes.json()) as {
+      connection: { connected: boolean; login: string | null; accounts: { login: string; isDefault: boolean }[] };
+    };
+    expect(delOneBody.connection.connected).toBe(true);
+    expect(delOneBody.connection.login).toBe("alice-gh");
+    expect(delOneBody.connection.accounts).toEqual([
+      expect.objectContaining({ login: "alice-gh", isDefault: true })
+    ]);
+  });
+
+  it("tracks contributor profiles, merge rates, average scores/grades, findings, bot filtering, detail view, and MCP tools", async () => {
+    const customEnv = makeEnv();
+    const now = Date.now();
+    const day = 24 * 60 * 60 * 1000;
+
+    // Seed PRs across multiple human authors + one bot author
+    await env.ERRORS_DB.batch([
+      env.ERRORS_DB.prepare(
+        `INSERT INTO admin_pull_requests
+         (repo, pr_number, title, body, state, draft, author_login, author_avatar, head_ref, head_sha, base_ref, base_sha,
+          additions, deletions, changed_files, labels_json, html_url, latest_review_id, latest_score, latest_grade,
+          open_p0_count, open_p1_count, open_p2_count, created_at, updated_at, synced_at)
+         VALUES (?, ?, ?, '', ?, 0, ?, ?, 'feat', 'sha1', 'main', 'base', ?, ?, 3, '[]', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      ).bind(
+        "zeronsh/zeron",
+        101,
+        "Add streaming parser",
+        "merged",
+        "alice",
+        "https://avatars.githubusercontent.com/u/1?v=4",
+        120,
+        20,
+        "https://github.com/zeronsh/zeron/pull/101",
+        "rev-a1",
+        5.0,
+        "A+",
+        0,
+        0,
+        0,
+        now - 2 * day,
+        now - 2 * day,
+        now
+      ),
+      env.ERRORS_DB.prepare(
+        `INSERT INTO admin_pull_requests
+         (repo, pr_number, title, body, state, draft, author_login, author_avatar, head_ref, head_sha, base_ref, base_sha,
+          additions, deletions, changed_files, labels_json, html_url, latest_review_id, latest_score, latest_grade,
+          open_p0_count, open_p1_count, open_p2_count, created_at, updated_at, synced_at)
+         VALUES (?, ?, ?, '', ?, 0, ?, ?, 'fix', 'sha2', 'main', 'base', ?, ?, 2, '[]', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      ).bind(
+        "zeronsh/zeron",
+        102,
+        "Fix reconnect race",
+        "merged",
+        "alice",
+        "https://avatars.githubusercontent.com/u/1?v=4",
+        60,
+        15,
+        "https://github.com/zeronsh/zeron/pull/102",
+        "rev-a2",
+        4.2,
+        "A-",
+        0,
+        1,
+        0,
+        now - 1 * day,
+        now - 1 * day,
+        now
+      ),
+      env.ERRORS_DB.prepare(
+        `INSERT INTO admin_pull_requests
+         (repo, pr_number, title, body, state, draft, author_login, author_avatar, head_ref, head_sha, base_ref, base_sha,
+          additions, deletions, changed_files, labels_json, html_url, latest_review_id, latest_score, latest_grade,
+          open_p0_count, open_p1_count, open_p2_count, created_at, updated_at, synced_at)
+         VALUES (?, ?, ?, '', ?, 0, ?, ?, 'wip', 'sha3', 'main', 'base', ?, ?, 1, '[]', ?, NULL, NULL, NULL, 0, 0, 0, ?, ?, ?)`
+      ).bind(
+        "zeronsh/edge",
+        103,
+        "WIP metrics endpoint",
+        "open",
+        "alice",
+        "https://avatars.githubusercontent.com/u/1?v=4",
+        40,
+        5,
+        "https://github.com/zeronsh/edge/pull/103",
+        now - 12 * 60 * 60 * 1000,
+        now - 12 * 60 * 60 * 1000,
+        now
+      ),
+      env.ERRORS_DB.prepare(
+        `INSERT INTO admin_pull_requests
+         (repo, pr_number, title, body, state, draft, author_login, author_avatar, head_ref, head_sha, base_ref, base_sha,
+          additions, deletions, changed_files, labels_json, html_url, latest_review_id, latest_score, latest_grade,
+          open_p0_count, open_p1_count, open_p2_count, created_at, updated_at, synced_at)
+         VALUES (?, ?, ?, '', ?, 0, ?, ?, 'feat', 'sha4', 'main', 'base', ?, ?, 4, '[]', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      ).bind(
+        "zeronsh/zeron",
+        104,
+        "Refactor auth middleware",
+        "closed",
+        "bob",
+        "https://avatars.githubusercontent.com/u/2?v=4",
+        200,
+        80,
+        "https://github.com/zeronsh/zeron/pull/104",
+        "rev-b1",
+        2.5,
+        "C",
+        1,
+        1,
+        1,
+        now - 3 * day,
+        now - 3 * day,
+        now
+      ),
+      env.ERRORS_DB.prepare(
+        `INSERT INTO admin_pull_requests
+         (repo, pr_number, title, body, state, draft, author_login, author_avatar, head_ref, head_sha, base_ref, base_sha,
+          additions, deletions, changed_files, labels_json, html_url, latest_review_id, latest_score, latest_grade,
+          open_p0_count, open_p1_count, open_p2_count, created_at, updated_at, synced_at)
+         VALUES (?, ?, ?, '', ?, 0, ?, ?, 'deps', 'sha5', 'main', 'base', ?, ?, 1, '[]', ?, NULL, NULL, NULL, 0, 0, 0, ?, ?, ?)`
+      ).bind(
+        "zeronsh/zeron",
+        105,
+        "Bump vite from 6.0.0 to 6.0.1",
+        "merged",
+        "dependabot[bot]",
+        null,
+        2,
+        2,
+        "https://github.com/zeronsh/zeron/pull/105",
+        now - 1 * day,
+        now - 1 * day,
+        now
+      ),
+      env.ERRORS_DB.prepare(
+        `INSERT INTO admin_pr_reviews
+         (id, repo, pr_number, head_sha, base_sha, status, stage, mode, model, provider,
+          score, grade, findings_json, input_tokens, output_tokens, total_tokens, estimated_cost_usd,
+          triggered_by_user_id, triggered_by_email, created_at, completed_at)
+         VALUES (?, ?, ?, 'sha1', 'base', 'completed', 'completed', 'full', 'gpt-6.2-sol', 'chatgpt',
+                 5.0, 'A+', '[]', 10000, 1000, 11000, 0.08, 'u1', 'alice@zeron.sh', ?, ?)`
+      ).bind("rev-a1", "zeronsh/zeron", 101, now - 2 * day, now - 2 * day),
+      env.ERRORS_DB.prepare(
+        `INSERT INTO admin_pr_reviews
+         (id, repo, pr_number, head_sha, base_sha, status, stage, mode, model, provider,
+          score, grade, findings_json, input_tokens, output_tokens, total_tokens, estimated_cost_usd,
+          triggered_by_user_id, triggered_by_email, created_at, completed_at)
+         VALUES (?, ?, ?, 'sha2', 'base', 'completed', 'completed', 'full', 'gpt-6.2-sol', 'chatgpt',
+                 4.2, 'A-', ?, 15000, 2000, 17000, 0.12, 'u1', 'alice@zeron.sh', ?, ?)`
+      ).bind(
+        "rev-a2",
+        "zeronsh/zeron",
+        102,
+        JSON.stringify([
+          {
+            id: "f-a2",
+            severity: "P1",
+            category: "concurrency",
+            title: "Missing reconnect timer cleanup",
+            path: "edge/src/ws.ts",
+            line: 48
+          }
+        ]),
+        now - 1 * day,
+        now - 1 * day
+      ),
+      env.ERRORS_DB.prepare(
+        `INSERT INTO admin_pr_reviews
+         (id, repo, pr_number, head_sha, base_sha, status, stage, mode, model, provider,
+          score, grade, findings_json, input_tokens, output_tokens, total_tokens, estimated_cost_usd,
+          triggered_by_user_id, triggered_by_email, created_at, completed_at)
+         VALUES (?, ?, ?, 'sha4', 'base', 'completed', 'completed', 'full', 'gpt-6.2-sol', 'chatgpt',
+                 2.5, 'C', '[]', 20000, 3000, 23000, 0.25, 'u1', 'alice@zeron.sh', ?, ?)`
+      ).bind("rev-b1", "zeronsh/zeron", 104, now - 3 * day, now - 3 * day)
+    ]);
+
+    // 1. Default GET /api/contributors excludes bots and ranks by merged PRs
+    const listRes = await callAdmin(
+      "https://admin.zeron.sh/api/contributors?range=90d",
+      { headers: authHeaders() },
+      customEnv
+    );
+    expect(listRes.status).toBe(200);
+    const listBody = (await listRes.json()) as {
+      items: {
+        login: string;
+        totalPrs: number;
+        mergedPrs: number;
+        openPrs: number;
+        closedUnmergedPrs: number;
+        mergeRate: number | null;
+        reviewedPrs: number;
+        avgScore: number | null;
+        avgGrade: string | null;
+        cleanRate: number | null;
+        totalTokens: number;
+        totalCostUsd: number;
+      }[];
+      summary: { totalContributors: number; mergedPrs: number; totalPrs: number };
+      repos: string[];
+    };
+    expect(listBody.items.map((i) => i.login)).toEqual(["alice", "bob"]);
+    expect(listBody.summary.totalContributors).toBe(2);
+    expect(listBody.summary.mergedPrs).toBe(2);
+    expect(listBody.summary.totalPrs).toBe(4);
+    expect(listBody.repos).toEqual(["zeronsh/edge", "zeronsh/zeron"]);
+
+    const alice = listBody.items[0]!;
+    expect(alice.totalPrs).toBe(3);
+    expect(alice.mergedPrs).toBe(2);
+    expect(alice.openPrs).toBe(1);
+    expect(alice.mergeRate).toBe(66.7);
+    expect(alice.reviewedPrs).toBe(2);
+    expect(alice.avgScore).toBe(4.6);
+    expect(alice.avgGrade).toBe("A");
+    expect(alice.cleanRate).toBe(100);
+    expect(alice.totalTokens).toBe(28_000);
+    expect(alice.totalCostUsd).toBeCloseTo(0.2, 4);
+
+    // 2. includeBots=1 includes dependabot[bot]
+    const botsRes = await callAdmin(
+      "https://admin.zeron.sh/api/contributors?range=90d&includeBots=1",
+      { headers: authHeaders() },
+      customEnv
+    );
+    expect(botsRes.status).toBe(200);
+    const botsBody = (await botsRes.json()) as { items: { login: string; isBot: boolean }[] };
+    expect(botsBody.items.some((i) => i.login === "dependabot[bot]" && i.isBot)).toBe(true);
+
+    // 3. GET /api/contributors/alice returns full profile, scoreHistory, recentFindings, and PR list
+    const detailRes = await callAdmin(
+      "https://admin.zeron.sh/api/contributors/alice?range=90d",
+      { headers: authHeaders() },
+      customEnv
+    );
+    expect(detailRes.status).toBe(200);
+    const detailBody = (await detailRes.json()) as {
+      profile: { login: string; totalPrs: number; mergedPrs: number; avgGrade: string | null };
+      prs: { prNumber: number }[];
+      scoreHistory: { prNumber: number; score: number; grade: string }[];
+      recentFindings: { prNumber: number; severity: string; title: string }[];
+    };
+    expect(detailBody.profile.login).toBe("alice");
+    expect(detailBody.prs.map((p) => p.prNumber)).toEqual([103, 102, 101]);
+    expect(detailBody.scoreHistory.map((p) => ({ n: p.prNumber, s: p.score }))).toEqual([
+      { n: 101, s: 5 },
+      { n: 102, s: 4.2 }
+    ]);
+    expect(detailBody.recentFindings).toHaveLength(1);
+    expect(detailBody.recentFindings[0]).toMatchObject({
+      prNumber: 102,
+      severity: "P1",
+      title: "Missing reconnect timer cleanup"
+    });
+
+    // 4. MCP tools list_pr_contributors & get_pr_contributor
+    const mcpList = await mcpCall(customEnv, "list_pr_contributors", { range: "90d" });
+    expect(mcpList.result?.isError).toBeUndefined();
+    const mcpItems = mcpList.result?.structuredContent?.items as { login: string }[];
+    expect(mcpItems.map((i) => i.login)).toEqual(["alice", "bob"]);
+
+    const mcpProfile = await mcpCall(customEnv, "get_pr_contributor", {
+      login: "alice",
+      range: "90d"
+    });
+    expect(mcpProfile.result?.isError).toBeUndefined();
+    const mcpAlice = mcpProfile.result?.structuredContent?.profile as {
+      login: string;
+      avgGrade: string;
+      mergedPrs: number;
+    };
+    expect(mcpAlice).toMatchObject({ login: "alice", avgGrade: "A", mergedPrs: 2 });
+  });
 });
+
 
 

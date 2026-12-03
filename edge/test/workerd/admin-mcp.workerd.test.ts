@@ -586,6 +586,8 @@ describe("admin.zeron.sh MCP server + WorkOS OAuth 2.1", () => {
       "list_pr_reviews",
       "post_pr_comment",
       "submit_pr_review",
+      "list_pr_contributors",
+      "get_pr_contributor",
       "get_admin_settings",
       "update_admin_settings"
     ]);

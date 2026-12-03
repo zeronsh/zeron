@@ -34,6 +34,18 @@ export interface AdminGithubSealedPayload {
   readonly updatedAt: number;
 }
 
+export interface AdminGithubAccountItem {
+  readonly id: string;
+  readonly login: string;
+  readonly avatarUrl: string | null;
+  readonly kind: "device_oauth" | "pat";
+  readonly status: "connected" | "needs_reconnect" | "error";
+  readonly isDefault: boolean;
+  readonly expiresAt: number | null;
+  readonly updatedAt: number;
+  readonly lastError: string | null;
+}
+
 export interface AdminGithubConnectionStatus {
   readonly connected: boolean;
   readonly status: "connected" | "needs_reconnect" | "error" | "disconnected";
@@ -43,6 +55,7 @@ export interface AdminGithubConnectionStatus {
   readonly expiresAt: number | null;
   readonly updatedAt: number | null;
   readonly lastError: string | null;
+  readonly accounts: readonly AdminGithubAccountItem[];
 }
 
 export interface GitHubPrSummary {
@@ -89,6 +102,20 @@ const json = (body: unknown, status = 200): Response =>
 
 const userGithubRowId = (userId: string): string => `user:${userId}:github`;
 const userGithubAad = (userId: string): string => `user|${userId}|github`;
+const userGithubAccountRowId = (userId: string, login: string): string =>
+  `user:${userId}:github:${login.trim().toLowerCase()}`;
+const userGithubAccountAad = (userId: string, login: string): string =>
+  `user|${userId}|github|${login.trim().toLowerCase()}`;
+
+const aadForGithubRow = (userId: string, rowId: string, accountLabel: string | null): string => {
+  const legacyId = userGithubRowId(userId);
+  if (rowId === legacyId) return userGithubAad(userId);
+  const prefix = `${legacyId}:`;
+  if (rowId.startsWith(prefix)) {
+    return `user|${userId}|github|${rowId.slice(prefix.length)}`;
+  }
+  return accountLabel ? userGithubAccountAad(userId, accountLabel) : userGithubAad(userId);
+};
 
 const ghHeaders = (token: string, extra: Record<string, string> = {}): Record<string, string> => ({
   accept: "application/vnd.github+json",
@@ -264,6 +291,7 @@ export interface AdminPersonalGithubRepo {
   readonly private: boolean;
   readonly owner: string;
   readonly pushedAt: number;
+  readonly accountLogin: string;
 }
 
 /**
@@ -311,7 +339,8 @@ export const listAdminOwnedGithubRepos = async (
       defaultBranch: typeof r.default_branch === "string" && r.default_branch ? r.default_branch : "main",
       private: r.private === true,
       owner,
-      pushedAt: Number.isFinite(pushedMs) ? pushedMs : 0
+      pushedAt: Number.isFinite(pushedMs) ? pushedMs : 0,
+      accountLogin: login
     });
   }
   return out;
@@ -366,7 +395,7 @@ export const getBotTokenForRepo = async (
     };
   }
 
-  const ownerProof = await resolveAdminGithubToken(env, verified.ownerUserId);
+  const ownerProof = await resolveAdminGithubToken(env, verified.ownerUserId, Date.now(), verified.ownerGithubLogin);
   if (!ownerProof.ok) {
     return {
       ok: false,
@@ -417,59 +446,110 @@ export const getBotTokenForRepo = async (
   };
 };
 
+interface GithubConnectionDbRow {
+  id: string;
+  status: string;
+  account_label: string | null;
+  account_id: string | null;
+  avatar_url: string | null;
+  plan: string | null;
+  encrypted_payload: string;
+  expires_at: number | null;
+  last_error: string | null;
+  updated_at: number;
+}
+
+const listUserGithubConnectionRows = async (env: Env, userId: string): Promise<GithubConnectionDbRow[]> => {
+  if (!env.ERRORS_DB) return [];
+  const res = await env.ERRORS_DB.prepare(
+    `SELECT id, status, account_label, account_id, avatar_url, plan, encrypted_payload, expires_at, last_error, updated_at
+     FROM admin_connections
+     WHERE scope = 'user' AND provider = 'github' AND owner_user_id = ?
+     ORDER BY CASE WHEN account_id = 'default' THEN 0 ELSE 1 END ASC,
+              CASE WHEN status = 'connected' THEN 0 ELSE 1 END ASC,
+              updated_at DESC`
+  )
+    .bind(userId)
+    .all<GithubConnectionDbRow>()
+    .catch(() => ({ results: [] as GithubConnectionDbRow[] }));
+
+  const legacyId = userGithubRowId(userId);
+  const byLogin = new Map<string, GithubConnectionDbRow>();
+  const ordered: GithubConnectionDbRow[] = [];
+
+  for (const row of res.results ?? []) {
+    const loginKey = (row.account_label ?? "").trim().toLowerCase();
+    if (!loginKey) {
+      ordered.push(row);
+      continue;
+    }
+    const existing = byLogin.get(loginKey);
+    if (!existing) {
+      byLogin.set(loginKey, row);
+      ordered.push(row);
+    } else if (existing.id === legacyId && row.id !== legacyId) {
+      // Prefer per-login row over legacy single-account row if both somehow exist
+      const idx = ordered.indexOf(existing);
+      if (idx >= 0) ordered[idx] = row;
+      byLogin.set(loginKey, row);
+    }
+  }
+  return ordered;
+};
+
 export const getAdminGithubConnectionStatus = async (
   env: Env,
   userId: string
 ): Promise<AdminGithubConnectionStatus> => {
-  if (!env.ERRORS_DB) {
-    return {
-      connected: false,
-      status: "disconnected",
-      kind: null,
-      login: null,
-      avatarUrl: null,
-      expiresAt: null,
-      updatedAt: null,
-      lastError: null
-    };
-  }
-  const row = await env.ERRORS_DB.prepare(
-    `SELECT status, account_label, avatar_url, plan, expires_at, last_error, updated_at
-     FROM admin_connections WHERE id = ?`
-  )
-    .bind(userGithubRowId(userId))
-    .first<{
-      status: string;
-      account_label: string | null;
-      avatar_url: string | null;
-      plan: string | null;
-      expires_at: number | null;
-      last_error: string | null;
-      updated_at: number;
-    }>()
-    .catch(() => null);
+  const empty: AdminGithubConnectionStatus = {
+    connected: false,
+    status: "disconnected",
+    kind: null,
+    login: null,
+    avatarUrl: null,
+    expiresAt: null,
+    updatedAt: null,
+    lastError: null,
+    accounts: []
+  };
+  if (!env.ERRORS_DB) return empty;
 
-  if (!row) {
-    return {
-      connected: false,
-      status: "disconnected",
-      kind: null,
-      login: null,
-      avatarUrl: null,
-      expiresAt: null,
-      updatedAt: null,
-      lastError: null
-    };
-  }
-  return {
-    connected: row.status === "connected",
-    status: row.status as AdminGithubConnectionStatus["status"],
-    kind: row.plan === "pat" ? "pat" : "device_oauth",
-    login: row.account_label,
+  const rows = await listUserGithubConnectionRows(env, userId);
+  if (rows.length === 0) return empty;
+
+  const explicitDefaultIdx = rows.findIndex((r) => r.account_id === "default" && r.status === "connected");
+  const fallbackDefaultIdx =
+    explicitDefaultIdx >= 0
+      ? explicitDefaultIdx
+      : rows.findIndex((r) => r.status === "connected") >= 0
+        ? rows.findIndex((r) => r.status === "connected")
+        : 0;
+
+  const accounts: AdminGithubAccountItem[] = rows.map((row, idx) => ({
+    id: row.id,
+    login: row.account_label ?? "github-user",
     avatarUrl: row.avatar_url,
+    kind: row.plan === "pat" ? "pat" : "device_oauth",
+    status: (row.status === "needs_reconnect" || row.status === "error" ? row.status : "connected") as AdminGithubAccountItem["status"],
+    isDefault: idx === fallbackDefaultIdx,
     expiresAt: row.expires_at,
     updatedAt: row.updated_at,
     lastError: row.last_error
+  }));
+
+  const primary = accounts[fallbackDefaultIdx] ?? accounts[0]!;
+  const anyConnected = accounts.some((a) => a.status === "connected");
+
+  return {
+    connected: anyConnected,
+    status: primary.status,
+    kind: primary.kind,
+    login: primary.login,
+    avatarUrl: primary.avatarUrl,
+    expiresAt: primary.expiresAt,
+    updatedAt: primary.updatedAt,
+    lastError: primary.lastError,
+    accounts
   };
 };
 
@@ -480,14 +560,31 @@ const saveAdminGithubPayload = async (
   nowMs: number
 ): Promise<void> => {
   if (!env.ERRORS_DB) throw new Error("ERRORS_DB is not configured.");
-  const sealed = await sealAdminSecret(env, userGithubAad(userId), payload);
+  const login = payload.login.trim();
+  const loginLower = login.toLowerCase();
+  const rowId = userGithubAccountRowId(userId, loginLower);
+  const aad = userGithubAccountAad(userId, loginLower);
+  const sealed = await sealAdminSecret(env, aad, payload);
+
+  const existingRows = await listUserGithubConnectionRows(env, userId);
+  const legacyId = userGithubRowId(userId);
+  const otherDefaultExists = existingRows.some(
+    (r) =>
+      r.id !== rowId &&
+      !(r.id === legacyId && (r.account_label ?? "").trim().toLowerCase() === loginLower) &&
+      r.status === "connected" &&
+      r.account_id === "default"
+  );
+  const makeDefault = !otherDefaultExists;
+
   await env.ERRORS_DB.prepare(
     `INSERT INTO admin_connections
-       (id, scope, owner_user_id, provider, status, account_label, avatar_url, plan, encrypted_payload, expires_at, last_refresh_at, last_error, created_at, updated_at)
-     VALUES (?, 'user', ?, 'github', 'connected', ?, ?, ?, ?, ?, ?, NULL, ?, ?)
+       (id, scope, owner_user_id, provider, status, account_label, account_id, avatar_url, plan, encrypted_payload, expires_at, last_refresh_at, last_error, created_at, updated_at)
+     VALUES (?, 'user', ?, 'github', 'connected', ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
      ON CONFLICT(id) DO UPDATE SET
        status = 'connected',
        account_label = excluded.account_label,
+       account_id = CASE WHEN admin_connections.account_id = 'default' THEN 'default' ELSE excluded.account_id END,
        avatar_url = excluded.avatar_url,
        plan = excluded.plan,
        encrypted_payload = excluded.encrypted_payload,
@@ -497,9 +594,10 @@ const saveAdminGithubPayload = async (
        updated_at = excluded.updated_at`
   )
     .bind(
-      userGithubRowId(userId),
+      rowId,
       userId,
-      payload.login,
+      login,
+      makeDefault ? "default" : null,
       payload.avatarUrl ?? null,
       payload.kind,
       sealed,
@@ -509,29 +607,104 @@ const saveAdminGithubPayload = async (
       nowMs
     )
     .run();
+
+  // Migrate away any legacy single-account row with the same login so we never show duplicates
+  const legacySameLogin = existingRows.find(
+    (r) => r.id === legacyId && (r.account_label ?? "").trim().toLowerCase() === loginLower
+  );
+  if (legacySameLogin) {
+    await env.ERRORS_DB.prepare(`DELETE FROM admin_connections WHERE id = ?`).bind(legacyId).run().catch(() => undefined);
+  }
 };
 
-/** Resolve a valid personal GitHub access token for an admin (auto-refreshing expiring App user tokens). */
-export const resolveAdminGithubToken = async (
+export const setDefaultAdminGithubAccount = async (
   env: Env,
   userId: string,
+  login: string,
   nowMs = Date.now()
 ): Promise<
-  | { readonly ok: true; readonly token: string; readonly login: string; readonly avatarUrl?: string }
+  | { readonly ok: true; readonly connection: AdminGithubConnectionStatus }
+  | { readonly ok: false; readonly error: string; readonly status: number }
+> => {
+  if (!env.ERRORS_DB) return { ok: false, error: "Database not configured.", status: 503 };
+  const target = login.trim().toLowerCase();
+  if (!target) return { ok: false, error: "GitHub login is required.", status: 400 };
+  const rows = await listUserGithubConnectionRows(env, userId);
+  const match = rows.find(
+    (r) => (r.account_label ?? "").trim().toLowerCase() === target || r.id === userGithubAccountRowId(userId, target)
+  );
+  if (!match) {
+    return { ok: false, error: `GitHub account @${login} is not connected.`, status: 404 };
+  }
+  await env.ERRORS_DB.batch([
+    env.ERRORS_DB.prepare(
+      `UPDATE admin_connections
+       SET account_id = NULL
+       WHERE scope = 'user' AND provider = 'github' AND owner_user_id = ?`
+    ).bind(userId),
+    env.ERRORS_DB.prepare(
+      `UPDATE admin_connections
+       SET account_id = 'default', updated_at = ?
+       WHERE id = ? AND owner_user_id = ?`
+    ).bind(nowMs, match.id, userId)
+  ]);
+  return { ok: true, connection: await getAdminGithubConnectionStatus(env, userId) };
+};
+
+export const disconnectAdminGithubAccount = async (
+  env: Env,
+  userId: string,
+  login?: string,
+  nowMs = Date.now()
+): Promise<AdminGithubConnectionStatus> => {
+  if (!env.ERRORS_DB) return getAdminGithubConnectionStatus(env, userId);
+  const target = login?.trim().toLowerCase();
+  if (target) {
+    const accountRowId = userGithubAccountRowId(userId, target);
+    await env.ERRORS_DB.prepare(
+      `DELETE FROM admin_connections
+       WHERE scope = 'user' AND provider = 'github' AND owner_user_id = ?
+         AND (id = ? OR LOWER(COALESCE(account_label, '')) = ?)`
+    )
+      .bind(userId, accountRowId, target)
+      .run();
+
+    // Ensure one remaining connected account is promoted to default
+    const remaining = await listUserGithubConnectionRows(env, userId);
+    if (remaining.length > 0 && !remaining.some((r) => r.account_id === "default" && r.status === "connected")) {
+      const promote = remaining.find((r) => r.status === "connected") ?? remaining[0]!;
+      await env.ERRORS_DB.prepare(`UPDATE admin_connections SET account_id = 'default', updated_at = ? WHERE id = ?`)
+        .bind(nowMs, promote.id)
+        .run()
+        .catch(() => undefined);
+    }
+  } else {
+    // Disconnect all GitHub accounts for this admin (preserves backward compatibility with legacy DELETE)
+    await env.ERRORS_DB.prepare(
+      `DELETE FROM admin_connections
+       WHERE scope = 'user' AND provider = 'github' AND owner_user_id = ?`
+    )
+      .bind(userId)
+      .run();
+  }
+  return getAdminGithubConnectionStatus(env, userId);
+};
+
+const resolveGithubRowToken = async (
+  env: Env,
+  userId: string,
+  row: GithubConnectionDbRow,
+  nowMs: number
+): Promise<
+  | { readonly ok: true; readonly token: string; readonly login: string; readonly avatarUrl?: string; readonly isDefault: boolean }
   | { readonly ok: false; readonly error: string }
 > => {
   if (!env.ERRORS_DB) return { ok: false, error: "Database not configured." };
-  const rowId = userGithubRowId(userId);
-  const row = await env.ERRORS_DB.prepare(
-    `SELECT status, encrypted_payload, updated_at FROM admin_connections WHERE id = ?`
-  )
-    .bind(rowId)
-    .first<{ status: string; encrypted_payload: string; updated_at: number }>()
-    .catch(() => null);
-  if (!row || row.status !== "connected") {
-    return { ok: false, error: "Connect your GitHub account in Settings to post as yourself." };
+  if (row.status !== "connected") {
+    return { ok: false, error: `GitHub account @${row.account_label ?? "unknown"} needs reconnection in Settings.` };
   }
-  let payload = await openAdminSecret<AdminGithubSealedPayload>(env, userGithubAad(userId), row.encrypted_payload);
+  const aad = aadForGithubRow(userId, row.id, row.account_label);
+  let payload = await openAdminSecret<AdminGithubSealedPayload>(env, aad, row.encrypted_payload);
   if (!payload?.accessToken) {
     return { ok: false, error: "Stored GitHub credentials could not be read. Reconnect GitHub." };
   }
@@ -556,7 +729,7 @@ export const resolveAdminGithubToken = async (
           : {}),
         updatedAt: nextUpdatedAt
       };
-      const sealed = await sealAdminSecret(env, userGithubAad(userId), payload);
+      const sealed = await sealAdminSecret(env, aad, payload);
       const updated = await env.ERRORS_DB.prepare(
         `UPDATE admin_connections
          SET account_label = ?1,
@@ -577,7 +750,7 @@ export const resolveAdminGithubToken = async (
           payload.expiresAt ?? null,
           nextUpdatedAt,
           nextUpdatedAt,
-          rowId,
+          row.id,
           row.updated_at
         )
         .run();
@@ -587,17 +760,13 @@ export const resolveAdminGithubToken = async (
         const latest = await env.ERRORS_DB.prepare(
           `SELECT status, encrypted_payload FROM admin_connections WHERE id = ?`
         )
-          .bind(rowId)
+          .bind(row.id)
           .first<{ status: string; encrypted_payload: string }>()
           .catch(() => null);
         if (!latest || latest.status !== "connected") {
           return { ok: false, error: "GitHub account was disconnected." };
         }
-        const latestPayload = await openAdminSecret<AdminGithubSealedPayload>(
-          env,
-          userGithubAad(userId),
-          latest.encrypted_payload
-        );
+        const latestPayload = await openAdminSecret<AdminGithubSealedPayload>(env, aad, latest.encrypted_payload);
         if (latestPayload?.accessToken) {
           payload = latestPayload;
         }
@@ -608,7 +777,7 @@ export const resolveAdminGithubToken = async (
          SET status = 'needs_reconnect', last_error = ?1, updated_at = ?2
          WHERE id = ?3 AND status = 'connected' AND updated_at = ?4`
       )
-        .bind(refreshed.message, nextUpdatedAt, rowId, row.updated_at)
+        .bind(refreshed.message, nextUpdatedAt, row.id, row.updated_at)
         .run();
       return { ok: false, error: "Your GitHub authorization expired. Reconnect in Settings." };
     }
@@ -618,8 +787,85 @@ export const resolveAdminGithubToken = async (
     ok: true,
     token: payload.accessToken,
     login: payload.login,
-    ...(payload.avatarUrl ? { avatarUrl: payload.avatarUrl } : {})
+    ...(payload.avatarUrl ? { avatarUrl: payload.avatarUrl } : {}),
+    isDefault: row.account_id === "default"
   };
+};
+
+/** Resolve a valid personal GitHub access token for an admin (auto-refreshing expiring App user tokens). */
+export const resolveAdminGithubToken = async (
+  env: Env,
+  userId: string,
+  nowMs = Date.now(),
+  preferredLogin?: string
+): Promise<
+  | { readonly ok: true; readonly token: string; readonly login: string; readonly avatarUrl?: string }
+  | { readonly ok: false; readonly error: string }
+> => {
+  if (!env.ERRORS_DB) return { ok: false, error: "Database not configured." };
+  const rows = await listUserGithubConnectionRows(env, userId);
+  if (rows.length === 0) {
+    return { ok: false, error: "Connect your GitHub account in Settings to post as yourself." };
+  }
+
+  let selected: GithubConnectionDbRow | undefined;
+  const preferred = preferredLogin?.trim().toLowerCase();
+  if (preferred) {
+    selected = rows.find(
+      (r) =>
+        (r.account_label ?? "").trim().toLowerCase() === preferred ||
+        r.id === userGithubAccountRowId(userId, preferred)
+    );
+    if (!selected) {
+      return { ok: false, error: `GitHub account @${preferredLogin} is not connected in Settings.` };
+    }
+  } else {
+    selected = rows.find((r) => r.status === "connected") ?? rows[0];
+  }
+
+  if (!selected || selected.status !== "connected") {
+    return { ok: false, error: "Connect your GitHub account in Settings to post as yourself." };
+  }
+  const resolved = await resolveGithubRowToken(env, userId, selected, nowMs);
+  if (!resolved.ok) return resolved;
+  return {
+    ok: true,
+    token: resolved.token,
+    login: resolved.login,
+    ...(resolved.avatarUrl ? { avatarUrl: resolved.avatarUrl } : {})
+  };
+};
+
+export interface ResolvedAdminGithubToken {
+  readonly token: string;
+  readonly login: string;
+  readonly avatarUrl?: string;
+  readonly isDefault: boolean;
+}
+
+/** Resolve all connected GitHub tokens for an admin (default account first). */
+export const resolveAllAdminGithubTokens = async (
+  env: Env,
+  userId: string,
+  nowMs = Date.now()
+): Promise<readonly ResolvedAdminGithubToken[]> => {
+  if (!env.ERRORS_DB) return [];
+  const rows = await listUserGithubConnectionRows(env, userId);
+  const connectedRows = rows.filter((r) => r.status === "connected");
+  if (connectedRows.length === 0) return [];
+  const results = await Promise.all(connectedRows.map((row) => resolveGithubRowToken(env, userId, row, nowMs)));
+  const out: ResolvedAdminGithubToken[] = [];
+  for (const r of results) {
+    if (r.ok) {
+      out.push({
+        token: r.token,
+        login: r.login,
+        ...(r.avatarUrl ? { avatarUrl: r.avatarUrl } : {}),
+        isDefault: r.isDefault
+      });
+    }
+  }
+  return out;
 };
 
 // ── GitHub REST API wrappers ─────────────────────────────────────────────────
@@ -1248,6 +1494,7 @@ export const handleAdminGithubConnectionApi = async (
     if (!polled.ok) return json({ state: "failed", error: polled.message });
     if (polled.value.state === "connected") {
       const t = polled.value.tokens;
+      const login = t.login ?? auth.actor.email.split("@")[0] ?? "github-user";
       await saveAdminGithubPayload(
         env,
         auth.actor.userId,
@@ -1257,7 +1504,7 @@ export const handleAdminGithubConnectionApi = async (
           ...(t.refreshToken ? { refreshToken: t.refreshToken } : {}),
           ...(t.expiresAt !== undefined ? { expiresAt: t.expiresAt } : {}),
           ...(t.refreshTokenExpiresAt !== undefined ? { refreshTokenExpiresAt: t.refreshTokenExpiresAt } : {}),
-          login: t.login ?? auth.actor.email.split("@")[0] ?? "github-user",
+          login,
           ...(t.avatarUrl ? { avatarUrl: t.avatarUrl } : {}),
           updatedAt: nowMs
         },
@@ -1265,6 +1512,7 @@ export const handleAdminGithubConnectionApi = async (
       );
       return json({
         state: "connected",
+        addedLogin: login,
         connection: await getAdminGithubConnectionStatus(env, auth.actor.userId)
       });
     }
@@ -1297,41 +1545,61 @@ export const handleAdminGithubConnectionApi = async (
       },
       nowMs
     );
-    return json({ ok: true, connection: await getAdminGithubConnectionStatus(env, auth.actor.userId) });
+    return json({ ok: true, addedLogin: login, connection: await getAdminGithubConnectionStatus(env, auth.actor.userId) });
   }
 
-  // DELETE /api/connections/github
-  if ((sub === "" || sub === "/") && request.method === "DELETE") {
-    await env.ERRORS_DB.prepare(`DELETE FROM admin_connections WHERE id = ?`)
-      .bind(userGithubRowId(auth.actor.userId))
-      .run();
-    return json({ ok: true, connection: await getAdminGithubConnectionStatus(env, auth.actor.userId) });
+  // POST /api/connections/github/default — Set default connected GitHub account
+  if (sub === "/default" && request.method === "POST") {
+    const body = (await request.json().catch(() => null)) as { readonly login?: string } | null;
+    const login = body?.login?.trim() ?? "";
+    if (!login) {
+      return json({ error: "bad_request", message: "login is required." }, 400);
+    }
+    const res = await setDefaultAdminGithubAccount(env, auth.actor.userId, login, nowMs);
+    if (!res.ok) return json({ error: "not_found", message: res.error }, res.status);
+    return json({ ok: true, connection: res.connection });
+  }
+
+  // DELETE /api/connections/github[/:login] (or ?login=...)
+  if (request.method === "DELETE") {
+    let loginParam: string | undefined;
+    if (sub === "" || sub === "/") {
+      loginParam = url.searchParams.get("login")?.trim() || undefined;
+    } else if (sub.startsWith("/") && !sub.slice(1).includes("/")) {
+      loginParam = decodeURIComponent(sub.slice(1)).trim() || undefined;
+    } else {
+      return undefined;
+    }
+    const connection = await disconnectAdminGithubAccount(env, auth.actor.userId, loginParam, nowMs);
+    return json({ ok: true, connection });
   }
 
   return undefined;
 };
 
-/** Helper to resolve either the admin's personal GitHub token or Zeron Bot token for posting. */
+/** Helper to resolve either a specific/default admin personal GitHub token or Zeron Bot token for posting. */
 export const resolveCommentPostingToken = async (
   env: Env,
   actor: AdminActor,
   repo: string,
   postAs: "user" | "bot" | "auto",
-  nowMs = Date.now()
+  nowMs = Date.now(),
+  githubLogin?: string
 ): Promise<
   | { readonly ok: true; readonly token: string; readonly identity: "user" | "bot"; readonly label: string }
   | { readonly ok: false; readonly error: string }
 > => {
-  if (postAs === "user" || postAs === "auto") {
-    const user = await resolveAdminGithubToken(env, actor.userId, nowMs);
+  const preferredLogin = githubLogin?.trim() || undefined;
+  if (postAs === "user" || postAs === "auto" || preferredLogin) {
+    const user = await resolveAdminGithubToken(env, actor.userId, nowMs, preferredLogin);
     if (user.ok) {
       return { ok: true, token: user.token, identity: "user", label: `@${user.login}` };
     }
-    if (postAs === "user") {
+    if (postAs === "user" || preferredLogin) {
       return { ok: false, error: user.error };
     }
   }
   const bot = await getBotTokenForRepo(env, { repo, permissions: "write" });
   if (!bot.ok) return { ok: false, error: bot.error };
-  return { ok: true, token: bot.token, identity: "bot", label: "zeronsh[bot]" };
+  return { ok: true, token: bot.token, identity: "bot", label: bot.identityLabel ?? "zeronsh[bot]" };
 };

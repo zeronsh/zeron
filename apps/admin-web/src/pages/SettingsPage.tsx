@@ -20,6 +20,7 @@ import {
   patchAdminSettings,
   pollAdminGithubDevice,
   saveAdminGithubPat,
+  setDefaultAdminGithub,
   startAdminGithubDevice,
 } from "../api";
 import { ChatGptConnectionPanel } from "../components/ChatGptConnectionPanel";
@@ -38,11 +39,13 @@ import {
   PlusIcon,
   RefreshIcon,
   ShieldIcon,
+  StarIcon,
   TrashIcon,
 } from "../icons";
 import type { SettingsTabId } from "../nav";
 import type {
   AdminEnvironmentInfo,
+  AdminGithubAccountItem,
   AdminGithubConnectionStatus,
   AdminSettings,
   BoatMachineClass,
@@ -142,6 +145,8 @@ const MCP_TOOLS_SUMMARY = [
   "list_pr_reviews",
   "post_pr_comment",
   "submit_pr_review",
+  "list_pr_contributors",
+  "get_pr_contributor",
   "get_admin_settings",
   "update_admin_settings",
   "get_error_stats",
@@ -168,7 +173,7 @@ export function SettingsPage(props: SettingsPageProps) {
   const [reposLoading, setReposLoading] = createSignal(false);
   const [customRepoInput, setCustomRepoInput] = createSignal("");
 
-  // Personal GitHub Device Flow & PAT state
+  // Personal GitHub Device Flow & PAT state (supports multiple accounts)
   const [ghDeviceFlow, setGhDeviceFlow] = createSignal<{
     flowToken: string;
     userCode: string;
@@ -180,7 +185,8 @@ export function SettingsPage(props: SettingsPageProps) {
   const [showPatForm, setShowPatForm] = createSignal(false);
   const [patDraft, setPatDraft] = createSignal("");
   const [savingPat, setSavingPat] = createSignal(false);
-  const [disconnectingGh, setDisconnectingGh] = createSignal(false);
+  const [disconnectingGhLogin, setDisconnectingGhLogin] = createSignal<string | null>(null);
+  const [settingDefaultGhLogin, setSettingDefaultGhLogin] = createSignal<string | null>(null);
   let ghTimer: ReturnType<typeof setTimeout> | undefined;
 
   const stopGhPolling = () => {
@@ -358,6 +364,27 @@ export function SettingsPage(props: SettingsPageProps) {
     }
   };
 
+  const connectedGithubAccounts = createMemo<AdminGithubAccountItem[]>(() => {
+    const gh = github();
+    if (!gh) return [];
+    if (gh.accounts && gh.accounts.length > 0) return gh.accounts;
+    if (gh.connected && gh.login) {
+      return [
+        {
+          login: gh.login,
+          avatarUrl: gh.avatarUrl,
+          kind: gh.kind ?? "pat",
+          status: gh.status === "disconnected" ? "connected" : gh.status,
+          isDefault: true,
+          expiresAt: gh.expiresAt,
+          updatedAt: gh.updatedAt,
+          lastError: gh.lastError,
+        },
+      ];
+    }
+    return [];
+  });
+
   // GitHub Device Flow polling
   const scheduleGhPoll = (flow: {
     flowToken: string;
@@ -378,10 +405,12 @@ export function SettingsPage(props: SettingsPageProps) {
           if (chatgpt()) {
             props.onConnectionsUpdated?.({ chatgpt: chatgpt()!, github: res.connection });
           }
+          void loadBotRepos();
+          const connectedLogin = res.addedLogin ?? res.connection.login;
           props.onNotify(
             "success",
             "GitHub account connected",
-            res.connection.login ? `Signed in as @${res.connection.login}` : undefined,
+            connectedLogin ? `Connected @${connectedLogin}` : undefined,
           );
           return;
         }
@@ -441,17 +470,19 @@ export function SettingsPage(props: SettingsPageProps) {
     if (!token) return;
     setSavingPat(true);
     try {
-      const conn = await saveAdminGithubPat(token);
+      const { connection: conn, addedLogin } = await saveAdminGithubPat(token);
       setGithub(conn);
       if (chatgpt()) {
         props.onConnectionsUpdated?.({ chatgpt: chatgpt()!, github: conn });
       }
       setPatDraft("");
       setShowPatForm(false);
+      void loadBotRepos();
+      const login = addedLogin ?? conn.login;
       props.onNotify(
         "success",
-        "GitHub token connected",
-        conn.login ? `Signed in as @${conn.login}` : undefined,
+        "GitHub account connected",
+        login ? `Connected @${login}` : undefined,
       );
     } catch (err) {
       props.onNotify(
@@ -464,15 +495,36 @@ export function SettingsPage(props: SettingsPageProps) {
     }
   };
 
-  const handleDisconnectGh = async () => {
-    setDisconnectingGh(true);
+  const handleSetDefaultGh = async (login: string) => {
+    setSettingDefaultGhLogin(login);
     try {
-      const conn = await disconnectAdminGithub();
+      const conn = await setDefaultAdminGithub(login);
       setGithub(conn);
       if (chatgpt()) {
         props.onConnectionsUpdated?.({ chatgpt: chatgpt()!, github: conn });
       }
-      props.onNotify("success", "GitHub disconnected");
+      props.onNotify("success", `@${login} set as default GitHub account`);
+    } catch (err) {
+      props.onNotify(
+        "error",
+        "Could not change default account",
+        err instanceof Error ? err.message : String(err),
+      );
+    } finally {
+      setSettingDefaultGhLogin(null);
+    }
+  };
+
+  const handleDisconnectGh = async (login?: string) => {
+    setDisconnectingGhLogin(login ?? "__all__");
+    try {
+      const conn = await disconnectAdminGithub(login);
+      setGithub(conn);
+      if (chatgpt()) {
+        props.onConnectionsUpdated?.({ chatgpt: chatgpt()!, github: conn });
+      }
+      void loadBotRepos();
+      props.onNotify("success", login ? `Disconnected @${login}` : "GitHub disconnected");
     } catch (err) {
       props.onNotify(
         "error",
@@ -480,7 +532,7 @@ export function SettingsPage(props: SettingsPageProps) {
         err instanceof Error ? err.message : String(err),
       );
     } finally {
-      setDisconnectingGh(false);
+      setDisconnectingGhLogin(null);
     }
   };
 
@@ -703,8 +755,12 @@ export function SettingsPage(props: SettingsPageProps) {
                         <div class="bot-repos-picker">
                           <div class="field-label">
                             Your GitHub repositories
-                            {botRepos()?.githubLogin ? ` (@${botRepos()!.githubLogin})` : ""} (
-                            {botRepos()!.personalRepos!.length})
+                            {(botRepos()?.githubLogins?.length ?? 0) > 0
+                              ? ` (${botRepos()!.githubLogins!.map((l) => `@${l}`).join(", ")})`
+                              : botRepos()?.githubLogin
+                                ? ` (@${botRepos()!.githubLogin})`
+                                : ""}{" "}
+                            ({botRepos()!.personalRepos!.length})
                           </div>
                           <div class="bot-repos-grid">
                             <For each={botRepos()!.personalRepos!}>
@@ -713,6 +769,8 @@ export function SettingsPage(props: SettingsPageProps) {
                                   d().syncedRepos.some(
                                     (s) => s.toLowerCase() === r.fullName.toLowerCase(),
                                   );
+                                const showAccountTag = () =>
+                                  (botRepos()?.githubLogins?.length ?? 0) > 1 && Boolean(r.accountLogin);
                                 return (
                                   <button
                                     type="button"
@@ -723,6 +781,9 @@ export function SettingsPage(props: SettingsPageProps) {
                                       {selected() ? "✓" : ""}
                                     </span>
                                     <span class="mono repo-pick-name">{r.fullName}</span>
+                                    <Show when={showAccountTag()}>
+                                      <span class="badge-muted">@{r.accountLogin}</span>
+                                    </Show>
                                     <Show when={r.private}>
                                       <span class="badge-muted">private</span>
                                     </Show>
@@ -1100,7 +1161,7 @@ export function SettingsPage(props: SettingsPageProps) {
                         onNotify={props.onNotify}
                       />
 
-                      {/* Personal GitHub Connection */}
+                      {/* GitHub Accounts Connection (supports multiple accounts) */}
                       <div class="settings-card stack-md">
                         <div class="card-head-row">
                           <div class="conn-row-left">
@@ -1108,160 +1169,215 @@ export function SettingsPage(props: SettingsPageProps) {
                               <GitHubIcon size={15} />
                             </div>
                             <div>
-                              <h4 class="card-title">Personal GitHub Account</h4>
+                              <h4 class="card-title">GitHub Accounts</h4>
                               <p class="card-desc">
-                                Scoped to your admin account. Used when posting PR comments, inline
-                                diff notes, and approvals directly from Zeron Admin.
+                                Scoped to your admin account. Connect one or more GitHub accounts to
+                                sync repositories you own outside <code>zeronsh</code> and post PR
+                                comments or approvals under any connected identity.
                               </p>
                             </div>
                           </div>
                           <span
-                            class={`status-pill status-pill-${github()?.connected ? "success" : "neutral"}`}
+                            class={`status-pill status-pill-${connectedGithubAccounts().length > 0 ? "success" : "neutral"}`}
                           >
                             <span class="status-pill-dot" />
-                            {github()?.connected ? `@${github()?.login}` : "Not connected"}
+                            {connectedGithubAccounts().length === 0
+                              ? "Not connected"
+                              : connectedGithubAccounts().length === 1
+                                ? `@${connectedGithubAccounts()[0]!.login}`
+                                : `${connectedGithubAccounts().length} connected`}
                           </span>
                         </div>
 
-                        <Show
-                          when={github()?.connected}
-                          fallback={
-                            <div class="stack-sm">
-                              <Show
-                                when={ghDeviceFlow()}
-                                fallback={
-                                  <div class="row-gap">
-                                    <button
-                                      type="button"
-                                      class="btn btn-primary"
-                                      disabled={ghStarting()}
-                                      onClick={() => void handleStartGhDevice()}
-                                    >
-                                      <GitHubIcon size={13} />
-                                      <span>
-                                        {ghStarting()
-                                          ? "Starting GitHub Device Flow…"
-                                          : "Connect GitHub account"}
-                                      </span>
-                                    </button>
-                                    <button
-                                      type="button"
-                                      class="btn btn-ghost"
-                                      onClick={() => setShowPatForm((v) => !v)}
-                                    >
-                                      <KeyIcon size={13} />
-                                      <span>Use Personal Access Token</span>
-                                    </button>
+                        <Show when={connectedGithubAccounts().length > 0}>
+                          <div class="gh-accounts-list">
+                            <For each={connectedGithubAccounts()}>
+                              {(acc) => (
+                                <div class="conn-connected-bar gh-account-row">
+                                  <div class="conn-connected-identity">
+                                    <Show when={acc.avatarUrl}>
+                                      {(src) => (
+                                        <img
+                                          src={src()}
+                                          alt={acc.login}
+                                          class="gh-avatar"
+                                        />
+                                      )}
+                                    </Show>
+                                    <div>
+                                      <div class="gh-account-title-row">
+                                        <span class="conn-identity-name">@{acc.login}</span>
+                                        <Show when={acc.isDefault}>
+                                          <span class="badge-accent">default</span>
+                                        </Show>
+                                        <Show when={acc.status !== "connected"}>
+                                          <span class="badge-danger">
+                                            {acc.status === "needs_reconnect"
+                                              ? "reconnect needed"
+                                              : "error"}
+                                          </span>
+                                        </Show>
+                                      </div>
+                                      <div class="conn-identity-sub">
+                                        Connected via{" "}
+                                        {acc.kind === "pat"
+                                          ? "Personal Access Token"
+                                          : "GitHub OAuth Device Flow"}
+                                        {acc.updatedAt
+                                          ? ` · updated ${formatRelativeTime(acc.updatedAt)}`
+                                          : ""}
+                                        {acc.lastError ? ` · ${acc.lastError}` : ""}
+                                      </div>
+                                    </div>
                                   </div>
-                                }
-                              >
-                                {(flow) => (
-                                  <div class="device-code-box">
-                                    <div class="device-code-value mono">{flow().userCode}</div>
-                                    <div class="device-code-actions">
-                                      <button
-                                        type="button"
-                                        class="btn btn-xs"
-                                        onClick={() =>
-                                          void copyText(flow().userCode).then((ok) =>
-                                            props.onNotify(
-                                              ok ? "success" : "error",
-                                              ok ? "Code copied" : "Clipboard unavailable",
-                                            ),
-                                          )
-                                        }
-                                      >
-                                        <CopyIcon size={12} />
-                                        <span>Copy code</span>
-                                      </button>
-                                      <a
-                                        href={flow().verificationUri}
-                                        target="_blank"
-                                        rel="noopener noreferrer"
-                                        class="btn btn-primary btn-xs"
-                                      >
-                                        <ExternalLinkIcon size={12} />
-                                        <span>Open github.com/login/device</span>
-                                      </a>
+                                  <div class="gh-account-actions">
+                                    <Show
+                                      when={
+                                        !acc.isDefault && connectedGithubAccounts().length > 1
+                                      }
+                                    >
                                       <button
                                         type="button"
                                         class="btn btn-ghost btn-xs"
-                                        onClick={() => {
-                                          stopGhPolling();
-                                          setGhDeviceFlow(null);
-                                        }}
+                                        disabled={settingDefaultGhLogin() === acc.login}
+                                        onClick={() => void handleSetDefaultGh(acc.login)}
                                       >
-                                        Cancel
+                                        <StarIcon size={12} />
+                                        <span>
+                                          {settingDefaultGhLogin() === acc.login
+                                            ? "Setting…"
+                                            : "Set default"}
+                                        </span>
                                       </button>
-                                    </div>
-                                    <Show when={ghPolling()}>
-                                      <div class="device-poll-hint">
-                                        Waiting for GitHub authorization…
-                                      </div>
                                     </Show>
+                                    <button
+                                      type="button"
+                                      class="btn btn-danger btn-xs"
+                                      disabled={
+                                        disconnectingGhLogin() === acc.login ||
+                                        disconnectingGhLogin() === "__all__"
+                                      }
+                                      onClick={() => void handleDisconnectGh(acc.login)}
+                                    >
+                                      <TrashIcon size={12} />
+                                      <span>Disconnect</span>
+                                    </button>
                                   </div>
-                                )}
-                              </Show>
-
-                              <Show when={showPatForm()}>
-                                <form
-                                  class="oauth-complete-form"
-                                  onSubmit={(e) => void handleSavePat(e)}
-                                >
-                                  <input
-                                    type="password"
-                                    class="field-input mono"
-                                    placeholder="ghp_... or github_pat_... (needs repo / pull_requests write)"
-                                    value={patDraft()}
-                                    onInput={(e) => setPatDraft(e.currentTarget.value)}
-                                  />
-                                  <button
-                                    type="submit"
-                                    class="btn btn-primary"
-                                    disabled={!patDraft().trim() || savingPat()}
-                                  >
-                                    {savingPat() ? "Verifying…" : "Save token"}
-                                  </button>
-                                </form>
-                              </Show>
-                            </div>
-                          }
-                        >
-                          <div class="conn-connected-bar">
-                            <div class="conn-connected-identity">
-                              <Show when={github()?.avatarUrl}>
-                                {(src) => (
-                                  <img
-                                    src={src()}
-                                    alt={github()?.login ?? "GitHub"}
-                                    class="gh-avatar"
-                                  />
-                                )}
-                              </Show>
-                              <div>
-                                <div class="conn-identity-name">@{github()?.login}</div>
-                                <div class="conn-identity-sub">
-                                  Connected via{" "}
-                                  {github()?.kind === "pat"
-                                    ? "Personal Access Token"
-                                    : "GitHub OAuth Device Flow"}
-                                  {github()?.updatedAt
-                                    ? ` · updated ${formatRelativeTime(github()!.updatedAt!)}`
-                                    : ""}
                                 </div>
-                              </div>
-                            </div>
-                            <button
-                              type="button"
-                              class="btn btn-danger btn-xs"
-                              disabled={disconnectingGh()}
-                              onClick={() => void handleDisconnectGh()}
-                            >
-                              <TrashIcon size={12} />
-                              <span>Disconnect</span>
-                            </button>
+                              )}
+                            </For>
                           </div>
                         </Show>
+
+                        <div class="stack-sm">
+                          <Show
+                            when={ghDeviceFlow()}
+                            fallback={
+                              <div class="row-gap">
+                                <button
+                                  type="button"
+                                  class={
+                                    connectedGithubAccounts().length > 0
+                                      ? "btn"
+                                      : "btn btn-primary"
+                                  }
+                                  disabled={ghStarting()}
+                                  onClick={() => void handleStartGhDevice()}
+                                >
+                                  <GitHubIcon size={13} />
+                                  <span>
+                                    {ghStarting()
+                                      ? "Starting GitHub Device Flow…"
+                                      : connectedGithubAccounts().length > 0
+                                        ? "Connect another GitHub account"
+                                        : "Connect GitHub account"}
+                                  </span>
+                                </button>
+                                <button
+                                  type="button"
+                                  class="btn btn-ghost"
+                                  onClick={() => setShowPatForm((v) => !v)}
+                                >
+                                  <KeyIcon size={13} />
+                                  <span>
+                                    {connectedGithubAccounts().length > 0
+                                      ? "Add via Personal Access Token"
+                                      : "Use Personal Access Token"}
+                                  </span>
+                                </button>
+                              </div>
+                            }
+                          >
+                            {(flow) => (
+                              <div class="device-code-box">
+                                <div class="device-code-value mono">{flow().userCode}</div>
+                                <div class="device-code-actions">
+                                  <button
+                                    type="button"
+                                    class="btn btn-xs"
+                                    onClick={() =>
+                                      void copyText(flow().userCode).then((ok) =>
+                                        props.onNotify(
+                                          ok ? "success" : "error",
+                                          ok ? "Code copied" : "Clipboard unavailable",
+                                        ),
+                                      )
+                                    }
+                                  >
+                                    <CopyIcon size={12} />
+                                    <span>Copy code</span>
+                                  </button>
+                                  <a
+                                    href={flow().verificationUri}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    class="btn btn-primary btn-xs"
+                                  >
+                                    <ExternalLinkIcon size={12} />
+                                    <span>Open github.com/login/device</span>
+                                  </a>
+                                  <button
+                                    type="button"
+                                    class="btn btn-ghost btn-xs"
+                                    onClick={() => {
+                                      stopGhPolling();
+                                      setGhDeviceFlow(null);
+                                    }}
+                                  >
+                                    Cancel
+                                  </button>
+                                </div>
+                                <Show when={ghPolling()}>
+                                  <div class="device-poll-hint">
+                                    Waiting for GitHub authorization…
+                                  </div>
+                                </Show>
+                              </div>
+                            )}
+                          </Show>
+
+                          <Show when={showPatForm()}>
+                            <form
+                              class="oauth-complete-form"
+                              onSubmit={(e) => void handleSavePat(e)}
+                            >
+                              <input
+                                type="password"
+                                class="field-input mono"
+                                placeholder="ghp_... or github_pat_... (needs repo / pull_requests write)"
+                                value={patDraft()}
+                                onInput={(e) => setPatDraft(e.currentTarget.value)}
+                              />
+                              <button
+                                type="submit"
+                                class="btn btn-primary"
+                                disabled={!patDraft().trim() || savingPat()}
+                              >
+                                {savingPat() ? "Verifying…" : "Save token"}
+                              </button>
+                            </form>
+                          </Show>
+                        </div>
                       </div>
 
                       {/* Boat.dev VM Provider Card */}

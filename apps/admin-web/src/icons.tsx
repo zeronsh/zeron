@@ -473,3 +473,42 @@ export function KeyIcon(props: IconProps) {
   );
 }
 
+export function UsersIcon(props: IconProps) {
+  return (
+    <Svg size={props.size} class={props.class}>
+      <circle cx="6.25" cy="5.5" r="2.25" />
+      <path d="M2.25 13a4 4 0 0 1 8 0" />
+      <circle cx="11.25" cy="6.25" r="1.75" />
+      <path d="M10.75 13h3a3 3 0 0 0-2.5-2.95" />
+    </Svg>
+  );
+}
+
+export function TrophyIcon(props: IconProps) {
+  return (
+    <Svg size={props.size} class={props.class}>
+      <path d="M5 2.75h6v3.75a3 3 0 0 1-6 0V2.75Z" />
+      <path d="M5 4H3a1.75 1.75 0 0 0 1.75 2.75H5M11 4h2a1.75 1.75 0 0 1-1.75 2.75H11" />
+      <path d="M8 9.5v3.25M5.5 13.25h5" />
+    </Svg>
+  );
+}
+
+export function FlameIcon(props: IconProps) {
+  return (
+    <Svg size={props.size} class={props.class}>
+      <path d="M8.25 2.25c.75 2.15-.6 3.55-.6 3.55s1.15.2 1.8 1.25c1.1 1.75.4 4.2-1.45 5.2-2.05 1.1-4.55-.3-4.65-2.75-.08-1.95 1.2-3.4 2.2-4.45.85-.9 1.9-1.7 2.7-2.8Z" />
+      <path d="M7.8 9.5c-.6.45-.9 1.25-.45 1.85.55.7 1.8.45 2.05-.45.25-.85-.4-1.55-.9-2.1-.15.35-.45.55-.7.7Z" />
+    </Svg>
+  );
+}
+
+export function StarIcon(props: IconProps) {
+  return (
+    <Svg size={props.size} class={props.class}>
+      <path d="m8 2.25 1.75 3.6 3.95.55-2.85 2.8.65 3.95L8 11.25l-3.5 1.9.65-3.95L2.3 6.4l3.95-.55L8 2.25Z" />
+    </Svg>
+  );
+}
+
+

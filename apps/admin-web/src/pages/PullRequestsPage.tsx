@@ -56,6 +56,7 @@ interface PullRequestsPageProps {
   onResetFilters: () => void;
   onSync: (repo?: string) => void;
   onOpenPr: (repo: string, prNumber: number) => void;
+  onOpenContributor?: (login: string) => void;
   onOpenSettings: () => void;
   onRefresh: () => void;
   onOpenMobileNav: () => void;
@@ -475,12 +476,21 @@ export function PullRequestsPage(props: PullRequestsPageProps) {
                     </div>
 
                     <div class="pr-row-meta">
-                      <span class="pr-meta-author">
+                      <button
+                        type="button"
+                        class="pr-meta-author pr-author-link"
+                        onClick={(e) => {
+                          if (!props.onOpenContributor) return;
+                          e.stopPropagation();
+                          props.onOpenContributor(pr.authorLogin);
+                        }}
+                        title={`View @${pr.authorLogin} contributor profile`}
+                      >
                         <Show when={pr.authorAvatar}>
                           {(src) => <img src={src()} alt="" class="pr-mini-avatar" />}
                         </Show>
                         <span>@{pr.authorLogin}</span>
-                      </span>
+                      </button>
                       <span class="pr-meta-sep">·</span>
                       <span class="mono pr-meta-branch">
                         {pr.baseRef} ← {pr.headRef}

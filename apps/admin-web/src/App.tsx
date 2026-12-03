@@ -41,6 +41,7 @@ import { copyText, formatCount } from "./format";
 import {
   ADMIN_NAV_GROUPS,
   resolveAdminPage,
+  resolveContributorLogin,
   resolvePageSlug,
   resolvePrRoute,
   resolveSettingsTab,
@@ -48,6 +49,8 @@ import {
   type PrRouteTarget,
   type SettingsTabId,
 } from "./nav";
+import { ContributorDetailView } from "./pages/ContributorDetailView";
+import { ContributorsPage } from "./pages/ContributorsPage";
 import { ErrorsPage } from "./pages/ErrorsPage";
 import { PageDetailView } from "./pages/PageDetailView";
 import { PagesDirectoryPage } from "./pages/PagesDirectoryPage";
@@ -85,6 +88,7 @@ function readInitialUrlState(): {
   page: AdminPageId;
   pageSlug: string | null;
   prTarget: PrRouteTarget | null;
+  contributorLogin: string | null;
   settingsTab: SettingsTabId;
   filters: IssueFilters;
   selectedId: string | null;
@@ -99,6 +103,7 @@ function readInitialUrlState(): {
     page: resolveAdminPage(window.location.pathname),
     pageSlug: resolvePageSlug(window.location.pathname),
     prTarget: resolvePrRoute(window.location.pathname),
+    contributorLogin: resolveContributorLogin(window.location.pathname),
     settingsTab: resolveSettingsTab(window.location.pathname),
     filters: {
       status: rawStatus && VALID_STATUSES.includes(rawStatus) ? rawStatus : "open",
@@ -136,6 +141,9 @@ export function App() {
   const [activePage, setActivePage] = createSignal<AdminPageId>(initial.page);
   const [activePageSlug, setActivePageSlug] = createSignal<string | null>(initial.pageSlug);
   const [activePrTarget, setActivePrTarget] = createSignal<PrRouteTarget | null>(initial.prTarget);
+  const [activeContributorLogin, setActiveContributorLogin] = createSignal<string | null>(
+    initial.contributorLogin,
+  );
   const [settingsTab, setSettingsTab] = createSignal<SettingsTabId>(initial.settingsTab);
 
   // Pull Requests Dashboard state
@@ -242,6 +250,7 @@ export function App() {
     setActivePage(page);
     setActivePageSlug(null);
     setActivePrTarget(null);
+    setActiveContributorLogin(null);
     if (page === "settings") {
       setSettingsTab("general");
     }
@@ -258,6 +267,7 @@ export function App() {
     setActivePage("pages");
     setActivePageSlug(slug);
     setActivePrTarget(null);
+    setActiveContributorLogin(null);
     const targetPath = `/pages/${encodeURIComponent(slug)}`;
     if (window.location.pathname !== targetPath) {
       history.pushState(null, "", targetPath);
@@ -269,8 +279,22 @@ export function App() {
     if (!owner || !repo) return;
     setActivePage("prs");
     setActivePageSlug(null);
+    setActiveContributorLogin(null);
     setActivePrTarget({ owner, repo, prNumber });
     const targetPath = `/prs/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/${prNumber}`;
+    if (window.location.pathname !== targetPath) {
+      history.pushState(null, "", targetPath);
+    }
+  };
+
+  const openContributorProfile = (login: string) => {
+    const clean = login.trim();
+    if (!clean) return;
+    setActivePage("contributors");
+    setActivePageSlug(null);
+    setActivePrTarget(null);
+    setActiveContributorLogin(clean);
+    const targetPath = `/contributors/${encodeURIComponent(clean)}`;
     if (window.location.pathname !== targetPath) {
       history.pushState(null, "", targetPath);
     }
@@ -280,6 +304,7 @@ export function App() {
     setActivePage("settings");
     setActivePageSlug(null);
     setActivePrTarget(null);
+    setActiveContributorLogin(null);
     setSettingsTab(tab);
     const targetPath = tab === "general" ? "/settings" : `/settings/${tab}`;
     if (window.location.pathname !== targetPath) {
@@ -391,6 +416,7 @@ export function App() {
       setActivePage(resolveAdminPage(pathname));
       setActivePageSlug(resolvePageSlug(pathname));
       setActivePrTarget(resolvePrRoute(pathname));
+      setActiveContributorLogin(resolveContributorLogin(pathname));
       setSettingsTab(resolveSettingsTab(pathname));
     };
     window.addEventListener("popstate", onPopState);
@@ -884,9 +910,10 @@ export function App() {
       page: activePage(),
       slug: activePageSlug(),
       pr: activePrTarget(),
+      contributor: activeContributorLogin(),
       title: pageDetail()?.page.title ?? null,
     }),
-    ({ page, slug, pr, title }) => {
+    ({ page, slug, pr, contributor, title }) => {
       if (page === "pages") {
         document.title = slug
           ? `${title ?? slug} — Pages · Zeron Admin`
@@ -895,6 +922,10 @@ export function App() {
         document.title = pr
           ? `${pr.owner}/${pr.repo}#${pr.prNumber} — Pull Requests · Zeron Admin`
           : "Pull Requests — Zeron Admin";
+      } else if (page === "contributors") {
+        document.title = contributor
+          ? `@${contributor} — Contributors · Zeron Admin`
+          : "Contributors — Zeron Admin";
       } else if (page === "settings") {
         document.title = "Settings — Zeron Admin";
       } else {
@@ -1190,7 +1221,8 @@ export function App() {
                   activePage={activePage()}
                   activePageExact={
                     (activePage() !== "pages" || activePageSlug() === null) &&
-                    (activePage() !== "prs" || activePrTarget() === null)
+                    (activePage() !== "prs" || activePrTarget() === null) &&
+                    (activePage() !== "contributors" || activeContributorLogin() === null)
                   }
                   onNavigate={navigateTo}
                   user={user()}
@@ -1220,13 +1252,17 @@ export function App() {
                         ? activePrTarget()
                           ? `prs:${activePrTarget()!.owner}/${activePrTarget()!.repo}#${activePrTarget()!.prNumber}`
                           : "prs:list"
-                        : activePage() === "pages"
-                          ? activePageSlug()
-                            ? `pages:${activePageSlug()}`
-                            : "pages:list"
-                          : activePage() === "settings"
-                            ? `settings:${settingsTab()}`
-                            : `page:${activePage()}`
+                        : activePage() === "contributors"
+                          ? activeContributorLogin()
+                            ? `contributors:${activeContributorLogin()}`
+                            : "contributors:list"
+                          : activePage() === "pages"
+                            ? activePageSlug()
+                              ? `pages:${activePageSlug()}`
+                              : "pages:list"
+                            : activePage() === "settings"
+                              ? `settings:${settingsTab()}`
+                              : `page:${activePage()}`
                     }
                     onGoHome={() => navigateTo("prs")}
                     onOpenMobileNav={() => setMobileNavOpen((v) => !v)}
@@ -1293,6 +1329,7 @@ export function App() {
                               onResetFilters={resetPrFilters}
                               onSync={(repo) => void handleSyncPrs(repo)}
                               onOpenPr={openPrTarget}
+                              onOpenContributor={openContributorProfile}
                               onOpenSettings={() => navigateSettingsTab("general")}
                               onRefresh={() => {
                                 setPrRefreshTick((n) => n + 1);
@@ -1308,10 +1345,33 @@ export function App() {
                               repo={target().repo}
                               prNumber={target().prNumber}
                               onBack={() => navigateTo("prs")}
+                              onOpenContributor={openContributorProfile}
                               onOpenChatGptSettings={() => navigateSettingsTab("connections")}
                               onOpenGithubSettings={() => navigateSettingsTab("connections")}
                               onOpenMobileNav={() => setMobileNavOpen((v) => !v)}
                               onNotify={notify}
+                            />
+                          )}
+                        </Show>
+                      </Match>
+
+                      <Match when={activePage() === "contributors"}>
+                        <Show
+                          when={activeContributorLogin()}
+                          fallback={
+                            <ContributorsPage
+                              onOpenContributor={openContributorProfile}
+                              onOpenPrs={() => navigateTo("prs")}
+                              onOpenMobileNav={() => setMobileNavOpen((v) => !v)}
+                            />
+                          }
+                        >
+                          {(login) => (
+                            <ContributorDetailView
+                              login={login()}
+                              onBack={() => navigateTo("contributors")}
+                              onOpenPr={openPrTarget}
+                              onOpenMobileNav={() => setMobileNavOpen((v) => !v)}
                             />
                           )}
                         </Show>

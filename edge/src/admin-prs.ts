@@ -26,7 +26,7 @@ import {
   listRepoPullRequests,
   postGitHubInlineComment,
   postGitHubIssueComment,
-  resolveAdminGithubToken,
+  resolveAllAdminGithubTokens,
   resolveCommentPostingToken,
   submitGitHubPullReview,
   type GitHubPrSummary
@@ -768,31 +768,29 @@ export const getPullRequestFilesService = async (
   | { readonly ok: true; readonly files: readonly PrFileSummary[] }
   | { readonly ok: false; readonly status: number; readonly error: string }
 > => {
-  let token: string | null = null;
-  let tokenError = "Unable to authenticate with GitHub.";
-
   const bot = await getBotTokenForRepo(env, { repo, permissions: "read" });
   if (bot.ok) {
-    token = bot.token;
-  } else {
-    tokenError = bot.error;
-    if (userId) {
-      const personal = await resolveAdminGithubToken(env, userId, nowMs);
-      if (personal.ok) {
-        token = personal.token;
-      }
+    const fetched = await listPullRequestFilesChecked(bot.token, repo, prNumber);
+    if (fetched.ok) return { ok: true, files: fetched.files };
+    return { ok: false, status: 502, error: fetched.error };
+  }
+
+  let lastError = bot.error;
+  if (userId) {
+    const accounts = await resolveAllAdminGithubTokens(env, userId, nowMs);
+    const ownerLower = (repo.split("/")[0] ?? "").toLowerCase();
+    const ordered = [
+      ...accounts.filter((a) => a.login.toLowerCase() === ownerLower),
+      ...accounts.filter((a) => a.login.toLowerCase() !== ownerLower)
+    ];
+    for (const acc of ordered) {
+      const fetched = await listPullRequestFilesChecked(acc.token, repo, prNumber);
+      if (fetched.ok) return { ok: true, files: fetched.files };
+      lastError = fetched.error;
     }
   }
 
-  if (!token) {
-    return { ok: false, status: 502, error: tokenError };
-  }
-
-  const fetched = await listPullRequestFilesChecked(token, repo, prNumber);
-  if (!fetched.ok) {
-    return { ok: false, status: 502, error: fetched.error };
-  }
-  return { ok: true, files: fetched.files };
+  return { ok: false, status: 502, error: lastError };
 };
 
 interface CommentRow {
@@ -1164,6 +1162,7 @@ export const postPrCommentService = async (
     readonly line?: number;
     readonly side?: "LEFT" | "RIGHT";
     readonly postAs?: "user" | "bot" | "auto";
+    readonly githubLogin?: string;
   },
   nowMs = Date.now()
 ): Promise<
@@ -1174,7 +1173,14 @@ export const postPrCommentService = async (
   const text = options.body.trim();
   if (!text) return { ok: false, status: 400, error: "Comment body cannot be empty." };
 
-  const tok = await resolveCommentPostingToken(env, actor, options.repo, options.postAs ?? "user", nowMs);
+  const tok = await resolveCommentPostingToken(
+    env,
+    actor,
+    options.repo,
+    options.postAs ?? "user",
+    nowMs,
+    options.githubLogin
+  );
   if (!tok.ok) return { ok: false, status: 400, error: tok.error };
 
   let kind: "issue" | "inline" = "issue";
@@ -1278,6 +1284,7 @@ export const submitPrReviewService = async (
     readonly reviewId?: string;
     readonly includeFindingIds?: readonly string[];
     readonly postAs?: "user" | "bot" | "auto";
+    readonly githubLogin?: string;
   },
   nowMs = Date.now()
 ): Promise<
@@ -1285,7 +1292,14 @@ export const submitPrReviewService = async (
   | { readonly ok: false; readonly status: number; readonly error: string }
 > => {
   if (!env.ERRORS_DB) return { ok: false, status: 503, error: "ERRORS_DB is not configured." };
-  const tok = await resolveCommentPostingToken(env, actor, options.repo, options.postAs ?? "user", nowMs);
+  const tok = await resolveCommentPostingToken(
+    env,
+    actor,
+    options.repo,
+    options.postAs ?? "user",
+    nowMs,
+    options.githubLogin
+  );
   if (!tok.ok) return { ok: false, status: 400, error: tok.error };
 
   let bodyText = options.body?.trim() ?? "";
@@ -1585,6 +1599,7 @@ export const handleAdminPrsApi = async (
       readonly line?: number;
       readonly side?: "LEFT" | "RIGHT";
       readonly postAs?: "user" | "bot" | "auto";
+      readonly githubLogin?: string;
     } | null;
     if (!body?.body) return json({ error: "bad_request", message: "body is required" }, 400);
     const posted = await postPrCommentService(
@@ -1597,7 +1612,8 @@ export const handleAdminPrsApi = async (
         path: body.path,
         line: typeof body.line === "number" ? body.line : undefined,
         side: body.side,
-        postAs: body.postAs ?? "user"
+        postAs: body.postAs ?? "user",
+        githubLogin: typeof body.githubLogin === "string" ? body.githubLogin : undefined
       },
       nowMs
     );
@@ -1613,6 +1629,7 @@ export const handleAdminPrsApi = async (
       readonly reviewId?: string;
       readonly includeFindingIds?: string[];
       readonly postAs?: "user" | "bot" | "auto";
+      readonly githubLogin?: string;
     } | null;
     const event =
       body?.event === "APPROVE" || body?.event === "REQUEST_CHANGES" || body?.event === "COMMENT"
@@ -1629,7 +1646,8 @@ export const handleAdminPrsApi = async (
         body: body?.body,
         reviewId: body?.reviewId,
         includeFindingIds: body?.includeFindingIds,
-        postAs: body?.postAs ?? "user"
+        postAs: body?.postAs ?? "user",
+        githubLogin: typeof body?.githubLogin === "string" ? body.githubLogin : undefined
       },
       nowMs
     );

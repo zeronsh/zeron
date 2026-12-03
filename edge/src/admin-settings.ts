@@ -12,9 +12,10 @@ import {
   listAdminOwnedGithubRepos,
   listVerifiedExternalRepos,
   recordVerifiedExternalRepo,
-  resolveAdminGithubToken,
+  resolveAllAdminGithubTokens,
   verifyAdminOwnsGithubRepo,
   type AdminPersonalGithubRepo,
+  type ResolvedAdminGithubToken,
   type VerifiedExternalRepo
 } from "./admin-github";
 import { CLOUD_MODELS } from "./cloud/models";
@@ -185,7 +186,7 @@ export const saveAdminSettings = async (
   let syncedRepos = [...current.syncedRepos];
   if (Array.isArray(patch.syncedRepos)) {
     const verifiedMap = await listVerifiedExternalRepos(env);
-    let cachedUserGh: Awaited<ReturnType<typeof resolveAdminGithubToken>> | null = null;
+    let cachedUserAccounts: readonly ResolvedAdminGithubToken[] | null = null;
     const seen = new Set<string>();
     const clean: string[] = [];
 
@@ -209,26 +210,52 @@ export const saveAdminSettings = async (
         continue;
       }
 
-      // External repo outside zeronsh: verify ownership via calling admin's connected GitHub account
-      if (cachedUserGh === null) {
-        cachedUserGh = await resolveAdminGithubToken(env, actor.userId, nowMs);
+      // External repo outside zeronsh: verify ownership via any of the calling admin's connected GitHub accounts
+      if (cachedUserAccounts === null) {
+        cachedUserAccounts = await resolveAllAdminGithubTokens(env, actor.userId, nowMs);
       }
-      if (!cachedUserGh.ok) {
+      if (cachedUserAccounts.length === 0) {
         throw new AdminRepoVerificationError(
           403,
           "github_not_connected",
           `Connect your GitHub account under Settings → Connections to verify ownership of "${trimmed}" before adding repositories outside zeronsh.`
         );
       }
-      const verified = await verifyAdminOwnsGithubRepo(cachedUserGh.token, cachedUserGh.login, trimmed);
-      if (!verified.ok) {
-        throw new AdminRepoVerificationError(verified.status, "repo_not_owned", verified.error);
+
+      const repoOwnerLower = (trimmed.split("/")[0] ?? "").toLowerCase();
+      const orderedAccounts = [
+        ...cachedUserAccounts.filter((a) => a.login.toLowerCase() === repoOwnerLower),
+        ...cachedUserAccounts.filter((a) => a.login.toLowerCase() !== repoOwnerLower)
+      ];
+
+      let matchedAccount: ResolvedAdminGithubToken | null = null;
+      let matchedFullName: string | null = null;
+      let lastError: { status: number; error: string } | null = null;
+
+      for (const account of orderedAccounts) {
+        const verified = await verifyAdminOwnsGithubRepo(account.token, account.login, trimmed);
+        if (verified.ok) {
+          matchedAccount = account;
+          matchedFullName = verified.fullName;
+          break;
+        }
+        lastError = { status: verified.status, error: verified.error };
       }
+
+      if (!matchedAccount || !matchedFullName) {
+        const loginsList = cachedUserAccounts.map((a) => `@${a.login}`).join(", ");
+        const errMsg =
+          cachedUserAccounts.length > 1
+            ? `None of your connected GitHub accounts (${loginsList}) own or have write access to ${trimmed}. Only repos you own or have write access to can be added outside zeronsh.`
+            : lastError?.error ?? `Your connected GitHub account does not have access to ${trimmed}.`;
+        throw new AdminRepoVerificationError(lastError?.status ?? 403, "repo_not_owned", errMsg);
+      }
+
       const record: VerifiedExternalRepo = {
-        repo: verified.fullName.toLowerCase(),
-        fullName: verified.fullName,
+        repo: matchedFullName.toLowerCase(),
+        fullName: matchedFullName,
         ownerUserId: actor.userId,
-        ownerGithubLogin: cachedUserGh.login,
+        ownerGithubLogin: matchedAccount.login,
         verifiedAt: nowMs
       };
       await recordVerifiedExternalRepo(env, record);
@@ -411,15 +438,28 @@ export const handleAdminSettingsApi = async (
   }
 
   if (isBotRepos && request.method === "GET") {
-    const [botInfo, userGh] = await Promise.all([
+    const [botInfo, userAccounts] = await Promise.all([
       env.VAULT ? env.VAULT.adminGithubAppInfo().catch(() => null) : Promise.resolve(null),
-      resolveAdminGithubToken(env, auth.actor.userId, nowMs)
+      resolveAllAdminGithubTokens(env, auth.actor.userId, nowMs)
     ]);
 
-    const personalRepos: readonly AdminPersonalGithubRepo[] = userGh.ok
-      ? await listAdminOwnedGithubRepos(userGh.token, userGh.login)
-      : [];
-    const githubLogin = userGh.ok ? userGh.login : null;
+    const perAccountLists = await Promise.all(
+      userAccounts.map((acc) => listAdminOwnedGithubRepos(acc.token, acc.login))
+    );
+    const seenPersonal = new Set<string>();
+    const mergedPersonal: AdminPersonalGithubRepo[] = [];
+    for (const list of perAccountLists) {
+      for (const r of list) {
+        const key = r.fullName.toLowerCase();
+        if (seenPersonal.has(key)) continue;
+        seenPersonal.add(key);
+        mergedPersonal.push(r);
+      }
+    }
+    mergedPersonal.sort((a, b) => b.pushedAt - a.pushedAt);
+    const personalRepos: readonly AdminPersonalGithubRepo[] = mergedPersonal;
+    const githubLogins = userAccounts.map((a) => a.login);
+    const githubLogin = githubLogins[0] ?? null;
 
     if (!env.VAULT) {
       return json({
@@ -427,7 +467,8 @@ export const handleAdminSettingsApi = async (
         installations: [],
         repos: [],
         personalRepos,
-        githubLogin
+        githubLogin,
+        githubLogins
       });
     }
     if (!botInfo || !botInfo.ok) {
@@ -455,7 +496,8 @@ export const handleAdminSettingsApi = async (
       installations,
       repos,
       personalRepos,
-      githubLogin
+      githubLogin,
+      githubLogins
     });
   }
 

@@ -126,22 +126,52 @@ export const createAdminReviewFake = () => {
       return json({ ok: true });
     }
 
-    if (request.method === "GET" && p === "/user") {
-      const auth = request.headers.get("authorization") ?? "";
+    const resolveUserFromAuth = (auth: string): { id: number; login: string; avatar: string } | null => {
       if (!auth.includes("ghp_") && !auth.includes("ghu_") && !auth.includes("github_pat_")) {
+        return null;
+      }
+      if (auth.includes("alice_work")) {
+        return {
+          id: 202,
+          login: "alice-work",
+          avatar: "https://avatars.githubusercontent.com/u/202?v=4"
+        };
+      }
+      return {
+        id: 101,
+        login: "alice-gh",
+        avatar: "https://avatars.githubusercontent.com/u/101?v=4"
+      };
+    };
+
+    if (request.method === "GET" && p === "/user") {
+      const user = resolveUserFromAuth(request.headers.get("authorization") ?? "");
+      if (!user) {
         return json({ message: "Bad credentials" }, 401);
       }
       return json({
-        id: 101,
-        login: "alice-gh",
-        avatar_url: "https://avatars.githubusercontent.com/u/101?v=4"
+        id: user.id,
+        login: user.login,
+        avatar_url: user.avatar
       });
     }
 
     if (request.method === "GET" && p === "/user/repos") {
-      const auth = request.headers.get("authorization") ?? "";
-      if (!auth.includes("ghp_") && !auth.includes("ghu_") && !auth.includes("github_pat_")) {
+      const user = resolveUserFromAuth(request.headers.get("authorization") ?? "");
+      if (!user) {
         return json({ message: "Bad credentials" }, 401);
+      }
+      if (user.login === "alice-work") {
+        return json([
+          {
+            id: 6001,
+            full_name: "alice-work/side-project",
+            private: true,
+            default_branch: "main",
+            owner: { login: "alice-work" },
+            permissions: { admin: true, maintain: true, push: true, pull: true }
+          }
+        ]);
       }
       return json([
         {
@@ -172,9 +202,9 @@ export const createAdminReviewFake = () => {
     }
 
     if (request.method === "GET" && (p === "/repos/alice-gh/personal-app" || p === "/repos/alice-gh/no-bot-app")) {
-      const auth = request.headers.get("authorization") ?? "";
-      if (!auth.includes("ghp_") && !auth.includes("ghu_") && !auth.includes("github_pat_")) {
-        return json({ message: "Bad credentials" }, 401);
+      const user = resolveUserFromAuth(request.headers.get("authorization") ?? "");
+      if (!user || user.login !== "alice-gh") {
+        return json({ message: "Not Found" }, user ? 404 : 401);
       }
       const fullName = p.slice("/repos/".length);
       return json({
@@ -185,22 +215,43 @@ export const createAdminReviewFake = () => {
       });
     }
 
+    if (request.method === "GET" && p === "/repos/alice-work/side-project") {
+      const user = resolveUserFromAuth(request.headers.get("authorization") ?? "");
+      if (!user || user.login !== "alice-work") {
+        return json({ message: "Not Found" }, user ? 404 : 401);
+      }
+      return json({
+        full_name: "alice-work/side-project",
+        private: true,
+        owner: { login: "alice-work" },
+        permissions: { admin: true, maintain: true, push: true, pull: true }
+      });
+    }
+
     if (request.method === "GET" && p === "/repos/external-customer/private-app") {
       return json({ message: "Not Found" }, 404);
     }
 
     if (
       request.method === "GET" &&
-      (p === "/repos/alice-gh/personal-app/pulls" || p === "/repos/alice-gh/no-bot-app/pulls")
+      (p === "/repos/alice-gh/personal-app/pulls" ||
+        p === "/repos/alice-gh/no-bot-app/pulls" ||
+        p === "/repos/alice-work/side-project/pulls")
     ) {
       const repoName = p.slice("/repos/".length, -"/pulls".length);
+      const isWork = repoName.startsWith("alice-work/");
       return json([
         {
           ...samplePr42,
-          number: 7,
+          number: isWork ? 11 : 7,
           title: `Personal PR in ${repoName}`,
-          html_url: `https://github.com/${repoName}/pull/7`,
-          user: { login: "alice-gh", avatar_url: "https://avatars.githubusercontent.com/u/101?v=4" }
+          html_url: `https://github.com/${repoName}/pull/${isWork ? 11 : 7}`,
+          user: {
+            login: isWork ? "alice-work" : "alice-gh",
+            avatar_url: isWork
+              ? "https://avatars.githubusercontent.com/u/202?v=4"
+              : "https://avatars.githubusercontent.com/u/101?v=4"
+          }
         }
       ]);
     }
@@ -283,13 +334,13 @@ export const createAdminReviewFake = () => {
 
     if (request.method === "POST" && p === "/repos/zeronsh/zeron/issues/42/comments") {
       const b = (body ?? {}) as { body?: string };
-      const auth = request.headers.get("authorization") ?? "";
-      const login = auth.includes("ghp_") || auth.includes("ghu_") ? "alice-gh" : "zeronsh[bot]";
+      const user = resolveUserFromAuth(request.headers.get("authorization") ?? "");
+      const login = user?.login ?? "zeronsh[bot]";
       const created = {
         id: nextCommentId++,
         html_url: `https://github.com/zeronsh/zeron/pull/42#issuecomment-${nextCommentId}`,
         body: b.body ?? "",
-        user: { login, avatar_url: "https://avatars.githubusercontent.com/u/101?v=4" },
+        user: { login, avatar_url: user?.avatar ?? "https://avatars.githubusercontent.com/u/101?v=4" },
         created_at: new Date().toISOString(),
         updated_at: new Date().toISOString()
       };
@@ -299,8 +350,8 @@ export const createAdminReviewFake = () => {
 
     if (request.method === "POST" && p === "/repos/zeronsh/zeron/pulls/42/comments") {
       const b = (body ?? {}) as { body?: string; path?: string; line?: number; side?: string };
-      const auth = request.headers.get("authorization") ?? "";
-      const login = auth.includes("ghp_") || auth.includes("ghu_") ? "alice-gh" : "zeronsh[bot]";
+      const user = resolveUserFromAuth(request.headers.get("authorization") ?? "");
+      const login = user?.login ?? "zeronsh[bot]";
       const created = {
         id: nextCommentId++,
         html_url: `https://github.com/zeronsh/zeron/pull/42#discussion_r${nextCommentId}`,
@@ -308,7 +359,7 @@ export const createAdminReviewFake = () => {
         line: b.line ?? 14,
         side: b.side ?? "RIGHT",
         body: b.body ?? "",
-        user: { login, avatar_url: "https://avatars.githubusercontent.com/u/101?v=4" },
+        user: { login, avatar_url: user?.avatar ?? "https://avatars.githubusercontent.com/u/101?v=4" },
         created_at: new Date().toISOString(),
         updated_at: new Date().toISOString()
       };
@@ -329,8 +380,8 @@ export const createAdminReviewFake = () => {
           );
         }
       }
-      const auth = request.headers.get("authorization") ?? "";
-      const login = auth.includes("ghp_") || auth.includes("ghu_") ? "alice-gh" : "zeronsh[bot]";
+      const user = resolveUserFromAuth(request.headers.get("authorization") ?? "");
+      const login = user?.login ?? "zeronsh[bot]";
       const id = nextReviewId++;
       return json({
         id,

@@ -10,6 +10,7 @@
  */
 import { handleAdminAuthRoute } from "./admin-auth";
 import { handleAdminChatGptApi } from "./admin-chatgpt";
+import { handleAdminContributorsApi } from "./admin-contributors";
 import { handleAdminErrorsApi } from "./admin-errors";
 import { handleAdminGithubConnectionApi } from "./admin-github";
 import { handleAdminMcpRoute } from "./admin-mcp";
@@ -76,13 +77,19 @@ const isAdminSpaPath = (pathname: string): boolean => {
     pathname === "/admin" ||
     pathname === "/pages" ||
     pathname === "/prs" ||
+    pathname === "/contributors" ||
     pathname === "/settings" ||
     pathname === "/connections/chatgpt" ||
     pathname === "/connections/github"
   ) {
     return true;
   }
-  return pathname.startsWith("/pages/") || pathname.startsWith("/prs/") || pathname.startsWith("/settings/");
+  return (
+    pathname.startsWith("/pages/") ||
+    pathname.startsWith("/prs/") ||
+    pathname.startsWith("/contributors/") ||
+    pathname.startsWith("/settings/")
+  );
 };
 
 /** Exclusive router for the `admin.zeron.sh` origin. */
@@ -125,6 +132,9 @@ export const handleAdminDashboard = async (
 
   const prsApi = await handleAdminPrsApi(request, env, url, nowMs);
   if (prsApi) return prsApi;
+
+  const contributorsApi = await handleAdminContributorsApi(request, env, url, nowMs);
+  if (contributorsApi) return contributorsApi;
 
   if ((request.method === "GET" || request.method === "HEAD") && url.pathname.startsWith("/admin/") && env.ASSETS) {
     const assetRes = await env.ASSETS.fetch(request);

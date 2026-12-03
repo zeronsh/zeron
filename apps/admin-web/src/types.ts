@@ -283,6 +283,17 @@ export interface ChatGptConnectionStatus {
   };
 }
 
+export interface AdminGithubAccountItem {
+  login: string;
+  avatarUrl: string | null;
+  kind: "device_oauth" | "pat";
+  status: "connected" | "needs_reconnect" | "error";
+  isDefault: boolean;
+  expiresAt: number | null;
+  updatedAt: number | null;
+  lastError: string | null;
+}
+
 export interface AdminGithubConnectionStatus {
   connected: boolean;
   status: "connected" | "needs_reconnect" | "error" | "disconnected";
@@ -292,6 +303,7 @@ export interface AdminGithubConnectionStatus {
   expiresAt: number | null;
   updatedAt: number | null;
   lastError: string | null;
+  accounts?: AdminGithubAccountItem[];
 }
 
 export interface AdminEnvironmentInfo {
@@ -331,6 +343,7 @@ export interface PersonalGithubRepo {
   private: boolean;
   defaultBranch?: string;
   owner: string;
+  accountLogin?: string;
   pushedAt?: number;
 }
 
@@ -348,6 +361,7 @@ export interface BotAppReposResponse {
   repos: BotAppRepo[];
   personalRepos?: PersonalGithubRepo[];
   githubLogin?: string | null;
+  githubLogins?: string[];
 }
 
 // ── PR Review Dashboard & Harness ────────────────────────────────────────────
@@ -562,4 +576,138 @@ export interface PullRequestDetailResponse {
     boatConfigured: boolean;
   };
 }
+
+// ── Contributor Profiles & Review Quality Leaderboard ────────────────────────
+
+export type ContributorRange = "7d" | "30d" | "90d" | "all";
+export type ContributorSort = "merged" | "total" | "score" | "reviewed" | "cost" | "recent";
+
+export interface ContributorGradeCounts {
+  aPlus: number;
+  a: number;
+  b: number;
+  c: number;
+  d: number;
+  f: number;
+}
+
+export interface ContributorRepoBreakdown {
+  repo: string;
+  totalPrs: number;
+  mergedPrs: number;
+  openPrs: number;
+  reviewedPrs: number;
+  avgScore: number | null;
+  avgGrade: string | null;
+}
+
+export interface ContributorWeeklyBucket {
+  weekStart: number;
+  merged: number;
+  total: number;
+}
+
+export interface ContributorSummary {
+  login: string;
+  avatarUrl: string | null;
+  isBot: boolean;
+  totalPrs: number;
+  mergedPrs: number;
+  openPrs: number;
+  closedUnmergedPrs: number;
+  draftPrs: number;
+  mergeRate: number | null;
+  closedMergeRate: number | null;
+  reviewedPrs: number;
+  totalReviews: number;
+  avgScore: number | null;
+  avgGrade: string | null;
+  cleanPrs: number;
+  cleanRate: number | null;
+  gradeCounts: ContributorGradeCounts;
+  findings: {
+    p0: number;
+    p1: number;
+    p2: number;
+    total: number;
+  };
+  totalAdditions: number;
+  totalDeletions: number;
+  avgPrSize: number;
+  totalTokens: number;
+  totalCostUsd: number;
+  costPerPr: number | null;
+  repos: ContributorRepoBreakdown[];
+  weeklyTrend: ContributorWeeklyBucket[];
+  activeDays: number;
+  streakDays: number;
+  bestStreakDays: number;
+  lastActiveAt: number;
+}
+
+export interface ContributorListResponse {
+  items: ContributorSummary[];
+  summary: {
+    totalContributors: number;
+    totalPrs: number;
+    mergedPrs: number;
+    openPrs: number;
+    closedUnmergedPrs: number;
+    reviewedPrs: number;
+    mergeRate: number | null;
+    avgScore: number | null;
+    avgGrade: string | null;
+    cleanRate: number | null;
+    gradeCounts: ContributorGradeCounts;
+    findings: {
+      p0: number;
+      p1: number;
+      p2: number;
+      total: number;
+    };
+    totalTokens: number;
+    totalCostUsd: number;
+    costPerPr: number | null;
+  };
+  repos: string[];
+  range: ContributorRange;
+  includeBots: boolean;
+}
+
+export interface ContributorScorePoint {
+  repo: string;
+  prNumber: number;
+  title: string;
+  score: number;
+  grade: string;
+  state: "open" | "closed" | "merged";
+  p0: number;
+  p1: number;
+  p2: number;
+  costUsd: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface ContributorRecentFinding {
+  repo: string;
+  prNumber: number;
+  prTitle: string;
+  severity: string;
+  category: string;
+  title: string;
+  path: string;
+  line: number;
+  createdAt: number;
+}
+
+export interface ContributorProfileResponse {
+  profile: ContributorSummary;
+  prs: SyncedPullRequest[];
+  scoreHistory: ContributorScorePoint[];
+  recentFindings: ContributorRecentFinding[];
+  repos: string[];
+  range: ContributorRange;
+}
+
 

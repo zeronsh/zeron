@@ -6,7 +6,7 @@
  * the page component inside `<AppShell>` in `App.tsx`.
  */
 
-export type AdminPageId = "errors" | "prs" | "pages" | "settings";
+export type AdminPageId = "errors" | "prs" | "contributors" | "pages" | "settings";
 export type SettingsTabId = "general" | "reviewer" | "connections" | "access";
 
 export interface PrRouteTarget {
@@ -44,6 +44,21 @@ export const ADMIN_NAV_GROUPS: readonly AdminNavGroup[] = [
         label: "Pull Requests",
         path: "/prs",
         keywords: ["pr", "review", "github", "diff", "bot", "boat", "vm", "harness"],
+      },
+      {
+        id: "contributors",
+        label: "Contributors",
+        path: "/contributors",
+        keywords: [
+          "people",
+          "authors",
+          "profiles",
+          "leaderboard",
+          "grades",
+          "scores",
+          "merged",
+          "contributors",
+        ],
       },
     ],
   },
@@ -85,6 +100,9 @@ export function resolveAdminPage(pathname: string): AdminPageId {
   if (clean === "/prs" || clean.startsWith("/prs/")) {
     return "prs";
   }
+  if (clean === "/contributors" || clean.startsWith("/contributors/")) {
+    return "contributors";
+  }
   if (clean === "/pages" || clean.startsWith("/pages/")) {
     return "pages";
   }
@@ -99,6 +117,18 @@ export function resolveAdminPage(pathname: string): AdminPageId {
     return "settings";
   }
   return "errors";
+}
+
+export function resolveContributorLogin(pathname: string): string | null {
+  const clean = pathname.replace(/\/+$/, "") || "/";
+  if (!clean.startsWith("/contributors/")) return null;
+  const raw = clean.slice("/contributors/".length).split("/")[0] ?? "";
+  if (!raw) return null;
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
 }
 
 export function resolvePageSlug(pathname: string): string | null {
