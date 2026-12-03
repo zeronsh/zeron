@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -91,6 +91,7 @@ pub struct WorkspaceSearch {
 
 struct Inner {
     entries: Mutex<HashMap<PathBuf, Entry>>,
+    next_entry_id: AtomicU64,
     home: Option<PathBuf>,
     home_index: Mutex<HomeEntry>,
     home_built: Condvar,
@@ -119,6 +120,7 @@ impl Drop for Inner {
 }
 
 struct Entry {
+    id: u64,
     picker: SharedFilePicker,
     released: Arc<AtomicBool>,
     last_used: Instant,
@@ -153,6 +155,7 @@ impl WorkspaceSearch {
         Self {
             inner: Arc::new(Inner {
                 entries: Mutex::new(HashMap::new()),
+                next_entry_id: AtomicU64::new(1),
                 home,
                 home_index: Mutex::new(HomeEntry::default()),
                 home_built: Condvar::new(),
@@ -411,9 +414,17 @@ impl WorkspaceSearch {
         });
     }
 
+    fn record_rescan(&self, root: &Path, entry_id: u64, now: Instant) {
+        if let Some(entry) = lock(&self.inner.entries).get_mut(root)
+            && entry.id == entry_id
+        {
+            entry.last_rescan = Some(now);
+        }
+    }
+
     pub(crate) fn compact_overflowing_entries(&self) {
         let now = (self.inner.clock)();
-        let candidates: Vec<(PathBuf, SharedFilePicker)> = {
+        let candidates: Vec<(PathBuf, u64, SharedFilePicker, Arc<AtomicBool>)> = {
             let entries = lock(&self.inner.entries);
             if entries.is_empty() {
                 return;
@@ -425,19 +436,25 @@ impl WorkspaceSearch {
                         .last_rescan
                         .is_none_or(|at| now.saturating_duration_since(at) >= OVERFLOW_RESCAN_COOLDOWN)
                 })
-                .map(|(root, entry)| (root.clone(), entry.picker.clone()))
+                .map(|(root, entry)| {
+                    (
+                        root.clone(),
+                        entry.id,
+                        entry.picker.clone(),
+                        entry.released.clone(),
+                    )
+                })
                 .collect()
         };
-        for (root, picker) in candidates {
-            if needs_overflow_rescan(&picker)
+        for (root, entry_id, picker, released) in candidates {
+            if !released.load(Ordering::Acquire)
+                && needs_overflow_rescan(&picker)
                 && picker
                     .trigger_full_rescan_async(&SharedFrecency::noop())
                     .is_ok()
             {
                 picker.reset_rescan_stats();
-                if let Some(entry) = lock(&self.inner.entries).get_mut(&root) {
-                    entry.last_rescan = Some(now);
-                }
+                self.record_rescan(&root, entry_id, now);
                 tracing::info!(
                     root = %root.display(),
                     "workspace search triggered proactive overflow compaction rescan"
@@ -521,15 +538,18 @@ impl WorkspaceSearch {
         self.start_reaper();
         let now = (self.inner.clock)();
         let mut evicted = None;
-        let mut check_overflow = false;
+        let mut rescan_candidate: Option<(u64, Arc<AtomicBool>)> = None;
         let picker = {
             let mut entries = lock(&self.inner.entries);
             if let Some(entry) = entries.get_mut(root) {
                 entry.last_used = now;
                 entry.warmed |= warm;
-                check_overflow = entry
+                if entry
                     .last_rescan
-                    .is_none_or(|at| now.saturating_duration_since(at) >= OVERFLOW_RESCAN_COOLDOWN);
+                    .is_none_or(|at| now.saturating_duration_since(at) >= OVERFLOW_RESCAN_COOLDOWN)
+                {
+                    rescan_candidate = Some((entry.id, entry.released.clone()));
+                }
                 entry.picker.clone()
             } else {
                 let (picker, released) = create_picker(root, self.inner.watch)?;
@@ -537,9 +557,11 @@ impl WorkspaceSearch {
                     evicted = lru_victim(&entries)
                         .and_then(|victim| entries.remove(&victim).map(|entry| (victim, entry)));
                 }
+                let id = self.inner.next_entry_id.fetch_add(1, Ordering::Relaxed);
                 entries.insert(
                     root.to_path_buf(),
                     Entry {
+                        id,
                         picker: picker.clone(),
                         released,
                         last_used: now,
@@ -553,16 +575,15 @@ impl WorkspaceSearch {
         if let Some((victim, entry)) = evicted {
             release(&victim, entry, "capacity");
         }
-        if check_overflow
+        if let Some((entry_id, released)) = rescan_candidate
+            && !released.load(Ordering::Acquire)
             && needs_overflow_rescan(&picker)
             && picker
                 .trigger_full_rescan_async(&SharedFrecency::noop())
                 .is_ok()
         {
             picker.reset_rescan_stats();
-            if let Some(entry) = lock(&self.inner.entries).get_mut(root) {
-                entry.last_rescan = Some(now);
-            }
+            self.record_rescan(root, entry_id, now);
             tracing::info!(
                 root = %root.display(),
                 "workspace search triggered proactive overflow compaction rescan"
@@ -1188,6 +1209,36 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(50));
         }
+    }
+
+    #[test]
+    fn record_rescan_does_not_apply_cooldown_to_replacement_picker() {
+        let (_dir, root) = folder(&[("base.rs", b"")]);
+        let (search, _clock) = manual();
+        let _first = ready(&search, &root);
+        let first_id = lock(&search.inner.entries).get(&root).unwrap().id;
+
+        search.release_all();
+        let _replacement = ready(&search, &root);
+        let replacement_id = lock(&search.inner.entries).get(&root).unwrap().id;
+        assert_ne!(first_id, replacement_id);
+
+        let now = (search.inner.clock)();
+        search.record_rescan(&root, first_id, now);
+        assert!(
+            lock(&search.inner.entries)
+                .get(&root)
+                .unwrap()
+                .last_rescan
+                .is_none(),
+            "stale rescan completion must not stamp cooldown onto replacement picker"
+        );
+
+        search.record_rescan(&root, replacement_id, now);
+        assert_eq!(
+            lock(&search.inner.entries).get(&root).unwrap().last_rescan,
+            Some(now)
+        );
     }
 }
 

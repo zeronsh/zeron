@@ -707,6 +707,12 @@ impl ChatDocHandle {
         }
     }
 
+    pub(crate) fn request_checkpoint_recovery(&self) {
+        if let Some(client) = &*lock(&self.chat2) {
+            client.notify_checkpoint_needed();
+        }
+    }
+
     pub(crate) fn continues_with_sent_message(&self) -> bool {
         let in_flight = self.doc.read_commands().is_ok_and(|commands| {
             let pending: Vec<&str> = commands
@@ -1892,9 +1898,23 @@ impl DocHost {
         if self.inner.config.edge.is_some() {
             if room_gen >= 2 {
                 if !self.inner.store.chat_outbox_initialized(chat_id)? {
-                    let updates = crate::chat2_host::publication_updates(doc.doc())
-                        .map_err(EngineError::Other)?;
-                    self.inner.store.initialize_chat_outbox(chat_id, &updates)?;
+                    match crate::chat2_host::publication_updates(doc.doc())
+                        .map_err(EngineError::Other)?
+                    {
+                        crate::chat2_host::CappedExport::Chunks(updates) => {
+                            self.inner.store.initialize_chat_outbox(chat_id, &updates)?;
+                        }
+                        crate::chat2_host::CappedExport::NeedsCheckpoint { blob } => {
+                            tracing::warn!(
+                                chat = %chat_id,
+                                bytes = blob.len(),
+                                "chat2: initial publication contains indivisible oversized op; scheduling checkpoint recovery"
+                            );
+                            self.inner
+                                .store
+                                .initialize_chat_outbox_rejected(chat_id, &blob)?;
+                        }
+                    }
                 }
                 let weak_push = Arc::downgrade(&handle);
                 let publication_store = self.inner.store.clone();
@@ -1907,23 +1927,51 @@ impl DocHost {
                         if let Some(handle) = weak_push.upgrade() {
                             let client_guard = lock(&handle.chat2);
                             let relay_state = lock(&handle.relay).clone();
-                            for bytes in lock(&own_order).order(handle.doc.doc(), bytes) {
-                                let batch_id = uuid::Uuid::new_v4().to_string();
-                                let durable = match publication_store.enqueue_chat_update(&publication_chat, &batch_id, &bytes) {
-                                    Ok(()) => true,
-                                    Err(err) => {
-                                        handle.publication_failed.store(true, Ordering::Release);
-                                        lock(&handle.chat2_pending_local).push((batch_id.clone(), bytes.clone()));
-                                        publication_kick.notify_one();
-                                        tracing::error!(chat = %publication_chat, %err, "chat2: durable outbox write failed");
-                                        false
+                            match lock(&own_order).order(handle.doc.doc(), bytes) {
+                                crate::chat2_host::CappedExport::Chunks(chunks) => {
+                                    for bytes in chunks {
+                                        let batch_id = uuid::Uuid::new_v4().to_string();
+                                        let durable = match publication_store.enqueue_chat_update(&publication_chat, &batch_id, &bytes) {
+                                            Ok(()) => true,
+                                            Err(err) => {
+                                                handle.publication_failed.store(true, Ordering::Release);
+                                                lock(&handle.chat2_pending_local).push((batch_id.clone(), bytes.clone()));
+                                                publication_kick.notify_one();
+                                                tracing::error!(chat = %publication_chat, %err, "chat2: durable outbox write failed");
+                                                false
+                                            }
+                                        };
+                                        if relay_state.as_ref().is_some_and(|state| state.publish_local(&batch_id, &bytes)) {
+                                            continue;
+                                        }
+                                        if let Some(client) = &*client_guard {
+                                            client.enqueue_batch_with_durability(batch_id, bytes, durable);
+                                        }
                                     }
-                                };
-                                if relay_state.as_ref().is_some_and(|state| state.publish_local(&batch_id, &bytes)) {
-                                    continue;
                                 }
-                                if let Some(client) = &*client_guard {
-                                    client.enqueue_batch_with_durability(batch_id, bytes, durable);
+                                crate::chat2_host::CappedExport::NeedsCheckpoint { blob } => {
+                                    let batch_id = uuid::Uuid::new_v4().to_string();
+                                    tracing::warn!(
+                                        chat = %publication_chat,
+                                        bytes = blob.len(),
+                                        "chat2: indivisible local update exceeds row cap; routing to checkpoint recovery"
+                                    );
+                                    if let Err(err) = publication_store.enqueue_rejected_chat_update(
+                                        &publication_chat,
+                                        &batch_id,
+                                        &blob,
+                                    ) {
+                                        handle.publication_failed.store(true, Ordering::Release);
+                                        publication_kick.notify_one();
+                                        tracing::error!(
+                                            chat = %publication_chat,
+                                            %err,
+                                            "chat2: durable checkpoint obligation write failed"
+                                        );
+                                    }
+                                    if let Some(client) = &*client_guard {
+                                        client.notify_checkpoint_needed();
+                                    }
                                 }
                             }
                         }
@@ -2575,7 +2623,22 @@ impl DocHost {
                         {
                             let mut client_slot = lock(&handle.chat2);
                             if host.inner.edge_disconnected.load(Ordering::Acquire) || cancel.is_cancelled() { return; }
-                            let pending = host.inner.store.pending_chat_updates(&chat).unwrap_or_default();
+                            let rejected: HashSet<String> = host
+                                .inner
+                                .store
+                                .rejected_chat_updates(&chat)
+                                .unwrap_or_default()
+                                .into_iter()
+                                .map(|(id, _)| id)
+                                .collect();
+                            let pending: Vec<(String, Vec<u8>)> = host
+                                .inner
+                                .store
+                                .pending_chat_updates(&chat)
+                                .unwrap_or_default()
+                                .into_iter()
+                                .filter(|(id, _)| !rejected.contains(id))
+                                .collect();
                             let pending = match &relay_state {
                                 Some(state) => state.uploadable(pending),
                                 None => pending,

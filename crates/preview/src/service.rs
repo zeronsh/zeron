@@ -135,11 +135,16 @@ impl ProbeMemory {
 }
 #[derive(Clone)]
 pub struct PreviewService(Arc<Inner>);
+struct TaskRegistry {
+    closed: bool,
+    handles: Vec<tokio::task::JoinHandle<()>>,
+}
+
 struct Inner {
     catalog: Catalog,
     stop: CancellationToken,
     started: AtomicBool,
-    tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    tasks: Mutex<TaskRegistry>,
     callback_routes: CallbackRoutes,
     callback_tunnels: CallbackTunnels,
     signaling_wake: Arc<tokio::sync::Notify>,
@@ -248,7 +253,10 @@ impl PreviewService {
             catalog: Catalog::open(file, device_id, device_name)?,
             stop: CancellationToken::new(),
             started: AtomicBool::new(false),
-            tasks: Mutex::new(Vec::new()),
+            tasks: Mutex::new(TaskRegistry {
+                closed: false,
+                handles: Vec::new(),
+            }),
             callback_routes: CallbackRoutes::notifying(signaling_wake.clone()),
             callback_tunnels: CallbackTunnels::default(),
             signaling_wake,
@@ -362,7 +370,8 @@ impl PreviewService {
                 return Err(error);
             }
         };
-        if self.0.stop.is_cancelled() {
+        let mut tasks = self.0.tasks.lock().unwrap();
+        if tasks.closed || self.0.stop.is_cancelled() {
             local.close();
             self.0.started.store(false, Ordering::SeqCst);
             return Ok(());
@@ -405,7 +414,7 @@ impl PreviewService {
                 tokio::select! { _ = proxy_stop.cancelled() => break, _ = tokio::time::sleep(Duration::from_secs(2)) => {} }
             }
         });
-        self.0.tasks.lock().unwrap().push(listener_task);
+        tasks.handles.push(listener_task);
         let catalog = self.0.catalog.clone();
         let stop = self.0.stop.clone();
         let wake = self.0.scan_wake.clone();
@@ -491,10 +500,9 @@ impl PreviewService {
                 }
             }
         });
-        let mut tasks = self.0.tasks.lock().unwrap();
-        tasks.push(scanner);
+        tasks.handles.push(scanner);
         if let Some(config) = signaling {
-            tasks.push(tokio::spawn(signaling::run_signing_in(
+            tasks.handles.push(tokio::spawn(signaling::run_signing_in(
                 config,
                 self.0.catalog.clone(),
                 peers,
@@ -512,8 +520,12 @@ impl PreviewService {
     }
     pub async fn shutdown(&self) {
         self.stop();
-        let tasks = std::mem::take(&mut *self.0.tasks.lock().unwrap());
-        for task in tasks {
+        let handles = {
+            let mut tasks = self.0.tasks.lock().unwrap();
+            tasks.closed = true;
+            std::mem::take(&mut tasks.handles)
+        };
+        for task in handles {
             let _ = task.await;
         }
     }
@@ -819,7 +831,32 @@ mod tests {
             .start(Arc::new(Scope::default), None)
             .await
             .unwrap();
-        assert!(service.0.tasks.lock().unwrap().is_empty());
+        assert!(service.0.tasks.lock().unwrap().handles.is_empty());
+    }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_start_and_shutdown_leaves_no_unjoined_tasks() {
+        for _ in 0..8 {
+            let dir = tempfile::tempdir().unwrap();
+            let service = PreviewService::new(
+                dir.path().join("names.json"),
+                "dev".into(),
+                "Dev".into(),
+            )
+            .unwrap();
+            let starter = service.clone();
+            let stopper = service.clone();
+            let start_task = tokio::spawn(async move {
+                let _ = starter.start(Arc::new(Scope::default), None).await;
+            });
+            let stop_task = tokio::spawn(async move {
+                stopper.shutdown().await;
+            });
+            start_task.await.unwrap();
+            stop_task.await.unwrap();
+            let registry = service.0.tasks.lock().unwrap();
+            assert!(registry.closed);
+            assert!(registry.handles.is_empty());
+        }
     }
     #[cfg(unix)]
     #[test]

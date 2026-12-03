@@ -275,10 +275,33 @@ impl ChatDocSink for EngineChatSink {
             if let Some(handle) = self.handle.upgrade()
                 && handle.republishes_imports()
                 && doc.doc().oplog_vv() != before
-                && let Ok(chunks) = export_updates_capped(doc.doc(), &before)
+                && let Ok(exported) = export_updates_capped(doc.doc(), &before)
             {
-                for chunk in chunks {
-                    handle.republish(chunk);
+                match exported {
+                    CappedExport::Chunks(chunks) => {
+                        for chunk in chunks {
+                            handle.republish(chunk);
+                        }
+                    }
+                    CappedExport::NeedsCheckpoint { blob } => {
+                        let batch_id = uuid::Uuid::new_v4().to_string();
+                        tracing::warn!(
+                            chat = %self.chat_id,
+                            bytes = blob.len(),
+                            "chat2: indivisible relay import exceeds row cap; routing to checkpoint recovery"
+                        );
+                        if let Err(err) = self
+                            .store
+                            .enqueue_rejected_chat_update(&self.chat_id, &batch_id, &blob)
+                        {
+                            tracing::error!(
+                                chat = %self.chat_id,
+                                %err,
+                                "chat2: durable checkpoint obligation write failed"
+                            );
+                        }
+                        handle.request_checkpoint_recovery();
+                    }
                 }
             }
             RelayImport::Applied
@@ -686,65 +709,77 @@ mod tests {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum CappedExport {
+    Chunks(Vec<Vec<u8>>),
+    NeedsCheckpoint { blob: Vec<u8> },
+}
+
 fn split_peer_span(
     doc: &loro::LoroDoc,
     peer: u64,
     start: i32,
     end: i32,
     out: &mut Vec<Vec<u8>>,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let bytes = doc
         .export(loro::ExportMode::updates_in_range(vec![loro::IdSpan::new(
             peer, start, end,
         )]))
         .map_err(|e| e.to_string())?;
-    if bytes.len() <= zeron_sync::chat_client::MAX_PUSH_BYTES || end - start <= 1 {
+    if bytes.len() <= zeron_sync::chat_client::MAX_PUSH_BYTES {
         out.push(bytes);
-    } else {
-        let middle = start + (end - start) / 2;
-        split_peer_span(doc, peer, start, middle, out)?;
-        split_peer_span(doc, peer, middle, end, out)?;
+        return Ok(true);
     }
-    Ok(())
+    if end - start <= 1 {
+        return Ok(false);
+    }
+    let middle = start + (end - start) / 2;
+    if !split_peer_span(doc, peer, start, middle, out)? {
+        return Ok(false);
+    }
+    split_peer_span(doc, peer, middle, end, out)
 }
 
 fn split_causal_spans(
     doc: &loro::LoroDoc,
     spans: &[loro::IdSpan],
     out: &mut Vec<Vec<u8>>,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     if spans.is_empty() {
-        return Ok(());
+        return Ok(true);
     }
     let bytes = doc
         .export(loro::ExportMode::updates_in_range(spans.to_vec()))
         .map_err(|e| e.to_string())?;
     if bytes.len() <= zeron_sync::chat_client::MAX_PUSH_BYTES {
         out.push(bytes);
-        return Ok(());
+        return Ok(true);
     }
     if spans.len() == 1 {
         let span = spans[0];
         return split_peer_span(doc, span.peer, span.counter.start, span.counter.end, out);
     }
     let middle = spans.len() / 2;
-    split_causal_spans(doc, &spans[..middle], out)?;
+    if !split_causal_spans(doc, &spans[..middle], out)? {
+        return Ok(false);
+    }
     split_causal_spans(doc, &spans[middle..], out)
 }
 
 pub(crate) fn export_updates_capped(
     doc: &loro::LoroDoc,
     since: &loro::VersionVector,
-) -> Result<Vec<Vec<u8>>, String> {
+) -> Result<CappedExport, String> {
     let vv = doc.oplog_vv();
     if since.includes_vv(&vv) {
-        return Ok(Vec::new());
+        return Ok(CappedExport::Chunks(Vec::new()));
     }
     let whole = doc
         .export(loro::ExportMode::updates(since))
         .map_err(|e| e.to_string())?;
     if whole.len() <= zeron_sync::chat_client::MAX_PUSH_BYTES {
-        return Ok(vec![whole]);
+        return Ok(CappedExport::Chunks(vec![whole]));
     }
     let mut causal = Vec::new();
     let frontiers: Vec<loro::ID> = doc.oplog_frontiers().iter().collect();
@@ -761,22 +796,24 @@ pub(crate) fn export_updates_capped(
     if travelled.is_ok() && !causal.is_empty() {
         causal.reverse();
         let mut out = Vec::new();
-        split_causal_spans(doc, &causal, &mut out)?;
-        return Ok(out);
+        if split_causal_spans(doc, &causal, &mut out)? {
+            return Ok(CappedExport::Chunks(out));
+        }
+        return Ok(CappedExport::NeedsCheckpoint { blob: whole });
     }
     let mut out = Vec::new();
     let mut peers: Vec<_> = vv.iter().collect();
     peers.sort_by_key(|(peer, _)| **peer);
     for (&peer, &end) in peers {
         let start = since.get(&peer).copied().unwrap_or(0);
-        if end > start {
-            split_peer_span(doc, peer, start, end, &mut out)?;
+        if end > start && !split_peer_span(doc, peer, start, end, &mut out)? {
+            return Ok(CappedExport::NeedsCheckpoint { blob: whole });
         }
     }
-    Ok(out)
+    Ok(CappedExport::Chunks(out))
 }
 
-pub(crate) fn publication_updates(doc: &loro::LoroDoc) -> Result<Vec<Vec<u8>>, String> {
+pub(crate) fn publication_updates(doc: &loro::LoroDoc) -> Result<CappedExport, String> {
     export_updates_capped(doc, &loro::VersionVector::default())
 }
 
@@ -794,13 +831,22 @@ impl OwnOpsOrder {
         }
     }
 
-    pub(crate) fn order(&mut self, doc: &loro::LoroDoc, bytes: &[u8]) -> Vec<Vec<u8>> {
+    pub(crate) fn order(&mut self, doc: &loro::LoroDoc, bytes: &[u8]) -> CappedExport {
+        let fallback = || {
+            if bytes.len() > zeron_sync::chat_client::MAX_PUSH_BYTES {
+                CappedExport::NeedsCheckpoint {
+                    blob: bytes.to_vec(),
+                }
+            } else {
+                CappedExport::Chunks(vec![bytes.to_vec()])
+            }
+        };
         let Ok(meta) = loro::LoroDoc::decode_import_blob_meta(bytes, false) else {
-            return vec![bytes.to_vec()];
+            return fallback();
         };
         let mut own = meta.partial_end_vv.iter();
         let (Some((&peer, &end)), None) = (own.next(), own.next()) else {
-            return vec![bytes.to_vec()];
+            return fallback();
         };
         let start = meta.partial_start_vv.get(&peer).copied().unwrap_or(0);
         if peer != self.peer {
@@ -808,26 +854,46 @@ impl OwnOpsOrder {
             self.next = start;
         }
         if end <= self.next {
-            return Vec::new();
+            return CappedExport::Chunks(Vec::new());
         }
-        let mut out = Vec::new();
-        if start != self.next || bytes.len() > zeron_sync::chat_client::MAX_PUSH_BYTES {
-            if let Err(err) = split_peer_span(doc, peer, self.next, end, &mut out) {
-                tracing::warn!(%err, "chat2: couldn't reorder or split a local update; publishing it as is");
-                out.push(bytes.to_vec());
+        let from = self.next;
+        self.next = end;
+        if start != from || bytes.len() > zeron_sync::chat_client::MAX_PUSH_BYTES {
+            let mut out = Vec::new();
+            match split_peer_span(doc, peer, from, end, &mut out) {
+                Ok(true) => CappedExport::Chunks(out),
+                Ok(false) => {
+                    let blob = doc
+                        .export(loro::ExportMode::updates_in_range(vec![loro::IdSpan::new(
+                            peer, from, end,
+                        )]))
+                        .unwrap_or_else(|_| bytes.to_vec());
+                    CappedExport::NeedsCheckpoint { blob }
+                }
+                Err(err) => {
+                    tracing::warn!(%err, "chat2: couldn't reorder or split a local update; routing as fallback");
+                    fallback()
+                }
             }
         } else {
-            out.push(bytes.to_vec());
+            CappedExport::Chunks(vec![bytes.to_vec()])
         }
-        self.next = end;
-        out
     }
 }
 
 #[cfg(test)]
 mod own_ops_order_tests {
-    use super::OwnOpsOrder;
+    use super::{CappedExport, OwnOpsOrder};
     use std::sync::{Arc, Mutex};
+
+    fn expect_chunks(exported: CappedExport) -> Vec<Vec<u8>> {
+        match exported {
+            CappedExport::Chunks(chunks) => chunks,
+            CappedExport::NeedsCheckpoint { blob } => {
+                panic!("expected chunks, got NeedsCheckpoint ({} bytes)", blob.len())
+            }
+        }
+    }
 
     fn three_commits() -> (loro::LoroDoc, OwnOpsOrder, Vec<Vec<u8>>) {
         let doc = loro::LoroDoc::new();
@@ -853,7 +919,7 @@ mod own_ops_order_tests {
         let (doc, mut order, hooks) = three_commits();
         let published: Vec<Vec<u8>> = [2, 0, 1]
             .into_iter()
-            .flat_map(|i| order.order(&doc, &hooks[i]))
+            .flat_map(|i| expect_chunks(order.order(&doc, &hooks[i])))
             .collect();
         assert_eq!(
             published.len(),
@@ -873,7 +939,10 @@ mod own_ops_order_tests {
     #[test]
     fn hooks_in_commit_order_publish_their_own_bytes() {
         let (doc, mut order, hooks) = three_commits();
-        let published: Vec<Vec<u8>> = hooks.iter().flat_map(|h| order.order(&doc, h)).collect();
+        let published: Vec<Vec<u8>> = hooks
+            .iter()
+            .flat_map(|h| expect_chunks(order.order(&doc, h)))
+            .collect();
         assert_eq!(published, hooks);
     }
 
@@ -908,7 +977,7 @@ mod own_ops_order_tests {
         assert_eq!(raw.len(), 1);
         assert!(raw[0].len() > zeron_sync::chat_client::MAX_PUSH_BYTES);
 
-        let chunks = order.order(&doc, &raw[0]);
+        let chunks = expect_chunks(order.order(&doc, &raw[0]));
         assert!(chunks.len() >= 2, "oversized commit must split into multiple rows");
         let reader = loro::LoroDoc::new();
         for chunk in &chunks {
@@ -950,7 +1019,9 @@ mod own_ops_order_tests {
             .unwrap();
         peer_a.commit();
 
-        let chunks = super::export_updates_capped(&peer_a, &loro::VersionVector::default()).unwrap();
+        let chunks = expect_chunks(
+            super::export_updates_capped(&peer_a, &loro::VersionVector::default()).unwrap(),
+        );
         assert!(chunks.len() >= 2);
         let reader = loro::LoroDoc::new();
         for chunk in &chunks {
@@ -964,6 +1035,43 @@ mod own_ops_order_tests {
             reader.get_text("t").to_string(),
             format!("{part1}{part2}{part3}")
         );
+    }
+
+    #[test]
+    fn indivisible_oversized_scalar_routes_to_checkpoint_recovery() {
+        let doc = loro::LoroDoc::new();
+        let hooks: Arc<Mutex<Vec<Vec<u8>>>> = Arc::default();
+        let log = hooks.clone();
+        let sub = doc.subscribe_local_update(Box::new(move |bytes| {
+            log.lock().unwrap().push(bytes.clone());
+            true
+        }));
+        let mut order = OwnOpsOrder::new(&doc);
+        let payload = incompressible_text(2 * 1024 * 1024);
+        doc.get_map("large").insert("value", payload).unwrap();
+        doc.commit();
+        drop(sub);
+
+        let raw = hooks.lock().unwrap();
+        assert_eq!(raw.len(), 1);
+        assert!(raw[0].len() > zeron_sync::chat_client::MAX_PUSH_BYTES);
+
+        let ordered = order.order(&doc, &raw[0]);
+        let CappedExport::NeedsCheckpoint { blob } = ordered else {
+            panic!("indivisible oversized scalar must request checkpoint recovery");
+        };
+        let meta = loro::LoroDoc::decode_import_blob_meta(&blob, true).unwrap();
+        assert_eq!(meta.partial_end_vv, doc.oplog_vv());
+
+        doc.get_text("after").insert(0, "dependent follow-up").unwrap();
+        doc.commit();
+        let exported =
+            super::export_updates_capped(&doc, &loro::VersionVector::default()).unwrap();
+        let CappedExport::NeedsCheckpoint { blob } = exported else {
+            panic!("export containing indivisible oversized op must not emit partial chunks");
+        };
+        let meta = loro::LoroDoc::decode_import_blob_meta(&blob, true).unwrap();
+        assert_eq!(meta.partial_end_vv, doc.oplog_vv());
     }
 }
 

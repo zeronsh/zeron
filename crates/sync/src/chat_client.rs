@@ -684,6 +684,10 @@ impl ChatClient {
         let _ = self.nudge.try_send(());
     }
 
+    pub fn notify_checkpoint_needed(&self) {
+        let _ = self.events.send(ChatEvent::PushRejected);
+    }
+
     pub fn send_presence(&self, at: i64, payload: Vec<u8>) {
         let _ = self.presence_out.try_send((at, payload));
     }

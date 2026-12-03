@@ -401,6 +401,64 @@ impl DocsStore {
             .collect::<Result<_, _>>()?)
     }
 
+    pub fn enqueue_rejected_chat_update(
+        &self,
+        doc_id: &str,
+        batch_id: &str,
+        bytes: &[u8],
+    ) -> Result<(), StoreError> {
+        store_blocking(|| {
+            let _waiter = OutboxWaiterGuard::enter(&self.outbox_gate);
+            let result = retry_on_busy(|| {
+                self.conn().execute(
+                    "INSERT OR IGNORE INTO chat_outbox(doc_id,batch_id,bytes,needs_checkpoint) VALUES (?1,?2,?3,1)",
+                    params![doc_id, batch_id, bytes],
+                )
+            });
+            if matches!(result, Ok(n) if n > 0) {
+                self.note_outbox_changed(doc_id);
+            }
+            if result.is_err() {
+                self.failed_publications
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert(doc_id.to_string());
+            }
+            result?;
+            Ok(())
+        })
+    }
+
+    pub fn initialize_chat_outbox_rejected(
+        &self,
+        doc_id: &str,
+        bytes: &[u8],
+    ) -> Result<(), StoreError> {
+        store_blocking(|| {
+            let _waiter = OutboxWaiterGuard::enter(&self.outbox_gate);
+            let inserted = retry_on_busy(|| {
+                let mut conn = self.conn();
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let changed = tx.execute(
+                    "INSERT OR IGNORE INTO chat_outbox_initialized(doc_id) VALUES (?1)",
+                    params![doc_id],
+                )?;
+                if changed != 0 {
+                    tx.execute(
+                        "INSERT INTO chat_outbox(doc_id,batch_id,bytes,needs_checkpoint) VALUES (?1,?2,?3,1)",
+                        params![doc_id, uuid::Uuid::new_v4().to_string(), bytes],
+                    )?;
+                }
+                tx.commit()?;
+                Ok(changed != 0)
+            })?;
+            if inserted {
+                self.note_outbox_changed(doc_id);
+            }
+            Ok(())
+        })
+    }
+
     pub fn reject_chat_update(&self, doc_id: &str, batch_id: &str) -> Result<(), StoreError> {
         store_blocking(|| self.reject_chat_update_blocking(doc_id, batch_id))
     }
@@ -609,6 +667,9 @@ impl DocsStore {
             self.wait_for_outbox();
             retry_on_busy(|| {
                 let mut conn = self.snap_conn();
+                if self.deltas_stopped.load(std::sync::atomic::Ordering::Acquire) {
+                    return Ok(false);
+                }
                 let saved_at = match self
                     .bases
                     .lock()
@@ -619,12 +680,17 @@ impl DocsStore {
                     _ => return Ok(false),
                 };
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                let has_base: bool = tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM snapshots WHERE doc_id = ?1)",
-                    params![doc_id],
-                    |row| row.get(0),
-                )?;
-                if !has_base {
+                if self.deltas_stopped.load(std::sync::atomic::Ordering::Acquire) {
+                    return Ok(false);
+                }
+                let current: Option<i64> = tx
+                    .query_row(
+                        "SELECT saved_at FROM snapshots WHERE doc_id = ?1",
+                        params![doc_id],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                if current != Some(saved_at) {
                     return Ok(false);
                 }
                 tx.execute(
@@ -703,6 +769,9 @@ impl DocsStore {
             self.wait_for_outbox();
             retry_on_busy(|| {
                 let mut conn = self.snap_conn();
+                if self.deltas_stopped.load(std::sync::atomic::Ordering::Acquire) {
+                    return Ok(false);
+                }
                 let saved_at = match self
                     .bases
                     .lock()
@@ -713,6 +782,9 @@ impl DocsStore {
                     _ => return Ok(false),
                 };
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                if self.deltas_stopped.load(std::sync::atomic::Ordering::Acquire) {
+                    return Ok(false);
+                }
                 let current: Option<i64> = tx
                     .query_row(
                         "SELECT saved_at FROM snapshots WHERE doc_id = ?1",
@@ -783,7 +855,7 @@ impl DocsStore {
 
     fn save_snapshot_inner(&self, doc_id: &str, bytes: &[u8]) -> Result<u64, StoreError> {
         self.wait_for_outbox();
-        let saved_at = retry_on_busy(|| {
+        retry_on_busy(|| {
             let mut conn = self.snap_conn();
             let saved_at = now_ms();
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -795,9 +867,8 @@ impl DocsStore {
             self.replace_base(&tx, doc_id)?;
             self.invalidate_failed_publication(&tx, doc_id)?;
             tx.commit()?;
-            Ok(saved_at)
-        })?;
-        Ok(self.new_base(doc_id, saved_at))
+            Ok(self.new_base(doc_id, saved_at))
+        })
     }
 
     pub fn save_snapshot_with_cursor(
@@ -818,7 +889,7 @@ impl DocsStore {
         epoch: u32,
     ) -> Result<(), StoreError> {
         self.wait_for_outbox();
-        let saved_at = retry_on_busy(|| {
+        retry_on_busy(|| {
             let mut conn = self.snap_conn();
             let saved_at = now_ms();
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -831,10 +902,9 @@ impl DocsStore {
             self.replace_base(&tx, doc_id)?;
             self.invalidate_failed_publication(&tx, doc_id)?;
             tx.commit()?;
-            Ok(saved_at)
-        })?;
-        self.new_base(doc_id, saved_at);
-        Ok(())
+            self.new_base(doc_id, saved_at);
+            Ok(())
+        })
     }
 
     pub fn save_verified_snapshot_with_cursor(
@@ -858,7 +928,7 @@ impl DocsStore {
         epoch: u32,
     ) -> Result<u64, StoreError> {
         self.wait_for_outbox();
-        let saved_at = retry_on_busy(|| {
+        retry_on_busy(|| {
             let mut conn = self.snap_conn();
             let saved_at = now_ms();
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -871,9 +941,8 @@ impl DocsStore {
             self.replace_base(&tx, doc_id)?;
             self.invalidate_failed_publication(&tx, doc_id)?;
             tx.commit()?;
-            Ok(saved_at)
-        })?;
-        Ok(self.new_base(doc_id, saved_at))
+            Ok(self.new_base(doc_id, saved_at))
+        })
     }
 
     pub fn snapshot_cursor(&self, doc_id: &str) -> Result<u64, StoreError> {
@@ -2525,5 +2594,80 @@ mod maintenance_tests {
         assert_eq!(pending2.len(), 1);
         assert_eq!(pending2[0].rev, 1);
         assert_eq!(pending2[0].body, b"already-keyed");
+    }
+
+    #[test]
+    fn append_snapshot_delta_rejects_stale_saved_at_timestamp() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = DocsStore::open(dir.path()).unwrap();
+        let doc = loro::LoroDoc::new();
+        doc.get_text("t").insert(0, "base").unwrap();
+        doc.commit();
+        let base_vv = doc.oplog_vv();
+        let token = store
+            .save_base_snapshot("chat", &doc.export(loro::ExportMode::Snapshot).unwrap(), 10, 1)
+            .unwrap();
+        store
+            .conn()
+            .execute(
+                "UPDATE snapshots SET saved_at = saved_at + 1000 WHERE doc_id = 'chat'",
+                [],
+            )
+            .unwrap();
+        doc.get_text("t").insert(4, "-next").unwrap();
+        doc.commit();
+        let delta = doc.export(loro::ExportMode::updates(&base_vv)).unwrap();
+        assert!(!store.append_snapshot_delta("chat", token, &delta, 11).unwrap());
+        assert_eq!(store.snapshot_delta_stats("chat").unwrap(), (0, 0));
+    }
+
+    #[test]
+    fn delta_appends_abort_retry_when_deltas_stopped_during_busy_lock() {
+        use std::sync::{Arc, Barrier};
+
+        for is_row in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Arc::new(DocsStore::open(dir.path()).unwrap());
+            store
+                .snap_conn()
+                .busy_timeout(Duration::from_millis(50))
+                .unwrap();
+            let doc = loro::LoroDoc::new();
+            doc.get_text("t").insert(0, "base").unwrap();
+            doc.commit();
+            let base_vv = doc.oplog_vv();
+            let token = store
+                .save_base_snapshot("chat", &doc.export(loro::ExportMode::Snapshot).unwrap(), 10, 1)
+                .unwrap();
+            doc.get_text("t").insert(4, "-next").unwrap();
+            doc.commit();
+            let delta = doc.export(loro::ExportMode::updates(&base_vv)).unwrap();
+
+            let blocker = Connection::open(store.path()).unwrap();
+            blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
+
+            let started = Arc::new(Barrier::new(2));
+            let started_worker = started.clone();
+            let store_worker = store.clone();
+            let worker = std::thread::spawn(move || {
+                started_worker.wait();
+                if is_row {
+                    store_worker.append_row_delta("chat", token, &delta).unwrap()
+                } else {
+                    store_worker
+                        .append_snapshot_delta("chat", token, &delta, 11)
+                        .unwrap()
+                }
+            });
+
+            started.wait();
+            std::thread::sleep(Duration::from_millis(120));
+            store.stop_snapshot_deltas();
+            blocker.execute_batch("COMMIT").unwrap();
+
+            assert!(!worker.join().unwrap());
+            assert_eq!(store.snapshot_delta_stats("chat").unwrap(), (0, 0));
+            assert_eq!(store.row_delta_stats("chat").unwrap(), (0, 0));
+        }
     }
 }
