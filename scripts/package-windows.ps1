@@ -189,9 +189,14 @@ try {
         $engineVersion = Get-ZeronVersion $ZgxEngine
         $engineSha256 = (Get-FileHash -LiteralPath (Join-Path $files 'engine/zeron.exe') -Algorithm SHA256).Hash.ToLowerInvariant()
         $uiRoot = ((Resolve-Path -LiteralPath (Join-Path $files 'ui')).Path).TrimEnd('\', '/')
-        $uiFiles = @(Get-ChildItem -File -Force -Recurse -LiteralPath $uiRoot | ForEach-Object {
-            $_.FullName.Substring($uiRoot.Length + 1).Replace('\', '/')
-        } | Sort-Object)
+        $uiFiles = @()
+        $uiSha256 = [ordered]@{}
+        foreach ($fileObj in (Get-ChildItem -File -Force -Recurse -LiteralPath $uiRoot | Sort-Object FullName)) {
+            $rel = $fileObj.FullName.Substring($uiRoot.Length + 1).Replace('\', '/')
+            $uiFiles += $rel
+            $uiSha256[$rel] = (Get-FileHash -LiteralPath $fileObj.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+        }
+        $uiFiles = @($uiFiles | Sort-Object)
         $builtinsMap = [ordered]@{}
         $builtinsSha256 = [ordered]@{}
         foreach ($dir in Get-ChildItem -Directory -Force -LiteralPath (Join-Path $files 'plugins-builtin') | Sort-Object Name) {
@@ -210,6 +215,7 @@ try {
             engine_version = $engineVersion
             engine_sha256 = $engineSha256
             ui = $uiFiles
+            ui_sha256 = $uiSha256
             builtins = $builtinsMap
             builtins_sha256 = $builtinsSha256
         } | ConvertTo-Json -Depth 5 | Set-Content -Encoding utf8NoBOM -LiteralPath (Join-Path $files 'package-manifest.json')
@@ -251,6 +257,12 @@ try {
             $wantUi = @($manifest.ui | Sort-Object)
             if (@(Compare-Object $wantUi $extUi -CaseSensitive).Count -ne 0) {
                 throw 'Extracted ZIP ui/ files do not match package-manifest.json'
+            }
+            foreach ($rel in $wantUi) {
+                $actualUiHash = (Get-FileHash -LiteralPath (Join-Path $extUiRoot $rel) -Algorithm SHA256).Hash.ToLowerInvariant()
+                if ($actualUiHash -ne $manifest.ui_sha256.$rel) {
+                    throw "Extracted ZIP ui/$rel digest mismatch"
+                }
             }
             $extPluginsRoot = Join-Path $extractedRoot 'plugins-builtin'
             if (@(Get-ChildItem -File -Force -LiteralPath $extPluginsRoot).Count -ne 0) {

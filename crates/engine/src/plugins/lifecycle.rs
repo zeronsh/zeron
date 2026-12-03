@@ -602,11 +602,16 @@ impl Plugins {
             std::fs::rename(&dir, &aside).map_err(|_| failed("Couldn't replace the installed one"))?;
             aside
         };
-        self.update_state(|state| {
+        let reinstall_result = match self.update_state(|state| {
             state.decisions.remove(id);
-        })?;
-        install::forget_found(&self.inner.plugins_dir, id);
-        match self.install_package_keeping(package, fresh, true).await {
+        }) {
+            Ok(()) => {
+                install::forget_found(&self.inner.plugins_dir, id);
+                self.install_package_keeping(package, fresh, true).await
+            }
+            Err(error) => Err(error),
+        };
+        match reinstall_result {
             Ok(reply) => {
                 let _ = std::fs::remove_dir_all(&aside);
                 Ok(reply)

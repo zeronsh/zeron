@@ -364,47 +364,128 @@ fn install_version_files(
         installed.display()
     );
     let target = installed.join(version);
-    if std::fs::symlink_metadata(&target).is_ok() {
-        if !super::is_real_dir(&target) {
-            let removed = std::fs::remove_dir(&target)
-                .or_else(|_| std::fs::remove_file(&target))
-                .is_ok();
-            ensure!(
-                removed,
-                "{} is not a real directory and cannot be replaced",
-                target.display()
-            );
-        } else {
-            let incoming_has_manifest = incoming.join(super::PACKAGE_MANIFEST_FILE).exists();
-            let target_engine = target.join("engine").join("zeron.exe");
-            let incoming_engine = incoming.join("engine").join("zeron.exe");
-            let engine_matches = match (
-                super::sha256_real_file_hex_checked(&target_engine),
-                super::sha256_real_file_hex_checked(&incoming_engine),
-            ) {
-                (Ok(existing_sha), Ok(incoming_sha)) => existing_sha == incoming_sha,
-                _ => false,
-            };
-            if engine_matches
-                && super::windows_version_files_complete_for_release(
-                    &target,
-                    version,
-                    !incoming_has_manifest,
-                )
-            {
-                return Ok(InstalledVersionFiles::KeptExisting);
+    let mut replaced_aside: Option<PathBuf> = None;
+    match std::fs::symlink_metadata(&target) {
+        Ok(_) => {
+            if !super::is_real_dir(&target) {
+                let removed = std::fs::remove_dir(&target)
+                    .or_else(|_| std::fs::remove_file(&target))
+                    .is_ok();
+                ensure!(
+                    removed,
+                    "{} is not a real directory and cannot be replaced",
+                    target.display()
+                );
+            } else {
+                let incoming_has_manifest = match std::fs::symlink_metadata(
+                    incoming.join(super::PACKAGE_MANIFEST_FILE),
+                ) {
+                    Ok(_) => true,
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+                    Err(err) => {
+                        return Err(err).with_context(|| {
+                            format!(
+                                "checking incoming package manifest in {}",
+                                incoming.display()
+                            )
+                        });
+                    }
+                };
+                let target_policy = if !incoming_has_manifest
+                    && super::is_supported_pre_manifest_windows_release(
+                        version,
+                        super::app_version(),
+                    )
+                {
+                    super::ManifestPolicy::AllowLegacy
+                } else {
+                    super::ManifestPolicy::Required
+                };
+                let target_complete = match super::verify_windows_version_files(&target, target_policy)
+                {
+                    Ok(_) => true,
+                    Err(super::PackageVerifyError::Transient(msg)) => {
+                        bail!("cannot verify existing {}: {msg}", target.display());
+                    }
+                    Err(super::PackageVerifyError::Integrity(_)) => false,
+                };
+                if target_complete {
+                    match super::dir_files_match_checked(&target, &incoming) {
+                        Ok(true) => return Ok(InstalledVersionFiles::KeptExisting),
+                        Ok(false) => {}
+                        Err(err) => {
+                            bail!(
+                                "cannot compare existing {} with incoming {}: {err}",
+                                target.display(),
+                                incoming.display()
+                            );
+                        }
+                    }
+                }
+                let aside = move_aside_for_replace(&target)
+                    .with_context(|| format!("{} is in use and incomplete", target.display()))?;
+                replaced_aside = Some(aside);
             }
-            ensure!(remove_whole(&target), "{} is in use and incomplete", target.display());
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(err).with_context(|| format!("checking {}", target.display()));
         }
     }
     let moved_marker = staged.with_file_name(MOVED_VERSION_FILES);
-    std::fs::write(&moved_marker, version)
-        .with_context(|| format!("recording staged move marker {}", moved_marker.display()))?;
+    if let Err(err) = std::fs::write(&moved_marker, version) {
+        if let Some(aside) = replaced_aside {
+            let _ = std::fs::rename(&aside, &target);
+        }
+        return Err(err)
+            .with_context(|| format!("recording staged move marker {}", moved_marker.display()));
+    }
     if let Err(err) = std::fs::rename(&incoming, &target) {
         let _ = std::fs::remove_file(&moved_marker);
+        if let Some(aside) = replaced_aside {
+            let _ = std::fs::rename(&aside, &target);
+        }
         return Err(err).with_context(|| format!("moving {} into place", target.display()));
     }
+    if let Some(aside) = replaced_aside {
+        let _ = std::fs::remove_dir_all(&aside);
+    }
     Ok(InstalledVersionFiles::MovedFromStage)
+}
+
+/// Move an incomplete or mismatched existing `beta\<version>` directory to a
+/// unique dot-prefixed sibling so a subsequent marker-write or incoming-rename
+/// failure can restore it intact instead of leaving the installation deleted.
+fn move_aside_for_replace(dir: &Path) -> std::io::Result<PathBuf> {
+    static NEXT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let (Some(parent), Some(name)) = (dir.parent(), dir.file_name()) else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "directory has no parent or name",
+        ));
+    };
+    for _ in 0..32 {
+        let seq = NEXT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let aside = parent.join(format!(
+            ".{}.replacing-{}-{seq}",
+            name.to_string_lossy(),
+            std::process::id()
+        ));
+        match std::fs::symlink_metadata(&aside) {
+            Ok(_) => continue,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+        match std::fs::rename(dir, &aside) {
+            Ok(()) => return Ok(aside),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "could not allocate replacement backup path",
+    ))
 }
 
 mod win_nofollow_rename {
@@ -2658,7 +2739,7 @@ mod tests {
         let staged = stage.path().join("zeron.exe");
         let incoming = stage.path().join(PACKAGE).join(BETA).join("0.2.137-beta.2");
         std::fs::create_dir_all(incoming.join("ui")).unwrap();
-        std::fs::write(incoming.join("ui").join("app.luau"), "").unwrap();
+        std::fs::write(incoming.join("ui").join("app.luau"), "return {}").unwrap();
         install_version_files(&staged, install.path(), "0.2.137-beta.2").unwrap();
         let new = install.path().join(BETA).join("0.2.137-beta.2");
         assert!(new.join("ui").join("app.luau").is_file());
@@ -2745,7 +2826,7 @@ mod tests {
         let running = version_files(install.path(), "0.2.140");
         std::fs::create_dir_all(running.join("engine")).unwrap();
         std::fs::create_dir_all(running.join("ui")).unwrap();
-        std::fs::write(running.join("ui").join("app.luau"), "").unwrap();
+        std::fs::write(running.join("ui").join("app.luau"), "return {}").unwrap();
         let engine = running.join("engine").join("zeron.exe");
         std::fs::write(&engine, "").unwrap();
         let lock = NoDeleteHandle::open(&engine);
@@ -2782,9 +2863,9 @@ mod tests {
         std::fs::create_dir_all(files.join("ui")).unwrap();
         assert!(incomplete_install(&exe, "0.2.139").is_some());
         std::fs::create_dir_all(files.join("engine")).unwrap();
-        std::fs::write(files.join("engine").join("zeron.exe"), "").unwrap();
+        std::fs::write(files.join("engine").join("zeron.exe"), "engine").unwrap();
         assert!(incomplete_install(&exe, "0.2.139").is_some());
-        std::fs::write(files.join("ui").join("app.luau"), "").unwrap();
+        std::fs::write(files.join("ui").join("app.luau"), "return {}").unwrap();
         assert!(incomplete_install(&exe, "0.2.139").is_some(), "missing intro.luau and built-ins");
         for file in super::super::REQUIRED_UI_FILES {
             std::fs::write(files.join("ui").join(file), "return {}").unwrap();
@@ -2875,6 +2956,109 @@ mod tests {
         assert_eq!(
             install_version_files(&staged4, install.path(), "0.3.25").unwrap(),
             InstalledVersionFiles::KeptExisting
+        );
+
+        // Zero-byte OR modified `ui\app.luau` MUST fail `incomplete_install` /
+        // byte-for-byte comparison and be replaced rather than returning `KeptExisting`.
+        std::fs::write(bad_engine_target.join("ui").join("app.luau"), "").unwrap();
+        assert!(
+            incomplete_install(&exe, "0.3.25").is_some(),
+            "zero-byte ui/app.luau must be flagged incomplete on startup"
+        );
+        let stage5 = tempfile::tempdir().unwrap();
+        let staged5 = stage5.path().join("zeron.exe");
+        let incoming5 = stage5.path().join(PACKAGE).join(BETA).join("0.3.25");
+        write_complete_version_files(&incoming5);
+        std::fs::write(incoming5.join("engine").join("zeron.exe"), b"good-engine-bin").unwrap();
+        assert_eq!(
+            install_version_files(&staged5, install.path(), "0.3.25").unwrap(),
+            InstalledVersionFiles::MovedFromStage,
+            "zero-byte ui/app.luau must be replaced rather than KeptExisting"
+        );
+        assert_eq!(
+            std::fs::read_to_string(bad_engine_target.join("ui").join("app.luau")).unwrap(),
+            "return {}"
+        );
+
+        // Non-empty but modified UI file (even without `ui_sha256` in manifest)
+        // must also be replaced rather than KeptExisting.
+        std::fs::write(bad_engine_target.join("ui").join("app.luau"), "return { stale = true }")
+            .unwrap();
+        let stage6 = tempfile::tempdir().unwrap();
+        let staged6 = stage6.path().join("zeron.exe");
+        let incoming6 = stage6.path().join(PACKAGE).join(BETA).join("0.3.25");
+        write_complete_version_files(&incoming6);
+        std::fs::write(incoming6.join("engine").join("zeron.exe"), b"good-engine-bin").unwrap();
+        assert_eq!(
+            install_version_files(&staged6, install.path(), "0.3.25").unwrap(),
+            InstalledVersionFiles::MovedFromStage,
+            "modified ui/app.luau must be replaced rather than KeptExisting"
+        );
+        assert_eq!(
+            std::fs::read_to_string(bad_engine_target.join("ui").join("app.luau")).unwrap(),
+            "return {}"
+        );
+
+        // A transient sharing lock while hashing `incoming` or `target` MUST fail
+        // `install_version_files` WITHOUT deleting the healthy existing target!
+        use std::os::windows::fs::OpenOptionsExt as _;
+        let stage7 = tempfile::tempdir().unwrap();
+        let staged7 = stage7.path().join("zeron.exe");
+        let incoming7 = stage7.path().join(PACKAGE).join(BETA).join("0.3.25");
+        write_complete_version_files(&incoming7);
+        std::fs::write(incoming7.join("engine").join("zeron.exe"), b"good-engine-bin").unwrap();
+        let lock_incoming = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(incoming7.join("engine").join("zeron.exe"))
+            .unwrap();
+        assert!(
+            install_version_files(&staged7, install.path(), "0.3.25").is_err(),
+            "transient sharing violation reading incoming must abort without replacing target"
+        );
+        assert!(
+            files_complete(&bad_engine_target),
+            "healthy existing target must stay untouched after transient incoming read error"
+        );
+        assert!(!stage7.path().join(MOVED_VERSION_FILES).exists());
+        drop(lock_incoming);
+
+        let lock_target = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(bad_engine_target.join("engine").join("zeron.exe"))
+            .unwrap();
+        assert!(
+            install_version_files(&staged7, install.path(), "0.3.25").is_err(),
+            "transient sharing violation reading target must abort without deleting target"
+        );
+        drop(lock_target);
+        assert!(
+            files_complete(&bad_engine_target),
+            "healthy existing target must stay intact after transient target read error"
+        );
+
+        // When target genuinely needs replacement but renaming `incoming -> target`
+        // fails (e.g. a file inside `incoming` is open without delete sharing),
+        // `target` is restored from its move-aside backup instead of being deleted!
+        std::fs::write(bad_engine_target.join("ui").join("app.luau"), "return { old = true }")
+            .unwrap();
+        let incoming_no_delete = NoDeleteHandle::open(&incoming7.join("engine").join("zeron.exe"));
+        assert!(
+            install_version_files(&staged7, install.path(), "0.3.25").is_err(),
+            "rename failure of locked incoming must return error"
+        );
+        drop(incoming_no_delete);
+        assert!(
+            !stage7.path().join(MOVED_VERSION_FILES).exists(),
+            "failed incoming rename must clean up MOVED_VERSION_FILES"
+        );
+        assert_eq!(
+            std::fs::read_to_string(bad_engine_target.join("ui").join("app.luau")).unwrap(),
+            "return { old = true }",
+            "existing target must be restored from backup when incoming rename fails"
         );
     }
 

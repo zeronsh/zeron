@@ -450,8 +450,14 @@ pub struct JournalProbe {
 /// Outcome of loading a state file from an existing real directory while
 /// resolving any pending transaction journal first.
 pub enum LoadRecovered<T> {
-    Loaded { value: T, journal_pending: bool },
-    FileMissing,
+    Loaded {
+        value: T,
+        journal_pending: bool,
+        root_identity: DirIdentity,
+    },
+    FileMissing {
+        root_identity: DirIdentity,
+    },
     DirMissing,
     Error(String),
 }
@@ -592,6 +598,10 @@ pub fn load_and_recover_state_in_real_dir<T>(
             }
             Err(err) => return LoadRecovered::Error(err.to_string()),
         };
+        let root_identity = match unix_nofollow::fd_identity(dir_fd.as_fd()) {
+            Ok(id) => id,
+            Err(err) => return LoadRecovered::Error(err.to_string()),
+        };
         let rb_cstr = match unix_nofollow::cstr_name(std::ffi::OsStr::new(rollback_name)) {
             Ok(c) => c,
             Err(err) => return LoadRecovered::Error(err.to_string()),
@@ -687,6 +697,7 @@ pub fn load_and_recover_state_in_real_dir<T>(
                 return LoadRecovered::Loaded {
                     value: chosen,
                     journal_pending: !healed,
+                    root_identity,
                 };
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
@@ -702,11 +713,14 @@ pub fn load_and_recover_state_in_real_dir<T>(
                     Ok(value) => LoadRecovered::Loaded {
                         value,
                         journal_pending: false,
+                        root_identity,
                     },
                     Err(err) => LoadRecovered::Error(err),
                 }
             }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => LoadRecovered::FileMissing,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                LoadRecovered::FileMissing { root_identity }
+            }
             Err(err) => LoadRecovered::Error(err.to_string()),
         }
     }
@@ -718,6 +732,10 @@ pub fn load_and_recover_state_in_real_dir<T>(
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 return LoadRecovered::DirMissing;
             }
+            Err(err) => return LoadRecovered::Error(err.to_string()),
+        };
+        let root_identity = match win_nofollow::handle_identity(dir_h.as_handle()) {
+            Ok(id) => id,
             Err(err) => return LoadRecovered::Error(err.to_string()),
         };
         let rb_u16 = win_nofollow::encode_name(std::ffi::OsStr::new(rollback_name));
@@ -810,6 +828,7 @@ pub fn load_and_recover_state_in_real_dir<T>(
                 return LoadRecovered::Loaded {
                     value: chosen,
                     journal_pending: !healed,
+                    root_identity,
                 };
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
@@ -825,11 +844,14 @@ pub fn load_and_recover_state_in_real_dir<T>(
                     Ok(value) => LoadRecovered::Loaded {
                         value,
                         journal_pending: false,
+                        root_identity,
                     },
                     Err(err) => LoadRecovered::Error(err),
                 }
             }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => LoadRecovered::FileMissing,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                LoadRecovered::FileMissing { root_identity }
+            }
             Err(err) => LoadRecovered::Error(err.to_string()),
         }
     }
@@ -1173,6 +1195,11 @@ pub enum RootPathMatch {
 }
 
 impl PinnedRoot {
+    /// OS directory identity pinned by this handle.
+    pub fn identity(&self) -> DirIdentity {
+        self.root_identity
+    }
+
     /// Classify whether `path` currently resolves (without following links) to
     /// the exact same real directory object pinned by this handle.
     pub fn check_root_path(&self, path: &Path) -> RootPathMatch {

@@ -188,6 +188,8 @@ if [[ -n "$ZGX_VERSION" ]]; then
   {
     printf '{\n  "engine_version": "%s",\n  "ui": ' "$ENGINE_VERSION"
     json_files_array "$STAGE/ui"
+    printf ',\n  "ui_sha256": '
+    json_files_sha256_object "$STAGE/ui"
     printf ',\n  "builtins": {\n'
     first_plugin=1
     for dir in "$STAGE/plugins-builtin/"*/; do

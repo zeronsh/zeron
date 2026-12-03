@@ -126,6 +126,9 @@ pub enum LoadState {
         /// (`.state.json.rollback`) that could not yet be healed on disk (e.g.
         /// read-only filesystem or Windows sharing lock).
         journal_pending: bool,
+        /// Exact OS directory identity of the pinned `plugins_dir` handle from
+        /// which `state` was loaded.
+        root_identity: super::snapshot::DirIdentity,
     },
     RootMissing,
     Unreadable(String),
@@ -318,7 +321,14 @@ fn parse_rollback_journal_strict(
             "invalid {STATE_ROLLBACK_FILE}: invalid signing_key"
         ));
     }
-    let prev_bytes = serde_json::to_vec_pretty(&journal.previous).unwrap_or_default();
+    // A `NewPlugin` journal is only written for a confirmed-absent target ID:
+    // scrub any stale unpruned ownership/decision for `pending_id` from
+    // `previous` so rollback can never restore ownership to a replacement dir
+    // (including for journals already written by an earlier build).
+    let mut previous = journal.previous;
+    previous.own.remove(&journal.pending_id);
+    previous.decisions.remove(&journal.pending_id);
+    let prev_bytes = serde_json::to_vec_pretty(&previous).unwrap_or_default();
     let committed_bytes = serde_json::to_vec_pretty(&journal.committed).unwrap_or_default();
     let probe = super::snapshot::JournalProbe {
         pending_id: journal.pending_id,
@@ -329,7 +339,7 @@ fn parse_rollback_journal_strict(
     };
     Ok((
         probe,
-        journal.previous,
+        previous,
         journal.committed,
         prev_bytes,
         committed_bytes,
@@ -348,13 +358,16 @@ impl State {
             super::snapshot::LoadRecovered::Loaded {
                 value: state,
                 journal_pending,
+                root_identity,
             } => LoadState::Loaded {
                 state,
                 journal_pending,
+                root_identity,
             },
-            super::snapshot::LoadRecovered::FileMissing => LoadState::Loaded {
+            super::snapshot::LoadRecovered::FileMissing { root_identity } => LoadState::Loaded {
                 state: State::default(),
                 journal_pending: false,
+                root_identity,
             },
             super::snapshot::LoadRecovered::DirMissing => LoadState::RootMissing,
             super::snapshot::LoadRecovered::Error(err) => LoadState::Unreadable(err),

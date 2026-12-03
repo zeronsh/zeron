@@ -183,6 +183,8 @@ json_files_sha256_object() {
 {
   printf '{\n  "engine_version": "%s",\n  "ui": ' "$ENGINE_VERSION"
   json_files_array "$APP/Contents/Resources/ui"
+  printf ',\n  "ui_sha256": '
+  json_files_sha256_object "$APP/Contents/Resources/ui"
   printf ',\n  "builtins": {\n'
   first_plugin=1
   for dir in "$APP/Contents/Resources/plugins-builtin/"*/; do

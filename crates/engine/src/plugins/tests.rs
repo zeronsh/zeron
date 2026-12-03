@@ -3616,7 +3616,9 @@ async fn plugins_new_plugin_refuses_missing_initialized_root_and_survives_concur
             state.own.insert("fresh".into());
         })
         .unwrap();
-    let refreshed = f.plugins.prune_state_with(&mut stale_user_scan, None, gen_before);
+    let (refreshed, state_indeterminate) =
+        f.plugins.prune_state_with(&mut stale_user_scan, None, gen_before);
+    assert!(!state_indeterminate);
     assert!(
         refreshed.as_ref().is_some_and(|u| u.contains("fresh")),
         "prune_state_with must re-enumerate user dirs when state_gen advanced"
@@ -4827,6 +4829,7 @@ async fn plugins_new_plugin_rollback_clears_ownership_and_preserves_replacement_
         super::status::LoadState::Loaded {
             state: recovered,
             journal_pending,
+            ..
         } => {
             assert!(!journal_pending);
             assert!(!recovered.own.contains("fail-own"));
@@ -4970,6 +4973,7 @@ async fn plugins_new_plugin_rollback_clears_ownership_and_preserves_replacement_
         super::status::LoadState::Loaded {
             state: recovered,
             journal_pending,
+            ..
         } => {
             assert!(journal_pending, "RO FS recovery must report journal_pending=true");
             assert!(recovered.own.contains("existing-own"));
@@ -4987,6 +4991,7 @@ async fn plugins_new_plugin_rollback_clears_ownership_and_preserves_replacement_
         super::status::LoadState::Loaded {
             state: recovered,
             journal_pending,
+            ..
         } => {
             assert!(!journal_pending, "writable recovery should heal journal");
             assert_eq!(recovered, prev_state);
@@ -5062,6 +5067,7 @@ async fn plugins_new_plugin_rollback_clears_ownership_and_preserves_replacement_
         super::status::LoadState::Loaded {
             state: recovered,
             journal_pending,
+            ..
         } => {
             assert!(!journal_pending);
             assert!(
@@ -5344,6 +5350,7 @@ async fn plugins_new_plugin_rollback_clears_ownership_and_preserves_replacement_
         super::status::LoadState::Loaded {
             state: recovered,
             journal_pending,
+            ..
         } => {
             assert!(!journal_pending);
             assert!(
@@ -5479,4 +5486,474 @@ async fn plugins_new_plugin_rollback_clears_ownership_and_preserves_replacement_
         !orig_root.join("swapped-root").exists(),
         "swapped root commit must never publish swapped-root into original root"
     );
+}
+
+#[tokio::test]
+async fn plugins_round22_journal_scrub_root_swap_probe_resign_and_reinstall_rollback() {
+    let f = fixture();
+    let (test_key, _) = super::signing::SigningKey::generate().unwrap();
+    let test_pub_key = test_key.public();
+
+    // 1. Finding #1: `NewPlugin` and `parse_rollback_journal_strict` scrub any
+    //    stale unpruned `own[id]` / `decisions[id]` from `previous` so rollback
+    //    can NEVER restore ownership to a replacement directory.
+    {
+        let mut s = lock(&f.plugins.inner.state);
+        s.own.insert("stale-own".into());
+        s.decisions.insert(
+            "stale-own".into(),
+            super::status::Decision {
+                allowed: true,
+                author_key: None,
+                permissions: vec!["ui.add".into()],
+                content_hash: Some("deadbeef".into()),
+                off: false,
+                grants: None,
+                reask: false,
+            },
+        );
+    }
+    assert!(!f.plugins.plugins_dir().join("stale-own").exists());
+    // Block `.state.json` write so `NewPlugin` retains `.state.json.rollback`.
+    let state_blocker = f.plugins.plugins_dir().join(super::status::STATE_FILE);
+    let _ = std::fs::remove_file(&state_blocker);
+    std::fs::create_dir(&state_blocker).unwrap();
+    std::fs::write(state_blocker.join("block"), "1").unwrap();
+    let err = call(
+        &f.plugins,
+        methods::NEW_PLUGIN,
+        serde_json::json!({ "id": "stale-own", "name": "Stale Own" }),
+    )
+    .await
+    .unwrap_err();
+    assert!(!err.is_empty());
+    let rb_path = f.plugins.plugins_dir().join(super::status::STATE_ROLLBACK_FILE);
+    let rb_json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&rb_path).unwrap()).unwrap();
+    assert!(
+        !rb_json["previous"]["own"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v.as_str() == Some("stale-own")),
+        "NewPlugin rollback journal must scrub stale own[id] from previous: {rb_json}"
+    );
+    assert!(
+        rb_json["previous"]["decisions"].get("stale-own").is_none(),
+        "NewPlugin rollback journal must scrub stale decisions[id] from previous: {rb_json}"
+    );
+    std::fs::remove_dir_all(&state_blocker).unwrap();
+    // Place an untrusted replacement directory at `stale-own` and recover:
+    // rollback must NOT restore ownership to it.
+    write_plugin(
+        f.plugins.plugins_dir(),
+        "stale-own",
+        serde_json::json!({ "name": "Untrusted", "permissions": ["ui.add"] }),
+        None,
+    );
+    f.plugins.rescan().await;
+    assert!(
+        !lock(&f.plugins.inner.state).own.contains("stale-own"),
+        "recovery after failed NewPlugin must NOT restore stale own[stale-own]"
+    );
+    assert_eq!(item(&f.plugins, "stale-own").await["own"], false);
+    std::fs::remove_dir_all(f.plugins.plugins_dir().join("stale-own")).unwrap();
+
+    // Pre-existing rollback journal on disk written with stale `previous.own[id]`
+    // and `previous.decisions[id]` is ALSO scrubbed by `parse_rollback_journal_strict`.
+    let legacy_stale_dir = tempfile::tempdir().unwrap();
+    let mut legacy_prev = super::status::State::default();
+    legacy_prev.own.insert("keep-other".into());
+    legacy_prev.own.insert("stale-legacy".into());
+    legacy_prev.decisions.insert(
+        "stale-legacy".into(),
+        super::status::Decision {
+            allowed: true,
+            author_key: None,
+            permissions: vec!["ui.add".into()],
+            content_hash: Some("abc".into()),
+            off: false,
+            grants: None,
+            reask: false,
+        },
+    );
+    let legacy_journal = super::status::StateRollbackJournal {
+        previous: legacy_prev.clone(),
+        committed: legacy_prev,
+        pending_id: "stale-legacy".into(),
+        staged_dir_dev: 9,
+        staged_dir_ino: 99,
+        publish_token: Some("tok-stale".into()),
+        manifest_sha256: super::signing::sha256_hex(b"{}"),
+        signing_key: Some(test_pub_key.clone()),
+    };
+    std::fs::write(
+        legacy_stale_dir.path().join(super::status::STATE_ROLLBACK_FILE),
+        serde_json::to_vec_pretty(&legacy_journal).unwrap(),
+    )
+    .unwrap();
+    write_plugin(
+        legacy_stale_dir.path(),
+        "stale-legacy",
+        serde_json::json!({ "name": "Replacement", "permissions": [] }),
+        None,
+    );
+    match super::status::State::load_checked(legacy_stale_dir.path()) {
+        super::status::LoadState::Loaded { state: recovered, .. } => {
+            assert!(recovered.own.contains("keep-other"));
+            assert!(
+                !recovered.own.contains("stale-legacy"),
+                "parse_rollback_journal_strict must scrub stale previous.own[pending_id]"
+            );
+            assert!(
+                !recovered.decisions.contains_key("stale-legacy"),
+                "parse_rollback_journal_strict must scrub stale previous.decisions[pending_id]"
+            );
+        }
+        _ => panic!("expected Loaded from legacy stale journal"),
+    }
+
+    // 2. Finding #2: Swapping a different real plugins root into `plugins_dir`
+    //    while `state_dirty` / `journal_pending` are set must load the new
+    //    root's authoritative state instead of flushing the old root's grants,
+    //    and swapping the original root back must reload & reconcile its journal.
+    let f2 = fixture();
+    let _created = call(
+        &f2.plugins,
+        methods::NEW_PLUGIN,
+        serde_json::json!({ "id": "root-a-own", "name": "Root A Own" }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(item(&f2.plugins, "root-a-own").await["own"], true);
+    let mut root_a_prev = lock(&f2.plugins.inner.state).clone();
+    root_a_prev.own.remove("ghost-a");
+    let mut root_a_committed = root_a_prev.clone();
+    root_a_committed.own.insert("ghost-a".into());
+    let root_a_journal = super::status::StateRollbackJournal {
+        previous: root_a_prev,
+        committed: root_a_committed,
+        pending_id: "ghost-a".into(),
+        staged_dir_dev: 123,
+        staged_dir_ino: 456,
+        publish_token: Some("tok-ghost-a".into()),
+        manifest_sha256: super::signing::sha256_hex(b"{}"),
+        signing_key: Some(test_pub_key.clone()),
+    };
+    std::fs::write(
+        f2.plugins.plugins_dir().join(super::status::STATE_ROLLBACK_FILE),
+        serde_json::to_vec_pretty(&root_a_journal).unwrap(),
+    )
+    .unwrap();
+    write_plugin(
+        f2.plugins.plugins_dir(),
+        "ghost-a",
+        serde_json::json!({ "name": "Fake Ghost", "permissions": [] }),
+        None,
+    );
+    f2.plugins
+        .inner
+        .state_dirty
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    f2.plugins
+        .inner
+        .journal_pending
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+
+    let root_a_saved = f2.data.join("plugins-root-a-saved");
+    let root_b = f2.data.join("plugins-root-b");
+    std::fs::create_dir_all(&root_b).unwrap();
+    std::fs::write(root_b.join(super::status::STATE_FILE), "{}").unwrap();
+    write_plugin(
+        &root_b,
+        "root-a-own",
+        serde_json::json!({ "name": "Spoofed In Root B", "permissions": ["ui.add"] }),
+        None,
+    );
+    std::fs::rename(f2.plugins.plugins_dir(), &root_a_saved).unwrap();
+    std::fs::rename(&root_b, f2.plugins.plugins_dir()).unwrap();
+
+    f2.plugins.rescan().await;
+    assert!(
+        !lock(&f2.plugins.inner.state).own.contains("root-a-own"),
+        "swapping to Root B must reload Root B's empty state instead of keeping Root A's own grants"
+    );
+    assert_eq!(
+        std::fs::read_to_string(f2.plugins.plugins_dir().join(super::status::STATE_FILE)).unwrap(),
+        "{}",
+        "Root A's dirty state must NEVER be flushed into Root B"
+    );
+    assert_eq!(item(&f2.plugins, "root-a-own").await["own"], false);
+
+    // Swap Root A back: its pending rollback journal MUST be reloaded and
+    // reconciled (preserving `root-a-own` and revoking untrusted `ghost-a`).
+    std::fs::rename(f2.plugins.plugins_dir(), &root_b).unwrap();
+    std::fs::rename(&root_a_saved, f2.plugins.plugins_dir()).unwrap();
+    f2.plugins.rescan().await;
+    assert!(
+        lock(&f2.plugins.inner.state).own.contains("root-a-own"),
+        "swapping Root A back must reload its committed ownership"
+    );
+    assert!(
+        !lock(&f2.plugins.inner.state).own.contains("ghost-a"),
+        "swapping Root A back must reconcile its pending rollback journal"
+    );
+    assert!(
+        !f2.plugins
+            .plugins_dir()
+            .join(super::status::STATE_ROLLBACK_FILE)
+            .exists(),
+        "reconciling Root A back must clear its rollback journal"
+    );
+
+    // 3. Finding #3: A journal probe error (e.g. `.state.json.rollback` is a
+    //    non-regular directory while `plugins_dir` itself enumerates normally)
+    //    MUST mark `roots.state_unreadable = true` and withhold `own`,
+    //    `Author::You` (for unsigned/replacement dirs with cached `state.own`),
+    //    `Status::On`, `allowed`, and `snapshot`.
+    write_plugin(
+        f2.plugins.plugins_dir(),
+        "unsigned-own",
+        serde_json::json!({ "name": "Unsigned Own", "permissions": ["ui.add"] }),
+        None,
+    );
+    f2.plugins
+        .update_state(|state| {
+            state.own.insert("unsigned-own".into());
+        })
+        .unwrap();
+    let bad_rb_dir = f2.plugins.plugins_dir().join(super::status::STATE_ROLLBACK_FILE);
+    std::fs::create_dir(&bad_rb_dir).unwrap();
+    f2.plugins.rescan().await;
+    let during_probe_err = call(&f2.plugins, methods::LIST_PLUGINS, serde_json::json!({}))
+        .await
+        .unwrap();
+    assert_eq!(
+        during_probe_err["roots"]["state_unreadable"], true,
+        "journal probe error must mark roots.state_unreadable=true: {during_probe_err}"
+    );
+    let withheld_signed = during_probe_err["plugins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "root-a-own")
+        .expect("root-a-own listed");
+    assert_eq!(
+        withheld_signed["own"], false,
+        "probe error must withhold own: {withheld_signed}"
+    );
+    assert_ne!(
+        withheld_signed["status"], "on",
+        "probe error must withhold Status::On: {withheld_signed}"
+    );
+    assert_eq!(
+        withheld_signed["allowed"],
+        serde_json::json!([]),
+        "probe error must clear allowed permissions: {withheld_signed}"
+    );
+    assert!(
+        withheld_signed.get("snapshot").is_none() || withheld_signed["snapshot"].is_null(),
+        "probe error must withhold snapshot: {withheld_signed}"
+    );
+    let withheld_unsigned = during_probe_err["plugins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "unsigned-own")
+        .expect("unsigned-own listed");
+    assert_eq!(
+        withheld_unsigned["own"], false,
+        "probe error must withhold cached state.own: {withheld_unsigned}"
+    );
+    assert_ne!(
+        withheld_unsigned["author"]["kind"], "you",
+        "probe error must withhold cached Author::You for unsigned plugin: {withheld_unsigned}"
+    );
+    assert_ne!(
+        withheld_unsigned["status"], "on",
+        "probe error must withhold Status::On for unsigned plugin: {withheld_unsigned}"
+    );
+    assert_eq!(
+        withheld_unsigned["allowed"],
+        serde_json::json!([]),
+        "probe error must clear allowed permissions for unsigned plugin: {withheld_unsigned}"
+    );
+    assert!(
+        withheld_unsigned.get("snapshot").is_none() || withheld_unsigned["snapshot"].is_null(),
+        "probe error must withhold snapshot for unsigned plugin: {withheld_unsigned}"
+    );
+    std::fs::remove_dir(&bad_rb_dir).unwrap();
+    std::fs::remove_dir_all(f2.plugins.plugins_dir().join("unsigned-own")).unwrap();
+    f2.plugins.rescan().await;
+    let recovered_own = item(&f2.plugins, "root-a-own").await;
+    assert_eq!(recovered_own["own"], true);
+    assert_eq!(recovered_own["author"]["kind"], "you");
+    assert_eq!(recovered_own["status"], "on");
+
+    // 4. Finding #6: Deferred `auto_resign` retains the plugin ID across retry
+    //    `Kick::Rescan` and re-signs once the blocking journal clears (and drops
+    //    it without signing if ownership is revoked).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let edit_dir = f2.plugins.plugins_dir().join("root-a-own");
+        let manifest_before = std::fs::read(edit_dir.join("zeron-plugin.json")).unwrap();
+        let unrelated_prev = lock(&f2.plugins.inner.state).clone();
+        let mut unrelated_comm = unrelated_prev.clone();
+        unrelated_comm.own.insert("unrelated-pending".into());
+        let unrelated_journal = super::status::StateRollbackJournal {
+            previous: unrelated_prev,
+            committed: unrelated_comm,
+            pending_id: "unrelated-pending".into(),
+            staged_dir_dev: 7,
+            staged_dir_ino: 77,
+            publish_token: Some("tok-unrelated".into()),
+            manifest_sha256: super::signing::sha256_hex(b"{}"),
+            signing_key: Some(test_pub_key.clone()),
+        };
+        std::fs::write(
+            f2.plugins.plugins_dir().join(super::status::STATE_ROLLBACK_FILE),
+            serde_json::to_vec_pretty(&unrelated_journal).unwrap(),
+        )
+        .unwrap();
+        // Edit `init.luau`, then make `plugins_dir` read-only so journal stays pending.
+        std::fs::write(edit_dir.join("init.luau"), "return { edited = 42 }").unwrap();
+        std::fs::set_permissions(f2.plugins.plugins_dir(), std::fs::Permissions::from_mode(0o555))
+            .unwrap();
+        f2.plugins.auto_resign("root-a-own");
+        assert!(
+            lock(&f2.plugins.inner.deferred_resign).contains("root-a-own"),
+            "blocked auto_resign must record plugin ID in deferred_resign"
+        );
+        assert_eq!(
+            std::fs::read(edit_dir.join("zeron-plugin.json")).unwrap(),
+            manifest_before,
+            "blocked auto_resign must NOT sign while journal is pending"
+        );
+        // Make `plugins_dir` writable again, start the worker, and send
+        // `Kick::Rescan` (the exact wakeup produced by `schedule_transient_retry`):
+        // the worker must drain `deferred_resign` and re-sign `root-a-own`!
+        std::fs::set_permissions(f2.plugins.plugins_dir(), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        f2.plugins.start();
+        if let Some(tx) = lock(&f2.plugins.inner.kick).as_ref() {
+            let _ = tx.send(super::Kick::Rescan);
+        }
+        let own_key = signing::load_key(&f2.data).unwrap().public();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let cur = std::fs::read(edit_dir.join("zeron-plugin.json")).unwrap();
+            let inspected = scan::inspect(&edit_dir, true);
+            if cur != manifest_before
+                && !lock(&f2.plugins.inner.deferred_resign).contains("root-a-own")
+                && inspected.sig == SigCheck::Valid(own_key.clone())
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "deferred auto_resign did not re-sign root-a-own after Kick::Rescan"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        f2.plugins.rescan().await;
+        assert_eq!(item(&f2.plugins, "root-a-own").await["status"], "on");
+        let inspected = scan::inspect(&edit_dir, true);
+        assert_eq!(
+            inspected.sig,
+            SigCheck::Valid(own_key),
+            "re-signed folder must carry a valid signature matching edited init.luau"
+        );
+        f2.plugins.shutdown();
+
+        // Also verify that if a pending rollback journal revokes ownership on
+        // RO FS, `auto_resign` drops the plugin ID from `deferred_resign` and
+        // NEVER signs it after the root becomes writable again!
+        let mut revoke_prev = lock(&f2.plugins.inner.state).clone();
+        revoke_prev.own.remove("root-a-own");
+        let revoke_comm = lock(&f2.plugins.inner.state).clone();
+        let revoke_journal = super::status::StateRollbackJournal {
+            previous: revoke_prev,
+            committed: revoke_comm,
+            pending_id: "root-a-own".into(),
+            staged_dir_dev: 999999,
+            staged_dir_ino: 888888,
+            publish_token: Some("tok-mismatch".into()),
+            manifest_sha256: super::signing::sha256_hex(b"{}"),
+            signing_key: Some(test_pub_key.clone()),
+        };
+        let manifest_pre_revoke = std::fs::read(edit_dir.join("zeron-plugin.json")).unwrap();
+        std::fs::write(edit_dir.join("init.luau"), "return { untrusted = true }").unwrap();
+        std::fs::write(
+            f2.plugins.plugins_dir().join(super::status::STATE_ROLLBACK_FILE),
+            serde_json::to_vec_pretty(&revoke_journal).unwrap(),
+        )
+        .unwrap();
+        std::fs::set_permissions(f2.plugins.plugins_dir(), std::fs::Permissions::from_mode(0o555))
+            .unwrap();
+        f2.plugins.auto_resign("root-a-own");
+        assert!(
+            !lock(&f2.plugins.inner.deferred_resign).contains("root-a-own"),
+            "revoked ownership must remove plugin ID from deferred_resign"
+        );
+        assert_eq!(
+            std::fs::read(edit_dir.join("zeron-plugin.json")).unwrap(),
+            manifest_pre_revoke,
+            "revoked plugin must NEVER be signed"
+        );
+        std::fs::set_permissions(f2.plugins.plugins_dir(), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        f2.plugins.rescan().await;
+        assert!(!lock(&f2.plugins.inner.state).own.contains("root-a-own"));
+        assert_eq!(
+            std::fs::read(edit_dir.join("zeron-plugin.json")).unwrap(),
+            manifest_pre_revoke,
+            "revoked plugin must stay unsigned after rescan"
+        );
+    }
+
+    // 5. Finding #7: `reinstall` failing in `update_state` after moving the
+    //    existing plugin into `.incoming` MUST restore the existing plugin dir
+    //    instead of stranding it in `.incoming`.
+    let f3 = fixture();
+    let (zed, _) = SigningKey::generate().unwrap();
+    let pkg_path = package_file(
+        &f3,
+        "z-reinstall.zeron-plugin",
+        &signed_package(&zed, "zed-r", "1", &["ui.add"], "return 1"),
+    );
+    call(
+        &f3.plugins,
+        methods::INSTALL_PLUGIN,
+        serde_json::json!({ "path": pkg_path }),
+    )
+    .await
+    .unwrap();
+    assert!(f3.plugins.plugins_dir().join("zed-r/init.luau").is_file());
+    // Place a corrupt `.state.json.rollback` right before calling reinstall so
+    // `ensure_state_readable()` and `rename(&dir, &aside)` pass, and then
+    // `update_state` fails during journal reconciliation!
+    let corrupt_rb = f3.plugins.plugins_dir().join(super::status::STATE_ROLLBACK_FILE);
+    std::fs::write(&corrupt_rb, b"{corrupt").unwrap();
+    let reinstall_err = call(
+        &f3.plugins,
+        methods::INSTALL_PLUGIN,
+        serde_json::json!({ "reinstall": "zed-r" }),
+    )
+    .await
+    .unwrap_err();
+    assert!(!reinstall_err.is_empty());
+    assert_eq!(
+        std::fs::read_to_string(f3.plugins.plugins_dir().join("zed-r/init.luau")).unwrap(),
+        "return 1",
+        "reinstall failure in update_state must restore existing plugin directory from .incoming"
+    );
+    let incoming_dir = f3.plugins.plugins_dir().join(install::INCOMING_DIR);
+    assert_eq!(
+        std::fs::read_dir(&incoming_dir).unwrap().count(),
+        0,
+        "failed reinstall must NOT strand the plugin inside .incoming"
+    );
+    std::fs::remove_file(&corrupt_rb).unwrap();
 }

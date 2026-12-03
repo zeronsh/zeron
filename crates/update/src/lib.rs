@@ -953,6 +953,10 @@ pub struct PackageManifest {
     pub engine_sha256: Option<String>,
     #[serde(default)]
     pub ui: Vec<String>,
+    /// Optional map of `{ rel_path -> hex_sha256 }` covering every file in `ui`;
+    /// validated and verified whenever present in `package-manifest.json`.
+    #[serde(default)]
+    pub ui_sha256: Option<std::collections::BTreeMap<String, String>>,
     /// Exact map of shipped built-in plugin folder IDs to their staged
     /// relative file paths (forward-slash separated).
     #[serde(default)]
@@ -1241,6 +1245,20 @@ pub fn read_package_manifest_checked(
             "package manifest has invalid ui list".into(),
         ));
     }
+    if let Some(ref ui_digests) = manifest.ui_sha256 {
+        let mut unique_ui = std::collections::HashSet::with_capacity(manifest.ui.len());
+        if !manifest.ui.iter().all(|rel| unique_ui.insert(rel.as_str()))
+            || ui_digests.len() != unique_ui.len()
+            || !manifest
+                .ui
+                .iter()
+                .all(|rel| ui_digests.get(rel).is_some_and(|hex| is_hex_sha256(hex)))
+        {
+            return Err(PackageVerifyError::Integrity(
+                "package manifest has invalid or incomplete ui_sha256".into(),
+            ));
+        }
+    }
     if manifest.builtins.is_empty()
         || !manifest.builtins.iter().all(|(id, files)| {
             safe_package_component(id)
@@ -1322,7 +1340,14 @@ pub fn read_package_manifest_builtin_ids_best_effort(resource_root: &Path) -> Ve
 fn bundled_ui_complete_typed(ui: &Path) -> Result<(), PackageVerifyError> {
     check_real_dir_typed(ui)?;
     for file in REQUIRED_UI_FILES {
-        check_real_file_typed(&ui.join(file))?;
+        let path = ui.join(file);
+        let meta = std::fs::symlink_metadata(&path).map_err(|e| classify_io_err(&path, e))?;
+        if !meta.is_file() || is_reparse_point(&meta) || meta.len() == 0 {
+            return Err(PackageVerifyError::Integrity(format!(
+                "{} is empty or not a real file",
+                path.display()
+            )));
+        }
     }
     Ok(())
 }
@@ -1445,6 +1470,61 @@ fn exact_file_inventory(
     Ok(())
 }
 
+/// Whether two real directories contain the exact same recursive set of real
+/// regular files with identical SHA-256 contents.
+///
+/// - Any error inspecting or reading `incoming_dir` (transient or integrity)
+///   returns `Err(...)` so callers never replace a healthy destination with an
+///   unreadable or damaged source.
+/// - Any [`PackageVerifyError::Transient`] error inspecting or reading
+///   `existing_dir` returns `Err(Transient(...))` so callers never mistake a
+///   temporary sharing lock or permission error for corruption.
+/// - [`PackageVerifyError::Integrity`] on `existing_dir`, or any inventory or
+///   digest difference, returns `Ok(false)`.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub(crate) fn dir_files_match_checked(
+    existing_dir: &Path,
+    incoming_dir: &Path,
+) -> Result<bool, PackageVerifyError> {
+    check_real_dir_typed(incoming_dir)?;
+    let mut incoming_files = std::collections::BTreeSet::new();
+    collect_real_files(incoming_dir, "", 0, &mut incoming_files)?;
+
+    match check_real_dir_typed(existing_dir) {
+        Ok(()) => {}
+        Err(err @ PackageVerifyError::Transient(_)) => return Err(err),
+        Err(PackageVerifyError::Integrity(_)) => return Ok(false),
+    }
+    let mut existing_files = std::collections::BTreeSet::new();
+    match collect_real_files(existing_dir, "", 0, &mut existing_files) {
+        Ok(()) => {}
+        Err(err @ PackageVerifyError::Transient(_)) => return Err(err),
+        Err(PackageVerifyError::Integrity(_)) => return Ok(false),
+    }
+    if existing_files != incoming_files {
+        return Ok(false);
+    }
+
+    for rel in &incoming_files {
+        let mut incoming_path = incoming_dir.to_path_buf();
+        let mut existing_path = existing_dir.to_path_buf();
+        for part in rel.split('/') {
+            incoming_path.push(part);
+            existing_path.push(part);
+        }
+        let incoming_sha = sha256_real_file_hex_checked(&incoming_path)?;
+        let existing_sha = match sha256_real_file_hex_checked(&existing_path) {
+            Ok(hex) => hex,
+            Err(err @ PackageVerifyError::Transient(_)) => return Err(err),
+            Err(PackageVerifyError::Integrity(_)) => return Ok(false),
+        };
+        if existing_sha != incoming_sha {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 fn bundled_plugins_complete_exact(
     dir: &Path,
     expected: &std::collections::BTreeMap<String, Vec<String>>,
@@ -1552,7 +1632,7 @@ pub fn verify_packaged_resources(
     let plugins = resource_root.join("plugins-builtin");
     match (manifest, policy) {
         (Some(m), _) => {
-            exact_file_inventory(&ui, &m.ui, None)?;
+            exact_file_inventory(&ui, &m.ui, m.ui_sha256.as_ref())?;
             bundled_plugins_complete_exact(&plugins, &m.builtins, Some(&m.builtins_sha256), true)?;
             Ok(Some(m))
         }
@@ -5452,6 +5532,42 @@ mod tests {
         std::fs::write(pkg.join("engine/zeron.exe"), "engine").unwrap();
         assert!(windows_version_files_complete(&pkg));
 
+        // Zero-byte required UI entry scripts (`app.luau`, `intro.luau`, etc.)
+        // are REJECTED even when `package-manifest.json` omits `ui_sha256` or
+        // under `AllowLegacy`.
+        std::fs::write(pkg.join("ui/app.luau"), "").unwrap();
+        assert!(!bundled_ui_complete(&pkg.join("ui")));
+        assert!(!windows_version_files_complete(&pkg));
+        assert!(verify_windows_version_files(&pkg, ManifestPolicy::AllowLegacy).is_err());
+        std::fs::write(pkg.join("ui/app.luau"), "return {}").unwrap();
+        assert!(windows_version_files_complete(&pkg));
+
+        // When `ui_sha256` is present in `package-manifest.json`, modified UI
+        // files (including non-entry modules) and incomplete/invalid `ui_sha256`
+        // maps are rejected while matching files pass.
+        let mut with_ui_sha = valid_manifest.clone();
+        let ui_sha = |rel: &str| sha256_real_file_hex(&pkg.join("ui").join(rel)).unwrap();
+        with_ui_sha["ui_sha256"] = serde_json::json!({
+            "app.luau": ui_sha("app.luau"),
+            "intro.luau": ui_sha("intro.luau"),
+            "consent.luau": ui_sha("consent.luau"),
+            "template_consent.luau": ui_sha("template_consent.luau"),
+            "ds/init.luau": ui_sha("ds/init.luau"),
+        });
+        std::fs::write(pkg.join(PACKAGE_MANIFEST_FILE), with_ui_sha.to_string()).unwrap();
+        assert!(windows_version_files_complete(&pkg));
+        std::fs::write(pkg.join("ui/ds/init.luau"), "return { corrupted = true }").unwrap();
+        assert!(!windows_version_files_complete(&pkg));
+        std::fs::write(pkg.join("ui/ds/init.luau"), "return {}").unwrap();
+        assert!(windows_version_files_complete(&pkg));
+        let mut bad_ui_sha = with_ui_sha.clone();
+        bad_ui_sha["ui_sha256"] = serde_json::json!({});
+        std::fs::write(pkg.join(PACKAGE_MANIFEST_FILE), bad_ui_sha.to_string()).unwrap();
+        assert!(read_package_manifest(&pkg).is_err());
+        assert!(!windows_version_files_complete(&pkg));
+        std::fs::write(pkg.join(PACKAGE_MANIFEST_FILE), valid_manifest.to_string()).unwrap();
+        assert!(windows_version_files_complete(&pkg));
+
         // When `engine_sha256` is present in `package-manifest.json`, a mismatched
         // `engine/zeron.exe` is rejected while the matching binary passes.
         let mut with_engine_sha = valid_manifest.clone();
@@ -6077,5 +6193,87 @@ mod tests {
             "builtins manifest must reject nested dotfile paths to match engine inspection"
         );
         assert!(!packaged_resources_complete(root.path()));
+    }
+
+    #[test]
+    fn dir_files_match_checked_distinguishes_integrity_from_transient_and_incoming_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let existing = dir.path().join("existing");
+        let incoming = dir.path().join("incoming");
+        std::fs::create_dir_all(existing.join("ui")).unwrap();
+        std::fs::create_dir_all(incoming.join("ui")).unwrap();
+        std::fs::write(existing.join("ui/app.luau"), "return { v = 1 }").unwrap();
+        std::fs::write(incoming.join("ui/app.luau"), "return { v = 1 }").unwrap();
+
+        assert_eq!(dir_files_match_checked(&existing, &incoming), Ok(true));
+
+        // Truncated or altered existing file returns Ok(false), signaling replacement.
+        std::fs::write(existing.join("ui/app.luau"), "").unwrap();
+        assert_eq!(dir_files_match_checked(&existing, &incoming), Ok(false));
+        std::fs::write(existing.join("ui/app.luau"), "return { v = 2 }").unwrap();
+        assert_eq!(dir_files_match_checked(&existing, &incoming), Ok(false));
+        std::fs::write(existing.join("ui/app.luau"), "return { v = 1 }").unwrap();
+
+        // Missing or extra file in existing returns Ok(false).
+        std::fs::write(existing.join("ui/extra.luau"), "return {}").unwrap();
+        assert_eq!(dir_files_match_checked(&existing, &incoming), Ok(false));
+        std::fs::remove_file(existing.join("ui/extra.luau")).unwrap();
+        assert_eq!(dir_files_match_checked(&existing, &incoming), Ok(true));
+
+        // Any incoming integrity failure (e.g. missing directory or symlink) returns Err
+        // so callers never delete a healthy destination on a damaged source.
+        assert!(matches!(
+            dir_files_match_checked(&existing, &dir.path().join("missing-incoming")),
+            Err(PackageVerifyError::Integrity(_))
+        ));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+
+            // Symlink in existing returns Ok(false), while symlink in incoming returns Err(Integrity).
+            let target_file = dir.path().join("outside.luau");
+            std::fs::write(&target_file, "return { v = 1 }").unwrap();
+            std::fs::remove_file(existing.join("ui/app.luau")).unwrap();
+            std::os::unix::fs::symlink(&target_file, existing.join("ui/app.luau")).unwrap();
+            assert_eq!(dir_files_match_checked(&existing, &incoming), Ok(false));
+            std::fs::remove_file(existing.join("ui/app.luau")).unwrap();
+            std::fs::write(existing.join("ui/app.luau"), "return { v = 1 }").unwrap();
+
+            std::fs::remove_file(incoming.join("ui/app.luau")).unwrap();
+            std::os::unix::fs::symlink(&target_file, incoming.join("ui/app.luau")).unwrap();
+            assert!(matches!(
+                dir_files_match_checked(&existing, &incoming),
+                Err(PackageVerifyError::Integrity(_))
+            ));
+            std::fs::remove_file(incoming.join("ui/app.luau")).unwrap();
+            std::fs::write(incoming.join("ui/app.luau"), "return { v = 1 }").unwrap();
+
+            // Transient permission error on either existing OR incoming returns Err(Transient)
+            // (skipped if running as root where mode 000 is still readable).
+            if unsafe { libc::geteuid() } != 0 {
+                let existing_app = existing.join("ui/app.luau");
+                std::fs::set_permissions(&existing_app, std::fs::Permissions::from_mode(0o000))
+                    .unwrap();
+                let res = dir_files_match_checked(&existing, &incoming);
+                std::fs::set_permissions(&existing_app, std::fs::Permissions::from_mode(0o644))
+                    .unwrap();
+                assert!(
+                    matches!(res, Err(PackageVerifyError::Transient(_))),
+                    "transient read error on existing must propagate, got {res:?}"
+                );
+
+                let incoming_app = incoming.join("ui/app.luau");
+                std::fs::set_permissions(&incoming_app, std::fs::Permissions::from_mode(0o000))
+                    .unwrap();
+                let res = dir_files_match_checked(&existing, &incoming);
+                std::fs::set_permissions(&incoming_app, std::fs::Permissions::from_mode(0o644))
+                    .unwrap();
+                assert!(
+                    matches!(res, Err(PackageVerifyError::Transient(_))),
+                    "transient read error on incoming must propagate, got {res:?}"
+                );
+            }
+        }
     }
 }
