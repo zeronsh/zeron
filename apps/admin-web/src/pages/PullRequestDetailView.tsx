@@ -1,28 +1,12 @@
 import {
-  SegmentedControl,
-  SegmentedControlIndicator,
-  SegmentedControlItem,
-} from "@ui-sdk/solid/segmented-control";
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectItemIndicator,
-  SelectTrigger,
-  SelectValue,
-} from "@ui-sdk/solid/select";
-import {
   createEffect,
   createMemo,
   createSignal,
   For,
-  onCleanup,
-  onSettled,
   Show,
 } from "solid-js";
 import {
   cancelPrReviewRun,
-  fetchAdminSettings,
   fetchPrReviewRun,
   fetchPullRequestDetail,
   fetchPullRequestFiles,
@@ -30,39 +14,33 @@ import {
   submitPrGithubReviewApi,
   triggerPrReviewApi,
 } from "../api";
-import { SwitchControl } from "../components/SwitchControl";
+import { MarkdownBody } from "../components/MarkdownBody";
 import { formatRelativeTime, formatUtcTimestamp } from "../format";
 import {
+  AlertCircleIcon,
   CheckCircleIcon,
-  CheckIcon,
-  ChevronDownIcon,
   ChevronLeftIcon,
   ChevronRightIcon,
   CopyIcon,
-  CpuIcon,
   ExternalLinkIcon,
   GitHubIcon,
   MenuIcon,
-  MessageSquareIcon,
-  PlayIcon,
   PlusIcon,
   RefreshIcon,
   SendIcon,
+  SettingsIcon,
   SparklesIcon,
   StopIcon,
   TerminalIcon,
 } from "../icons";
 import type {
-  BoatMachineClass,
+  PrComment,
   PrFileSummary,
   PrReviewRun,
   PullRequestDetailResponse,
-  ReviewDepth,
   ReviewFinding,
-  ReviewModelOption,
 } from "../types";
 import { gradeToneClass } from "./PullRequestsPage";
-import { FALLBACK_REVIEW_MODELS } from "./SettingsPage";
 
 interface PullRequestDetailViewProps {
   owner: string;
@@ -75,7 +53,7 @@ interface PullRequestDetailViewProps {
   onNotify: (kind: "default" | "success" | "error", title: string, description?: string) => void;
 }
 
-type DetailTab = "reviews" | "diff" | "conversation";
+type DetailTab = "activity" | "diff";
 
 interface ParsedDiffLine {
   kind: "hunk" | "add" | "del" | "ctx";
@@ -83,6 +61,12 @@ interface ParsedDiffLine {
   oldLine: number | null;
   newLine: number | null;
 }
+
+type TimelineItem =
+  | { kind: "comment"; id: string; ts: number; comment: PrComment }
+  | { kind: "review"; id: string; ts: number; review: PrReviewRun };
+
+const SEVERITY_ORDER: Record<string, number> = { P0: 0, P1: 1, P2: 2, style: 3 };
 
 function parsePatchLines(patch: string | undefined): ParsedDiffLine[] {
   if (!patch) return [];
@@ -117,86 +101,664 @@ function formatStepDelta(ts: number, baseTs: number): string {
   return `+${mins}m${secs.toString().padStart(2, "0")}s`;
 }
 
-const SEVERITY_ORDER: Record<string, number> = { P0: 0, P1: 1, P2: 2, style: 3 };
+function formatReviewStateLabel(state: string): { label: string; tone: string } {
+  switch (state.toUpperCase()) {
+    case "APPROVED":
+      return { label: "Approved", tone: "approved" };
+    case "CHANGES_REQUESTED":
+      return { label: "Requested changes", tone: "changes" };
+    case "DISMISSED":
+      return { label: "Dismissed", tone: "muted" };
+    default:
+      return { label: "Reviewed", tone: "muted" };
+  }
+}
 
-const BOAT_MACHINE_OPTIONS: { value: BoatMachineClass; label: string }[] = [
-  { value: "small", label: "Small" },
-  { value: "default", label: "Default" },
-  { value: "large", label: "Large" },
-];
+function formatInlineFindingBody(finding: ReviewFinding): string {
+  const parts = [
+    `**[${finding.severity}] ${finding.title}** (\`${finding.category}\`${finding.verified ? " · verified" : ""})`,
+    "",
+    finding.impact,
+    "",
+    `**Fix:** ${finding.fix}`,
+  ];
+  if (finding.suggestion) {
+    parts.push("", "```suggestion", finding.suggestion, "```");
+  }
+  if (finding.scenario || finding.evidence) {
+    parts.push("", "<details><summary>Details & evidence</summary>", "");
+    if (finding.scenario) parts.push(`**Scenario:** ${finding.scenario}`);
+    if (finding.evidence) parts.push(`**Evidence:** ${finding.evidence}`);
+    parts.push("", "</details>");
+  }
+  return parts.join("\n");
+}
 
-const PUBLISH_EVENT_OPTIONS: {
-  value: "COMMENT" | "REQUEST_CHANGES" | "APPROVE";
-  label: string;
-}[] = [
-  { value: "COMMENT", label: "Comment review" },
-  { value: "REQUEST_CHANGES", label: "Request changes" },
-  { value: "APPROVE", label: "Approve PR" },
-];
+function AvatarBadge(props: { src?: string | null; name: string }) {
+  const initial = () => (props.name.replace(/^@/, "").slice(0, 1) || "?").toUpperCase();
+  return (
+    <Show
+      when={props.src}
+      fallback={<span class="pr-avatar-fallback">{initial()}</span>}
+    >
+      {(src) => <img src={src()} alt="" class="pr-feed-avatar" />}
+    </Show>
+  );
+}
+
+interface FindingRowProps {
+  finding: ReviewFinding;
+  posting: boolean;
+  onJumpToFile: (path: string) => void;
+  onPostInline: (finding: ReviewFinding) => void;
+}
+
+function FindingRow(props: FindingRowProps) {
+  const [expanded, setExpanded] = createSignal(false);
+  const hasDetails = () =>
+    Boolean(
+      props.finding.scenario?.trim() ||
+        props.finding.evidence?.trim() ||
+        props.finding.reproOutput?.trim() ||
+        (props.finding.alsoAt && props.finding.alsoAt.length > 0),
+    );
+
+  return (
+    <div class={`pr-finding-row severity-${props.finding.severity.toLowerCase()}`}>
+      <div class="pr-finding-head">
+        <div class="pr-finding-head-left">
+          <span class={`sev-pill sev-${props.finding.severity.toLowerCase()}`}>
+            {props.finding.severity}
+          </span>
+          <span class="pr-finding-title">{props.finding.title}</span>
+          <Show when={props.finding.verified}>
+            <span class="pr-verified-chip">verified</span>
+          </Show>
+        </div>
+
+        <div class="pr-finding-head-right">
+          <button
+            type="button"
+            class="pr-file-jump mono"
+            title={`View ${props.finding.path} at line ${props.finding.line}`}
+            onClick={() => props.onJumpToFile(props.finding.path)}
+          >
+            {props.finding.path}:{props.finding.line}
+          </button>
+
+          <button
+            type="button"
+            class="btn btn-ghost btn-xs pr-finding-inline-btn"
+            disabled={props.posting}
+            title="Post as inline GitHub comment"
+            onClick={() => props.onPostInline(props.finding)}
+          >
+            <SendIcon size={11} />
+            <span>{props.posting ? "Posting…" : "Post inline"}</span>
+          </button>
+        </div>
+      </div>
+
+      <div class="pr-finding-body">
+        <MarkdownBody text={props.finding.impact} compact />
+
+        <Show when={props.finding.fix?.trim()}>
+          <div class="pr-finding-fix">
+            <span class="pr-finding-fix-label">Fix</span>
+            <div class="pr-finding-fix-copy">
+              <MarkdownBody text={props.finding.fix} compact />
+            </div>
+          </div>
+        </Show>
+
+        <Show when={props.finding.suggestion?.trim()}>
+          <MarkdownBody
+            text={`\`\`\`suggestion\n${props.finding.suggestion}\n\`\`\``}
+            compact
+          />
+        </Show>
+
+        <Show when={hasDetails()}>
+          <div class="pr-finding-details-wrap">
+            <button
+              type="button"
+              class="pr-subtle-toggle"
+              aria-expanded={expanded() ? "true" : "false"}
+              onClick={() => setExpanded((v) => !v)}
+            >
+              <ChevronRightIcon size={11} class={expanded() ? "rot-90" : undefined} />
+              <span>Details &amp; evidence</span>
+            </button>
+
+            <Show when={expanded()}>
+              <dl class="finding-kv">
+                <Show when={props.finding.scenario?.trim()}>
+                  <div class="finding-kv-row">
+                    <dt>Scenario</dt>
+                    <dd>
+                      <MarkdownBody text={props.finding.scenario} compact />
+                    </dd>
+                  </div>
+                </Show>
+                <Show when={props.finding.evidence?.trim()}>
+                  <div class="finding-kv-row">
+                    <dt>Evidence</dt>
+                    <dd>
+                      <MarkdownBody text={props.finding.evidence} compact />
+                    </dd>
+                  </div>
+                </Show>
+                <Show when={props.finding.alsoAt && props.finding.alsoAt.length > 0}>
+                  <div class="finding-kv-row">
+                    <dt>Also at</dt>
+                    <dd class="row-gap">
+                      <For each={props.finding.alsoAt ?? []}>
+                        {(loc) => (
+                          <button
+                            type="button"
+                            class="pr-file-jump mono"
+                            onClick={() => props.onJumpToFile(loc.path)}
+                          >
+                            {loc.path}:{loc.line}
+                          </button>
+                        )}
+                      </For>
+                    </dd>
+                  </div>
+                </Show>
+                <Show when={props.finding.reproOutput?.trim()}>
+                  <div class="finding-kv-row">
+                    <dt>VM output</dt>
+                    <dd>
+                      <pre class="vm-log-output mono">{props.finding.reproOutput}</pre>
+                    </dd>
+                  </div>
+                </Show>
+              </dl>
+            </Show>
+          </div>
+        </Show>
+      </div>
+    </div>
+  );
+}
+
+interface AiReviewCardProps {
+  run: PrReviewRun;
+  prHtmlUrl: string;
+  postingFindingId: string | null;
+  publishingId: string | null;
+  onJumpToFile: (path: string) => void;
+  onPostInline: (finding: ReviewFinding) => void;
+  onPublishToGithub: (run: PrReviewRun) => void;
+  onCancel: (reviewId: string) => void;
+  onRetry: () => void;
+}
+
+function AiReviewCard(props: AiReviewCardProps) {
+  const isActive = () => props.run.status === "queued" || props.run.status === "running";
+  const isFailed = () => props.run.status === "failed" || props.run.status === "canceled";
+
+  // Trace opens automatically while actively running, stays collapsed on completed runs
+  const [traceOverride, setTraceOverride] = createSignal<boolean | null>(null);
+  const [vmOverride, setVmOverride] = createSignal<boolean | null>(null);
+  const [showDropped, setShowDropped] = createSignal(false);
+  const [expandedLogs, setExpandedLogs] = createSignal<Record<number, boolean>>({});
+  const [copiedLogIdx, setCopiedLogIdx] = createSignal<number | null>(null);
+
+  const showTrace = () => {
+    const o = traceOverride();
+    return o !== null ? o : isActive();
+  };
+  const showVmLogs = () => {
+    const o = vmOverride();
+    return o !== null ? o : isActive() && props.run.boatLogs.length > 0;
+  };
+
+  const sortedFindings = createMemo(() =>
+    [...props.run.findings].sort(
+      (a, b) => (SEVERITY_ORDER[a.severity] ?? 9) - (SEVERITY_ORDER[b.severity] ?? 9),
+    ),
+  );
+
+  const severityCounts = createMemo(() => {
+    let p0 = 0;
+    let p1 = 0;
+    let p2 = 0;
+    for (const f of props.run.findings) {
+      if (f.severity === "P0") p0++;
+      else if (f.severity === "P1") p1++;
+      else if (f.severity === "P2") p2++;
+    }
+    return { p0, p1, p2 };
+  });
+
+  const latestStep = () => {
+    const steps = props.run.steps;
+    return steps.length > 0 ? steps[steps.length - 1]! : null;
+  };
+
+  const baseStepTs = () => props.run.steps[0]?.ts ?? props.run.startedAt ?? props.run.createdAt;
+
+  const githubReviewUrl = () => {
+    if (!props.run.postedReviewId || !props.prHtmlUrl) return null;
+    return `${props.prHtmlUrl}#pullrequestreview-${props.run.postedReviewId}`;
+  };
+
+  const handleCopyLog = (idx: number, text: string) => {
+    if (typeof navigator !== "undefined" && navigator.clipboard) {
+      void navigator.clipboard.writeText(text).then(() => {
+        setCopiedLogIdx(idx);
+        setTimeout(() => {
+          setCopiedLogIdx((cur) => (cur === idx ? null : cur));
+        }, 1500);
+      });
+    }
+  };
+
+  return (
+    <article
+      id={`review-${props.run.id}`}
+      class={{
+        "pr-ai-card": true,
+        "is-active": isActive(),
+        "is-failed": isFailed(),
+      }}
+    >
+      {/* Header */}
+      <div class="pr-ai-card-head">
+        <div class="pr-ai-card-head-left">
+          <span class="pr-ai-badge-icon">
+            <Show
+              when={!isActive()}
+              fallback={<RefreshIcon size={12} class="spin" />}
+            >
+              <SparklesIcon size={12} />
+            </Show>
+          </span>
+          <span class="pr-ai-card-title">Zeron AI Review</span>
+
+          <Show when={isActive()}>
+            <span class="pr-live-stage mono">{props.run.stage}</span>
+          </Show>
+
+          <Show when={props.run.status === "completed" && props.run.grade}>
+            {(grade) => (
+              <span class={`grade-pill ${gradeToneClass(grade())}`}>
+                <strong>{grade()}</strong>
+                <Show when={props.run.score !== null}>
+                  <span class="tabular">{props.run.score!.toFixed(1)}/5</span>
+                </Show>
+              </span>
+            )}
+          </Show>
+
+          <Show when={props.run.status === "completed"}>
+            <div class="pr-ai-sev-summary">
+              <Show when={severityCounts().p0 > 0}>
+                <span class="sev-pill sev-p0">{severityCounts().p0} P0</span>
+              </Show>
+              <Show when={severityCounts().p1 > 0}>
+                <span class="sev-pill sev-p1">{severityCounts().p1} P1</span>
+              </Show>
+              <Show when={severityCounts().p2 > 0}>
+                <span class="sev-pill sev-p2">{severityCounts().p2} P2</span>
+              </Show>
+              <Show when={props.run.findings.length === 0}>
+                <span class="pr-clean-chip">
+                  <CheckCircleIcon size={11} />
+                  <span>No issues found</span>
+                </span>
+              </Show>
+            </div>
+          </Show>
+
+          <Show when={isFailed()}>
+            <span class="badge-danger">
+              {props.run.status === "canceled" ? "Canceled" : "Failed"}
+            </span>
+          </Show>
+        </div>
+
+        <div class="pr-ai-card-head-right">
+          <Show when={isActive()}>
+            <button
+              type="button"
+              class="btn btn-xs"
+              onClick={() => props.onCancel(props.run.id)}
+            >
+              <StopIcon size={11} />
+              <span>Cancel</span>
+            </button>
+          </Show>
+
+          <Show when={isFailed()}>
+            <button type="button" class="btn btn-xs" onClick={() => props.onRetry()}>
+              <RefreshIcon size={11} />
+              <span>Retry</span>
+            </button>
+          </Show>
+
+          <Show when={props.run.status === "completed"}>
+            <Show
+              when={props.run.postedToGithubAt}
+              fallback={
+                <button
+                  type="button"
+                  class="btn btn-xs"
+                  disabled={props.publishingId === props.run.id}
+                  onClick={() => props.onPublishToGithub(props.run)}
+                >
+                  <GitHubIcon size={11} />
+                  <span>
+                    {props.publishingId === props.run.id ? "Posting…" : "Post to GitHub"}
+                  </span>
+                </button>
+              }
+            >
+              <Show
+                when={githubReviewUrl()}
+                fallback={
+                  <span class="pr-posted-pill">
+                    <CheckCircleIcon size={11} />
+                    <span>Posted to GitHub</span>
+                  </span>
+                }
+              >
+                {(url) => (
+                  <a
+                    href={url()}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    class="pr-posted-pill pr-posted-pill-link"
+                  >
+                    <CheckCircleIcon size={11} />
+                    <span>Posted to GitHub</span>
+                    <ExternalLinkIcon size={10} />
+                  </a>
+                )}
+              </Show>
+            </Show>
+          </Show>
+
+          <span
+            class="pr-feed-time tabular"
+            title={formatUtcTimestamp(props.run.completedAt ?? props.run.createdAt)}
+          >
+            {formatRelativeTime(props.run.completedAt ?? props.run.createdAt)}
+          </span>
+        </div>
+      </div>
+
+      {/* Live progress message */}
+      <Show when={isActive()}>
+        <div class="pr-ai-live-body">
+          <div class="pr-ai-live-msg">
+            {latestStep()?.message ?? "Starting Durable Object review harness…"}
+          </div>
+          <Show when={latestStep()?.detail}>
+            {(d) => <div class="pr-ai-live-detail mono">{d()}</div>}
+          </Show>
+        </div>
+      </Show>
+
+      {/* Error banner */}
+      <Show when={isFailed() && props.run.errorMessage}>
+        {(msg) => (
+          <div class="pr-ai-error-body">
+            <AlertCircleIcon size={13} />
+            <span>{msg()}</span>
+          </div>
+        )}
+      </Show>
+
+      {/* Completed Summary & Findings */}
+      <Show when={props.run.status === "completed"}>
+        <div class="pr-ai-summary">
+          <Show
+            when={props.run.summary?.trim()}
+            fallback={<p class="pr-muted-copy">Review completed with no summary.</p>}
+          >
+            {(sum) => <MarkdownBody text={sum()} />}
+          </Show>
+
+          <Show
+            when={
+              props.run.prImpact?.trim() &&
+              props.run.prImpact.trim() !== props.run.summary?.trim()
+            }
+          >
+            <div class="pr-ai-impact">
+              <MarkdownBody text={props.run.prImpact!} compact />
+            </div>
+          </Show>
+        </div>
+
+        <Show when={sortedFindings().length > 0}>
+          <div class="pr-findings-wrap">
+            <For each={sortedFindings()}>
+              {(finding) => (
+                <FindingRow
+                  finding={finding}
+                  posting={props.postingFindingId === finding.id}
+                  onJumpToFile={props.onJumpToFile}
+                  onPostInline={props.onPostInline}
+                />
+              )}
+            </For>
+          </div>
+        </Show>
+
+        <Show when={props.run.resolved.length > 0}>
+          <div class="pr-resolved-wrap">
+            <div class="pr-resolved-label">Resolved from previous review</div>
+            <For each={props.run.resolved}>
+              {(res) => (
+                <div class="pr-resolved-item">
+                  <span class="badge-success">{res.status}</span>
+                  <strong>{res.title}</strong>
+                  <span class="pr-resolved-note">{res.note}</span>
+                </div>
+              )}
+            </For>
+          </div>
+        </Show>
+      </Show>
+
+      {/* Footer Metadata & Collapsible Drawers (Trace / VM Logs / Filtered) */}
+      <Show
+        when={
+          props.run.steps.length > 0 ||
+          props.run.boatLogs.length > 0 ||
+          props.run.droppedFindings.length > 0
+        }
+      >
+        <div class="pr-ai-card-foot">
+          <div class="pr-ai-drawer-toggles">
+            <Show when={props.run.steps.length > 0}>
+              <button
+                type="button"
+                class={{ "pr-drawer-chip": true, active: showTrace() }}
+                onClick={() => setTraceOverride(!showTrace())}
+              >
+                <ChevronRightIcon size={11} class={showTrace() ? "rot-90" : undefined} />
+                <span>Trace ({props.run.steps.length})</span>
+              </button>
+            </Show>
+
+            <Show when={props.run.boatLogs.length > 0}>
+              <button
+                type="button"
+                class={{ "pr-drawer-chip": true, active: showVmLogs() }}
+                onClick={() => setVmOverride(!showVmLogs())}
+              >
+                <TerminalIcon size={11} />
+                <span>VM logs ({props.run.boatLogs.length})</span>
+              </button>
+            </Show>
+
+            <Show when={props.run.droppedFindings.length > 0}>
+              <button
+                type="button"
+                class={{ "pr-drawer-chip": true, active: showDropped() }}
+                onClick={() => setShowDropped((v) => !v)}
+              >
+                <ChevronRightIcon size={11} class={showDropped() ? "rot-90" : undefined} />
+                <span>Filtered ({props.run.droppedFindings.length})</span>
+              </button>
+            </Show>
+          </div>
+
+          <span class="pr-ai-model-meta mono">
+            {props.run.model}
+            {props.run.headSha ? ` · ${props.run.headSha.slice(0, 7)}` : ""}
+          </span>
+        </div>
+
+        {/* VM Logs Drawer (keyed={false} preserves DOM scroll position on live polls) */}
+        <Show when={showVmLogs() && props.run.boatLogs.length > 0}>
+          <div class="pr-ai-drawer-panel">
+            <div class="vm-logs-stack">
+              <For each={props.run.boatLogs} keyed={false}>
+                {(entry, idx) => {
+                  const combinedOut = () =>
+                    [entry().stdout, entry().stderr].filter(Boolean).join("\n").trim();
+                  const isExpanded = () => Boolean(expandedLogs()[idx]);
+                  return (
+                    <div class="vm-terminal-block">
+                      <div class="vm-terminal-bar">
+                        <span class="vm-log-cmd mono" title={entry().command}>
+                          $ {entry().command}
+                        </span>
+                        <div class="vm-terminal-actions">
+                          <span
+                            class={`badge-${entry().exitCode === 0 ? "success" : "danger"}`}
+                          >
+                            exit {entry().exitCode ?? "?"}
+                          </span>
+                          <span class="mono vm-log-dur tabular">
+                            {Math.round(entry().durationMs)}ms
+                          </span>
+                          <Show when={combinedOut().length > 0}>
+                            <button
+                              type="button"
+                              class="btn btn-ghost btn-xs"
+                              onClick={() => handleCopyLog(idx, combinedOut())}
+                            >
+                              <CopyIcon size={11} />
+                              <span>{copiedLogIdx() === idx ? "Copied" : "Copy"}</span>
+                            </button>
+                            <button
+                              type="button"
+                              class="btn btn-ghost btn-xs"
+                              onClick={() =>
+                                setExpandedLogs((prev) => ({
+                                  ...prev,
+                                  [idx]: !prev[idx],
+                                }))
+                              }
+                            >
+                              <span>{isExpanded() ? "Collapse" : "Expand"}</span>
+                            </button>
+                          </Show>
+                        </div>
+                      </div>
+                      <Show when={entry().reason}>
+                        <div class="vm-log-reason">{entry().reason}</div>
+                      </Show>
+                      <Show when={combinedOut().length > 0}>
+                        <pre
+                          class={{
+                            "vm-log-output": true,
+                            mono: true,
+                            "is-expanded": isExpanded(),
+                          }}
+                          tabindex="0"
+                        >
+                          {combinedOut()}
+                        </pre>
+                      </Show>
+                    </div>
+                  );
+                }}
+              </For>
+            </div>
+          </div>
+        </Show>
+
+        {/* Filtered False Positives Drawer */}
+        <Show when={showDropped() && props.run.droppedFindings.length > 0}>
+          <div class="pr-ai-drawer-panel">
+            <div class="pr-dropped-list">
+              <For each={props.run.droppedFindings}>
+                {(df) => (
+                  <div class="dropped-row">
+                    <div class="row-gap">
+                      <span class="badge-muted">{df.severity}</span>
+                      <span class="mono">
+                        {df.path}:{df.line}
+                      </span>
+                      <strong>{df.title}</strong>
+                    </div>
+                    <div class="dropped-reason">
+                      Disproved ({df.disproofBasis}): {df.reason}
+                    </div>
+                  </div>
+                )}
+              </For>
+            </div>
+          </div>
+        </Show>
+
+        {/* Trace Drawer */}
+        <Show when={showTrace() && props.run.steps.length > 0}>
+          <div class="pr-ai-drawer-panel">
+            <div class="step-trace-list">
+              <For each={props.run.steps} keyed={false}>
+                {(step) => (
+                  <div class="step-trace-row">
+                    <span class="step-delta mono tabular">
+                      {formatStepDelta(step().ts, baseStepTs())}
+                    </span>
+                    <span class={`step-stage-pill step-stage-${step().stage} mono`}>
+                      {step().stage}
+                    </span>
+                    <div class="step-content">
+                      <div class="step-msg">{step().message}</div>
+                      <Show when={step().detail}>
+                        <div class="step-detail mono">{step().detail}</div>
+                      </Show>
+                    </div>
+                  </div>
+                )}
+              </For>
+            </div>
+          </div>
+        </Show>
+      </Show>
+    </article>
+  );
+}
 
 export function PullRequestDetailView(props: PullRequestDetailViewProps) {
   const [detail, setDetail] = createSignal<PullRequestDetailResponse | null>(null);
   const [loading, setLoading] = createSignal(true);
   const [syncing, setSyncing] = createSignal(false);
   const [error, setError] = createSignal<string | null>(null);
-  const [tab, setTab] = createSignal<DetailTab>("reviews");
+  const [tab, setTab] = createSignal<DetailTab>("activity");
+  const [descExpanded, setDescExpanded] = createSignal(false);
 
-  // Lazy Diff state (fetched only when Diff tab is opened or jumped to)
+  // Lazy Diff state (fetched only when Files changed tab is opened)
   const [diffFiles, setDiffFiles] = createSignal<PrFileSummary[]>([]);
   const [filesLoaded, setFilesLoaded] = createSignal(false);
   const [filesLoading, setFilesLoading] = createSignal(false);
   const [filesError, setFilesError] = createSignal<string | null>(null);
 
-  // Review launch controls
-  const [reviewMode, setReviewMode] = createSignal<ReviewDepth>("full");
-  const [modelCatalog, setModelCatalog] = createSignal<ReviewModelOption[]>([
-    ...FALLBACK_REVIEW_MODELS,
-  ]);
-  const [selectedModel, setSelectedModel] = createSignal<string>(
-    FALLBACK_REVIEW_MODELS[0]?.id ?? "gpt-6.2-sol",
-  );
-  const [reviewFocus, setReviewFocus] = createSignal("");
-  const [useBoatVm, setUseBoatVm] = createSignal(true);
-  const [boatMachine, setBoatMachine] = createSignal<BoatMachineClass>("default");
+  // Actions state
   const [launching, setLaunching] = createSignal(false);
-  const [selectedReviewId, setSelectedReviewId] = createSignal<string | null>(null);
-  const [showDropped, setShowDropped] = createSignal(false);
-  const [showSteps, setShowSteps] = createSignal(true);
-
-  // VM log UX state (expand/collapse + copy feedback)
-  const [expandedLogs, setExpandedLogs] = createSignal<Record<number, boolean>>({});
-  const [copiedLogIdx, setCopiedLogIdx] = createSignal<number | null>(null);
-
-  onSettled(() => {
-    fetchAdminSettings()
-      .then((res) => {
-        if (res.models && res.models.length > 0) {
-          setModelCatalog(res.models);
-        }
-        const catalogIds = (res.models ?? FALLBACK_REVIEW_MODELS).map((m) => m.id);
-        if (res.settings.defaultModel && catalogIds.includes(res.settings.defaultModel)) {
-          setSelectedModel(res.settings.defaultModel);
-        }
-        setReviewMode(res.settings.reviewDepth);
-        setUseBoatVm(res.settings.enableBoatVm);
-        setBoatMachine(res.settings.boatMachine);
-      })
-      .catch(() => {
-        // Non-fatal: defaults already initialized
-      });
-  });
-
-  const modelOptions = createMemo(() =>
-    modelCatalog().map((m) => ({ value: m.id, label: m.label })),
-  );
-
-  // Publish review / inline comment controls
-  const [postAs, setPostAs] = createSignal<"auto" | "user" | "bot">("auto");
-  const [publishEvent, setPublishEvent] = createSignal<"COMMENT" | "REQUEST_CHANGES" | "APPROVE">(
-    "COMMENT",
-  );
-  const [publishingReview, setPublishingReview] = createSignal(false);
+  const [publishingId, setPublishingId] = createSignal<string | null>(null);
   const [postingFindingId, setPostingFindingId] = createSignal<string | null>(null);
+  const [postAs, setPostAs] = createSignal<"auto" | "user" | "bot">("auto");
 
   // Diff viewer + inline line composer
   const [activeFile, setActiveFile] = createSignal<string | null>(null);
@@ -208,9 +770,13 @@ export function PullRequestDetailView(props: PullRequestDetailViewProps) {
   } | null>(null);
   const [postingInline, setPostingInline] = createSignal(false);
 
-  // Conversation composer
+  // Activity composer
+  const [composerMode, setComposerMode] = createSignal<"write" | "preview">("write");
   const [commentBody, setCommentBody] = createSignal("");
   const [postingComment, setPostingComment] = createSignal(false);
+
+  // Track which review runs have already toasted so we NEVER spam notifications
+  const notifiedRunIds = new Set<string>();
 
   const loadDiffFiles = async (force = false) => {
     if (!force && (filesLoaded() || filesLoading())) return;
@@ -230,20 +796,23 @@ export function PullRequestDetailView(props: PullRequestDetailViewProps) {
     }
   };
 
-  const loadDetail = async (refresh = false) => {
+  const loadDetail = async (refresh = false, quiet = false) => {
     if (refresh) setSyncing(true);
-    else setLoading(true);
-    setError(null);
+    else if (!quiet) setLoading(true);
+    if (!quiet) setError(null);
     try {
       const wantFilesNow = refresh && (tab() === "diff" || filesLoaded());
       const res = await fetchPullRequestDetail(props.owner, props.repo, props.prNumber, {
         refresh,
         files: wantFilesNow,
       });
-      setDetail(res);
-      if (res.reviews.length > 0 && !selectedReviewId()) {
-        setSelectedReviewId(res.reviews[0]!.id);
+      // Seed notifiedRunIds for any reviews already finished on initial load
+      for (const r of res.reviews) {
+        if (r.status === "completed" || r.status === "failed" || r.status === "canceled") {
+          notifiedRunIds.add(r.id);
+        }
       }
+      setDetail(res);
       if (wantFilesNow) {
         setDiffFiles(res.files);
         setFilesLoaded(true);
@@ -252,53 +821,60 @@ export function PullRequestDetailView(props: PullRequestDetailViewProps) {
         }
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      if (!quiet) {
+        setError(err instanceof Error ? err.message : String(err));
+      }
     } finally {
-      setLoading(false);
+      if (!quiet) setLoading(false);
       setSyncing(false);
     }
   };
 
+  const prKey = createMemo(() => `${props.owner}/${props.repo}#${props.prNumber}`);
+
   createEffect(
-    () => `${props.owner}/${props.repo}#${props.prNumber}`,
+    () => prKey(),
     () => {
-      setSelectedReviewId(null);
+      setTab("activity");
+      setDescExpanded(false);
       setActiveFile(null);
       setInlineDraft(null);
       setDiffFiles([]);
       setFilesLoaded(false);
       setFilesError(null);
-      setExpandedLogs({});
+      notifiedRunIds.clear();
       void loadDetail(false);
     },
   );
 
-  // Lazily fetch diff files only when the user opens the Diff tab
+  // Lazily fetch diff files only when user switches to Files changed tab
+  const diffLoadTrigger = createMemo(() =>
+    tab() === "diff" && !filesLoaded() && !filesError() ? prKey() : null,
+  );
   createEffect(
-    () => ({ t: tab(), loaded: filesLoaded(), prKey: `${props.owner}/${props.repo}#${props.prNumber}` }),
-    ({ t, loaded }) => {
-      if (t === "diff" && !loaded) {
+    () => diffLoadTrigger(),
+    (key) => {
+      if (key) {
         void loadDiffFiles(false);
       }
     },
   );
 
-  const activeReview = createMemo<PrReviewRun | null>(() => {
-    const d = detail();
-    if (!d || d.reviews.length === 0) return null;
-    const id = selectedReviewId();
-    return (id ? d.reviews.find((r) => r.id === id) : null) ?? d.reviews[0] ?? null;
-  });
+  // Active (queued/running) review ID — memoized so effect ONLY restarts when the ID actually changes
+  const activeRun = createMemo<PrReviewRun | null>(
+    () =>
+      detail()?.reviews.find((r) => r.status === "queued" || r.status === "running") ?? null,
+  );
+  const runningReviewId = createMemo<string | null>(() => activeRun()?.id ?? null);
 
-  // Poll the Durable Object live while the active review is queued or running
+  // Poll the Durable Object cleanly (Solid 2.0: MUST return cleanup from apply fn!)
   createEffect(
-    () => {
-      const r = activeReview();
-      return r && (r.status === "queued" || r.status === "running") ? r.id : null;
-    },
+    () => runningReviewId(),
     (runningId) => {
       if (!runningId) return;
       let stopped = false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+
       const poll = async () => {
         if (stopped) return;
         try {
@@ -308,6 +884,8 @@ export function PullRequestDetailView(props: PullRequestDetailViewProps) {
             props.prNumber,
             runningId,
           );
+          if (stopped) return;
+
           setDetail((prev) => {
             if (!prev) return prev;
             const idx = prev.reviews.findIndex((r) => r.id === latest.id);
@@ -329,36 +907,75 @@ export function PullRequestDetailView(props: PullRequestDetailViewProps) {
               reviews: nextReviews,
             };
           });
+
           if (latest.status === "queued" || latest.status === "running") {
             timer = setTimeout(() => void poll(), 2500);
-          } else if (latest.status === "completed") {
-            props.onNotify(
-              "success",
-              `Review complete · ${latest.grade ?? "Done"}`,
-              latest.score !== null ? `Score ${latest.score.toFixed(1)} / 5.0` : undefined,
-            );
-          } else if (latest.status === "failed") {
-            props.onNotify("error", "PR review failed", latest.errorMessage ?? undefined);
+          } else if (!notifiedRunIds.has(latest.id)) {
+            notifiedRunIds.add(latest.id);
+            if (latest.status === "completed") {
+              props.onNotify(
+                "success",
+                `Review complete · ${latest.grade ?? "Done"}`,
+                latest.postedToGithubAt
+                  ? "Posted to GitHub automatically."
+                  : latest.score !== null
+                    ? `Score ${latest.score.toFixed(1)} / 5.0`
+                    : undefined,
+              );
+              // Quietly reload detail so auto-posted comments/metrics sync in
+              void loadDetail(false, true);
+            } else if (latest.status === "failed") {
+              props.onNotify("error", "PR review failed", latest.errorMessage ?? undefined);
+            }
           }
         } catch {
           if (!stopped) timer = setTimeout(() => void poll(), 4000);
         }
       };
-      let timer: ReturnType<typeof setTimeout> | undefined = setTimeout(() => void poll(), 2000);
-      onCleanup(() => {
+
+      timer = setTimeout(() => void poll(), 2000);
+
+      return () => {
         stopped = true;
         if (timer) clearTimeout(timer);
-      });
+      };
     },
   );
 
-  const sortedFindings = createMemo<ReviewFinding[]>(() => {
-    const r = activeReview();
-    if (!r) return [];
-    return [...r.findings].sort(
-      (a, b) => (SEVERITY_ORDER[a.severity] ?? 9) - (SEVERITY_ORDER[b.severity] ?? 9),
-    );
+  // Unified chronological Activity feed (comments + AI reviews, deduplicating auto-posted reviews)
+  const timelineItems = createMemo<TimelineItem[]>(() => {
+    const d = detail();
+    if (!d) return [];
+
+    const postedReviewIds = new Set<string>();
+    for (const r of d.reviews) {
+      if (r.postedReviewId) postedReviewIds.add(String(r.postedReviewId));
+    }
+
+    const items: TimelineItem[] = [];
+    for (const c of d.comments) {
+      if (
+        c.kind === "review" &&
+        c.githubCommentId !== null &&
+        postedReviewIds.has(String(c.githubCommentId))
+      ) {
+        continue;
+      }
+      if (!c.body.trim() && c.kind === "review" && c.reviewState === "COMMENTED") {
+        continue;
+      }
+      items.push({ kind: "comment", id: `c:${c.id}`, ts: c.createdAt, comment: c });
+    }
+    for (const r of d.reviews) {
+      items.push({ kind: "review", id: `r:${r.id}`, ts: r.createdAt, review: r });
+    }
+    items.sort((a, b) => a.ts - b.ts);
+    return items;
   });
+
+  const latestCompletedReview = createMemo<PrReviewRun | null>(
+    () => detail()?.reviews.find((r) => r.status === "completed") ?? null,
+  );
 
   const currentFileSummary = createMemo<PrFileSummary | null>(() => {
     const files = diffFiles();
@@ -368,6 +985,21 @@ export function PullRequestDetailView(props: PullRequestDetailViewProps) {
   });
 
   const parsedDiffLines = createMemo(() => parsePatchLines(currentFileSummary()?.patch));
+
+  const inlineCommentsByLine = createMemo(() => {
+    const file = currentFileSummary();
+    const d = detail();
+    const map = new Map<number, PrComment[]>();
+    if (!file || !d) return map;
+    for (const c of d.comments) {
+      if (c.kind === "inline" && c.path === file.filename && c.line) {
+        const list = map.get(c.line) ?? [];
+        list.push(c);
+        map.set(c.line, list);
+      }
+    }
+    return map;
+  });
 
   const ghConn = () => detail()?.connections?.github;
   const chatgptConn = () => detail()?.connections?.chatgpt;
@@ -380,42 +1012,22 @@ export function PullRequestDetailView(props: PullRequestDetailViewProps) {
     return "zeronsh[bot]";
   };
 
-  const toggleExpandLog = (idx: number) => {
-    setExpandedLogs((prev) => ({ ...prev, [idx]: !prev[idx] }));
-  };
-
-  const handleCopyLog = (idx: number, text: string) => {
-    if (typeof navigator !== "undefined" && navigator.clipboard) {
-      void navigator.clipboard.writeText(text).then(() => {
-        setCopiedLogIdx(idx);
-        setTimeout(() => {
-          setCopiedLogIdx((cur) => (cur === idx ? null : cur));
-        }, 1600);
-      });
-    }
-  };
-
   const handleLaunchReview = async () => {
+    if (launching() || activeRun()) return;
     setLaunching(true);
     try {
       const run = await triggerPrReviewApi(props.owner, props.repo, props.prNumber, {
-        mode: reviewMode(),
-        model: selectedModel(),
-        focus: reviewFocus().trim() || undefined,
-        useBoatVm: useBoatVm(),
-        boatMachine: boatMachine(),
+        autoPostReviews: true,
       });
       setDetail((prev) => (prev ? { ...prev, reviews: [run, ...prev.reviews] } : prev));
-      setSelectedReviewId(run.id);
-      setExpandedLogs({});
-      setTab("reviews");
-      props.onNotify(
-        "success",
-        "AI review started",
-        useBoatVm()
-          ? "Durable Object agent running (Boat.dev VM available on demand)."
-          : "Durable Object agent running (static repo tools only).",
-      );
+      setTab("activity");
+      props.onNotify("success", "AI review started", "Will auto-post to GitHub when complete.");
+      requestAnimationFrame(() => {
+        document.getElementById(`review-${run.id}`)?.scrollIntoView({
+          behavior: "smooth",
+          block: "center",
+        });
+      });
     } catch (err) {
       props.onNotify(
         "error",
@@ -431,7 +1043,7 @@ export function PullRequestDetailView(props: PullRequestDetailViewProps) {
     try {
       await cancelPrReviewRun(props.owner, props.repo, props.prNumber, reviewId);
       props.onNotify("default", "Cancellation requested");
-      void loadDetail(false);
+      void loadDetail(false, true);
     } catch (err) {
       props.onNotify(
         "error",
@@ -444,19 +1056,8 @@ export function PullRequestDetailView(props: PullRequestDetailViewProps) {
   const handlePostFindingInline = async (finding: ReviewFinding) => {
     setPostingFindingId(finding.id);
     try {
-      const bodyLines = [
-        `**[${finding.severity}] ${finding.title}** (\`${finding.category}\`${finding.verified ? ", verified" : ""})`,
-        "",
-        finding.impact,
-        "",
-        `**Scenario:** ${finding.scenario}`,
-        `**Fix:** ${finding.fix}`,
-      ];
-      if (finding.suggestion) {
-        bodyLines.push("", "```suggestion", finding.suggestion, "```");
-      }
       const res = await postPrCommentApi(props.owner, props.repo, props.prNumber, {
-        body: bodyLines.join("\n"),
+        body: formatInlineFindingBody(finding),
         path: finding.path,
         line: finding.line,
         side: "RIGHT",
@@ -477,32 +1078,31 @@ export function PullRequestDetailView(props: PullRequestDetailViewProps) {
     }
   };
 
-  const handlePublishReviewToGitHub = async () => {
-    const r = activeReview();
-    if (!r) return;
-    setPublishingReview(true);
+  const handlePublishReviewToGitHub = async (run: PrReviewRun) => {
+    setPublishingId(run.id);
     try {
+      const hasBlocking = run.findings.some((f) => f.severity === "P0" || f.severity === "P1");
       const res = await submitPrGithubReviewApi(props.owner, props.repo, props.prNumber, {
-        event: publishEvent(),
-        reviewId: r.id,
+        event: hasBlocking ? "REQUEST_CHANGES" : "COMMENT",
+        reviewId: run.id,
         postAs: postAs(),
       });
       props.onNotify(
         "success",
-        `Review published as ${res.postedAs}`,
+        `Review posted to GitHub as ${res.postedAs}`,
         res.fallbackWithoutInline
           ? "Posted as summary review (some lines were outside diff hunks)."
           : undefined,
       );
-      void loadDetail(false);
+      void loadDetail(false, true);
     } catch (err) {
       props.onNotify(
         "error",
-        "Failed to publish review",
+        "Failed to post review",
         err instanceof Error ? err.message : String(err),
       );
     } finally {
-      setPublishingReview(false);
+      setPublishingId(null);
     }
   };
 
@@ -551,6 +1151,7 @@ export function PullRequestDetailView(props: PullRequestDetailViewProps) {
           prev ? { ...prev, comments: [...prev.comments, res.comment] } : prev,
         );
         setCommentBody("");
+        setComposerMode("write");
         props.onNotify("success", `Comment posted as ${res.postedAs}`);
       } else {
         const res = await submitPrGithubReviewApi(props.owner, props.repo, props.prNumber, {
@@ -559,11 +1160,12 @@ export function PullRequestDetailView(props: PullRequestDetailViewProps) {
           postAs: postAs(),
         });
         setCommentBody("");
+        setComposerMode("write");
         props.onNotify(
           "success",
           `${mode === "APPROVE" ? "Approved" : "Requested changes"} as ${res.postedAs}`,
         );
-        void loadDetail(true);
+        void loadDetail(true, true);
       }
     } catch (err) {
       props.onNotify(
@@ -584,9 +1186,19 @@ export function PullRequestDetailView(props: PullRequestDetailViewProps) {
     }
   };
 
+  const scrollToReview = (id: string) => {
+    setTab("activity");
+    requestAnimationFrame(() => {
+      document.getElementById(`review-${id}`)?.scrollIntoView({
+        behavior: "smooth",
+        block: "start",
+      });
+    });
+  };
+
   return (
     <div class="page-view pr-detail-view">
-      {/* Compact 52px Breadcrumb Header */}
+      {/* Compact 52px Breadcrumb + Primary Action Bar */}
       <header class="page-header">
         <div class="page-header-left">
           <button
@@ -610,18 +1222,39 @@ export function PullRequestDetailView(props: PullRequestDetailViewProps) {
         </div>
 
         <div class="page-header-right">
-          <Show when={detail()?.pr.htmlUrl}>
-            {(url) => (
-              <a
-                href={url()}
-                target="_blank"
-                rel="noopener noreferrer"
-                class="btn btn-ghost btn-xs"
+          <Show
+            when={activeRun()}
+            fallback={
+              <button
+                type="button"
+                class="btn btn-primary btn-xs"
+                disabled={launching() || !llmReady() || loading()}
+                title={
+                  llmReady()
+                    ? "Run AI review with workspace defaults (auto-posts to GitHub)"
+                    : "Connect ChatGPT or OpenAI API key in Settings first"
+                }
+                onClick={() => void handleLaunchReview()}
               >
-                <GitHubIcon size={13} />
-                <span>Open on GitHub</span>
-                <ExternalLinkIcon size={11} />
-              </a>
+                <SparklesIcon size={12} />
+                <span>{launching() ? "Starting…" : "Run AI Review"}</span>
+              </button>
+            }
+          >
+            {(run) => (
+              <div class="pr-header-running">
+                <span class="pr-running-pill">
+                  <RefreshIcon size={11} class="spin" />
+                  <span>Reviewing · {run().stage}</span>
+                </span>
+                <button
+                  type="button"
+                  class="btn btn-ghost btn-xs"
+                  onClick={() => void handleCancelRun(run().id)}
+                >
+                  Cancel
+                </button>
+              </div>
             )}
           </Show>
 
@@ -634,6 +1267,21 @@ export function PullRequestDetailView(props: PullRequestDetailViewProps) {
             <RefreshIcon size={12} class={syncing() ? "spin" : undefined} />
             <span>{syncing() ? "Syncing…" : "Sync"}</span>
           </button>
+
+          <Show when={detail()?.pr.htmlUrl}>
+            {(url) => (
+              <a
+                href={url()}
+                target="_blank"
+                rel="noopener noreferrer"
+                class="btn btn-ghost btn-xs"
+              >
+                <GitHubIcon size={13} />
+                <span>GitHub</span>
+                <ExternalLinkIcon size={11} />
+              </a>
+            )}
+          </Show>
         </div>
       </header>
 
@@ -650,1065 +1298,825 @@ export function PullRequestDetailView(props: PullRequestDetailViewProps) {
                 </div>
               }
             >
-              {(err) => <div class="inline-alert inline-alert-danger">{err()}</div>}
+              {(err) => (
+                <div class="pr-error-stack">
+                  <div class="inline-alert inline-alert-danger">{err()}</div>
+                  <button
+                    type="button"
+                    class="btn btn-xs"
+                    onClick={() => void loadDetail(false)}
+                  >
+                    <RefreshIcon size={12} />
+                    <span>Retry</span>
+                  </button>
+                </div>
+              )}
             </Show>
           </div>
         }
       >
-        {(d) => (
-          <>
-            {/* Editorial PR Hero + Underline Workbench Tabs */}
-            <div class="pr-hero-band">
-              <div class="pr-hero-top">
-                <div class="pr-hero-title-wrap">
-                  <span
-                    class={`pr-state-pill pr-state-pill-${d().pr.draft ? "draft" : d().pr.state}`}
-                  >
-                    {d().pr.draft ? "Draft" : d().pr.state}
-                  </span>
-                  <h2 class="pr-hero-title">{d().pr.title}</h2>
-                </div>
+        {(d) => {
+          const totalDiffLines = () => Math.max(1, d().pr.additions + d().pr.deletions);
+          const addPct = () => Math.round((d().pr.additions / totalDiffLines()) * 100);
+          const isLongDescription = () => d().pr.body.trim().length > 1600;
 
-                <Show when={d().pr.latestGrade}>
-                  {(grade) => (
-                    <span class={`grade-pill grade-pill-lg ${gradeToneClass(grade())}`}>
-                      <strong>{grade()}</strong>
-                      <Show when={d().pr.latestScore !== null}>
-                        <span class="tabular">{d().pr.latestScore!.toFixed(1)} / 5</span>
-                      </Show>
-                    </span>
-                  )}
-                </Show>
-              </div>
-
-              <div class="pr-hero-meta">
-                <span class="pr-meta-author">
-                  <Show when={d().pr.authorAvatar}>
-                    {(src) => <img src={src()} alt="" class="pr-mini-avatar" />}
-                  </Show>
-                  <span>@{d().pr.authorLogin}</span>
-                </span>
-                <span class="pr-meta-sep">·</span>
-                <span class="pr-branch-chip mono">
-                  {d().pr.baseRef} ← {d().pr.headRef}
-                </span>
-                <span class="pr-meta-sep">·</span>
-                <span class="mono tabular">
-                  <span class="diff-add">+{d().pr.additions}</span>{" "}
-                  <span class="diff-del">-{d().pr.deletions}</span>{" "}
-                  <span class="pr-meta-files">({d().pr.changedFiles} files)</span>
-                </span>
-                <span class="pr-meta-sep">·</span>
-                <span title={formatUtcTimestamp(d().pr.updatedAt)}>
-                  updated {formatRelativeTime(d().pr.updatedAt)}
-                </span>
-              </div>
-
-              {/* Clean Underline Workbench Tab Bar */}
-              <div class="pr-tab-strip" role="tablist" aria-label="Pull request views">
-                <div class="pr-tab-list">
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={tab() === "reviews" ? "true" : "false"}
-                    class={{ "pr-tab-btn": true, active: tab() === "reviews" }}
-                    onClick={() => setTab("reviews")}
-                  >
-                    <span>AI Reviews</span>
-                    <span class="pr-tab-count tabular">{d().reviews.length}</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={tab() === "diff" ? "true" : "false"}
-                    class={{ "pr-tab-btn": true, active: tab() === "diff" }}
-                    onClick={() => setTab("diff")}
-                  >
-                    <span>Diff</span>
-                    <span class="pr-tab-count tabular">
-                      {filesLoaded() ? diffFiles().length : d().pr.changedFiles}
-                    </span>
-                  </button>
-
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={tab() === "conversation" ? "true" : "false"}
-                    class={{ "pr-tab-btn": true, active: tab() === "conversation" }}
-                    onClick={() => setTab("conversation")}
-                  >
-                    <span>Conversation</span>
-                    <span class="pr-tab-count tabular">{d().comments.length}</span>
-                  </button>
-                </div>
-
-                <div class="pr-identity-pill">
-                  <Show
-                    when={ghConn()?.connected}
-                    fallback={
-                      <button
-                        type="button"
-                        class="btn btn-ghost btn-xs"
-                        onClick={() => props.onOpenGithubSettings()}
-                      >
-                        <GitHubIcon size={12} />
-                        <span>Connect GitHub to comment as yourself</span>
-                      </button>
-                    }
-                  >
-                    <span class="identity-label">Post as</span>
-                    <button
-                      type="button"
-                      class={{
-                        "preset-pill": true,
-                        active: postAs() !== "bot",
-                      }}
-                      onClick={() => setPostAs("user")}
+          return (
+            <>
+              {/* Clean Editorial PR Hero + 2 Underline Tabs */}
+              <div class="pr-hero-band">
+                <div class="pr-hero-top">
+                  <div class="pr-hero-title-wrap">
+                    <span
+                      class={`pr-state-pill pr-state-pill-${d().pr.draft ? "draft" : d().pr.state}`}
                     >
-                      @{ghConn()!.login}
-                    </button>
-                    <button
-                      type="button"
-                      class={{
-                        "preset-pill": true,
-                        active: postAs() === "bot",
-                      }}
-                      onClick={() => setPostAs("bot")}
-                    >
-                      zeronsh[bot]
-                    </button>
-                  </Show>
-                </div>
-              </div>
-            </div>
+                      {d().pr.draft ? "Draft" : d().pr.state}
+                    </span>
+                    <h2 class="pr-hero-title">{d().pr.title}</h2>
+                  </div>
 
-            {/* TAB 1: AI REVIEWS */}
-            <Show when={tab() === "reviews"}>
-              <div class="pr-tab-scroll">
-                <div class="pr-workbench">
-                  {/* Missing ChatGPT warning */}
-                  <Show when={!llmReady()}>
-                    <div class="inline-alert inline-alert-warning row-between">
-                      <span>
-                        Connect ChatGPT (or configure an OpenAI API key fallback) in Settings to
-                        trigger automated PR reviews.
-                      </span>
-                      <button
-                        type="button"
-                        class="btn btn-xs btn-primary"
-                        onClick={() => props.onOpenChatGptSettings()}
-                      >
-                        <SparklesIcon size={12} />
-                        <span>Open Connections</span>
-                      </button>
-                    </div>
-                  </Show>
-
-                  {/* Clean Two-Tier Review Command Bar */}
-                  <section class="pr-launcher-bar" aria-label="Launch AI review">
-                    <div class="pr-launcher-controls">
-                      <div class="pr-launcher-left">
-                        <SegmentedControl
-                          class="seg-sans"
-                          value={reviewMode()}
-                          onValueChange={(v) => {
-                            if (v) setReviewMode(v as ReviewDepth);
-                          }}
-                          aria-label="Review depth"
-                        >
-                          <SegmentedControlIndicator />
-                          <SegmentedControlItem value="quick">Quick</SegmentedControlItem>
-                          <SegmentedControlItem value="full">Full</SegmentedControlItem>
-                          <SegmentedControlItem value="deep">Deep</SegmentedControlItem>
-                        </SegmentedControl>
-
-                        <Select
-                          value={selectedModel()}
-                          items={modelOptions()}
-                          modal={false}
-                          onValueChange={(v) => {
-                            if (v) setSelectedModel(v);
-                          }}
-                        >
-                          <SelectTrigger
-                            class="facet-select-trigger has-value"
-                            aria-label="Review model"
-                          >
-                            <SparklesIcon size={11} />
-                            <SelectValue>
-                              {modelCatalog().find((m) => m.id === selectedModel())?.label ??
-                                selectedModel()}
-                            </SelectValue>
-                            <ChevronDownIcon size={11} />
-                          </SelectTrigger>
-                          <SelectContent>
-                            <For each={modelCatalog()}>
-                              {(m) => (
-                                <SelectItem value={m.id}>
-                                  <SelectItemIndicator>
-                                    <CheckIcon size={12} />
-                                  </SelectItemIndicator>
-                                  <span>{m.label}</span>
-                                </SelectItem>
-                              )}
-                            </For>
-                          </SelectContent>
-                        </Select>
-
-                        <span class="pr-launcher-divider" aria-hidden="true" />
-
-                        <div
-                          class="launcher-toggle"
-                          title="Allow the Durable Object agent to spin up a Boat.dev VM only when it decides live tests or typechecks are needed"
-                        >
-                          <SwitchControl
-                            size="sm"
-                            aria-label="Allow agent-decided Boat.dev VM"
-                            checked={useBoatVm()}
-                            onChange={(checked) => setUseBoatVm(checked)}
-                          />
-                          <CpuIcon size={12} />
-                          <span>Boat VM</span>
-                          <span class="launcher-hint">auto</span>
-                        </div>
-
-                        <Show when={useBoatVm()}>
-                          <Select
-                            value={boatMachine()}
-                            items={BOAT_MACHINE_OPTIONS}
-                            modal={false}
-                            onValueChange={(v) => {
-                              if (v) setBoatMachine(v as BoatMachineClass);
-                            }}
-                          >
-                            <SelectTrigger
-                              class="facet-select-trigger"
-                              aria-label="Boat VM machine class"
-                            >
-                              <SelectValue>
-                                {BOAT_MACHINE_OPTIONS.find((o) => o.value === boatMachine())
-                                  ?.label ?? "Default"}
-                              </SelectValue>
-                              <ChevronDownIcon size={11} />
-                            </SelectTrigger>
-                            <SelectContent>
-                              <For each={BOAT_MACHINE_OPTIONS}>
-                                {(opt) => (
-                                  <SelectItem value={opt.value}>
-                                    <SelectItemIndicator>
-                                      <CheckIcon size={12} />
-                                    </SelectItemIndicator>
-                                    <span>{opt.label}</span>
-                                  </SelectItem>
-                                )}
-                              </For>
-                            </SelectContent>
-                          </Select>
+                  <Show when={d().pr.latestGrade}>
+                    {(grade) => (
+                      <span class={`grade-pill grade-pill-lg ${gradeToneClass(grade())}`}>
+                        <strong>{grade()}</strong>
+                        <Show when={d().pr.latestScore !== null}>
+                          <span class="tabular">{d().pr.latestScore!.toFixed(1)} / 5</span>
                         </Show>
-                      </div>
+                      </span>
+                    )}
+                  </Show>
+                </div>
 
-                      <button
-                        type="button"
-                        class="btn btn-primary"
-                        disabled={launching() || !llmReady()}
-                        onClick={() => void handleLaunchReview()}
-                      >
-                        <PlayIcon size={11} />
-                        <span>{launching() ? "Starting…" : "Start Review"}</span>
-                      </button>
-                    </div>
+                <div class="pr-hero-meta">
+                  <span class="pr-meta-author">
+                    <Show when={d().pr.authorAvatar}>
+                      {(src) => <img src={src()} alt="" class="pr-mini-avatar" />}
+                    </Show>
+                    <span>@{d().pr.authorLogin}</span>
+                  </span>
+                  <span class="pr-meta-sep">·</span>
+                  <span class="pr-branch-chip mono">
+                    {d().pr.baseRef} ← {d().pr.headRef}
+                  </span>
+                  <span class="pr-meta-sep">·</span>
+                  <span class="mono tabular">
+                    <span class="diff-add">+{d().pr.additions}</span>{" "}
+                    <span class="diff-del">-{d().pr.deletions}</span>{" "}
+                    <span class="pr-meta-files">({d().pr.changedFiles} files)</span>
+                  </span>
+                  <span class="pr-meta-sep">·</span>
+                  <span title={formatUtcTimestamp(d().pr.updatedAt)}>
+                    updated {formatRelativeTime(d().pr.updatedAt)}
+                  </span>
+                </div>
 
-                    <div class="pr-launcher-focus-row">
-                      <input
-                        type="text"
-                        class="pr-focus-input"
-                        placeholder="Optional review focus (e.g. auth invariants, race conditions, D1 migrations)…"
-                        value={reviewFocus()}
-                        onInput={(e) => setReviewFocus(e.currentTarget.value)}
-                      />
-                    </div>
-                  </section>
+                {/* 2 Clean Tabs: Activity (default) & Files changed */}
+                <div class="pr-tab-strip" role="tablist" aria-label="Pull request views">
+                  <div class="pr-tab-list">
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={tab() === "activity" ? "true" : "false"}
+                      class={{ "pr-tab-btn": true, active: tab() === "activity" }}
+                      onClick={() => setTab("activity")}
+                    >
+                      <span>Activity</span>
+                      <span class="pr-tab-count tabular">{timelineItems().length}</span>
+                    </button>
 
-                  {/* Historical Run Switcher */}
-                  <Show when={d().reviews.length > 1}>
-                    <div class="run-switcher">
-                      <For each={d().reviews}>
-                        {(run) => (
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={tab() === "diff" ? "true" : "false"}
+                      class={{ "pr-tab-btn": true, active: tab() === "diff" }}
+                      onClick={() => setTab("diff")}
+                    >
+                      <span>Files changed</span>
+                      <span class="pr-tab-count tabular">
+                        {filesLoaded() ? diffFiles().length : d().pr.changedFiles}
+                      </span>
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              {/* TAB 1: UNIFIED ACTIVITY FEED (2-Column: Chronological Stream + Metadata Sidebar) */}
+              <Show when={tab() === "activity"}>
+                <div class="pr-tab-scroll">
+                  <div class="pr-activity-layout">
+                    <div class="pr-activity-main">
+                      {/* Missing LLM notice (only shown when disconnected) */}
+                      <Show when={!llmReady()}>
+                        <div class="inline-alert inline-alert-warning row-between pr-setup-banner">
+                          <span>
+                            Connect ChatGPT or an OpenAI API key in Settings to run automated AI
+                            reviews.
+                          </span>
                           <button
                             type="button"
-                            class={{
-                              "run-pill": true,
-                              active: activeReview()?.id === run.id,
-                            }}
-                            onClick={() => {
-                              setSelectedReviewId(run.id);
-                              setExpandedLogs({});
-                            }}
+                            class="btn btn-xs btn-primary"
+                            onClick={() => props.onOpenChatGptSettings()}
                           >
-                            <span class={`status-dot-sm status-dot-${run.status}`} />
-                            <span class="mono">{run.mode}</span>
-                            <Show when={run.grade}>
-                              <strong>{run.grade}</strong>
-                            </Show>
-                            <span class="run-pill-time">{formatRelativeTime(run.createdAt)}</span>
+                            <SettingsIcon size={11} />
+                            <span>Settings</span>
                           </button>
-                        )}
-                      </For>
-                    </div>
-                  </Show>
+                        </div>
+                      </Show>
 
-                  {/* Active Review View */}
-                  <Show
-                    when={activeReview()}
-                    fallback={
-                      <div class="empty-state-block compact">
-                        <SparklesIcon size={18} />
-                        <div class="empty-state-title">No AI reviews yet</div>
-                        <p class="empty-state-desc">
-                          Launch a Durable Object agent review. It inspects the diff, reads full
-                          repository files, searches callers, checks CI, and only boots an
-                          ephemeral Boat.dev VM if it decides tests are needed.
-                        </p>
-                      </div>
-                    }
-                  >
-                    {(run) => {
-                      const baseStepTs = () => run().steps[0]?.ts ?? run().createdAt;
-                      return (
-                        <div class="pr-run-body">
-                          {/* Live Progress Strip while Running */}
-                          <Show when={run().status === "queued" || run().status === "running"}>
-                            <div class="pr-live-strip">
-                              <div class="pr-live-left">
-                                <RefreshIcon size={13} class="spin" />
-                                <span class="pr-live-stage mono">{run().stage}</span>
-                                <span class="pr-live-meta">
-                                  {run().model} · {run().mode}
-                                  {run().boatSandboxId
-                                    ? ` · Boat VM ${run().boatSandboxId}`
-                                    : run().useBoatVm
-                                      ? " · Boat VM on demand"
-                                      : ""}
-                                </span>
-                              </div>
-                              <button
-                                type="button"
-                                class="btn btn-danger btn-xs"
-                                onClick={() => void handleCancelRun(run().id)}
-                              >
-                                <StopIcon size={11} />
-                                <span>Cancel</span>
-                              </button>
+                      {/* PR Description Card */}
+                      <article class="pr-feed-card pr-desc-card">
+                        <div class="pr-feed-card-head">
+                          <div class="pr-feed-author">
+                            <AvatarBadge src={d().pr.authorAvatar} name={d().pr.authorLogin} />
+                            <span class="pr-feed-login">@{d().pr.authorLogin}</span>
+                            <span class="pr-feed-action">opened this pull request</span>
+                          </div>
+                          <span
+                            class="pr-feed-time tabular"
+                            title={formatUtcTimestamp(d().pr.createdAt)}
+                          >
+                            {formatRelativeTime(d().pr.createdAt)}
+                          </span>
+                        </div>
+
+                        <div class="pr-feed-card-body">
+                          <Show
+                            when={d().pr.body.trim()}
+                            fallback={
+                              <p class="pr-muted-copy">No description provided.</p>
+                            }
+                          >
+                            <div
+                              class={{
+                                "pr-desc-collapsible": isLongDescription() && !descExpanded(),
+                              }}
+                            >
+                              <MarkdownBody text={d().pr.body} />
                             </div>
-                          </Show>
-
-                          {/* Error Banner */}
-                          <Show when={run().status === "failed" && run().errorMessage}>
-                            <div class="inline-alert inline-alert-danger">{run().errorMessage}</div>
-                          </Show>
-
-                          {/* Completed Editorial Verdict Band */}
-                          <Show when={run().status === "completed"}>
-                            <section class="pr-section pr-verdict-section">
-                              <div class="pr-verdict-main">
-                                <div class={`grade-badge-hero ${gradeToneClass(run().grade)}`}>
-                                  <span class="grade-letter">{run().grade ?? "—"}</span>
-                                  <span class="grade-score tabular">
-                                    {run().score !== null ? `${run().score!.toFixed(1)} / 5` : ""}
-                                  </span>
-                                </div>
-                                <div class="pr-verdict-copy">
-                                  <div class="review-meta-pills">
-                                    <span class="badge-muted mono">{run().model}</span>
-                                    <Show when={run().riskTier}>
-                                      <span class="badge-muted">risk: {run().riskTier}</span>
-                                    </Show>
-                                    <Show when={run().prImpact}>
-                                      <span class="badge-muted">impact: {run().prImpact}</span>
-                                    </Show>
-                                    <For each={run().specialists}>
-                                      {(sp) => <span class="badge-accent">{sp}</span>}
-                                    </For>
-                                    <Show when={run().boatLogs.length > 0}>
-                                      <span class="badge-success">
-                                        <CpuIcon size={11} /> Boat VM ({run().boatLogs.length} cmd
-                                        {run().boatLogs.length === 1 ? "" : "s"})
-                                      </span>
-                                    </Show>
-                                  </div>
-                                  <p class="review-summary-text">
-                                    {run().summary ?? "Review completed with no summary."}
-                                  </p>
-                                </div>
-                              </div>
-
-                              {/* Clean Inline Publish Footer */}
-                              <div class="pr-verdict-footer">
-                                <div class="row-gap">
-                                  <Select
-                                    value={publishEvent()}
-                                    items={PUBLISH_EVENT_OPTIONS}
-                                    modal={false}
-                                    onValueChange={(v) => {
-                                      if (v) {
-                                        setPublishEvent(
-                                          v as "COMMENT" | "REQUEST_CHANGES" | "APPROVE",
-                                        );
-                                      }
-                                    }}
-                                  >
-                                    <SelectTrigger
-                                      class="facet-select-trigger"
-                                      aria-label="GitHub review action"
-                                    >
-                                      <SelectValue>
-                                        {PUBLISH_EVENT_OPTIONS.find(
-                                          (o) => o.value === publishEvent(),
-                                        )?.label ?? "Comment review"}
-                                      </SelectValue>
-                                      <ChevronDownIcon size={11} />
-                                    </SelectTrigger>
-                                    <SelectContent>
-                                      <For each={PUBLISH_EVENT_OPTIONS}>
-                                        {(opt) => (
-                                          <SelectItem value={opt.value}>
-                                            <SelectItemIndicator>
-                                              <CheckIcon size={12} />
-                                            </SelectItemIndicator>
-                                            <span>{opt.label}</span>
-                                          </SelectItem>
-                                        )}
-                                      </For>
-                                    </SelectContent>
-                                  </Select>
-                                  <button
-                                    type="button"
-                                    class="btn btn-primary btn-xs"
-                                    disabled={publishingReview()}
-                                    onClick={() => void handlePublishReviewToGitHub()}
-                                  >
-                                    <SendIcon size={11} />
-                                    <span>
-                                      {publishingReview()
-                                        ? "Publishing…"
-                                        : `Publish as ${effectiveIdentityLabel()}`}
-                                    </span>
-                                  </button>
-                                </div>
-
-                                <Show when={run().postedToGithubAt}>
-                                  <span class="posted-note">
-                                    <CheckCircleIcon size={12} /> Posted by {run().postedBy} ·{" "}
-                                    {formatRelativeTime(run().postedToGithubAt!)}
-                                  </span>
-                                </Show>
-                              </div>
-                            </section>
-                          </Show>
-
-                          {/* Actionable Findings (Hairline Ledger) */}
-                          <Show when={sortedFindings().length > 0}>
-                            <section class="pr-section">
-                              <div class="pr-section-head">
-                                <h3 class="pr-section-title">
-                                  Actionable Findings
-                                  <span class="pr-section-count tabular">
-                                    {sortedFindings().length}
-                                  </span>
-                                </h3>
-                              </div>
-
-                              <div class="pr-findings-list">
-                                <For each={sortedFindings()}>
-                                  {(f) => (
-                                    <article
-                                      class={`pr-finding-item finding-${f.severity.toLowerCase()}`}
-                                    >
-                                      <div class="finding-head">
-                                        <div class="row-gap">
-                                          <span class={`sev-pill sev-${f.severity.toLowerCase()}`}>
-                                            {f.severity}
-                                          </span>
-                                          <span class="badge-muted mono">{f.category}</span>
-                                          <Show when={f.verified}>
-                                            <span class="badge-success">verified</span>
-                                          </Show>
-                                          <Show when={f.reproStatus === "reproduced"}>
-                                            <span class="badge-danger">VM reproduced</span>
-                                          </Show>
-                                          <Show when={f.specialist}>
-                                            <span class="badge-accent">{f.specialist}</span>
-                                          </Show>
-                                        </div>
-                                        <div class="row-gap">
-                                          <button
-                                            type="button"
-                                            class="pr-file-jump mono"
-                                            onClick={() => jumpToDiffFile(f.path)}
-                                          >
-                                            {f.path}:{f.line}
-                                          </button>
-                                          <button
-                                            type="button"
-                                            class="btn btn-xs"
-                                            disabled={postingFindingId() === f.id}
-                                            onClick={() => void handlePostFindingInline(f)}
-                                          >
-                                            <MessageSquareIcon size={11} />
-                                            <span>
-                                              {postingFindingId() === f.id
-                                                ? "Posting…"
-                                                : "Post inline"}
-                                            </span>
-                                          </button>
-                                        </div>
-                                      </div>
-
-                                      <h4 class="finding-title">{f.title}</h4>
-                                      <p class="finding-body">{f.impact}</p>
-
-                                      <dl class="finding-kv">
-                                        <Show when={f.scenario}>
-                                          <div class="finding-kv-row">
-                                            <dt>Scenario</dt>
-                                            <dd>{f.scenario}</dd>
-                                          </div>
-                                        </Show>
-                                        <Show when={f.fix}>
-                                          <div class="finding-kv-row">
-                                            <dt>Fix</dt>
-                                            <dd>{f.fix}</dd>
-                                          </div>
-                                        </Show>
-                                        <Show when={f.evidence}>
-                                          <div class="finding-kv-row">
-                                            <dt>Evidence</dt>
-                                            <dd class="mono">{f.evidence}</dd>
-                                          </div>
-                                        </Show>
-                                      </dl>
-
-                                      <Show when={f.suggestion}>
-                                        <pre class="code-block mono">{f.suggestion}</pre>
-                                      </Show>
-
-                                      <Show when={f.reproOutput}>
-                                        <div class="vm-output-mini">
-                                          <div class="field-label">Boat.dev VM Output</div>
-                                          <pre class="code-block mono">{f.reproOutput}</pre>
-                                        </div>
-                                      </Show>
-                                    </article>
-                                  )}
-                                </For>
-                              </div>
-                            </section>
-                          </Show>
-
-                          {/* Boat.dev VM Execution Logs (Unbreakable Scroll with <Index>) */}
-                          <Show when={run().boatLogs.length > 0}>
-                            <section class="pr-section">
-                              <div class="pr-section-head">
-                                <div class="row-gap">
-                                  <TerminalIcon size={13} />
-                                  <h3 class="pr-section-title">
-                                    Boat.dev VM Execution
-                                    <span class="pr-section-count tabular">
-                                      {run().boatLogs.length}
-                                    </span>
-                                  </h3>
-                                </div>
-                                <span class="badge-muted mono">
-                                  {run().boatSandboxId ?? "ephemeral"} · {run().boatVmStatus}
-                                </span>
-                              </div>
-
-                              <div class="vm-logs-stack">
-                                <For
-                                  each={Array.from(
-                                    { length: run().boatLogs.length },
-                                    (_, i) => i,
-                                  )}
-                                >
-                                  {(idx) => {
-                                    const log = () => run().boatLogs[idx];
-                                    const combinedOut = () => {
-                                      const l = log();
-                                      if (!l) return "";
-                                      return `${l.stdout ?? ""}${l.stderr ? `\n${l.stderr}` : ""}`;
-                                    };
-                                    const isExpanded = () => Boolean(expandedLogs()[idx]);
-                                    return (
-                                      <Show when={log()}>
-                                        {(entry) => (
-                                          <div class="vm-terminal-block">
-                                            <div class="vm-terminal-bar">
-                                              <code class="mono vm-log-cmd" title={entry().command}>
-                                                $ {entry().command}
-                                              </code>
-                                              <div class="vm-terminal-actions">
-                                                <span
-                                                  class={`badge-${entry().exitCode === 0 ? "success" : "danger"}`}
-                                                >
-                                                  exit {entry().exitCode ?? "?"}
-                                                </span>
-                                                <span class="mono vm-log-dur tabular">
-                                                  {Math.round(entry().durationMs)}ms
-                                                </span>
-                                                <Show when={combinedOut().length > 0}>
-                                                  <button
-                                                    type="button"
-                                                    class="btn btn-ghost btn-xs"
-                                                    onClick={() => handleCopyLog(idx, combinedOut())}
-                                                  >
-                                                    <CopyIcon size={11} />
-                                                    <span>
-                                                      {copiedLogIdx() === idx ? "Copied" : "Copy"}
-                                                    </span>
-                                                  </button>
-                                                  <button
-                                                    type="button"
-                                                    class="btn btn-ghost btn-xs"
-                                                    onClick={() => toggleExpandLog(idx)}
-                                                  >
-                                                    <span>
-                                                      {isExpanded() ? "Collapse" : "Expand"}
-                                                    </span>
-                                                  </button>
-                                                </Show>
-                                              </div>
-                                            </div>
-
-                                            <Show when={entry().reason}>
-                                              <div class="vm-log-reason">{entry().reason}</div>
-                                            </Show>
-
-                                            <Show when={combinedOut().length > 0}>
-                                              <pre
-                                                class={{
-                                                  "vm-log-output": true,
-                                                  mono: true,
-                                                  "is-expanded": isExpanded(),
-                                                }}
-                                                tabindex="0"
-                                              >
-                                                {combinedOut()}
-                                              </pre>
-                                            </Show>
-                                          </div>
-                                        )}
-                                      </Show>
-                                    );
-                                  }}
-                                </For>
-                              </div>
-                            </section>
-                          </Show>
-
-                          {/* Filtered False Positives */}
-                          <Show when={run().droppedFindings.length > 0}>
-                            <section class="pr-section">
+                            <Show when={isLongDescription()}>
                               <button
                                 type="button"
-                                class="collapse-head-btn"
-                                onClick={() => setShowDropped((v) => !v)}
+                                class="pr-desc-expand-btn"
+                                onClick={() => setDescExpanded((v) => !v)}
                               >
-                                <ChevronRightIcon
-                                  size={12}
-                                  class={showDropped() ? "rot-90" : undefined}
-                                />
-                                <span>
-                                  Filtered false positives ({run().droppedFindings.length})
-                                </span>
+                                {descExpanded() ? "Collapse description" : "Show full description"}
                               </button>
-                              <Show when={showDropped()}>
-                                <div class="pr-dropped-list">
-                                  <For each={run().droppedFindings}>
-                                    {(df) => (
-                                      <div class="dropped-row">
-                                        <div class="row-gap">
-                                          <span class="badge-muted">{df.severity}</span>
-                                          <span class="mono">{df.path}:{df.line}</span>
-                                          <strong>{df.title}</strong>
-                                        </div>
-                                        <div class="dropped-reason">
-                                          Disproved ({df.disproofBasis}): {df.reason}
-                                        </div>
-                                      </div>
-                                    )}
-                                  </For>
-                                </div>
-                              </Show>
-                            </section>
-                          </Show>
-
-                          {/* Harness Trace Timeline (Clean 3-col, Flicker-Free Stable Index Keys) */}
-                          <Show when={run().steps.length > 0}>
-                            <section class="pr-section">
-                              <button
-                                type="button"
-                                class="collapse-head-btn"
-                                onClick={() => setShowSteps((v) => !v)}
-                              >
-                                <ChevronRightIcon
-                                  size={12}
-                                  class={showSteps() ? "rot-90" : undefined}
-                                />
-                                <span>Harness trace ({run().steps.length} events)</span>
-                              </button>
-                              <Show when={showSteps()}>
-                                <div class="step-trace-list">
-                                  <For
-                                    each={Array.from(
-                                      { length: run().steps.length },
-                                      (_, i) => i,
-                                    )}
-                                  >
-                                    {(idx) => {
-                                      const st = () => run().steps[idx];
-                                      return (
-                                        <Show when={st()}>
-                                          {(step) => (
-                                            <div class="step-trace-row">
-                                              <span class="step-delta mono tabular">
-                                                {formatStepDelta(step().ts, baseStepTs())}
-                                              </span>
-                                              <span
-                                                class={`step-stage-pill step-stage-${step().stage} mono`}
-                                              >
-                                                {step().stage}
-                                              </span>
-                                              <div class="step-content">
-                                                <div class="step-msg">{step().message}</div>
-                                                <Show when={step().detail}>
-                                                  <div class="step-detail mono">{step().detail}</div>
-                                                </Show>
-                                              </div>
-                                            </div>
-                                          )}
-                                        </Show>
-                                      );
-                                    }}
-                                  </For>
-                                </div>
-                              </Show>
-                            </section>
+                            </Show>
                           </Show>
                         </div>
-                      );
-                    }}
-                  </Show>
-                </div>
-              </div>
-            </Show>
+                      </article>
 
-            {/* TAB 2: DIFF VIEWER WITH LAZY LOADING & INLINE COMMENTING */}
-            <Show when={tab() === "diff"}>
-              <Show
-                when={!filesLoading() || diffFiles().length > 0}
-                fallback={
-                  <div class="empty-state-block">
-                    <div class="pr-loading-state">
-                      <RefreshIcon size={14} class="spin" />
-                      <span>Fetching changed files from GitHub…</span>
+                      {/* Chronological Activity Spine */}
+                      <Show when={timelineItems().length > 0}>
+                        <div class="pr-timeline">
+                          <For each={timelineItems()}>
+                            {(item) => (
+                              <div class="pr-timeline-item">
+                                <span
+                                  class={{
+                                    "pr-timeline-dot": true,
+                                    "is-ai": item.kind === "review",
+                                  }}
+                                  aria-hidden="true"
+                                />
+
+                                <Show
+                                  when={item.kind === "review"}
+                                  fallback={(() => {
+                                    const c = (
+                                      item as Extract<TimelineItem, { kind: "comment" }>
+                                    ).comment;
+                                    const stateInfo = c.reviewState
+                                      ? formatReviewStateLabel(c.reviewState)
+                                      : null;
+                                    return (
+                                      <article class="pr-feed-card">
+                                        <div class="pr-feed-card-head">
+                                          <div class="pr-feed-author">
+                                            <AvatarBadge
+                                              src={c.authorAvatar}
+                                              name={c.authorLogin}
+                                            />
+                                            <span class="pr-feed-login">@{c.authorLogin}</span>
+                                            <Show when={stateInfo}>
+                                              {(st) => (
+                                                <span
+                                                  class={`pr-review-state-pill tone-${st().tone}`}
+                                                >
+                                                  {st().label}
+                                                </span>
+                                              )}
+                                            </Show>
+                                            <Show when={c.kind === "inline" && c.path}>
+                                              <button
+                                                type="button"
+                                                class="pr-file-jump mono"
+                                                onClick={() => jumpToDiffFile(c.path!)}
+                                              >
+                                                {c.path}
+                                                {c.line ? `:${c.line}` : ""}
+                                              </button>
+                                            </Show>
+                                            <Show when={c.postedViaAdmin}>
+                                              <span class="pr-via-chip">via Admin</span>
+                                            </Show>
+                                          </div>
+
+                                          <div class="pr-feed-head-right">
+                                            <span
+                                              class="pr-feed-time tabular"
+                                              title={formatUtcTimestamp(c.createdAt)}
+                                            >
+                                              {formatRelativeTime(c.createdAt)}
+                                            </span>
+                                            <Show when={c.htmlUrl}>
+                                              {(url) => (
+                                                <a
+                                                  href={url()}
+                                                  target="_blank"
+                                                  rel="noopener noreferrer"
+                                                  class="btn btn-ghost btn-icon btn-xs"
+                                                  aria-label="Open on GitHub"
+                                                >
+                                                  <ExternalLinkIcon size={11} />
+                                                </a>
+                                              )}
+                                            </Show>
+                                          </div>
+                                        </div>
+
+                                        <Show when={c.body.trim()}>
+                                          <div class="pr-feed-card-body">
+                                            <MarkdownBody text={c.body} />
+                                          </div>
+                                        </Show>
+                                      </article>
+                                    );
+                                  })()}
+                                >
+                                  <AiReviewCard
+                                    run={
+                                      (item as Extract<TimelineItem, { kind: "review" }>).review
+                                    }
+                                    prHtmlUrl={d().pr.htmlUrl}
+                                    postingFindingId={postingFindingId()}
+                                    publishingId={publishingId()}
+                                    onJumpToFile={jumpToDiffFile}
+                                    onPostInline={(f) => void handlePostFindingInline(f)}
+                                    onPublishToGithub={(r) =>
+                                      void handlePublishReviewToGitHub(r)
+                                    }
+                                    onCancel={(id) => void handleCancelRun(id)}
+                                    onRetry={() => void handleLaunchReview()}
+                                  />
+                                </Show>
+                              </div>
+                            )}
+                          </For>
+                        </div>
+                      </Show>
+
+                      {/* Bottom Comment & Review Composer */}
+                      <section class="pr-composer-card">
+                        <div class="pr-composer-head">
+                          <div class="pr-composer-tabs" role="tablist">
+                            <button
+                              type="button"
+                              role="tab"
+                              aria-selected={composerMode() === "write" ? "true" : "false"}
+                              class={{
+                                "pr-composer-tab": true,
+                                active: composerMode() === "write",
+                              }}
+                              onClick={() => setComposerMode("write")}
+                            >
+                              Write
+                            </button>
+                            <button
+                              type="button"
+                              role="tab"
+                              aria-selected={composerMode() === "preview" ? "true" : "false"}
+                              class={{
+                                "pr-composer-tab": true,
+                                active: composerMode() === "preview",
+                              }}
+                              onClick={() => setComposerMode("preview")}
+                            >
+                              Preview
+                            </button>
+                          </div>
+
+                          <div class="pr-composer-identity">
+                            <Show
+                              when={ghConn()?.connected}
+                              fallback={
+                                <button
+                                  type="button"
+                                  class="pr-subtle-link"
+                                  onClick={() => props.onOpenGithubSettings()}
+                                >
+                                  <GitHubIcon size={11} />
+                                  <span>Connect GitHub to post as yourself</span>
+                                </button>
+                              }
+                            >
+                              <span class="pr-identity-caption">as</span>
+                              <button
+                                type="button"
+                                class={{
+                                  "preset-pill": true,
+                                  active: postAs() !== "bot",
+                                }}
+                                onClick={() => setPostAs("user")}
+                              >
+                                @{ghConn()!.login}
+                              </button>
+                              <button
+                                type="button"
+                                class={{
+                                  "preset-pill": true,
+                                  active: postAs() === "bot",
+                                }}
+                                onClick={() => setPostAs("bot")}
+                              >
+                                zeronsh[bot]
+                              </button>
+                            </Show>
+                          </div>
+                        </div>
+
+                        <div class="pr-composer-body">
+                          <Show
+                            when={composerMode() === "write"}
+                            fallback={
+                              <div class="pr-composer-preview">
+                                <Show
+                                  when={commentBody().trim()}
+                                  fallback={
+                                    <p class="pr-muted-copy">Nothing to preview yet.</p>
+                                  }
+                                >
+                                  <MarkdownBody text={commentBody()} />
+                                </Show>
+                              </div>
+                            }
+                          >
+                            <textarea
+                              class="pr-composer-textarea"
+                              rows={4}
+                              placeholder="Leave a comment or review summary… (Markdown supported, ⌘↵ to comment)"
+                              value={commentBody()}
+                              onInput={(e) => setCommentBody(e.currentTarget.value)}
+                              onKeyDown={(e) => {
+                                if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+                                  e.preventDefault();
+                                  if (commentBody().trim() && !postingComment()) {
+                                    void handlePostConversationComment("comment");
+                                  }
+                                }
+                              }}
+                            />
+                          </Show>
+                        </div>
+
+                        <div class="pr-composer-foot">
+                          <div class="row-gap">
+                            <button
+                              type="button"
+                              class="btn btn-xs"
+                              disabled={postingComment()}
+                              onClick={() => void handlePostConversationComment("APPROVE")}
+                            >
+                              <CheckCircleIcon size={12} />
+                              <span>Approve</span>
+                            </button>
+                            <button
+                              type="button"
+                              class="btn btn-danger btn-xs"
+                              disabled={postingComment() || !commentBody().trim()}
+                              onClick={() =>
+                                void handlePostConversationComment("REQUEST_CHANGES")
+                              }
+                            >
+                              <span>Request changes</span>
+                            </button>
+                          </div>
+
+                          <button
+                            type="button"
+                            class="btn btn-primary btn-xs"
+                            disabled={postingComment() || !commentBody().trim()}
+                            onClick={() => void handlePostConversationComment("comment")}
+                          >
+                            <SendIcon size={11} />
+                            <span>
+                              {postingComment()
+                                ? "Posting…"
+                                : `Comment as ${effectiveIdentityLabel()}`}
+                            </span>
+                          </button>
+                        </div>
+                      </section>
                     </div>
+
+                    {/* Right Metadata & AI Review Sidebar */}
+                    <aside class="pr-sidebar">
+                      {/* AI Review Status Box */}
+                      <div class="pr-side-section">
+                        <div class="pr-side-head">
+                          <span class="pr-side-label">AI Review</span>
+                          <button
+                            type="button"
+                            class="pr-subtle-link"
+                            onClick={() => props.onOpenChatGptSettings()}
+                          >
+                            Defaults
+                          </button>
+                        </div>
+
+                        <Show
+                          when={latestCompletedReview()}
+                          fallback={
+                            <p class="pr-side-empty">
+                              No completed AI review yet. Runs use workspace defaults and post
+                              automatically to GitHub.
+                            </p>
+                          }
+                        >
+                          {(rev) => (
+                            <div class="pr-side-grade-row">
+                              <Show when={rev().grade}>
+                                {(g) => (
+                                  <span class={`grade-pill grade-pill-lg ${gradeToneClass(g())}`}>
+                                    <strong>{g()}</strong>
+                                    <Show when={rev().score !== null}>
+                                      <span class="tabular">
+                                        {rev().score!.toFixed(1)}/5
+                                      </span>
+                                    </Show>
+                                  </span>
+                                )}
+                              </Show>
+                              <div class="pr-side-grade-meta">
+                                <div>
+                                  {rev().findings.length === 0
+                                    ? "Clean review"
+                                    : `${rev().findings.length} finding${rev().findings.length === 1 ? "" : "s"}`}
+                                </div>
+                                <div class="pr-side-sub">
+                                  {formatRelativeTime(rev().completedAt ?? rev().createdAt)}
+                                </div>
+                              </div>
+                            </div>
+                          )}
+                        </Show>
+
+                        <button
+                          type="button"
+                          class="btn btn-primary pr-side-cta"
+                          disabled={launching() || Boolean(activeRun()) || !llmReady()}
+                          onClick={() => void handleLaunchReview()}
+                        >
+                          <Show
+                            when={activeRun()}
+                            fallback={
+                              <>
+                                <SparklesIcon size={12} />
+                                <span>
+                                  {launching()
+                                    ? "Starting…"
+                                    : d().reviews.length > 0
+                                      ? "Re-run AI Review"
+                                      : "Run AI Review"}
+                                </span>
+                              </>
+                            }
+                          >
+                            <RefreshIcon size={12} class="spin" />
+                            <span>Review in progress…</span>
+                          </Show>
+                        </button>
+                        <div class="pr-side-hint">Auto-posts formatted review to GitHub</div>
+                      </div>
+
+                      {/* PR Metadata */}
+                      <div class="pr-side-section">
+                        <div class="pr-side-label">Details</div>
+                        <dl class="pr-side-kv">
+                          <div class="pr-side-kv-row">
+                            <dt>Author</dt>
+                            <dd class="pr-meta-author">
+                              <Show when={d().pr.authorAvatar}>
+                                {(src) => <img src={src()} alt="" class="pr-mini-avatar" />}
+                              </Show>
+                              <span>@{d().pr.authorLogin}</span>
+                            </dd>
+                          </div>
+                          <div class="pr-side-kv-row">
+                            <dt>Branch</dt>
+                            <dd class="mono pr-side-branch" title={`${d().pr.baseRef} ← ${d().pr.headRef}`}>
+                              {d().pr.headRef}
+                            </dd>
+                          </div>
+                          <div class="pr-side-kv-row">
+                            <dt>Changes</dt>
+                            <dd>
+                              <div class="mono tabular pr-side-diff-nums">
+                                <span class="diff-add">+{d().pr.additions}</span>{" "}
+                                <span class="diff-del">-{d().pr.deletions}</span>{" "}
+                                <span class="pr-meta-files">· {d().pr.changedFiles} files</span>
+                              </div>
+                              <div class="pr-diff-bar" aria-hidden="true">
+                                <span
+                                  class="pr-diff-bar-add"
+                                  style={{ width: `${addPct()}%` }}
+                                />
+                              </div>
+                            </dd>
+                          </div>
+                          <Show when={d().pr.labels.length > 0}>
+                            <div class="pr-side-kv-row">
+                              <dt>Labels</dt>
+                              <dd class="pr-side-labels">
+                                <For each={d().pr.labels}>
+                                  {(lbl) => <span class="pr-label-chip">{lbl}</span>}
+                                </For>
+                              </dd>
+                            </div>
+                          </Show>
+                          <div class="pr-side-kv-row">
+                            <dt>Synced</dt>
+                            <dd class="tabular">{formatRelativeTime(d().pr.syncedAt)}</dd>
+                          </div>
+                        </dl>
+                      </div>
+
+                      {/* Review Runs Quick Jump */}
+                      <Show when={d().reviews.length > 0}>
+                        <div class="pr-side-section">
+                          <div class="pr-side-label">
+                            Review runs ({d().reviews.length})
+                          </div>
+                          <div class="pr-side-runs">
+                            <For each={d().reviews.slice(0, 6)}>
+                              {(r) => (
+                                <button
+                                  type="button"
+                                  class="pr-side-run-row"
+                                  onClick={() => scrollToReview(r.id)}
+                                >
+                                  <span class="pr-side-run-left">
+                                    <Show
+                                      when={r.grade}
+                                      fallback={
+                                        <span class="pr-side-run-status mono">{r.status}</span>
+                                      }
+                                    >
+                                      {(g) => (
+                                        <span class={`grade-pill ${gradeToneClass(g())}`}>
+                                          {g()}
+                                        </span>
+                                      )}
+                                    </Show>
+                                    <span class="pr-side-run-count">
+                                      {r.status === "completed"
+                                        ? `${r.findings.length} finding${r.findings.length === 1 ? "" : "s"}`
+                                        : r.stage}
+                                    </span>
+                                  </span>
+                                  <span class="pr-feed-time tabular">
+                                    {formatRelativeTime(r.createdAt)}
+                                  </span>
+                                </button>
+                              )}
+                            </For>
+                          </div>
+                        </div>
+                      </Show>
+                    </aside>
                   </div>
-                }
-              >
+                </div>
+              </Show>
+
+              {/* TAB 2: FILES CHANGED (LAZY DIFF VIEWER + INLINE COMMENTING) */}
+              <Show when={tab() === "diff"}>
                 <Show
-                  when={!filesError() || diffFiles().length > 0}
+                  when={!filesLoading() || diffFiles().length > 0}
                   fallback={
                     <div class="empty-state-block">
-                      <div class="inline-alert inline-alert-danger">{filesError()}</div>
-                      <button
-                        type="button"
-                        class="btn btn-xs"
-                        onClick={() => void loadDiffFiles(true)}
-                      >
-                        <RefreshIcon size={12} />
-                        <span>Retry loading diff</span>
-                      </button>
+                      <div class="pr-loading-state">
+                        <RefreshIcon size={14} class="spin" />
+                        <span>Loading changed files from GitHub…</span>
+                      </div>
                     </div>
                   }
                 >
-                  <div class="diff-workspace">
-                    <aside class="diff-file-list" aria-label="Changed files">
-                      <For each={diffFiles()}>
-                        {(f) => (
+                  <Show
+                    when={!filesError() || diffFiles().length > 0}
+                    fallback={
+                      <div class="empty-state-block">
+                        <div class="pr-error-stack">
+                          <div class="inline-alert inline-alert-danger">{filesError()}</div>
                           <button
                             type="button"
-                            class={{
-                              "diff-file-btn": true,
-                              active: currentFileSummary()?.filename === f.filename,
-                            }}
-                            onClick={() => {
-                              setActiveFile(f.filename);
-                              setInlineDraft(null);
-                            }}
+                            class="btn btn-xs"
+                            onClick={() => void loadDiffFiles(true)}
                           >
-                            <span class="diff-file-name mono" title={f.filename}>
-                              {f.filename}
-                            </span>
-                            <span class="diff-file-counts mono tabular">
-                              <span class="diff-add">+{f.additions}</span>{" "}
-                              <span class="diff-del">-{f.deletions}</span>
-                            </span>
+                            <RefreshIcon size={12} />
+                            <span>Retry loading diff</span>
                           </button>
-                        )}
-                      </For>
-                    </aside>
-
-                    <div class="diff-code-pane">
-                      <Show
-                        when={currentFileSummary()}
-                        fallback={<div class="empty-state">No changed files in this PR.</div>}
-                      >
-                        {(file) => (
-                          <>
-                            <div class="diff-file-header">
-                              <span class="mono">{file().filename}</span>
-                              <span class="badge-muted">{file().status}</span>
-                            </div>
-                            <Show
-                              when={parsedDiffLines().length > 0}
-                              fallback={
-                                <div class="empty-state">
-                                  Binary file or patch omitted by GitHub API.
-                                </div>
-                              }
+                        </div>
+                      </div>
+                    }
+                  >
+                    <div class="diff-workspace">
+                      <aside class="diff-file-list" aria-label="Changed files">
+                        <For each={diffFiles()}>
+                          {(f) => (
+                            <button
+                              type="button"
+                              class={{
+                                "diff-file-btn": true,
+                                active: currentFileSummary()?.filename === f.filename,
+                              }}
+                              onClick={() => {
+                                setActiveFile(f.filename);
+                                setInlineDraft(null);
+                              }}
                             >
-                              <div class="diff-table">
-                                <For each={parsedDiffLines()}>
-                                  {(line) => {
-                                    const commentableLine = () => line.newLine ?? line.oldLine;
-                                    const commentSide = () =>
-                                      line.kind === "del"
-                                        ? ("LEFT" as const)
-                                        : ("RIGHT" as const);
-                                    const isDraftingHere = () => {
-                                      const dr = inlineDraft();
-                                      return (
-                                        dr &&
-                                        dr.path === file().filename &&
-                                        dr.line === commentableLine() &&
-                                        dr.side === commentSide()
-                                      );
-                                    };
+                              <span class="diff-file-name mono" title={f.filename}>
+                                {f.filename}
+                              </span>
+                              <span class="diff-file-counts mono tabular">
+                                <span class="diff-add">+{f.additions}</span>{" "}
+                                <span class="diff-del">-{f.deletions}</span>
+                              </span>
+                            </button>
+                          )}
+                        </For>
+                      </aside>
 
-                                    return (
-                                      <>
-                                        <div class={`diff-line diff-line-${line.kind}`}>
-                                          <span class="diff-gutter-action">
-                                            <Show when={line.kind !== "hunk" && commentableLine()}>
-                                              <button
-                                                type="button"
-                                                class="diff-add-comment-btn"
-                                                title="Add inline GitHub comment"
-                                                onClick={() =>
-                                                  setInlineDraft({
-                                                    path: file().filename,
-                                                    line: commentableLine()!,
-                                                    side: commentSide(),
-                                                    body: "",
-                                                  })
-                                                }
-                                              >
-                                                <PlusIcon size={11} />
-                                              </button>
-                                            </Show>
-                                          </span>
-                                          <span class="diff-ln mono tabular">
-                                            {line.oldLine ?? ""}
-                                          </span>
-                                          <span class="diff-ln mono tabular">
-                                            {line.newLine ?? ""}
-                                          </span>
-                                          <span class="diff-code mono">{line.text}</span>
-                                        </div>
-
-                                        <Show when={isDraftingHere()}>
-                                          <form
-                                            class="inline-comment-composer"
-                                            onSubmit={(e) => void handlePostInlineDiffComment(e)}
-                                          >
-                                            <div class="inline-composer-head">
-                                              <span class="mono">
-                                                Comment on {file().filename}:{commentableLine()} as{" "}
-                                                <strong>{effectiveIdentityLabel()}</strong>
-                                              </span>
-                                              <button
-                                                type="button"
-                                                class="btn btn-ghost btn-xs"
-                                                onClick={() => setInlineDraft(null)}
-                                              >
-                                                Cancel
-                                              </button>
-                                            </div>
-                                            <textarea
-                                              class="field-textarea"
-                                              rows={3}
-                                              placeholder="Write an inline review comment…"
-                                              value={inlineDraft()?.body ?? ""}
-                                              onInput={(e) =>
-                                                setInlineDraft((prev) =>
-                                                  prev
-                                                    ? { ...prev, body: e.currentTarget.value }
-                                                    : prev,
-                                                )
-                                              }
-                                            />
-                                            <div class="row-end">
-                                              <button
-                                                type="submit"
-                                                class="btn btn-primary btn-xs"
-                                                disabled={
-                                                  postingInline() || !inlineDraft()?.body.trim()
-                                                }
-                                              >
-                                                <SendIcon size={11} />
-                                                <span>
-                                                  {postingInline()
-                                                    ? "Posting…"
-                                                    : "Post inline comment"}
-                                                </span>
-                                              </button>
-                                            </div>
-                                          </form>
-                                        </Show>
-                                      </>
-                                    );
-                                  }}
-                                </For>
+                      <div class="diff-code-pane">
+                        <Show
+                          when={currentFileSummary()}
+                          fallback={<div class="empty-state">No changed files in this PR.</div>}
+                        >
+                          {(file) => (
+                            <>
+                              <div class="diff-file-header">
+                                <span class="mono">{file().filename}</span>
+                                <span class="badge-muted">{file().status}</span>
                               </div>
-                            </Show>
-                          </>
-                        )}
-                      </Show>
+                              <Show
+                                when={parsedDiffLines().length > 0}
+                                fallback={
+                                  <div class="empty-state">
+                                    Binary file or patch omitted by GitHub API.
+                                  </div>
+                                }
+                              >
+                                <div class="diff-table">
+                                  <For each={parsedDiffLines()}>
+                                    {(line) => {
+                                      const commentableLine = () => line.newLine ?? line.oldLine;
+                                      const commentSide = () =>
+                                        line.kind === "del"
+                                          ? ("LEFT" as const)
+                                          : ("RIGHT" as const);
+                                      const isDraftingHere = () => {
+                                        const dr = inlineDraft();
+                                        return (
+                                          dr &&
+                                          dr.path === file().filename &&
+                                          dr.line === commentableLine() &&
+                                          dr.side === commentSide()
+                                        );
+                                      };
+                                      const lineComments = () =>
+                                        line.newLine
+                                          ? (inlineCommentsByLine().get(line.newLine) ?? [])
+                                          : [];
+
+                                      return (
+                                        <>
+                                          <div class={`diff-line diff-line-${line.kind}`}>
+                                            <span class="diff-gutter-action">
+                                              <Show when={line.kind !== "hunk" && commentableLine()}>
+                                                <button
+                                                  type="button"
+                                                  class="diff-add-comment-btn"
+                                                  title="Add inline GitHub comment"
+                                                  onClick={() =>
+                                                    setInlineDraft({
+                                                      path: file().filename,
+                                                      line: commentableLine()!,
+                                                      side: commentSide(),
+                                                      body: "",
+                                                    })
+                                                  }
+                                                >
+                                                  <PlusIcon size={11} />
+                                                </button>
+                                              </Show>
+                                            </span>
+                                            <span class="diff-ln mono tabular">
+                                              {line.oldLine ?? ""}
+                                            </span>
+                                            <span class="diff-ln mono tabular">
+                                              {line.newLine ?? ""}
+                                            </span>
+                                            <span class="diff-code mono">{line.text}</span>
+                                          </div>
+
+                                          <Show when={lineComments().length > 0}>
+                                            <div class="diff-inline-thread">
+                                              <For each={lineComments()}>
+                                                {(c) => (
+                                                  <div class="diff-inline-comment">
+                                                    <div class="diff-inline-comment-head">
+                                                      <AvatarBadge
+                                                        src={c.authorAvatar}
+                                                        name={c.authorLogin}
+                                                      />
+                                                      <span class="pr-feed-login">
+                                                        @{c.authorLogin}
+                                                      </span>
+                                                      <span class="pr-feed-time tabular">
+                                                        {formatRelativeTime(c.createdAt)}
+                                                      </span>
+                                                    </div>
+                                                    <MarkdownBody text={c.body} compact />
+                                                  </div>
+                                                )}
+                                              </For>
+                                            </div>
+                                          </Show>
+
+                                          <Show when={isDraftingHere()}>
+                                            <form
+                                              class="inline-comment-composer"
+                                              onSubmit={(e) => void handlePostInlineDiffComment(e)}
+                                            >
+                                              <div class="inline-composer-head">
+                                                <span class="mono">
+                                                  Comment on {file().filename}:{commentableLine()}{" "}
+                                                  as <strong>{effectiveIdentityLabel()}</strong>
+                                                </span>
+                                                <button
+                                                  type="button"
+                                                  class="btn btn-ghost btn-xs"
+                                                  onClick={() => setInlineDraft(null)}
+                                                >
+                                                  Cancel
+                                                </button>
+                                              </div>
+                                              <textarea
+                                                class="field-textarea"
+                                                rows={3}
+                                                placeholder="Write an inline review comment (Markdown supported)…"
+                                                value={inlineDraft()?.body ?? ""}
+                                                onInput={(e) =>
+                                                  setInlineDraft((prev) =>
+                                                    prev
+                                                      ? { ...prev, body: e.currentTarget.value }
+                                                      : prev,
+                                                  )
+                                                }
+                                              />
+                                              <div class="row-end">
+                                                <button
+                                                  type="submit"
+                                                  class="btn btn-primary btn-xs"
+                                                  disabled={
+                                                    postingInline() || !inlineDraft()?.body.trim()
+                                                  }
+                                                >
+                                                  <SendIcon size={11} />
+                                                  <span>
+                                                    {postingInline()
+                                                      ? "Posting…"
+                                                      : "Post inline comment"}
+                                                  </span>
+                                                </button>
+                                              </div>
+                                            </form>
+                                          </Show>
+                                        </>
+                                      );
+                                    }}
+                                  </For>
+                                </div>
+                              </Show>
+                            </>
+                          )}
+                        </Show>
+                      </div>
                     </div>
-                  </div>
+                  </Show>
                 </Show>
               </Show>
-            </Show>
-
-            {/* TAB 3: CONVERSATION & DIRECT GITHUB COMMENTING */}
-            <Show when={tab() === "conversation"}>
-              <div class="pr-tab-scroll">
-                <div class="pr-workbench">
-                  <Show when={d().pr.body.trim()}>
-                    <section class="pr-section pr-thread-item">
-                      <div class="comment-head">
-                        <div class="row-gap">
-                          <span class="comment-author">@{d().pr.authorLogin}</span>
-                          <span class="badge-muted">PR description</span>
-                        </div>
-                      </div>
-                      <pre class="pr-body-prose">{d().pr.body}</pre>
-                    </section>
-                  </Show>
-
-                  <For each={d().comments}>
-                    {(c) => (
-                      <article class="pr-section pr-thread-item">
-                        <div class="comment-head">
-                          <div class="row-gap">
-                            <Show when={c.authorAvatar}>
-                              {(src) => <img src={src()} alt="" class="pr-mini-avatar" />}
-                            </Show>
-                            <span class="comment-author">@{c.authorLogin}</span>
-                            <Show when={c.kind === "inline" && c.path}>
-                              <button
-                                type="button"
-                                class="pr-file-jump mono"
-                                onClick={() => jumpToDiffFile(c.path!)}
-                              >
-                                {c.path}
-                                {c.line ? `:${c.line}` : ""}
-                              </button>
-                            </Show>
-                            <Show when={c.reviewState}>
-                              <span class="badge-accent">{c.reviewState}</span>
-                            </Show>
-                            <Show when={c.postedViaAdmin}>
-                              <span class="badge-success">via Zeron Admin</span>
-                            </Show>
-                          </div>
-                          <div class="row-gap">
-                            <span class="comment-time tabular">
-                              {formatRelativeTime(c.createdAt)}
-                            </span>
-                            <Show when={c.htmlUrl}>
-                              {(url) => (
-                                <a
-                                  href={url()}
-                                  target="_blank"
-                                  rel="noopener noreferrer"
-                                  class="btn btn-ghost btn-icon btn-xs"
-                                  aria-label="Open comment on GitHub"
-                                >
-                                  <ExternalLinkIcon size={11} />
-                                </a>
-                              )}
-                            </Show>
-                          </div>
-                        </div>
-                        <pre class="pr-body-prose">{c.body}</pre>
-                      </article>
-                    )}
-                  </For>
-
-                  {/* Direct Comment / Review Composer */}
-                  <section class="pr-section pr-composer-section">
-                    <div class="pr-section-head">
-                      <span class="pr-section-title">
-                        Comment or review as{" "}
-                        <strong class="mono">{effectiveIdentityLabel()}</strong>
-                      </span>
-                    </div>
-                    <textarea
-                      class="field-textarea"
-                      rows={4}
-                      placeholder="Write a PR comment or review summary (Markdown supported)…"
-                      value={commentBody()}
-                      onInput={(e) => setCommentBody(e.currentTarget.value)}
-                    />
-                    <div class="row-between">
-                      <div class="row-gap">
-                        <button
-                          type="button"
-                          class="btn btn-xs"
-                          disabled={postingComment()}
-                          onClick={() => void handlePostConversationComment("APPROVE")}
-                        >
-                          <CheckCircleIcon size={12} />
-                          <span>Approve</span>
-                        </button>
-                        <button
-                          type="button"
-                          class="btn btn-danger btn-xs"
-                          disabled={postingComment() || !commentBody().trim()}
-                          onClick={() => void handlePostConversationComment("REQUEST_CHANGES")}
-                        >
-                          <span>Request changes</span>
-                        </button>
-                      </div>
-
-                      <button
-                        type="button"
-                        class="btn btn-primary"
-                        disabled={postingComment() || !commentBody().trim()}
-                        onClick={() => void handlePostConversationComment("comment")}
-                      >
-                        <SendIcon size={12} />
-                        <span>{postingComment() ? "Posting…" : "Post comment"}</span>
-                      </button>
-                    </div>
-                  </section>
-                </div>
-              </div>
-            </Show>
-          </>
-        )}
+            </>
+          );
+        }}
       </Show>
     </div>
   );

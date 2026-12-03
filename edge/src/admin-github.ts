@@ -107,11 +107,18 @@ export const getBotTokenForRepo = async (
   options: { readonly repo?: string; readonly owner?: string; readonly permissions?: "read" | "write" }
 ): Promise<{ readonly ok: true; readonly token: string; readonly expiresAt: number } | { readonly ok: false; readonly error: string }> => {
   if (env.VAULT) {
-    const res = await env.VAULT.adminGithubBotToken(options);
-    if (res.ok) {
-      return { ok: true, token: res.value.token, expiresAt: res.value.expiresAt };
+    try {
+      const res = await env.VAULT.adminGithubBotToken(options);
+      if (res.ok) {
+        return { ok: true, token: res.value.token, expiresAt: res.value.expiresAt };
+      }
+      return { ok: false, error: res.message };
+    } catch (err) {
+      return {
+        ok: false,
+        error: `Zeron Vault RPC error: ${err instanceof Error ? err.message : String(err)}`
+      };
     }
-    return { ok: false, error: res.message };
   }
   return { ok: false, error: "VAULT service binding is unavailable for Zeron Bot tokens." };
 };
@@ -361,19 +368,27 @@ export const fetchSinglePullRequest = async (
   return { ok: true, pr: parsed };
 };
 
-export const listPullRequestFiles = async (
+export const listPullRequestFilesChecked = async (
   token: string,
   repo: string,
   prNumber: number,
   maxPages = 3
-): Promise<readonly PrFileSummary[]> => {
+): Promise<
+  | { readonly ok: true; readonly files: readonly PrFileSummary[] }
+  | { readonly ok: false; readonly error: string }
+> => {
   const out: PrFileSummary[] = [];
   for (let page = 1; page <= maxPages; page++) {
     const resp = await fetch(
       `${GITHUB_API}/repos/${repo}/pulls/${prNumber}/files?per_page=100&page=${page}`,
       { headers: ghHeaders(token) }
     );
-    if (!resp.ok) break;
+    if (!resp.ok) {
+      if (page === 1) {
+        return { ok: false, error: `GitHub diff fetch failed (HTTP ${resp.status})` };
+      }
+      break;
+    }
     const items = (await resp.json().catch(() => [])) as unknown;
     if (!Array.isArray(items) || items.length === 0) break;
     for (const raw of items) {
@@ -390,7 +405,17 @@ export const listPullRequestFiles = async (
     }
     if (items.length < 100) break;
   }
-  return out;
+  return { ok: true, files: out };
+};
+
+export const listPullRequestFiles = async (
+  token: string,
+  repo: string,
+  prNumber: number,
+  maxPages = 3
+): Promise<readonly PrFileSummary[]> => {
+  const res = await listPullRequestFilesChecked(token, repo, prNumber, maxPages);
+  return res.ok ? res.files : [];
 };
 
 export const fetchRepoFileContent = async (

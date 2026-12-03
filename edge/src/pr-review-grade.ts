@@ -471,6 +471,42 @@ Return ONLY valid JSON matching:
   ]
 }`;
 
+const SEVERITY_LABEL: Record<FindingSeverity, string> = {
+  P0: "🔴 **P0**",
+  P1: "🟠 **P1**",
+  P2: "🟡 **P2**",
+  style: "💬 **Style**"
+};
+
+export const formatFindingInlineComment = (f: ReviewFinding): string => {
+  const tags: string[] = [f.category];
+  if (f.reproStatus === "reproduced") tags.push("VM reproduced");
+  else if (f.verified) tags.push("verified");
+  else tags.push("unverified");
+
+  const lines: string[] = [
+    `${SEVERITY_LABEL[f.severity]} · ${f.title}  `,
+    `\`${tags.join(" · ")}\``,
+    "",
+    f.impact
+  ];
+
+  if (f.fix) {
+    lines.push("", `**Suggested fix:** ${f.fix}`);
+  }
+  if (f.suggestion) {
+    lines.push("", "```suggestion", f.suggestion, "```");
+  }
+  if (f.scenario || f.evidence) {
+    lines.push("", "<details>", "<summary>Details &amp; evidence</summary>", "");
+    if (f.scenario) lines.push(`- **Scenario:** ${f.scenario}`);
+    if (f.evidence) lines.push(`- **Evidence:** \`${f.evidence}\``);
+    lines.push("", "</details>");
+  }
+
+  return lines.join("\n");
+};
+
 export const formatGitHubReviewMarkdown = (review: {
   readonly grade: string;
   readonly score: number;
@@ -485,30 +521,72 @@ export const formatGitHubReviewMarkdown = (review: {
   const p0 = review.findings.filter((f) => f.severity === "P0").length;
   const p1 = review.findings.filter((f) => f.severity === "P1").length;
   const p2 = review.findings.filter((f) => f.severity === "P2").length;
+  const style = review.findings.filter((f) => f.severity === "style").length;
+
+  const countParts: string[] = [];
+  if (p0 > 0) countParts.push(`**${p0} P0**`);
+  if (p1 > 0) countParts.push(`**${p1} P1**`);
+  if (p2 > 0) countParts.push(`${p2} P2`);
+  if (style > 0) countParts.push(`${style} style`);
+  const countsLabel = countParts.length > 0 ? countParts.join(" · ") : "No issues found";
+
+  const metaParts: string[] = [
+    countsLabel,
+    `Risk: **${review.riskTier ?? "normal"}**`
+  ];
+  if (review.droppedCount > 0) {
+    metaParts.push(`${review.droppedCount} false positive${review.droppedCount === 1 ? "" : "s"} filtered`);
+  }
+  if (review.boatVmUsed) {
+    metaParts.push("Boat.dev VM verified");
+  }
+
   const lines: string[] = [
-    `## Zeron PR Review — **${review.grade}** (${review.score}/5)`,
+    `### Zeron Review — **${review.grade}** (${review.score.toFixed(1)} / 5)`,
     "",
-    review.summary,
+    review.summary.trim(),
     "",
-    `| Metric | Value |`,
-    `| --- | --- |`,
-    `| Findings | ${p0} P0 · ${p1} P1 · ${p2} P2 (${review.findings.length} total) |`,
-    `| Risk tier | ${review.riskTier ?? "normal"} |`,
-    `| Verification | ${review.droppedCount} false positive(s) filtered${review.boatVmUsed ? " · Boat.dev VM tested" : ""} |`
+    `> ${metaParts.join(" · ")}`
   ];
 
   if (review.findings.length > 0) {
-    lines.push("", "### Key Findings");
-    for (const f of review.findings.slice(0, 12)) {
-      const badge = f.reproStatus === "reproduced" ? " `[VM reproduced]`" : f.verified ? " `[verified]`" : " `[unverified]`";
-      lines.push(`- **${f.severity}** (${f.category})${badge} \`${f.path}:${f.line}\` — **${f.title}**: ${f.impact}`);
+    lines.push("", "#### Findings", "");
+    const sevRank: Record<string, number> = { P0: 0, P1: 1, P2: 2, style: 3 };
+    const sorted = [...review.findings].sort((a, b) => (sevRank[a.severity] ?? 9) - (sevRank[b.severity] ?? 9));
+
+    for (const f of sorted.slice(0, 12)) {
+      const status =
+        f.reproStatus === "reproduced"
+          ? " · `VM reproduced`"
+          : f.verified
+            ? " · `verified`"
+            : " · `unverified`";
+      lines.push(
+        `##### ${SEVERITY_LABEL[f.severity]} — ${f.title}`,
+        `\`${f.path}:${f.line}\` · \`${f.category}\`${status}`,
+        "",
+        f.impact
+      );
+      if (f.fix) {
+        lines.push("", `**Fix:** ${f.fix}`);
+      }
+      if (f.suggestion) {
+        lines.push("", "```suggestion", f.suggestion, "```");
+      }
+      if (f.scenario || f.evidence) {
+        lines.push("", "<details>", "<summary>Scenario &amp; evidence</summary>", "");
+        if (f.scenario) lines.push(`- **Scenario:** ${f.scenario}`);
+        if (f.evidence) lines.push(`- **Evidence:** \`${f.evidence}\``);
+        lines.push("", "</details>");
+      }
+      lines.push("");
     }
   } else {
-    lines.push("", "No blocking or moderate issues found.");
+    lines.push("", "✅ No blocking or moderate issues found.");
   }
 
   if (review.adminUrl) {
-    lines.push("", `_[View full review trace in Zeron Admin](${review.adminUrl})_`);
+    lines.push("---", `_[Inspect full trace in Zeron Admin](${review.adminUrl})_`);
   }
   return lines.join("\n");
 };

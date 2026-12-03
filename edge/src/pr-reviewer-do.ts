@@ -44,6 +44,7 @@ import {
   buildReviewSystemPrompt,
   buildVerifySystemPrompt,
   classifyPrRisk,
+  formatFindingInlineComment,
   formatGitHubReviewMarkdown,
   gradeFindings,
   normalizeCategory,
@@ -124,6 +125,9 @@ interface ReviewRuntimeState {
   resolved: ResolvedFinding[];
   steps: ReviewStepEntry[];
   errorMessage: string | null;
+  postedToGithubAt: number | null;
+  postedReviewId: string | null;
+  postedBy: string | null;
   startedAt: number | null;
   completedAt: number | null;
   canceled: boolean;
@@ -491,6 +495,9 @@ export class PrReviewer extends DurableObject<Env> {
         resolved: [],
         steps: [{ ts: now, stage: "queued", message: `Review queued by ${payload.triggeredByEmail}` }],
         errorMessage: null,
+        postedToGithubAt: null,
+        postedReviewId: null,
+        postedBy: null,
         startedAt: now,
         completedAt: null,
         canceled: false
@@ -1441,6 +1448,87 @@ export class PrReviewer extends DurableObject<Env> {
       state.findings = verifiedFindings;
       state.droppedFindings = droppedFindings;
       state.resolved = resolved;
+
+      // Auto-post review via Zeron Bot when enabled (default true)
+      if (payload.autoPostReviews) {
+        await this.addStep(state, "posting", "Posting formatted review to GitHub as zeronsh[bot]");
+        const md = formatGitHubReviewMarkdown({
+          grade: graded.grade,
+          score: graded.score,
+          penalty: graded.penalty,
+          riskTier: state.riskTier,
+          summary,
+          findings: verifiedFindings,
+          droppedCount: droppedFindings.length,
+          boatVmUsed: state.boatLogs.length > 0,
+          adminUrl: `${payload.adminOrigin}/prs/${payload.repo}/${payload.prNumber}`
+        });
+        const inlineComments = verifiedFindings
+          .filter((f) => f.severity !== "style")
+          .slice(0, 12)
+          .map((f) => ({
+            path: f.path,
+            line: f.line,
+            body: formatFindingInlineComment(f)
+          }));
+        const reviewEvent = graded.counts.p0 > 0 ? "REQUEST_CHANGES" : "COMMENT";
+        const posted = await submitGitHubPullReview(botTok.token, payload.repo, payload.prNumber, {
+          commitId: pr.headSha,
+          body: md,
+          event: reviewEvent,
+          comments: inlineComments
+        });
+        if (posted.ok) {
+          const postedNow = Date.now();
+          state.postedToGithubAt = postedNow;
+          state.postedReviewId = String(posted.id);
+          state.postedBy = posted.login || "zeronsh[bot]";
+          state.steps.push({
+            ts: postedNow,
+            stage: "posting",
+            message: `Posted review to GitHub as ${state.postedBy}${posted.fallbackWithoutInline ? " (summary only)" : ""}`
+          });
+          if (this.env.ERRORS_DB) {
+            await Promise.all([
+              this.env.ERRORS_DB.prepare(
+                `UPDATE admin_pr_reviews SET posted_to_github_at = ?, posted_review_id = ?, posted_by = ? WHERE id = ?`
+              )
+                .bind(postedNow, String(posted.id), state.postedBy, payload.reviewId)
+                .run()
+                .catch(() => undefined),
+              this.env.ERRORS_DB.prepare(
+                `INSERT INTO admin_pr_comments
+                   (id, repo, pr_number, github_comment_id, kind, author_login, author_avatar, body, review_state, html_url, posted_via_admin, created_at, updated_at)
+                 VALUES (?, ?, ?, ?, 'review', ?, ?, ?, ?, ?, 1, ?, ?)
+                 ON CONFLICT(id) DO UPDATE SET body = excluded.body, updated_at = excluded.updated_at`
+              )
+                .bind(
+                  `gh_review_${posted.id}`,
+                  payload.repo,
+                  payload.prNumber,
+                  posted.id,
+                  posted.login || "zeronsh[bot]",
+                  posted.avatarUrl,
+                  md,
+                  reviewEvent,
+                  posted.htmlUrl,
+                  postedNow,
+                  postedNow
+                )
+                .run()
+                .catch(() => undefined)
+            ]);
+          }
+        } else {
+          state.steps.push({
+            ts: Date.now(),
+            stage: "posting",
+            message: "Auto-post to GitHub skipped",
+            detail: posted.error
+          });
+        }
+      }
+
       state.status = "completed";
       state.stage = "completed";
       state.completedAt = Date.now();
@@ -1475,43 +1563,6 @@ export class PrReviewer extends DurableObject<Env> {
           )
           .run()
           .catch(() => undefined);
-      }
-
-      // Optional auto-post review via Zeron Bot
-      if (payload.autoPostReviews) {
-        const md = formatGitHubReviewMarkdown({
-          grade: graded.grade,
-          score: graded.score,
-          penalty: graded.penalty,
-          riskTier: state.riskTier,
-          summary,
-          findings: verifiedFindings,
-          droppedCount: droppedFindings.length,
-          boatVmUsed: state.boatLogs.length > 0,
-          adminUrl: `${payload.adminOrigin}/prs/${payload.repo}/${payload.prNumber}`
-        });
-        const inlineComments = verifiedFindings
-          .filter((f) => f.severity !== "style")
-          .slice(0, 12)
-          .map((f) => ({
-            path: f.path,
-            line: f.line,
-            body: `**[${f.severity} · ${f.category}] ${f.title}**\n\n${f.impact}\n\n${f.fix ? `**Fix:** ${f.fix}` : ""}`
-          }));
-        const posted = await submitGitHubPullReview(botTok.token, payload.repo, payload.prNumber, {
-          commitId: pr.headSha,
-          body: md,
-          event: graded.counts.p0 > 0 ? "REQUEST_CHANGES" : "COMMENT",
-          comments: inlineComments
-        });
-        if (posted.ok && this.env.ERRORS_DB) {
-          await this.env.ERRORS_DB.prepare(
-            `UPDATE admin_pr_reviews SET posted_to_github_at = ?, posted_review_id = ?, posted_by = ? WHERE id = ?`
-          )
-            .bind(Date.now(), String(posted.id), "zeronsh[bot]", payload.reviewId)
-            .run()
-            .catch(() => undefined);
-        }
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);

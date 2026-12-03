@@ -22,9 +22,11 @@ import {
   isValidRepoName,
   listPullRequestComments,
   listPullRequestFiles,
+  listPullRequestFilesChecked,
   listRepoPullRequests,
   postGitHubInlineComment,
   postGitHubIssueComment,
+  resolveAdminGithubToken,
   resolveCommentPostingToken,
   submitGitHubPullReview,
   type GitHubPrSummary
@@ -32,6 +34,7 @@ import {
 import { isValidReasoningEffort, loadAdminSettings, type BoatMachineClass, type ReasoningEffort } from "./admin-settings";
 import type { Env } from "./env";
 import {
+  formatFindingInlineComment,
   formatGitHubReviewMarkdown,
   type DroppedFinding,
   type PrFileSummary,
@@ -606,12 +609,38 @@ export const listPullRequestsService = async (
 export const getPullRequestFilesService = async (
   env: Env,
   repo: string,
-  prNumber: number
-): Promise<{ readonly files: readonly PrFileSummary[] }> => {
+  prNumber: number,
+  userId?: string,
+  nowMs = Date.now()
+): Promise<
+  | { readonly ok: true; readonly files: readonly PrFileSummary[] }
+  | { readonly ok: false; readonly status: number; readonly error: string }
+> => {
+  let token: string | null = null;
+  let tokenError = "Unable to authenticate with GitHub.";
+
   const bot = await getBotTokenForRepo(env, { repo, permissions: "read" });
-  if (!bot.ok) return { files: [] };
-  const files = await listPullRequestFiles(bot.token, repo, prNumber);
-  return { files };
+  if (bot.ok) {
+    token = bot.token;
+  } else {
+    tokenError = bot.error;
+    if (userId) {
+      const personal = await resolveAdminGithubToken(env, userId, nowMs);
+      if (personal.ok) {
+        token = personal.token;
+      }
+    }
+  }
+
+  if (!token) {
+    return { ok: false, status: 502, error: tokenError };
+  }
+
+  const fetched = await listPullRequestFilesChecked(token, repo, prNumber);
+  if (!fetched.ok) {
+    return { ok: false, status: 502, error: fetched.error };
+  }
+  return { ok: true, files: fetched.files };
 };
 
 interface CommentRow {
@@ -898,6 +927,9 @@ export const getPrReviewService = async (env: Env, reviewId: string): Promise<Pr
           resolved: live.resolved ?? view.resolved,
           steps: live.steps ?? view.steps,
           errorMessage: live.errorMessage ?? view.errorMessage,
+          postedToGithubAt: live.postedToGithubAt ?? view.postedToGithubAt,
+          postedReviewId: live.postedReviewId ?? view.postedReviewId,
+          postedBy: live.postedBy ?? view.postedBy,
           startedAt: live.startedAt ?? view.startedAt,
           completedAt: live.completedAt ?? view.completedAt
         };
@@ -1073,16 +1105,7 @@ export const submitPrReviewService = async (
     inlineComments = chosen.slice(0, 15).map((f) => ({
       path: f.path,
       line: f.line,
-      body: [
-        `**[${f.severity} · ${f.category}] ${f.title}**`,
-        "",
-        f.impact,
-        f.scenario ? `\n**Scenario:** ${f.scenario}` : "",
-        f.fix ? `\n**Fix:** ${f.fix}` : "",
-        f.suggestion ? `\n\`\`\`suggestion\n${f.suggestion}\n\`\`\`` : ""
-      ]
-        .filter(Boolean)
-        .join("\n")
+      body: formatFindingInlineComment(f)
     }));
   }
 
@@ -1267,8 +1290,11 @@ export const handleAdminPrsApi = async (
   // GET /api/prs/:owner/:repo/:number
   if (parts.length === 3 && request.method === "GET") {
     if (url.searchParams.get("onlyFiles") === "1") {
-      const filesRes = await getPullRequestFilesService(env, repo, prNumber);
-      return json(filesRes);
+      const filesRes = await getPullRequestFilesService(env, repo, prNumber, auth.actor.userId, nowMs);
+      if (!filesRes.ok) {
+        return json({ error: "files_fetch_failed", message: filesRes.error }, filesRes.status);
+      }
+      return json({ files: filesRes.files });
     }
     const refresh = url.searchParams.get("refresh") === "1";
     const includeFiles = url.searchParams.get("files") !== "0";

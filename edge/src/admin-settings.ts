@@ -39,7 +39,7 @@ export const DEFAULT_ADMIN_SETTINGS: AdminSettings = {
   enableSpecialists: true,
   enableBoatVm: true,
   boatMachine: "default",
-  autoPostReviews: false,
+  autoPostReviews: true,
   customInstructions: "",
   updatedBy: null,
   updatedAt: 0

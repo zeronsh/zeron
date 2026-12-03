@@ -650,6 +650,8 @@ describe("PR Review Dashboard, Settings, ChatGPT & GitHub Connections, PrReviewe
       boatVmStatus: string;
       boatLogs: unknown[];
       steps: { message: string }[];
+      postedToGithubAt: number | null;
+      postedReviewId: string | null;
       errorMessage: string | null;
     } | null = null;
 
@@ -668,6 +670,9 @@ describe("PR Review Dashboard, Settings, ChatGPT & GitHub Connections, PrReviewe
     expect(reviewState?.errorMessage).toBeNull();
     expect(reviewState?.status).toBe("completed");
     expect(reviewState?.grade).toBe("C+");
+    // Auto-posted formatted review to GitHub by default
+    expect(reviewState?.postedToGithubAt).toBeTruthy();
+    expect(reviewState?.postedReviewId).toBeTruthy();
     // Agent used list_directory, search_code, get_pr_checks in the DO and NEVER started a Boat VM!
     expect(reviewState?.steps.some((s) => s.message.includes("list_directory"))).toBe(true);
     expect(reviewState?.steps.some((s) => s.message.includes("search_code"))).toBe(true);
