@@ -11,9 +11,14 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod cloud;
 mod resample;
+mod sfx;
+pub use cloud::save_key;
 
 pub const MAX_SECONDS: usize = 60;
+pub const ONLINE_MAX_WORDS: usize = 1_500;
+pub const ONLINE_SAFETY_SECONDS: usize = 30 * 60;
 #[derive(serde::Deserialize, Clone)]
 pub struct Artifact {
     pub name: String,
@@ -42,6 +47,10 @@ pub struct Manifest {
     pub memory: u64,
     #[serde(default)]
     pub cpu_slow: bool,
+    /// An online model: the provider the recording goes to ("elevenlabs"),
+    /// with the person's own API key in place of downloaded files.
+    #[serde(default)]
+    pub cloud: Option<String>,
 }
 pub fn models() -> Vec<Manifest> {
     serde_json::from_str(include_str!("../models.json")).expect("pinned model list")
@@ -94,6 +103,9 @@ impl Manifest {
         self.files.iter().map(|f| f.size).sum()
     }
     pub fn installed(&self, dir: &Path) -> bool {
+        if self.cloud.is_some() {
+            return cloud::key(dir).is_some();
+        }
         self.files
             .iter()
             .all(|f| std::fs::metadata(dir.join(&f.name)).is_ok_and(|m| m.len() == f.size))
@@ -111,6 +123,9 @@ impl Manifest {
         cancel: &AtomicBool,
         mut progress: impl FnMut(u64),
     ) -> Result<()> {
+        if self.cloud.is_some() {
+            bail!("{} runs online: add its API key instead", self.name)
+        }
         let result = self.fetch(dir, cancel, &mut progress);
         if cancel.load(Ordering::Acquire) {
             let _ = std::fs::remove_dir_all(dir);
@@ -205,6 +220,35 @@ async fn cancelled(cancel: &AtomicBool) {
     while !cancel.load(Ordering::Acquire) {
         tokio::time::sleep(std::time::Duration::from_millis(40)).await;
     }
+}
+async fn cancelled_token(cancel: &Cancel) {
+    while !cancel.is_cancelled() {
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+    }
+}
+
+/// Whatever transcribes for a model's folder: weights loaded here, or an
+/// online provider.
+pub enum Engine {
+    Local(Recognizer),
+    Cloud(cloud::Cloud),
+}
+impl Engine {
+    pub fn load(dir: &Path) -> Result<Self> {
+        let m = model_for(dir).context("No such speech model")?;
+        if m.cloud.is_some() {
+            return Ok(Self::Cloud(cloud::Cloud::load(dir, &m)?));
+        }
+        Recognizer::load(dir).map(Self::Local)
+    }
+    pub fn transcribe(&mut self, samples: Vec<f32>, rate: u32) -> Result<String> {
+        Model::transcribe(self, samples, rate, &Cancel::new())
+    }
+}
+/// Whether the model in `dir` runs online (needs no processor support,
+/// sends the recording away).
+pub fn is_cloud(dir: &Path) -> bool {
+    model_for(dir).is_some_and(|m| m.cloud.is_some())
 }
 
 pub struct Recognizer {
@@ -334,14 +378,20 @@ struct Audio {
     failed: AtomicBool,
     full: AtomicBool,
     heard: AtomicBool,
+    seconds: usize,
 }
 impl Audio {
+    #[cfg(test)]
     fn with_capacity(capacity: usize) -> Self {
+        Self::lasting(capacity, MAX_SECONDS)
+    }
+    fn lasting(capacity: usize, seconds: usize) -> Self {
         Self {
             samples: Mutex::new(Vec::with_capacity(capacity)),
             failed: AtomicBool::new(false),
             full: AtomicBool::new(false),
             heard: AtomicBool::new(false),
+            seconds,
         }
     }
 }
@@ -371,7 +421,7 @@ where
 {
     if let Ok(mut samples) = a.samples.try_lock() {
         for frame in data.chunks_exact(channels) {
-            if samples.len() >= rate as usize * MAX_SECONDS {
+            if samples.len() >= rate as usize * a.seconds {
                 a.full.store(true, Ordering::Release);
                 break;
             }
@@ -454,17 +504,28 @@ pub struct Capture {
 }
 impl Capture {
     pub fn start(id: Option<&str>, level: Arc<AtomicU32>) -> Result<Self> {
+        Self::start_with_buffer(id, level, MAX_SECONDS, MAX_SECONDS)
+    }
+    pub(crate) fn start_streaming(id: Option<&str>, level: Arc<AtomicU32>) -> Result<Self> {
+        Self::start_with_buffer(id, level, 2, 15)
+    }
+    fn start_with_buffer(
+        id: Option<&str>,
+        level: Arc<AtomicU32>,
+        prealloc_seconds: usize,
+        cap_seconds: usize,
+    ) -> Result<Self> {
         let opened = OPENED.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if let Some((_, device)) = opened.filter(|(was, _)| Some(was.as_str()) == id)
             && let Ok(config) = device.default_input_config()
-            && let Ok(capture) = Self::open(&device, config, level.clone())
+            && let Ok(capture) = Self::open(&device, config, level.clone(), prealloc_seconds, cap_seconds)
         {
             return Ok(capture);
         }
         *OPENED.lock().unwrap_or_else(|e| e.into_inner()) = None;
         let (device, chosen) = input_device(id).context("No microphone available")?;
         let config = device.default_input_config()?;
-        let capture = Self::open(&device, config, level)?;
+        let capture = Self::open(&device, config, level, prealloc_seconds, cap_seconds)?;
         if let (Some(id), true) = (id, chosen) {
             *OPENED.lock().unwrap_or_else(|e| e.into_inner()) = Some((id.into(), device));
         }
@@ -474,10 +535,12 @@ impl Capture {
         device: &cpal::Device,
         config: cpal::SupportedStreamConfig,
         level: Arc<AtomicU32>,
+        prealloc_seconds: usize,
+        cap_seconds: usize,
     ) -> Result<Self> {
         let rate = config.sample_rate();
         let channels = config.channels() as usize;
-        let audio = Arc::new(Audio::with_capacity(rate as usize * MAX_SECONDS));
+        let audio = Arc::new(Audio::lasting(rate as usize * prealloc_seconds, cap_seconds));
         let a = audio.clone();
         let e = audio.clone();
         let err = move |_| e.failed.store(true, Ordering::Release);
@@ -562,7 +625,31 @@ impl Recording for Capture {
     }
 }
 
-const WARM_UP: Duration = Duration::from_millis(600);
+pub(crate) trait StreamingRecording {
+    fn sample_rate(&self) -> u32;
+    fn flowing(&self) -> bool;
+    fn failed(&self) -> bool;
+    fn drain_samples(&self) -> Vec<f32>;
+}
+impl StreamingRecording for Capture {
+    fn sample_rate(&self) -> u32 {
+        self.rate
+    }
+    fn flowing(&self) -> bool {
+        self.audio.heard.load(Ordering::Acquire)
+    }
+    fn failed(&self) -> bool {
+        self.audio.failed.load(Ordering::Acquire)
+    }
+    fn drain_samples(&self) -> Vec<f32> {
+        let mut samples = self.audio.samples.lock().unwrap_or_else(|e| e.into_inner());
+        let out = std::mem::take(&mut *samples);
+        self.audio.full.store(false, Ordering::Release);
+        out
+    }
+}
+
+pub(crate) const WARM_UP: Duration = Duration::from_millis(600);
 
 fn record<C: Recording>(
     job: &Job,
@@ -703,6 +790,22 @@ impl Model for Recognizer {
         self.transcribe_until(samples, rate, cancel)
     }
 }
+impl Model for Engine {
+    fn transcribe(&mut self, samples: Vec<f32>, rate: u32, cancel: &Cancel) -> Result<String> {
+        match self {
+            Self::Local(r) => r.transcribe_until(samples, rate, cancel),
+            Self::Cloud(c) => {
+                if !(8_000..=192_000).contains(&rate) {
+                    bail!("Unsupported microphone sample rate")
+                }
+                if samples.len() < rate as usize / 5 || samples.iter().all(|s| s.abs() < SILENT) {
+                    return Ok(String::new());
+                }
+                c.transcribe(samples, rate, cancel)
+            }
+        }
+    }
+}
 
 fn serve<C: Recording, M: Model>(
     rx: std::sync::mpsc::Receiver<Command>,
@@ -742,6 +845,16 @@ fn serve<C: Recording, M: Model>(
         }
         *running.lock().unwrap_or_else(|e| e.into_inner()) = Some(job.cancel.clone());
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if is_cloud(&job.dir) {
+                cached = None;
+                let manifest = model_for(&job.dir).context("No such speech model")?;
+                let cloud = cloud::Cloud::load(&job.dir, &manifest)?;
+                return cloud.realtime(
+                    &job,
+                    || Capture::start_streaming(job.device.as_deref(), job.level.clone()),
+                    sfx::play_limit_reached,
+                );
+            }
             run_job(
                 &job,
                 || start(&job),
@@ -798,7 +911,7 @@ impl Session {
                     &KEEP_MS,
                     &RUNNING,
                     |job| Capture::start(job.device.as_deref(), job.level.clone()),
-                    |dir| Recognizer::load(dir),
+                    |dir| Engine::load(dir),
                 )
             });
             tx
@@ -972,6 +1085,11 @@ mod tests {
     #[test]
     fn models_pin_exact_bytes_and_ultra_is_the_default() {
         for m in models() {
+            // (An online model downloads nothing.)
+            assert_eq!(m.cloud.is_some(), m.files.is_empty());
+            if m.cloud.is_some() {
+                continue;
+            }
             assert_eq!(m.revision.len(), 40);
             assert!(!m.languages.is_empty() && !RETIRED.contains(&m.id.as_str()));
             assert!(
@@ -989,6 +1107,21 @@ mod tests {
         let locales = ["fr-FR", "en_GB.UTF-8", "fr-CA", "uk-UA"].map(String::from);
         assert_eq!(spoken(locales, &cohere), ["fr", "en"]);
         assert_eq!(spoken(["uk-UA".to_string()], &cohere), ["en"]);
+    }
+    #[test]
+    fn an_online_model_is_ready_once_it_has_a_key() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("elevenlabs-scribe");
+        assert!(is_cloud(&dir));
+        assert!(!installed(&dir));
+        assert!(Engine::load(&dir).is_err(), "no key, no model");
+        assert!(download(&dir, &AtomicBool::new(false), |_| {}).is_err());
+        save_key(&dir, "sk_test").unwrap();
+        assert!(installed(&dir));
+        assert!(matches!(Engine::load(&dir), Ok(Engine::Cloud(_))));
+        // Silence never leaves the device.
+        let mut engine = Engine::load(&dir).unwrap();
+        assert_eq!(engine.transcribe(vec![0.0; 16_000], 16_000).unwrap(), "");
     }
     #[test]
     fn cancelled_download_never_establishes_readiness() {

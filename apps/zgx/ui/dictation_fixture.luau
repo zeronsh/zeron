@@ -18,6 +18,8 @@ ui.command { id = "final", run = function() D.state:set({ serial = serial, phase
 ui.command { id = "empty", run = function() D.state:set({ serial = serial, phase = "final", text = " " }) end }
 ui.command { id = "send_other", run = function() D.before_send("another-composer") end }
 ui.command { id = "cancel", run = D.cancel }
+-- Settings → Voice: hands free (press to start, press again to stop).
+ui.command { id = "hands_free", run = function() prefs.dictation_mode:set("toggle") end }
 ui.command { id = "move", run = function() key:set("two") end }
 ui.command { id = "listen", run = function() D.state:set({ serial = serial, phase = "listening", target = "main" }) end }
 ui.command { id = "levels", run = function() D.levels:set({ 1, 0.5, 0 }) end }

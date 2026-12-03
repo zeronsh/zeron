@@ -43,5 +43,16 @@
     "cpu_slow": true,
     "memory": 2800000000,
     "marks": ["cohere"]
+  },
+  {
+    "id": "elevenlabs-scribe",
+    "name": "ElevenLabs Scribe",
+    "cloud": "elevenlabs",
+    "repository": "",
+    "revision": "",
+    "source": "https://elevenlabs.io/speech-to-text",
+    "license": "ElevenLabs Terms of Service",
+    "languages": [],
+    "files": []
   }
 ]
