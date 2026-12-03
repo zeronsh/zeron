@@ -77,8 +77,10 @@ local function font_picker(kind: "interface" | "code", value: State<string>, lab
 				{ value = "", label = ui.t("settings.appearance.font_default", { name = if type(own) == "string" and own ~= "" then own else fallback }):get() },
 			}
 			local listed = chosen == ""
+			local seen: { [string]: boolean } = { [""] = true }
 			for _, font in installed:get() or {} do
-				if kind == "interface" or font.mono then
+				if (kind == "interface" or font.mono) and type(font.family) == "string" and not seen[font.family] then
+					seen[font.family] = true
 					table.insert(out, { value = font.family, label = font.family })
 					listed = listed or font.family == chosen
 				end
