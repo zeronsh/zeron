@@ -483,8 +483,8 @@ pub fn unexpected_descendants(root: u32, known: &[KnownServer]) -> Vec<String> {
             .any(|entry| entry.pid == root && entry.pgid == root)
             .then_some(root);
         let tree = group.map(|_| tree_of(root, &table)).unwrap_or_default();
-        let mut claimed = vec![false; launchers.len()];
-        let mut candidates: Vec<(i32, Vec<String>)> = Vec::new();
+        let mut shells: Vec<Vec<usize>> = Vec::new();
+        let mut candidates: Vec<(i32, Option<u64>, Vec<String>)> = Vec::new();
         for entry in table.iter().filter(|entry| {
             entry.pid > 1
                 && entry.pid != root
@@ -499,60 +499,65 @@ pub fn unexpected_descendants(root: u32, known: &[KnownServer]) -> Vec<String> {
                 .iter()
                 .any(|(command, args)| started_as(&argv, command, args))
             {
-                if let Some(slot) =
+                shells.push(
                     launchers
                         .iter()
-                        .zip(&claimed)
-                        .position(|(((command, args), _), taken)| {
-                            !taken && started_as(&argv, command, args)
-                        })
-                {
-                    claimed[slot] = true;
-                }
+                        .enumerate()
+                        .filter(|(_, ((command, args), _))| started_as(&argv, command, args))
+                        .map(|(slot, _)| slot)
+                        .collect(),
+                );
                 continue;
             }
-            candidates.push((entry.pid, argv));
+            candidates.push((entry.pid, entry.start, argv));
         }
-        let options: Vec<Vec<usize>> = candidates
-            .iter()
-            .map(|(_, argv)| {
+        let options: Vec<Vec<usize>> = shells
+            .into_iter()
+            .chain(candidates.iter().map(|(_, _, argv)| {
                 launchers
                     .iter()
                     .enumerate()
-                    .filter(|&(slot, (_, (program, args)))| {
-                        !claimed[slot] && exec_matches(argv, program, args)
-                    })
+                    .filter(|(_, (_, (program, args)))| exec_matches(argv, program, args))
                     .map(|(slot, _)| slot)
                     .collect()
-            })
+            }))
             .collect();
+        let reserved = options.len() - candidates.len();
         let mut owner: Vec<Option<usize>> = vec![None; launchers.len()];
-        for candidate in 0..candidates.len() {
+        for vertex in 0..options.len() {
             assign(
-                candidate,
+                vertex,
                 &options,
                 &mut owner,
                 &mut vec![false; launchers.len()],
             );
         }
         let mut matched = vec![false; candidates.len()];
-        for candidate in owner.iter().flatten() {
-            matched[*candidate] = true;
+        for vertex in owner.iter().flatten() {
+            if let Some(candidate) = vertex.checked_sub(reserved) {
+                matched[candidate] = true;
+            }
         }
-        candidates
-            .into_iter()
-            .zip(matched)
-            .filter(|(_, matched)| !matched)
-            .map(|((pid, argv), _)| {
-                let name = proc_table::name(pid)
-                    .or_else(|| {
-                        let program = std::path::Path::new(argv.first()?).file_name()?;
-                        Some(program.to_string_lossy().into_owned())
-                    })
-                    .unwrap_or_else(|| "?".to_owned());
-                format!("{pid} {name}")
-            })
-            .collect()
+        let mut found = Vec::new();
+        for ((pid, start, argv), matched) in candidates.into_iter().zip(matched) {
+            if matched {
+                if still_same(pid, start) && !proc_table::zombie(pid) {
+                    continue;
+                }
+                found.push(format!(
+                    "{pid} (an MCP server that exited during the check)"
+                ));
+                continue;
+            }
+            let name = proc_table::name(pid)
+                .or_else(|| {
+                    let program = std::path::Path::new(argv.first()?).file_name()?;
+                    Some(program.to_string_lossy().into_owned())
+                })
+                .unwrap_or_else(|| "?".to_owned());
+            found.push(format!("{pid} {name}"));
+        }
+        found
     }
     #[cfg(not(unix))]
     {
@@ -613,13 +618,13 @@ fn shell_exec_target(command: &str, args: &[String]) -> Option<KnownServer> {
         return None;
     }
     let script = command_string(shell, args)?;
-    let commands = shell_commands(&join_continuations(script))?;
+    let commands = shell_commands(&join_continuations(script), matches!(shell, "bash" | "zsh"))?;
     let only = commands.len() == 1;
     let mut commands = commands.into_iter();
     let last = commands.next_back()?;
     for earlier in commands {
         let (exec, rest) = leading_words(&earlier);
-        if exec && rest < earlier.len() {
+        if rest < earlier.len() && (exec || (rest > 0 && earlier[rest].starts_with('-'))) {
             return None;
         }
     }
@@ -641,7 +646,7 @@ fn shell_exec_target(command: &str, args: &[String]) -> Option<KnownServer> {
         }
         args.push(word);
     }
-    if is_interpreter(&program) && args.first().is_none_or(|script| script.starts_with('-')) {
+    if is_interpreter(&program) && args.first().is_none_or(|script| !script.starts_with('/')) {
         return None;
     }
     Some((program, args))
@@ -666,8 +671,8 @@ fn leading_words(words: &[String]) -> (bool, usize) {
 
 #[cfg_attr(not(unix), allow(dead_code))]
 fn is_interpreter(program: &str) -> bool {
-    const INTERPRETERS: [&str; 10] = [
-        "node", "nodejs", "python", "python3", "ruby", "perl", "sh", "bash", "zsh", "dash",
+    const INTERPRETERS: [&str; 11] = [
+        "node", "nodejs", "bun", "python", "python3", "ruby", "perl", "sh", "bash", "zsh", "dash",
     ];
     let name = std::path::Path::new(program)
         .file_name()
@@ -824,7 +829,7 @@ impl ShellLexer {
 }
 
 #[cfg_attr(not(unix), allow(dead_code))]
-fn shell_commands(script: &str) -> Option<Vec<Vec<String>>> {
+fn shell_commands(script: &str, combined_redirects: bool) -> Option<Vec<Vec<String>>> {
     let mut lexer = ShellLexer::default();
     let mut chars = script.chars().peekable();
     while let Some(c) = chars.next() {
@@ -834,6 +839,9 @@ fn shell_commands(script: &str) -> Option<Vec<Vec<String>>> {
             '\n' | ';' => lexer.end_command()?,
             '&' if chars.next_if_eq(&'&').is_some() => lexer.end_command()?,
             '<' | '>' => lexer.redirect(c, &mut chars)?,
+            '&' if combined_redirects && chars.peek() == Some(&'>') => {
+                lexer.redirect(c, &mut chars)?
+            }
             '&' | '|' | '(' | ')' | '`' => return None,
             '\'' => {
                 lexer.started = true;
@@ -1320,6 +1328,11 @@ mod unexpected_descendants_tests {
             target("zsh", &["--emulate", "sh", "-c", "exec xcodebuildmcp mcp"]),
             server
         );
+        for redirect in ["&>/tmp/log", "&>>/tmp/log"] {
+            let script = format!("exec xcodebuildmcp mcp {redirect}");
+            assert_eq!(target("bash", &["-c", &script]), server, "{script}");
+            assert_eq!(target("sh", &["-c", &script]), None, "{script}");
+        }
         assert_eq!(
             target("sh", &["-c", "exec node /srv/mcp/server.js --stdio"]),
             Some(("node".into(), argv(&["/srv/mcp/server.js", "--stdio"])))
@@ -1359,6 +1372,9 @@ mod unexpected_descendants_tests {
             "exec node --no-warnings \"$root/server.js\"",
             "exec node",
             "exec cat -u; exec sleep 60",
+            "command -- exec /bin/true; exec cat -u",
+            "cd /srv/mcp && exec node server.js",
+            "exec node inspect \"$ENTRY\"",
             "cd / && env X=1 exec cat; exec sleep 60",
             "exec server --stdio &>/tmp/log",
             "printf '%s\\n' ${LABEL:-; exec cat #}",
@@ -1390,6 +1406,11 @@ mod unexpected_descendants_tests {
             &argv(&["mcp"])
         ));
         assert!(!exec_matches(&argv(&["tail", "-f", "cat"]), "cat", &[]));
+        assert!(exec_matches(
+            &argv(&["bun", "/opt/homebrew/bin/xcodebuildmcp", "mcp"]),
+            "xcodebuildmcp",
+            &argv(&["mcp"])
+        ));
         assert!(!exec_matches(
             &argv(&["/workspace/tools/server", "--stdio"]),
             "/opt/mcp/bin/server",
@@ -1544,6 +1565,32 @@ mod unexpected_descendants_tests {
         let found = unexpected_descendants(fixture.pid() as u32, &[launcher(script)]);
         assert_eq!(found.len(), 1, "{found:?}");
         assert!(found[0].ends_with(" cat"), "{found:?}");
+        assert!(fixture.stop());
+    }
+
+    #[test]
+    fn live_launchers_reserve_their_slots_in_any_order() {
+        let script = "cat <&3; exec cat -u <&3";
+        let mut fixture = Fixture::spawn(&format!(
+            "exec 3<&0; /bin/sh -c '{script}' & /bin/sh -c '{script}' tag & cat -u <&3 & wait"
+        ));
+        fixture.await_children(|children| {
+            children
+                .iter()
+                .any(|argv| argv == &["/bin/sh", "-c", script])
+                && children
+                    .iter()
+                    .any(|argv| argv == &["/bin/sh", "-c", script, "tag"])
+                && children.iter().any(|argv| argv == &["cat", "-u"])
+        });
+        let pid = fixture.pid() as u32;
+        let broad = launcher(script);
+        let tagged: KnownServer = ("/bin/sh".into(), argv(&["-c", script, "tag"]));
+        for known in [[broad.clone(), tagged.clone()], [tagged, broad]] {
+            let found = unexpected_descendants(pid, &known);
+            assert_eq!(found.len(), 1, "{found:?}");
+            assert!(found[0].ends_with(" cat"), "{found:?}");
+        }
         assert!(fixture.stop());
     }
 
