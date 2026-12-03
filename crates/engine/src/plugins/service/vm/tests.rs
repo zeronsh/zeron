@@ -211,6 +211,31 @@ async fn running_out_of_memory_ends_the_vm() {
 }
 
 #[tokio::test]
+async fn default_limits_allow_large_allocations_and_unbounded_slices() {
+    let defaults = Limits::default();
+    assert_eq!(defaults.memory, 0);
+    assert_eq!(defaults.slice, Duration::MAX);
+    let script = r#"
+local zeron = require("./zeron")("svc")
+
+zeron.serve("big", function()
+	local keep = {}
+	local chunk = string.rep("a", 1024)
+	for i = 1, 72000 do
+		keep[i] = chunk .. tostring(i)
+	end
+	return #keep
+end)
+"#;
+    let dir = folder(&[("service.luau", script)]);
+    let (vm, described, _) = start(dir.path(), defaults).await;
+    described.unwrap();
+    let reply = ask(&vm, "big", json!({})).await.unwrap().unwrap();
+    assert_eq!(reply, json!(72000));
+    assert!(!vm.status().ended());
+}
+
+#[tokio::test]
 async fn the_sandbox_reads_only_the_plugins_own_files() {
     let outside = tempfile::tempdir().unwrap();
     std::fs::write(outside.path().join("secret.luau"), "return 'secret'").unwrap();

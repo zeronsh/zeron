@@ -25,8 +25,15 @@ local EditorMenu = require("@self/editor_menu")
 
 local split_grouped = ui.shared("split.grouped", {} :: { string })
 local split_dragging = ui.shared("split.dragging", false)
+local split_grouped_set = ui.computed(function(): { [string]: boolean }
+	local out: { [string]: boolean } = {}
+	for _, id in split_grouped:get() do
+		out[id] = true
+	end
+	return out
+end)
 local function in_split(id: string): boolean
-	return table.find(split_grouped:get(), id) ~= nil
+	return split_grouped_set:get()[id] == true
 end
 
 export type Session = {
@@ -820,10 +827,6 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 			end, agent(s, strong, cur)),
 		}
 	end
-	local function active(s: Session): boolean
-		local cur = index:get().by_id[s.id] or s
-		return cur.status ~= nil
-	end
 
 	local pr_badge = SessionRow.pr_badge
 	local subagents_pill = SessionRow.subagents
@@ -950,7 +953,7 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 			return markable() and is_marked(s.id)
 		end
 		local function strong(): boolean
-			return active(s) or is_open() or picked()
+			return cur().status ~= nil or is_open() or picked()
 		end
 		local function editing(): boolean
 			return not in_flyout and session_renaming:get() == s.id
@@ -1406,10 +1409,10 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 		unused: boolean?,
 	}
 	local UNIT: { [string]: number } = { m = 60, h = 3600, d = 86400, w = 604800 }
-	local function age(s: Session, made: boolean?): number
+	local function age_at(s: Session, made: boolean?, now: number): number
 		local t = if made then s.created or s.time else s.time
 		if type(t) == "number" then
-			return os.time() - t
+			return now - t
 		elseif type(t) == "string" then
 			local n, unit = string.match(t, "^(%d+)(%a)$")
 			local count = if n then tonumber(n) else nil
@@ -1423,61 +1426,82 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 	end
 	local function ordered(sessions: { Session }, placed: { [string]: string }): { Session }
 		local order: { [string]: number } = {}
+		local ages: { [string]: number } = {}
 		local sorted: { Session } = {}
+		local made = sort:peek() == "created"
+		local now = os.time()
 		for i, s in sessions do
-			order[s.id] = i
 			if not placed[s.id] then
+				order[s.id] = i
+				ages[s.id] = age_at(s, made, now)
 				table.insert(sorted, s)
 			end
 		end
-		local made = sort:peek() == "created"
-		table.sort(sorted, function(a: Session, b: Session): boolean
-			local x, y = age(a, made), age(b, made)
-			if x ~= y then
-				return x < y
-			end
-			return order[a.id] < order[b.id]
-		end)
+		if #sorted > 1 then
+			table.sort(sorted, function(a: Session, b: Session): boolean
+				local x, y = ages[a.id], ages[b.id]
+				if x ~= y then
+					return x < y
+				end
+				return order[a.id] < order[b.id]
+			end)
+		end
 		return sorted
 	end
 	local function by_recency(groups: { Group }): { Group }
 		local made = sort:peek() == "created"
+		local now = os.time()
 		local rank: { [Group]: number } = {}
 		local newest: { [Group]: number } = {}
 		for i, g in groups do
 			rank[g] = i
 			local first = listed(g.sessions)[1]
-			newest[g] = if first then age(first, made) else math.huge
+			newest[g] = if first then age_at(first, made, now) else math.huge
 		end
-		table.sort(groups, function(a: Group, b: Group): boolean
-			if newest[a] ~= newest[b] then
-				return newest[a] < newest[b]
-			end
-			return rank[a] < rank[b]
-		end)
+		if #groups > 1 then
+			table.sort(groups, function(a: Group, b: Group): boolean
+				if newest[a] ~= newest[b] then
+					return newest[a] < newest[b]
+				end
+				return rank[a] < rank[b]
+			end)
+		end
 		return groups
 	end
 	local function groups_of(by: Organize, placed: { [string]: string }): ({ Group }, string)
 		local ix = index:get()
 		local everything, devices = ix.everything, ix.devices
 		local levels = SessionRow.levels(by)
-		local function level_groups(level: string, subset: { [string]: boolean }?, prefix: string, outer: Group?): { Group }
+		local function level_groups(level: string, subset_list: { Session }?, prefix: string, outer: Group?): { Group }
 			local outer_device = if outer and outer.device and outer.device ~= UNKNOWN then outer.device else nil
 			local groups: { Group } = {}
 			if level == "project" then
-				for _, p in ix.projects do
-					local mine: { Session } = {}
-					for _, s in p.sessions do
-						if subset == nil or subset[s.id] then
-							table.insert(mine, s)
+				local by_proj: { [string]: { Session } }? = nil
+				if subset_list ~= nil then
+					local map: { [string]: { Session } } = {}
+					for _, s in subset_list do
+						local p = ix.project_of[s.id]
+						if p then
+							local bucket = map[p.id]
+							if not bucket then
+								bucket = {}
+								map[p.id] = bucket
+							end
+							table.insert(bucket, s)
 						end
 					end
-					if subset ~= nil and #mine == 0 then
-						continue
-					end
-					local own = ordered(mine, placed)
-					if subset ~= nil and #own == 0 then
-						continue
+					by_proj = map
+				end
+				for _, p in ix.projects do
+					local own: { Session }
+					if by_proj ~= nil then
+						local mine = by_proj[p.id]
+						if not mine or #mine == 0 then
+							continue
+						end
+						own = mine
+					else
+						own = ordered(p.sessions, placed)
 					end
 					table.insert(groups, {
 						key = `{prefix}project:{p.id}`,
@@ -1486,8 +1510,8 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 						new_in = true,
 						project = p.id,
 						device = outer_device,
-						empty = if subset == nil and p.empty == true and #p.sessions == 0 then true else nil,
-						unused = if subset == nil and p.unused == true and #p.sessions == 0 then true else nil,
+						empty = if subset_list == nil and p.empty == true and #p.sessions == 0 then true else nil,
+						unused = if subset_list == nil and p.unused == true and #p.sessions == 0 then true else nil,
 						shows_tile = function(): boolean
 							return details.project_icon:get()
 						end,
@@ -1515,16 +1539,27 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 					})
 				end
 			else
-				for _, d in devices do
-					local on: { Session } = {}
-					for _, s in everything do
-						if (s.device or UNKNOWN) == d and (subset == nil or subset[s.id]) then
-							table.insert(on, s)
-						end
+				local by_dev: { [string]: { Session } } = {}
+				local source = if subset_list ~= nil then subset_list else everything
+				for _, s in source do
+					local dev = s.device or UNKNOWN
+					local bucket = by_dev[dev]
+					if not bucket then
+						bucket = {}
+						by_dev[dev] = bucket
 					end
-					on = ordered(on, placed)
-					if subset ~= nil and #on == 0 then
-						continue
+					table.insert(bucket, s)
+				end
+				for _, d in devices do
+					local raw = by_dev[d]
+					local on: { Session }
+					if subset_list ~= nil then
+						if not raw or #raw == 0 then
+							continue
+						end
+						on = raw
+					else
+						on = if raw then ordered(raw, placed) else {}
 					end
 					local in_project = outer ~= nil and outer.project ~= nil and d ~= UNKNOWN
 					table.insert(groups, {
@@ -1547,11 +1582,7 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 			local groups = level_groups(levels[1], nil, "")
 			if levels[2] then
 				for _, g in groups do
-					local subset: { [string]: boolean } = {}
-					for _, s in listed(g.sessions) do
-						subset[s.id] = true
-					end
-					g.children = level_groups(levels[2], subset, `{g.key}/`, g)
+					g.children = level_groups(levels[2], listed(g.sessions), `{g.key}/`, g)
 				end
 			end
 			return groups, if levels[1] == "project" then "ds.sidebar.projects" else "ds.sidebar.devices"
@@ -2561,25 +2592,6 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 	end
 
 	local NONE = 0.001
-	local function row_height(it: Item, t: number, d: Drag?): number
-		local h: number
-		if it.kind == "gap" then
-			local g = it.gap :: Gap
-			h = g.h * value(g.a, t)
-		else
-			h = it.base()
-			if d and it.s and it.s.id == d.id then
-				h *= 1 - value(leaving, t)
-			end
-		end
-		for _, f in it.chain do
-			h *= value(f.h, t)
-		end
-		if it.grow then
-			h *= value(it.grow, t)
-		end
-		return math.max(h, NONE)
-	end
 	local function row_ink(it: Item, t: number): number
 		local o = if it.grow then value(it.grow, t) else 1
 		for _, f in it.chain do
@@ -3195,14 +3207,58 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 				slots:set(jumps)
 			end
 		end)
+		local base_heights = ui.computed(function(): { number }
+			local s = sh:get()
+			local is_compact = compact:get()
+			local show_loc = details.location:get()
+			local show_br = details.branch:get()
+			local ix = index:get()
+			local gap_after = list_gap()
+			local out = table.create(#s.items, 0) :: { number }
+			for i, it in s.items do
+				if it.kind == "session" then
+					if is_compact then
+						out[i] = SLOT + gap_after
+					else
+						local sess = it.s :: Session
+						local stored = ix.archived[sess.id]
+						local proj = ix.project_of[sess.id] or (if stored and stored.project then ix.by_project[stored.project] else nil)
+						local det = SessionRow.detail(if proj then proj.name else nil, sess.device, sess.branch, it.by :: Organize, show_loc, show_br)
+						out[i] = (if det == "" then SLOT else TALL) + gap_after
+					end
+				elseif it.kind == "gap" then
+					out[i] = 0
+				else
+					out[i] = it.base()
+				end
+			end
+			return out
+		end)
 		local heights = ui.computed(function(): { number }
 			local s = sh:get()
+			local bases = base_heights:get()
 			local t = clock:get()
 			local d = drag:get()
 			local out = table.create(#s.items) :: { number }
 			local total = 0
 			for i, it in s.items do
-				local h = row_height(it, t, d)
+				local h: number
+				if it.kind == "gap" then
+					local g = it.gap :: Gap
+					h = g.h * value(g.a, t)
+				else
+					h = bases[i]
+					if d and it.s and it.s.id == d.id then
+						h *= 1 - value(leaving, t)
+					end
+				end
+				for _, f in it.chain do
+					h *= value(f.h, t)
+				end
+				if it.grow then
+					h *= value(it.grow, t)
+				end
+				h = math.max(h, NONE)
 				out[i] = h
 				total += h
 			end
@@ -3790,13 +3846,15 @@ fn layer(input:LayerInput)->vec4<f32> {
 				end
 				return out
 			end)
-			local function now(key: string): Held?
+			local held_by_key = ui.computed(function(): { [string]: Held }
+				local map: { [string]: Held } = {}
 				for _, h in held:get() do
-					if h.key == key then
-						return h
-					end
+					map[h.key] = h
 				end
-				return nil
+				return map
+			end)
+			local function now(key: string): Held?
+				return held_by_key:get()[key]
 			end
 			local function sessions(key: string): () -> { Session }
 				return function(): { Session }

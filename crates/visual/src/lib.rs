@@ -28,9 +28,9 @@ pub use scene::{
 pub use style::{Align, CHART_SERIES, Color, Justify, TOKEN_NAMES, TextSize, Token, Weight};
 
 pub const MAX_SCRIPT_BYTES: usize = 256 * 1024;
-const MEMORY_LIMIT: usize = 64 * 1024 * 1024;
-const CALL_BUDGET: Duration = Duration::from_millis(250);
-const DRAW_BUDGET: Duration = Duration::from_millis(60);
+const MEMORY_LIMIT: usize = 512 * 1024 * 1024;
+const CALL_BUDGET: Duration = Duration::from_millis(1000);
+const DRAW_BUDGET: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{message}")]

@@ -102,17 +102,26 @@ function M.pick(text: string, caret: number, item: Item, sources: Sources): (num
 	return t.from, t.to, replacement, token
 end
 
+local lower_cache: { [Item]: { label: string, value: string } } = setmetatable({}, { __mode = "k" }) :: any
+
 function M.filter(items: { Item }, query: string): { Item }
 	local q = string.lower(query)
 	if q == "" then
 		return items
 	end
+	local qlen = #q
 	local starts: { Item } = {}
 	local holds: { Item } = {}
 	for _, it in items do
-		local label = string.lower(it.label)
-		local value = string.lower(it.value)
-		if string.sub(label, 1, #q) == q or string.sub(value, 1, #q) == q then
+		local cached = lower_cache[it]
+		if not cached then
+			local label = string.lower(it.label)
+			local value = if it.value == it.label then label else string.lower(it.value)
+			cached = { label = label, value = value }
+			lower_cache[it] = cached
+		end
+		local label, value = cached.label, cached.value
+		if string.sub(label, 1, qlen) == q or string.sub(value, 1, qlen) == q then
 			table.insert(starts, it)
 		elseif string.find(label, q, 1, true) or string.find(value, q, 1, true) then
 			table.insert(holds, it)
@@ -124,8 +133,34 @@ function M.filter(items: { Item }, query: string): { Item }
 	return starts
 end
 
-function M.short(items: { Item }, item: Item): string
-	local function tail(path: string, parts: number): string
+local function path_tail(path: string, parts: number): string
+	local len = #path
+	local end_pos = len
+	while end_pos > 0 and string.byte(path, end_pos) == 47 do
+		end_pos -= 1
+	end
+	if end_pos == 0 then
+		return ""
+	end
+	local found = 0
+	local i = end_pos
+	local seg_start = end_pos
+	while i >= 1 do
+		if string.byte(path, i) == 47 then
+			found += 1
+			if found == parts then
+				break
+			end
+			while i > 1 and string.byte(path, i - 1) == 47 do
+				i -= 1
+			end
+		else
+			seg_start = i
+		end
+		i -= 1
+	end
+	local slice = string.sub(path, seg_start, end_pos)
+	if string.find(slice, "//", 1, true) then
 		local segments: { string } = {}
 		for seg in string.gmatch(path, "[^/]+") do
 			table.insert(segments, seg)
@@ -133,12 +168,16 @@ function M.short(items: { Item }, item: Item): string
 		local from = math.max(1, #segments - parts + 1)
 		return table.concat(segments, "/", from)
 	end
+	return slice
+end
+
+function M.short(items: { Item }, item: Item): string
 	local parts = 1
 	while parts < 8 do
-		local mine = tail(item.value, parts)
+		local mine = path_tail(item.value, parts)
 		local clash = false
 		for _, other in items do
-			if other.value ~= item.value and tail(other.value, parts) == mine then
+			if other.value ~= item.value and path_tail(other.value, parts) == mine then
 				clash = true
 				break
 			end

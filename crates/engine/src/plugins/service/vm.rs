@@ -18,6 +18,7 @@ const MAX_SCRIPT_BYTES: usize = 1 << 20;
 pub const MAX_STORE_BYTES: usize = 1 << 20;
 const MAX_DEPTH: usize = 64;
 const OUT_OF_MEMORY: &str = "not enough memory";
+const IDLE_GC_THRESHOLD: usize = 32 << 20;
 
 #[derive(Debug, Clone)]
 pub struct Limits {
@@ -29,8 +30,8 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            memory: 64 << 20,
-            slice: Duration::from_secs(2),
+            memory: 0,
+            slice: Duration::MAX,
             drain: Duration::from_secs(60),
         }
     }
@@ -327,11 +328,16 @@ fn run(
             return;
         }
     };
+    let needs_gc = Cell::new(false);
     let enter = |f: &dyn Fn() -> mlua::Result<()>| -> mlua::Result<()> {
-        deadline.set(Some(Instant::now() + limits.slice));
+        let next_deadline = (limits.slice != Duration::MAX)
+            .then(|| Instant::now().checked_add(limits.slice))
+            .flatten();
+        deadline.set(next_deadline);
         let result = f();
         deadline.set(None);
         status.touch();
+        needs_gc.set(true);
         if let Err(mlua::Error::MemoryError(_)) = &result {
             state.dead.set(true);
         }
@@ -371,6 +377,12 @@ fn run(
         {
             let _ = enter(&|| entry.stopping.call::<()>(()));
             break;
+        }
+        if needs_gc.get() && !status.busy() {
+            needs_gc.set(false);
+            if lua.used_memory() > IDLE_GC_THRESHOLD {
+                let _ = lua.gc_collect();
+            }
         }
         let mut wake = state.sleepers.borrow().peek().map(|Reverse((at, _))| *at);
         if let Some(at) = state.watch_due() {
@@ -490,22 +502,24 @@ fn setup(
     )
     .map_err(fail)?;
     lua.set_memory_limit(spec.limits.memory).map_err(fail)?;
-    let ticks = Cell::new(0u32);
-    let watched = deadline.clone();
-    lua.set_interrupt(move |_| {
-        let tick = ticks.get().wrapping_add(1);
-        ticks.set(tick);
-        if tick.is_multiple_of(256)
-            && let Some(deadline) = watched.get()
-            && Instant::now() > deadline
-        {
-            return Err(mlua::Error::RuntimeError(
-                "the service ran past its time budget (an endless loop, or too much work at once: await between parts)"
-                    .into(),
-            ));
-        }
-        Ok(VmState::Continue)
-    });
+    if spec.limits.slice != Duration::MAX {
+        let ticks = Cell::new(0u32);
+        let watched = deadline.clone();
+        lua.set_interrupt(move |_| {
+            let tick = ticks.get().wrapping_add(1);
+            ticks.set(tick);
+            if tick.is_multiple_of(256)
+                && let Some(deadline) = watched.get()
+                && Instant::now() > deadline
+            {
+                return Err(mlua::Error::RuntimeError(
+                    "the service ran past its time budget (an endless loop, or too much work at once: await between parts)"
+                        .into(),
+                ));
+            }
+            Ok(VmState::Continue)
+        });
+    }
 
     let globals = lua.globals();
     for name in ["loadstring", "require"] {
