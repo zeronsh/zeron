@@ -34,7 +34,9 @@ const FIELD_RE = /^[a-zA-Z][a-zA-Z0-9]{0,63}$/;
 const HLC_RE = /^\d{13}-\d{6}-[A-Za-z0-9_-]{1,128}$/;
 export const MAX_OP_BYTES = 16 * 1024;
 
-export const validateOp = (op: Op): string | null => {
+export const validateOp = (op: Op): string | null => validateShape(op) ?? validateKindFields(op);
+
+export const validateShape = (op: Op): string | null => {
   if (!KIND_RE.test(op.kind)) return "bad kind";
   if (!ID_RE.test(op.id)) return "bad id";
   if (op.op !== "upsert" && op.op !== "update" && op.op !== "delete") return "bad op";
@@ -56,6 +58,12 @@ export const validateOp = (op: Op): string | null => {
     }
   }
   if (JSON.stringify(op).length > MAX_OP_BYTES) return "op too large";
+  return null;
+};
+
+/** The fields some kinds allow: a newer room may allow more, so an op
+ * refused here may pass once it is deployed. */
+export const validateKindFields = (op: Op): string | null => {
   if (op.kind === "sidebarPins") {
     if (op.op === "delete") return "pins use explicit membership, not row deletion";
     for (const [key, value] of Object.entries(op.set ?? {})) {

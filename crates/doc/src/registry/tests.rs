@@ -981,6 +981,38 @@ fn state_frames_delta_replace_and_reseed() {
 }
 
 #[test]
+fn a_write_queued_behind_a_batch_held_over_https_waits_for_it() {
+    // The HTTPS fallback holds the upsert creating a chat when the socket
+    // comes back; a rename queued meanwhile must not reach the room first
+    // (an update on a row not yet there is acked as a no-op).
+    let mut doc = RegistryDoc::new("dev-a");
+    doc.upsert_chat(&chat("chat-1", "dev-a")).unwrap();
+    let https = doc.take_pushable_over_https();
+    assert_eq!(https.len(), 1);
+    assert!(doc.rename_chat("chat-1", "Renamed").unwrap());
+    assert!(doc.take_pushable().is_empty(), "the socket waits behind it");
+    // A socket drop leaves what HTTPS holds its own.
+    doc.mark_disconnected();
+    assert!(doc.take_pushable().is_empty());
+    assert_eq!(doc.take_pushable_over_https().len(), 1, "HTTPS goes on in order");
+    doc.release_https();
+    // Released, the socket takes both, the upsert first.
+    let socket = doc.take_pushable();
+    assert_eq!(socket.len(), 2);
+    assert_eq!(socket[0].batch, https[0].batch);
+    assert!(socket[1].ops.iter().any(|op| op.id == "chat-1"
+        && op.set.as_ref().and_then(|s| s.get("title")) == Some(&serde_json::json!("Renamed"))));
+    // Acked over HTTPS instead, the socket goes straight on to the rename.
+    let mut doc = RegistryDoc::new("dev-a");
+    doc.upsert_chat(&chat("chat-1", "dev-a")).unwrap();
+    let https = doc.take_pushable_over_https();
+    assert!(doc.rename_chat("chat-1", "Renamed").unwrap());
+    assert!(doc.take_pushable().is_empty());
+    assert!(doc.ack_batch(&https[0].batch, 1));
+    assert_eq!(doc.take_pushable().len(), 1);
+}
+
+#[test]
 fn reconnect_replay_is_idempotent() {
     let mut doc = RegistryDoc::new("dev-a");
     doc.upsert_chat(&chat("chat-1", "dev-a")).unwrap();
@@ -3191,6 +3223,499 @@ fn plugin_switch_rows_survive_builds_that_cant_read_them() {
     let seeded = applied(None, &row_to_seed_op(&kept));
     assert_eq!(seeded.fields["on"], json!({ "scope": "x" }));
     assert_eq!(seeded.clocks["on"], hlc_by(5_000, "laptop"), "re-seeded with its own clock");
+}
+
+// ── the room's op size limit ────────────────────────────────────────────────
+
+/// The shape the room refused for good: an agent's background shell whose
+/// command is an 11 KB heredoc, listed again as its description (field
+/// incident: 176 queued rewrites of three such rows, 23 KB each).
+fn heredoc_session(chat: &str, at: i64) -> Session {
+    let heredoc = format!(
+        "cat > tests/settings.rs <<'EOF'\n{}EOF",
+        "// settings test line\n".repeat(530)
+    );
+    let mut row = session(chat, "dev-a", SessionStatus::Idle);
+    row.updated_at = ts(at);
+    row.background_tasks = vec![zeron_proto::BackgroundTask {
+        id: "bgsh".into(),
+        command: heredoc.clone(),
+        description: Some(heredoc),
+        started_at: ts(3_100),
+    }];
+    row
+}
+
+/// What re-sending `batches` costs: their push frames as the client sends
+/// them, every one again on each reconnect while the room refuses them.
+fn push_frame_bytes(batches: &[PendingBatch]) -> usize {
+    batches
+        .iter()
+        .map(|b| {
+            serde_json::to_vec(&json!({ "t": "push", "batch": b.batch, "ops": b.ops }))
+                .unwrap()
+                .len()
+        })
+        .sum()
+}
+
+/// A write an older build could queue: one op whose JSON is `bytes` long.
+fn raw_op_of_len(id: &str, bytes: usize) -> RowOp {
+    let mut op = RowOp {
+        kind: "chats".into(),
+        id: id.into(),
+        op: OpKind::Upsert,
+        set: Some(BTreeMap::from([("note".to_string(), json!(""))])),
+        hlc: hlc(4_000),
+        clocks: None,
+    };
+    let base = serde_json::to_vec(&op).unwrap().len();
+    op.set
+        .as_mut()
+        .unwrap()
+        .insert("note".into(), json!("n".repeat(bytes - base)));
+    assert_eq!(serde_json::to_vec(&op).unwrap().len(), bytes);
+    op
+}
+
+fn single(batch: &str, op: RowOp) -> PendingBatch {
+    PendingBatch {
+        batch: batch.into(),
+        ops: vec![op],
+        in_flight: false,
+        over_https: false,
+        held: false,
+    }
+}
+
+fn queued(doc: &RegistryDoc) -> Vec<(String, Vec<String>)> {
+    doc.pending
+        .iter()
+        .map(|b| (b.batch.clone(), b.ops.iter().map(|o| o.id.clone()).collect()))
+        .collect()
+}
+
+#[test]
+fn a_session_with_a_long_background_command_queues_only_ops_that_fit() {
+    let mut doc = RegistryDoc::new("dev-a");
+    doc.mark_saved();
+    for i in 0..176 {
+        doc.upsert_session(&heredoc_session("chat-1", 4_000 + i * 10_000))
+            .unwrap();
+    }
+    assert!(doc.pending_ops().all(fits_op_budget));
+    // Small again, the keepalive rewrites coalesce: the run's head plus one.
+    assert_eq!(doc.pending_ops_len(), 2);
+    let read = doc.read_sessions().unwrap();
+    let task = &read[0].background_tasks[0];
+    assert!(task.command.len() <= SYNCED_TASK_COMMAND_BYTES);
+    assert!(task.command.starts_with("cat > tests/settings.rs") && task.command.ends_with('…'));
+    assert_eq!(task.description, None, "a description that repeats the command is dropped");
+
+    let reconnect = push_frame_bytes(&doc.pending);
+    let save = doc.delta_bytes().unwrap().unwrap().len();
+    eprintln!(
+        "176 heredoc session rewrites: {} queued ops, {reconnect} bytes re-sent per reconnect, \
+         {save} bytes per registry save",
+        doc.pending_ops_len()
+    );
+    assert!(reconnect < 4 * 1024, "{reconnect}");
+    assert!(save < 8 * 1024, "{save}");
+}
+
+#[test]
+fn a_session_waiting_on_long_commands_queues_only_ops_that_fit_and_coalesces() {
+    // The agent waits on two heredoc shells with no description: each
+    // label is the whole command, 22 KB of `waiting` uncapped. Split to
+    // fit, every keepalive was a 2-op batch that never coalesced.
+    let mut doc = RegistryDoc::new("dev-a");
+    doc.mark_saved();
+    let waiting_row = |at: i64| {
+        let mut row = heredoc_session("chat-1", at);
+        let heredoc = row.background_tasks[0].command.clone();
+        row.waiting = Some(zeron_proto::SessionWaiting {
+            since: ts(3_200),
+            on: ["bgsh", "bgsh2"]
+                .map(|id| zeron_proto::WaitingOn {
+                    id: id.into(),
+                    kind: zeron_proto::WaitingKind::Process,
+                    label: heredoc.clone(),
+                    child_chat_id: None,
+                    device_id: None,
+                    harness: None,
+                    started_at: None,
+                })
+                .into(),
+        });
+        row
+    };
+    for i in 0..176 {
+        doc.upsert_session(&waiting_row(4_000 + i * 10_000))
+            .unwrap();
+    }
+    assert!(doc.pending_ops().all(fits_op_budget));
+    assert_eq!(doc.pending_ops_len(), 2, "the keepalive rewrites coalesce");
+    let waiting = doc.read_sessions().unwrap()[0].waiting.clone().unwrap();
+    assert_eq!(waiting.since, ts(3_200));
+    assert_eq!(
+        waiting.on.iter().map(|o| o.id.as_str()).collect::<Vec<_>>(),
+        ["bgsh", "bgsh2"]
+    );
+    for on in &waiting.on {
+        assert_eq!(on.kind, zeron_proto::WaitingKind::Process);
+        assert!(on.label.len() <= SYNCED_WAITING_LABEL_BYTES);
+        assert!(on.label.starts_with("cat > tests/settings.rs") && on.label.ends_with('…'));
+    }
+    let reconnect = push_frame_bytes(&doc.pending);
+    assert!(reconnect < 6 * 1024, "{reconnect}");
+}
+
+#[test]
+fn a_split_op_keeps_its_pieces_in_one_batch() {
+    let mut doc = RegistryDoc::new("dev-a");
+    let mut ops: Vec<RowOp> = (0..399)
+        .map(|i| raw_op_of_len(&format!("c-{i}"), 200))
+        .collect();
+    let mut big = raw_op_of_len("big", 200);
+    for f in ["a", "b", "c"] {
+        big.set.as_mut().unwrap().insert(f.into(), json!("x".repeat(7_000)));
+    }
+    ops.push(big);
+    doc.enqueue_ops(ops);
+    let holding: Vec<usize> = doc
+        .pending
+        .iter()
+        .map(|b| b.ops.iter().filter(|o| o.id == "big").count())
+        .filter(|&n| n > 0)
+        .collect();
+    assert_eq!(holding.len(), 1);
+    assert!(holding[0] > 1);
+    assert!(doc.pending.iter().all(|b| b.ops.len() <= 400));
+}
+
+fn assert_batches_sendable(doc: &RegistryDoc) {
+    for b in &doc.pending {
+        let frame = serde_json::to_vec(&json!({ "t": "push", "batch": b.batch, "ops": b.ops }))
+            .unwrap()
+            .len();
+        assert!(b.ops.len() <= MAX_OPS_PER_BATCH, "{} ops", b.ops.len());
+        assert!(frame < 1_000_000, "{frame} bytes");
+    }
+}
+
+#[test]
+fn a_write_heavier_than_a_frame_is_split_into_batches_that_send() {
+    let ops: Vec<RowOp> = (0..400)
+        .map(|i| raw_op_of_len(&format!("c-{i}"), 12_000))
+        .collect();
+    let ids: Vec<String> = ops.iter().map(|o| o.id.clone()).collect();
+    let mut doc = RegistryDoc::new("dev-a");
+    doc.enqueue_ops(ops);
+    assert!(doc.pending.len() > 1);
+    assert_batches_sendable(&doc);
+    let queued: Vec<String> = doc.pending_ops().map(|o| o.id.clone()).collect();
+    assert_eq!(queued, ids);
+}
+
+#[test]
+fn load_splits_a_queued_batch_too_big_to_send() {
+    let ops: Vec<RowOp> = (0..400)
+        .map(|i| raw_op_of_len(&format!("c-{i}"), 12_000))
+        .collect();
+    let ids: Vec<String> = ops.iter().map(|o| o.id.clone()).collect();
+    let mut doc = RegistryDoc::new("dev-a");
+    doc.pending.push(PendingBatch {
+        batch: "b-old".into(),
+        ops,
+        in_flight: false,
+        over_https: false,
+        held: false,
+    });
+    let bytes = doc.to_bytes().unwrap();
+    let (loaded, _) = RegistryDoc::from_saved(&bytes, &[], &[], "dev-a").unwrap();
+    assert!(loaded.pending.len() > 1);
+    assert!(loaded.pending.iter().all(|b| b.batch != "b-old"));
+    assert_batches_sendable(&loaded);
+    let queued: Vec<String> = loaded.pending_ops().map(|o| o.id.clone()).collect();
+    assert_eq!(queued, ids);
+}
+
+#[test]
+fn a_short_waiting_label_syncs_as_is() {
+    let mut doc = RegistryDoc::new("dev-a");
+    let mut row = session("chat-1", "dev-a", SessionStatus::Idle);
+    row.waiting = Some(zeron_proto::SessionWaiting {
+        since: ts(3_200),
+        on: vec![zeron_proto::WaitingOn {
+            id: "agent-1".into(),
+            kind: zeron_proto::WaitingKind::Agent,
+            label: "Review the diff".into(),
+            child_chat_id: Some("child-1".into()),
+            device_id: Some("dev-b".into()),
+            harness: None,
+            started_at: Some(ts(3_100)),
+        }],
+    });
+    doc.upsert_session(&row).unwrap();
+    assert_eq!(doc.read_sessions().unwrap(), vec![row]);
+}
+
+#[test]
+fn a_description_is_kept_when_it_says_something_else() {
+    let mut doc = RegistryDoc::new("dev-a");
+    let mut row = session("chat-1", "dev-a", SessionStatus::Working);
+    row.background_tasks = vec![zeron_proto::BackgroundTask {
+        id: "bgsh".into(),
+        command: "npm run dev".into(),
+        description: Some("Start the dev server".into()),
+        started_at: ts(3_100),
+    }];
+    doc.upsert_session(&row).unwrap();
+    assert_eq!(doc.read_sessions().unwrap(), vec![row]);
+}
+
+#[test]
+fn any_write_over_the_limit_is_split_into_ops_that_fit_and_replicates_whole() {
+    let mut host = RegistryDoc::new("host");
+    let mut viewer = RegistryDoc::new("viewer");
+    // A chat row whose fields together pass the limit, each one well under.
+    let mut chat_row = chat("chat-1", "host");
+    chat_row.title = Some("t".repeat(9_000));
+    chat_row.last_message_preview = Some("p".repeat(9_000));
+    host.upsert_chat(&chat_row).unwrap();
+    assert!(host.pending_ops_len() > 1);
+    assert!(host.pending_ops().all(fits_op_budget));
+    let mut server = HashMap::new();
+    let mut seq = 0;
+    server_round(&mut server, &mut seq, &mut [&mut host, &mut viewer]);
+    let seen = viewer.read_chats().unwrap();
+    assert_eq!(seen[0].title, chat_row.title);
+    assert_eq!(seen[0].last_message_preview, chat_row.last_message_preview);
+}
+
+#[test]
+fn load_fits_the_writes_the_room_can_never_accept_and_keeps_the_rest_as_is() {
+    let mut old = RegistryDoc::new("dev-a");
+    old.pending = vec![
+        single("b-1", raw_op_of_len("good-1", 900)),
+        single("b-2", raw_op_of_len("too-big-1", 23_234)),
+        single("b-3", raw_op_of_len("good-2", 900)),
+        // Exactly at the limit: the room takes it, so it stays as is.
+        single("b-4", raw_op_of_len("at-limit", MAX_OP_BYTES)),
+        single("b-5", raw_op_of_len("one-past", MAX_OP_BYTES + 1)),
+        PendingBatch {
+            batch: "b-6".into(),
+            ops: vec![raw_op_of_len("good-3", 900), raw_op_of_len("too-big-2", 24_000)],
+            in_flight: false,
+            over_https: false,
+            held: false,
+        },
+        single("b-7", raw_op_of_len("good-4", 900)),
+    ];
+    let bytes = old.to_bytes().unwrap();
+    let loaded = RegistryDoc::from_bytes(&bytes, "dev-a").unwrap();
+    // Every write stays, in its batch and in order.
+    let kept = vec![
+        ("b-1".to_string(), vec!["good-1".to_string()]),
+        ("b-2".to_string(), vec!["too-big-1".to_string()]),
+        ("b-3".to_string(), vec!["good-2".to_string()]),
+        ("b-4".to_string(), vec!["at-limit".to_string()]),
+        ("b-5".to_string(), vec!["one-past".to_string()]),
+        ("b-6".to_string(), vec!["good-3".to_string(), "too-big-2".to_string()]),
+        ("b-7".to_string(), vec!["good-4".to_string()]),
+    ];
+    assert_eq!(queued(&loaded), kept);
+    // Those over the limit now fit it (their note cut); the rest are untouched.
+    let before: Vec<&RowOp> = old.pending.iter().flat_map(|b| &b.ops).collect();
+    for (was, now) in before.iter().zip(loaded.pending_ops()) {
+        assert!(fits_op_budget(now), "{} still over the limit", now.id);
+        let note = now.set.as_ref().unwrap()["note"].as_str().unwrap();
+        if op_budget::never_accepted(was).is_some() {
+            assert!(note.ends_with('…'), "{} not cut", now.id);
+        } else {
+            assert_eq!(now, *was);
+        }
+    }
+    // A sweep that finds nothing changes nothing.
+    let again = RegistryDoc::from_bytes(&loaded.to_bytes().unwrap(), "dev-a").unwrap();
+    assert_eq!(queued(&again), kept);
+    assert!(again.pending_ops().eq(loaded.pending_ops()));
+}
+
+#[test]
+fn load_keeps_the_create_a_queued_update_needs_when_it_was_over_the_limit() {
+    // An older build queued a chat create over the limit (a long title and
+    // preview), then its archive on its own (merged, it was too big).
+    let mut old = RegistryDoc::new("dev-a");
+    let create = RowOp {
+        kind: KIND_CHATS.into(),
+        id: "chat-1".into(),
+        op: OpKind::Upsert,
+        set: Some(fields([
+            ("deviceId", json!("dev-a")),
+            ("title", json!("t".repeat(9_000))),
+            ("lastMessagePreview", json!("p".repeat(9_000))),
+        ])),
+        hlc: hlc(4_000),
+        clocks: None,
+    };
+    assert!(op_budget::never_accepted(&create).is_some());
+    let archive = RowOp {
+        kind: KIND_CHATS.into(),
+        id: "chat-1".into(),
+        op: OpKind::Update,
+        set: Some(fields([("archived", json!(true))])),
+        hlc: hlc(5_000),
+        clocks: None,
+    };
+    old.pending = vec![single("b-1", create), single("b-2", archive)];
+    let mut loaded = RegistryDoc::from_bytes(&old.to_bytes().unwrap(), "dev-a").unwrap();
+
+    // Replayed into an empty room that, as the real one, refuses a batch
+    // with an op over the limit and takes an update of a missing row as a
+    // no-op: the chat is there, whole and archived. With the create
+    // dropped on load, the archive was acked as a no-op and nothing was.
+    let mut room: HashMap<(String, String), RegistryRow> = HashMap::new();
+    for batch in loaded.take_pushable() {
+        assert!(batch.ops.iter().all(fits_op_budget));
+        for op in &batch.ops {
+            let key = (op.kind.clone(), op.id.clone());
+            if let (Some(next), true) = apply_op(room.get(&key), op) {
+                room.insert(key, next);
+            }
+        }
+        loaded.ack_batch(&batch.batch, 1);
+    }
+    let row = room
+        .get(&(KIND_CHATS.to_string(), "chat-1".to_string()))
+        .expect("the chat reached the room");
+    assert_eq!(row.fields["archived"], json!(true));
+    assert_eq!(row.fields["title"], json!("t".repeat(9_000)));
+    assert_eq!(row.fields["lastMessagePreview"], json!("p".repeat(9_000)));
+    assert_eq!(loaded.pending_len(), 0);
+}
+
+#[test]
+fn a_restart_in_the_middle_of_the_sweep_loses_no_write() {
+    let mut old = RegistryDoc::new("dev-a");
+    old.pending = vec![
+        single("b-1", raw_op_of_len("good-1", 900)),
+        single("b-2", raw_op_of_len("too-big", 23_234)),
+        single("b-3", raw_op_of_len("good-2", 900)),
+    ];
+    let base = old.to_bytes().unwrap();
+
+    // Swept on load, a new write queued and saved as a delta on the old
+    // whole save; then the process stops.
+    let mut first = RegistryDoc::from_bytes(&base, "dev-a").unwrap();
+    first.mark_saved();
+    first.upsert_chat(&chat("chat-new", "dev-a")).unwrap();
+    let delta = first.delta_bytes().unwrap().unwrap();
+    let expected = queued(&first);
+    assert_eq!(
+        expected.iter().map(|(_, ids)| ids.concat()).collect::<Vec<_>>(),
+        ["good-1", "too-big", "good-2", "chat-new"]
+    );
+
+    // Loaded from the whole save plus that delta: the same queue.
+    let (second, clean) = RegistryDoc::from_saved(&base, &[delta], &[], "dev-a").unwrap();
+    assert!(clean);
+    assert_eq!(queued(&second), expected);
+    assert!(second.pending_ops().eq(first.pending_ops()));
+
+    // Stopped before any save after the sweep: the old save sweeps again
+    // to the same writes.
+    let (third, _) = RegistryDoc::from_saved(&base, &[], &[], "dev-a").unwrap();
+    assert_eq!(queued(&third), expected[..3].to_vec());
+    assert!(third.pending_ops().eq(first.pending_ops().take(3)));
+}
+
+#[test]
+fn a_held_batch_holds_back_the_writes_to_its_rows_on_either_transport_until_acked() {
+    let mut doc = RegistryDoc::new("dev-a");
+    doc.upsert_chat(&chat("chat-1", "dev-a")).unwrap();
+    // HTTPS takes the create; the rename, queued meanwhile, is a batch of
+    // its own, and so is an unrelated chat.
+    let create = doc.take_pushable_over_https();
+    assert!(doc.rename_chat("chat-1", "Renamed").unwrap());
+    doc.upsert_chat(&chat("chat-2", "dev-a")).unwrap();
+    assert_eq!(doc.pending_len(), 3);
+    let rename = doc.pending[1].batch.clone();
+    // The room refuses the create, not for good.
+    assert!(doc.hold_batch(&create[0].batch));
+    assert!(doc.is_held(&create[0].batch));
+    doc.release_https();
+    let sent = |batches: Vec<PendingBatch>| batches.into_iter().map(|b| b.batch).collect::<Vec<_>>();
+    let unrelated = doc.pending[2].batch.clone();
+    let without_rename = vec![create[0].batch.clone(), unrelated.clone()];
+    // Handed to the socket: it retries the create and sends the unrelated
+    // chat, not the rename (it would be a no-op, acked, if the create is
+    // refused again).
+    assert_eq!(sent(doc.take_pushable()), without_rename);
+    assert!(doc.take_pushable().is_empty());
+    doc.mark_disconnected();
+    // Back on HTTPS, the same.
+    assert_eq!(sent(doc.take_pushable_over_https()), without_rename);
+    doc.release_https();
+    // After a restart too (and the load's compaction doesn't fold the
+    // rename into the held create).
+    let mut restored = RegistryDoc::from_bytes(&doc.to_bytes().unwrap(), "dev-a").unwrap();
+    assert_eq!(sent(restored.take_pushable()), without_rename);
+    // The create acked: the rename goes.
+    assert!(restored.ack_batch(&create[0].batch, 1));
+    assert_eq!(sent(restored.take_pushable()), vec![rename]);
+}
+
+#[test]
+fn a_state_older_than_the_cursor_now_is_dropped_and_one_from_a_room_behind_it_is_not() {
+    let mut doc = RegistryDoc::new("dev-a");
+    let op = |op: OpKind, title: &str, ms| RowOp {
+        kind: KIND_CHATS.into(),
+        id: "chat-1".into(),
+        op,
+        set: Some(fields([("title", json!(title))])),
+        hlc: hlc_by(ms, "dev-b"),
+        clocks: None,
+    };
+    let mut old = applied(None, &op(OpKind::Upsert, "Old", 10));
+    old.seq = 1;
+    let mut new = applied(Some(&old), &op(OpKind::Update, "New", 20));
+    new.seq = 2;
+    // A pull asked at cursor 0 and answered at seq 1; while it was on its
+    // way the socket applied seq 1 and 2.
+    assert!(doc.apply_rows(1, vec![old.clone()]));
+    assert!(doc.apply_rows(2, vec![new]));
+    let title = |doc: &RegistryDoc| doc.authoritative[KIND_CHATS]["chat-1"].fields["title"].clone();
+    assert_eq!(doc.apply_state_since(0, 1, false, 0, vec![old.clone()]), None);
+    assert_eq!(title(&doc), json!("New"));
+    assert_eq!(doc.cursor(), 2);
+    // A full answer as old isn't a wiped room: nothing is re-seeded.
+    assert_eq!(doc.apply_state_since(0, 1, true, 0, vec![old.clone()]), None);
+    assert_eq!(doc.pending_len(), 0);
+    assert_eq!(title(&doc), json!("New"));
+    // An answer as new as the cursor applies.
+    assert_eq!(
+        doc.apply_state_since(0, 2, false, 0, vec![]),
+        Some(StateOutcome::Delta)
+    );
+    // A room behind the cursor it was asked at was wiped: re-seeded.
+    assert_eq!(
+        doc.apply_state_since(2, 0, true, 0, vec![]),
+        Some(StateOutcome::Reseeded)
+    );
+    assert_eq!(doc.cursor(), 0);
+    assert!(doc.pending_len() > 0);
+}
+
+#[test]
+fn a_batch_the_room_refused_for_good_is_dropped_and_the_rest_stay() {
+    let mut doc = RegistryDoc::new("dev-a");
+    doc.upsert_chat(&chat("chat-1", "dev-a")).unwrap();
+    doc.upsert_chat(&chat("chat-2", "dev-a")).unwrap();
+    let pushed = doc.take_pushable();
+    assert!(doc.reject_batch(&pushed[0].batch, "chats/chat-1: bad id"));
+    assert!(!doc.reject_batch(&pushed[0].batch, "again"));
+    assert_eq!(queued(&doc), vec![(pushed[1].batch.clone(), vec!["chat-2".to_string()])]);
 }
 
 #[test]
