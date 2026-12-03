@@ -725,4 +725,119 @@ describe("Zeron Pages (MCP + Admin API + isolated pages.zeron.sh)", () => {
     expect(asset503.status).toBe(503);
     expect(executedSql.some((s) => /\b(CREATE|ALTER)\s+TABLE\b/i.test(s))).toBe(false);
   });
+
+  it("hardening v4: guards unchanged-content visibility updates by version/hash and retries concurrent page version collisions", async () => {
+    const customEnv = makeEnv();
+    const htmlA = "<!doctype html><html><body><h1>Private Doc A</h1></body></html>";
+    const htmlB = "<!doctype html><html><body><h1>Replacement Private Doc B</h1></body></html>";
+
+    // [f_6] Page v1 starts private with HTML A.
+    const created = await mcpCall(customEnv, "publish_page", {
+      slug: "vis-race-page",
+      title: "Doc A",
+      visibility: "private",
+      html: htmlA
+    });
+    const pageId = (created.result?.structuredContent as { page: { id: string } }).page.id;
+
+    // Simulate Admin X publishing unchanged HTML A with visibility: "public" while Admin Y
+    // concurrently commits HTML B with visibility: "private" right before X's UPDATE runs!
+    let injectedY = false;
+    const realPrepare = customEnv.ERRORS_DB!.prepare.bind(customEnv.ERRORS_DB!);
+    const racingVisDb = {
+      prepare: (sql: string) => {
+        const stmt = realPrepare(sql);
+        if (sql.includes("UPDATE admin_pages") && sql.includes("current_version =") && sql.includes("current_hash =")) {
+          const origBind = stmt.bind.bind(stmt);
+          return {
+            ...stmt,
+            bind: (...vals: unknown[]) => {
+              const bound = origBind(...vals);
+              const origRun = bound.run.bind(bound);
+              return {
+                ...bound,
+                run: async () => {
+                  if (!injectedY) {
+                    injectedY = true;
+                    // Admin Y publishes replacement HTML B as explicitly private!
+                    const resY = await mcpCall(customEnv, "publish_page", {
+                      pageId,
+                      title: "Doc B (Private)",
+                      visibility: "private",
+                      html: htmlB
+                    });
+                    expect(resY.result?.isError).toBeFalsy();
+                  }
+                  return origRun();
+                }
+              };
+            }
+          };
+        }
+        return stmt;
+      },
+      batch: customEnv.ERRORS_DB!.batch.bind(customEnv.ERRORS_DB!)
+    } as unknown as D1Database;
+
+    const visRaceRes = await callAdmin(
+      "https://admin.zeron.sh/api/pages",
+      {
+        method: "POST",
+        headers: { authorization: "Bearer test-admin-token-secret", "content-type": "application/json" },
+        body: JSON.stringify({ pageId, title: "Doc A", visibility: "public", html: htmlA })
+      },
+      { ...customEnv, ERRORS_DB: racingVisDb }
+    );
+    expect(injectedY).toBe(true);
+    expect(visRaceRes.status).toBe(409);
+    const visRaceBody = (await visRaceRes.json()) as { error: string };
+    expect(visRaceBody.error).toBe("version_conflict");
+
+    // HTML B MUST remain strictly private (404 on pages.zeron.sh) and current_version = 2!
+    expect((await callPublic("https://pages.zeron.sh/vis-race-page", { method: "GET" }, customEnv)).status).toBe(404);
+    const afterVisRace = await env.ERRORS_DB.prepare("SELECT current_version, visibility FROM admin_pages WHERE id = ?1")
+      .bind(pageId)
+      .first<{ current_version: number; visibility: string }>();
+    expect(afterVisRace?.current_version).toBe(2);
+    expect(afterVisRace?.visibility).toBe("private");
+
+    // [f_7] Concurrent content publish version-key collision retries cleanly with fresh MAX(version) allocation!
+    let injectedCollision = false;
+    const realBatch = customEnv.ERRORS_DB!.batch.bind(customEnv.ERRORS_DB!);
+    const collidingDb = {
+      prepare: customEnv.ERRORS_DB!.prepare.bind(customEnv.ERRORS_DB!),
+      batch: async (stmts: D1PreparedStatement[]) => {
+        if (!injectedCollision) {
+          injectedCollision = true;
+          // Another publish steals version 3 right after this publish read MAX(version) = 2!
+          await mcpCall(customEnv, "publish_page", {
+            pageId,
+            title: "Concurrent v3 Winner",
+            html: "<!doctype html><html><body><h1>Concurrent v3</h1></body></html>"
+          });
+        }
+        return realBatch(stmts);
+      }
+    } as unknown as D1Database;
+
+    const retryRes = await callAdmin(
+      "https://admin.zeron.sh/api/pages",
+      {
+        method: "POST",
+        headers: { authorization: "Bearer test-admin-token-secret", "content-type": "application/json" },
+        body: JSON.stringify({
+          pageId,
+          title: "Retried v4 Publish",
+          html: "<!doctype html><html><body><h1>Retried v4</h1></body></html>"
+        })
+      },
+      { ...customEnv, ERRORS_DB: collidingDb }
+    );
+    expect(injectedCollision).toBe(true);
+    expect(retryRes.status).toBe(200);
+    const retryBody = (await retryRes.json()) as { version: number; page: { currentVersion: number; title: string } };
+    expect(retryBody.version).toBe(4);
+    expect(retryBody.page.currentVersion).toBe(4);
+    expect(retryBody.page.title).toBe("Retried v4 Publish");
+  });
 });

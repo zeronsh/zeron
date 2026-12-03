@@ -32,6 +32,9 @@ export const createAdminReviewFake = () => {
   let pr42ShiftPending = false;
   let pr42FailPage2 = false;
   let pr42ReviewPages = 0;
+  let noBotAppReadOnly = false;
+  let pr42ShiftBaseOn422 = false;
+  let pr42BaseOverride: string | null = null;
   const usedSingleUseRefreshTokens = new Set<string>();
 
   const samplePr42 = {
@@ -296,7 +299,20 @@ export const createAdminReviewFake = () => {
       pr42ShiftPending = false;
       pr42FailPage2 = false;
       pr42ReviewPages = 0;
+      noBotAppReadOnly = false;
+      pr42ShiftBaseOn422 = false;
+      pr42BaseOverride = null;
       usedSingleUseRefreshTokens.clear();
+      return json({ ok: true });
+    }
+    if (p === "/__set_no_bot_readonly" && request.method === "POST") {
+      const b = (body ?? {}) as { readOnly?: boolean };
+      noBotAppReadOnly = Boolean(b.readOnly);
+      return json({ ok: true, noBotAppReadOnly });
+    }
+    if (p === "/__shift_pr42_base_on_422" && request.method === "POST") {
+      pr42ShiftBaseOn422 = true;
+      pr42BaseOverride = null;
       return json({ ok: true });
     }
     if (p === "/__set_pr42_review_pages" && request.method === "POST") {
@@ -406,6 +422,14 @@ export const createAdminReviewFake = () => {
         return json({ message: "Not Found" }, user ? 404 : 401);
       }
       const fullName = p.slice("/repos/".length);
+      if (fullName === "alice-gh/no-bot-app" && noBotAppReadOnly) {
+        return json({
+          full_name: fullName,
+          private: true,
+          owner: { login: "transferred-owner" },
+          permissions: { admin: false, maintain: false, push: false, pull: true }
+        });
+      }
       return json({
         full_name: fullName,
         private: fullName.endsWith("personal-app"),
@@ -466,6 +490,12 @@ export const createAdminReviewFake = () => {
         return json({
           ...samplePr42,
           head: { ...samplePr42.head, sha: "stale11111111111111111111111111111111111" }
+        });
+      }
+      if (pr42BaseOverride) {
+        return json({
+          ...samplePr42,
+          base: { ...samplePr42.base, sha: pr42BaseOverride }
         });
       }
       return json(samplePr42);
@@ -755,6 +785,9 @@ export const createAdminReviewFake = () => {
       const b = (body ?? {}) as { body?: string; event?: string; commit_id?: string; comments?: unknown[] };
       if (typeof b.body === "string" && b.body.includes("force-422-fallback")) {
         if (Array.isArray(b.comments) && b.comments.length > 0) {
+          if (pr42ShiftBaseOn422) {
+            pr42BaseOverride = "base_advanced_99999999999999999999999999";
+          }
           return json({ message: "Validation Failed", errors: [{ message: "line could not be resolved" }] }, 422);
         }
         if (b.commit_id || b.event !== "COMMENT") {

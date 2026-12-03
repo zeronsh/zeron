@@ -254,8 +254,19 @@ interface PendingD1SyncState {
 const STAGE_ALARM_DELAY_MS = 25;
 const TRANSIENT_RETRY_DELAY_MS = 3_000;
 const TERMINAL_RETRY_DELAY_MS = 10_000;
-const TERMINAL_D1_SLOW_RETRY_DELAY_MS = 5 * 60_000;
+const TERMINAL_SLOW_RETRY_DELAY_MS = 5 * 60_000;
 const MAX_TERMINAL_RETRY_ATTEMPTS = 5;
+
+class ReviewPostRevisionAbortError extends Error {
+  readonly stepMessage: string;
+  readonly stepDetail?: string;
+  constructor(message: string, detail?: string) {
+    super(message);
+    this.name = "ReviewPostRevisionAbortError";
+    this.stepMessage = message;
+    this.stepDetail = detail;
+  }
+}
 const MAX_SCOPING_REVISION_RETRIES = 3;
 const STAGE_WATCHDOG_MS = 120_000;
 const STALE_HEARTBEAT_MS = 6 * 60_000;
@@ -1181,12 +1192,12 @@ export class PrReviewer extends DurableObject<Env> {
   }
 
   private hasPendingTerminalWork(): boolean {
-    const cleanup = this.loadPendingCleanup();
-    if (cleanup.entries.length > 0 && cleanup.attempts < MAX_TERMINAL_RETRY_ATTEMPTS) {
+    // Keep both pending Boat sandbox deletions AND pending terminal D1 sync eligible
+    // indefinitely (fast backoff up to MAX_TERMINAL_RETRY_ATTEMPTS, then slow capped backoff)
+    // until Boat confirms deletion / already-gone and D1 commits.
+    if (this.loadPendingCleanup().entries.length > 0) {
       return true;
     }
-    // Keep pending terminal D1 sync eligible indefinitely (fast backoff up to
-    // MAX_TERMINAL_RETRY_ATTEMPTS, then slow capped backoff) until D1 commits.
     if (this.loadPendingD1Sync()) {
       return true;
     }
@@ -1197,14 +1208,18 @@ export class PrReviewer extends DurableObject<Env> {
     const cleanup = this.loadPendingCleanup();
     const d1Sync = this.loadPendingD1Sync();
     const delays: number[] = [];
-    if (cleanup.entries.length > 0 && cleanup.attempts < MAX_TERMINAL_RETRY_ATTEMPTS) {
-      delays.push(TERMINAL_RETRY_DELAY_MS * Math.min(4, Math.max(1, cleanup.attempts)));
+    if (cleanup.entries.length > 0) {
+      if (cleanup.attempts < MAX_TERMINAL_RETRY_ATTEMPTS) {
+        delays.push(TERMINAL_RETRY_DELAY_MS * Math.min(4, Math.max(1, cleanup.attempts)));
+      } else {
+        delays.push(TERMINAL_SLOW_RETRY_DELAY_MS);
+      }
     }
     if (d1Sync) {
       if (d1Sync.attempts < MAX_TERMINAL_RETRY_ATTEMPTS) {
         delays.push(TERMINAL_RETRY_DELAY_MS * Math.min(4, Math.max(1, d1Sync.attempts)));
       } else {
-        delays.push(TERMINAL_D1_SLOW_RETRY_DELAY_MS);
+        delays.push(TERMINAL_SLOW_RETRY_DELAY_MS);
       }
     }
     return delays.length > 0 ? Math.min(...delays) : TERMINAL_RETRY_DELAY_MS;
@@ -1401,7 +1416,7 @@ export class PrReviewer extends DurableObject<Env> {
 
   private async drainPendingTerminalWork(state: ReviewRuntimeState): Promise<void> {
     const pendingCleanup = this.loadPendingCleanup();
-    if (pendingCleanup.entries.length > 0 && pendingCleanup.attempts < MAX_TERMINAL_RETRY_ATTEMPTS) {
+    if (pendingCleanup.entries.length > 0) {
       pendingCleanup.attempts += 1;
       this.savePendingCleanup(pendingCleanup);
       const prevVmStatus = state.boatVmStatus;
@@ -1772,17 +1787,39 @@ export class PrReviewer extends DurableObject<Env> {
       if (!state) return json({ error: "not_found" }, 404);
       const live = await this.reconcileInterruptedIfNeeded(state);
       if (live.status !== "running" && live.status !== "queued") {
+        let progressed = false;
+        const pendingCleanup = this.loadPendingCleanup();
+        if (pendingCleanup.entries.length > 0) {
+          const prevVmStatus = live.boatVmStatus;
+          const prevStepsLen = live.steps.length;
+          await this.cleanupBoatSandbox(live, null, "orphaned");
+          if (live.boatVmStatus !== prevVmStatus || live.steps.length !== prevStepsLen) {
+            const now = Date.now();
+            live.lastHeartbeatAt = now;
+            this.runtime = live;
+            this.writeSqlJson("current", live, now);
+            if (!this.loadPendingD1Sync()) {
+              this.savePendingD1Sync({ attempts: 0 });
+            }
+            progressed = true;
+          } else if (this.loadPendingCleanup().entries.length < pendingCleanup.entries.length) {
+            progressed = true;
+          }
+        }
         const pendingD1 = this.loadPendingD1Sync();
         if (pendingD1) {
           const ok = await this.flushTerminalD1(live, pendingD1.prSummaryUpdate);
           if (ok) {
             this.savePendingD1Sync(null);
+            progressed = true;
+          }
+        }
+        if (progressed) {
+          await this.syncAlarm(live, Date.now());
+        } else if (this.hasPendingTerminalWork()) {
+          const scheduled = await this.ctx.storage.getAlarm().catch(() => null);
+          if (scheduled === null) {
             await this.syncAlarm(live, Date.now());
-          } else {
-            const scheduled = await this.ctx.storage.getAlarm().catch(() => null);
-            if (scheduled === null) {
-              await this.syncAlarm(live, Date.now());
-            }
           }
         }
       }
@@ -3859,31 +3896,33 @@ export class PrReviewer extends DurableObject<Env> {
               "Prior review submission could not be confirmed within the review history scan limit; keeping result in dashboard without resubmitting."
           });
         } else {
-          // Verify the PR's head and base SHAs have not moved since scoping before dispatching.
+          // Verify BOTH head and base SHAs match the scoped revision before dispatching — AND
+          // recheck both SHAs + cancellation before every 422 fallback submission too.
           const reviewedHeadSha = checkpoint.pr?.headSha || state.headSha;
           const reviewedBaseSha = checkpoint.pr?.baseSha || state.baseSha;
-          const currentPrRes = await fetchSinglePullRequest(freshWriteTok.token, payload.repo, payload.prNumber);
-          this.checkCanceled(state);
-          if (!currentPrRes.ok) {
-            state.steps.push({
-              ts: Date.now(),
-              stage: "posting",
-              message: "Skipped GitHub auto-post: unable to verify current PR revision",
-              detail: currentPrRes.error
-            });
-          } else if (
-            currentPrRes.pr.headSha !== reviewedHeadSha ||
-            (reviewedBaseSha && currentPrRes.pr.baseSha !== reviewedBaseSha)
-          ) {
-            state.steps.push({
-              ts: Date.now(),
-              stage: "posting",
-              message: `Skipped GitHub auto-post: PR revision moved while reviewing (${reviewedHeadSha.slice(0, 8)} → ${currentPrRes.pr.headSha.slice(0, 8)})`,
-              detail: `Reviewed ${reviewedBaseSha.slice(0, 8)}..${reviewedHeadSha.slice(0, 8)}; current PR is ${currentPrRes.pr.baseSha.slice(0, 8)}..${currentPrRes.pr.headSha.slice(0, 8)}. Saved review for the reviewed revision in the dashboard.`
-            });
-          } else {
-            // Final cancellation recheck immediately before dispatching the GitHub review request.
+          const verifyLiveRevisionAndCancel = async (): Promise<void> => {
             this.checkCanceled(state);
+            const currentPrRes = await fetchSinglePullRequest(freshWriteTok.token, payload.repo, payload.prNumber);
+            this.checkCanceled(state);
+            if (!currentPrRes.ok) {
+              throw new ReviewPostRevisionAbortError(
+                "Skipped GitHub auto-post: unable to verify current PR revision",
+                currentPrRes.error
+              );
+            }
+            if (
+              currentPrRes.pr.headSha !== reviewedHeadSha ||
+              (reviewedBaseSha && currentPrRes.pr.baseSha !== reviewedBaseSha)
+            ) {
+              throw new ReviewPostRevisionAbortError(
+                `Skipped GitHub auto-post: PR revision moved while reviewing (${reviewedHeadSha.slice(0, 8)} → ${currentPrRes.pr.headSha.slice(0, 8)})`,
+                `Reviewed ${reviewedBaseSha.slice(0, 8)}..${reviewedHeadSha.slice(0, 8)}; current PR is ${currentPrRes.pr.baseSha.slice(0, 8)}..${currentPrRes.pr.headSha.slice(0, 8)}. Saved review for the reviewed revision in the dashboard.`
+              );
+            }
+          };
+
+          try {
+            await verifyLiveRevisionAndCancel();
             checkpoint.postAttempted = true;
             this.saveCheckpoint(checkpoint);
 
@@ -3892,7 +3931,13 @@ export class PrReviewer extends DurableObject<Env> {
               body: md,
               event: reviewEvent,
               comments: inlineComments,
-              beforeDispatch: () => this.checkCanceled(state),
+              beforeDispatch: async (attempt) => {
+                if (attempt === "initial") {
+                  this.checkCanceled(state);
+                } else {
+                  await verifyLiveRevisionAndCancel();
+                }
+              },
               requireCommitPin: true
             });
             if (posted.ok) {
@@ -3948,6 +3993,17 @@ export class PrReviewer extends DurableObject<Env> {
                 message: "Auto-post to GitHub failed",
                 detail: posted.error
               });
+            }
+          } catch (err) {
+            if (err instanceof ReviewPostRevisionAbortError) {
+              state.steps.push({
+                ts: Date.now(),
+                stage: "posting",
+                message: err.stepMessage,
+                ...(err.stepDetail ? { detail: err.stepDetail } : {})
+              });
+            } else {
+              throw err;
             }
           }
         }

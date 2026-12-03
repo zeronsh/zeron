@@ -326,23 +326,35 @@ export function SettingsPage(props: SettingsPageProps) {
     setCustomRepoInput("");
   };
 
+  const buildChangedSettingsPatch = (s: AdminSettings, d: AdminSettings): Partial<AdminSettings> => {
+    const patch: Partial<AdminSettings> = {};
+    const reposChanged =
+      s.syncedRepos.length !== d.syncedRepos.length ||
+      s.syncedRepos.some((repo, idx) => repo !== d.syncedRepos[idx]);
+    if (reposChanged) patch.syncedRepos = d.syncedRepos;
+    if (s.autoSyncEnabled !== d.autoSyncEnabled) patch.autoSyncEnabled = d.autoSyncEnabled;
+    if (s.defaultModel !== d.defaultModel) patch.defaultModel = d.defaultModel;
+    if (s.defaultReasoningEffort !== d.defaultReasoningEffort) {
+      patch.defaultReasoningEffort = d.defaultReasoningEffort;
+    }
+    if (s.reviewDepth !== d.reviewDepth) patch.reviewDepth = d.reviewDepth;
+    if (s.enableSpecialists !== d.enableSpecialists) patch.enableSpecialists = d.enableSpecialists;
+    if (s.enableBoatVm !== d.enableBoatVm) patch.enableBoatVm = d.enableBoatVm;
+    if (s.boatMachine !== d.boatMachine) patch.boatMachine = d.boatMachine;
+    if (s.autoPostReviews !== d.autoPostReviews) patch.autoPostReviews = d.autoPostReviews;
+    if (s.customInstructions !== d.customInstructions) patch.customInstructions = d.customInstructions;
+    return patch;
+  };
+
   const handleSave = async () => {
     const d = draft();
-    if (!d) return;
+    const s = serverSettings();
+    if (!d || !s) return;
+    const patch = buildChangedSettingsPatch(s, d);
+    if (Object.keys(patch).length === 0) return;
     setSaving(true);
     try {
-      const updated = await patchAdminSettings({
-        syncedRepos: d.syncedRepos,
-        autoSyncEnabled: d.autoSyncEnabled,
-        defaultModel: d.defaultModel,
-        defaultReasoningEffort: d.defaultReasoningEffort,
-        reviewDepth: d.reviewDepth,
-        enableSpecialists: d.enableSpecialists,
-        enableBoatVm: d.enableBoatVm,
-        boatMachine: d.boatMachine,
-        autoPostReviews: d.autoPostReviews,
-        customInstructions: d.customInstructions,
-      });
+      const updated = await patchAdminSettings(patch);
       setServerSettings(updated);
       setDraft({ ...updated, syncedRepos: [...updated.syncedRepos] });
       props.onNotify("success", "Admin settings saved");

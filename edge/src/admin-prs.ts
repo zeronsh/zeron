@@ -15,8 +15,10 @@
  */
 import { checkAdminCsrf, constantTimeEqualStrings, randomToken, resolveAdminAuth, type AdminActor } from "./admin-auth";
 import { getChatGptConnectionStatus } from "./admin-chatgpt";
+import { sha256Base64Url } from "./admin-crypto";
 import {
   fetchSinglePullRequest,
+  findGitHubPullReviewByMarker,
   getAdminGithubConnectionStatus,
   getBotTokenForRepo,
   isValidRepoName,
@@ -374,6 +376,19 @@ const markOrphanedReviewFailedInD1 = async (
     .catch(() => undefined);
 };
 
+const CARRY_CLAIM_STALE_MS = 60_000;
+
+class CarryRevisionAbortError extends Error {
+  readonly stepMessage: string;
+  readonly stepDetail?: string;
+  constructor(message: string, detail?: string) {
+    super(message);
+    this.name = "CarryRevisionAbortError";
+    this.stepMessage = message;
+    this.stepDetail = detail;
+  }
+}
+
 const reconcileActiveReviews = async (
   env: Env,
   rows: readonly Pick<ReviewRow, "id" | "status" | "stage" | "steps_json" | "started_at" | "created_at">[],
@@ -388,6 +403,19 @@ const reconcileActiveReviews = async (
     active.slice(0, 10).map(async (row) => {
       const lastActivity = lastReviewActivityMs(row);
       const idleMs = Math.max(0, nowMs - lastActivity);
+      // Inline rebase-carry claim rows run without a PrReviewer DO; reconcile by staleness only.
+      if (row.id.startsWith("rev_carry_")) {
+        if (idleMs >= CARRY_CLAIM_STALE_MS) {
+          await markOrphanedReviewFailedInD1(
+            env.ERRORS_DB!,
+            row,
+            "Rebase carry claim timed out before finishing. Trigger carry again to retry safely.",
+            nowMs
+          );
+          changed = true;
+        }
+        return;
+      }
       if (env.PR_REVIEWERS) {
         try {
           const stub = env.PR_REVIEWERS.get(env.PR_REVIEWERS.idFromName(`rev/${row.id}`));
@@ -441,6 +469,42 @@ const buildUpsertSyncedPrStmt = (
           labels_json, html_url, created_at, updated_at, synced_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(repo, pr_number) DO UPDATE SET
+         latest_review_id = CASE
+           WHEN (admin_pull_requests.head_sha != '' AND admin_pull_requests.head_sha != excluded.head_sha)
+             OR (admin_pull_requests.base_sha != '' AND excluded.base_sha != '' AND admin_pull_requests.base_sha != excluded.base_sha)
+           THEN NULL
+           ELSE admin_pull_requests.latest_review_id
+         END,
+         latest_score = CASE
+           WHEN (admin_pull_requests.head_sha != '' AND admin_pull_requests.head_sha != excluded.head_sha)
+             OR (admin_pull_requests.base_sha != '' AND excluded.base_sha != '' AND admin_pull_requests.base_sha != excluded.base_sha)
+           THEN NULL
+           ELSE admin_pull_requests.latest_score
+         END,
+         latest_grade = CASE
+           WHEN (admin_pull_requests.head_sha != '' AND admin_pull_requests.head_sha != excluded.head_sha)
+             OR (admin_pull_requests.base_sha != '' AND excluded.base_sha != '' AND admin_pull_requests.base_sha != excluded.base_sha)
+           THEN NULL
+           ELSE admin_pull_requests.latest_grade
+         END,
+         open_p0_count = CASE
+           WHEN (admin_pull_requests.head_sha != '' AND admin_pull_requests.head_sha != excluded.head_sha)
+             OR (admin_pull_requests.base_sha != '' AND excluded.base_sha != '' AND admin_pull_requests.base_sha != excluded.base_sha)
+           THEN 0
+           ELSE admin_pull_requests.open_p0_count
+         END,
+         open_p1_count = CASE
+           WHEN (admin_pull_requests.head_sha != '' AND admin_pull_requests.head_sha != excluded.head_sha)
+             OR (admin_pull_requests.base_sha != '' AND excluded.base_sha != '' AND admin_pull_requests.base_sha != excluded.base_sha)
+           THEN 0
+           ELSE admin_pull_requests.open_p1_count
+         END,
+         open_p2_count = CASE
+           WHEN (admin_pull_requests.head_sha != '' AND admin_pull_requests.head_sha != excluded.head_sha)
+             OR (admin_pull_requests.base_sha != '' AND excluded.base_sha != '' AND admin_pull_requests.base_sha != excluded.base_sha)
+           THEN 0
+           ELSE admin_pull_requests.open_p2_count
+         END,
          github_id = excluded.github_id,
          title = excluded.title,
          body = excluded.body,
@@ -459,6 +523,44 @@ const buildUpsertSyncedPrStmt = (
          html_url = excluded.html_url,
          updated_at = excluded.updated_at,
          synced_at = excluded.synced_at`
+    )
+    .bind(
+      repo,
+      pr.number,
+      pr.id,
+      pr.title,
+      pr.body.slice(0, 30_000),
+      pr.state,
+      pr.draft ? 1 : 0,
+      pr.authorLogin,
+      pr.authorAvatar,
+      pr.headRef,
+      pr.headSha,
+      pr.baseRef,
+      pr.baseSha,
+      pr.additions,
+      pr.deletions,
+      pr.changedFiles,
+      JSON.stringify(pr.labels),
+      pr.htmlUrl,
+      pr.createdAt,
+      pr.updatedAt,
+      nowMs
+    );
+
+const buildInsertIgnorePrStmt = (
+  db: D1Database,
+  repo: string,
+  pr: GitHubPrSummary,
+  nowMs: number
+): D1PreparedStatement =>
+  db
+    .prepare(
+      `INSERT OR IGNORE INTO admin_pull_requests
+         (repo, pr_number, github_id, title, body, state, draft, author_login, author_avatar,
+          head_ref, head_sha, base_ref, base_sha, additions, deletions, changed_files,
+          labels_json, html_url, created_at, updated_at, synced_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     )
     .bind(
       repo,
@@ -1009,7 +1111,7 @@ export const tryCarryReviewAcrossRebaseService = async (
   nowMs = Date.now()
 ): Promise<
   | { readonly carried: true; readonly review: PrReviewRunView }
-  | { readonly carried: false; readonly reason: string }
+  | { readonly carried: false; readonly reason: string; readonly inProgress?: boolean; readonly review?: PrReviewRunView }
 > => {
   if (!env.ERRORS_DB) return { carried: false, reason: "ERRORS_DB is not configured." };
   if (!isValidRepoName(options.repo)) return { carried: false, reason: "Invalid repository name." };
@@ -1040,7 +1142,8 @@ export const tryCarryReviewAcrossRebaseService = async (
   let currentChangedFiles: number | undefined;
   const fetched = await fetchSinglePullRequest(bot.token, options.repo, options.prNumber);
   if (!fetched.ok) return { carried: false, reason: fetched.error };
-  await upsertSyncedPr(env.ERRORS_DB, options.repo, fetched.pr, nowMs);
+  // Never overwrite admin_pull_requests unconditionally during carry verification (an older carry
+  // fetch could otherwise regress a newer PR snapshot stored by a concurrent sync/webhook).
   if (!currentHeadSha) currentHeadSha = fetched.pr.headSha;
   if (!currentBaseSha) currentBaseSha = fetched.pr.baseSha;
   if (fetched.pr.headSha !== currentHeadSha || fetched.pr.baseSha !== currentBaseSha) {
@@ -1142,7 +1245,15 @@ export const tryCarryReviewAcrossRebaseService = async (
   const priorFindings = safeJson<ReviewFinding[]>(prior.findings_json, []);
   const priorDropped = safeJson<DroppedFinding[]>(prior.dropped_findings_json, []);
   const priorSpecialists = safeJson<SpecialistKind[]>(prior.specialists_json, []);
-  const reviewId = `rev_${randomToken(12).replace(/[^A-Za-z0-9]/g, "").slice(0, 16)}`;
+
+  // Deterministic review ID keyed by (repo, prNumber, currentHeadSha, currentBaseSha, prior.id)
+  // acts as a durable primary-key claim in admin_pr_reviews BEFORE any GitHub submission so
+  // overlapping carry requests never create duplicate rows or duplicate GitHub reviews.
+  const carryKeyHash = await sha256Base64Url(
+    `carry:v1:${options.repo.toLowerCase()}:${options.prNumber}:${currentHeadSha}:${currentBaseSha}:${prior.id}`
+  );
+  const reviewId = `rev_carry_${carryKeyHash.replace(/[^A-Za-z0-9]/g, "").slice(0, 20)}`;
+  const reviewMarker = `<!-- zeron-review-id:${reviewId} -->`;
 
   const carriedCoverage: ReviewCoverage = {
     requestedMode: priorCoverage?.requestedMode ?? priorMode,
@@ -1175,132 +1286,29 @@ export const tryCarryReviewAcrossRebaseService = async (
     }
   ];
 
-  let postedToGithubAt: number | null = null;
-  let postedReviewId: string | null = null;
-  let postedBy: string | null = null;
-
-  if (autoPost) {
-    const writeTok = await getBotTokenForRepo(env, { repo: options.repo, permissions: "write" });
-    if (!writeTok.ok) {
-      steps.push({
-        ts: nowMs,
-        stage: "posting",
-        message: "Auto-post to GitHub unavailable",
-        detail: writeTok.error
-      });
-    } else {
-      const prePostPr = await fetchSinglePullRequest(writeTok.token, options.repo, options.prNumber);
-      if (
-        !prePostPr.ok ||
-        prePostPr.pr.headSha !== currentHeadSha ||
-        (currentBaseSha && prePostPr.pr.baseSha !== currentBaseSha)
-      ) {
-        steps.push({
-          ts: nowMs,
-          stage: "posting",
-          message: prePostPr.ok
-            ? `Skipped GitHub auto-post: PR revision moved during rebase carry (${currentHeadSha.slice(0, 8)} → ${prePostPr.pr.headSha.slice(0, 8)})`
-            : "Skipped GitHub auto-post: unable to verify current PR revision",
-          ...(prePostPr.ok ? {} : { detail: prePostPr.error })
-        });
-      } else {
-        const md = formatGitHubReviewMarkdown({
-          grade: prior.grade ?? "—",
-          score: prior.score ?? 0,
-          penalty: prior.penalty ?? 0,
-          riskTier: prior.risk_tier,
-          headSha: currentHeadSha,
-          mode: priorMode,
-          coverage: carriedCoverage,
-          summary: prior.summary ?? "Carried forward from previous review after verifying identical commit patches.",
-          findings: priorFindings,
-          droppedCount: priorDropped.length,
-          boatVmUsed: false,
-          usage: null,
-          model: prior.model,
-          adminUrl: `${adminOrigin}/prs/${options.repo}/${options.prNumber}`
-        });
-        const hasVerifiedP0 = priorFindings.some((f) => f.severity === "P0" && f.verified);
-        const posted = await submitGitHubPullReview(writeTok.token, options.repo, options.prNumber, {
-          commitId: currentHeadSha,
-          body: md,
-          event: hasVerifiedP0 ? "REQUEST_CHANGES" : "COMMENT",
-          requireCommitPin: true
-        });
-        if (posted.ok) {
-          postedToGithubAt = nowMs;
-          postedReviewId = String(posted.id);
-          postedBy = posted.login || "zeronsh[bot]";
-          steps.push({
-            ts: nowMs,
-            stage: "posting",
-            message: `Posted carried review to GitHub on ${currentHeadSha.slice(0, 8)} as ${postedBy}`
-          });
-          await env.ERRORS_DB.prepare(
-            `INSERT INTO admin_pr_comments
-               (id, repo, pr_number, github_comment_id, kind, author_login, author_avatar, body, review_state, html_url, posted_via_admin, created_at, updated_at)
-             VALUES (?, ?, ?, ?, 'review', ?, ?, ?, ?, ?, 1, ?, ?)
-             ON CONFLICT(id) DO UPDATE SET body = excluded.body, updated_at = excluded.updated_at`
-          )
-            .bind(
-              `gh_review_${posted.id}`,
-              options.repo,
-              options.prNumber,
-              posted.id,
-              postedBy,
-              posted.avatarUrl,
-              md,
-              posted.effectiveEvent ?? (hasVerifiedP0 ? "REQUEST_CHANGES" : "COMMENT"),
-              posted.htmlUrl,
-              nowMs,
-              nowMs
-            )
-            .run()
-            .catch(() => undefined);
-        } else {
-          steps.push({
-            ts: nowMs,
-            stage: "posting",
-            message: "Auto-post to GitHub failed",
-            detail: posted.error
-          });
-        }
-      }
-    }
-  }
-
-  steps.push({
-    ts: nowMs,
-    stage: "completed",
-    message: `Carried ${prior.grade ?? "—"} (${prior.score ?? 0}/5) across rebase without re-running LLM ($0.00)`
-  });
-
-  const counts = gradeFindings(priorFindings).counts;
-  // Insert the carried review, conditionally promote the PR summary ONLY if the PR row still
-  // matches both verified SHAs and no newer completed review won, and update review_count in one
-  // atomic D1 batch without ever overwriting admin_pull_requests.head_sha / base_sha.
-  await env.ERRORS_DB.batch([
-    env.ERRORS_DB.prepare(
-      `INSERT INTO admin_pr_reviews
-         (id, repo, pr_number, head_sha, base_sha, status, stage, mode, focus, model, provider,
-          risk_tier, specialists_json, coverage_json, diff_patch_id, commit_patch_ids_json,
-          carried_from_review_id, carried_from_head_sha,
-          use_boat_vm, boat_sandbox_id, boat_vm_status, boat_logs_json,
-          summary, pr_impact, score, grade, penalty,
-          findings_json, dropped_findings_json, resolved_json, steps_json,
-          input_tokens, cached_input_tokens, output_tokens, reasoning_tokens, total_tokens, llm_calls, estimated_cost_usd,
-          error_message, triggered_by_user_id, triggered_by_email,
-          posted_to_github_at, posted_review_id, posted_by, created_at, started_at, completed_at)
-       VALUES (?, ?, ?, ?, ?, 'completed', 'completed', ?, ?, ?, ?,
-               ?, ?, ?, ?, ?,
-               ?, ?,
-               0, NULL, 'unused', '[]',
-               ?, ?, ?, ?, ?,
-               ?, ?, ?, ?,
-               0, 0, 0, 0, 0, 0, 0,
-               NULL, ?, ?,
-               ?, ?, ?, ?, ?, ?)`
-    ).bind(
+  // Atomically claim the carry row in D1 before dispatching to GitHub.
+  const claimRes = await env.ERRORS_DB.prepare(
+    `INSERT OR IGNORE INTO admin_pr_reviews
+       (id, repo, pr_number, head_sha, base_sha, status, stage, mode, focus, model, provider,
+        risk_tier, specialists_json, coverage_json, diff_patch_id, commit_patch_ids_json,
+        carried_from_review_id, carried_from_head_sha,
+        use_boat_vm, boat_sandbox_id, boat_vm_status, boat_logs_json,
+        summary, pr_impact, score, grade, penalty,
+        findings_json, dropped_findings_json, resolved_json, steps_json,
+        input_tokens, cached_input_tokens, output_tokens, reasoning_tokens, total_tokens, llm_calls, estimated_cost_usd,
+        error_message, triggered_by_user_id, triggered_by_email,
+        posted_to_github_at, posted_review_id, posted_by, created_at, started_at, completed_at)
+     VALUES (?, ?, ?, ?, ?, 'running', 'posting', ?, ?, ?, ?,
+             ?, ?, ?, ?, ?,
+             ?, ?,
+             0, NULL, 'unused', '[]',
+             ?, ?, ?, ?, ?,
+             ?, ?, ?, ?,
+             0, 0, 0, 0, 0, 0, 0,
+             NULL, ?, ?,
+             NULL, NULL, NULL, ?, ?, NULL)`
+  )
+    .bind(
       reviewId,
       options.repo,
       options.prNumber,
@@ -1328,55 +1336,308 @@ export const tryCarryReviewAcrossRebaseService = async (
       JSON.stringify(steps),
       actor.userId,
       actor.email,
-      postedToGithubAt,
-      postedReviewId,
-      postedBy,
-      nowMs,
       nowMs,
       nowMs
-    ),
-    env.ERRORS_DB.prepare(
-      `UPDATE admin_pull_requests SET
-         latest_review_id = ?1,
-         latest_score = ?2,
-         latest_grade = ?3,
-         open_p0_count = ?4,
-         open_p1_count = ?5,
-         open_p2_count = ?6
-       WHERE repo = ?7 AND pr_number = ?8
-         AND (head_sha = '' OR head_sha = ?9)
-         AND (base_sha = '' OR base_sha = ?10)
-         AND (
-           latest_review_id IS NULL
-           OR latest_review_id = ?1
-           OR NOT EXISTS (
-             SELECT 1 FROM admin_pr_reviews cur
-             WHERE cur.id = admin_pull_requests.latest_review_id
-               AND cur.status = 'completed'
-               AND (admin_pull_requests.head_sha = '' OR cur.head_sha = admin_pull_requests.head_sha)
-               AND (admin_pull_requests.base_sha = '' OR cur.base_sha = admin_pull_requests.base_sha)
-               AND COALESCE(cur.completed_at, cur.created_at) >= ?11
+    )
+    .run();
+
+  let reclaimed = false;
+  if ((claimRes.meta?.changes ?? 0) === 0) {
+    const existingClaim = await env.ERRORS_DB.prepare(`SELECT * FROM admin_pr_reviews WHERE id = ?`)
+      .bind(reviewId)
+      .first<ReviewRow>();
+    if (!existingClaim) {
+      return { carried: false, reason: "Concurrent carry claim could not be resolved." };
+    }
+    if (existingClaim.status === "completed") {
+      return { carried: true, review: rowToReviewView(existingClaim) };
+    }
+    const startedAt = existingClaim.started_at ?? existingClaim.created_at;
+    const isStaleRunning = existingClaim.status === "running" && nowMs - startedAt >= CARRY_CLAIM_STALE_MS;
+    if (existingClaim.status === "running" && !isStaleRunning) {
+      return {
+        carried: false,
+        inProgress: true,
+        review: rowToReviewView(existingClaim),
+        reason: "Rebase carry is already in progress for this revision."
+      };
+    }
+    // Reclaim a failed or stale interrupted carry claim atomically.
+    const reclaimRes = await env.ERRORS_DB.prepare(
+      `UPDATE admin_pr_reviews
+       SET status = 'running', stage = 'posting', error_message = NULL, started_at = ?, completed_at = NULL
+       WHERE id = ? AND ((status = 'running' AND COALESCE(started_at, created_at) = ?) OR status = 'failed')`
+    )
+      .bind(nowMs, reviewId, startedAt)
+      .run();
+    if ((reclaimRes.meta?.changes ?? 0) !== 1) {
+      const latestClaim = await env.ERRORS_DB.prepare(`SELECT * FROM admin_pr_reviews WHERE id = ?`)
+        .bind(reviewId)
+        .first<ReviewRow>();
+      if (latestClaim?.status === "completed") {
+        return { carried: true, review: rowToReviewView(latestClaim) };
+      }
+      return {
+        carried: false,
+        inProgress: true,
+        ...(latestClaim ? { review: rowToReviewView(latestClaim) } : {}),
+        reason: "Rebase carry is already in progress for this revision."
+      };
+    }
+    reclaimed = true;
+  }
+
+  let postedToGithubAt: number | null = null;
+  let postedReviewId: string | null = null;
+  let postedBy: string | null = null;
+
+  try {
+    if (autoPost) {
+      const writeTok = await getBotTokenForRepo(env, { repo: options.repo, permissions: "write" });
+      if (!writeTok.ok) {
+        steps.push({
+          ts: nowMs,
+          stage: "posting",
+          message: "Auto-post to GitHub unavailable",
+          detail: writeTok.error
+        });
+      } else {
+        let reconciledExisting:
+          | {
+              readonly id: number;
+              readonly htmlUrl: string | null;
+              readonly login: string;
+              readonly avatarUrl: string | null;
+              readonly state: string;
+              readonly submittedAt: number;
+            }
+          | null = null;
+        let lookupIncomplete = false;
+        let lookupError: string | null = null;
+
+        if (reclaimed) {
+          const existingRes = await findGitHubPullReviewByMarker(
+            writeTok.token,
+            options.repo,
+            options.prNumber,
+            reviewMarker
+          );
+          if (!existingRes.ok) {
+            lookupError = existingRes.error;
+          } else {
+            reconciledExisting = existingRes.found;
+            lookupIncomplete = existingRes.incomplete;
+          }
+        }
+
+        if (reconciledExisting) {
+          postedToGithubAt = reconciledExisting.submittedAt;
+          postedReviewId = String(reconciledExisting.id);
+          postedBy = reconciledExisting.login || "zeronsh[bot]";
+          steps.push({
+            ts: nowMs,
+            stage: "posting",
+            message: `Reconciled existing carried GitHub review #${reconciledExisting.id} posted by ${postedBy}`
+          });
+        } else if (lookupIncomplete || lookupError) {
+          steps.push({
+            ts: nowMs,
+            stage: "posting",
+            message: "Skipped GitHub auto-post retry to avoid duplicate review",
+            detail:
+              lookupError ??
+              "Prior carried submission could not be confirmed within the review history scan limit."
+          });
+        } else {
+          const verifyCarryRevision = async (): Promise<void> => {
+            const livePr = await fetchSinglePullRequest(writeTok.token, options.repo, options.prNumber);
+            if (!livePr.ok) {
+              throw new CarryRevisionAbortError(
+                "Skipped GitHub auto-post: unable to verify current PR revision",
+                livePr.error
+              );
+            }
+            if (
+              livePr.pr.headSha !== currentHeadSha ||
+              (currentBaseSha && livePr.pr.baseSha !== currentBaseSha)
+            ) {
+              throw new CarryRevisionAbortError(
+                `Skipped GitHub auto-post: PR revision moved during rebase carry (${currentHeadSha.slice(0, 8)} → ${livePr.pr.headSha.slice(0, 8)})`,
+                `Verified ${currentBaseSha.slice(0, 8)}..${currentHeadSha.slice(0, 8)}; current PR is ${livePr.pr.baseSha.slice(0, 8)}..${livePr.pr.headSha.slice(0, 8)}.`
+              );
+            }
+          };
+
+          const md = `${formatGitHubReviewMarkdown({
+            grade: prior.grade ?? "—",
+            score: prior.score ?? 0,
+            penalty: prior.penalty ?? 0,
+            riskTier: prior.risk_tier,
+            headSha: currentHeadSha,
+            mode: priorMode,
+            coverage: carriedCoverage,
+            summary: prior.summary ?? "Carried forward from previous review after verifying identical commit patches.",
+            findings: priorFindings,
+            droppedCount: priorDropped.length,
+            boatVmUsed: false,
+            usage: null,
+            model: prior.model,
+            adminUrl: `${adminOrigin}/prs/${options.repo}/${options.prNumber}`
+          })}\n${reviewMarker}`;
+          const hasVerifiedP0 = priorFindings.some((f) => f.severity === "P0" && f.verified);
+
+          try {
+            await verifyCarryRevision();
+            const posted = await submitGitHubPullReview(writeTok.token, options.repo, options.prNumber, {
+              commitId: currentHeadSha,
+              body: md,
+              event: hasVerifiedP0 ? "REQUEST_CHANGES" : "COMMENT",
+              requireCommitPin: true,
+              beforeDispatch: async (attempt) => {
+                if (attempt !== "initial") {
+                  await verifyCarryRevision();
+                }
+              }
+            });
+            if (posted.ok) {
+              postedToGithubAt = nowMs;
+              postedReviewId = String(posted.id);
+              postedBy = posted.login || "zeronsh[bot]";
+              steps.push({
+                ts: nowMs,
+                stage: "posting",
+                message: `Posted carried review to GitHub on ${currentHeadSha.slice(0, 8)} as ${postedBy}`
+              });
+              await env.ERRORS_DB.prepare(
+                `INSERT INTO admin_pr_comments
+                   (id, repo, pr_number, github_comment_id, kind, author_login, author_avatar, body, review_state, html_url, posted_via_admin, created_at, updated_at)
+                 VALUES (?, ?, ?, ?, 'review', ?, ?, ?, ?, ?, 1, ?, ?)
+                 ON CONFLICT(id) DO UPDATE SET body = excluded.body, updated_at = excluded.updated_at`
+              )
+                .bind(
+                  `gh_review_${posted.id}`,
+                  options.repo,
+                  options.prNumber,
+                  posted.id,
+                  postedBy,
+                  posted.avatarUrl,
+                  md,
+                  posted.effectiveEvent ?? (hasVerifiedP0 ? "REQUEST_CHANGES" : "COMMENT"),
+                  posted.htmlUrl,
+                  nowMs,
+                  nowMs
+                )
+                .run()
+                .catch(() => undefined);
+            } else {
+              steps.push({
+                ts: nowMs,
+                stage: "posting",
+                message: "Auto-post to GitHub failed",
+                detail: posted.error
+              });
+            }
+          } catch (err) {
+            if (err instanceof CarryRevisionAbortError) {
+              steps.push({
+                ts: nowMs,
+                stage: "posting",
+                message: err.stepMessage,
+                ...(err.stepDetail ? { detail: err.stepDetail } : {})
+              });
+            } else {
+              throw err;
+            }
+          }
+        }
+      }
+    }
+
+    steps.push({
+      ts: nowMs,
+      stage: "completed",
+      message: `Carried ${prior.grade ?? "—"} (${prior.score ?? 0}/5) across rebase without re-running LLM ($0.00)`
+    });
+
+    const counts = gradeFindings(priorFindings).counts;
+    // Finalize the claimed carry review, insert the PR row ONLY if absent (never regressing an
+    // existing PR row), conditionally promote the PR summary ONLY if the PR row matches the
+    // verified target revision (or advances directly from the verified source revision) and no
+    // newer completed review won, and update review_count in ONE atomic D1 batch.
+    await env.ERRORS_DB.batch([
+      env.ERRORS_DB.prepare(
+        `UPDATE admin_pr_reviews
+         SET status = 'completed',
+             stage = 'completed',
+             steps_json = ?,
+             error_message = NULL,
+             posted_to_github_at = COALESCE(?, posted_to_github_at),
+             posted_review_id = COALESCE(?, posted_review_id),
+             posted_by = COALESCE(?, posted_by),
+             completed_at = ?
+         WHERE id = ?`
+      ).bind(JSON.stringify(steps), postedToGithubAt, postedReviewId, postedBy, nowMs, reviewId),
+      buildInsertIgnorePrStmt(env.ERRORS_DB, options.repo, fetched.pr, nowMs),
+      env.ERRORS_DB.prepare(
+        `UPDATE admin_pull_requests SET
+           head_sha = CASE WHEN head_sha = '' OR head_sha = ?12 THEN ?9 ELSE head_sha END,
+           base_sha = CASE WHEN base_sha = '' OR head_sha = ?12 THEN ?10 ELSE base_sha END,
+           latest_review_id = ?1,
+           latest_score = ?2,
+           latest_grade = ?3,
+           open_p0_count = ?4,
+           open_p1_count = ?5,
+           open_p2_count = ?6
+         WHERE repo = ?7 AND pr_number = ?8
+           AND (
+             ((head_sha = '' OR head_sha = ?9) AND (base_sha = '' OR base_sha = ?10))
+             OR (head_sha = ?12 AND (base_sha = '' OR ?13 = '' OR base_sha = ?13))
            )
-         )`
-    ).bind(
-      reviewId,
-      prior.score,
-      prior.grade,
-      counts.p0,
-      counts.p1,
-      counts.p2,
-      options.repo,
-      options.prNumber,
-      currentHeadSha,
-      currentBaseSha,
-      nowMs
-    ),
-    env.ERRORS_DB.prepare(
-      `UPDATE admin_pull_requests SET
-         review_count = COALESCE((SELECT COUNT(*) FROM admin_pr_reviews WHERE repo = ? AND pr_number = ?), 0)
-       WHERE repo = ? AND pr_number = ?`
-    ).bind(options.repo, options.prNumber, options.repo, options.prNumber)
-  ]);
+           AND (
+             latest_review_id IS NULL
+             OR latest_review_id = ?1
+             OR NOT EXISTS (
+               SELECT 1 FROM admin_pr_reviews cur
+               WHERE cur.id = admin_pull_requests.latest_review_id
+                 AND cur.status = 'completed'
+                 AND cur.head_sha = ?9
+                 AND (?10 = '' OR cur.base_sha = ?10)
+                 AND COALESCE(cur.completed_at, cur.created_at) >= ?11
+             )
+           )`
+      ).bind(
+        reviewId,
+        prior.score,
+        prior.grade,
+        counts.p0,
+        counts.p1,
+        counts.p2,
+        options.repo,
+        options.prNumber,
+        currentHeadSha,
+        currentBaseSha,
+        nowMs,
+        prior.head_sha,
+        prior.base_sha
+      ),
+      env.ERRORS_DB.prepare(
+        `UPDATE admin_pull_requests SET
+           review_count = COALESCE((SELECT COUNT(*) FROM admin_pr_reviews WHERE repo = ? AND pr_number = ?), 0)
+         WHERE repo = ? AND pr_number = ?`
+      ).bind(options.repo, options.prNumber, options.repo, options.prNumber)
+    ]);
+  } catch (err) {
+    const errMsg = err instanceof Error ? err.message : String(err);
+    await env.ERRORS_DB.prepare(
+      `UPDATE admin_pr_reviews
+       SET status = 'failed', stage = 'failed', error_message = ?, completed_at = ?
+       WHERE id = ? AND status = 'running'`
+    )
+      .bind(`Rebase carry failed: ${errMsg}`, Date.now(), reviewId)
+      .run()
+      .catch(() => undefined);
+    throw err;
+  }
 
   const saved = await env.ERRORS_DB.prepare(`SELECT * FROM admin_pr_reviews WHERE id = ?`)
     .bind(reviewId)
@@ -1485,8 +1746,16 @@ export const triggerPrReviewService = async (
         autoPostReviews
       },
       nowMs
-    ).catch(() => ({ carried: false as const, reason: "rebase_check_error" }));
+    ).catch(() => ({
+      carried: false as const,
+      reason: "rebase_check_error",
+      inProgress: false as const,
+      review: undefined as PrReviewRunView | undefined
+    }));
     if (carried.carried) {
+      return { ok: true, review: carried.review, carried: true };
+    }
+    if (carried.inProgress && carried.review) {
       return { ok: true, review: carried.review, carried: true };
     }
   }
@@ -1583,6 +1852,21 @@ export const getPrReviewService = async (
   // If actively running, overlay fresh live progress from the Durable Object
   if (view.status === "queued" || view.status === "running") {
     const idleMs = Math.max(0, nowMs - lastReviewActivityMs(row));
+    if (row.id.startsWith("rev_carry_")) {
+      if (idleMs >= CARRY_CLAIM_STALE_MS) {
+        await markOrphanedReviewFailedInD1(
+          env.ERRORS_DB,
+          row,
+          "Rebase carry claim timed out before finishing. Trigger carry again to retry safely.",
+          nowMs
+        );
+        const refreshed = await env.ERRORS_DB.prepare(`SELECT * FROM admin_pr_reviews WHERE id = ?`)
+          .bind(reviewId)
+          .first<ReviewRow>();
+        return refreshed ? rowToReviewView(refreshed) : view;
+      }
+      return view;
+    }
     if (env.PR_REVIEWERS) {
       try {
         const stub = env.PR_REVIEWERS.get(env.PR_REVIEWERS.idFromName(`rev/${reviewId}`));
@@ -1811,7 +2095,17 @@ export const submitPrReviewService = async (
 
   if (options.reviewId) {
     const rev = await getPrReviewService(env, options.reviewId);
-    if (!rev) return { ok: false, status: 404, error: `Review ${options.reviewId} not found.` };
+    if (
+      !rev ||
+      rev.repo.toLowerCase() !== options.repo.toLowerCase() ||
+      rev.prNumber !== options.prNumber
+    ) {
+      return {
+        ok: false,
+        status: 404,
+        error: `Review ${options.reviewId} not found for ${options.repo}#${options.prNumber}.`
+      };
+    }
     headSha = rev.headSha || undefined;
     const chosen =
       options.includeFindingIds && options.includeFindingIds.length > 0
@@ -1851,7 +2145,8 @@ export const submitPrReviewService = async (
     ...(headSha ? { commitId: headSha } : {}),
     body: bodyText,
     event: options.event,
-    comments: inlineComments
+    comments: inlineComments,
+    ...(options.reviewId && headSha ? { requireCommitPin: true } : {})
   });
   if (!submitted.ok) return { ok: false, status: 502, error: submitted.error };
 
@@ -1880,9 +2175,11 @@ export const submitPrReviewService = async (
 
   if (options.reviewId) {
     await env.ERRORS_DB.prepare(
-      `UPDATE admin_pr_reviews SET posted_to_github_at = ?, posted_review_id = ?, posted_by = ? WHERE id = ?`
+      `UPDATE admin_pr_reviews
+       SET posted_to_github_at = ?, posted_review_id = ?, posted_by = ?
+       WHERE id = ? AND LOWER(repo) = LOWER(?) AND pr_number = ?`
     )
-      .bind(nowMs, String(submitted.id), tok.label, options.reviewId)
+      .bind(nowMs, String(submitted.id), tok.label, options.reviewId, options.repo, options.prNumber)
       .run();
   }
 
@@ -2096,6 +2393,18 @@ export const handleAdminPrsApi = async (
     );
     if (carried.carried) {
       return json({ ok: true, carried: true, review: carried.review });
+    }
+    if (carried.inProgress) {
+      return json(
+        {
+          ok: true,
+          carried: false,
+          inProgress: true,
+          reason: carried.reason,
+          ...(carried.review ? { review: carried.review } : {})
+        },
+        202
+      );
     }
     return json({ ok: true, carried: false, reason: carried.reason });
   }

@@ -760,16 +760,39 @@ export const publishPage = async (
         addSet("updated_by_email", actor.email);
         addSet("updated_by_name", actor.name);
         addSet("updated_at", nowMs);
-        bindValues.push(existing.id);
+        bindValues.push(existing.id, existing.current_version, existing.current_hash);
+        const idIdx = bindValues.length - 2;
+        const verIdx = bindValues.length - 1;
+        const hashIdx = bindValues.length;
 
-        await db
+        // Bind unchanged-content metadata/visibility updates strictly to the observed version
+        // and content hash so a stale publish can never apply its visibility to replacement HTML
+        // published concurrently by another admin.
+        const updateRes = await db
           .prepare(
             `UPDATE admin_pages
              SET ${setClauses.join(", ")}
-             WHERE id = ?${bindValues.length} AND deleted_at IS NULL`
+             WHERE id = ?${idIdx}
+               AND deleted_at IS NULL
+               AND current_version = ?${verIdx}
+               AND current_hash = ?${hashIdx}`
           )
           .bind(...bindValues)
           .run();
+
+        if ((updateRes.meta?.changes ?? 0) === 0) {
+          const live = await findActivePageRow(db, existing.id);
+          if (!live) {
+            return { ok: false, error: "not_found", message: `Page '${existingRef}' was deleted.`, status: 404 };
+          }
+          return {
+            ok: false,
+            error: "version_conflict",
+            message:
+              "Page content changed concurrently during publish; metadata/visibility update was not applied to the newer version. Please retry.",
+            status: 409
+          };
+        }
 
         if (visibilityChanged && requestedVisibility) {
           await recordAudit(
@@ -813,88 +836,135 @@ export const publishPage = async (
       httpMetadata: { contentType: "text/html; charset=utf-8" }
     });
 
-    const maxRow = await db
-      .prepare("SELECT COALESCE(MAX(version), 0) AS max_ver FROM admin_page_versions WHERE page_id = ?1")
-      .bind(existing.id)
-      .first<{ max_ver: number }>();
-    const nextVersion = Number(maxRow?.max_ver ?? existing.current_version) + 1;
+    // Allocate the next version and commit the version row, asset links, and live pointer
+    // atomically in one D1 batch, retrying with a fresh MAX(version) allocation if a concurrent
+    // publish collides on the composite (page_id, version) primary key.
+    const MAX_VERSION_ALLOC_ATTEMPTS = 5;
+    let committedVersion: number | null = null;
+    for (let attempt = 0; attempt < MAX_VERSION_ALLOC_ATTEMPTS; attempt++) {
+      const maxRow = await db
+        .prepare("SELECT COALESCE(MAX(version), 0) AS max_ver FROM admin_page_versions WHERE page_id = ?1")
+        .bind(existing.id)
+        .first<{ max_ver: number }>();
+      const nextVersion = Number(maxRow?.max_ver ?? existing.current_version) + 1;
 
-    // Only write `slug`, `description`, and `visibility` when explicitly supplied so concurrent
-    // PATCH edits (e.g. renames, description edits, or unpublishes) during the R2 upload are preserved.
-    const updateSet: string[] = [];
-    const updateBinds: unknown[] = [];
-    const addUpdate = (col: string, val: unknown) => {
-      updateBinds.push(val);
-      updateSet.push(`${col} = ?${updateBinds.length}`);
-    };
-    if (hasRequestedSlug) addUpdate("slug", requestedSlug);
-    addUpdate("title", title);
-    if (hasRequestedDescription) addUpdate("description", requestedDescription);
-    if (requestedVisibility !== undefined) addUpdate("visibility", requestedVisibility);
-    addUpdate("updated_by_id", actor.userId);
-    addUpdate("updated_by_email", actor.email);
-    addUpdate("updated_by_name", actor.name);
-    addUpdate("current_version", nextVersion);
-    addUpdate("current_hash", hash);
-    addUpdate("current_size_bytes", htmlBytes.byteLength);
-    addUpdate("updated_at", nowMs);
-    updateBinds.push(existing.id);
+      // Only write `slug`, `description`, and `visibility` when explicitly supplied so concurrent
+      // PATCH edits (e.g. renames, description edits, or unpublishes) during the R2 upload are preserved.
+      const updateSet: string[] = [];
+      const updateBinds: unknown[] = [];
+      const addUpdate = (col: string, val: unknown) => {
+        updateBinds.push(val);
+        updateSet.push(`${col} = ?${updateBinds.length}`);
+      };
+      if (hasRequestedSlug) addUpdate("slug", requestedSlug);
+      addUpdate("title", title);
+      if (hasRequestedDescription) addUpdate("description", requestedDescription);
+      if (requestedVisibility !== undefined) addUpdate("visibility", requestedVisibility);
+      addUpdate("updated_by_id", actor.userId);
+      addUpdate("updated_by_email", actor.email);
+      addUpdate("updated_by_name", actor.name);
+      addUpdate("current_version", nextVersion);
+      addUpdate("current_hash", hash);
+      addUpdate("current_size_bytes", htmlBytes.byteLength);
+      addUpdate("updated_at", nowMs);
+      updateBinds.push(existing.id);
 
-    const updatePageStmt = db
-      .prepare(
-        `UPDATE admin_pages
-         SET ${updateSet.join(", ")}
-         WHERE id = ?${updateBinds.length} AND deleted_at IS NULL`
-      )
-      .bind(...updateBinds);
+      const updatePageStmt = db
+        .prepare(
+          `UPDATE admin_pages
+           SET ${updateSet.join(", ")}
+           WHERE id = ?${updateBinds.length} AND deleted_at IS NULL`
+        )
+        .bind(...updateBinds);
 
-    // When description is omitted, inherit the live page row's current description atomically inside the batch.
-    const insertVersionStmt = hasRequestedDescription
-      ? db
-          .prepare(
-            `INSERT INTO admin_page_versions
-               (page_id, version, title, description, note, content_hash, size_bytes, created_by_id, created_by_email, created_by_name, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)`
-          )
-          .bind(
-            existing.id,
-            nextVersion,
-            title,
-            requestedDescription,
-            note,
-            hash,
-            htmlBytes.byteLength,
-            actor.userId,
-            actor.email,
-            actor.name,
-            nowMs
-          )
-      : db
-          .prepare(
-            `INSERT INTO admin_page_versions
-               (page_id, version, title, description, note, content_hash, size_bytes, created_by_id, created_by_email, created_by_name, created_at)
-             SELECT ?1, ?2, ?3, description, ?4, ?5, ?6, ?7, ?8, ?9, ?10
-             FROM admin_pages
-             WHERE id = ?1 AND deleted_at IS NULL`
-          )
-          .bind(
-            existing.id,
-            nextVersion,
-            title,
-            note,
-            hash,
-            htmlBytes.byteLength,
-            actor.userId,
-            actor.email,
-            actor.name,
-            nowMs
-          );
+      // When description is omitted, inherit the live page row's current description atomically inside the batch.
+      const insertVersionStmt = hasRequestedDescription
+        ? db
+            .prepare(
+              `INSERT INTO admin_page_versions
+                 (page_id, version, title, description, note, content_hash, size_bytes, created_by_id, created_by_email, created_by_name, created_at)
+               VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)`
+            )
+            .bind(
+              existing.id,
+              nextVersion,
+              title,
+              requestedDescription,
+              note,
+              hash,
+              htmlBytes.byteLength,
+              actor.userId,
+              actor.email,
+              actor.name,
+              nowMs
+            )
+        : db
+            .prepare(
+              `INSERT INTO admin_page_versions
+                 (page_id, version, title, description, note, content_hash, size_bytes, created_by_id, created_by_email, created_by_name, created_at)
+               SELECT ?1, ?2, ?3, description, ?4, ?5, ?6, ?7, ?8, ?9, ?10
+               FROM admin_pages
+               WHERE id = ?1 AND deleted_at IS NULL`
+            )
+            .bind(
+              existing.id,
+              nextVersion,
+              title,
+              note,
+              hash,
+              htmlBytes.byteLength,
+              actor.userId,
+              actor.email,
+              actor.name,
+              nowMs
+            );
 
-    await db.batch([
-      insertVersionStmt,
-      ...buildVersionAssetLinkStmts(db, existing.id, nextVersion, input.html, nowMs),
-      updatePageStmt
-    ]);
+      try {
+        await db.batch([
+          insertVersionStmt,
+          ...buildVersionAssetLinkStmts(db, existing.id, nextVersion, input.html, nowMs),
+          updatePageStmt
+        ]);
+        committedVersion = nextVersion;
+        break;
+      } catch (err) {
+        const errMsg = err instanceof Error ? err.message : String(err);
+        const isSlugConflict = /UNIQUE constraint failed:.*admin_pages\.slug/i.test(errMsg);
+        if (isSlugConflict) {
+          return {
+            ok: false,
+            error: "slug_conflict",
+            message: `Another page already uses slug '${requestedSlug ?? existing.slug}'.`,
+            status: 409
+          };
+        }
+        const isVersionKeyCollision =
+          /(UNIQUE|PRIMARY KEY) constraint failed/i.test(errMsg) &&
+          /admin_page_versions|version|page_id/i.test(errMsg);
+        if (isVersionKeyCollision && attempt + 1 < MAX_VERSION_ALLOC_ATTEMPTS) {
+          continue;
+        }
+        if (isVersionKeyCollision) {
+          return {
+            ok: false,
+            error: "version_conflict",
+            message: "Concurrent publishes conflicted while allocating a version number; please retry.",
+            status: 409
+          };
+        }
+        throw err;
+      }
+    }
+
+    if (committedVersion === null) {
+      return {
+        ok: false,
+        error: "version_conflict",
+        message: "Concurrent publishes conflicted while allocating a version number; please retry.",
+        status: 409
+      };
+    }
+    const nextVersion = committedVersion;
 
     await recordAudit(
       db,

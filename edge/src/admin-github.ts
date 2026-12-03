@@ -406,6 +406,29 @@ export const getBotTokenForRepo = async (
   const isWrite = options.permissions === "write";
   const writeUnavailableError = `Auto-posting requires the Zeron Bot GitHub App to be installed on "${verified.fullName}" (personal GitHub tokens are not used for automated writes).`;
 
+  const tryVerifiedReadFallback = async (): Promise<
+    | { readonly ok: true; readonly token: string; readonly expiresAt: number; readonly identityLabel?: string }
+    | { readonly ok: false; readonly error: string }
+  > => {
+    // Before ever returning the personal token for an external repo read fallback, perform a live
+    // GitHub ownership/write-access verification so a former owner downgraded to read-only cannot
+    // continue syncing private external repository data.
+    const liveOwnership = await verifyAdminOwnsGithubRepo(
+      ownerProof.token,
+      ownerProof.login,
+      verified.fullName
+    );
+    if (!liveOwnership.ok) {
+      return { ok: false, error: liveOwnership.error };
+    }
+    return {
+      ok: true,
+      token: ownerProof.token,
+      expiresAt: Date.now() + 30 * 60_000,
+      identityLabel: `@${ownerProof.login}`
+    };
+  };
+
   if (env.VAULT) {
     try {
       const res = await env.VAULT.adminGithubBotToken({
@@ -431,26 +454,18 @@ export const getBotTokenForRepo = async (
         };
       }
       // For read-only sync/inspection on verified external repos without Zeron Bot installed,
-      // fall back cleanly to the verified owner's token.
+      // re-verify current GitHub ownership/write access before falling back to the owner's token.
       if (res.status === 404 || res.error === "not_found" || res.error === "unavailable" || res.error === "disabled") {
-        return {
-          ok: true,
-          token: ownerProof.token,
-          expiresAt: Date.now() + 30 * 60_000,
-          identityLabel: `@${ownerProof.login}`
-        };
+        return tryVerifiedReadFallback();
       }
       return { ok: false, error: res.message };
     } catch {
-      if (isWrite) {
-        return { ok: false, error: writeUnavailableError };
-      }
-      // Fall back to verified owner token for read-only access if Vault RPC is unreachable
+      // Fail closed on Vault RPC failures — never bypass ownership verification during a Vault outage.
       return {
-        ok: true,
-        token: ownerProof.token,
-        expiresAt: Date.now() + 30 * 60_000,
-        identityLabel: `@${ownerProof.login}`
+        ok: false,
+        error: isWrite
+          ? writeUnavailableError
+          : `Vault service is unavailable to verify external repository "${verified.fullName}".`
       };
     }
   }
@@ -459,12 +474,7 @@ export const getBotTokenForRepo = async (
     return { ok: false, error: writeUnavailableError };
   }
 
-  return {
-    ok: true,
-    token: ownerProof.token,
-    expiresAt: Date.now() + 30 * 60_000,
-    identityLabel: `@${ownerProof.login}`
-  };
+  return tryVerifiedReadFallback();
 };
 
 interface GithubConnectionDbRow {
@@ -1795,6 +1805,8 @@ export const findGitHubPullReviewByMarker = async (
   return { ok: true, found: null, incomplete: true };
 };
 
+export type GitHubReviewDispatchAttempt = "initial" | "fallback_without_inline" | "fallback_comment";
+
 export const submitGitHubPullReview = async (
   token: string,
   repo: string,
@@ -1805,7 +1817,7 @@ export const submitGitHubPullReview = async (
     readonly event: "APPROVE" | "REQUEST_CHANGES" | "COMMENT";
     readonly comments?: readonly { readonly path: string; readonly line: number; readonly side?: "LEFT" | "RIGHT"; readonly body: string }[];
     /** Invoked immediately before every POST attempt (initial and 422 fallbacks); throwing aborts dispatch. */
-    readonly beforeDispatch?: () => void | Promise<void>;
+    readonly beforeDispatch?: (attempt: GitHubReviewDispatchAttempt) => void | Promise<void>;
     /** When true, 422 fallbacks keep `commit_id` pinned and never submit an unpinned review body. */
     readonly requireCommitPin?: boolean;
   }
@@ -1841,8 +1853,8 @@ export const submitGitHubPullReview = async (
       : {})
   });
 
-  const postReview = async (payload: Record<string, unknown>) => {
-    await options.beforeDispatch?.();
+  const postReview = async (payload: Record<string, unknown>, attempt: GitHubReviewDispatchAttempt) => {
+    await options.beforeDispatch?.(attempt);
     const resp = await fetch(`${GITHUB_API}/repos/${repo}/pulls/${prNumber}/reviews`, {
       method: "POST",
       headers: ghHeaders(token, { "content-type": "application/json" }),
@@ -1856,13 +1868,13 @@ export const submitGitHubPullReview = async (
   let effectiveEvent: "APPROVE" | "REQUEST_CHANGES" | "COMMENT" = options.event;
   let fallbackWithoutInline = false;
 
-  let { resp, data } = await postReview(buildPayload(true, true, effectiveEvent));
+  let { resp, data } = await postReview(buildPayload(true, true, effectiveEvent), "initial");
 
   // Fallback 1: if GitHub rejects an off-diff inline anchor with 422,
   // retry submitting the review body without inline comments.
   if (resp.status === 422 && options.comments && options.comments.length > 0) {
     fallbackWithoutInline = true;
-    ({ resp, data } = await postReview(buildPayload(false, true, effectiveEvent)));
+    ({ resp, data } = await postReview(buildPayload(false, true, effectiveEvent), "fallback_without_inline"));
   }
 
   // Fallback 2: if GitHub still returns 422:
@@ -1873,12 +1885,12 @@ export const submitGitHubPullReview = async (
     if (resp.status === 422 && effectiveEvent !== "COMMENT") {
       if (options.comments && options.comments.length > 0) fallbackWithoutInline = true;
       effectiveEvent = "COMMENT";
-      ({ resp, data } = await postReview(buildPayload(false, true, effectiveEvent)));
+      ({ resp, data } = await postReview(buildPayload(false, true, effectiveEvent), "fallback_comment"));
     }
   } else if (resp.status === 422 && (Boolean(options.commitId) || effectiveEvent !== "COMMENT")) {
     if (options.comments && options.comments.length > 0) fallbackWithoutInline = true;
     effectiveEvent = "COMMENT";
-    ({ resp, data } = await postReview(buildPayload(false, false, effectiveEvent)));
+    ({ resp, data } = await postReview(buildPayload(false, false, effectiveEvent), "fallback_comment"));
   }
 
   if (!resp.ok || !data || typeof data.id !== "number") {
