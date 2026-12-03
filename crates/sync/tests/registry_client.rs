@@ -951,3 +951,173 @@ async fn a_rename_queued_while_https_holds_the_create_reaches_the_room_after_it(
     assert_eq!(server.pushes("dev-a"), 2);
     client.shutdown().await;
 }
+
+/// HTTPS transport onto the mock room (`apply_push` and `pull`) whose pulls,
+/// while `gate_pulls` is set, read the room when sent and come back only
+/// once `gate` lets them: an answer still on its way while the socket moves
+/// on.
+struct SlowPullTransport {
+    server: Arc<MockRegistryServer>,
+    device: String,
+    gate_pulls: bool,
+    gate: Arc<tokio::sync::Notify>,
+    /// Pulls sent, and pulls answered.
+    pulls: Arc<std::sync::atomic::AtomicU64>,
+    answered: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl zeron_sync::registry::RegistryTransport for SlowPullTransport {
+    fn fetch(
+        &self,
+        since: u64,
+    ) -> futures::future::BoxFuture<'static, Result<String, zeron_sync::SyncError>> {
+        let pulled = self.server.pull(since);
+        self.pulls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let gate = self.gate_pulls.then(|| self.gate.clone());
+        let answered = self.answered.clone();
+        Box::pin(async move {
+            if let Some(gate) = gate {
+                gate.notified().await;
+            }
+            answered.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(pulled)
+        })
+    }
+
+    fn push(
+        &self,
+        body: String,
+    ) -> futures::future::BoxFuture<'static, Result<String, zeron_sync::SyncError>> {
+        let server = self.server.clone();
+        let device = self.device.clone();
+        Box::pin(async move {
+            server
+                .apply_push(&device, &body)
+                .map_err(zeron_sync::SyncError::Refused)
+        })
+    }
+}
+
+fn slow_pull_transport(server: &Arc<MockRegistryServer>, gate_pulls: bool) -> SlowPullTransport {
+    SlowPullTransport {
+        server: server.clone(),
+        device: "dev-a".into(),
+        gate_pulls,
+        gate: Arc::new(tokio::sync::Notify::new()),
+        pulls: Arc::default(),
+        answered: Arc::default(),
+    }
+}
+
+#[tokio::test]
+async fn an_https_pull_older_than_what_the_socket_applied_meanwhile_puts_nothing_back() {
+    // Over HTTPS the chat's create lands, and the cycle's pull reads the
+    // room (the chat as created) but is slow to come back.
+    let server = Arc::new(MockRegistryServer::start().await);
+    server.set_refuse_joins(true);
+    let doc = new_doc("dev-a");
+    doc.lock()
+        .unwrap()
+        .upsert_chat(&chat("chat-1", "dev-a"))
+        .unwrap();
+    let transport = slow_pull_transport(&server, true);
+    let (gate, pulls, answered) = (
+        transport.gate.clone(),
+        transport.pulls.clone(),
+        transport.answered.clone(),
+    );
+    let client = RegistryClient::connect_via_transport(
+        Arc::new(zeron_sync::StaticUrl(server.url())),
+        doc.clone(),
+        "dev-a",
+        zeron_sync::RegistryTuning::default(),
+        Arc::new(transport),
+    )
+    .await
+    .expect("transport clients construct immediately");
+    wait_until(|| pulls.load(std::sync::atomic::Ordering::SeqCst) == 1).await;
+    assert_eq!(doc.lock().unwrap().pending_len(), 0);
+
+    // The socket joins meanwhile, and the chat is renamed over it: rows
+    // applied, batch acked.
+    server.set_refuse_joins(false);
+    wait_until(|| client.stats().connected).await;
+    assert!(doc.lock().unwrap().rename_chat("chat-1", "Renamed").unwrap());
+    client.nudge();
+    wait_until(|| {
+        let d = doc.lock().unwrap();
+        d.pending_len() == 0 && d.cursor() == 2
+    })
+    .await;
+
+    // The old pull comes back. Before, it put the old title back and the
+    // cursor at 1.
+    gate.notify_one();
+    wait_until(|| answered.load(std::sync::atomic::Ordering::SeqCst) == 1).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    {
+        let d = doc.lock().unwrap();
+        assert_eq!(
+            d.chat("chat-1").unwrap().unwrap().title.as_deref(),
+            Some("Renamed")
+        );
+        assert_eq!(d.cursor(), 2);
+    }
+    client.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_rename_waits_across_the_handover_for_a_create_the_room_may_yet_take() {
+    // The room refuses the chat's create, not for good (a field it doesn't
+    // know yet), and acks an update of the chat as a no-op. The rename was
+    // queued while the create was out, a batch of its own.
+    let server = Arc::new(MockRegistryServer::start().await);
+    server.set_refuse_joins(true);
+    server.refuse_create(Some("chat-1"));
+    let doc = new_doc("dev-a");
+    {
+        let mut d = doc.lock().unwrap();
+        d.upsert_chat(&chat("chat-1", "dev-a")).unwrap();
+        let _ = d.take_pushable();
+        assert!(d.rename_chat("chat-1", "Renamed").unwrap());
+        d.mark_disconnected();
+        assert_eq!(d.pending_len(), 2);
+    }
+    let client = RegistryClient::connect_via_transport(
+        Arc::new(zeron_sync::StaticUrl(server.url())),
+        doc.clone(),
+        "dev-a",
+        zeron_sync::RegistryTuning::default(),
+        Arc::new(slow_pull_transport(&server, false)),
+    )
+    .await
+    .expect("transport clients construct immediately");
+    // HTTPS: the create refused and kept, the rename kept with it.
+    wait_until(|| server.refusals() >= 1).await;
+
+    // The socket joins; HTTPS hands it the queue. It retries the create,
+    // refused again, and must not send the rename behind it.
+    let refused = server.refusals();
+    server.set_refuse_joins(false);
+    wait_until(|| client.stats().connected).await;
+    wait_until(|| server.refusals() > refused).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // Before, the socket sent the rename right behind it: acked as a no-op
+    // and retired, so lost.
+    assert_eq!(server.pushes("dev-a"), 0, "nothing but the create was sent");
+    assert_eq!(doc.lock().unwrap().pending_len(), 2);
+
+    // A newer room takes the create: the next join sends it, then the
+    // rename.
+    server.refuse_create(None);
+    server.drop_all_connections();
+    wait_until(|| {
+        server
+            .row("chats", "chat-1")
+            .is_some_and(|row| row.fields["title"] == "Renamed")
+    })
+    .await;
+    wait_until(|| doc.lock().unwrap().pending_len() == 0).await;
+    assert_eq!(server.pushes("dev-a"), 2);
+    client.shutdown().await;
+}

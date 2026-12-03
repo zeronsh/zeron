@@ -762,13 +762,19 @@ impl Actor {
             return SessionEnd::Reconnect;
         };
         {
+            // An HTTPS pull may have moved the cursor past this answer while
+            // it was on its way: then it is older than the doc, and dropped.
             let mut doc = lock(&self.doc);
-            let outcome = doc.apply_state(seq, full, gc_floor, rows);
-            if full {
-                self.stats.full_resyncs.fetch_add(1, Relaxed);
-            }
-            if outcome == StateOutcome::Reseeded {
-                tracing::info!("registry: server behind local state; re-seeding");
+            match doc.apply_state_since(cursor.unwrap_or(0), seq, full, gc_floor, rows) {
+                Some(outcome) => {
+                    if full {
+                        self.stats.full_resyncs.fetch_add(1, Relaxed);
+                    }
+                    if outcome == StateOutcome::Reseeded {
+                        tracing::info!("registry: server behind local state; re-seeding");
+                    }
+                }
+                None => tracing::debug!(seq, "registry: state older than the cursor now; dropped"),
             }
         }
         {
@@ -920,12 +926,14 @@ impl Actor {
         let busy = self.sync_busy.clone();
         let nudge = self.nudge_tx.clone();
         tokio::spawn(async move {
-            let batches: Vec<PendingBatch> = lock(&doc).take_pushable_over_https();
             let mut push_failed = false;
-            // The rows of batches kept for a retry: a later batch writing one
-            // waits with them (the update to a row a kept upsert creates is a
-            // no-op in the room, and acked, so it would be lost), and its
-            // own rows then wait too. Batches touching none of them go on.
+            // The rows of batches kept for a retry in this cycle: a later
+            // batch it took writing one waits with them (the update to a row
+            // a kept upsert creates is a no-op in the room, and acked, so it
+            // would be lost), and its own rows then wait too. Batches
+            // touching none of them go on. Kept batches are also held in the
+            // doc, so neither transport sends what waits on them, in later
+            // cycles or after the handover to the socket, until one is acked.
             let mut kept: HashSet<(String, String)> = HashSet::new();
             let rows = |batch: &PendingBatch| {
                 batch
@@ -934,76 +942,88 @@ impl Actor {
                     .map(|op| (op.kind.clone(), op.id.clone()))
                     .collect::<Vec<_>>()
             };
-            for batch in &batches {
-                if batch
-                    .ops
-                    .iter()
-                    .any(|op| kept.contains(&(op.kind.clone(), op.id.clone())))
-                {
-                    kept.extend(rows(batch));
-                    push_failed = true;
-                    continue;
-                }
-                let body =
-                    serde_json::json!({ "batch": batch.batch, "ops": batch.ops }).to_string();
-                match transport.push(body).await {
-                    Ok(ack) => {
-                        let parsed = serde_json::from_str::<serde_json::Value>(&ack)
-                            .ok()
-                            .and_then(|v| {
-                                Some((v["batch"].as_str()?.to_owned(), v["seq"].as_u64()?))
-                            });
-                        match parsed {
-                            Some((b, seq)) => {
-                                lock(&doc).ack_batch(&b, seq);
-                                stats.last_ack_ms.store(epoch_ms(), Relaxed);
-                                let _ = events.send(RegistryEvent::Applied);
-                            }
-                            None => {
-                                // An unreadable ack must count as a FAILED
-                                // push: swallowing it left the batch marked
-                                // in-flight, and on a pure-HTTPS device no
-                                // socket disconnect ever comes along to
-                                // un-mark it — the write was stranded until
-                                // process restart.
-                                tracing::warn!("registry: http push ack unreadable; will retry");
-                                push_failed = true;
-                                break;
-                            }
-                        }
-                    }
-                    Err(SyncError::Refused(body)) => {
-                        // The server refused this batch, not the network:
-                        // the batches behind it are unrelated writes, so go
-                        // on to them instead of stopping here (one refused
-                        // batch used to hold back every later write for as
-                        // long as the socket stayed down).
-                        stats.rejected.fetch_add(1, Relaxed);
-                        let refusal = serde_json::from_str::<serde_json::Value>(&body).ok();
-                        let named = refusal.as_ref().is_some_and(|r| {
-                            r["permanent"].as_bool() == Some(true)
-                                && r["batch"].as_str() == Some(batch.batch.as_str())
-                        });
-                        let reason = refusal
-                            .as_ref()
-                            .and_then(|r| r["message"].as_str().or(r["error"].as_str()))
-                            .unwrap_or(body.as_str())
-                            .to_owned();
-                        if named {
-                            if lock(&doc).reject_batch(&batch.batch, &reason) {
-                                let _ = events.send(RegistryEvent::Applied);
-                            }
-                        } else {
-                            tracing::warn!(batch = %batch.batch, reason = %reason, "registry: http push refused; keeping it, and what writes its rows, for a retry");
-                            kept.extend(rows(batch));
-                            push_failed = true;
-                        }
-                    }
-                    Err(err) => {
-                        tracing::warn!(error = %err, "registry: http push failed; will retry");
+            'cycle: loop {
+                let batches: Vec<PendingBatch> = lock(&doc).take_pushable_over_https();
+                // A held batch acked: what waited on it is pushable now.
+                let mut freed = false;
+                for batch in &batches {
+                    if batch
+                        .ops
+                        .iter()
+                        .any(|op| kept.contains(&(op.kind.clone(), op.id.clone())))
+                    {
+                        kept.extend(rows(batch));
                         push_failed = true;
-                        break;
+                        continue;
                     }
+                    let body =
+                        serde_json::json!({ "batch": batch.batch, "ops": batch.ops }).to_string();
+                    match transport.push(body).await {
+                        Ok(ack) => {
+                            let parsed = serde_json::from_str::<serde_json::Value>(&ack)
+                                .ok()
+                                .and_then(|v| {
+                                    Some((v["batch"].as_str()?.to_owned(), v["seq"].as_u64()?))
+                                });
+                            match parsed {
+                                Some((b, seq)) => {
+                                    let mut d = lock(&doc);
+                                    freed |= d.is_held(&b);
+                                    d.ack_batch(&b, seq);
+                                    drop(d);
+                                    stats.last_ack_ms.store(epoch_ms(), Relaxed);
+                                    let _ = events.send(RegistryEvent::Applied);
+                                }
+                                None => {
+                                    // An unreadable ack must count as a FAILED
+                                    // push: swallowing it left the batch marked
+                                    // in-flight, and on a pure-HTTPS device no
+                                    // socket disconnect ever comes along to
+                                    // un-mark it — the write was stranded until
+                                    // process restart.
+                                    tracing::warn!("registry: http push ack unreadable; will retry");
+                                    push_failed = true;
+                                    break 'cycle;
+                                }
+                            }
+                        }
+                        Err(SyncError::Refused(body)) => {
+                            // The server refused this batch, not the network:
+                            // the batches behind it are unrelated writes, so go
+                            // on to them instead of stopping here (one refused
+                            // batch used to hold back every later write for as
+                            // long as the socket stayed down).
+                            stats.rejected.fetch_add(1, Relaxed);
+                            let refusal = serde_json::from_str::<serde_json::Value>(&body).ok();
+                            let named = refusal.as_ref().is_some_and(|r| {
+                                r["permanent"].as_bool() == Some(true)
+                                    && r["batch"].as_str() == Some(batch.batch.as_str())
+                            });
+                            let reason = refusal
+                                .as_ref()
+                                .and_then(|r| r["message"].as_str().or(r["error"].as_str()))
+                                .unwrap_or(body.as_str())
+                                .to_owned();
+                            if named {
+                                if lock(&doc).reject_batch(&batch.batch, &reason) {
+                                    let _ = events.send(RegistryEvent::Applied);
+                                }
+                            } else {
+                                tracing::warn!(batch = %batch.batch, reason = %reason, "registry: http push refused; keeping it, and what writes its rows, for a retry");
+                                lock(&doc).hold_batch(&batch.batch);
+                                kept.extend(rows(batch));
+                                push_failed = true;
+                            }
+                        }
+                        Err(err) => {
+                            tracing::warn!(error = %err, "registry: http push failed; will retry");
+                            push_failed = true;
+                            break 'cycle;
+                        }
+                    }
+                }
+                if !freed {
+                    break;
                 }
             }
             // What it took and didn't retire is pushable again (it was
@@ -1030,9 +1050,18 @@ impl Actor {
                     }
                     match serde_json::from_str::<PullBody>(&body) {
                         Ok(pull) => {
+                            // The socket may have joined and applied newer
+                            // rows while this was on its way (it was nudged
+                            // just above): an answer older than the cursor
+                            // now is dropped, not let to put back old values.
                             let mut d = lock(&doc);
-                            d.apply_state(pull.seq, pull.full, pull.gc_floor, pull.rows);
+                            let applied = d
+                                .apply_state_since(since, pull.seq, pull.full, pull.gc_floor, pull.rows)
+                                .is_some();
                             drop(d);
+                            if !applied {
+                                tracing::debug!(seq = pull.seq, since, "registry: http pull older than the cursor now; dropped");
+                            }
                             let now = tokio::time::Instant::now();
                             let mut map = lock(&presence);
                             for (device, at) in pull.presence {
@@ -1095,7 +1124,14 @@ impl Actor {
                 }
             }
             ServerFrame::Ack { batch, seq, .. } => {
-                lock(&self.doc).ack_batch(&batch, seq);
+                let mut doc = lock(&self.doc);
+                let freed = doc.is_held(&batch);
+                doc.ack_batch(&batch, seq);
+                drop(doc);
+                if freed {
+                    // What waited on that batch is pushable now.
+                    let _ = self.nudge_tx.try_send(());
+                }
                 self.stats.last_ack_ms.store(epoch_ms(), Relaxed);
                 let _ = self.events.send(RegistryEvent::Applied);
             }

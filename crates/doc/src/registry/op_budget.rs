@@ -3,7 +3,8 @@
 //! The room refuses an op whose `JSON.stringify` is longer than the limit,
 //! and with it the whole batch, for good: replaying it can never succeed.
 //! So nothing over the limit may be queued ([`fit_op`]), and anything over it
-//! that an older build queued is dropped on load ([`never_accepted`]).
+//! that an older build queued is fitted the same way on load
+//! ([`never_accepted`]).
 
 use serde_json::Value;
 
@@ -288,8 +289,10 @@ pub(super) fn surely_fits(op: &RowOp) -> bool {
     serde_json::to_value(op).is_ok_and(|value| js_len_upper_bound(&value) <= MAX_OP_BYTES)
 }
 
-/// The longest a JS number prints: `-2.2250738585072014e-308`.
-const LONGEST_JS_NUMBER: usize = 24;
+/// The longest a JS number prints: `-0.0000010000000000000002` (fixed
+/// notation down to 1e-7: sign, `0.`, five zeros, 17 digits), one longer
+/// than the longest exponent form, `-2.2250738585072014e-308`.
+const LONGEST_JS_NUMBER: usize = 25;
 
 fn js_len_lower_bound(value: &Value) -> usize {
     js_len(value, 1)
@@ -593,6 +596,27 @@ mod tests {
         };
         assert!(surely_fits(&at(MAX_OP_BYTES - base)));
         assert!(!surely_fits(&at(MAX_OP_BYTES - base + 1)));
+    }
+
+    #[test]
+    fn the_longest_number_js_prints_counts_whole() {
+        // JS prints it in fixed notation: sign, `0.`, five zeros and 17
+        // digits, 25 characters (the exponent forms top out at 24).
+        let longest = -1.0000000000000002e-6_f64;
+        let js = "-0.0000010000000000000002";
+        // An op the room measures one past the limit with it.
+        let with_note = |note: usize| {
+            op(BTreeMap::from([
+                ("n".to_string(), serde_json::json!(longest)),
+                ("note".to_string(), Value::String("a".repeat(note))),
+            ]))
+        };
+        let room_len = |op: &RowOp| js_len(&serde_json::to_value(op).unwrap(), js.len());
+        let base = room_len(&with_note(0));
+        let past = with_note(MAX_OP_BYTES - base + 1);
+        assert_eq!(room_len(&past), MAX_OP_BYTES + 1);
+        assert!(!surely_fits(&past), "the room refuses it");
+        assert!(surely_fits(&with_note(MAX_OP_BYTES - base)));
     }
 
     #[test]

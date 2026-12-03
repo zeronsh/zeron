@@ -434,6 +434,14 @@ pub struct PendingBatch {
     /// and acked).
     #[serde(default, skip_serializing)]
     pub over_https: bool,
+    /// The room refused it in a way a retry may yet pass (a field an older
+    /// room doesn't know; [`RegistryDoc::hold_batch`]). It is still retried,
+    /// but no later batch writing one of its rows is pushed, on either
+    /// transport, until it is acked: an update of a row it creates would be
+    /// a no-op in the room, and acked, so lost. Persisted, so a restart
+    /// doesn't send them together either.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub held: bool,
 }
 
 // ── the doc ─────────────────────────────────────────────────────────────────
@@ -825,7 +833,7 @@ impl RegistryDoc {
     /// this shrinks snapshots bloated before coalescing existed (178k
     /// batches → one op per touched row). The host persists the result.
     fn coalesce_loaded(&mut self) {
-        self.drop_never_accepted();
+        self.fit_never_accepted();
         self.split_oversized_batches();
         let before = self.pending_ops_len();
         if self.coalesce_unsent() > 0 {
@@ -838,36 +846,52 @@ impl RegistryDoc {
         }
     }
 
-    /// Drop queued ops the room can never accept: over its size limit
-    /// ([`MAX_OP_BYTES`]) by its own measure, so every replay is refused,
-    /// and the batch with them. Older builds queued such ops (a session row
-    /// carrying long background commands); each one stayed queued forever,
-    /// was re-sent on every reconnect and stopped the HTTPS fallback at the
-    /// first. Nothing else is dropped, and the rest keep their order.
-    fn drop_never_accepted(&mut self) {
-        let mut dropped: Vec<RowOp> = Vec::new();
+    /// Fit queued ops the room can never accept, over its size limit
+    /// ([`MAX_OP_BYTES`]) by its own measure, as a new write is fitted
+    /// ([`op_budget::fit_op`]: spread over ops that each fit, the longest
+    /// strings cut). Older builds queued such ops (a session row carrying
+    /// long background commands); each one, and its batch, was refused on
+    /// every replay, re-sent on every reconnect, and stopped the HTTPS
+    /// fallback at the first. Not dropped: a later write to the same row
+    /// may be queued on its own (a merge with it was too big), and with the
+    /// create gone it would be a no-op in the room, acked and lost. The
+    /// batch keeps its id (the room refused it whole, so never applied it),
+    /// and the queue its order; only a write that can't be fitted at all
+    /// goes.
+    fn fit_never_accepted(&mut self) {
+        let mut fitted: Vec<RowOp> = Vec::new();
         for batch in &mut self.pending {
-            batch.ops.retain(|op| match op_budget::never_accepted(op) {
-                Some(bytes) => {
-                    tracing::warn!(
-                        kind = %op.kind,
-                        id = %op.id,
-                        bytes,
-                        limit = MAX_OP_BYTES,
-                        batch = %batch.batch,
-                        "registry: dropping a queued write the room refuses as too large"
-                    );
-                    dropped.push(op.clone());
-                    false
-                }
-                None => true,
-            });
+            if !batch.ops.iter().any(|op| op_budget::never_accepted(op).is_some()) {
+                continue;
+            }
+            let mut ops = Vec::with_capacity(batch.ops.len());
+            for op in std::mem::take(&mut batch.ops) {
+                let Some(bytes) = op_budget::never_accepted(&op) else {
+                    ops.push(op);
+                    continue;
+                };
+                tracing::warn!(
+                    kind = %op.kind,
+                    id = %op.id,
+                    bytes,
+                    limit = MAX_OP_BYTES,
+                    batch = %batch.batch,
+                    "registry: fitting a queued write the room refuses as too large"
+                );
+                fitted.push(op.clone());
+                ops.extend(
+                    op_budget::fit_op(op)
+                        .into_iter()
+                        .filter(|piece| op_budget::never_accepted(piece).is_none()),
+                );
+            }
+            batch.ops = ops;
         }
-        if dropped.is_empty() {
+        if fitted.is_empty() {
             return;
         }
         self.pending.retain(|b| !b.ops.is_empty());
-        self.touch_ops(&dropped);
+        self.touch_ops(&fitted);
         self.generation += 1;
     }
 
@@ -899,6 +923,7 @@ impl RegistryDoc {
                     ops,
                     in_flight: false,
                     over_https: false,
+                    held: b.held,
                 });
             }
         }
@@ -928,6 +953,29 @@ impl RegistryDoc {
     }
 
     // ── server frames ───────────────────────────────────────────────────────
+
+    /// [`Self::apply_state`] for the answer to a request made at cursor
+    /// `since` (a hello, an HTTPS pull). `None` when it is older than this
+    /// replica: the room wasn't behind that cursor (`seq >= since`), but the
+    /// cursor has since moved past `seq`, through rows the other transport
+    /// applied while it was on its way. The cursor only moves through
+    /// contiguous rows, so everything it holds is here already, some of it
+    /// newer: applied, it would put older values back and rewind the cursor
+    /// (and a full one would read as a wiped room and re-seed it). A room
+    /// truly behind (`seq < since`) is still applied.
+    pub fn apply_state_since(
+        &mut self,
+        since: u64,
+        seq: u64,
+        full: bool,
+        gc_floor: u64,
+        rows: Vec<RegistryRow>,
+    ) -> Option<StateOutcome> {
+        if seq >= since && seq < self.server_seq {
+            return None;
+        }
+        Some(self.apply_state(seq, full, gc_floor, rows))
+    }
 
     /// Apply a hello `state` frame. See [`StateOutcome`] for the three shapes.
     pub fn apply_state(
@@ -1049,7 +1097,8 @@ impl RegistryDoc {
     /// Batches for the socket to push: those not already in flight, in
     /// order, up to the first the HTTPS fallback still holds. What is queued
     /// after that one waits for it ([`Self::release_https`]): sent now, it
-    /// could reach the room first.
+    /// could reach the room first. A batch writing a row of a held one
+    /// ([`Self::hold_batch`]) waits for its ack, and the rest go on.
     pub fn take_pushable(&mut self) -> Vec<PendingBatch> {
         self.take_for(false)
     }
@@ -1062,11 +1111,25 @@ impl RegistryDoc {
 
     fn take_for(&mut self, https: bool) -> Vec<PendingBatch> {
         let mut out = Vec::new();
+        // The rows of held batches ([`PendingBatch::held`]) and of the
+        // batches waiting on them: a later batch writing one waits too.
+        let mut waiting: HashSet<(String, String)> = HashSet::new();
         for batch in &mut self.pending {
+            let waits = !waiting.is_empty()
+                && batch
+                    .ops
+                    .iter()
+                    .any(|op| waiting.contains(&(op.kind.clone(), op.id.clone())));
+            if batch.held || waits {
+                waiting.extend(batch.ops.iter().map(|op| (op.kind.clone(), op.id.clone())));
+            }
             if batch.in_flight {
                 if batch.over_https != https {
                     break;
                 }
+                continue;
+            }
+            if waits {
                 continue;
             }
             batch.in_flight = true;
@@ -1095,6 +1158,26 @@ impl RegistryDoc {
                 batch.over_https = false;
             }
         }
+    }
+
+    /// The room refused `batch` without saying it is for good: keep it for a
+    /// retry, and hold back the later writes to its rows until it is acked
+    /// ([`PendingBatch::held`]). Returns whether it was pending.
+    pub fn hold_batch(&mut self, batch: &str) -> bool {
+        let Some(b) = self.pending.iter_mut().find(|b| b.batch == batch) else {
+            return false;
+        };
+        if !b.held {
+            b.held = true;
+            self.generation += 1;
+        }
+        true
+    }
+
+    /// Whether `batch` is pending and held ([`Self::hold_batch`]): its ack
+    /// frees the writes waiting on it.
+    pub fn is_held(&self, batch: &str) -> bool {
+        self.pending.iter().any(|b| b.batch == batch && b.held)
     }
 
     fn put_authoritative(&mut self, row: RegistryRow) {
@@ -1150,6 +1233,7 @@ impl RegistryDoc {
                 ops,
                 in_flight: false,
                 over_https: false,
+                held: false,
             });
         }
         self.coalesce_unsent();
@@ -1199,11 +1283,11 @@ impl RegistryDoc {
             .iter()
             .flat_map(|b| b.ops.iter().cloned())
             .collect();
-        let mut tail: Vec<(String, Vec<Option<RowOp>>, bool)> = self
+        let mut tail: Vec<(String, Vec<Option<RowOp>>, bool, bool)> = self
             .pending
             .split_off(start)
             .into_iter()
-            .map(|b| (b.batch, b.ops.into_iter().map(Some).collect(), false))
+            .map(|b| (b.batch, b.ops.into_iter().map(Some).collect(), false, b.held))
             .collect();
         // (kind, id) → (position of that row's latest live op in the tail,
         // whether that op heads a session-signal run).
@@ -1227,7 +1311,12 @@ impl RegistryDoc {
                         p.op == OpKind::Delete || session_signal(p) != session_signal(op)
                     });
                 let merged = prev.and_then(|(at, prev_head, prev_op)| {
-                    let single = tail[bi].1.len() == 1 && tail[at.0].1.len() == 1;
+                    // A held batch keeps its op and id (it is what waits on
+                    // the room), so nothing merges into or out of it.
+                    let single = tail[bi].1.len() == 1
+                        && tail[at.0].1.len() == 1
+                        && !tail[bi].3
+                        && !tail[at.0].3;
                     let may_move = if session {
                         !head && !prev_head && !gating_chat.get(&op.id).is_some_and(|&c| c > at)
                     } else if op.kind == KIND_CHATS && chat_gates_notifications(prev_op) {
@@ -1257,15 +1346,16 @@ impl RegistryDoc {
         }
         if folded == 0 {
             self.pending
-                .extend(tail.into_iter().map(|(batch, ops, _)| PendingBatch {
+                .extend(tail.into_iter().map(|(batch, ops, _, held)| PendingBatch {
                     batch,
                     ops: ops.into_iter().flatten().collect(),
                     in_flight: false,
                     over_https: false,
+                    held,
                 }));
             return 0;
         }
-        for (batch, ops, gained) in tail {
+        for (batch, ops, gained, held) in tail {
             let ops: Vec<RowOp> = ops.into_iter().flatten().collect();
             if ops.is_empty() {
                 continue;
@@ -1280,6 +1370,7 @@ impl RegistryDoc {
                 ops,
                 in_flight: false,
                 over_https: false,
+                held,
             });
         }
         // Merged ops replay to the same rows, but say so for every row the

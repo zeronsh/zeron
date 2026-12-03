@@ -37,6 +37,9 @@ struct Shared {
     legacy_refusals: bool,
     /// Refuse ops on this row id as the room refuses an invalid id.
     refused_id: Option<String>,
+    /// Refuse an upsert of this row id as the room refuses a field it
+    /// doesn't know yet: naming no batch, not for good.
+    refused_create: Option<String>,
     /// Close every new connection before its upgrade (a network that won't
     /// pass the socket, while plain HTTPS gets through).
     refuse_joins: bool,
@@ -152,6 +155,13 @@ impl MockRegistryServer {
         lock(&self.state).refused_id = Some(id.to_owned());
     }
 
+    /// Refuse every upsert of row `id` (`None`: none) as the room refuses a
+    /// field it doesn't know yet: the refusal names no batch and isn't for
+    /// good, and an update of the row (missing) is a no-op it acks.
+    pub fn refuse_create(&self, id: Option<&str>) {
+        lock(&self.state).refused_create = id.map(str::to_owned);
+    }
+
     /// Refuse as the room did before refusals named their batch.
     pub fn set_legacy_refusals(&self, legacy: bool) {
         lock(&self.state).legacy_refusals = legacy;
@@ -175,8 +185,8 @@ impl MockRegistryServer {
         let ops = serde_json::from_value::<Vec<RowOp>>(ops).map_err(|_| malformed())?;
         let mut state = lock(&self.state);
         state.push_bytes += body.len() as u64;
-        if let Some(message) = refusal(&mut state, &ops) {
-            return Err(if state.legacy_refusals {
+        if let Some((message, permanent)) = refusal(&mut state, &ops) {
+            return Err(if state.legacy_refusals || !permanent {
                 json!({"error":"invalid_op","message":message})
             } else {
                 json!({"error":"invalid_op","message":message,"batch":batch,"permanent":true})
@@ -245,25 +255,30 @@ fn state_frame(state: &Shared, cursor: Option<u64>) -> Value {
     })
 }
 
-/// Why the room refuses `ops`, if it does: the room's size check
-/// (`validateOp`: the op as JSON.stringify measures it, in UTF-16), or the
-/// row id set to refuse.
-fn refusal(state: &mut Shared, ops: &[RowOp]) -> Option<String> {
+/// Why the room refuses `ops`, if it does, and whether for good: the room's
+/// size check (`validateOp`: the op as JSON.stringify measures it, in
+/// UTF-16), or the row id set to refuse (for good), or the create set to
+/// refuse (not).
+fn refusal(state: &mut Shared, ops: &[RowOp]) -> Option<(String, bool)> {
     let refused = ops.iter().find_map(|op| {
         let too_large = serde_json::to_string(op).is_ok_and(|s| {
             s.chars().map(char::len_utf16).sum::<usize>() > zeron_doc::MAX_OP_BYTES
         });
         if too_large {
-            Some((op, "op too large"))
+            Some((op, "op too large", true))
         } else if state.refused_id.as_deref() == Some(op.id.as_str()) {
-            Some((op, "bad id"))
+            Some((op, "bad id", true))
+        } else if op.op == zeron_doc::OpKind::Upsert
+            && state.refused_create.as_deref() == Some(op.id.as_str())
+        {
+            Some((op, "unknown field", false))
         } else {
             None
         }
     })?;
-    let (op, why) = refused;
+    let (op, why, permanent) = refused;
     state.refusals += 1;
-    Some(format!("{}/{}: {why}", op.kind, op.id))
+    Some((format!("{}/{}: {why}", op.kind, op.id), permanent))
 }
 
 /// Apply `ops` from `device` as one batch: the room's seq after it, how
@@ -361,8 +376,8 @@ async fn serve(
                         let refusal = {
                             let mut state = lock(&state);
                             state.push_bytes += text.len() as u64;
-                            refusal(&mut state, &ops).map(|message| {
-                                if state.legacy_refusals {
+                            refusal(&mut state, &ops).map(|(message, permanent)| {
+                                if state.legacy_refusals || !permanent {
                                     json!({"t":"error","code":"invalid_op","message":message})
                                 } else {
                                     json!({"t":"error","code":"invalid_op","message":message,
