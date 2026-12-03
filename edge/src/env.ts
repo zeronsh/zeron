@@ -156,6 +156,12 @@ export interface Env {
   PR_REVIEWERS?: DurableObjectNamespace<import("./pr-reviewer-do").PrReviewer>;
   /** Optional GitHub App webhook HMAC-SHA256 secret for POST /webhooks/github auto-sync. */
   GITHUB_WEBHOOK_SECRET?: string;
+  /** Optional registered OpenAI "Sign in with ChatGPT" OAuth client ID (`oaiapp_...`) for
+   * 1-click web callback on `admin.zeron.sh/connections/chatgpt/siwc/callback`. When unset,
+   * Zeron Admin uses OpenAI's official `dynamic_agent_client` SIWC registration flow. */
+  OPENAI_SIWC_CLIENT_ID?: string;
+  /** Optional confidential client secret for a pre-registered Sign in with ChatGPT web app. */
+  OPENAI_SIWC_CLIENT_SECRET?: string;
   /** Error ingest rate limit per client IP (POST /telemetry/errors). Unset ⇒ unlimited. */
   ERROR_INGEST?: RateLimit;
   /** Days to retain raw `error_events` rows in D1 (default 90). */

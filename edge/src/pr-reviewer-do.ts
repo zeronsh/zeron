@@ -25,8 +25,10 @@ import { DurableObject } from "cloudflare:workers";
 import {
   CHATGPT_RESPONSES_URL,
   OPENAI_RESPONSES_URL,
+  recordChatGptAccountCooldown,
+  recordChatGptAccountUsage,
   refreshStoredChatGptToken,
-  resolveAdminLlmCredentials,
+  resolveAdminLlmPool,
   type ResolvedLlmCredential
 } from "./admin-chatgpt";
 import {
@@ -289,28 +291,106 @@ const formatLlmHttpError = (
   return `LLM request failed (${kind} HTTP ${status}${viaBoatVm ? " via Boat VM" : ""}): ${trimmed.slice(0, 260) || "empty response"}`;
 };
 
-/** Extract JSON object from model text that may contain prose or markdown code fences. */
+/** Scan a text blob for all balanced top-level JSON `{ ... }` substrings, respecting string escapes. */
+const scanBalancedJsonObjects = (text: string): string[] => {
+  const out: string[] = [];
+  let depth = 0;
+  let start = -1;
+  let inString = false;
+  let escaped = false;
+
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]!;
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === "\"") {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === "\"") {
+      if (depth > 0) inString = true;
+      continue;
+    }
+    if (ch === "{") {
+      if (depth === 0) start = i;
+      depth++;
+    } else if (ch === "}" && depth > 0) {
+      depth--;
+      if (depth === 0 && start >= 0) {
+        out.push(text.slice(start, i + 1));
+        start = -1;
+      }
+    }
+  }
+  return out;
+};
+
+const scoreParsedReviewJson = (obj: Record<string, unknown>): number => {
+  let score = 0;
+  if (Array.isArray(obj.findings)) score += 100;
+  if (Array.isArray(obj.verdicts)) score += 100;
+  if (typeof obj.summary === "string" && obj.summary.trim().length > 0) score += 50;
+  if (typeof obj.prImpact === "string") score += 20;
+  if (Array.isArray(obj.resolved)) score += 15;
+  // Penalize leaked tool-call argument payloads like {"path": ..., "ref": "head", "startLine": ...}
+  if (
+    score === 0 &&
+    typeof obj.path === "string" &&
+    ("startLine" in obj || "endLine" in obj || "ref" in obj)
+  ) {
+    score -= 10;
+  }
+  return score;
+};
+
+/** Extract JSON object from model text that may contain commentary, leaked tool JSON, or markdown code fences. */
 export const extractJsonObject = (raw: string): Record<string, unknown> | undefined => {
   const trimmed = raw.trim();
-  const candidates: string[] = [trimmed];
-  const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
-  if (fenced?.[1]) candidates.unshift(fenced[1].trim());
+  if (!trimmed) return undefined;
+
+  // Fast path: the entire output is already a single JSON object.
+  try {
+    const direct = JSON.parse(trimmed) as unknown;
+    if (typeof direct === "object" && direct !== null && !Array.isArray(direct)) {
+      return direct as Record<string, unknown>;
+    }
+  } catch {
+    // Fall through to structured extraction
+  }
+
+  const candidates: string[] = [];
+  for (const match of trimmed.matchAll(/```(?:json)?\s*([\s\S]*?)```/gi)) {
+    const inner = match[1]?.trim();
+    if (inner) candidates.push(inner);
+  }
+  candidates.push(...scanBalancedJsonObjects(trimmed));
+
   const firstBrace = trimmed.indexOf("{");
   const lastBrace = trimmed.lastIndexOf("}");
   if (firstBrace >= 0 && lastBrace > firstBrace) {
     candidates.push(trimmed.slice(firstBrace, lastBrace + 1));
   }
-  for (const c of candidates) {
+
+  let best: { obj: Record<string, unknown>; score: number; order: number } | undefined;
+  for (let i = 0; i < candidates.length; i++) {
+    const c = candidates[i]!;
     try {
       const parsed = JSON.parse(c) as unknown;
-      if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
-        return parsed as Record<string, unknown>;
+      if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) continue;
+      const obj = parsed as Record<string, unknown>;
+      const score = scoreParsedReviewJson(obj);
+      if (!best || score > best.score || (score === best.score && i > best.order)) {
+        best = { obj, score, order: i };
       }
     } catch {
       // try next candidate
     }
   }
-  return undefined;
+  return best?.obj;
 };
 
 type LlmParseErrorKind = "html_challenge" | "upstream_error" | "incomplete" | "empty_stream" | "invalid_json";
@@ -389,7 +469,9 @@ const parseResponsesOutput = async (resp: Response): Promise<LlmResponseResult> 
     let finalResponse: Record<string, unknown> | undefined;
     const textDeltas: string[] = [];
     const doneTexts: string[] = [];
-    const itemTexts: string[] = [];
+    const finalItemTexts: string[] = [];
+    const otherItemTexts: string[] = [];
+    const commentaryItemTexts: string[] = [];
     const callItems = new Map<string, { callId: string; name: string; args: string }>();
     const partialCallArgs = new Map<string, { callId: string; name: string; chunks: string[] }>();
     const seenEventTypes: string[] = [];
@@ -497,7 +579,14 @@ const parseResponsesOutput = async (resp: Response): Promise<LlmResponseResult> 
             args: typeof item.arguments === "string" ? item.arguments : JSON.stringify(item.arguments ?? {})
           });
         } else if (item.type === "message") {
-          itemTexts.push(...extractMessageItemTexts(item));
+          const texts = extractMessageItemTexts(item);
+          if (item.phase === "final_answer") {
+            finalItemTexts.push(...texts);
+          } else if (item.phase === "commentary") {
+            commentaryItemTexts.push(...texts);
+          } else {
+            otherItemTexts.push(...texts);
+          }
         }
       } else if (
         (type === "response.completed" || type === "response.done") &&
@@ -528,7 +617,16 @@ const parseResponsesOutput = async (resp: Response): Promise<LlmResponseResult> 
       }
     }
 
-    const fallbackText = (textDeltas.join("") || doneTexts.join("\n") || itemTexts.join("\n")).trim();
+    const structuredItemText = (
+      finalItemTexts.length > 0
+        ? finalItemTexts
+        : otherItemTexts.length > 0
+          ? otherItemTexts
+          : commentaryItemTexts
+    )
+      .join("\n")
+      .trim();
+    const fallbackText = (structuredItemText || doneTexts.join("\n") || textDeltas.join("")).trim();
     const fallbackCalls = [...callItems.values()].map((c) => ({
       callId: c.callId,
       name: c.name,
@@ -613,17 +711,23 @@ const parseResponsesOutput = async (resp: Response): Promise<LlmResponseResult> 
 };
 
 const extractFromResponseObject = (body: Record<string, unknown>): LlmResponseResult => {
-  const texts: string[] = [];
+  const finalAnswerTexts: string[] = [];
+  const otherMessageTexts: string[] = [];
+  const commentaryTexts: string[] = [];
   const toolCalls: LlmFunctionCall[] = [];
-  if (typeof body.output_text === "string" && body.output_text) {
-    texts.push(body.output_text);
-  }
   const output = Array.isArray(body.output) ? body.output : [];
   for (const item of output) {
     if (typeof item !== "object" || item === null) continue;
     const obj = item as Record<string, unknown>;
     if (obj.type === "message") {
-      texts.push(...extractMessageItemTexts(obj));
+      const parts = extractMessageItemTexts(obj);
+      if (obj.phase === "final_answer") {
+        finalAnswerTexts.push(...parts);
+      } else if (obj.phase === "commentary") {
+        commentaryTexts.push(...parts);
+      } else {
+        otherMessageTexts.push(...parts);
+      }
     } else if (obj.type === "function_call" && typeof obj.name === "string") {
       toolCalls.push({
         callId:
@@ -637,8 +741,17 @@ const extractFromResponseObject = (body: Record<string, unknown>): LlmResponseRe
       });
     }
   }
+  let chosenTexts =
+    finalAnswerTexts.length > 0
+      ? finalAnswerTexts
+      : otherMessageTexts.length > 0
+        ? otherMessageTexts
+        : commentaryTexts;
+  if (chosenTexts.length === 0 && typeof body.output_text === "string" && body.output_text) {
+    chosenTexts = [body.output_text];
+  }
   const usage = extractResponseUsage(body);
-  return { text: texts.join("\n").trim(), toolCalls, ...(usage ? { usage } : {}) };
+  return { text: chosenTexts.join("\n").trim(), toolCalls, ...(usage ? { usage } : {}) };
 };
 
 const compactFilesForCheckpoint = (files: readonly PrFileSummary[]): PrFileSummary[] => {
@@ -1369,7 +1482,7 @@ export class PrReviewer extends DurableObject<Env> {
     }
 
     const [creds, botTok] = await Promise.all([
-      resolveAdminLlmCredentials(this.env),
+      resolveAdminLlmPool(this.env),
       this.getBotToken(payload.repo, "read")
     ]);
     if (!creds.primary) {
@@ -1382,9 +1495,21 @@ export class PrReviewer extends DurableObject<Env> {
     }
     const primaryCred = creds.primary;
     state.provider = primaryCred.kind;
+    if (primaryCred.kind === "chatgpt") {
+      await recordChatGptAccountUsage(this.env, primaryCred.connectionId);
+      if (creds.pool.length > 1) {
+        const acctLabel = primaryCred.email ?? primaryCred.accountId ?? primaryCred.connectionId;
+        await this.addStep(
+          state,
+          checkpoint.nextStage,
+          `Balanced onto ChatGPT account ${acctLabel} (${creds.pool.length} accounts in pool)`
+        );
+      }
+    }
 
     const agentRunner = this.createStageAgentRunner(payload, state, checkpoint, pr, files, botTok.token, {
       primary: primaryCred,
+      pool: creds.pool,
       ...(creds.fallback ? { fallback: creds.fallback } : {})
     });
 
@@ -1410,7 +1535,7 @@ export class PrReviewer extends DurableObject<Env> {
     checkpoint: ReviewCheckpoint
   ): Promise<void> {
     const [creds, botTok] = await Promise.all([
-      resolveAdminLlmCredentials(this.env),
+      resolveAdminLlmPool(this.env),
       this.getBotToken(payload.repo, "read")
     ]);
 
@@ -1517,7 +1642,11 @@ export class PrReviewer extends DurableObject<Env> {
     pr: ScopedPrSnapshot,
     files: readonly PrFileSummary[],
     botToken: string,
-    creds: { readonly primary: ResolvedLlmCredential; readonly fallback?: ResolvedLlmCredential }
+    creds: {
+      readonly primary: ResolvedLlmCredential;
+      readonly pool: readonly ResolvedLlmCredential[];
+      readonly fallback?: ResolvedLlmCredential;
+    }
   ): (
     systemPrompt: string,
     userPrompt: string,
@@ -1947,6 +2076,58 @@ export class PrReviewer extends DurableObject<Env> {
     };
 
     let activeCred: ResolvedLlmCredential = creds.primary;
+    const remainingPool: ResolvedLlmCredential[] = creds.pool.filter(
+      (c) =>
+        c.kind === "chatgpt" &&
+        (activeCred.kind !== "chatgpt" || c.connectionId !== activeCred.connectionId)
+    );
+
+    const parseRetryAfterMs = (headerVal: string | null, bodyText: string): number => {
+      if (headerVal) {
+        const secs = Number(headerVal);
+        if (Number.isFinite(secs) && secs > 0) return Math.min(secs * 1000, 60 * 60_000);
+        const ts = Date.parse(headerVal);
+        if (Number.isFinite(ts) && ts > Date.now()) return Math.min(ts - Date.now(), 60 * 60_000);
+      }
+      if (/subscription_sharing_usage_limit_exceeded|usage_limit|quota|weekly/i.test(bodyText)) {
+        return 15 * 60_000;
+      }
+      return 2 * 60_000;
+    };
+
+    const failoverToNextCredential = async (
+      failedCred: ResolvedLlmCredential,
+      reason: string,
+      statusCode: number,
+      cooldownMs?: number
+    ): Promise<ResolvedLlmCredential | null> => {
+      if (failedCred.kind === "chatgpt" && cooldownMs && cooldownMs > 0) {
+        await recordChatGptAccountCooldown(this.env, failedCred.connectionId, cooldownMs, statusCode, reason);
+      }
+      const nextPooled = remainingPool.shift();
+      if (nextPooled) {
+        activeCred = nextPooled;
+        state.provider = nextPooled.kind;
+        if (nextPooled.kind === "chatgpt") {
+          await recordChatGptAccountUsage(this.env, nextPooled.connectionId);
+          await this.addStep(
+            state,
+            state.stage,
+            `${reason}; failing over to ChatGPT account ${nextPooled.email ?? nextPooled.accountId ?? nextPooled.connectionId}`
+          );
+        } else {
+          await this.addStep(state, state.stage, `${reason}; switching to fallback credential`);
+        }
+        return nextPooled;
+      }
+      if (creds.fallback && failedCred !== creds.fallback) {
+        activeCred = creds.fallback;
+        state.provider = creds.fallback.kind;
+        await this.addStep(state, state.stage, `${reason}; switching to configured OpenAI API key`);
+        return creds.fallback;
+      }
+      return null;
+    };
 
     const callViaBoatVm = async (
       cred: Extract<ResolvedLlmCredential, { kind: "chatgpt" }>,
@@ -2029,32 +2210,43 @@ export class PrReviewer extends DurableObject<Env> {
       retriedAuth = false
     ): Promise<LlmResponseResult> => {
       const isChatGpt = cred.kind === "chatgpt";
-      const endpoint = isChatGpt ? CHATGPT_RESPONSES_URL : OPENAI_RESPONSES_URL;
+      const isSiwc = isChatGpt && cred.authMethod === "siwc";
+      const isCodexChatGpt = isChatGpt && !isSiwc;
+      const endpoint = isChatGpt ? cred.apiEndpoint || (isSiwc ? OPENAI_RESPONSES_URL : CHATGPT_RESPONSES_URL) : OPENAI_RESPONSES_URL;
       const body: Record<string, unknown> = {
         model: payload.model,
         instructions: systemPrompt,
         input: inputItems,
         store: false,
-        ...(isChatGpt ? { stream: true } : {}),
+        ...(isCodexChatGpt ? { stream: true } : {}),
         ...(activeTools.length > 0 ? { tools: activeTools } : {}),
         ...(supportsReasoning(payload.model) ? { reasoning: { effort: payload.reasoningEffort } } : {})
       };
 
       const tryRefreshAndRetry = async (): Promise<LlmResponseResult | null> => {
         if (!isChatGpt || retriedAuth) return null;
-        const refreshed = await refreshStoredChatGptToken(this.env);
+        const refreshed = await refreshStoredChatGptToken(this.env, Date.now(), cred.connectionId);
         if (!refreshed.ok) return null;
         const nextCred: ResolvedLlmCredential = {
           kind: "chatgpt",
+          connectionId: cred.connectionId,
+          authMethod: cred.authMethod,
+          apiEndpoint: cred.apiEndpoint,
           accessToken: refreshed.payload.accessToken,
-          accountId: refreshed.payload.accountId
+          ...(refreshed.payload.accountId ? { accountId: refreshed.payload.accountId } : {}),
+          ...(refreshed.payload.email ? { email: refreshed.payload.email } : {}),
+          ...(cred.ownerEmail ? { ownerEmail: cred.ownerEmail } : {})
         };
         activeCred = nextCred;
-        await this.addStep(state, state.stage, "Refreshed ChatGPT OAuth token automatically");
+        await this.addStep(
+          state,
+          state.stage,
+          `Refreshed ChatGPT OAuth token automatically (${nextCred.email ?? nextCred.connectionId})`
+        );
         return callModel(nextCred, systemPrompt, inputItems, activeTools, true);
       };
 
-      if (isChatGpt && checkpoint.preferBoatEgress && boatVmAvailable) {
+      if (isCodexChatGpt && checkpoint.preferBoatEgress && boatVmAvailable) {
         try {
           const vmRes = await callViaBoatVm(cred, endpoint, body);
           if (vmRes.ok) return recordModelUsage(vmRes.result);
@@ -2062,48 +2254,56 @@ export class PrReviewer extends DurableObject<Env> {
             const retried = await tryRefreshAndRetry();
             if (retried) return retried;
           }
-          if (creds.fallback) {
-            activeCred = creds.fallback;
-            state.provider = creds.fallback.kind;
-            await this.addStep(
-              state,
-              state.stage,
-              `ChatGPT via Boat egress failed (HTTP ${vmRes.status}); switching to configured OpenAI API key`
-            );
-            return callModel(creds.fallback, systemPrompt, inputItems, activeTools);
-          }
+          const cooldownMs =
+            vmRes.status === 429
+              ? parseRetryAfterMs(null, vmRes.bodyText)
+              : vmRes.status === 401 || vmRes.status === 403
+                ? 5 * 60_000
+                : undefined;
+          const next = await failoverToNextCredential(
+            cred,
+            `ChatGPT via Boat egress failed (HTTP ${vmRes.status})`,
+            vmRes.status,
+            cooldownMs
+          );
+          if (next) return callModel(next, systemPrompt, inputItems, activeTools);
           throw new Error(formatLlmHttpError("chatgpt", vmRes.status, vmRes.bodyText, true, boatVmAvailable));
         } catch (err) {
-          if (err instanceof LlmResponseParseError && creds.fallback) {
-            activeCred = creds.fallback;
-            state.provider = creds.fallback.kind;
-            await this.addStep(
-              state,
-              state.stage,
-              `ChatGPT via Boat egress returned an invalid response (${err.kind}); switching to configured OpenAI API key`,
-              err.message
+          if (err instanceof LlmResponseParseError) {
+            const next = await failoverToNextCredential(
+              cred,
+              `ChatGPT via Boat egress returned invalid response (${err.kind})`,
+              502,
+              60_000
             );
-            return callModel(creds.fallback, systemPrompt, inputItems, activeTools);
+            if (next) return callModel(next, systemPrompt, inputItems, activeTools);
           }
           throw err;
         }
       }
 
-      const headers: Record<string, string> = isChatGpt
-        ? {
-            "content-type": "application/json",
-            accept: "text/event-stream",
-            authorization: `Bearer ${cred.accessToken}`,
-            "OpenAI-Beta": "responses=experimental",
-            originator: "codex_cli_rs",
-            "user-agent": "codex_cli_rs/0.169.0",
-            ...(cred.accountId ? { "chatgpt-account-id": cred.accountId } : {})
-          }
-        : {
-            "content-type": "application/json",
-            accept: "application/json",
-            authorization: `Bearer ${cred.apiKey}`
-          };
+      const headers: Record<string, string> =
+        cred.kind === "chatgpt"
+          ? cred.authMethod === "siwc"
+            ? {
+                "content-type": "application/json",
+                accept: "application/json",
+                authorization: `Bearer ${cred.accessToken}`
+              }
+            : {
+                "content-type": "application/json",
+                accept: "text/event-stream",
+                authorization: `Bearer ${cred.accessToken}`,
+                "OpenAI-Beta": "responses=experimental",
+                originator: "codex_cli_rs",
+                "user-agent": "codex_cli_rs/0.169.0",
+                ...(cred.accountId ? { "chatgpt-account-id": cred.accountId } : {})
+              }
+          : {
+              "content-type": "application/json",
+              accept: "application/json",
+              authorization: `Bearer ${cred.apiKey}`
+            };
 
       const resp = await fetch(endpoint, {
         method: "POST",
@@ -2116,11 +2316,49 @@ export class PrReviewer extends DurableObject<Env> {
         if (isChatGpt && resp.status === 401) {
           const retried = await tryRefreshAndRetry();
           if (retried) return retried;
+          const next = await failoverToNextCredential(
+            cred,
+            `ChatGPT account unauthorized (HTTP 401)`,
+            401,
+            5 * 60_000
+          );
+          if (next) return callModel(next, systemPrompt, inputItems, activeTools);
+        }
+        if (isChatGpt && resp.status === 429) {
+          const cooldownMs = parseRetryAfterMs(resp.headers.get("retry-after"), text);
+          const next = await failoverToNextCredential(
+            cred,
+            `ChatGPT account rate-limited (HTTP 429)`,
+            429,
+            cooldownMs
+          );
+          if (next) return callModel(next, systemPrompt, inputItems, activeTools);
         }
         if (
-          isChatGpt &&
+          isSiwc &&
+          (resp.status === 400 || resp.status === 404) &&
+          /model_not_found|does not exist|not supported/i.test(text)
+        ) {
+          const next = await failoverToNextCredential(
+            cred,
+            `Model ${payload.model} unavailable on SIWC endpoint (HTTP ${resp.status})`,
+            resp.status
+          );
+          if (next) return callModel(next, systemPrompt, inputItems, activeTools);
+        }
+        if (
+          isCodexChatGpt &&
           (resp.status === 403 || resp.status === 429 || text.includes("cf-") || /<(?:!doctype|html)\b/i.test(text))
         ) {
+          if (remainingPool.length > 0) {
+            const next = await failoverToNextCredential(
+              cred,
+              `ChatGPT edge request blocked (HTTP ${resp.status})`,
+              resp.status,
+              resp.status === 429 ? parseRetryAfterMs(resp.headers.get("retry-after"), text) : 2 * 60_000
+            );
+            if (next) return callModel(next, systemPrompt, inputItems, activeTools);
+          }
           if (creds.fallback) {
             activeCred = creds.fallback;
             state.provider = creds.fallback.kind;
@@ -2144,6 +2382,15 @@ export class PrReviewer extends DurableObject<Env> {
             throw new Error(formatLlmHttpError("chatgpt", vmRes.status, vmRes.bodyText, true, boatVmAvailable));
           }
         }
+        if (isSiwc && (resp.status === 403 || resp.status >= 500)) {
+          const next = await failoverToNextCredential(
+            cred,
+            `Sign in with ChatGPT request failed (HTTP ${resp.status})`,
+            resp.status,
+            resp.status === 403 ? 5 * 60_000 : 60_000
+          );
+          if (next) return callModel(next, systemPrompt, inputItems, activeTools);
+        }
         throw new Error(formatLlmHttpError(cred.kind, resp.status, text, false, boatVmAvailable));
       }
 
@@ -2151,6 +2398,15 @@ export class PrReviewer extends DurableObject<Env> {
         return recordModelUsage(await parseResponsesOutput(resp));
       } catch (err) {
         if (err instanceof LlmResponseParseError && isChatGpt) {
+          if (remainingPool.length > 0) {
+            const next = await failoverToNextCredential(
+              cred,
+              `ChatGPT response failed (${err.kind})`,
+              502,
+              60_000
+            );
+            if (next) return callModel(next, systemPrompt, inputItems, activeTools);
+          }
           if (creds.fallback) {
             activeCred = creds.fallback;
             state.provider = creds.fallback.kind;
@@ -2163,6 +2419,7 @@ export class PrReviewer extends DurableObject<Env> {
             return callModel(creds.fallback, systemPrompt, inputItems, activeTools);
           }
           if (
+            isCodexChatGpt &&
             boatVmAvailable &&
             (err.kind === "html_challenge" || err.kind === "empty_stream" || err.kind === "invalid_json")
           ) {
@@ -2206,13 +2463,14 @@ export class PrReviewer extends DurableObject<Env> {
       let lastText = "";
       let repaired = false;
 
-      for (let turn = 0; turn < maxTurns; turn++) {
+      for (let turn = 0; turn <= maxTurns; turn++) {
         this.checkCanceled(state);
-        const result = await callModel(activeCred, systemPrompt, items, turn < maxTurns - 1 ? passTools : []);
+        const allowToolsThisTurn = !repaired && turn < maxTurns - 1;
+        const result = await callModel(activeCred, systemPrompt, items, allowToolsThisTurn ? passTools : []);
         this.checkCanceled(state);
         if (result.text) lastText = result.text;
-        if (result.toolCalls.length === 0) {
-          if (validateFinalText && !repaired && turn < maxTurns - 1) {
+        if (result.toolCalls.length === 0 || !allowToolsThisTurn) {
+          if (validateFinalText && !repaired) {
             const repairPrompt = validateFinalText(lastText);
             if (repairPrompt) {
               repaired = true;
@@ -2302,10 +2560,16 @@ export class PrReviewer extends DurableObject<Env> {
     );
 
     const primaryParsed = extractJsonObject(primaryRaw);
-    const rawSummary =
-      typeof primaryParsed?.summary === "string" && primaryParsed.summary.trim()
-        ? primaryParsed.summary.trim()
-        : primaryRaw.trim().slice(0, 1200);
+    const hasStructuredSummary =
+      typeof primaryParsed?.summary === "string" && primaryParsed.summary.trim().length > 0;
+    if (!hasStructuredSummary && /"findings"\s*:|"prImpact"\s*:|"startLine"\s*:|"endLine"\s*:|^\s*\{/.test(primaryRaw)) {
+      throw new Error(
+        "Primary review pass returned malformed or truncated JSON output; aborting instead of posting a broken review."
+      );
+    }
+    const rawSummary = hasStructuredSummary
+      ? (primaryParsed!.summary as string).trim()
+      : primaryRaw.trim().slice(0, 1200);
     if (!rawSummary || /^review completed\.?$/i.test(rawSummary)) {
       throw new Error(
         "Primary review pass returned no substantive summary from the model; aborting instead of posting an empty review."

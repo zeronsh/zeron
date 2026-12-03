@@ -847,7 +847,7 @@ export const getPullRequestDetailService = async (
       .prepare(`SELECT * FROM admin_pr_comments WHERE repo = ? AND pr_number = ? ORDER BY created_at ASC LIMIT 200`)
       .bind(repo, prNumber)
       .all<CommentRow>(),
-    options.userId ? getChatGptConnectionStatus(env) : Promise.resolve(null),
+    options.userId ? getChatGptConnectionStatus(env, options.userId) : Promise.resolve(null),
     options.userId ? getAdminGithubConnectionStatus(env, options.userId) : Promise.resolve(null)
   ]);
 

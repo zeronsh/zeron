@@ -327,6 +327,72 @@ export async function startChatGptOAuth(): Promise<{
   };
 }
 
+export async function startChatGptSiwc(): Promise<{
+  mode: "web_redirect" | "dynamic_loopback";
+  authorizeUrl: string;
+  redirectUri: string;
+  stateToken: string;
+  expiresAt: number;
+}> {
+  const res = await requestJson<{
+    mode?: "web_redirect" | "dynamic_loopback";
+    authorizeUrl?: string;
+    redirectUri?: string;
+    stateToken?: string;
+    expiresAt?: number;
+    error?: string;
+    message?: string;
+  }>("/api/connections/chatgpt/siwc/start", { method: "POST" });
+  if (res.status >= 400 || !res.data?.authorizeUrl || !res.data?.stateToken) {
+    throw new ApiError(res.status, res.data?.error ?? `http_${res.status}`, res.data?.message);
+  }
+  return {
+    mode: res.data.mode ?? "dynamic_loopback",
+    authorizeUrl: res.data.authorizeUrl,
+    redirectUri: res.data.redirectUri ?? "http://127.0.0.1:1455/auth/callback",
+    stateToken: res.data.stateToken,
+    expiresAt: res.data.expiresAt ?? Date.now() + 900_000,
+  };
+}
+
+export async function completeChatGptSiwc(
+  callbackUrl: string,
+  stateToken: string,
+): Promise<import("./types").ChatGptConnectionStatus> {
+  const res = await requestJson<{
+    ok?: boolean;
+    connection?: import("./types").ChatGptConnectionStatus;
+    error?: string;
+    message?: string;
+  }>("/api/connections/chatgpt/siwc/complete", {
+    method: "POST",
+    body: JSON.stringify({ callbackUrl, stateToken }),
+  });
+  if (res.status >= 400 || !res.data?.connection) {
+    throw new ApiError(res.status, res.data?.error ?? `http_${res.status}`, res.data?.message);
+  }
+  return res.data.connection;
+}
+
+export async function toggleChatGptPoolAccount(
+  id: string,
+  enabled: boolean,
+): Promise<import("./types").ChatGptConnectionStatus> {
+  const res = await requestJson<{
+    ok?: boolean;
+    connection?: import("./types").ChatGptConnectionStatus;
+    error?: string;
+    message?: string;
+  }>("/api/connections/chatgpt/toggle", {
+    method: "POST",
+    body: JSON.stringify({ id, enabled }),
+  });
+  if (res.status >= 400 || !res.data?.connection) {
+    throw new ApiError(res.status, res.data?.error ?? `http_${res.status}`, res.data?.message);
+  }
+  return res.data.connection;
+}
+
 export async function completeChatGptOAuth(
   callbackUrl: string,
   stateToken: string,
@@ -434,38 +500,51 @@ export async function saveOpenAiApiKey(
   return res.data.connection;
 }
 
-export async function refreshChatGptConnection(): Promise<import("./types").ChatGptConnectionStatus> {
+export async function refreshChatGptConnection(
+  id?: string,
+): Promise<import("./types").ChatGptConnectionStatus> {
   const res = await requestJson<{
     ok?: boolean;
     connection?: import("./types").ChatGptConnectionStatus;
     error?: string;
     message?: string;
-  }>("/api/connections/chatgpt/refresh", { method: "POST" });
+  }>("/api/connections/chatgpt/refresh", {
+    method: "POST",
+    body: id ? JSON.stringify({ id }) : undefined,
+  });
   if (res.status >= 400 || !res.data?.connection) {
     throw new ApiError(res.status, res.data?.error ?? `http_${res.status}`, res.data?.message);
   }
   return res.data.connection;
 }
 
-export async function testChatGptConnection(): Promise<{
+export async function testChatGptConnection(
+  id?: string,
+): Promise<{
   ok: boolean;
   provider?: string;
+  connectionId?: string;
   status?: number;
   message: string;
 }> {
   const res = await requestJson<{
     ok?: boolean;
     provider?: string;
+    connectionId?: string;
     status?: number;
     message?: string;
     error?: string;
-  }>("/api/connections/chatgpt/test", { method: "POST" });
+  }>("/api/connections/chatgpt/test", {
+    method: "POST",
+    body: id ? JSON.stringify({ id }) : undefined,
+  });
   if (res.status >= 400 && !res.data?.message) {
     throw new ApiError(res.status, res.data?.error ?? `http_${res.status}`);
   }
   return {
     ok: Boolean(res.data?.ok),
     provider: res.data?.provider,
+    connectionId: res.data?.connectionId,
     status: res.data?.status,
     message: res.data?.message ?? res.data?.error ?? "Test completed",
   };
@@ -473,13 +552,16 @@ export async function testChatGptConnection(): Promise<{
 
 export async function disconnectChatGpt(
   target: "chatgpt" | "openai_api" | "all" = "chatgpt",
+  id?: string,
 ): Promise<import("./types").ChatGptConnectionStatus> {
+  const qs = new URLSearchParams({ target });
+  if (id) qs.set("id", id);
   const res = await requestJson<{
     ok?: boolean;
     connection?: import("./types").ChatGptConnectionStatus;
     error?: string;
     message?: string;
-  }>(`/api/connections/chatgpt?target=${encodeURIComponent(target)}`, { method: "DELETE" });
+  }>(`/api/connections/chatgpt?${qs.toString()}`, { method: "DELETE" });
   if (res.status >= 400 || !res.data?.connection) {
     throw new ApiError(res.status, res.data?.error ?? `http_${res.status}`, res.data?.message);
   }

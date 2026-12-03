@@ -5,8 +5,14 @@ import pagesMigrationSql from "../../migrations/0002_pages.sql?raw";
 import prReviewsMigrationSql from "../../migrations/0003_pr_reviews.sql?raw";
 import prReviewUsageMigrationSql from "../../migrations/0005_pr_review_usage.sql?raw";
 import verifiedReposMigrationSql from "../../migrations/0006_verified_repos.sql?raw";
+import chatgptPoolMigrationSql from "../../migrations/0007_chatgpt_pool.sql?raw";
+import {
+  recordChatGptAccountUsage,
+  resolveAdminLlmPool
+} from "../../src/admin-chatgpt";
 import { handleAdminDashboard } from "../../src/admin-ui";
 import type { Env } from "../../src/env";
+import { extractJsonObject } from "../../src/pr-reviewer-do";
 import {
   estimateLlmCostUsd,
   extractResponseUsage
@@ -56,6 +62,7 @@ const clearPrTables = async (db: D1Database) => {
     db.prepare("DELETE FROM admin_pr_reviews"),
     db.prepare("DELETE FROM admin_pull_requests"),
     db.prepare("DELETE FROM admin_connections"),
+    db.prepare("DELETE FROM admin_chatgpt_pool_stats"),
     db.prepare("DELETE FROM admin_settings"),
     db.prepare("DELETE FROM admin_verified_repos")
   ]);
@@ -117,6 +124,7 @@ describe("PR Review Dashboard, Settings, ChatGPT & GitHub Connections, PrReviewe
     await applySql(env.ERRORS_DB, prReviewsMigrationSql);
     await applySql(env.ERRORS_DB, prReviewUsageMigrationSql);
     await applySql(env.ERRORS_DB, verifiedReposMigrationSql);
+    await applySql(env.ERRORS_DB, chatgptPoolMigrationSql);
   });
 
   beforeEach(async () => {
@@ -2101,6 +2109,274 @@ describe("PR Review Dashboard, Settings, ChatGPT & GitHub Connections, PrReviewe
       mergedPrs: number;
     };
     expect(mcpAlice).toMatchObject({ login: "alice", avgGrade: "A", mergedPrs: 2 });
+  });
+
+  it("extracts final review JSON cleanly when model emits commentary and leaked tool-call JSON before the review object", () => {
+    const raw = [
+      "I found that mixed named/indexed enumeration calls one lock-taking trampoline from another. I'll check which objects reach that path and whether the isolation checker still enforces its no-lock contract.",
+      '{"path":"src/aether/js/classes.odin","ref":"head","startLine":50,"endLine":235} Tempo interval<3000.',
+      '{"path":"src/aether/js/classes.odin","ref":"head","startLine":50,"endLine":235} { "summary": "This PR reacquires the pinned JSC API lock before C API callbacks read wrapper records and defers release until each trampoline returns.", "prImpact": "low", "findings": [ { "path": "src/aether/js/named.odin", "line": 165, "severity": "P2", "category": "performance", "title": "Avoid reacquiring the callback lock during mixed enumeration" } ], "resolved": [] }'
+    ].join("\n");
+
+    const parsed = extractJsonObject(raw);
+    expect(parsed).toBeDefined();
+    expect(parsed?.summary).toContain("reacquires the pinned JSC API lock");
+    expect(parsed?.prImpact).toBe("low");
+    expect(Array.isArray(parsed?.findings)).toBe(true);
+    expect((parsed?.findings as { title: string }[])[0]?.title).toBe(
+      "Avoid reacquiring the callback lock during mixed enumeration"
+    );
+  });
+
+  it("supports official Sign in with ChatGPT (dynamic + web callback), multiple accounts across admins, LRU load balancing, and 429 failover", async () => {
+    const customEnv = makeEnv();
+    const makeJwt = (claims: Record<string, unknown>): string => {
+      const enc = (o: unknown) => Buffer.from(JSON.stringify(o), "utf8").toString("base64url");
+      return `${enc({ alg: "none", typ: "JWT" })}.${enc(claims)}.sig`;
+    };
+
+    // 1. Official Sign in with ChatGPT (dynamic_agent_client out-of-the-box flow)
+    const siwcStartRes = await callAdmin(
+      "https://admin.zeron.sh/api/connections/chatgpt/siwc/start",
+      { method: "POST", headers: authHeaders() },
+      customEnv
+    );
+    expect(siwcStartRes.status).toBe(200);
+    const siwcStart = (await siwcStartRes.json()) as {
+      mode: string;
+      authorizeUrl: string;
+      redirectUri: string;
+      stateToken: string;
+    };
+    expect(siwcStart.mode).toBe("dynamic_loopback");
+    const siwcUrl = new URL(siwcStart.authorizeUrl);
+    expect(siwcUrl.origin + siwcUrl.pathname).toBe("https://auth.openai.com/api/accounts/authorize");
+    expect(siwcUrl.searchParams.get("client_id")).toBe("dynamic_agent_client");
+    expect(siwcUrl.searchParams.get("agent_name_hint")).toBe("Zeron Admin");
+    expect(siwcUrl.searchParams.get("ext_agent_host_id")).toMatch(/^urn:uuid:/);
+    expect(siwcUrl.searchParams.get("scope")).toContain("chatgpt.tokens.use.direct");
+    expect(siwcUrl.searchParams.get("resource")).toBe("https://api.openai.com/v1");
+
+    const siwcState = siwcUrl.searchParams.get("state")!;
+    const siwcCompleteRes = await callAdmin(
+      "https://admin.zeron.sh/api/connections/chatgpt/siwc/complete",
+      {
+        method: "POST",
+        headers: authHeaders({ "content-type": "application/json" }),
+        body: JSON.stringify({
+          callbackUrl: `http://127.0.0.1:1455/auth/callback?code=siwc_code_alice&state=${siwcState}&client_id=oaiapp_dyn_alice_1`,
+          stateToken: siwcStart.stateToken
+        })
+      },
+      customEnv
+    );
+    expect(siwcCompleteRes.status).toBe(200);
+    const siwcComplete = (await siwcCompleteRes.json()) as {
+      ok: boolean;
+      addedAccountId: string;
+      connection: {
+        connected: boolean;
+        accounts: { id: string; email: string | null; authMethod: string; plan: string | null }[];
+      };
+    };
+    expect(siwcComplete.ok).toBe(true);
+    expect(siwcComplete.connection.accounts).toHaveLength(1);
+    expect(siwcComplete.connection.accounts[0]).toMatchObject({
+      email: "alice-siwc@zeron.sh",
+      authMethod: "siwc",
+      plan: "pro"
+    });
+
+    // Test SIWC refresh uses official /api/accounts/oauth/token endpoint
+    const siwcRefreshRes = await callAdmin(
+      "https://admin.zeron.sh/api/connections/chatgpt/refresh",
+      {
+        method: "POST",
+        headers: authHeaders({ "content-type": "application/json" }),
+        body: JSON.stringify({ id: siwcComplete.addedAccountId })
+      },
+      customEnv
+    );
+    expect(siwcRefreshRes.status).toBe(200);
+
+    // 2. Add a second ChatGPT account (rate-limited Codex account) and a third healthy Codex account via auth.json
+    const uploadRateLimited = await callAdmin(
+      "https://admin.zeron.sh/api/connections/chatgpt/upload",
+      {
+        method: "POST",
+        headers: authHeaders({ "content-type": "application/json" }),
+        body: JSON.stringify({
+          authJson: {
+            tokens: {
+              access_token: "rate_limited_tok_bob",
+              refresh_token: "rt_bob",
+              id_token: makeJwt({
+                email: "bob@zeron.sh",
+                "https://api.openai.com/auth": { chatgpt_account_id: "acct_bob_rl", chatgpt_plan_type: "plus" }
+              })
+            }
+          }
+        })
+      },
+      customEnv
+    );
+    expect(uploadRateLimited.status).toBe(200);
+    const bobId = ((await uploadRateLimited.json()) as { addedAccountId: string }).addedAccountId;
+
+    const uploadCarol = await callAdmin(
+      "https://admin.zeron.sh/api/connections/chatgpt/upload",
+      {
+        method: "POST",
+        headers: authHeaders({ "content-type": "application/json" }),
+        body: JSON.stringify({
+          authJson: {
+            tokens: {
+              access_token: "healthy_codex_tok_carol",
+              refresh_token: "rt_carol",
+              id_token: makeJwt({
+                email: "carol@zeron.sh",
+                "https://api.openai.com/auth": { chatgpt_account_id: "acct_carol_ok", chatgpt_plan_type: "pro" }
+              })
+            }
+          }
+        })
+      },
+      customEnv
+    );
+    expect(uploadCarol.status).toBe(200);
+    const carolId = ((await uploadCarol.json()) as { addedAccountId: string }).addedAccountId;
+
+    // 3. Verify GET /api/connections/chatgpt returns all 3 connected accounts in the shared pool
+    const poolStatusRes = await callAdmin(
+      "https://admin.zeron.sh/api/connections/chatgpt",
+      { headers: authHeaders() },
+      customEnv
+    );
+    expect(poolStatusRes.status).toBe(200);
+    const poolStatus = (await poolStatusRes.json()) as {
+      accounts: { id: string; email: string | null; authMethod: string; enabled: boolean }[];
+      poolSummary: { totalAccounts: number; activeAccounts: number };
+    };
+    expect(poolStatus.poolSummary.totalAccounts).toBe(3);
+    expect(poolStatus.poolSummary.activeAccounts).toBe(3);
+
+    // 4. Verify LRU balancing rotates fairly across all 3 accounts as each is used
+    const t0 = Date.now();
+    const pick1 = await resolveAdminLlmPool(customEnv, t0);
+    expect(pick1.pool).toHaveLength(3);
+    const firstId = pick1.primary?.kind === "chatgpt" ? pick1.primary.connectionId : "";
+    await recordChatGptAccountUsage(customEnv, firstId, t0 + 100);
+
+    const pick2 = await resolveAdminLlmPool(customEnv, t0 + 200);
+    const secondId = pick2.primary?.kind === "chatgpt" ? pick2.primary.connectionId : "";
+    expect(secondId).not.toBe(firstId);
+    await recordChatGptAccountUsage(customEnv, secondId, t0 + 300);
+
+    const pick3 = await resolveAdminLlmPool(customEnv, t0 + 400);
+    const thirdId = pick3.primary?.kind === "chatgpt" ? pick3.primary.connectionId : "";
+    expect(new Set([firstId, secondId, thirdId]).size).toBe(3);
+
+    // 5. Pausing Carol excludes her from the pool; resuming restores her
+    const pauseRes = await callAdmin(
+      "https://admin.zeron.sh/api/connections/chatgpt/toggle",
+      {
+        method: "POST",
+        headers: authHeaders({ "content-type": "application/json" }),
+        body: JSON.stringify({ id: carolId, enabled: false })
+      },
+      customEnv
+    );
+    expect(pauseRes.status).toBe(200);
+    const afterPause = await resolveAdminLlmPool(customEnv, t0 + 500);
+    expect(afterPause.pool.map((c) => (c.kind === "chatgpt" ? c.connectionId : ""))).not.toContain(carolId);
+
+    await callAdmin(
+      "https://admin.zeron.sh/api/connections/chatgpt/toggle",
+      {
+        method: "POST",
+        headers: authHeaders({ "content-type": "application/json" }),
+        body: JSON.stringify({ id: carolId, enabled: true })
+      },
+      customEnv
+    );
+
+    // 6. Force Bob's rate-limited account to be picked first (oldest last_used_at), run a real PrReviewer DO review,
+    //    and verify HTTP 429 triggers automatic cooldown + failover to another admin's healthy account!
+    await env.ERRORS_DB.batch([
+      env.ERRORS_DB.prepare("UPDATE admin_chatgpt_pool_stats SET last_used_at = 1 WHERE connection_id = ?").bind(bobId),
+      env.ERRORS_DB.prepare("UPDATE admin_chatgpt_pool_stats SET last_used_at = 500 WHERE connection_id = ?").bind(
+        siwcComplete.addedAccountId
+      ),
+      env.ERRORS_DB.prepare("UPDATE admin_chatgpt_pool_stats SET last_used_at = 900 WHERE connection_id = ?").bind(
+        carolId
+      )
+    ]);
+
+    await callAdmin(
+      "https://admin.zeron.sh/api/prs/sync",
+      {
+        method: "POST",
+        headers: authHeaders({ "content-type": "application/json" }),
+        body: JSON.stringify({ repos: ["zeronsh/zeron"], state: "open" })
+      },
+      customEnv
+    );
+
+    await fetch("https://api.github.com/__reset", { method: "POST" });
+    const triggerRes = await callAdmin(
+      "https://admin.zeron.sh/api/prs/zeronsh/zeron/42/reviews",
+      {
+        method: "POST",
+        headers: authHeaders({ "content-type": "application/json" }),
+        body: JSON.stringify({ mode: "quick", useBoatVm: false, autoPost: false })
+      },
+      customEnv
+    );
+    expect(triggerRes.status).toBe(202);
+    const { review: triggeredRev } = (await triggerRes.json()) as { review: { id: string } };
+    const reviewId = triggeredRev.id;
+
+    let revReview: { status: string; grade: string; steps: { message: string }[]; errorMessage?: string | null } | null =
+      null;
+    for (let i = 0; i < 60; i++) {
+      const revRes = await callAdmin(
+        `https://admin.zeron.sh/api/prs/zeronsh/zeron/42/reviews/${reviewId}`,
+        { headers: authHeaders() },
+        customEnv
+      );
+      expect(revRes.status).toBe(200);
+      const revBody = (await revRes.json()) as { review: typeof revReview };
+      revReview = revBody.review;
+      if (revReview && ["completed", "failed", "canceled"].includes(revReview.status)) {
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 40));
+    }
+    expect(revReview?.status).toBe("completed");
+    expect(revReview?.steps.some((s) => s.message.includes("failing over to ChatGPT account"))).toBe(true);
+
+    // Bob's rate-limited account is now marked in cooldown in D1
+    const bobStats = await env.ERRORS_DB.prepare(
+      "SELECT rate_limited_until, error_count FROM admin_chatgpt_pool_stats WHERE connection_id = ?"
+    )
+      .bind(bobId)
+      .first<{ rate_limited_until: number; error_count: number }>();
+    expect((bobStats?.rate_limited_until ?? 0) > Date.now()).toBe(true);
+    expect((bobStats?.error_count ?? 0) >= 1).toBe(true);
+
+    // 7. Disconnecting just Bob leaves Alice & Carol intact in the pool
+    const removeBob = await callAdmin(
+      `https://admin.zeron.sh/api/connections/chatgpt?id=${encodeURIComponent(bobId)}`,
+      { method: "DELETE", headers: authHeaders() },
+      customEnv
+    );
+    expect(removeBob.status).toBe(200);
+    const afterRemove = (await removeBob.json()) as {
+      connection: { connected: boolean; accounts: { id: string }[] };
+    };
+    expect(afterRemove.connection.connected).toBe(true);
+    expect(afterRemove.connection.accounts.map((a) => a.id)).not.toContain(bobId);
+    expect(afterRemove.connection.accounts).toHaveLength(2);
   });
 });
 

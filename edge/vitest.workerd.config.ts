@@ -36,7 +36,12 @@ const outbound = () => {
     const host = new URL(request.url).hostname;
     if (host === "stripe.test") return stripe(request);
     if (host === "api.workos.com") return workos(request);
-    if (host === "api.github.com" || host === "api.openai.com" || host === "chatgpt.com") {
+    if (
+      host === "api.github.com" ||
+      host === "api.openai.com" ||
+      host === "chatgpt.com" ||
+      host === "auth.openai.com"
+    ) {
       return adminReview(request);
     }
     return boat(request);

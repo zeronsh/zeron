@@ -353,7 +353,7 @@ export const handleAdminSettingsApi = async (
   if (isSettings && request.method === "GET") {
     const [settings, chatgpt, github] = await Promise.all([
       loadAdminSettings(env),
-      getChatGptConnectionStatus(env),
+      getChatGptConnectionStatus(env, auth.actor.userId, url.origin, nowMs),
       getAdminGithubConnectionStatus(env, auth.actor.userId)
     ]);
     const accessEntries = parseAdminAccess(env.ADMIN_ACCESS);
@@ -405,7 +405,7 @@ export const handleAdminSettingsApi = async (
 
   if (isConnections && request.method === "GET") {
     const [chatgpt, github, botInfo] = await Promise.all([
-      getChatGptConnectionStatus(env),
+      getChatGptConnectionStatus(env, auth.actor.userId, url.origin, nowMs),
       getAdminGithubConnectionStatus(env, auth.actor.userId),
       env.VAULT ? env.VAULT.adminGithubAppInfo().catch(() => null) : Promise.resolve(null)
     ]);

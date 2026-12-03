@@ -3,16 +3,19 @@ import {
   SegmentedControlIndicator,
   SegmentedControlItem,
 } from "@ui-sdk/solid/segmented-control";
-import { createEffect, createSignal, onCleanup, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, For, onCleanup, onSettled, Show } from "solid-js";
 import {
   completeChatGptOAuth,
+  completeChatGptSiwc,
   disconnectChatGpt,
   pollChatGptDevice,
   refreshChatGptConnection,
   saveOpenAiApiKey,
   startChatGptDevice,
   startChatGptOAuth,
+  startChatGptSiwc,
   testChatGptConnection,
+  toggleChatGptPoolAccount,
   uploadChatGptAuthJson,
 } from "../api";
 import { copyText, formatRelativeTime, formatUtcTimestamp } from "../format";
@@ -27,7 +30,7 @@ import {
   TrashIcon,
   UploadIcon,
 } from "../icons";
-import type { ChatGptConnectionStatus } from "../types";
+import type { ChatGptAuthMethod, ChatGptConnectionStatus, ChatGptPoolAccountItem } from "../types";
 
 interface ChatGptConnectionPanelProps {
   status: ChatGptConnectionStatus | null;
@@ -35,13 +38,38 @@ interface ChatGptConnectionPanelProps {
   onNotify: (kind: "default" | "success" | "error", title: string, description?: string) => void;
 }
 
-type ConnectMethod = "oauth" | "device" | "apikey";
+type ConnectMethod = "siwc" | "device" | "oauth" | "apikey";
+
+function authMethodLabel(method: ChatGptAuthMethod): string {
+  switch (method) {
+    case "siwc":
+      return "Sign in with ChatGPT";
+    case "codex_device":
+      return "Codex Device";
+    case "auth_json":
+      return "auth.json";
+    default:
+      return "Codex OAuth";
+  }
+}
 
 export function ChatGptConnectionPanel(props: ChatGptConnectionPanelProps) {
-  const [method, setMethod] = createSignal<ConnectMethod>("oauth");
+  const [method, setMethod] = createSignal<ConnectMethod>("siwc");
   const [setupExpanded, setSetupExpanded] = createSignal(false);
 
-  // OAuth PKCE browser flow state
+  // Official Sign in with ChatGPT (SIWC) flow state
+  const [siwcFlow, setSiwcFlow] = createSignal<{
+    mode: "web_redirect" | "dynamic_loopback";
+    authorizeUrl: string;
+    redirectUri: string;
+    stateToken: string;
+    expiresAt: number;
+  } | null>(null);
+  const [siwcStarting, setSiwcStarting] = createSignal(false);
+  const [siwcCallbackInput, setSiwcCallbackInput] = createSignal("");
+  const [siwcCompleting, setSiwcCompleting] = createSignal(false);
+
+  // Codex OAuth PKCE browser flow state
   const [oauthFlow, setOauthFlow] = createSignal<{
     authorizeUrl: string;
     redirectUri: string;
@@ -52,7 +80,7 @@ export function ChatGptConnectionPanel(props: ChatGptConnectionPanelProps) {
   const [callbackInput, setCallbackInput] = createSignal("");
   const [oauthCompleting, setOauthCompleting] = createSignal(false);
 
-  // Device flow state
+  // Codex Device flow state
   const [deviceFlow, setDeviceFlow] = createSignal<{
     deviceAuthId: string;
     userCode: string;
@@ -71,17 +99,78 @@ export function ChatGptConnectionPanel(props: ChatGptConnectionPanelProps) {
   const [apiKeyDraft, setApiKeyDraft] = createSignal("");
   const [savingApiKey, setSavingApiKey] = createSignal(false);
 
-  // Action busy states
-  const [testing, setTesting] = createSignal(false);
+  // Per-account busy states
+  const [testingId, setTestingId] = createSignal<string | null>(null);
   const [testResult, setTestResult] = createSignal<{ ok: boolean; message: string } | null>(null);
-  const [refreshingToken, setRefreshingToken] = createSignal(false);
-  const [disconnecting, setDisconnecting] = createSignal(false);
+  const [refreshingId, setRefreshingId] = createSignal<string | null>(null);
+  const [togglingId, setTogglingId] = createSignal<string | null>(null);
+  const [removingId, setRemovingId] = createSignal<string | null>(null);
 
-  // Auto-open the setup drawer when disconnected; keep tidy when already connected
+  const accounts = createMemo<ChatGptPoolAccountItem[]>(() => {
+    const s = props.status;
+    if (!s) return [];
+    if (s.accounts && s.accounts.length > 0) return s.accounts;
+    if (s.connected) {
+      return [
+        {
+          id: "workspace:chatgpt",
+          status: s.status === "needs_reconnect" ? "needs_reconnect" : s.status === "error" ? "error" : "connected",
+          email: s.email,
+          label: s.email ?? s.accountId ?? "ChatGPT Account",
+          accountId: s.accountId,
+          plan: s.plan,
+          authMethod: "codex_oauth",
+          ownerUserId: "",
+          ownerEmail: null,
+          isMine: true,
+          enabled: true,
+          hasRefreshToken: s.hasRefreshToken,
+          useCount: 0,
+          errorCount: 0,
+          lastUsedAt: null,
+          rateLimitedUntil: null,
+          expiresAt: s.expiresAt,
+          lastRefreshAt: s.lastRefreshAt,
+          lastError: s.lastError,
+          updatedAt: s.updatedAt ?? 0,
+        },
+      ];
+    }
+    return [];
+  });
+
+  const poolSummary = () => props.status?.poolSummary;
+
+  // Surface feedback after 1-click official SIWC web callback redirect
+  onSettled(() => {
+    const params = new URLSearchParams(window.location.search);
+    const siwcStatus = params.get("chatgpt");
+    const siwcEmail = params.get("chatgpt_email");
+    const siwcErr = params.get("chatgpt_error");
+    if (siwcStatus === "connected" || siwcErr) {
+      if (siwcStatus === "connected") {
+        props.onNotify(
+          "success",
+          "Added to ChatGPT review pool",
+          siwcEmail ? `Signed in as ${siwcEmail}` : "Official Sign in with ChatGPT connected.",
+        );
+      } else if (siwcErr) {
+        props.onNotify("error", "Sign in with ChatGPT failed", siwcErr);
+      }
+      params.delete("chatgpt");
+      params.delete("chatgpt_email");
+      params.delete("chatgpt_error");
+      const nextSearch = params.toString();
+      const nextUrl = `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ""}${window.location.hash}`;
+      window.history.replaceState(null, "", nextUrl);
+    }
+  });
+
+  // Auto-open the add-account drawer when pool has zero connected accounts
   createEffect(
-    () => props.status?.connected ?? false,
-    (connected) => {
-      if (!connected) setSetupExpanded(true);
+    () => accounts().length === 0 && !(props.status?.connected ?? false),
+    (empty) => {
+      if (empty) setSetupExpanded(true);
     },
   );
 
@@ -99,6 +188,63 @@ export function ChatGptConnectionPanel(props: ChatGptConnectionPanelProps) {
     props.onStatusChange(next);
   };
 
+  const handleStartSiwc = async () => {
+    setSiwcStarting(true);
+    try {
+      const flow = await startChatGptSiwc();
+      if (flow.mode === "web_redirect") {
+        // 1-click official web redirect back to admin.zeron.sh/connections/chatgpt/siwc/callback
+        window.location.assign(flow.authorizeUrl);
+        return;
+      }
+      setSiwcFlow(flow);
+      setSiwcCallbackInput("");
+      window.open(flow.authorizeUrl, "_blank", "noopener,noreferrer");
+      props.onNotify(
+        "default",
+        "Opened official Sign in with ChatGPT",
+        "Approve Zeron Admin, then paste the redirected 127.0.0.1 callback URL below.",
+      );
+    } catch (err) {
+      props.onNotify(
+        "error",
+        "Failed to start Sign in with ChatGPT",
+        err instanceof Error ? err.message : String(err),
+      );
+    } finally {
+      setSiwcStarting(false);
+    }
+  };
+
+  const handleCompleteSiwc = async (e: Event) => {
+    e.preventDefault();
+    const flow = siwcFlow();
+    const raw = siwcCallbackInput().trim();
+    if (!flow || !raw) return;
+    setSiwcCompleting(true);
+    try {
+      const conn = await completeChatGptSiwc(raw, flow.stateToken);
+      applyStatus(conn);
+      setSiwcFlow(null);
+      setSiwcCallbackInput("");
+      setTestResult(null);
+      setSetupExpanded(false);
+      props.onNotify(
+        "success",
+        "Added ChatGPT account to review pool",
+        "Signed in via official Sign in with ChatGPT.",
+      );
+    } catch (err) {
+      props.onNotify(
+        "error",
+        "Sign in with ChatGPT failed",
+        err instanceof Error ? err.message : String(err),
+      );
+    } finally {
+      setSiwcCompleting(false);
+    }
+  };
+
   const handleStartOAuth = async () => {
     setOauthStarting(true);
     try {
@@ -108,13 +254,13 @@ export function ChatGptConnectionPanel(props: ChatGptConnectionPanelProps) {
       window.open(flow.authorizeUrl, "_blank", "noopener,noreferrer");
       props.onNotify(
         "default",
-        "Opened ChatGPT sign-in",
+        "Opened Codex OAuth sign-in",
         "Sign in, then paste the redirected localhost URL below.",
       );
     } catch (err) {
       props.onNotify(
         "error",
-        "Failed to start ChatGPT OAuth",
+        "Failed to start Codex OAuth",
         err instanceof Error ? err.message : String(err),
       );
     } finally {
@@ -137,8 +283,8 @@ export function ChatGptConnectionPanel(props: ChatGptConnectionPanelProps) {
       setSetupExpanded(false);
       props.onNotify(
         "success",
-        "ChatGPT connected",
-        conn.email ? `Signed in as ${conn.email}` : "OAuth credentials saved.",
+        "Added ChatGPT account to review pool",
+        conn.email ? `Pool updated (${conn.accounts?.length ?? 1} account(s))` : "Credentials saved.",
       );
     } catch (err) {
       props.onNotify(
@@ -170,8 +316,8 @@ export function ChatGptConnectionPanel(props: ChatGptConnectionPanelProps) {
           setSetupExpanded(false);
           props.onNotify(
             "success",
-            "ChatGPT connected via device login",
-            res.connection.email ?? undefined,
+            "Added ChatGPT account via device login",
+            `Pool now has ${res.connection.accounts?.length ?? 1} connected account(s).`,
           );
           return;
         }
@@ -239,8 +385,8 @@ export function ChatGptConnectionPanel(props: ChatGptConnectionPanelProps) {
       setSetupExpanded(false);
       props.onNotify(
         "success",
-        "Imported Codex auth.json",
-        conn.email ? `Connected as ${conn.email}` : "Credentials encrypted and stored.",
+        "Imported Codex auth.json into pool",
+        `Pool now has ${conn.accounts?.length ?? 1} connected account(s).`,
       );
     } catch (err) {
       props.onNotify(
@@ -262,7 +408,7 @@ export function ChatGptConnectionPanel(props: ChatGptConnectionPanelProps) {
       const conn = await saveOpenAiApiKey(key);
       applyStatus(conn);
       setApiKeyDraft("");
-      props.onNotify("success", "OpenAI API key saved", "Encrypted in D1 as fallback provider.");
+      props.onNotify("success", "OpenAI API key saved", "Encrypted in D1 as workspace fallback.");
     } catch (err) {
       props.onNotify(
         "error",
@@ -274,11 +420,11 @@ export function ChatGptConnectionPanel(props: ChatGptConnectionPanelProps) {
     }
   };
 
-  const handleTest = async () => {
-    setTesting(true);
+  const handleTest = async (id?: string) => {
+    setTestingId(id ?? "__primary__");
     setTestResult(null);
     try {
-      const res = await testChatGptConnection();
+      const res = await testChatGptConnection(id);
       setTestResult({ ok: res.ok, message: res.message });
       props.onNotify(
         res.ok ? "success" : "error",
@@ -290,14 +436,14 @@ export function ChatGptConnectionPanel(props: ChatGptConnectionPanelProps) {
       setTestResult({ ok: false, message: msg });
       props.onNotify("error", "Test failed", msg);
     } finally {
-      setTesting(false);
+      setTestingId(null);
     }
   };
 
-  const handleRefreshToken = async () => {
-    setRefreshingToken(true);
+  const handleRefreshToken = async (id: string) => {
+    setRefreshingId(id);
     try {
-      const conn = await refreshChatGptConnection();
+      const conn = await refreshChatGptConnection(id);
       applyStatus(conn);
       props.onNotify("success", "OAuth token refreshed");
     } catch (err) {
@@ -307,47 +453,76 @@ export function ChatGptConnectionPanel(props: ChatGptConnectionPanelProps) {
         err instanceof Error ? err.message : String(err),
       );
     } finally {
-      setRefreshingToken(false);
+      setRefreshingId(null);
     }
   };
 
-  const handleDisconnect = async (target: "chatgpt" | "openai_api") => {
-    setDisconnecting(true);
+  const handleToggleAccount = async (acc: ChatGptPoolAccountItem) => {
+    setTogglingId(acc.id);
     try {
-      const conn = await disconnectChatGpt(target);
+      const conn = await toggleChatGptPoolAccount(acc.id, !acc.enabled);
       applyStatus(conn);
-      setTestResult(null);
       props.onNotify(
         "success",
-        target === "chatgpt" ? "ChatGPT disconnected" : "OpenAI API key removed",
+        acc.enabled ? "Paused in review pool" : "Resumed in review pool",
+        acc.email ?? acc.label,
       );
     } catch (err) {
       props.onNotify(
         "error",
-        "Disconnect failed",
+        "Could not update account state",
         err instanceof Error ? err.message : String(err),
       );
     } finally {
-      setDisconnecting(false);
+      setTogglingId(null);
+    }
+  };
+
+  const handleDisconnect = async (target: "chatgpt" | "openai_api", id?: string) => {
+    setRemovingId(id ?? target);
+    try {
+      const conn = await disconnectChatGpt(target, id);
+      applyStatus(conn);
+      setTestResult(null);
+      props.onNotify(
+        "success",
+        target === "openai_api" ? "OpenAI API key removed" : "ChatGPT account removed from pool",
+      );
+    } catch (err) {
+      props.onNotify(
+        "error",
+        "Remove failed",
+        err instanceof Error ? err.message : String(err),
+      );
+    } finally {
+      setRemovingId(null);
     }
   };
 
   const statusTone = () => {
     const s = props.status;
     if (!s) return "neutral";
-    if (s.connected) return "success";
+    const active = s.poolSummary?.activeAccounts ?? (s.connected ? 1 : 0);
+    if (active > 0) return "success";
     if (s.openaiApiKey.configured) return "success";
-    if (s.status === "needs_reconnect" || s.status === "error") return "warning";
+    if (s.connected || s.status === "needs_reconnect" || s.status === "error") return "warning";
     return "neutral";
   };
 
   const statusLabel = () => {
     const s = props.status;
     if (!s) return "Checking…";
+    const summary = s.poolSummary;
+    if (summary && summary.totalAccounts > 0) {
+      if (summary.activeAccounts > 0) {
+        return `${summary.activeAccounts} active${summary.totalAccounts > summary.activeAccounts ? ` / ${summary.totalAccounts}` : ""}`;
+      }
+      if (summary.coolingDownAccounts > 0) return "Cooling down";
+      if (summary.pausedAccounts > 0) return "All paused";
+      return "Needs reconnect";
+    }
     if (s.connected) return "Connected";
     if (s.openaiApiKey.configured) return "API key active";
-    if (s.status === "needs_reconnect") return "Needs reconnect";
-    if (s.status === "error") return "Error";
     return "Not connected";
   };
 
@@ -360,10 +535,11 @@ export function ChatGptConnectionPanel(props: ChatGptConnectionPanelProps) {
             <SparklesIcon size={15} />
           </div>
           <div>
-            <h4 class="card-title">ChatGPT &amp; OpenAI Reviewer Auth</h4>
+            <h4 class="card-title">ChatGPT &amp; OpenAI Review Pool</h4>
             <p class="card-desc">
-              Workspace-level credentials powering the Durable Object PR review harness. Tokens are
-              sealed with AES-256-GCM and refreshed automatically.
+              PR reviews automatically load-balance (least-recently-used + failover) across all
+              connected ChatGPT accounts from every Zeron Admin. Tokens are encrypted with
+              AES-256-GCM and refreshed automatically.
             </p>
           </div>
         </div>
@@ -373,80 +549,118 @@ export function ChatGptConnectionPanel(props: ChatGptConnectionPanelProps) {
             <span class="status-pill-dot" />
             {statusLabel()}
           </span>
-          <Show when={props.status?.connected || props.status?.openaiApiKey.configured}>
-            <button
-              type="button"
-              class="btn btn-xs"
-              disabled={testing()}
-              onClick={() => void handleTest()}
-            >
-              <CheckCircleIcon size={12} />
-              <span>{testing() ? "Testing…" : "Test"}</span>
-            </button>
+          <Show when={props.status?.openaiApiKey.configured}>
+            <span class="badge-muted mono" title="Fallback OpenAI API key configured">
+              fallback {props.status?.openaiApiKey.hint}
+            </span>
           </Show>
         </div>
       </div>
 
-      {/* Connected identity summary strip */}
-      <Show when={props.status?.connected}>
-        <div class="conn-connected-bar">
-          <div class="conn-connected-identity">
-            <div>
-              <div class="conn-identity-name">
-                {props.status?.email ?? "ChatGPT OAuth"}
-                <Show when={props.status?.plan}>
-                  {(plan) => <span class="badge-accent ml-6">{plan()}</span>}
-                </Show>
-              </div>
-              <div class="conn-identity-sub">
-                <Show when={props.status?.accountId}>
-                  {(id) => <span class="mono">{id()}</span>}
-                </Show>
-                <Show when={props.status?.expiresAt}>
-                  {(exp) => (
-                    <span title={formatUtcTimestamp(exp())}>
-                      {props.status?.accountId ? " · " : ""}token expires{" "}
-                      {formatRelativeTime(exp())}
-                    </span>
-                  )}
-                </Show>
-                <Show when={props.status?.openaiApiKey.configured}>
-                  <span>
-                    {" "}
-                    · fallback key <code class="mono">{props.status?.openaiApiKey.hint}</code>
-                  </span>
-                </Show>
-              </div>
-            </div>
-          </div>
+      {/* Shared Multi-Admin Pool Account List */}
+      <Show when={accounts().length > 0}>
+        <div class="gh-accounts-list">
+          <For each={accounts()}>
+            {(acc) => {
+              const isCooling = () => Boolean(acc.rateLimitedUntil && acc.rateLimitedUntil > Date.now());
+              return (
+                <div class="conn-connected-bar gh-account-row">
+                  <div class="conn-connected-identity">
+                    <div>
+                      <div class="gh-account-title-row">
+                        <span class="conn-identity-name">{acc.email ?? acc.label}</span>
+                        <Show when={acc.plan}>
+                          {(plan) => <span class="badge-accent">{plan()}</span>}
+                        </Show>
+                        <span class="badge-muted">{authMethodLabel(acc.authMethod)}</span>
+                        <Show when={!acc.enabled}>
+                          <span class="badge-muted">paused</span>
+                        </Show>
+                        <Show when={isCooling()}>
+                          <span class="badge-danger" title={acc.rateLimitedUntil ? formatUtcTimestamp(acc.rateLimitedUntil) : undefined}>
+                            rate-limited
+                          </span>
+                        </Show>
+                        <Show when={acc.status !== "connected"}>
+                          <span class="badge-danger">
+                            {acc.status === "needs_reconnect" ? "reconnect needed" : "error"}
+                          </span>
+                        </Show>
+                      </div>
+                      <div class="conn-identity-sub">
+                        <Show when={acc.ownerEmail}>
+                          {(owner) => <span>added by {owner()} · </span>}
+                        </Show>
+                        <span class="tabular">
+                          {acc.useCount} review call{acc.useCount === 1 ? "" : "s"}
+                        </span>
+                        <Show when={acc.lastUsedAt}>
+                          {(ts) => (
+                            <span title={formatUtcTimestamp(ts())}>
+                              {" "}
+                              · used {formatRelativeTime(ts())}
+                            </span>
+                          )}
+                        </Show>
+                        <Show when={acc.expiresAt}>
+                          {(exp) => (
+                            <span title={formatUtcTimestamp(exp())}>
+                              {" "}
+                              · token {exp() > Date.now() ? `expires ${formatRelativeTime(exp())}` : "expired"}
+                            </span>
+                          )}
+                        </Show>
+                        <Show when={acc.lastError}>
+                          {(err) => <span> · {err()}</span>}
+                        </Show>
+                      </div>
+                    </div>
+                  </div>
 
-          <div class="row-gap">
-            <Show when={props.status?.hasRefreshToken}>
-              <button
-                type="button"
-                class="btn btn-xs"
-                disabled={refreshingToken()}
-                onClick={() => void handleRefreshToken()}
-              >
-                <RefreshIcon size={12} class={refreshingToken() ? "spin" : undefined} />
-                <span>{refreshingToken() ? "Refreshing…" : "Refresh"}</span>
-              </button>
-            </Show>
-            <button
-              type="button"
-              class="btn btn-danger btn-xs"
-              disabled={disconnecting()}
-              onClick={() => void handleDisconnect("chatgpt")}
-            >
-              <TrashIcon size={12} />
-              <span>Disconnect</span>
-            </button>
-          </div>
+                  <div class="gh-account-actions">
+                    <button
+                      type="button"
+                      class="btn btn-ghost btn-xs"
+                      disabled={testingId() === acc.id}
+                      onClick={() => void handleTest(acc.id)}
+                    >
+                      <CheckCircleIcon size={12} />
+                      <span>{testingId() === acc.id ? "Testing…" : "Test"}</span>
+                    </button>
+                    <Show when={acc.hasRefreshToken}>
+                      <button
+                        type="button"
+                        class="btn btn-ghost btn-xs"
+                        disabled={refreshingId() === acc.id}
+                        onClick={() => void handleRefreshToken(acc.id)}
+                      >
+                        <RefreshIcon size={12} class={refreshingId() === acc.id ? "spin" : undefined} />
+                        <span>Refresh</span>
+                      </button>
+                    </Show>
+                    <button
+                      type="button"
+                      class="btn btn-ghost btn-xs"
+                      disabled={togglingId() === acc.id}
+                      onClick={() => void handleToggleAccount(acc)}
+                    >
+                      <span>{acc.enabled ? "Pause" : "Resume"}</span>
+                    </button>
+                    <button
+                      type="button"
+                      class="btn btn-danger btn-xs"
+                      disabled={removingId() === acc.id}
+                      onClick={() => void handleDisconnect("chatgpt", acc.id)}
+                    >
+                      <TrashIcon size={12} />
+                      <span>Remove</span>
+                    </button>
+                  </div>
+                </div>
+              );
+            }}
+          </For>
         </div>
-      </Show>
-
-      <Show when={props.status?.lastError}>
-        {(err) => <div class="inline-alert inline-alert-danger">{err()}</div>}
       </Show>
 
       <Show when={testResult()}>
@@ -463,8 +677,8 @@ export function ChatGptConnectionPanel(props: ChatGptConnectionPanelProps) {
         )}
       </Show>
 
-      {/* Collapsible toggle when already connected */}
-      <Show when={props.status?.connected}>
+      {/* Collapsible toggle when pool already has connected accounts */}
+      <Show when={accounts().length > 0}>
         <button
           type="button"
           class="collapse-head-btn"
@@ -473,17 +687,17 @@ export function ChatGptConnectionPanel(props: ChatGptConnectionPanelProps) {
           <ChevronRightIcon size={12} class={setupExpanded() ? "rot-90" : undefined} />
           <span>
             {setupExpanded()
-              ? "Hide sign-in & API key options"
-              : "Switch account, import auth.json, or configure OpenAI API key fallback"}
+              ? "Hide add-account options"
+              : "Add another ChatGPT account to the pool or configure OpenAI API key fallback"}
           </span>
         </button>
       </Show>
 
-      {/* Embedded Auth Methods */}
-      <Show when={!props.status?.connected || setupExpanded()}>
+      {/* Add Account / Fallback Auth Methods */}
+      <Show when={accounts().length === 0 || setupExpanded()}>
         <div class="conn-auth-body stack-md">
           <div class="row-between">
-            <span class="field-label">Authentication method</span>
+            <span class="field-label">Connect account method</span>
             <SegmentedControl
               class="seg-sans"
               value={method()}
@@ -492,102 +706,145 @@ export function ChatGptConnectionPanel(props: ChatGptConnectionPanelProps) {
               }}
             >
               <SegmentedControlIndicator />
-              <SegmentedControlItem value="oauth">Browser Sign-In</SegmentedControlItem>
+              <SegmentedControlItem value="siwc">Sign in with ChatGPT</SegmentedControlItem>
               <SegmentedControlItem value="device">Device &amp; auth.json</SegmentedControlItem>
-              <SegmentedControlItem value="apikey">OpenAI API Key</SegmentedControlItem>
+              <SegmentedControlItem value="oauth">Codex OAuth</SegmentedControlItem>
+              <SegmentedControlItem value="apikey">API Key</SegmentedControlItem>
             </SegmentedControl>
           </div>
 
-          {/* Method 1: OAuth PKCE Browser Flow */}
-          <Show when={method() === "oauth"}>
-            <div class="oauth-steps">
-              <div class="oauth-step">
-                <span class="oauth-step-num">1</span>
-                <div class="oauth-step-body">
-                  <div class="oauth-step-title">Authorize with your ChatGPT account</div>
-                  <p class="oauth-step-desc">
-                    Starts an OpenAI PKCE sign-in using the official Codex OAuth client. After
-                    approving, your browser redirects to{" "}
-                    <code class="mono">http://localhost:1455/auth/callback?code=…</code> (the page
-                    won&apos;t load — that&apos;s expected).
-                  </p>
-                  <div class="oauth-step-actions">
-                    <button
-                      type="button"
-                      class="btn btn-primary"
-                      disabled={oauthStarting()}
-                      onClick={() => void handleStartOAuth()}
-                    >
-                      <ExternalLinkIcon size={13} />
-                      <span>
-                        {oauthStarting()
-                          ? "Generating link…"
-                          : oauthFlow()
-                            ? "Re-open ChatGPT Sign-In"
-                            : "Sign in with ChatGPT"}
-                      </span>
-                    </button>
-                    <Show when={oauthFlow()}>
-                      {(flow) => (
+          {/* Method 1: Official Sign in with ChatGPT (SIWC) */}
+          <Show when={method() === "siwc"}>
+            <Show
+              when={poolSummary()?.siwcWebConfigured}
+              fallback={
+                <div class="oauth-steps">
+                  <div class="oauth-step">
+                    <span class="oauth-step-num">1</span>
+                    <div class="oauth-step-body">
+                      <div class="oauth-step-title">
+                        Sign in with ChatGPT (Official Plan Usage OAuth)
+                      </div>
+                      <p class="oauth-step-desc">
+                        Uses OpenAI&apos;s official{" "}
+                        <code class="mono">auth.openai.com/api/accounts/authorize</code> flow with{" "}
+                        <code class="mono">chatgpt.tokens.use.direct</code> to call{" "}
+                        <code class="mono">api.openai.com/v1/responses</code> directly using your
+                        ChatGPT Plus/Pro plan (no Codex backend WAF). After approving, copy the{" "}
+                        <code class="mono">http://127.0.0.1:1455/auth/callback?…</code> URL from
+                        the browser address bar.
+                      </p>
+                      <div class="oauth-step-actions">
                         <button
                           type="button"
-                          class="btn btn-ghost"
-                          onClick={() =>
-                            void copyText(flow().authorizeUrl).then((ok) =>
-                              props.onNotify(
-                                ok ? "success" : "error",
-                                ok ? "Authorize URL copied" : "Clipboard unavailable",
-                              ),
-                            )
-                          }
+                          class="btn btn-primary"
+                          disabled={siwcStarting()}
+                          onClick={() => void handleStartSiwc()}
                         >
-                          <CopyIcon size={13} />
-                          <span>Copy link</span>
+                          <ExternalLinkIcon size={13} />
+                          <span>
+                            {siwcStarting()
+                              ? "Preparing link…"
+                              : siwcFlow()
+                                ? "Re-open Sign in with ChatGPT"
+                                : "Continue with ChatGPT"}
+                          </span>
                         </button>
-                      )}
-                    </Show>
+                        <Show when={siwcFlow()}>
+                          {(flow) => (
+                            <button
+                              type="button"
+                              class="btn btn-ghost"
+                              onClick={() =>
+                                void copyText(flow().authorizeUrl).then((ok) =>
+                                  props.onNotify(
+                                    ok ? "success" : "error",
+                                    ok ? "Sign-in URL copied" : "Clipboard unavailable",
+                                  ),
+                                )
+                              }
+                            >
+                              <CopyIcon size={13} />
+                              <span>Copy link</span>
+                            </button>
+                          )}
+                        </Show>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div class={{ "oauth-step": true, "oauth-step-muted": !siwcFlow() }}>
+                    <span class="oauth-step-num">2</span>
+                    <div class="oauth-step-body">
+                      <div class="oauth-step-title">Paste the callback URL to add to the pool</div>
+                      <p class="oauth-step-desc">
+                        OpenAI redirects to <code class="mono">127.0.0.1:1455</code> with your code
+                        and issued <code class="mono">client_id</code> (<code class="mono">oaiapp_…</code>).
+                        Paste the full address bar URL below.
+                      </p>
+                      <form class="oauth-complete-form" onSubmit={(e) => void handleCompleteSiwc(e)}>
+                        <input
+                          type="text"
+                          class="field-input mono"
+                          placeholder="http://127.0.0.1:1455/auth/callback?code=...&state=...&client_id=oaiapp_..."
+                          value={siwcCallbackInput()}
+                          disabled={!siwcFlow() || siwcCompleting()}
+                          onInput={(e) => setSiwcCallbackInput(e.currentTarget.value)}
+                        />
+                        <button
+                          type="submit"
+                          class="btn btn-primary"
+                          disabled={!siwcFlow() || !siwcCallbackInput().trim() || siwcCompleting()}
+                        >
+                          {siwcCompleting() ? "Adding account…" : "Add to pool"}
+                        </button>
+                      </form>
+                      <Show when={poolSummary()?.siwcCallbackUrl}>
+                        {(cbUrl) => (
+                          <div class="field-hint">
+                            Tip: Configure <code class="mono">OPENAI_SIWC_CLIENT_ID</code> on the
+                            Worker with callback <code class="mono">{cbUrl()}</code> for 1-click
+                            automatic web redirects (no URL copy-paste). For Codex-only models like{" "}
+                            <code class="mono">gpt-6.2-sol</code>, connect at least one Codex Device
+                            or Codex OAuth account too.
+                          </div>
+                        )}
+                      </Show>
+                    </div>
                   </div>
                 </div>
-              </div>
-
-              <div class={{ "oauth-step": true, "oauth-step-muted": !oauthFlow() }}>
-                <span class="oauth-step-num">2</span>
-                <div class="oauth-step-body">
-                  <div class="oauth-step-title">Paste the callback URL to finish</div>
-                  <p class="oauth-step-desc">
-                    Copy the full URL from your browser&apos;s address bar after signing in and
-                    paste it below.
-                  </p>
-                  <form class="oauth-complete-form" onSubmit={(e) => void handleCompleteOAuth(e)}>
-                    <input
-                      type="text"
-                      class="field-input mono"
-                      placeholder="http://localhost:1455/auth/callback?code=...&state=..."
-                      value={callbackInput()}
-                      disabled={!oauthFlow() || oauthCompleting()}
-                      onInput={(e) => setCallbackInput(e.currentTarget.value)}
-                    />
-                    <button
-                      type="submit"
-                      class="btn btn-primary"
-                      disabled={!oauthFlow() || !callbackInput().trim() || oauthCompleting()}
-                    >
-                      {oauthCompleting() ? "Verifying…" : "Complete sign-in"}
-                    </button>
-                  </form>
+              }
+            >
+              <div class="sub-panel stack-sm">
+                <div class="oauth-step-title">Sign in with ChatGPT (1-Click Web OAuth)</div>
+                <p class="oauth-step-desc">
+                  Redirects directly to OpenAI&apos;s official Sign in with ChatGPT consent page and
+                  adds your ChatGPT account to the shared PR review pool automatically.
+                </p>
+                <div class="oauth-step-actions">
+                  <button
+                    type="button"
+                    class="btn btn-primary"
+                    disabled={siwcStarting()}
+                    onClick={() => void handleStartSiwc()}
+                  >
+                    <SparklesIcon size={13} />
+                    <span>{siwcStarting() ? "Redirecting…" : "Sign in with ChatGPT"}</span>
+                  </button>
                 </div>
               </div>
-            </div>
+            </Show>
           </Show>
 
-          {/* Method 2: Device Code & ~/.codex/auth.json Upload */}
+          {/* Method 2: Codex Device Code & ~/.codex/auth.json Upload */}
           <Show when={method() === "device"}>
             <div class="settings-split-grid">
               <div class="sub-panel stack-sm">
                 <div>
-                  <div class="oauth-step-title">OpenAI Device Code</div>
+                  <div class="oauth-step-title">Codex Device Code (Recommended for gpt-6.2-sol)</div>
                   <p class="oauth-step-desc">
-                    Approve from any browser without copying a localhost callback URL.
+                    Zero URL copy-paste: approve the 8-character code in any browser to add an
+                    account to the review pool.
                   </p>
                 </div>
 
@@ -659,7 +916,7 @@ export function ChatGptConnectionPanel(props: ChatGptConnectionPanelProps) {
                   <div class="oauth-step-title">Import ~/.codex/auth.json</div>
                   <p class="oauth-step-desc">
                     Already signed in with Codex CLI locally? Upload or paste your{" "}
-                    <code class="mono">auth.json</code> file.
+                    <code class="mono">auth.json</code> to add that account to the pool.
                   </p>
                 </div>
                 <form class="stack-sm" onSubmit={(e) => void handleUploadAuthJson(e)}>
@@ -688,7 +945,7 @@ export function ChatGptConnectionPanel(props: ChatGptConnectionPanelProps) {
                       class="btn btn-primary btn-xs"
                       disabled={!authJsonDraft().trim() || uploadingJson()}
                     >
-                      {uploadingJson() ? "Importing…" : "Import credentials"}
+                      {uploadingJson() ? "Importing…" : "Add to pool"}
                     </button>
                   </div>
                 </form>
@@ -696,15 +953,97 @@ export function ChatGptConnectionPanel(props: ChatGptConnectionPanelProps) {
             </div>
           </Show>
 
-          {/* Method 3: OpenAI Platform API Key Fallback */}
+          {/* Method 3: Codex Browser OAuth PKCE */}
+          <Show when={method() === "oauth"}>
+            <div class="oauth-steps">
+              <div class="oauth-step">
+                <span class="oauth-step-num">1</span>
+                <div class="oauth-step-body">
+                  <div class="oauth-step-title">Authorize with Codex OAuth</div>
+                  <p class="oauth-step-desc">
+                    Signs into the Codex Responses backend (supports all Codex models including{" "}
+                    <code class="mono">gpt-6.2-sol</code>). After approving, copy the{" "}
+                    <code class="mono">http://localhost:1455/auth/callback?code=…</code> URL from
+                    your browser.
+                  </p>
+                  <div class="oauth-step-actions">
+                    <button
+                      type="button"
+                      class="btn btn-primary"
+                      disabled={oauthStarting()}
+                      onClick={() => void handleStartOAuth()}
+                    >
+                      <ExternalLinkIcon size={13} />
+                      <span>
+                        {oauthStarting()
+                          ? "Generating link…"
+                          : oauthFlow()
+                            ? "Re-open Codex Sign-In"
+                            : "Open Codex Sign-In"}
+                      </span>
+                    </button>
+                    <Show when={oauthFlow()}>
+                      {(flow) => (
+                        <button
+                          type="button"
+                          class="btn btn-ghost"
+                          onClick={() =>
+                            void copyText(flow().authorizeUrl).then((ok) =>
+                              props.onNotify(
+                                ok ? "success" : "error",
+                                ok ? "Authorize URL copied" : "Clipboard unavailable",
+                              ),
+                            )
+                          }
+                        >
+                          <CopyIcon size={13} />
+                          <span>Copy link</span>
+                        </button>
+                      )}
+                    </Show>
+                  </div>
+                </div>
+              </div>
+
+              <div class={{ "oauth-step": true, "oauth-step-muted": !oauthFlow() }}>
+                <span class="oauth-step-num">2</span>
+                <div class="oauth-step-body">
+                  <div class="oauth-step-title">Paste the callback URL to add to the pool</div>
+                  <p class="oauth-step-desc">
+                    Copy the full URL from your browser&apos;s address bar after signing in and
+                    paste it below.
+                  </p>
+                  <form class="oauth-complete-form" onSubmit={(e) => void handleCompleteOAuth(e)}>
+                    <input
+                      type="text"
+                      class="field-input mono"
+                      placeholder="http://localhost:1455/auth/callback?code=...&state=..."
+                      value={callbackInput()}
+                      disabled={!oauthFlow() || oauthCompleting()}
+                      onInput={(e) => setCallbackInput(e.currentTarget.value)}
+                    />
+                    <button
+                      type="submit"
+                      class="btn btn-primary"
+                      disabled={!oauthFlow() || !callbackInput().trim() || oauthCompleting()}
+                    >
+                      {oauthCompleting() ? "Verifying…" : "Add to pool"}
+                    </button>
+                  </form>
+                </div>
+              </div>
+            </div>
+          </Show>
+
+          {/* Method 4: OpenAI Platform API Key Fallback */}
           <Show when={method() === "apikey"}>
             <div class="sub-panel stack-sm">
               <div class="row-between">
                 <div>
                   <div class="oauth-step-title">OpenAI Platform API Key (Optional Fallback)</div>
                   <p class="oauth-step-desc">
-                    Used automatically when ChatGPT OAuth is unavailable or challenged on edge
-                    egress.
+                    Used automatically only if every pooled ChatGPT account is rate-limited or
+                    unavailable.
                   </p>
                 </div>
                 <Show when={props.status?.openaiApiKey.configured}>
@@ -735,7 +1074,7 @@ export function ChatGptConnectionPanel(props: ChatGptConnectionPanelProps) {
                   <button
                     type="button"
                     class="btn btn-danger"
-                    disabled={disconnecting()}
+                    disabled={removingId() === "openai_api"}
                     onClick={() => void handleDisconnect("openai_api")}
                   >
                     Remove

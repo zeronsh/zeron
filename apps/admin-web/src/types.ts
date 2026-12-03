@@ -265,6 +265,41 @@ export interface AdminSettings {
   updatedAt: number;
 }
 
+export type ChatGptAuthMethod = "siwc" | "codex_oauth" | "codex_device" | "auth_json";
+
+export interface ChatGptPoolAccountItem {
+  id: string;
+  status: "connected" | "needs_reconnect" | "error";
+  email: string | null;
+  label: string;
+  accountId: string | null;
+  plan: string | null;
+  authMethod: ChatGptAuthMethod;
+  ownerUserId: string;
+  ownerEmail: string | null;
+  isMine: boolean;
+  enabled: boolean;
+  hasRefreshToken: boolean;
+  useCount: number;
+  errorCount: number;
+  lastUsedAt: number | null;
+  rateLimitedUntil: number | null;
+  expiresAt: number | null;
+  lastRefreshAt: number | null;
+  lastError: string | null;
+  updatedAt: number;
+}
+
+export interface ChatGptPoolSummary {
+  totalAccounts: number;
+  activeAccounts: number;
+  pausedAccounts: number;
+  coolingDownAccounts: number;
+  totalRequests: number;
+  siwcWebConfigured: boolean;
+  siwcCallbackUrl: string;
+}
+
 export interface ChatGptConnectionStatus {
   connected: boolean;
   status: "connected" | "needs_reconnect" | "error" | "disconnected";
@@ -276,6 +311,8 @@ export interface ChatGptConnectionStatus {
   lastError: string | null;
   updatedAt: number | null;
   hasRefreshToken: boolean;
+  accounts?: ChatGptPoolAccountItem[];
+  poolSummary?: ChatGptPoolSummary;
   openaiApiKey: {
     configured: boolean;
     hint: string | null;

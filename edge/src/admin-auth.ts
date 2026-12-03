@@ -42,6 +42,7 @@ export type CookiePurpose =
   | "mcp_refresh"
   | "gh_device_flow"
   | "chatgpt_pkce"
+  | "chatgpt_siwc"
   | "admin_asset_preview";
 
 export interface AdminSession {
@@ -221,6 +222,8 @@ export const sessionCookieName = (url: URL): string => (isHttps(url) ? "__Host-z
 export const stateCookieName = (url: URL): string => (isHttps(url) ? "__Host-zeron_admin_state" : "zeron_admin_state");
 export const consentCookieName = (url: URL): string =>
   isHttps(url) ? "__Host-zeron_admin_consent" : "zeron_admin_consent";
+export const siwcStateCookieName = (url: URL): string =>
+  isHttps(url) ? "__Host-zeron_siwc_state" : "zeron_siwc_state";
 
 export const formatCookie = (name: string, value: string, url: URL, maxAgeSeconds: number): string => {
   const parts = [`${name}=${value}`, "Path=/", "HttpOnly", "SameSite=Lax", `Max-Age=${maxAgeSeconds}`];

@@ -395,7 +395,92 @@ export const createAdminReviewFake = () => {
     return json({ message: `Unmocked GitHub route ${request.method} ${p}` }, 404);
   };
 
+  const makeFakeJwt = (claims: Record<string, unknown>): string => {
+    const enc = (o: unknown) =>
+      Buffer.from(JSON.stringify(o), "utf8").toString("base64url");
+    return `${enc({ alg: "RS256", typ: "JWT" })}.${enc(claims)}.fakesig`;
+  };
+
+  const handleOpenAiAuth = async (request: Request, url: URL, body: unknown): Promise<Response> => {
+    if (request.method === "POST" && url.pathname === "/api/accounts/oauth/token") {
+      const params = new URLSearchParams(typeof body === "string" ? body : "");
+      const grant = params.get("grant_type");
+      const clientId = params.get("client_id") ?? "oaiapp_test";
+      if (grant === "authorization_code") {
+        const code = params.get("code") ?? "";
+        const email = code.includes("bob") ? "bob-siwc@zeron.sh" : "alice-siwc@zeron.sh";
+        const accountId = code.includes("bob") ? "acct_siwc_bob" : "acct_siwc_alice";
+        const idToken = makeFakeJwt({
+          email,
+          sub: accountId,
+          "https://api.openai.com/auth": {
+            chatgpt_account_id: accountId,
+            chatgpt_plan_type: "pro"
+          }
+        });
+        return json({
+          access_token: `siwc_access_${accountId}`,
+          refresh_token: `siwc_refresh_${accountId}`,
+          id_token: idToken,
+          token_type: "Bearer",
+          expires_in: 3600,
+          scope: "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct",
+          client_id: clientId
+        });
+      }
+      if (grant === "refresh_token") {
+        const rt = params.get("refresh_token") ?? "";
+        const email = rt.includes("bob") ? "bob-siwc@zeron.sh" : "alice-siwc@zeron.sh";
+        const accountId = rt.includes("bob") ? "acct_siwc_bob" : "acct_siwc_alice";
+        return json({
+          access_token: `siwc_refreshed_${accountId}`,
+          refresh_token: `${rt}_v2`,
+          id_token: makeFakeJwt({
+            email,
+            sub: accountId,
+            "https://api.openai.com/auth": {
+              chatgpt_account_id: accountId,
+              chatgpt_plan_type: "pro"
+            }
+          }),
+          expires_in: 3600,
+          scope: "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct"
+        });
+      }
+      return json({ error: "unsupported_grant_type" }, 400);
+    }
+
+    if (request.method === "GET" && (url.pathname === "/api/accounts/oauth/userinfo" || url.pathname === "/userinfo")) {
+      const auth = request.headers.get("authorization") ?? "";
+      const email = auth.includes("bob") ? "bob-siwc@zeron.sh" : "alice-siwc@zeron.sh";
+      return json({ email, sub: auth.includes("bob") ? "acct_siwc_bob" : "acct_siwc_alice" });
+    }
+
+    if (request.method === "POST" && url.pathname === "/oauth/token") {
+      return json({
+        access_token: "codex_refreshed_access_tok",
+        refresh_token: "codex_refreshed_rt_v2",
+        expires_in: 3600
+      });
+    }
+
+    return json({ error: `Unmocked auth.openai.com route ${request.method} ${url.pathname}` }, 404);
+  };
+
   const handleLlm = async (request: Request, url: URL, body: unknown): Promise<Response> => {
+    const authHeader = request.headers.get("authorization") ?? "";
+    if (authHeader.includes("rate_limited_tok")) {
+      return json(
+        {
+          error: {
+            code: "subscription_sharing_usage_limit_exceeded",
+            message: "ChatGPT weekly plan usage limit reached for this account"
+          }
+        },
+        429,
+        { "retry-after": "120" }
+      );
+    }
     if (request.method === "GET" && url.pathname === "/v1/models") {
       return json({ data: [{ id: "gpt-6.2-sol" }, { id: "gpt-6.2-astra" }] });
     }
@@ -679,6 +764,9 @@ export const createAdminReviewFake = () => {
 
     if (url.hostname === "api.github.com") {
       return handleGitHub(request, url, body);
+    }
+    if (url.hostname === "auth.openai.com") {
+      return handleOpenAiAuth(request, url, body);
     }
     if (url.hostname === "api.openai.com" || url.hostname === "chatgpt.com") {
       return handleLlm(request, url, body);
