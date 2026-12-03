@@ -176,13 +176,18 @@ pub fn install(host: &ScriptHost) {
         });
         let weak = Rc::downgrade(&agents);
         engine::get().on_connect(move |rpc| {
+            let closed = rpc.is_closed();
             engine::get().spawn(learn_icons());
             let Some(agents) = weak.upgrade() else { return };
             agents.watch_updates(rpc);
+            if closed {
+                return;
+            }
             if agents.wanted.get() {
                 let agents = agents.clone();
                 engine::get().spawn(async move { agents.load().await });
             }
+            agents.reload_watched_devices();
         });
     }
 
@@ -944,27 +949,64 @@ impl Agents {
         }
     }
 
+    fn reload_watched_devices(self: &Rc<Self>) {
+        let keys = self.take_watched_device_keys();
+        for key in keys {
+            self.load_device(key, true);
+        }
+    }
+
+    fn take_watched_device_keys(&self) -> Vec<String> {
+        let mut devices = self.device_accounts.borrow_mut();
+        devices
+            .iter_mut()
+            .filter(|(_, device)| device.asked)
+            .map(|(key, device)| {
+                device.last_forced = None;
+                key.clone()
+            })
+            .collect()
+    }
+
+    fn clear_failed_force(&self, key: &str, started_at: Instant) {
+        if let Some(device) = self.device_accounts.borrow_mut().get_mut(key)
+            && device.last_forced == Some(started_at)
+        {
+            device.last_forced = None;
+        }
+    }
+
     fn load_device(self: &Rc<Self>, key: String, force: bool) {
-        let paint_first = {
+        let (paint_first, forced_at) = {
             let mut devices = self.device_accounts.borrow_mut();
             let device = devices.entry(key.clone()).or_default();
-            if force {
+            let forced_at = if force {
                 if device.last_forced.is_some_and(|at| at.elapsed() < DEVICE_USAGE_MIN) {
                     return;
                 }
-                device.last_forced = Some(Instant::now());
-            }
-            force && device.accounts.is_empty()
+                let now = Instant::now();
+                device.last_forced = Some(now);
+                Some(now)
+            } else {
+                None
+            };
+            (force && device.accounts.is_empty(), forced_at)
         };
         let me = self.clone();
         engine::get().spawn(async move {
             let target = (!key.is_empty()).then_some(key.as_str());
             let params = |force: bool| addressed_to(target, json!({ "forceUsage": force }));
+            let mut loaded = false;
             if paint_first && let Ok(snapshot) = engine::get().call("ListAgentAccounts", params(false)).await {
                 me.keep_device(key.clone(), &snapshot);
+                loaded = true;
             }
             if let Ok(snapshot) = engine::get().call("ListAgentAccounts", params(force)).await {
                 me.keep_device(key.clone(), &snapshot);
+                loaded = true;
+            }
+            if !loaded && let Some(started_at) = forced_at {
+                me.clear_failed_force(&key, started_at);
             }
         });
     }
@@ -1245,6 +1287,7 @@ impl Agents {
                 remember_icons(&list);
                 *self.harnesses.borrow_mut() = list;
                 self.publish();
+                crate::chat::harnesses_changed(self.target.borrow().as_deref());
                 Ok(Value::Nil)
             }
             Ok(_) => Ok(Value::Nil),
@@ -1394,6 +1437,7 @@ impl Agents {
                 remember_icons(&list);
                 *self.harnesses.borrow_mut() = list;
                 self.publish();
+                crate::chat::harnesses_changed(self.target.borrow().as_deref());
                 Ok(Value::Nil)
             }
             Ok(_) => {
@@ -1975,6 +2019,41 @@ mod tests {
         assert!(openable("http://localhost:1455/auth"));
         assert!(!openable("file:///etc/passwd"));
         assert!(!openable("javascript:alert(1)"));
+    }
+
+    #[test]
+    fn watched_devices_clear_throttle_on_reconnect_and_failed_load() {
+        let agents = Agents::new();
+        let started = Instant::now();
+        {
+            let mut devices = agents.device_accounts.borrow_mut();
+            devices.insert(
+                String::new(),
+                DeviceAccounts {
+                    accounts: Vec::new(),
+                    seen: false,
+                    asked: true,
+                    last_forced: Some(started),
+                },
+            );
+            devices.insert(
+                "cloud".into(),
+                DeviceAccounts {
+                    accounts: Vec::new(),
+                    seen: false,
+                    asked: false,
+                    last_forced: Some(started),
+                },
+            );
+        }
+        agents.clear_failed_force("", started);
+        assert!(agents.device_accounts.borrow()[""].last_forced.is_none());
+
+        agents.device_accounts.borrow_mut().get_mut("").unwrap().last_forced = Some(started);
+        let keys = agents.take_watched_device_keys();
+        assert_eq!(keys, vec![String::new()]);
+        assert!(agents.device_accounts.borrow()[""].last_forced.is_none());
+        assert!(agents.device_accounts.borrow()["cloud"].last_forced.is_some());
     }
 }
 

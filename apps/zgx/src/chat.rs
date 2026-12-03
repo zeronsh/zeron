@@ -35,6 +35,7 @@ struct Chats {
     models: RefCell<HashMap<String, Vec<Json>>>,
     catalog: RefCell<Vec<Shared>>,
     catalog_state: Cell<CatalogState>,
+    catalog_turn: Cell<u64>,
     views: RefCell<Vec<Weak<View>>>,
     listening: RefCell<Vec<engine::lists::Listening>>,
     held_watch: RefCell<Option<Watch>>,
@@ -1022,7 +1023,10 @@ pub fn install(_cx: &mut WindowContext, host: &ScriptHost) {
     let c = chats.clone();
     host.action("chat.catalog", move |_| {
         let c = c.clone();
-        engine::get().spawn(async move { c.load_catalog(true).await });
+        engine::get().spawn(async move {
+            let refresh = c.catalog_state.get() == CatalogState::Ready;
+            c.load_catalog(refresh, refresh).await;
+        });
     });
     let c = chats.clone();
     host.action("chat.catalog_on", move |arg| {
@@ -1249,8 +1253,11 @@ impl Chats {
             if let Some(here) = engine::local_device(&rpc).await {
                 *me.here.borrow_mut() = Some(here);
             }
+            if rpc.is_closed() {
+                return;
+            }
             me.reload_remote();
-            me.load_catalog(false).await;
+            me.load_catalog(true, false).await;
         });
     }
 
@@ -1477,23 +1484,37 @@ impl Chats {
         }
     }
 
-    async fn load_catalog(self: &Rc<Self>, again: bool) {
-        if self.catalog_state.get() == CatalogState::Loading {
+    async fn load_catalog(self: &Rc<Self>, restart: bool, force: bool) {
+        if !restart && self.catalog_state.get() != CatalogState::Looking {
             return;
         }
-        if self.catalog_state.get() == CatalogState::Ready && !again {
-            return;
-        }
+        let turn = self.catalog_turn.get() + 1;
+        self.catalog_turn.set(turn);
         self.catalog_state.set(CatalogState::Loading);
         let mock = std::env::var("ZERON_ZGX_MOCK").is_ok_and(|v| v == "1");
-        let list = match engine::get().call("ListHarnesses", json!({ "includeRegistry": true })).await {
-            Ok(list) => list,
-            Err(error) => {
-                eprintln!("zeron-zgx: chat: the agents didn't list: {error}");
-                self.catalog_state.set(CatalogState::Looking);
+        let list = match fetch_with_retry(
+            || async move {
+                engine::get()
+                    .call("ListHarnesses", json!({ "includeRegistry": true }))
+                    .await
+            },
+            || self.catalog_turn.get() == turn,
+            |wait| zgx::timer::sleep(wait),
+            MODEL_RETRIES,
+        )
+        .await
+        {
+            Some(list) => list,
+            None => {
+                if self.catalog_turn.get() == turn {
+                    self.catalog_state.set(CatalogState::Looking);
+                }
                 return;
             }
         };
+        if self.catalog_turn.get() != turn {
+            return;
+        }
         let harnesses: Vec<Json> = list
             .as_array()
             .into_iter()
@@ -1513,35 +1534,102 @@ impl Chats {
             .collect();
         crate::agents::remember_icons(&harnesses);
         *self.harnesses.borrow_mut() = harnesses;
-        if !again {
-            self.models.borrow_mut().retain(|id, _| ids.contains(id));
-        }
+        self.models.borrow_mut().retain(|id, _| ids.contains(id));
         let left = Rc::new(Cell::new(ids.len()));
+        let failed = Rc::new(RefCell::new(Vec::<String>::new()));
         if ids.is_empty() {
             self.catalog_state.set(CatalogState::Ready);
             self.publish_catalog();
+            return;
         }
         for id in ids {
-            let (me, left) = (self.clone(), left.clone());
+            let (me, left, failed) = (self.clone(), left.clone(), failed.clone());
             engine::get().spawn(async move {
-                match engine::get()
-                    .call("ListModels", json!({ "harness": id, "force": again }))
-                    .await
-                {
-                    Ok(list) => {
-                        me.models
-                            .borrow_mut()
-                            .insert(id, list.as_array().cloned().unwrap_or_default());
-                    }
-                    Err(error) => eprintln!("zeron-zgx: chat: {id}'s models didn't list: {error}"),
+                let fetched = fetch_models_with_retry(
+                    || {
+                        let id = id.clone();
+                        async move {
+                            engine::get()
+                                .call("ListModels", json!({ "harness": id, "force": force }))
+                                .await
+                        }
+                    },
+                    || me.catalog_turn.get() == turn,
+                    |wait| zgx::timer::sleep(wait),
+                    MODEL_RETRIES,
+                )
+                .await;
+                if me.catalog_turn.get() != turn {
+                    return;
+                }
+                if !apply_local_models(&mut me.models.borrow_mut(), id.clone(), fetched, force) {
+                    eprintln!("zeron-zgx: chat: {id}'s models didn't list after retries");
+                    failed.borrow_mut().push(id);
                 }
                 left.set(left.get() - 1);
                 if left.get() == 0 {
                     me.catalog_state.set(CatalogState::Ready);
+                    let retry = std::mem::take(&mut *failed.borrow_mut());
+                    if !retry.is_empty() {
+                        me.schedule_missing_retry(turn, retry);
+                    }
                 }
                 me.publish_catalog();
             });
         }
+    }
+
+    fn schedule_missing_retry(self: &Rc<Self>, turn: u64, mut failed: Vec<String>) {
+        let weak = Rc::downgrade(self);
+        engine::get().spawn(async move {
+            for &wait in &[
+                std::time::Duration::from_secs(8),
+                std::time::Duration::from_secs(15),
+                std::time::Duration::from_secs(30),
+            ] {
+                zgx::timer::sleep(wait).await;
+                let Some(me) = weak.upgrade() else { return };
+                if me.catalog_turn.get() != turn {
+                    return;
+                }
+                let missing =
+                    pending_failed_harnesses(&failed, &me.harnesses.borrow(), &me.models.borrow());
+                if missing.is_empty() {
+                    return;
+                }
+                let mut next_failed = Vec::new();
+                for id in missing {
+                    if me.catalog_turn.get() != turn {
+                        return;
+                    }
+                    match engine::get()
+                        .call("ListModels", json!({ "harness": id, "force": false }))
+                        .await
+                    {
+                        Ok(list) => {
+                            if me.catalog_turn.get() != turn {
+                                return;
+                            }
+                            let list = list.as_array().cloned().unwrap_or_default();
+                            if !list.is_empty() {
+                                me.models.borrow_mut().insert(id, list);
+                                me.publish_catalog();
+                            } else {
+                                next_failed.push(id);
+                            }
+                        }
+                        Err(error) => {
+                            eprintln!("zeron-zgx: chat: {id}'s models still didn't list: {error}");
+                            next_failed.push(id);
+                        }
+                    }
+                }
+                failed = next_failed;
+                if failed.is_empty() {
+                    return;
+                }
+            }
+        });
     }
 
     fn compact_shown(&self, on: bool) {
@@ -1591,21 +1679,48 @@ impl Chats {
             }
             let (me, id) = (self.clone(), harness.to_owned());
             engine::get().spawn(async move {
-                match engine::get()
-                    .call("ListModels", json!({ "harness": id, "force": true }))
-                    .await
-                {
-                    Ok(list) => {
-                        me.models
-                            .borrow_mut()
-                            .insert(id, list.as_array().cloned().unwrap_or_default());
-                        me.publish_catalog();
-                    }
-                    Err(error) => eprintln!("zeron-zgx: chat: {id}'s models didn't list again: {error}"),
+                let fetched = fetch_models_with_retry(
+                    || {
+                        let id = id.clone();
+                        async move {
+                            engine::get()
+                                .call("ListModels", json!({ "harness": id, "force": true }))
+                                .await
+                        }
+                    },
+                    || true,
+                    |wait| zgx::timer::sleep(wait),
+                    1,
+                )
+                .await;
+                if apply_local_models(&mut me.models.borrow_mut(), id.clone(), fetched, true) {
+                    me.publish_catalog();
+                } else {
+                    eprintln!("zeron-zgx: chat: {id}'s models didn't list again");
                 }
             });
-        } else if self.remote.borrow().as_ref().is_some_and(|r| r.device == device) {
-            self.reload_remote();
+        } else {
+            self.known_remotes.borrow_mut().remove(known_key(device));
+            if self.remote.borrow().as_ref().is_some_and(|r| r.device == device) {
+                self.reload_remote();
+            }
+        }
+    }
+
+    fn harnesses_changed(self: &Rc<Self>, device: Option<&str>) {
+        let here = self.here.borrow().clone();
+        let target = device.filter(|d| !d.is_empty() && here.as_deref() != Some(*d));
+        match target {
+            None => {
+                let me = self.clone();
+                engine::get().spawn(async move { me.load_catalog(true, false).await });
+            }
+            Some(device) => {
+                self.known_remotes.borrow_mut().remove(known_key(device));
+                if self.remote.borrow().as_ref().is_some_and(|r| r.device == device) {
+                    self.reload_remote();
+                }
+            }
         }
     }
 
@@ -1866,6 +1981,118 @@ impl Chats {
 
 pub(crate) fn accounts_changed(device: &str, harness: &str) {
     CHATS.with(|c| c.clone().accounts_changed(device, harness));
+}
+
+pub(crate) fn harnesses_changed(device: Option<&str>) {
+    CHATS.with(|c| c.clone().harnesses_changed(device));
+}
+
+async fn fetch_with_retry<F, Fut, S, SFut>(
+    mut fetch: F,
+    current: impl Fn() -> bool,
+    mut sleep: S,
+    retries: usize,
+) -> Option<Json>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<Json, String>>,
+    S: FnMut(std::time::Duration) -> SFut,
+    SFut: std::future::Future<Output = ()>,
+{
+    let mut tries = 0;
+    loop {
+        let reply = fetch().await;
+        if !current() {
+            return None;
+        }
+        match reply {
+            Ok(value) => return Some(value),
+            Err(error) => {
+                eprintln!("zeron-zgx: chat: the agents didn't list: {error}");
+                if tries == retries {
+                    return None;
+                }
+            }
+        }
+        sleep(RETRY_AFTER[tries.min(RETRY_AFTER.len() - 1)]).await;
+        tries += 1;
+        if !current() {
+            return None;
+        }
+    }
+}
+
+async fn fetch_models_with_retry<F, Fut, S, SFut>(
+    mut fetch: F,
+    current: impl Fn() -> bool,
+    mut sleep: S,
+    retries: usize,
+) -> Option<Vec<Json>>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<Json, String>>,
+    S: FnMut(std::time::Duration) -> SFut,
+    SFut: std::future::Future<Output = ()>,
+{
+    let mut tries = 0;
+    loop {
+        let reply = fetch().await;
+        if !current() {
+            return None;
+        }
+        match reply {
+            Ok(list) => {
+                let models = list.as_array().cloned().unwrap_or_default();
+                if !models.is_empty() || tries == retries {
+                    return Some(models);
+                }
+            }
+            Err(_) if tries == retries => return None,
+            Err(_) => {}
+        }
+        sleep(RETRY_AFTER[tries.min(RETRY_AFTER.len() - 1)]).await;
+        tries += 1;
+        if !current() {
+            return None;
+        }
+    }
+}
+
+fn apply_local_models(
+    models: &mut HashMap<String, Vec<Json>>,
+    id: String,
+    fetched: Option<Vec<Json>>,
+    force: bool,
+) -> bool {
+    match fetched {
+        Some(list) if !list.is_empty() => {
+            models.insert(id, list);
+            true
+        }
+        Some(list) => {
+            let had = models.get(&id).is_some_and(|m| !m.is_empty());
+            if !had || force {
+                models.insert(id, list);
+            }
+            true
+        }
+        None => false,
+    }
+}
+
+fn pending_failed_harnesses(
+    failed: &[String],
+    listed: &[Json],
+    models: &HashMap<String, Vec<Json>>,
+) -> Vec<String> {
+    failed
+        .iter()
+        .filter(|id| {
+            listed.iter().any(|h| h["id"].as_str() == Some(id.as_str()))
+                && models.get(id.as_str()).is_none_or(Vec::is_empty)
+        })
+        .cloned()
+        .collect()
 }
 
 pub(crate) fn made(params: &Json) {
@@ -6976,6 +7203,76 @@ mod tests {
         assert!(chats.picks_from("codex"));
         assert!(chats.picks_from("antigravity"), "listed, no models yet");
         assert!(!chats.picks_from("hermes"), "not installed or turned off");
+    }
+
+    #[test]
+    fn local_model_discovery_retries_transient_failures_and_preserves_existing_models() {
+        fn run<T>(future: impl std::future::Future<Output = T>) -> T {
+            let mut future = std::pin::pin!(future);
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            loop {
+                if let std::task::Poll::Ready(out) = future.as_mut().poll(&mut cx) {
+                    return out;
+                }
+            }
+        }
+        let calls = Cell::new(0);
+        let sleeps = RefCell::new(Vec::new());
+        let recovered = run(fetch_models_with_retry(
+            || {
+                let n = calls.get();
+                calls.set(n + 1);
+                let reply = match n {
+                    0 => Err("model discovery context changed; retry".into()),
+                    1 => Ok(json!([])),
+                    _ => Ok(json!([{ "id": "claude-opus-5-5", "label": "Opus 5.5" }])),
+                };
+                std::future::ready(reply)
+            },
+            || true,
+            |wait| {
+                sleeps.borrow_mut().push(wait);
+                std::future::ready(())
+            },
+            MODEL_RETRIES,
+        ));
+        assert_eq!(calls.get(), 3);
+        assert_eq!(sleeps.borrow().len(), 2);
+        let list = recovered.expect("recovered claude models");
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0]["id"], "claude-opus-5-5");
+
+        let stale = Cell::new(true);
+        let cancelled = run(fetch_models_with_retry(
+            || {
+                stale.set(false);
+                std::future::ready(Ok(json!([{ "id": "stale" }])))
+            },
+            || stale.get(),
+            |_| std::future::ready(()),
+            MODEL_RETRIES,
+        ));
+        assert!(cancelled.is_none());
+
+        let mut models = HashMap::new();
+        assert!(apply_local_models(&mut models, "claude-code".into(), Some(list.clone()), false));
+        assert!(!apply_local_models(&mut models, "claude-code".into(), None, false));
+        assert_eq!(models["claude-code"], list, "transient error keeps existing models");
+        assert!(apply_local_models(&mut models, "claude-code".into(), Some(vec![]), false));
+        assert_eq!(models["claude-code"], list, "non-forced empty reply keeps existing models");
+        assert!(apply_local_models(&mut models, "claude-code".into(), Some(vec![]), true));
+        assert!(models["claude-code"].is_empty(), "forced empty reply clears models");
+
+        let listed = vec![
+            json!({ "id": "claude-code" }),
+            json!({ "id": "codex" }),
+            json!({ "id": "opencode" }),
+        ];
+        models.insert("codex".into(), vec![json!({ "id": "gpt" })]);
+        assert_eq!(
+            pending_failed_harnesses(&["claude-code".into(), "codex".into()], &listed, &models),
+            vec!["claude-code".to_owned()]
+        );
     }
 
     #[test]

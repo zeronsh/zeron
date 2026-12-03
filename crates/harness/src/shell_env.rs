@@ -1,4 +1,5 @@
 use std::ffi::{OsStr, OsString};
+#[cfg(unix)]
 use std::sync::OnceLock;
 
 #[cfg_attr(not(unix), allow(dead_code))]
@@ -23,16 +24,60 @@ struct Snapshot {
     vars: Vec<(OsString, OsString)>,
 }
 
-static CACHE: OnceLock<Option<Snapshot>> = OnceLock::new();
+#[cfg(unix)]
+static CACHE: OnceLock<Snapshot> = OnceLock::new();
+
+#[cfg(unix)]
+static CAPTURE_RETRY: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+
+#[cfg(unix)]
+const FAILED_CAPTURE_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(15);
+
+#[cfg(unix)]
+fn snapshot_with(
+    cache: &'static OnceLock<Snapshot>,
+    retry: &std::sync::Mutex<Option<std::time::Instant>>,
+    cooldown: std::time::Duration,
+    capture: impl FnOnce() -> Option<Snapshot>,
+) -> Option<&'static Snapshot> {
+    if let Some(snapshot) = cache.get() {
+        return Some(snapshot);
+    }
+    let mut retry_at = retry
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(snapshot) = cache.get() {
+        return Some(snapshot);
+    }
+    if retry_at.is_some_and(|until| std::time::Instant::now() < until) {
+        return None;
+    }
+    match capture() {
+        Some(snapshot) => {
+            let _ = cache.set(snapshot);
+            *retry_at = None;
+            cache.get()
+        }
+        None => {
+            *retry_at = Some(std::time::Instant::now() + cooldown);
+            None
+        }
+    }
+}
 
 #[cfg(unix)]
 fn snapshot() -> Option<&'static Snapshot> {
-    CACHE.get_or_init(unix::capture).as_ref()
+    snapshot_with(
+        &CACHE,
+        &CAPTURE_RETRY,
+        FAILED_CAPTURE_COOLDOWN,
+        unix::capture,
+    )
 }
 
 #[cfg(not(unix))]
 fn snapshot() -> Option<&'static Snapshot> {
-    CACHE.get_or_init(|| None).as_ref()
+    None
 }
 
 pub fn login_shell_path() -> Option<&'static OsStr> {
@@ -534,5 +579,33 @@ mod tests {
         );
         assert!(defaults_for(&[], |key| key == "LC_ALL", true).is_empty());
         assert!(defaults_for(&[], |_| false, false).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_capture_retries_after_cooldown_and_caches_success() {
+        static TEST_CACHE: OnceLock<Snapshot> = OnceLock::new();
+        let retry = std::sync::Mutex::new(None);
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let run = |succeed: bool, cooldown: std::time::Duration| {
+            snapshot_with(&TEST_CACHE, &retry, cooldown, || {
+                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                succeed.then(|| Snapshot {
+                    path: Some(OsString::from("/custom/bin")),
+                    vars: Vec::new(),
+                })
+            })
+        };
+        assert!(run(false, std::time::Duration::from_secs(60)).is_none());
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(run(true, std::time::Duration::from_secs(60)).is_none());
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        *retry.lock().unwrap() = Some(std::time::Instant::now());
+        let found = run(true, std::time::Duration::from_secs(60)).expect("recovered after cooldown");
+        assert_eq!(found.path.as_deref(), Some(OsStr::new("/custom/bin")));
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        let cached = run(false, std::time::Duration::from_secs(60)).expect("cached permanently");
+        assert_eq!(cached.path.as_deref(), Some(OsStr::new("/custom/bin")));
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 }

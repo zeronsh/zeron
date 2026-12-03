@@ -3140,7 +3140,7 @@ impl AgentAccounts {
     }
 
     async fn detect_claude(&self) -> (Option<Detected>, Option<String>) {
-        let cfg = read_json(&self.inner.config.claude_config_file);
+        let cfg = read_json_settled(&self.inner.config.claude_config_file).await;
         let Some(oauth) = cfg.as_ref().and_then(|c| c.get("oauthAccount")).cloned() else {
             return (None, None);
         };
@@ -3351,11 +3351,15 @@ impl AgentAccounts {
             return cached.read.clone();
         }
         let read = self.read_claude_credentials().await;
-        *lock(&self.inner.claude_credentials) = Some(CachedClaudeCredentials {
-            account_key: account_key.to_string(),
-            read: read.clone(),
-            at: Instant::now(),
-        });
+        if read.0.is_some() && read.1.is_none() {
+            *lock(&self.inner.claude_credentials) = Some(CachedClaudeCredentials {
+                account_key: account_key.to_string(),
+                read: read.clone(),
+                at: Instant::now(),
+            });
+        } else {
+            *lock(&self.inner.claude_credentials) = None;
+        }
         read
     }
 
@@ -3366,9 +3370,15 @@ impl AgentAccounts {
             if creds.is_some() {
                 return (creds, None);
             }
-            return (read_json(&self.inner.config.claude_creds_file()), warning);
+            return (
+                read_json_settled(&self.inner.config.claude_creds_file()).await,
+                warning,
+            );
         }
-        (read_json(&self.inner.config.claude_creds_file()), None)
+        (
+            read_json_settled(&self.inner.config.claude_creds_file()).await,
+            None,
+        )
     }
 
     async fn write_claude_credentials(
@@ -3378,19 +3388,34 @@ impl AgentAccounts {
         let json = credentials.to_string();
         #[cfg(target_os = "macos")]
         if let Some(service) = &self.inner.config.claude_keychain_service {
-            let has_item = keychain::has_item(service).await;
-            if has_item || !self.inner.config.claude_creds_file().exists() {
-                match keychain::write_credentials(service, &json).await {
-                    Ok(()) => return Ok(()),
-                    Err(err) if !has_item => {
-                        tracing::warn!(error = %err, "Keychain write failed; using Claude Code's credentials file");
-                    }
-                    Err(err) => {
-                        return Err(EngineError::Other(format!(
-                            "macOS Keychain wouldn't update the Claude Code login, so it can't \
-                             be switched here. Run `claude` in a terminal and sign in with \
-                             /login, then refresh. ({err})"
-                        )));
+            match keychain::lookup(service).await {
+                keychain::Lookup::Present => {
+                    keychain::write_credentials(service, &json)
+                        .await
+                        .map_err(|err| {
+                            EngineError::Other(format!(
+                                "macOS Keychain wouldn't update the Claude Code login, so it can't \
+                                 be switched here. Run `claude` in a terminal and sign in with \
+                                 /login, then refresh. ({err})"
+                            ))
+                        })?;
+                    return Ok(());
+                }
+                keychain::Lookup::Unknown => {
+                    return Err(EngineError::Other(
+                        "macOS Keychain didn't answer for the Claude Code login — refresh and try \
+                         again."
+                            .into(),
+                    ));
+                }
+                keychain::Lookup::Absent => {
+                    if !self.inner.config.claude_creds_file().exists() {
+                        match keychain::write_credentials(service, &json).await {
+                            Ok(()) => return Ok(()),
+                            Err(err) => {
+                                tracing::warn!(error = %err, "Keychain write failed; using Claude Code's credentials file");
+                            }
+                        }
                     }
                 }
             }
@@ -3993,11 +4018,42 @@ mod keychain {
     }
 
     fn account() -> String {
-        std::env::var("USER").unwrap_or_else(|_| "unknown".into())
+        resolve_keychain_account(|key| std::env::var(key).ok(), passwd_username)
     }
 
-    pub(super) async fn has_item(service: &str) -> bool {
-        exec(&["find-generic-password", "-s", service]).await.0
+    fn passwd_username() -> Option<String> {
+        let mut buffer = vec![0_u8; 4096];
+        loop {
+            let mut entry = std::mem::MaybeUninit::<libc::passwd>::uninit();
+            let mut result = std::ptr::null_mut();
+            let status = unsafe {
+                libc::getpwuid_r(
+                    libc::getuid(),
+                    entry.as_mut_ptr(),
+                    buffer.as_mut_ptr().cast(),
+                    buffer.len(),
+                    &mut result,
+                )
+            };
+            if status == libc::ERANGE && buffer.len() < 1024 * 1024 {
+                buffer.resize(buffer.len() * 2, 0);
+                continue;
+            }
+            if status != 0 || result.is_null() {
+                return None;
+            }
+            return unsafe {
+                let entry = entry.assume_init();
+                if entry.pw_name.is_null() {
+                    return None;
+                }
+                std::ffi::CStr::from_ptr(entry.pw_name)
+                    .to_str()
+                    .ok()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            };
+        }
     }
 
     pub(super) async fn has_account_item(service: &str, account: &str) -> bool {
@@ -4023,15 +4079,25 @@ mod keychain {
                 );
             }
         }
-        let (ok, stdout, _) = exec(&[
+        let who = account();
+        let (code, stdout, _) = exec_code(&[
             "find-generic-password",
             "-a",
-            &account(),
+            &who,
             "-s",
             service,
             "-w",
         ])
         .await;
+        let (ok, stdout) = if code == Some(0) {
+            (true, stdout)
+        } else if code == Some(ITEM_NOT_FOUND) {
+            let (fallback_ok, fallback_stdout, _) =
+                exec(&["find-generic-password", "-s", service, "-w"]).await;
+            (fallback_ok, fallback_stdout)
+        } else {
+            (false, stdout)
+        };
         if !ok {
             return (
                 None,
@@ -4278,6 +4344,31 @@ fn read_json(file: &Path) -> Option<serde_json::Value> {
     serde_json::from_str(&raw)
         .ok()
         .filter(serde_json::Value::is_object)
+}
+
+async fn read_json_settled(file: &Path) -> Option<serde_json::Value> {
+    for attempt in 0..4 {
+        if let Some(value) = read_json(file) {
+            return Some(value);
+        }
+        if !file.exists() || attempt == 3 {
+            return None;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    None
+}
+
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn resolve_keychain_account(
+    env: impl Fn(&str) -> Option<String>,
+    passwd: impl FnOnce() -> Option<String>,
+) -> String {
+    env("USER")
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| env("LOGNAME").filter(|s| !s.trim().is_empty()))
+        .or_else(passwd)
+        .unwrap_or_else(|| "unknown".into())
 }
 
 fn str_field(value: &serde_json::Value, key: &str) -> Option<String> {
@@ -7430,5 +7521,81 @@ mod snapshot_watch_tests {
         assert!(!text.contains("\"at\"") && !text.contains("\"rt\""), "no credential in a snapshot: {text}");
         accounts.list(false).await.unwrap();
         assert!(!watch.has_changed().unwrap(), "the same snapshot again isn't a change");
+    }
+
+    #[tokio::test]
+    async fn claude_credentials_cache_never_pins_empty_or_transient_failures() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = AgentAccountsConfig::isolated(dir.path());
+        write(
+            &config.claude_config_file,
+            &serde_json::json!({ "oauthAccount": { "accountUuid": "u-1", "emailAddress": "one@example.com" } }).to_string(),
+        );
+        let accounts = AgentAccounts::new(config.clone());
+        let first = accounts.list(false).await.unwrap();
+        assert_eq!(first.accounts.len(), 1);
+        assert!(!first.accounts[0].switchable);
+
+        write(
+            &config.claude_creds_file(),
+            &serde_json::json!({ "claudeAiOauth": { "accessToken": "at", "refreshToken": "rt", "expiresAt": 1 } }).to_string(),
+        );
+        let second = accounts.list(false).await.unwrap();
+        assert_eq!(second.accounts.len(), 1);
+        assert!(second.accounts[0].switchable);
+        assert!(second.accounts[0].active);
+    }
+
+    #[tokio::test]
+    async fn detect_claude_waits_out_a_mid_rewrite_config_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = AgentAccountsConfig::isolated(dir.path());
+        write(&config.claude_config_file, "{\"oauthAccount\":");
+        write(
+            &config.claude_creds_file(),
+            &serde_json::json!({ "claudeAiOauth": { "accessToken": "at", "refreshToken": "rt", "expiresAt": 1 } }).to_string(),
+        );
+        let target = config.claude_config_file.clone();
+        let writer = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            std::fs::write(
+                target,
+                serde_json::json!({ "oauthAccount": { "accountUuid": "u-2", "emailAddress": "two@example.com" } }).to_string(),
+            )
+            .unwrap();
+        });
+        let accounts = AgentAccounts::new(config);
+        let listed = accounts.list(false).await.unwrap();
+        writer.await.unwrap();
+        assert_eq!(listed.accounts.len(), 1);
+        assert_eq!(listed.accounts[0].email.as_deref(), Some("two@example.com"));
+        assert!(listed.accounts[0].active);
+    }
+
+    #[test]
+    fn keychain_account_falls_back_from_empty_env_to_logname_and_passwd() {
+        assert_eq!(
+            resolve_keychain_account(
+                |k| (k == "USER").then(|| "alice".into()),
+                || Some("pw".into()),
+            ),
+            "alice"
+        );
+        assert_eq!(
+            resolve_keychain_account(
+                |k| match k {
+                    "USER" => Some("".into()),
+                    "LOGNAME" => Some("bob".into()),
+                    _ => None,
+                },
+                || Some("pw".into()),
+            ),
+            "bob"
+        );
+        assert_eq!(
+            resolve_keychain_account(|_| None, || Some("pw-user".into())),
+            "pw-user"
+        );
+        assert_eq!(resolve_keychain_account(|_| None, || None), "unknown");
     }
 }

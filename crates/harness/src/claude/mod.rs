@@ -48,6 +48,7 @@ fn resolve_claude_executable() -> Option<PathBuf> {
     if let Some(home) = crate::executable::home_dir() {
         extra.push(home.join(".claude").join("local").join("claude"));
         extra.push(home.join(".local").join("bin").join("claude"));
+        extra.push(home.join(".npm-global").join("bin").join("claude"));
     }
     extra.push(PathBuf::from("/opt/homebrew/bin/claude"));
     extra.push(PathBuf::from("/usr/local/bin/claude"));
