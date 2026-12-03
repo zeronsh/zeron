@@ -5516,7 +5516,10 @@ async fn plugins_round22_journal_scrub_root_swap_probe_resign_and_reinstall_roll
         );
     }
     assert!(!f.plugins.plugins_dir().join("stale-own").exists());
-    // Block `.state.json` write so `NewPlugin` retains `.state.json.rollback`.
+    // Block `.state.json` write: scrubbing stale `own`/`decisions` marks state
+    // dirty and attempts to flush the scrubbed `previous` BEFORE writing the
+    // publish token or `.state.json.rollback`, so a blocked `.state.json` fails
+    // early with live stale grants already scrubbed and `state_dirty` armed.
     let state_blocker = f.plugins.plugins_dir().join(super::status::STATE_FILE);
     let _ = std::fs::remove_file(&state_blocker);
     std::fs::create_dir(&state_blocker).unwrap();
@@ -5529,20 +5532,22 @@ async fn plugins_round22_journal_scrub_root_swap_probe_resign_and_reinstall_roll
     .await
     .unwrap_err();
     assert!(!err.is_empty());
-    let rb_path = f.plugins.plugins_dir().join(super::status::STATE_ROLLBACK_FILE);
-    let rb_json: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&rb_path).unwrap()).unwrap();
     assert!(
-        !rb_json["previous"]["own"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|v| v.as_str() == Some("stale-own")),
-        "NewPlugin rollback journal must scrub stale own[id] from previous: {rb_json}"
+        !lock(&f.plugins.inner.state).own.contains("stale-own"),
+        "failed NewPlugin must scrub stale own[stale-own] from live state"
     );
     assert!(
-        rb_json["previous"]["decisions"].get("stale-own").is_none(),
-        "NewPlugin rollback journal must scrub stale decisions[id] from previous: {rb_json}"
+        !lock(&f.plugins.inner.state)
+            .decisions
+            .contains_key("stale-own"),
+        "failed NewPlugin must scrub stale decisions[stale-own] from live state"
+    );
+    assert!(
+        !f.plugins
+            .plugins_dir()
+            .join(super::status::STATE_ROLLBACK_FILE)
+            .exists(),
+        "scrub flush failure must abort before writing .state.json.rollback"
     );
     std::fs::remove_dir_all(&state_blocker).unwrap();
     // Place an untrusted replacement directory at `stale-own` and recover:
@@ -6019,7 +6024,7 @@ async fn plugins_round23_root_swap_key_rotation_pinned_sign_rollback_and_deferre
         let io = lock(&f1.plugins.inner.state_io);
         let st = lock(&f1.plugins.inner.state).clone();
         assert!(
-            f1.plugins.persist_state_locked(&io, &st, false).is_err(),
+            f1.plugins.persist_state_locked(&io, &st, false, true).is_err(),
             "persist_state_locked must refuse to write root B's state into swapped root C"
         );
     }
@@ -6327,17 +6332,13 @@ async fn plugins_round23_root_swap_key_rotation_pinned_sign_rollback_and_deferre
         std::fs::set_permissions(f3.plugins.plugins_dir(), std::fs::Permissions::from_mode(0o555))
             .unwrap();
 
-        f3.plugins.own_key_revoked(&old_key).await;
-        assert!(
-            f3.data.join(super::PENDING_OUTSIDE_RESET_FILE).is_file(),
-            "blocked key rotation must persist PENDING_OUTSIDE_RESET_FILE marker"
+        assert!(f3.plugins.own_key_revoked(&old_key).await);
+        assert_eq!(
+            super::read_revocation_epoch(&f3.data).unwrap(),
+            1,
+            "blocked key rotation must durably record monotonic revocation epoch"
         );
-        assert!(
-            f3.plugins
-                .inner
-                .pending_outside_reset
-                .load(std::sync::atomic::Ordering::SeqCst)
-        );
+        assert!(f3.plugins.revocation_reset_pending());
         // Must NOT have re-signed with the new key while reset is still pending!
         let new_key = signing::load_key(&f3.data).unwrap().public();
         assert_ne!(new_key, old_key);
@@ -6359,9 +6360,9 @@ async fn plugins_round23_root_swap_key_rotation_pinned_sign_rollback_and_deferre
         );
 
         // Restore writability, start worker, trigger retry wakeup: journal heals,
-        // outside-sandbox permission is stripped & persisted to `.state.json`,
-        // marker is cleared, and `host-own` is re-signed with the new key while
-        // STILL requiring fresh consent for `messages.send`!
+        // outside-sandbox permission is stripped & persisted to `.state.json`
+        // with `revocation_epoch == 1`, and `host-own` is re-signed with the
+        // new key while STILL requiring fresh consent for `messages.send`!
         std::fs::set_permissions(f3.plugins.plugins_dir(), std::fs::Permissions::from_mode(0o755))
             .unwrap();
         f3.plugins.start();
@@ -6370,7 +6371,7 @@ async fn plugins_round23_root_swap_key_rotation_pinned_sign_rollback_and_deferre
         }
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         loop {
-            if !f3.data.join(super::PENDING_OUTSIDE_RESET_FILE).exists()
+            if !f3.plugins.revocation_reset_pending()
                 && scan::inspect(&host_dir, true).sig == SigCheck::Valid(new_key.clone())
             {
                 break;
@@ -6400,6 +6401,7 @@ async fn plugins_round23_root_swap_key_rotation_pinned_sign_rollback_and_deferre
             "re-signed plugin must ask again for messages.send: {after_rot}"
         );
         let disk_after = super::status::State::load(f3.plugins.plugins_dir());
+        assert_eq!(disk_after.revocation_epoch, 1);
         assert!(
             !disk_after
                 .decisions
@@ -6408,5 +6410,547 @@ async fn plugins_round23_root_swap_key_rotation_pinned_sign_rollback_and_deferre
             "persisted .state.json must have revoked messages.send stripped"
         );
         f3.plugins.shutdown();
+    }
+}
+
+#[tokio::test]
+async fn plugins_round24_revocation_epoch_deferred_state_and_scrub_invariants() {
+    let test_pub_key = signing::SigningKey::generate().unwrap().0.public();
+
+    // Helper: create an owned plugin with `messages.send` (outside-sandbox) allowed.
+    async fn setup_owned_outside_plugin(f: &Fixture, id: &str) -> PathBuf {
+        call(
+            &f.plugins,
+            methods::NEW_PLUGIN,
+            serde_json::json!({ "id": id, "name": id }),
+        )
+        .await
+        .unwrap();
+        let dir = f.plugins.plugins_dir().join(id);
+        std::fs::write(
+            dir.join("zeron-plugin.json"),
+            format!(
+                r#"{{"id":"{id}","name":"{id}","version":"0.1.0","entry":"init.luau","permissions":["ui.add","messages.send"]}}"#
+            ),
+        )
+        .unwrap();
+        f.plugins.auto_resign(id);
+        f.plugins.rescan().await;
+        let hash = item(&f.plugins, id).await["hash"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        call(
+            &f.plugins,
+            methods::DECIDE_PLUGIN,
+            serde_json::json!({ "id": id, "allow": true, "hash": hash }),
+        )
+        .await
+        .unwrap();
+        let allowed = item(&f.plugins, id).await["allowed"].clone();
+        assert!(
+            allowed
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v.as_str() == Some("messages.send")),
+            "precondition: messages.send should be allowed for {id}: {allowed}"
+        );
+        dir
+    }
+
+    // 1. Finding #1: Failing to persist the revocation generation MUST abort
+    //    WITHOUT deleting the revoked signing key so a restart or retry still
+    //    has the key needed to rediscover revocation.
+    #[cfg(unix)]
+    if unsafe { libc::geteuid() } != 0 {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let f1 = fixture();
+        let _dir1 = setup_owned_outside_plugin(&f1, "f1-own").await;
+        let old_key = signing::load_key(&f1.data).unwrap().public();
+
+        // Make data_dir read-only so `record_key_revocation_epoch` fails.
+        std::fs::set_permissions(&f1.data, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let completed = f1.plugins.own_key_revoked(&old_key).await;
+        assert!(!completed, "unwritable data_dir must fail revocation before key deletion");
+        assert_eq!(
+            signing::load_key(&f1.data).map(|k| k.public()),
+            Some(old_key.clone()),
+            "failed epoch write must NOT delete the revoked signing key"
+        );
+        assert!(
+            f1.plugins
+                .inner
+                .revocation_write_pending
+                .load(std::sync::atomic::Ordering::SeqCst)
+        );
+        // Live scans still withhold revoked outside-sandbox permission in memory.
+        f1.plugins.rescan().await;
+        let withheld = item(&f1.plugins, "f1-own").await;
+        assert!(
+            !withheld["allowed"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v.as_str() == Some("messages.send")),
+            "failed epoch write must still withhold messages.send in memory: {withheld}"
+        );
+
+        // Restore writability and retry: epoch advances, key rotates, and
+        // `.state.json` is durably stripped with `revocation_epoch == 1`.
+        std::fs::set_permissions(&f1.data, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(f1.plugins.own_key_revoked(&old_key).await);
+        assert_eq!(super::read_revocation_epoch(&f1.data).unwrap(), 1);
+        assert_ne!(signing::load_key(&f1.data).unwrap().public(), old_key);
+        let disk1 = super::status::State::load(f1.plugins.plugins_dir());
+        assert_eq!(disk1.revocation_epoch, 1);
+        assert!(
+            !disk1
+                .decisions
+                .get("f1-own")
+                .is_some_and(|d| d.permissions.iter().any(|p| p == "messages.send"))
+        );
+    }
+
+    // 2. Finding #2: Restarting while the original root is offline (and even
+    //    creating/scanning an empty replacement root) MUST NOT clear the
+    //    monotonic revocation generation: when the original root later returns,
+    //    its old outside-sandbox grants MUST still be stripped and persisted.
+    {
+        let f2 = fixture();
+        let dir2 = setup_owned_outside_plugin(&f2, "offline-own").await;
+        let old_key = signing::load_key(&f2.data).unwrap().public();
+        let root_a_backup = f2.data.join("plugins-root-a-offline");
+        std::fs::rename(f2.plugins.plugins_dir(), &root_a_backup).unwrap();
+
+        assert!(f2.plugins.own_key_revoked(&old_key).await);
+        assert_eq!(super::read_revocation_epoch(&f2.data).unwrap(), 1);
+        let new_key = signing::load_key(&f2.data).unwrap().public();
+        assert_ne!(new_key, old_key);
+
+        // Restart while root A is STILL offline: `start()` creates an empty
+        // replacement root B and scans it (`revocation_epoch == 1` on B).
+        let restarted = Plugins::new(&f2.data, "dev-1");
+        restarted.start();
+        restarted.rescan().await;
+        assert!(
+            f2.data.join(super::REVOCATION_EPOCH_FILE).is_file(),
+            "device revocation epoch file must never be deleted after empty-root startup"
+        );
+        assert_eq!(super::read_revocation_epoch(&f2.data).unwrap(), 1);
+        assert_eq!(
+            super::status::State::load(restarted.plugins_dir()).revocation_epoch,
+            1
+        );
+
+        // Now bring original Root A back!
+        let root_b_aside = f2.data.join("plugins-root-b-empty");
+        std::fs::rename(restarted.plugins_dir(), &root_b_aside).unwrap();
+        std::fs::rename(&root_a_backup, restarted.plugins_dir()).unwrap();
+        restarted.rescan().await;
+
+        let returned = item(&restarted, "offline-own").await;
+        assert!(
+            !returned["allowed"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v.as_str() == Some("messages.send")),
+            "returning offline root must have old outside-sandbox grants stripped: {returned}"
+        );
+        assert!(
+            returned["ask"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v.as_str() == Some("messages.send")),
+            "returning offline root must re-ask for messages.send: {returned}"
+        );
+        let disk_a = super::status::State::load(restarted.plugins_dir());
+        assert_eq!(disk_a.revocation_epoch, 1);
+        assert!(
+            !disk_a
+                .decisions
+                .get("offline-own")
+                .is_some_and(|d| d.permissions.iter().any(|p| p == "messages.send"))
+        );
+        // Wait for worker to drain seeded `deferred_resign` and re-sign with `new_key`.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while scan::inspect(&dir2, true).sig != SigCheck::Valid(new_key.clone()) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "returning offline root's owned plugin should be re-signed with new key"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        restarted.shutdown();
+    }
+
+    // 3. Finding #3: Registration discovering `RegisterError::Revoked` MUST
+    //    route through the same revocation-epoch + outside-sandbox reset
+    //    protocol BEFORE rotating the key and re-signing owned plugins.
+    {
+        let f3 = fixture();
+        let dir3 = setup_owned_outside_plugin(&f3, "reg-revoked").await;
+        let old_key = signing::load_key(&f3.data).unwrap().public();
+        let _ = std::fs::remove_file(f3.data.join(super::keys::REGISTRATION_FILE));
+        let fake = Arc::new(FakeDirectory::default());
+        fake.register_answers
+            .lock()
+            .unwrap()
+            .extend([Err(super::keys::RegisterError::Revoked), Ok(())]);
+        f3.plugins.set_directory(fake.clone());
+        f3.plugins.set_account(|| Some("acct-1".to_owned()));
+
+        #[cfg(unix)]
+        if unsafe { libc::geteuid() } != 0 {
+            use std::os::unix::fs::PermissionsExt as _;
+            let ro_fake = Arc::new(FakeDirectory::default());
+            ro_fake
+                .register_answers
+                .lock()
+                .unwrap()
+                .push(Err(super::keys::RegisterError::Revoked));
+            std::fs::set_permissions(&f3.data, std::fs::Permissions::from_mode(0o555)).unwrap();
+            f3.plugins
+                .register_key_through(ro_fake.as_ref(), "acct-1")
+                .await;
+            assert_eq!(
+                signing::load_key(&f3.data).map(|k| k.public()),
+                Some(old_key.clone()),
+                "registration revocation with unwritable data_dir must NOT rotate key"
+            );
+            std::fs::set_permissions(&f3.data, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        f3.plugins
+            .register_key_through(fake.as_ref(), "acct-1")
+            .await;
+        assert_eq!(super::read_revocation_epoch(&f3.data).unwrap(), 1);
+        let new_key = signing::load_key(&f3.data).unwrap().public();
+        assert_ne!(new_key, old_key);
+        assert_eq!(
+            scan::inspect(&dir3, true).sig,
+            SigCheck::Valid(new_key.clone()),
+            "owned plugin should be re-signed with rotated key"
+        );
+        f3.plugins.rescan().await;
+        let after = item(&f3.plugins, "reg-revoked").await;
+        assert!(
+            !after["allowed"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v.as_str() == Some("messages.send")),
+            "registration-discovered revocation must strip messages.send: {after}"
+        );
+        let disk3 = super::status::State::load(f3.plugins.plugins_dir());
+        assert_eq!(disk3.revocation_epoch, 1);
+        assert!(
+            !disk3
+                .decisions
+                .get("reg-revoked")
+                .is_some_and(|d| d.permissions.iter().any(|p| p == "messages.send"))
+        );
+    }
+
+    // 4. Finding #4: Consuming a rollback journal MUST discard any older
+    //    deferred state for that root so a subsequent switch away and back
+    //    never resurrects grants the journal removed.
+    {
+        let f4 = fixture();
+        call(
+            &f4.plugins,
+            methods::NEW_PLUGIN,
+            serde_json::json!({ "id": "j-drop", "name": "J Drop" }),
+        )
+        .await
+        .unwrap();
+        f4.plugins.rescan().await;
+        let root_a_id = lock(&f4.plugins.inner.user_root_identity).unwrap();
+        let stale_deferred = lock(&f4.plugins.inner.state).clone();
+        assert!(stale_deferred.own.contains("j-drop"));
+        // Stash older deferred state for root A (as if toggled while absent).
+        f4.plugins
+            .stash_deferred_root_state(root_a_id, stale_deferred);
+
+        // Switch to root B while root A on disk gains a rollback journal that
+        // rolls back `j-drop` (since `j-drop`'s directory identity does not match).
+        let root_a = f4.data.join("plugins-f4-a");
+        let root_b = f4.data.join("plugins-f4-b");
+        std::fs::create_dir_all(&root_b).unwrap();
+        std::fs::rename(f4.plugins.plugins_dir(), &root_a).unwrap();
+        std::fs::rename(&root_b, f4.plugins.plugins_dir()).unwrap();
+        f4.plugins.rescan().await;
+
+        let mut prev_state = super::status::State::load(&root_a);
+        prev_state.own.remove("j-drop");
+        let mut comm_state = prev_state.clone();
+        comm_state.own.insert("j-drop".into());
+        let journal = super::status::StateRollbackJournal {
+            previous: prev_state,
+            committed: comm_state,
+            pending_id: "j-drop".into(),
+            staged_dir_dev: 999_999,
+            staged_dir_ino: 888_888,
+            publish_token: Some("mismatch-token".into()),
+            manifest_sha256: super::signing::sha256_hex(b"{}"),
+            signing_key: Some(test_pub_key.clone()),
+        };
+        std::fs::write(
+            root_a.join(super::status::STATE_ROLLBACK_FILE),
+            serde_json::to_vec_pretty(&journal).unwrap(),
+        )
+        .unwrap();
+
+        // Restore root A: journal recovery takes precedence, heals journal,
+        // removes `j-drop` from `own`, AND discards `deferred_root_states[root_a_id]`.
+        std::fs::rename(f4.plugins.plugins_dir(), &root_b).unwrap();
+        std::fs::rename(&root_a, f4.plugins.plugins_dir()).unwrap();
+        f4.plugins.rescan().await;
+        assert!(
+            !lock(&f4.plugins.inner.state).own.contains("j-drop"),
+            "journal recovery must remove j-drop from own"
+        );
+        assert!(
+            !lock(&f4.plugins.inner.deferred_root_states).contains_key(&root_a_id),
+            "consuming journal must discard superseded deferred state for root A"
+        );
+
+        // Switch away to root B and back to root A (now with no journal):
+        // `j-drop` must stay removed!
+        std::fs::rename(f4.plugins.plugins_dir(), &root_a).unwrap();
+        std::fs::rename(&root_b, f4.plugins.plugins_dir()).unwrap();
+        f4.plugins.rescan().await;
+        std::fs::rename(f4.plugins.plugins_dir(), &root_b).unwrap();
+        std::fs::rename(&root_a, f4.plugins.plugins_dir()).unwrap();
+        f4.plugins.rescan().await;
+        assert!(
+            !lock(&f4.plugins.inner.state).own.contains("j-drop"),
+            "switching away and back after journal recovery must NEVER resurrect superseded deferred state"
+        );
+    }
+
+    // 5. Finding #5: `persist_state_locked` MUST refuse to overwrite an
+    //    already-existing root when `user_root_identity` is `None`.
+    {
+        let f5 = fixture();
+        assert!(lock(&f5.plugins.inner.user_root_identity).is_none());
+        // Pre-existing root appears BEFORE any load/reconciliation!
+        std::fs::create_dir_all(f5.plugins.plugins_dir()).unwrap();
+        let mut existing = super::status::State::default();
+        existing.builtin_off.insert("git".into());
+        existing.save(f5.plugins.plugins_dir()).unwrap();
+
+        let io = lock(&f5.plugins.inner.state_io);
+        let res = f5
+            .plugins
+            .persist_state_locked(&io, &super::status::State::default(), true, true);
+        drop(io);
+        assert!(
+            res.is_err(),
+            "persist_state_locked must refuse an existing root when recorded_root is None"
+        );
+        let preserved = super::status::State::load(f5.plugins.plugins_dir());
+        assert!(
+            preserved.builtin_off.contains("git"),
+            "discovered root's existing choices must NOT be overwritten by fresh defaults"
+        );
+    }
+
+    // 6. Finding #6: Recovering from an unreadable replacement root back to
+    //    Root A MUST restore Root A's deferred off-switch instead of clobbering
+    //    it with Root A's stale on-disk state.
+    {
+        let f6 = fixture();
+        std::fs::create_dir_all(f6.plugins.plugins_dir()).unwrap();
+        f6.plugins.rescan().await;
+        let root_a_id = lock(&f6.plugins.inner.user_root_identity).unwrap();
+        let root_a = f6.data.join("plugins-f6-a");
+        std::fs::rename(f6.plugins.plugins_dir(), &root_a).unwrap();
+
+        // Acknowledge turning built-in `git` off while Root A is absent.
+        f6.plugins
+            .update_state(|state| {
+                state.builtin_off.insert("git".into());
+            })
+            .unwrap();
+        assert!(lock(&f6.plugins.inner.deferred_root_states).contains_key(&root_a_id));
+
+        // Unreadable Root B appears next (`state_unreadable = true`).
+        let root_b = f6.data.join("plugins-f6-b-bad");
+        std::fs::create_dir_all(&root_b).unwrap();
+        std::fs::write(root_b.join(super::status::STATE_FILE), b"{corrupt").unwrap();
+        std::fs::rename(&root_b, f6.plugins.plugins_dir()).unwrap();
+        f6.plugins.rescan().await;
+        assert!(
+            f6.plugins
+                .inner
+                .state_unreadable
+                .load(std::sync::atomic::Ordering::SeqCst)
+        );
+
+        // Root A returns next: `try_reload_unreadable_state_locked` must
+        // restore Root A's deferred `git` off-switch and flush it to disk!
+        std::fs::rename(f6.plugins.plugins_dir(), &root_b).unwrap();
+        std::fs::rename(&root_a, f6.plugins.plugins_dir()).unwrap();
+        f6.plugins.rescan().await;
+        assert!(
+            !f6.plugins
+                .inner
+                .state_unreadable
+                .load(std::sync::atomic::Ordering::SeqCst)
+        );
+        assert!(
+            lock(&f6.plugins.inner.state).builtin_off.contains("git"),
+            "recovering from unreadable root B back to root A must restore deferred off-switch"
+        );
+        let disk6 = super::status::State::load(f6.plugins.plugins_dir());
+        assert!(
+            disk6.builtin_off.contains("git"),
+            "restored deferred off-switch must be flushed to Root A's .state.json"
+        );
+    }
+
+    // 7. Finding #7: Scrubbing stale `own[id]`/`decisions[id]` in
+    //    `commit_staged_new_plugin` on a previously clean root MUST mark the
+    //    state dirty and durably flush `.state.json` BEFORE writing the publish
+    //    token so a publish-token write failure cannot leave stale grants on disk.
+    #[cfg(unix)]
+    if unsafe { libc::geteuid() } != 0 {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let f7 = fixture();
+        call(
+            &f7.plugins,
+            methods::NEW_PLUGIN,
+            serde_json::json!({ "id": "ghost-scrub", "name": "Ghost Scrub" }),
+        )
+        .await
+        .unwrap();
+        f7.plugins.rescan().await;
+        let ghost_hash = item(&f7.plugins, "ghost-scrub").await["hash"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        call(
+            &f7.plugins,
+            methods::DECIDE_PLUGIN,
+            serde_json::json!({ "id": "ghost-scrub", "allow": true, "hash": ghost_hash }),
+        )
+        .await
+        .unwrap();
+        // Clean root with `own["ghost-scrub"]` + `decisions["ghost-scrub"]`.
+        assert!(
+            !f7.plugins
+                .inner
+                .state_dirty
+                .load(std::sync::atomic::Ordering::SeqCst)
+        );
+        // Remove the plugin folder externally WITHOUT rescanning so stale grants remain.
+        std::fs::remove_dir_all(f7.plugins.plugins_dir().join("ghost-scrub")).unwrap();
+        let key7 = signing::load_or_create_key(&f7.data).unwrap();
+        let staged = super::snapshot::stage_dir_tree_nofollow(
+            f7.plugins.plugins_dir(),
+            "ghost-scrub",
+            &[("zeron-plugin.json", b"{}"), ("init.luau", b"return {}")],
+        )
+        .unwrap();
+        // Make the staged temp directory read-only so `write_publish_token` fails!
+        let temp_path = std::fs::read_dir(f7.plugins.plugins_dir())
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with(".new-ghost-scrub-"))
+            })
+            .expect("staged temp dir exists");
+        std::fs::set_permissions(&temp_path, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+        let err = f7
+            .plugins
+            .commit_staged_new_plugin(staged, "ghost-scrub", b"{}".to_vec(), &key7.public());
+        let _ = std::fs::set_permissions(&temp_path, std::fs::Permissions::from_mode(0o755));
+        assert!(err.is_err(), "read-only staged dir must fail write_publish_token");
+
+        let disk7 = super::status::State::load(f7.plugins.plugins_dir());
+        assert!(
+            !disk7.own.contains("ghost-scrub") && !disk7.decisions.contains_key("ghost-scrub"),
+            "scrubbed stale grants must already be flushed to .state.json before write_publish_token"
+        );
+    }
+
+    // 8. Finding #8: (a) Startup recovery with an existing revocation epoch and
+    //    an already-registered replacement key MUST seed and schedule
+    //    `deferred_resign` so owned plugins are automatically re-signed;
+    //    (b) transient child-open failure in `auto_resign` MUST retain the ID
+    //    in `deferred_resign`.
+    {
+        let f8 = fixture();
+        let dir8 = setup_owned_outside_plugin(&f8, "boot-own").await;
+        let old_key = signing::load_key(&f8.data).unwrap().public();
+        // Simulate crash AFTER epoch bump + key rotation + replacement key
+        // registration, BEFORE `.state.json` was updated (`revocation_epoch: 0`).
+        assert_eq!(super::record_key_revocation_epoch(&f8.data).unwrap(), 1);
+        let new_key = signing::rotate_key(&f8.data).unwrap().public();
+        assert_ne!(new_key, old_key);
+        super::keys::Registration {
+            registered_for: Some("acct-boot".into()),
+            key: Some(new_key.clone()),
+        }
+        .save(&f8.data);
+
+        let fake8 = Arc::new(FakeDirectory::default());
+        fake8
+            .keys
+            .lock()
+            .unwrap()
+            .insert(new_key.clone(), FakeDirectory::found(Some("me"), true));
+        let restarted8 = Plugins::new(&f8.data, "dev-1");
+        restarted8.set_directory(fake8);
+        restarted8.set_account(|| Some("acct-boot".to_owned()));
+        assert!(
+            lock(&restarted8.inner.deferred_resign).contains("boot-own"),
+            "startup with behind-epoch readable state must seed deferred_resign"
+        );
+        restarted8.start();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if !restarted8.revocation_reset_pending()
+                && scan::inspect(&dir8, true).sig == SigCheck::Valid(new_key.clone())
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "startup recovery must flush revocation reset AND re-sign owned plugin even when replacement key is already registered"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let disk8 = super::status::State::load(restarted8.plugins_dir());
+        assert_eq!(disk8.revocation_epoch, 1);
+        assert!(
+            !disk8
+                .decisions
+                .get("boot-own")
+                .is_some_and(|d| d.permissions.iter().any(|p| p == "messages.send"))
+        );
+
+        #[cfg(unix)]
+        if unsafe { libc::geteuid() } != 0 {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&dir8, std::fs::Permissions::from_mode(0o000)).unwrap();
+            restarted8.auto_resign("boot-own");
+            let retained = lock(&restarted8.inner.deferred_resign).contains("boot-own");
+            std::fs::set_permissions(&dir8, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(
+                retained,
+                "transient child-open EACCES in auto_resign must retain plugin ID in deferred_resign"
+            );
+        }
+        restarted8.shutdown();
     }
 }

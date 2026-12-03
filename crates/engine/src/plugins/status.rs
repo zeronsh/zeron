@@ -58,6 +58,10 @@ where
     deserializer.deserialize_map(UniqueDecisionsVisitor)
 }
 
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct State {
     #[serde(default)]
@@ -76,6 +80,14 @@ pub struct State {
     /// entries are retained across startup before `SetBuiltinPlugins` arrives.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub builtin_off_migrated: bool,
+    /// Highest device signing-key revocation generation whose outside-sandbox
+    /// permission reset has been durably applied to THIS plugins root's
+    /// `.state.json`. Any root whose `revocation_epoch` is behind the device's
+    /// monotonic `<data_dir>/plugin-revocation-epoch` MUST have owned-plugin
+    /// outside-sandbox grants stripped and persisted before granting or
+    /// re-signing.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub revocation_epoch: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -126,6 +138,9 @@ pub enum LoadState {
         /// (`.state.json.rollback`) that could not yet be healed on disk (e.g.
         /// read-only filesystem or Windows sharing lock).
         journal_pending: bool,
+        /// `true` when this exact pinned root load recovered from
+        /// `.state.json.rollback` (whether or not healing unlinked the journal).
+        had_journal: bool,
         /// Exact OS directory identity of the pinned `plugins_dir` handle from
         /// which `state` was loaded.
         root_identity: super::snapshot::DirIdentity,
@@ -362,15 +377,18 @@ impl State {
             super::snapshot::LoadRecovered::Loaded {
                 value: state,
                 journal_pending,
+                had_journal,
                 root_identity,
             } => LoadState::Loaded {
                 state,
                 journal_pending,
+                had_journal,
                 root_identity,
             },
             super::snapshot::LoadRecovered::FileMissing { root_identity } => LoadState::Loaded {
                 state: State::default(),
                 journal_pending: false,
+                had_journal: false,
                 root_identity,
             },
             super::snapshot::LoadRecovered::DirMissing => LoadState::RootMissing,

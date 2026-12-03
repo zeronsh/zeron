@@ -453,6 +453,7 @@ pub enum LoadRecovered<T> {
     Loaded {
         value: T,
         journal_pending: bool,
+        had_journal: bool,
         root_identity: DirIdentity,
     },
     FileMissing {
@@ -697,6 +698,7 @@ pub fn load_and_recover_state_in_real_dir<T>(
                 return LoadRecovered::Loaded {
                     value: chosen,
                     journal_pending: !healed,
+                    had_journal: true,
                     root_identity,
                 };
             }
@@ -713,6 +715,7 @@ pub fn load_and_recover_state_in_real_dir<T>(
                     Ok(value) => LoadRecovered::Loaded {
                         value,
                         journal_pending: false,
+                        had_journal: false,
                         root_identity,
                     },
                     Err(err) => LoadRecovered::Error(err),
@@ -828,6 +831,7 @@ pub fn load_and_recover_state_in_real_dir<T>(
                 return LoadRecovered::Loaded {
                     value: chosen,
                     journal_pending: !healed,
+                    had_journal: true,
                     root_identity,
                 };
             }
@@ -844,6 +848,7 @@ pub fn load_and_recover_state_in_real_dir<T>(
                     Ok(value) => LoadRecovered::Loaded {
                         value,
                         journal_pending: false,
+                        had_journal: false,
                         root_identity,
                     },
                     Err(err) => LoadRecovered::Error(err),
@@ -1194,6 +1199,16 @@ pub enum RootPathMatch {
     Indeterminate,
 }
 
+/// Error returned by [`PinnedRoot::open_child_dir`], distinguishing definitive
+/// absence or non-directory/symlink targets from transient OS I/O errors.
+#[derive(Debug)]
+pub enum OpenChildDirError {
+    NotFound,
+    NotDirOrLink,
+    Io(std::io::Error),
+    Invalid(String),
+}
+
 impl PinnedRoot {
     /// Open an existing real directory without following links and capture its
     /// exact OS directory identity on the open handle.
@@ -1220,30 +1235,66 @@ impl PinnedRoot {
         }
     }
 
+    /// Read direct regular child file `name` strictly relative to this pinned
+    /// directory handle without following symlinks or NTFS junctions. Returns
+    /// `Ok(None)` when the file does not exist.
+    pub fn read_file_in_root(&self, name: &str) -> Result<Option<Vec<u8>>, String> {
+        validate_component(name, "file name")?;
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsFd as _;
+            let name_cstr = unix_nofollow::cstr_name(std::ffi::OsStr::new(name))
+                .map_err(|e| e.to_string())?;
+            match unix_nofollow::openat_file_with_mode_nofollow(self.root.as_fd(), &name_cstr) {
+                Ok((mut file, _)) => {
+                    let mut bytes = Vec::new();
+                    file.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+                    Ok(Some(bytes))
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(err) => Err(err.to_string()),
+            }
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsHandle as _;
+            let name_u16 = win_nofollow::encode_name(std::ffi::OsStr::new(name));
+            match win_nofollow::open_child_file_nofollow(self.root.as_handle(), &name_u16) {
+                Ok(mut file) => {
+                    let mut bytes = Vec::new();
+                    file.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+                    Ok(Some(bytes))
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(err) => Err(err.to_string()),
+            }
+        }
+    }
+
     /// Open a direct child real directory strictly relative to this pinned root
     /// without following symlinks or NTFS junctions.
-    pub fn open_child_dir(&self, child: &str) -> Result<Self, String> {
-        validate_component(child, "child directory")?;
+    pub fn open_child_dir(&self, child: &str) -> Result<Self, OpenChildDirError> {
+        validate_component(child, "child directory").map_err(OpenChildDirError::Invalid)?;
         #[cfg(unix)]
         {
             use std::os::fd::AsFd as _;
             let child_cstr = unix_nofollow::cstr_name(std::ffi::OsStr::new(child))
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| OpenChildDirError::Invalid(e.to_string()))?;
             let child_fd = match unix_nofollow::openat_dir_nofollow_classified(
                 self.root.as_fd(),
                 &child_cstr,
             ) {
                 Ok(unix_nofollow::OpenChildDir::RealDir(fd)) => fd,
                 Ok(unix_nofollow::OpenChildDir::NotFound) => {
-                    return Err("Its folder doesn't exist".into());
+                    return Err(OpenChildDirError::NotFound);
                 }
                 Ok(unix_nofollow::OpenChildDir::NotDirOrLink) => {
-                    return Err(super::files::LINK_ERROR.into());
+                    return Err(OpenChildDirError::NotDirOrLink);
                 }
-                Err(err) => return Err(err.to_string()),
+                Err(err) => return Err(OpenChildDirError::Io(err)),
             };
             let child_id =
-                unix_nofollow::fd_identity(child_fd.as_fd()).map_err(|e| e.to_string())?;
+                unix_nofollow::fd_identity(child_fd.as_fd()).map_err(OpenChildDirError::Io)?;
             Ok(Self {
                 root: child_fd,
                 root_identity: child_id,
@@ -1259,15 +1310,15 @@ impl PinnedRoot {
             ) {
                 Ok(win_nofollow::OpenChildDir::RealDir(h)) => h,
                 Ok(win_nofollow::OpenChildDir::NotFound) => {
-                    return Err("Its folder doesn't exist".into());
+                    return Err(OpenChildDirError::NotFound);
                 }
                 Ok(win_nofollow::OpenChildDir::NotDirOrReparse) => {
-                    return Err(super::files::LINK_ERROR.into());
+                    return Err(OpenChildDirError::NotDirOrLink);
                 }
-                Err(err) => return Err(err.to_string()),
+                Err(err) => return Err(OpenChildDirError::Io(err)),
             };
             let child_id =
-                win_nofollow::handle_identity(child_h.as_handle()).map_err(|e| e.to_string())?;
+                win_nofollow::handle_identity(child_h.as_handle()).map_err(OpenChildDirError::Io)?;
             Ok(Self {
                 root: child_h,
                 root_identity: child_id,

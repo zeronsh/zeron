@@ -471,12 +471,30 @@ pub async fn retire_key(data_dir: &Path, directory: Option<&dyn KeyDirectory>, a
     let _ = std::fs::remove_file(data_dir.join(REGISTRATION_FILE));
 }
 
+pub(super) enum RegisterAttemptError {
+    /// Registration discovered `RegisterError::Revoked`, and recording the
+    /// durable revocation generation in `data_dir` failed before rotating the
+    /// key (so the old key was NOT deleted and callers must fail closed).
+    RevocationRecordFailed(String),
+    Other(String),
+}
+
+impl RegisterAttemptError {
+    pub(super) fn into_string(self) -> String {
+        match self {
+            Self::RevocationRecordFailed(s) | Self::Other(s) => s,
+        }
+    }
+}
+
 /// Register this device's key for `account` unless it already is (`step_up`:
 /// the ticket of the sign-in just made, which a new key needs). When the
 /// edge says it's revoked, or someone else's, a fresh key replaces it: the
 /// old one revoked first where it's still live on another account we were
-/// signed in as (owed until that account signs in). Returns whether the
-/// key changed.
+/// signed in as (owed until that account signs in). On `RegisterError::Revoked`,
+/// recording the durable revocation generation is a mandatory prerequisite
+/// BEFORE rotating the signing key so owned plugins can never be re-signed
+/// with revoked outside-sandbox grants intact. Returns whether the key changed.
 pub async fn ensure_registered(
     data_dir: &Path,
     directory: &dyn KeyDirectory,
@@ -484,7 +502,20 @@ pub async fn ensure_registered(
     account: &str,
     step_up: Option<&str>,
 ) -> Result<bool, String> {
-    let mut key = super::signing::load_or_create_key(data_dir)?;
+    ensure_registered_checked(data_dir, directory, device_id, account, step_up)
+        .await
+        .map_err(RegisterAttemptError::into_string)
+}
+
+pub(super) async fn ensure_registered_checked(
+    data_dir: &Path,
+    directory: &dyn KeyDirectory,
+    device_id: &str,
+    account: &str,
+    step_up: Option<&str>,
+) -> Result<bool, RegisterAttemptError> {
+    let mut key =
+        super::signing::load_or_create_key(data_dir).map_err(RegisterAttemptError::Other)?;
     let registration = Registration::load(data_dir);
     if registration.covers(&key.public(), account) {
         return Ok(false);
@@ -514,13 +545,19 @@ pub async fn ensure_registered(
                 {
                     owe_revoke(data_dir, &key.public(), other);
                 }
-                key = super::signing::rotate_key(data_dir)?;
+                if error == RegisterError::Revoked {
+                    super::record_key_revocation_epoch(data_dir)
+                        .map_err(RegisterAttemptError::RevocationRecordFailed)?;
+                }
+                key = super::signing::rotate_key(data_dir).map_err(RegisterAttemptError::Other)?;
                 rotated = true;
             }
-            Err(err) => return Err(format!("{err:?}")),
+            Err(err) => return Err(RegisterAttemptError::Other(format!("{err:?}"))),
         }
     }
-    Err("the new signing key couldn't be registered either".into())
+    Err(RegisterAttemptError::Other(
+        "the new signing key couldn't be registered either".into(),
+    ))
 }
 
 /// `<data>/plugin-keys-seen.json`: the watermark per account.
