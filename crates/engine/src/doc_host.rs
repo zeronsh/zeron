@@ -1429,19 +1429,55 @@ impl DocHost {
     }
 
     pub async fn release_queue(&self, chat_id: &str) -> Result<Option<usize>, EngineError> {
+        self.release_queue_if(chat_id, || true).await
+    }
+
+    /// Like [`Self::release_queue`], but evaluates `allow` under the chat's
+    /// drain lock right before unholding or dispatching the queued head. If
+    /// `allow` returns `false`, both `queue_paused` and the queue stay intact.
+    pub async fn release_queue_if(
+        &self,
+        chat_id: &str,
+        allow: impl Fn() -> bool,
+    ) -> Result<Option<usize>, EngineError> {
         if !self.is_host(chat_id) {
             return Ok(None);
         }
         let handle = self.open(chat_id)?;
+        let _drain = handle.drain_lock.lock().await;
+        if !allow() {
+            return Ok(None);
+        }
         let queue = handle.doc.read_queue()?;
         let Some(head) = queue.first() else {
             handle.queue_paused.store(false, Ordering::Release);
             handle.publish_queue();
             return Ok(Some(0));
         };
-        let head = head.id.clone();
-        let sent = self.send_queued_now(chat_id, &head).await?;
-        Ok(Some(if sent { queue.len() } else { 0 }))
+        if head.delivery_gate.is_some() {
+            return Err(EngineError::Other(
+                "queued message is blocked for editing or review".into(),
+            ));
+        }
+        let head_id = head.id.clone();
+        let count = queue.len();
+        let Some(item) = handle.doc.take_queued(&head_id)? else {
+            return Ok(Some(0));
+        };
+        let was_paused = handle.queue_paused.swap(false, Ordering::AcqRel);
+        handle.publish_queue();
+        if let Err(err) = self
+            .dispatch_queued(&handle, &item, QueueSend::Interrupt)
+            .await
+        {
+            if was_paused {
+                handle.queue_paused.store(true, Ordering::Release);
+            }
+            let _ = handle.doc.insert_queued(0, &item);
+            handle.publish_queue();
+            return Err(err);
+        }
+        Ok(Some(count))
     }
 
     #[doc(hidden)]
@@ -3736,6 +3772,11 @@ impl DocHost {
     ) -> Result<tokio::sync::OwnedMutexGuard<()>, EngineError> {
         let handle = self.open(chat_id)?;
         Ok(handle.command_drain_lock.clone().lock_owned().await)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mark_command_processed_for_test(&self, id: &str) {
+        let _ = self.inner.store.mark_processed(id);
     }
 
     pub(crate) fn has_pending_prompt(&self, chat_id: &str) -> bool {

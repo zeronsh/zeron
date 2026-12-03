@@ -231,7 +231,6 @@ impl SessionsEngine {
             match statuses.get_mut(chat_id) {
                 Some(row) if row.limited.is_some() => return true,
                 Some(row) if is_active(row) || row.last_turn_outcome.is_some_and(|o| o.finished_at > mark.limit.since + chrono::Duration::seconds(5)) => {
-                    drop(statuses);
                     self.inner.journal.clear_limited(chat_id);
                     return false;
                 }

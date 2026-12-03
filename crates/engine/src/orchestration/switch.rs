@@ -93,6 +93,14 @@ impl OrchestrationSwitch {
     pub(crate) fn watch_state(&self) -> Option<watch::Receiver<(bool, u64)>> {
         self.state_rx.clone()
     }
+
+    /// Current `(on, disable_gen)`.
+    pub(crate) fn state(&self) -> (bool, u64) {
+        match &self.state_rx {
+            Some(rx) => *rx.borrow(),
+            None => (*self.rx.borrow(), 0),
+        }
+    }
 }
 
 impl Default for OrchestrationSwitch {

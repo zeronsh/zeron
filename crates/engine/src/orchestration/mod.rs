@@ -193,6 +193,10 @@ struct Inner {
     following: std::sync::atomic::AtomicBool,
     /// The loops' run while on: cancelled as a whole when it goes off.
     run: Mutex<Option<tokio_util::sync::CancellationToken>>,
+    /// Monotonic generation serialized with `state_tx` writes so a retired
+    /// coalescer can never overwrite the replacement run's snapshot, and
+    /// detached disable cleanup can tell when a newer transition superseded it.
+    publish_gen: Arc<Mutex<u64>>,
     /// How many of the run's tasks are alive.
     tasks: Arc<std::sync::atomic::AtomicUsize>,
     /// The start-up pass ran (at the engine's start-up resume, or on the
@@ -260,6 +264,7 @@ impl Orchestration {
                 switch,
                 following: std::sync::atomic::AtomicBool::new(false),
                 run: Mutex::new(None),
+                publish_gen: Arc::new(Mutex::new(0)),
                 tasks: Arc::default(),
                 started_up: std::sync::atomic::AtomicBool::new(false),
                 progress: progress::ProgressBook::default(),
@@ -335,6 +340,10 @@ impl Orchestration {
         stream.take_until(off).boxed()
     }
 
+    fn current_run_gen(&self) -> u64 {
+        *lock(&self.inner.publish_gen)
+    }
+
     /// The switch went on: the coalescer and every loop of
     /// [`Self::attach_rpc`]'s list, as one run.
     fn start_run(&self) {
@@ -346,36 +355,74 @@ impl Orchestration {
             *run = Some(tokio_util::sync::CancellationToken::new());
         }
         tracing::info!("orchestration: on");
-        // Subscribe to rows BEFORE seeding `state_tx` so no write committed
-        // between seed and the coalescer's first poll can be missed.
-        let rows = self.inner.workspace.watch_orchestration_rows();
-        self.inner.state_tx.send_replace(self.inner.workspace.orchestration_state());
-        self.spawn(coalesce(rows, self.inner.state_tx.clone()));
+        // Advance `publish_gen`, subscribe to rows, and seed `state_tx` under
+        // `publish_gen` so no retired coalescer can overwrite the fresh seed
+        // and no write committed between subscribe and first poll is missed.
+        let (rows, my_gen) = {
+            let mut gen_guard = lock(&self.inner.publish_gen);
+            *gen_guard += 1;
+            let my_gen = *gen_guard;
+            let rows = self.inner.workspace.watch_orchestration_rows();
+            self.inner.state_tx.send_replace(self.inner.workspace.orchestration_state());
+            (rows, my_gen)
+        };
+        self.spawn(coalesce(
+            rows,
+            self.inner.state_tx.clone(),
+            self.inner.publish_gen.clone(),
+            my_gen,
+        ));
         wake::start(self.clone());
         watchers::start(self.clone());
         progress::start(self.clone());
         queue::start(self.clone());
         board::start(self.clone());
         start_stats(self.clone());
+        if let Some(rpc) = self.rpc() {
+            rpc.hold_paused_queues();
+        }
         self.set_capabilities(true);
     }
 
-    /// The switch went off: the run cancelled (every loop and stream ends;
-    /// nothing is woken and nothing written from here on), the queues held
-    /// for paused cards let go, so their chats go on as plain ones.
-    fn stop_run(&self) {
+    /// The switch went off (or rotated across a quick `on -> off -> on`):
+    /// cancel the run and retire its coalescer. When `release_held` is true
+    /// (the switch is actually off), let go of queues held for paused cards,
+    /// conditionally at send admission so a subsequent re-enable never sends
+    /// paused work.
+    fn stop_run(&self, release_held: bool, disabled_epoch: Option<u64>) {
         let Some(token) = lock(&self.inner.run).take() else { return };
         token.cancel();
+        let stopped_gen = {
+            let mut gen_guard = lock(&self.inner.publish_gen);
+            *gen_guard += 1;
+            *gen_guard
+        };
         tracing::info!("orchestration: off");
+        if !release_held {
+            return;
+        }
         self.set_capabilities(false);
         if let Some(rpc) = self.rpc() {
             let threads: Vec<String> = self.scan(|state| {
                 state.items.iter().filter(|i| !i.removed && i.paused()).flat_map(|i| i.threads.iter().cloned()).collect()
             });
             if !threads.is_empty() {
+                let orch = self.clone();
                 tokio::spawn(async move {
                     for t in threads {
-                        if let Err(error) = rpc.doc_host_ref().release_queue(&t).await {
+                        let allow = || {
+                            let (on, current_epoch) = orch.switch().state();
+                            if on {
+                                return false;
+                            }
+                            if let Some(expected) = disabled_epoch
+                                && current_epoch != expected
+                            {
+                                return false;
+                            }
+                            orch.current_run_gen() == stopped_gen
+                        };
+                        if let Err(error) = rpc.doc_host_ref().release_queue_if(&t, allow).await {
                             tracing::warn!(%error, thread = %t, "orchestration off: held messages weren't released");
                         }
                     }
@@ -572,14 +619,17 @@ impl Orchestration {
                     let Some(inner) = orch.upgrade() else { break };
                     let orch = Orchestration { inner };
                     let (on, epoch) = *state.borrow_and_update();
-                    if epoch != last_epoch {
-                        last_epoch = epoch;
-                        orch.stop_run();
-                    }
                     if on {
+                        if epoch != last_epoch {
+                            last_epoch = epoch;
+                            // Quick `on -> off -> on`: retire the previous run
+                            // without releasing held queues for cards still paused.
+                            orch.stop_run(false, None);
+                        }
                         orch.start_run();
                     } else {
-                        orch.stop_run();
+                        last_epoch = epoch;
+                        orch.stop_run(true, Some(epoch));
                     }
                 }
             });
@@ -600,7 +650,7 @@ impl Orchestration {
                 if *on.borrow_and_update() {
                     orch.start_run();
                 } else {
-                    orch.stop_run();
+                    orch.stop_run(true, None);
                 }
             }
         });
@@ -613,18 +663,31 @@ impl Orchestration {
 
 /// The coalescer: `rows` into `tx`, at most every [`PUBLISH_EVERY`].
 /// Reconciles the current `rows` value on first poll before awaiting changes so
-/// a write made after subscribing and before first poll is never discarded.
-async fn coalesce(mut rows: watch::Receiver<OrchestrationState>, tx: watch::Sender<OrchestrationState>) {
+/// a write made after subscribing and before first poll is never discarded, and
+/// checks `publish_gen` under lock before writing so a retired coalescer can
+/// never overwrite a newer run's seeded snapshot.
+async fn coalesce(
+    mut rows: watch::Receiver<OrchestrationState>,
+    tx: watch::Sender<OrchestrationState>,
+    publish_gen: Arc<Mutex<u64>>,
+    my_gen: u64,
+) {
     loop {
         let next = rows.borrow_and_update().clone();
-        let published = tx.send_if_modified(|current| {
-            if *current == next {
-                false
-            } else {
-                *current = next;
-                true
+        let published = {
+            let current_gen = lock(&publish_gen);
+            if *current_gen != my_gen {
+                break;
             }
-        });
+            tx.send_if_modified(|current| {
+                if *current == next {
+                    false
+                } else {
+                    *current = next;
+                    true
+                }
+            })
+        };
         if published {
             tokio::time::sleep(PUBLISH_EVERY).await;
         }
@@ -947,10 +1010,11 @@ mod frames_stream_tests {
         let (rows_tx, rows_rx) = watch::channel(initial.clone());
         let (state_tx, mut sub) = watch::channel(initial);
         sub.mark_unchanged();
+        let publish_gen = std::sync::Arc::new(std::sync::Mutex::new(1u64));
 
         // Commit a write AFTER subscribing to `rows_rx` and BEFORE `coalesce` is polled.
         rows_tx.send_replace(updated.clone());
-        let task = tokio::spawn(super::coalesce(rows_rx, state_tx));
+        let task = tokio::spawn(super::coalesce(rows_rx, state_tx, publish_gen, 1));
 
         tokio::time::timeout(Duration::from_secs(2), sub.changed())
             .await
@@ -958,6 +1022,42 @@ mod frames_stream_tests {
             .unwrap();
         assert_eq!(*sub.borrow_and_update(), updated);
         task.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn retired_coalescer_cannot_overwrite_new_runs_snapshot() {
+        let stale_a = state(&[("o1", "stale-A")]);
+        let fresh_b = state(&[("o1", "fresh-B"), ("o2", "new")]);
+        let (_rows_tx, rows_rx) = watch::channel(stale_a.clone());
+        let (state_tx, sub) = watch::channel(OrchestrationState::default());
+        let publish_gen = std::sync::Arc::new(std::sync::Mutex::new(1u64));
+
+        // Hold `publish_gen` while the old gen-1 coalescer clones `stale_a` on
+        // another worker thread and waits to publish; then advance the generation
+        // and seed `fresh_b` as `start_run` does.
+        let old_task = {
+            let mut guard = publish_gen.lock().unwrap();
+            let task = tokio::spawn(super::coalesce(
+                rows_rx,
+                state_tx.clone(),
+                publish_gen.clone(),
+                1,
+            ));
+            std::thread::sleep(Duration::from_millis(20));
+            *guard = 2;
+            state_tx.send_replace(fresh_b.clone());
+            task
+        };
+
+        tokio::time::timeout(Duration::from_secs(2), old_task)
+            .await
+            .expect("retired coalescer must exit once generation advances")
+            .unwrap();
+        assert_eq!(
+            *sub.borrow(),
+            fresh_b,
+            "retired coalescer must never overwrite the replacement run's seeded snapshot"
+        );
     }
 
     #[tokio::test]
@@ -998,6 +1098,124 @@ mod frames_stream_tests {
             .await
             .expect("old run must be cancelled across a quick disable/re-enable cycle");
         assert!(super::lock(&orch.inner.run).is_some(), "fresh run started after re-enable");
+        core.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn disable_cleanup_does_not_release_paused_card_queue_after_reenable() {
+        let (bool_tx, bool_rx) = watch::channel(true);
+        let (state_tx, state_rx) = watch::channel((true, 0u64));
+        let sw = super::switch::OrchestrationSwitch::from_state_watch(bool_rx, state_rx);
+        let temp = tempfile::tempdir().unwrap();
+        let core = crate::EngineCore::assemble_with_profile(
+            crate::EngineProfile::local(temp.path()).unwrap(),
+            std::sync::Arc::new(crate::registry::HarnessRegistry::new()),
+            zeron_proto::HarnessId::Codex,
+            None,
+        )
+        .unwrap();
+        let orch = super::Orchestration::with_switch(core.workspace.clone(), sw);
+        let rpc = core.rpc_service();
+        orch.attach_rpc(&rpc);
+
+        // Create a locally hosted chat on a paused card with a held queued prompt.
+        let chat_id = "paused-thread-1";
+        let config = zeron_proto::ChatConfig {
+            harness: zeron_proto::HarnessId::Codex,
+            model: None,
+            reasoning: None,
+            model_options: Default::default(),
+            sandbox: zeron_proto::SandboxLevel::WorkspaceWrite,
+            access: Default::default(),
+            plan: false,
+        };
+        core.workspace
+            .create_chat(chat_id, None, Some(&core.device_id), Some(config), None)
+            .unwrap();
+        let now = chrono::Utc::now();
+        core.workspace.write_orchestration(|doc| {
+            let mut item = zeron_proto::orchestration::WorkItem {
+                id: "card-1".into(),
+                orchestrator_id: None,
+                title: "Paused card".into(),
+                detail: String::new(),
+                state: zeron_proto::orchestration::WorkState::Active,
+                priority: zeron_proto::orchestration::Priority::Normal,
+                progress: None,
+                threads: vec![chat_id.into()],
+                links: vec![],
+                outcome: None,
+                source: None,
+                order: 0.0,
+                created_at: now,
+                updated_at: now,
+                done_at: None,
+                removed: false,
+                removed_at: None,
+                space_id: None,
+                device_id: None,
+                waiting: None,
+                moved_at: None,
+                moved_route_state: None,
+                approved_at: None,
+                paused_at: Some(now),
+                check: None,
+                threads_at: None,
+                flow: None,
+                depends_on: Vec::new(),
+            };
+            item.paused_at = Some(now);
+            doc.upsert_work_item(&item);
+        });
+        assert!(core.doc_host.hold_queue(chat_id));
+        let handle = core.doc_host.open(chat_id).unwrap();
+        handle
+            .doc()
+            .insert_queued(
+                0,
+                &zeron_doc::QueuedMessage {
+                    id: "q-1".into(),
+                    text: "do not run while paused".into(),
+                    attachments: Vec::new(),
+                    hold_for_turn_end: false,
+                    issued_by: core.device_id.clone(),
+                    issued_at: now.timestamp_millis(),
+                    edited_at: None,
+                    delivery_gate: None,
+                    injected: None,
+                    config: None,
+                },
+            )
+            .unwrap();
+        let first_run = super::lock(&orch.inner.run).clone().expect("initial run");
+
+        // Quick on -> off -> on before follower polls: run rotates, queue stays held.
+        bool_tx.send_replace(false);
+        state_tx.send_replace((false, 1));
+        bool_tx.send_replace(true);
+        state_tx.send_replace((true, 1));
+
+        tokio::time::timeout(Duration::from_secs(2), first_run.cancelled())
+            .await
+            .expect("old run retired");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(core.doc_host.queue_held(chat_id), "queue must stay held after quick on->off->on");
+        assert_eq!(handle.doc().read_queue().unwrap().len(), 1, "queued prompt must remain unsent");
+
+        // Conditional release must refuse when `allow` sees Orchestrators is back on
+        // (or a superseded disable generation).
+        let refused = core
+            .doc_host
+            .release_queue_if(chat_id, || {
+                let (on, epoch) = orch.switch().state();
+                !on && epoch == 1
+            })
+            .await
+            .unwrap();
+        assert_eq!(refused, None);
+        assert!(core.doc_host.queue_held(chat_id));
+        assert_eq!(handle.doc().read_queue().unwrap().len(), 1);
+
         core.shutdown().await;
     }
 }

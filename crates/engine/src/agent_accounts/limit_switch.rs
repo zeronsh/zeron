@@ -167,7 +167,7 @@ impl AgentAccounts {
                     self.set_pin(earlier.harness, chat, None);
                 }
                 let (from_config, config) = match configs {
-                    Some((_, set)) => (earlier.from_config.clone(), Some(set)),
+                    Some((from, set)) => (earlier.from_config.clone().or(Some(from)), Some(set)),
                     None => (earlier.from_config.clone(), earlier.config.clone()),
                 };
                 LimitSwitch {

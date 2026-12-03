@@ -246,3 +246,56 @@ fn an_account_its_provider_rejected_is_never_switched_to() {
     let only_bad = [accounts[0].clone()];
     assert!(super::pick_switch_account(&only_bad, HarnessId::ClaudeCode, &[], now_ms(), |_| true).is_none());
 }
+
+#[tokio::test]
+async fn same_harness_then_cross_harness_switch_preserves_original_from_config() {
+    let tmp = tempfile::tempdir().unwrap();
+    let accounts = accounts(tmp.path());
+    live_claude(tmp.path(), "acct-a", "a@example.com");
+    let a = claude_slot(&accounts, "acct-a", "a@example.com", "live-token");
+    let b = claude_slot(&accounts, "acct-b", "b@example.com", "at-b");
+    let codex = codex_slot(&accounts, "ws-x", "codex@example.com", "codex-token");
+    let to_b = listed(&accounts, &b).await;
+    let to_codex = listed(&accounts, &codex).await;
+
+    let claude_cfg = zeron_proto::ChatConfig {
+        harness: HarnessId::ClaudeCode,
+        model: Some("claude-sonnet".into()),
+        reasoning: None,
+        model_options: Default::default(),
+        sandbox: zeron_proto::SandboxLevel::WorkspaceWrite,
+        access: Default::default(),
+        plan: false,
+    };
+    let codex_cfg = zeron_proto::ChatConfig {
+        harness: HarnessId::Codex,
+        model: Some("gpt-5".into()),
+        ..claude_cfg.clone()
+    };
+
+    // First hop: same-harness switch records no config pair (`from_config == None`).
+    let first = accounts.begin_limit_switch(CHAT, HarnessId::ClaudeCode, Some(&a), HarnessId::ClaudeCode, &to_b, None);
+    assert_eq!(first.from_config, None);
+    assert_eq!(first.config, None);
+
+    // Second hop: cross-harness switch must save the incoming `from` config as `from_config`.
+    let second = accounts.begin_limit_switch(
+        CHAT,
+        HarnessId::ClaudeCode,
+        Some(&b),
+        HarnessId::Codex,
+        &to_codex,
+        Some((claude_cfg.clone(), codex_cfg.clone())),
+    );
+    assert_eq!(second.from_harness, HarnessId::ClaudeCode);
+    assert_eq!(second.from_config.as_ref(), Some(&claude_cfg));
+    assert_eq!(second.config.as_ref(), Some(&codex_cfg));
+    assert_eq!(accounts.pinned_account(HarnessId::ClaudeCode, CHAT), None);
+    assert_eq!(accounts.pinned_account(HarnessId::Codex, CHAT).as_deref(), Some(codex.as_str()));
+
+    let ended = accounts.end_limit_switch(CHAT).unwrap();
+    assert_eq!(ended.from_config.as_ref(), Some(&claude_cfg));
+    assert_eq!(ended.config.as_ref(), Some(&codex_cfg));
+    assert_eq!(accounts.pinned_account(HarnessId::Codex, CHAT), None);
+    assert_eq!(accounts.pinned_account(HarnessId::ClaudeCode, CHAT), None);
+}

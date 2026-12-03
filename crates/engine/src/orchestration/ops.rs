@@ -291,20 +291,19 @@ impl EngineRpc {
                 Ok(json!({ "id": id }))
             }
             OrchestrateOp::ReleaseFromCrew { chat_id } => {
-                let released = orch.workspace().write_orchestration(|doc| {
+                let released = orch.workspace().write_orchestration(|doc| -> Result<bool, RpcError> {
                     let Some(mut member) = doc.crew_member(&chat_id).filter(|m| !m.released) else {
-                        return false;
+                        return Ok(false);
                     };
                     member.released = true;
                     doc.upsert_crew_member(&member);
-                    true
-                });
+                    doc.set_chat_parent(&chat_id, None)
+                        .map_err(|e| failed(e.to_string()))?;
+                    Ok(true)
+                })?;
                 if !released {
                     return Err(failed("That chat isn't in a crew"));
                 }
-                self.workspace_host()
-                    .set_chat_parent(&chat_id, None)
-                    .map_err(engine_failed)?;
                 Ok(json!({ "id": chat_id }))
             }
             OrchestrateOp::UpsertItem { mut item, ask } => {
@@ -792,12 +791,6 @@ impl EngineRpc {
         item_id: Option<String>,
     ) -> Result<(), RpcError> {
         let orch = self.orchestration();
-        let orchestrator = orch
-            .orchestrator(orchestrator_id)
-            .ok_or_else(|| failed(format!("No orchestrator {orchestrator_id}")))?;
-        if orchestrator.kind != OrchestratorKind::Standard {
-            return Err(failed("Only a standard orchestrator has a crew"));
-        }
         if chat_id == orchestrator_id {
             return Err(failed("An orchestrator isn't in its own crew"));
         }
@@ -806,25 +799,30 @@ impl EngineRpc {
         {
             return Err(failed("Zeron's own chats aren't in a crew"));
         }
-        if !matches!(
-            orch.role_of(chat_id),
-            ChatRole::Plain | ChatRole::Crew { .. }
-        ) {
-            return Err(failed("An orchestrator isn't in a crew"));
-        }
-        let chat = self
-            .workspace_host()
-            .chat(chat_id)
-            .map_err(engine_failed)?
-            .ok_or_else(|| failed(format!("No chat {chat_id}")))?;
-        if let Some(parent) = chat.parent_chat_id.as_deref()
-            && parent != orchestrator_id
-            && chat.child_kind != Some(ChildKind::Crew)
-        {
-            return Err(failed("A chat delegated by another chat can't join a crew"));
-        }
-        let now = Utc::now();
-        orch.workspace().write_orchestration(|doc| {
+        // Validate role, parent, and board item AND commit both the crew row
+        // and the chat parent inside one registry transaction so concurrent
+        // transfers can never leave crew membership and chat parent out of sync,
+        // and so the comm visibility cutoff is stamped atomically at commit.
+        let title = orch.workspace().write_orchestration(|doc| -> Result<Option<String>, RpcError> {
+            let orchestrator = doc
+                .orchestrator(orchestrator_id)
+                .ok_or_else(|| failed(format!("No orchestrator {orchestrator_id}")))?;
+            if orchestrator.kind != OrchestratorKind::Standard {
+                return Err(failed("Only a standard orchestrator has a crew"));
+            }
+            if doc.orchestrator(chat_id).is_some() {
+                return Err(failed("An orchestrator isn't in a crew"));
+            }
+            let chat = doc
+                .chat(chat_id)
+                .map_err(|e| failed(e.to_string()))?
+                .ok_or_else(|| failed(format!("No chat {chat_id}")))?;
+            if let Some(parent) = chat.parent_chat_id.as_deref()
+                && parent != orchestrator_id
+                && chat.child_kind != Some(ChildKind::Crew)
+            {
+                return Err(failed("A chat delegated by another chat can't join a crew"));
+            }
             if let Some(item) = item_id.as_deref()
                 && doc.work_item(item).filter(|i| !i.removed).is_none()
             {
@@ -834,6 +832,11 @@ impl EngineRpc {
             let same_crew = previous
                 .as_ref()
                 .is_some_and(|m| !m.released && m.orchestrator_id == orchestrator_id);
+            let mut comm_guard = (!same_crew).then(|| orch.comms().lock_for_transfer());
+            let now = match comm_guard.as_mut() {
+                Some(guard) => guard.mark_crew_joined(orchestrator_id, chat_id),
+                None => Utc::now(),
+            };
             let member = CrewMember {
                 chat_id: chat_id.to_owned(),
                 orchestrator_id: orchestrator_id.to_owned(),
@@ -874,16 +877,16 @@ impl EngineRpc {
                 item.updated_at = now;
                 doc.upsert_work_item(&item);
             }
-            Ok(())
+            doc.set_chat_parent(chat_id, Some((orchestrator_id, ChildKind::Crew)))
+                .map_err(|e| failed(e.to_string()))?;
+            drop(comm_guard);
+            Ok(chat.title)
         })?;
-        self.workspace_host()
-            .set_chat_parent(chat_id, Some((orchestrator_id, ChildKind::Crew)))
-            .map_err(engine_failed)?;
         orch.comms().say(
             CommKind::Spawn,
             orchestrator_id,
             chat_id,
-            chat.title.as_deref().unwrap_or("joined the crew"),
+            title.as_deref().unwrap_or("joined the crew"),
         );
         Ok(())
     }

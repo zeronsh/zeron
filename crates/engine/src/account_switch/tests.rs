@@ -307,3 +307,74 @@ async fn unknown_reset_requires_recovery_signal_and_switches_back_once_fresh_pro
     assert_eq!(token(&e.accounts, worker).await, None);
     assert!(e.accounts.limit_switch(worker).is_none());
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn same_harness_then_cross_harness_fallback_restores_original_harness_and_pin() {
+    let e = engine().await;
+    let codex_descriptor: crate::HarnessDescriptor = serde_json::from_value(json!({
+        "id": "codex",
+        "name": "Codex",
+        "supportsSteering": true,
+        "steeringMode": "turn-boundary",
+        "reasoningLevels": [],
+        "installed": true
+    }))
+    .unwrap();
+    e.core.registry.register_lazy(
+        codex_descriptor,
+        Box::new(|| true),
+        Box::new(|| Ok(std::sync::Arc::new(zeron_harness::CodexHarness::new()))),
+    );
+    let both = LimitPolicy { switch_account: true, switch_harness: true };
+    let (_, worker) = crew(&e, both).await;
+    let original_cfg = e.core.workspace.chat_config(worker).expect("initial Claude config");
+    assert_eq!(original_cfg.harness, HarnessId::ClaudeCode);
+
+    // Prepare a Codex account with fresh headroom for the second (cross-harness) fallback.
+    live_codex(&e._temp.path().join("accounts"), "ws-live", "live@example.com");
+    let codex_slot_id = codex_slot(&e.accounts, "ws-x", "codex@example.com", "codex-token");
+    usage(&e.accounts, HarnessId::Codex, "ws-x", vec![window(0.1, 3_600_000)], 0);
+
+    // Hop 1: same-harness switch (Claude A -> Claude B). `from_config` starts as None.
+    let lim1 = limit(&e, Duration::hours(1));
+    arm_limit(&e, worker, &lim1);
+    let hop1 = e.rpc.switch_account_for_limit(worker, &lim1).await.expect("same-harness hop 1");
+    assert_eq!(hop1.account_slot, e.b);
+    assert_eq!(hop1.harness, None);
+    assert_eq!(e.accounts.limit_switch(worker).unwrap().from_config, None);
+
+    // Exhaust every remaining Claude account (B and D) so the next fallback must cross harnesses to Codex.
+    usage(&e.accounts, HarnessId::ClaudeCode, "acct-b", vec![window(1.0, 3_600_000)], 0);
+    usage(&e.accounts, HarnessId::ClaudeCode, "acct-d", vec![window(1.0, 3_600_000)], 0);
+
+    // Hop 2: cross-harness switch (Claude B -> Codex). Must save original Claude config in `from_config`.
+    let lim2 = SessionLimit {
+        account_slot: Some(e.b.clone()),
+        account_label: Some("b@example.com".into()),
+        since: Utc::now() + Duration::seconds(1),
+        ..lim1.clone()
+    };
+    e.core.sessions.update_limited(worker, |l| *l = Some(lim2.clone()), None);
+    // Clear the queued continuation message from hop 1 so hop 2 passes `has_pending_prompt`.
+    let handle = e.core.doc_host.open(worker).unwrap();
+    for cmd in handle.doc().read_commands().unwrap() {
+        e.core.doc_host.mark_command_processed_for_test(&cmd.id);
+    }
+    let hop2 = e.rpc.switch_account_for_limit(worker, &lim2).await.expect("cross-harness hop 2");
+    assert_eq!(hop2.account_slot, codex_slot_id);
+    assert_eq!(hop2.harness.as_deref(), Some("codex"));
+    assert_eq!(e.core.workspace.chat_config(worker).unwrap().harness, HarnessId::Codex);
+    let saved = e.accounts.limit_switch(worker).unwrap();
+    assert_eq!(saved.from_harness, HarnessId::ClaudeCode);
+    assert_eq!(saved.from_config.as_ref(), Some(&original_cfg));
+
+    // Reset recovery must restore BOTH the original ClaudeCode config AND original pin.
+    let reset = SessionLimit { until: Some(Utc::now() - Duration::minutes(1)), ..lim2 };
+    e.core.sessions.set_status_for_test(worker, SessionStatus::Idle);
+    assert!(e.rpc.switch_back_after_reset(worker, &reset).await);
+    assert_eq!(e.core.workspace.chat_config(worker).as_ref(), Some(&original_cfg));
+    assert_eq!(token(&e.accounts, worker).await, None);
+    assert_eq!(e.accounts.pinned_account(HarnessId::Codex, worker), None);
+    assert!(e.accounts.limit_switch(worker).is_none());
+}
