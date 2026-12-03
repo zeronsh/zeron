@@ -277,6 +277,13 @@ local List = ui.component(function(props: ListProps): Node
 			table.insert(out, { key = "pad:bottom", kind = "pad", h = gap })
 		end
 		for _, r in out do
+			if row_of[r.key] ~= nil then
+				local base, n = r.key, 2
+				while row_of[`{base}\0{n}`] ~= nil do
+					n += 1
+				end
+				r.key = `{base}\0{n}`
+			end
 			row_of[r.key] = r
 		end
 		return out

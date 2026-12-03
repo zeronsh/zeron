@@ -291,6 +291,13 @@ local function gap_counter(): (text: string) -> number
 	end
 end
 
+local function key_of(t: any): string
+	if type(t) ~= "table" then
+		return ""
+	end
+	return (t._list_key or t.id or "") :: string
+end
+
 local function thought_row(
 	now: () -> Tool,
 	below: () -> boolean,
@@ -298,7 +305,7 @@ local function thought_row(
 	group: string?,
 	resized: ((size: { w: number, h: number }) -> ())?
 ): Node
-	local id = now().id
+	local id = key_of(now())
 	local line = ui.theme.get("zeron.prose.small.line") :: number
 	local folded_h = THOUGHT_LINES * line
 	local body = ui.ref()
@@ -485,7 +492,7 @@ local function row(
 	local function tint(): string
 		return if now().failed then "$danger" else "$text.secondary"
 	end
-	local id = t.id
+	local id = key_of(t)
 	local function has_call(): boolean
 		return now().call ~= nil
 	end
@@ -687,7 +694,57 @@ return ui.component(function(props: Props): Node
 		return live()
 	end
 	local opened = ui.computed(open)
-	local tools = ui.computed(props.tools)
+	local tools = ui.computed(function(): { Tool }
+		local raw = props.tools()
+		if type(raw) ~= "table" then
+			return {}
+		end
+		local n_raw = #raw
+		if n_raw == 0 then
+			return raw
+		end
+		if n_raw == 1 then
+			local first = raw[1]
+			if type(first) == "table" and type(first.id) == "string" and first.id ~= "" then
+				return raw
+			end
+		end
+		local seen: { [string]: number } = {}
+		local dirty = false
+		for i = 1, n_raw do
+			local t = raw[i]
+			if type(t) ~= "table" or type(t.id) ~= "string" or t.id == "" or seen[t.id] ~= nil then
+				dirty = true
+				break
+			end
+			seen[t.id] = 1
+		end
+		if not dirty then
+			return raw
+		end
+		table.clear(seen)
+		local out: { Tool } = {}
+		for i = 1, n_raw do
+			local t = raw[i]
+			if type(t) == "table" then
+				local missing_id = type(t.id) ~= "string" or t.id == ""
+				local base = if not missing_id then t.id else `__tool_{i}`
+				local n = (seen[base] or 0) + 1
+				seen[base] = n
+				if n > 1 or missing_id then
+					local copy: any = table.clone(t)
+					if missing_id then
+						copy.id = base
+					end
+					copy._list_key = if n > 1 then `{base}\0{n}` else base
+					table.insert(out, copy)
+				else
+					table.insert(out, t)
+				end
+			end
+		end
+		return out
+	end)
 	local count = ui.computed(function(): number
 		return #tools:get()
 	end)
@@ -740,8 +797,8 @@ return ui.component(function(props: Props): Node
 		local line = ui.theme.get("zeron.prose.small.line") :: number
 		local first_folded = THOUGHT_LINES * line + (ROW - line)
 		local function height_of(t: Tool): number
-			local h = MEASURED[`{own_key}:{t.id}`]
-			local open = CALLS_OPEN:peek()[t.id] == true
+			local h = MEASURED[`{own_key}:{key_of(t)}`]
+			local open = CALLS_OPEN:peek()[key_of(t)] == true
 			if t.kind ~= "thought" then
 				return if open and h then h else ROW
 			end
@@ -755,7 +812,7 @@ return ui.component(function(props: Props): Node
 			local m = mounted:get()
 			local n = #list
 			local same = #listed <= n
-				and (#listed == 0 or (list[1].id == listed[1] and list[#listed].id == listed[#listed]))
+				and (#listed == 0 or (key_of(list[1]) == listed[1] and key_of(list[#listed]) == listed[#listed]))
 			ui.batch(function()
 				if not same then
 					heights:set({})
@@ -763,34 +820,44 @@ return ui.component(function(props: Props): Node
 				end
 				for i = #listed + 1, n do
 					local t = list[i]
-					listed[i] = t.id
+					local tk = key_of(t)
+					listed[i] = tk
 					if m and was_mounted then
-						arriving[t.id] = true
+						arriving[tk] = true
 					end
 					heights:push(height_of(t))
 				end
 			end)
 			was_mounted = m
 		end)
-		local function row_view(t: Tool, index: State<number>, item: State<Tool>): Node
-			local id = t.id
+		local function row_view(t: Tool?, index: State<number>, item: State<Tool>): Node
+			if type(t) ~= "table" then
+				return ui.div {}
+			end
+			local id = key_of(t)
 			local function place(): number
 				return index:get()
 			end
 			local function resized(size: { w: number, h: number })
 				local k = `{own_key}:{id}`
-				if MEASURED[k] ~= size.h then
+				local prev = MEASURED[k]
+				if prev == nil or math.abs(prev - size.h) >= 0.5 then
 					kept_set(MEASURED, k, size.h)
 				end
 				local i = index:peek()
 				local held = heights:peek()[i]
-				if held ~= nil and held ~= size.h then
+				if held ~= nil and math.abs(held - size.h) >= 0.5 then
 					heights:set_key(i, size.h)
 				end
 			end
+			local last: Tool = t
 			local function made(): Node
 				return row(function(): Tool
-					return item:get()
+					local cur = item:get()
+					if type(cur) == "table" then
+						last = cur
+					end
+					return last
 				end, function(): boolean
 					return place() < last_branch:get()
 				end, function(): boolean
@@ -835,7 +902,7 @@ return ui.component(function(props: Props): Node
 					w_full = true,
 					virtualize = "ancestor",
 					data = tools,
-					key = "id",
+					key = key_of,
 					heights = heights,
 					row = row_view,
 				}

@@ -85,19 +85,74 @@ local STARRED = "*starred"
 local FAVORITES = ui.persist("model_favorites", {} :: { [string]: boolean })
 
 local function read(given: any): any
+	local out: any
 	if type(given) == "function" then
 		local call: () -> any = given
-		return call()
+		out = call()
 	elseif type(given) == "userdata" then
 		local state: State<any> = given
-		return state:get()
+		out = state:get()
+	else
+		out = given
 	end
-	return given or {}
+	return if type(out) == "table" then out else {}
 end
 
 return ui.component(function(props: Props): Node
 	local function harness_list(): { Harness }
-		return read(props.harnesses) :: { Harness }
+		local raw = read(props.harnesses) :: { Harness }
+		local n = #raw
+		if n == 0 then
+			return raw
+		end
+		if n == 1 then
+			local first = raw[1]
+			if type(first) == "table" and first.id ~= nil then
+				return raw
+			end
+		end
+		local dirty = false
+		if n <= 8 then
+			for i = 1, n do
+				local h = raw[i]
+				if type(h) ~= "table" or h.id == nil then
+					dirty = true
+					break
+				end
+				for j = 1, i - 1 do
+					if raw[j].id == h.id then
+						dirty = true
+						break
+					end
+				end
+				if dirty then
+					break
+				end
+			end
+		else
+			local check: { [string]: boolean } = {}
+			for i = 1, n do
+				local h = raw[i]
+				if type(h) ~= "table" or h.id == nil or check[h.id] then
+					dirty = true
+					break
+				end
+				check[h.id] = true
+			end
+		end
+		if not dirty then
+			return raw
+		end
+		local out: { Harness } = {}
+		local seen: { [string]: boolean } = {}
+		for i = 1, n do
+			local h = raw[i]
+			if type(h) == "table" and h.id ~= nil and not seen[h.id] then
+				seen[h.id] = true
+				table.insert(out, h)
+			end
+		end
+		return out
 	end
 	local by_id = ui.computed(function(): { [string]: Model }
 		local out: { [string]: Model } = {}
@@ -226,19 +281,23 @@ return ui.component(function(props: Props): Node
 
 	local items = ui.computed(function(): { Dropdown.Item }
 		local out: { Dropdown.Item } = {}
+		local seen: { [string]: boolean } = {}
 		local by_agent = agents:get()
 		local models = read(props.models) :: { Model }
 		for _, m in models do
-			local agent = by_agent[m.harness]
-			table.insert(out, {
-				value = m.value,
-				label = m.label,
-				mark = if agent then agent.mark else nil,
-				svg = if agent then agent.icon else nil,
-				svg_seed = m.harness,
-				hint = if m.provider then m.provider.name else nil,
-				hint_when_found = nil,
-			})
+			if type(m) == "table" and m.value ~= nil and not seen[m.value] then
+				seen[m.value] = true
+				local agent = by_agent[m.harness]
+				table.insert(out, {
+					value = m.value,
+					label = m.label,
+					mark = if agent then agent.mark else nil,
+					svg = if agent then agent.icon else nil,
+					svg_seed = m.harness,
+					hint = if m.provider then m.provider.name else nil,
+					hint_when_found = nil,
+				})
+			end
 		end
 		return out
 	end)
@@ -462,17 +521,21 @@ return ui.component(function(props: Props): Node
 			value = value,
 			items = function(): { Dropdown.Item }
 				local out: { Dropdown.Item } = {}
+				local seen: { [string]: boolean } = {}
 				for _, a in accounts() do
-					local words = { a.plan or "", a.detail }
-					table.insert(out, {
-						value = a.id,
-						label = a.email,
-						private = true,
-						disabled = not a.active and not a.can_switch,
-						description = if words[1] ~= "" and words[2] ~= ""
-							then `{words[1]} · {words[2]}`
-							else words[1] .. words[2],
-					})
+					if type(a) == "table" and a.id ~= nil and not seen[a.id] then
+						seen[a.id] = true
+						local words = { a.plan or "", a.detail or "" }
+						table.insert(out, {
+							value = a.id,
+							label = a.email,
+							private = true,
+							disabled = not a.active and not a.can_switch,
+							description = if words[1] ~= "" and words[2] ~= ""
+								then `{words[1]} · {words[2]}`
+								else words[1] .. words[2],
+						})
+					end
 				end
 				return out
 			end,

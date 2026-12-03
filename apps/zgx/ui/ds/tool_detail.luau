@@ -56,6 +56,49 @@ local function word(err: any): string
 	return if type(err) == "table" and err.message then tostring(err.message) else tostring(err)
 end
 
+local function normalize_lines(raw: any): { string }
+	if type(raw) ~= "table" then
+		return {}
+	end
+	local max_i = #raw
+	for k in raw do
+		if type(k) == "number" and k >= 1 and k == math.floor(k) and k > max_i then
+			max_i = k
+		end
+	end
+	local out: { string } = {}
+	for i = 1, max_i do
+		local line = raw[i]
+		if line ~= nil then
+			table.insert(out, if type(line) == "string" then line else tostring(line))
+		end
+	end
+	return out
+end
+
+local function normalize_blob(value: any): any
+	if type(value) ~= "table" or value.kind == "diff" or type(value.lines) ~= "table" then
+		return value
+	end
+	local raw = value.lines
+	local n = #raw
+	local count = 0
+	local dense = true
+	for k, v in raw do
+		count += 1
+		if type(k) ~= "number" or k < 1 or k > n or k ~= math.floor(k) or type(v) ~= "string" then
+			dense = false
+			break
+		end
+	end
+	if dense and count == n then
+		return value
+	end
+	local copy = table.clone(value)
+	copy.lines = normalize_lines(raw)
+	return copy
+end
+
 local function request(blob_ref: string, fetch: (() -> any)?)
 	asked += 1
 	local was = BLOBS:peek()[blob_ref]
@@ -76,7 +119,7 @@ local function request(blob_ref: string, fetch: (() -> any)?)
 		return
 	end
 	promise:after(function(value: any)
-		put(blob_ref, if type(value) == "table" then { state = "ready", value = value, order = order } else { state = "failed", order = order })
+		put(blob_ref, if type(value) == "table" then { state = "ready", value = normalize_blob(value), order = order } else { state = "failed", order = order })
 	end, function(err: any)
 		put(blob_ref, { state = "failed", order = order, error = word(err) })
 	end)
@@ -165,7 +208,41 @@ local function blank(line: string): boolean
 	return string.match(line, "^%s*$") ~= nil
 end
 
+local function join_lines(lines: any, limit: number?): string
+	if type(lines) ~= "table" then
+		return ""
+	end
+	local count = #lines
+	if limit and limit < count then
+		count = limit
+	end
+	if count <= 0 then
+		return ""
+	end
+	local dense = true
+	for i = 1, count do
+		if type(lines[i]) ~= "string" then
+			dense = false
+			break
+		end
+	end
+	if dense then
+		return table.concat(lines, "\n", 1, count)
+	end
+	local parts: { string } = {}
+	for i = 1, count do
+		local line = lines[i]
+		if line ~= nil then
+			table.insert(parts, if type(line) == "string" then line else tostring(line))
+		end
+	end
+	return table.concat(parts, "\n")
+end
+
 function M.clean(text: string): Clean
+	if type(text) ~= "string" then
+		return { lines = {}, earlier = false, exit_code = nil }
+	end
 	local kept, earlier = tail(text)
 	kept = strip_escapes(kept)
 	local lines: { string } = {}
@@ -222,6 +299,14 @@ local function whole_key(t: Tool): string?
 	return nil
 end
 
+local function open_key_of(id: string, t: Tool): string
+	local base = t.id or id
+	if t.execution_key and t.execution_key ~= "" then
+		return `{base}#{t.execution_key}`
+	end
+	return base
+end
+
 local WHY = {
 	offline = "ds.tool_detail.whole_offline",
 	update = "ds.tool_detail.whole_update",
@@ -243,7 +328,7 @@ end
 
 local function output_view(id: string, source: () -> Source, tool: () -> Tool): Node
 	local cleaned = ui.computed(function(): Clean
-		return M.clean(source().text)
+		return M.clean(source().text or "")
 	end)
 	local line = (ui.theme.get("font.line.xs") :: number?) or 14
 	local function whole(): string?
@@ -254,11 +339,7 @@ local function output_view(id: string, source: () -> Source, tool: () -> Tool): 
 		return if k then BLOBS:get()[k] else nil
 	end
 	local function open_key(): string
-		local t = tool()
-		if t.execution_key and t.execution_key ~= "" then
-			return `{id}#{t.execution_key}`
-		end
-		return id
+		return open_key_of(id, tool())
 	end
 	local function is_open(): boolean
 		if OUTPUT_OPEN:get()[open_key()] ~= true then
@@ -294,9 +375,9 @@ local function output_view(id: string, source: () -> Source, tool: () -> Tool): 
 	local function text(): string
 		local c = cleaned:get()
 		if folded() then
-			return table.concat(c.lines, "\n", 1, M.FOLD_LINES)
+			return join_lines(c.lines, M.FOLD_LINES)
 		end
-		return table.concat(c.lines, "\n")
+		return join_lines(c.lines, nil)
 	end
 	local function code(): number?
 		local c = tool().exit_code or cleaned:get().exit_code
@@ -445,9 +526,10 @@ local function more_line(n: number?): Node?
 end
 
 local function diff_line(l: Line): Node
+	local body = if type(l.text) == "string" then l.text else ""
 	if l.kind == "hunk" then
 		return ui.text {
-			l.text,
+			body,
 			literal = true,
 			h = LINE,
 			px = "$space.3",
@@ -477,9 +559,9 @@ local function diff_line(l: Line): Node
 		bg = wash,
 		num(l.old),
 		num(l.new),
-		ui.text { l.kind, w = SIGN, shrink = 0, align = "center", font = "$font.mono", text_size = "$font.size.sm", color = ink },
+		ui.text { l.kind or " ", w = SIGN, shrink = 0, align = "center", font = "$font.mono", text_size = "$font.size.sm", color = ink },
 		ui.text {
-			(string.gsub(l.text, "\t", "    ")),
+			(string.gsub(body, "\t", "    ")),
 			literal = true,
 			shrink = 0,
 			pr = "$space.3",
@@ -492,8 +574,10 @@ end
 
 local function diff_view(d: Diff): Node
 	local rows: { Node } = {}
-	for _, l in d.lines do
-		table.insert(rows, diff_line(l))
+	for _, l in d.lines or {} do
+		if type(l) == "table" then
+			table.insert(rows, diff_line(l))
+		end
 	end
 	return ui.column {
 		w_full = true,
@@ -610,7 +694,7 @@ M.ToolDetail = ui.component(function(props: { tool: () -> Tool }): Node
 				return output_view(now().id, function(): Source
 					local t = now()
 					local k = whole_key(t)
-					local b = if k and OUTPUT_OPEN:get()[t.id] then BLOBS:get()[k] else nil
+					local b = if k and OUTPUT_OPEN:get()[open_key_of(t.id, t)] then BLOBS:get()[k] else nil
 					if b and b.state == "ready" and type(b.value) == "table" and b.value.text then
 						return { text = b.value.text, more = 0, earlier = b.value.trimmed == true }
 					end
@@ -618,10 +702,16 @@ M.ToolDetail = ui.component(function(props: { tool: () -> Tool }): Node
 				end, now)
 			end
 			local v = s.value
+			if type(v) ~= "table" then
+				return ui.div {}
+			end
 			if v.kind == "diff" then
 				return diff_view(v)
 			end
-			local fetched: Source = { text = table.concat(v.lines or {}, "\n"), more = v.more or 0 }
+			local fetched: Source = {
+				text = if type(v.text) == "string" then v.text else table.concat(normalize_lines(v.lines), "\n"),
+				more = if type(v.more) == "number" then v.more else 0,
+			}
 			return output_view(now().id, function(): Source
 				return fetched
 			end, now)
