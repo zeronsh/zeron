@@ -1,8 +1,3 @@
-//! A session's companions in demo mode, end to end through the client's
-//! real paths: terminals (open, type, resume after a drop, close),
-//! subagents (listed off the transcript, followed live and frozen) and side
-//! chats (fresh and forked).
-
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -80,7 +75,6 @@ fn a_terminal_opens_on_the_chats_host_runs_commands_and_closes() {
     wait_for("the prompt", Duration::from_secs(5), || {
         screen.text().contains("❯")
     });
-    // Keys typed one by one go out batched, in order.
     for b in "echo hi from the phone\r".bytes() {
         link.write(vec![b]);
     }
@@ -88,7 +82,6 @@ fn a_terminal_opens_on_the_chats_host_runs_commands_and_closes() {
         screen.text().matches("hi from the phone").count() >= 2
     });
 
-    // A second viewer resuming after everything seen gets only what's new.
     let late = Arc::new(Screen::default());
     let seen = screen.updates.lock().unwrap().len() as u64;
     let _resumed = client.attach_terminal(info.clone(), seen, late.clone());
@@ -100,7 +93,6 @@ fn a_terminal_opens_on_the_chats_host_runs_commands_and_closes() {
 
     link.close();
     wait_for("the exit", Duration::from_secs(5), || screen.exited());
-    // The host forgot it: reattaching says so.
     let gone = Arc::new(Screen::default());
     let _again = client.attach_terminal(info, 0, gone.clone());
     wait_for("gone", Duration::from_secs(5), || {
@@ -146,7 +138,6 @@ fn subagents_list_off_the_transcript_and_open_live_or_frozen() {
     assert_eq!(agents[0].kind.as_deref(), Some("Explore"));
     assert_eq!(agents[2].kind, None, "general-purpose isn't worth naming");
 
-    // Finished: its uploaded copy, whole, once.
     let frozen = Arc::new(Transcript::default());
     let _a = client
         .watch_subagent(
@@ -163,7 +154,6 @@ fn subagents_list_off_the_transcript_and_open_live_or_frozen() {
     assert_eq!(first[0].role, MessageRole::User, "it opens with its task");
     assert_eq!(first.last().unwrap().status, Some(MessageStatus::Complete));
 
-    // Running: the live doc, growing.
     let live = Arc::new(Transcript::default());
     let _b = client
         .watch_subagent(
@@ -209,7 +199,6 @@ fn side_chats_start_fresh_or_fork_the_conversation() {
         "side chats stay off the front page"
     );
 
-    // A side chat's own side chat hangs off the root.
     let nested = client.create_side_chat(&fresh).unwrap();
     assert_eq!(
         client
@@ -257,7 +246,6 @@ fn a_close_still_reaches_the_host_when_the_link_is_dropped_at_once() {
     wait_for("the prompt", Duration::from_secs(5), || {
         screen.text().contains("❯")
     });
-    // What the phone does on Close Terminal: close, then forget the link.
     link.write(b"echo bye".to_vec());
     link.close();
     drop(link);
@@ -289,7 +277,6 @@ fn a_paste_past_the_hosts_write_cap_arrives_whole_and_in_order() {
         screen.text().contains("❯")
     });
     let before = screen.text().len();
-    // 150 KB in one write, then a marker: three host writes, in order.
     let mut paste = "x".repeat(150_000);
     paste.push('Z');
     link.write(paste.into_bytes());

@@ -1,13 +1,4 @@
--- Zeron's own `/` commands, beside the agent's (crates/ui/src/composer.rs
--- `WorkspaceCommand`, run by shell.rs): each does something in the window
--- rather than going to the agent. Taken from the list, a command runs at
--- once and its token goes, the rest of the draft staying (nothing is sent);
--- a draft that is only the command (`/model`) runs it as it's sent. Where
--- the agent has a command of the same name, the agent's keeps it and
--- Zeron's is `/zeron:name`. Those for a chat (files, terminal, rename,
--- stop) are offered only in one.
---
--- (`/diff` is left out until the panel has a changes tab.)
+-- Zeron's own `/` commands, beside the agent's (crates/ui/src/composer.rs `WorkspaceCommand`, run by shell.rs): each does something in the window rather than goin
 
 local locale = require("@ds/locale")
 
@@ -26,10 +17,6 @@ M.CATALOG = {
 	{ name = "stop", detail = "Zeron: stop the active run", chat = true },
 } :: { Command }
 
--- The rows the `/` list ends with: Zeron's commands, named clear of the
--- agent's (`taken`: the names it uses), in a chat or not. (Each `detail`
--- in the locale shown, chat.zeron_commands.<name>; the catalog keeps the
--- English.)
 function M.rows(taken: { [string]: boolean }, in_chat: boolean): { any }
 	local out = {}
 	for _, c in M.CATALOG do
@@ -45,7 +32,6 @@ function M.rows(taken: { [string]: boolean }, in_chat: boolean): { any }
 			label = `/{name}`,
 			detail = locale.s(`chat.zeron_commands.{c.name}`),
 			icon = "command",
-			-- (Taken, its token goes: ds/mention_tokens.)
 			consume = true,
 			zeron = c.name,
 		})
@@ -53,8 +39,6 @@ function M.rows(taken: { [string]: boolean }, in_chat: boolean): { any }
 	return out
 end
 
--- The command a whole draft is, if any: its own token, nothing before it
--- (a draft indented is words, as Zeron's reads it), only space after.
 function M.of_text(text: string, rows: { any }): string?
 	local token = string.match(text, "^/([%w%./_:%-]+)%s*$")
 	if not token then
@@ -68,9 +52,6 @@ function M.of_text(text: string, rows: { any }): string?
 	return nil
 end
 
--- Runs Zeron's command `name` for the chat `session` (if one is open).
--- (Its modules looked up as it runs: the shell's and the panel's require
--- the chat page's.)
 function M.run(name: string, session: string?)
 	local req: any = require
 	if name == "model" then

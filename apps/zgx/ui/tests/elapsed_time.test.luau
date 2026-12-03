@@ -1,6 +1,3 @@
--- A running timer counts to the second, however long it has run: seeing the
--- seconds go is how you know it's working.
-
 test("a running timer always shows its seconds", function()
 	local app = mount("elapsed_fixture.luau")
 	app:frames(2)

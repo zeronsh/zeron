@@ -1,7 +1,3 @@
-//! Terminals on other devices: the hub lives in `zeron-term-link` (the
-//! phone runs the same one); this engine supplies its relay and its direct
-//! peers.
-
 pub use zeron_term_link::remote::*;
 
 #[cfg(all(test, unix))]
@@ -31,16 +27,12 @@ mod tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// One remote device: real PTYs behind a switchable direct path and an
-    /// always-up relay, counting which path carried each write.
     struct Host {
         terminals: Terminals,
         direct_up: AtomicBool,
         changed: tokio::sync::Notify,
         links: Mutex<Vec<tokio::task::JoinHandle<()>>>,
         relay_writes: AtomicUsize,
-        /// The next direct link accepts the attach, then goes dark: input
-        /// and pings vanish, as on a network that just died.
         black_hole: AtomicBool,
     }
 
@@ -59,7 +51,6 @@ mod tests {
             self.direct_up.store(up, Ordering::SeqCst);
             self.changed.notify_waiters();
         }
-        /// Sever every live direct link (a network change mid-session).
         fn cut_links(&self) {
             for link in lock(&self.links).drain(..) {
                 link.abort();
@@ -73,7 +64,6 @@ mod tests {
             self.direct_up.load(Ordering::SeqCst)
         }
         async fn open(&self, _device: &str, service: &str) -> anyhow::Result<BoxIo> {
-            // Pairing: wait until the path exists.
             loop {
                 let changed = self.changed.notified();
                 if self.direct_up.load(Ordering::SeqCst) {
@@ -90,7 +80,6 @@ mod tests {
                 lock(&self.links).push(tokio::spawn(async move {
                     use tokio::io::{AsyncReadExt, AsyncWriteExt};
                     let (mut read, mut write) = tokio::io::split(host);
-                    // Answer the attach's ping (kind 19 = PONG), then nothing.
                     let _ = write
                         .write_all(&[19, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0])
                         .await;
@@ -249,7 +238,6 @@ mod tests {
         assert!(host.relay_writes.load(Ordering::SeqCst) > 0);
 
         host.set_direct(true);
-        // The upgrade lands between relay events; wait until writes take it.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         while !viewer.hub.direct_attached("host", &viewer.id) {
             assert!(tokio::time::Instant::now() < deadline, "never upgraded");
@@ -276,8 +264,6 @@ mod tests {
 
         host.set_direct(false);
         host.cut_links();
-        // Writes queue on the relay once the link is gone; the stream itself
-        // carries on without the viewer resubscribing.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         while viewer.hub.direct_attached("host", &viewer.id) {
             assert!(tokio::time::Instant::now() < deadline, "loss not noticed");
@@ -296,10 +282,7 @@ mod tests {
         host.black_hole.store(true, Ordering::SeqCst);
         let mut viewer = Viewer::open(&host).await;
         host.set_direct(false);
-        // Typed into the dead link: nothing acknowledges it.
         viewer.type_line("echo sw''allowed-$((5+5))\n");
-        // Silence detection drops the link, the relay takes over and
-        // replays the unacknowledged input.
         viewer.until("swallowed-10").await;
         viewer.type_line("echo ne''xt\n");
         viewer.until("next").await;
@@ -332,8 +315,6 @@ mod tests {
         );
     }
 
-    /// The phone's side of a real WebRTC pair: a viewer's peers that serve
-    /// nothing, whose network can be "changed" (every connection dropped).
     struct PeerDirect {
         peers: zeron_preview::peer::Peers,
         changes: tokio::sync::watch::Sender<u64>,
@@ -362,11 +343,6 @@ mod tests {
         }
     }
 
-    /// The whole direct path for real: a terminal on a host reached over an
-    /// actual WebRTC pair (host candidates on loopback), moving onto the
-    /// direct link, back to the relay when the viewer's network changes, and
-    /// onto a fresh direct link at the next wake — every keystroke run once,
-    /// every output seq delivered once, in order.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_terminal_rides_a_real_webrtc_pair_through_a_network_change() {
         let host = Host::new();
@@ -386,7 +362,6 @@ mod tests {
         phone_peers
             .set_udp_addrs(vec!["127.0.0.1:0".into()])
             .unwrap();
-        // Signaling, in process: each side's messages reach the other.
         let to_phone = phone_peers.clone();
         let forward_host = tokio::spawn(async move {
             while let Some(message) = host_out.recv().await {
@@ -441,7 +416,6 @@ mod tests {
             }
         };
 
-        // Not paired yet: the relay starts it, pairing upgrades it.
         wait_path(&mut path, TerminalPath::Direct).await;
         let relayed = host.relay_writes.load(Ordering::SeqCst);
         let started = std::time::Instant::now();
@@ -454,8 +428,6 @@ mod tests {
         );
         assert!(started.elapsed() < Duration::from_secs(2));
 
-        // The phone's network changes: its connections are gone. The stream
-        // carries on over the relay, then the wake re-pairs it directly.
         phone_peers.clear().await;
         wait_path(&mut path, TerminalPath::Relay).await;
         viewer.type_line("echo du''ring-$((2+2))\n");
@@ -481,9 +453,6 @@ mod tests {
         forward_phone.abort();
     }
 
-    /// Keystroke → echo through the whole hub (link framing, the host's PTY
-    /// and batcher, a real shell): direct over an actual WebRTC pair
-    /// (loopback), and over the in-process relay.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[ignore = "benchmark"]
     async fn bench_keystroke_echo() {

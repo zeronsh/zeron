@@ -1,21 +1,15 @@
--- The lightbox: pictures opened from where they are, a message's
--- thumbnails and the composer's chips, and pictures of every shape and size
--- (a tiny icon, a tall one, a wide one, pixels to look at closely).
-
 local Lightbox = require("@ds/lightbox")
 local cargo = require("@ds/composer_cargo")
 local kit = require("@demos/kit")
 
 type Item = Lightbox.Item
 
--- A message's pictures, as its thumbnails show them.
 local MESSAGE: { Item } = {
 	{ src = "assets/composer/shell.png", name = "Screenshot 2026-10-30 at 11.42.07.png", w = 868, h = 617 },
 	{ src = "assets/composer/transcript.png", name = "Screenshot 2026-10-30 at 11.43.52.png", w = 868, h = 617 },
 	{ src = "assets/art/plate-1-night.jpg", name = "plate-1-night.jpg" },
 }
 
--- Every shape and size.
 local SHAPES: { Item } = {
 	{ src = "assets/favicons/zeron.png", name = "zeron.png (64 × 64)" },
 	{ src = "assets/lightbox/tall.png", name = "tall.png (520 × 1800)" },
@@ -23,7 +17,6 @@ local SHAPES: { Item } = {
 	{ src = "assets/lightbox/pixels.png", name = "pixels.png (1200 × 800)" },
 }
 
--- The composer's chips (ds/composer_cargo), opening the pictures among them.
 local CARGO = ui.state("lb_cargo", {
 	{ id = "lb-shell", kind = "image", name = "Screenshot 2026-10-30 at 11.42.07.png", src = "assets/composer/shell.png", meta = "PNG · 868 × 617" },
 	{ id = "lb-dock", kind = "file", name = "composer_dock.rs", meta = "Rust · 48 KB" },
@@ -42,7 +35,6 @@ local function cargo_images(): ({ Item }, { [string]: number })
 	return out, at
 end
 
--- A message's thumbnail: Zeron's size and corner, a hairline over its edge.
 local function thumb(group: string, items: { Item }, i: number, w: string, h: string, radius: string): Node
 	local r = ui.theme.get(string.sub(radius, 2)) :: number
 	return Lightbox.Thumb {

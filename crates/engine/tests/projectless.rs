@@ -1,11 +1,3 @@
-//! "Don't work in a project" against a real engine: a chat minted through the
-//! UI's exact wire shape (`Mutate createChat` with a `deviceId` and no
-//! `spaceId`) gets its own scratch folder (`~/.zeron/scratch/<date>-<id>`),
-//! spawns its run there, and never mints a space row — the two failure modes
-//! of pre-#40 engines (a phantom project at root, and the run dying on the
-//! literal `~`). Chats from before scratch folders keep `~` and the host's
-//! REAL home dir, so their harness sessions still resume.
-
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -25,8 +17,6 @@ const CHAT: &str = "chat-projectless";
 
 type RequestLog = Arc<Mutex<Vec<RunRequest>>>;
 
-/// Records every `RunRequest` it receives (the cwd probe), then completes a
-/// one-line turn.
 struct RecordingHarness {
     requests: RequestLog,
 }
@@ -110,8 +100,6 @@ fn complete_assistant_count(core: &EngineCore) -> usize {
         .count()
 }
 
-/// Where a projectless chat's run spawns: the host's home for a legacy `~`
-/// row, else its scratch folder under the engine data dir.
 fn expected_cwd(chat_cwd: &str, data_dir: &std::path::Path) -> String {
     if chat_cwd == "~" {
         return std::env::var("HOME").expect("HOME set in test env");
@@ -153,8 +141,6 @@ async fn projectless_terminal_resolves_home_and_preserves_explicit_paths() {
     let client = zeron_rpc::memory_client(core.rpc_service());
     let home = std::env::var("HOME").expect("HOME set in test env");
 
-    // `None` expects the chat's own scratch folder: a new chat with no cwd,
-    // or `~` from an older client, never runs in home.
     for (chat_id, cwd, expected) in [
         ("default-home", None, None),
         ("home-slash", Some("~/".to_string()), None),
@@ -189,7 +175,6 @@ async fn projectless_terminal_resolves_home_and_preserves_explicit_paths() {
         let chat_cwd = chat.cwd.clone().unwrap();
         let expected =
             expected.unwrap_or_else(|| expected_cwd(&chat_cwd, &tmp.path().join("data")));
-        // Compare paths to tolerate the trailing slash from joining ~/.
         assert_eq!(
             std::path::Path::new(session["cwd"].as_str().unwrap()),
             std::path::Path::new(&expected)
@@ -211,7 +196,6 @@ async fn projectless_terminal_resolves_home_and_preserves_explicit_paths() {
         assert_eq!(chat.space_id, None);
     }
 
-    // The existing fallback for a chat without metadata remains available.
     let session = client
         .call(
             methods::OPEN_TERMINAL,
@@ -265,11 +249,8 @@ async fn projectless_command_before_metadata_survives_restart_and_resume() {
 
 #[derive(Clone, Copy, PartialEq)]
 enum Mode {
-    /// createChat, then the run.
     CreateFirst,
-    /// The run claims the chat before createChat lands.
     CommandFirst,
-    /// A chat from before scratch folders: its row says `~`.
     Legacy,
 }
 
@@ -290,8 +271,6 @@ async fn exercise_projectless(mode: Mode) {
     )
     .expect("engine core assembles");
 
-    // The composer's exact wire shape for "Don't work in a project": a
-    // deviceId, no spaceId, no cwd.
     let client = zeron_rpc::memory_client(core.rpc_service());
     if !command_first {
         client
@@ -307,7 +286,6 @@ async fn exercise_projectless(mode: Mode) {
             .expect("createChat without a space");
     }
     if !command_first {
-        // Pre-title so the auto-titler's own harness request stays out of the log.
         core.workspace
             .rename_chat(CHAT, "Pre-titled")
             .expect("rename chat");
@@ -328,8 +306,6 @@ async fn exercise_projectless(mode: Mode) {
             assert!(core.workspace.set_chat_cwd(CHAT, "~").unwrap());
         }
     }
-    // Run as an older composer sends it: `~`. The host runs a scratch chat
-    // in its folder regardless.
     let queue_turn = |core: &EngineCore, message_id: &str| {
         core.doc_host
             .queue_command(
@@ -371,7 +347,6 @@ async fn exercise_projectless(mode: Mode) {
     assert_eq!(mode == Mode::Legacy, chat_cwd == "~");
     assert!(mode == Mode::Legacy || zeron_proto::projectless::is_scratch_cwd(&chat_cwd));
     assert_eq!(chat.device_id, core.device_id);
-    // Simulate the metadata arriving after the command and a retry.
     for _ in 0..2 {
         client
             .call(
@@ -384,8 +359,6 @@ async fn exercise_projectless(mode: Mode) {
             .unwrap();
     }
 
-    // The harness must see a real folder (the scratch folder, or a legacy
-    // chat's home), not the literal `~`.
     let cwds: Vec<String> = requests
         .lock()
         .expect("request log")
@@ -399,7 +372,6 @@ async fn exercise_projectless(mode: Mode) {
         "run spawns from the expanded folder"
     );
 
-    // And no phantom project: the flow must not mint any space row.
     let spaces = core.workspace.read_spaces().expect("read spaces");
     assert!(
         spaces.is_empty(),

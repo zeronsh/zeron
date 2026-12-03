@@ -1,14 +1,3 @@
-//! Delta frames for `WatchDocMessages`.
-//!
-//! The watch used to re-serialize the entire transcript on every 120ms commit
-//! tick (measured at 1.13MB per frame on a 1.6MB chat, ~4 copies deep through
-//! the RPC hop). A frame is now either a full `reset` (first frame, and the
-//! fallback when a diff would approach transcript size) or the changed
-//! entries only — during streaming that is one entry per tick.
-//!
-//! Both viewports share this module (the `zeron_proto::view` rule: derivations
-//! that must not diverge per surface live in one place).
-
 use serde::{Deserialize, Serialize};
 use std::borrow::Borrow;
 use std::collections::HashMap;
@@ -16,8 +5,6 @@ use std::collections::HashMap;
 use crate::parts::MessagePart;
 use crate::schema::SessionMessageEntry;
 
-/// Transcript changes and the current host-owned context snapshot travel together.
-/// Older readers ignore `contextUsage`; older hosts decode as unknown usage.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TranscriptUpdate {
@@ -25,23 +12,16 @@ pub struct TranscriptUpdate {
     pub frame: TranscriptFrame,
     #[serde(default)]
     pub context_usage: Option<zeron_proto::ContextUsage>,
-    /// Historical content included in this update, independent of reset/delta
-    /// encoding. Omitted on ordinary live updates and by older engines.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replay_baseline: Option<TranscriptBaseline>,
 }
 
-/// Compact presentation watermark: stable part ids and text byte lengths.
-/// Keeping the cutoff (rather than a one-frame boolean) lets a viewport
-/// coalesce historical and live updates without animating the history or
-/// swallowing the first live arrival. No transcript text is duplicated.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TranscriptBaseline {
     pub entries: HashMap<String, HashMap<String, usize>>,
 }
 
 impl TranscriptBaseline {
-    /// Fully historical entries can reuse the viewport's already parsed rows.
     pub fn covers(&self, entry: &SessionMessageEntry) -> bool {
         let Some(parts) = self.entries.get(&entry.id) else {
             return false;
@@ -80,8 +60,6 @@ impl TranscriptBaseline {
         }
     }
 
-    /// Reconstruct just the historical prefix from the current content.
-    /// Invalid/stale byte cutoffs never slice through a UTF-8 character.
     pub fn historical_entry(&self, entry: &SessionMessageEntry) -> Option<SessionMessageEntry> {
         let parts = self.entries.get(&entry.id)?;
         let mut historical = entry.clone();
@@ -102,11 +80,6 @@ impl TranscriptBaseline {
     }
 }
 
-/// The part of a transcript a reader asked for (`WatchDocMessages {window}`):
-/// the newest `limit` entries, skipping the newest `offset`, and with `after`
-/// only those positioned after that entry. Frames then carry just this slice,
-/// so what a reader pays doesn't grow with the chat. Older hosts ignore the
-/// param and send everything; [`Self::apply`] gives a reader the same slice.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TranscriptWindow {
@@ -117,16 +90,11 @@ pub struct TranscriptWindow {
     pub after: Option<String>,
 }
 
-/// What a window's reader can't see from the slice itself. Sent as `window`
-/// beside the frame; its presence says the host applied the window.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TranscriptWindowInfo {
-    /// Entries in the whole transcript.
     pub total: usize,
-    /// How many entries sit before the slice.
     pub start: usize,
-    /// The newest unanswered question anywhere in the transcript.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_input: Option<PendingInput>,
 }
@@ -147,7 +115,6 @@ impl TranscriptWindow {
         }
     }
 
-    /// Entries after `id`: nothing until `id` lands in the transcript.
     pub fn after(id: impl Into<String>, limit: usize) -> Self {
         Self {
             limit,
@@ -197,7 +164,6 @@ fn pending_input<E: Borrow<SessionMessageEntry>>(entries: &[E]) -> Option<Pendin
     })
 }
 
-/// One `WatchDocMessages` stream item.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum TranscriptFrame {
@@ -211,22 +177,12 @@ pub enum TranscriptFrame {
         append: Vec<TextAppend>,
         #[serde(default)]
         remove: Vec<String>,
-        /// Parts of an entry replaced or added, the entry otherwise as it
-        /// was: a tool call arriving or finishing in a long reply sends that
-        /// call alone, not the reply. Only to a consumer that asked for them
-        /// (`DiffOptions::part_patches`); never sent empty, so an older
-        /// reader never sees the field.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         parts: Vec<PartPatch>,
-        /// Expected transcript length after applying this frame — the desync
-        /// tripwire: a consumer that lands elsewhere resubscribes for a reset.
         count: usize,
     },
 }
 
-/// One part of entry `entry` set at `at` (from 0): a part there replaced (the
-/// same part, changed), or one added at its end (`at` its part count). `len`
-/// is the entry's part count after the frame's patches (desync tripwire).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PartPatch {
     pub entry: String,
@@ -235,33 +191,22 @@ pub struct PartPatch {
     pub len: usize,
 }
 
-/// What a consumer of `WatchDocMessages` takes beyond the original frames.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct DiffOptions {
-    /// Part patches (`TranscriptFrame::Delta::parts`) for an entry whose
-    /// header and part order are unchanged, rather than the entry whole.
     pub part_patches: bool,
 }
 
-/// An inserted or replaced entry, positioned after `after` (`None` = head).
-/// Anchors are prior upserts of the same frame or unchanged entries, so
-/// applying upserts in frame order always finds them settled.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TranscriptUpsert {
     pub after: Option<String>,
     pub entry: SessionMessageEntry,
 }
 
-/// A pure text-tail append to one part — the streaming hot path. Entry-level
-/// upserts re-send the whole live entry per tick, which for a long single
-/// reply is the whole reply again (continuations re-join before the watch);
-/// this carries only the new tokens.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TextAppend {
     pub entry: String,
     pub part: String,
     pub text: String,
-    /// Total text length of the part after the append (desync tripwire).
     pub len: usize,
 }
 
@@ -281,10 +226,6 @@ impl TranscriptFrame {
     }
 }
 
-/// When `next` is `prev` plus text appended to exactly one text-bodied part
-/// (text or reasoning; same position, all other fields and parts identical),
-/// the change is a [`TextAppend`]. Any other difference falls back to a full
-/// upsert.
 fn try_text_append(prev: &SessionMessageEntry, next: &SessionMessageEntry) -> Option<TextAppend> {
     if prev.id != next.id
         || prev.role != next.role
@@ -322,10 +263,6 @@ fn try_text_append(prev: &SessionMessageEntry, next: &SessionMessageEntry) -> Op
     append
 }
 
-/// When `next` is `prev` with some of its parts changed in place (each the
-/// same part, by id) and/or parts added at its end, its header the same: those
-/// parts alone, as patches. `None` for any other change (a part removed or
-/// moved, the status or duration changed): the entry is sent whole.
 fn try_part_patches(prev: &SessionMessageEntry, next: &SessionMessageEntry) -> Option<Vec<PartPatch>> {
     if prev.id != next.id
         || prev.role != next.role
@@ -354,16 +291,10 @@ fn try_part_patches(prev: &SessionMessageEntry, next: &SessionMessageEntry) -> O
     Some(patches)
 }
 
-/// Diff two transcript states into a frame. An entry is upserted when it is
-/// new, its content changed, or its predecessor changed (a Loro list merge can
-/// interleave a remote entry mid-list). Falls back to `Reset` when the delta
-/// would carry most of the transcript anyway.
 pub fn diff_transcript<E: Borrow<SessionMessageEntry>>(prev: &[E], next: &[E]) -> TranscriptFrame {
     diff_transcript_with(prev, next, DiffOptions::default())
 }
 
-/// `diff_transcript`, with what the consumer takes beyond the original
-/// frames (`options`).
 pub fn diff_transcript_with<E: Borrow<SessionMessageEntry>>(
     prev: &[E],
     next: &[E],
@@ -392,7 +323,6 @@ pub fn diff_transcript_with<E: Borrow<SessionMessageEntry>>(
         match prev_by_id.get(entry.id.as_str()) {
             Some((prev_ix, prev_entry)) => {
                 let prev_after = prev_ix.checked_sub(1).map(|p| prev[p].id.as_str());
-                // (The same shared entry is the same without looking.)
                 let same = std::ptr::eq(*prev_entry, entry) || *prev_entry == entry;
                 if same && prev_after == after {
                     continue;
@@ -422,7 +352,6 @@ pub fn diff_transcript_with<E: Borrow<SessionMessageEntry>>(
         }
     }
 
-    // A delta touching most rows serializes like a reset but applies slower.
     if upsert.len() * 2 >= next.len().max(1) && next.len() > 4 {
         return TranscriptFrame::reset(&next);
     }
@@ -435,10 +364,6 @@ pub fn diff_transcript_with<E: Borrow<SessionMessageEntry>>(
     }
 }
 
-/// A digest of an entry as JSON, the same in every process and build (the
-/// app keeps one for each entry it holds): FNV-1a over the value, an
-/// object's fields in key order. Two equal values always agree; a different
-/// one almost never does.
 pub fn entry_sum(json: &serde_json::Value) -> u64 {
     struct Fnv(u64);
     impl Fnv {
@@ -491,9 +416,6 @@ pub fn entry_sum(json: &serde_json::Value) -> u64 {
     h.0
 }
 
-/// A digest of the entries' order (their ids, in order), the same in the
-/// app (`order_sum`): a reader that applied a `since` frame checks it holds
-/// the rows in the engine's order, and asks for them whole if not.
 pub fn order_sum<'a>(ids: impl IntoIterator<Item = &'a str>) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for id in ids {
@@ -505,14 +427,10 @@ pub fn order_sum<'a>(ids: impl IntoIterator<Item = &'a str>) -> u64 {
     h
 }
 
-/// [`entry_sum`] of an entry as it's sent.
 pub fn entry_sum_of(entry: &SessionMessageEntry) -> u64 {
     serde_json::to_value(entry).map_or(0, |json| entry_sum(&json))
 }
 
-/// What a reader holding `known` (each entry's id and [`entry_sum`], in
-/// order) needs to have `next`: a delta of the entries that differ (or
-/// moved), not the transcript. A reset when that's most of it.
 pub fn delta_from_known<E: Borrow<SessionMessageEntry>>(
     known: &[(String, u64)],
     next: &[E],
@@ -524,9 +442,6 @@ pub fn delta_from_known<E: Borrow<SessionMessageEntry>>(
         .map(|(i, (id, sum))| (id.as_str(), (i, *sum)))
         .collect();
     let next_ids: std::collections::HashSet<&str> = next.iter().map(|e| e.id.as_str()).collect();
-    // The entries both hold must stand in the same order (an upsert places
-    // an entry after its new predecessor, and an entry whose predecessor is
-    // unchanged is left where the reader has it). If not, it's sent whole.
     let both_known = known.iter().map(|(id, _)| id.as_str()).filter(|id| next_ids.contains(id));
     let both_next = next.iter().map(|e| e.id.as_str()).filter(|id| known_at.contains_key(id));
     if !both_known.eq(both_next) {
@@ -554,23 +469,11 @@ pub fn delta_from_known<E: Borrow<SessionMessageEntry>>(
     TranscriptFrame::Delta { upsert, append: Vec::new(), remove, parts: Vec::new(), count: next.len() }
 }
 
-/// For a reader holding `known` (as [`delta_from_known`] takes it), what it
-/// can be sent from the transcript's newest entries alone (`tail`: whole
-/// entries, a suffix of the transcript) before the rest is read: the entries
-/// it holds that changed, and the new ones after the last of `tail` it holds
-/// (in order, newest last). Sent as an opening tail (`historyPending`), which
-/// a reader holding rows takes into them: each it holds replaced where it
-/// is, each new one put after them all. (A new entry before one it holds
-/// would land out of place: it's left for the whole delta.)
-///
-/// Returns them, and `known` as the reader holds it once it has taken them:
-/// what the whole delta that follows is measured from.
 pub fn tail_since_known<E: Borrow<SessionMessageEntry>>(
     known: &[(String, u64)],
     tail: &[E],
 ) -> (Vec<SessionMessageEntry>, Vec<(String, u64)>) {
     let tail: Vec<&SessionMessageEntry> = tail.iter().map(Borrow::borrow).collect();
-    // (The reader takes a tail entry into the first row with its id.)
     let mut known_at: HashMap<&str, usize> = HashMap::with_capacity(known.len());
     for (i, (id, _)) in known.iter().enumerate() {
         known_at.entry(id.as_str()).or_insert(i);
@@ -605,13 +508,10 @@ pub fn tail_since_known<E: Borrow<SessionMessageEntry>>(
     (sent, holds)
 }
 
-/// A frame that could not be applied cleanly — the consumer's copy has
-/// diverged (skew, missed frame) and it should resubscribe for a reset.
 #[derive(Debug, thiserror::Error)]
 #[error("transcript delta desync: {0}")]
 pub struct TranscriptDesync(pub String);
 
-/// Apply a frame in place. On any error the state is unreliable — resubscribe.
 pub fn apply_transcript_frame(
     current: &mut Vec<SessionMessageEntry>,
     frame: TranscriptFrame,
@@ -739,7 +639,6 @@ mod tests {
 
     fn apply(prev: &[SessionMessageEntry], next: &[SessionMessageEntry]) {
         let frame = diff_transcript(prev, next);
-        // Round-trip through JSON: the wire shape must survive serde.
         let json = serde_json::to_value(&frame).unwrap();
         let frame: TranscriptFrame = serde_json::from_value(json).unwrap();
         let mut current = prev.to_vec();
@@ -747,12 +646,9 @@ mod tests {
         assert_eq!(&current, next);
     }
 
-    /// A reader that kept a transcript (as the JSON it was sent) and says
-    /// what it holds gets only what changed, and lands on the transcript.
     #[test]
     fn a_reader_with_a_kept_copy_gets_what_changed() {
         let was: Vec<_> = (0..40).map(|i| entry(&format!("e{i}"), &format!("words {i}"))).collect();
-        // As the reader holds it: the wire's JSON, its sums of that.
         let sent = serde_json::to_value(TranscriptFrame::reset(&was)).unwrap();
         let known: Vec<(String, u64)> = sent["reset"]
             .as_array()
@@ -770,7 +666,6 @@ mod tests {
             panic!("expected a delta, got a reset");
         };
         let ids: Vec<&str> = upsert.iter().map(|u| u.entry.id.as_str()).collect();
-        // (e11 is upserted: its predecessor changed.)
         assert_eq!(ids, ["e3", "e11", "new-mid", "e21", "new-end"]);
         assert_eq!(remove, &["e10".to_owned()]);
         let frame: TranscriptFrame =
@@ -778,30 +673,22 @@ mod tests {
         let mut current = was.clone();
         apply_transcript_frame(&mut current, frame).unwrap();
         assert_eq!(current, now);
-        // Nothing changed: an empty delta.
         assert!(delta_from_known(&known, &was).is_empty_delta());
-        // Most of it unknown (another engine's sums): a reset, as before.
         let strangers: Vec<_> = known.iter().map(|(id, _)| (id.clone(), 7)).collect();
         assert!(matches!(delta_from_known(&strangers, &now), TranscriptFrame::Reset { .. }));
     }
 
-    /// `entry_sum` of `{"id":"x","n":1.5,"p":[{"k":"t","v":null}]}`.
     const PINNED_SUM: u64 = 0xec67_0b99_244f_a276;
 
-    /// Rows the reader holds in another order than the engine (an opening
-    /// tail appended after older rows, a concurrent insert) get the whole
-    /// copy, never a delta that would leave them out of order.
     #[test]
     fn a_reader_holding_rows_in_another_order_gets_them_whole() {
         let row = |id: &str| entry(id, id);
         let sums = |rows: &[SessionMessageEntry]| -> Vec<(String, u64)> {
             rows.iter().map(|e| (e.id.clone(), entry_sum_of(e))).collect()
         };
-        // The review's case: the reader has [A,B,C,P,X], the engine [A,P,X,B,C].
         let held = [row("A"), row("B"), row("C"), row("P"), row("X")];
         let engine = [row("A"), row("P"), row("X"), row("B"), row("C")];
         assert!(matches!(delta_from_known(&sums(&held), &engine), TranscriptFrame::Reset { .. }));
-        // Same order with an insert and a removal: still a delta.
         let held: Vec<_> = (0..20).map(|i| row(&format!("r{i}"))).collect();
         let mut engine = held.clone();
         engine.remove(7);
@@ -817,7 +704,6 @@ mod tests {
         );
         assert_ne!(order_sum(["A", "B"]), order_sum(["B", "A"]));
         assert_ne!(order_sum(["AB"]), order_sum(["A", "B"]));
-        // Pinned: the app's `order_sum` gives the same.
         assert_eq!(order_sum(["a", "b"]), ORDER_PINNED);
     }
 
@@ -830,7 +716,6 @@ mod tests {
         let c: serde_json::Value = serde_json::from_str(r#"{"p":[{"v":null,"k":"u"}],"n":1.5,"id":"x"}"#).unwrap();
         assert_eq!(entry_sum(&a), entry_sum(&b));
         assert_ne!(entry_sum(&a), entry_sum(&c));
-        // Pinned: the app (apps/zgx `sum_of`) computes the same.
         assert_eq!(entry_sum(&a), PINNED_SUM);
     }
 
@@ -850,7 +735,6 @@ mod tests {
         let b = entry("b", "2");
         let c = entry("c", "3");
         apply(&[a.clone(), b.clone(), c.clone()], &[a.clone(), c.clone()]);
-        // Remote merge lands b between a and c.
         apply(&[a.clone(), c.clone()], &[a, b, c]);
     }
 
@@ -867,7 +751,6 @@ mod tests {
                 remove,
                 ..
             } => {
-                // The hot path: only the new tokens travel, never the entry.
                 assert!(upsert.is_empty());
                 assert_eq!(append.len(), 1);
                 assert_eq!(append[0].text, " more");
@@ -904,7 +787,6 @@ mod tests {
 
     #[test]
     fn non_append_change_falls_back_to_upsert() {
-        // Same id but a rewritten (non-prefix) text must re-send the entry.
         let b0 = entry("b", "draft text");
         let b1 = entry("b", "final");
         let frame = diff_transcript(&[b0.clone()], &[b1.clone()]);
@@ -969,8 +851,6 @@ mod tests {
         e
     }
 
-    /// A call arriving and another finishing in a long reply: asked for,
-    /// those two parts alone travel; not asked for, the entry whole, as ever.
     #[test]
     fn a_reply_s_changed_parts_travel_alone_when_asked_for() {
         let a = entry("a", "prompt");
@@ -991,7 +871,6 @@ mod tests {
         let mut current = vec![a.clone(), b0.clone()];
         apply_transcript_frame(&mut current, serde_json::from_value(json).unwrap()).unwrap();
         assert_eq!(current, vec![a.clone(), b1.clone()]);
-        // Not asked for: whole, and no `parts` field on the wire.
         let frame = diff_transcript(&[a.clone(), b0.clone()], &[a.clone(), b1.clone()]);
         let json = serde_json::to_value(&frame).unwrap();
         assert!(json.get("parts").is_none(), "{json}");
@@ -999,8 +878,6 @@ mod tests {
         apply(&[a.clone(), b0], &[a, b1]);
     }
 
-    /// A change parts can't say (the reply settling, a part going) is the
-    /// entry whole even when they're asked for.
     #[test]
     fn other_changes_send_the_entry_whole() {
         let b0 = working(&[tool("t0", None), tool("t1", None)]);
@@ -1125,7 +1002,6 @@ mod context_update_tests {
                 text: "café".into()
             }]
         );
-        // A replaced text can invalidate a former byte boundary.
         entry.parts[0] = MessagePart::Text {
             id: "text".into(),
             text: "🙂🙂".into(),
@@ -1175,7 +1051,6 @@ mod context_update_tests {
             slice_ids(&paged, &entries),
             (vec!["b".to_owned(), "c".to_owned()], 1)
         );
-        // Past either end: empty or clamped, never a panic.
         let past = TranscriptWindow {
             limit: 2,
             offset: 9,
@@ -1193,17 +1068,14 @@ mod context_update_tests {
             slice_ids(&after, &entries),
             (vec!["reply-1".to_owned(), "reply-2".to_owned()], 2)
         );
-        // Newest kept when the turn outruns the limit.
         assert_eq!(
             slice_ids(&TranscriptWindow::after("sent", 1), &entries).0,
             ["reply-2"]
         );
-        // Sent but not landed yet: nothing is a reply, however old the chat.
         assert_eq!(
             slice_ids(&TranscriptWindow::after("later", 10), &entries),
             (vec![], 4)
         );
-        // Landed as the newest: no replies yet.
         assert!(
             slice_ids(&TranscriptWindow::after("reply-2", 10), &entries)
                 .0
@@ -1237,11 +1109,6 @@ mod context_update_tests {
         );
     }
 
-    /// A reader holding rows, sent first what changed among the newest
-    /// entries (taken as the app takes an opening tail: in place, new ones
-    /// after all it holds), then the delta from what it then holds, lands on
-    /// the transcript: whatever changed, wherever, and whatever changed
-    /// between the two reads.
     #[test]
     fn a_reader_takes_the_tail_then_the_rest_and_lands_on_the_transcript() {
         let entry = |id: &str, text: &str| SessionMessageEntry {
@@ -1256,7 +1123,6 @@ mod context_update_tests {
         };
         let held: Vec<_> = (0..30).map(|i| entry(&format!("e{i}"), "done")).collect();
         let known: Vec<(String, u64)> = held.iter().map(|e| (e.id.clone(), entry_sum_of(e))).collect();
-        // The app's `heard_frame` with rows held and `historyPending`.
         let take_tail = |rows: &mut Vec<SessionMessageEntry>, sent: Vec<SessionMessageEntry>| {
             for entry in sent {
                 match rows.iter_mut().find(|e| e.id == entry.id) {
@@ -1265,8 +1131,6 @@ mod context_update_tests {
                 }
             }
         };
-        // `first`: the transcript as the tail is read; `then`: as the whole
-        // read finds it.
         let check = |first: &[SessionMessageEntry], then: &[SessionMessageEntry], tail: usize| {
             let (sent, holds) = tail_since_known(&known, &first[first.len() - tail..]);
             let mut rows = held.clone();
@@ -1282,7 +1146,6 @@ mod context_update_tests {
             assert_eq!(rows, then);
             (sent.into_iter().map(|e| e.id).collect::<Vec<_>>(), frame)
         };
-        // Away: e27 changed, e30 and e31 came, e5 changed, e9 went.
         let mut now = held.clone();
         now[27] = entry("e27", "changed");
         now[5] = entry("e5", "changed");
@@ -1294,22 +1157,16 @@ mod context_update_tests {
         let TranscriptFrame::Delta { upsert, remove, .. } = frame else { panic!("a delta") };
         assert_eq!(upsert.iter().map(|u| u.entry.id.as_str()).collect::<Vec<_>>(), ["e5", "e10"]);
         assert_eq!(remove, ["e9"]);
-        // Nothing changed: nothing first, and the delta is empty.
         let (sent, frame) = check(&held, &held, 8);
         assert!(sent.is_empty() && frame.is_empty_delta());
-        // A new entry before one held (a provider switch's seam, written
-        // before the unanswered prompt): left for the delta, which places it.
         let mut seam = held.clone();
         seam.insert(29, entry("switch", "seam"));
         let (sent, _) = check(&seam, &seam, 8);
         assert!(sent.is_empty());
-        // More new than the tail reads: all of the tail is new, after it all.
         let mut many = held.clone();
         many.extend((30..50).map(|i| entry(&format!("e{i}"), "new")));
         let (sent, _) = check(&many, &many, 8);
         assert_eq!(sent.len(), 8);
-        // Changed between the reads: a new entry gone, a change undone, a
-        // change changed again.
         let mut then = now.clone();
         then.retain(|e| e.id != "e31");
         let at = then.iter().position(|e| e.id == "e27").unwrap();

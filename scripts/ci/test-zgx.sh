@@ -1,28 +1,4 @@
 #!/usr/bin/env bash
-# The apps/zgx tests CI runs (.github/workflows/zgx-tests.yml), with the known
-# failures in scripts/ci/zgx-known-failures.txt let through:
-#
-#   scripts/ci/test-zgx.sh rust      cargo test --bin zeron-zgx (its unit tests,
-#                                    src/plugins/*_tests.rs among them), the
-#                                    known ones skipped by exact name
-#   scripts/ci/test-zgx.sh tests     cargo test --test '*' (apps/zgx/tests/*.rs,
-#                                    the app's integration tests), every binary
-#                                    run however others fail (--no-fail-fast),
-#                                    the known ones skipped by exact name
-#   scripts/ci/test-zgx.sh ui [zgx]  zgx test ui (the Luau UI tests), with the
-#                                    zgx CLI given or on PATH, then each of
-#                                    Zeron's own plugins' (plugins-builtin/<id>/
-#                                    tests, `plugin_tests` below); fails on any
-#                                    FAIL not listed, and names listed ones that
-#                                    pass
-#   scripts/ci/test-zgx.sh plugins [zgx]
-#                                    the plugins' Luau UI tests alone, judged
-#                                    the same way
-#
-# For a targeted run, `ui` and `plugins` take (space-separated):
-#   ZGX_TESTS="control_open orch_map"   only these test files (stems of
-#                                       *.test.luau), in ui/ and the plugins
-#   ZGX_PLUGINS="orchestrators"         only these plugins' tests
 set -euo pipefail
 # Its real path: a plugin's files are where the window finds them only by
 # that (zgx resolves a replacement's folder through links).
@@ -170,8 +146,6 @@ case "${1:-}" in
     skips=()
     while IFS= read -r name; do skips+=(--skip "$name"); done < <(listed rust)
     cd "$root/apps/zgx"
-    # (`${a[@]+…}`: an empty list under `set -u`, which macOS's bash 3.2
-    # calls unbound.)
     exec cargo test --locked --bin zeron-zgx -- --exact ${skips[@]+"${skips[@]}"}
     ;;
   tests)
@@ -185,8 +159,6 @@ case "${1:-}" in
     log="$(mktemp)"
     cd "$root/apps/zgx"
     status=0
-    # (The filter's exit kept out: a targeted run whose tests are all the
-    # plugins' prints nothing here.)
     app_tests "$zgx" 2>&1 | tee "$log" | { grep -vE '^warning: Luau was built with its asserts' || true; } || status=$?
     plugin_tests "$zgx" | tee -a "$log" | grep -vE '^warning: Luau was built with its asserts' || true
     judge "$log" "$status"

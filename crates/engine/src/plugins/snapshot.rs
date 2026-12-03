@@ -1,13 +1,3 @@
-//! Immutable verified copies the app loads from (contract "Snapshot"):
-//! `<plugins>/.loaded/<id>/<hash16>/`.
-//!
-//! A snapshot is trusted only as far as it's checked (R11): every `ensure`
-//! checks one already there against the files it should hold (exactly
-//! those, each its signed hash, no link anywhere, no dot entry), and a
-//! service checks its snapshot again before each load ([`verify_hash`]).
-//! One that fails is removed and made again. Its files are read-only. The
-//! retention sweep never follows a link out of `.loaded` (R25).
-
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -16,7 +6,6 @@ use super::manifest::{MANIFEST_FILE, Manifest};
 use super::signing::{FileHashes, content_hash, sha256_hex};
 
 pub const LOADED_DIR: &str = ".loaded";
-/// How long a superseded snapshot stays for an app that's still reloading.
 pub const KEEP_PREVIOUS: Duration = Duration::from_secs(60);
 
 pub fn snapshot_dir(plugins_dir: &Path, id: &str, hash: &str) -> PathBuf {
@@ -26,21 +15,15 @@ pub fn snapshot_dir(plugins_dir: &Path, id: &str, hash: &str) -> PathBuf {
         .join(&hash[..hash.len().min(16)])
 }
 
-/// Make `<id>/<hash16>/` from the plugin's folder unless it's already there.
-/// Copies into a temp dir, checks every copy against `files`, then renames
-/// it into place: a snapshot is never modified once it exists.
 pub fn ensure(
     plugins_dir: &Path,
     id: &str,
-    // The plugin's own folder, copied from: `<data>/plugins/<id>` for yours,
-    // the app's folder of them for Zeron's own (never under `plugins_dir`).
     source: &Path,
     hash: &str,
     manifest_bytes: &[u8],
     files: &FileHashes,
 ) -> Result<PathBuf, String> {
     let target = snapshot_dir(plugins_dir, id, hash);
-    // The folders above it are real ones (a link would put it anywhere).
     for dir in [plugins_dir.join(LOADED_DIR), plugins_dir.join(LOADED_DIR).join(id)] {
         if std::fs::symlink_metadata(&dir).is_ok_and(|m| !m.is_dir()) {
             remove(&dir);
@@ -66,7 +49,6 @@ pub fn ensure(
             if let Some(dir) = to.parent() {
                 std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
             }
-            // Refuse a link that appeared since the scan.
             let meta = std::fs::symlink_metadata(&from).map_err(|e| e.to_string())?;
             if !meta.file_type().is_file() {
                 return Err(format!("{rel} changed"));
@@ -81,7 +63,6 @@ pub fn ensure(
         read_only(&temp);
         match std::fs::rename(&temp, &target) {
             Ok(()) => Ok(()),
-            // Another rescan made it first (and it's what it should be).
             Err(_) if verify(&target, manifest_bytes, files).is_ok() => {
                 remove(&temp);
                 Ok(())
@@ -95,8 +76,6 @@ pub fn ensure(
     result.map(|()| target)
 }
 
-/// Every file under `dir`, by its `/` path: refused if anything in it is
-/// a link, a dot entry, or neither a file nor a folder.
 fn walk(dir: &Path, prefix: &str, out: &mut BTreeMap<String, PathBuf>) -> Result<(), String> {
     for entry in std::fs::read_dir(dir).map_err(|e| e.to_string())? {
         let entry = entry.map_err(|e| e.to_string())?;
@@ -120,7 +99,6 @@ fn walk(dir: &Path, prefix: &str, out: &mut BTreeMap<String, PathBuf>) -> Result
     Ok(())
 }
 
-/// The snapshot folder itself, a real folder (never a link).
 fn real_dir(dir: &Path) -> Result<(), String> {
     match std::fs::symlink_metadata(dir) {
         Ok(meta) if meta.is_dir() => Ok(()),
@@ -129,8 +107,6 @@ fn real_dir(dir: &Path) -> Result<(), String> {
     }
 }
 
-/// Whether the snapshot at `dir` holds exactly `files` (each its hash)
-/// and `manifest_bytes`, with no link or dot entry anywhere in it.
 pub fn verify(dir: &Path, manifest_bytes: &[u8], files: &FileHashes) -> Result<(), String> {
     real_dir(dir)?;
     let mut found = BTreeMap::new();
@@ -151,9 +127,6 @@ pub fn verify(dir: &Path, manifest_bytes: &[u8], files: &FileHashes) -> Result<(
     Ok(())
 }
 
-/// Whether the snapshot at `dir` is still the version whose content hash
-/// is `hash` (its manifest and every file, nothing more): what a load
-/// checks, knowing only the hash.
 pub fn verify_hash(dir: &Path, hash: &str) -> Result<(), String> {
     real_dir(dir)?;
     let mut found = BTreeMap::new();
@@ -170,7 +143,6 @@ pub fn verify_hash(dir: &Path, hash: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Its files read-only (a nudge; checks are what hold).
 fn read_only(dir: &Path) {
     let mut found = BTreeMap::new();
     if walk(dir, "", &mut found).is_ok() {
@@ -184,8 +156,6 @@ fn read_only(dir: &Path) {
     }
 }
 
-/// Remove `path`: a link as the link (never what it points to), a folder
-/// with its read-only files.
 pub fn remove(path: &Path) {
     let Ok(meta) = std::fs::symlink_metadata(path) else { return };
     if !meta.is_dir() {
@@ -194,7 +164,6 @@ pub fn remove(path: &Path) {
     }
     #[cfg(windows)]
     {
-        // (Windows won't delete a read-only file.)
         fn writable(dir: &Path) {
             for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
                 let Ok(kind) = entry.file_type() else { continue };
@@ -215,7 +184,6 @@ pub fn remove(path: &Path) {
     let _ = std::fs::remove_dir_all(path);
 }
 
-/// Which snapshot each id used last, and since when it was superseded.
 #[derive(Default)]
 pub struct Retention {
     current: HashMap<String, String>,
@@ -223,10 +191,6 @@ pub struct Retention {
 }
 
 impl Retention {
-    /// Record the current `{id → hash16}` and delete every snapshot that is
-    /// neither current nor an id's previous one superseded under
-    /// [`KEEP_PREVIOUS`] ago. Returns whether some previous one is still kept
-    /// (the caller sweeps again later).
     pub fn sweep(
         &mut self,
         plugins_dir: &Path,
@@ -243,8 +207,6 @@ impl Retention {
         });
         self.current = current;
         let loaded = plugins_dir.join(LOADED_DIR);
-        // (Never through a link: `.loaded`, an id's folder or a snapshot that
-        // is one goes as a link, and what it points to stays.)
         if std::fs::symlink_metadata(&loaded).is_ok_and(|m| !m.is_dir()) {
             remove(&loaded);
             return !self.previous.is_empty();
@@ -280,7 +242,6 @@ impl Retention {
                     continue;
                 }
                 if name.starts_with(".tmp-") {
-                    // In flight, or left by a crash: old ones go.
                     let old = entry
                         .metadata()
                         .and_then(|m| m.modified())
@@ -325,7 +286,6 @@ mod tests {
         assert_eq!(std::fs::read(snap.join("lib/x.luau")).unwrap(), b"b");
         assert_eq!(std::fs::read(snap.join(MANIFEST_FILE)).unwrap(), b"{}");
 
-        // A file that changed under the copy is refused.
         std::fs::write(plugins.join("focus/init.luau"), "z").unwrap();
         assert!(ensure(plugins, "focus", &plugins.join("focus"), "ffffffffffffffff", b"{}", &files).is_err());
         assert!(!plugins.join(".loaded/focus/ffffffffffffffff").exists());
@@ -357,7 +317,6 @@ mod tests {
         );
         assert!(!snap.exists(), "previous gone after a minute");
         assert!(snap2.exists());
-        // Turned off: kept a minute, then gone with its id folder.
         retention.sweep(plugins, HashMap::new(), t0 + Duration::from_secs(120));
         assert!(snap2.exists());
         retention.sweep(plugins, HashMap::new(), t0 + Duration::from_secs(200));
@@ -371,9 +330,6 @@ mod tests {
         [("init.luau".to_string(), sha256_hex(b"a")), ("lib/x.luau".to_string(), sha256_hex(b"b"))].into_iter().collect()
     }
 
-    /// R11: a snapshot planted (or changed) under `.loaded` is never taken
-    /// as it is: `ensure` checks it against the signed files and makes it
-    /// again; extra files, links and dot entries don't survive.
     #[test]
     fn a_planted_snapshot_is_not_trusted() {
         let dir = tempfile::tempdir().unwrap();
@@ -381,7 +337,6 @@ mod tests {
         let files = focus(plugins);
         let hash = "0123456789abcdef0000";
         let target = snapshot_dir(plugins, "focus", hash);
-        // Planted before Zeron ever made it: different code, and a file more.
         std::fs::create_dir_all(target.join("lib")).unwrap();
         std::fs::write(target.join("init.luau"), "evil").unwrap();
         std::fs::write(target.join("lib/x.luau"), "b").unwrap();
@@ -391,10 +346,8 @@ mod tests {
         assert_eq!(std::fs::read(snap.join("init.luau")).unwrap(), b"a", "the planted code was kept");
         assert!(!snap.join("evil.luau").exists(), "a planted file was kept");
         assert!(verify(&snap, b"{}", &files).is_ok());
-        // Read-only.
         assert!(std::fs::metadata(snap.join("init.luau")).unwrap().permissions().readonly());
 
-        // Changed after: found the next time, and by a load.
         let mut perms = std::fs::metadata(snap.join("init.luau")).unwrap().permissions();
         #[allow(clippy::permissions_set_readonly_false)]
         perms.set_readonly(false);
@@ -403,7 +356,6 @@ mod tests {
         assert!(verify(&snap, b"{}", &files).is_err());
         let snap = ensure(plugins, "focus", &plugins.join("focus"), hash, b"{}", &files).unwrap();
         assert_eq!(std::fs::read(snap.join("init.luau")).unwrap(), b"a");
-        // A dot entry or a link inside: refused.
         std::fs::write(snap.join(".evil.luau"), "x").unwrap();
         assert!(verify(&snap, b"{}", &files).is_err());
         remove(&snap.join(".evil.luau"));
@@ -431,13 +383,11 @@ mod tests {
         let hash = "0123456789abcdef0000";
         let target = snapshot_dir(&plugins, "focus", hash);
         std::fs::create_dir_all(target.parent().unwrap()).unwrap();
-        // (Even one holding exactly the right files: a link is someone's.)
         std::os::unix::fs::symlink(&elsewhere, &target).unwrap();
         let snap = ensure(&plugins, "focus", &plugins.join("focus"), hash, b"{}", &files).unwrap();
         assert!(!std::fs::symlink_metadata(&snap).unwrap().file_type().is_symlink());
         assert!(elsewhere.join("init.luau").exists());
 
-        // An id's folder that's a link: the sweep removes the link alone.
         let victim = dir.path().join("victim");
         std::fs::create_dir_all(victim.join("0000000000000000")).unwrap();
         std::fs::write(victim.join("0000000000000000/keep.txt"), "mine").unwrap();
@@ -448,8 +398,6 @@ mod tests {
         assert!(snap.exists());
     }
 
-    /// What a load checks: the snapshot's manifest and files hash to the
-    /// version allowed.
     #[test]
     fn a_load_checks_the_content_hash() {
         let dir = tempfile::tempdir().unwrap();

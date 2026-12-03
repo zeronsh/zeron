@@ -1,20 +1,9 @@
--- What a prompt's words say of what it carries: Zeron's canonical
--- attachment mentions (crates/proto attachment_mentions.rs), as the shipping
--- app, mobile and the engine read them. A draft's attachment is referred to
--- by its number in that draft, never a path: a picture as
--- `[Image N](zeron-image:N)`, any other file as `[<its name>](zeron-attachment:N)`
--- (the name escaped as file_mentions.rs `escape_mention_label` escapes it).
--- The engine gives each agent the plain label ("Image 2", "notes.md"); the
--- message keeps the link, so it's a chip wherever it's shown, after a
--- relaunch too. In words alone (no part of the window), for the tests.
-
 local M = {}
 
 M.IMAGE = "zeron-image:"
 M.FILE = "zeron-attachment:"
 
 export type Mention = {
-	-- Where its link runs in the words, bytes from 1, both ends in it.
 	from: number,
 	to: number,
 	index: number,
@@ -22,7 +11,6 @@ export type Mention = {
 	image: boolean,
 }
 
--- What a picture is called in a draft when it has no name of its own: `Image N`.
 function M.image_label(index: number): string
 	return `Image {index}`
 end
@@ -42,18 +30,12 @@ local IMAGE_EXTS: { [string]: boolean } = {
 	avif = true,
 }
 
--- Whether `name` has an image file extension (matches proto `is_image_path`
--- plus Apple/modern formats).
 function M.is_image_name(name: string): boolean
 	local base = string.match(name, "([^/\\]+)$") or name
 	local ext = string.match(base, "%.([^%.]+)$")
 	return if ext then IMAGE_EXTS[string.lower(ext)] == true else false
 end
 
--- Human-readable filename for an attached file: normalizes narrow/non-breaking
--- spaces and trims verbose macOS screenshot dates (`Screenshot 2026-11-07 at
--- 1.10.14\u{202F}PM.png` -> `Screenshot 1.10.14 PM.png`) while leaving normal
--- filenames untouched.
 function M.friendly_name(name: string): string
 	local clean = string.gsub(name, "\226\128\175", " ")
 	clean = string.gsub(clean, "\194\160", " ")
@@ -72,8 +54,6 @@ function M.friendly_name(name: string): string
 	return clean
 end
 
--- Readable timestamped name for a pasted clipboard image (`Clipboard 1.45.12 PM.png`),
--- deduplicated as `(2)`, `(3)`, ... against `existing`.
 function M.pasted_name(existing: { string }?, now: number?): string
 	local t: any = os.date("*t", math.floor(now or os.time()))
 	local hour24: number = if type(t) == "table" and type(t.hour) == "number" then t.hour else 0
@@ -102,15 +82,12 @@ function M.pasted_name(existing: { string }?, now: number?): string
 	return `{stem} ({i}).png`
 end
 
--- A name as a link's label takes it: `\`, `[`, `]` and a backtick escaped.
 function M.escape(label: string): string
 	return (string.gsub(label, "[\\%[%]`]", function(c: string): string
 		return "\\" .. c
 	end))
 end
 
--- The link for attachment `index`: a legacy numbered picture with no `name`,
--- or `[<escaped name>](zeron-attachment:index)` for named files and images.
 function M.link(index: number, name: string?): string
 	if name == nil then
 		return `[{M.image_label(index)}]({M.IMAGE}{index})`
@@ -118,8 +95,6 @@ function M.link(index: number, name: string?): string
 	return `[{M.escape(name)}]({M.FILE}{index})`
 end
 
--- A label as escaping makes it, undone; nil for any other (a bare `[`, `]`
--- or backtick, a control character, an escape of anything else, empty).
 local function unescape(raw: string): string?
 	local out: { string } = {}
 	local i = 1
@@ -144,15 +119,11 @@ local function unescape(raw: string): string?
 	return if label ~= "" then label else nil
 end
 
--- The canonical mentions in `text`, in order. Only links exactly as `link`
--- writes them count: escaped text, a link in code, or one with anything
--- else in it is left alone.
 function M.mentions(text: string): { Mention }
 	local out: { Mention } = {}
 	if not string.find(text, M.IMAGE, 1, true) and not string.find(text, M.FILE, 1, true) then
 		return out
 	end
-	-- (Inside code, nothing: a fence's or a span's.)
 	local code: { { number } } = {}
 	for s, e in string.gmatch(text, "()```.-```()") do
 		table.insert(code, { s :: number, (e :: number) - 1 })
@@ -174,7 +145,6 @@ function M.mentions(text: string): { Mention }
 		if not open then
 			break
 		end
-		-- (Escaped, `\[`: text, not a link. An odd run of backslashes.)
 		local slashes = 0
 		while open - slashes > 1 and string.sub(text, open - slashes - 1, open - slashes - 1) == "\\" do
 			slashes += 1
@@ -183,7 +153,6 @@ function M.mentions(text: string): { Mention }
 			at = open + 1
 			continue
 		end
-		-- (Its label: up to the first `](` not escaped.)
 		local i = open + 1
 		local close: number? = nil
 		while i <= #text do
@@ -235,7 +204,6 @@ function M.mentions(text: string): { Mention }
 	return out
 end
 
--- `text` with each mention `plain` picks as its plain label.
 local function replace(text: string, plain: (index: number) -> boolean): string
 	local out: { string } = {}
 	local at = 1
@@ -250,29 +218,23 @@ local function replace(text: string, plain: (index: number) -> boolean): string
 	return table.concat(out)
 end
 
--- The words as an agent reads them: each mention its plain label.
 function M.prompt(text: string): string
 	return replace(text, function(): boolean
 		return true
 	end)
 end
 
--- A mention of an attachment no longer attached (`attached`: the numbers
--- that are) leaves as its plain label, never a link to nothing.
 function M.demote_unattached(text: string, attached: { number }): string
 	return replace(text, function(index: number): boolean
 		return table.find(attached, index) == nil
 	end)
 end
 
--- An upload's name as it's shown: uploads are stored as `{id8}-{name}`.
 function M.display_name(name: string): string
 	local id, rest = string.match(name, "^(%x%x%x%x%x%x%x%x)%-(.+)$")
 	return if id and rest then rest else name
 end
 
--- The draft number of an upload or staged picture named `Image 2.png`, or
--- `ab12cd34-Image_2.png` (uploads put `_` for spaces); nil for another.
 function M.image_index(name: string): number?
 	local base = string.match(name, "([^/\\]+)$") or name
 	local stem = string.match(base, "^(.*)%.[^%.]*$") or base
@@ -287,8 +249,6 @@ function M.image_index(name: string): number?
 	return if n and n > 0 then n else nil
 end
 
--- A name as the engine keeps it in an upload's: what isn't an ASCII letter,
--- digit, `.`, `-` or `_` an `_` (each character, whatever its bytes).
 function M.sanitized(name: string): string
 	local out: { string } = {}
 	for _, code in utf8.codes(name) do
@@ -302,8 +262,6 @@ function M.sanitized(name: string): string
 	return table.concat(out)
 end
 
--- Whether a mention is the attachment at `path`: a picture by its number,
--- a file by its name as the engine sanitizes it.
 function M.names(m: Mention, path: string): boolean
 	if m.image then
 		return M.image_index(path) == m.index

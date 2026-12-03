@@ -1,7 +1,4 @@
 #!/usr/bin/env bash
-# Install a pinned cargo-nextest release (x86_64 Linux) after verifying its
-# SHA-256, instead of trusting a third-party install action. To bump: change
-# VERSION and SHA256 (from the release's .tar.gz asset).
 set -euo pipefail
 VERSION=0.9.146
 SHA256=682c21b777c333e96fd532e114d3a5a894e0729ab88d94c0a9f20f8419695428

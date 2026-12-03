@@ -1,10 +1,3 @@
-//! The sidebar as you had it in the app this one replaces: the first time a
-//! beta opens, what `ui-settings.json` says of the sidebar becomes its own
-//! `ui.persist` values. Only what it has no value for yet, so what you've
-//! changed here stays, and a value once carried is its own from then on.
-//!
-//! Pinned chats and sections aren't here: the engine keeps them, for either app.
-
 use std::path::Path;
 
 use serde_json::{Value as Json, json};
@@ -12,8 +5,6 @@ use serde_json::{Value as Json, json};
 const SIDEBAR: &str = "screens%2Fshell%2Fsidebar.luau%3A%3Ashell_sidebar_";
 const VIEW: &str = "screens%2Fshell%2Fview.luau%3A%3Ashell_";
 
-/// `settings` (`ui-settings.json`) as files of `ui.persist`, each a name and
-/// its value; only what it says and this app has.
 fn carried(settings: &Json) -> Vec<(String, Json)> {
     let mut out = Vec::new();
     let sidebar = |name: &str| format!("{SIDEBAR}{name}.json");
@@ -50,9 +41,6 @@ fn carried(settings: &Json) -> Vec<(String, Json)> {
     out
 }
 
-/// Writes into `state` (the app window's `ui.persist` folder) what `settings`
-/// says and `state` has no value for. A setting that can't be written is left
-/// at its default.
 fn carry_into(state: &Path, settings: &Json) {
     let wanted = carried(settings);
     if wanted.is_empty() || std::fs::create_dir_all(state).is_err() {
@@ -66,7 +54,6 @@ fn carry_into(state: &Path, settings: &Json) {
     }
 }
 
-/// Before the main window's scripts first read them.
 pub fn carry(ui_settings: Option<&Path>, state: Option<&Path>) {
     let (Some(from), Some(state)) = (ui_settings, state) else { return };
     let Some(settings) = std::fs::read(from).ok().and_then(|bytes| serde_json::from_slice::<Json>(&bytes).ok()) else {
@@ -99,7 +86,6 @@ mod tests {
         assert_eq!(read(dir.path(), "show_pr"), json!(false));
         assert_eq!(read(dir.path(), "width"), json!(293.5));
         assert!(dir.path().join(format!("{VIEW}collapsed.json")).exists());
-        // What it doesn't say stays at this app's default.
         assert!(!dir.path().join(format!("{SIDEBAR}show_branch.json")).exists());
     }
 

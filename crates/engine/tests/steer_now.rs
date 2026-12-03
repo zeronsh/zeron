@@ -1,12 +1,3 @@
-//! A steer is read at once. While the agent runs a blocking command (a
-//! `sleep`, a test run, a wait) a step-boundary agent would only read the
-//! steer once the command returned, so the engine stops the turn in place
-//! first: the command ends, the runtime and its background work stay, and
-//! the steer starts the next turn in that same runtime. Steers sent before
-//! it, which the stop cancels, go again first. Agents that haven't opted
-//! in (`Harness::steer_stops_tool`) keep the step-boundary wait, and so does
-//! a message from another chat.
-
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -30,18 +21,12 @@ const CHAT: &str = "chat-steer-now";
 struct Ledger {
     spawns: AtomicUsize,
     kills: AtomicUsize,
-    /// Turn stops the runtime took in place.
     stops: AtomicUsize,
-    /// Every prompt the agent read, in order.
     read: Mutex<Vec<String>>,
     turn: Mutex<Option<TurnControl>>,
-    /// Ends the open command.
     release: tokio::sync::Notify,
 }
 
-/// One persistent agent process per `run()`, reading steers at step
-/// boundaries. A prompt containing `tool` runs a command that stays open
-/// until released or stopped; steers that arrive meanwhile wait for it.
 struct StepAgent {
     ledger: Arc<Ledger>,
     stops_tool: bool,
@@ -114,7 +99,6 @@ impl Harness for StepAgent {
             loop {
                 let prompt = match next.take() {
                     Some(prompt) => prompt,
-                    // Parked: the next prompt comes by the mailbox.
                     None => tokio::select! {
                         _ = controls.interrupt.cancelled() => {
                             ledger.kills.fetch_add(1, Ordering::SeqCst);
@@ -182,7 +166,6 @@ impl Harness for StepAgent {
                 })
                 .await;
                 if stopped {
-                    // Steers held by the stopped turn are cancelled with it.
                     ledger.stops.fetch_add(1, Ordering::SeqCst);
                     if !send(done(DoneStatus::Interrupted)).await {
                         return;
@@ -289,7 +272,6 @@ fn steer(rig: &Rig, prompt: &str, id: &str) {
         .unwrap();
 }
 
-/// A turn running its command, with a background process held.
 async fn running_a_command(rig: &Rig) -> TurnControl {
     rig.core
         .sessions
@@ -363,7 +345,6 @@ async fn steers_waiting_for_the_command_go_again_first() {
         "the command to be open",
     )
     .await;
-    // An earlier steer, sent the step-boundary way: it waits for the command.
     rig.core
         .sessions
         .steer(CHAT, "first: earlier thought", Some("m-1".into()))
@@ -445,10 +426,6 @@ async fn a_steer_with_no_command_running_stops_nothing() {
     rig.core.sessions.shutdown().await;
 }
 
-/// Claude Code tells the agent the person rejected the call and to stop and
-/// wait whenever a turn is interrupted, so a message from another chat that
-/// stopped the command would read as an order to stop. It waits for the
-/// command instead, as `send_message` promises.
 #[tokio::test]
 async fn a_message_from_another_chat_never_stops_the_command() {
     let rig = rig(true);

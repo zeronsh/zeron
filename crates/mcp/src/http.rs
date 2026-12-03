@@ -1,39 +1,3 @@
-//! Zeron's MCP tools served by the engine itself, over loopback Streamable
-//! HTTP — so an agent's run needs no `zeron mcp` process of its own.
-//!
-//! **Stateless.** The server keeps nothing per client connection: every
-//! request is authenticated by its run's bearer token and stands on its own,
-//! so an agent stopped and resumed (`--resume`) re-establishes nothing. It
-//! speaks both eras of the protocol on one endpoint (`/mcp`):
-//!
-//! - **Modern** (`2026-07-28`): a request whose `params._meta` carries
-//!   `io.modelcontextprotocol/protocolVersion` is served per that revision —
-//!   no `initialize`, `server/discover`, the `MCP-Protocol-Version` /
-//!   `Mcp-Method` / `Mcp-Name` headers checked against the body (`400` +
-//!   `HeaderMismatch` otherwise), `resultType` on every result, list changes
-//!   on a `subscriptions/listen` stream.
-//! - **Legacy** (`2024-11-05` … `2025-11-25`): `initialize` is answered
-//!   without an `Mcp-Session-Id` (the 2025 transport makes sessions
-//!   optional), and a session header a client sends anyway is ignored.
-//!
-//! Either way a call answers within its own POST: a long one (a
-//! `wait_for_turn`, a send that waits) streams SSE with progress
-//! notifications and keep-alive comments, then its response. Closing that
-//! stream cancels the call; nothing is resumable. GET and DELETE answer
-//! `405`, as the 2026 transport says (a 2025 client then has no standalone
-//! stream, which that revision allows).
-//!
-//! **Security.** Bound to `127.0.0.1` only, on a port of its own (never the
-//! IPC port). Every request must present `Authorization: Bearer <token>`,
-//! a token the engine minted for ONE run ([`McpHttpServer::grant`]): it
-//! names that run's chat, so whatever a request does it does as that chat,
-//! and it stops working when the run ends ([`Grant`] drops). A request
-//! carrying `Origin` (any browser page) is refused, and so is one whose
-//! `Host` isn't the loopback address (DNS rebinding). The token reaches what
-//! the old stdio server's agent token reached — the engine's
-//! agent-scoped methods ([`zeron_rpc::agent_allowed`]) — and no more; the
-//! methods that act on "the calling chat" are pinned to the token's chat.
-
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::future::Future;
@@ -59,62 +23,34 @@ use crate::pool::ExternalMcpPool;
 use crate::tools::Tools;
 use crate::zeron::Origin;
 
-/// Request header sent by the stateless `zeron tool` CLI so `tools/list`
-/// always returns the full catalog even when a grant uses `compact_bridge`.
 pub const CLI_HEADER: &str = "x-zeron-cli";
 
-/// The modern revisions served statelessly.
 pub const MODERN_VERSIONS: [&str; 1] = ["2026-07-28"];
-/// The `initialize`-era revisions answered on this endpoint (the stdio
-/// server's, plus the last 2025 revision a client may ask for).
 pub const LEGACY_VERSIONS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 
 const META_VERSION: &str = "io.modelcontextprotocol/protocolVersion";
 const META_SERVER_INFO: &str = "io.modelcontextprotocol/serverInfo";
 const META_SUBSCRIPTION: &str = "io.modelcontextprotocol/subscriptionId";
 
-/// JSON-RPC codes the 2026 revision reserves.
 const HEADER_MISMATCH: i64 = -32020;
 const UNSUPPORTED_VERSION: i64 = -32022;
 const METHOD_NOT_FOUND: i64 = -32601;
 const INVALID_REQUEST: i64 = -32600;
 const PARSE_ERROR: i64 = -32700;
 
-/// The largest request body read. Tool arguments are small (images and
-/// visual assets travel as paths).
 const MAX_BODY: usize = 8 * 1024 * 1024;
-/// A call still running sends a progress notification this often (when the
-/// client gave a progress token), as the stdio server does.
 const PROGRESS_EVERY: Duration = Duration::from_secs(30);
-/// An SSE stream with nothing to say sends a comment this often, so no idle
-/// timeout on the client's side closes it (clients ignore comments).
 const KEEP_ALIVE_EVERY: Duration = Duration::from_secs(15);
-/// How long a client may cache `tools/list` (modern `ttlMs`): plugin tools
-/// come and go, and a client not listening for changes re-lists after this.
 const TOOLS_TTL_MS: u64 = 30_000;
-/// The most connections served at once; more wait to be accepted. Each warm
-/// agent may hold one open (its `subscriptions/listen` stream), and its
-/// long calls or CLI invocations one each.
 const MAX_CONNECTIONS: usize = 512;
-/// How long a client has to send a request's headers once it connects or
-/// starts sending a new keep-alive request: a connection trickling headers
-/// (or a brand-new socket sending nothing) is closed.
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
-/// How long an idle HTTP/1.1 keep-alive connection stays open between requests
-/// while an agent thinks between tool calls.
 const KEEP_ALIVE_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
-/// Hard deadline to receive the HTTP request body after headers arrive, so a
-/// stalled or trickling client cannot hang a grant past revocation.
 const BODY_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 type Body = UnsyncBoxBody<Bytes, std::io::Error>;
 
-/// Builds the tools one grant's requests run: Zeron's tools speaking for
-/// `origin`, over a connection to the engine scoped to `origin`'s chat.
 pub type ToolsFactory = Arc<dyn Fn(&Origin) -> Arc<Tools> + Send + Sync>;
 
-/// An authenticated loopback request targeting an external managed MCP server
-/// (`/mcp/server/{server_id}`).
 pub struct ExternalProxyRequest {
     pub server_id: String,
     pub method: hyper::Method,
@@ -122,15 +58,12 @@ pub struct ExternalProxyRequest {
     pub body: bytes::Bytes,
 }
 
-/// Response returned by an [`ExternalMcpProxy`] (JSON or streamed SSE).
 pub struct ExternalProxyResponse {
     pub status: hyper::StatusCode,
     pub headers: hyper::HeaderMap,
     pub body: UnsyncBoxBody<bytes::Bytes, std::io::Error>,
 }
 
-/// Forwards authenticated `/mcp/server/{server_id}` requests to upstream MCP
-/// servers with managed credentials injected by the engine.
 pub trait ExternalMcpProxy: Send + Sync {
     fn forward(
         &self,
@@ -140,9 +73,6 @@ pub trait ExternalMcpProxy: Send + Sync {
     >;
 }
 
-/// Verifies that a kernel-authenticated Unix domain socket peer PID
-/// (`SO_PEERCRED` / `LOCAL_PEERPID`) belongs to the process tree owning
-/// `origin` (preventing cross-chat token replay across same-UID sibling shells).
 pub type PeerAuthorizer = Arc<dyn Fn(u32, &Origin) -> bool + Send + Sync>;
 
 struct InFlightCall {
@@ -152,51 +82,26 @@ struct InFlightCall {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum GrantScope {
-    /// General run capability for `/mcp` and `/mcp/pool/*`. Never valid on `/mcp/server/{id}`.
     Run,
-    /// Narrowly scoped capability for ONE managed external MCP server (`/mcp/server/{id}`).
-    /// Never written to `ZERON_RUN_FILE` and never valid on `/mcp`, `/mcp/pool/*`, or any other server.
     ExternalServer(String),
 }
 
-/// One run's access: who it speaks for, its tools (made at its first
-/// call), its calls in flight (so a 2025 client's
-/// `notifications/cancelled` can stop one) and its `subscriptions/listen`
-/// streams. Not connection state: the same for every request the run's
-/// token makes. Its calls and streams end when the run's [`Grant`] drops.
 static NEXT_GRANT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 struct GrantState {
     id: u64,
-    /// Root run grant identifier: equals `id` for top-level run grants and
-    /// inherits the parent's `run_grant_id` for per-exec child grants so the
-    /// session observer retains all dispatches belonging to the active run.
     run_grant_id: u64,
     token: String,
     origin: Origin,
     scope: GrantScope,
-    /// Optional host-authenticated per-execution `(doc_id, execution_key)`
-    /// bound at child-grant creation when a grant is scoped to one exact `Exec`
-    /// invocation (never a provider-local tool ID that sibling subagents can reuse).
     exec_target: Option<(String, String)>,
-    /// Live child per-exec grants bound to this parent run grant; revoking or
-    /// dropping the parent immediately revokes every child.
     children: Mutex<Vec<Weak<GrantState>>>,
     tools: std::sync::OnceLock<Arc<Tools>>,
     revoked: AtomicBool,
     revoked_notify: Arc<tokio::sync::Notify>,
     revocation: Arc<crate::pool::GrantRevocation>,
-    /// Shared run-level dispatch observation gate (closed atomically when the
-    /// root run grant revokes, blocking observations from both the root grant
-    /// and every child grant derived from it).
     run_dispatch_gate: Arc<Mutex<bool>>,
-    /// Per-grant dispatch observation gate (equals `run_dispatch_gate` on root
-    /// run grants; distinct on child grants so individual child revocation
-    /// closes only that child).
     dispatch_gate: Arc<Mutex<bool>>,
-    /// Monotonic UDS-only peer-identity policy shared directly across a parent
-    /// run grant and every child grant derived from it (zero race window when
-    /// `require_uds_peer_identity` races with `child_for_exec`).
     uds_only: Arc<AtomicBool>,
     in_flight: Mutex<HashMap<String, InFlightCall>>,
     next_call_seq: std::sync::atomic::AtomicU64,
@@ -210,9 +115,6 @@ impl GrantState {
         if let Some(inner) = inner {
             lock(&inner.grants).retain(|grant| !Arc::ptr_eq(grant, self));
         }
-        // Mark revoked under the in_flight lock BEFORE draining so no
-        // concurrent request that already passed header auth can start a new
-        // tool, pool, or external gateway stream after revocation begins.
         {
             let mut in_flight = lock(&self.in_flight);
             self.revoked.store(true, Ordering::Release);
@@ -220,20 +122,11 @@ impl GrantState {
                 call.abort.abort();
             }
         }
-        // Atomically close the dispatch observer gate: any in-progress
-        // `notify_authenticated_dispatch` finishes pushing its observation
-        // BEFORE we acquire this lock, and any request reaching
-        // `notify_authenticated_dispatch` afterward sees `closed == true`,
-        // publishes NOTHING, and refuses execution.
         {
             let mut closed = lock(&self.dispatch_gate);
             *closed = true;
         }
-        // Synchronously cancel queued stdio claims and drop backpressured
-        // gateway upstream streams BEFORE returning.
         self.revocation.revoke();
-        // Wake all active downstream gateway bodies immediately so open SSE
-        // subscriptions close cleanly even when Hyper next polls them.
         self.revoked_notify.notify_waiters();
         {
             let mut listens = lock(&self.listens);
@@ -241,7 +134,6 @@ impl GrantState {
                 stream.abort();
             }
         }
-        // Cascade revocation to every per-execution child grant bound to this run.
         let children: Vec<Arc<GrantState>> = {
             let mut list = lock(&self.children);
             list.drain(..).filter_map(|w| w.upgrade()).collect()
@@ -252,10 +144,6 @@ impl GrantState {
     }
 }
 
-/// Deletes a per-run `0600` token/run file AND its private `0700` leaf
-/// directory when its [`Grant`] drops. On Unix, removal operates strictly
-/// relative to the pinned, verified parent directory handle (`openat` /
-/// `unlinkat` with `O_NOFOLLOW`), never through a mutable pathname.
 struct TokenFileGuard {
     #[cfg(not(unix))]
     dir: PathBuf,
@@ -315,9 +203,6 @@ impl Drop for TokenFileGuard {
     }
 }
 
-/// Deletes this endpoint's private (`0300` execute+write-only on Unix)
-/// token-file parent directory when the [`McpHttpServer`] drops, operating
-/// strictly through verified directory file descriptors on Unix.
 struct TokenDirGuard {
     dir: PathBuf,
     #[cfg(unix)]
@@ -389,7 +274,6 @@ fn c_path(path: &std::path::Path) -> Option<std::ffi::CString> {
 fn open_dir_nofollow(path: &std::path::Path) -> Option<std::os::fd::OwnedFd> {
     use std::os::fd::FromRawFd as _;
     let c = c_path(path)?;
-    // SAFETY: `c` is NUL-terminated; flags prevent following symlinks.
     let fd = unsafe {
         libc::open(
             c.as_ptr(),
@@ -399,14 +283,12 @@ fn open_dir_nofollow(path: &std::path::Path) -> Option<std::os::fd::OwnedFd> {
     if fd < 0 {
         return None;
     }
-    // SAFETY: `fd` was just returned by `open`.
     Some(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) })
 }
 
 #[cfg(unix)]
 fn fstat_fd(fd: std::os::fd::RawFd) -> Option<libc::stat> {
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    // SAFETY: `fd` is valid and `st` is writable.
     if unsafe { libc::fstat(fd, &mut st) } == 0 {
         Some(st)
     } else {
@@ -419,8 +301,6 @@ fn is_owned_dir(st: &libc::stat, euid: libc::uid_t) -> bool {
     (st.st_mode & libc::S_IFMT) == libc::S_IFDIR && st.st_uid == euid
 }
 
-/// Set mode `0o700` on `c_name` under verified directory `parent_fd` WITHOUT
-/// ever following a symlink or mutating a path without an open verified FD.
 #[cfg(unix)]
 fn chmod_owned_child_dir_nofollow(
     parent_fd: std::os::fd::RawFd,
@@ -430,9 +310,6 @@ fn chmod_owned_child_dir_nofollow(
     #[cfg(target_os = "linux")]
     {
         use std::os::fd::{AsRawFd as _, FromRawFd as _};
-        // Open an inode-pinned `O_PATH` handle (works even on mode `0300` dirs
-        // without needing read permission), verify it is an euid-owned dir,
-        // and chmod strictly via `/proc/self/fd/{fd}`.
         let child_raw = unsafe {
             libc::openat(
                 parent_fd,
@@ -458,10 +335,6 @@ fn chmod_owned_child_dir_nofollow(
     #[cfg(target_os = "macos")]
     {
         use std::os::fd::{AsRawFd as _, FromRawFd as _};
-        // Open an inode-pinned `O_SEARCH | O_DIRECTORY | O_NOFOLLOW` handle
-        // (works on mode `0300` execute-only dirs without read permission),
-        // verify it is an euid-owned directory via `fstat`, and chmod strictly
-        // via `fchmod(child_fd)` — zero pathname TOCTOU.
         let child_raw = unsafe {
             libc::openat(
                 parent_fd,
@@ -507,8 +380,6 @@ fn chmod_owned_child_dir_nofollow(
     }
 }
 
-/// Remove all direct children of an already-opened, verified readable directory
-/// `dir_fd` without following symlinks. Does not close `dir_fd`.
 #[cfg(unix)]
 fn remove_dir_children_fd(dir_fd: std::os::fd::RawFd, euid: libc::uid_t, depth: usize) {
     if depth > 8 {
@@ -519,7 +390,6 @@ fn remove_dir_children_fd(dir_fd: std::os::fd::RawFd, euid: libc::uid_t, depth: 
         return;
     }
     let _ = unsafe { libc::lseek(dup_fd, 0, libc::SEEK_SET) };
-    // SAFETY: `fdopendir` takes ownership of `dup_fd` on success.
     let dirp = unsafe { libc::fdopendir(dup_fd) };
     if dirp.is_null() {
         unsafe { libc::close(dup_fd) };
@@ -527,7 +397,6 @@ fn remove_dir_children_fd(dir_fd: std::os::fd::RawFd, euid: libc::uid_t, depth: 
     }
     let sub_fd = unsafe { libc::dirfd(dirp) };
     loop {
-        // SAFETY: `readdir` on a valid DIR* owned exclusively by this frame.
         let ent = unsafe { libc::readdir(dirp) };
         if ent.is_null() {
             break;
@@ -558,8 +427,6 @@ fn remove_dir_children_fd(dir_fd: std::os::fd::RawFd, euid: libc::uid_t, depth: 
     unsafe { libc::closedir(dirp) };
 }
 
-/// Recursively remove directory `c_name` under verified directory `parent_fd`
-/// using `openat(O_NOFOLLOW)` + `unlinkat` without ever traversing symlinks.
 #[cfg(unix)]
 fn remove_dir_tree_at_nofollow(
     parent_fd: std::os::fd::RawFd,
@@ -600,10 +467,6 @@ fn remove_dir_tree_at_nofollow(
     let _ = unsafe { libc::unlinkat(parent_fd, c_name.as_ptr(), libc::AT_REMOVEDIR) };
 }
 
-/// Best-effort cleanup of stale `zeron-mcp-grants-{dead_pid}-*` directories
-/// inside a verified, user-owned `base_fd` directory handle. Never follows
-/// symlinks and never touches files or directories owned by another user or
-/// live engine PIDs.
 #[cfg(unix)]
 fn sweep_dead_token_dirs_fd(base_fd: std::os::fd::RawFd) {
     let euid = unsafe { libc::geteuid() };
@@ -645,7 +508,6 @@ fn sweep_dead_token_dirs_fd(base_fd: std::os::fd::RawFd) {
         if pid == 0 || pid == my_pid {
             continue;
         }
-        // SAFETY: `kill(pid, 0)` sends no signal and only probes existence.
         let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
         if rc == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
             dead_names.push(name_cstr.to_owned());
@@ -665,9 +527,6 @@ fn sweep_dead_token_dirs(base: &std::path::Path) {
     }
 }
 
-/// Engine-owned, `0700` user-private anchor directory + pinned handle for
-/// per-engine grant directories so dead-PID cleanup never operates directly
-/// across shared `/tmp`.
 #[cfg(unix)]
 fn verified_grant_root() -> Option<(PathBuf, Arc<std::os::fd::OwnedFd>)> {
     use std::os::fd::AsRawFd as _;
@@ -682,7 +541,6 @@ fn verified_grant_root() -> Option<(PathBuf, Arc<std::os::fd::OwnedFd>)> {
     if !is_owned_dir(&st, euid) {
         return None;
     }
-    // Tighten via verified FD only (never pathname chmod).
     if (st.st_mode & 0o077) != 0 && unsafe { libc::fchmod(fd.as_raw_fd(), 0o700) } != 0 {
         return None;
     }
@@ -724,10 +582,6 @@ fn create_private_token_dir() -> std::io::Result<TokenDirGuard> {
         let dir_fd = Arc::new(unsafe { std::os::fd::OwnedFd::from_raw_fd(raw_dir_fd) });
         let dir_st = fstat_fd(dir_fd.as_raw_fd())
             .ok_or_else(|| std::io::Error::other("could not stat created token directory"))?;
-        // Mode `0300` (`-wx------`): child shells that know their own
-        // 128-bit grant leaf directory can traverse into it (`+x`), and the
-        // engine can create/remove leaf dirs (`+w`), while directory listing
-        // (`readdir`/`ls`) on the shared parent fails with `EACCES`.
         if unsafe { libc::fchmod(dir_fd.as_raw_fd(), 0o300) } != 0 {
             let err = std::io::Error::last_os_error();
             let _ = unsafe { libc::unlinkat(parent_fd.as_raw_fd(), c_name.as_ptr(), libc::AT_REMOVEDIR) };
@@ -897,7 +751,6 @@ impl Drop for SocketDirGuard {
 #[cfg(unix)]
 fn bind_private_unix_socket() -> std::io::Result<(tokio::net::UnixListener, SocketDirGuard)> {
     use std::os::fd::{AsRawFd as _, FromRawFd as _};
-    // Keep path short (< 96 bytes) so it always fits inside macOS's 104-byte `sun_path`.
     let short_id = &uuid::Uuid::new_v4().simple().to_string()[..12];
     let dir_name_str = format!("zm-{}-{short_id}", std::process::id());
     let temp = std::env::temp_dir();
@@ -986,7 +839,6 @@ impl Inner {
     }
 }
 
-/// A run's access to the endpoint: its token works until this drops.
 pub struct Grant {
     inner: Weak<Inner>,
     state: Arc<GrantState>,
@@ -995,39 +847,22 @@ pub struct Grant {
 }
 
 impl Grant {
-    /// Authenticated per-grant numeric identifier unique within this server.
     pub fn id(&self) -> u64 {
         self.state.id
     }
 
-    /// Root run grant identifier shared across a run grant and all per-exec
-    /// child grants derived from it via [`Self::child_for_exec`].
     pub fn run_grant_id(&self) -> u64 {
         self.state.run_grant_id
     }
 
-    /// Host-authenticated per-execution document ID if this grant was derived
-    /// via [`Self::child_for_exec`].
     pub fn exec_doc_id(&self) -> Option<&str> {
         self.state.exec_target.as_ref().map(|(d, _)| d.as_str())
     }
 
-    /// Host-authenticated per-execution unique host key if this grant was
-    /// derived via [`Self::child_for_exec`].
     pub fn execution_key(&self) -> Option<&str> {
         self.state.exec_target.as_ref().map(|(_, k)| k.as_str())
     }
 
-    /// Mint a child per-execution grant bound to this parent run grant and ONE
-    /// specific host-minted `(doc_id, execution_key)`.
-    ///
-    /// - Inherits the parent's `origin`, `run_grant_id`, and shared atomic
-    ///   `uds_only` restriction so dispatches authenticate BOTH the active run
-    ///   (`grant_id == parent.run_grant_id()`) and the exact originating
-    ///   execution `(doc_id, execution_key)` without provider-local ID collisions.
-    /// - Dropping/revoking the parent run grant immediately revokes this child.
-    /// - Refuses external-server grants, nested child grants, empty identifiers,
-    ///   or revoked parents.
     pub fn child_for_exec(
         &self,
         doc_id: impl Into<String>,
@@ -1072,8 +907,6 @@ impl Grant {
             revocation: crate::pool::GrantRevocation::new(),
             run_dispatch_gate: Arc::clone(&self.state.run_dispatch_gate),
             dispatch_gate: Arc::new(Mutex::new(false)),
-            // Share the parent's atomic restriction directly so any concurrent
-            // or later `require_uds_peer_identity()` applies instantaneously.
             uds_only: Arc::clone(&self.state.uds_only),
             in_flight: Mutex::new(HashMap::new()),
             next_call_seq: std::sync::atomic::AtomicU64::new(1),
@@ -1093,7 +926,6 @@ impl Grant {
             kids.push(Arc::downgrade(&child));
         }
         lock(&inner.grants).push(child.clone());
-        // Final check in case parent revoked concurrently before `inner.grants` push.
         if self.state.revoked.load(Ordering::Acquire) {
             child.revoke_and_abort(Some(&inner));
             return Err(std::io::Error::new(
@@ -1109,23 +941,14 @@ impl Grant {
         })
     }
 
-    /// The bearer token (`Authorization: Bearer …`).
     pub fn token(&self) -> &str {
         &self.state.token
     }
 
-    /// The run's origin metadata.
     pub fn origin(&self) -> &Origin {
         &self.state.origin
     }
 
-    /// Require that this grant is presented ONLY over a kernel peer-authenticated
-    /// local transport (private Unix domain socket with `SO_PEERCRED` /
-    /// `LOCAL_PEERPID`), rejecting loopback TCP replay with HTTP 403.
-    ///
-    /// Fails closed when no peer-authenticated local transport is available (for
-    /// example on Windows or if Unix socket binding failed), so callers never
-    /// silently fall back to an unauthenticated replayable CLI bearer.
     pub fn require_uds_peer_identity(&self) -> std::io::Result<()> {
         if self.state.scope != GrantScope::Run {
             return Err(std::io::Error::new(
@@ -1142,8 +965,6 @@ impl Grant {
                 "peer-authenticated local MCP transport is unavailable",
             ));
         }
-        // Shared `Arc<AtomicBool>` applies instantaneously to this grant and
-        // every past, concurrent, or future child grant with zero race window.
         self.state.uds_only.store(true, Ordering::Release);
         Ok(())
     }
@@ -1159,10 +980,6 @@ impl Grant {
         }
     }
 
-    /// Path to a `0600` file holding this grant's bearer token, created lazily
-    /// inside a private `0700` directory and removed when the [`Grant`] drops.
-    /// Repeated calls on the same [`Grant`] return the exact same path (so
-    /// warm-start env comparison stays identical when a run claims a warm start).
     pub fn token_file(&self) -> std::io::Result<PathBuf> {
         let mut slot = lock(&self.token_file);
         if let Some(guard) = slot.as_ref() {
@@ -1179,12 +996,6 @@ impl Grant {
         Ok(path)
     }
 
-    /// Path to a `0600` JSON file (`{"url":"http://127.0.0.1:<port>/mcp","token":"<token>"}`)
-    /// created lazily inside this endpoint's private `0700` directory and
-    /// removed when the [`Grant`] drops. Memoized per [`Grant`] so warm-start
-    /// env comparisons match. Passed via `ZERON_RUN_FILE` (which contains no
-    /// `KEY`/`SECRET`/`TOKEN` substring so harness shell env policies preserve
-    /// it).
     pub fn run_file(&self) -> std::io::Result<PathBuf> {
         if self.state.scope != GrantScope::Run {
             return Err(std::io::Error::new(
@@ -1239,7 +1050,6 @@ impl Drop for Grant {
     }
 }
 
-/// The engine's MCP endpoint. Dropping it stops the listener.
 pub struct McpHttpServer {
     inner: Arc<Inner>,
     accept: tokio::task::JoinHandle<()>,
@@ -1260,13 +1070,10 @@ impl Drop for McpHttpServer {
 }
 
 impl McpHttpServer {
-    /// Bind `127.0.0.1` on a free port and serve until dropped.
     pub async fn bind(factory: ToolsFactory) -> std::io::Result<Self> {
         Self::bind_with_external(factory, None).await
     }
 
-    /// Bind `127.0.0.1` on a free port, optionally forwarding
-    /// `/mcp/server/{id}` requests through `external`.
     pub async fn bind_with_external(
         factory: ToolsFactory,
         external: Option<Arc<dyn ExternalMcpProxy>>,
@@ -1274,8 +1081,6 @@ impl McpHttpServer {
         Self::bind_inner(factory, external, None, MAX_CONNECTIONS, true).await
     }
 
-    /// Bind `127.0.0.1` on a free port with both the `/mcp/server/{id}` proxy
-    /// gateway and the engine-hosted `/mcp/pool/*` external MCP client pool.
     pub async fn bind_with_backends(
         factory: ToolsFactory,
         external: Option<Arc<dyn ExternalMcpProxy>>,
@@ -1284,13 +1089,11 @@ impl McpHttpServer {
         Self::bind_inner(factory, external, pool, MAX_CONNECTIONS, true).await
     }
 
-    /// [`Self::bind`], serving at most `max_connections` at once.
     #[cfg(test)]
     async fn bind_with(factory: ToolsFactory, max_connections: usize) -> std::io::Result<Self> {
         Self::bind_inner(factory, None, None, max_connections, true).await
     }
 
-    /// Bind TCP only (simulating a Unix socket bind failure) for tests.
     #[cfg(test)]
     pub async fn bind_without_uds_for_test(factory: ToolsFactory) -> std::io::Result<Self> {
         Self::bind_inner(factory, None, None, MAX_CONNECTIONS, false).await
@@ -1339,7 +1142,6 @@ impl McpHttpServer {
         let tcp_weak = weak.clone();
         let accept = tokio::spawn(async move {
             loop {
-                // A free slot before the next connection is taken.
                 let Ok(slot) = tcp_slots.clone().acquire_owned().await else {
                     return;
                 };
@@ -1398,15 +1200,10 @@ impl McpHttpServer {
         })
     }
 
-    /// Install (or replace, e.g. in in-process test fixtures) the kernel
-    /// peer-PID authorizer used on Unix domain socket connections to verify
-    /// that the caller belongs to the owning chat's process tree.
     pub fn set_peer_authorizer(&self, auth: PeerAuthorizer) {
         *lock(&self.inner.peer_authorizer) = Some(auth);
     }
 
-    /// Whether a kernel peer-authenticated local transport (Unix domain socket
-    /// with `SO_PEERCRED` / `LOCAL_PEERPID`) is active on this server.
     pub fn has_peer_authenticated_transport(&self) -> bool {
         self.inner.has_peer_authenticated_transport()
     }
@@ -1420,26 +1217,18 @@ impl McpHttpServer {
         self.inner.port
     }
 
-    /// `http://127.0.0.1:{port}/mcp`.
     pub fn url(&self) -> String {
         format!("http://127.0.0.1:{}/mcp", self.inner.port)
     }
 
-    /// `http://127.0.0.1:{port}/mcp/server/{server_id}`.
     pub fn server_url(&self, server_id: &str) -> String {
         format!("http://127.0.0.1:{}/mcp/server/{}", self.inner.port, server_id)
     }
 
-    /// A fresh general run token speaking as `origin` (valid for `/mcp` and
-    /// `/mcp/pool/*`; refused on `/mcp/server/{id}`).
     pub fn grant(&self, origin: Origin) -> std::io::Result<Grant> {
         self.mint_grant(origin, GrantScope::Run)
     }
 
-    /// A fresh narrowly scoped native gateway capability for ONE managed
-    /// external MCP server (`/mcp/server/{server_id}`). Cannot be written to
-    /// `ZERON_RUN_FILE`, cannot access `/mcp` or `/mcp/pool/*`, and cannot
-    /// access any other server ID.
     pub fn grant_external_server(
         &self,
         origin: Origin,
@@ -1482,7 +1271,6 @@ impl McpHttpServer {
         })
     }
 
-    /// Tool calls running now, across runs (tests, diagnostics).
     pub fn calls_in_flight(&self) -> usize {
         lock(&self.inner.grants)
             .iter()
@@ -1490,13 +1278,10 @@ impl McpHttpServer {
             .sum()
     }
 
-    /// How many runs hold a live token (tests, diagnostics).
     pub fn live_grants(&self) -> usize {
         lock(&self.inner.grants).len()
     }
 
-    /// `subscriptions/listen` streams open now, across runs (tests,
-    /// diagnostics).
     pub fn listens_open(&self) -> usize {
         lock(&self.inner.grants)
             .iter()
@@ -1504,16 +1289,12 @@ impl McpHttpServer {
             .sum()
     }
 
-    /// External gateway response bodies streaming now, across grants (tests,
-    /// diagnostics).
     pub fn external_streams_open(&self) -> usize {
         lock(&self.inner.grants)
             .iter()
             .map(|grant| lock(&grant.active_streams).len())
             .sum()
     }
-    /// Serve one in-memory bidirectional stream (tests with deterministic
-    /// paused clocks and zero OS-socket timing races).
     #[cfg(test)]
     fn serve_test_io<S>(&self, io: S) -> tokio::task::JoinHandle<()>
     where
@@ -1530,28 +1311,12 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// Tracks keep-alive idle vs. active header reading on one HTTP/1.1 socket,
-/// including pipelined follow-up bytes that arrived in the same TCP read as
-/// the preceding request.
-///
-/// Hyper's `header_read_timeout` runs between keep-alive requests as well as
-/// while reading headers. Using `HEADER_READ_TIMEOUT` directly drops idle
-/// pooled sockets after 10 s (causing `ECONNRESET` after model think pauses).
-/// This scanner distinguishes true idle keep-alive (0 buffered bytes of a
-/// subsequent request -> `KEEP_ALIVE_IDLE_TIMEOUT`) from any active or
-/// pipelined header read (strict `HEADER_READ_TIMEOUT`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ReadFrameState {
-    /// Initial socket before first request headers complete.
     InitialHeader(tokio::time::Instant),
-    /// Currently reading headers of a subsequent request (including pipelined bytes).
     Header(tokio::time::Instant),
-    /// Currently reading fixed-length body bytes of an active request.
     FixedBody { remaining: usize },
-    /// Currently reading a chunked/unknown body; fail-safe to strict header timeout
-    /// until the service completes with no leftover bytes.
     OpaqueBody,
-    /// Between requests with 0 buffered follow-up bytes.
     Idle,
 }
 
@@ -1559,9 +1324,6 @@ struct ConnPhaseState {
     frame: ReadFrameState,
     header_buf: Vec<u8>,
     sleep_waker: Option<std::task::Waker>,
-    /// Set whenever a chunked/opaque-body request is seen on this connection so
-    /// `serve_io` closes the socket right after the response instead of letting
-    /// pipelined follow-up bytes inherit the 5-minute keep-alive idle window.
     saw_opaque_body: bool,
 }
 
@@ -1622,11 +1384,9 @@ impl ConnPhase {
                                     st.frame = ReadFrameState::FixedBody { remaining: len };
                                 }
                             } else {
-                                // No Content-Length and not chunked (e.g. GET): 0-byte body.
                                 st.frame = ReadFrameState::Idle;
                             }
                         } else {
-                            // Still in headers (or oversized headers, which Hyper will reject).
                             break;
                         }
                     }
@@ -1642,7 +1402,6 @@ impl ConnPhase {
                         }
                     }
                     ReadFrameState::OpaqueBody => {
-                        // Fail-safe: stay in OpaqueBody until service completes.
                         break;
                     }
                 }
@@ -1655,8 +1414,6 @@ impl ConnPhase {
 
     fn on_request_finished(&self) {
         let mut st = lock(&self.state);
-        // Only transition OpaqueBody -> Idle once the request finished; if
-        // pipelined follow-up bytes ALREADY started `Header(ts)`, preserve `ts`!
         if matches!(st.frame, ReadFrameState::OpaqueBody) {
             st.frame = ReadFrameState::Idle;
             st.header_buf.clear();
@@ -1853,10 +1610,6 @@ where
         let phase = service_phase.clone();
         async move {
             let mut response = handle(inner, request, peer_pid).await;
-            // Close rejected / unauthenticated connections immediately so they
-            // cannot hold a `MAX_CONNECTIONS` slot idle for 5 minutes, and
-            // close after chunked/opaque-body requests so pipelined follow-up
-            // headers cannot lose their header start timestamp.
             if response.status().is_client_error() || phase.take_saw_opaque_body() {
                 response
                     .headers_mut()
@@ -1902,7 +1655,6 @@ fn json_response(status: StatusCode, value: &Value) -> Response<Body> {
     response
 }
 
-/// A JSON-RPC error with no request id, for refusals before the body is read.
 fn refusal(status: StatusCode, message: &str) -> Response<Body> {
     json_response(status, &error_response(Value::Null, INVALID_REQUEST, message))
 }
@@ -1911,9 +1663,6 @@ fn header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     headers.get(name).and_then(|value| value.to_str().ok())
 }
 
-/// The `Host` a loopback client sends: `127.0.0.1`, `localhost` or `[::1]`,
-/// on this port. Anything else came through a name that resolved here
-/// (DNS rebinding).
 fn host_allowed(headers: &HeaderMap, port: u16) -> bool {
     let Some(host) = header(headers, "host") else {
         return false;
@@ -1924,8 +1673,6 @@ fn host_allowed(headers: &HeaderMap, port: u16) -> bool {
         .any(|name| host == format!("{name}:{port}"))
 }
 
-/// Constant-time equality, so a wrong token's timing says nothing about a
-/// right one.
 fn same_token(a: &str, b: &str) -> bool {
     let (a, b) = (a.as_bytes(), b.as_bytes());
     if a.len() != b.len() {
@@ -1939,7 +1686,6 @@ fn find_grant(inner: &Inner, headers: &HeaderMap) -> Option<Arc<GrantState>> {
     if presented.is_empty() {
         return None;
     }
-    // Every grant compared, so the match's position leaks nothing either.
     let grants = lock(&inner.grants);
     let mut found = None;
     for grant in grants.iter() {
@@ -1950,7 +1696,6 @@ fn find_grant(inner: &Inner, headers: &HeaderMap) -> Option<Arc<GrantState>> {
     found
 }
 
-/// Decode a `=?base64?…?=` header value (2026 transport, Value Encoding).
 fn decode_header_value(value: &str) -> Option<String> {
     use base64::Engine as _;
     match value
@@ -1965,7 +1710,6 @@ fn decode_header_value(value: &str) -> Option<String> {
     }
 }
 
-/// Which era a message speaks, read from its own `_meta`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Era<'a> {
     Modern(&'a str),
@@ -1991,8 +1735,6 @@ fn mismatch(id: Value, message: String) -> Response<Body> {
     )
 }
 
-/// The 2026 header checks: `MCP-Protocol-Version` and `Mcp-Method` on every
-/// request, `Mcp-Name` where the method names a tool, each matching the body.
 fn check_modern_headers(
     headers: &HeaderMap,
     id: &Value,
@@ -2045,7 +1787,6 @@ fn server_info() -> Value {
     json!({ "name": "zeron", "version": env!("CARGO_PKG_VERSION") })
 }
 
-/// A modern result: `resultType`, and the server named in `_meta`.
 fn modernize(mut response: Value, method: &str) -> Value {
     if let Some(result) = response.get_mut("result").and_then(Value::as_object_mut) {
         result.insert("resultType".into(), json!("complete"));
@@ -2119,8 +1860,6 @@ fn revoked_response(message: &str) -> Response<Body> {
     response
 }
 
-/// Collect a bounded HTTP request body under [`BODY_READ_TIMEOUT`], aborting
-/// immediately with `401 Unauthorized` if `grant` is revoked mid-read.
 async fn collect_body_bounded_for_grant(
     grant: &GrantState,
     body: hyper::body::Incoming,
@@ -2150,8 +1889,6 @@ async fn collect_body_bounded_for_grant(
     }
 }
 
-/// Run an async operation registered atomically under `grant.in_flight` so it
-/// refuses to start after revocation and aborts immediately if `grant` drops.
 async fn run_under_grant<T, F>(
     grant: &Arc<GrantState>,
     fut: F,
@@ -2210,11 +1947,6 @@ where
     }
 }
 
-/// Downstream HTTP body wrapper for `/mcp/server/{id}` that keeps the grant
-/// tracking the stream past response headers, registers a synchronous
-/// revocation hook that immediately drops the upstream body even when Hyper's
-/// downstream socket is backpressured, and drops the upstream body on client
-/// disconnect.
 struct RevocableBody {
     grant: Arc<GrantState>,
     stream_id: u64,
@@ -2305,7 +2037,6 @@ async fn handle_external(
     } else {
         Bytes::new()
     };
-    // Never forward the loopback run grant token to an upstream MCP server.
     headers.remove(hyper::header::AUTHORIZATION);
     let server_id_for_log = server_id.clone();
     let forwarded = match run_under_grant(&grant, async move {
@@ -2325,9 +2056,6 @@ async fn handle_external(
     };
     match forwarded {
         Ok(ext) => {
-            // Atomically register the live downstream stream under the same
-            // lock `Grant::drop` uses to set `revoked = true`, enabling the
-            // revocation waiter before checking `revoked` so no wakeup is lost.
             let mut revoked = Box::pin(grant.revoked_notify.clone().notified_owned());
             revoked.as_mut().enable();
             let stream_id = {
@@ -2386,8 +2114,6 @@ async fn handle_external(
             response
         }
         Err(err) => {
-            // (The agent's MCP client drops a server that fails quietly: said
-            // here, or nothing anywhere says why its tools are missing.)
             tracing::warn!(server = %server_id_for_log, error = %err, "mcp gateway: forward failed");
             json_response(
                 StatusCode::BAD_GATEWAY,
@@ -2620,7 +2346,6 @@ async fn handle(
     peer_pid: Option<u32>,
 ) -> Response<Body> {
     let headers = request.headers().clone();
-    // Any browser page carries `Origin`; nothing that should reach this does.
     if headers.contains_key("origin") {
         return refusal(StatusCode::FORBIDDEN, "origin not allowed");
     }
@@ -2668,7 +2393,6 @@ async fn handle(
         return empty(StatusCode::NOT_FOUND);
     }
     if request.method() != Method::POST {
-        // No standalone stream (2026: removed) and no sessions to delete.
         let mut response = empty(StatusCode::METHOD_NOT_ALLOWED);
         response
             .headers_mut()
@@ -2715,12 +2439,10 @@ async fn handle(
         );
     }
     let Some(method) = message.get("method").and_then(Value::as_str).map(str::to_owned) else {
-        // A JSON-RPC response: the server sends no requests to answer.
         return refusal(StatusCode::BAD_REQUEST, "expected a request or notification");
     };
     let params = message.get("params").cloned().unwrap_or(Value::Null);
     let era = era(&message);
-    // What each agent speaks, for the record (which revision it negotiates).
     match (era, method.as_str()) {
         (Era::Legacy, "initialize") => tracing::info!(
             chat = ?grant.origin.chat_id,
@@ -2739,8 +2461,6 @@ async fn handle(
     }
 
     let Some(id) = id else {
-        // Notifications. The 2026 transport has none (closing a stream is
-        // the cancel); a 2025 client cancels by id.
         if method == "notifications/cancelled"
             && let Some(key) = params.get("requestId").map(Value::to_string)
             && let Some(call) = lock(&grant.in_flight).remove(&key)
@@ -2803,7 +2523,6 @@ async fn handle(
                     )
                 }
                 "subscriptions/listen" => listen(&inner, &grant, id, &params),
-                // Gone in this revision (handshake, liveness by request).
                 "initialize" | "ping" | "logging/setLevel" => json_response(
                     StatusCode::NOT_FOUND,
                     &error_response(id, METHOD_NOT_FOUND, &format!("unknown method: {method}")),
@@ -2841,8 +2560,6 @@ async fn handle(
                 "tools/call" => {
                     call(&inner, &grant, &headers, id, method, params, false, from_cli, peer_pid)
                 }
-                // `initialize` included: answered with no session id, so the
-                // client sends none (and one sent anyway is ignored).
                 _ => {
                     let tools = tools_for(&inner, &grant);
                     let response = handle_request_with_context(
@@ -2859,9 +2576,6 @@ async fn handle(
     }
 }
 
-/// Ends the listen stream it guards when the response stream is dropped
-/// (the client closed it, or the connection went), and takes it off its
-/// grant's streams.
 struct ListenGuard {
     stream: tokio::task::AbortHandle,
     grant: Weak<GrantState>,
@@ -2877,9 +2591,6 @@ impl Drop for ListenGuard {
     }
 }
 
-/// Aborts the call it guards when the response stream is dropped (the
-/// client closed it: the 2026 cancel; or the connection went), and takes it
-/// off its grant's calls in flight.
 struct CallGuard {
     call: tokio::task::AbortHandle,
     grant: Weak<GrantState>,
@@ -2910,8 +2621,6 @@ fn sse_event(message: &Value) -> Bytes {
     Bytes::from(format!("event: message\ndata: {message}\n\n"))
 }
 
-/// A body fed by `rx`; `guard` lives (and its call runs) as long as the
-/// body does.
 fn sse_body<G: Send + 'static>(rx: mpsc::Receiver<Bytes>, guard: G) -> Body {
     let stream = futures::stream::unfold((rx, guard), |(mut rx, guard)| async move {
         rx.recv()
@@ -2921,9 +2630,6 @@ fn sse_body<G: Send + 'static>(rx: mpsc::Receiver<Bytes>, guard: G) -> Body {
     BodyExt::boxed_unsync(StreamBody::new(stream))
 }
 
-/// `tools/call`: run on a task of its own, answered on an SSE stream (with
-/// progress and keep-alives while it runs) when the client takes one, else
-/// as one JSON object once it ends.
 fn call(
     inner: &Arc<Inner>,
     grant: &Arc<GrantState>,
@@ -3023,7 +2729,6 @@ fn call(
         sse_headers(&mut response);
         response
     } else {
-        // One JSON object: the body is the single message the task sends.
         let mut response = Response::new(sse_body(out_rx, guard));
         response
             .headers_mut()
@@ -3032,9 +2737,6 @@ fn call(
     }
 }
 
-/// `subscriptions/listen` (2026): acknowledge what's honoured — tool-list
-/// changes only — and then send each one, tagged with the subscription, on
-/// this stream until the client closes it.
 fn listen(inner: &Arc<Inner>, grant: &Arc<GrantState>, id: Value, params: &Value) -> Response<Body> {
     let wants_tools = params
         .get("notifications")
@@ -3043,7 +2745,6 @@ fn listen(inner: &Arc<Inner>, grant: &Arc<GrantState>, id: Value, params: &Value
         .unwrap_or(false);
     let tools = tools_for(inner, grant);
     let (out_tx, out_rx) = mpsc::channel::<Bytes>(16);
-    // Registered before it runs, under the lock a dropping grant drains.
     let mut listens = lock(&grant.listens);
     if grant.revoked.load(Ordering::Acquire) {
         let mut response = refusal(StatusCode::UNAUTHORIZED, "token revoked");

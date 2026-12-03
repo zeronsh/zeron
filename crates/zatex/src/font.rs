@@ -1,9 +1,3 @@
-//! A math font: glyph metrics plus the OpenType MATH table.
-//!
-//! Every number layout uses comes from here, so swapping the font swaps the
-//! whole look — constants, italic corrections, accent attachments, cut-in
-//! kerns, size variants and extensible assemblies. Nothing is tuned per font.
-
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -12,12 +6,9 @@ use ttf_parser::math::{GlyphConstruction, Table};
 use ttf_parser::opentype_layout::Lookup;
 use ttf_parser::{Face, GlyphId, OutlineBuilder, Tag};
 
-/// Why a font can't be used.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FontError {
-    /// Not a parseable OpenType/TrueType font.
     Parse,
-    /// The font has no MATH table (or no MATH constants), so it can't lay out math.
     NoMathTable,
 }
 
@@ -32,7 +23,6 @@ impl std::fmt::Display for FontError {
 
 impl std::error::Error for FontError {}
 
-/// The MATH constants layout reads, in font units (percentages as fractions).
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct Constants {
     pub script_scale: f32,
@@ -87,35 +77,27 @@ pub(crate) struct Constants {
     pub min_connector_overlap: f32,
 }
 
-/// A glyph's advance and ink box, in font units (y up).
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub(crate) struct Metrics {
     pub advance: f32,
     pub x_min: f32,
     pub x_max: f32,
-    /// Ink above the baseline (`y_max`).
     pub height: f32,
-    /// Ink below the baseline (`-y_min`).
     pub depth: f32,
 }
 
-/// A cut-in kern corner (OpenType `MathKernInfo`).
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Corner {
     TopRight,
     BottomRight,
 }
 
-/// One glyph of a built-up (assembled) stretchy glyph.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct Part {
     pub glyph: u16,
-    /// Offset of the part's start (bottom for vertical, left for horizontal)
-    /// along the stretch axis, in font units.
     pub offset: f32,
 }
 
-/// A glyph grown to a target size: a single (variant) glyph or an assembly.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Stretched {
     Glyph(u16),
@@ -130,15 +112,10 @@ fn percent(value: i16, default: f32) -> f32 {
     }
 }
 
-/// Hard ceiling on parts in one assembly (a hostile `\left(` 10 km tall).
 const MAX_ASSEMBLY_PARTS: usize = 512;
 
-/// Longest fallback chain followed (glyphs record their font as a `u8`).
 const MAX_CHAIN: usize = 8;
 
-/// A loaded math font, optionally with a fallback chain for characters it
-/// lacks. Cheap to share (`Send + Sync`); metric lookups are cached per glyph
-/// so CFF fonts aren't re-outlined for every bounding box.
 pub struct MathFont {
     data: &'static [u8],
     face: Face<'static>,
@@ -147,7 +124,6 @@ pub struct MathFont {
     upem: f32,
     space: f32,
     metrics: Mutex<HashMap<u16, Metrics>>,
-    /// GSUB lookups of the `ssty` feature: glyphs redrawn for script sizes.
     ssty: Vec<Lookup<'static>>,
     fallback: Option<Arc<MathFont>>,
 }
@@ -162,15 +138,12 @@ impl std::fmt::Debug for MathFont {
 }
 
 impl MathFont {
-    /// Loads a math font from bytes that live for the whole process (an
-    /// `include_bytes!` or a mapped file). Fails if the font has no MATH table.
     pub fn new(data: &'static [u8]) -> Result<Self, FontError> {
         let face = Face::parse(data, 0).map_err(|_| FontError::Parse)?;
         let math = face.tables().math.ok_or(FontError::NoMathTable)?;
         let k = math.constants.ok_or(FontError::NoMathTable)?;
         let v = |m: ttf_parser::math::MathValue| m.value as f32;
         let c = Constants {
-            // A zero or nonsensical scale would divide by zero; TeX's own defaults stand in.
             script_scale: percent(k.script_percent_scale_down(), 0.7),
             script_script_scale: percent(k.script_script_percent_scale_down(), 0.5),
             display_operator_min_height: k.display_operator_min_height() as f32,
@@ -266,28 +239,20 @@ impl MathFont {
         })
     }
 
-    /// Uses `fallback` (and its own fallbacks) for characters this font lacks
-    /// — e.g. a sans font that has no script or Fraktur alphabet. Layout
-    /// constants still come from this font, so it keeps deciding the look.
     pub fn with_fallback(mut self, fallback: Arc<MathFont>) -> Self {
         self.fallback = Some(fallback);
         self
     }
 
-    /// This font then its fallbacks, in lookup order.
     pub fn chain(&self) -> impl Iterator<Item = &MathFont> {
         std::iter::successors(Some(self), |f| f.fallback.as_deref()).take(MAX_CHAIN)
     }
 
-    /// The font at `index` in [`MathFont::chain`] (an [`crate::Item::Glyph`]'s `font`).
     pub fn at(&self, index: u8) -> &MathFont {
         self.chain().nth(index as usize).unwrap_or(self)
     }
 
-    /// Loads a math font from owned bytes. The bytes are leaked so the font can
-    /// borrow them for the rest of the process — load each font once and share it.
     pub fn from_vec(data: Vec<u8>) -> Result<Self, FontError> {
-        // Validate first so a bad file isn't leaked.
         let face = Face::parse(&data, 0).map_err(|_| FontError::Parse)?;
         if face.tables().math.and_then(|m| m.constants).is_none() {
             return Err(FontError::NoMathTable);
@@ -295,13 +260,10 @@ impl MathFont {
         Self::new(Box::leak(data.into_boxed_slice()))
     }
 
-    /// The font file's bytes, for painters that rasterize glyph ids natively
-    /// (CoreText, a GPU glyph atlas) rather than filling [`MathFont::outline`]s.
     pub fn data(&self) -> &'static [u8] {
         self.data
     }
 
-    /// The font's full name, e.g. "STIX Two Math".
     pub fn name(&self) -> Option<String> {
         let names = self.face.names();
         [ttf_parser::name_id::FULL_NAME, ttf_parser::name_id::FAMILY]
@@ -322,7 +284,6 @@ impl MathFont {
         self.upem
     }
 
-    /// Advance of the font's space, in font units.
     pub(crate) fn space(&self) -> f32 {
         self.space
     }
@@ -356,9 +317,6 @@ impl MathFont {
         })
     }
 
-    /// The font's script-size form of `glyph` (`ssty`): `level` 1 for script,
-    /// 2 for scriptscript. Optical variants with sturdier strokes, and the
-    /// prime drawn for superscript use.
     pub(crate) fn script_glyph(&self, glyph: u16, level: u8) -> u16 {
         let id = GlyphId(glyph);
         for lookup in &self.ssty {
@@ -407,7 +365,6 @@ impl MathFont {
             .unwrap_or(0.0)
     }
 
-    /// Horizontal position accents attach to, if the font says.
     pub(crate) fn top_accent(&self, glyph: u16) -> Option<f32> {
         self.math
             .glyph_info
@@ -416,7 +373,6 @@ impl MathFont {
             .map(|v| v.value as f32)
     }
 
-    /// The cut-in kern at `corner` for a correction height (font units).
     pub(crate) fn kern(&self, glyph: u16, corner: Corner, height: f32) -> f32 {
         let Some(info) = self
             .math
@@ -454,7 +410,6 @@ impl MathFont {
         set.get(GlyphId(glyph))
     }
 
-    /// Ink extent along the stretch axis, in font units.
     fn extent(&self, glyph: u16, vertical: bool) -> f32 {
         let m = self.metrics(glyph);
         if vertical {
@@ -464,8 +419,6 @@ impl MathFont {
         }
     }
 
-    /// The first size variant whose extent reaches `min` (or the base glyph if
-    /// it already does). `None` when nothing reaches it.
     pub(crate) fn variant_at_least(&self, glyph: u16, min: f32, vertical: bool) -> Option<u16> {
         if self.extent(glyph, vertical) >= min {
             return Some(glyph);
@@ -477,7 +430,6 @@ impl MathFont {
             .map(|v| v.variant_glyph.0)
     }
 
-    /// The largest size variant (the base glyph if there are none).
     pub(crate) fn largest_variant(&self, glyph: u16, vertical: bool) -> u16 {
         self.construction(glyph, vertical)
             .and_then(|c| c.variants.into_iter().last())
@@ -485,8 +437,6 @@ impl MathFont {
             .unwrap_or(glyph)
     }
 
-    /// Grows `glyph` along an axis to cover `target` font units: the smallest
-    /// variant that does, else an extensible assembly, else the largest variant.
     pub(crate) fn stretch(&self, glyph: u16, target: f32, vertical: bool) -> Stretched {
         if let Some(g) = self.variant_at_least(glyph, target, vertical) {
             return Stretched::Glyph(g);
@@ -509,8 +459,6 @@ impl MathFont {
                 n_fixed += 1;
             }
         }
-        // Fewest extender repetitions whose longest assembly (minimal overlap)
-        // reaches the target.
         let longest = |r: usize| {
             let n = n_fixed + r * n_ext;
             fixed + r as f32 * ext - n.saturating_sub(1) as f32 * o_min
@@ -535,8 +483,6 @@ impl MathFont {
         if seq.is_empty() {
             return Stretched::Glyph(self.largest_variant(glyph, vertical));
         }
-        // Shared overlap: as large as the connectors allow while still
-        // reaching the target, but never under the font's minimum.
         let o_max = seq
             .windows(2)
             .map(|w| w[0].end_connector_length.min(w[1].start_connector_length) as f32)
@@ -566,8 +512,6 @@ impl MathFont {
         Stretched::Assembly { parts: out, length }
     }
 
-    /// Streams `glyph`'s outline, scaled to `size` points with its origin at
-    /// (`x`, `y`) in a y-down space (the display list's).
     pub fn outline(&self, glyph: u16, size: f32, x: f32, y: f32, sink: &mut dyn PathSink) {
         let s = size / self.upem;
         let mut t = Transform { sink, s, x, y };
@@ -575,7 +519,6 @@ impl MathFont {
     }
 }
 
-/// Receives glyph outlines and rules as paths (y down).
 pub trait PathSink {
     fn move_to(&mut self, x: f32, y: f32);
     fn line_to(&mut self, x: f32, y: f32);

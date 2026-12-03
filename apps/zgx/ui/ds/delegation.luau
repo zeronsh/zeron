@@ -1,17 +1,3 @@
--- Work an agent handed to other chats, and what came of it, on the activity
--- tree (ds/activity): a quiet line ("Delegated to 2 subagents · 1 running"),
--- then a row a chat hanging off it. A subagent an agent spawned itself is a
--- row on that tree too, so the two read as one thing wherever they ran.
---
--- A row's mark is where a tool's glyph is, and says one thing at a time: how
--- its chat stands while that's worth knowing (the working ring, what it asks
--- you, that it failed), else whose it is (its agent's mark). It settles in
--- its place: nothing joins, leaves or moves as a chat works, asks and ends.
--- After its name, the word its state needs, then, fainter, what it runs on
--- or a line of what it said, cut where the row ends.
---
---   Delegation { key = id, said = …, note = …, rows = tasks, on_open = … }
-
 local Icon = require("@self/icon")
 local FadeText = require("@self/fade_text")
 local Mark = require("@self/mark")
@@ -23,30 +9,21 @@ local tree_line = require("@self/tree_line")
 
 local M = {}
 
--- How a row's chat stands. "stopped": ended early, by someone; "gone": no
--- longer listed, so there's nothing to say of it.
 export type Standing = "working" | "connecting" | "waiting" | "input" | "approval" | "failed" | "stopped" | "done" | "gone"
 export type Row = {
-	-- The same row as it goes on.
 	id: string,
 	title: string,
 	agent: Mark.Name?,
 	state: Standing,
-	-- What it runs on ("Codex · Build box"), or a line of what it said.
 	detail: string?,
-	-- Its state's word left out: the line over it says as much.
 	wordless: boolean?,
-	-- Its chat, once there's one to open.
 	chat: string?,
 }
 export type Props = {
-	-- Keeps whether the reader folded it, as it's made again.
 	key: string,
-	-- What it is, as a plugin's selector finds it.
 	hook: string?,
 	class: string?,
 	said: () -> string,
-	-- What's still to come of it, after `said` ("1 running"); nil, nothing.
 	note: (() -> string?)?,
 	rows: () -> { Row },
 	on_open: ((chat: string, title: string) -> ())?,
@@ -54,14 +31,11 @@ export type Props = {
 
 local T = tree_line.TREE
 local ROW, HEADER, GLYPH = T.row, T.header, T.glyph
--- Where a row's press starts: past the branch's tip, the glyph's air inside.
 local PRESS = T.tip
 local FOLDED = ui.state("delegation_folded", {} :: { [string]: boolean })
 local FOLD = 200
 local ENTER: any = { opacity = { 0, 1 }, y = { -6, 0 }, duration = 360, ease = "outExpo" }
 
--- The word a state needs after a name, and its ink. (Working, done: the mark
--- says it.)
 local WORDS: { [string]: { key: string, ink: string } } = {
 	approval = { key = "ds.transcript.delegated.needs_approval", ink = "$zeron.status.approval" },
 	input = { key = "ds.transcript.delegated.asks", ink = "$zeron.status.input" },
@@ -69,7 +43,6 @@ local WORDS: { [string]: { key: string, ink: string } } = {
 	stopped = { key = "ds.transcript.delegated.stopped", ink = "$text.tertiary" },
 }
 
--- What a row's mark shows: its state's glyph, or its agent.
 local function marked(r: Row): string
 	local s = r.state
 	if s == "working" or s == "waiting" or s == "connecting" then
@@ -82,7 +55,6 @@ local function marked(r: Row): string
 	return `by:{r.agent or ""}`
 end
 
--- One settles over the other, in one box: nothing beside it moves.
 local function mark(now: () -> Row): Node
 	return ui.div {
 		relative = true,
@@ -159,8 +131,6 @@ local function row(now: () -> Row, below: () -> boolean, on_open: ((chat: string
 				end,
 			}
 		),
-		-- (From nothing, not its own width: a long line of it never cuts the
-		-- name. The room it keeps is its own all the same.)
 		ui.show(
 			function(): boolean
 				return now().detail ~= nil
@@ -222,7 +192,6 @@ M.Delegation = ui.component(function(props: Props): Node
 	local open = ui.computed(function(): boolean
 		return FOLDED:get()[key] ~= true
 	end)
-	-- (Folded, its rows are let go once the fold has closed over them.)
 	local mounted = ui.use_state(open:peek())
 	local folding: (() -> ())? = nil
 	ui.effect(function()
@@ -293,7 +262,6 @@ M.Delegation = ui.component(function(props: Props): Node
 							return i < count:get()
 						end, props.on_open)
 					end, {
-						-- (Made again as its chat comes: what opens it is a button.)
 						key = function(r: Row): string
 							return `{r.id}:{r.chat or ""}`
 						end,

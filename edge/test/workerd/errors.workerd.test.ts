@@ -6,7 +6,6 @@ import { captureWorkerError, runErrorRetentionCron } from "../../src/errors";
 import type { Env } from "../../src/env";
 
 const applyMigration = async (db: D1Database) => {
-  // Split SQL statements respecting BEGIN...END trigger blocks.
   const statements: string[] = [];
   let buf = "";
   let inTrigger = false;
@@ -72,7 +71,6 @@ describe("error telemetry D1 + FTS5 + admin.zeron.sh", () => {
    1: zeron_zgx::chat::render_transcript
              at apps/zgx/src/chat.rs:9338:12`;
 
-    // Two different users hit the exact same panic (different UUIDs in message & column).
     const r1 = await SELF.fetch("https://edge.test/telemetry/errors", {
       method: "POST",
       headers: {
@@ -120,7 +118,6 @@ describe("error telemetry D1 + FTS5 + admin.zeron.sh", () => {
     const body2 = (await r2.json()) as { accepted: number; issueIds: string[] };
     expect(body2.issueIds[0]).toBe(body1.issueIds[0]);
 
-    // Batch ingest a different Luau error (anonymous pre-login crash).
     const r3 = await SELF.fetch("https://edge.test/telemetry/errors", {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -144,7 +141,6 @@ describe("error telemetry D1 + FTS5 + admin.zeron.sh", () => {
 
     const adminHeaders = { authorization: `Bearer ${env.ADMIN_TOKEN}` };
 
-    // Stats reflect all 3 events across 2 issues and 3 distinct actors.
     const statsRes = await SELF.fetch("https://admin.zeron.sh/api/errors/stats?range=7d", { headers: adminHeaders });
     expect(statsRes.status).toBe(200);
     const stats = (await statsRes.json()) as {
@@ -158,7 +154,6 @@ describe("error telemetry D1 + FTS5 + admin.zeron.sh", () => {
     expect(stats.fatalIssues).toBe(1);
     expect(stats.affectedUsers).toBe(3);
 
-    // FTS5 search matches stack trace frames & punctuation.
     const searchRes = await SELF.fetch("https://admin.zeron.sh/api/errors/issues?q=compose.rs:4715", {
       headers: adminHeaders
     });
@@ -179,7 +174,6 @@ describe("error telemetry D1 + FTS5 + admin.zeron.sh", () => {
     expect(searchData.facets.platforms).toEqual(["linux", "macos", "windows"]);
     expect(searchData.facets.versions).toEqual(["0.3.15", "0.3.16"]);
 
-    // Facets are scoped to the requested status tab (no resolved issues yet => empty facets).
     const resolvedListRes = await SELF.fetch("https://admin.zeron.sh/api/errors/issues?status=resolved", {
       headers: adminHeaders
     });
@@ -195,7 +189,6 @@ describe("error telemetry D1 + FTS5 + admin.zeron.sh", () => {
       versions: []
     });
 
-    // Issue detail returns scrubbed breadcrumbs, scrubbed context, and breakdowns.
     const detailRes = await SELF.fetch(`https://admin.zeron.sh/api/errors/issues/${body1.issueIds[0]}`, {
       headers: adminHeaders
     });
@@ -213,7 +206,6 @@ describe("error telemetry D1 + FTS5 + admin.zeron.sh", () => {
     expect(detail.affectedUsers.map((u) => u.userId).sort()).toEqual(["user_alice", "user_bob"]);
     expect(detail.breakdowns.byPlatform.map((p) => p.name).sort()).toEqual(["macos", "windows"]);
 
-    // Resolve issue in 0.3.16, then confirm a newer version 0.3.17 auto-reopens it!
     const patchRes = await SELF.fetch(`https://admin.zeron.sh/api/errors/issues/${body1.issueIds[0]}`, {
       method: "PATCH",
       headers: { ...adminHeaders, "content-type": "application/json" },
@@ -225,7 +217,6 @@ describe("error telemetry D1 + FTS5 + admin.zeron.sh", () => {
     expect(patched.issue.resolvedVersion).toBe("0.3.16");
     expect(patched.issue.notes).toBe("Fixed in #1600");
 
-    // Same version 0.3.16 stays resolved.
     await SELF.fetch("https://edge.test/telemetry/errors", {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -242,7 +233,6 @@ describe("error telemetry D1 + FTS5 + admin.zeron.sh", () => {
     ).json()) as { issue: { status: string } };
     expect(stillResolved.issue.status).toBe("resolved");
 
-    // Newer version 0.3.17 regresses and auto-reopens the issue!
     await SELF.fetch("https://edge.test/telemetry/errors", {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -275,7 +265,6 @@ describe("error telemetry D1 + FTS5 + admin.zeron.sh", () => {
       ADMIN_ACCESS: "org_zeron_staff"
     };
 
-    // 1. Dashboard root serves HTML on admin.zeron.sh, and edge routes 404 on admin host.
     const rootRes = await handleAdminDashboard(new Request("https://admin.zeron.sh/"), prodEnv, new URL("https://admin.zeron.sh/"));
     expect(rootRes.status).toBe(200);
     expect(rootRes.headers.get("content-type")).toContain("text/html");
@@ -286,7 +275,6 @@ describe("error telemetry D1 + FTS5 + admin.zeron.sh", () => {
     );
     expect(edgeOnAdmin.status).toBe(404);
 
-    // 2. Unauthenticated /api/errors/issues rejects with 401.
     const unauth = await handleAdminDashboard(
       new Request("https://admin.zeron.sh/api/errors/issues"),
       prodEnv,
@@ -294,7 +282,6 @@ describe("error telemetry D1 + FTS5 + admin.zeron.sh", () => {
     );
     expect(unauth.status).toBe(401);
 
-    // 3. /auth/login redirects to WorkOS AuthKit with CSRF state cookie.
     const loginRes = await handleAdminDashboard(
       new Request("https://admin.zeron.sh/auth/login"),
       prodEnv,
@@ -308,7 +295,6 @@ describe("error telemetry D1 + FTS5 + admin.zeron.sh", () => {
     const stateCookie = extractCookie(loginRes, "__Host-zeron_admin_state");
     expect(stateCookie).toBeTruthy();
 
-    // 4. Unauthorized WorkOS user gets 403 and no session cookie.
     const deniedCb = await handleAdminDashboard(
       new Request(`https://admin.zeron.sh/auth/callback?code=code:user_outsider_1&state=${state}`, {
         headers: { cookie: stateCookie! }
@@ -319,7 +305,6 @@ describe("error telemetry D1 + FTS5 + admin.zeron.sh", () => {
     expect(deniedCb.status).toBe(403);
     expect(await deniedCb.text()).toContain("outsider@gmail.com");
 
-    // 5. Authorized WorkOS user (via org_zeron_staff membership) gets signed session cookie.
     const okCb = await handleAdminDashboard(
       new Request(`https://admin.zeron.sh/auth/callback?code=code:user_admin_1&state=${state}`, {
         headers: { cookie: stateCookie! }
@@ -332,7 +317,6 @@ describe("error telemetry D1 + FTS5 + admin.zeron.sh", () => {
     const sessionCookie = extractCookie(okCb, "__Host-zeron_admin");
     expect(sessionCookie).toBeTruthy();
 
-    // 6. Session cookie authorizes /api/me and /api/errors/issues.
     const meRes = await handleAdminDashboard(
       new Request("https://admin.zeron.sh/api/me", { headers: { cookie: sessionCookie! } }),
       prodEnv,
@@ -343,7 +327,6 @@ describe("error telemetry D1 + FTS5 + admin.zeron.sh", () => {
     expect(me.authenticated).toBe(true);
     expect(me.user.email).toBe("founder@zeron.sh");
 
-    // 7. Changing ADMIN_ACCESS in Cloudflare immediately revokes the live session!
     const revokedEnv: Env = { ...prodEnv, ADMIN_ACCESS: "other@zeron.sh" };
     const revokedRes = await handleAdminDashboard(
       new Request("https://admin.zeron.sh/api/errors/issues", { headers: { cookie: sessionCookie! } }),
@@ -390,7 +373,6 @@ describe("error telemetry D1 + FTS5 + admin.zeron.sh", () => {
       headers: { authorization: `Bearer ${env.ADMIN_TOKEN}` }
     });
     expect(((await searchFresh.json()) as { total: number }).total).toBe(1);
-    // The issue summary still exists, so title LIKE matches it, while raw events for it are gone.
     const oldData = (await searchOld.json()) as { issues: { id: string }[] };
     const oldDetail = (await (
       await SELF.fetch(`https://admin.zeron.sh/api/errors/issues/${oldData.issues[0]!.id}`, {

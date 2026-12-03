@@ -1,15 +1,3 @@
-/**
- * Antigravity's Google sign-ins (`antigravity`): the `acp_token.json` its ACP
- * server writes (`client_id`, `client_secret`, `refresh_token`, `scopes`,
- * `project_id`) — it holds no access token. The vault refreshes it at
- * Google's token endpoint (Google refresh tokens don't rotate), always there
- * whatever `token_uri` the file names.
- *
- * Antigravity reads its token file once per connection and, when the access
- * token runs out with no refresh token, starts an interactive sign-in. So
- * every grant carries a token with most of its hour left: refreshed once
- * under 50 minutes remain, and the machine starts a new runtime per token.
- */
 import { keyId } from "../crypto";
 import { utf8 } from "../encoding";
 import { postTokenForm } from "./oauth";
@@ -21,15 +9,11 @@ const CLIENT_RE = /^[A-Za-z0-9._-]{1,200}\.apps\.googleusercontent\.com$/;
 
 export interface AntigravitySecret {
   readonly refreshToken: string;
-  /** Present on legacy `acp_token.json` uploads; absent on unified CLI uploads
-   * (which resolve the OAuth client from Worker secrets at refresh time). */
   readonly clientId?: string;
   readonly clientSecret?: string;
   readonly scopes: readonly string[];
   readonly projectId?: string;
-  /** Absent until the first refresh (or copied from a unified CLI upload). */
   readonly accessToken?: string;
-  /** Unix ms; 0 until the first refresh. */
   readonly expiresAt: number;
 }
 
@@ -37,8 +21,6 @@ export const parseAntigravityUpload = (material: unknown): ParseResult<Antigravi
   const token = isObject(material) ? material.antigravityToken : undefined;
   if (!isObject(token)) return { ok: false, message: "antigravity material must be {antigravityToken}" };
 
-  // Unified CLI format (`antigravity-oauth-token`):
-  // `{ token: { access_token?, refresh_token, token_type?, expiry? }, auth_method? }`
   const nested = isObject(token.token) ? token.token : undefined;
   if (nested && nonEmptyString(nested.refresh_token)) {
     const accessToken = nonEmptyString(nested.access_token) ? nested.access_token : undefined;
@@ -55,7 +37,6 @@ export const parseAntigravityUpload = (material: unknown): ParseResult<Antigravi
     };
   }
 
-  // Legacy ACP server format (`acp_token.json`).
   if (!nonEmptyString(token.refresh_token) || !nonEmptyString(token.client_id) || typeof token.client_secret !== "string") {
     return { ok: false, message: "antigravity token needs refresh_token, client_id and client_secret" };
   }
@@ -99,7 +80,6 @@ export const refreshAntigravity = async (
     secret: {
       ...secret,
       accessToken: done.reply.accessToken,
-      // Google keeps the refresh token; if it ever sends a new one, keep that.
       refreshToken: done.reply.refreshToken ?? secret.refreshToken,
       expiresAt: context.now + (done.reply.expiresIn ?? 3600) * 1000
     }

@@ -1,17 +1,6 @@
-//! Ties a spawned `git` and everything it starts to the lifetime of a guard.
-//!
-//! On Windows `git` (Git for Windows' `cmd\git.exe`) is a launcher that spawns
-//! the real `git.exe`. `Child::start_kill` and `kill_on_drop` only end the
-//! launcher, so a capture that is truncated or cancelled leaves the real git
-//! running, blocked on a pipe nobody reads. A job object with
-//! `KILL_ON_JOB_CLOSE` kills the whole tree when the guard drops. Elsewhere git
-//! is the process itself and the guard is a no-op.
-
 pub(crate) struct GitTree(#[cfg(windows)] isize);
 
 impl GitTree {
-    /// Adopt a freshly spawned child. Best effort: on failure the child simply
-    /// keeps the plain `kill_on_drop` behaviour.
     #[cfg(windows)]
     pub(crate) fn adopt(child: &tokio::process::Child) -> Self {
         use windows_sys::Win32::Foundation::CloseHandle;
@@ -23,7 +12,6 @@ impl GitTree {
         let Some(process) = child.raw_handle() else {
             return Self(0);
         };
-        // SAFETY: plain Win32 calls on handles we own; `process` outlives the call.
         unsafe {
             let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
             if job.is_null() {
@@ -56,8 +44,6 @@ impl GitTree {
 impl Drop for GitTree {
     fn drop(&mut self) {
         if self.0 != 0 {
-            // Closing the last handle kills every process still in the job.
-            // SAFETY: the handle came from CreateJobObjectW and is closed once.
             unsafe { windows_sys::Win32::Foundation::CloseHandle(self.0 as _) };
         }
     }
@@ -68,7 +54,6 @@ mod tests {
     use super::GitTree;
     use std::time::Duration;
 
-    /// Dropping the guard must end a git that is still running, and so its children.
     #[tokio::test]
     async fn dropping_the_guard_kills_a_running_git() {
         let mut cmd = tokio::process::Command::new("git");

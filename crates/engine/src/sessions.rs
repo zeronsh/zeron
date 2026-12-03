@@ -1,22 +1,3 @@
-//! SessionsEngine — per-chat agent runs: dispatch, steering, interrupts, input bridging,
-//! journal + broadcast fan-out, and 120ms coalesced doc streaming.
-//!
-//! Pragmatic port of zeron's `sessions.ts` (spec: feature-inventory §3.2):
-//! - every `AgentEvent` is (a) appended to the on-disk run journal, (b) broadcast to
-//!   in-process subscribers, (c) folded via `fold_event_into_parts` and diffed into the
-//!   chat's `SessionDoc` through `SegmentWriter` on a coalesced `STREAM_COMMIT_MS` timer;
-//! - the user message entry is pushed to the doc immediately on dispatch (id = the
-//!   command's client-minted message id, so optimistic echoes never flicker);
-//! - a `Steered` event splits the assistant entry at the exact boundary;
-//! - recovery (interrupt or a stale journal at boot) stamps the streaming entry `aborted`.
-//!
-//! Scope notes: sessions are keyed by chat id (one live run per chat). Zeron's pulse
-//! loop is ported as the 15s liveness heartbeat in `drive_run`; its stall watchdog is
-//! deliberately NOT ported (rejected in review — agents may legitimately wait on
-//! something for far longer than any timeout, and a live child IS the working signal).
-//! Every dying path must instead carry its own visible error (child crash with stderr,
-//! spawn failure, stream error, engine-restart recovery).
-
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
@@ -46,48 +27,28 @@ use crate::registry::{HarnessDescriptor, HarnessRegistry};
 use crate::run_journal::RunJournal;
 use crate::{EngineError, new_id, now_ms};
 
-/// One journaled event: the durable seq plus the event, as broadcast to subscribers.
 #[derive(Debug, Clone)]
 pub struct JournaledEvent {
     pub seq: u64,
     pub event: AgentEvent,
 }
 
-/// Outcome of a steer attempt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SteerOutcome {
-    /// Delivered into the live run's steering mailbox.
     Accepted,
-    /// A live run owns the turn, but an update prevents accepting another prompt.
     DeferredByUpdate,
-    /// No live steerable run — the caller should dispatch the prompt as a new turn.
     NotSteerable,
 }
 
 type PendingInputs = Arc<Mutex<HashMap<String, oneshot::Sender<Vec<UserInputAnswer>>>>>;
 
-/// A harness-native session id plus the cwd it was created under. Harness
-/// session stores are cwd-scoped (claude keys conversations by project
-/// directory — zeron sessions.ts:563 "harness session stores are keyed by
-/// cwd"), so resume is only injected for runs launched from the same cwd.
 #[derive(Debug, Clone)]
 struct HarnessSessionRef {
     session_id: String,
     cwd: String,
-    /// The harness that minted `session_id`; `None` = not yet known (an id
-    /// read from a row that predates the tag). A resume id only means
-    /// something to its own harness.
     harness: Option<HarnessId>,
 }
 
-/// The configuration a live harness runtime launched with. The steering
-/// mailbox carries only the prompt (and its images), so a request whose
-/// launch settings differ would silently run with the old process's — it
-/// must replace the runtime and resume its harness-native session instead.
-/// The driver decides what "differ" means ([`Harness::same_runtime`]): a
-/// replacement kills the runtime's background work, so a setting the
-/// launch never reads, or the same value spelled differently by another
-/// client, must never force one.
 #[derive(Clone)]
 struct RuntimeConfig {
     harness_id: HarnessId,
@@ -108,9 +69,6 @@ impl RuntimeConfig {
         self.harness_id == harness_id && self.harness.same_runtime(&self.request, request)
     }
 
-    /// How `request` reaches this runtime: `Some(false)` as is, `Some(true)`
-    /// with its configuration adopted in place first
-    /// ([`Harness::reconfigures_in_place`]), `None` only by replacing it.
     fn route(&self, harness_id: HarnessId, request: &RunRequest) -> Option<bool> {
         if self.can_route(harness_id, request) {
             Some(false)
@@ -124,8 +82,6 @@ impl RuntimeConfig {
     }
 }
 
-/// A run's live voice calls. They hold its idle reaper off, and each hang-up
-/// wakes the reaper to restart its window from there.
 #[derive(Default)]
 pub(crate) struct VoiceActivity {
     calls: std::sync::atomic::AtomicUsize,
@@ -135,7 +91,6 @@ impl VoiceActivity {
     pub(crate) fn live(&self) -> bool {
         self.calls.load(std::sync::atomic::Ordering::Acquire) > 0
     }
-    /// A live call until the returned guard drops.
     pub(crate) fn call(self: &Arc<Self>) -> VoiceCall {
         self.calls.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         VoiceCall(self.clone())
@@ -147,7 +102,6 @@ impl Drop for VoiceCall {
         self.0
             .calls
             .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
-        // A stored permit: the reaper hears it even while busy elsewhere.
         self.0.ended.notify_one();
     }
 }
@@ -159,106 +113,39 @@ struct RunHandle {
     steerable: bool,
     runtime_config: RuntimeConfig,
     steer_tx: mpsc::Sender<SteerMessage>,
-    /// Harness-level cancellation (protocol interrupt + child teardown).
     interrupt_token: CancellationToken,
-    /// Turn-level stop + the runtime's background-work report. Used for
-    /// stopping a turn when the driver [`Harness::stops_turn_in_place`].
     turn: TurnControl,
     stops_turn_in_place: bool,
-    /// An explicit steer arriving while a tool call is open stops the turn
-    /// in place first ([`Harness::steer_stops_tool`]).
     steer_stops_tool: bool,
-    /// Tool calls of the turn in flight that have not returned yet (a
-    /// command running, a wait), kept by the run task.
     open_tools: Arc<std::sync::atomic::AtomicUsize>,
-    /// A steer is stopping this turn ([`SessionsEngine::steer_now`]): the
-    /// steers the stop cancels go to `redeliver` instead of being dropped.
     redeliver_on_stop: Arc<std::sync::atomic::AtomicBool>,
     redeliver: Arc<Mutex<Vec<RoutedSteer>>>,
-    /// The harness stream is open. Before that there is no runtime to keep:
-    /// a stop tears the pending start down instead.
     started: Arc<std::sync::atomic::AtomicBool>,
-    /// Engine-level cancel: arms the run task's grace deadline so a harness that
-    /// ignores its token can never strand the run.
     cancel: watch::Sender<bool>,
     engine_tx: mpsc::UnboundedSender<AgentEvent>,
     pending_inputs: PendingInputs,
-    /// Steers accepted into the mailbox but not yet confirmed by a `Steered`
-    /// event — the at-least-once ledger. A run can die with accepted steers
-    /// still in its mailbox (idle reaper vs. a routed send; a mid-turn error
-    /// discarding queued boundary steers): the run task drains this at exit
-    /// and re-dispatches each entry as a fresh turn, so an accepted message
-    /// can never silently evaporate from a transcript that shows it as sent.
     routed_steers: Arc<Mutex<std::collections::VecDeque<RoutedSteer>>>,
-    /// This runtime's provider session holds the fork's copied history (a
-    /// side chat's bootstrap went out on its run or on one of its steers).
     fork_history_sent: Arc<std::sync::atomic::AtomicBool>,
-    /// The user stopped this runtime: it is being torn down and takes no
-    /// more prompts. Flipped under the ledger lock, so every accepted steer
-    /// is unambiguously before the stop (cancelled with it) or after it
-    /// (re-dispatched to a fresh runtime — never lost).
     retiring: Arc<std::sync::atomic::AtomicBool>,
-    /// The turn was working when the engine's shutdown began, and no Stop
-    /// has claimed it since: if the shutdown is what ends it, the next boot
-    /// picks it back up (see [`Inner::mark_shutdown_cut`]).
     shutdown_cut: std::sync::atomic::AtomicBool,
-    /// The credential the run started with (a Cloud device's broker; `None`
-    /// elsewhere): a parked session whose account has since changed is
-    /// replaced before its next turn.
     credential: Option<String>,
-    /// The CLI binary the runtime was launched from ([`binary_identity`]): a
-    /// parked session whose CLI was since updated in place (by its own
-    /// auto-updater or by hand) is replaced before its next turn.
     binary: Option<String>,
-    /// Launched without the provider's own subagents (Settings → Providers):
-    /// a parked session whose setting has since flipped is replaced before
-    /// its next turn. The run's intent: the restriction rides Zeron's MCP
-    /// server, so with no IPC port served ([`Inner::zeron_mcp`] returns
-    /// `None`) the provider keeps its subagents.
     side_chats_only: bool,
-    /// Launched with Code Mode enabled (Settings → Providers): a parked
-    /// session whose setting has since flipped is replaced before its next
-    /// turn.
     code_mode: bool,
-    /// Launched with only Zeron's MCP servers (Settings → Providers): its
-    /// MCP servers are fixed at launch, so a parked session whose setting
-    /// has since flipped is replaced before its next turn.
     zeron_mcp_only: bool,
-    /// How it was told to delegate (Settings → General): its tools and what
-    /// they say are fixed at launch, so a parked session whose setting has
-    /// since flipped is replaced before its next turn.
     delegation: zeron_mcp::Delegation,
-    /// Fingerprint of direct `extra_mcp` servers stamped at launch (plugin
-    /// native MCP servers or `ZERON_DIRECT_MCP=1` servers). Pooled external
-    /// MCP servers update live in `McpClientPool` without restarting sessions.
-    /// Digest of the actual stamped `extra_mcp` servers (including stdio env,
-    /// excluding ephemeral per-run grant tokens).
     extra_mcp_key: [u8; 32],
-    /// How Zeron's own tools were attached at launch (CLI-only, 2-tool compact
-    /// bridge for sandboxed Codex, or legacy 58-tool MCP server).
     tools_mode: ZeronToolsMode,
 }
 
-/// How Zeron's own tools (and pooled external MCP servers) reach an agent run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ZeronToolsMode {
-    /// Neither the HTTP MCP endpoint nor a legacy IPC port is serving.
     None,
-    /// Pure CLI-first default (`request.mcp = None`): run-scoped
-    /// `ZERON_RUN_FILE` (`0600` JSON with loopback URL + chat bearer) plus
-    /// compact ~150-token `system_instructions`. Zero MCP server connections
-    /// and zero 58-tool schema injection.
     CliOnly,
-    /// 2-tool compact MCP bridge (`zeron_discover` + `zeron_call`, ~850 B) for
-    /// sandboxed Codex runs (`access != FullAccess`), where macOS Seatbelt
-    /// blocks loopback TCP from the shell tool.
     CompactBridge,
-    /// Legacy full 58-tool MCP server (`ZERON_LEGACY_MCP=1`, or stdio-only
-    /// engine setups with `ipc_port` set and no HTTP `mcp_endpoint`).
     LegacyMcp,
 }
 
-/// Host-stamped Zeron tool configuration for one run or warm start.
 pub(super) struct ZeronToolsSetup {
     pub(super) mode: ZeronToolsMode,
     pub(super) mcp: Option<zeron_proto::McpServer>,
@@ -269,10 +156,6 @@ pub(super) struct ZeronToolsSetup {
     pub(super) disable_native_subagents: bool,
 }
 
-/// Compute a deterministic SHA-256 digest of the exact `extra_mcp` servers
-/// stamped onto a launch (including transport, stable identity, command/URL,
-/// args, non-auth HTTP headers, and all stdio environment variables while
-/// excluding ephemeral per-run grant tokens). Never logged raw.
 pub(super) fn extra_mcp_digest(servers: &[zeron_proto::McpServer]) -> [u8; 32] {
     use sha2::{Digest, Sha256};
     let mut ordered: Vec<&zeron_proto::McpServer> = servers.iter().collect();
@@ -325,27 +208,18 @@ pub(super) fn extra_mcp_digest(servers: &[zeron_proto::McpServer]) -> [u8; 32] {
     h.finalize().into()
 }
 
-/// Opt-in legacy escape hatch: when `ZERON_LEGACY_MCP=1` (or `true`), stamp
-/// Zeron's full 58-tool MCP server into `RunRequest::mcp` instead of using
-/// CLI-first mode (`ZERON_RUN_FILE` + `zeron tool …` / `zeron mcp …`).
 fn legacy_mcp_enabled() -> bool {
     std::env::var("ZERON_LEGACY_MCP")
         .ok()
         .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
 }
 
-/// Opt-in legacy escape hatch: when `ZERON_DIRECT_MCP=1` (or `true`), stamp
-/// managed external MCP servers directly into `RunRequest::extra_mcp` instead
-/// of serving them exclusively through the engine-hosted `McpClientPool`
-/// (`zeron mcp …` CLI + `mcp_tools`/`mcp_call`).
 fn direct_mcp_enabled() -> bool {
     std::env::var("ZERON_DIRECT_MCP")
         .ok()
         .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
 }
 
-/// Which CLI binary a run of `harness` launches now: its real path, size and
-/// modification time. `None` when the harness has no CLI or it can't be found.
 fn binary_identity(harness: &dyn Harness) -> Option<String> {
     let path = std::fs::canonicalize(harness.executable_path()?).ok()?;
     let metadata = path.metadata().ok()?;
@@ -357,173 +231,71 @@ fn binary_identity(harness: &dyn Harness) -> Option<String> {
     ))
 }
 
-/// One accepted-but-unconfirmed steer: enough to re-dispatch it verbatim.
 #[derive(Debug, Clone)]
 struct RoutedSteer {
     prompt: String,
     message_id: String,
-    /// The delivered text carried the fork's copied history: its delivery
-    /// is recorded only when the runtime confirms consuming it (`Steered`).
-    /// An orphan re-dispatches the bare prompt, still owing the history.
     fork_history: bool,
-    /// Accepted after the user's Stop began tearing the runtime down: the
-    /// Stop did not cancel it, so the message still runs.
     after_stop: bool,
-    /// The run configuration it was sent with, images included: an orphan
-    /// re-dispatches exactly this, not whatever the chat's latest request
-    /// became. `None` when the chat had no recorded request.
     request: Option<Box<RunRequest>>,
 }
 
-/// A turn the engine cut off (a crash or its own shutdown), on its way back
-/// to the provider as a fresh dispatch of the same user message.
 #[derive(Debug, Clone)]
 struct Revival {
     message_id: String,
-    /// Sent instead of the original prompt when the resumed provider session
-    /// already holds that prompt and part of the work on it.
     continuation: Option<String>,
 }
 
 struct Inner {
     voice: crate::voice::VoiceManager,
     device_id: String,
-    /// Per chat: the background processes its runtime runs (as it last
-    /// said), and the background commands its agent started with Zeron's
-    /// `run_command`, here or on another device. Its session row shows both.
     runtime_tasks: Mutex<HashMap<String, Vec<zeron_proto::BackgroundTask>>>,
     command_tasks: Mutex<HashMap<String, Vec<crate::commands::CommandTask>>>,
-    /// The engine is shutting down: dying runs re-dispatch nothing.
     shutting_down: std::sync::atomic::AtomicBool,
-    /// Each chat's live subagents (their sub-chat docs,
-    /// `{chat}--sub--{tool_use_id}`), as its run reports them: what the
-    /// shutdown marks when it stops them.
     live_subagents: Mutex<HashMap<String, Vec<String>>>,
-    /// A shutdown marks the turns it cuts off for pick-up on the next boot
-    /// (cleared by [`SessionsEngine::forgo_revival`]).
     revive_after_shutdown: std::sync::atomic::AtomicBool,
-    /// Per chat: the recovery re-dispatch on its way (see
-    /// [`SessionsEngine::recover_stale`]), claimed by its message's dispatch.
     revivals: Mutex<HashMap<String, Revival>>,
-    /// Chats whose revival hasn't returned from its dispatch yet.
     revivals_starting: Mutex<std::collections::HashSet<String>>,
-    /// Per chat: messages a Stop cancelled while they were still on their
-    /// way (see [`SessionsEngine::cancel_sent_messages`]).
     cancelled_sends: Mutex<HashMap<String, std::collections::HashSet<String>>>,
-    /// Per chat: how many Stops the user has sent, counted before each one
-    /// looks for the run to stop. A retry re-dispatching a failed start
-    /// compares it with the count its run started under: a Stop that landed
-    /// while no run was live (between the failed run and its retry) found
-    /// nothing to stop, and still ends the turn.
     user_stops: Mutex<HashMap<String, u64>>,
-    /// Loopback IPC port this engine serves, once known (0 = not serving):
-    /// what the injected `zeron mcp` server dials back into.
     ipc_port: std::sync::atomic::AtomicU16,
-    /// Rung as the port is recorded: what a run revived on boot, while the
-    /// engine is still being assembled, waits on ([`SessionsEngine::ipc_port_ready`]).
     ipc_ready: tokio::sync::Notify,
-    /// This engine will serve one ([`expect_ipc_port`]): every run started
-    /// before it does waits for it, not only one revived on boot.
     ipc_expected: std::sync::atomic::AtomicBool,
-    /// Set when this engine will serve no port at all
-    /// ([`SessionsEngine::set_no_ipc_port`]): that wait ends at once.
     ipc_none: std::sync::atomic::AtomicBool,
-    /// Where this engine publishes its IPC bearer (`{data_dir}/ipc-token`),
-    /// handed to the injected `zeron mcp` as a PATH, never the token itself.
     ipc_token_file: Mutex<Option<std::path::PathBuf>>,
-    /// The engine's own agent MCP endpoint ([`SessionsEngine::serve_mcp_endpoint`]):
-    /// runs get a token for it instead of a `zeron mcp` process.
     mcp_endpoint: Mutex<Option<Arc<zeron_mcp::http::McpHttpServer>>>,
-    /// Per chat: who has its transcript open now, and when the last left.
     viewers: Arc<Viewers>,
     journal: Arc<RunJournal>,
     registry: Arc<HarnessRegistry>,
-    /// Set-once (first wins), cleared on runtime retirement: sessions and
-    /// doc-host reference each other through Arcs, so this back-edge must be
-    /// severable for a replaced engine graph to drop.
     doc_host: Mutex<Option<DocHost>>,
-    /// chat_id → live run.
     runs: Mutex<HashMap<String, RunHandle>>,
-    /// chat_id → broadcast hub (retained across runs so subscribers survive turns).
     hubs: Mutex<HashMap<String, broadcast::Sender<JournaledEvent>>>,
     statuses: Mutex<HashMap<String, Session>>,
     sessions_tx: watch::Sender<Vec<Session>>,
-    /// View-only projection. Native control and completion receipts continue
-    /// to read `statuses`; terminal activity is merged at this boundary.
     activity_tx: OnceLock<watch::Sender<Vec<Session>>>,
     activity_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
-    /// Last dispatched request per chat — the steer→new-turn fallback re-derives its
-    /// run config from this (chat config rows land with the workspace doc in M4).
     last_requests: Mutex<HashMap<String, RunRequest>>,
-    /// Harness-native session ids per chat (resume continuity across turns) —
-    /// the live-process cache over the durable copy on the workspace chat row
-    /// (zeron kept the same pair on `chats.harness_session_id`). An empty
-    /// session id is the "do not resume" tombstone after a rejected resume.
     harness_sessions: Mutex<HashMap<String, HarnessSessionRef>>,
-    /// Per chat: session ids the provider said it no longer has. Never
-    /// resumed again from any source — the per-provider record a switched
-    /// chat keeps would otherwise hand the dead id straight back — until a
-    /// new session replaces them (in memory only, like the tombstone).
     rejected_resumes: Mutex<HashMap<String, std::collections::HashSet<String>>>,
-    /// Chats whose next run starts over after a rejected resume, owed a
-    /// notice in the transcript that the earlier session is gone.
     fresh_start_notices: Mutex<std::collections::HashSet<String>>,
-    /// Auto-titler for untitled chats (wired at engine assembly; absent in bare tests).
     titles: OnceLock<crate::titles::TitleGenerator>,
     generated_images: OnceLock<(crate::uploads::Uploads, std::path::PathBuf)>,
-    /// [`crate::Repos::scratch_root`]; bare tests fall back to
-    /// `~/.zeron/scratch`.
     scratch_root: OnceLock<std::path::PathBuf>,
-    /// Fired with `(chat_id, cwd)` when a user prompt starts a turn (fresh
-    /// dispatch or accepted steer) — the diff sync snapshots the checkout tree
-    /// for the Changes pane's "Latest turn" scope. Absent in bare tests.
     turn_listener: OnceLock<TurnListener>,
-    /// Plugins whose native MCP servers local runs get (absent in bare tests).
     plugins: OnceLock<crate::plugins::Plugins>,
-    /// Whether Orchestrators is on (unset: off): a turn's live activity and
-    /// todo on its session row, a crew thread's own subagents, the
-    /// orchestration bit in the Zeron MCP server's env.
     orchestration: OnceLock<crate::orchestration::OrchestrationSwitch>,
-    /// Per chat: the usage limit cleared as its current turn started (its
-    /// resume): a limit that turn runs straight back into counts on from it.
     limit_resumed: Mutex<HashMap<String, zeron_proto::usage_limit::SessionLimit>>,
-    /// Managed external MCP servers (Vault + local) stamped into runs and served
-    /// through the loopback MCP Gateway (absent in bare tests).
     mcp_servers: OnceLock<Arc<crate::mcp_servers::McpServers>>,
-    /// New chats' warm starts, by the id the chat will be created with
-    /// ([`warm_start`]).
     warm: Mutex<HashMap<String, warm_start::WarmStart>>,
-    /// Their leases (open, typed) when a test sets them.
     warm_leases: Mutex<Option<(std::time::Duration, std::time::Duration)>>,
-    /// What its chats delegated to their children ([`crate::delegation`];
-    /// absent in bare tests), and whether they do so in the background.
     delegations: OnceLock<crate::delegation::Delegations>,
     async_delegation: OnceLock<Arc<crate::async_delegation::AsyncDelegation>>,
-    /// Ends held back while a chat waits on what it delegated: the marker and
-    /// outcome its turn would have marked, and when it ended. A turn starting
-    /// supersedes one; the last result reaching nobody releases it.
     held_ends: Mutex<HashMap<String, HeldEnd>>,
-    /// Chats whose turn this engine's stop cut off (or the last one's did)
-    /// and a start picks back up: their rows' outcome says so
-    /// ([`zeron_proto::NativeTurnOutcome::resumes`]).
     resuming: Mutex<std::collections::HashSet<String>>,
-    /// What each chat's own runtime waits on ([`ParkedWait`]), which its row
-    /// shows together with what it delegated.
     runtime_waits: Mutex<HashMap<String, zeron_proto::SessionWaiting>>,
-    /// Whether `ensure_cli_shim` installed a usable `zeron` executable on PATH
-    /// (`CliOnly` mode requires both a verified shim and a verified run file).
     cli_shim_ready: std::sync::atomic::AtomicBool,
-    /// Per-chat blocking-wait state keyed by authenticated wait call IDs
-    /// (entered/exited strictly via `BlockingWaitGuard` on authenticated MCP
-    /// dispatch). Parsed shell text never sets operational `blocked_on_wait`.
     wait_state: Mutex<HashMap<String, ChatWaitState>>,
-    /// Per-chat, per-grant authenticated CLI tool dispatches observed during the
-    /// active run, with an explicit per-grant overflow flag so dropping past the
-    /// cap never silently loses privacy attribution evidence.
     auth_dispatches: Mutex<HashMap<String, HashMap<Option<u64>, GrantDispatchBuffer>>>,
-    /// Per-chat event-driven wakeup notified when an authenticated CLI dispatch
-    /// lands so `drive_run` (even while parked between turns) can immediately
-    /// drain dispatches and redact persisted doc parts without polling.
     dispatch_wakes: Mutex<HashMap<String, Arc<tokio::sync::Notify>>>,
 }
 
@@ -563,62 +335,29 @@ impl ChatWaitState {
     }
 }
 
-/// See [`Inner::held_ends`].
 struct HeldEnd {
     since: chrono::DateTime<Utc>,
     completed_turn: Option<String>,
     outcome: Option<DoneStatus>,
 }
 
-/// How long a runtime parked between turns with nothing pending keeps its
-/// agent process when its driver resumes sessions whole
-/// ([`Harness::stops_when_idle`]). Then it is stopped, and the next message
-/// resumes the session (`--resume`), paying a cold start once.
-///
-/// Measured (Claude CLI 2.1.322 against a local replay server, M5 Max): a
-/// parked CLI holds ~130 MB phys_footprint (~200 MB with a real login and
-/// plugins) and keeps waking at rest; a stopped one costs the next message
-/// ~0.18 s more before its request leaves (0.22 s resumed vs 0.04 s warm,
-/// medians of 5), with the whole context back. Two minutes covers reading
-/// a reply and writing the next message in one sitting, so a conversation
-/// in progress stays warm, while a chat left alone gives its memory back
-/// soon.
-///
-/// Two guards don't trust the agent's own report of its work: the window
-/// applies only to a CLI known to make that report (Claude's version gate,
-/// in its driver), and before stopping one the engine looks at its
-/// process's live children — anything but its configured MCP servers holds
-/// it ([`zeron_harness::process::unexpected_descendants`]).
 pub const AGENT_IDLE_STOP: std::time::Duration = std::time::Duration::from_secs(120);
 
-/// The idle window of drivers not stopped after [`AGENT_IDLE_STOP`].
 const SESSION_IDLE: std::time::Duration = std::time::Duration::from_secs(30 * 60);
 
-/// A live subagent silent this long is presumed lost (its terminal signal
-/// went missing) and no longer holds its runtime.
 const SUBAGENT_SILENCE: std::time::Duration = std::time::Duration::from_secs(4 * 60 * 60);
 
-/// [`AGENT_IDLE_STOP`] for a chat open nowhere: nobody is reading the reply,
-/// so a next message is unlikely soon. Counted from the later of the turn's
-/// end and the moment its last viewer left. Measured (the ademark A5 shape:
-/// five chats seeded, then at rest): its agents gone within 30 s, against
-/// two minutes; the next message to such a chat costs the resume
-/// (~0.2 s before its request leaves).
 pub const UNWATCHED_IDLE_STOP: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// Who has a chat's transcript open: the app on this device or another
-/// device ([`SessionsEngine::retain_viewer`]), and when the last one left.
 #[derive(Default)]
 struct Viewers {
     open: Mutex<HashMap<String, ViewState>>,
-    /// Bumped on every change: parked runs re-check their idle window.
     changed: OnceLock<watch::Sender<u64>>,
 }
 
 #[derive(Default, Clone, Copy)]
 struct ViewState {
     count: usize,
-    /// When the count last fell to zero.
     left_at: Option<tokio::time::Instant>,
 }
 
@@ -631,13 +370,11 @@ impl Viewers {
         self.sender().send_modify(|generation| *generation = generation.wrapping_add(1));
     }
 
-    /// Whether the chat is open anywhere now, and when it was last left.
     fn state(&self, chat_id: &str) -> ViewState {
         lock(&self.open).get(chat_id).copied().unwrap_or_default()
     }
 }
 
-/// One open view of a chat's transcript ([`SessionsEngine::retain_viewer`]).
 pub struct Viewer {
     viewers: Arc<Viewers>,
     chat_id: String,
@@ -658,8 +395,6 @@ impl Drop for Viewer {
     }
 }
 
-/// The idle window that applies to a chat now: the longer one while its
-/// transcript is open anywhere.
 fn window_now(
     inner: &Inner,
     chat_id: &str,
@@ -673,10 +408,8 @@ fn window_now(
     }
 }
 
-/// The engine binary's stdio-to-HTTP MCP forwarder ([`zeron_mcp::proxy`]).
 pub const MCP_PROXY_SUBCOMMAND: &str = "mcp-proxy";
 
-/// Turn-start hook: called with `(chat_id, cwd)`.
 pub type TurnListener = Arc<dyn Fn(&str, &str) + Send + Sync>;
 
 #[path = "warm_start.rs"]
@@ -687,13 +420,8 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Whether engines made from here on serve an IPC port ([`expect_ipc_port`]).
 static IPC_EXPECTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// This process's engine serves an IPC port, once it's assembled
-/// ([`SessionsEngine::set_ipc_port`]): runs started before then wait for it.
-/// Said before assembly, which may start one. Never by an embedder that
-/// serves none (an in-process engine), whose runs go on without.
 #[doc(hidden)]
 pub fn expect_ipc_port(expected: bool) {
     IPC_EXPECTED.store(expected, std::sync::atomic::Ordering::Release);
@@ -771,7 +499,6 @@ impl SessionsEngine {
         }
     }
 
-    /// Record whether `managed::ensure_cli_shim` succeeded for this engine.
     pub fn set_cli_shim_ready(&self, ready: bool) {
         self.inner
             .cli_shim_ready
@@ -802,22 +529,14 @@ impl SessionsEngine {
             .clone()
     }
 
-    /// Which chat a request of the Zeron call its agent makes became
-    /// ([`AgentEvent::Handed`]), for the call's row to open. False with no
-    /// turn to show it in.
     pub(crate) fn note_handed(&self, chat_id: &str, handed: AgentEvent) -> bool {
         self.turn_in_flight(chat_id) && self.inject_event(chat_id, handed)
     }
 
-    /// What `chat_id` delegated changed: its row shows what it waits on, and
-    /// an end held back is marked once nothing is.
     pub(crate) fn refresh_delegated(&self, chat_id: &str) {
         self.inner.refresh_delegated(chat_id);
     }
 
-    /// The person's Stop: nothing `chat_id` delegated wakes it again, and an
-    /// end held back for it is dropped. The children that still ran, for the
-    /// caller to stop.
     pub(crate) fn stop_delegated(&self, chat_id: &str) -> Vec<String> {
         let Some(delegations) = self.inner.delegations.get() else {
             return Vec::new();
@@ -832,7 +551,6 @@ impl SessionsEngine {
         if held {
             lock(&self.inner.held_ends).remove(chat_id);
             if turn.is_none() && !self.turn_in_flight(chat_id) {
-                // Stopped, not finished.
                 self.inner.set_status_with_completion(
                     chat_id,
                     SessionStatus::Idle,
@@ -849,9 +567,6 @@ impl SessionsEngine {
         self.inner.voice.clone()
     }
 
-    /// Record the loopback IPC port this engine serves. Runs started after
-    /// this carry Zeron's MCP server (see [`Inner::zeron_mcp`]); until then —
-    /// or with 0 — agents get no Zeron tools rather than a dead server.
     pub fn set_ipc_port(&self, port: u16) {
         self.inner
             .ipc_port
@@ -859,9 +574,6 @@ impl SessionsEngine {
         self.inner.ipc_ready.notify_waiters();
     }
 
-    /// Record that this engine serves no IPC port (it lost the bind): a run
-    /// revived on boot goes on at once without Zeron tools, rather than
-    /// waiting out [`Self::ipc_port_ready`]'s limit for a port never coming.
     pub fn set_no_ipc_port(&self) {
         self.inner
             .ipc_none
@@ -869,28 +581,14 @@ impl SessionsEngine {
         self.inner.ipc_ready.notify_waiters();
     }
 
-    /// Until the IPC port is recorded (or none is said to be coming), or
-    /// `limit` passes. Boot recovery revives cut-off turns while the engine is
-    /// still being assembled, before it serves its port: dispatched then, a
-    /// revived run went out with no Zeron tools (its agent read them as gone,
-    /// and a parent woken by its children's reports couldn't answer them).
     async fn ipc_port_ready(&self, limit: std::time::Duration) {
         self.inner.ipc_port_ready(limit).await;
     }
 
-    /// Record where the served port's bearer lives (`{data_dir}/ipc-token`).
-    /// The injected MCP server gets `ZERON_IPC_TOKEN_FILE` and reads the file
-    /// at dial time, so it follows token rotation across engine restarts.
     pub fn set_ipc_token_file(&self, path: std::path::PathBuf) {
         *lock(&self.inner.ipc_token_file) = Some(path);
     }
 
-    /// Serve Zeron's MCP tools to this engine's agents from the engine itself
-    /// ([`zeron_mcp::http`]), over `service` (the engine's RPC, reached as
-    /// each run's agent: [`zeron_rpc::agent_service`]). Runs started after
-    /// this get a token for it rather than a `zeron mcp` process.
-    /// `service` holds this engine, and the endpoint lives here: retirement
-    /// severs that ([`Self::clear_doc_host`]).
     pub async fn serve_mcp_endpoint(
         &self,
         service: Arc<dyn zeron_rpc::RpcService>,
@@ -909,8 +607,6 @@ impl SessionsEngine {
             .await
     }
 
-    /// Like [`Self::serve_mcp_endpoint`], with an explicit external MCP proxy
-    /// override.
     pub async fn serve_mcp_endpoint_with_external(
         &self,
         service: Arc<dyn zeron_rpc::RpcService>,
@@ -925,8 +621,6 @@ impl SessionsEngine {
             .await
     }
 
-    /// Like [`Self::serve_mcp_endpoint`], with explicit gateway proxy and
-    /// pooled external MCP backend overrides.
     pub async fn serve_mcp_endpoint_with_backends(
         &self,
         service: Arc<dyn zeron_rpc::RpcService>,
@@ -975,17 +669,12 @@ impl SessionsEngine {
         Ok(())
     }
 
-    /// Override the MCP endpoint's kernel peer-PID authorizer (for in-process
-    /// integration test fixtures that do not spawn a real child process).
     pub fn set_mcp_peer_authorizer(&self, auth: zeron_mcp::http::PeerAuthorizer) {
         if let Some(ep) = lock(&self.inner.mcp_endpoint).as_ref() {
             ep.set_peer_authorizer(auth);
         }
     }
 
-    /// `chat_id`'s transcript is open (in this device's app or another
-    /// device's) until the guard drops: its parked agent gets the longer
-    /// idle window ([`AGENT_IDLE_STOP`], not [`UNWATCHED_IDLE_STOP`]).
     pub fn retain_viewer(&self, chat_id: &str) -> Viewer {
         lock(&self.inner.viewers.open)
             .entry(chat_id.to_owned())
@@ -998,43 +687,30 @@ impl SessionsEngine {
         }
     }
 
-    /// Wire the plugins service: local runs get its native MCP servers.
     pub fn set_plugins(&self, plugins: crate::plugins::Plugins) {
         let _ = self.inner.plugins.set(plugins);
     }
 
-    /// Follow the Orchestrators switch (engine assembly; first set wins).
     pub fn set_orchestration(&self, switch: crate::orchestration::OrchestrationSwitch) {
         let _ = self.inner.orchestration.set(switch);
     }
 
-    /// Wire the managed external MCP servers service: runs get enabled remote
-    /// (gateway) and stdio servers stamped into `extra_mcp`.
     pub fn set_mcp_servers(&self, mcp_servers: Arc<crate::mcp_servers::McpServers>) {
         let _ = self.inner.mcp_servers.set(mcp_servers);
     }
 
-    /// Wire the doc host (called once at engine assembly; the two services are mutually
-    /// referential by design — sessions stream into docs, docs execute commands here).
     pub fn set_doc_host(&self, host: DocHost) {
-        // First set wins (the OnceLock contract this slot replaced).
         let mut slot = lock(&self.inner.doc_host);
         if slot.is_none() {
             *slot = Some(host);
         }
     }
 
-    /// Sever the doc-host back-edge (runtime retirement; the doc host's
-    /// `shutdown_workers` clears its own sessions edge). Every access site
-    /// already treats a missing doc host as "not wired".
     pub fn clear_doc_host(&self) {
         lock(&self.inner.doc_host).take();
-        // The MCP endpoint's tools hold the engine's RPC, which holds this.
         lock(&self.inner.mcp_endpoint).take();
     }
 
-    /// Bind generated-image intake to the same profile store used by attachment RPCs.
-    /// Where projectless chats' scratch folders resolve (set once at boot).
     pub(crate) fn set_scratch_root(&self, root: std::path::PathBuf) {
         let _ = self.inner.scratch_root.set(root);
     }
@@ -1047,25 +723,10 @@ impl SessionsEngine {
         let _ = self.inner.generated_images.set((uploads, allowed_root));
     }
 
-    /// Wire the chat auto-titler (called once at engine assembly). After each
-    /// completed exchange the run task fires it for still-untitled chats.
     pub fn set_titles(&self, titles: crate::titles::TitleGenerator) {
         let _ = self.inner.titles.set(titles);
     }
 
-    /// End the live run of every chat whose row leaves the workspace (called
-    /// once at engine assembly). Nobody can message a deleted chat, so a run
-    /// parked after its last turn only held its agent process tree — and that
-    /// tree's MCP servers — until the idle reaper, or longer while background
-    /// work held the reaper off. One follower covers every way a row goes:
-    /// Delete on this device or another, a Cloud parent's children, a deleted
-    /// project's chats, the orphan sweep in `spaces`, voice's empty segments.
-    /// It ends the run with [`Self::terminate`], the Stop's teardown, so held
-    /// questions and subagent bookkeeping settle as they do there.
-    ///
-    /// Only a row seen and then gone counts: a run may start before its row
-    /// syncs in, and that is not a deletion. Archiving keeps the row, so an
-    /// archived chat's run goes on (a send revives an archived chat).
     pub fn follow_chat_deletions(&self, mut chats: watch::Receiver<Vec<zeron_proto::Chat>>) {
         let weak = Arc::downgrade(&self.inner);
         let mut known: std::collections::HashSet<String> =
@@ -1094,7 +755,6 @@ impl SessionsEngine {
         });
     }
 
-    /// Wire the turn-start listener (called once at engine assembly).
     pub fn set_turn_listener(&self, listener: TurnListener) {
         let _ = self.inner.turn_listener.set(listener);
     }
@@ -1113,7 +773,6 @@ impl SessionsEngine {
         host.open(chat_id)
     }
 
-    /// Status watch: the full session list, re-sent on every transition.
     pub fn watch_sessions(&self) -> watch::Receiver<Vec<Session>> {
         self.inner
             .activity_tx
@@ -1122,7 +781,6 @@ impl SessionsEngine {
             .subscribe()
     }
 
-    /// A status row for `chat_id`, as a run would leave (tests).
     #[cfg(test)]
     pub(crate) fn seed_status(&self, chat_id: &str, status: SessionStatus) {
         self.inner.set_status(chat_id, status, true);
@@ -1132,10 +790,6 @@ impl SessionsEngine {
         lock(&self.inner.statuses).get(chat_id).cloned()
     }
 
-    /// Whether this harness takes a prompt *during* a turn, rather than only at
-    /// the boundary between turns. The queue drain's central question: a
-    /// mid-turn agent gets the message now, everything else holds it until the
-    /// turn ends. Catalog lookup only — never spawns.
     pub fn steers_mid_turn(&self, harness: HarnessId) -> bool {
         self.inner
             .registry
@@ -1145,11 +799,6 @@ impl SessionsEngine {
             .is_some_and(HarnessDescriptor::steers_mid_turn)
     }
 
-    /// Whether this chat has a turn in flight — streaming, or parked on a
-    /// question it is still owed an answer to (see [`is_active`]). A persistent
-    /// session parked BETWEEN turns is not: it holds a warm child with nothing
-    /// outstanding, and takes the next prompt straight through its mailbox.
-    /// When the turn now running started (epoch millis), while one is.
     pub fn turn_started_ms(&self, chat_id: &str) -> Option<i64> {
         lock(&self.inner.statuses)
             .get(chat_id)
@@ -1164,17 +813,12 @@ impl SessionsEngine {
             .is_some_and(is_active)
     }
 
-    /// Whether the chat's live runtime reports background work (subagents,
-    /// background shells) still running — parked or not.
     pub fn holds_background_work(&self, chat_id: &str) -> bool {
         lock(&self.inner.runs)
             .get(chat_id)
             .is_some_and(|h| h.turn.background_live())
     }
 
-    /// The chat's agent says it waits on these background processes (or,
-    /// `waiting` false, no longer): its turn's end reads as a wait on them
-    /// (see [`ParkedWait`]).
     pub fn await_background(
         &self,
         chat_id: &str,
@@ -1190,8 +834,6 @@ impl SessionsEngine {
         })
     }
 
-    /// The person's Stop waiting: what the agent said it waits on no longer
-    /// holds the chat. False when no live runtime runs it.
     pub fn stop_waiting(&self, chat_id: &str) -> bool {
         let Some(turn) = lock(&self.inner.runs).get(chat_id).map(|h| h.turn.clone()) else {
             return false;
@@ -1200,11 +842,6 @@ impl SessionsEngine {
         true
     }
 
-    /// Ask the chat's runtime to stop one of its background processes. False
-    /// when no live runtime lists it (it ended meanwhile).
-    /// Show a background command `chat_id`'s agent started with
-    /// `run_command` (here or on another device) on its session row, with
-    /// its runtime's own background processes ([`crate::commands::Commands::show`]).
     pub fn show_command(&self, chat_id: &str, command: crate::commands::CommandTask) {
         lock(&self.inner.command_tasks)
             .entry(chat_id.to_owned())
@@ -1213,8 +850,6 @@ impl SessionsEngine {
         self.inner.publish_background_tasks(chat_id);
     }
 
-    /// Keep showing those of `chat_id`'s commands on `device` that `keep`
-    /// says still run (and every command elsewhere).
     pub fn retain_commands(
         &self,
         chat_id: &str,
@@ -1239,7 +874,6 @@ impl SessionsEngine {
         }
     }
 
-    /// No longer show one of `chat_id`'s commands (the person stopped it).
     pub fn hide_command(&self, chat_id: &str, task_id: &str) {
         let device = lock(&self.inner.command_tasks)
             .get(chat_id)
@@ -1250,7 +884,6 @@ impl SessionsEngine {
         }
     }
 
-    /// How many of `chat_id`'s commands on `device` are shown.
     pub fn shown_commands_on(&self, chat_id: &str, device: &Option<String>) -> usize {
         lock(&self.inner.command_tasks)
             .get(chat_id)
@@ -1259,8 +892,6 @@ impl SessionsEngine {
             })
     }
 
-    /// Keep `chat_id`'s row fresh while it shows running commands, as a live
-    /// run's heartbeat does.
     pub fn heartbeat(&self, chat_id: &str) {
         self.inner.touch_session(chat_id);
     }
@@ -1271,8 +902,6 @@ impl SessionsEngine {
             .is_some_and(|h| h.turn.stop_background_process(task_id))
     }
 
-    /// The tail of one background process's output; `None` when no live
-    /// runtime lists it.
     pub async fn background_task_output(
         &self,
         chat_id: &str,
@@ -1286,8 +915,6 @@ impl SessionsEngine {
             .flatten()
     }
 
-    /// One chunk of a command's whole output, read from this host's run
-    /// journal and redacted (`ReadToolOutput`, [`crate::tool_output`]).
     pub async fn read_tool_output(
         &self,
         doc_id: &str,
@@ -1295,12 +922,6 @@ impl SessionsEngine {
         requested_execution_key: Option<&str>,
         offset: u64,
     ) -> Result<zeron_proto::ToolOutputChunk, crate::tool_output::ToolOutputError> {
-        // Fail closed: require both a readable transcript doc containing the
-        // finalized, non-suppressed `ToolCall::Exec` part AND an affirmative
-        // `ToolOutputDecision::Allowed` persisted alongside the journal result.
-        // A doc lookup error, entry-read error, absent part, unresolved part,
-        // mismatched execution key, or legacy request against an ambiguous
-        // reused `tool_id` MUST NEVER fall through to raw journal output.
         if let Some(req) = requested_execution_key
             && req.is_empty()
         {
@@ -1336,8 +957,6 @@ impl SessionsEngine {
                 .rev()
                 .find(|(_, _, _, key)| key.as_deref() == Some(req_key)),
             None => {
-                // Legacy client without `executionKey`: fail closed whenever
-                // `tool_id` is absent OR ambiguous (reused across runs/parts).
                 if matching_parts.len() != 1 {
                     return Err(crate::tool_output::ToolOutputError::NotAvailable);
                 }
@@ -1354,8 +973,6 @@ impl SessionsEngine {
                 return Err(crate::tool_output::ToolOutputError::NotFinished);
             }
             Some((_, true, false, None)) => {
-                // Fail closed: require a host-minted execution key binding the
-                // document part, journal exchange, and release decision.
                 return Err(crate::tool_output::ToolOutputError::NotAvailable);
             }
             Some((_, true, false, Some(key))) => key,
@@ -1373,11 +990,6 @@ impl SessionsEngine {
         })?
     }
 
-    /// What this engine's runs are doing, for the Cloud runner heartbeat:
-    /// turns in flight, those parked on a question, and runs whose turn ended
-    /// with background work still live. A runaway subagent can't hold the
-    /// machine forever: the idle reaper ends a parked run whose subagents
-    /// fall silent.
     pub fn run_counts(&self) -> crate::runner::RunCounts {
         let (active, waiting) = {
             let statuses = lock(&self.inner.statuses);
@@ -1401,8 +1013,6 @@ impl SessionsEngine {
         }
     }
 
-    /// Chats whose turn has ended but whose runtime still runs background
-    /// work (subagents, background shells).
     pub fn background_count(&self) -> usize {
         let parked: Vec<String> = lock(&self.inner.runs)
             .iter()
@@ -1415,8 +1025,6 @@ impl SessionsEngine {
             .count()
     }
 
-    /// Chats with work running or pending: a turn in flight (or waiting on a
-    /// question), or background work live after their turn ended.
     pub fn chats_with_work(&self) -> Vec<String> {
         let mut chats: std::collections::BTreeSet<String> = lock(&self.inner.statuses)
             .iter()
@@ -1432,8 +1040,6 @@ impl SessionsEngine {
         chats.into_iter().collect()
     }
 
-    /// How many chats have a turn in flight (the Cloud runner heartbeat's
-    /// `activeRuns`).
     pub fn active_count(&self) -> usize {
         lock(&self.inner.statuses)
             .values()
@@ -1441,8 +1047,6 @@ impl SessionsEngine {
             .count()
     }
 
-    /// Any run currently working or blocked on input — the auto-updater's
-    /// "don't restart from under a session" gate.
     pub fn any_active(&self) -> bool {
         lock(&self.inner.statuses).values().any(is_active)
             || lock(&self.inner.runs)
@@ -1450,13 +1054,6 @@ impl SessionsEngine {
                 .any(|r| r.voice_active.live())
     }
 
-    /// A text prompt for `chat_id` would land in the mailbox of a live
-    /// turn-boundary agent mid-turn. The agent reads it only after the turn,
-    /// but a mailbox delivery writes the user message now — above the reply
-    /// still streaming for the message before it. Such prompts belong in the
-    /// visible queue. `request` = a Run that may differ from the live config
-    /// (one the runtime adopts in place still lands in its mailbox; any other
-    /// config restarts the runtime instead, which is no hold).
     pub fn defers_to_turn_end(
         &self,
         chat_id: &str,
@@ -1475,7 +1072,6 @@ impl SessionsEngine {
         live.is_some_and(|(harness, routable)| routable && !self.steers_mid_turn(harness))
     }
 
-    /// The harness of the chat's live run, while one is in flight.
     pub fn live_harness(&self, chat_id: &str) -> Option<HarnessId> {
         if !self.turn_in_flight(chat_id) {
             return None;
@@ -1483,10 +1079,6 @@ impl SessionsEngine {
         lock(&self.inner.runs).get(chat_id).map(|h| h.runtime_config.harness_id)
     }
 
-    /// Whether the chat's live turn (if one is in flight) already runs with
-    /// `config`'s harness, model, reasoning, and model options — i.e., whether
-    /// a queued row carrying `config` may steer into the live turn rather than
-    /// waiting for or starting a fresh turn on the new configuration.
     pub fn live_run_matches_config(
         &self,
         chat_id: &str,
@@ -1506,10 +1098,6 @@ impl SessionsEngine {
             && r.model_options == config.model_options
     }
 
-    /// Mark the provider-switch seam for a send about to run on `harness_id`
-    /// now, with its message, rather than once the dispatch has replaced the
-    /// outgoing provider's runtime (seconds later). Idempotent: the dispatch's
-    /// own note finds the seam already written.
     pub fn note_provider_switch(
         &self,
         chat_id: &str,
@@ -1521,8 +1109,6 @@ impl SessionsEngine {
             .note_provider_switch(chat_id, harness_id, doc, before_message_id);
     }
 
-    /// Whether an accepted agent update gates the chat's live run, so a new
-    /// prompt waits in the queue rather than joining that run's transcript.
     pub fn live_run_update_pending(&self, chat_id: &str) -> bool {
         let harness = lock(&self.inner.runs)
             .get(chat_id)
@@ -1530,21 +1116,16 @@ impl SessionsEngine {
         harness.is_some_and(|harness| self.inner.registry.update_pending(harness))
     }
 
-    /// The chat's live run accepts steering into its mailbox.
     pub fn live_run_steerable(&self, chat_id: &str) -> bool {
         lock(&self.inner.runs)
             .get(chat_id)
             .is_some_and(|h| h.steerable && !h.retiring.load(std::sync::atomic::Ordering::Acquire))
     }
 
-    /// The last request dispatched for a chat (steer→new-turn fallback).
     pub fn last_request(&self, chat_id: &str) -> Option<RunRequest> {
         lock(&self.inner.last_requests).get(chat_id).cloned()
     }
 
-    /// Subscribe to a chat's live event stream: returns the journal replay after
-    /// `after_seq` plus a live receiver. Subscribe-then-replay ordering means overlap
-    /// (dedupe by seq) rather than gaps.
     pub fn subscribe(
         &self,
         chat_id: &str,
@@ -1566,14 +1147,11 @@ impl SessionsEngine {
         Ok((replay, rx))
     }
 
-    /// Local experimental bootstrap. No Submit, empty user entry or title request.
     pub async fn start_idle(
         &self,
         chat_id: &str,
         request: RunRequest,
     ) -> Result<String, EngineError> {
-        // A fresh explicit request may renew an identity-invalidated idle
-        // process. Never interrupt a native delegated turn to recover voice.
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(8);
         loop {
             let stale = lock(&self.inner.runs).get(chat_id).map(|run| {
@@ -1631,12 +1209,6 @@ impl SessionsEngine {
         ))
     }
 
-    /// Start (or route) a run for `chat_id`.
-    ///
-    /// - The user message entry is written to the doc immediately (id = `message_id`).
-    /// - A live steerable run receives the prompt as its next turn via the mailbox
-    ///   (zeron's persistent-session routing); otherwise any live run is interrupted
-    ///   first — never two runtimes driving one chat.
     pub async fn dispatch(
         &self,
         chat_id: &str,
@@ -1648,15 +1220,6 @@ impl SessionsEngine {
             .await
     }
 
-    /// [`Self::dispatch`] with the retry markers: the startup-crash retry
-    /// re-dispatches with `startup_retry = true`, which makes that attempt
-    /// final (its own startup death surfaces instead of retrying again);
-    /// `spawn_attempt` counts the transient start failures retried so far.
-    /// A retry passes `stops_seen`, the user's Stop count its failed run
-    /// started under (see `Inner::user_stops`): a Stop since, or a shutdown,
-    /// ends the turn instead of starting it again.
-    /// Boxed future: `drive_run` re-enters this for those retries, and the
-    /// erasure breaks the opaque-type cycle the recursion would otherwise form.
     #[allow(clippy::too_many_arguments)]
     fn dispatch_with<'a>(
         &'a self,
@@ -1692,9 +1255,6 @@ impl SessionsEngine {
         stops_seen: Option<u64>,
         idle: bool,
     ) -> Result<String, EngineError> {
-        // Project-less chats store a home-relative cwd (the creating device
-        // can't know the host's home); expand it here, on the host, where the
-        // run spawns, creating a new chat's scratch folder.
         let scratch_root = self
             .inner
             .scratch_root
@@ -1703,14 +1263,8 @@ impl SessionsEngine {
             .unwrap_or_else(|| crate::repos::home_dir().join(".zeron").join("scratch"));
         request.cwd = crate::repos::resolve_chat_cwd(&request.cwd, &scratch_root)
             .map_err(EngineError::Other)?;
-        // Native-only catalog entries have no portable file fallback. Reject
-        // cross-harness delivery before recording or routing the user turn.
         zeron_proto::invocation::validate_harness_invocations(&request.prompt, harness_id)
             .map_err(EngineError::Other)?;
-        // A revival reaching a chat that has a run again (a message sent
-        // since boot): that run owns the chat, and reviving the old turn into
-        // it would deliver the old request a second time. Checked again as
-        // the run starts, under the run lock.
         if let Some(id) = &message_id
             && self.inner.reviving(chat_id, id)
             && lock(&self.inner.runs).contains_key(chat_id)
@@ -1719,9 +1273,6 @@ impl SessionsEngine {
             tracing::info!(chat = %chat_id, "auto-resume skipped: the chat moved on");
             return Ok(String::new());
         }
-        // Host-owned fields are always stripped at common ingress and rebuilt
-        // exclusively from trusted host state before routing, journaling, or
-        // warm-start matching.
         request.mcp = None;
         request.extra_mcp.clear();
         request.system_instructions = None;
@@ -1768,18 +1319,12 @@ impl SessionsEngine {
         )) = routed
         {
             if idle {
-                // No prompt rides an idle start, so nothing could carry an
-                // in-place reconfiguration: only the runtime as is will do.
                 return if route == Some(false) && harness_id == HarnessId::Codex {
                     Ok(run_id)
                 } else {
                     Err(EngineError::Other("incompatible live runtime".into()))
                 };
             }
-            // A parked session started with another account (Cloud), from a
-            // CLI binary since updated, or with native subagents, Code Mode,
-            // tools transport (CLI vs sandboxed bridge), or direct extra MCP
-            // servers since switched: replace it.
             let route = if self
                 .credential_changed(chat_id, harness_id, credential.as_deref())
                 .await
@@ -1805,29 +1350,17 @@ impl SessionsEngine {
                 bootstrap =
                     self.warm_fork_history(chat_id, harness_id, &request.prompt, &history_sent);
                 let delivered = bootstrap.as_deref().unwrap_or(&request.prompt);
-                // Warm dispatch uses the same mailbox as explicit steering.
-                // Register acceptance before a fast boundary can retire it.
                 let message = SteerMessage {
-                    // OpenCode must see the canonical selection before it
-                    // decodes the provider command: a project-scoped command
-                    // can disappear between composer discovery and delivery.
                     prompt: if harness_id == HarnessId::Opencode {
                         delivered.to_owned()
                     } else {
                         zeron_proto::invocation::harness_prompt(delivered, harness_id)
                     },
                     message_id: Some(user_id.clone()),
-                    // Images ride the mailbox too: replacing the runtime just
-                    // to inline them killed its background work.
                     attachments: request.attachments.clone(),
-                    // A changed model/effort/option the live process adopts
-                    // in place: replacing it killed its background work.
                     config: reconfigure.then(|| Box::new(request.clone())),
                 };
                 if let Ok(permit) = steer_tx.reserve().await {
-                    // Commit the reserved slot atomically with the update
-                    // marker. An accepted update releases the slot instead, and
-                    // the prompt takes the fresh-run path behind the update.
                     self.inner
                         .registry
                         .while_update_clear(harness_id, || {
@@ -1850,9 +1383,6 @@ impl SessionsEngine {
             };
             if accepted {
                 if reconfigure {
-                    // The runtime runs this configuration from now on: later
-                    // sends compare against it, and a re-dispatch of an
-                    // orphaned steer starts from it.
                     if let Some(h) = lock(&self.inner.runs)
                         .get_mut(chat_id)
                         .filter(|h| h.run_id == run_id)
@@ -1868,18 +1398,10 @@ impl SessionsEngine {
                     if bootstrap.is_some() {
                         history_sent.store(true, std::sync::atomic::Ordering::Release);
                     }
-                    // Working BEFORE the lastMessageAt bump: both ride the
-                    // workspace doc from this one peer, so causal order makes it
-                    // impossible for an observer to hold [new message, old status]
-                    // — that gap read as unseen-with-no-live-run = a phantom
-                    // "completed" flash on every remote send (2026-07-31).
                     self.set_status(chat_id, SessionStatus::Working, false);
                     self.inner.note_message(chat_id, &request.prompt);
                     return Ok(run_id);
                 }
-                // The run died around the send. If its exit drain already
-                // claimed the entry, that re-dispatch owns the message —
-                // otherwise reclaim it and fall through to a fresh run.
                 let reclaimed = {
                     let mut ledger = lock(&ledger);
                     let before = ledger.len();
@@ -1890,8 +1412,6 @@ impl SessionsEngine {
                     self.inner.note_message(chat_id, &request.prompt);
                     return Ok(run_id);
                 }
-                // Keep the already-written doc entry's id for the fresh run
-                // below (write_user_message dedupes by id).
                 message_id = Some(user_id);
             }
             if !same_runtime {
@@ -1900,14 +1420,9 @@ impl SessionsEngine {
                     "restarting live harness to apply changed run configuration"
                 );
             }
-            // Mailbox closed (runtime mid-teardown / non-steering harness) or
-            // the routed run died with the message reclaimed, or the launch
-            // configuration changed: replace the runtime.
             self.terminate(chat_id).await?;
         }
 
-        // A Stop sent after this message cancelled it while it was on its
-        // way: never start the stopped work again in a fresh runtime.
         if let Some(id) = &message_id
             && lock(&self.inner.cancelled_sends)
                 .get_mut(chat_id)
@@ -1927,15 +1442,10 @@ impl SessionsEngine {
                 _ => None,
             }
         };
-        // A message the user sent breaks a chain of recovery revivals: only
-        // consecutive revive-and-die-again cycles spend the budget.
         if !idle && revival.is_none() && !startup_retry && spawn_attempt == 0 {
             self.inner.journal.clear_resume_attempts(chat_id);
         }
         if !idle {
-            // A chat whose last provider session belongs to another harness
-            // has changed provider: mark the seam above this message, before
-            // the resume lookup below turns the foreign session id away.
             self.inner
                 .note_provider_switch(chat_id, harness_id, &handle, Some(&user_id));
             handle.write_user_message(&user_id, &request.prompt, now_ms())?;
@@ -1953,14 +1463,6 @@ impl SessionsEngine {
         let zeron_mcp_only = self.inner.zeron_mcp_only(harness_id);
         let delegation = self.inner.delegation(chat_id);
 
-        // Engine-owned resume (zeron sessions.ts:736 — every dispatch read the
-        // chat's stored harness session): callers always send `resume: None`;
-        // the engine threads the chat's prior harness session back in so a new
-        // process (app restart) continues the same harness conversation. The
-        // startup-crash retry injects too — a stale id is the harness's
-        // problem now (`session/load` falls back to `session/new` internally),
-        // and starting the retry fresh silently dropped a good conversation.
-        // An id the provider has rejected is skipped wherever it comes from.
         let mut resume_injected = false;
         if request.resume.is_none() {
             let live = |id: &String| !self.inner.resume_was_rejected(chat_id, id);
@@ -1973,8 +1475,6 @@ impl SessionsEngine {
                 });
             resume_injected = request.resume.is_some();
         }
-        // A continuation only means something to the session that holds the
-        // turn: a run starting fresh gets the original prompt.
         let revival = revival.map(|mut revival| {
             if request.resume.is_none() {
                 revival.continuation = None;
@@ -1989,8 +1489,6 @@ impl SessionsEngine {
         let (engine_tx, engine_rx) = mpsc::unbounded_channel::<AgentEvent>();
         let pending_inputs: PendingInputs = Arc::new(Mutex::new(HashMap::new()));
 
-        // Input bridge: the harness asks questions; we mint the request id, park the
-        // resolver for `respond_input`, and surface the event through the run pipeline.
         let request_input = {
             let pending = pending_inputs.clone();
             let engine_tx = engine_tx.clone();
@@ -2007,11 +1505,9 @@ impl SessionsEngine {
                 let engine_tx = engine_tx.clone();
                 tokio::spawn(async move {
                     tokio::select! {
-                        // A dropped resolver stays an error for the harness, as before.
                         answer = answer_rx => if let Ok(answer) = answer { let _ = tx.send(answer); },
                         _ = tx.closed() => {
                             lock(&pending).remove(&request_id);
-                            // The run stopped waiting: closed unanswered.
                             let _ = engine_tx.send(AgentEvent::InputResolved {
                                 request_id,
                                 answers: Some(Vec::new()),
@@ -2037,8 +1533,6 @@ impl SessionsEngine {
             turn: turn.clone(),
         };
 
-        // A revival whose message is no longer the transcript's latest: the
-        // user has sent another since, whose turn may already be over.
         let superseded = revival.is_some()
             && handle
                 .doc()
@@ -2048,10 +1542,6 @@ impl SessionsEngine {
                 .rev()
                 .find(|entry| entry.role == MessageRole::User)
                 .is_some_and(|entry| entry.id != user_id);
-        // Under the run lock, where a Stop looks for the run to stop and a
-        // message sent meanwhile registers its own: a retry the user stopped
-        // (or the shutdown overtook) while no run was live, and a revival a
-        // newer message has taken the chat from, end here instead of starting.
         let mut runs = lock(&self.inner.runs);
         let stops = self.inner.user_stop_count(chat_id);
         let moved_on = superseded || (revival.is_some() && runs.contains_key(chat_id));
@@ -2061,10 +1551,6 @@ impl SessionsEngine {
                 .inner
                 .shutting_down
                 .load(std::sync::atomic::Ordering::Acquire);
-        // A deleted chat takes no turn: a message queued behind the run its
-        // delete ended, or a send that crossed the delete. (Checked under the
-        // run lock: a delete after this finds the run below and ends it, see
-        // `follow_chat_deletions`.)
         let deleted = self.inner.workspace().is_some_and(|ws| ws.chat_deleted(chat_id));
         if deleted {
             drop(runs);
@@ -2081,7 +1567,6 @@ impl SessionsEngine {
             }
             return Ok(String::new());
         }
-        // A new turn: a Stop's mark belongs to the one before it.
         if !idle {
             self.inner.journal.clear_user_stop(chat_id);
         }
@@ -2131,18 +1616,10 @@ impl SessionsEngine {
             },
             true,
         );
-        // AFTER Working (same causal-order guarantee as the steer path): the
-        // lastMessageAt bump must never be observable ahead of the live run.
         if !idle {
             self.inner.note_message(chat_id, &request.prompt);
         }
 
-        // Name the chat off the first prompt as soon as the agent answers —
-        // not after the first exchange completes ("called New session for a
-        // long time for no reason"; the titler only needs the prompt and
-        // skips titled chats; the Done-time call below stays as the retry
-        // for a failed generation). Not before the agent's first output:
-        // the titling agent's own startup competed with this one's.
         let title = (!idle)
             .then(|| self.inner.titles.get().cloned())
             .flatten()
@@ -2187,18 +1664,12 @@ impl SessionsEngine {
         Ok(run_id)
     }
 
-    /// Whether a session parked between turns started with a credential other
-    /// than the one a run would use now (the Cloud account was switched, or
-    /// its token rotated). Never mid-turn or with background work still
-    /// running, and never on an unknown credential.
     async fn credential_changed(
         &self,
         chat_id: &str,
         harness_id: HarnessId,
         started_with: Option<&str>,
     ) -> bool {
-        // Mid-turn, or with background work (subagents, shells) still on it:
-        // replacing the runtime would kill that work. The switch waits.
         if self.turn_in_flight(chat_id) || self.holds_background_work(chat_id) {
             return false;
         }
@@ -2212,11 +1683,6 @@ impl SessionsEngine {
         }
     }
 
-    /// Whether a session parked between turns runs a CLI binary other than
-    /// the one a run would launch now (the CLI updated itself, or was updated
-    /// outside zeron, since it started). Same guards as
-    /// [`Self::credential_changed`]: never mid-turn, never with background
-    /// work on it, never on an unknown binary.
     async fn binary_changed(
         &self,
         chat_id: &str,
@@ -2230,7 +1696,6 @@ impl SessionsEngine {
         if self.turn_in_flight(chat_id) || self.holds_background_work(chat_id) {
             return false;
         }
-        // Resolving the CLI can probe candidates' versions (blocking).
         let now = tokio::task::spawn_blocking(move || binary_identity(harness.as_ref()))
             .await
             .ok()
@@ -2245,9 +1710,6 @@ impl SessionsEngine {
         }
     }
 
-    /// Whether a session parked between turns launched with native subagents
-    /// otherwise than a run would launch now (Settings → Providers). Same
-    /// guards as [`Self::credential_changed`].
     fn native_subagents_changed(
         &self,
         chat_id: &str,
@@ -2266,9 +1728,6 @@ impl SessionsEngine {
         true
     }
 
-    /// Whether a session parked between turns was told to delegate otherwise
-    /// than a run would be now (Settings → General). Same guards as
-    /// [`Self::credential_changed`].
     fn delegation_changed(&self, chat_id: &str, started: zeron_mcp::Delegation) -> bool {
         if started == self.inner.delegation(chat_id)
             || self.turn_in_flight(chat_id)
@@ -2280,9 +1739,6 @@ impl SessionsEngine {
         true
     }
 
-    /// Whether a session parked between turns launched with Code Mode
-    /// otherwise than a run would launch now (Settings → Providers). Same
-    /// guards as [`Self::credential_changed`].
     fn code_mode_changed(
         &self,
         chat_id: &str,
@@ -2301,9 +1757,6 @@ impl SessionsEngine {
         true
     }
 
-    /// Whether a session parked between turns launched with "Only Zeron's
-    /// MCP servers" otherwise than a run would launch now (Settings →
-    /// Providers). Same guards as [`Self::code_mode_changed`].
     fn zeron_mcp_only_changed(
         &self,
         chat_id: &str,
@@ -2360,11 +1813,6 @@ impl SessionsEngine {
         true
     }
 
-    /// True when `request` would require replacing a live runtime's Zeron tool
-    /// transport (e.g. Codex switching between `FullAccess`/CLI-only and
-    /// `Supervised`/`CompactBridge`) while a turn or background work is active,
-    /// so the turn must wait in the queue instead of running on the wrong transport
-    /// or killing active background work.
     pub fn transport_restart_blocked_by_busy(
         &self,
         chat_id: &str,
@@ -2380,8 +1828,6 @@ impl SessionsEngine {
             .is_some_and(|h| h.tools_mode != wanted)
     }
 
-    /// Same check for a queued row carrying `ChatConfig` while background work
-    /// is active on an otherwise idle runtime.
     pub fn config_requires_transport_restart(
         &self,
         chat_id: &str,
@@ -2394,10 +1840,6 @@ impl SessionsEngine {
             .is_some_and(|h| h.tools_mode != wanted)
     }
 
-    /// A warm send's prompt with the fork's copied history in front, when the
-    /// live provider session never received it (the fork's first turns were
-    /// native commands) and no earlier send in this runtime carries it
-    /// (`sent`). `None` = send the prompt as is.
     fn warm_fork_history(
         &self,
         chat_id: &str,
@@ -2423,8 +1865,6 @@ impl SessionsEngine {
         )
     }
 
-    /// Push a steer prompt into the live run's mailbox. `NotSteerable` when no live
-    /// steerable run exists — the caller (command executor) dispatches a new turn.
     pub async fn steer(
         &self,
         chat_id: &str,
@@ -2445,9 +1885,6 @@ impl SessionsEngine {
             .await
     }
 
-    /// [`Self::steer_at`] carrying files: `attachments` (this device's
-    /// paths) ride the mailbox with the prompt, so a driver that inlines
-    /// images delivers them as images, as a run's do.
     pub(crate) async fn steer_with(
         &self,
         chat_id: &str,
@@ -2477,8 +1914,6 @@ impl SessionsEngine {
         let user_id = message_id.unwrap_or_else(new_id);
         let bootstrap = self.warm_fork_history(chat_id, harness_id, prompt, &history_sent);
         let delivered = bootstrap.as_deref().unwrap_or(prompt);
-        // A steer runs on the configuration live now; record it with the
-        // message so a re-dispatch keeps it.
         let sent_with = self.last_request(chat_id).map(|mut request| {
             request.prompt = prompt.to_string();
             request.attachments = attachments.clone();
@@ -2494,16 +1929,10 @@ impl SessionsEngine {
             attachments,
             config: None,
         };
-        // Saturation is backpressure, not a dead runtime. Waiting for room
-        // preserves the live process and every accepted message in a burst.
         let Ok(permit) = steer_tx.reserve().await else {
             return Ok(SteerOutcome::NotSteerable);
         };
         let accepted = self.inner.registry.while_update_clear(harness_id, || {
-            // Serialize mailbox acceptance with confirmation and Done-time
-            // inspection: a fast consumer must never outrun its ledger entry.
-            // The update marker is checked in the same critical section, so an
-            // accepted update releases the reserved slot instead.
             let mut pending = lock(&ledger);
             pending.push_back(RoutedSteer {
                 prompt: prompt.to_string(),
@@ -2519,8 +1948,6 @@ impl SessionsEngine {
         }
         let handle = self.doc_handle(chat_id)?;
         handle.write_user_message(&user_id, prompt, issued_at.min(now_ms()))?;
-        // A routed steer is a turn too. Fired here (not only on the confirmed
-        // path) — a reclaim falls back to dispatch, which just re-snapshots.
         if let Some(request) = self.last_request(chat_id) {
             self.note_turn_start(chat_id, &request.cwd);
         }
@@ -2532,10 +1959,6 @@ impl SessionsEngine {
             self.inner.note_message(chat_id, prompt);
             return Ok(SteerOutcome::Accepted);
         }
-        // The run died around the send. Exit drain claimed the entry → its
-        // re-dispatch owns the message; still ours → reclaim and report
-        // NotSteerable so the executor falls back to a fresh dispatch
-        // (same message id — the doc entry dedupes).
         let reclaimed = {
             let mut ledger = lock(&ledger);
             let before = ledger.len();
@@ -2549,11 +1972,6 @@ impl SessionsEngine {
         Ok(SteerOutcome::Accepted)
     }
 
-    /// Whether a steer for the chat would stop its turn first: a tool call
-    /// is open (a command running, a wait) in a live turn whose runtime
-    /// stops turns in place and opted in ([`Harness::steer_stops_tool`]).
-    /// Never while the agent waits on a question: answering it is the way
-    /// on.
     pub fn steer_stops_tool(&self, chat_id: &str) -> bool {
         use std::sync::atomic::Ordering::Acquire;
         if !self.turn_in_flight(chat_id) {
@@ -2569,19 +1987,6 @@ impl SessionsEngine {
         })
     }
 
-    /// An explicit steer, read by the agent at once. While a tool call is
-    /// open ([`Self::steer_stops_tool`]) the turn is stopped in place first:
-    /// the foreground call ends, the runtime and its background work (shells,
-    /// terminals, agents) stay, and the prompt starts the next turn in that
-    /// same runtime. Steers sent earlier that the stop cancelled go first,
-    /// under their own ids. Otherwise, or when the stop doesn't settle, it
-    /// is an ordinary steer ([`Self::steer_at`]), read at the next step
-    /// boundary. Nothing here tears a runtime down.
-    ///
-    /// A message from another chat never stops the turn: Claude Code words
-    /// every interrupt as the person rejecting the tool call and telling the
-    /// agent to stop and wait, so the agent would take the other chat's
-    /// message as an order to stop. It waits for the step boundary instead.
     pub(crate) async fn steer_now(
         &self,
         chat_id: &str,
@@ -2623,10 +2028,6 @@ impl SessionsEngine {
             .await
     }
 
-    /// End the in-flight turn in place for a steer, keeping the runtime and
-    /// its background work. Unlike [`Self::stop_turn`] it never falls back
-    /// to tearing the runtime down: false when the run can't stop in place
-    /// or the stop doesn't settle, and the steer then waits its turn.
     async fn stop_turn_keeping_runtime(&self, chat_id: &str) -> bool {
         use std::sync::atomic::Ordering::{AcqRel, Acquire, Release};
         const STOP_SETTLE: std::time::Duration = std::time::Duration::from_secs(15);
@@ -2648,7 +2049,6 @@ impl SessionsEngine {
         if !self.turn_in_flight(chat_id) {
             return false;
         }
-        // The stopped turn is replaced, not crashed: never revived.
         self.note_user_stop(chat_id);
         redeliver_on_stop.store(true, Release);
         turn.stop_turn();
@@ -2662,15 +2062,11 @@ impl SessionsEngine {
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
-        // Not settled: a late stop clears its steers as any stop does.
         redeliver_on_stop.swap(false, AcqRel);
         tracing::warn!(chat = %chat_id, "a steer's turn stop did not settle; it waits for the turn");
         false
     }
 
-    /// A Stop acting now cancels these messages, sent before it but still
-    /// on their way: one that reaches dispatch after the runtime went down
-    /// is dropped rather than run in a fresh runtime.
     pub fn cancel_sent_messages(&self, chat_id: &str, message_ids: Vec<String>) {
         if message_ids.is_empty() {
             return;
@@ -2681,23 +2077,11 @@ impl SessionsEngine {
             .extend(message_ids);
     }
 
-    /// The user's Stop: a hard boundary. The in-flight turn ends `aborted`
-    /// and the runtime goes with it — background subagents, background
-    /// shells, everything the agent runs. The next message resumes the
-    /// conversation in a fresh process. (Sending, steering and switching
-    /// models never come here: they keep the runtime and its work.)
     pub async fn interrupt(&self, chat_id: &str) -> Result<bool, EngineError> {
         self.note_user_stop(chat_id);
         self.terminate(chat_id).await
     }
 
-    /// A Stop from the user, noted before it looks for the run to stop: it
-    /// is counted (see `Inner::user_stops`), and the turn it stops is no
-    /// longer the shutdown's to revive — nor the next boot's: the stopped
-    /// run can take seconds to settle and close its journal, and an engine
-    /// that dies in between must not read the stopped turn as a crashed one
-    /// ([`RunJournal::note_user_stop`]; cleared when the journal closes the
-    /// turn, or the next turn starts).
     fn note_user_stop(&self, chat_id: &str) {
         *lock(&self.inner.user_stops)
             .entry(chat_id.to_string())
@@ -2714,17 +2098,6 @@ impl SessionsEngine {
         }
     }
 
-    /// End the in-flight turn so another prompt can take its place ("send
-    /// now"), keeping the runtime and its background work. Its streaming
-    /// entry is stamped `aborted`; this waits (bounded) for that settlement
-    /// so callers observe a consistent doc. Returns whether there was a turn
-    /// (or runtime) to stop.
-    ///
-    /// A driver that [`Harness::stops_turn_in_place`] ends only the turn: the
-    /// runtime parks with its background work — subagents, background shells
-    /// — still running, and the next prompt routes into it. Drivers without
-    /// that, runs whose harness has not started yet, and stops that do not
-    /// settle fall back to [`Self::terminate`].
     pub async fn stop_turn(&self, chat_id: &str) -> Result<bool, EngineError> {
         const STOP_SETTLE: std::time::Duration = std::time::Duration::from_secs(15);
         self.note_user_stop(chat_id);
@@ -2738,9 +2111,8 @@ impl SessionsEngine {
             return self.terminate(chat_id).await;
         };
         if !self.turn_in_flight(chat_id) {
-            return Ok(false); // parked between turns: nothing to stop
+            return Ok(false);
         }
-        // Unpark questions first: the stopped turn can never be answered.
         let parked: Vec<_> = lock(&pending).drain().map(|(_, tx)| tx).collect();
         for tx in parked {
             let _ = tx.send(Vec::new());
@@ -2757,10 +2129,6 @@ impl SessionsEngine {
         self.terminate(chat_id).await
     }
 
-    /// Tear the chat's live runtime down (protocol interrupt, then the
-    /// child). The run settles with a synthetic `Done{interrupted}` and its
-    /// streaming entry stamped `aborted`; this waits (bounded) for that
-    /// settlement. Background work the runtime held dies with it.
     pub async fn terminate(&self, chat_id: &str) -> Result<bool, EngineError> {
         let target = lock(&self.inner.runs).get(chat_id).map(|h| {
             (
@@ -2775,24 +2143,16 @@ impl SessionsEngine {
         let Some((run_id, token, cancel, pending, ledger, retiring)) = target else {
             return Ok(false);
         };
-        // From here the runtime takes no prompt: a send now starts a fresh
-        // runtime, and one that raced into this mailbox is re-dispatched.
         {
             let _order = lock(&ledger);
             retiring.store(true, std::sync::atomic::Ordering::Release);
         }
-        // Publish cancellation BEFORE waking the harness. Otherwise a fast
-        // EOF after token.cancel() can beat this watch notification and be
-        // classified as an error instead of an interrupted turn.
         let _ = cancel.send(true);
-        // Unpark questions before harness teardown, which can await them.
         let parked: Vec<_> = lock(&pending).drain().map(|(_, tx)| tx).collect();
         for tx in parked {
             let _ = tx.send(Vec::new());
         }
-        // Harness-level interrupt (protocol + child teardown) …
         token.cancel();
-        // Bounded settle wait (the run task appends Done + stamps `aborted`).
         for _ in 0..500 {
             if !self.is_live(chat_id, &run_id) {
                 break;
@@ -2802,31 +2162,20 @@ impl SessionsEngine {
         Ok(true)
     }
 
-    /// Whether the chat has a run on this device (one `inject_event` can reach).
     pub fn has_run(&self, chat_id: &str) -> bool {
         lock(&self.inner.runs).contains_key(chat_id)
     }
 
-    /// Boot recovery means to bring this chat's killed turn back, and hasn't got
-    /// as far as a run holding the chat. (Not `revivals`: dispatch takes its entry
-    /// before the run is in place, and a row sent in that moment overtakes it.)
     pub(crate) fn revival_pending(&self, chat_id: &str) -> bool {
         lock(&self.inner.revivals_starting).contains(chat_id)
     }
 
-    /// Fold an engine-made event (a `show_visual` page, a `show_image` image)
-    /// into the chat's live run, after whatever the harness streamed so far.
-    /// Returns `false` when the chat has no run on this device.
     pub fn inject_event(&self, chat_id: &str, event: AgentEvent) -> bool {
         lock(&self.inner.runs)
             .get(chat_id)
             .is_some_and(|h| h.engine_tx.send(event).is_ok())
     }
 
-    /// Resolve a pending `request_input` question set. Empty `answers` close
-    /// it unanswered — the harness answers with its own decline. Returns
-    /// `false` when no such request is pending (unknown id, or the run
-    /// already settled).
     pub fn respond_input(
         &self,
         chat_id: &str,
@@ -2850,46 +2199,14 @@ impl SessionsEngine {
         Ok(true)
     }
 
-    /// Boot recovery has a revival of this chat on its way.
     pub(crate) fn reviving(&self, chat_id: &str) -> bool {
         lock(&self.inner.revivals).contains_key(chat_id)
     }
 
-    /// Boot recovery: pick back up every turn the engine itself cut off — a
-    /// journal whose last event is not `Done` (the engine died mid-stream), or
-    /// a chat its graceful shutdown marked (see [`Self::shutdown`]; that
-    /// journal closed normally). A crashed run's abandoned `streaming` doc
-    /// entries are stamped `aborted` with a VISIBLE "Run interrupted by engine
-    /// restart" error part and its journal closed with a synthetic
-    /// `Done{interrupted}`. Then a fresh turn with revival budget left is
-    /// re-dispatched against the remembered harness session (zeron: "not just
-    /// eulogized"; `MAX_AUTO_RESUME` = 3 consecutive revivals, fresh =
-    /// interrupted < 12h ago), under its original user message id.
-    ///
-    /// What the revived run sends: when the journal and the transcript both
-    /// show the provider already working on the turn, and its session
-    /// resumes, a short continuation — re-sending the request made the model
-    /// read it twice and redo finished side effects (commits, edits).
-    /// Otherwise the original prompt, which never reached it. Never revived:
-    /// native commands (`/compact`, `/review` are maintenance, not work to
-    /// carry on), a turn parked on an unanswered question, a turn that had
-    /// already finished, and one the user had stopped (its run had not
-    /// settled yet when the engine died).
-    ///
-    /// Whatever happens to it, a turn cut off never ends in silence: a reply
-    /// that reached disk carries the note, and one that didn't (the kill came
-    /// before the doc's debounced save, so the transcript ends at the user's
-    /// message) gets an entry of its own, as does a revival that fails to start.
     pub fn recover_stale(&self) -> Result<usize, EngineError> {
         const MAX_AUTO_RESUME: u32 = 3;
         const RESUME_FRESH_MS: i64 = 12 * 60 * 60 * 1000;
 
-        // chat → `Some(shutdown time)` for a shutdown's mark, `None` for a
-        // crash. A stale journal wins: the engine died before its shutdown
-        // closed the turn. A mark counts only over the turn it was made for:
-        // a journal whose last turn ended some other way (an older engine
-        // marked up front, and that turn went on to finish) has nothing to
-        // pick back up.
         let mut cut_off: std::collections::BTreeMap<String, Option<i64>> = self
             .inner
             .journal
@@ -2909,18 +2226,12 @@ impl SessionsEngine {
         for (chat_id, shutdown_at) in cut_off {
             self.inner.journal.clear_shutdown_interrupt(&chat_id);
             if lock(&self.inner.runs).contains_key(&chat_id) {
-                continue; // a live run owns this journal
+                continue;
             }
             let crashed = shutdown_at.is_none();
-            // The user had stopped the turn: the engine died before the
-            // stopped run closed its journal.
             let stopped = self.inner.journal.user_stopped(&chat_id);
             self.inner.journal.clear_user_stop(&chat_id);
             let handle = self.doc_handle(&chat_id)?;
-            // Harness continuity first: the crashed run's session id may only
-            // exist in the journal (the debounced workspace-row write may
-            // never have landed) — remember it so the revived run resumes the
-            // same harness conversation (zeron recoverDraft, sessions.ts:538).
             if let Some((session_id, cwd, Some(owner))) =
                 self.inner.journal_harness_session(&chat_id)
             {
@@ -2928,9 +2239,6 @@ impl SessionsEngine {
                     .remember_harness_session(&chat_id, &session_id, &cwd, owner);
             }
             let entries = handle.doc().read_entries().unwrap_or_default();
-            // The revival prompt: the last user message (idempotent re-dispatch
-            // under the SAME id — `write_user_message` dedupes by id, so the
-            // transcript never shows a duplicate).
             let prompt = entries
                 .iter()
                 .rev()
@@ -2942,11 +2250,6 @@ impl SessionsEngine {
                     })
                 });
             let now = now_ms();
-            // Fresh: the shutdown was recent; for a crash, the crashed reply's
-            // streaming entry is recent — or no reply entry reached disk at
-            // all (the doc saves on a debounce, and a kill moments into the
-            // turn leaves the user's message as the transcript's last word),
-            // and that message is recent.
             let fresh = match shutdown_at {
                 Some(at) => now - at < RESUME_FRESH_MS,
                 None => entries
@@ -2972,9 +2275,6 @@ impl SessionsEngine {
             if fresh && prompt.is_some() && request.is_none() {
                 tracing::warn!(chat = %chat_id, "auto-resume skipped: no run config");
             }
-            // A crash's journal can stay open past a finished turn: a parked
-            // session's background subagents journal on after its Done. A
-            // shutdown only marks a turn it cut off.
             let pickup = match &request {
                 Some((_, harness_id))
                     if fresh
@@ -3015,11 +2315,7 @@ impl SessionsEngine {
                 };
                 self.inner.publish(&chat_id, &done);
             }
-            // A shutdown already finalized its entry (with its own note); a
-            // streaming entry here means the snapshot outran that.
             let stamped = handle.mark_abandoned_streams(&note)?.len();
-            // Nothing to stamp, not going to run, and not the user's doing or
-            // a turn that had finished.
             if stamped == 0 && pickup != Pickup::Resume && !stopped && !(crashed && tail.finished) {
                 if let Some(last) = entries.last().filter(|e| e.role == MessageRole::User) {
                     handle.note_turn_failure(&last.id, &note)?;
@@ -3055,11 +2351,6 @@ impl SessionsEngine {
                 self.inner
                     .journal
                     .note_resume_attempt(&chat_id, now, now - RESUME_FRESH_MS);
-            // The provider's resumed session already holds this turn when it
-            // streamed output for it and the transcript kept that output
-            // under this message (an unconfirmed steer below a streaming
-            // reply has none of its own). Dispatch drops the continuation
-            // again if no session resumes.
             let continuation = (tail.reached_provider && answered_in(&entries, &user_id))
                 .then(|| revival_prompt(&prompt_text));
             lock(&self.inner.revivals).insert(
@@ -3070,7 +2361,7 @@ impl SessionsEngine {
                 },
             );
             lock(&self.inner.revivals_starting).insert(chat_id.clone());
-            request.resume = None; // dispatch re-injects the remembered session
+            request.resume = None;
             request.attachments = Vec::new();
             let sessions = self.clone();
             tokio::spawn(async move {
@@ -3078,15 +2369,9 @@ impl SessionsEngine {
                     lock(&sessions.inner.revivals_starting).remove(&chat_id);
                     return;
                 };
-                // Its Zeron tools need the port the engine is about to serve.
-                // (One serving none, its in-process transport alone, goes on
-                // without them after a moment, as any run of its does.)
                 sessions
                     .ipc_port_ready(std::time::Duration::from_secs(10))
                     .await;
-                // A message sent since boot owns the chat now: reviving the
-                // old turn into it would deliver the old request a second
-                // time (dispatch checks again as the run starts).
                 if sessions.has_run(&chat_id) {
                     sessions.inner.drop_revival(&chat_id, &user_id);
                     tracing::info!(chat = %chat_id, "auto-resume skipped: the chat moved on");
@@ -3104,7 +2389,6 @@ impl SessionsEngine {
                     )
                     .await
                 {
-                    // Empty: dispatch found the chat had moved on.
                     Ok(run_id) if run_id.is_empty() => {}
                     Ok(_) => {
                         tracing::info!(chat = %chat_id, attempt, "auto-resumed interrupted run")
@@ -3119,7 +2403,6 @@ impl SessionsEngine {
                         if let Err(err) = handle.note_turn_failure(&user_id, &note) {
                             tracing::warn!(chat = %chat_id, error = %err, "noting a failed resume failed");
                         }
-                        // It's over after all.
                         if lock(&sessions.inner.resuming).remove(&chat_id) {
                             sessions.inner.set_status_with_completion(
                                 &chat_id,
@@ -3131,8 +2414,6 @@ impl SessionsEngine {
                         }
                     }
                 }
-                // Whatever waited behind this revival: a turn it started holds it
-                // again until it ends, and one that didn't start doesn't.
                 lock(&sessions.inner.revivals_starting).remove(&chat_id);
                 host.kick_drains();
             });
@@ -3140,14 +2421,11 @@ impl SessionsEngine {
         Ok(recovered)
     }
 
-    /// The run configuration a revived turn dispatches with, and its harness.
     fn revival_request(&self, chat_id: &str, prompt: &str) -> Option<(RunRequest, HarnessId)> {
         let host = self.inner.doc_host()?;
         let mut request = self
             .last_request(chat_id)
             .or_else(|| host.request_from_chat_row(chat_id, prompt))
-            // Last resort: the journal's own cwd (zeron's draft config)
-            // — a crash can predate the debounced workspace-row write.
             .or_else(|| {
                 let (_, cwd, _) = self.inner.journal_harness_session(chat_id)?;
                 Some(RunRequest {
@@ -3178,14 +2456,6 @@ impl SessionsEngine {
         Some((request, harness_id))
     }
 
-    /// Graceful shutdown: interrupt every live run so streaming entries settle.
-    /// A turn still working is flagged first; the ones the shutdown then
-    /// actually cuts off are marked as they end, so the next boot picks them
-    /// back up like a crashed one ([`Self::recover_stale`]). Runs are stopped
-    /// one at a time, and a turn that finishes on its own meanwhile is not
-    /// marked. Not flagged: a runtime the user is already stopping (a Stop is
-    /// never undone), a turn parked on a question, a session parked between
-    /// turns.
     pub async fn shutdown(&self) {
         self.inner
             .shutting_down
@@ -3241,10 +2511,6 @@ impl SessionsEngine {
                 }
             }
         } else {
-            // A sign-out stops every turn, like the user's Stop. Each is
-            // marked before any is terminated: an engine killed partway
-            // through the loop below must not leave the chats it never
-            // reached reading as crashed (and revived at the next sign-in).
             let live: Vec<String> = lock(&self.inner.runs).keys().cloned().collect();
             for chat_id in live {
                 if self.turn_in_flight(&chat_id) {
@@ -3258,12 +2524,9 @@ impl SessionsEngine {
                 tracing::warn!(chat = %chat_id, error = %err, "shutdown interrupt failed");
             }
         }
-        // Lines still waiting to be written (`run_journal`'s batching).
         self.inner.journal.flush_all();
     }
 
-    /// The chats whose subagents the last shutdown stopped, with their
-    /// sub-chats (see [`Self::shutdown`]); taken once.
     pub fn take_shutdown_subagents(&self) -> Vec<(String, Vec<String>)> {
         self.inner.journal.take_shutdown_subagents().unwrap_or_else(|err| {
             tracing::warn!(error = %err, "shutdown subagent markers unreadable");
@@ -3271,8 +2534,6 @@ impl SessionsEngine {
         })
     }
 
-    /// The chats whose wait on their own background work the last shutdown
-    /// ended, with what each waited on (see [`Self::shutdown`]); taken once.
     pub fn take_shutdown_waits(&self) -> Vec<(String, Vec<String>)> {
         self.inner.journal.take_shutdown_waits().unwrap_or_else(|err| {
             tracing::warn!(error = %err, "shutdown wait markers unreadable");
@@ -3280,16 +2541,10 @@ impl SessionsEngine {
         })
     }
 
-    /// Whether the engine's shutdown has begun (every turn is being stopped
-    /// by it, not by anyone's word).
     pub fn shutting_down(&self) -> bool {
         self.inner.shutting_down.load(std::sync::atomic::Ordering::Acquire)
     }
 
-    /// The engine is going down because its account signed out: the turns
-    /// the coming [`Self::shutdown`] cuts off stay ended, rather than
-    /// starting again when the account next signs in. Sign-out is the user
-    /// ending the session, like a Stop.
     pub fn forgo_revival(&self) {
         self.inner
             .revive_after_shutdown
@@ -3309,16 +2564,11 @@ impl SessionsEngine {
 
 #[cfg(test)]
 impl SessionsEngine {
-    /// Test seam: a chat's session status as a run would set it (a turn in
-    /// flight while `Working`), for tests of what waits on a turn boundary.
     pub(crate) fn set_status_for_test(&self, chat_id: &str, status: SessionStatus) {
         self.set_status(chat_id, status, true);
     }
 }
 
-/// The uploads id of a picture a tool result carried: `tool-<chat>-<bytes>`,
-/// each a SHA-256 in hex, the chat's cut to 16 digits. The same bytes in a
-/// chat name one file; a chat's pictures all start `tool-<chat>-`.
 fn tool_image_id(chat_id: &str, bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
     let chat = format!("{:x}", Sha256::digest(chat_id.as_bytes()));
@@ -3326,12 +2576,6 @@ fn tool_image_id(chat_id: &str, bytes: &[u8]) -> String {
 }
 
 impl Inner {
-    /// Store image bytes a tool result already carried. The model-supplied
-    /// path is never opened. A bad payload leaves no preview and does not
-    /// fail the turn. Each file is named by its chat (a subagent's results
-    /// are its chat's too) and its bytes: the same picture again in a chat is one file,
-    /// not a copy per read, and a chat's files can be found by its prefix
-    /// when it goes (`tool_image_id`).
     async fn store_tool_result_images(
         &self,
         chat_id: &str,
@@ -3398,8 +2642,6 @@ impl Inner {
         })
     }
 
-    /// Journal + broadcast one event (the two unconditional legs of the pipeline).
-    /// Sanitize before ANY journal/publish path, including nested subagent events.
     async fn prepare_generated_image(
         &self,
         chat_id: &str,
@@ -3473,11 +2715,6 @@ impl Inner {
                     }
                 }
             }
-            // A tool part's preview paths are only ever the engine's own
-            // copies in uploads: clients read them as pictures as they are
-            // (zgx reads a local chat's straight from disk), so a path an
-            // adapter put there (`/dev/zero`, a file elsewhere) never reaches
-            // the doc.
             AgentEvent::ToolResult {
                 id,
                 is_error,
@@ -3556,13 +2793,9 @@ impl Inner {
                 0
             }
         };
-        // The journal now closes the turn a Stop marked (see
-        // `SessionsEngine::note_user_stop`).
         if matches!(event, AgentEvent::Done { .. }) {
             self.journal.clear_user_stop(chat_id);
         }
-        // A turn's error, for plugins' events: a usage limit hit, a login
-        // expired (`plugins::agents`; told only if it's one of those).
         let problem = match event {
             AgentEvent::Error { message } => Some(message.as_str()),
             AgentEvent::Done { error: Some(error), .. } => Some(error.as_str()),
@@ -3571,7 +2804,6 @@ impl Inner {
         if let (Some(message), Some(plugins)) = (problem, self.plugins.get()) {
             plugins.agents().observe_problem(chat_id, message);
         }
-        // Its final reply, told with its `turn.finished` (`messages.read`).
         if let (AgentEvent::Done { result: Some(reply), .. }, Some(plugins)) = (event, self.plugins.get()) {
             plugins.agents().observe_reply(chat_id, reply);
         }
@@ -3584,27 +2816,17 @@ impl Inner {
         seq
     }
 
-    /// Whether a question of this chat's waits on the person.
     fn awaiting_input(&self, chat_id: &str) -> bool {
         lock(&self.statuses)
             .get(chat_id)
             .is_some_and(|session| session.status == SessionStatus::AwaitingInput)
     }
 
-    /// Whether the chat is open anywhere, and when its last viewer left.
     fn view_state(&self, chat_id: &str) -> (bool, Option<tokio::time::Instant>) {
         let state = self.viewers.state(chat_id);
         (state.count > 0, state.left_at)
     }
 
-    /// Bump the session's freshness on stream activity WITHOUT a status
-    /// transition. Long silent-LOOKING stretches (thinking heartbeats, a big
-    /// tool input being generated) still carry events — the UI's 45s
-    /// staleness gate must not flip "Working" off mid-run. Each touch is a
-    /// stored registry write, so it comes only as often as that gate needs
-    /// ([`zeron_proto::view::SESSION_HEARTBEAT_MS`]), and never for a row
-    /// with nothing to expire: a session parked idle after its turn read the
-    /// same with or without one, and touched every 15 s for its 30 minutes.
     fn touch_session(&self, chat_id: &str) {
         let now = Utc::now();
         let session = {
@@ -3633,10 +2855,6 @@ impl Inner {
         self.set_status_with_completion(chat_id, status, fresh_start, None, None);
     }
 
-    /// Publish how many subagents of `chat_id` are streaming. A change is
-    /// mirrored like any status transition (it doubles as a heartbeat); an
-    /// unchanged count is a no-op, and a chat without a status row has
-    /// nothing to badge yet.
     fn set_running_subagents(&self, chat_id: &str, docs: Vec<String>) {
         let running = u32::try_from(docs.len()).unwrap_or(u32::MAX);
         {
@@ -3670,9 +2888,6 @@ impl Inner {
         }
     }
 
-    /// Publish the background processes `chat_id`'s runtime runs, mirrored
-    /// like [`Self::set_running_subagents`]. The live heartbeat keeps the row
-    /// fresh while they run; an engine that stops beating took them with it.
     fn set_background_tasks(&self, chat_id: &str, tasks: Vec<zeron_proto::BackgroundTask>) {
         {
             let mut runtime = lock(&self.runtime_tasks);
@@ -3685,8 +2900,6 @@ impl Inner {
         self.publish_background_tasks(chat_id);
     }
 
-    /// The session row's background processes: its runtime's, then the
-    /// commands its agent left running with `run_command`.
     fn publish_background_tasks(&self, chat_id: &str) {
         let mut tasks = lock(&self.runtime_tasks)
             .get(chat_id)
@@ -3725,8 +2938,6 @@ impl Inner {
             .is_some_and(|h| !lock(&h.routed_steers).is_empty())
     }
 
-    /// Publish the completion marker atomically with the settled status. Keep
-    /// it on subsequent Working/heartbeat rows for coalesced and remote watches.
     fn set_status_with_completion(
         &self,
         chat_id: &str,
@@ -3752,9 +2963,6 @@ impl Inner {
     ) {
         let now = Utc::now();
         let mut limit_cleared = false;
-        // While it waits on what it delegated, its turn's end isn't its own
-        // (whatever harness ran it): the mark it would leave is held back.
-        // (Looked up first: what changes meanwhile refreshes the row.)
         let delegated = self.delegated_waits(chat_id);
         let resumes = {
             let mut resuming = lock(&self.resuming);
@@ -3804,19 +3012,11 @@ impl Inner {
                     live: Default::default(),
                     blocked_on_wait: false,
                 });
-            // `started_at` is the elapsed-timer base and must only ever mean
-            // "this turn". Entering Working from a settled state always
-            // restamps (a steer into a parked session is a NEW turn — reusing
-            // the old base showed the previous turn's 30min on send), and a
-            // settled session drops its base entirely so no later reader can
-            // resurrect a stale elapsed.
             let was_active = matches!(
                 entry.status,
                 SessionStatus::Working | SessionStatus::AwaitingInput
             );
             let was = entry.status;
-            // A wait is a parked turn's alone: any turn starting, asking or
-            // failing ends it.
             entry.waiting = waiting;
             if status != SessionStatus::Working || !was_active {
                 entry.blocked_on_wait = false;
@@ -3872,8 +3072,6 @@ impl Inner {
             let session = entry.clone();
             let mut list: Vec<Session> = statuses.values().cloned().collect();
             list.sort_by(|a, b| a.chat_id.cmp(&b.chat_id));
-            // send_replace: keep the current value fresh even with no receivers,
-            // so late WatchSessions subscribers see the last transition.
             self.sessions_tx.send_replace(list);
             (session, was)
         };
@@ -3881,17 +3079,11 @@ impl Inner {
         if limit_cleared {
             self.journal.clear_limited(chat_id);
         }
-        // Mirror the transition into the workspace doc's session-status row so
-        // remote devices' sidebars show this run (staleness-checked client-side).
         if self.activity_tx.get().is_none()
             && let Some(ws) = self.workspace()
         {
             ws.record_session(&session);
         }
-        // A chat put to sleep wakes the moment it starts asking for the
-        // person, or fails: this engine hosts it, so it's the one to say so,
-        // once, for every device. (An ask already open when it was put to
-        // sleep is no such moment, so that one doesn't wake it.)
         if status != was
             && matches!(status, SessionStatus::AwaitingInput | SessionStatus::Errored)
             && let Some(ws) = self.workspace()
@@ -3901,9 +3093,6 @@ impl Inner {
         }
     }
 
-    /// Publish what `chat_id`'s agent waits on after its turn ended (`None`:
-    /// no wait), mirrored like [`Self::set_background_tasks`]; the live
-    /// heartbeat keeps the row fresh while the wait holds.
     fn set_waiting(&self, chat_id: &str, waiting: Option<zeron_proto::SessionWaiting>) {
         {
             let mut waits = lock(&self.runtime_waits);
@@ -3915,13 +3104,10 @@ impl Inner {
         self.publish_waiting(chat_id);
     }
 
-    /// What `chat_id` delegated and hasn't been told of, when that holds it.
     fn delegated_waits(&self, chat_id: &str) -> Option<Vec<zeron_proto::WaitingOn>> {
         self.delegations.get()?.waiting_on(chat_id)
     }
 
-    /// What a settled chat waits on: its runtime's background work, then the
-    /// children it delegated to.
     fn compose_waiting(
         &self,
         chat_id: &str,
@@ -3939,13 +3125,10 @@ impl Inner {
         Some(waiting)
     }
 
-    /// See [`SessionsEngine::refresh_delegated`].
     fn refresh_delegated(&self, chat_id: &str) {
         let delegated = self.delegated_waits(chat_id);
         let row = lock(&self.statuses).get(chat_id).map(|s| (s.status, s.waiting.is_some()));
         match (row, delegated) {
-            // This engine started into the wait: the chat's row is its own to
-            // refresh from here on, with the marks its last one left.
             (None, Some(_)) => {
                 if let Some(old) = self
                     .workspace()
@@ -3971,7 +3154,6 @@ impl Inner {
                 }
                 self.set_status(chat_id, SessionStatus::Idle, false);
             }
-            // Nothing more is coming: the end stands.
             (Some((SessionStatus::Idle, _)), None) if lock(&self.held_ends).contains_key(chat_id) => {
                 self.set_status(chat_id, SessionStatus::Idle, false);
             }
@@ -3980,8 +3162,6 @@ impl Inner {
         }
     }
 
-    /// The turn in flight does nothing but block on another chat (see
-    /// [`Session::blocked_on_wait`]).
     fn set_blocked_on_wait(&self, chat_id: &str, blocked: bool) {
         self.change_row(chat_id, |row| {
             let changed = row.blocked_on_wait != blocked;
@@ -4031,10 +3211,6 @@ impl Inner {
         chat_id: &str,
         dispatch: zeron_mcp::AuthenticatedToolDispatch,
     ) {
-        // Only CLI-transport dispatches can originate from a shell `Exec`
-        // execution; native MCP tool calls already render their own typed
-        // `ToolCall::Mcp` parts and must never be attached to an unrelated
-        // shell command.
         if !dispatch.from_cli {
             return;
         }
@@ -4046,8 +3222,6 @@ impl Inner {
             if buf.dispatches.len() < MAX_DISPATCHES_PER_GRANT {
                 buf.dispatches.push(ObservedCliDispatch { dispatch });
             } else {
-                // Never silently lose privacy evidence: mark per-grant overflow
-                // so `drive_run` fails closed across plausible executions.
                 buf.overflowed = true;
             }
         }
@@ -4106,7 +3280,6 @@ impl Inner {
         let waiting = self.compose_waiting(chat_id, self.delegated_waits(chat_id));
         self.change_row(chat_id, |row| {
             let waiting = waiting.filter(|_| row.status == SessionStatus::Idle).map(|mut waiting| {
-                // (A wait that only changed what it's on began when it began.)
                 if let Some(old) = &row.waiting {
                     waiting.since = waiting.since.min(old.since);
                 }
@@ -4118,8 +3291,6 @@ impl Inner {
         });
     }
 
-    /// Change a status row in place, publishing and mirroring it when
-    /// `change` says it changed.
     fn change_row(&self, chat_id: &str, change: impl FnOnce(&mut Session) -> bool) {
         let session = {
             let mut statuses = lock(&self.statuses);
@@ -4143,31 +3314,20 @@ impl Inner {
         }
     }
 
-    /// The doc host, once wired. `None` before assembly or after retirement.
     fn doc_host(&self) -> Option<DocHost> {
         lock(&self.doc_host).clone()
     }
 
-    /// A message the user already sent follows the turn that is ending
-    /// (see [`crate::doc_host::ChatDocHandle::continues_with_sent_message`]).
     fn continues_with_sent_message(&self, chat_id: &str) -> bool {
         self.doc_host()
             .and_then(|host| host.open(chat_id).ok())
             .is_some_and(|handle| handle.continues_with_sent_message())
     }
 
-    /// Whether a run of `harness_id` gets only Zeron's MCP servers, its own
-    /// hidden: the person's choice in Settings → Providers (off until then).
     pub(super) fn zeron_mcp_only(&self, harness_id: HarnessId) -> bool {
         self.registry.zeron_mcp_only(harness_id)
     }
 
-    /// Whether a run of `chat_id` launches without its provider's own
-    /// subagents (Settings → Providers), delegating through side chats
-    /// instead. Never for a chat that has a parent (a side chat or subagent
-    /// can't create chats, so it keeps its provider's own), except a crew
-    /// thread: an orchestrator's thread delegates to subagents of its own.
-    /// Nor while its parent is unknown here (its run outran its row).
     fn side_chats_only(&self, chat_id: &str, harness_id: HarnessId) -> bool {
         // (A crew thread only while Orchestrators is on; off it's a plain child.)
         let crew_delegates = self.orchestration_on();
@@ -4181,12 +3341,10 @@ impl Inner {
             })
     }
 
-    /// Whether Orchestrators is on.
     pub(crate) fn orchestration_on(&self) -> bool {
         self.orchestration.get().is_some_and(crate::orchestration::OrchestrationSwitch::is_on)
     }
 
-    /// How a run of `chat_id` is told to delegate (Settings → General).
     pub(super) fn delegation(&self, chat_id: &str) -> zeron_mcp::Delegation {
         if !self.async_delegation.get().is_some_and(|setting| setting.enabled())
             || zeron_proto::voice::is_orchestrator_chat(chat_id)
@@ -4197,20 +3355,15 @@ impl Inner {
             Some(chat) if chat.child_kind == Some(zeron_proto::ChildKind::Subagent) => {
                 zeron_mcp::Delegation::Child
             }
-            // A side chat is the person's conversation, and delegates to no one.
             Some(chat) if chat.parent_chat_id.is_some() => zeron_mcp::Delegation::Off,
             _ => zeron_mcp::Delegation::Parent,
         }
     }
 
-    /// [`SessionsEngine::ipc_port_ready`].
     async fn ipc_port_ready(&self, limit: std::time::Duration) {
         let deadline = tokio::time::Instant::now() + limit;
         loop {
-            // (Made before the check: `notify_waiters` reaches a `Notified`
-            // from its making, polled or not.)
             let rung = self.ipc_ready.notified();
-            // (Acquire: the bearer, recorded before the port, is seen too.)
             if self.ipc_port.load(std::sync::atomic::Ordering::Acquire) != 0
                 || self.ipc_none.load(std::sync::atomic::Ordering::Acquire)
             {
@@ -4222,31 +3375,6 @@ impl Inner {
         }
     }
 
-    /// Zeron's own MCP server for a run of `chat_id`, stamped with the
-    /// originating chat + device so the agent's side chats link back here.
-    /// None when the engine serves neither its MCP endpoint nor an IPC port.
-    ///
-    /// With the engine's MCP endpoint up ([`SessionsEngine::serve_mcp_endpoint`]),
-    /// the engine serves the tools itself: the run gets a token of its own
-    /// ([`zeron_mcp::http::Grant`], returned beside the server and held for
-    /// as long as the run lives), naming this chat and revoked when the run
-    /// ends. Agents that speak HTTP MCP get the endpoint
-    /// ([`zeron_proto::McpServer::http`]) and start no process; the rest get
-    /// this binary's `mcp-proxy`, a few-MB stdio-to-HTTP forwarder. The token
-    /// reaches what the agent-scoped IPC token reached, pinned to this chat.
-    ///
-    /// Without it (no endpoint bound): this binary's `zeron mcp`, dialing the
-    /// engine's IPC port with the agent-scoped bearer
-    /// (`{data_dir}/ipc-token-agent`, [`zeron_rpc::agent_allowed`]), handed
-    /// over as a file PATH (`ZERON_IPC_TOKEN_FILE`) because some harnesses
-    /// put this env on the command line (Claude's inline `--mcp-config`).
-    ///
-    /// `side_chats_only`: the run's provider launches without its own
-    /// subagents, so all delegation goes through this server. `waits`: the
-    /// runtime wakes its agent as background work ends
-    /// ([`Harness::wakes_on_background`]), so the agent is offered
-    /// `wait_on_background`.
-    /// Agent names of currently ready pooled external MCP servers.
     pub(super) fn external_server_names(&self) -> Vec<String> {
         self.mcp_servers
             .get()
@@ -4254,16 +3382,6 @@ impl Inner {
             .unwrap_or_default()
     }
 
-    /// Choose how Zeron's tools reach a run of `(harness_id, request)`.
-    ///
-    /// By default (when the engine's loopback HTTP endpoint is serving and
-    /// `ZERON_LEGACY_MCP` is unset):
-    /// - Every harness (and Codex in `FullAccess`) runs **CLI-only** (`mcp = None`),
-    ///   using `ZERON_RUN_FILE` + `zeron tool …` / `zeron mcp …` with compact
-    ///   developer instructions (~150 tokens instead of 58 MCP tools / ~12k tokens).
-    /// - Sandboxed Codex (`access != FullAccess`, where macOS Seatbelt blocks
-    ///   loopback TCP from shell commands) gets the 2-tool compact MCP bridge
-    ///   (`zeron_discover` + `zeron_call`, ~850 B total).
     pub(super) fn zeron_tools_mode(
         &self,
         harness_id: HarnessId,
@@ -4284,18 +3402,6 @@ impl Inner {
             if harness_id == HarnessId::Codex && access != zeron_proto::AccessMode::FullAccess {
                 return ZeronToolsMode::CompactBridge;
             }
-            // Commit CLI-only ONLY when BOTH the `zeron` CLI shim is verified on
-            // PATH AND the MCP endpoint has an active peer-authenticated local
-            // transport (private Unix socket with SO_PEERCRED / LOCAL_PEERPID).
-            // Otherwise fall back to a scoped native MCP transport rather than
-            // advertising a replayable shell bearer.
-            //
-            // While Orchestrators is on, runs keep the native MCP transport
-            // too: a chat's orchestration role (an orchestrator's, a crew
-            // thread's, the Brain dump's) reaches its agent as that server's
-            // `initialize` instructions, and the Brain dump's router-only
-            // restrictions ride its env; CLI-only carries neither (and the
-            // Brain dump has no shell to run `zeron tool …` from).
             if !self.cli_shim_ready.load(std::sync::atomic::Ordering::Acquire)
                 || !endpoint.has_peer_authenticated_transport()
                 || self.orchestration_on()
@@ -4332,8 +3438,6 @@ impl Inner {
             || lock(&self.mcp_endpoint).is_none()
     }
 
-    /// Build the developer/system instructions for `mode` (used both to stamp a
-    /// run and to check whether a warm start matches the current server list).
     pub(super) fn zeron_system_instructions(
         &self,
         chat_id: &str,
@@ -4360,9 +3464,6 @@ impl Inner {
         ))
     }
 
-    /// Build Zeron's tool transport (`mcp`, `grant`, `run_file`,
-    /// `system_instructions`, `disable_native_subagents`) for a run or warm
-    /// start of `chat_id`.
     pub(super) fn build_zeron_tools(
         &self,
         chat_id: &str,
@@ -4628,20 +3729,12 @@ impl Inner {
         ))
     }
 
-    /// Before a run's servers are collected: the vault's MCP connections
-    /// listed again when stale, so one added on another device is there.
     pub(super) async fn refresh_mcp_servers_for_run(&self) {
         if let Some(mcp_servers) = self.mcp_servers.get() {
             mcp_servers.refresh_for_run().await;
         }
     }
 
-    /// Inject the run-scoped stateless CLI config path (`ZERON_RUN_FILE`, a
-    /// `0600` JSON file deleted and revoked when the run's
-    /// [`zeron_mcp::http::Grant`] drops) so the agent can invoke `zeron tool …`
-    /// and `zeron mcp …` in its shell with zero persistent connections, zero
-    /// bearer exposure in process env, and a var name that survives Codex's
-    /// `*KEY*`/`*SECRET*`/`*TOKEN*` shell env filter.
     #[cfg(test)]
     pub(super) fn inject_mcp_cli_env(
         &self,
@@ -4667,16 +3760,6 @@ impl Inner {
         }
     }
 
-    /// Collect extra MCP servers stamped directly onto an agent run.
-    ///
-    /// By default, managed external MCP servers are served through the
-    /// engine-hosted [`crate::mcp_servers::pool::McpClientPool`] (reachable via
-    /// the fast stateless `zeron mcp` CLI and the tiny `mcp_tools`/`mcp_call`
-    /// fallback tools on the `zeron` MCP server) so harnesses stay lightweight
-    /// with minimal token overhead and zero per-chat `mcp-proxy` processes.
-    /// Setting `ZERON_DIRECT_MCP=1` opts back into direct per-server stamping.
-    /// Allowed plugins' native MCP servers remain stamped directly; `"zeron"`
-    /// is always reserved.
     pub(super) fn extra_mcp_servers(
         &self,
         origin: Option<&zeron_mcp::Origin>,
@@ -4710,9 +3793,6 @@ impl Inner {
         (out, grants)
     }
 
-    /// Stable digest of the `extra_mcp` servers that would be stamped right now
-    /// for `(harness_id, request)` (built from the exact same logical server
-    /// descriptors, independent of ephemeral grant tokens).
     pub(super) fn expected_extra_mcp_key(
         &self,
         harness_id: HarnessId,
@@ -4746,9 +3826,7 @@ impl Inner {
         self.doc_host().and_then(|host| host.workspace().cloned())
     }
 
-    /// Sidebar freshness: push a message-persist preview into the chat's workspace row.
     fn note_message(&self, chat_id: &str, text: &str) {
-        // (A wake is Zeron's, not a message anyone reads in a preview.)
         if text.is_empty() || zeron_proto::delegation::wake_notice(text).is_some() {
             return;
         }
@@ -4757,9 +3835,6 @@ impl Inner {
         }
     }
 
-    /// Record the chat's harness-native session id (and its cwd): live-process
-    /// cache plus the durable workspace chat row — the row is what survives an
-    /// engine restart (zeron sessions.ts:1039).
     fn remember_harness_session(
         &self,
         chat_id: &str,
@@ -4783,25 +3858,6 @@ impl Inner {
         }
     }
 
-    // NB: there is deliberately no `forget_harness_session` anymore. The old
-    // tombstone fired on "run died before SessionStarted", which — since the
-    // ACP conversion made stale ids a harness-internal fallback — only ever
-    // meant a child STARTUP failure, and permanently severed good
-    // conversations (user incident 2026-08-13). A truly stale id simply
-    // yields a fresh session whose SessionStarted overwrites the row. The
-    // one in-memory tombstone left is the startup-crash retry's, set only
-    // when the provider itself says the session is gone (`resume_rejected`).
-
-    /// The session id to resume for a run of `harness` in `chat_id` launching
-    /// from `cwd` (zeron sessions.ts:736, looked up on every dispatch):
-    /// live-process cache → workspace chat row → journal scan (the crash path
-    /// where the debounced row write never landed — SessionStarted/Done events
-    /// are journaled per event, flushed immediately). Cwd-gated throughout:
-    /// harness session stores are keyed by cwd, so a session created elsewhere
-    /// never rides `--resume`. Owner-gated too: an id minted by another
-    /// harness (the chat switched provider since) is meaningless to `harness`
-    /// and never resumed. An empty stored id is the explicit tombstone — no
-    /// resume, no falling through to staler sources.
     fn resume_for(&self, chat_id: &str, cwd: &str, harness: HarnessId) -> Option<String> {
         let cwd_ok = |session_cwd: &str| session_cwd_matches(session_cwd, cwd);
         if let Some(known) = lock(&self.harness_sessions).get(chat_id).cloned()
@@ -4816,9 +3872,6 @@ impl Inner {
             if stored.session_id.is_empty() {
                 return None;
             }
-            // Rows that predate the owner tag: the journal names the harness
-            // that started the session. Resolve once and write the tag back so
-            // later dispatches (and restarts) skip the scan.
             let owner = stored.harness.or_else(|| {
                 let (id, session_cwd, owner) = self.journal_harness_session(chat_id)?;
                 let owner = owner?;
@@ -4836,23 +3889,16 @@ impl Inner {
                     },
                 );
             }
-            // Owner still unknown (journal pruned): the chat's own harness at
-            // the time it was written is the best available guess.
             return (cwd_ok_row && owner.is_none_or(|owner| owner == harness))
                 .then_some(stored.session_id);
         }
         let (session_id, session_cwd, owner) = self.journal_harness_session(chat_id)?;
-        // Cache the journal hit (memory + row) so later dispatches skip the scan.
         if let Some(owner) = owner {
             self.remember_harness_session(chat_id, &session_id, &session_cwd, owner);
         }
         (cwd_ok(&session_cwd) && owner.is_none_or(|owner| owner == harness)).then_some(session_id)
     }
 
-    /// The chat's stored resume id with its cwd and the harness that owns
-    /// it — what a dispatch compares its own harness to, to notice the chat
-    /// moved provider. Same source order as [`Self::resume_for`], without
-    /// the cwd gate (the question is who ran last, not whether to resume).
     fn owned_session(&self, chat_id: &str) -> Option<HarnessSessionRef> {
         if let Some(known) = lock(&self.harness_sessions).get(chat_id).cloned()
             && known.harness.is_some()
@@ -4882,10 +3928,6 @@ impl Inner {
         })
     }
 
-    /// `harness`'s own earlier session in a chat that changed provider, when
-    /// the stored resume id belongs to another harness: switching back
-    /// resumes it rather than starting over, so the provider keeps its native
-    /// history and its prompt cache. Cwd-gated like [`Self::resume_for`].
     fn own_provider_session(doc: &SessionDoc, harness: HarnessId, cwd: &str) -> Option<String> {
         if !doc.provider_switched() {
             return None;
@@ -4895,11 +3937,6 @@ impl Inner {
             .map(|mark| mark.session_id)
     }
 
-    /// Record `harness`'s session in a chat that changed provider, with the
-    /// last transcript entry it has seen: `through` when the session has
-    /// seen at least that far (its turn's own message, at SessionStarted),
-    /// else the end of the transcript (its turn is done). A watermark never
-    /// moves back within the same session.
     fn note_provider_session(
         doc: &SessionDoc,
         harness: HarnessId,
@@ -4933,15 +3970,6 @@ impl Inner {
         }
     }
 
-    /// The last harness session id named anywhere in the chat's journal, with
-    /// the cwd and harness of the `SessionStarted` that governs it.
-    /// `Done.session_id` inherits both from the most recent `SessionStarted`
-    /// (same run).
-    ///
-    /// Walks the journal newest-first and stops at the answer, so boot recovery
-    /// doesn't load whole multi-MB journals: the newest non-empty id wins, and a
-    /// `Done` id takes the cwd and harness of the nearest earlier
-    /// `SessionStarted` (any id).
     fn journal_harness_session(
         &self,
         chat_id: &str,
@@ -4956,7 +3984,6 @@ impl Inner {
                 return None;
             }
         };
-        // A `Done` id seen first, still waiting for its run's `SessionStarted` cwd.
         let mut done_id: Option<String> = None;
         for item in events {
             let (seq, event) = match item {
@@ -4967,7 +3994,7 @@ impl Inner {
                 }
             };
             if seq == 0 {
-                continue; // `replay(_, 0)` (the old full scan) never yielded seq 0
+                continue;
             }
             match event {
                 AgentEvent::SessionStarted {
@@ -4995,11 +4022,6 @@ impl Inner {
         done_id.map(|id| (id, String::new(), None))
     }
 
-    /// Whether the engine's shutdown is what ends `run_id`'s turn: it was
-    /// working when the shutdown began and no Stop has claimed it since (see
-    /// [`SessionsEngine::shutdown`]). Marks the chat for the next boot if so
-    /// — here, as the turn ends, so one that finished on its own while the
-    /// shutdown was busy elsewhere is never picked back up.
     fn mark_shutdown_cut(&self, chat_id: &str, run_id: &str) -> bool {
         let cut = self
             .shutting_down
@@ -5014,16 +4036,12 @@ impl Inner {
         cut
     }
 
-    /// Whether the provider has said it no longer has `chat_id`'s session
-    /// `session_id` (see [`Self::reject_resume`]).
     fn resume_was_rejected(&self, chat_id: &str, session_id: &str) -> bool {
         lock(&self.rejected_resumes)
             .get(chat_id)
             .is_some_and(|ids| ids.contains(session_id))
     }
 
-    /// The provider no longer has `session_id`: the chat's next run of
-    /// `harness` starts a fresh session, and says so in the transcript.
     fn reject_resume(
         &self,
         chat_id: &str,
@@ -5031,9 +4049,6 @@ impl Inner {
         harness: HarnessId,
         cwd: &str,
     ) {
-        // The "do not resume" tombstone: the fresh run's SessionStarted
-        // replaces it, and nothing durable is lost if that run fails too (a
-        // restart re-reads the stored id).
         lock(&self.harness_sessions).insert(
             chat_id.to_string(),
             HarnessSessionRef {
@@ -5051,8 +4066,6 @@ impl Inner {
         lock(&self.fresh_start_notices).insert(chat_id.to_string());
     }
 
-    /// Whether the last turn journaled for `chat_id` is one the shutdown cut
-    /// off: its last `Done` carries [`SHUTDOWN_NOTE`].
     fn ended_by_shutdown(&self, chat_id: &str) -> bool {
         let Ok(events) = self.journal.events_rev(chat_id) else {
             return false;
@@ -5068,7 +4081,6 @@ impl Inner {
             })
     }
 
-    /// Whether `message_id`'s dispatch is `chat_id`'s pending revival.
     fn reviving(&self, chat_id: &str, message_id: &str) -> bool {
         lock(&self.revivals)
             .get(chat_id)
@@ -5079,9 +4091,6 @@ impl Inner {
         lock(&self.user_stops).get(chat_id).copied().unwrap_or(0)
     }
 
-    /// End a start retry that will not run (see `dispatch_inner`): its turn
-    /// ends interrupted, and is marked for the next boot when it was the
-    /// shutdown, not a Stop, that overtook it.
     fn abandon_retry(&self, chat_id: &str, cut_by_shutdown: bool) {
         let cut = cut_by_shutdown
             && self
@@ -5109,7 +4118,6 @@ impl Inner {
         );
     }
 
-    /// Withdraw `chat_id`'s pending revival of `message_id`, if still unclaimed.
     fn drop_revival(&self, chat_id: &str, message_id: &str) {
         let mut revivals = lock(&self.revivals);
         if revivals
@@ -5128,31 +4136,18 @@ impl Inner {
     }
 }
 
-// ── run task ────────────────────────────────────────────────────────────────
-
-/// Which provider session a side chat's prompt goes to.
 #[derive(Clone, Copy)]
 enum ProviderSession<'a> {
-    /// A new provider session: it holds none of the transcript.
     Fresh,
-    /// An existing one (id when known): it holds the fork's own turns.
     Continued(Option<&'a str>),
 }
 
-/// A run's provider session now holds the fork history its own prompt
-/// carried (steers record theirs when confirmed, not here).
 fn note_fork_history_session(doc: &SessionDoc, carried: bool, session_id: &str) {
     if carried && !session_id.is_empty() {
         let _ = doc.set_fork_history_session(session_id);
     }
 }
 
-/// Whether a session created in `session_cwd` may resume for a run in `cwd`:
-/// the same directory, however it is spelled. An agent reports where it runs
-/// with symlinks resolved (`/private/var/…` for `/var/…` on macOS), and until
-/// a turn's Done restores the request's spelling a mid-turn crash leaves that
-/// one stored — a string compare then started the resumed run in a fresh
-/// session, its history gone. Empty = not recorded, never a mismatch.
 fn session_cwd_matches(session_cwd: &str, cwd: &str) -> bool {
     session_cwd.is_empty()
         || session_cwd == cwd
@@ -5160,16 +4155,10 @@ fn session_cwd_matches(session_cwd: &str, cwd: &str) -> bool {
             .is_ok_and(|a| std::fs::canonicalize(cwd).is_ok_and(|b| a == b))
 }
 
-/// Ceiling on the prior conversation replayed into a provider session that
-/// lacks it. Characters of serialized history, not tokens: roughly 20k
-/// tokens, small enough to leave every supported model room to work.
 const HISTORY_REPLAY_CHARS: usize = 80_000;
-/// One message's replayed text is cut past this, keeping its head.
 const HISTORY_MESSAGE_CHARS: usize = 8_000;
-/// A replayed tool call keeps only this much of its output.
 const HISTORY_TOOL_OUTPUT_CHARS: usize = 600;
 
-/// `text` cut to `max` characters on a char boundary, with a marker when cut.
 fn clip_chars(text: &str, max: usize) -> String {
     match text.char_indices().nth(max) {
         Some((cut, _)) => format!("{}… [truncated]", &text[..cut]),
@@ -5178,13 +4167,6 @@ fn clip_chars(text: &str, max: usize) -> String {
 }
 
 impl Inner {
-    /// Note that `chat_id` is about to run on `harness_id` although its last
-    /// turn ran on another harness: the chat's latest seam names it, or
-    /// (before any switch) the stored resume id's owner. Writes the transcript
-    /// seam once; the foreign session id itself is turned away by
-    /// [`Self::resume_for`]. On the first switch, the outgoing provider's
-    /// session is recorded as having seen the whole transcript so far, so a
-    /// switch back can resume it.
     fn note_provider_switch(
         &self,
         chat_id: &str,
@@ -5212,9 +4194,6 @@ impl Inner {
                 &zeron_doc::ProviderSessionMark {
                     session_id: known.session_id,
                     cwd: known.cwd,
-                    // Not the message that triggers this switch (written
-                    // before dispatch), nor any other it never answered: a
-                    // switch back must replay them.
                     seen: entries
                         .iter()
                         .rposition(|entry| entry.role != zeron_doc::MessageRole::User)
@@ -5250,18 +4229,6 @@ impl Inner {
         }
     }
 
-    /// `prompt` with the conversation this provider session lacks in front of
-    /// it, or `None` when it lacks nothing. Two kinds of chat owe their
-    /// provider session a history: a side chat (its transcript was copied
-    /// from the parent) and a chat that switched provider (the earlier turns
-    /// ran on another harness). A fresh session gets the whole transcript
-    /// (`current` excluded). A continued one that a switched chat recorded
-    /// gets only what came after the last entry it saw: its own turns are
-    /// already in its native history, and the catch-up rides after them so
-    /// the provider's cached prefix stays valid. Any other continued session
-    /// gets the history before the latest seam, until that went out to that
-    /// session. Native commands are never wrapped: providers route a leading
-    /// `/name`.
     fn fork_history_prompt(
         &self,
         chat_id: &str,
@@ -5280,7 +4247,6 @@ impl Inner {
             return None;
         }
         let mut entries = doc.read_entries().unwrap_or_default();
-        // A session this switched chat recorded, resumed: what it has seen.
         let watermark = match provider {
             ProviderSession::Continued(session) if switched => doc
                 .provider_session(harness_id.as_str())
@@ -5325,9 +4291,6 @@ impl Inner {
         format_history_prompt(&entries[..end], prompt, intro)
     }
 
-    /// `prompt` wrapped with the chat's prior transcript (`current` excluded)
-    /// for recovering into a fresh provider session when the old one is lost
-    /// or corrupted. Returns `None` for native slash commands or empty history.
     fn recovery_history_prompt(
         &self,
         doc: &SessionDoc,
@@ -5348,8 +4311,6 @@ impl Inner {
     }
 }
 
-/// Format `entries` within [`HISTORY_REPLAY_CHARS`] (newest messages win) in
-/// front of `prompt`, or `None` if `entries` carry no replayable text/tools.
 fn format_history_prompt(
     entries: &[zeron_doc::SessionMessageEntry],
     prompt: &str,
@@ -5407,7 +4368,6 @@ fn format_history_prompt(
         .filter(|(_, text)| !text.is_empty())
         .map(|(role, text)| serde_json::json!({ "role": role, "text": text }))
         .collect();
-    // Newest messages win the budget: what was just said matters most.
     let mut budget = HISTORY_REPLAY_CHARS;
     let mut kept = history
         .iter()
@@ -5419,7 +4379,6 @@ fn format_history_prompt(
             fits
         })
         .count();
-    // A single message over the whole budget still goes out (clipped).
     kept = kept.max(1.min(history.len()));
     let omitted = history.len() - kept;
     let history = &history[omitted..];
@@ -5438,12 +4397,6 @@ fn format_history_prompt(
     ))
 }
 
-/// Whether the provider routes this prompt as a native command: a command
-/// selected in the composer leads it, or its delivered text leads with a
-/// `/name` in the command grammar (Codex `command_request`, OpenCode
-/// commands, Claude slash commands). Anything put in front of it would make
-/// it model input. A leading path ("/tmp/app/main.rs panics…") is not a
-/// command name: it is ordinary work.
 fn native_command(prompt: &str, harness: HarnessId) -> bool {
     use zeron_proto::invocation::{self, Invocation};
     let selected = invocation::invocation_links(prompt)
@@ -5474,35 +4427,21 @@ fn native_command(prompt: &str, harness: HarnessId) -> bool {
         .is_some_and(|(name, _)| invocation::valid_skill_command_name(name))
 }
 
-/// What boot recovery does with a turn the engine cut off.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Pickup {
-    /// Re-dispatched.
     Resume,
-    /// Parked on a question nobody answered: the answer is the user's to give.
     AwaitingAnswer,
-    /// Revived too many times in a row (a crash loop must not spend forever).
     Exhausted,
-    /// Stale, a native command, already finished, or nothing to send.
     Skip,
 }
 
-/// What the journal shows of a chat's last turn.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct TurnTail {
-    /// The provider worked on the turn: it streamed output, or confirmed a
-    /// steered prompt.
     reached_provider: bool,
-    /// It asked a question that was never answered.
     awaiting_input: bool,
-    /// Nothing of the parent turn at all, only subagent traffic after the
-    /// last `Done`: that turn had finished.
     finished: bool,
 }
 
-/// [`TurnTail`] from a chat's journal events, newest first, read back to the
-/// turn before (the previous `Done`). `closed`: the journal ends with the
-/// turn's own `Done` (a graceful shutdown closed it), which is skipped.
 fn turn_tail(events: impl Iterator<Item = AgentEvent>, closed: bool) -> TurnTail {
     let mut tail = TurnTail {
         finished: true,
@@ -5537,8 +4476,6 @@ fn turn_tail(events: impl Iterator<Item = AgentEvent>, closed: bool) -> TurnTail
     tail
 }
 
-/// Whether the transcript holds a reply to `user_id`: an assistant entry
-/// after it with real content.
 fn answered_in(entries: &[SessionMessageEntry], user_id: &str) -> bool {
     entries
         .iter()
@@ -5556,13 +4493,6 @@ fn answered_in(entries: &[SessionMessageEntry], user_id: &str) -> bool {
         })
 }
 
-/// What a revived run sends a provider session that already holds the
-/// interrupted turn: a nudge to carry on, not a bare repeat of the request
-/// (read twice, it looks like new work, and finished side effects get
-/// redone). The request still rides along, for reference: the session that
-/// receives this is not always the one that holds the turn — a provider can
-/// lose a turn it never checkpointed, or quietly start a new session when
-/// its resume fails — and without it that session would get only the nudge.
 fn revival_prompt(original: &str) -> String {
     format!(
         "Your previous turn was cut off before it finished (Zeron restarted). Continue \
@@ -5573,29 +4503,17 @@ fn revival_prompt(original: &str) -> String {
     )
 }
 
-/// The note a turn the engine's own shutdown cut off ends with.
 const SHUTDOWN_NOTE: &str = "Run interrupted by engine shutdown";
 
-/// The note a reply opens with when the provider no longer had the session
-/// the run asked to resume.
 const FRESH_START_NOTICE: &str = "The provider no longer has this chat's earlier session, \
                                   so this reply starts a new one";
 
-/// Backoff before each retry of a transient start failure.
 const SPAWN_RETRY_DELAYS: [std::time::Duration; 3] = [
     std::time::Duration::from_millis(250),
     std::time::Duration::from_secs(1),
     std::time::Duration::from_secs(3),
 ];
 
-/// Whether a run's start failure is plausibly transient: the OS refused the
-/// spawn for a moment (antivirus holding a freshly updated CLI on Windows,
-/// `ETXTBSY` while an update rewrites it, a busy or interrupted call).
-/// Deterministic failures — not installed, not signed in, protocol errors —
-/// surface at once. A refused permission is both: a CLI without its execute
-/// bit fails that way forever, so it counts only when the harness's CLI was
-/// rewritten moments ago (`cli_just_replaced`, see
-/// [`cli_replaced_recently`]).
 fn transient_start_failure(err: &zeron_harness::HarnessError, cli_just_replaced: bool) -> bool {
     use std::io::ErrorKind;
     let zeron_harness::HarnessError::Io(err) = err else {
@@ -5607,19 +4525,12 @@ fn transient_start_failure(err: &zeron_harness::HarnessError, cli_just_replaced:
         | ErrorKind::ExecutableFileBusy
         | ErrorKind::WouldBlock
         | ErrorKind::Interrupted => true,
-        // ERROR_SHARING_VIOLATION / ERROR_LOCK_VIOLATION have no kind of their own.
         _ => cfg!(windows) && matches!(err.raw_os_error(), Some(32 | 33)),
     }
 }
 
-/// How recently a harness's CLI must have been rewritten for a refused
-/// spawn to be read as the update still settling.
 const CLI_REPLACED_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// Whether `harness`'s CLI was modified within [`CLI_REPLACED_WINDOW`] (an
-/// update, by its own updater or the engine's, that the OS or antivirus is
-/// still holding). A harness without a CLI, or one that can't be read,
-/// never was.
 fn cli_replaced_recently(harness: &dyn Harness) -> bool {
     harness
         .executable_path()
@@ -5629,10 +4540,6 @@ fn cli_replaced_recently(harness: &dyn Harness) -> bool {
         .is_some_and(|age| age < CLI_REPLACED_WINDOW)
 }
 
-/// Whether a failed start says the provider no longer has the session it
-/// was asked to resume (Claude: "No conversation found with session ID").
-/// Deliberately narrow: reading an ordinary startup failure this way starts
-/// a good conversation over (user incident 2026-08-13).
 fn resume_rejected(error: &str) -> bool {
     let error = error.to_ascii_lowercase();
     [
@@ -5650,9 +4557,6 @@ fn resume_rejected(error: &str) -> bool {
     .any(|phrase| error.contains(phrase))
 }
 
-/// A turn is in flight: streaming, or parked on a question it is still owed an
-/// answer to. Notably NOT a persistent session that has parked between turns —
-/// that holds a warm child with nothing outstanding.
 fn is_active(session: &Session) -> bool {
     matches!(
         session.status,
@@ -5660,27 +4564,14 @@ fn is_active(session: &Session) -> bool {
     )
 }
 
-/// How often a live run (and the activity projection) checks whether a
-/// session row is due its heartbeat. A check costs a lock and a compare;
-/// only a due one writes. Bounds a quiet row's restamps to
-/// `SESSION_HEARTBEAT_MS` plus this.
 const HEARTBEAT_CHECK: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// Whether a liveness touch should restamp (and so store) `session` at
-/// `now`: only a row readers would expire, once its last stamp is a
-/// heartbeat old.
 fn touch_due(session: &Session, now: chrono::DateTime<Utc>) -> bool {
     zeron_proto::view::session_expires(session)
         && now.signed_duration_since(session.updated_at).num_milliseconds()
             >= zeron_proto::view::SESSION_HEARTBEAT_MS
 }
 
-// ── subagent docs ───────────────────────────────────────────────────────────
-
-/// The per-subagent doc id: `{chatId}--sub--{suffix}`. Constrained by the
-/// edge's `ID_RE` (`^[A-Za-z0-9_-]{1,128}$` — the same id names the ChatRoom
-/// `chat2/{id}/ws` and the frozen blob `blob/{chatId}/{id}`): a clean, short
-/// tool-use id rides verbatim; anything unclean or over budget hashes.
 pub(crate) fn subagent_doc_id(chat_id: &str, tool_use_id: &str) -> String {
     let clean = tool_use_id
         .chars()
@@ -5699,12 +4590,6 @@ pub(crate) fn subagent_doc_id(chat_id: &str, tool_use_id: &str) -> String {
     format!("{chat_id}--sub--{hex}")
 }
 
-/// Spawn gate: whether tagged traffic for `id` gets a subagent doc, and with
-/// it a unit on the badge. Only a spawn chip of THIS chat does, one this run
-/// folded or one already in the doc: those are the rows the lanes card lists.
-/// Claude also tags the agents a subagent starts with their own call ids,
-/// chips of that subagent's doc; sinks for them badged chats over an empty
-/// card (#999). Traffic for any other id stays in the run journal.
 fn is_chat_spawn(id: &str, folded: &[MessagePart], doc: &SessionDoc) -> bool {
     folded.iter().any(|p| {
         matches!(p, MessagePart::Tool { id: part, call, .. }
@@ -5712,9 +4597,6 @@ fn is_chat_spawn(id: &str, folded: &[MessagePart], doc: &SessionDoc) -> bool {
     }) || doc.has_subagent_spawn(id)
 }
 
-/// When to commit what just changed: at once, unless a commit went out less than a
-/// window ago, then a window after it. The same at most one per window as waiting a
-/// window every time, without making the first change after a pause wait.
 fn next_commit(last: Option<tokio::time::Instant>) -> tokio::time::Instant {
     let now = tokio::time::Instant::now();
     match last {
@@ -5723,20 +4605,11 @@ fn next_commit(last: Option<tokio::time::Instant>) -> tokio::time::Instant {
     }
 }
 
-/// Test-only instrumentation: how often `drive_run`'s coalesced commit branch
-/// fires. The sink-dirty regression test proves the branch ticks once per
-/// commit window instead of spinning on a deadline left in the past.
-/// Thread-local so parallel tests' runs can't bleed into the count: the
-/// test's current-thread runtime runs its spawned `drive_run` on its own
-/// thread.
 #[cfg(test)]
 thread_local! {
     static FLUSH_TICKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Host-only unrendered segment retained while a CLI grant is live so
-/// ordinary shell commands in earlier parent turns or pre-steer subagent
-/// segments are revealed (or redacted if suppressed) once the grant drops.
 struct WithheldSegment {
     entry_index: usize,
     written: Vec<MessagePart>,
@@ -5756,10 +4629,6 @@ fn parts_have_unresolved_execs(parts: &[MessagePart]) -> bool {
     })
 }
 
-/// A live subagent transcript sink: its own doc (opened by id — the room
-/// `chat2/{docId}/ws` dials automatically, so viewers sync it like a chat),
-/// one streaming assistant entry folded from the tagged events. The held
-/// doc Arc pins the doc warm for the LRU while the subagent runs.
 struct SubagentSink {
     doc_id: String,
     doc: crate::doc_host::DocWriter,
@@ -5768,9 +4637,6 @@ struct SubagentSink {
     entry_index: Option<usize>,
     written: Vec<MessagePart>,
     folded: Vec<MessagePart>,
-    /// Prior segments closed by parent→subagent steers (`push_user`) while a
-    /// CLI grant was live, retained host-only so ordinary commands can be
-    /// revealed (or redacted if suppressed) once the grant drops.
     withheld_segments: Vec<WithheldSegment>,
     dirty: bool,
 }
@@ -5780,9 +4646,6 @@ impl SubagentSink {
         if !self.dirty {
             return;
         }
-        // An empty fold still counts as flushed: leaving dirty set would hold
-        // the run loop's coalesced-commit guard open on a deadline already in
-        // the past, spinning it until the subagent emits real content.
         self.dirty = false;
         if self.folded.is_empty() {
             return;
@@ -5811,17 +4674,10 @@ impl SubagentSink {
             }
         };
         if let Err(err) = result {
-            // Fail soft: a broken subagent doc degrades to chip-only, never
-            // errors the chat.
             tracing::warn!(doc = %self.doc_id, error = %err, "subagent sink flush failed");
         }
     }
 
-    /// A parent→subagent steer ([`AgentEvent::UserMessage`], tagged): close
-    /// the open assistant segment (it reads Complete above the steer), write
-    /// the steer as its own USER entry, and reset so the next tagged delta
-    /// opens a fresh assistant entry below it — the subagent transcript then
-    /// reads like any steered chat.
     fn push_user(&mut self, device_id: &str, text: &str, withhold_unresolved_execs: bool) {
         let rendered = render_parts_with_policy(&self.folded, withhold_unresolved_execs);
         let closed = match self.entry_index.take() {
@@ -5876,9 +4732,6 @@ impl SubagentSink {
         self.dirty = false;
     }
 
-    /// True if this subagent has any non-suppressed `ToolCall::Exec` in its
-    /// withheld pre-steer segments, live fold, or persisted doc entries whose
-    /// origin is still unresolved while the run's CLI grant remains live.
     fn has_unresolved_execs(&self) -> bool {
         if !self.withheld_segments.is_empty() || parts_have_unresolved_execs(&self.folded) {
             return true;
@@ -5889,9 +4742,6 @@ impl SubagentSink {
             .unwrap_or(false)
     }
 
-    /// Flush withheld state into the live subagent `SessionDoc` and return a
-    /// withheld JSON snapshot for initial R2 publication while keeping the
-    /// sink open for final reveal/redaction once the CLI grant drops.
     fn flush_withheld_snapshot(&mut self, device_id: &str, status: MessageStatus) -> Option<String> {
         self.dirty = true;
         self.flush(device_id, true);
@@ -5905,13 +4755,6 @@ impl SubagentSink {
         serde_json::to_string(&entries).ok()
     }
 
-    /// Final flush + entry finalize; returns the transcript JSON for the
-    /// frozen blob (entries as the client renders them). When
-    /// `withhold_unresolved_execs` is true, sensitive fields on unresolved
-    /// `Exec` parts are withheld from BOTH the doc write and the returned JSON.
-    /// When `false`, any pre-steer withheld segments are revealed in place
-    /// BEFORE reading the final doc entries so ordinary commands never stay
-    /// stuck as `"running…"`.
     fn finish(
         mut self,
         device_id: &str,
@@ -5957,18 +4800,12 @@ impl SubagentSink {
     }
 }
 
-/// A finished subagent whose final reveal/R2 freeze is deferred until the
-/// run's CLI grant is revoked, so unresolved `Exec` fields are never
-/// published or frozen before run-level CLI provenance is decided.
 struct PendingSubagentFreeze {
     parent_tool_use_id: String,
     sink: SubagentSink,
     status: MessageStatus,
 }
 
-/// The parent-chip refresh a tagged event implies, for the in-place (parked)
-/// path — LIFECYCLE ONLY, mirroring the fold (live tails were rejected:
-/// per-delta chip rewrites grew the parent doc for the whole run).
 fn subagent_chip_update(event: &AgentEvent) -> Option<&'static str> {
     match event {
         AgentEvent::Done { status, .. } => Some(match status {
@@ -5979,9 +4816,6 @@ fn subagent_chip_update(event: &AgentEvent) -> Option<&'static str> {
     }
 }
 
-/// Auto asked of an agent with no auto mode and no stricter mode to fall
-/// back to (Cursor, Pi: they ignore the access mode, so they'd run it with
-/// full access). Refused before launch, whatever the client sent.
 fn auto_unavailable(
     request: &RunRequest,
     offered: &[zeron_proto::AccessMode],
@@ -5993,7 +4827,6 @@ fn auto_unavailable(
     })
 }
 
-/// A reviewer's words as the doc keeps them: their first `max` characters.
 fn cap_review_text(text: &str, max: usize) -> String {
     match text.char_indices().nth(max) {
         Some((at, _)) => format!("{}…", text[..at].trim_end()),
@@ -6001,8 +4834,6 @@ fn cap_review_text(text: &str, max: usize) -> String {
     }
 }
 
-/// Stamp the host-minted unique `execution_key` onto the newest folded
-/// `MessagePart::Tool` matching `tool_id`.
 fn stamp_execution_key(parts: &mut [MessagePart], tool_id: &str, key: &str) {
     for part in parts.iter_mut().rev() {
         if let MessagePart::Tool {
@@ -6020,9 +4851,6 @@ fn stamp_execution_key(parts: &mut [MessagePart], tool_id: &str, key: &str) {
     }
 }
 
-/// One tracked `Exec` execution within a run/turn, uniquely identified by its
-/// host-minted `execution_key` alongside the document (`doc_id`) and provider-
-/// local `tool_id` it belongs to.
 #[derive(Debug, Clone)]
 struct TrackedExecRef {
     doc_id: String,
@@ -6037,62 +4865,26 @@ struct OpenExec {
     tool_id: String,
 }
 
-/// Outcome of observing newly drained CLI dispatches: whether current in-memory
-/// folds mutated, plus any already-committed `(doc_id, execution_key, is_subagent)`
-/// parts from earlier turns/subagents whose persisted documents must be redacted.
 #[derive(Debug, Default)]
 struct DispatchObservation {
     mutated_current: bool,
     redact_committed: Vec<(String, String, bool)>,
 }
 
-/// Tracks shell `Exec` executions within a run/turn:
-/// - Mints a unique host `execution_key` per `(doc_id, tool_id)` lifecycle so
-///   document parts, journal exchanges, and persisted decisions never collide
-///   across subagents or reused provider-local IDs.
-/// - Enforces host-authenticated per-execution provenance bound strictly to
-///   `(exec_doc_id, execution_key)` — never raw provider-local tool IDs.
-/// - Fails closed by suppressing ALL plausible executions (including updating
-///   already-committed prior-turn/subagent documents) whenever an unattributed
-///   run-level CLI dispatch arrives or per-grant dispatch overflow loses
-///   attribution evidence.
-/// - Persists only decision state transitions, batched into one file write.
 #[derive(Default)]
 struct ExecCliCorrelator {
-    /// Root run grant identifier for this run (`None` for runs without a grant
-    /// or synthetic unit-test dispatches with `grant_id: None`).
     grant_id: Option<u64>,
-    /// Active `(doc_id, tool_id) -> execution_key` for open tool calls.
     active_keys: HashMap<(String, String), String>,
-    /// Most recent `(doc_id, tool_id) -> execution_key` for duplicate result echoes.
     last_keys: HashMap<(String, String), String>,
-    /// Open `Exec`s keyed by `execution_key`.
     open_execs: HashMap<String, OpenExec>,
-    /// All `Exec`s (parent + subagent) observed in the current turn.
     turn_execs: Vec<TrackedExecRef>,
-    /// Non-suppressed `Exec`s committed in earlier turns/subagents of this run
-    /// (retained so delayed background CLI dispatches redact persisted docs too).
     committed_execs: Vec<TrackedExecRef>,
-    /// Host-authenticated per-execution dispatches keyed strictly by
-    /// `(doc_id, execution_key)` (never raw provider-local tool ID).
     authenticated_dispatches: HashMap<(String, String), Vec<zeron_mcp::AuthenticatedToolDispatch>>,
-    /// Pre-open authenticated dispatches keyed strictly by
-    /// `(grant_id, doc_id, execution_key)` (arrived before the harness
-    /// delivered `AgentEvent::ToolCall`). Preserved across parent turn
-    /// boundaries until matched by their `ToolCall` or the run grant retires.
     pending_authenticated:
         HashMap<(Option<u64>, String, String), Vec<zeron_mcp::AuthenticatedToolDispatch>>,
-    /// Execution keys whose privacy suppression / output refusal is finalized.
     suppressed_keys: std::collections::HashSet<String>,
-    /// Last decision durably persisted to disk per `execution_key` (state-
-    /// transition deduplication so repeated dispatches never amplify disk I/O).
     persisted_decisions: HashMap<String, crate::run_journal::ToolOutputDecision>,
-    /// Execution keys across this run whose `ToolResult` arrived while the CLI
-    /// grant is still live; kept pending (never `Allowed`) until grant
-    /// revocation and final dispatch drain at [`Self::finalize_run`].
     pending_release_keys: Vec<String>,
-    /// True once an unattributed run-level CLI dispatch or dispatch overflow
-    /// was observed in this turn.
     ambiguous_cli_observed: bool,
 }
 
@@ -6103,8 +4895,6 @@ impl ExecCliCorrelator {
             ..Self::default()
         }
     }
-    /// Resolve or mint the host `execution_key` for `event` (unwrapping any
-    /// `AgentEvent::Subagent` envelopes to scope keys by exact subagent doc).
     fn key_for_event(&mut self, root_chat_id: &str, event: &AgentEvent) -> Option<String> {
         let mut scope_doc = root_chat_id.to_owned();
         let mut inner = event;
@@ -6301,10 +5091,6 @@ impl ExecCliCorrelator {
         }
     }
 
-    /// Defense-in-depth: apply any finalized suppression keys (preserving exact
-    /// host-authenticated MCP attribution when provenance was unambiguous) onto
-    /// `parts` before revealing withheld parent or subagent segments at run
-    /// teardown.
     fn redact_suppressed_parts(&self, doc_id: &str, parts: &mut [MessagePart]) {
         for key in &self.suppressed_keys {
             if !self.ambiguous_cli_observed
@@ -6319,12 +5105,6 @@ impl ExecCliCorrelator {
         }
     }
 
-    /// Observe newly drained authenticated CLI dispatches. Never discards
-    /// pre-open dispatches, never guesses a definitive `ToolCall::Mcp` onto an
-    /// unattributed execution, fails closed on dispatch overflow or any
-    /// unattributed run-level dispatch, batches all decision writes, and returns
-    /// any earlier committed `(doc_id, execution_key, is_subagent)` parts that
-    /// must be redacted in place in their persisted `SessionDoc`s.
     fn observe_dispatches(
         &mut self,
         drained: DrainedCliDispatches,
@@ -6344,8 +5124,6 @@ impl ExecCliCorrelator {
                 dispatch.exec_doc_id.clone(),
                 dispatch.execution_key.clone(),
             ) {
-                // Host-authenticated per-execution provenance bound strictly to
-                // `(exec_doc_id, execution_key)` — never raw provider-local IDs.
                 let matched_in_folded = target_doc == chat_id
                     && folded.iter().any(|p| {
                         matches!(
@@ -6453,9 +5231,6 @@ impl ExecCliCorrelator {
                             }
                         }
                     } else {
-                        // Pre-open host-authenticated dispatch: buffer strictly by
-                        // `(grant_id, doc_id, execution_key)` until its `ToolCall`
-                        // arrives or the run grant is retired.
                         self.pending_authenticated
                             .entry((dispatch.grant_id, target_doc, target_key))
                             .or_default()
@@ -6463,11 +5238,6 @@ impl ExecCliCorrelator {
                     }
                 }
             } else {
-                // Unattributed run-level CLI dispatch: without host binding to
-                // one specific execution, fail closed across ALL plausible
-                // executions in the current turn AND earlier committed turns /
-                // subagents (an earlier opaque execution could have a live
-                // background descendant even while a recognized command is open).
                 self.suppress_all_plausible(
                     chat_id,
                     folded,
@@ -6478,8 +5248,6 @@ impl ExecCliCorrelator {
             }
         }
         if drained.overflowed {
-            // Dispatch buffer overflow lost attribution evidence: fail closed
-            // across all plausible executions.
             self.suppress_all_plausible(
                 chat_id,
                 folded,
@@ -6612,8 +5380,6 @@ impl ExecCliCorrelator {
                 crate::run_journal::ToolOutputDecision::Suppressed,
             );
         } else if !cli_grant_active {
-            // Non-CLI run: no shell Exec holds a CLI grant, so a non-suppressed
-            // Exec can record its affirmative release decision immediately.
             self.queue_decision(
                 &mut pending_decisions,
                 execution_key,
@@ -6624,18 +5390,12 @@ impl ExecCliCorrelator {
             .iter()
             .any(|existing| existing == execution_key)
         {
-            // CLI-enabled run: keep output-release PENDING across turn
-            // boundaries until the CLI grant is revoked and final dispatches
-            // are drained at `finalize_run`.
             self.pending_release_keys.push(execution_key.to_owned());
         }
         self.commit_decisions(journal, chat_id, pending_decisions);
         out
     }
 
-    /// Observe a subagent `Exec` tool call/result so subagent commands inherit
-    /// host execution-key binding, fail-closed output-release policy, and
-    /// ambiguous CLI suppression.
     #[allow(clippy::too_many_arguments)]
     fn on_subagent_event(
         &mut self,
@@ -6788,17 +5548,6 @@ impl ExecCliCorrelator {
         mutated
     }
 
-    /// Settle a parent turn boundary.
-    ///
-    /// When `grant_still_active` is `true`, the run's CLI grant is STILL live
-    /// (parked persistent session, steer, or quiesce): any suppressed executions
-    /// persist `Suppressed`, while unresolved executions STAY PENDING (never
-    /// `Allowed`) and `pending_authenticated` pre-open child evidence is
-    /// retained across the boundary so background subagents cannot lose
-    /// buffered provenance or leak journal output before grant revocation.
-    ///
-    /// When `grant_still_active` is `false`, delegates directly to
-    /// [`Self::finalize_run`].
     fn finalize_turn(&mut self, journal: &RunJournal, chat_id: &str, grant_still_active: bool) {
         if !grant_still_active {
             self.finalize_run(journal, chat_id);
@@ -6821,8 +5570,6 @@ impl ExecCliCorrelator {
         }
         self.pending_release_keys = still_pending;
         self.commit_decisions(journal, chat_id, pending_decisions);
-        // Retain any background subagent Execs still running across parent turn
-        // boundaries; promote all settled Execs to `committed_execs`.
         self.open_execs.retain(|_, open| open.doc_id != chat_id);
         let mut still_open_turn_execs = Vec::new();
         for tracked in self.turn_execs.drain(..) {
@@ -6833,16 +5580,9 @@ impl ExecCliCorrelator {
             }
         }
         self.turn_execs = still_open_turn_execs;
-        // Preserve `pending_authenticated` and `authenticated_dispatches` while
-        // the CLI grant remains live; reset only the per-turn ambiguity flag
-        // after all prior-turn execs have been recorded in `suppressed_keys`.
         self.ambiguous_cli_observed = false;
     }
 
-    /// Finalize ALL pending `ToolOutputDecision`s at run teardown AFTER the
-    /// CLI grant has been revoked and final dispatches have been drained,
-    /// committing every remaining non-suppressed execution as `Allowed` in ONE
-    /// batched write and retiring all per-run buffers.
     fn finalize_run(&mut self, journal: &RunJournal, chat_id: &str) {
         let mut pending_decisions = Vec::new();
         let ambiguous = self.ambiguous_cli_observed;
@@ -6864,8 +5604,6 @@ impl ExecCliCorrelator {
     }
 }
 
-/// Apply delayed-dispatch privacy redaction in place to already-committed
-/// transcript documents (parent chat doc and any committed/frozen subagent docs).
 fn redact_committed_docs(
     inner: &Inner,
     chat_id: &str,
@@ -6916,9 +5654,6 @@ fn redact_committed_docs(
     }
 }
 
-/// Flush any pending-reveal finished subagents whose folded parts were mutated
-/// by a delayed privacy redaction while the run's CLI grant is still live,
-/// durably publishing the redacted snapshot at a strictly higher revision.
 fn flush_dirty_pending_subagents(
     pending: &mut [PendingSubagentFreeze],
     inner: &Inner,
@@ -6947,11 +5682,6 @@ fn flush_dirty_pending_subagents(
     }
 }
 
-/// Stamp authoritative tool identity from authenticated engine-side MCP/CLI
-/// dispatch metadata onto a folded shell `Exec` part and persist durable
-/// privacy suppression (`privacy_suppressed = true`), stripping shell output
-/// tail/exit metadata even when the shell command was wrapped or opaque.
-/// Returns `true` if a matching part was found and updated.
 fn apply_authenticated_dispatches(
     parts: &mut [MessagePart],
     tool_id: Option<&str>,
@@ -6994,8 +5724,6 @@ fn apply_authenticated_dispatches(
             continue;
         }
         matched = true;
-        // Persist durable suppression so later live refreshes, history replay,
-        // `rebuild_thin_doc`, and `ReadToolOutput` never expose private args or output.
         *privacy_suppressed = true;
         *output = None;
         *output_ref = None;
@@ -7041,15 +5769,10 @@ fn apply_authenticated_dispatches(
     matched
 }
 
-/// Apply the render-parts privacy policy: strip heavy/sensitive tool inputs before doc
-/// entry. Full inputs live only in the local run journal.
 fn render_parts(parts: &[MessagePart]) -> Vec<MessagePart> {
     render_parts_with_policy(parts, false)
 }
 
-/// Like [`render_parts`], optionally withholding sensitive raw `Exec` command
-/// and output fields BEFORE the first sync while per-execution CLI provenance
-/// in a `CliOnly` run is still unsettled (`withhold_unresolved_execs == true`).
 fn render_parts_with_policy(
     parts: &[MessagePart],
     withhold_unresolved_execs: bool,
@@ -7111,15 +5834,7 @@ fn render_parts_with_policy(
                     id: id.clone(),
                     call: sanitized,
                     is_error: *is_error,
-                    // While an Exec part is withheld pending grant revocation,
-                    // keep `resolved: false` so neither the UI nor the RPC
-                    // `ReadToolOutput` path treats the placeholder as released.
                     resolved: if withhold_exec { false } else { *resolved },
-                    // Output summaries, diff stats, and sidecar refs are
-                    // deliberately kept once finalized: unlike raw tool inputs
-                    // they are the transcript's record of what happened, and the
-                    // strip already bounded them (docs/chat2-sync.md A1). Zeron
-                    // CLI calls and withheld unresolved Execs drop their shell tail.
                     output: if suppress_exec_tail { None } else { output.clone() },
                     diff: if strip_payload { None } else { diff.clone() },
                     output_ref: if strip_payload { None } else { output_ref.clone() },
@@ -7133,8 +5848,6 @@ fn render_parts_with_policy(
                     exit_code: if suppress_exec_tail { None } else { *exit_code },
                     output_truncated: if suppress_exec_tail { false } else { *output_truncated },
                     output_lines: if suppress_exec_tail { None } else { *output_lines },
-                    // The reviewer's verdict stays: it's what the person needs to
-                    // see. Its words are bounded, as an output summary is.
                     review: review.as_ref().map(|r| zeron_proto::ToolReview {
                         risk: r.risk.as_deref().map(|risk| cap_review_text(risk, 32)),
                         reason: r.reason.as_deref().map(|why| cap_review_text(why, 600)),
@@ -7150,7 +5863,6 @@ fn render_parts_with_policy(
         .collect()
 }
 
-/// The persisted assistant text of a folded segment (workspace preview source).
 fn folded_text(parts: &[MessagePart]) -> String {
     parts
         .iter()
@@ -7217,25 +5929,16 @@ fn finish_segment<'a>(
     Ok(None)
 }
 
-/// Resume bookkeeping for one run task: which user entry the run answers (so
-/// the startup-crash retry re-dispatches idempotently against the same doc
-/// entry), whether `dispatch` injected the resume id itself (only
-/// engine-injected resumes retry — a caller-specified resume fails loudly),
-/// and whether this run already IS the retry (one attempt only).
 struct RunResumeState {
     idle: bool,
     voice_active: Arc<VoiceActivity>,
     user_message_id: String,
     resume_injected: bool,
     startup_retry: bool,
-    /// Transient start failures retried before this attempt.
     spawn_attempt: u8,
-    /// This run picks back up a turn the engine cut off; retries carry it on.
     revival: Option<Revival>,
-    /// The user's Stop count when this run started (see `Inner::user_stops`).
     stops_seen: u64,
     fork_history_sent: Arc<std::sync::atomic::AtomicBool>,
-    /// Set once the harness stream is open (see [`RunHandle::started`]).
     started: Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -7245,18 +5948,12 @@ fn cursor_unstarted_history(
     prompt: &str,
     has_session: bool,
 ) -> Result<String, DocError> {
-    // Convert each message before JSON encoding. Rewriting canonical chips in
-    // the encoded envelope can introduce unescaped quotes or newlines and can
-    // cause Cursor's current message to be converted twice.
     let prompt = zeron_proto::invocation::harness_prompt(prompt, HarnessId::Cursor);
     let entries = doc.read_entries()?;
     let preceding: Vec<_> = entries
         .iter()
         .take_while(|entry| entry.id != current_id)
         .collect();
-    // With an existing session, only bridge the tail whose assistant never
-    // produced content. A process can die before writing its SDK-side receipt,
-    // even though an older session ID still exists.
     let after = if has_session {
         preceding
             .iter()
@@ -7302,43 +5999,19 @@ fn cursor_unstarted_history(
 }
 
 #[allow(clippy::too_many_arguments)]
-/// Why an agent's [`SessionsEngine::await_background`] can't be honoured.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AwaitRefused {
-    /// No live runtime runs the chat here.
     NoRun,
-    /// Its runtime doesn't wake the agent when background work ends.
     NoWake,
 }
 
-/// A turn that ended into a wait on background work that will wake its agent
-/// ([`TurnControl::watch_waiting`]): the chat reads Waiting, not finished,
-/// and the completion the turn would have marked (its marker, its outcome)
-/// is held back until the wait is over, so "finished" (a banner, a chime, a
-/// phone push, `wait_for_turn`) is said once, when the agent is done.
-///
-/// Every way out is deliberate, and each errs toward the person:
-/// - the agent's wake turn starts: Working, and that turn marks its own end
-///   (the held one goes with it);
-/// - the work all ends and no wake turn starts within [`WAKE_GRACE`]: the
-///   held completion is marked then;
-/// - a turn starts by any other way (the person writes): it goes;
-/// - the run ends (stopped, crashed, reaped, replaced): it goes, its held
-///   completion marked unless the person stopped it;
-/// - the engine dies: its row goes stale and every reader drops the wait
-///   ([`zeron_proto::view::waiting`]).
 struct ParkedWait {
     since: chrono::DateTime<Utc>,
     completed_turn: Option<String>,
     outcome: Option<DoneStatus>,
-    /// The work all ended: when the wake turn is presumed lost.
     grace: Option<tokio::time::Instant>,
 }
 
-/// How long a wait outlives the work it waited on before the turn's end
-/// stands. The runtime normally starts its wake turn at once (Claude Code:
-/// 0.1 s after the roster drains, live-verified 2.1.319), so this only ever
-/// runs out when no wake comes. `ZERON_WAKE_GRACE_MS` overrides it (tests).
 fn wake_grace() -> std::time::Duration {
     std::env::var("ZERON_WAKE_GRACE_MS")
         .ok()
@@ -7365,7 +6038,6 @@ async fn drive_run(
     mut title: Option<crate::titles::TitleAfterFirstOutput>,
 ) {
     let device_id = inner.device_id.clone();
-    // Captured for post-run auto-titling (the request moves into the harness).
     let harness_id = harness.id();
     let user_prompt = request.prompt.clone();
     let run_cwd = request.cwd.clone();
@@ -7373,22 +6045,12 @@ async fn drive_run(
     if request.resume.is_none() {
         let _ = doc.clear_context_usage();
     }
-    // Kept whole for the startup-crash retry (same user entry; dispatch
-    // re-injects the stored resume id). Option so the retry branch (inside
-    // the event loop) can take ownership. Taken before the MCP stamp, which
-    // the retry's own dispatch redoes with the settings of its time.
     let mut retry_request = Some(RunRequest {
         resume: None,
         ..request.clone()
     });
-    // The host stamps its own MCP server onto every run it drives, so the
-    // agent can spawn and talk to side chats through the engine it runs in.
-    // Held for the run's life: its MCP tokens stop working when they drop.
     let mut _mcp_grant = None;
     let mut _extra_mcp_grants: Vec<zeron_mcp::http::Grant> = Vec::new();
-    // A new chat's warm start (`warm_start`): its runtime was launched with
-    // this chat's MCP token, which the run keeps. (One still launching is
-    // waited for; a Stop meanwhile ends it.)
     let mut warm = if resume_state.idle {
         None
     } else {
@@ -7401,8 +6063,6 @@ async fn drive_run(
             taken = inner.take_warm(&chat_id, harness_id) => taken,
         }
     };
-    // Refresh synced external MCP servers before building instructions or
-    // checking whether a parked warm start still matches.
     inner.refresh_mcp_servers_for_run().await;
     let expected_access = request.effective_access();
     let expected_tools_mode = inner.zeron_tools_mode_for_access(harness_id, expected_access);
@@ -7414,8 +6074,6 @@ async fn drive_run(
         side_chats_only,
         harness.wakes_on_background(),
     );
-    // Launched with native subagents, Code Mode, or Zeron tools transport
-    // switched otherwise than now: its flags/instructions are another runtime's.
     if let Some(reason) = warm.as_ref().and_then(|taken| {
         if taken.parked.side_chats_only != side_chats_only {
             Some("native subagents switched")
@@ -7440,8 +6098,6 @@ async fn drive_run(
             .discard_taken(harness.as_ref(), &chat_id, taken, reason)
             .await;
     }
-    // Always construct host-owned tool configuration unconditionally from
-    // trusted host state (never honouring caller-supplied `request.mcp`).
     request.mcp = None;
     request.extra_mcp.clear();
     let mut tools_stamped = false;
@@ -7456,10 +6112,6 @@ async fn drive_run(
         request.disable_native_subagents = taken.parked.disable_native_subagents;
         tools_stamped = true;
     }
-    // A message that waited out a restart (an update's, on a Cloud machine it
-    // woke) starts its run while the engine is still being assembled: the run
-    // waits for the tools it's about to serve. Without them it went out with
-    // no Zeron tools and no MCP servers, and its session kept running so.
     if !tools_stamped
         && inner.ipc_expected.load(std::sync::atomic::Ordering::Acquire)
     {
@@ -7489,8 +6141,6 @@ async fn drive_run(
         {
             handle.tools_mode = setup.mode;
         }
-        // Plugins' native MCP servers and managed external MCP servers come from
-        // this host's own configuration — never from what a sender put here.
         let extra_origin = _mcp_grant
             .as_ref()
             .map(|g| g.origin().clone())
@@ -7515,24 +6165,17 @@ async fn drive_run(
     }
     request.code_mode = code_mode;
     request.zeron_mcp_only = zeron_mcp_only;
-    // The MCP servers the agent starts from this run's config: the only
-    // children it may hold when stopped idle (see the reaper).
     let mut known_servers: Vec<zeron_harness::process::KnownServer> = request
         .mcp
         .iter()
         .chain(&request.extra_mcp)
         .map(|server| (server.command.clone(), server.args.clone()))
         .collect();
-    // And those it starts from its user's own MCP config, read now (once,
-    // off the runtime's threads) and joined in when the reaper first looks.
     let mut configured_servers = Some({
         let harness = harness.clone();
         let request = request.clone();
         tokio::task::spawn_blocking(move || harness.configured_mcp_servers(&request))
     });
-    // A revived turn the resumed session already holds: the provider gets
-    // the continuation, while the transcript, preview and title keep the
-    // user's own message (and the retries carry the revival on).
     if let Some(continuation) = resume_state
         .revival
         .as_ref()
@@ -7540,10 +6183,7 @@ async fn drive_run(
     {
         request.prompt = continuation;
     }
-    // A side chat owns a fresh provider session. Bootstrap it from the frozen
-    // conversation, never resume (and mutate) the parent's provider session.
     let mut carried_history = false;
-    // This run's provider session and where it lives, once the harness names it.
     let mut run_session: Option<(String, String)> = None;
     let provider = match request.resume.as_deref() {
         None => ProviderSession::Fresh,
@@ -7565,9 +6205,6 @@ async fn drive_run(
             .fork_history_sent
             .store(true, std::sync::atomic::Ordering::Release);
     }
-    // If a resumed provider session is lost or corrupted on disk, give the
-    // driver the prior transcript to replay into the fresh fallback session so
-    // the conversation continues with context instead of starting blank.
     if !resume_state.idle && request.resume.is_some() && !carried_history {
         controls.turn.set_recovery_prompt(inner.recovery_history_prompt(
             &doc,
@@ -7576,22 +6213,10 @@ async fn drive_run(
             Some(&resume_state.user_message_id),
         ));
     }
-    // Startup can stop before the SDK saves user text, with no new session
-    // ID or receipt. Bridge that unacknowledged tail from our transcript;
-    // a fresh session needs all prior user text, not just the latest tail.
     let doc_ref: &SessionDoc = &doc;
     let mut folded: Vec<MessagePart> = Vec::new();
-    // Every tool id this run has folded, across segment resets. Adapters
-    // re-emit shape-bearing `tool_call_update`s (title/rawInput refreshes,
-    // long-running completions) as full ToolCall events; once the fold has
-    // reset at a steer/park boundary those ids are gone from `folded`, and
-    // folding the echo would mint an orphan chip mid-text in the NEXT
-    // segment — the mid-word transcript splits.
     let mut seen_tools: std::collections::HashSet<String> = std::collections::HashSet::new();
-    // The turn's tool calls still running, published for a steer to read
-    // ([`SessionsEngine::steer_now`]).
     let mut open_tools: std::collections::HashSet<String> = std::collections::HashSet::new();
-    // (A call that returned stays closed: drivers refresh a call in place.)
     let mut closed_tools: std::collections::HashSet<String> = std::collections::HashSet::new();
     let open_count = lock(&inner.runs)
         .get(&chat_id)
@@ -7603,11 +6228,6 @@ async fn drive_run(
     let publish_open = |open: &std::collections::HashSet<String>| {
         open_count.store(open.len(), std::sync::atomic::Ordering::Release);
     };
-    // Correlate authenticated per-run CLI dispatches with shell `Exec` calls
-    // so durable tool identity and privacy suppression come from authenticated
-    // per-execution metadata (binding both the root run grant and any per-exec
-    // child grants via `run_grant_id()`), failing closed across all plausible
-    // Execs when provenance is ambiguous.
     let active_grant_id = _mcp_grant.as_ref().map(|g| g.run_grant_id());
     let cli_grant_active = verified_run_file.is_some();
     let mut exec_correlator = ExecCliCorrelator::for_grant(active_grant_id);
@@ -7631,7 +6251,6 @@ async fn drive_run(
         chat_id: chat_id.clone(),
         wake: dispatch_wake.clone(),
     };
-    // Drop only stale dispatches from prior runs/grants before this run begins.
     inner.clear_stale_auth_tool_dispatches(&chat_id, active_grant_id);
     let mut seen_images = std::collections::HashSet::new();
     for entry in doc_ref.read_entries().unwrap_or_default() {
@@ -7645,8 +6264,6 @@ async fn drive_run(
         }
     }
     let mut prepared_events = std::collections::VecDeque::new();
-    // The provider lost the conversation this run was meant to resume: carry
-    // the chat's prior transcript into the fresh session and note it.
     if !resume_state.idle
         && resumed_session.is_none()
         && lock(&inner.fresh_start_notices).remove(&chat_id)
@@ -7669,12 +6286,6 @@ async fn drive_run(
     let mut entry_id = new_id();
     let mut segment_started = now_ms();
     let mut writer: Option<SegmentWriter<'_>> = None;
-    // A Cloud session machine's own setup (started or woke, cloning,
-    // checked out) opens its first answer after it boots, as tool chips
-    // under the message that brought it up, updated live while the clone
-    // runs; the harness starts once the checkout is ready. The entry id is
-    // derived from that message so the sender's placeholder chip (its
-    // optimistic echo) is replaced in place.
     if crate::runner::setup_pending() {
         let user_id = resume_state.user_message_id.clone();
         entry_id = zeron_proto::cloud_setup_entry_id(&user_id);
@@ -7710,8 +6321,6 @@ async fn drive_run(
                 _ = controls.interrupt.cancelled() => break,
             }
         }
-        // The turn began at the send, not when this machine got to it:
-        // "Worked for" counts the machine's setup too.
         if let (Some(writer), Some(sent)) = (writer.as_mut(), sent_at) {
             writer.count_duration_from(sent);
         }
@@ -7731,13 +6340,7 @@ async fn drive_run(
     } else {
         Ok(())
     };
-    // Waiting here keeps dispatch and the shared queue-flush watcher responsive.
-    // The pending-update marker still orders new subprocesses after installation.
-    // Share the lease with the adapter so child cleanup outlives this event loop.
     let mut _execution_lease = None;
-    // A warm start holds its CLI's lease from before its launch, so no update
-    // came between; one accepted since ends it here (the run waits behind
-    // the update as any other).
     if warm.is_some() && inner.registry.update_pending(harness_id)
         && let Some(taken) = warm.take()
     {
@@ -7766,10 +6369,6 @@ async fn drive_run(
                     wire_request.prompt =
                         zeron_proto::invocation::harness_prompt(&wire_request.prompt, harness_id);
                 }
-                // Everything the agent starts inherits its chat, which is how
-                // preview discovery tells its dev servers from the user's own,
-                // plus the run-scoped MCP CLI env (`ZERON_MCP_URL` and the
-                // `0600` `ZERON_MCP_TOKEN_FILE`).
                 wire_request.env.insert(
                     zeron_proto::ORIGIN_ENV.into(),
                     zeron_proto::chat_origin(&chat_id),
@@ -7780,16 +6379,11 @@ async fn drive_run(
                         path.to_string_lossy().into_owned(),
                     );
                 }
-                // Host-resolved spawn env (a Cloud device's credential broker);
-                // `RunRequest::env` is serde-skipped, never persisted.
                 let prepared = inner
                     .registry
                     .prepare_run(harness_id, Some(&chat_id), &mut wire_request)
                     .await;
                 if prepared.is_ok() {
-                    // Preparing can decide the chat's account (a plugin's
-                    // `run.preparing` pin): the session parks on what it
-                    // really started with, not on what dispatch read before.
                     let now = inner.registry.run_credential(harness_id, Some(&chat_id)).await;
                     let binary = {
                         let mut runs = lock(&inner.runs);
@@ -7799,9 +6393,6 @@ async fn drive_run(
                             h.binary.clone()
                         })
                     };
-                    // A warm start launched with another account, or from a
-                    // CLI binary since replaced, is another runtime (as a
-                    // parked session's would be: `credential_changed`).
                     let stale = warm.as_ref().and_then(|taken| {
                         if taken.parked.credential != now {
                             Some("its credential changed")
@@ -7847,15 +6438,11 @@ async fn drive_run(
         }
         Err(error) => Err(error),
     };
-    // A warm start no runtime took (a Stop before the launch, a run that
-    // couldn't be prepared) ends here.
     if let Some(taken) = warm.take() {
         inner
             .discard_taken(harness.as_ref(), &chat_id, taken, "the run never launched")
             .await;
     }
-    // Only a refused permission needs to know (a filesystem read, kept off
-    // the async threads like `binary_identity`).
     let cli_just_replaced = match &started {
         Err(zeron_harness::HarnessError::Io(err))
             if err.kind() == std::io::ErrorKind::PermissionDenied =>
@@ -7874,14 +6461,6 @@ async fn drive_run(
                 .store(true, std::sync::atomic::Ordering::Release);
             stream
         }
-        // A start failure that is plausibly transient (see
-        // `transient_start_failure`) is retried with backoff before it
-        // surfaces: re-dispatched against the same user entry, like the
-        // startup-crash retry below (a separate failure point: that one is a
-        // stream that died, this one a stream that never opened). A Stop
-        // or a shutdown during the wait ends the run instead, and so does
-        // one that lands before the retry's own run starts (see
-        // `dispatch_inner`).
         Err(err)
             if !resume_state.idle
                 && usize::from(resume_state.spawn_attempt) < SPAWN_RETRY_DELAYS.len()
@@ -7899,14 +6478,11 @@ async fn drive_run(
             let stopped = *cancel_rx.borrow()
                 || tokio::select! {
                     _ = tokio::time::sleep(delay) => false,
-                    // A Stop, or the handle replaced (its sender dropped).
                     _ = cancel_rx.changed() => true,
                 }
-                // A shutdown that has not reached this run yet: no new start.
                 || inner
                     .shutting_down
                     .load(std::sync::atomic::Ordering::Acquire);
-            // A Cloud machine's setup chips close here; a retry runs without them.
             if writer.is_some()
                 && let Err(err) = finish_segment(
                     doc_ref,
@@ -7931,7 +6507,6 @@ async fn drive_run(
             if !ours {
                 return;
             }
-            // A shutdown during the wait cut this turn off before it began.
             let cut = stopped && inner.mark_shutdown_cut(&chat_id, &run_id);
             inner.remove_run(&chat_id, &run_id);
             if stopped {
@@ -7990,11 +6565,6 @@ async fn drive_run(
         Err(err) => {
             let message = err.to_string();
             tracing::warn!(chat = %chat_id, harness = ?harness_id, error = %message, "run failed to start");
-            // The journal alone is live-only: without an entry the transcript
-            // shows "Run failed" with no reason (an OpenCode server that never
-            // booted looked exactly like that).
-            // After a Cloud machine's setup chips, the error closes that
-            // same entry.
             let mut parts = std::mem::take(&mut folded);
             parts.push(MessagePart::Error {
                 id: "e0".into(),
@@ -8040,51 +6610,16 @@ async fn drive_run(
 
     let mut dirty = false;
     let mut flush_at = tokio::time::Instant::now();
-    // Commits are at most one per window, but the first after a quiet spell goes at
-    // once: a turn's first token and a steer's echo don't wait out a window.
     let mut last_flush: Option<tokio::time::Instant> = None;
-    // Set when the engine interrupts the run: the harness gets this long to end its own
-    // stream (its token was cancelled); past it, a terminal Done is synthesized.
     let mut interrupt_deadline: Option<tokio::time::Instant> = None;
     let mut interrupted = false;
     let mut saw_session_started = false;
-    // Liveness heartbeat: this loop RUNNING is proof the harness stream is
-    // open, so freshness must not depend on events arriving. Silent stretches
-    // are normal and UNBOUNDED — a long tool call, redacted thinking, an
-    // agent waiting on an external process, a question parked for an hour —
-    // and each starved the UI's 45s staleness gate in turn (working strip /
-    // AwaitingInput dot vanishing mid-run, both user-reported). No stall
-    // timeout here by design (a first port was rejected — agents may
-    // legitimately be quiet for >10min): a live child means Working, dying
-    // paths each carry their own error, and engine death stops these ticks
-    // so the gate still catches real crashes. touch_session stores a touch
-    // only for a row that can expire, once its stamp is SESSION_HEARTBEAT_MS
-    // old; this tick only checks, so a quiet live row is restamped within
-    // one tick of that (≤ 30 s apart, inside the 45 s gate). A coarser tick
-    // let a stamp from the last streamed event age 40 s before the next.
     let mut live_heartbeat = tokio::time::interval(HEARTBEAT_CHECK);
     live_heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    // The runtime's background processes, published on the session row.
     let mut background_processes = turn.watch_background_processes();
-    // What the agent waits on once its turn ends, and the wait it parked
-    // into (see [`ParkedWait`]).
     let mut waiting_on = turn.watch_waiting();
     let mut wait: Option<ParkedWait> = None;
     let wake_grace = wake_grace();
-    // PERSISTENT SESSION (zeron runsBySession): a completed turn on a
-    // steerable harness parks here instead of ending the run — the child and
-    // its steering mailbox stay warm, and the next user message (dispatch
-    // routes into a live run) starts the next turn with zero respawn/resume
-    // latency. `Some(when)` = idle since then; the idle reaper below stops a
-    // runtime nobody comes back to. A driver whose resume brings the session
-    // back whole ([`Harness::stops_when_idle`]) is stopped after
-    // [`AGENT_IDLE_STOP`], the rest after [`SESSION_IDLE`] (zeron
-    // SESSION_IDLE_MS). A voice orchestrator holds Codex and its MCP servers
-    // (~200 MB) for calls only, so it goes after 5 minutes. A call holds the
-    // reaper off, and the window restarts at hang-up. Nothing pending is
-    // ever stopped (see the reaper arm). `ZERON_SESSION_IDLE_MS` overrides
-    // every window (tests, the measurement rig).
-    // (May ask the CLI its version: off the runtime's threads.)
     let stops_when_idle = {
         let harness = harness.clone();
         tokio::task::spawn_blocking(move || harness.stops_when_idle())
@@ -8104,57 +6639,19 @@ async fn drive_run(
             SESSION_IDLE
         },
     );
-    // A chat open nowhere: the shorter window, from the later of the turn's
-    // end and its last viewer leaving (only where the short window applies).
     let short_window = idle_override.is_none()
         && stops_when_idle
         && !zeron_proto::voice::is_orchestrator_chat(&chat_id);
     let unwatched_idle = if short_window { UNWATCHED_IDLE_STOP } else { session_idle };
-    // Viewers coming and going: the window is worked out again.
     let mut viewers_changed = inner.viewers.sender().subscribe();
-    // A live subagent stretches the window, but never unbounded: every
-    // driver's subagent terminal is a best-effort vendor signal (claude's
-    // untagged task_notification, grok's subagent_finished, codex thread
-    // closure), and one lost signal would otherwise pin the child — and this
-    // loop's registry heartbeat — until the chat is archived. A subagent
-    // silent this long (4h by default) is presumed lost; the reap stamps its
-    // chip failed.
     let subagent_silence = idle_override.map_or(SUBAGENT_SILENCE, |idle| idle * 8);
-    // Wake-ups the agent scheduled for itself (Claude's `ScheduleWakeup`)
-    // and session crons it created (`CronCreate`): both live in its
-    // process, so it is never stopped while any is pending.
     let mut self_scheduled = crate::self_schedule::SelfScheduled::default();
     let mut idle_since: Option<tokio::time::Instant> =
         resume_state.idle.then(tokio::time::Instant::now);
-    // A parked runtime whose agent reports background work (see
-    // `TurnControl::background_live`) is not idle: reaping it killed that
-    // work. The reaper re-checks a full idle window later instead.
     let mut reap_deferred_until: Option<tokio::time::Instant> = None;
-    // The reaper last deferred for background work. Its end is not idleness
-    // either: the agent reports the drained set a moment before the turn the
-    // completion wakes, and reaping in that gap lost the wake (issue #831).
     let mut held_for_background = false;
     let steerable = harness.supports_steering();
     let stops_turn_in_place = steerable && harness.stops_turn_in_place();
-    // TURN-QUIESCE WATCHDOG (2026-08-12 stuck-Working incident): a harness
-    // that loses a turn's Done — the adapter never settles `session/prompt`
-    // even though the agent finished — strands Working forever: the live
-    // heartbeat above keeps the row fresh, and there is no per-turn timeout
-    // by design. This is NOT that stall timeout: it never ends the run or
-    // errors anything. When the stream has been silent past the window AND
-    // the fold shows completed output with nothing in flight (no unresolved
-    // tool, no open question), the turn parks exactly like a Done would —
-    // segment finalized Complete, status Idle, child and mailbox warm. A
-    // false trip (the agent was quietly waiting on something invisible)
-    // costs a status dip: the parked-resume path below re-arms Working the
-    // moment output flows again, and nothing is lost. `ZERON_TURN_QUIESCE_MS`
-    // overrides the window; 0 disables.
-    // RETIRED for native drivers: a harness whose every turn shape ends with
-    // a deterministic wire Done (claude/codex/cursor native) needs no
-    // quiesce backstop — arming one only risks false parks on long silent
-    // work. The env knob can configure a diagnostic window, but a prompt
-    // with an authoritative completion signal must still await that signal.
-    // ACP retains the watchdog only for unowned self-continued activity.
     let deterministic_turn_end = harness.deterministic_turn_end();
     let authoritative_prompt_end = harness.authoritative_prompt_end();
     let quiesce_after: Option<std::time::Duration> = match std::env::var("ZERON_TURN_QUIESCE_MS")
@@ -8167,18 +6664,6 @@ async fn drive_run(
         None => Some(std::time::Duration::from_secs(120)),
     };
     let mut last_stream_activity = tokio::time::Instant::now();
-    // SELF-CONTINUED turns get a much SHORTER quiesce window. A turn the
-    // agent starts on its own (background-task wake) can never receive a
-    // harness Done: the adapter has no `session/prompt` outstanding to
-    // settle — verified in claude-agent-acp's autonomous-result lane, which
-    // consumes the SDK's turn-end without emitting anything; codex shows
-    // the same shape. The watchdog is that turn shape's ONLY settle path,
-    // so the default 120s window read as 2min of stuck-Working after every
-    // background notification (user report 2026-08-13). The in-flight
-    // fold gate below still protects running tools; reasoning heartbeats
-    // push the window during real thinking. `ZERON_SELF_TURN_QUIESCE_MS`
-    // overrides; 0 falls back to the normal window. An explicit
-    // `ZERON_TURN_QUIESCE_MS=0` still disables the watchdog entirely.
     let self_quiesce_after: Option<std::time::Duration> =
         match std::env::var("ZERON_SELF_TURN_QUIESCE_MS")
             .ok()
@@ -8189,21 +6674,10 @@ async fn drive_run(
             None => Some(std::time::Duration::from_secs(20)),
         };
     let mut self_continued_turn = false;
-    // Spawn chips that have SETTLED (tagged Done seen). Content events for a
-    // settled chip with no live sink are dropped — a straggler frame after
-    // the freeze must not mint a new doc entry or wedge the transcript back
-    // into Streaming. Only a steer (UserMessage) legitimately REOPENS a
-    // settled subagent: it announces more work is coming.
     let mut settled_subagents: std::collections::HashSet<String> = std::collections::HashSet::new();
-    // Tagged ids that failed the spawn gate ([`is_chat_spawn`]): not looked
-    // up again until a call with that id folds.
     let mut foreign_subagents: std::collections::HashSet<String> = std::collections::HashSet::new();
-    // Live subagent sinks, parent tool-use id → transcript doc state.
     let mut subagents: std::collections::HashMap<String, SubagentSink> =
         std::collections::HashMap::new();
-    // Last tagged subagent event. A background subagent outlives the turn that
-    // spawned it, and its traffic never un-parks the chat, so the idle reaper
-    // measures from here as well as from the park.
     let mut last_subagent_activity: Option<tokio::time::Instant> = None;
 
     let mut final_completed_turn = None;
@@ -8243,8 +6717,6 @@ async fn drive_run(
                     inner.set_background_tasks(&chat_id, tasks);
                     continue;
                 }
-                // What a parked wait waits on changed: shown as it is; once
-                // it's all gone, the wake turn has its grace to start.
                 Ok(()) = waiting_on.changed(), if wait.is_some() => {
                     let on = waiting_on.borrow_and_update().clone();
                     if let Some(parked) = wait.as_mut() {
@@ -8260,8 +6732,6 @@ async fn drive_run(
                     }
                     continue;
                 }
-                // The work ended and no wake turn came: the turn's end stands,
-                // marked now.
                 _ = tokio::time::sleep_until(
                     wait.as_ref().and_then(|w| w.grace).unwrap_or_else(tokio::time::Instant::now)
                 ), if wait.as_ref().is_some_and(|w| w.grace.is_some()) => {
@@ -8278,12 +6748,7 @@ async fn drive_run(
                     }
                     continue;
                 }
-                // The runtime woke its agent on its own (background work
-                // ended): a turn is running from this moment, not from its
-                // first words.
                 () = turn.woke() => {
-                    // (The wake-up's turn only if its time has come: a
-                    // background task's ending wakes the agent too.)
                     self_scheduled.woke(tokio::time::Instant::now());
                     if idle_since.is_some() {
                         tracing::info!(chat = %chat_id, "parked session resumed by a wake turn");
@@ -8297,17 +6762,12 @@ async fn drive_run(
                     }
                     continue;
                 }
-                // A hang-up restarts the idle window, however long the call.
                 _ = resume_state.voice_active.ended.notified() => {
                     if idle_since.is_some() {
                         idle_since = Some(tokio::time::Instant::now());
                     }
                     continue;
                 }
-                // An accepted update must not wait behind a warm between-turn
-                // child for the full idle-reaper window. The completed turn is
-                // already durable, so retire the parked process cleanly and let
-                // the queued exclusive lease proceed.
                 _ = tokio::time::sleep_until(tokio::time::Instant::now()),
                     if idle_since.is_some()
                         && !resume_state.voice_active.live()
@@ -8325,13 +6785,6 @@ async fn drive_run(
                     }
                     break SessionStatus::Idle;
                 }
-                // Idle reaper (zeron SESSION_IDLE_MS): a parked persistent session
-                // nobody returned to within its window releases its child. The turn
-                // was finalized at Done, so this end is clean — no aborted stamp.
-                // A live background subagent is somebody still using the child:
-                // the window counts from its last activity, and stretches to
-                // `subagent_silence` while its sink is open.
-                // Someone opened or left a transcript: work the window out again.
                 Ok(()) = viewers_changed.changed(), if idle_since.is_some() => {
                     continue;
                 }
@@ -8347,7 +6800,6 @@ async fn drive_run(
                         };
                         let base = idle_since.map(|at| {
                             let mut from = at.max(last_subagent_activity.unwrap_or(at));
-                            // Left alone: from when the last viewer left.
                             if !watched
                                 && subagents.is_empty()
                                 && let Some(left) = left_at
@@ -8362,14 +6814,9 @@ async fn drive_run(
                         }
                     }
                 ), if idle_since.is_some() && !resume_state.voice_active.live() => {
-                    // A call that began after this wait was armed holds it off.
                     if resume_state.voice_active.live() {
                         continue;
                     }
-                    // The driver's own report of background work (Claude's
-                    // background agents and shells) is authoritative — it
-                    // lists every task the process still runs — so it holds
-                    // the runtime for as long as that work lives.
                     if turn.background_live() {
                         tracing::info!(chat = %chat_id, "idle reaper deferred: the agent reports background work");
                         reap_deferred_until = Some(tokio::time::Instant::now() + window_now(&inner, &chat_id, session_idle, unwatched_idle));
@@ -8377,14 +6824,9 @@ async fn drive_run(
                         continue;
                     }
                     if std::mem::take(&mut held_for_background) {
-                        // The work just ended: a full idle window from here.
                         reap_deferred_until = Some(tokio::time::Instant::now() + window_now(&inner, &chat_id, session_idle, unwatched_idle));
                         continue;
                     }
-                    // Anything else still pending in this runtime holds it
-                    // too: the agent said it waits on work, it scheduled a
-                    // wake-up or a cron, or a question waits on the person.
-                    // Checked again a full window later.
                     let scheduled = self_scheduled.pending(tokio::time::Instant::now());
                     let held = if wait.is_some() {
                         Some("the agent waits on background work")
@@ -8400,11 +6842,7 @@ async fn drive_run(
                         reap_deferred_until = Some(tokio::time::Instant::now() + window_now(&inner, &chat_id, session_idle, unwatched_idle));
                         continue;
                     }
-                    // Belt and braces, trusting no report of the agent's:
-                    // a child of its process that isn't one of its MCP
-                    // servers (a background shell, a dev server) holds it.
                     if let Some(pid) = turn.agent_pid() {
-                        // (Unreadable: nothing added, and its servers hold.)
                         if let Some(reading) = configured_servers.take() {
                             known_servers.extend(reading.await.unwrap_or_default());
                         }
@@ -8438,8 +6876,6 @@ async fn drive_run(
                     }
                     break SessionStatus::Idle;
                 }
-                // Engine-made events are final: a `show_image` image is
-                // already in uploads, outside the generated-image intake root.
                 Some(event) = engine_rx.recv() => {
                     prepared_events.push_back(event);
                     continue;
@@ -8448,9 +6884,6 @@ async fn drive_run(
                     Some(Ok(event)) => {
                         let started = matches!(event, AgentEvent::SessionStarted { .. });
                         crate::wake_trace::note_agent_event(started);
-                        // The agent's first output: its chat's title may start.
-                        // (Not its startup's reports: the session, its usage
-                        // and its commands come before its request.)
                         let report = started
                             || matches!(
                                 event,
@@ -8464,9 +6897,6 @@ async fn drive_run(
                         }
                         event
                     }
-                    // A stream error while PARKED is a post-turn child death —
-                    // the turn was already finalized, so the run ends clean
-                    // instead of stamping a completed session Errored.
                     Some(Err(err)) if idle_since.is_some() => {
                         tracing::warn!(chat = %chat_id, error = %err, "parked session child died; ending clean");
                         break SessionStatus::Idle;
@@ -8483,10 +6913,6 @@ async fn drive_run(
                         error: None,
                         session_id: None,
                     },
-                    // Stream end while PARKED idle: a per-turn adapter closing
-                    // after its final Done — a clean end, not a crash (the turn
-                    // was already finalized). Persistent adapters keep the
-                    // stream open and never hit this.
                     None if idle_since.is_some() => break SessionStatus::Idle,
                     None => AgentEvent::Done {
                         status: DoneStatus::Errored,
@@ -8496,10 +6922,6 @@ async fn drive_run(
                     },
                 },
                 _ = dispatch_wake.notified() => {
-                    // Event-driven wakeup whenever an authenticated CLI
-                    // dispatch lands (even while parked between turns): drain
-                    // immediately and redact both live folds and any earlier
-                    // committed parent/subagent transcript docs.
                     let dispatches = inner.take_auth_tool_dispatches(&chat_id, active_grant_id);
                     if !dispatches.is_empty() {
                         let mut sub_folds: Vec<(&str, &mut Vec<MessagePart>, &mut bool)> = subagents
@@ -8542,9 +6964,6 @@ async fn drive_run(
                 _ = tokio::time::sleep_until(flush_at), if dirty || subagents.values().any(|s| s.dirty) => {
                     #[cfg(test)]
                     FLUSH_TICKS.with(|t| t.set(t.get() + 1));
-                    // Drain any authenticated CLI dispatches before committing
-                    // mid-turn state so opaque CLI executions never flush
-                    // unredacted to the transcript doc.
                     {
                         let dispatches = inner.take_auth_tool_dispatches(&chat_id, active_grant_id);
                         if !dispatches.is_empty() {
@@ -8583,9 +7002,6 @@ async fn drive_run(
                             }
                         }
                     }
-                    // Coalesced STREAM_COMMIT_MS tick: one doc commit per window
-                    // (parent + any dirty subagent docs). For CLI-enabled runs,
-                    // withhold raw unresolved `Exec` fields until turn settlement.
                     last_flush = Some(tokio::time::Instant::now());
                     if dirty {
                         tracing::debug!(target: "first_word", chat = %chat_id, "segment commit");
@@ -8605,19 +7021,9 @@ async fn drive_run(
                     for sink in subagents.values_mut() {
                         sink.flush(&device_id, cli_grant_active);
                     }
-                    // The journal keeps up with the transcript it backs.
                     inner.journal.flush(&chat_id);
                     continue;
                 }
-                // Turn-quiesce watchdog (see the knob above). Armed only when the
-                // fold says nothing is in flight: an unresolved tool part is a
-                // command still running (legitimately silent for minutes — the
-                // rejected stall-timeout case), an unresolved input part is a
-                // question awaiting the user. The live-plan chip is exempt from
-                // the tool check: it is a singleton that never resolves. An EMPTY
-                // fold still arms — a Steered boundary that no output ever
-                // follows is one of the wedge shapes — it just parks without
-                // writing a segment (an empty finalize would leave a stub entry).
                 _ = tokio::time::sleep_until({
                     let mut window = quiesce_after.unwrap_or_default();
                     if self_continued_turn && let Some(short) = self_quiesce_after {
@@ -8643,10 +7049,6 @@ async fn drive_run(
                         "turn quiesced: stream silent after completed output with no \
                          turn-end; parking (suspected missing harness Done)"
                     );
-                    // Some adapters close a completed response through this
-                    // engine watchdog instead of a native Done. Preserve that
-                    // completion notice, but never notify for an empty boundary
-                    // or while an accepted steer still awaits delivery.
                     let completed_turn = ((!folded.is_empty() || writer.is_some())
                         && !inner.has_pending_steers(&chat_id, &run_id)
                         && !inner.continues_with_sent_message(&chat_id))
@@ -8704,10 +7106,6 @@ async fn drive_run(
                         }
                         inner.note_message(&chat_id, &folded_text(&folded));
                     }
-                    // Keep both parent withheld segments, `pending_frozen_subagents`,
-                    // and unresolved journal release decisions pending while the
-                    // run's CLI grant stays live; final unwithheld reveal and
-                    // `Allowed` decisions happen once the grant drops at teardown.
                     exec_correlator.finalize_turn(&inner.journal, &chat_id, cli_grant_active);
                     folded.clear();
                     dirty = false;
@@ -8733,18 +7131,8 @@ async fn drive_run(
             };
             event
         };
-        // Scheduled wake-ups and session crons live in the agent's process.
         self_scheduled.observe(&event, tokio::time::Instant::now());
 
-        // ── subagent routing ───────────────────────────────────────────
-        // Tagged events NEVER fold into the parent transcript: they stream
-        // into the subagent's own doc, and the parent keeps only the spawn
-        // chip (ref + status + one-line tail) — refreshed through the live
-        // fold while its segment still streams, else stamped in place (the
-        // eager-done norm: the chip's entry finished before the background
-        // subagent spoke). Handled BEFORE the parked gate so a parked
-        // session's background traffic still reaches the subagent doc
-        // without un-parking the chat.
         if let AgentEvent::Subagent {
             parent_tool_use_id,
             event: sub_event,
@@ -8753,9 +7141,6 @@ async fn drive_run(
             let sub_exec_key = exec_correlator.key_for_event(&chat_id, &event);
             inner.publish_with_execution_key(&chat_id, &event, sub_exec_key.as_deref());
             last_subagent_activity = Some(tokio::time::Instant::now());
-            // Background subagents can outlive the turn and be the only
-            // traffic for minutes: keep the row (and its count) inside the
-            // UI's staleness window while any is live.
             if !subagents.is_empty() {
                 inner.touch_session(&chat_id);
             }
@@ -8777,8 +7162,6 @@ async fn drive_run(
             } else if settled_subagents.contains(parent_tool_use_id)
                 && !subagents.contains_key(parent_tool_use_id)
             {
-                // Straggler after the freeze: chip-only silence (the old
-                // pre-viz behavior), never a reopened doc.
                 continue;
             }
             let sub_id = subagent_doc_id(&chat_id, parent_tool_use_id);
@@ -8786,11 +7169,6 @@ async fn drive_run(
                 .iter()
                 .any(|p| matches!(p, MessagePart::Tool { id, .. } if id == parent_tool_use_id));
             let sink_known = subagents.contains_key(parent_tool_use_id);
-            // A Done with NO sink (a subagent that never streamed — codex
-            // turn ends can beat registration) is chip-only: minting a doc
-            // just to freeze it empty helps no one, and stamping the ref
-            // would link the chip to that never-created doc (an empty tab
-            // on click).
             let done_only = !sink_known && matches!(sub_event.as_ref(), AgentEvent::Done { .. });
             let opens_sink =
                 !sink_known && !done_only && !foreign_subagents.contains(parent_tool_use_id) && {
@@ -8810,10 +7188,6 @@ async fn drive_run(
                             ..
                         } = p
                             && id == parent_tool_use_id
-                            // Genus gate: a subagent ref may only ever bind
-                            // to a SPAWN call — mis-keyed tagged traffic
-                            // must not turn an ordinary chip into a spawn
-                            // link (empty tab on click).
                             && call.is_subagent_spawn()
                         {
                             *subagent_ref = Some(sub_id.clone());
@@ -8826,7 +7200,6 @@ async fn drive_run(
                     flush_at = next_commit(last_flush);
                 }
             }
-            // Open the sink lazily; an open failure degrades to chip-only.
             if opens_sink {
                 let opened = inner.doc_host().and_then(|host| match host.open(&sub_id) {
                     Ok(handle) => Some(handle.writer()),
@@ -8865,9 +7238,6 @@ async fn drive_run(
             if done {
                 settled_subagents.insert(parent_tool_use_id.clone());
                 if !chip_streaming {
-                    // A resumed run can finish an older chip without ever
-                    // opening a sink. The chip's lifecycle is independent of
-                    // whether this run received transcript content.
                     let _ = doc_ref.update_subagent_chip(
                         parent_tool_use_id,
                         None,
@@ -8878,8 +7248,6 @@ async fn drive_run(
             }
             if let Some(sink) = subagents.get_mut(parent_tool_use_id) {
                 if let AgentEvent::UserMessage { text } = sub_event.as_ref() {
-                    // A steer splits ENTRIES, not parts — handled at the
-                    // sink level (the fold ignores UserMessage).
                     sink.push_user(&device_id, text, cli_grant_active);
                     continue;
                 }
@@ -8906,18 +7274,10 @@ async fn drive_run(
                     &chat_id,
                 );
                 sink.dirty = true;
-                // A sink waking on its own must arm the same commit window
-                // the parent's dirty flag does — `flush_at` is otherwise only
-                // rescheduled on the parent's flip, so a past deadline would
-                // fire the commit branch on every event instead of once per
-                // STREAM_COMMIT_MS window.
                 if was_clean && !dirty && flush_at <= tokio::time::Instant::now() {
                     flush_at = next_commit(last_flush);
                 }
             }
-            // Drain any authenticated CLI dispatches BEFORE a finishing
-            // subagent commits & freezes its transcript doc/sidecar so an
-            // opaque CLI wrapper inside a subagent is always suppressed first.
             {
                 let sub_dispatches = inner.take_auth_tool_dispatches(&chat_id, active_grant_id);
                 if !sub_dispatches.is_empty() {
@@ -8972,11 +7332,6 @@ async fn drive_run(
                 let mut sink = subagents.remove(parent_tool_use_id).expect("checked");
                 inner.set_running_subagents(&chat_id, subagents.values().map(|s| s.doc_id.clone()).collect());
                 if cli_grant_active && sink.has_unresolved_execs() {
-                    // While the run's CLI grant is live, withhold sensitive
-                    // fields of unresolved `Exec`s from BOTH the live doc and
-                    // the initial R2 sidecar upload (a later correction cannot
-                    // retract an earlier read). Keep the sink queued until the
-                    // grant drops at run teardown to publish the final state.
                     let doc_id = sink.doc_id.clone();
                     if let Some(json) = sink.flush_withheld_snapshot(&device_id, status)
                         && let Some(host) = inner.doc_host()
@@ -8998,11 +7353,6 @@ async fn drive_run(
                     });
                 } else {
                     let doc_id = sink.doc_id.clone();
-                    // FREEZE: the finished transcript uploads as a static R2
-                    // blob (`blob/{chatId}/{subDocId}`) so viewers of
-                    // finished subagents never wake the doc's room; dropping
-                    // the sink unpins the doc for the LRU and the room
-                    // idles. The live doc remains the fallback.
                     if let Some(json) = sink.finish(&device_id, status, false)
                         && let Some(host) = inner.doc_host()
                     {
@@ -9021,19 +7371,8 @@ async fn drive_run(
             continue;
         }
 
-        // Any stream activity proves the run is alive — keep the session's
-        // freshness inside the UI's 45s staleness window (throttled), and
-        // push the quiesce watchdog's window out.
         inner.touch_session(&chat_id);
         last_stream_activity = tokio::time::Instant::now();
-        // The engine's input bridge is the sole authority on input requests:
-        // it mints the id and parks the resolver BEFORE emitting the event,
-        // so a legitimate id is always pending here. A harness emitting its
-        // own copy (a different id no resolver knows) would fold an
-        // unanswerable twin chip into the doc — and answering the twin would
-        // never resume the run. Dropped BEFORE the parked gate below: letting
-        // it un-park the session and then dropping it would disarm the idle
-        // reaper with no turn running (a leaked child no reap ever ends).
         if let AgentEvent::InputRequested { request_id, .. } = &event {
             let pending = lock(&inner.runs)
                 .get(&chat_id)
@@ -9049,8 +7388,6 @@ async fn drive_run(
                 continue;
             }
         }
-        // The subscription's usage, reported mid-run: it belongs to the account
-        // the run started with, never to the transcript or the turn.
         if let AgentEvent::PlanUsage {
             windows,
             plan_label,
@@ -9067,44 +7404,17 @@ async fn drive_run(
             }
             continue;
         }
-        // The account's usage limit stopped the turn: kept for the turn's
-        // end, never journaled or written to the transcript.
         if let AgentEvent::LimitReached { window, resets_at } = &event {
             let (was_window, was_at) = limit_signal.take().unwrap_or_default();
             limit_signal = Some((window.clone().or(was_window), resets_at.or(was_at)));
             continue;
         }
-        // Capacity/occupancy can settle after Done; updating it must not reopen a turn.
         if let AgentEvent::ContextUsage { tokens, window } = &event {
             if let Err(err) = doc_ref.update_context_usage(*tokens, *window) {
                 tracing::warn!(%chat_id, error = %err, "context usage write failed");
             }
             continue;
         }
-        // PARKED: a steer boundary, a terminal Done, or SELF-CONTINUED OUTPUT
-        // re-opens the session; everything else stays gated. The ACP child
-        // keeps forwarding `session/update` frames after a turn completes,
-        // and they split two ways:
-        //
-        // - Post-turn NOISE — late tool_call_updates for commands folded in a
-        //   prior segment, command refreshes, reasoning heartbeats. Treating
-        //   those as "the next turn" re-armed Working with no Done ever
-        //   coming (the eternally-running session bug) and folded orphan
-        //   parts into a phantom segment. Still dropped.
-        // - SELF-CONTINUED WORK — Claude Code re-invokes itself when a
-        //   background task finishes (turns no prompt started) and streams
-        //   real output for them. Dropping those LOST transcript content
-        //   (2026-08-12: "Build finished successfully…" streamed by the
-        //   agent, absent from the doc). Fresh text or a genuinely new tool
-        //   call resumes the session: new segment, Working, and the turn
-        //   settles again via Done — or via the quiesce watchdog, which is
-        //   what makes this resume safe where the naive version was not.
-        //
-        // The RESUME_GATE separates the two by arrival time: a finished
-        // turn's tail flush lands within milliseconds of its Done, while a
-        // self-continued turn starts a whole new agent round trip (seconds
-        // at minimum, minutes in the incident). Inside the gate everything
-        // non-boundary stays inert, exactly as before.
         let turn_was_active = idle_since.is_none();
         const RESUME_GATE: std::time::Duration = std::time::Duration::from_secs(1);
         if idle_since.is_some() {
@@ -9126,8 +7436,6 @@ async fn drive_run(
                 idle_since = None;
                 wait = None;
                 self_continued_turn = true;
-                // The park cleared the fold; rotate to a fresh entry and
-                // fall through — this event is the new segment's first part.
                 entry_id = new_id();
                 segment_started = now_ms();
                 inner.set_status(&chat_id, SessionStatus::Working, true);
@@ -9137,15 +7445,11 @@ async fn drive_run(
                         if resume_state.idle && !saw_session_started => {}
                     AgentEvent::Steered { .. } => {
                         idle_since = None;
-                        // The person wrote: their turn supersedes the wait.
                         wait = None;
                         inner.set_status(&chat_id, SessionStatus::Working, true);
                     }
                     AgentEvent::Done { .. } => {
                         idle_since = None;
-                        // A turn ended that never showed itself starting (a
-                        // wake turn with nothing to say): the wait is over,
-                        // and the end it held back stands.
                         if let Some(parked) = wait.take() {
                             inner.set_waiting(&chat_id, None);
                             inner.set_status_with_completion(
@@ -9157,10 +7461,6 @@ async fn drive_run(
                             );
                         }
                     }
-                    // A question with NO turn behind it (post-turn permission
-                    // noise): answer it empty right here. Un-parking into
-                    // AwaitingInput would disarm the idle reaper with no Done
-                    // ever coming — stranded status, leaked warm child.
                     AgentEvent::InputRequested { request_id, .. } => {
                         let resolver = lock(&inner.runs)
                             .get(&chat_id)
@@ -9171,38 +7471,21 @@ async fn drive_run(
                         tracing::debug!(chat = %chat_id, "parked session: post-turn input request auto-declined");
                         continue;
                     }
-                    // A stale answer settling after its turn already closed:
-                    // nothing is running — stay parked.
                     AgentEvent::InputResolved { .. } => continue,
                     _ => continue,
                 }
             }
         }
-        // Empty reasoning deltas are PURE heartbeats: redacted thinking and
-        // tool-input-generation windows stream them with no text. They fold
-        // to nothing, so journaling/publishing them is only noise (hundreds
-        // per long turn observed) — the touch above already did their job.
         if matches!(&event, AgentEvent::ReasoningDelta { text } if text.is_empty()) {
             continue;
         }
 
-        // Stale tool echoes: a ToolCall/ToolResult naming an id folded in a
-        // PRIOR segment (the fold reset at a steer or park since) belongs to
-        // a chip that already rendered in its own entry. Folding the echo
-        // would splice a phantom chip into the middle of the current
-        // segment's streaming text (the mid-word transcript splits). Dropped;
-        // same-segment refreshes still land in place.
         let in_segment = |folded: &[MessagePart], id: &str| {
             folded
                 .iter()
                 .any(|p| matches!(p, MessagePart::Tool { id: pid, .. } if pid == id))
         };
         match &event {
-            // The live plan chip is a deliberate singleton (every update
-            // reuses `LIVE_PLAN_TOOL_ID` so the fold refreshes in place):
-            // treating its reappearance after a park/steer reset as a stale
-            // echo dropped the todo list for the rest of the run — from the
-            // first boundary on, plans never rendered again.
             AgentEvent::ToolCall { id, .. } if id == zeron_proto::LIVE_PLAN_TOOL_ID => {}
             AgentEvent::ToolResult { id, .. } if id == zeron_proto::LIVE_PLAN_TOOL_ID => {}
             AgentEvent::ToolCall { id, .. } => {
@@ -9210,7 +7493,6 @@ async fn drive_run(
                     continue;
                 }
                 seen_tools.insert(id.clone());
-                // This call may be (or become) a spawn: look again.
                 foreign_subagents.remove(id);
             }
             AgentEvent::ToolResult { id, .. }
@@ -9248,20 +7530,6 @@ async fn drive_run(
         }
         inner.update_open_tools_wait_state(&chat_id, open_tools.len());
 
-        // Startup-crash retry: a run that dies before ever starting (errored
-        // Done, no SessionStarted, nothing streamed) means the AGENT CHILD
-        // failed to come up — not that the injected resume id was bad. Since
-        // the ACP conversion (2026-08-08) a stale id is handled inside the
-        // harness (`session/load` falls back to `session/new`), so the old
-        // guess here — tombstone the id, retry fresh — fired only on child
-        // startup failures and permanently severed GOOD conversations (user
-        // incident 2026-08-13). The id stays; retry ONCE against the same
-        // user entry, resume and all, in case the crash was transient. A
-        // helper that is down hard fails the retry too and surfaces its
-        // crash text (the harness now appends exit status + stderr).
-        // The one exception is the provider SAYING the session is gone
-        // (`resume_rejected`): resuming it again can only fail again, so the
-        // retry starts a fresh session instead.
         if resume_state.resume_injected
             && !resume_state.idle
             && !resume_state.startup_retry
@@ -9292,7 +7560,6 @@ async fn drive_run(
                     chat = %chat_id,
                     "run died before session start; retrying once (resume kept)"
                 );
-                // The resumed session still holds the revived turn.
                 if let Some(revival) = resume_state.revival.clone() {
                     lock(&inner.revivals).insert(chat_id.clone(), revival);
                 }
@@ -9305,8 +7572,6 @@ async fn drive_run(
             let message_id = resume_state.user_message_id.clone();
             let stops_seen = resume_state.stops_seen;
             tokio::spawn(async move {
-                // The user entry write inside dispatch is idempotent by
-                // message id; `startup_retry` makes this attempt final.
                 if let Err(err) = engine
                     .dispatch_with(
                         &chat,
@@ -9320,8 +7585,6 @@ async fn drive_run(
                     .await
                 {
                     tracing::error!(chat = %chat, error = %err, "startup-crash retry dispatch failed");
-                    // No run is coming: leaving the row Working would spin
-                    // the session forever with nothing behind it.
                     engine
                         .inner
                         .set_status(&chat, SessionStatus::Errored, false);
@@ -9330,11 +7593,6 @@ async fn drive_run(
             return;
         }
 
-        // A turn the engine's own shutdown cut off says so in its entry, and
-        // is marked here for the next boot to pick back up (see
-        // `SessionsEngine::shutdown`). A harness whose teardown surfaced an
-        // error instead (a broken pipe as its process went) was cut off all
-        // the same.
         let event = match event {
             AgentEvent::Done {
                 status: status @ (DoneStatus::Interrupted | DoneStatus::Errored),
@@ -9355,15 +7613,12 @@ async fn drive_run(
             event => event,
         };
 
-        // A steer boundary splits the assistant entry exactly where the fold resets.
         if let AgentEvent::Steered {
             next_assistant_message_id,
             ..
         } = &event
         {
             inner.publish(&chat_id, &event);
-            // A steer boundary means a real prompt owns the turn again — its
-            // Done will come; the short self-continued window stands down.
             self_continued_turn = false;
             {
                 let final_dispatches = inner.take_auth_tool_dispatches(&chat_id, active_grant_id);
@@ -9420,18 +7675,11 @@ async fn drive_run(
             dirty = false;
             entry_id = next_assistant_message_id.clone().unwrap_or_else(new_id);
             segment_started = now_ms();
-            // The elapsed timer is per user message, not per child process: a
-            // steer boundary restarts it (matches the parked-resume path and
-            // the composer's optimistic overlay, which already reads 0:00).
             inner.set_status(&chat_id, SessionStatus::Working, true);
-            // The boundary confirms delivery of the oldest accepted steer —
-            // retire its at-least-once ledger entry.
             let confirmed = lock(&inner.runs)
                 .get(&chat_id)
                 .filter(|h| h.run_id == run_id)
                 .and_then(|h| lock(&h.routed_steers).pop_front());
-            // Consumed: a steer carrying the fork history delivered it to
-            // this runtime's provider session.
             if confirmed.is_some_and(|steer| steer.fork_history)
                 && let Some(session) = lock(&inner.harness_sessions)
                     .get(&chat_id)
@@ -9448,11 +7696,8 @@ async fn drive_run(
                 session_id, cwd, ..
             } => {
                 saw_session_started = true;
-                // The event's own cwd (where the harness actually created the
-                // session) scopes the stored id, not the request's.
                 inner.remember_harness_session(&chat_id, session_id, cwd, harness_id);
                 note_fork_history_session(&doc, carried_history, session_id);
-                // An idle start's fresh session has seen nothing yet.
                 if !resume_state.idle {
                     Inner::note_provider_session(
                         &doc,
@@ -9477,8 +7722,6 @@ async fn drive_run(
                 run_session = Some((session_id.clone(), cwd));
             }
             AgentEvent::InputRequested { .. } => {
-                // Known-id guaranteed: the unknown-id twin was dropped above,
-                // before the parked gate.
                 inner.set_status(&chat_id, SessionStatus::AwaitingInput, false);
             }
             AgentEvent::InputResolved { .. } => {
@@ -9490,8 +7733,6 @@ async fn drive_run(
         let event_exec_key = exec_correlator.key_for_event(&chat_id, &event);
         inner.publish_with_execution_key(&chat_id, &event, event_exec_key.as_deref());
 
-        // Defensive rule from zeron: a mid-run SessionStarted re-emission (Claude SDK
-        // background re-invocations) must not wipe the segment being written.
         let skip_fold = matches!(&event, AgentEvent::SessionStarted { .. }) && !folded.is_empty();
         if !skip_fold {
             fold_event_into_parts(&mut folded, &event);
@@ -9592,21 +7833,9 @@ async fn drive_run(
                 dirty = true;
                 flush_at = next_commit(last_flush);
             }
-            // R2 sidecar PARKED (2026-08-10, product call): the fold's
-            // summary/stats ARE the doc's whole record — no refs stamped, no
-            // uploads. Full outputs survive only in the host's local run
-            // journal. To reintroduce: `zeron_doc::sidecar_payload(&event)`
-            // → `apply_sidecar_refs` → `doc_host.upload_tool_sidecar`, all
-            // still in place and tested.
         }
 
         if let AgentEvent::Done { status, .. } = &event {
-            // A question still pending at turn end can never be legitimately
-            // answered (its turn is over): drain the resolvers NOW, or a late
-            // `respond_input` finds one, emits InputResolved, and un-parks
-            // the session into Working with no turn behind it — stranded
-            // Working, timer forever, reaper disarmed. Empty answers unblock
-            // the harness-side bridge like an interrupt does.
             let pending = lock(&inner.runs)
                 .get(&chat_id)
                 .filter(|h| h.run_id == run_id)
@@ -9620,25 +7849,17 @@ async fn drive_run(
                 DoneStatus::Interrupted => MessageStatus::Aborted,
                 DoneStatus::Completed | DoneStatus::Errored => MessageStatus::Complete,
             };
-            // No dangling chips: a run that ends for ANY reason (completed,
-            // errored, interrupted) terminally resolves its input parts — an
-            // unresolved question must not outlive the run that asked it
-            // (its resolver died with the run; an answer could never land).
             for part in folded.iter_mut() {
                 if let MessagePart::Input {
                     resolved, answers, ..
                 } = part
                 {
                     if !*resolved {
-                        // Never answered: it closed with the run.
                         *answers = Some(Vec::new());
                     }
                     *resolved = true;
                 }
             }
-            // Drain any last-moment CLI dispatches BEFORE committing the final
-            // segment so ambiguous/authenticated suppression lands in both the
-            // transcript doc and journal output policy atomically.
             {
                 let final_dispatches = inner.take_auth_tool_dispatches(&chat_id, active_grant_id);
                 let mut sub_folds: Vec<(&str, &mut Vec<MessagePart>, &mut bool)> = subagents
@@ -9672,9 +7893,6 @@ async fn drive_run(
                     &frozen_subagent_docs,
                 );
             }
-            // A Done landing on a PARKED session with nothing streamed (the
-            // idle reaper's or an interrupt's own teardown) has no entry to
-            // finalize — writing one would leave an empty aborted stub.
             let nothing_streamed = writer.is_none() && folded.is_empty();
             if !nothing_streamed {
                 match finish_segment(
@@ -9696,32 +7914,19 @@ async fn drive_run(
                 inner.note_message(&chat_id, &folded_text(&folded));
             }
             exec_correlator.finalize_turn(&inner.journal, &chat_id, cli_grant_active);
-            // The turn's session has now seen the transcript through its reply.
             if let Some((session_id, cwd)) = &run_session {
                 Inner::note_provider_session(&doc, harness_id, session_id, cwd, None);
             }
             if *status == DoneStatus::Completed {
-                // A cleanly completed turn resets the auto-resume revival
-                // budget: only consecutive crash-revive-crash cycles spend it.
                 inner.journal.clear_resume_attempts(&chat_id);
             }
-            // Exchange completed on an untitled chat → name it (fire-and-forget;
-            // interrupted/errored turns never trigger naming).
             if *status == DoneStatus::Completed
                 && let Some(titles) = inner.titles.get()
             {
                 titles.maybe_generate(&chat_id, harness_id, &user_prompt, &run_cwd);
             }
-            // A turn stopped in place: the runtime lives on, parked like a
-            // completed turn. Steers it had accepted but not yet delivered
-            // were cancelled with the turn (never delivered, never
-            // confirmed) — drop them, or they would hold the parked session
-            // Working forever.
             let stopped_in_place =
                 *status == DoneStatus::Interrupted && stops_turn_in_place && !interrupted;
-            // A steer that stopped the turn to be read at once
-            // (`SessionsEngine::steer_now`) takes them to deliver again
-            // ahead of itself: they were sent first, and still go.
             if stopped_in_place
                 && let Some((ledger, redeliver_on_stop, redeliver)) = lock(&inner.runs)
                     .get(&chat_id)
@@ -9739,11 +7944,6 @@ async fn drive_run(
                     lock(&redeliver).extend(cancelled);
                 }
             }
-            // An accepted steer awaiting its boundary owns the continuation:
-            // the previous Done is an internal handoff, not a completion ping.
-            // So does a message the user already sent that is still on its
-            // way (see `continues_with_sent_message`); rows the user queued
-            // themselves still notify.
             let pending_steer = inner.has_pending_steers(&chat_id, &run_id);
             let completed_turn = (*status == DoneStatus::Completed
                 && !interrupted
@@ -9751,9 +7951,6 @@ async fn drive_run(
                 && !pending_steer
                 && !inner.continues_with_sent_message(&chat_id))
             .then(|| entry_id.clone());
-            // PERSISTENT SESSION: a cleanly completed turn on a steerable
-            // harness PARKS instead of ending — child + mailbox stay warm for
-            // the next routed dispatch; per-turn state resets for it.
             if (*status == DoneStatus::Completed || stopped_in_place)
                 && steerable
                 && !interrupted
@@ -9763,15 +7960,11 @@ async fn drive_run(
                 dirty = false;
                 entry_id = new_id();
                 segment_started = now_ms();
-                // Resume-retry is strictly a first-turn concern.
                 saw_session_started = true;
                 idle_since = Some(tokio::time::Instant::now());
                 reap_deferred_until = None;
                 self_continued_turn = false;
                 let outcome = (!pending_steer && turn_was_active).then_some(*status);
-                // A finished turn whose agent waits on background work that
-                // will wake it parks into a wait: Waiting, its completion
-                // held back (see [`ParkedWait`]).
                 let on = waiting_on.borrow_and_update().clone();
                 if completed_turn.is_some() && !on.is_empty() {
                     let since = Utc::now();
@@ -9786,8 +7979,6 @@ async fn drive_run(
                     continue;
                 }
                 wait = None;
-                // Accepted steers still own this runtime. Publishing Idle
-                // here lets the ordinary queue overtake that continuation.
                 inner.set_status_with_completion(
                     &chat_id,
                     if pending_steer {
@@ -9802,7 +7993,6 @@ async fn drive_run(
                 continue;
             }
             final_completed_turn = completed_turn;
-            // Retiring an already parked process is not a new turn outcome.
             final_outcome = turn_was_active.then_some(*status);
             let turn_limit = limit_signal.take();
             if *status == DoneStatus::Errored && !interrupted {
@@ -9827,15 +8017,9 @@ async fn drive_run(
         }
     };
 
-    // Revoke the run's CLI grant (and every derived child grant) BEFORE
-    // draining final dispatches and revealing any withheld parent/subagent
-    // Execs. Grant revocation synchronously closes the dispatch observer gate,
-    // guaranteeing no post-drain CLI observation can ever arrive for this run.
     drop(_mcp_grant);
     drop(_extra_mcp_grants);
 
-    // Drain any last-moment CLI dispatches BEFORE revealing withheld parent
-    // segments, finalizing remaining subagents, and authorizing journal reads.
     {
         let final_dispatches = inner.take_auth_tool_dispatches(&chat_id, active_grant_id);
         if !final_dispatches.is_empty() {
@@ -9864,9 +8048,6 @@ async fn drive_run(
             );
         }
     }
-    // Reveal withheld parent segments in place once CLI provenance is closed
-    // (ordinary commands show real command/output/resolved; suppressed commands
-    // show `"zeron [redacted]"` or host-authenticated MCP identity).
     for mut seg in withheld_parent_segments.drain(..) {
         exec_correlator.redact_suppressed_parts(&chat_id, &mut seg.folded);
         let rendered = render_parts(&seg.folded);
@@ -9896,8 +8077,6 @@ async fn drive_run(
             );
         }
     }
-    // Any subagent still streaming when the run ends freezes as-is: the
-    // parent process is gone, so nothing more can arrive on this stream.
     for (parent_id, mut sink) in subagents.drain() {
         let doc_id = sink.doc_id.clone();
         for seg in &mut sink.withheld_segments {
@@ -9919,15 +8098,9 @@ async fn drive_run(
             );
         }
     }
-    // Only now — after the CLI grant is revoked, final observations are
-    // drained, and parent/subagent docs are revealed/redacted — record final
-    // `ToolOutputDecision::Allowed` entries for remaining ordinary Execs.
     exec_correlator.finalize_run(&inner.journal, &chat_id);
     inner.set_running_subagents(&chat_id, Vec::new());
-    // The runtime is gone, and its background processes with it.
     inner.set_background_tasks(&chat_id, Vec::new());
-    // So is anything it waited on. A wait's held end stands, unless the
-    // person stopped the run.
     if let Some(parked) = wait.take() {
         if !interrupted && final_completed_turn.is_none() {
             final_completed_turn = parked.completed_turn;
@@ -9938,9 +8111,6 @@ async fn drive_run(
     lock(&inner.wait_state).remove(&chat_id);
     inner.set_blocked_on_wait(&chat_id, false);
 
-    // Claim any accepted-but-unconfirmed steers BEFORE the handle goes away:
-    // a routed send that raced this exit either finds its entry gone (we own
-    // it — re-dispatched below) or reclaims it and starts a fresh run itself.
     let orphans: Vec<RoutedSteer> = lock(&inner.runs)
         .get(&chat_id)
         .filter(|h| h.run_id == run_id)
@@ -9959,8 +8129,6 @@ async fn drive_run(
             final_outcome,
         ),
     }
-    // A Stop cancels the messages it found waiting; one accepted after it
-    // began is still the user's next message and must run.
     let orphans: Vec<RoutedSteer> = if inner
         .shutting_down
         .load(std::sync::atomic::Ordering::Acquire)
@@ -9972,12 +8140,6 @@ async fn drive_run(
         orphans
     };
     if !orphans.is_empty() {
-        // The dying run accepted these into its mailbox but never confirmed a
-        // Steered boundary (idle-reaper race, a mid-turn error discarding
-        // queued boundary steers, a parked child death). Their user entries
-        // are already in the transcript — a message that shows as sent must
-        // never silently not run. Re-dispatch each as a fresh turn
-        // (write_user_message dedupes by id; resume is engine-injected).
         let engine = SessionsEngine {
             inner: inner.clone(),
         };
@@ -10042,8 +8204,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// A live row is restamped often enough for shipped readers' 45 s gate,
-    /// no oftener; a row parked idle with nothing running is never touched.
     #[test]
     fn liveness_touches_only_rows_that_expire_once_a_heartbeat_old() {
         let now = Utc::now();
@@ -10053,8 +8213,6 @@ pub(crate) mod tests {
             assert!(!touch_due(&session_at(status, now - ms(beat - 1)), now));
             assert!(touch_due(&session_at(status, now - ms(beat)), now));
         }
-        // A due row is stored by the next check: at most 30 s apart, which
-        // leaves shipped readers' 45 s gate 15 s for delivery and skew.
         let check = HEARTBEAT_CHECK.as_millis() as i64;
         assert!(beat + check <= 30_000);
         assert!(beat + check + 15_000 <= zeron_proto::view::SESSION_STALE_MS);
@@ -10241,9 +8399,6 @@ pub(crate) mod tests {
         assert!(!journal.contains("secret"));
     }
 
-    /// A picture read again in a chat (another call, another subagent) is
-    /// the same file, not a copy per read; another chat's is its own; and a
-    /// chat's files share its prefix, for whatever clears a chat's away.
     #[test]
     fn a_chats_tool_pictures_are_one_file_each_under_its_prefix() {
         let png = b"\x89PNG one";
@@ -10352,7 +8507,6 @@ pub(crate) mod tests {
         let journal =
             serde_json::to_string(&sessions.inner.journal.replay("chat", 0).unwrap()).unwrap();
         assert!(!journal.contains(png_b64));
-        // (As the journal's JSON writes it: a Windows path's `\` escaped.)
         let stored = serde_json::to_string(&preview_paths[0]).unwrap();
         assert!(journal.contains(stored.trim_matches('"')), "{journal}");
 
@@ -10384,8 +8538,6 @@ pub(crate) mod tests {
             }] if preview_paths.is_empty() && image_payloads.is_empty()
         ));
 
-        // Paths an adapter put on a result are not the engine's copies: they
-        // never reach the doc, with stored pictures or without.
         for payloads in [
             Vec::new(),
             vec![zeron_proto::ToolResultImage {
@@ -10445,8 +8597,6 @@ pub(crate) mod tests {
         ));
     }
 
-    /// The backwards journal scan must answer exactly what the old full forward
-    /// replay did: newest non-empty id, cwd from the governing `SessionStarted`.
     #[tokio::test]
     async fn journal_harness_session_matches_forward_scan() {
         fn started(id: &str, cwd: &str) -> AgentEvent {
@@ -10470,7 +8620,6 @@ pub(crate) mod tests {
         fn text() -> AgentEvent {
             AgentEvent::TextDelta { text: "t".into() }
         }
-        /// The pre-change implementation, verbatim, over a forward replay.
         fn forward(events: Vec<(u64, AgentEvent)>) -> Option<(String, String)> {
             let mut current_cwd = String::new();
             let mut found: Option<(String, String)> = None;
@@ -10496,7 +8645,6 @@ pub(crate) mod tests {
             found
         }
 
-        /// (chat id, journaled events, expected `(session id, cwd)`).
         type Case = (
             &'static str,
             Vec<AgentEvent>,
@@ -10581,7 +8729,6 @@ pub(crate) mod tests {
                 .map(|(id, cwd, _)| (id, cwd));
             assert_eq!(found, want, "{chat}");
         }
-        // Torn tail: the last complete SessionStarted still governs.
         let path = dir.path().join("journals").join("started-only.jsonl");
         let mut f = std::fs::OpenOptions::new().append(true).open(path).unwrap();
         std::io::Write::write_all(&mut f, b"{\"seq\":3,\"event\":{\"type\":\"done\"").unwrap();
@@ -10591,9 +8738,6 @@ pub(crate) mod tests {
         );
     }
 
-    /// Auto on an agent that ignores the access mode (Cursor, Pi) would run
-    /// with full access: refused. Where a stricter mode exists, or Auto is
-    /// offered, or full access was asked for outright, the run goes ahead.
     #[test]
     fn auto_is_refused_where_it_would_become_full_access() {
         use zeron_proto::AccessMode::{self, *};
@@ -10606,7 +8750,6 @@ pub(crate) mod tests {
         assert!(auto_unavailable(&asking(Auto, true), &[FullAccess]).is_none());
         assert!(auto_unavailable(&asking(Auto, false), &AccessMode::ALL).is_none());
         assert!(auto_unavailable(&asking(Auto, false), &AccessMode::WITH_AUTO).is_none());
-        // The other modes keep their old fallback.
         assert!(auto_unavailable(&asking(Supervised, false), &[FullAccess]).is_none());
     }
 
@@ -10811,11 +8954,9 @@ pub(crate) mod tests {
         assert!(config.can_route(HarnessId::Grok, &follow_up));
         assert!(!config.can_route(HarnessId::Devin, &follow_up));
 
-        // Images ride the mailbox: they never force a replacement runtime.
         follow_up.attachments.push("/tmp/image.png".into());
         assert!(config.can_route(HarnessId::Grok, &follow_up));
 
-        // Another client's spelling of the same option value is the same runtime.
         let mut spelled = initial.clone();
         spelled
             .model_options
@@ -10848,8 +8989,6 @@ pub(crate) mod tests {
             .insert("fastMode".into(), serde_json::json!(false));
         let config = RuntimeConfig::new(HarnessId::ClaudeCode, &initial, claude());
 
-        // The CLI never reads the sandbox level; an option that launches no
-        // flag in either spelling is the same runtime.
         let mut follow_up = initial.clone();
         follow_up.sandbox = SandboxLevel::DangerFullAccess;
         follow_up.model_options.clear();
@@ -10890,7 +9029,6 @@ pub(crate) mod tests {
         let long_chat = "c".repeat(100);
         let long = subagent_doc_id(&long_chat, &"t".repeat(64));
         assert!(long.len() <= 128, "{}", long.len());
-        // Distinct inputs stay distinct.
         assert_ne!(
             subagent_doc_id("chat", "a:b"),
             subagent_doc_id("chat", "a:c")
@@ -10922,14 +9060,10 @@ pub(crate) mod tests {
             withheld_segments: Vec::new(),
             dirty: true,
         };
-        // Nothing to write is still a completed flush — left set, the flag
-        // holds the run loop's commit guard open on a past deadline.
         sink.flush("dev-test", false);
         assert!(!sink.dirty);
     }
 
-    /// Feed-by-hand harness: the test pushes wire events through a channel
-    /// and decides when the stream ends.
     struct FeedHarness {
         feed: Mutex<Option<mpsc::UnboundedReceiver<AgentEvent>>>,
     }
@@ -10972,9 +9106,6 @@ pub(crate) mod tests {
         }
     }
 
-    // A tagged subagent event that folds to NO parts used to leave its sink
-    // dirty forever: the commit branch's guard stayed true on a deadline in
-    // the past and the run loop burned a core until real content arrived.
     #[tokio::test]
     async fn empty_subagent_events_commit_once_per_window_not_per_tick() {
         use super::*;
@@ -11002,9 +9133,6 @@ pub(crate) mod tests {
             assistant_message_id: "a1".into(),
         })
         .unwrap();
-        // A background subagent's shape: its spawn's turn ends, and it speaks
-        // after the parent's last commit window, so its sink wakes with the
-        // parent clean, parked and past its deadline.
         feed.send(AgentEvent::ToolCall {
             id: "tool-1".into(),
             call: zeron_proto::ToolCall::Unknown {
@@ -11015,8 +9143,6 @@ pub(crate) mod tests {
         .unwrap();
         feed.send(done(DoneStatus::Completed)).unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(3 * STREAM_COMMIT_MS)).await;
-        // Empty events trickling in inside one window: the first must arm it
-        // rather than commit, and no later one commits on its own.
         for _ in 0..12 {
             feed.send(AgentEvent::Subagent {
                 parent_tool_use_id: "tool-1".into(),
@@ -11027,8 +9153,6 @@ pub(crate) mod tests {
             .unwrap();
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
-        // Well past several commit windows with the stream still open: the
-        // loop must idle between commits, not spin on a past deadline.
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
         let ticks = FLUSH_TICKS.with(|t| t.get());
         assert!(
@@ -11045,10 +9169,6 @@ pub(crate) mod tests {
         core.sessions.shutdown().await;
     }
 
-    /// The badge counts what the lanes card lists: this chat's spawn chips.
-    /// In the live claude 2.1.310 shape a forked skill streams under its
-    /// Skill call, and each agent it spawns under that agent's own call, a
-    /// chip of the skill's doc (#999: a chat badged "3" over an empty card).
     #[tokio::test]
     async fn running_subagents_count_only_this_chats_spawn_chips() {
         use super::*;
@@ -11079,9 +9199,6 @@ pub(crate) mod tests {
         };
         for event in [
             started(),
-            // The Skill call, then its task start re-decoding it. A frame
-            // tagged before the re-decode stays foreign until the spawn
-            // folds, and the sink opens for the frames after it.
             call("skill-1", "Skill"),
             tagged("skill-1", text("early")),
             call("skill-1", "Agent: /fanout"),
@@ -11095,7 +9212,6 @@ pub(crate) mod tests {
             tagged("skill-1", call("nested-2", "Agent: bravo")),
             tagged("nested-1", text("sleeping")),
             tagged("nested-2", text("sleeping")),
-            // A `forked-command-*` id no chip carries (a typed fork's, after its turn).
             tagged("forked-command-fanout", text("the fork, replayed")),
             text("fanned out"),
         ] {
@@ -11113,8 +9229,6 @@ pub(crate) mod tests {
         };
         let skill_doc = subagent_doc_id(chat, "skill-1");
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
-        // The closing text commits after everything before it was routed, and
-        // the skill's doc holds the agents it spawned, as chips.
         while !parts_of(chat)
             .iter()
             .any(|p| matches!(p, MessagePart::Text { text, .. } if text == "fanned out"))
@@ -11174,7 +9288,6 @@ pub(crate) mod tests {
         AgentEvent::TextDelta { text: s.into() }
     }
 
-    /// `turn_tail` over events given oldest first, as they were journaled.
     fn tail_of(mut events: Vec<AgentEvent>, closed: bool) -> TurnTail {
         events.reverse();
         turn_tail(events.into_iter(), closed)
@@ -11182,10 +9295,8 @@ pub(crate) mod tests {
 
     #[test]
     fn turn_tail_reads_the_last_turn_only() {
-        // Started, never streamed: the provider has not worked on it.
         let tail = tail_of(vec![done(DoneStatus::Completed), started()], false);
         assert_eq!(tail, TurnTail::default());
-        // Streamed output: reached. An empty heartbeat alone does not count.
         assert!(tail_of(vec![started(), text("partial")], false).reached_provider);
         assert!(
             !tail_of(
@@ -11194,7 +9305,6 @@ pub(crate) mod tests {
             )
             .reached_provider
         );
-        // Output of an EARLIER turn (before its Done) is not this turn's.
         let tail = tail_of(
             vec![
                 started(),
@@ -11205,13 +9315,11 @@ pub(crate) mod tests {
             false,
         );
         assert!(!tail.reached_provider);
-        // A shutdown closed the journal: its own Done is skipped, not the boundary.
         let tail = tail_of(
             vec![started(), text("partial"), done(DoneStatus::Interrupted)],
             true,
         );
         assert!(tail.reached_provider && !tail.finished);
-        // A steer boundary confirms the steered prompt reached the runtime.
         let steered = AgentEvent::Steered {
             assistant_message_id: None,
             next_assistant_message_id: None,
@@ -11238,7 +9346,6 @@ pub(crate) mod tests {
             .awaiting_input
         );
         assert!(tail_of(vec![asked("q1"), answered("q1"), asked("q2")], false).awaiting_input);
-        // Only a parked session's subagent traffic after its Done: finished.
         let sub = AgentEvent::Subagent {
             parent_tool_use_id: "t".into(),
             event: Box::new(text("bg")),
@@ -11301,8 +9408,6 @@ pub(crate) mod tests {
                 "{kind:?}"
             );
         }
-        // A refused permission only right after the CLI was rewritten: a
-        // CLI that lost its execute bit never starts, however often retried.
         let denied = HarnessError::Io(Error::from(ErrorKind::PermissionDenied));
         assert!(transient_start_failure(&denied, true));
         assert!(!transient_start_failure(&denied, false));
@@ -11322,7 +9427,6 @@ pub(crate) mod tests {
             &HarnessError::Protocol("bad frame".into()),
             true
         ));
-        // A sharing violation (antivirus scanning a just-updated CLI).
         assert_eq!(
             transient_start_failure(&HarnessError::Io(Error::from_raw_os_error(32)), false),
             cfg!(windows)
@@ -11378,9 +9482,6 @@ pub(crate) mod tests {
         assert!(nudge.ends_with("<request>\nrefactor the parser\n</request>"));
     }
 
-    /// [`FeedHarness`] that also hands the test its run's [`TurnControl`],
-    /// to play the runtime's part: waking its agent, listing background
-    /// agents and processes, starting a wake turn.
     struct WakeHarness {
         feed: Mutex<Option<mpsc::UnboundedReceiver<AgentEvent>>>,
         turn: Arc<Mutex<Option<TurnControl>>>,
@@ -11433,11 +9534,7 @@ pub(crate) mod tests {
         pub(crate) _dir: tempfile::TempDir,
     }
 
-    /// A run on [`WakeHarness`] whose runtime wakes its agent (`wakes`),
-    /// started and mid-turn. The grace a wait gets once its work is gone is
-    /// short here (`ZERON_WAKE_GRACE_MS`, read per run).
     pub(crate) async fn wake_rig(chat: &'static str, wakes: bool) -> WakeRig {
-        // SAFETY: tests only; nothing reads this but the run loop, per run.
         unsafe { std::env::set_var("ZERON_WAKE_GRACE_MS", "300") };
         let (feed, rx) = mpsc::unbounded_channel();
         let turn_slot = Arc::new(Mutex::new(None));
@@ -11479,7 +9576,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// The session as the rig's engine says it once things settle.
     pub(crate) async fn settled(rig: &WakeRig) -> Session {
         tokio::time::sleep(std::time::Duration::from_millis(120)).await;
         rig.core.sessions.session_status(rig.chat).expect("a session row")
@@ -11613,8 +9709,6 @@ pub(crate) mod tests {
         assert_eq!(waits_on(&s), ["ag1"]);
         assert_eq!(s.last_completed_turn, None, "a wait is no finish");
 
-        // The agent reports back: the roster drains, the runtime wakes its
-        // agent, and the chat is Working from that moment.
         rig.turn.set_background_agents(Vec::new());
         rig.turn.set_background(0);
         rig.turn.note_wake();
@@ -11622,7 +9716,6 @@ pub(crate) mod tests {
         assert_eq!(s.status, SessionStatus::Working);
         assert!(s.waiting.is_none());
 
-        // The wake turn's own end is the one finish.
         rig.feed.send(AgentEvent::TextDelta { text: "all done".into() }).unwrap();
         rig.feed.send(done(DoneStatus::Completed)).unwrap();
         let s = settled(&rig).await;
@@ -11665,7 +9758,6 @@ pub(crate) mod tests {
         rig.feed.send(done(DoneStatus::Completed)).unwrap();
         let s = settled(&rig).await;
         assert_eq!(waits_on(&s), ["tests"], "the dev server left running is no wait");
-        // The person: Stop waiting.
         assert!(rig.core.sessions.stop_waiting(rig.chat));
         tokio::time::sleep(std::time::Duration::from_millis(400)).await;
         let s = settled(&rig).await;
@@ -11729,7 +9821,6 @@ pub(crate) mod tests {
         rig.turn.set_background_agents(vec![waiting_agent("ag1")]);
         rig.feed.send(done(DoneStatus::Completed)).unwrap();
         assert_eq!(waits_on(&settled(&rig).await), ["ag1"]);
-        // The runtime goes (its stream ends: crashed, or its process exited).
         drop(rig.feed);
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         let s = rig.core.sessions.session_status(rig.chat).unwrap();
@@ -11739,8 +9830,6 @@ pub(crate) mod tests {
         rig.core.sessions.shutdown().await;
     }
 
-    /// What a turn revived on boot waits on before it dispatches: the port its
-    /// Zeron tools dial. An engine serving none goes on at the limit.
     #[tokio::test(start_paused = true)]
     async fn the_wait_for_the_port_gives_up_at_its_limit_wakes_as_it_is_recorded_and_is_over_after() {
         use std::time::Duration;
@@ -11753,12 +9842,10 @@ pub(crate) mod tests {
         );
         let limit = Duration::from_secs(10);
 
-        // No port, none coming: the whole limit, then on without one.
         let start = Instant::now();
         sessions.ipc_port_ready(limit).await;
         assert_eq!(start.elapsed(), limit);
 
-        // The port recorded midway: the wait ends then, not at the limit.
         let start = Instant::now();
         let waiting = tokio::spawn({
             let sessions = sessions.clone();
@@ -11770,14 +9857,11 @@ pub(crate) mod tests {
         waiting.await.unwrap();
         assert_eq!(start.elapsed(), Duration::from_secs(3));
 
-        // Recorded already: no wait at all.
         let start = Instant::now();
         sessions.ipc_port_ready(limit).await;
         assert_eq!(start.elapsed(), Duration::ZERO);
     }
 
-    /// An engine that knows it serves no port says so, and the wait for one
-    /// ends then rather than at its limit.
     #[tokio::test(start_paused = true)]
     async fn the_wait_for_the_port_ends_when_none_is_coming() {
         use std::time::Duration;
@@ -11790,7 +9874,6 @@ pub(crate) mod tests {
         );
         let limit = Duration::from_secs(10);
 
-        // Said midway: the wait ends then.
         let start = Instant::now();
         let waiting = tokio::spawn({
             let sessions = sessions.clone();
@@ -11802,7 +9885,6 @@ pub(crate) mod tests {
         waiting.await.unwrap();
         assert_eq!(start.elapsed(), Duration::from_secs(2));
 
-        // Said already: no wait at all.
         let start = Instant::now();
         sessions.ipc_port_ready(limit).await;
         assert_eq!(start.elapsed(), Duration::ZERO);
@@ -11860,9 +9942,6 @@ pub(crate) mod tests {
             })
             .unwrap();
 
-        // Both warm-start and run dispatch inject identical ZERON_RUN_FILE
-        // (preserving warm.env == request.env across warm-start claims),
-        // with no KEY/SECRET/TOKEN substring so Codex preserves it.
         let mut warm_env = BTreeMap::new();
         let mut run_env = BTreeMap::new();
         sessions.inner.inject_mcp_cli_env(&mut warm_env, Some(&grant));
@@ -11878,8 +9957,6 @@ pub(crate) mod tests {
         assert_eq!(run_json["url"].as_str(), Some(endpoint.url().as_str()));
         assert_eq!(run_json["token"].as_str(), Some(grant.token()));
 
-        // CLI-first default: Claude / Codex FullAccess get `mcp: None` + CLI instructions,
-        // while sandboxed Codex (`Auto` / `Supervised`) gets the 2-tool compact MCP bridge.
         if !legacy_mcp_enabled() {
             let full_req = RunRequest {
                 prompt: "hi".into(),
@@ -11952,8 +10029,6 @@ pub(crate) mod tests {
                     .is_some_and(|s| s.contains("zeron_discover") && s.contains("zeron_call"))
             );
 
-            // When CLI shim setup failed, CliOnly falls back to MCP transport instead of
-            // launching an agent with broken CLI instructions.
             sessions.set_cli_shim_ready(false);
             let fallback_claude = sessions.inner.build_zeron_tools(
                 "chat-1",
@@ -11966,9 +10041,6 @@ pub(crate) mod tests {
             assert!(fallback_claude.mcp.is_some());
             sessions.set_cli_shim_ready(true);
 
-            // Claude in Supervised still runs CLI-only on Unix (0 MCP tools!), and
-            // safely falls back to LegacyMcp where peer-authenticated local transport
-            // is unavailable.
             let mut claude_sup = sandboxed_req.clone();
             claude_sup.access = zeron_proto::AccessMode::Supervised;
             let claude_setup = sessions.inner.build_zeron_tools(
@@ -11998,9 +10070,6 @@ pub(crate) mod tests {
                 assert!(claude_setup.run_file.is_none());
             }
 
-            // Expected extra_mcp digest MUST match stamped extra_mcp even when
-            // managed remote servers are configured (so parked restricted Codex
-            // sessions are never falsely discarded on subsequent turns).
             let (stamped_auto, _scoped_grants) = sessions
                 .inner
                 .extra_mcp_servers(Some(grant.origin()), codex_auto.include_managed_external_mcp);
@@ -12014,9 +10083,6 @@ pub(crate) mod tests {
             );
         }
 
-        // By default (pooled mode, ZERON_DIRECT_MCP unset), managed external
-        // servers are served via McpClientPool instead of being stamped directly
-        // into RunRequest::extra_mcp.
         if !direct_mcp_enabled() {
             assert!(
                 sessions
@@ -12056,14 +10122,10 @@ pub(crate) mod tests {
             );
         }
 
-        // Dropping the grant removes the private run file.
         drop(grant);
         assert!(!run_file.exists());
     }
 
-    /// Finding #9: authenticated dispatch metadata stamps durable tool identity
-    /// and suppresses private output tails even for opaque/wrapped shell calls,
-    /// and `format_history_prompt` / `render_parts` preserve that privacy.
     #[test]
     fn authenticated_dispatch_stamps_durable_tool_identity_and_suppresses_shell_tail() {
         let mut folded = Vec::new();
@@ -12088,10 +10150,8 @@ pub(crate) mod tests {
                 exit_code: Some(0),
             },
         );
-        // Before stamping, generic Exec kept the tail.
         assert!(matches!(&folded[0], MessagePart::Tool { output: Some(_), .. }));
 
-        // Authenticated dispatch overrides durable identity and strips tail.
         let dispatch = zeron_mcp::AuthenticatedToolDispatch {
             server: "zeron".into(),
             tool: "send_message".into(),
@@ -12103,8 +10163,6 @@ pub(crate) mod tests {
             execution_key: Some("ek-1".into()),
         };
         apply_authenticated_dispatches(&mut folded, Some("exec-1"), None, &[dispatch], false);
-        // Reusing completed ID "exec-1" now pushes a second part; verify the
-        // first suppressed part remains privacy-suppressed and redacted.
         fold_event_into_parts(
             &mut folded,
             &AgentEvent::ToolCall {
@@ -12151,8 +10209,6 @@ pub(crate) mod tests {
         assert!(output_bytes.is_none());
         assert!(exit_code.is_none());
 
-        // History prompt replay also sanitizes wrapped Zeron CLI calls AND
-        // privacy-suppressed opaque wrappers.
         let entry = SessionMessageEntry {
             id: "m1".into(),
             role: MessageRole::Assistant,
@@ -12223,21 +10279,6 @@ pub(crate) mod tests {
         assert!(prompt.contains("zeron [redacted]"), "{prompt}");
     }
 
-    /// Findings #2, #4, #5, #6 (Round 5):
-    /// - Host-authenticated `exec_id` stamps ONLY that exact execution (even
-    ///   when pre-open) without disturbing sibling Execs.
-    /// - Native MCP (`from_cli: false`) and foreign-run `grant_id` are ignored.
-    /// - Withholding before first sync prevents raw unresolved `Exec` fields
-    ///   from touching `SessionDoc` during mid-turn flushes.
-    /// - A sole open recognized direct `zeron` CLI invocation accounts for its
-    ///   matching dispatch without poisoning unrelated shell history (`git status`).
-    /// - Ambiguous run-level dispatches suppress ALL plausible executions
-    ///   (earlier closed Execs, currently open Execs, later-opening Execs, AND
-    ///   already-committed prior-turn `SessionDoc` parts) without guessing a
-    ///   definitive `ToolCall::Mcp`, and deduplicate policy writes so repeated
-    ///   dispatches never amplify disk I/O.
-    /// - `SessionsEngine::read_tool_output` fails closed when the doc host is
-    ///   unavailable or the tool part is absent/pending/suppressed.
     #[tokio::test]
     async fn exec_cli_correlator_and_read_tool_output_enforce_provenance_and_fail_closed() {
         let dir = tempfile::tempdir().unwrap();
@@ -12253,7 +10294,6 @@ pub(crate) mod tests {
         let parent_doc = SessionDoc::init(chat).unwrap();
         let no_frozen = std::collections::HashSet::new();
 
-        // 1. Native MCP (from_cli = false) and foreign-run grant_id must be ignored.
         sessions.inner.note_auth_tool_dispatch(
             chat,
             zeron_mcp::AuthenticatedToolDispatch {
@@ -12288,10 +10328,6 @@ pub(crate) mod tests {
             "native MCP and foreign-grant dispatches must never enter active Exec correlation"
         );
 
-        // 2. Host-authenticated `(exec_doc_id, execution_key)` arriving pre-open
-        //    stamps ONLY that exact execution and leaves an unrelated sibling
-        //    Exec untouched, AND withholding before first sync hides raw Exec
-        //    fields mid-turn.
         let mut folded = Vec::new();
         let mut correlator = ExecCliCorrelator::for_grant(active_grant);
         let auth_call = AgentEvent::ToolCall {
@@ -12356,7 +10392,6 @@ pub(crate) mod tests {
             &journal,
             chat,
         );
-        // Mid-turn withheld render MUST NOT expose raw command, output, or resolved!
         let withheld = render_parts_with_policy(&folded, true);
         assert!(matches!(
             &withheld[0],
@@ -12369,10 +10404,8 @@ pub(crate) mod tests {
                 ..
             } if command == "running…" && k == &other_key
         ));
-        // Pending under CLI grant until grant revocation (`finalize_run`).
         assert_eq!(journal.tool_output_decision(chat, &other_key).unwrap(), None);
 
-        // Now `exec-auth` opens and gets its exact pre-open authenticated identity!
         fold_event_into_parts(&mut folded, &auth_call);
         stamp_execution_key(&mut folded, "exec-auth", &auth_key);
         correlator.on_exec_open(
@@ -12398,7 +10431,6 @@ pub(crate) mod tests {
             journal.tool_output_decision(chat, &auth_key).unwrap(),
             Some(crate::run_journal::ToolOutputDecision::Suppressed)
         );
-        // Commit Turn 1 withheld into `parent_doc` while the CLI grant stays live.
         let withheld_t1 = finish_segment(
             &parent_doc,
             None,
@@ -12415,21 +10447,12 @@ pub(crate) mod tests {
             "parent segment with unresolved Exec must remain withheld while CLI grant is live"
         );
         correlator.finalize_turn(&journal, chat, true);
-        // Finding #1 (Round 7): While the CLI grant is STILL live, `other_key`
-        // MUST stay pending (`None`) — NOT `Allowed` — across turn boundaries!
         assert_eq!(
             journal.tool_output_decision(chat, &other_key).unwrap(),
             None,
             "unfinished CLI run must NOT write Allowed at parent turn settlement while grant is live"
         );
 
-        // 2b. Finding #1 (Round 6): An earlier opaque Exec (`./bg.sh &`) closes,
-        //     then a recognized `zeron mcp call linear list_issues` opens, and an
-        //     unattributed run-level `linear/list_issues` dispatch arrives (which
-        //     could be from the earlier opaque Exec's background descendant while
-        //     the recognized command exits without dispatching). Without host-bound
-        //     attribution, the correlator MUST fail closed and suppress BOTH the
-        //     earlier opaque Exec and committed Turn 1 history!
         let mut folded_bg = Vec::new();
         let bg_call = AgentEvent::ToolCall {
             id: "bg-1".into(),
@@ -12538,7 +10561,6 @@ pub(crate) mod tests {
             journal.tool_output_decision(chat, &cli_key).unwrap(),
             Some(crate::run_journal::ToolOutputDecision::Suppressed)
         );
-        // Verify Turn 1's ALREADY-COMMITTED part in `parent_doc` was redacted in place!
         let persisted_t1 = parent_doc.read_entries().unwrap();
         let t1_other = persisted_t1[0]
             .parts
@@ -12563,8 +10585,6 @@ pub(crate) mod tests {
             Some(crate::run_journal::ToolOutputDecision::Suppressed)
         );
 
-        // 3. Delayed / ambiguous run-level CLI dispatch + state-transition
-        //    deduplication + Finding #5 dispatch buffer overflow:
         let mut folded2 = Vec::new();
         let mut keys2 = HashMap::new();
         for (id, cmd, out) in [
@@ -12598,9 +10618,6 @@ pub(crate) mod tests {
                 correlator.on_exec_close(chat, id, &k, true, DrainedCliDispatches::default(), &mut folded2, &mut no_subs, &journal, chat);
             }
         }
-        // Overflow per-grant buffer (>64 host-bound dispatches for an unrelated key):
-        // even though every kept dispatch has a host key, the 65th overflowed and
-        // lost attribution evidence -> MUST fail closed across E0 & E1!
         for i in 0..65 {
             sessions.inner.note_auth_tool_dispatch(
                 chat,
@@ -12621,8 +10638,6 @@ pub(crate) mod tests {
         let obs = correlator.observe_dispatches(overflowed, &mut folded2, &mut no_subs, &journal, chat);
         redact_committed_docs(&sessions.inner, chat, &parent_doc, &no_frozen, &obs.redact_committed);
 
-        // Verify state-transition deduplication: a second ambiguous dispatch
-        // MUST NOT append redundant lines to `{chat}.tool-policy`!
         let policy_path = crate::run_journal::journal_paths(&dir.path().join("journals"), chat)
             .unwrap()
             .tool_policy;
@@ -12650,7 +10665,6 @@ pub(crate) mod tests {
             "repeated ambiguous dispatches must not amplify policy writes for already-suppressed keys"
         );
 
-        // E2's ToolCall arrives AFTER the dispatch was already drained!
         let e2_call = AgentEvent::ToolCall {
             id: "e2".into(),
             call: zeron_proto::ToolCall::Exec {
@@ -12720,8 +10734,6 @@ pub(crate) mod tests {
             );
         }
 
-        // 4. `SessionsEngine::read_tool_output` fails closed when doc_host is
-        //    unavailable (never falls through to raw journal output).
         journal
             .append_with_execution_key(
                 chat,
@@ -12765,16 +10777,6 @@ pub(crate) mod tests {
         );
     }
 
-    /// Finding #3 & #4 (Round 6):
-    /// - A per-execution child grant binds `(exec_doc_id, execution_key)` — NOT
-    ///   raw provider-local tool IDs — so two sibling subagents reusing the
-    ///   exact same provider-local tool ID `"t1"` never cross-contaminate:
-    ///   dispatching through real HTTP for subagent B's host key stamps ONLY
-    ///   subagent B while leaving subagent A untouched and `Allowed`.
-    /// - Dropping the parent run grant immediately revokes the child grant.
-    /// - Public `SessionsEngine::read_tool_output` disambiguates reused tool IDs
-    ///   via `execution_key`, rejects mismatched keys, and fails closed on
-    ///   legacy requests (`None`) when `tool_id` is ambiguous.
     #[tokio::test]
     async fn child_exec_grant_dispatches_through_real_http_observer_into_persisted_doc() {
         let dir = tempfile::tempdir().unwrap();
@@ -12826,8 +10828,6 @@ pub(crate) mod tests {
             .unwrap();
         let active_grant_id = Some(parent_grant.run_grant_id());
 
-        // Mint distinct host execution keys for TWO sibling subagents using the
-        // EXACT SAME provider-local tool ID `"t1"`.
         let mut correlator = ExecCliCorrelator::for_grant(active_grant_id);
         let sub_a_call = AgentEvent::ToolCall {
             id: "t1".into(),
@@ -12858,7 +10858,6 @@ pub(crate) mod tests {
         assert_eq!(child_grant.exec_doc_id(), Some(sub_b_doc.as_str()));
         assert_eq!(child_grant.execution_key(), Some(key_b.as_str()));
 
-        // Send a REAL HTTP CLI dispatch (`X-Zeron-Cli: 1`) using subagent B's child grant.
         let http = reqwest::Client::new();
         let call_body = serde_json::json!({
             "jsonrpc": "2.0",
@@ -12877,8 +10876,6 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(resp.status(), reqwest::StatusCode::OK);
 
-        // The observer MUST retain the child dispatch under `active_grant_id`
-        // carrying `(sub_b_doc, key_b)` — never colliding with subagent A's `"t1"`.
         let drained = sessions.inner.take_auth_tool_dispatches(chat, active_grant_id);
         assert_eq!(drained.dispatches.len(), 1);
         assert!(!drained.overflowed);
@@ -12892,7 +10889,6 @@ pub(crate) mod tests {
         let mut sub_a_dirty = false;
         let mut sub_b_dirty = false;
 
-        // Open BOTH sibling subagents with the SAME tool_id `"t1"` (subagent A first!).
         fold_event_into_parts(&mut sub_a_folded, &sub_a_call);
         stamp_execution_key(&mut sub_a_folded, "t1", &key_a);
         correlator.on_subagent_event(
@@ -12948,10 +10944,6 @@ pub(crate) mod tests {
             fold_event_into_parts(folded_ref, &res);
             correlator.on_subagent_event(doc_id, &res, Some(key), true, folded_ref, &journal, chat);
         }
-        // Finding #1 (Round 7): While parent grant is still live, parent turn
-        // settlement keeps `key_a` pending (`None`) while `key_b` is immediately
-        // `Suppressed`. Only after parent grant revocation (`finalize_run`) does
-        // `key_a` become `Allowed`.
         correlator.finalize_turn(&journal, chat, true);
         assert_eq!(
             journal.tool_output_decision(chat, &key_a).unwrap(),
@@ -12963,7 +10955,6 @@ pub(crate) mod tests {
             Some(crate::run_journal::ToolOutputDecision::Suppressed)
         );
 
-        // Dropping the parent run grant MUST immediately revoke the child grant!
         drop(parent_grant);
         let revoked_resp = http
             .post(server.url())
@@ -13008,10 +10999,6 @@ pub(crate) mod tests {
             Some(crate::run_journal::ToolOutputDecision::Suppressed)
         );
 
-        // Finding #4 (Round 6): Reused tool ID `"dup-t1"` across two runs in
-        // the SAME chat doc: explicit `execution_key` reads the EXACT selected
-        // execution, mismatched key fails closed, and legacy request (`None`)
-        // fails closed with `NotAvailable` when `tool_id` is ambiguous!
         let handle = doc_host.open(chat).unwrap();
         let mut two_parts = Vec::new();
         for (entry_id, cmd, key, out_text) in [
@@ -13086,10 +11073,6 @@ pub(crate) mod tests {
         doc_host.shutdown_workers().await;
     }
 
-    /// Finding #27: operational `blocked_on_wait` is driven strictly by
-    /// authenticated wait IDs through guard drop — never by parsed shell text
-    /// and never wiped by a zero open-tools event while an authenticated wait
-    /// is still active.
     #[test]
     fn operational_wait_state_requires_authenticated_wait_and_survives_zero_open_tools() {
         let dir = tempfile::tempdir().unwrap();
@@ -13108,46 +11091,29 @@ pub(crate) mod tests {
                 .unwrap_or(false)
         };
 
-        // 1. Open shell tools without any authenticated wait must NEVER mark blocked.
         sessions.inner.update_open_tools_wait_state(chat, 1);
         assert!(!is_blocked(), "unauthenticated tool must never set blocked_on_wait");
 
-        // 2. Authenticated wait enters while 1 tool is open -> blocked_on_wait = true.
         sessions.inner.note_auth_blocking_wait(chat, 101, true);
         assert!(is_blocked());
 
-        // 3. Another concurrent non-wait tool opens (2 open, 1 auth wait) -> not exclusively blocked.
         sessions.inner.update_open_tools_wait_state(chat, 2);
         assert!(!is_blocked());
 
-        // 4. Spurious/raced zero open-tools event MUST NOT clear active authenticated wait!
         sessions.inner.update_open_tools_wait_state(chat, 0);
         assert!(
             is_blocked(),
             "active authenticated wait must remain blocked when open_tools drops to 0"
         );
 
-        // 5. Duplicate exit for an unrelated wait ID does not clear wait 101.
         sessions.inner.note_auth_blocking_wait(chat, 999, false);
         assert!(is_blocked());
 
-        // 6. Wait 101 guard drops -> blocked_on_wait clears cleanly.
         sessions.inner.note_auth_blocking_wait(chat, 101, false);
         assert!(!is_blocked());
         assert!(!lock(&sessions.inner.wait_state).contains_key(chat));
     }
 
-    /// Findings #1, #7, and #10 (Round 7):
-    /// - (#1) Output release and parent/subagent reveal stay pending across
-    ///   parent turn boundaries while a CLI grant is live (`ReadToolOutput`
-    ///   fails closed, parent doc & subagent sidecar show `"running…"` with
-    ///   `resolved: false`, and `.tool-policy` stays pending until grant drop
-    ///   and `finalize_run`).
-    /// - (#7) A steered `SubagentSink` (`push_user` while withheld) preserves
-    ///   pre-steer ordinary commands and reveals them cleanly at teardown.
-    /// - (#10) Pre-open child-grant evidence keyed by `(grant_id, doc_id, key)`
-    ///   survives parent `finalize_turn(..., true)` and binds when the
-    ///   background subagent's `ToolCall` arrives.
     #[tokio::test]
     async fn round7_grant_release_boundary_steered_subagent_and_preopen_child_evidence() {
         use zeron_doc::fold_event_into_parts;
@@ -13176,7 +11142,6 @@ pub(crate) mod tests {
         let mut correlator = ExecCliCorrelator::for_grant(grant_id);
         let mut no_subs: Vec<(&str, &mut Vec<MessagePart>, &mut bool)> = Vec::new();
 
-        // --- (#1) Parent Turn 1 runs an ordinary Exec while CLI grant is live ---
         let p_call = AgentEvent::ToolCall {
             id: "p1".into(),
             call: zeron_proto::ToolCall::Exec {
@@ -13239,7 +11204,6 @@ pub(crate) mod tests {
         .unwrap()
         .expect("parent segment with unresolved Exec must be retained withheld");
 
-        // --- (#7) Subagent runs ordinary pre-steer Exec, then gets steered ---
         let sub_handle = doc_host.open(&sub_doc_id).unwrap();
         let mut sink = SubagentSink {
             doc_id: sub_doc_id.clone(),
@@ -13305,12 +11269,10 @@ pub(crate) mod tests {
         );
         sink.dirty = true;
         sink.flush("host", true);
-        // Steer the subagent while CLI grant is live!
         sink.push_user("host", "follow up", true);
         assert!(sink.has_unresolved_execs());
         assert_eq!(sink.withheld_segments.len(), 1);
 
-        // --- (#10) Pre-open child-grant dispatch arrives BEFORE parent settles ---
         let bg_call = AgentEvent::ToolCall {
             id: "s2".into(),
             call: zeron_proto::ToolCall::Exec {
@@ -13345,12 +11307,8 @@ pub(crate) mod tests {
             chat,
         );
 
-        // Parent Turn 1 settles while CLI grant is STILL live!
         correlator.finalize_turn(&journal, chat, true);
 
-        // Verify (#1): BOTH parent doc AND subagent doc remain withheld with
-        // `resolved: false`, `.tool-policy` stays pending (`None`), and
-        // `ReadToolOutput` fails closed for BOTH parent and subagent!
         assert_eq!(journal.tool_output_decision(chat, &p_key).unwrap(), None);
         assert_eq!(journal.tool_output_decision(chat, &s1_key).unwrap(), None);
         let parent_entries_live = parent_handle.doc().read_entries().unwrap();
@@ -13378,8 +11336,6 @@ pub(crate) mod tests {
             "ReadToolOutput must fail closed on withheld subagent part while grant is live"
         );
 
-        // Verify (#10): Background subagent's `ToolCall` arrives AFTER parent
-        // `finalize_turn` — pre-open child evidence MUST survive and bind!
         fold_event_into_parts(&mut sink.folded, &bg_call);
         stamp_execution_key(&mut sink.folded, "s2", &bg_key);
         correlator.on_subagent_event(
@@ -13407,7 +11363,6 @@ pub(crate) mod tests {
             Some(crate::run_journal::ToolOutputDecision::Suppressed)
         );
 
-        // --- Teardown after CLI grant drops: reveal parent & subagent, then finalize_run ---
         correlator.redact_suppressed_parts(chat, &mut withheld_parent.folded);
         SegmentWriter::resume(
             parent_handle.doc(),
@@ -13423,7 +11378,6 @@ pub(crate) mod tests {
         let revealed_sub_json = sink.finish("host", MessageStatus::Complete, false).unwrap();
         correlator.finalize_run(&journal, chat);
 
-        // Verify (#1) post-reveal parent doc & ReadToolOutput:
         let parent_entries_final = parent_handle.doc().read_entries().unwrap();
         assert!(matches!(
             &parent_entries_final[0].parts[0],
@@ -13440,8 +11394,6 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(parent_chunk.text, "PARENT_OK");
 
-        // Verify (#7) steered subagent preserved pre-steer ordinary command AND
-        // kept post-steer authenticated MCP tool suppressed!
         let sub_entries: Vec<SessionMessageEntry> =
             serde_json::from_str(&revealed_sub_json).unwrap();
         assert!(

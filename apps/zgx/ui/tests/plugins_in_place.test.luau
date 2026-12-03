@@ -1,9 +1,3 @@
--- Settings → Plugins follows the engine's list in place: a plugin arriving,
--- a new version, one turned off, edited after it was allowed, or failing
--- to load leaves every row (and its own) the same node, and swaps only
--- what's at its end. The switch, Remove and New plugin ask the host. On
--- the page in ui/plugins_fixture.luau.
-
 local function node(app: any, kind: string, label: string): string?
 	for line in app:tree():gmatch("[^\n]+") do
 		if line:find(` {kind} "{label}"`, 1, true) then
@@ -13,7 +7,6 @@ local function node(app: any, kind: string, label: string): string?
 	return nil
 end
 
--- A row's node: the row is the Settings group child holding the name.
 local function row(app: any, name: string): string?
 	for line in app:tree():gmatch("[^\n]+") do
 		if line:find(`"{name}"`, 1, true) and line:find("text", 1, true) then
@@ -48,7 +41,6 @@ test("a plugin arriving, a new version and a status change keep every row", func
 	expect(compact).never.to_be_nil()
 	expect(focus).never.to_be_nil()
 
-	-- One dropped in: it waits for you, the rest stay.
 	app:command("arrive")
 	app:frames(20)
 	expect(app:has('role:button "Review"')).to_be(true)
@@ -57,14 +49,12 @@ test("a plugin arriving, a new version and a status change keep every row", func
 	expect(`focus @{row(app, "Focus")}`).to_be(`focus @{focus}`)
 	expect(`switch @{node(app, "switch", "Focus")}`).to_be(`switch @{focus_switch}`)
 
-	-- A new version: its badge, in place.
 	app:command("bump")
 	app:frames(20)
 	expect(app:tree()).to_contain("1.1.0")
 	expect(`focus @{row(app, "Focus")}`).to_be(`focus @{focus}`)
 	expect(`switch @{node(app, "switch", "Focus")}`).to_be(`switch @{focus_switch}`)
 
-	-- Edited after it was allowed: Review where its switch was, the row the same.
 	app:command("tamper")
 	app:frames(20)
 	expect(app:has('role:switch "Focus"')).to_be(false)
@@ -72,7 +62,6 @@ test("a plugin arriving, a new version and a status change keep every row", func
 	expect(`focus @{row(app, "Focus")}`).to_be(`focus @{focus}`)
 	expect(`compact @{row(app, "Compact sidebar")}`).to_be(`compact @{compact}`)
 
-	-- One that can't load says why, and offers its folder.
 	app:command("break")
 	app:frames(20)
 	expect(app:tree()).to_contain("permission Zeron doesn")
@@ -81,7 +70,6 @@ end)
 
 test("the switch, Review and Remove ask the host", function()
 	local app = open()
-	-- (Asked once the knob has landed: time passes in a wait, not frames.)
 	local function landed()
 		app:wait("#the-knob-lands", { timeout_ms = 400 })
 		app:frames(10)
@@ -125,8 +113,6 @@ test("search narrows the list and Yours holds only yours", function()
 	expect(app:has('role:switch "Focus"')).to_be(false)
 end)
 
--- New plugin and Install… are off the page for now: their tests are
--- kept, not run, until they come back (`later` → `test`).
 local function later(_name: string, _body: () -> ()) end
 
 later("with none, it says how to get one, and New plugin makes one of yours", function()
@@ -143,9 +129,6 @@ later("with none, it says how to get one, and New plugin makes one of yours", fu
 	expect(app:has('role:switch "My plugin"')).to_be(true)
 end)
 
--- (No "Not shown in this template" line: it misfired on places that exist
--- only for a moment, a hover card's, and said nothing a person could act
--- on. The row keeps its description.)
 test("a plugin aiming at an element the template in use dropped keeps its description", function()
 	local app = open()
 	app:command("hidden")
@@ -162,17 +145,11 @@ end)
 
 test("the list changing under an open page asks nothing of the host", function()
 	local app = open()
-	-- Every way the engine's list moves while the page is open: one
-	-- arriving, a new version, one allowed or declined in its window, one
-	-- turned off and on elsewhere, one edited after it was allowed, one
-	-- failing to load, one removed.
 	for _, change in { "arrive", "bump", "allowed", "declined", "engine_off", "engine_on", "engine_off", "tamper", "break" } do
 		app:command(change)
 		app:frames(10)
 	end
-	-- Nothing was decided, turned on or off, reviewed or removed.
 	expect(app:state("calls")).to_be("")
-	-- And what shows follows the list: declined asks for review again.
 	expect(app:has('role:button "Review"')).to_be(true)
 end)
 
@@ -216,7 +193,6 @@ test("Zeron's own says so, shows what it can do, and can be turned off, not remo
 	app:frames(20)
 	local tree = app:tree()
 	expect(tree).to_contain("by Zeron")
-	-- (What it can do on a line of its own under the description, whole.)
 	expect(tree).to_contain("Your sessions' pull requests.")
 	expect(tree).to_contain('"by Zeron"')
 	expect(tree).to_contain('text "It can see your pull')
@@ -232,7 +208,6 @@ test("narrow, one of Zeron's own still shows all it's allowed, wrapped under its
 	app:resize(560, 900)
 	app:frames(20)
 	local line = string.match(app:tree(), '[^\n]*text "It can see your pull[^\n]*') or ""
-	-- Wrapped past one line, not faded at the row's end.
 	local h = tonumber(string.match(line, " %-?%d+,%-?%d+ %d+x(%d+)")) or 0
 	expect(h > 20).to_be(true)
 end)
@@ -274,7 +249,6 @@ test("Install takes a link and the plugin arrives waiting for Review", function(
 	app:click('role:dialog >> role:button "Install"')
 	app:frames(20)
 	expect(app:state("calls")).to_contain("install:ada/clock")
-	-- On its way: the dialog stays, its Install working.
 	expect(app:state("plugins_installing")).to_be(true)
 	expect(app:state("plugins_install_busy")).to_be(true)
 	app:command("installed")
@@ -292,11 +266,9 @@ test("an install that fails keeps the dialog, to try again", function()
 	app:frames(10)
 	app:command("install_failed")
 	app:frames(20)
-	-- (Why, in a toast; the dialog kept, its link as typed.)
 	expect(app:state("plugins_installing")).to_be(true)
 	expect(app:state("plugins_install_busy")).to_be(false)
 	expect(app:has('role:dialog >> role:button "Install"')).to_be(true)
-	-- GitHub turning requests away says so, in the locale's words.
 	expect(app:state("calls")).to_contain("toast:GitHub is turning away requests from this device for now. Try again later")
 	expect(app:state("calls")).never.to_contain("rate_limited")
 end)
@@ -307,16 +279,13 @@ test("one Zeron can't vouch for says Unverified by its version, and where it cam
 		local _, n = string.gsub(app:tree(), '"Unverified"', "")
 		return n
 	end
-	-- Zeron's own, yours and a verified author's: never.
 	app:command("builtin")
 	app:frames(20)
 	expect(badges()).to_be(0)
-	-- Someone Zeron can't vouch for: one badge, theirs.
 	app:command("arrive")
 	app:frames(20)
 	expect(badges()).to_be(1)
 	expect(app:tree()).to_contain("Unknown author")
-	-- Where it came from, once known, in place of "Unknown author".
 	app:command("ping_from_github")
 	app:frames(20)
 	expect(app:tree()).to_contain("From github.com/eve/ping")
@@ -325,9 +294,6 @@ test("one Zeron can't vouch for says Unverified by its version, and where it cam
 end)
 
 
--- While the account's setup isn't finished the engine answers no plugin
--- call: the page says to finish it, and the list arrives once it is (the
--- host watches again, src/engine/rpc.rs `watch_set_up`), no relaunch.
 test("with the account's setup unfinished it says so, and the plugins load once it's done", function()
 	local app = open()
 	app:command("setup_incomplete")

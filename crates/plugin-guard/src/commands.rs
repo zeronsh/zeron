@@ -1,39 +1,3 @@
-//! A plugin's programs ("commands"): the ones its manifest names
-//! (`"commands": ["gh"]`), run as you when it asks (`zeron.run(program,
-//! args, { cwd, stdin, timeout, env })`). One runner for the engine's
-//! services and the app's windows, so both hold a plugin to the same rules.
-//!
-//!   { program, args = { … }, cwd?, stdin?, timeout?, env? }
-//!     → { status, stdout, stderr }   (status -1: stopped at its timeout)
-//!
-//! **What this is.** A program named in `commands` runs as you. Most
-//! programs can run others or write any file (`sh`, `python3`, `node`,
-//! `git clone … ~/.config/…`, `gh release download -O ~/.zshrc`), so
-//! naming one is native power by another name: [`risk`] says so, and
-//! consent asks for it every time, worded "can do anything you can".
-//!
-//! **What this holds anyway**, so the plain one-liners a reviewer or a
-//! person wouldn't expect from "runs git" don't work:
-//! - no shell: each argument reaches the program as it is;
-//! - the program is found by its name on your login shell's PATH, never a
-//!   path, and the plugin can't change PATH;
-//! - `env`: only harmless variables ([`ENV_ALLOWED`], and `ZERON_PLUGIN_…`
-//!   names of the plugin's own), never one that changes what runs or what
-//!   loads (`GIT_*` but a few, `BASH_ENV`, `NODE_OPTIONS`, `PERL5OPT`,
-//!   `PYTHON*`, `GH_CONFIG_DIR`, `*_PRELOAD`, `DYLD_*`, `LD_*`, `PATH`, …);
-//! - git ([`git_args`]): only git's own commands (no aliases, no
-//!   `git-<x>` from the PATH), no `-c` but harmless keys, no
-//!   `--config-env`, `--exec-path`, `-p`, no `--upload-pack`/
-//!   `--receive-pack`/`--exec`/`--output`/`--template`/…, no `-C` outside
-//!   the run's folder, `git config` read-only; and every git run (and every
-//!   git that `gh` starts) has `core.fsmonitor=false`, hooks off
-//!   (`core.hooksPath=/dev/null`), `protocol.ext.allow=never`, no system
-//!   config, no pager, no editor, no prompt;
-//! - gh ([`gh_args`]): only gh's own commands (no aliases or extensions),
-//!   never `alias`, `extension`, `codespace`, `auth` but `auth status`
-//!   (without the token), `config` but reading non-token keys, and no git
-//!   flags passed through `repo clone`/`repo fork`.
-
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -42,9 +6,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value as Json, json};
 
-/// What a run prints, kept at most (each of stdout and stderr).
 pub const MAX_OUTPUT: u64 = 16 * 1024 * 1024;
-/// A run's longest wait unless it asks less, and the most it may ask.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
 pub const MAX_TIMEOUT: Duration = Duration::from_secs(300);
 
@@ -53,8 +15,6 @@ const SEPARATOR: char = ';';
 #[cfg(not(windows))]
 const SEPARATOR: char = ':';
 
-/// A program a manifest may name to run (`commands`): its name alone, as
-/// it's found on the PATH, never a path (`gh`, `git`, `node`, `python3`).
 pub fn valid_name(name: &str) -> bool {
     let bytes = name.as_bytes();
     (1..=64).contains(&bytes.len())
@@ -62,20 +22,12 @@ pub fn valid_name(name: &str) -> bool {
         && bytes.iter().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-'))
 }
 
-/// How much a program named in `commands` can do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Risk {
-    /// It neither runs other programs nor writes files (it may read
-    /// them): `date`, `uname`, `cat`, `jq`.
     Contained,
-    /// It can do anything you can: a shell, an interpreter, git, gh, or
-    /// any program not known to be contained. Asked every time, never
-    /// granted without asking, and worded "can do anything you can".
     Anything,
 }
 
-/// Programs known to neither run others nor write files, by
-/// [`normalized`] name. Everything else is [`Risk::Anything`].
 const CONTAINED: &[&str] = &[
     "basename", "cat", "cksum", "cut", "date", "df", "dirname", "du", "echo", "false", "file", "grep", "head",
     "hostname", "id", "jq", "ls", "md5", "md5sum", "nproc", "printenv", "printf", "ps", "pwd", "readlink",
@@ -83,43 +35,29 @@ const CONTAINED: &[&str] = &[
     "uptime", "wc", "which", "whoami",
 ];
 
-/// What `program` can do (see [`Risk`]).
 pub fn risk(program: &str) -> Risk {
     if CONTAINED.contains(&normalized(program).as_str()) { Risk::Contained } else { Risk::Anything }
 }
 
-/// Whether any of a manifest's `commands` can do anything you can.
 pub fn any_can_do_anything(commands: &[String]) -> bool {
     commands.iter().any(|c| risk(c) == Risk::Anything)
 }
 
-/// Shells and interpreters, by [`normalized`] name without a version: naming
-/// one lets a plugin run anything at all, so the rules below hold nothing back
-/// and the words for it are plain.
 const FULL_CONTROL: &[&str] = &[
     "ash", "bash", "bun", "cmd", "csh", "dash", "deno", "elixir", "erl", "fish", "ksh", "lua", "luajit", "node", "nodejs",
     "osascript", "perl", "php", "powershell", "pwsh", "python", "pypy", "ruby", "sh", "swift", "tclsh",
     "tcsh", "wscript", "cscript", "zsh",
 ];
 
-/// Whether naming `program` gives a plugin full control of your computer: a
-/// shell or an interpreter (`python3`, `python3.12`, `node`, `sh`), which run
-/// whatever they're given. Every one is [`Risk::Anything`], as anything unknown
-/// is; this says which of those to say it of plainly.
 pub fn full_control(program: &str) -> bool {
     let name = normalized(program);
     FULL_CONTROL.contains(&name.as_str()) || FULL_CONTROL.contains(&name.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.'))
 }
 
-/// Whether `program` is one this runner holds to rules of its own (`git`,
-/// `gh`: [`git_args`], [`gh_args`]), so it's said as what it does rather than
-/// as anything you can do. It's still [`Risk::Anything`], and always asked.
 pub fn held_to_its_own_rules(program: &str) -> bool {
     matches!(family(program), Family::Git | Family::Gh)
 }
 
-/// A program's name as the system finds it: lowercase (macOS and Windows
-/// find `Git` as `git`), without a Windows extension.
 pub fn normalized(program: &str) -> String {
     let lower = program.to_ascii_lowercase();
     for ext in [".exe", ".cmd", ".bat", ".com"] {
@@ -133,7 +71,6 @@ pub fn normalized(program: &str) -> String {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Family {
     Git,
-    /// `git-lfs`, `git-upload-pack`, `scalar`: git's own config applies.
     GitTool,
     Gh,
     Other,
@@ -149,12 +86,6 @@ fn family(name: &str) -> Family {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Environment
-
-/// Variables a run may set, by exact name: words and formatting, git's
-/// identity and prompts, gh's quiet switches. Nothing that names a program,
-/// a file to load, a config to read, or a host.
 pub const ENV_ALLOWED: &[&str] = &[
     "LANG",
     "LANGUAGE",
@@ -184,7 +115,6 @@ pub const ENV_ALLOWED: &[&str] = &[
     "GIT_COMMITTER_NAME",
     "GIT_COMMITTER_EMAIL",
     "GIT_COMMITTER_DATE",
-    // (Checked: a `.index` file in a git folder; see `git_index_path`.)
     "GIT_INDEX_FILE",
     "GH_PROMPT_DISABLED",
     "GH_NO_UPDATE_NOTIFIER",
@@ -192,11 +122,8 @@ pub const ENV_ALLOWED: &[&str] = &[
     "GH_REPO",
 ];
 
-/// The plugin's own variables: nothing else reads these.
 pub const ENV_OWN_PREFIX: &str = "ZERON_PLUGIN_";
 
-/// A run's own environment variables (`env = { LC_ALL = "C" }`), set over
-/// yours: allowed names ([`ENV_ALLOWED`] or `ZERON_PLUGIN_…`), and text.
 pub fn env_of(asked: &Json) -> Result<Vec<(String, String)>, String> {
     let Some(env) = asked.get("env").filter(|e| !e.is_null()) else {
         return Ok(Vec::new());
@@ -232,9 +159,6 @@ pub fn env_of(asked: &Json) -> Result<Vec<(String, String)>, String> {
     Ok(out)
 }
 
-/// An index file of a plugin's own: an absolute `….index` path whose folder
-/// is a repository's git folder (it holds `HEAD`). Writing one can't reach
-/// anything but that repository.
 fn git_index_path(value: &str) -> bool {
     let path = Path::new(value);
     path.is_absolute()
@@ -243,24 +167,13 @@ fn git_index_path(value: &str) -> bool {
         && path.parent().is_some_and(|dir| dir.join("HEAD").is_file())
 }
 
-/// Config every git (and every git `gh` starts) runs with: no filesystem
-/// monitor to run, no `ext::` transport, no pager.
 pub const GIT_HARDENED: &[(&str, &str)] = &[("core.fsmonitor", "false"), ("protocol.ext.allow", "never"), ("core.pager", "cat")];
 
-/// And hooks off: for every run but one of [`GIT_HOOKED`] in a checkout of
-/// yours (`trusted`), where git runs the repository's hooks as it always
-/// does (a commit's pre-commit, a push's pre-push).
 pub const GIT_NO_HOOKS: (&str, &str) = ("core.hooksPath", "/dev/null");
 
-/// git's commands whose hooks are yours to keep (they commit, merge, move
-/// a branch or push): run with the repository's hooks in a trusted checkout.
 pub const GIT_HOOKED: &[&str] =
     &["commit", "merge", "pull", "push", "rebase", "cherry-pick", "revert", "am", "switch", "checkout"];
 
-/// The variables a git-family run gets over the plugin's: [`GIT_HARDENED`]
-/// (and, unless `hooks`, [`GIT_NO_HOOKS`]) as command-line config
-/// (`GIT_CONFIG_COUNT`, after any of yours), no system config, nothing to
-/// open (pager, editor) or ask.
 fn git_env(hooks: bool) -> Vec<(String, String)> {
     let mut out = Vec::new();
     let start: usize = std::env::var("GIT_CONFIG_COUNT").ok().and_then(|n| n.parse().ok()).unwrap_or(0);
@@ -283,16 +196,6 @@ fn git_env(hooks: bool) -> Vec<(String, String)> {
     out
 }
 
-// ---------------------------------------------------------------------------
-// git
-
-/// git's own commands a plugin may run. Built-in names can't be aliases
-/// (git refuses an alias that hides one), and nothing here runs a program
-/// its arguments name. Missing on purpose: `archive`, `bundle`,
-/// `checkout-index`, `credential`, `daemon`, `difftool`, `fast-import`,
-/// `filter-branch`, `for-each-repo`, `help`, `hook`, `instaweb`,
-/// `maintenance`, `mergetool`, `send-email`, `upload-pack`, … and any
-/// `git <x>` that would run `git-<x>` from the PATH.
 const GIT_COMMANDS: &[&str] = &[
     "add", "am", "annotate", "apply", "bisect", "blame", "branch", "cat-file", "check-attr", "check-ignore",
     "check-mailmap", "check-ref-format", "checkout", "cherry", "cherry-pick", "clean", "clone", "commit",
@@ -306,9 +209,6 @@ const GIT_COMMANDS: &[&str] = &[
     "verify-commit", "verify-pack", "verify-tag", "version", "whatchanged", "worktree", "write-tree",
 ];
 
-/// `--<name>` options refused after git's command, and any abbreviation of
-/// one (git takes a unique prefix): each runs a program it names, writes a
-/// file anywhere, or reads config from an argument.
 const GIT_REFUSED_LONG: &[&str] = &[
     "upload-pack",
     "receive-pack",
@@ -326,7 +226,6 @@ const GIT_REFUSED_LONG: &[&str] = &[
     "import-marks",
 ];
 
-/// Short options refused after a given command (in any cluster: `-qc`).
 fn git_refused_short(command: &str) -> &'static [char] {
     match command {
         "clone" => &['c', 'u'],
@@ -338,8 +237,6 @@ fn git_refused_short(command: &str) -> &'static [char] {
     }
 }
 
-/// `-c key=value` keys a plugin may set: how git prints and words things,
-/// who it says you are. None names a program or a file.
 fn git_safe_config(key: &str, value: &str) -> bool {
     let key = key.to_ascii_lowercase();
     if value.contains(['\n', '\0']) {
@@ -353,7 +250,6 @@ fn git_safe_config(key: &str, value: &str) -> bool {
         | "merge.conflictstyle" | "pull.rebase" | "pull.ff" | "rebase.autostash" | "fetch.prune" | "gc.auto"
         | "maintenance.auto" | "advice.detachedhead" => true,
         "core.pager" => value == "cat",
-        // (What every run has anyway, said again.)
         "core.fsmonitor" => value == "false",
         "core.hookspath" => value == "/dev/null",
         "protocol.ext.allow" => value == "never",
@@ -361,8 +257,6 @@ fn git_safe_config(key: &str, value: &str) -> bool {
     }
 }
 
-/// `path` (from `base` when relative) with `.` and `..` worked out
-/// lexically; none if it climbs past the root.
 fn resolved(base: Option<&Path>, path: &str) -> Option<PathBuf> {
     let joined = match base {
         _ if Path::new(path).is_absolute() => PathBuf::from(path),
@@ -385,26 +279,18 @@ fn resolved(base: Option<&Path>, path: &str) -> Option<PathBuf> {
     Some(out.iter().collect())
 }
 
-/// Lexically: `path` (from `cwd` when relative) inside `cwd`.
 fn inside(cwd: &Path, path: &str) -> bool {
     resolved(Some(cwd), path).is_some_and(|p| p.starts_with(cwd))
 }
 
-/// What a git run a plugin may make does.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GitRun {
-    /// Its command (`commit`), none for `git --version`.
     pub command: Option<String>,
-    /// The folder it works in (the run's, after any `-C`), when known.
     pub dir: Option<PathBuf>,
-    /// It names its git folder or work tree (`--git-dir`, `--work-tree`):
-    /// what it works on isn't `dir` alone.
     pub elsewhere: bool,
 }
 
 impl GitRun {
-    /// Whether it runs the repository's hooks: one of [`GIT_HOOKED`], in a
-    /// folder `trusted` says is a checkout of yours.
     pub fn hooks(&self, trusted: &dyn Fn(&Path) -> bool) -> bool {
         !self.elsewhere
             && self.command.as_deref().is_some_and(|c| GIT_HOOKED.contains(&c))
@@ -412,12 +298,9 @@ impl GitRun {
     }
 }
 
-/// git's arguments, if a plugin may run them (`cwd`: the run's folder):
-/// what the run does, or why it may not. See the module's notes.
 pub fn git_args(args: &[String], cwd: Option<&Path>) -> Result<GitRun, String> {
     let mut run = GitRun { dir: cwd.map(Path::to_path_buf), ..GitRun::default() };
     let refuse = |why: String| Err(format!("Zeron doesn't run git that way: {why}"));
-    // A folder git is pointed at: inside the run's folder, when it has one.
     let check_dir = |flag: &str, dir: &str| -> Result<(), String> {
         match cwd {
             Some(cwd) if !inside(cwd, dir) => Err(format!(
@@ -431,10 +314,9 @@ pub fn git_args(args: &[String], cwd: Option<&Path>) -> Result<GitRun, String> {
         }
     };
     let mut i = 0;
-    // git's own options, before its command.
     let command = loop {
         let Some(arg) = args.get(i) else {
-            return Ok(run); // (`git`, `git --version`: nothing runs.)
+            return Ok(run);
         };
         i += 1;
         let arg = arg.as_str();
@@ -547,22 +429,17 @@ pub fn git_args(args: &[String], cwd: Option<&Path>) -> Result<GitRun, String> {
     }
 }
 
-// ---------------------------------------------------------------------------
-// gh
-
-/// gh's own commands a plugin may run (never an alias or an extension).
 const GH_COMMANDS: &[&str] = &[
     "api", "attestation", "auth", "browse", "cache", "completion", "config", "gist", "gpg-key", "issue", "label",
     "org", "pr", "project", "release", "repo", "ruleset", "run", "search", "secret", "ssh-key", "status",
     "variable", "version", "workflow",
 ];
 
-/// gh's arguments, if a plugin may run them.
 pub fn gh_args(args: &[String]) -> Result<(), String> {
     let refuse = |why: &str| Err(format!("Zeron doesn't run gh that way: {why}"));
     let words: Vec<&str> = args.iter().map(String::as_str).filter(|a| !a.starts_with('-')).collect();
     let Some(&command) = words.first() else {
-        return Ok(()); // (`gh --version`.)
+        return Ok(());
     };
     if args.first().is_some_and(|a| a.starts_with('-') && a != "--version" && a != "--help") {
         return refuse("gh's command comes first");
@@ -597,11 +474,6 @@ pub fn gh_args(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// Running
-
-/// Your login shell's PATH, read once, then the process's and the usual
-/// places programs are installed.
 fn user_path() -> &'static str {
     static PATH: OnceLock<String> = OnceLock::new();
     PATH.get_or_init(|| {
@@ -642,7 +514,6 @@ fn executable(path: &Path) -> bool {
     path.is_file()
 }
 
-/// Where `name` is on `path`: the first executable file of that name.
 fn find(name: &str, path: &str) -> Option<PathBuf> {
     let names: Vec<String> = if cfg!(windows) {
         ["", ".exe", ".cmd", ".bat"].iter().map(|ext| format!("{name}{ext}")).collect()
@@ -655,22 +526,14 @@ fn find(name: &str, path: &str) -> Option<PathBuf> {
         .find(|p| executable(p))
 }
 
-/// Run what `asked` says, if `allowed` names its program and the rules
-/// above let it: the answer, or why it wasn't run. Blocks: call it off the
-/// async runtime (or the window's thread).
-/// Every git runs with hooks off.
 pub fn run(asked: &Json, allowed: &[String]) -> Result<Json, String> {
     run_on(asked, allowed, user_path(), &|_| false)
 }
 
-/// [`run`], where a git that commits, merges or pushes ([`GIT_HOOKED`]) in
-/// a folder `trusted` says is a checkout of yours (a chat's, a project's)
-/// runs the repository's hooks, as git does when you run it.
 pub fn run_trusting(asked: &Json, allowed: &[String], trusted: &dyn Fn(&Path) -> bool) -> Result<Json, String> {
     run_on(asked, allowed, user_path(), trusted)
 }
 
-/// [`run_trusting`], finding programs on `path`.
 pub fn run_on(asked: &Json, allowed: &[String], path: &str, trusted: &dyn Fn(&Path) -> bool) -> Result<Json, String> {
     let program = asked["program"].as_str().unwrap_or_default();
     if !valid_name(program) || !allowed.iter().any(|a| a == program) {
@@ -701,8 +564,6 @@ pub fn run_on(asked: &Json, allowed: &[String], path: &str, trusted: &dyn Fn(&Pa
     let env = env_of(asked)?;
     let found =
         find(program, path).ok_or_else(|| format!("\"{program}\" isn't installed on this device (or isn't on your PATH)"))?;
-    // What runs, by its name and by the file it really is (a link named
-    // `g` to git is git).
     let real = std::fs::canonicalize(&found).ok();
     let real_name = real.as_deref().and_then(Path::file_name).and_then(|n| n.to_str()).unwrap_or(program);
     let families = [family(program), family(real_name)];
@@ -722,7 +583,6 @@ pub fn run_on(asked: &Json, allowed: &[String], path: &str, trusted: &dyn Fn(&Pa
     for (key, value) in env {
         command.env(key, value);
     }
-    // (Over the plugin's: git, and the git gh starts, always hardened.)
     if is(Family::Git) || is(Family::GitTool) || is(Family::Gh) {
         for (key, value) in git_env(hooks) {
             command.env(key, value);
@@ -731,12 +591,10 @@ pub fn run_on(asked: &Json, allowed: &[String], path: &str, trusted: &dyn Fn(&Pa
     if let Some(cwd) = &cwd {
         command.current_dir(cwd);
     }
-    // (No console of its own: run from a windowless app, gh and git would
-    // each open one on Windows.)
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        command.creation_flags(0x08000000); // CREATE_NO_WINDOW
+        command.creation_flags(0x08000000);
     }
     let stdin = asked["stdin"].as_str().map(str::to_string);
     command.stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() });
@@ -747,7 +605,6 @@ pub fn run_on(asked: &Json, allowed: &[String], path: &str, trusted: &dyn Fn(&Pa
         .unwrap_or(DEFAULT_TIMEOUT);
     let mut child = command.spawn().map_err(|e| format!("\"{program}\" didn't start: {e}"))?;
     if let (Some(text), Some(mut pipe)) = (stdin, child.stdin.take()) {
-        // (Written beside the wait: a program reading slowly can't stall it.)
         std::thread::spawn(move || {
             let _ = pipe.write_all(text.as_bytes());
         });

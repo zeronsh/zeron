@@ -1,4 +1,3 @@
-//! Exercise the actual creation interval, not just cleanup after successful spawn.
 use super::*;
 use std::io::BufRead;
 use std::os::windows::io::AsHandle;
@@ -9,8 +8,6 @@ use windows_sys::Win32::System::Threading::{
     OpenProcess, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, TerminateProcess,
 };
 
-// Safety net for failed assertions: kill only the fixture process whose owned
-// handle we acquired while it was alive, never by a recycled PID.
 struct FixtureProcess(OwnedHandle);
 impl Drop for FixtureProcess {
     fn drop(&mut self) {
@@ -38,8 +35,6 @@ fn parked_command() -> Command {
 #[test]
 fn parked_child_helper() {
     if let Ok(handle) = std::env::var("ZERON_TEST_INHERITED_EVENT") {
-        // Signal only if the parent's sentinel handle accidentally survived the
-        // launch allow-list. Handle reuse in this child cannot signal that event.
         unsafe {
             windows_sys::Win32::System::Threading::SetEvent(handle.parse::<usize>().unwrap() as _)
         };
@@ -67,10 +62,6 @@ fn eof_command(marker: &std::path::Path) -> Command {
     command
 }
 
-/// The teardown's grace is for an agent about to exit on stdin EOF. A child
-/// with no stdin pipe, or whose stdin is still held, is terminated at once
-/// (`opencode serve` reads no stdin and would otherwise cost every stop the
-/// whole grace); one whose handed-off stdin closes gets to exit on its own.
 #[tokio::test]
 async fn teardown_waits_on_stdin_eof_only_when_one_is_coming() {
     let grace = Duration::from_secs(20);
@@ -100,7 +91,6 @@ async fn teardown_waits_on_stdin_eof_only_when_one_is_coming() {
     let closed_marker = dir.path().join("closed");
     let mut child = eof_command(&closed_marker).spawn().unwrap();
     let stdin = child.stdin.take().unwrap();
-    // A writer task drops it just after the teardown starts, as drivers do.
     let writer = tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(50)).await;
         drop(stdin);
@@ -187,7 +177,6 @@ fn ordinary_subprocess_cannot_keep_agent_pipes_open() {
     let mut outsider = None;
     let mut reader = None;
     let result = spawn_prepared(&command, |child| {
-        // A raw std launch deliberately does not participate in our allow-list.
         let foreign = std::process::Command::new(std::env::current_exe()?)
             .args(["--exact", "process::windows::tests::parked_child_helper"])
             .env("ZERON_TEST_PARKED_CHILD", "1")
@@ -237,8 +226,6 @@ fn crash_interval_owner_helper() {
     command.env("ZERON_TEST_PARKED_CHILD", "1");
     let _ = spawn_prepared(&command, |child| {
         std::fs::write(pid_file, format!("{},{}", child.pid, child.escrow.pid))?;
-        // Tell the parent that CreateProcessW returned, without starting the
-        // monitor or resuming the child. Parent kills this owner at this point.
         let mut gate = String::new();
         let _ = std::io::stdin().lock().read_line(&mut gate);
         std::process::exit(77);
@@ -294,7 +281,7 @@ fn owner_death_immediately_after_creation_kills_suspended_child() {
             FixtureProcess(unsafe { OwnedHandle::from_raw_handle(handle) })
         })
         .collect();
-    owner.kill().unwrap(); // hard exit: none of the owner's Rust destructors run
+    owner.kill().unwrap();
     owner.wait().unwrap();
     for child in children {
         child.assert_exited();
@@ -302,19 +289,11 @@ fn owner_death_immediately_after_creation_kills_suspended_child() {
     drop(owner_guard);
 }
 
-// ---------------------------------------------------------------------------
-// Batch (`.cmd`/`.bat`) launches through cmd.exe
-// ---------------------------------------------------------------------------
-
-/// Runs only when spawned by `batch_scripts_spawn_through_cmd_with_literal_arguments`
-/// through a `.cmd` shim: records the CRT-parsed argv the inner program (the
-/// role node plays under a real npm shim) actually received.
 #[test]
 fn batch_inner_helper() {
     let Some(file) = std::env::var_os("ZERON_TEST_BATCH_ARGS_FILE") else {
         return;
     };
-    // argv = [test binary, --exact, helper name, forwarded arguments…]
     let forwarded: Vec<String> = std::env::args().skip(3).collect();
     std::fs::write(file, forwarded.join("\n")).unwrap();
 }
@@ -323,9 +302,6 @@ fn batch_inner_helper() {
 async fn batch_scripts_spawn_through_cmd_with_literal_arguments() {
     let dir = tempfile::tempdir().unwrap();
     let received = dir.path().join("received.txt");
-    // A real shim shape: forward `%*` to an inner program. What that program's
-    // C runtime parses is the contract — exactly what node receives under an
-    // npm `.cmd` shim launched by zeron.
     let script = dir.path().join("forward-args.cmd");
     std::fs::write(
         &script,
@@ -381,8 +357,6 @@ async fn batch_scripts_report_shim_exit_codes_and_kill_their_tree() {
         .status;
     assert_eq!(status.code(), Some(7), "the .bat exit code must propagate");
 
-    // A shim that parks itself behind a long-running grandchild: killing the
-    // owned cmd.exe must take the whole job down with it.
     let parked = dir.path().join("parked-tree.cmd");
     std::fs::write(
         &parked,
@@ -408,8 +382,6 @@ async fn bare_batch_program_resolves_from_child_path() {
     let dir = tempfile::tempdir().unwrap();
     let script = dir.path().join("only-a-shim.CMD");
     std::fs::write(&script, "@exit /b 0\r\n").unwrap();
-    // No extension in the program name: resolution must find the shim on the
-    // child's PATH through the PATHEXT variants and spawn it through cmd.exe.
     let mut command = Command::new("only-a-shim");
     command
         .env("PATH", dir.path())
@@ -424,11 +396,6 @@ async fn bare_batch_program_resolves_from_child_path() {
     assert!(status.success(), "shim exit: {status}");
 }
 
-// ---------------------------------------------------------------------------
-// npm cmd-shims launch their target directly
-// ---------------------------------------------------------------------------
-
-/// Records every argument after argv[0] when spawned by the shim tests.
 #[test]
 fn shim_target_helper() {
     let Some(file) = std::env::var_os("ZERON_TEST_SHIM_ARGS_FILE") else {
@@ -438,7 +405,6 @@ fn shim_target_helper() {
     std::fs::write(file, args.join("\n")).unwrap();
 }
 
-/// This test binary under another name, without copying it when possible.
 fn link_test_binary(to: &std::path::Path) {
     std::fs::create_dir_all(to.parent().unwrap()).unwrap();
     let exe = std::env::current_exe().unwrap();
@@ -478,8 +444,6 @@ async fn npm_native_shim_runs_its_exe_without_cmd_limits() {
         format!("{SHIM_HEAD}\"%dp0%\\node_modules\\@scope\\cli\\bin\\native.exe\"   %*\r\n"),
     )
     .unwrap();
-    // A line break (cmd.exe rejects it) and a command line past cmd.exe's
-    // 8191 characters both reach the binary verbatim.
     let long = "x".repeat(9000);
     let mut command = Command::new(&shim);
     command.args([
@@ -506,7 +470,6 @@ async fn npm_native_shim_runs_its_exe_without_cmd_limits() {
 #[tokio::test]
 async fn npm_node_shim_runs_its_script_with_the_node_beside_it() {
     let dir = tempfile::tempdir().unwrap();
-    // The role node.exe plays: this test binary, which records its argv.
     link_test_binary(&dir.path().join("node.exe"));
     let script = dir.path().join(r"node_modules\@scope\cli\cli.js");
     std::fs::create_dir_all(script.parent().unwrap()).unwrap();

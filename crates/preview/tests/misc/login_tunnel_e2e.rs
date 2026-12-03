@@ -1,8 +1,3 @@
-//! A remote sign-in end to end: two preview services paired through an
-//! in-process stand-in for the edge's preview room, the requester forwarding
-//! its loopback port to the login's callback on the running device. The room
-//! is full: it admits only devices joining for a sign-in, as the edge does
-//! past its device limit.
 use futures::{SinkExt, StreamExt};
 use std::{sync::Arc, time::Duration};
 use tokio::{
@@ -23,8 +18,6 @@ impl signaling::TokenSource for Token {
 
 type Sockets = Arc<Mutex<std::collections::HashMap<String, mpsc::UnboundedSender<String>>>>;
 
-/// Relays `signal`s between connected devices, like `PreviewRoom` does, and
-/// refuses every device that doesn't join for a sign-in (a full room).
 async fn coordinator() -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -117,14 +110,11 @@ async fn service(dir: &std::path::Path, device: &str, edge: &str) -> PreviewServ
 async fn a_remote_sign_in_reaches_the_running_devices_callback() {
     let dir = tempfile::tempdir().unwrap();
     let edge = coordinator().await;
-    // "device-a" < "device-b": exercise both pairing directions.
     for (host_id, requester_id) in [("device-b", "device-a"), ("device-c", "device-d")] {
         let host = service(dir.path(), host_id, &edge).await;
         let requester = service(dir.path(), requester_id, &edge).await;
-        // Both are refused, and keep being refused, until a sign-in starts.
         tokio::time::sleep(Duration::from_millis(300)).await;
 
-        // The CLI's loopback callback on the running device.
         let callback = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let callback_port = callback.local_addr().unwrap().port();
         let cli = tokio::spawn(async move {
@@ -144,8 +134,6 @@ async fn a_remote_sign_in_reaches_the_running_devices_callback() {
             Duration::from_secs(60),
         );
 
-        // The requester binds a free port of its own (in production the same
-        // number; both run on this machine here).
         let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let local_port = probe.local_addr().unwrap().port();
         drop(probe);

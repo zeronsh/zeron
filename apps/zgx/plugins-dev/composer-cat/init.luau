@@ -1,30 +1,12 @@
--- Composer cat: a pixel-art cat sitting on the message box's top edge
--- ("ui.add"), placed in the composer (before its footer, #composer-toolbar)
--- and laid absolute against the composer's body, so it sits on the pill
--- wherever the composer is and however wide. It takes no pointer:
--- everything under it works as before.
---
--- The cat is a sprite: a 28 by 24 grid (art/cat-*.png, drawn by
--- art-src/sprite.py), each pixel 2 points, sampled nearest so every pixel
--- stays square and hard-edged at any scale. Its life is frames: now and then
--- it blinks, flicks its tail, or twitches an ear, one at a time. Between
--- those nothing changes, so nothing is drawn. With Reduce motion it sits
--- still.
-
 local zeron = require("./zeron")("composer-cat")
 
--- The sprite's grid, a pixel's size (points), and where it sits: its
--- outline's last row over the pill's top edge, 84 in from the composer's
--- right edge (clear of the draft's first line).
 local GRID_W, GRID_H, PIXEL = 28, 24, 2
 local FOOT = 22 * PIXEL
 local RIGHT = 84
 
--- Each motion: its frames and how long each shows (ms), back to idle after.
 local BLINK = { { "blink", 140 } }
 local FLICK = { { "tail-out", 130 }, { "idle", 90 }, { "tail-over", 130 }, { "idle", 90 }, { "tail-out", 110 } }
 local TWITCH = { { "ear", 120 }, { "idle", 80 }, { "ear", 120 } }
--- How often each comes (seconds, a range).
 local EVERY = {
 	{ motion = BLINK, range = { 3.5, 7 } },
 	{ motion = FLICK, range = { 7, 12 } },
@@ -40,10 +22,6 @@ local function within(range: { number }): number
 	return (range[1] + math.random() * (range[2] - range[1])) * 1000
 end
 
--- At most this many timers are ever pending (checked as each motion comes
--- round): one per motion's next turn, and the playing motion's frames and
--- its end. Fired timers are let go, so a composer left open all day holds
--- no more than at its first minute.
 local LONGEST = 0
 for _, each in EVERY do
 	LONGEST = math.max(LONGEST, #each.motion)
@@ -52,8 +30,6 @@ local MOST = #EVERY + LONGEST + 1
 
 local function Cat(): Node
 	local frame = ui.use_state("idle")
-	-- Each motion's next turn (its one pending timer, replaced as it fires),
-	-- and the playing motion's frame timers (let go when it ends).
 	local turns: { [number]: (() -> ())? } = {}
 	local steps: { () -> () } = {}
 	local busy = false
@@ -79,8 +55,6 @@ local function Cat(): Node
 			cancel()
 		end
 	end)
-	-- A motion's frames one after another, then idle. (One at a time: one
-	-- that comes while another plays waits for its next turn.)
 	local function play(motion: { { any } })
 		if gone or busy then
 			return
@@ -98,7 +72,6 @@ local function Cat(): Node
 		table.insert(steps, ui.after(at, function()
 			frame:set("idle")
 			busy = false
-			-- (All its timers have fired: none to keep.)
 			steps = {}
 		end))
 	end

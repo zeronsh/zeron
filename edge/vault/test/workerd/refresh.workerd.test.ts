@@ -21,7 +21,6 @@ import {
 
 afterEach(() => vi.restoreAllMocks());
 
-/** A user with a codex credential whose access token expires in `expiresInMs`. */
 const withCodex = async (expiresInMs: number) => {
   const ctx = await setup();
   const tokens = codexTokens(Date.now() + expiresInMs);
@@ -50,7 +49,6 @@ describe("codex refresh", () => {
       accountId: "acct-ada",
       account: "ada@example.com",
       generation: 1,
-      // The token's own exp claim, not a re-computed clock (second boundaries).
       expiresAt: jwtExpMs(tokens.access_token)
     });
     expect(upstream.calls).toHaveLength(0);
@@ -77,8 +75,6 @@ describe("codex refresh", () => {
     const second = vault()
       .grant(caller, await signedGrant(cloud, userId, "codex"))
       .finally(() => (secondSettled = true));
-    // The second grant reaches the account object and parks on the in-flight
-    // refresh instead of starting its own.
     await new Promise((resolve) => setTimeout(resolve, 100));
     expect(secondSettled).toBe(false);
     expect(upstream.count(CODEX_TOKEN_URL)).toBe(1);
@@ -98,7 +94,6 @@ describe("codex refresh", () => {
       scope: "openid profile email"
     });
 
-    // The rotated chain is what the next refresh would use; no refresh now.
     const third = value(await vault().grant(caller, await signedGrant(device, userId, "codex")));
     expect(third).toMatchObject({ accessToken: fresh, generation: 2, idToken: tokens.id_token });
     expect(upstream.count(CODEX_TOKEN_URL)).toBe(1);
@@ -123,7 +118,6 @@ describe("codex refresh", () => {
     expect(status.connections.find((c) => c.provider === "codex")?.status).toBe("needsReconnect");
     expect(await storedGeneration(userId)).toBe(1);
 
-    // Reconnecting (a fresh upload) clears it.
     value(
       await vault().putCredential(caller, "codex", {
         material: codexMaterial(codexTokens(Date.now() + 5 * DAY)),
@@ -148,7 +142,6 @@ describe("codex refresh", () => {
     const grant = value(await vault().grant(caller, await signedGrant(device, userId, "codex")));
     expect(grant).toMatchObject({ accessToken: tokens.access_token, generation: 1 });
     expect(await storedGeneration(userId)).toBe(1);
-    // Backoff: an immediate re-grant serves the same token without hammering upstream.
     value(await vault().grant(caller, await signedGrant(device, userId, "codex")));
     expect(upstream.count(CODEX_TOKEN_URL)).toBe(1);
     const status = value(await vault().status(caller));

@@ -1,14 +1,6 @@
-//! Every menu in the app follows the design system's rules (README rules 5
-//! and 6): a row's wash is concentric with its panel (the panel's radius
-//! less its edge and the inset between them), and the room round the rows
-//! is even, the same on all four sides. Measured off the scene, mounted
-//! headless on each screen's fixture: the panel's and each row's painted
-//! corner, and where the rows stand inside the panel.
-
 use zgx::scene::{NodeId, NodeKind, Rect};
 use zgx_script::{ScriptHost, testing::TestApp};
 
-/// A box's painted corner and edge, if it paints one.
 fn corner(app: &TestApp, id: NodeId) -> Option<(f32, f32)> {
     match app.ui.scene.borrow().kind(id) {
         NodeKind::Panel { quad, .. } | NodeKind::Quad(quad) => Some((quad.radius, quad.border_width)),
@@ -16,10 +8,6 @@ fn corner(app: &TestApp, id: NodeId) -> Option<(f32, f32)> {
     }
 }
 
-/// A menu's geometry: its panel's corner and edge, the room between its
-/// edge and what it holds on each side (left, top, right, bottom), its
-/// rounded rows (each one's corner and the corner concentric with the
-/// panel at its inset), and the vertical gaps between adjacent stacked rows.
 #[derive(Debug)]
 pub struct Geometry {
     pub radius: f32,
@@ -30,7 +18,6 @@ pub struct Geometry {
 }
 
 impl Geometry {
-    /// What breaks the rules, if anything.
     pub fn faults(&self, what: &str) -> Vec<String> {
         let mut out = Vec::new();
         let [l, t, r, b] = self.inset;
@@ -56,8 +43,6 @@ impl Geometry {
     }
 }
 
-/// The menu open now, found by one of its items (`item`): its panel (the
-/// nearest painted box round it) and what that holds.
 pub fn measure(app: &mut TestApp, item: &str) -> Geometry {
     let target = zgx_script::driver::parse(item).expect("a target");
     let found = zgx_script::driver::find_all(&app.ui, &app.handle, &target).unwrap_or_default();
@@ -74,9 +59,6 @@ pub fn measure(app: &mut TestApp, item: &str) -> Geometry {
     let (radius, border) = corner(app, panel).expect("its corner");
     let p = scene.bounds(panel);
     let inner = p.width - border * 2.;
-    // What it holds, in view: every box inside it with room, but those
-    // edge to edge (its rules, its groups' boxes), whose own contents
-    // count instead.
     let mut held: Vec<Rect> = Vec::new();
     let mut candidates: Vec<(Rect, f32)> = Vec::new();
     let mut stack = vec![panel];
@@ -111,8 +93,6 @@ pub fn measure(app: &mut TestApp, item: &str) -> Geometry {
         p.x + p.width - border - right,
         p.y + p.height - border - bottom,
     ];
-    // Its rows: what follows the panel's edge, as wide as what it holds (a
-    // control standing inside a row, a switch's pill, keeps its own corner).
     let full_rows: Vec<(Rect, f32)> = candidates
         .into_iter()
         .filter(|(b, _)| b.width >= right - left - 0.5)
@@ -121,9 +101,6 @@ pub fn measure(app: &mut TestApp, item: &str) -> Geometry {
         .iter()
         .map(|(b, r)| (*r, (radius - border - (b.x - p.x - border)).max(0.)))
         .collect();
-    // Interactive rows inside the panel (including unhovered rows whose rest
-    // background is transparent): any menuitem, option, checkbox, radio, or
-    // full-width button descending from `panel`.
     let mut boxes: Vec<Rect> = full_rows.into_iter().map(|(b, _)| b).collect();
     for sel in ["role:menuitem", "role:option", "role:checkbox", "role:radio", "role:button"] {
         let q = zgx_script::driver::parse(sel).expect("role selector");
@@ -146,8 +123,6 @@ pub fn measure(app: &mut TestApp, item: &str) -> Geometry {
             }
         }
     }
-    // Vertical gaps between distinct stacked rows (deduplicating nested
-    // full-width layers painted inside the same row).
     boxes.sort_by(|a, b| {
         a.y.partial_cmp(&b.y)
             .unwrap_or(std::cmp::Ordering::Equal)
@@ -169,8 +144,6 @@ pub fn measure(app: &mut TestApp, item: &str) -> Geometry {
     Geometry { radius, border, inset, rows, gaps }
 }
 
-/// Until `target` shows (a folder read, a file opened: a host's answers
-/// come a beat later).
 pub fn wait(app: &mut TestApp, target: &str) {
     let target = target.to_owned();
     assert!(app.wait_until(|app| app.find(&target).is_some()), "{target} never showed");
@@ -179,7 +152,6 @@ pub fn wait(app: &mut TestApp, target: &str) {
 fn files() -> TestApp {
     let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("ui/files_fixture.luau");
     let mut app = TestApp::new(|runtime| ScriptHost::new(runtime, path));
-    // (As wide as leaves the file's actions in its "…" menu.)
     app.ui.scene.borrow_mut().resize(900., 600.);
     app.frames(30);
     wait(&mut app, "role:treeitem \"long.txt\"");
@@ -218,11 +190,8 @@ fn composer_place() -> TestApp {
     app
 }
 
-/// Opens a menu (`open`), measures it by one of its items, and closes it.
 fn check(app: &mut TestApp, what: &str, open: impl FnOnce(&mut TestApp), item: &str, faults: &mut Vec<String>) {
     open(app);
-    // (A menu may open a beat later: on the clock, or once what it lists
-    // has come.)
     let target = item.to_owned();
     app.wait_until(|app| app.find(&target).is_some());
     app.frames(30);
@@ -282,9 +251,6 @@ fn every_menu_is_concentric_and_evenly_inset() {
     );
     app.key(zgx::input::Key::Escape);
     app.frames(20);
-    // Searchable dropdowns whose top is the centered 36px search field or
-    // whose bottom is a virtualized `ui.list` (3px py + 1px row wrapper py)
-    // still obey concentric row corners and `$zeron.list.gap` between rows.
     for (what, open_sub, item) in [
         ("the composer's Work in picker", None, "role:menuitem \"Device\""),
         ("the composer's Device submenu", Some("role:menuitem \"Device\""), "\"Search devices…\""),

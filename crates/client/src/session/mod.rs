@@ -1,14 +1,3 @@
-//! Sessions: one chat's doc mirror, its incrementally maintained transcript,
-//! the composer state, and every command a viewer can issue.
-//!
-//! Writer discipline (what a viewer writes into the session doc):
-//! - `commands`: append-only own entries (run / steer / interrupt /
-//!   respondInput) with client-minted message ids for optimistic echo;
-//! - `queue`: enqueue + reorder. Edits and removals go through the host
-//!   (lease / acknowledgement RPCs) because it serializes them with delivery.
-//!
-//! The host writes all transcript entries and command outcomes.
-
 mod snapshot;
 pub(crate) mod transcript;
 
@@ -40,10 +29,7 @@ use crate::connectivity::{ConnectivityState, SendState, send_state};
 use crate::error::{ClientError, Result};
 use crate::{lock, now_ms, read, write};
 
-/// Coalescing window for remote-import republishes (one display frame).
 const REFRESH_FRAME: std::time::Duration = std::time::Duration::from_millis(16);
-/// How long an empty transcript on screen says it's syncing. Past this, saying so
-/// would be an endless spinner, so it says what it's waiting for instead.
 const LOAD_PATIENCE_MS: i64 = 20_000;
 
 impl Drop for SessionCore {
@@ -52,15 +38,10 @@ impl Drop for SessionCore {
     }
 }
 
-/// What to do with a message typed while the agent is working.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum BusyPolicy {
-    /// Park it on the shared queue until the turn ends (the default).
     #[default]
     Queue,
-    /// Deliver mid-turn: a steer command into the live turn when the
-    /// harness steers mid-turn (the host holds it for turn-boundary agents
-    /// and never interrupts to deliver it); otherwise it queues.
     Steer,
 }
 
@@ -71,7 +52,6 @@ enum QueueAction {
     Remove,
 }
 
-/// Image bytes picked in the composer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutgoingAttachment {
     pub name: String,
@@ -83,7 +63,6 @@ pub struct OutgoingAttachment {
 pub struct SendRequest {
     pub text: String,
     pub attachments: Vec<OutgoingAttachment>,
-    /// Host-side isolated worktree for this run (new-session "New worktree").
     pub worktree: Option<WorktreeSpec>,
     pub busy: BusyPolicy,
 }
@@ -99,11 +78,8 @@ impl SendRequest {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SendOutcome {
-    /// A new turn was requested (`run`); echo id = `message_id`.
     Started { message_id: String },
-    /// Delivered into the live turn (`steer`).
     Steered { message_id: String },
-    /// Parked on the shared queue.
     Queued { queue_id: String },
 }
 
@@ -111,7 +87,6 @@ pub enum SendOutcome {
 pub struct QueueEditLease {
     pub row_id: String,
     pub lease_id: String,
-    /// Row text at lease time (edit starts from this).
     pub text: String,
     pub base_text_hash: String,
     pub expires_at_ms: i64,
@@ -120,23 +95,16 @@ pub struct QueueEditLease {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum QueueEditStart {
     Acquired(QueueEditLease),
-    /// Another editor holds the row.
     Locked,
-    /// The row left the queue.
     Missing,
-    /// Host unreachable / capability missing.
     Unavailable,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QueueEditAction {
-    /// Save the new text.
     Commit,
-    /// Keep the old text, release the row.
     Cancel,
-    /// Delete the row.
     Discard,
-    /// Release without changing anything.
     Release,
 }
 
@@ -154,33 +122,22 @@ impl QueueEditAction {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QueueEditFinish {
     Finished,
-    /// The row changed under the lease (hash mismatch).
     Conflict,
     Missing,
-    /// The lease was superseded or expired.
     Lost,
     Unavailable,
 }
 
-/// Mutable per-session state behind one lock.
 struct CoreState {
     tracker: Tracker,
     queue: Vec<QueuedMessage>,
     commands: Vec<SessionCommandEntry>,
-    /// Own sends waiting for their bytes to reach the edge's store. Not in
-    /// the doc yet, so they show from here.
     held: Vec<HeldSend>,
-    /// Files kept for a retry, by the message they were sent with; let go
-    /// once that message is in the transcript.
     kept: HashMap<String, Vec<String>>,
     context_usage: Option<ContextUsage>,
-    /// Stable echo entries by message id.
     echoes: HashMap<String, Arc<Entry>>,
-    /// The Cloud setup placeholder last shown (kept so an unchanged one
-    /// keeps its `Arc` and `rev`).
     setup_placeholder: Option<Arc<Entry>>,
     pending: Vec<PendingSend>,
-    /// Delivery-grace clock per message id (retry restarts it).
     grace_started: HashMap<String, i64>,
     queue_actions_pending: HashSet<String>,
     queue_error: Option<String>,
@@ -194,13 +151,9 @@ struct CoreState {
 pub(crate) struct SessionCore {
     pub(crate) chat_id: String,
     client: Weak<ClientInner>,
-    /// Live chat2 room (declared before `doc`: it drops — and flushes — first).
     room: Mutex<Option<Arc<crate::live::room::Room>>>,
-    /// Verified cursor restored with the local snapshot (room join cursor).
     initial_cursor: u64,
-    /// Newest relay journal row replayed with that snapshot.
     journaled: std::sync::atomic::AtomicI64,
-    /// When a view last attached (ms): the idle clock's and the load's starting point.
     attached_at_ms: std::sync::atomic::AtomicI64,
     refresh_wake: Arc<tokio::sync::Notify>,
     tasks: tokio_util::sync::CancellationToken,
@@ -211,11 +164,8 @@ pub(crate) struct SessionCore {
     state: Mutex<CoreState>,
     transcript_tx: watch::Sender<Arc<SessionSnapshot>>,
     composer: RwLock<Arc<ComposerState>>,
-    /// Serializes composer recomputes: each reads its inputs and publishes
-    /// under it, so an older read can't land after a newer one.
     recompute_gate: Mutex<()>,
     view_attached: AtomicBool,
-    /// Last open/attach/detach (warm-set eviction order).
     touched_ms: std::sync::atomic::AtomicI64,
 }
 
@@ -288,8 +238,6 @@ impl SessionCore {
             view_attached: AtomicBool::new(false),
             touched_ms: std::sync::atomic::AtomicI64::new(now_ms()),
         });
-        // Coalesced republish for remote imports (a backfill of N rows costs
-        // ~one refresh per frame, not N).
         let weak = Arc::downgrade(&core);
         crate::runtime::shared().spawn(async move {
             loop {
@@ -306,7 +254,6 @@ impl SessionCore {
         core
     }
 
-    /// Remote change landed: refresh on the next frame.
     pub(crate) fn schedule_refresh(&self) {
         self.refresh_wake.notify_one();
     }
@@ -315,14 +262,11 @@ impl SessionCore {
         lock(&self.room).clone()
     }
 
-    /// Drop the room (deleted chat): its tasks stop and it flushes once.
     pub(crate) fn close_room(&self) {
         let room = lock(&self.room).take();
         drop(room);
     }
 
-    /// Live: join the chat's chat2 room once its row says it's dialable
-    /// (roomGen ≥ 2). Idempotent.
     pub(crate) fn ensure_room(self: &Arc<Self>, client: &Arc<ClientInner>) {
         let Some(live) = client.live() else { return };
         if lock(&self.room).is_some() {
@@ -332,8 +276,6 @@ impl SessionCore {
             return;
         };
         if chat.room_gen.unwrap_or(1) < 2 {
-            // A retired legacy (s2) room: nothing to dial. Show what's local
-            // instead of an endless loader.
             let newly = !std::mem::replace(&mut lock(&self.state).hydrated, true);
             if newly {
                 self.schedule_refresh();
@@ -392,12 +334,10 @@ impl SessionCore {
         }
     }
 
-    /// Note the relay journal rows the local load replayed.
     pub(crate) fn set_journaled(&self, ordinal: i64) {
         self.journaled.store(ordinal, Ordering::Release);
     }
 
-    /// Where this chat stands for the relay layer, right now.
     fn relay_route(
         &self,
         client: &Arc<ClientInner>,
@@ -419,7 +359,6 @@ impl SessionCore {
         }
     }
 
-    /// The chat's row, this screen or the app's state may have changed.
     pub(crate) fn refresh_relay(&self, client: &Arc<ClientInner>) {
         let Some(room) = self.room() else { return };
         let Some(chat) = client.workspace.chat(&self.chat_id) else {
@@ -428,7 +367,6 @@ impl SessionCore {
         room.set_route(&self.relay_route(client, &chat));
     }
 
-    /// Persist the doc now (backgrounding).
     pub(crate) fn flush(&self) {
         if let Some(room) = self.room() {
             room.flush();
@@ -447,7 +385,6 @@ impl SessionCore {
         lock(&self.state).hydrated = true;
     }
 
-    /// Serialized doc write, then an incremental refresh.
     pub(crate) fn write<R>(
         &self,
         f: impl FnOnce(&SessionDoc) -> std::result::Result<R, zeron_doc::DocError>,
@@ -456,8 +393,6 @@ impl SessionCore {
             let _gate = lock(&self.write_gate);
             let client = self.client()?;
             if let Some(live) = client.live() {
-                // A new chat's registry row must survive alongside its outbox:
-                // recovery needs its host and room generation before any UI opens it.
                 live.persist_registry(&client)?;
             }
             let result = f(&self.doc)?;
@@ -485,12 +420,10 @@ impl SessionCore {
         read(&self.composer).clone()
     }
 
-    /// Oldest unadopted send (feeds the workspace row badge).
     pub(crate) fn send_state(&self) -> Option<SendState> {
         oldest_state(&lock(&self.state).pending)
     }
 
-    /// When this device's oldest unadopted send was made, if one waits.
     pub(crate) fn oldest_pending_send_ms(&self) -> Option<i64> {
         lock(&self.state).pending.iter().map(|p| p.sent_at_ms).min()
     }
@@ -500,7 +433,6 @@ impl SessionCore {
             || self.room().is_some_and(|room| room.has_pending_pushes())
     }
 
-    /// Apply queued doc events + time-driven state; publish what changed.
     pub(crate) fn refresh(&self) {
         let Ok(client) = self.client() else { return };
         let dirty = std::mem::take(&mut *lock(&self.dirty));
@@ -515,9 +447,6 @@ impl SessionCore {
                     row.working_since_ms,
                 )
             });
-        // A Cloud chat whose machine isn't up yet: it is being started (or
-        // woken) for the latest message. Or it is up, and installs a release
-        // before it answers (its edge says so: `cloud_stage`).
         let machine = workspace
             .session(&self.chat_id)
             .filter(|row| zeron_proto::is_cloud_device(&row.device_id, ""))
@@ -555,7 +484,6 @@ impl SessionCore {
             if dirty.meta {
                 st.context_usage = self.doc.context_usage();
             }
-            // A send its machine is updating for isn't late: it gets there.
             let held = matches!(machine, MachineWait::Updating | MachineWait::Slow);
             let echoes_changed =
                 derive_pending(&mut st, &client.config.device_id, degraded, held, now);
@@ -578,9 +506,6 @@ impl SessionCore {
                 .last()
                 .is_some_and(|e| e.is_streaming());
             let live = LiveFlags {
-                // Saved mid-turn and with no way to hear the rest, a streaming tail
-                // is only a copy of what was. "Writing…" with a clock running would
-                // read as stuck, for as long as the host stays away.
                 working: (indicator_working || streaming) && !degraded,
                 working_since_ms,
                 cloud_booting,
@@ -607,7 +532,6 @@ impl SessionCore {
         if let Some(revision) = transcript_event {
             client.events.session(&self.chat_id, revision);
         }
-        // Files kept for a retry are let go once their message has run.
         if let Some(live) = client.live() {
             for upload_id in ran_uploads {
                 live.escorts.remove_stored(&upload_id);
@@ -619,7 +543,6 @@ impl SessionCore {
         }
     }
 
-    /// Rebuild the composer view (also after workspace/connectivity changes).
     pub(crate) fn recompute_composer(&self, client: &Arc<ClientInner>) {
         let _gate = lock(&self.recompute_gate);
         let workspace = client.workspace.snapshot();
@@ -662,8 +585,6 @@ impl SessionCore {
                 turn_running,
                 working_since_ms: row.as_ref().and_then(|r| r.working_since_ms),
                 streaming: snapshot.streaming,
-                // Unreachable, a stop would wait in the doc and could land on a later turn.
-                // Waiting on its subagents, a stop ends them (the engine's `stop_parent`).
                 can_interrupt: (busy || host_indicator == ChatIndicator::Waiting || snapshot.streaming) && !degraded,
             },
             queue: st
@@ -695,8 +616,6 @@ impl SessionCore {
         client.events.composer(&self.chat_id, revision);
     }
 
-    /// Why the transcript is empty, if it is. Anything held here shows at once, so
-    /// the row is only read for a chat this device has nothing of.
     fn transcript_load(
         &self,
         client: &Arc<ClientInner>,
@@ -733,7 +652,7 @@ impl SessionCore {
         }
     }
 
-    #[allow(dead_code)] // attachment escort progress (live uploads)
+    #[allow(dead_code)]
     pub(crate) fn set_transfer_progress(&self, progress: Option<f64>) {
         self.update_state(|st| st.transfer_progress = progress);
     }
@@ -757,7 +676,6 @@ impl SessionCore {
         payload: SessionCommandPayload,
     ) -> Result<String> {
         let now = now_ms();
-        // A Cloud machine may be asleep for days: its messages wait a week.
         let cloud = self
             .client()
             .ok()
@@ -781,8 +699,6 @@ impl SessionCore {
         Ok(id)
     }
 
-    /// A held send's bytes are safe: it enters the chat under the id it was
-    /// held with, its clocks starting now. Repeatable after a crash.
     pub(crate) fn release_held(&self, send: &HeldSend, device_id: &str) -> Result<()> {
         match &send.payload.body {
             HeldBody::Command { payload } => {
@@ -809,7 +725,6 @@ impl SessionCore {
         Ok(())
     }
 
-    /// The outbox changed: show it.
     pub(crate) fn reload_held(&self) {
         let Ok(client) = self.client() else { return };
         let held = client
@@ -906,7 +821,6 @@ fn queue_item(item: &QueuedMessage, device_id: &str, pending: &HashSet<String>) 
     }
 }
 
-/// The newest unresolved question with at least one question to answer.
 fn open_input(entries: &[Arc<Entry>]) -> Option<InputRequest> {
     for entry in entries.iter().rev() {
         for part in entry.message.parts.iter().rev() {
@@ -929,7 +843,6 @@ fn open_input(entries: &[Arc<Entry>]) -> Option<InputRequest> {
     None
 }
 
-/// The `pending://` upload ids a command names.
 fn command_uploads(payload: &SessionCommandPayload) -> Vec<String> {
     let refs: Vec<String> = match payload {
         SessionCommandPayload::Run { request, .. } => request.attachments.clone(),
@@ -946,10 +859,6 @@ fn command_uploads(payload: &SessionCommandPayload) -> Vec<String> {
         .collect()
 }
 
-/// Own run/steer commands whose message hasn't landed = pending echoes.
-/// Returns whether the echo set/states changed.
-/// `held`: the chat's Cloud machine is updating before it answers, so a send
-/// waiting on it isn't failed for its age (one that was refused still is).
 fn derive_pending(
     st: &mut CoreState,
     device_id: &str,
@@ -1009,8 +918,6 @@ fn derive_pending(
     let mut next = Vec::with_capacity(order.len() + st.held.len());
     for message_id in order {
         let attempt = &attempts[&message_id];
-        // No path, or no host: this send is saved and goes when one's back, so that
-        // doesn't count against it. "Not delivered" is for a path that's up and failing.
         if degraded && attempt.live {
             st.grace_started.insert(message_id.clone(), now);
         }
@@ -1036,8 +943,6 @@ fn derive_pending(
             removable: false,
         });
     }
-    // Held sends aren't on the delivery clock: they're still on their way to
-    // the store, for as long as that takes. Only a real failure reads as one.
     for send in &st.held {
         let message_id = send.payload.message_id().unwrap_or(&send.id);
         if st.tracker.contains_id(message_id) || next.iter().any(|p| p.message_id == message_id) {
@@ -1071,7 +976,6 @@ fn derive_pending(
         .retain(|id, _| live_ids.contains(id.as_str()));
     let changed = next != st.pending;
     if changed {
-        // Rebuild echo entries, reusing unchanged Arcs.
         let mut echoes = HashMap::with_capacity(next.len());
         for pending in &next {
             let reuse = st.echoes.get(&pending.message_id).filter(|e| {
@@ -1114,16 +1018,11 @@ fn derive_pending(
     changed
 }
 
-/// Where a Cloud chat's machine is with the latest message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MachineWait {
-    /// Up (or not a Cloud chat): nothing to show.
     Up,
-    /// Being started or woken.
     Booting,
-    /// Up, and installing a release before it answers.
     Updating,
-    /// Its wake is taking far longer than normal (the edge kicks it meanwhile).
     Slow,
 }
 
@@ -1131,22 +1030,12 @@ enum MachineWait {
 struct LiveFlags {
     working: bool,
     working_since_ms: Option<i64>,
-    /// The chat's Cloud machine isn't up (see [`refresh_setup_placeholder`]).
     #[allow(dead_code)]
     cloud_booting: bool,
-    /// Its Cloud machine rebuilt its chat store then (a note until dismissed).
     restored_at_ms: Option<i64>,
 }
 
-/// While a Cloud chat's machine is being started or woken for the latest
-/// message, that message gets the machine's first setup step right away —
-/// "Starting a machine" (a new chat) or "Waking the machine" — as the
-/// desktop shows it, and "Updating the machine" while it installs a release
-/// before it answers. The entry has the id the machine's own setup entry will
-/// have (`cloud_setup_entry_id`), so the real steps replace it in place; it
-/// goes as soon as anything follows the message. Returns whether it changed.
 fn refresh_setup_placeholder(st: &mut CoreState, machine: MachineWait) -> bool {
-    // Decide first (reading the transcript), then build (minting a rev).
     let wanted = {
         let transcript = st.tracker.entries();
         let latest_user = st
@@ -1157,7 +1046,6 @@ fn refresh_setup_placeholder(st: &mut CoreState, machine: MachineWait) -> bool {
             .or_else(|| transcript.iter().rev().find(|e| e.role() == MessageRole::User));
         latest_user.filter(|_| machine != MachineWait::Up).and_then(|message| {
             let setup_id = zeron_proto::cloud_setup_entry_id(&message.id);
-            // Nothing after the message in the doc, and no setup entry yet.
             let answered = transcript.iter().any(|e| e.id == setup_id)
                 || transcript
                     .iter()
@@ -1278,7 +1166,6 @@ fn build_snapshot(
     snapshot
 }
 
-/// Stops a [`SessionHandle::watch`] when dropped.
 #[derive(Debug)]
 pub struct SnapshotWatch {
     cancel: tokio_util::sync::CancellationToken,
@@ -1290,7 +1177,6 @@ impl Drop for SnapshotWatch {
     }
 }
 
-/// One open chat. Cheap to clone; all clones share the session.
 #[derive(Clone)]
 pub struct SessionHandle {
     pub(crate) core: Arc<SessionCore>,
@@ -1309,8 +1195,6 @@ impl SessionHandle {
         &self.core.chat_id
     }
 
-    /// This chat's subagents, whatever they run as: its transcript's spawns,
-    /// then the chats it delegated to ([`crate::subagents::all_subagents`]).
     pub fn subagents(&self) -> Vec<crate::SubagentInfo> {
         let entries = self.snapshot().transcript_messages();
         match self.core.client() {
@@ -1319,14 +1203,10 @@ impl SessionHandle {
         }
     }
 
-    /// The current transcript (O(1): an `Arc` clone).
     pub fn snapshot(&self) -> Arc<SessionSnapshot> {
         self.core.snapshot()
     }
 
-    /// Stop showing that the chat's Cloud machine rebuilt its chat store
-    /// ([`SessionSnapshot::restored_at_ms`]), for every chat on it, until it
-    /// rebuilds again. Kept across launches.
     pub fn dismiss_restored_note(&self) {
         let Ok(client) = self.core.client() else { return };
         let device_id = client
@@ -1339,18 +1219,10 @@ impl SessionHandle {
         }
     }
 
-    /// Transcript subscription for Rust consumers (the layout engine). The
-    /// watch coalesces: after `changed()`, diff with
-    /// [`SessionSnapshot::changes_since`] against the last snapshot you
-    /// processed rather than trusting `delta` alone.
     pub fn subscribe(&self) -> watch::Receiver<Arc<SessionSnapshot>> {
         self.core.subscribe()
     }
 
-    /// Callback-style subscription: `f` gets the current snapshot at once,
-    /// then every newer one (coalesced — diff with
-    /// [`SessionSnapshot::changes_since`]). Runs on a client runtime thread;
-    /// dropping the returned guard stops it.
     pub fn watch(&self, f: impl Fn(Arc<SessionSnapshot>) + Send + Sync + 'static) -> SnapshotWatch {
         let mut rx = self.subscribe();
         let cancel = tokio_util::sync::CancellationToken::new();
@@ -1374,8 +1246,6 @@ impl SessionHandle {
         self.core.composer()
     }
 
-    /// Tell the client whether a transcript view is on screen (marks seen on
-    /// attach; prioritizes this room's sync in live mode).
     pub fn set_view_attached(&self, attached: bool) {
         let was = self.core.view_attached.swap(attached, Ordering::AcqRel);
         self.core.touch();
@@ -1386,15 +1256,11 @@ impl SessionHandle {
             && !was
             && let Some(room) = self.core.room()
         {
-            // On screen: verify the room is live now rather than trusting a
-            // quiet socket (the 15-min quiet probe is far too slow for a
-            // chat someone is looking at).
             room.kick();
         }
         if attached != was
             && let Ok(client) = self.core.client()
         {
-            // On screen or not decides what the room may read while the host is away.
             self.core.refresh_relay(&client);
             self.core.recompute_composer(&client);
         }
@@ -1409,9 +1275,6 @@ impl SessionHandle {
         }
     }
 
-    /// Send a message: a new turn when idle; while the agent works, park it
-    /// on the shared queue (or steer, per `busy`). Attachments ride
-    /// `pending://` refs; their bytes are escorted to the host.
     pub fn send(&self, request: SendRequest) -> Result<SendOutcome> {
         let client = self.core.client()?;
         let chat = client
@@ -1422,8 +1285,6 @@ impl SessionHandle {
             return Err(ClientError::InvalidArgument("empty message".into()));
         }
         let composer = self.composer();
-        // A turn is running, or a Run of ours is about to start one on a
-        // reachable host (don't double-start in that ~RTT window).
         let starting = composer
             .pending_sends
             .iter()
@@ -1438,8 +1299,6 @@ impl SessionHandle {
                 "the host is too old for image attachments — update Zeron on it".into(),
             ));
         }
-        // A Cloud machine may be asleep: the bytes go to the edge's store, and
-        // the message waits until they're there.
         let via_store = !request.attachments.is_empty()
             && client.live().is_some()
             && zeron_proto::is_cloud_device(&chat.device_id, "")
@@ -1453,10 +1312,6 @@ impl SessionHandle {
         let prompt_text = request.text.trim_end().to_owned();
         let device_id = client.config.device_id.clone();
 
-        // Steering is a Steer command, never a queue row: the host no longer
-        // steers rows on its own, and the row's only other exit on mobile was
-        // an interrupting Send now, which killed the live turn (and a Codex
-        // app-server's subagents with it).
         let steer = busy
             && request.busy == BusyPolicy::Steer
             && caps.mid_turn_steering == Some(true)
@@ -1543,8 +1398,6 @@ impl SessionHandle {
         Ok(outcome)
     }
 
-    /// Into the chat now, or into the outbox while its bytes go up (or while
-    /// an earlier send of this chat is still there: nothing overtakes it).
     fn send_command(
         &self,
         client: &Arc<ClientInner>,
@@ -1588,8 +1441,6 @@ impl SessionHandle {
                     upload_id: upload_id.to_owned(),
                     file_name: file_name.to_owned(),
                 })
-                // Only what's stashed for the store (a later send's refs may
-                // be going over the peer link).
                 .filter(|upload| {
                     live.escorts
                         .load(&upload.upload_id)
@@ -1598,8 +1449,6 @@ impl SessionHandle {
                 .collect(),
             also_peer: false,
         };
-        // Kept here until the message has run: a retry after it expired
-        // uploads them again.
         let message_id = match &payload.body {
             HeldBody::Row { item } => Some(item.id.clone()),
             HeldBody::Command { .. } => payload.message_id().map(str::to_owned),
@@ -1624,9 +1473,6 @@ impl SessionHandle {
         Ok(())
     }
 
-    /// Remove a send still in this device's outbox, failed or uploading (a
-    /// pending send with `removable`): it never goes out. `false` when it
-    /// already went out, or isn't one of those.
     pub fn remove_send(&self, message_id: &str) -> Result<bool> {
         let client = self.core.client()?;
         let Some(live) = client.live() else {
@@ -1647,7 +1493,6 @@ impl SessionHandle {
         Ok(removed)
     }
 
-    /// Stop the live turn.
     pub fn interrupt(&self) -> Result<()> {
         let client = self.core.client()?;
         self.core.queue_command(
@@ -1658,7 +1503,6 @@ impl SessionHandle {
         Ok(())
     }
 
-    /// Answer the open question panel.
     pub fn respond_input(&self, request_id: &str, answers: Vec<UserInputAnswer>) -> Result<()> {
         let client = self.core.client()?;
         self.core.queue_command(
@@ -1704,7 +1548,6 @@ impl SessionHandle {
         Ok(id)
     }
 
-    /// Park a message on the shared queue directly.
     pub fn enqueue(
         &self,
         text: &str,
@@ -1725,8 +1568,6 @@ impl SessionHandle {
         Ok(id)
     }
 
-    /// Move a queue row to `to` (clamped). Rows under a delivery gate or with
-    /// an action in flight don't move.
     pub fn move_queued(&self, id: &str, to: usize) -> Result<bool> {
         {
             let st = lock(&self.core.state);
@@ -1744,7 +1585,6 @@ impl SessionHandle {
         Ok(moved)
     }
 
-    /// Nudge a row one slot up (`-1`) or down (`+1`).
     pub fn move_queued_by(&self, id: &str, delta: i32) -> Result<bool> {
         let (from, count) = {
             let st = lock(&self.core.state);
@@ -1900,7 +1740,6 @@ impl SessionHandle {
         let outcome = match result {
             Ok(value) if value.get(key).and_then(|v| v.as_bool()) == Some(true) => {
                 if !send_now {
-                    // Apply only a confirmed removal; sends leave it to sync.
                     let _ = self.core.write(|doc| doc.remove_queued(id));
                 }
                 Ok(true)
@@ -1931,20 +1770,14 @@ impl SessionHandle {
         }
     }
 
-    /// Deliver a queued row now (interrupting the live turn if needed).
     pub async fn send_queued_now(&self, id: &str) -> Result<bool> {
         self.queue_action(id, QueueAction::SendNow).await
     }
 
-    /// Deliver a queued row without interrupting: steered into a live turn
-    /// that reads mid-turn, else sent next at the turn boundary.
     pub async fn steer_queued_now(&self, id: &str) -> Result<bool> {
         self.queue_action(id, QueueAction::Steer).await
     }
 
-    /// A row's primary action, as the desktop resolves it: text never
-    /// interrupts the turn (steer / send next); only attachments, which need
-    /// a fresh request, send now.
     pub async fn deliver_queued_now(&self, id: &str) -> Result<bool> {
         let has_attachments = lock(&self.core.state)
             .queue
@@ -1957,7 +1790,6 @@ impl SessionHandle {
         }
     }
 
-    /// Remove a queued row (applied locally only after the host acks).
     pub async fn remove_queued(&self, id: &str) -> Result<bool> {
         self.queue_action(id, QueueAction::Remove).await
     }
@@ -1966,9 +1798,6 @@ impl SessionHandle {
         self.core.update_state(|st| st.queue_error = None);
     }
 
-    /// "Not delivered — tap to retry": restart grace clocks, re-issue dead
-    /// attempts (fresh command id, same message id — the host dedupes the
-    /// user entry by message id), kick the room, nudge the host.
     pub fn retry_delivery(&self) -> Result<()> {
         let client = self.core.client()?;
         let now = now_ms();
@@ -2033,8 +1862,6 @@ impl SessionHandle {
                 continue;
             }
             tracing::info!(chat = %self.core.chat_id, old = %attempt.id, "retry re-issues a dead send attempt");
-            // Its files were kept here: they go up again first, since the
-            // edge's copy may be gone by now.
             let uploads = command_uploads(&attempt.payload);
             let kept = !uploads.is_empty()
                 && client
@@ -2140,10 +1967,8 @@ mod setup_placeholder_tests {
             placeholder.message.parts.first(),
             Some(MessagePart::Tool { call: zeron_proto::ToolCall::Unknown { name, .. }, .. }) if name == "Starting a machine"
         ));
-        // Unchanged: the same entry (row reuse), no change reported.
         assert!(!refresh_setup_placeholder(&mut st, MachineWait::Booting));
         assert!(Arc::ptr_eq(&placeholder, st.setup_placeholder.as_ref().unwrap()));
-        // The machine is up: the placeholder goes (its own entry takes over).
         assert!(refresh_setup_placeholder(&mut st, MachineWait::Up));
         assert!(st.setup_placeholder.is_none());
     }
@@ -2169,13 +1994,10 @@ mod setup_placeholder_tests {
         let mut st = state_with_pending_send();
         assert!(refresh_setup_placeholder(&mut st, MachineWait::Booting));
         assert_eq!(step_name(&st).as_deref(), Some("Starting a machine"));
-        // Its heartbeat is back, and it installs a release: the same step,
-        // saying what it waits on now.
         assert!(refresh_setup_placeholder(&mut st, MachineWait::Updating));
         assert_eq!(st.setup_placeholder.as_ref().unwrap().id, zeron_proto::cloud_setup_entry_id("m1"));
         assert_eq!(step_name(&st).as_deref(), Some("Updating the machine"));
         assert!(!refresh_setup_placeholder(&mut st, MachineWait::Updating));
-        // Done: the machine's own steps take over.
         assert!(refresh_setup_placeholder(&mut st, MachineWait::Up));
         assert!(st.setup_placeholder.is_none());
     }
@@ -2215,7 +2037,6 @@ mod setup_placeholder_tests {
         assert_eq!(st.pending[0].state, SendState::Failed, "late, nothing holds it");
         derive_pending(&mut st, "phone", false, true, late);
         assert_eq!(st.pending[0].state, SendState::Sending, "its machine updates first");
-        // A send that was refused failed, update or not.
         st.commands[0].status = SessionCommandStatus::Rejected;
         derive_pending(&mut st, "phone", false, true, late);
         assert_eq!(st.pending[0].state, SendState::Failed);

@@ -1,20 +1,7 @@
--- What the composer says of the chat's connection, as Zeron's does
--- (crates/ui composer.rs `link_notice`): this device's own link first
--- (offline, reconnecting), then whether the chat's host can be reached.
--- Only something to send (`intent`: a draft, a send in flight, queued
--- messages) earns the clause saying when it will go; an empty composer
--- never claims a message is waiting, and says nothing of an unreachable
--- host. A chat on Cloud (`cloud`) says its machine's own state in the host's
--- place (screens/chat/cloud_machine): a machine asleep isn't unreachable, and
--- one that can never wake mustn't promise the message will go.
---
---   link_notice({ connection = "reconnecting", intent = true })
---     → { text = "Reconnecting — messages will send once …", spinner = true }
+-- What the composer says of the chat's connection, as Zeron's does (crates/ui composer.rs `link_notice`): this device's own link first (offline, reconnecting), th
 
 local M = {}
 
--- A message in the locale shown (chat.link_notice.*). A test requires this
--- module alone, in a VM with no `ui`: there, the English it says.
 local function say(key: string, english: string, args: { [string]: any }?): string
 	if (ui :: any) == nil then
 		return english
@@ -23,14 +10,10 @@ local function say(key: string, english: string, args: { [string]: any }?): stri
 end
 
 export type Link = {
-	-- This device's connection (account/sessions' `connection`).
 	connection: string?,
-	-- The chat's host is another device, and it's offline.
 	host_unreachable: boolean?,
-	-- Its name, for "Can't reach …".
 	host: string?,
 	intent: boolean?,
-	-- The chat's on Cloud: its machine's line, if it has one to say.
 	cloud: { line: Notice? }?,
 }
 

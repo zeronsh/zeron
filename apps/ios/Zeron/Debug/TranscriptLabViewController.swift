@@ -1,8 +1,5 @@
 import UIKit
 
-/// `-lab`: the real layout engine + painter over fixture markdown, with a
-/// scripted stream and an on-screen hitch meter. Used for visual iteration
-/// and for the scroll/stream benchmarks (`-lab -turns 300 -autostream`).
 final class TranscriptLabViewController: UIViewController {
     private lazy var relay = FrameRelay { [weak self] in self?.applyFrame() }
     private lazy var engine = TranscriptView(text: TextEngine.shared, listener: relay)
@@ -133,7 +130,6 @@ final class TranscriptLabViewController: UIViewController {
         }
     }
 
-    /// Scripted fling up then back down (benchmark mode).
     private func autoscroll() {
         let top = -list.adjustedContentInset.top
         UIView.animate(withDuration: 4, delay: 0, options: [.curveEaseInOut]) {
@@ -145,13 +141,9 @@ final class TranscriptLabViewController: UIViewController {
         }
     }
 
-    // MARK: Benchmark
-
     private let benchLabel = UILabel()
     private var bench: ScrollBench?
 
-    /// Display-link driven flings (like a real scroll: every frame runs
-    /// layoutSubviews and realizes rows), idle and while streaming.
     private func runBench() {
         benchLabel.accessibilityIdentifier = "bench-result"
         benchLabel.numberOfLines = 0
@@ -186,7 +178,6 @@ final class TranscriptLabViewController: UIViewController {
     ]
 }
 
-/// Frame-pacing meter: counts frames that missed their deadline.
 final class HitchMeter: UILabel {
     private var link: CADisplayLink?
     private var last: CFTimeInterval = 0
@@ -222,8 +213,6 @@ final class HitchMeter: UILabel {
     }
 }
 
-/// Hitch accounting in Apple's terms: time a frame was late beyond its
-/// deadline, summed, per second of scrolling (ms/s; < 5 good, > 10 critical).
 final class ScrollBench {
     struct Result {
         var frames = 0
@@ -259,7 +248,7 @@ final class ScrollBench {
     }
 
     private func startFling() {
-        velocity = 5200 // pt/s, a hard flick
+        velocity = 5200
         direction = -direction
     }
 
@@ -276,7 +265,6 @@ final class ScrollBench {
                 result.hitchMs += late * 1000
             }
             result.worstMs = max(result.worstMs, dt * 1000)
-            // UIScrollView-like deceleration.
             velocity *= CGFloat(pow(0.998, dt * 1000))
             let top = -list.adjustedContentInset.top
             var y = list.contentOffset.y + direction * velocity * CGFloat(dt)

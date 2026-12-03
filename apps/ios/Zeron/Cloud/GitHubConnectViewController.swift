@@ -1,12 +1,8 @@
 import SafariServices
 import UIKit
 
-/// Connect GitHub for Cloud: GitHub's device flow. The code is shown big
-/// (and copied), GitHub opens in a browser sheet, and the page follows the
-/// approval until the account is connected.
 final class GitHubConnectViewController: UIViewController {
     private let app: AppModel
-    /// Called once connected (onboarding moves on).
     var onConnected: ((String?) -> Void)?
 
     private let codeLabel = UILabel()

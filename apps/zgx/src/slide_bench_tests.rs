@@ -1,21 +1,3 @@
-//! What a chat's message costs the main window, measured headless: the
-//! shell's fixture (ui/shell_fixture.luau) with four hundred sessions, a
-//! message every two seconds bringing the third most recent chat to the top
-//! (its `message` command), the rows sliding as a window shows them, drawn
-//! by zgx's renderer offscreen at a Retina scale, frame by frame on the
-//! test's 60 Hz clock (so every run draws the same frames at the same times).
-//!
-//!   cargo test --release --bin zeron-zgx slide_cost -- --ignored --nocapture
-//!       each message's CPU: script and layout, damage, drawing (this thread),
-//!       and the whole process's (the GPU driver's threads with it)
-//!   SLIDE_PIXELS=<dir> cargo test --release --bin zeron-zgx slide_pixels -- --ignored --nocapture
-//!       every frame drawn after each of the first messages read back, its
-//!       pixels hashed into <dir>/frames.txt (and kept, raw RGBA, in <dir>),
-//!       to compare two builds frame for frame (`cmp`, or a script)
-//!
-//! Against another zgx: `--config 'patch."https://github.com/zeronsh/zgx".<crate>.path="<copy>/crates/<crate>"'`
-//! for zgx, zgx-gpu, zgx-script, zgx-desktop and zgx-run.
-
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -25,9 +7,7 @@ use zgx_script::{ScriptHost, testing::TestApp};
 const W: f32 = 1240.;
 const H: f32 = 820.;
 const SCALE: f32 = 2.;
-/// Frames a message's two seconds hold on the test's 60 Hz clock.
 const FRAMES_PER_MESSAGE: usize = 120;
-/// The frames after a message its rows slide in (about 180 ms of them).
 const SLIDE_FRAMES: usize = 12;
 
 fn ui() -> PathBuf {
@@ -41,24 +21,19 @@ fn scratch(name: &str) -> PathBuf {
     dir
 }
 
-/// This thread's CPU time so far.
 fn thread_cpu() -> Duration {
     let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-    // SAFETY: fills a timespec for this thread's CPU clock.
     unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut t) };
     Duration::new(t.tv_sec as u64, t.tv_nsec as u32)
 }
 
-/// The process's CPU time so far, every thread.
 fn process_cpu() -> Duration {
-    // SAFETY: fills a rusage for this process.
     let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
     unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) };
     let t = |v: libc::timeval| Duration::new(v.tv_sec as u64, v.tv_usec as u32 * 1000);
     t(usage.ru_utime) + t(usage.ru_stime)
 }
 
-/// The shell with four hundred sessions, drawn offscreen by `gpu`.
 fn mounted(storage: &Path) -> (TestApp, GpuRenderer) {
     let fixture = ui().join("shell_fixture.luau");
     let storage = storage.to_path_buf();
@@ -72,15 +47,12 @@ fn mounted(storage: &Path) -> (TestApp, GpuRenderer) {
     app.ui.refresh_text_geometry();
     app.ui.scene.borrow_mut().resize(W, H);
     assert!(app.host.run_command("many"), "the fixture's four hundred sessions");
-    // Settled: everything drawn once, the launch's motion over.
     for _ in 0..240 {
         frame(&app, &mut gpu);
     }
     (app, gpu)
 }
 
-/// One frame as a window's: the test clock's next, laid out, its damage
-/// drawn (nothing drawn where nothing changed). Whether it drew.
 fn frame(app: &TestApp, gpu: &mut GpuRenderer) -> bool {
     app.frame();
     let report = app.ui.scene.borrow_mut().flush();
@@ -97,8 +69,6 @@ fn slide_cost() {
     let messages: usize = std::env::var("SLIDE_MESSAGES").ok().and_then(|v| v.parse().ok()).unwrap_or(20);
     let (app, mut gpu) = mounted(&scratch("cost"));
     let (mut script, mut damage, mut draw, mut drawn) = (Duration::ZERO, Duration::ZERO, Duration::ZERO, 0usize);
-    // The slide's frames (the first after a message) apart from the rest
-    // (a working session's glyph turning, at its own pace).
     let (mut slide_draw, mut slide_drawn) = (Duration::ZERO, 0usize);
     let process = process_cpu();
     for _ in 0..messages {

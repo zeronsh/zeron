@@ -1,25 +1,4 @@
 --!strict
--- History: the branch's commits, newest first, the lanes they came down
--- drawn beside them (graph.luau). This branch, where it goes (its upstream)
--- and where it came from (its base), or every branch, remote and tag; a
--- search through their messages. A row is a line: the graph, the subject,
--- the refs at it (HEAD's branch in the accent, a remote's with a cloud, a
--- tag), who made it (a face), when (an exact date under the pointer) and,
--- with room, its id. A click opens it: its message whole, who made and
--- committed it, its parents, then its files and their diffs (the Changes
--- list's own, ds/git_changes), beside the list at the window's width, in
--- its place at a pane's. A secondary click: copy its id or subject, start
--- a branch there, and what other plugins add (`git.commit`).
---
--- Other plugins decorate a row through slots, each providing `git_commit`
--- ({ sha, subject, author, email, at, parents, refs, remote_url }):
--- `git.commit.face` lies over the face (a picture in its place: GitHub's
--- avatars), `git.commit` stands after the refs (a pull request's chip), and
--- `git.commit.head` in an opened commit's head (View on GitHub). With no
--- plugin there, History is git alone.
---
--- The rows are a virtualized list keyed by commit and how its lines run:
--- more history, or a refresh, builds only the rows that came or changed.
 
 local Changes = require("@ds/git_changes")
 local git = require("@ds/git")
@@ -45,45 +24,21 @@ local skeleton = require("@ds/skeleton")
 local control = require("@ds/control")
 local graph = require("./graph")
 
--- A row's height (the sidebar's and the panel home's), a lane's width, the
--- dot's radius, a line's weight, and the most lanes drawn (production's
--- graph: crates/ui history.rs, 12 / 3 / 1.5).
 local ROW, LANE, DOT, STROKE, MAX_LANES = 30, 12, 3, 1.5, 8
--- A path pointed at (Zeron's graph focus, history.rs): its lines drawn
--- this much wider and its dots this much bigger; every other line and dot
--- faded to this much of itself, every other row's words to this much; the
--- pointer finds a dot this near its centre and a line this near itself.
 local FOCUS_STROKE, NODE_GROW, DIM, ROW_DIM = 2.25, 0.75, 0.24, 0.6
 local NODE_HIT, LINE_HIT = 8.5, 5.5
--- The graph's room (Zeron's): a third of the list at most (0.34); never
--- under 48; compact once the subject would get under 160, back at 184.
 local GRAPH_SHARE, COMPACT_W, COMPACT_ENTER, COMPACT_EXIT = 0.34, 48, 160, 184
 
--- What the graph's hover lights (production's GraphFocus): the path, by
--- its colour's number (a first-parent run of lanes, graph.luau), and how
--- whether the pointer is on it; `graph`/`row` say what the pointer is
--- on (a line of the graph, else its row's own path), each by who said it.
--- How the graph stands at the list's width (Zeron's graph geometry):
--- its lanes' spacing (12 at most, less as the list narrows), or, past
--- that, compact: one rail, every dot on it (`rail`: joined row to row,
--- when every branch is shown).
 export type Geometry = { spacing: number, compact: boolean, rail: boolean }
--- A row's place in the rail: the dot above's colour (nil, the first),
--- and whether one comes under it.
 export type Around = { above: number?, below: boolean }
 
 export type Focus = {
 	path: State<number?>,
-	-- Whether the pointer is on a path now (the path stays lit while it
-	-- fades as the pointer leaves).
 	active: State<boolean>,
 	graph: (owner: string, color: number?) -> (),
 	row: (owner: string, color: number?) -> (),
 }
--- Past this width a row has room for its id.
 local SHA_WIDTH = 520
--- The lanes' colours: the accent first (the branch's own), then the
--- visuals' fixed hues.
 local HUES = {
 	"$accent",
 	"$zeron.visual.series.teal",
@@ -96,8 +51,6 @@ local function hue(n: number): string
 	return HUES[(n % #HUES) + 1]
 end
 
--- When, short: minutes, hours, days, then the date (its year when it
--- isn't this one's). And whole, for the pointer.
 local function when_short(at: number): string
 	local s = math.max(0, os.time() - at)
 	if s < 60 then
@@ -118,13 +71,7 @@ local function when_whole(at: number): string
 	return `{os.date("%a", at)}, {os.date("%b", at)} {day}, {os.date("%Y %H:%M", at)}`
 end
 
--- The refs at a commit as git says them (`%D`), as chips: HEAD's branch, a
--- local branch, a remote's (folded into its local one when they agree:
--- it's pushed), a tag. Two at most and how many more, its tooltip naming
--- them.
 type Ref = { kind: string, name: string }
--- (`remotes`: which are a remote's, as the service says; without it, a
--- name with a slash is taken for one.)
 local function refs_of(raw: { string }?, remotes: { string }?): { Ref }
 	local out: { Ref } = {}
 	local remote: { [string]: boolean }? = nil
@@ -176,7 +123,6 @@ local function is_head(raw: { string }?): boolean
 end
 
 return function(zeron: any, Repo: any, words: any)
-	-- (`max_w`: the most it takes, its label fading past it.)
 	local function chip(r: Ref, max_w: number?): Node
 		if r.kind == "head" then
 			return Badge.Badge { r.name, icon = "git-branch", tone = "accent", max_w = max_w, tooltip = zeron.s("history.ref_head", { name = r.name }), tooltip_delay = 350 }
@@ -187,9 +133,6 @@ return function(zeron: any, Repo: any, words: any)
 		end
 		return Badge.Badge { r.name, icon = "git-branch", max_w = max_w, tooltip = zeron.s("history.ref_branch", { name = r.name }), tooltip_delay = 350 }
 	end
-	-- The refs that didn't fit, as one more badge of theirs (their height,
-	-- corner and padding, the quiet neutral wash, no outline): "+N", the
-	-- last `hidden` named in its tooltip by kind, after a rest.
 	local function more_badge(refs: { Ref }, hidden: number): Node
 		local lines: { string } = {}
 		for i = #refs - hidden + 1, #refs do
@@ -206,7 +149,6 @@ return function(zeron: any, Repo: any, words: any)
 		}
 	end
 
-	-- (`most`: how many show before the rest fold into "+N", two unless said.)
 	local function chips(raw: { string }?, most: number?, remotes: { string }?): { Node }
 		local refs = refs_of(raw, remotes)
 		local keep = most or 2
@@ -226,14 +168,10 @@ return function(zeron: any, Repo: any, words: any)
 		local at = if g.compact then 1 else lane
 		return 3 + (at - 0.5) * spacing
 	end
-	-- The graph's width: its lanes at their spacing (one, compact).
 	local function graph_w(lanes: number, g: Geometry): number
 		return if g.compact then LANE + 6 else lanes * g.spacing + 6
 	end
 
-	-- A row's lines and dot, or (`only`) those of one path, drawn `stroke`
-	-- wide with a dot `dot` round. Compact: the rail through it, the dot on
-	-- it.
 	local function draw_row(c: any, h: number, row: graph.Row, lanes: number, head: boolean, only: number?, stroke: number, dot: number, g: Geometry, around: Around)
 		if g.compact then
 			local x = lane_x(1, g)
@@ -253,7 +191,6 @@ return function(zeron: any, Repo: any, words: any)
 				if x1 == x2 then
 					c:line(x1, y1, x2, y2, ink, stroke)
 				else
-					-- A bend between lanes: leaving straight, arriving straight.
 					local mid = (y1 + y2) / 2
 					c:stroke(ui.path():move(x1, y1):cubic(x1, mid, x2, mid, x2, y2), ink, stroke, { cap = "round" })
 				end
@@ -270,7 +207,6 @@ return function(zeron: any, Repo: any, words: any)
 		end
 	end
 
-	-- How far a point is from a segment.
 	local function from_segment(px: number, py: number, x1: number, y1: number, x2: number, y2: number): number
 		local dx, dy = x2 - x1, y2 - y1
 		local len = dx * dx + dy * dy
@@ -279,10 +215,6 @@ return function(zeron: any, Repo: any, words: any)
 		return math.sqrt(qx * qx + qy * qy)
 	end
 
-	-- The path under the pointer in a row's cell (production's
-	-- `hovered_graph_path`): its dot's, near it; else the nearest line's,
-	-- near enough (a bend as ten straight pieces of its curve); else none.
-	-- Compact: the rail's, anywhere near it, is the row's own.
 	local function hit(row: graph.Row, lanes: number, x: number, y: number, h: number, g: Geometry): number?
 		if g.compact then
 			return if math.abs(x - lane_x(1, g)) <= LINE_HIT then row.color else nil
@@ -308,7 +240,6 @@ return function(zeron: any, Repo: any, words: any)
 				for k = 1, 10 do
 					local t = k / 10
 					local u = 1 - t
-					-- (The cubic drawn: (x1, y1), (x1, mid), (x2, mid), (x2, y2).)
 					local qx = u * u * u * x1 + 3 * u * u * t * x1 + 3 * u * t * t * x2 + t * t * t * x2
 					local qy = u * u * u * y1 + 3 * u * u * t * mid + 3 * u * t * t * mid + t * t * t * y2
 					d = math.min(d, from_segment(x, y, px, py, qx, qy))
@@ -322,12 +253,6 @@ return function(zeron: any, Repo: any, words: any)
 		return best
 	end
 
-	-- The graph's cell for one row: the lines through it, then its commit's
-	-- dot; HEAD's in a ring. Two layers: everything, drawn once and faded as
-	-- a path is lit (its opacity alone moves); over it the lit path alone,
-	-- wider, drawn again only as the lit path changes (never a frame of the
-	-- fade). Its width and drawing follow the list's geometry (`geom`): a
-	-- resize redraws the canvases, never the row.
 	local function cell(row: graph.Row, lanes: number, head: boolean, focus: Focus, owner: string, geom: State<Geometry>, around: Around): Node
 		local function w(): number
 			return graph_w(lanes, geom:get())
@@ -350,7 +275,6 @@ return function(zeron: any, Repo: any, words: any)
 			ui.canvas {
 				w = w,
 				h = ROW,
-				-- (Eased in Rust: no script runs in a frame of the fade.)
 				opacity = ui.tween(ui.computed(function(): number
 					return if focus.active:get() then DIM else 1
 				end), motion.hover()),
@@ -378,7 +302,6 @@ return function(zeron: any, Repo: any, words: any)
 		}
 	end
 
-	-- What a commit gives what's placed at it (other plugins' slots).
 	local function given(c: any, model: any): any
 		local s = model.status:peek()
 		return {
@@ -394,12 +317,9 @@ return function(zeron: any, Repo: any, words: any)
 		}
 	end
 
-	-- A face: the author's, their initial on their gradient; a picture may
-	-- lie over it (`git.commit.face`).
 	local function face(c: any, size: number): Node
 		return ui.div {
 			class = "git-commit-face",
-			-- (Its size, for what lies over it.)
 			provide = { git_face = size },
 			relative = true,
 			shrink = 0,
@@ -411,13 +331,6 @@ return function(zeron: any, Repo: any, words: any)
 		}
 	end
 
-	-- A commit's row: a line, as the sidebar's rows are.
-	-- A row's refs (Zeron's rule, history.rs): as many as fit their room,
-	-- 45% of the commit's (never so much its subject falls under 80), each
-	-- at most 112 wide with its label fading at its end; those that don't
-	-- fit folded into "+N", its tooltip naming them after a rest. Each ref's
-	-- width is measured once, as drawn (a hidden copy, the first time its
-	-- name is seen), and kept for every row; until then, Zeron's estimate.
 	local REF_RATIO, SUBJECT_MIN, REF_MAX, REF_GAP = 0.45, 80, 112, 5
 	local ref_widths: { [string]: number } = {}
 	local ref_widths_seen = ui.state("git.ref_widths_seen", 0)
@@ -464,8 +377,6 @@ return function(zeron: any, Repo: any, words: any)
 			end
 			return more_badge(refs, tonumber(key) :: number)
 		end))
-		-- (The widths not measured yet: a copy no one sees, measured as it
-		-- lays out.)
 		local measure: Node? = nil
 		local unknown: { Node } = {}
 		for _, r in refs do
@@ -508,8 +419,6 @@ return function(zeron: any, Repo: any, words: any)
 	}): Node
 		local c = props.c
 		local focus = props.focus
-		-- The commit's room as laid out, and what other plugins put after
-		-- its refs: the refs' room worked from them (Zeron's ref area).
 		local main_w = ui.use_state(0)
 		local end_w = ui.use_state(0)
 		local function room(): number
@@ -521,14 +430,11 @@ return function(zeron: any, Repo: any, words: any)
 			end
 			return math.max(area, 0)
 		end
-		-- Whether the lit path is this row's own (its commit's lane).
 		local function on_path(): boolean
 			local p = focus.path:get()
 			return props.row ~= nil and p ~= nil and props.row.color == p
 		end
 		local subject = if c.subject ~= "" then c.subject else zeron.s("history.no_subject")
-		-- (The design system's list row: the sidebar's flat wash, edge to
-		-- edge in the card, as every list's rows hover.)
 		local line = ui.row {
 			w_full = true,
 			h = ROW,
@@ -537,8 +443,6 @@ return function(zeron: any, Repo: any, words: any)
 			pr = "$space.3",
 			gap = "$space.2",
 			items = "center",
-			-- (On the lit path: a faint wash, as Zeron's; the list row's own
-			-- hover wash over it.)
 			ui.div {
 				absolute = true,
 				left = 0,
@@ -553,7 +457,6 @@ return function(zeron: any, Repo: any, words: any)
 				end), motion.hover()),
 			},
 			if props.row then cell(props.row, props.lanes, is_head(c.refs), focus, c.sha, props.geom, props.around) else nil,
-			-- The rest of the row: off the lit path, quieter as it lights.
 			ui.row {
 				class = "git-commit-words",
 				grow = 1,
@@ -567,9 +470,6 @@ return function(zeron: any, Repo: any, words: any)
 					end
 					return ROW_DIM
 				end), motion.hover()),
-			-- The commit: its subject (never under 80, fading at its end),
-			-- its refs in their room, other plugins' word (GitHub's pull
-			-- request, a ref too: its width comes off theirs).
 			ui.row {
 				class = "git-commit-main",
 				grow = 1,
@@ -623,7 +523,6 @@ return function(zeron: any, Repo: any, words: any)
 			h = ROW,
 			label = subject,
 			on_click = props.on_open,
-			-- (Its own path lit as the pointer comes, Zeron's row hover.)
 			on_hover = function(inside: boolean)
 				focus.row(c.sha, if inside and props.row then props.row.color else nil)
 			end,
@@ -640,7 +539,6 @@ return function(zeron: any, Repo: any, words: any)
 		}
 	end)
 
-	-- The id as a chip: a click copies it, and says so a moment.
 	local function sha_chip(sha: string): Node
 		local copied = ui.use_state(false)
 		return ui.row {
@@ -668,7 +566,6 @@ return function(zeron: any, Repo: any, words: any)
 			end,
 			ui.text {
 				function(): string
-					-- (Seven, as its parents and its row say it.)
 					return if copied:get() then zeron.s("history.copied") else string.sub(sha, 1, 7)
 				end,
 				font = "$font.mono",
@@ -680,8 +577,6 @@ return function(zeron: any, Repo: any, words: any)
 		}
 	end
 
-	-- A commit opened: its message whole, who and when, its parents, what it
-	-- adds and takes, what other plugins say of it, then its files.
 	local CommitDetail = ui.component(function(props: { model: any, c: any, narrow: boolean, on_back: (() -> ())?, open_sha: (sha: string) -> () }): Node
 		local model, c = props.model, props.c
 		model.commit_info(c.sha)
@@ -726,13 +621,11 @@ return function(zeron: any, Repo: any, words: any)
 				ui.text { string.sub(p, 1, 7), font = "$font.mono", text_size = "$font.size.xs", color = "$text.secondary" },
 			})
 		end
-		-- (The refs on the facts line: what they need, and what they have.)
 		local refs_clip, refs_room = ui.ref(), ui.ref()
 		local head = ui.column {
 			id = "git-commit-head",
 			w_full = true,
 			shrink = 0,
-			-- (Its words on the files card's words, the card hanging past.)
 			px = ui.raw(git.text_inset(), "the card's text inset: its edge and padding"),
 			gap = "$space.2",
 			provide = { git_commit = given(c, model) },
@@ -754,7 +647,6 @@ return function(zeron: any, Repo: any, words: any)
 					color = "$text.primary",
 				},
 			},
-			-- The message's body, eight lines until asked for whole.
 			ui.show(function(): boolean
 				local i = info()
 				return i ~= nil and i.body ~= ""
@@ -773,7 +665,6 @@ return function(zeron: any, Repo: any, words: any)
 						wrap = true,
 						lines = if key == "whole" then nil else 8,
 						selectable = true,
-						-- (Prose, in the interface's face, as a message is.)
 						text_size = "$font.size.md",
 						line_height = "$font.line.md",
 						color = "$text.secondary",
@@ -794,7 +685,6 @@ return function(zeron: any, Repo: any, words: any)
 					end,
 				}),
 			}),
-			-- Who and when; who committed it, when not the author; its id.
 			ui.row {
 				w_full = true,
 				gap = "$space.2",
@@ -816,14 +706,9 @@ return function(zeron: any, Repo: any, words: any)
 					color = "$text.tertiary",
 				}),
 			},
-			-- One line, at any width: the id and the end (what it adds, other
-			-- plugins' way to it) always on it; at a pane's width the parents
-			-- go by their count and the refs fold to one and "+N", and what
-			-- the refs can't fit fades at their end.
 			ui.row {
 				id = "git-commit-facts",
 				w_full = true,
-				-- (The id is a chip: its words, not its box, on the text edge.)
 				ml = ui.raw(-((ui.theme.get("space.1") :: number?) or 4), "the id chip's own padding"),
 				gap = "$space.2",
 				items = "center",
@@ -875,7 +760,6 @@ return function(zeron: any, Repo: any, words: any)
 						return Badge.DiffStat { added = if i then i.adds else 0, removed = if i then i.dels else 0 }
 					end),
 				}),
-				-- Other plugins' word on it (GitHub's pull request, its page).
 				ui.row { class = "git-commit-head-end", shrink = 0, items = "center", zeron.slot("commit.head", { direction = "row", gap = "$space.1", items = "center" }) },
 			},
 		}
@@ -921,21 +805,10 @@ return function(zeron: any, Repo: any, words: any)
 		local all = model.history_all
 		local seen = ui.use_state(0)
 		local width = ui.use_state(0)
-		-- The graph at the list's width (Zeron's responsive graph): its lanes
-		-- at their 12 while the graph takes at most a third of the list and
-		-- leaves the subject its 80 beside the columns after it; past that,
-		-- closer; past where the subject would keep 160 (or the lanes 4
-		-- apart), compact, one rail, until it has 184 (and 5) again. Worked
-		-- out as the list's width moves; the rows keep, their graphs redraw.
 		local geom = ui.use_state({ spacing = LANE, compact = false, rail = false } :: Geometry)
-		-- A branch started at a commit: which, and its name, while asked.
 		local branching = ui.use_state(false)
 		local branch_from = ui.use_state("")
 		local branch_name = ui.use_state("")
-		-- The graph's hover (Zeron's): the path lit, kept through its fade out;
-		-- whether the pointer is on one; how far it's lit. What the graph's
-		-- lines say wins over what a row says; each said by who's under the
-		-- pointer, so one leaving never clears another that came.
 		local lit = ui.use_state(nil :: number?)
 		local active = ui.use_state(false)
 		local on_graph: { owner: string?, color: number? } = { owner = nil, color = nil }
@@ -959,7 +832,6 @@ return function(zeron: any, Repo: any, words: any)
 			if active:peek() then
 				active:set(false)
 			end
-			-- (The path stays lit while it fades, then goes.)
 			local was = lit:peek()
 			if clear then
 				clear()
@@ -994,7 +866,6 @@ return function(zeron: any, Repo: any, words: any)
 		if not model.history:peek() then
 			model.load_history(false)
 		end
-		-- The search, asked a moment after typing rests; All, at once.
 		local typed_at = 0
 		ui.effect(function()
 			local q = query:get()
@@ -1014,8 +885,6 @@ return function(zeron: any, Repo: any, words: any)
 		local searching = function(): boolean
 			return model.history_query:get() ~= ""
 		end
-		-- The graph, worked out as the commits change (none while searching:
-		-- the commits found aren't a line), and the lanes it needs at most.
 		local laid = ui.computed(function(): { rows: { graph.Row }, lanes: number, commits: { any } }
 			local h = model.history:get()
 			local commits = if h then h.commits else {}
@@ -1032,8 +901,6 @@ return function(zeron: any, Repo: any, words: any)
 			if w <= 0 then
 				return
 			end
-			-- (What follows the subject: face, date, the id when there's room,
-			-- their gaps and the row's end.)
 			local columns = 18 + 30 + (if w >= SHA_WIDTH then 52 else 0) + 3 * 8 + 12
 			local natural = lanes * LANE + 6
 			local target = natural
@@ -1041,7 +908,6 @@ return function(zeron: any, Repo: any, words: any)
 				local content = math.max(w - columns - SUBJECT_MIN, COMPACT_W)
 				local share = math.max(w * GRAPH_SHARE, COMPACT_W)
 				target = math.min(natural, content, share)
-				-- (In steps of 2, so a drag doesn't redraw at every point.)
 				target = if target >= natural then natural else math.floor(target / 2) * 2
 			end
 			local spacing = if lanes > 0 then math.max(target - 6, 0) / math.max(lanes, 1) else LANE
@@ -1054,8 +920,6 @@ return function(zeron: any, Repo: any, words: any)
 				geom:set(now)
 			end
 		end)
-		-- Rows keyed by commit and how its lines run (a row whose lines
-		-- moved is drawn again), then "older commits" when there are more.
 		local keys = ui.computed(function(): { string }
 			local l = laid:get()
 			local out: { string } = {}
@@ -1091,8 +955,6 @@ return function(zeron: any, Repo: any, words: any)
 			end
 			return nil
 		end
-		-- A commit opened as a tab of its own (Zeron's commit diff tab):
-		-- the one open already brought forward; closed, gone.
 		local panel = props.panel
 		local function open_commit(sha: string)
 			local c = find(sha)
@@ -1100,8 +962,6 @@ return function(zeron: any, Repo: any, words: any)
 				Repo.open_commit(panel, model.id, c)
 			end
 		end
-		-- A row's menu: its id, its subject, a branch from it, then what
-		-- other plugins add (`git.commit`, given the commit).
 		local function menu_of(c: any): { any }
 			local entries: { any } = {
 				{
@@ -1226,7 +1086,6 @@ return function(zeron: any, Repo: any, words: any)
 				},
 			}
 		end
-		-- How far the branch is from its base, as a pill.
 		local function base_pill(): Node
 			return ui.show(function(): boolean
 				local s = model.status:get()
@@ -1234,7 +1093,6 @@ return function(zeron: any, Repo: any, words: any)
 			end, ui.row {
 				id = "git-history-base",
 				shrink = 0,
-				-- (A chip's height, its corner round: the band's chips.)
 				h = 24,
 				px = "$zeron.space.tight",
 				gap = "$space.1",
@@ -1267,8 +1125,6 @@ return function(zeron: any, Repo: any, words: any)
 				},
 			})
 		end
-		-- The list in its card: what it holds and the controls as its head,
-		-- the search under it, the commits under that.
 		local function card(): Node
 			return ui.column {
 				w_full = true,
@@ -1308,7 +1164,6 @@ return function(zeron: any, Repo: any, words: any)
 						weight = "$font.weight.medium",
 						color = "$text.secondary",
 					},
-					-- Its trailing controls, one gap apart, the band's size.
 					ui.row {
 						id = "git-history-tools",
 						shrink = 0,
@@ -1354,7 +1209,6 @@ return function(zeron: any, Repo: any, words: any)
 					SearchField { value = query, placeholder = zeron.t("history.search"), size = "sm", quiet = true, w_full = true },
 				},
 				ui.div { h = 1, w_full = true, shrink = 0, bg = "$zeron.settings.rule", aria_hidden = true },
-				-- A fetch that failed, said over the list until put away.
 				ui.presence(function(): string
 					local a = model.act_problem:get()
 					return if a and a.what == "fetch" then `{a.problem.reason}:{a.problem.words}` else ""
@@ -1408,7 +1262,6 @@ return function(zeron: any, Repo: any, words: any)
 							},
 						}
 					elseif key == "loading" then
-						-- Rows to come, as their shapes.
 						local rows: { Node } = {}
 						for n = 1, 8 do
 							table.insert(rows, ui.row {
@@ -1468,8 +1321,6 @@ return function(zeron: any, Repo: any, words: any)
 				autofocus = true,
 			},
 		}
-		-- The list, the tab's whole width: a commit opens in a tab of its
-		-- own (closed, the list is all there was).
 		return ui.column {
 			w_full = true,
 			grow = 1,
@@ -1479,8 +1330,6 @@ return function(zeron: any, Repo: any, words: any)
 		}
 	end)
 
-	-- A commit's own tab: its detail, the whole tab (a parent it names opens
-	-- in a tab of its own too).
 	local CommitView = ui.component(function(props: { model: any, c: any, wide: boolean, panel: any? }): Node
 		local model = props.model
 		local panel = props.panel

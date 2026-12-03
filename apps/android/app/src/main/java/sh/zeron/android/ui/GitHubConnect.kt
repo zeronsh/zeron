@@ -56,7 +56,6 @@ import sh.zeron.android.design.ZIcon
 import sh.zeron.android.design.ZIcons
 import uniffi.zeron_core.GithubDeviceFlowInfo
 
-/** Where the connect sheet is (iOS `GitHubConnectViewController`). */
 private sealed interface Connect {
     data object Starting : Connect
     data class Waiting(val flow: GithubDeviceFlowInfo) : Connect
@@ -64,11 +63,6 @@ private sealed interface Connect {
     data class Failed(val message: String, val flow: GithubDeviceFlowInfo?) : Connect
 }
 
-/**
- * Connect GitHub for Cloud: GitHub's device flow. The code is shown big (and
- * copied), GitHub opens in the browser, and the sheet follows the approval
- * until the account is connected.
- */
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 fun GitHubConnectSheet(model: AppModel, onDismiss: () -> Unit, onConnected: () -> Unit) {
@@ -77,7 +71,6 @@ fun GitHubConnectSheet(model: AppModel, onDismiss: () -> Unit, onConnected: () -
     val scope = rememberCoroutineScope()
     val sheet = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var state by remember { mutableStateOf<Connect>(Connect.Starting) }
-    // Bumped by Try again: restarts the flow.
     var attempt by remember { mutableIntStateOf(0) }
 
     LaunchedEffect(attempt) {
@@ -138,7 +131,6 @@ fun GitHubConnectSheet(model: AppModel, onDismiss: () -> Unit, onConnected: () -
                 "Enter this code on GitHub to let Cloud agents clone your repositories and push their work.",
                 centered = true,
             )
-            // The code card: the code itself, or where the flow ended.
             Surface(shape = RoundedCornerShape(24.dp), color = cardColor(), modifier = Modifier.fillMaxWidth()) {
                 AnimatedContent(state, transitionSpec = { fadeIn() togetherWith fadeOut() }, label = "code", contentKey = { it::class }) { s ->
                     Row(
@@ -169,7 +161,6 @@ fun GitHubConnectSheet(model: AppModel, onDismiss: () -> Unit, onConnected: () -
                     }
                 }
             }
-            // Status line under the card.
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.Center) {
                 val (text, busy, error) = when (val s = state) {
                     Connect.Starting -> Triple("Getting a code…", true, false)

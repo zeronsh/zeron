@@ -1,7 +1,3 @@
-//! Automatic session titles from the first user prompt. Device preferences select
-//! the harness and model; restricted title drivers run outside the repository.
-//! Failures fall back to the prompt's first words. A user rename always wins.
-
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
@@ -18,8 +14,6 @@ use crate::registry::HarnessRegistry;
 use crate::repos::Repos;
 use crate::workspace_host::WorkspaceHost;
 
-/// Throwaway title runs are cheap but still cross a process boundary — retry a
-/// couple of times with a short backoff before falling back (zeron's ladder).
 const RETRY_DELAYS_MS: &[u64] = &[250, 1_000];
 
 struct Inner {
@@ -46,8 +40,6 @@ impl TitleGenerator {
         }
     }
 
-    /// Fire-and-forget: title `chat_id` if it's still untitled. Called by the run
-    /// task after a completed exchange; runs detached so it never delays anything.
     pub fn maybe_generate(&self, chat_id: &str, harness: HarnessId, prompt: &str, cwd: &str) {
         if !self
             .inner
@@ -87,12 +79,11 @@ impl TitleGenerator {
             .chat(chat_id)?
             .ok_or_else(|| EngineError::Other("chat has no workspace row".into()))?;
         if chat.title.as_deref().is_some_and(|t| !t.trim().is_empty()) {
-            return Ok(()); // already named
+            return Ok(());
         }
 
         tracing::debug!(target: "first_word", chat = %chat_id, "title: start");
         let generated = self.run_title_model(harness_id, prompt, cwd).await;
-        // Fallback so a chat is always named even if the model run produced nothing.
         let fallback: String = prompt
             .split_whitespace()
             .take(7)
@@ -106,8 +97,6 @@ impl TitleGenerator {
             return Ok(());
         }
 
-        // Re-read after the model call: a user may have named the chat or checked
-        // out another branch while the throwaway generation was live.
         let latest = self.inner.workspace.chat(chat_id)?.unwrap_or(chat);
         if latest
             .title
@@ -117,8 +106,6 @@ impl TitleGenerator {
             return Ok(());
         }
 
-        // Rename the worktree branch when the chat still sits on its original
-        // zeron/<name> branch (guards live inside rename_worktree_branch).
         if let (Some(chat_cwd), Some(branch)) = (&latest.cwd, &latest.branch)
             && branch.starts_with("zeron/")
         {
@@ -145,7 +132,6 @@ impl TitleGenerator {
         Ok(())
     }
 
-    /// One-shot titling run: collect TextDeltas until Done; retries on failure.
     async fn run_title_model(
         &self,
         harness_id: HarnessId,
@@ -176,10 +162,6 @@ impl TitleGenerator {
     }
 }
 
-/// The harness and model a cheap side run for a chat on `chat_harness` uses
-/// (a progress note): that harness's own cheapest model when it has the
-/// restricted title path, else the title settings', else any enabled
-/// harness's that has it.
 pub(crate) fn side_run_harness(registry: &HarnessRegistry, chat_harness: HarnessId) -> Option<(HarnessId, Option<String>)> {
     if zeron_harness::supports_titles(chat_harness) && registry.is_registered(chat_harness) {
         return Some((chat_harness, None));
@@ -196,10 +178,6 @@ pub(crate) fn side_run_harness(registry: &HarnessRegistry, chat_harness: Harness
         .map(|id| (id, None))
 }
 
-/// One restricted one-shot run on `harness_id` (the title path: no tools,
-/// no repository, read-only, nothing to resume), retried a couple of times.
-/// `model: None` picks the harness's cheapest. What `accept` makes of the
-/// first reply it takes, or `None`.
 pub(crate) async fn one_shot(
     registry: &Arc<HarnessRegistry>,
     harness_id: HarnessId,
@@ -211,11 +189,7 @@ pub(crate) async fn one_shot(
     if !zeron_harness::supports_titles(harness_id) {
         return None;
     }
-    // Order this entire isolated subprocess against a queued update for
-    // the same CLI. The fair registry gate prevents late side work from
-    // jumping ahead of an accepted writer.
     let execution_lease = Arc::new(registry.execution_lease(harness_id).await);
-    // No repository instructions, files, or active coding-session context.
     let scratch = tempfile::tempdir().ok()?;
     let harness = match registry.resolve(harness_id) {
         Ok(harness) => harness,
@@ -286,12 +260,6 @@ pub(crate) async fn one_shot(
     None
 }
 
-/// A new chat's title, held until its agent has answered: the agent's first
-/// output, or its run ending without any. Titling starts a second agent
-/// process (a small model), and started beside the chat's own agent it
-/// competed with that agent's startup — the moments before the first word —
-/// for the CPU. Started once the reply is coming, the title still lands a
-/// moment after the first word.
 pub(crate) struct TitleAfterFirstOutput {
     titles: TitleGenerator,
     chat_id: String,
@@ -313,12 +281,10 @@ impl TitleAfterFirstOutput {
         }
     }
 
-    /// Start titling now (once).
     pub(crate) fn fire(&mut self) {
         if std::mem::replace(&mut self.fired, true) {
             return;
         }
-        // (Dropped outside a runtime, a shutdown's: nothing to start it on.)
         if tokio::runtime::Handle::try_current().is_err() {
             return;
         }
@@ -328,17 +294,12 @@ impl TitleAfterFirstOutput {
     }
 }
 
-/// A run that ends before any output (a failed start, a Stop) still titles
-/// its chat, as it did when titling started with the run.
 impl Drop for TitleAfterFirstOutput {
     fn drop(&mut self) {
         self.fire();
     }
 }
 
-/// The cheapest model a harness offers (zeron's `cheapestModel` heuristic):
-/// prefer a small-tier name (haiku/mini/nano/flash/small/lite), else the last
-/// listed model; `None` when the catalog is empty (harness picks its default).
 fn cheapest_model(models: &[Model]) -> Option<String> {
     if models.is_empty() {
         return None;
@@ -352,7 +313,6 @@ fn cheapest_model(models: &[Model]) -> Option<String> {
     small.or(models.last()).map(|m| m.id.clone())
 }
 
-/// First line, stripped of quote/heading dressing, capped at 60 chars.
 fn clean_title(raw: &str) -> String {
     let first = raw.trim().lines().next().unwrap_or("");
     first
@@ -363,8 +323,6 @@ fn clean_title(raw: &str) -> String {
         .collect()
 }
 
-/// Drive one titling run through the harness: no steering, questions resolved
-/// empty immediately (a titling prompt must never block on input).
 async fn collect_text(
     harness: &dyn zeron_harness::Harness,
     request: RunRequest,
@@ -412,7 +370,7 @@ async fn collect_text(
             _ => {}
         }
     }
-    drop(steer_tx); // keep the mailbox open for the run's whole lifetime
+    drop(steer_tx);
     if completed {
         Ok(text)
     } else {

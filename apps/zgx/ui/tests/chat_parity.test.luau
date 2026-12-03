@@ -1,11 +1,3 @@
--- A side chat's transcript and composer read as the chat page's (ui/
--- parity_fixture.luau: the two side by side, the same width, the same
--- conversation): the composer at the same height from the foot, the last
--- row as far above it, the top inset the same, a sent prompt gliding to the
--- same place with its working row the same distance above the composer,
--- and "Jump to latest" as far above the composer. Any of these moving in
--- one and not the other fails here.
-
 local SIDES = { page = "#parity-page", lane = "#parity-lane" }
 
 local function open(): any
@@ -19,7 +11,6 @@ local function open(): any
 	return app
 end
 
--- A node's box in the window: x, y, w, h (its first line in the tree).
 local function box(app: any, target: string): (number, number, number, number)
 	local line = app:tree(target):match("[^\n]+") or ""
 	local x, y, w, h = line:match(" (%-?%d+),(%-?%d+) (%d+)x(%d+)")
@@ -27,7 +18,6 @@ local function box(app: any, target: string): (number, number, number, number)
 	return tonumber(x) :: number, tonumber(y) :: number, tonumber(w) :: number, tonumber(h) :: number
 end
 
--- Where a side's composer starts (its pill's top), and its transcript.
 local COMPOSER = { page = "#chat-composer", lane = "#lane-composer-tab1" }
 local function composer_top(app: any, side: string): number
 	local _, y = box(app, `{SIDES[side]} >> {COMPOSER[side]}`)
@@ -38,8 +28,6 @@ local function transcript_top(app: any, side: string): number
 	return y
 end
 
--- The bottom of the last text in a side's transcript (its last row), and
--- the top of the text `words`.
 local function last_bottom(app: any, side: string): number
 	local bottom = -1
 	for line in app:tree(`{SIDES[side]} >> #transcript`):gmatch("[^\n]+") do
@@ -62,7 +50,6 @@ local function top_of(app: any, side: string, words: string): number?
 	return nil
 end
 
--- (Within a point: the two are laid out in different columns.)
 local function same(a: number, b: number, what: string)
 	if math.abs(a - b) > 1 then
 		error(`{what}: the chat page's {a}, the side chat's {b}`, 2)
@@ -85,7 +72,6 @@ test("a sent prompt glides to the same place, its working row as far above the c
 		app:key("Enter")
 		app:frames(10)
 	end
-	-- (The glide, and the working row's arrival.)
 	for _ = 1, 10 do
 		app:wait('"never shown, only waited past"', { timeout_ms = 100 })
 		app:frames(10)
@@ -103,7 +89,6 @@ test("Jump to latest floats as far above the composer", function()
 	for _, side in { "page", "lane" } do
 		app:scroll(`{SIDES[side]} >> #transcript`, -2000)
 		app:frames(10)
-		-- (A new gesture for the other: the first one's wheel lets go.)
 		app:wait('"never shown, only waited past"', { timeout_ms = 700 })
 	end
 	for _ = 1, 6 do

@@ -1,23 +1,3 @@
-/**
- * VaultConnections — one Durable Object per user (`conn1/{userId}`): encrypted
- * remote MCP and plugin connection configs and credentials (custom headers or
- * OAuth tokens), device authorization, and single-flight OAuth refresh per
- * connection id.
- *
- * Security invariants:
- * - Secret material (`headers` values, OAuth `accessToken` / `refreshToken` /
- *   `clientSecret`) is AES-256-GCM sealed under `VAULT_KEK` with AAD
- *   `conn|${userId}|${id}|${generation}`. Generations are strictly monotonic
- *   per DO, so an AAD never repeats even after delete + recreate.
- * - `VAULT_KEK_PREVIOUS` is lazily re-wrapped under `VAULT_KEK` on decrypt.
- * - Views (`VaultConnectionView`) never contain secrets (only `headerKeys`,
- *   `scopes`, `accountLabel`, `status`, timestamps, non-secret `lastError`).
- * - Grants (`ConnectionGrant`) never contain `refreshToken` or `clientSecret`.
- * - OAuth refresh validates `tokenEndpoint` with `assertSafeHttpsUrl`, uses
- *   `redirect: "manual"`, deduplicates concurrent refreshes per connection id
- *   via `refreshing`, and commits the new generation + sealed envelope under
- *   `blockConcurrencyWhile` before returning any grant built from it.
- */
 import { DurableObject } from "cloudflare:workers";
 import {
   CONNECTION_ID_RE,
@@ -44,14 +24,10 @@ import { isId } from "./validate";
 export const MAX_CONNECTIONS = 100;
 export const OAUTH_REFRESH_LEAD_MS = 5 * 60_000;
 export const CONNECTION_REFRESH_BACKOFF_MS = 60_000;
-/** The longest a token endpoint may take, and the most it may say: every
- * grant of its connection waits on it. */
 const TOKEN_TIMEOUT_MS = 10_000;
 const MAX_TOKEN_RESPONSE_BYTES = 64 * 1024;
 
 const MAX_NAME_LENGTH = 128;
-/** Finite allowlist of recognized RFC 6749 / RFC 6750 OAuth error codes surfaced
- * into persisted status/diagnostics. Any unrecognized provider string maps to HTTP status. */
 const RECOGNIZED_OAUTH_ERRORS: Readonly<Record<string, string>> = {
   invalid_request: "invalid_request",
   invalid_client: "invalid_client",
@@ -218,7 +194,6 @@ const validateMaterial = (
     });
   }
 
-  // authKind === "oauth"
   if (raw.kind !== "oauth") {
     return fail("bad_request", "oauth material must have kind 'oauth'");
   }
@@ -338,7 +313,6 @@ const toView = (row: ConnectionRow): VaultConnectionView => ({
   ...(row.last_error ? { lastError: row.last_error } : {})
 });
 
-/** A response's text, refused past `limit` bytes. */
 const textUpTo = async (response: Response, limit: number): Promise<string> => {
   if (!response.body) return "";
   const reader = response.body.getReader();
@@ -358,7 +332,6 @@ const textUpTo = async (response: Response, limit: number): Promise<string> => {
 
 export class VaultConnections extends DurableObject<Env> {
   private readonly sql: SqlStorage;
-  /** Single-flight OAuth refresh gate keyed by connection id. */
   private readonly refreshing = new Map<string, Promise<RefreshOutcome>>();
   private ownerId: string | undefined;
 
@@ -400,8 +373,6 @@ export class VaultConnections extends DurableObject<Env> {
       this.sql.exec("ALTER TABLE connections ADD COLUMN config_revision INTEGER NOT NULL DEFAULT 1");
     }
   }
-
-  // ── RPC surface (called only by Vault / VaultApi) ────────────────────────
 
   list(userId: string, filter?: ListConnectionsFilter): VaultResult<VaultConnectionView[]> {
     const owner = this.claim(userId);
@@ -633,9 +604,6 @@ export class VaultConnections extends DurableObject<Env> {
     }
 
     const now = Date.now();
-    // What it signs in with is for the origin it was given for: moved to
-    // another, it's asked for again, never sent there. (A new generation, so
-    // a refresh under way is dropped too.)
     if (
       existing.auth_kind !== "none" &&
       existing.envelope !== null &&
@@ -682,9 +650,6 @@ export class VaultConnections extends DurableObject<Env> {
     const owner = this.claim(userId);
     if (owner) return owner;
     if (!CONNECTION_ID_RE.test(id)) return fail("bad_request", "malformed connection id");
-    // Persist the high-water mark before removing the row so deleting and
-    // recreating a connection with the same ID/URL can never reuse an earlier
-    // `configRevision`.
     const floor = this.lastConfigRevision();
     if (floor > 0) {
       this.setMeta("last_config_revision", String(floor));
@@ -754,10 +719,6 @@ export class VaultConnections extends DurableObject<Env> {
           missing.push({ id, error: result.error, message: result.message });
           continue;
         }
-        // Re-read and re-validate every successful batch member immediately
-        // before assembling the outgoing reply so a slow sibling OAuth refresh
-        // cannot extend release of a connection that was disabled, edited,
-        // rotated, or had this device's authorization removed in the meantime.
         const latest = this.row(id);
         if (!latest) {
           missing.push({ id, error: "not_found", message: "no such connection" });
@@ -805,8 +766,6 @@ export class VaultConnections extends DurableObject<Env> {
       return ok({ grants, missing });
     });
   }
-
-  // ── grant & refresh internals ────────────────────────────────────────────
 
   private async grantOne(
     id: string,
@@ -884,9 +843,6 @@ export class VaultConnections extends DurableObject<Env> {
       const now = Date.now();
       const hasRefresh = Boolean(material.refreshToken);
       const expiringSoon = material.expiresAt !== undefined && material.expiresAt - now <= OAUTH_REFRESH_LEAD_MS;
-      // If another caller or device already refreshed past the generation that
-      // got a 401, return the fresh token instead of double-refreshing (which
-      // breaks rotating refresh tokens with invalid_grant).
       const alreadyRefreshed = forceRefresh && failedGeneration !== undefined && row.generation > failedGeneration;
       const effectiveForceRefresh = forceRefresh && !alreadyRefreshed;
       const shouldRefresh = !refreshed && hasRefresh && (effectiveForceRefresh || expiringSoon);
@@ -952,7 +908,6 @@ export class VaultConnections extends DurableObject<Env> {
     };
   }
 
-  /** At most one OAuth refresh in flight per connection id; concurrent callers share it. */
   private refreshOnce(row: ConnectionRow, material: OAuthMaterial): Promise<RefreshOutcome> {
     const inflight = this.refreshing.get(row.id);
     if (inflight) return inflight;
@@ -993,8 +948,6 @@ export class VaultConnections extends DurableObject<Env> {
         accept: "application/json"
       };
       if (basicAuth && material.clientSecret) {
-        // Strict RFC 6749 §2.3.1 application/x-www-form-urlencoded encoding
-        // (encodes `!`, `'`, `(`, `)`, `*` as well as reserved URI chars).
         const formEncode = (v: string) => new URLSearchParams([["v", v]]).toString().slice(2);
         const creds = `${formEncode(material.clientId)}:${formEncode(material.clientSecret)}`;
         headers.authorization = `Basic ${btoa(creds)}`;
@@ -1024,7 +977,6 @@ export class VaultConnections extends DurableObject<Env> {
         const parsed: unknown = JSON.parse(await textUpTo(response, MAX_TOKEN_RESPONSE_BYTES));
         if (isPlainObject(parsed)) body = parsed;
       } catch (error) {
-        // (Its time ran out mid-answer: not an answer at all.)
         if (error instanceof DOMException) throw error;
         body = undefined;
       }
@@ -1076,9 +1028,6 @@ export class VaultConnections extends DurableObject<Env> {
       }
 
       const rawError = typeof body?.error === "string" ? body.error.trim() : undefined;
-      // Map only the explicit finite RFC 6749/6750 error code set to constant
-      // strings; map any unrecognized provider string to HTTP status so
-      // provider-controlled identifiers/tokens never reach persisted diagnostics.
       const oauthError =
         rawError !== undefined && Object.prototype.hasOwnProperty.call(RECOGNIZED_OAUTH_ERRORS, rawError)
           ? RECOGNIZED_OAUTH_ERRORS[rawError]
@@ -1106,10 +1055,6 @@ export class VaultConnections extends DurableObject<Env> {
       let basicAuth = false;
       let attempt = await postRefresh(includeScope, basicAuth);
 
-      // Retry at most twice for strict RFC 6749 providers regardless of the
-      // order in which the IdP validates client auth vs. refresh scopes:
-      // 1. RFC 6749 §2.3.1 client_secret_basic when a client secret is present.
-      // 2. RFC 6749 §6 omitting `scope` when the IdP rejects `invalid_scope`.
       for (let retry = 0; retry < 2 && attempt.kind !== "ok"; retry++) {
         if (
           !basicAuth &&
@@ -1141,7 +1086,6 @@ export class VaultConnections extends DurableObject<Env> {
     let committedGeneration = row.generation;
     const done = await this.ctx.blockConcurrencyWhile(async (): Promise<RefreshOutcome> => {
       const current = this.row(row.id);
-      // Superseded by a concurrent put, disconnect, or delete: drop refreshed tokens.
       if (!current || current.generation !== row.generation || current.config_revision !== row.config_revision) {
         return { kind: "ok" };
       }
@@ -1200,8 +1144,6 @@ export class VaultConnections extends DurableObject<Env> {
     await this.audit({ event: done.kind === "ok" ? "conn_refresh" : "conn_refresh_failed", detail });
     return done;
   }
-
-  // ── crypto & storage helpers ─────────────────────────────────────────────
 
   private async open(row: ConnectionRow): Promise<VaultConnectionMaterial> {
     if (!row.envelope) throw new RecordUnreadable(`connection ${row.id} has no envelope`);

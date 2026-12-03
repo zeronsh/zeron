@@ -1,7 +1,3 @@
-//! Line layout over a [`Prepared`]: pure arithmetic on cached widths. Greedy browser-style
-//! breaking — fill the line, break at the last opportunity that fits, let trailing whitespace
-//! hang, split an overlong run between graphemes only when it can't fit on a line by itself.
-
 use std::ops::Range;
 
 use unicode_segmentation::UnicodeSegmentation;
@@ -12,85 +8,52 @@ use crate::prepare::{
     utf16_len,
 };
 
-/// Slack allowed when testing whether content fits: CoreText lets a line exceed its width by
-/// exactly this much (measured with CTFramesetter), which also absorbs float noise.
 pub const LINE_FIT_EPSILON: f32 = 0.0002;
 
 const NONE: u32 = u32::MAX;
 
-/// A position between lines: segment index plus grapheme-cluster index within the segment's
-/// content (0 at segment boundaries). Obtained from [`LineRange`]; resumable via
-/// [`Prepared::layout_next_line`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Cursor {
-    /// Segment index.
     pub segment: usize,
-    /// Grapheme cluster (or atomic unit / tab) index within the segment's content.
     pub grapheme: usize,
 }
 
 impl Cursor {
-    /// The start of the paragraph.
     pub const START: Cursor = Cursor {
         segment: 0,
         grapheme: 0,
     };
 }
 
-/// One laid-out line without materialized fragments.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LineRange {
-    /// Where the line starts.
     pub start: Cursor,
-    /// Where the next line starts (past any hanging whitespace and forced break).
     pub end: Cursor,
-    /// Byte range of the line's visible content in [`Prepared::text`], excluding hanging
-    /// trailing whitespace and the forced-break character.
     pub range: Range<usize>,
-    /// Advance of the visible content as CoreText fits it (including the last glyph's kerning
-    /// with the next line's first glyph), plus the hyphen when `hyphenated`.
     pub width: f32,
-    /// The line ends at a soft hyphen that must be drawn as `-`.
     pub hyphenated: bool,
 }
 
-/// Line count and widest line at a given width.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct LineStats {
-    /// Number of lines.
     pub line_count: usize,
-    /// Widest line's `width`.
     pub max_line_width: f32,
 }
 
-/// A laid-out line with drawable fragments.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Line {
-    /// Byte range of the visible content (hanging whitespace excluded).
     pub range: Range<usize>,
-    /// Advance of the visible content as CoreText fits it (including the last glyph's kerning
-    /// with the next line's first glyph), plus the hyphen when `hyphenated`.
     pub width: f32,
-    /// Draw a `-` (U+002D, in the last fragment's style) at `width - hyphen` — i.e. right after
-    /// the last fragment.
     pub hyphenated: bool,
-    /// Maximal same-span runs in logical order; tabs are fragments of their own.
     pub fragments: Vec<Fragment>,
 }
 
-/// A run of one span within a line.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Fragment {
-    /// Byte range in [`Prepared::text`].
     pub range: Range<usize>,
-    /// UTF-16 code-unit range in [`Prepared::text`] (for NSString / Java strings).
     pub utf16: Range<usize>,
-    /// Index into [`Prepared::spans`].
     pub span: usize,
-    /// Start offset from the line's origin: the exact cumulative advance of everything before it.
     pub x: f32,
-    /// Advance, including the span's `pad_start`/`pad_end` when this fragment holds the span's
-    /// first/last grapheme.
     pub width: f32,
 }
 
@@ -115,11 +78,9 @@ impl From<Pos> for Cursor {
 
 #[derive(Clone, Copy, Debug)]
 struct Step {
-    /// Where the next line starts.
     next: Pos,
     width: f32,
     hyphenated: bool,
-    /// Last segment wholly on the line, or `NONE` when the line ends inside `next.seg`.
     end_seg: u32,
 }
 
@@ -132,8 +93,6 @@ fn fit_limit(max_width: f32) -> f64 {
     }
 }
 
-/// Advance of a tab at line position `x`: to the next multiple of `stop`, skipping a stop closer
-/// than half a space (Blink's rule; `stop` is `tab_size` spaces).
 #[inline]
 pub(crate) fn tab_advance(stop: f32, x: f32, tab_size: u8) -> f32 {
     if stop <= 0.0 {
@@ -178,10 +137,6 @@ impl Prepared {
         x - x0
     }
 
-    /// Places the units of breakable segment `i` from unit `from` onto a line whose content so
-    /// far ends at `x0`, while they fit within `fit`. With `force_first` the first unit is placed
-    /// even if it doesn't fit (a line must make progress). Returns the new line end and, when
-    /// the segment doesn't fit entirely, the unit to resume from.
     fn fit_units(
         &self,
         i: usize,
@@ -197,8 +152,6 @@ impl Prepared {
             let us = &self.units[c.units as usize..(c.units + c.n_units) as usize];
             for (k, &u) in us.iter().enumerate().skip(from as usize) {
                 let nx = x + u as f64;
-                // Zero-advance units (ligature tails, invisible graphemes) stay with the unit
-                // before them.
                 if placed && nx > fit && u != 0.0 {
                     return (x, Some(k as u32));
                 }
@@ -228,13 +181,6 @@ impl Prepared {
         (x, None)
     }
 
-    /// Lays out one line starting at `start`. `None` once the text is exhausted.
-    ///
-    /// Mirrors CoreText's greedy fit: advances accumulate in `f64`; a line fits when its visible
-    /// advance is within `fit` (`max_width + LINE_FIT_EPSILON`); whitespace hangs, and when the
-    /// line overflows *inside* whitespace it ends right after that whitespace even where
-    /// UAX #14 has no opportunity (`BRK_HANG_ONLY`); otherwise it ends at the last opportunity
-    /// that fits, or — with none on the line — at the overflowing grapheme.
     fn step(&self, start: Pos, fit: f64) -> Option<Step> {
         let hot = self.hot.as_slice();
         let n = hot.len();
@@ -246,12 +192,9 @@ impl Prepared {
         let mut unit = start.unit;
         let mut x = 0.0f64;
         let mut last = usize::MAX;
-        // Latest break opportunity on this line that fits: (segment, line width if broken there).
         let mut brk = usize::MAX;
         let mut brk_w = 0.0f64;
         let mut brk_hy = false;
-        // A line starting where glyphs were substituted across the boundary (`a-|>b`) is shaped
-        // anew by CoreText: its last glyph gets no kerning with the next line.
         let reshaped = unit == 0 && hot[i].flags & F_LEAD != 0;
         let tail = |k: usize| {
             if reshaped {
@@ -305,10 +248,7 @@ impl Prepared {
                     if brk != usize::MAX {
                         return Some(end_after(brk, brk_w, brk_hy));
                     }
-                    // No opportunity on the line fits.
                     if hot[last].brk == BRK_SOFT_HYPHEN {
-                        // Break at the soft hyphen anyway; under overflow-wrap: anywhere, when
-                        // only the hyphen overflows, break there as a plain grapheme boundary.
                         let x = x - tail(last);
                         let hy = !(self.anywhere && x <= fit);
                         let w = if hy {
@@ -319,8 +259,6 @@ impl Prepared {
                         return Some(end_after(last, w, hy));
                     }
                     if self.anywhere && h.flags & F_BREAKABLE != 0 && x <= fit {
-                        // Everything so far fits but has no opportunity: break at the
-                        // overflowing grapheme, like CoreText's character wrapping.
                         if let (nx, Some(u)) = self.fit_units(i, 0, base, fit, false)
                             && u > 0
                         {
@@ -358,7 +296,6 @@ impl Prepared {
             }
             i += 1;
             if i >= n {
-                // Unreachable in practice: the last segment always ends in a mandatory break.
                 return Some(Step {
                     next: Pos {
                         seg: n as u32,
@@ -372,7 +309,6 @@ impl Prepared {
         }
     }
 
-    /// Number of lines at `max_width`. Allocation-free; the virtualization hot path.
     pub fn line_count(&self, max_width: f32) -> usize {
         let fit = fit_limit(max_width);
         let mut pos = Pos::START;
@@ -384,7 +320,6 @@ impl Prepared {
         n
     }
 
-    /// Line count and widest line at `max_width`. Allocation-free.
     pub fn stats(&self, max_width: f32) -> LineStats {
         let fit = fit_limit(max_width);
         let mut pos = Pos::START;
@@ -397,11 +332,6 @@ impl Prepared {
         stats
     }
 
-    /// Total height of the paragraph at `max_width` when every line is `lh` tall with its
-    /// baseline `base` below the line top, grown per line by [`line_growth`] to fit inline
-    /// boxes. Equals `line_count(max_width) as f32 * lh` when there are no boxes (then it is
-    /// [`Prepared::line_count`]'s allocation-free walk); with boxes it walks line ranges, still
-    /// without allocating.
     pub fn height(&self, max_width: f32, lh: f32, base: f32) -> f32 {
         if !self.boxes {
             return self.line_count(max_width) as f32 * lh;
@@ -419,8 +349,6 @@ impl Prepared {
         h
     }
 
-    /// The tallest inline-box extents `(ascent, descent)` among a line's fragments, if any
-    /// (each maximized separately). Feed it to [`line_growth`].
     pub fn line_box_extents(&self, line: &Line) -> Option<(f32, f32)> {
         if !self.boxes {
             return None;
@@ -432,8 +360,6 @@ impl Prepared {
         )
     }
 
-    /// [`Prepared::line_box_extents`] for a line from [`Prepared::walk_lines`] or
-    /// [`Prepared::layout_next_line`] (no fragments needed).
     pub fn line_range_box_extents(&self, line: &LineRange) -> Option<(f32, f32)> {
         if !self.boxes {
             return None;
@@ -441,8 +367,6 @@ impl Prepared {
         self.range_box_extents(line.range.clone())
     }
 
-    /// Extents of the inline boxes whose (non-empty) spans overlap `range`: boxes are atomic,
-    /// so a box on a line lies wholly inside its visible bytes.
     fn range_box_extents(&self, range: Range<usize>) -> Option<(f32, f32)> {
         let first = self.spans.partition_point(|s| s.range.end <= range.start);
         max_extents(
@@ -454,7 +378,6 @@ impl Prepared {
         )
     }
 
-    /// Visits every line at `max_width` without materializing fragments.
     pub fn walk_lines(&self, max_width: f32, mut f: impl FnMut(&LineRange)) {
         let fit = fit_limit(max_width);
         let mut loc = Locator::new();
@@ -471,9 +394,6 @@ impl Prepared {
         }
     }
 
-    /// Lays out the single line starting at `start` (a previous line's `end`, or
-    /// [`Cursor::START`]) at `max_width` — for flowing text through lines of varying width.
-    /// `None` at the end of the text.
     pub fn layout_next_line(&self, start: Cursor, max_width: f32) -> Option<LineRange> {
         let n = self.hot.len();
         let mut pos = Pos {
@@ -499,7 +419,6 @@ impl Prepared {
         })
     }
 
-    /// Every line at `max_width` with its fragments.
     pub fn lines(&self, max_width: f32) -> Vec<Line> {
         let fit = fit_limit(max_width);
         let mut out = Vec::new();
@@ -520,10 +439,6 @@ impl Prepared {
         out
     }
 
-    /// Narrowest width that avoids overflow: the widest unbreakable unit (a grapheme or atomic
-    /// span for breakable runs under `overflow-wrap: anywhere`, else a whole segment, plus the
-    /// hyphen for soft-hyphen breaks). Tabs count as a full tab stop. Equals
-    /// [`Prepared::max_content_width`] for `Pre`.
     pub fn min_content_width(&self) -> f32 {
         if !self.wrap {
             return self.max_content_width();
@@ -538,7 +453,6 @@ impl Prepared {
             };
             let w = if h.flags & F_BREAKABLE != 0 {
                 let us = &self.units[c.units as usize..(c.units + c.n_units) as usize];
-                // Tab units hold the full stop interval.
                 let widest = us.iter().copied().fold(0.0, f32::max);
                 widest.max(us.last().copied().unwrap_or(0.0) + hyphen)
             } else {
@@ -549,7 +463,6 @@ impl Prepared {
         m
     }
 
-    /// Width of the widest line when nothing wraps (forced breaks only).
     pub fn max_content_width(&self) -> f32 {
         self.stats(f32::INFINITY).max_line_width
     }
@@ -574,9 +487,6 @@ impl Prepared {
         }
     }
 
-    /// Builds the fragments of the line `start..s`, whose visible bytes are `bytes`. Positions
-    /// replay [`Prepared::step`]'s arithmetic exactly (same order, same float types), so tab
-    /// stops resolve identically.
     fn fragments(
         &self,
         start: Pos,
@@ -596,7 +506,6 @@ impl Prepared {
             (s.next.seg as usize, Some(s.next.unit))
         };
         let reshaped = start.unit == 0 && self.hot[start.seg as usize].flags & F_LEAD != 0;
-        // Line position after the previous segment's content, as `step` tracks it.
         let mut lx = 0.0f64;
         for seg in start.seg as usize..=last {
             let h = self.hot[seg];
@@ -607,15 +516,12 @@ impl Prepared {
                 0
             };
             let to = if seg == last { split } else { None };
-            // A segment continuing the line carries the right half of the pair context: it
-            // shifts where the content starts, and is drawn as part of its first piece.
             let lead = if seg != start.seg as usize && h.flags & F_LEAD != 0 {
                 c.lead
             } else {
                 0.0
             };
             lx += lead as f64;
-            // The reshaped line's last glyph has no kerning with the next line.
             let tail = if reshaped && seg == last && to.is_none() {
                 c.tail
             } else {
@@ -658,7 +564,6 @@ impl Prepared {
                 };
                 lx += adv as f64;
             } else {
-                // Partial segment (split by overflow-wrap): walk the units like `fit_units`.
                 let lo = if from == 0 {
                     c.start as usize
                 } else {
@@ -727,7 +632,6 @@ impl Prepared {
     }
 }
 
-/// Component-wise maximum `(ascent, descent)` of `boxes`; `None` when empty.
 fn max_extents(boxes: impl Iterator<Item = InlineBox>) -> Option<(f32, f32)> {
     boxes.fold(None, |m, b| {
         let (a, d) = m.unwrap_or((f32::NEG_INFINITY, f32::NEG_INFINITY));
@@ -735,8 +639,6 @@ fn max_extents(boxes: impl Iterator<Item = InlineBox>) -> Option<(f32, f32)> {
     })
 }
 
-/// Maps (segment, unit) to byte offsets, memoizing its position so a monotone walk over a split
-/// segment stays linear.
 struct Locator {
     seg: usize,
     piece: usize,
@@ -788,7 +690,6 @@ impl Locator {
     }
 }
 
-/// Byte → UTF-16 offset conversion for a monotone sequence of offsets.
 #[derive(Default)]
 struct Utf16Cursor {
     byte: usize,
@@ -814,13 +715,10 @@ struct FragBuilder<'a> {
     p: &'a Prepared,
     u16c: &'a mut Utf16Cursor,
     out: Vec<Fragment>,
-    /// Open fragment and whether it is a tab.
     cur: Option<(Fragment, bool)>,
 }
 
 impl FragBuilder<'_> {
-    /// Adds a piece at line position `x` with advance `width`, merging it into the open fragment
-    /// when it continues the same span (tabs are fragments of their own).
     fn piece(&mut self, span: u32, a: usize, b: usize, x: f32, width: f32, tab: bool) {
         if let Some((cur, cur_tab)) = self.cur.as_mut()
             && !tab

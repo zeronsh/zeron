@@ -1,11 +1,3 @@
-//! The tool catalog and its dispatch.
-//!
-//! Every tool is a thin composition of engine reads/writes from
-//! [`Zeron`]; the only logic that lives here is argument resolution (chat
-//! by prefix, project by path), sender attribution, and the "how do I
-//! deliver a message to a chat in this state" choice the composer makes
-//! for humans.
-
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -35,10 +27,7 @@ pub use orchestration::Role;
 pub use plugins::ListedTool;
 pub(crate) use plugins::is_plugin_tool_name;
 
-/// Default and ceiling for the blocking waits.
 const MAX_BATCH: usize = 32;
-/// Cloud runs these agents (every built-in one): a Cloud chat's harness, the
-/// first the default. Mirrors `zeron_proto::CLOUD_HARNESSES`.
 const CLOUD_HARNESSES: &[HarnessId] = &[
     HarnessId::ClaudeCode,
     HarnessId::Codex,
@@ -53,7 +42,6 @@ const CLOUD_HARNESSES: &[HarnessId] = &[
     HarnessId::Muse,
 ];
 const DEFAULT_WAIT: Duration = Duration::from_secs(600);
-/// A device seen this recently is online (the app's sidebar says the same).
 const ONLINE_SECS: i64 = 70;
 const MAX_WAIT: Duration = Duration::from_secs(3600);
 
@@ -65,48 +53,25 @@ pub struct ToolDef {
     pub input_schema: Value,
 }
 
-/// Result returned by [`Tools::call_mcp`]: either a structured Zeron value
-/// (formatted as text + `structuredContent`) or a native external MCP
-/// `CallToolResult` forwarded intact (preserving image/audio/resource blocks,
-/// `structuredContent`, and `isError`).
 pub enum ToolOutcome {
     Value(Value),
     Raw(crate::pool::PooledCallResult),
 }
 
-/// Authenticated tool dispatch metadata emitted when the engine's MCP server
-/// executes a tool for a chat (used to stamp durable tool identity and suppress
-/// private shell tails even for wrapped or opaque CLI invocations).
 #[derive(Debug, Clone, PartialEq)]
 pub struct AuthenticatedToolDispatch {
     pub server: String,
     pub tool: String,
     pub badge: Option<Value>,
-    /// True when dispatched through the `zeron` CLI transport (`X-Zeron-Cli: 1`,
-    /// a `CliOnly` grant, the private Unix domain socket, or `/mcp/pool/*`),
-    /// false for native MCP tool calls.
     pub from_cli: bool,
-    /// Kernel-authenticated Unix peer PID when dispatched over the private UDS.
     pub peer_pid: Option<u32>,
-    /// Authenticated per-run grant identifier, isolating dispatches across runs.
     pub grant_id: Option<u64>,
-    /// Host-authenticated per-execution document ID (`chat_id` or subagent
-    /// doc ID) when the grant was minted for a single specific shell `Exec`
-    /// invocation (never taken from an untrusted client header). `None` on
-    /// run-level grants where provenance across multiple `Exec`s is ambiguous.
     pub exec_doc_id: Option<String>,
-    /// Host-authenticated unique execution key minted by the engine for that
-    /// exact `Exec` invocation (distinguishes sibling subagents and reused
-    /// provider-local tool IDs). `None` on run-level grants.
     pub execution_key: Option<String>,
 }
 
-/// Callback invoked when an authenticated MCP/CLI tool dispatches for a chat.
 pub type ToolDispatchObserver = Arc<dyn Fn(&str, AuthenticatedToolDispatch) + Send + Sync>;
 
-/// Callback invoked when an authenticated blocking wait (`wait_for_turn`, or
-/// `create_chat`/`send_message` with wait) enters (`true`) or exits (`false`),
-/// keyed by a unique per-wait call ID.
 pub type BlockingWaitObserver = Arc<dyn Fn(&str, u64, bool) + Send + Sync>;
 
 static NEXT_WAIT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -125,9 +90,6 @@ impl Drop for BlockingWaitGuard {
     }
 }
 
-/// Enrich a serialized Zeron tool schema JSON object with any inline guide
-/// (`show_visual` gets `"guide": SHOW_VISUAL_GUIDE`). Shared between
-/// `zeron_discover` and `zeron tool schema --json`.
 pub(crate) fn enrich_tool_schema(mut tool_json: Value) -> Value {
     if tool_json.get("name").and_then(Value::as_str) == Some(SHOW_VISUAL)
         && let Some(obj) = tool_json.as_object_mut()
@@ -143,24 +105,13 @@ pub struct Tools {
     revocation: std::sync::OnceLock<Arc<crate::pool::GrantRevocation>>,
     grant_id: std::sync::OnceLock<u64>,
     exec_target: std::sync::OnceLock<(String, String)>,
-    /// `(run_dispatch_gate, grant_dispatch_gate)` synchronized with
-    /// `GrantState::revoke_and_abort` so no observation can be published after
-    /// grant revocation closes the observer queue.
     dispatch_gates: std::sync::OnceLock<(Arc<std::sync::Mutex<bool>>, Arc<std::sync::Mutex<bool>>)>,
     wait_observer: Option<BlockingWaitObserver>,
     dispatch_observer: Option<ToolDispatchObserver>,
-    // Remember successful sends on this MCP connection so wait_for_turn after
-    // wait:false also waits for a newly created chat with no session row yet.
     pending_turns: tokio::sync::Mutex<HashMap<String, Arc<PendingTurn>>>,
-    /// Which plugin tools the client was last shown ([`Self::list_all`],
-    /// [`Self::watch_plugin_tools`]).
     plugins: plugins::PluginState,
-    /// What the calling chat is to orchestration, once read
-    /// ([`Self::resolve_role`]): it picks the orchestration tools listed.
     role: std::sync::RwLock<Option<Role>>,
-    /// The role's built-in instructions, read with it.
     role_prompt: std::sync::RwLock<Option<String>>,
-    /// Each device's folder after this chat's last command there.
     command_state: commands::CommandState,
 }
 
@@ -348,8 +299,6 @@ fn catalog() -> Vec<ToolDef> {
             .unwrap()
             .input_schema
             .clone();
-        // Keep exact property types, enums, defaults, and required fields without
-        // repeating 4 KB of prose already documented on `create_chat` / `send_message`.
         if let Some(props) = item_schema
             .get_mut("properties")
             .and_then(Value::as_object_mut)
@@ -435,9 +384,6 @@ fn catalog() -> Vec<ToolDef> {
     tools
 }
 
-/// Compact 2-tool MCP bridge names (exposed by `tools/list` when
-/// `Origin::compact_bridge` is set, e.g. for sandboxed Codex runs whose shell
-/// cannot reach `127.0.0.1`).
 pub const ZERON_DISCOVER: &str = "zeron_discover";
 pub const ZERON_CALL: &str = "zeron_call";
 
@@ -501,15 +447,10 @@ struct ZeronCallArgs {
     arguments: Value,
 }
 
-/// Shows a page in the CALLING chat, so it is offered only to an agent that
-/// Zeron launched (`ZERON_CHAT_ID` set).
 const SHOW_VISUAL: &str = "show_visual";
 
-/// Shows an image file in the CALLING chat; offered like `show_visual`.
 const SHOW_IMAGE: &str = "show_image";
 
-/// Says what the CALLING chat's agent waits on after its turn; offered like
-/// `show_visual`.
 const WAIT_ON_BACKGROUND: &str = "wait_on_background";
 
 const WAIT_ON_BACKGROUND_DESCRIPTION: &str = "\
@@ -672,9 +613,6 @@ notes, lg and xl for headings, 2xl for a headline figure. The width is the reply
 as narrow as 360px), so lay out fluidly with grow, wrap, and grid, and give charts, canvases, and \
 scenes heights of 160-420px.";
 
-/// Resolve a file path supplied by a tool call against the run's trusted
-/// working directory when the path is relative (so relative paths resolve
-/// against the agent's cwd rather than the engine process's cwd).
 fn resolve_tool_path(raw: &str, cwd: Option<&str>) -> std::path::PathBuf {
     let p = std::path::Path::new(raw);
     if p.is_relative()
@@ -685,8 +623,6 @@ fn resolve_tool_path(raw: &str, cwd: Option<&str>) -> std::path::PathBuf {
     p.to_path_buf()
 }
 
-/// Read `show_visual`'s asset files (paths relative to the agent's working
-/// directory), base64-encoded by name for the engine.
 async fn read_visual_assets(
     assets: &std::collections::BTreeMap<String, String>,
     cwd: Option<&str>,
@@ -709,7 +645,6 @@ async fn read_visual_assets(
             valid_name(name),
             "asset name '{name}' must be a plain file name (letters, digits, '.', '-', '_')"
         );
-        // Stored as files, and file systems often ignore case.
         anyhow::ensure!(
             seen.insert(name.to_ascii_lowercase()),
             "asset names must differ by more than case ('{name}')"
@@ -724,7 +659,6 @@ async fn read_visual_assets(
             "asset '{name}' is over {} MB",
             MAX_ASSET_BYTES / (1024 * 1024)
         );
-        // Bounded however the file changes (or lies about its size).
         let mut bytes = Vec::new();
         {
             use tokio::io::AsyncReadExt as _;
@@ -755,8 +689,6 @@ async fn read_visual_assets(
     Ok(out)
 }
 
-/// Read `show_image`'s file (a path relative to the agent's working
-/// directory), bounded however the file changes (or lies about its size).
 async fn read_image(path: &str, cwd: Option<&str>) -> anyhow::Result<Vec<u8>> {
     use tokio::io::AsyncReadExt as _;
     use zeron_proto::IMAGE_MAX_BYTES;
@@ -782,8 +714,6 @@ async fn read_image(path: &str, cwd: Option<&str>) -> anyhow::Result<Vec<u8>> {
     }
     Ok(bytes)
 }
-
-// ---- argument shapes ---------------------------------------------------------
 
 #[derive(Deserialize)]
 struct ShowImageArgs {
@@ -850,11 +780,6 @@ struct DeviceArgs {
     device: Option<String>,
 }
 
-/// Where a turn's replies start: the message that began it, whose id the
-/// sender chose. Replies are matched by position after it, not by time
-/// (`createdAt` is stamped on the host's clock, which can run behind the
-/// caller's when the chat lives on another device), and knowing it takes no
-/// read of the transcript, so nothing about the transcript can hold up a send.
 #[derive(Clone, Default)]
 struct TurnStart {
     after_message: Option<String>,
@@ -869,13 +794,9 @@ impl TurnStart {
     }
 }
 
-/// The most entries a wait reports as a turn's replies.
 const REPLIES_WINDOW: usize = 500;
-/// How long a finished turn's wait keeps trying a transcript it can't read.
 const FOLLOW_GRACE: Duration = Duration::from_secs(30);
 
-/// What [`Tools::deliver`] did: the tool's receipt, and the id the message
-/// will have in the transcript.
 struct Delivered {
     receipt: Value,
     message_id: String,
@@ -939,8 +860,6 @@ struct SendArgs {
     wait: bool,
     #[serde(default)]
     wake: delegation::Wake,
-    /// The person asked for it, or it can't be done otherwise
-    /// ([`Tools::ensure_within_reach`]).
     #[serde(default)]
     peer: bool,
     timeout_secs: Option<u64>,
@@ -1006,9 +925,6 @@ fn parse_enum<T: serde::de::DeserializeOwned>(what: &str, raw: &str) -> Result<T
         .map_err(|_| format!("unknown {what}: {raw:?}"))
 }
 
-// ---- summaries ---------------------------------------------------------------
-
-/// Live posture of one chat as the tools report it.
 fn status_of(session: Option<&Session>) -> (String, Option<i64>) {
     let Some(session) = session else {
         return ("idle".into(), None);
@@ -1061,8 +977,6 @@ fn summarize_chat(chat: &Chat, spaces: &[Space], sessions: &[Session]) -> Value 
         "createdAt": chat.created_at,
     })
 }
-
-// ---- dispatch ----------------------------------------------------------------
 
 impl Tools {
     pub fn new(zeron: Arc<Zeron>) -> Self {
@@ -1129,10 +1043,6 @@ impl Tools {
         self
     }
 
-    /// Atomically check grant revocation and emit an authenticated dispatch
-    /// observation under the grant's dispatch gate(s). Returns `false` if the
-    /// grant (or its parent run grant) has already been revoked — in which case
-    /// NO observation is published and the caller MUST refuse the request.
     #[must_use]
     pub(crate) fn notify_authenticated_dispatch(
         &self,
@@ -1197,13 +1107,10 @@ impl Tools {
         })
     }
 
-    /// Whether this origin is allowed to invoke external MCP servers through
-    /// Zeron's pooled dispatch.
     pub fn allows_external_pool_calls(&self) -> bool {
         self.zeron.origin().allows_external_pool_calls()
     }
 
-    /// Agent names of currently ready external MCP servers in the engine pool.
     pub fn external_server_names(&self) -> Vec<String> {
         self.pool
             .as_ref()
@@ -1211,14 +1118,10 @@ impl Tools {
             .unwrap_or_default()
     }
 
-    /// Whether the host launched this server's agent without its own
-    /// subagent tools, so `initialize` says to delegate through chats.
     pub fn side_chats_only(&self) -> bool {
         self.zeron.origin().side_chats_only
     }
 
-    /// How this server's agent works with others: only a chat's has anyone
-    /// to be woken as.
     pub fn delegation(&self) -> Delegation {
         let origin = self.zeron.origin();
         match origin.chat_id {
@@ -1227,8 +1130,6 @@ impl Tools {
         }
     }
 
-    /// Whether this server's agent is offered `wait_on_background`: a
-    /// chat's, on a runtime that wakes it as background work ends.
     pub fn waits_on_background(&self) -> bool {
         let origin = self.zeron.origin();
         origin.chat_id.is_some() && origin.waits_on_background
@@ -1268,16 +1169,10 @@ impl Tools {
             .collect()
     }
 
-    /// Whether this server exposes only the 2-tool compact discovery/call
-    /// bridge (`zeron_discover` + `zeron_call`) on MCP `tools/list`.
     pub fn is_compact_bridge(&self) -> bool {
         self.zeron.origin().compact_bridge
     }
 
-    /// Tool definitions returned for MCP `tools/list`. When `compact_bridge`
-    /// is enabled and `full_override` is false, returns only the 2 compact
-    /// bridge tools (~850 bytes total) instead of the full 58-tool catalog.
-    /// CLI callers pass `full_override = true` (`X-Zeron-Cli: 1`).
     pub async fn list_for_mcp(&self, full_override: bool) -> Vec<ListedTool> {
         self.list_for_mcp_with_source(full_override, None)
             .await
@@ -1307,9 +1202,6 @@ impl Tools {
         matches!(name, ZERON_DISCOVER | ZERON_CALL) || self.list().iter().any(|t| t.name == name)
     }
 
-    /// Execute a tool for MCP `tools/call`, preserving native external
-    /// `CallToolResult` blocks (`content`, `structuredContent`, `isError`)
-    /// without converting image/audio/resource blocks to JSON text.
     pub async fn call_mcp(&self, name: &str, args: Value) -> Result<ToolOutcome, String> {
         self.call_mcp_with_source(name, args, false, None).await
     }
@@ -1352,11 +1244,7 @@ impl Tools {
         }
     }
 
-    /// `Ok` is the tool's structured result; `Err` is a message the model
-    /// should read (surfaced as `isError`, never as a protocol error).
     pub async fn call(&self, name: &str, args: Value) -> Result<Value, String> {
-        // (Boxed: one frame held every tool's future, and the largest of them
-        // set how deep a debug build's 2 MB test thread went.)
         let result = match name {
             ZERON_DISCOVER => return Box::pin(self.zeron_discover(args)).await,
             ZERON_CALL => return Box::pin(self.zeron_call(args)).await,
@@ -1469,7 +1357,6 @@ impl Tools {
         let tools: Vec<Value> = all
             .iter()
             .filter_map(|t| {
-                // `mcp_tools`/`mcp_call` are redundant with `zeron_discover`/`zeron_call`.
                 if matches!(t.name.as_str(), mcp_servers::MCP_TOOLS | mcp_servers::MCP_CALL) {
                     return None;
                 }
@@ -1583,8 +1470,6 @@ impl Tools {
         }
     }
 
-    /// Poll every request together, including its optional wait. A waiting
-    /// first chat must not prevent subsequent chats from receiving their work.
     async fn batch(&self, args: BatchArgs, create: bool) -> anyhow::Result<Value> {
         anyhow::ensure!(
             (1..=MAX_BATCH).contains(&args.requests.len()),
@@ -1665,9 +1550,6 @@ impl Tools {
         }))
     }
 
-    /// The chosen device's machine stats (`DeviceStats`, routed by
-    /// `targetDeviceId`). The engine words a remote failure (offline, too
-    /// old, no answer); only this engine lacking the method is said here.
     async fn device_stats(&self, args: DeviceArgs) -> anyhow::Result<Value> {
         let (devices, local) =
             tokio::try_join!(self.zeron.devices(), self.zeron.local_device_id())?;
@@ -1850,7 +1732,6 @@ impl Tools {
         let chat = self.zeron.resolve_chat(&args.chat).await?;
         let (spaces, sessions) = tokio::try_join!(self.zeron.spaces(), self.zeron.sessions())?;
         let mut summary = summarize_chat(&chat, &spaces, &sessions);
-        // The chat's facts don't depend on reaching its host.
         match self
             .zeron
             .window_of(&chat, TranscriptWindow::tail(1))
@@ -1871,8 +1752,6 @@ impl Tools {
         Ok(summary)
     }
 
-    /// The orchestrators, by chat id and kind, as the engine's rows say
-    /// (never an id's shape); none from an engine that predates them.
     async fn orchestrator_kinds(&self) -> HashMap<String, zeron_proto::orchestration::OrchestratorKind> {
         let Ok(state) = self.zeron.snapshot(zeron_rpc::methods::WATCH_ORCHESTRATION, json!({})).await else {
             return HashMap::new();
@@ -1882,12 +1761,6 @@ impl Tools {
             .unwrap_or_default()
     }
 
-    /// With `cloud`: the size the new chat's machine starts on, checked
-    /// against the sizes Cloud offers (`CloudStatus.machines`). Gives the
-    /// size to send (`None`: the account's default, decided by the edge) and
-    /// the size it will be on, when known. Where the sizes can't be read (a
-    /// Cloud machine's engine, an edge that predates them), the edge checks
-    /// the one asked for.
     async fn cloud_machine(
         &self,
         asked: Option<&str>,
@@ -1921,14 +1794,11 @@ impl Tools {
         }
     }
 
-    /// `index`: its place in the call.
     async fn create_chat(&self, mut args: CreateChatArgs, index: usize) -> anyhow::Result<Value> {
         anyhow::ensure!(
             args.cloud || args.machine.as_deref().is_none_or(|m| m.trim().is_empty()),
             "machine picks a Cloud machine's size: pass cloud: true with it"
         );
-        // Parent: the explicit `parent` argument, else the chat this server
-        // speaks for. Resolved so a prefix/title works and a typo fails loud.
         let explicit_parent = args
             .parent
             .as_deref()
@@ -1952,8 +1822,6 @@ impl Tools {
                 Some(key) => Some(self.zeron.resolve_chat(key).await?.id),
                 None => self.zeron.origin().chat_id.clone(),
             }
-            // A hidden voice orchestrator, and the Brain dump, create
-            // top-level sessions.
             .filter(|parent| !zeron_proto::voice::is_orchestrator_chat(parent) && !brain_dump(parent))
         };
         anyhow::ensure!(
@@ -1966,9 +1834,6 @@ impl Tools {
                 _ => "subagent",
             }
         );
-        // An orchestrator's children are its crew; any other child is a
-        // subagent unless asked for as a side chat: delegated work lists
-        // under its parent's Subagents, not its side chats.
         let parent_orchestrates = parent_chat_id
             .as_deref()
             .is_some_and(|parent| kinds.get(parent) == Some(&OrchestratorKind::Standard));
@@ -1994,13 +1859,6 @@ impl Tools {
             return self.queue_crew_card(&args, waiting).await;
         }
 
-        // Delegation depth: a top-level chat (an orchestrator too) creates
-        // chats, and so does a crew thread (its own subagents); any other
-        // chat with a parent creates none. A new chat's parent is a
-        // top-level chat or a crew thread.
-        // The calling chat's sandbox and access cap the new one's: a
-        // supervised or sandboxed agent must not hand its work to one that
-        // asks nothing (the engine caps it again: rpc/agent_gate.rs).
         let mut ceiling = AccessMode::FullAccess;
         let mut sandbox_ceiling = SandboxLevel::DangerFullAccess;
         let mut own: Option<Chat> = None;
@@ -2033,14 +1891,10 @@ impl Tools {
             .zeron
             .resolve_target(args.project.as_deref(), args.device.as_deref())
             .await?;
-        // The calling chat's harness and model, for a new chat that names none.
         let own_model = own
             .as_ref()
             .and_then(|own| own.config.as_ref())
             .map(|c| (c.harness, c.model.clone()));
-        // Delegated with no place named, it works where its parent does, as a
-        // subagent of the agent's own would: an empty folder of its own has
-        // none of what it was asked about.
         let inherited = own
             .filter(|_| kind == ChatKind::Subagent && self.delegation() == Delegation::Parent)
             .filter(|own| {
@@ -2052,7 +1906,6 @@ impl Tools {
         };
         let harnesses = self.zeron.harnesses_on(Some(&device_id)).await?;
         let harness = match args.harness.as_deref() {
-            // Cloud runs its own agents, with your Cloud accounts.
             Some(raw) if args.cloud => {
                 let id: HarnessId = parse_enum("harness", raw).map_err(anyhow::Error::msg)?;
                 anyhow::ensure!(
@@ -2072,7 +1925,6 @@ impl Tools {
             }
             None => default_harness(&harnesses).with_context(|| format!("device {device_id}"))?,
         };
-        // A Cloud machine's catalog is checked when it runs, not here.
         if let Some(model) = args.model.as_deref().filter(|_| !args.cloud) {
             let models = self
                 .fresh_models(harness, Some(&device_id), Some(model))
@@ -2091,10 +1943,6 @@ impl Tools {
                     .join(", ")
             );
         }
-        // No model asked: this chat's own, on the same harness, where the
-        // device offers it. Left unset, the new chat runs on the CLI's own
-        // default, which need not be the model this chat runs (2026-12-02:
-        // five delegated chats from an Opus chat started on a spent Fable).
         let model = match args.model.clone() {
             Some(model) => Some(model),
             None if args.cloud => None,
@@ -2120,8 +1968,6 @@ impl Tools {
             Some(raw) => parse_enum("sandbox", raw).map_err(anyhow::Error::msg)?,
             None => SandboxLevel::WorkspaceWrite,
         };
-        // Unasked, it inherits: the broadest of the agent's own modes that is
-        // no wider than this chat's.
         let modes = harnesses
             .iter()
             .find(|h| h.id == harness)
@@ -2132,7 +1978,6 @@ impl Tools {
             Some(raw) => parse_enum("access", raw).map_err(anyhow::Error::msg)?,
             None => delegation::inherited_access(ceiling, modes),
         };
-        // Never more than this chat's own: lowered, and the reply says so.
         let (sandbox, access, capped) =
             zeron_proto::cap_access((asked_sandbox, asked_access), (sandbox_ceiling, ceiling));
         let capped = capped.then(|| {
@@ -2146,8 +1991,6 @@ impl Tools {
                 asked_sandbox.label(),
             )
         });
-        // A Cloud machine's catalog is checked when it runs, not here; an
-        // engine predating modes lists none and runs with full access.
         if let Some(info) = harnesses.iter().find(|h| h.id == harness).filter(|_| !args.cloud) {
             let modes = &info.access_modes;
             anyhow::ensure!(
@@ -2220,9 +2063,6 @@ impl Tools {
             .filter(|c| !c.is_empty())
             .map(str::to_owned)
             .or_else(|| inherited.as_ref().and_then(|own| own.cwd.clone()));
-        // A projectless chat runs in its own scratch folder on a host that
-        // creates them; naming it here keeps createChat and the first run
-        // in agreement.
         if space.is_none()
             && cwd.is_none()
             && !args.cloud
@@ -2248,7 +2088,6 @@ impl Tools {
             }
         }
         let created = self.zeron.mutate(mutate).await?;
-        // Its role and item in the crew, before its first turn reads them.
         if let Some(orchestrator) = crew_of.as_deref()
             && (args.role.is_some() || args.item.is_some())
         {
@@ -2262,7 +2101,6 @@ impl Tools {
                 )
                 .await?;
         }
-        // A Cloud chat's machine and checkout come back from the engine.
         let (device_id, cwd) = if args.cloud {
             (
                 created["deviceId"]
@@ -2311,8 +2149,6 @@ impl Tools {
             ));
         }
         if let Some(prompt) = args.prompt.filter(|p| !p.trim().is_empty()) {
-            // The row may not have folded into WatchChats yet; build the
-            // chat locally from what we just wrote rather than re-reading.
             let chat = Chat {
                 id: chat_id.clone(),
                 device_id: device_id.clone(),
@@ -2344,7 +2180,6 @@ impl Tools {
             };
             let wait = args.wait || args.mode == Some(delegation::Mode::Wait);
             let message_id = uuid::Uuid::new_v4().to_string();
-            // Recorded before it's sent: a turn that ends at once is seen.
             let task =
                 Box::pin(self.delegate(&chat, &message_id, wait, args.wake, args.title.as_deref())).await?;
             let delivered =
@@ -2414,7 +2249,6 @@ impl Tools {
         }))
     }
 
-    /// `index`: its place in the call.
     async fn send_message(&self, args: SendArgs, index: usize) -> anyhow::Result<Value> {
         let text = args.text.trim();
         if text.is_empty() {
@@ -2447,8 +2281,6 @@ impl Tools {
             );
         }
         let (spaces, sessions) = tokio::try_join!(self.zeron.spaces(), self.zeron.sessions())?;
-        // Only a chat with no harness of its own needs its host's catalog:
-        // the others are delivered through the doc, host reachable or not.
         let harnesses = if chat.config.is_some() {
             Vec::new()
         } else {
@@ -2460,7 +2292,6 @@ impl Tools {
             .and_then(|id| spaces.iter().find(|s| s.id == id));
         let baseline = session_for(&sessions, &chat);
         self.ensure_within_reach(&chat, args.peer).await?;
-        // (`async` and `wait` say how to wait, as create_chat's mode does.)
         let (mode, wait) = match args.mode.as_deref().unwrap_or("auto") {
             "async" => ("auto", false),
             "wait" => ("auto", true),
@@ -2473,7 +2304,6 @@ impl Tools {
         });
         let message_id = uuid::Uuid::new_v4().to_string();
         let child = self.is_delegate(&chat);
-        // A held message takes its row's id, so it's recorded once it has one.
         let mut task = if child && mode != "queue" {
             self.delegate(&chat, &message_id, wait, args.wake, chat.title.as_deref())
                 .await?
@@ -2514,8 +2344,6 @@ impl Tools {
         if let Some(note) = wait.then(|| self.crew_wait_note(&chat)).flatten() {
             result["turn"] = note;
         } else if wait {
-            // The message is on its way: not being able to watch the turn
-            // must not read as not having sent it.
             let turn = self
                 .await_pending_turn(&chat, pending, wait_duration(args.timeout_secs))
                 .await;
@@ -2676,7 +2504,6 @@ impl Tools {
             .zeron
             .queue_command(&chat.id, &SessionCommandPayload::Interrupt {})
             .await?;
-        // (Its own doing: nothing to tell it of.)
         self.acknowledge_turn(&chat, &json!({ "outcome": "interrupted" })).await;
         Ok(json!({ "chatId": chat.id, "commandId": command_id }))
     }
@@ -2721,12 +2548,6 @@ impl Tools {
         Ok(json!({ "chatId": chat.id, "requestId": request_id, "commandId": command_id }))
     }
 
-    // ---- shared pieces -------------------------------------------------------
-
-    /// Prefix the sender's identity when this server speaks for a chat, so
-    /// the receiving agent (and the human reading that transcript) can tell
-    /// an agent-to-agent message from a typed one. Reply instructions always
-    /// use the full id: display prefixes need not uniquely identify a chat.
     async fn attribute(&self, target: &Chat, text: &str) -> String {
         let Some(origin_id) = self.zeron.origin().chat_id.as_deref() else {
             return text.to_owned();
@@ -2747,8 +2568,6 @@ impl Tools {
         zeron_proto::agent_messages::agent_message(&label, origin_id, text)
     }
 
-    /// Pick and perform the delivery the composer would. The message is
-    /// `new_message_id` (a held one takes its row's id instead).
     #[allow(clippy::too_many_arguments)]
     async fn deliver(
         &self,
@@ -2766,8 +2585,6 @@ impl Tools {
             .map(|c| c.harness)
             .map_or_else(|| default_harness(harnesses), Ok)?;
         let (status, _) = status_of(session);
-        // A quiet tool call can outlive the UI's stale-status window. Route
-        // through steering and let the host decide whether a live run exists.
         let live = session.map(|s| s.status).unwrap_or(SessionStatus::Idle);
         let chosen = match mode {
             "auto" => match live {
@@ -2842,7 +2659,6 @@ impl Tools {
                     .await?;
                 (id, new_message_id, held)
             }
-            // A held message keeps its row's id when it's sent.
             _ => {
                 let (id, held) = self.zeron.queue_message_or_held(&chat.id, &text).await?;
                 (id.clone(), id, held)
@@ -2874,7 +2690,6 @@ impl Tools {
             .await?;
         if turn["timedOut"] == false {
             let mut turns = self.pending_turns.lock().await;
-            // A concurrent send may already have installed a newer baseline.
             if turns
                 .get(&chat.id)
                 .is_some_and(|p| Arc::ptr_eq(p, &pending))
@@ -2885,8 +2700,6 @@ impl Tools {
         Ok(turn)
     }
 
-    /// Wait, then report the outcome with the assistant messages that
-    /// are not in `start`'s baseline.
     async fn await_turn(
         &self,
         chat: &Chat,
@@ -2901,8 +2714,6 @@ impl Tools {
             .zeron
             .wait_for_turn(chat, baseline, expect_turn, timeout)
             .await?;
-        // Registry session updates can arrive before the separate transcript
-        // doc: follow it until the reply lands, inside the same deadline.
         let mut pending_input = None;
         let mut replies: Vec<RenderedMessage> = Vec::new();
         let mut follow = None;
@@ -2931,15 +2742,12 @@ impl Tools {
             })
             .await;
             match next {
-                Err(_) => continue, // Out of time: the top of the loop settles it.
+                Err(_) => continue,
                 Ok(Err(error)) => {
-                    // A stream that ends after reading fine is a lifecycle
-                    // boundary (the same contract as the UI's): attach again.
                     if follow.take().is_some_and(|f: TranscriptFollow| f.opened()) {
                         tokio::time::sleep(Duration::from_millis(300).min(remaining)).await;
                         continue;
                     }
-                    // Not the send's failure. Say so if it doesn't come back.
                     transcript_error = Some(format!("{error:#}"));
                     let since = *failing_since.get_or_insert_with(Instant::now);
                     if !expect_turn
@@ -2996,8 +2804,6 @@ impl Tools {
     }
 }
 
-/// claude-code when it is ready here, else the first ready harness — a
-/// provider that is installed but signed out only when nothing else is.
 fn default_harness(harnesses: &[HarnessInfo]) -> anyhow::Result<HarnessId> {
     let real = |h: &&HarnessInfo| h.id != HarnessId::Mock;
     harnesses
@@ -3029,26 +2835,19 @@ mod tests {
     use std::sync::Mutex;
     use zeron_rpc::{RpcError, RpcReply, RpcService, memory_client, methods};
 
-    /// Two devices with distinct catalogs and repeated project paths, plus
-    /// two chats with a two-message transcript. Writes are recorded for assertions.
     #[derive(Default)]
     struct World {
         /// Sends are held by the host: their thread's card (this id) is
         /// paused by the person.
         held_by: Option<String>,
         writes: Mutex<Vec<(String, Value)>>,
-        /// Which chat each request became (`NoteHanded`).
         handed: Mutex<Vec<Value>>,
         dispatch_barrier: Option<tokio::sync::Barrier>,
         beta_parent: Option<String>,
-        /// Adds two more chats below Beta: Beta → Gamma → Delta.
         deep: bool,
-        /// `ListAgentAccounts` reply; absent = the method is unknown.
         accounts: Option<Value>,
         remote_accounts: Option<Value>,
         beta_remote: bool,
-        /// `dev-remote` is asleep: every read addressed to it fails, the way
-        /// a dial to a sleeping Cloud machine does.
         remote_dark: bool,
         extra_chats: Vec<Value>,
         catalog_error: Option<&'static str>,
@@ -3057,7 +2856,6 @@ mod tests {
         kept_models: Option<Value>,
         forced_models: Option<Value>,
         reads: Mutex<Vec<(String, Value)>>,
-        /// `DeviceStats` reply; absent = an engine without the method.
         stats: Option<Value>,
         /// `WatchOrchestration`'s orchestrators; absent = an engine that
         /// predates them.
@@ -3227,7 +3025,6 @@ mod tests {
                     RpcReply::Value(json!({ "id": "img:1", "name": params["name"] }))
                 }
                 methods::MUTATE | methods::QUEUE_COMMAND | methods::QUEUE_MESSAGE => {
-                    // A Cloud chat gets a machine of its own from the engine.
                     let cloud_create = method == methods::MUTATE
                         && params["op"] == "createChat"
                         && params["cloud"] == true;
@@ -3243,8 +3040,6 @@ mod tests {
                     if method == methods::QUEUE_COMMAND
                         && let Some(barrier) = &self.dispatch_barrier
                     {
-                        // No dispatch can finish until both chats have work.
-                        // A sequential batch deadlocks here, before any waits.
                         barrier.wait().await;
                     }
                     if let Some(card) = &self.held_by
@@ -3309,11 +3104,9 @@ mod tests {
         let tools = tools(world.clone(), Origin::default());
         assert!(tools.has(DEVICE_STATS));
 
-        // Local: no target, the engine answers for itself.
         let local = tools.call(DEVICE_STATS, json!({})).await.unwrap();
         assert_eq!(local["device"], json!({ "id": "dev-local", "name": "Laptop", "local": true }));
         assert_eq!(local["stats"], stats, "the report passes through as is, nulls kept");
-        // By name: routed to that device.
         let remote = tools.call(DEVICE_STATS, json!({ "device": "worker" })).await.unwrap();
         assert_eq!(remote["device"], json!({ "id": "dev-remote", "name": "Worker", "local": false }));
         let reads = world.reads.lock().unwrap().clone();
@@ -3324,7 +3117,6 @@ mod tests {
             .collect();
         assert_eq!(targets, [&Value::Null, &json!("dev-remote")]);
 
-        // Not one of this account's devices: refused before anything is asked.
         let error = tools.call(DEVICE_STATS, json!({ "device": "someone-elses" })).await.unwrap_err();
         assert!(error.contains("no device matches"), "{error}");
         assert_eq!(world.reads.lock().unwrap().len(), 2);
@@ -3379,18 +3171,14 @@ mod tests {
             },
         );
         assert!(inside.has("show_visual"));
-        // The guidance names every color the runtime accepts.
         for name in zeron_visual::TOKEN_NAMES {
             assert!(SHOW_VISUAL_GUIDE.contains(name), "{name}");
         }
-        // First-use guide mode returns the complete Luau API reference on demand.
         let guide = inside
             .call("show_visual", json!({ "guide": true }))
             .await
             .unwrap();
         assert_eq!(guide["guide"], SHOW_VISUAL_GUIDE);
-        // Keeping show_visual's schema compact ensures the entire Zeron toolset
-        // fits comfortably under Antigravity's ~60 KiB eager budget.
         let total_bytes = serde_json::to_vec(&inside.list_all().await).unwrap().len();
         assert!(
             total_bytes < 48_000,
@@ -3438,7 +3226,6 @@ mod tests {
             },
         );
         assert!(inside.has("show_image"));
-        // (Offered only where the runtime wakes its agent: its own test.)
         assert!(!inside.has("wait_on_background"));
         let shown = inside
             .call("show_image", json!({ "path": path }))
@@ -3487,7 +3274,6 @@ mod tests {
         let tools = tools(world, Origin::default());
         let listed = tools.call("list_chats", json!({})).await.unwrap();
         assert_eq!(listed["total"], 2);
-        // Newest activity first: Beta was created later.
         assert_eq!(listed["chats"][0]["title"], "Beta");
         assert_eq!(listed["chats"][1]["project"]["name"], "comet");
         assert_eq!(listed["chats"][1]["status"], "idle");
@@ -3671,7 +3457,6 @@ mod tests {
             live: Default::default(),
             blocked_on_wait: false,
         };
-        // No mid-turn capability is required for a live mailbox delivery.
         let sent = tools
             .deliver(
                 &chats[0],
@@ -3750,7 +3535,6 @@ mod tests {
             "chat-beta-2"
         );
 
-        // An explicit parent (by title) overrides the origin.
         let created = tools
             .call(
                 "create_chat",
@@ -3808,8 +3592,6 @@ mod tests {
         assert_eq!(registered["messageId"], sent["command"]["messageId"]);
     }
 
-    /// With no place named, a delegate works where its parent does; a place,
-    /// another device, or another kind of chat is its own.
     #[tokio::test]
     async fn a_delegate_works_in_its_parents_folder_unless_told_where() {
         let world = Arc::new(World {
@@ -3845,7 +3627,6 @@ mod tests {
         assert!(alone.get("spaceId").is_none(), "{alone}");
     }
 
-    /// Each request says which chat it became, at its place in the call.
     #[tokio::test]
     async fn a_batch_says_which_chat_each_request_became() {
         let world = Arc::new(World::default());
@@ -3922,7 +3703,6 @@ mod tests {
             !methods_written(&world).contains(&methods::REGISTER_DELEGATED_TASK.to_owned()),
             "another chat's turn wakes nobody here"
         );
-        // Reading is open to all; its own child needs no flag.
         parent.call("get_chat", json!({ "chat": "Other" })).await.unwrap();
         parent.call("send_message", json!({ "chat": "Beta", "text": "more" })).await.unwrap();
         let child = tools(
@@ -3933,8 +3713,6 @@ mod tests {
                 ..Default::default()
             },
         );
-        // A child's result reaches its parent by itself: it's told so, and
-        // messages it only when it says it must.
         let told = child.call("send_message", json!({ "chat": "Alpha", "text": "done: 3" })).await.unwrap_err();
         assert!(told.contains("final reply goes back"), "{told}");
         child
@@ -3989,8 +3767,6 @@ mod tests {
 
     #[tokio::test]
     async fn send_with_wait_keeps_waiting_until_a_turn_lands() {
-        // The stub never grows a session row, so a send-then-wait must run
-        // to its deadline rather than declaring the (unstarted) run done.
         let world = Arc::new(World::default());
         let tools = tools(world, Origin::default());
         let started = std::time::Instant::now();
@@ -4091,14 +3867,9 @@ mod tests {
             );
             (tools.has("wait_on_background"), tools.waits_on_background())
         };
-        // A chat on a runtime that brings its agent back (Claude Code, Muse).
         assert_eq!(offered(Some("chat-alpha-1"), true), (true, true));
-        // A chat on one that doesn't (Codex): a turn that ends is the agent
-        // done, so there's nothing to say.
         assert_eq!(offered(Some("chat-alpha-1"), false), (false, false));
-        // No chat at all.
         assert_eq!(offered(None, true), (false, false));
-        // Not offered, not callable either.
         let codex = tools(
             world.clone(),
             Origin {
@@ -4152,8 +3923,6 @@ mod tests {
             .call("create_chat", json!({"access": "supervised", "plan": true}))
             .await
             .unwrap();
-        // Asking for more is lowered to its own, silently, and said in the
-        // reply: no full-access child, no wider sandbox.
         let capped = tools
             .call("create_chat", json!({"access": "full-access", "sandbox": "danger-full-access"}))
             .await
@@ -4171,8 +3940,6 @@ mod tests {
         assert_eq!(created[2]["config"]["access"], "supervised", "capped");
         assert_eq!(created[2]["config"]["sandbox"], "workspace-write", "capped");
         drop(writes);
-        // A top-level chat with no mode of its own runs with full access,
-        // which its chats inherit (the field is omitted on the wire).
         tools_from(&world, "chat-alpha-1")
             .call("create_chat", json!({}))
             .await
@@ -4303,7 +4070,6 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(picked["model"], "sonnet", "an explicit pick wins");
-        // A model the target device does not offer is not inherited.
         let off_catalog = json!({
             "id": "chat-custom", "deviceId": "dev-local", "title": "Custom",
             "archived": false, "spaceId": "space-1",
@@ -4330,14 +4096,11 @@ mod tests {
             deep: true,
             ..Default::default()
         });
-        // A top-level chat delegates.
         let created = tools(world.clone(), origin("chat-alpha-1"))
             .call("create_chat", json!({}))
             .await
             .unwrap();
         assert_eq!(created["parentChatId"], "chat-alpha-1");
-        // A chat that has a parent creates nothing: no side chat, no
-        // standalone chat, no child of another chat.
         for (from, args) in [
             ("chat-beta-2", json!({})),
             ("chat-beta-2", json!({"kind":"chat"})),
@@ -4354,8 +4117,6 @@ mod tests {
             );
         }
 
-        // Naming a delegate as the parent is refused too, and the batch form
-        // reports it per item.
         let root = tools(world.clone(), Origin::default());
         assert!(
             root.call("create_chat", json!({"parent":"Beta"}))
@@ -4391,7 +4152,6 @@ mod tests {
             .call("create_chat", json!({"cloud": true}))
             .await
             .unwrap();
-        // The engine names the new machine and its checkout.
         assert_eq!(created["deviceId"], "cloud-child");
         assert_eq!(
             created["harness"], "claude-code",
@@ -4407,7 +4167,6 @@ mod tests {
             .unwrap();
         assert_eq!(sent["cloud"], true);
         assert_eq!(sent["parentChatId"], "chat-alpha-1");
-        // Every built-in agent runs there; one added from the ACP registry doesn't.
         let refused = alpha
             .call("create_chat", json!({"cloud": true, "harness": "acp.gemini"}))
             .await
@@ -4516,13 +4275,11 @@ mod tests {
                 "email": null, "planLabel": null
             }], "warnings": [] })
         };
-        // No accounts endpoint: login state unknown, nothing held against it.
         let unknown = tools(Arc::new(World::default()), Origin::default());
         let listed = unknown.call("list_harnesses", json!({})).await.unwrap();
         let claude = &listed["harnesses"][0];
         assert_eq!(claude["signedIn"], Value::Null);
         assert_eq!(claude["connected"], true);
-        // Codex is not installed here: never connected.
         assert_eq!(listed["harnesses"][1]["connected"], false);
 
         let signed_out = Arc::new(World {
@@ -4587,8 +4344,6 @@ mod tests {
         assert_eq!(created["deviceId"], "dev-remote");
         assert_eq!(created["harness"], "codex");
         assert!(created.get("warning").is_none(), "{created}");
-        // Delegates create nothing, whatever the kind or host; the batch
-        // form reports it per item.
         for from in ["chat-beta-2", "chat-delta-4"] {
             let batch = tools(world.clone(), origin(from))
                 .call(
@@ -4652,7 +4407,6 @@ mod tests {
             (json!({"kind":"chat", "parent":"  "}), "chat", Value::Null),
             (json!({"kind":"side"}), "side", json!("chat-alpha-1")),
             (json!({"kind":"subagent"}), "subagent", json!("chat-alpha-1")),
-            // A child of your own chat, kind omitted: a subagent.
             (json!({}), "subagent", json!("chat-alpha-1")),
             (json!({"parent":"Beta"}), "subagent", json!("chat-beta-2")),
             (json!({"kind":"side", "parent":"Beta"}), "side", json!("chat-beta-2")),
@@ -4667,7 +4421,6 @@ mod tests {
                 assert!(row.get("childKind").is_none());
             } else {
                 assert_eq!(row["parentChatId"], parent);
-                // The row says what the child is to its parent.
                 assert_eq!(row["childKind"], kind);
             }
         }
@@ -4681,7 +4434,6 @@ mod tests {
                 .unwrap()["kind"],
             "side"
         );
-        // An explicit parent from outside any chat: a subagent of it.
         assert_eq!(
             root.call("create_chat", json!({"parent":"Alpha"})).await.unwrap()["kind"],
             "subagent"
@@ -4981,18 +4733,13 @@ mod tests {
         assert_eq!(world.writes.lock().unwrap().len(), 2);
     }
 
-    /// Sessions and transcripts are independently delivered. The command reply
-    /// is deliberately slow, so the assistant starts before QueueCommand returns.
     struct DelayedTurn {
         world: World,
         sent: Mutex<Option<(i64, Instant, String)>>,
         reply_delay: Duration,
         never_reply: bool,
-        /// The id the send gave its message, as the host stores it.
         message_id: Mutex<Option<String>>,
-        /// The transcript stream ends at once, like a link that drops.
         no_transcript: bool,
-        /// Host clock offset: a remote engine stamps createdAt on its own clock.
         host_skew_millis: i64,
     }
 
@@ -5045,8 +4792,6 @@ mod tests {
                 }
                 methods::WATCH_DOC_MESSAGES => {
                     let sent = self.sent.lock().unwrap().clone();
-                    // Only the existing chat has history. Its previous reply
-                    // shares the send's timestamp, so only its id tells them apart.
                     let mut messages = json!([]);
                     if params["chatId"] == "chat-beta-2" {
                         let created_at = sent.as_ref().map_or_else(now_millis, |(t, _, _)| *t);
@@ -5080,9 +4825,6 @@ mod tests {
         }
     }
 
-    /// A sleeping host can't be read, and only a send wakes it: the send must go
-    /// out through this engine's doc regardless, and reading the chat falls back
-    /// to the local replica.
     #[tokio::test]
     async fn a_send_to_a_sleeping_host_still_goes_out() {
         let world = Arc::new(World {
@@ -5201,8 +4943,6 @@ mod tests {
         }
     }
 
-    /// The bug this guards against: a transcript that can't be read (a long
-    /// chat over a bad link) must neither stop a send nor make it look failed.
     #[tokio::test]
     async fn an_unreadable_transcript_never_makes_a_send_fail() {
         let service = Arc::new(DelayedTurn {
@@ -5244,7 +4984,6 @@ mod tests {
         );
         assert_eq!(waited["turn"]["replies"], json!([]));
 
-        // The chat's facts still come back, with why the rest didn't.
         let chat = tools
             .call("get_chat", json!({"chat":"Beta"}))
             .await
@@ -5253,8 +4992,6 @@ mod tests {
         assert_eq!(chat["id"], "chat-beta-2");
     }
 
-    /// A host from before windows ignores the param and sends everything: the
-    /// reader takes the same slice, so an old host and a new one read alike.
     #[tokio::test]
     async fn an_older_host_sending_everything_reads_the_same_as_a_window() {
         let world = Arc::new(World::default());
@@ -5269,8 +5006,6 @@ mod tests {
         assert_eq!(read["messages"][0]["id"], "a1");
     }
 
-    /// A remote host stamps replies on its own clock. One running behind the
-    /// caller must not hide the reply to this send.
     #[tokio::test]
     async fn wait_returns_the_reply_from_a_host_whose_clock_is_behind() {
         for create in [true, false] {
@@ -5396,8 +5131,6 @@ mod tests {
     #[tokio::test]
     async fn initialize_and_list_over_jsonrpc() {
         let world = Arc::new(World::default());
-        // A server whose agent launched without its own subagent tools
-        // tells it to delegate through chats; any other doesn't.
         let rule = "with `create_chats` (or `create_chat`).";
         for side_chats_only in [true, false] {
             let origin = Origin {
@@ -5582,7 +5315,6 @@ mod tests {
         }
 
         let world = Arc::new(World::default());
-        // Without a pool, mcp_tools / mcp_call are omitted from tools/list.
         let plain = tools(world.clone(), Origin::default());
         let plain_list =
             crate::jsonrpc::handle_request(&plain, json!(1), "tools/list", Value::Null).await;
@@ -5595,8 +5327,6 @@ mod tests {
         assert!(!plain_names.contains(&"mcp_tools"));
         assert!(!plain_names.contains(&"mcp_call"));
 
-        // With a pool, mcp_tools / mcp_call are exposed and initialize lists
-        // connected external servers plus CLI instructions.
         let client = memory_client(world);
         let pooled = Tools::with_pool(
             Arc::new(Zeron::with_client(client, Origin::default())),
@@ -5629,7 +5359,6 @@ mod tests {
             "CLI instructions must be included: {instructions}"
         );
 
-        // Search via mcp_tools
         let listed = pooled
             .call("mcp_tools", json!({ "server": "slack", "search": "send" }))
             .await
@@ -5638,7 +5367,6 @@ mod tests {
         assert_eq!(found.len(), 1);
         assert_eq!(found[0]["name"], "slack_send_message");
 
-        // Full schema lookup requires server + tool
         assert!(pooled.call("mcp_tools", json!({ "tool": "slack_send_message" })).await.is_err());
         let schema = pooled
             .call("mcp_tools", json!({ "server": "slack", "tool": "slack_send_message" }))
@@ -5646,7 +5374,6 @@ mod tests {
             .unwrap();
         assert_eq!(schema["inputSchema"]["required"], json!(["channel", "text"]));
 
-        // Call succeeds and surfaces upstream isError cleanly
         let ok = pooled
             .call(
                 "mcp_call",

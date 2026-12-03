@@ -1,4 +1,3 @@
-"""Send one command to the staged app's inspector: zi.py '<json>' [out-file-for-data]"""
 import glob, json, socket, sys
 path = sorted(glob.glob(f"/tmp/zgx-inspect-{__import__('os').getuid()}/*.sock"))[-1]
 s = socket.socket(socket.AF_UNIX); s.settimeout(60); s.connect(path)

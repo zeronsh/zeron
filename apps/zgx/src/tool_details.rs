@@ -1,47 +1,12 @@
-//! What a tool row opens to, as the shipping transcript's (crates/ui
-//! transcript.rs `tool_detail`, `blob_detail`): an edit's diff, a command's
-//! output, a read's or a search's result.
-//!
-//! The chat's doc keeps little of a tool (chat2-sync): a one-line summary of
-//! its output, each file's lines added and removed, and refs to the whole
-//! output and the whole diff in the sidecar, fetched only when a reader asks
-//! (`FetchToolBlob`). Older docs carry the diff itself, drawn as it is.
-//!
-//!   chat.tool_blob { ref }    the sidecar's: { kind = "diff", path, lines,
-//!                             added, removed, more } for a `….diff` ref, else
-//!                             { kind = "output", lines, more }
-//!   chat.tool_output { chat, id }
-//!                             a command's whole output, from the device that
-//!                             ran it (`ReadToolOutput`, redacted there as the
-//!                             doc's tail is): { kind = "output", text,
-//!                             trimmed, exit_code }; failing, one word:
-//!                             `offline`, `update` (that device's engine is
-//!                             too old), `unavailable` (not kept), `running`,
-//!                             `failed`
-//!
-//! The doc keeps a command's last ten lines (`outputTruncated` when there
-//! were more, with `outputLines`, the whole output's count, and its
-//! `exitCode`); its transcript row names the doc it is in (`chat`, stamped
-//! by src/chat.rs) so "Show all N lines" can ask that doc's host.
-//!
-//! A diff's lines are the changes pane's: hunks with three lines of context
-//! round each change, each line its kind (" ", "+", "-", "hunk"), its old
-//! and new numbers, its text.
-
 use serde_json::{Value as Json, json};
 use zgx_script::{ScriptHost, Value};
 
 use crate::engine;
 
-/// Lines an inline or fetched diff shows (the shipping app's
-/// `DIFF_DETAIL_MAX_LINES`), and a fetched output (`FULL_OUTPUT_MAX_LINES`).
 pub const DIFF_MAX_LINES: usize = 600;
 pub const OUTPUT_MAX_LINES: usize = 400;
-/// Characters kept of one output line (`OUTPUT_LINE_MAX_CHARS`).
 const LINE_MAX_CHARS: usize = 8 * 1024;
 
-/// Chunks a whole output may take: the engine serves at most its last MB,
-/// 48 KB at a time (`TOOL_OUTPUT_MAX_BYTES`, `TOOL_OUTPUT_CHUNK_BYTES`).
 const OUTPUT_MAX_CHUNKS: usize = 64;
 
 pub fn install(host: &ScriptHost) {
@@ -89,8 +54,6 @@ pub fn install(host: &ScriptHost) {
     });
 }
 
-/// A whole output read from its host, as the row shows it (its text, made
-/// clean by ds/tool_detail as the doc's is).
 fn whole_output_value(text: &str, last: &Json) -> Value {
     let mut fields = vec![
         ("kind", Value::from("output")),
@@ -103,8 +66,6 @@ fn whole_output_value(text: &str, last: &Json) -> Value {
     Value::record(fields)
 }
 
-/// A failed whole-output read as the one word ds/tool_detail words for the
-/// reader.
 fn output_error(error: &str) -> String {
     let word = if engine::outcome(error) == "offline" {
         "offline"
@@ -120,7 +81,6 @@ fn output_error(error: &str) -> String {
     word.to_owned()
 }
 
-/// A fetched sidecar blob, as the row shows it.
 fn blob_value(blob: &str, text: &str) -> Option<Value> {
     if blob.ends_with(".diff") {
         let diff: Json = serde_json::from_str(text).ok()?;
@@ -129,8 +89,6 @@ fn blob_value(blob: &str, text: &str) -> Option<Value> {
     output_value(text, OUTPUT_MAX_LINES)
 }
 
-/// An output's lines, trailing blank lines dropped, at most `max` (and how
-/// many more there were).
 pub fn output_value(text: &str, max: usize) -> Option<Value> {
     let mut lines: Vec<String> = text.lines().map(cut).collect();
     while lines.last().is_some_and(|l| l.trim().is_empty()) {
@@ -163,7 +121,6 @@ struct Line {
     text: String,
 }
 
-/// A file's diff (`ToolDiff`: `{ path, oldText?, newText }`) as lines.
 pub fn diff_value(diff: &Json) -> Option<Value> {
     let path = diff["path"].as_str().unwrap_or_default();
     let old = diff["oldText"].as_str().unwrap_or("");
@@ -201,8 +158,6 @@ pub fn diff_value(diff: &Json) -> Option<Value> {
     ]))
 }
 
-/// The changes pane's hunks: three lines of context round each change, a
-/// header for each hunk, numbers from 1.
 fn diff_lines(old: &str, new: &str) -> (Vec<Line>, usize, usize) {
     let diff = similar::TextDiff::from_lines(old, new);
     let mut out = Vec::new();
@@ -235,9 +190,6 @@ fn diff_lines(old: &str, new: &str) -> (Vec<Line>, usize, usize) {
     (out, added, removed)
 }
 
-/// What a tool part carries for its row to open to, beyond its line: its
-/// output's summary, its files' counts, the sidecar's refs, and an older
-/// doc's diff itself.
 pub fn tool_fields(part: &Json) -> Vec<(&'static str, Value)> {
     let mut fields = Vec::new();
     if let Some(output) = part["output"].as_str().filter(|o| !o.trim().is_empty()) {
@@ -253,8 +205,6 @@ pub fn tool_fields(part: &Json) -> Vec<(&'static str, Value)> {
     if let Some(code) = part["exitCode"].as_i64() {
         fields.push(("exit_code", Value::Num(code as f64)));
     }
-    // The doc kept only the end of a command's output: how many lines the
-    // whole has, and the doc to ask its host for it in.
     if part["outputTruncated"].as_bool() == Some(true) {
         fields.push(("output_truncated", Value::Bool(true)));
         if let Some(n) = part["outputLines"].as_u64() {
@@ -294,16 +244,8 @@ pub fn tool_fields(part: &Json) -> Vec<(&'static str, Value)> {
     fields
 }
 
-/// Pictures a tool row opens to, at most (the shipping chip's
-/// `MAX_IMAGES_PER_TOOL`).
 const MAX_PICTURES: usize = 4;
 
-/// The pictures a tool's result carried (`previewPaths`: the engine's copies
-/// in the profile's uploads, on the chat's host), each `{ path, name }`: its
-/// name the file the call named (a Read's) when it carried one, else the
-/// copy's own. Nil when it carried none: a path a tool only named is never
-/// read from here, and neither is any path that isn't such a copy
-/// (`stored_tool_picture`).
 fn pictures_value(part: &Json) -> Option<Value> {
     let data_dir = engine::data_dir();
     pictures_in(part, data_dir.as_deref())
@@ -320,7 +262,6 @@ fn pictures_in(part: &Json, data_dir: Option<&std::path::Path>) -> Option<Value>
     if paths.is_empty() {
         return None;
     }
-    // (The call's file names its one picture; several are each their own.)
     let named = (paths.len() == 1)
         .then(|| part["call"]["path"].as_str().and_then(file_name))
         .flatten();
@@ -334,14 +275,6 @@ fn pictures_in(part: &Json, data_dir: Option<&std::path::Path>) -> Option<Value>
     Some(Value::List(list.into()))
 }
 
-/// Whether `path` is a copy the engine stored of a tool result's picture:
-/// named as the engine names them (`tool-<chat>-<sha256>-image.<ext>`, a
-/// raster it sniffed). A local chat's pictures are read straight from disk,
-/// so one that is here must also be a file within the engine's data (its
-/// profiles' uploads) and no larger than a picture can be: a doc naming
-/// `/dev/zero`, a picture elsewhere on this Mac, or a huge file is never
-/// opened. One on another device is read from there, through its engine's
-/// own jail.
 fn stored_tool_picture(path: &str, data_dir: Option<&std::path::Path>) -> bool {
     let Some(name) = file_name(path) else {
         return false;
@@ -360,7 +293,6 @@ fn stored_tool_picture(path: &str, data_dir: Option<&std::path::Path>) -> bool {
         return false;
     }
     let Ok(meta) = std::fs::symlink_metadata(path) else {
-        // (Not on this device: another's, read through its engine.)
         return true;
     };
     let within = || -> Option<bool> {
@@ -396,7 +328,6 @@ mod tests {
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].field("path").map(crate::auth::text).as_deref(), Some(STORED));
         assert_eq!(list[0].field("name").map(crate::auth::text).as_deref(), Some("shot.png"));
-        // Several: each is its own, not all the call's one file.
         let two = STORED.replace("01-image.png", "02-image.png");
         let several = json!({
             "kind": "tool", "id": "t3",
@@ -406,15 +337,10 @@ mod tests {
         let Some(Value::List(list)) = pictures_in(&several, None) else { panic!("no pictures") };
         let names: Vec<_> = list.iter().map(|p| p.field("name").map(crate::auth::text).unwrap_or_default()).collect();
         assert!(names.iter().all(|n| n.starts_with("tool-") && n.ends_with("-image.png")), "{names:?}");
-        // None stored (an older doc, a path only named): no pictures.
         let bare = json!({ "kind": "tool", "id": "t2", "call": { "kind": "readFile", "path": "/x/a.png" } });
         assert!(!tool_fields(&bare).iter().any(|(k, _)| *k == "pictures"));
     }
 
-    /// Only the engine's own copies are a row's pictures: a doc naming a
-    /// device file, a picture elsewhere on this computer, or a huge file
-    /// under the engine's name is never read; a copy inside the engine's
-    /// uploads is.
     #[test]
     fn only_the_engines_stored_copies_are_pictures() {
         let data = tempfile::tempdir().unwrap();
@@ -443,7 +369,6 @@ mod tests {
         for path in ["/dev/zero", "/etc/hosts", "/home/me/Pictures/private.png", "/x/uploads/ab12-image.png", "/x/uploads/tool-0123-01-image.png", ""] {
             assert!(!stored_tool_picture(path, dir), "{path}");
         }
-        // Another device's copy (no such file here) is read there, by its engine.
         assert!(stored_tool_picture(&format!("/Users/other/.zeron/uploads/{name}"), dir));
     }
 

@@ -1,19 +1,10 @@
-//! What a run's error means for the person reading it: the provider needs a
-//! sign-in, its usage limit was reached, or something else. Both the desktop
-//! and the phone read the same error text the harnesses and engine write, and
-//! offer the same fix (signing in to that provider) for the first two.
-
-/// A provider-side reason a turn couldn't run that signing in can fix.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProviderProblem {
-    /// Not signed in, signed out, or a dead/expired login.
     SignedOut,
-    /// The account's usage or rate limit was hit (another account helps).
     LimitReached,
 }
 
 impl ProviderProblem {
-    /// The button that fixes it.
     pub fn action_label(self) -> &'static str {
         "Log in"
     }
@@ -61,10 +52,8 @@ const LIMIT_REACHED: &[&str] = &[
     "too many requests",
 ];
 
-/// The problem `message` reports, if signing in can fix it.
 pub fn provider_problem(message: &str) -> Option<ProviderProblem> {
     let text = message.to_ascii_lowercase();
-    // Cloud credits are Zeron's, not the provider's: not a sign-in.
     if text.contains("out of credits") || text.contains("cloud credits") {
         return None;
     }

@@ -1,40 +1,3 @@
-//! Cloud runner mode (docs/design/cloud-device.md, "Runner identity").
-//!
-//! A Cloud device is an ordinary headless engine whose identity is not a
-//! WorkOS session but an Ed25519 key it enrolled with the edge once:
-//!
-//! - **Detection** at boot: `ZERON_RUNNER_ENROLL={orgId}.{userId}.{deviceId}.{code}`
-//!   naming the device `{data_dir}/runner.json` already holds (or no env) →
-//!   runner as persisted; the env naming a DIFFERENT device (or no
-//!   runner.json) → enroll as that device. A sandbox forked or restored from
-//!   a template carries the old disk — runner.json, runner-key, device-id and
-//!   the broker's managed credential files — so a mismatched enrollment first
-//!   discards that copied identity (never a native Claude login, never user
-//!   files or repos). Neither → an ordinary laptop/server engine.
-//! - **Enrollment**: generate (or reuse) the key at `{data_dir}/runner-key`
-//!   (PKCS#8, 0600 — always a NEW key: the vault never re-admits a revoked one),
-//!   `POST {edge}/runner/enroll`, then persist `runner.json`
-//!   (0600) and `{data_dir}/device-id` = the edge-minted device id. Network
-//!   failures retry with backoff; a 4xx is fatal (the one-time code is spent).
-//! - **Tokens**: `POST {edge}/runner/token` signed over
-//!   `zeron-runner-token\n{orgId}\n{userId}\n{deviceId}\n{ts}` — driven by
-//!   [`crate::Auth`]'s runner mode, so every room/relay/RPC bearer consumer
-//!   works unchanged.
-//! - **Heartbeat**: `POST {edge}/runner/heartbeat {activeRuns, clients, …}`
-//!   every 60 s, feeding the CloudAccount DO's per-session idle sleep and disk
-//!   levels ([`crate::cloud_disk`]).
-//! - **Session**: every Cloud session runs in its own sandbox, provisioned with
-//!   `ZERON_CLOUD_{ACCOUNT,CHAT,REPO,PATH,BRANCH}` (persisted to
-//!   `cloud-session.json` for restarts). At boot it clones the project's
-//!   repository and checks out the session's branch ([`prepare_checkout`]);
-//!   runs wait for that, showing its steps live ([`setup_snapshot`]); its
-//!   device row carries the `cloud-session`
-//!   capability so device lists show the account's one Cloud device instead.
-//!
-//! The device's platform string comes from `ZERON_DEVICE_PLATFORM` (`cloud`
-//! on a Cloud device); a `cloud` platform restricts the harness catalog to
-//! Codex + Claude Code (see [`crate::registry`]).
-
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -48,17 +11,12 @@ use serde::{Deserialize, Serialize};
 use crate::EngineError;
 use crate::http_error::describe_http_error;
 
-/// `{data_dir}/cloud-session.json` — this session machine's project.
 pub const SESSION_FILE: &str = "cloud-session.json";
 
-/// What a session sandbox was provisioned for: the account's logical Cloud
-/// device, the chat it runs, and the repository it works in.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CloudSession {
-    /// The account's logical Cloud device (`ZERON_CLOUD_ACCOUNT`).
     pub account: String,
-    /// The session's top-level chat (`ZERON_CLOUD_CHAT`).
     pub chat_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repo: Option<String>,
@@ -84,8 +42,6 @@ impl CloudSession {
         })
     }
 
-    /// From the provisioning env (persisted for the next boot), else from the
-    /// persisted file. `None` on a laptop and on a non-session runner.
     pub fn resolve(data_dir: &Path) -> Option<Self> {
         Self::resolve_with(data_dir, |name| std::env::var(name).ok())
     }
@@ -109,11 +65,7 @@ impl CloudSession {
         serde_json::from_slice(&raw).ok()
     }
 
-    /// The branch this session works on: one per session, so parallel
-    /// sessions on one repository never share a branch.
     pub fn session_branch(&self) -> String {
-        // 12 alphanumerics of the chat id (a UUID's dashes skipped): unique
-        // enough that two sessions on one repository never push one branch.
         let short: String = self
             .chat_id
             .chars()
@@ -123,15 +75,11 @@ impl CloudSession {
         format!("zeron/cloud-{short}")
     }
 
-    /// The session repository as GitHub's `owner/name` (what a `github`
-    /// vault grant names), when it is a github.com repository.
     pub fn github_repo(&self) -> Option<String> {
         github_full_name(self.repo.as_deref()?)
     }
 }
 
-/// `owner/name` of a github.com clone URL (`https://github.com/o/n(.git)`,
-/// `git@github.com:o/n.git`), else `None`.
 pub fn github_full_name(url: &str) -> Option<String> {
     let url = url.trim();
     let rest = url
@@ -153,21 +101,14 @@ pub fn github_full_name(url: &str) -> Option<String> {
 
 static SESSION: std::sync::OnceLock<Option<CloudSession>> = std::sync::OnceLock::new();
 
-/// This process's Cloud session (set once at runner boot).
 pub fn session() -> Option<&'static CloudSession> {
     SESSION.get().and_then(Option::as_ref)
 }
 
-/// Record the session resolved at boot (first call wins).
 pub fn set_session(session: Option<CloudSession>) {
     let _ = SESSION.set(session);
 }
 
-/// Clone the session's repository into its path and check out the session
-/// branch, before the engine executes any of the chat's commands. Idempotent
-/// across restarts and wakes: an existing checkout is left as it is. Git
-/// authenticates through the credential store the broker keeps for the
-/// GitHub grant; public repositories clone without one.
 pub async fn prepare_checkout(
     session: &CloudSession,
     credentials: Option<&crate::credentials::CredentialBroker>,
@@ -180,7 +121,6 @@ async fn prepare_checkout_with(
     credentials: Option<&crate::credentials::CredentialBroker>,
     retry_base: Duration,
 ) -> Result<(), EngineError> {
-    // Whatever happens below, a run waiting on the checkout may start.
     struct Finished;
     impl Drop for Finished {
         fn drop(&mut self) {
@@ -193,7 +133,6 @@ async fn prepare_checkout_with(
     };
     let path = Path::new(path);
     if path.join(".git").exists() {
-        // The disk survived a stop: this boot is a wake.
         record_setup("wake", "Woke the machine".into());
         if let Some(version) = crate::wake_trace::updated_to() {
             record_setup("update", format!("Updated Zeron to {version}"));
@@ -232,10 +171,6 @@ async fn prepare_checkout_with(
     let mut last = String::new();
     for attempt in 1..=4 {
         let mut clone = tokio::process::Command::new("git");
-        // Blobless: every commit and tree, but only the files the checkout
-        // needs (older ones come when something asks for them). A Cloud
-        // machine reaches GitHub far slower than anything else, and a whole
-        // history (a few hundred MB) took half an hour.
         clone.args(["clone", "--filter=blob:none", "--progress"]);
         if let Some(branch) = session.branch.as_deref() {
             clone.args(["--branch", branch]);
@@ -249,8 +184,6 @@ async fn prepare_checkout_with(
             }
             Err(error) => last = error,
         }
-        // A half-written clone would make the next attempt fail on the
-        // existing directory; it never held anything of the user's.
         let _ = std::fs::remove_dir_all(path);
         tracing::warn!(attempt, error = %last, "runner: cloning the session's repository failed");
         if attempt < 4 {
@@ -278,8 +211,6 @@ async fn prepare_checkout_with(
         true,
     );
     let branch = session.session_branch();
-    // A fresh machine for a chat that already ran (its old disk expired): what
-    // the session pushed comes back. A first boot has no such branch.
     let pushed = pushed_session_branch(path, &branch).await;
     let branch_step = begin_step(
         "branch",
@@ -320,7 +251,6 @@ async fn prepare_checkout_with(
     Ok(())
 }
 
-/// `origin/{branch}`, when the session pushed that branch before this clone.
 async fn pushed_session_branch(path: &Path, branch: &str) -> Option<String> {
     let remote = format!("origin/{branch}");
     let found = tokio::process::Command::new("git")
@@ -336,9 +266,6 @@ async fn pushed_session_branch(path: &Path, branch: &str) -> Option<String> {
         .then_some(remote)
 }
 
-/// Run `clone` (`git clone --progress`), its step (`index`) saying how far
-/// it has got as git reports it — at most once a second, or as the figure
-/// changes. The error is git's own words, without its progress lines.
 async fn run_clone(
     mut clone: tokio::process::Command,
     index: usize,
@@ -361,7 +288,6 @@ async fn run_clone(
         if n == 0 {
             break;
         }
-        // Progress rewrites one line with `\r`; anything else ends in `\n`.
         for &byte in &chunk[..n] {
             if byte != b'\r' && byte != b'\n' {
                 line.push(byte);
@@ -398,9 +324,6 @@ async fn run_clone(
     }
 }
 
-/// How far a clone has got, from one of git's progress lines: downloading
-/// (`Receiving objects:  45% (…), 51.00 MiB | 210.00 KiB/s`), then working
-/// out the files (`Resolving deltas`), then writing them (`Updating files`).
 fn clone_progress(line: &str) -> Option<String> {
     let percent = |rest: &str| {
         rest.split_whitespace()
@@ -429,7 +352,6 @@ fn clone_progress(line: &str) -> Option<String> {
     None
 }
 
-/// A running step's name, as it goes.
 fn progress_step(index: usize, name: String) {
     update_setup(|setup| {
         if let Some(step) = setup.steps.get_mut(index)
@@ -440,7 +362,6 @@ fn progress_step(index: usize, name: String) {
     });
 }
 
-/// One setup step of this boot (live: `running` until it finishes).
 struct SetupStep {
     step: &'static str,
     name: String,
@@ -450,15 +371,11 @@ struct SetupStep {
     running: bool,
 }
 
-/// This boot's setup, as the first run after it shows it ([`setup_snapshot`]).
 #[derive(Default)]
 struct SetupState {
-    /// A checkout is being prepared (set before any step is recorded, so a
-    /// run dispatched in between still waits for it).
     active: bool,
     steps: Vec<SetupStep>,
     done: bool,
-    /// A run showed it; later runs don't.
     shown: bool,
 }
 
@@ -481,7 +398,6 @@ fn update_setup<T>(change: impl FnOnce(&mut SetupState) -> T) -> T {
     out
 }
 
-/// A checkout is about to be prepared: runs wait for it (and show it).
 pub fn begin_setup() {
     update_setup(|setup| {
         *setup = SetupState {
@@ -491,7 +407,6 @@ pub fn begin_setup() {
     });
 }
 
-/// Record a step; `running` until [`finish_step`]. Returns its index.
 fn begin_step(step: &'static str, name: String, command: Option<String>) -> usize {
     update_setup(|setup| {
         setup.steps.push(SetupStep {
@@ -517,37 +432,28 @@ fn finish_step(index: usize, name: String, output: Option<String>, ok: bool) {
     });
 }
 
-/// A step that is over as soon as it is recorded.
 fn record_setup(step: &'static str, name: String) {
     let index = begin_step(step, name.clone(), None);
     finish_step(index, name, None, true);
 }
 
-/// The checkout is ready (or failed): a waiting run starts.
 fn finish_setup() {
     update_setup(|setup| setup.done = true);
 }
 
-/// Whether this boot's setup still has to be shown by a run.
 pub fn setup_pending() -> bool {
     let setup = SETUP.lock().unwrap_or_else(PoisonError::into_inner);
     setup.active && !setup.shown
 }
 
-/// Fires on every setup change.
 pub fn watch_setup() -> tokio::sync::watch::Receiver<u64> {
     setup_changed().subscribe()
 }
 
-/// A run showed the setup: later runs don't repeat it.
 pub fn mark_setup_shown() {
     update_setup(|setup| setup.shown = true);
 }
 
-/// This boot's setup as tool chips (ids scoped to `scope`, the message that
-/// brought the machine up — its sender's placeholder chip shares the first
-/// one's id) and whether it is finished. `waited` — how long that message
-/// waited for the machine — goes on the start/wake chip.
 pub fn setup_snapshot(
     scope: &str,
     waited: Option<Duration>,
@@ -574,7 +480,6 @@ fn setup_parts(
                 }
                 _ => step.output.clone(),
             };
-            // The start and wake chips share an id: either is "the machine".
             let slot = match step.step {
                 "start" | "wake" => "machine",
                 other => other,
@@ -609,7 +514,6 @@ fn setup_parts(
         .collect()
 }
 
-/// "4.2s", "1m 12s".
 fn format_wait(waited: Duration) -> String {
     let secs = waited.as_secs();
     if secs >= 60 {
@@ -619,26 +523,13 @@ fn format_wait(waited: Duration) -> String {
     }
 }
 
-/// `{data_dir}/runner.json` — `{orgId, userId, deviceId, edgeUrl}`.
 pub const RUNNER_FILE: &str = "runner.json";
-/// `{data_dir}/runner-key` — the Ed25519 private key, PKCS#8 DER, 0600.
 pub const RUNNER_KEY_FILE: &str = "runner-key";
-/// One-time enrollment directive set by the provisioning workflow.
 pub const ENROLL_ENV: &str = "ZERON_RUNNER_ENROLL";
-/// Generic `Device::platform` override (`cloud` on a Cloud device).
 pub const PLATFORM_ENV: &str = "ZERON_DEVICE_PLATFORM";
-/// How often a runner reports activity to its CloudDevice DO.
 pub const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(60);
-/// How long after boot a Cloud machine keeps its agent CLIs' update checks out of
-/// the way of the message that woke it: a check can start an install, which holds
-/// the run back until it ends.
 pub const CLOUD_BOOT_SETTLE: Duration = Duration::from_secs(120);
-/// How often while a turn runs. The edge counts a machine as gone three of these
-/// (at least 45 s) after its last beat, so a machine stopped mid-turn is brought
-/// back to resume it within about a minute rather than three.
 pub const HEARTBEAT_BUSY_INTERVAL: Duration = Duration::from_secs(15);
-/// How often the heartbeat looks at whether a turn started or ended: a change is
-/// reported at once, so the edge's idea of the cadence is never a beat behind.
 const HEARTBEAT_LOOK: Duration = Duration::from_secs(2);
 
 const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
@@ -647,8 +538,6 @@ const ENROLL_RETRY_CAP: Duration = Duration::from_secs(60);
 const TOKEN_DOMAIN: &str = "zeron-runner-token";
 const GRANT_DOMAIN: &str = "zeron-vault-grant";
 
-/// This engine's `Device::platform`: `ZERON_DEVICE_PLATFORM` when set, else
-/// the OS (`macos` / `linux` / `windows`).
 pub fn device_platform() -> String {
     platform_from(std::env::var(PLATFORM_ENV).ok())
 }
@@ -660,12 +549,10 @@ fn platform_from(value: Option<String>) -> String {
         .unwrap_or_else(|| std::env::consts::OS.to_string())
 }
 
-/// Whether this engine is a Cloud device (`ZERON_DEVICE_PLATFORM=cloud`).
 pub fn is_cloud_platform() -> bool {
     device_platform() == zeron_proto::CLOUD_PLATFORM
 }
 
-/// The persisted runner identity (`runner.json`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RunnerConfig {
@@ -675,7 +562,6 @@ pub struct RunnerConfig {
     pub edge_url: String,
 }
 
-/// A parsed `ZERON_RUNNER_ENROLL` value. `Debug` never prints the code.
 #[derive(Clone, PartialEq, Eq)]
 pub struct EnrollCode {
     pub org_id: String,
@@ -696,8 +582,6 @@ impl std::fmt::Debug for EnrollCode {
 }
 
 impl EnrollCode {
-    /// `{orgId}.{userId}.{deviceId}.{code}`; the code (base64url) is last, so
-    /// only the three ids must be dot-free.
     pub fn parse(raw: &str) -> Result<Self, EngineError> {
         let mut parts = raw.trim().splitn(4, '.');
         let mut next = || parts.next().map(str::trim).filter(|s| !s.is_empty());
@@ -715,17 +599,10 @@ impl EnrollCode {
     }
 }
 
-/// The enrolled runner: its ids plus the signing key. Timestamps handed out
-/// by [`Self::next_ts`] are strictly increasing (the edge's replay fence
-/// rejects a `ts` that is not greater than the last accepted one).
 pub struct RunnerIdentity {
     config: RunnerConfig,
     key: Ed25519KeyPair,
     last_ts: Mutex<i64>,
-    /// Shared replay-fence serializer for every Vault grant signed by this
-    /// runner (`CredentialBroker` and `VaultClient` share one device key and
-    /// one edge replay fence, so concurrent signed grants must reach the edge
-    /// in strict `ts` order).
     grant_lock: tokio::sync::Mutex<()>,
 }
 
@@ -737,7 +614,6 @@ impl std::fmt::Debug for RunnerIdentity {
     }
 }
 
-/// Body of `POST /runner/token`.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TokenRequest {
@@ -748,7 +624,6 @@ pub struct TokenRequest {
     pub sig: String,
 }
 
-/// Body of `POST /vault/{orgId}/grant`.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GrantRequest {
@@ -756,15 +631,11 @@ pub struct GrantRequest {
     pub device_id: String,
     pub ts: i64,
     pub sig: String,
-    /// `github` grants: the `owner/name` the App installation token is for.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub repo: Option<String>,
 }
 
 impl RunnerIdentity {
-    /// Load `runner.json` + `runner-key`. `Ok(None)` when this is not a
-    /// runner; an error when `runner.json` exists but the identity is unusable
-    /// (a runner must never silently fall back to another auth mode).
     pub fn load(data_dir: &Path) -> Result<Option<Self>, EngineError> {
         let path = data_dir.join(RUNNER_FILE);
         let raw = match std::fs::read(&path) {
@@ -816,20 +687,14 @@ impl RunnerIdentity {
         self.config.edge_url.trim_end_matches('/')
     }
 
-    /// The raw 32-byte public key, base64url without padding.
     pub fn public_key(&self) -> String {
         B64URL.encode(self.key.public_key().as_ref())
     }
 
-    /// Serialize signed Vault grant requests across all callers using this
-    /// runner's device key (`CredentialBroker` and `VaultClient`), keeping
-    /// timestamps strictly ordered at the edge replay fence.
     pub async fn lock_grant(&self) -> tokio::sync::MutexGuard<'_, ()> {
         self.grant_lock.lock().await
     }
 
-    /// Unix ms, strictly greater than every `ts` this identity handed out
-    /// before — even when the wall clock repeats or steps backwards.
     pub fn next_ts(&self) -> i64 {
         self.next_ts_at(crate::now_ms())
     }
@@ -841,7 +706,6 @@ impl RunnerIdentity {
         ts
     }
 
-    /// base64url (no padding) Ed25519 signature over `message`.
     pub fn sign(&self, message: &str) -> String {
         B64URL.encode(self.key.sign(message.as_bytes()).as_ref())
     }
@@ -854,7 +718,6 @@ impl RunnerIdentity {
         format!("{GRANT_DOMAIN}\n{user_id}\n{device_id}\n{provider}\n{ts}")
     }
 
-    /// A freshly signed `/runner/token` body.
     pub fn token_request(&self) -> TokenRequest {
         let ts = self.next_ts();
         let message = Self::token_message(self.org_id(), self.user_id(), self.device_id(), ts);
@@ -867,8 +730,6 @@ impl RunnerIdentity {
         }
     }
 
-    /// A freshly signed `/vault/{orgId}/grant` body. `repo` (`owner/name`)
-    /// rides along for `github` grants; it isn't part of the signed message.
     pub fn grant_request(&self, provider: &str, repo: Option<&str>) -> GrantRequest {
         let ts = self.next_ts();
         let message = Self::grant_message(self.user_id(), self.device_id(), provider, ts);
@@ -881,11 +742,6 @@ impl RunnerIdentity {
         }
     }
 
-    /// A freshly signed `/vault/{orgId}/grants` body: several providers in
-    /// one round trip. They are signed sorted and distinct, joined by `,`,
-    /// in the place a single grant signs its provider (no provider id holds
-    /// a comma, so the two can't be confused). Never `github`: its grants
-    /// name a repository.
     pub fn grants_request(&self, providers: &[&str]) -> GrantsRequest {
         let mut providers: Vec<String> = providers.iter().map(|p| (*p).to_owned()).collect();
         providers.sort();
@@ -902,7 +758,6 @@ impl RunnerIdentity {
     }
 }
 
-/// Body of `POST /vault/{orgId}/grants`.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GrantsRequest {
@@ -920,8 +775,6 @@ pub(crate) fn http_client() -> reqwest::Client {
         .unwrap_or_else(|_| reqwest::Client::new())
 }
 
-/// Boot-time runner detection (see the module docs). Reads
-/// `ZERON_RUNNER_ENROLL` from the environment.
 pub async fn bootstrap(
     data_dir: &Path,
     edge_url: &str,
@@ -939,8 +792,6 @@ pub async fn bootstrap(
     .await
 }
 
-/// [`bootstrap`] with an explicit enrollment directive, HTTP client, and
-/// the credential-file locations a discarded identity is scrubbed from.
 pub async fn bootstrap_with(
     data_dir: &Path,
     edge_url: &str,
@@ -952,7 +803,6 @@ pub async fn bootstrap_with(
     let code = match enroll.map(EnrollCode::parse) {
         None => None,
         Some(Ok(code)) => Some(code),
-        // A broken directive must not brick an already-enrolled device.
         Some(Err(err)) if matches!(persisted, Ok(Some(_))) => {
             tracing::warn!(error = %err, "runner: ignoring a malformed {ENROLL_ENV}");
             None
@@ -971,18 +821,13 @@ pub async fn bootstrap_with(
             Ok(Some(identity))
         }
         (Ok(None), None) => Ok(None),
-        // An unusable runner.json with nothing to re-enroll with stays fatal.
         (Err(err), None) => Err(err),
-        // A new device id (or no usable identity): this disk was copied from
-        // another device (fork / template snapshot) or never enrolled.
         (persisted, Some(code)) => {
             if let Ok(Some(old)) = &persisted {
                 tracing::warn!(previous = %old.device_id(), device = %code.device_id,
                     "runner: this disk carries another Cloud device's identity; \
                      discarding it and enrolling as the new device");
             }
-            // Always scrub first: a template snapshot may carry managed
-            // credential files (or a stray key) even without runner.json.
             discard_identity(data_dir, credentials);
             enroll_with_retry(data_dir, edge_url, &code, http)
                 .await
@@ -991,9 +836,6 @@ pub async fn bootstrap_with(
     }
 }
 
-/// Forget a copied runner identity: its key + runner.json and every
-/// credential file the broker manages. User files, repositories, and a native
-/// Claude login (real refresh token) are left alone.
 fn discard_identity(data_dir: &Path, credentials: &crate::credentials::BrokerConfig) {
     for name in [RUNNER_FILE, RUNNER_KEY_FILE, SESSION_FILE] {
         match std::fs::remove_file(data_dir.join(name)) {
@@ -1094,9 +936,6 @@ async fn enroll_with_retry(
     RunnerIdentity::from_parts(config, &pkcs8)
 }
 
-/// Every enrollment mints a NEW key (persisted 0600, replacing any old one):
-/// the vault never re-admits a revoked key under any device id, and a key
-/// copied from another device's disk must never be reused.
 fn generate_key(data_dir: &Path) -> Result<Vec<u8>, EngineError> {
     let rng = ring::rand::SystemRandom::new();
     let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng)
@@ -1105,8 +944,6 @@ fn generate_key(data_dir: &Path) -> Result<Vec<u8>, EngineError> {
     Ok(pkcs8.as_ref().to_vec())
 }
 
-/// Make `{data_dir}/device-id` the edge-minted id, so the registry row, the
-/// device room and the vault all agree on who this engine is.
 fn ensure_device_id(data_dir: &Path, device_id: &str) -> Result<(), EngineError> {
     let path = data_dir.join("device-id");
     match std::fs::read_to_string(&path) {
@@ -1123,8 +960,6 @@ fn ensure_device_id(data_dir: &Path, device_id: &str) -> Result<(), EngineError>
     write_atomic(&path, device_id.as_bytes(), None)
 }
 
-/// Write `bytes` to `path` owner-only (0600) via a same-directory temp file +
-/// rename, so readers never observe a partial file.
 pub(crate) fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<(), EngineError> {
     write_atomic(path, bytes, Some(0o600))
 }
@@ -1167,24 +1002,17 @@ struct HeartbeatBody {
     clients: usize,
     background_runs: usize,
     waiting_runs: usize,
-    /// Older edges ignore these. The edge judges `used` against what the
-    /// machine's size holds, not `total`, which also counts the OS.
     #[serde(skip_serializing_if = "Option::is_none")]
     disk_used_bytes: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     disk_total_bytes: Option<u64>,
-    /// How often it beats from here on, in seconds. Older edges ignore it.
     every_secs: u64,
-    /// When this run found its chat store damaged and rebuilt it.
     #[serde(skip_serializing_if = "Option::is_none")]
     store_recovered_at: Option<i64>,
 }
 
-/// Unix ms this process rebuilt a damaged chat store at its start (0: it didn't).
 static STORE_RECOVERED_AT: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
 
-/// The store's open found it damaged and rebuilt it: every heartbeat says so,
-/// for the edge to record and show.
 pub fn note_store_recovered(at_ms: i64) {
     STORE_RECOVERED_AT.store(at_ms, std::sync::atomic::Ordering::SeqCst);
 }
@@ -1193,39 +1021,27 @@ fn store_recovered_at() -> Option<i64> {
     Some(STORE_RECOVERED_AT.load(std::sync::atomic::Ordering::SeqCst)).filter(|at| *at > 0)
 }
 
-/// The edge's answer: what this machine's size holds, when it says.
 #[derive(Debug, Default, Deserialize)]
 struct HeartbeatReply {
     #[serde(default, rename = "diskCapacityGiB")]
     disk_capacity_gib: Option<f64>,
 }
 
-/// Reads the disk for the heartbeat; `None` on a platform or path it can't.
 pub type DiskReader = Arc<dyn Fn() -> Option<crate::cloud_disk::DiskUsage> + Send + Sync>;
 
-/// What this machine's runs are doing, as the heartbeat reports it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RunCounts {
-    /// Chats with a turn in flight: working, or parked on a question.
     pub active: usize,
-    /// Of `active`, those parked on a question: they hold the machine, but a
-    /// parent chat waiting on them has something to hear.
     pub waiting: usize,
-    /// Chats whose turn ended with background work still running (a parked
-    /// chat's subagents, background shells).
     pub background: usize,
 }
 
 impl RunCounts {
-    /// A turn working (not parked on a question) or background work running:
-    /// what the edge waits on, and watches for going quiet.
     pub fn working(&self) -> bool {
         self.active > self.waiting || self.background > 0
     }
 }
 
-/// Whether to beat now: the first time, when work started or stopped since the
-/// last beat, or once the cadence for what's running has passed.
 fn beat_due(last: Option<(Duration, bool)>, working: bool, idle: Duration, busy: Duration) -> bool {
     match last {
         None => true,
@@ -1235,24 +1051,14 @@ fn beat_due(last: Option<(Duration, bool)>, working: bool, idle: Duration, busy:
     }
 }
 
-/// Reads [`RunCounts`] for the heartbeat.
 pub type ActiveRuns = Arc<dyn Fn() -> RunCounts + Send + Sync>;
 
-/// Relay requests served to remote devices since the last heartbeat — the
-/// heartbeat's `clients`. Filled by [`RelayActivity::wrap`] around the RPC
-/// service the host relay serves; drained by each successful heartbeat.
 #[derive(Clone, Default)]
 pub struct RelayActivity {
     served: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl RelayActivity {
-    /// Wrap the relay-served RPC service so every request a remote device
-    /// makes counts — except the relay's own liveness traffic
-    /// ([`zeron_rpc::is_liveness_probe`]) and requests that only look
-    /// ([`passive`]): an app merely open on a Cloud chat lists, reads and
-    /// watches, and must not keep the machine awake (and billed). Echo
-    /// keepalives are relay-control frames that never reach the service.
     pub fn wrap(&self, inner: Arc<dyn zeron_rpc::RpcService>) -> Arc<dyn zeron_rpc::RpcService> {
         Arc::new(CountingService {
             inner,
@@ -1269,7 +1075,6 @@ impl RelayActivity {
         self.served.swap(0, std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Put back a count a failed heartbeat could not deliver.
     fn restore(&self, count: usize) {
         self.served
             .fetch_add(count, std::sync::atomic::Ordering::Relaxed);
@@ -1295,11 +1100,6 @@ impl zeron_rpc::RpcService for CountingService {
     }
 }
 
-/// Requests that only look — catalogs, lists, reads, searches, watches,
-/// probes, status — as opposed to someone doing something: sending,
-/// typing in a terminal, writing a file, running an action. Only the latter
-/// keep a Cloud machine from its idle sleep (a turn in flight keeps it awake
-/// on its own).
 pub fn passive(method: &str) -> bool {
     const LOOKS: &[&str] = &[
         "List",
@@ -1325,22 +1125,6 @@ pub fn passive(method: &str) -> bool {
         || method == zeron_rpc::methods::SET_VIEWPORT_FOCUS
 }
 
-/// Post `{activeRuns, clients, backgroundRuns, waitingRuns, diskUsedBytes,
-/// diskTotalBytes, everySecs}` to `{edge}/runner/heartbeat` every `every`, or
-/// every `busy_every` while work runs (first beat immediately, and again as soon
-/// as work starts or stops). `everySecs` says which cadence follows.
-///
-/// - `activeRuns`: chats with a turn in flight right now; `waitingRuns`, the
-///   ones among them parked on a question.
-/// - `backgroundRuns`: chats whose turn ended with background work still
-///   running. They keep the machine awake as a turn would: sleeping stops the
-///   engine, and the work with it.
-/// - `clients`: relay RPC REQUESTS served to remote devices since the
-///   previous delivered heartbeat (see [`RelayActivity`]) — not open links or
-///   sockets. A laptop that merely keeps a link or a watch stream open must
-///   not keep the Cloud device awake (and billed) forever; the edge treats
-///   `clients > 0` as activity that postpones idle sleep. A heartbeat that
-///   fails to deliver carries its count over to the next one.
 pub fn spawn_heartbeat(
     edge_url: &str,
     tokens: Arc<dyn zeron_rpc::TokenSource>,
@@ -1363,8 +1147,6 @@ pub fn spawn_heartbeat(
                 tokio::time::sleep(look).await;
                 continue;
             }
-            // Counted as a beat whether or not it lands: a failed one is tried
-            // again at the cadence, not every look.
             last = Some((tokio::time::Instant::now(), working));
             let token = match tokens.token().await {
                 Ok(token) => token,
@@ -1415,9 +1197,6 @@ pub fn spawn_heartbeat(
     })
 }
 
-/// Runner-only background work owned by the engine core: the credential
-/// broker (and its refresher), the heartbeat, and the relay activity counter
-/// the heartbeat drains. Dropping it stops the background tasks.
 pub struct CloudRunner {
     broker: crate::credentials::CredentialBroker,
     activity: RelayActivity,
@@ -1441,7 +1220,6 @@ impl CloudRunner {
         &self.broker
     }
 
-    /// The counter the host relay's served requests feed.
     pub fn activity(&self) -> &RelayActivity {
         &self.activity
     }
@@ -1502,15 +1280,12 @@ mod tests {
         let session = CloudSession::resolve_with(dir.path(), session_vars).unwrap();
         assert_eq!(session.chat_id, "0123456789abcdef");
         assert_eq!(session.session_branch(), "zeron/cloud-0123456789ab");
-        // Next boot: the systemd env is gone, the file remains.
         assert_eq!(
             CloudSession::resolve_with(dir.path(), |_| None),
             Some(session)
         );
-        // A laptop (no env, no file) is not a session.
         let laptop = tempfile::tempdir().unwrap();
         assert_eq!(CloudSession::resolve_with(laptop.path(), |_| None), None);
-        // Account + chat are required.
         assert_eq!(
             CloudSession::resolve_with(laptop.path(), |name| (name == "ZERON_CLOUD_CHAT")
                 .then(|| "c".into())),
@@ -1518,8 +1293,6 @@ mod tests {
         );
     }
 
-    /// A clone says how far it has got from git's own progress lines;
-    /// anything else isn't progress.
     #[test]
     fn a_clone_says_how_far_it_has_got() {
         assert_eq!(
@@ -1617,7 +1390,6 @@ mod tests {
         assert_eq!(
             summary,
             [
-                // The machine chip shares its id with the sender's placeholder.
                 row(
                     "m1.cloud-machine",
                     "Started a machine",
@@ -1736,15 +1508,12 @@ mod tests {
             String::from_utf8_lossy(&head.stdout).trim(),
             "zeron/cloud-abcdef0123"
         );
-        // A wake or restart keeps the working tree (uncommitted work included).
         std::fs::write(path.join("notes.txt"), "work in progress").unwrap();
         prepare_checkout(&session, None).await.unwrap();
         assert_eq!(
             std::fs::read_to_string(path.join("notes.txt")).unwrap(),
             "work in progress"
         );
-        // A fresh machine picks up what the session pushed; a first boot has
-        // nothing to pick up.
         assert_eq!(pushed_session_branch(&path, "zeron/cloud-abcdef0123").await, None);
         git(&origin, &["branch", "zeron/cloud-abcdef0123"]);
         git(&path, &["fetch", "-q", "origin"]);
@@ -1754,7 +1523,6 @@ mod tests {
                 .as_deref(),
             Some("origin/zeron/cloud-abcdef0123")
         );
-        // An unreachable repository fails clearly and leaves nothing behind.
         let broken = CloudSession {
             repo: Some(dir.path().join("missing").to_string_lossy().into_owned()),
             path: Some(dir.path().join("other").to_string_lossy().into_owned()),
@@ -1766,9 +1534,6 @@ mod tests {
             .unwrap_err();
         assert!(err.to_string().contains("couldn't clone"), "{err}");
         assert!(!dir.path().join("other").exists());
-        // Each boot recorded its steps for the first run to show (this test
-        // is the only one here preparing checkouts, and never resets them:
-        // `begin_setup` would make the module's runs wait on it).
         let (parts, done) = setup_snapshot("m", None);
         assert!(done);
         let steps: Vec<(String, bool, bool)> = parts
@@ -1864,7 +1629,6 @@ mod tests {
         let message = format!("zeron-vault-grant\nuser_1\ncloud-1\ncodex\n{}", grant.ts);
         key.verify(message.as_bytes(), &B64URL.decode(&grant.sig).unwrap())
             .expect("grant signature verifies");
-        // A different domain never verifies (no cross-protocol replay).
         let forged = format!("zeron-runner-token\nuser_1\ncloud-1\ncodex\n{}", grant.ts);
         assert!(
             key.verify(forged.as_bytes(), &B64URL.decode(&grant.sig).unwrap())

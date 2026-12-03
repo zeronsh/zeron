@@ -1,16 +1,12 @@
-/** Helpers shared by the Node unit tier and the workerd tier (WebCrypto only). */
 import { toBase64Url, utf8 } from "../src/encoding";
 
-/** Unsigned JWT-shaped token: the vault only ever reads claims, never verifies. */
 export const fakeJwt = (claims: Record<string, unknown>): string =>
   `${toBase64Url(utf8(JSON.stringify({ alg: "RS256" })))}.${toBase64Url(utf8(JSON.stringify(claims)))}.c2ln`;
 
 export interface TestDevice {
   readonly deviceId: string;
-  /** Raw Ed25519 public key, base64url. */
   readonly publicKey: string;
   sign(message: string): Promise<string>;
-  /** Signature over the vault grant statement (`provider`, `conn:{id}`, `conns:{ids}`, …). */
   grantSig(userId: string, subject: string, ts: number): Promise<string>;
 }
 

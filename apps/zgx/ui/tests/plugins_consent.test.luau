@@ -1,12 +1,3 @@
--- The consent sheet says who made a plugin and what it asks, in plain
--- words, the risky asks last, with what it names as written; Allow and Not
--- now answer with exactly what was shown (its hash), Allow only once the
--- sheet has shown a moment; an unknown author says so, and can be made
--- you after asking once more; a plugin asking again asks only for what's
--- new, and says what grew. On the sheet in ui/consent_fixture.luau.
-
--- Past the moment before Allow takes a click (screens/plugins/consent
--- ARM_MS, 800 ms: 48 frames).
 local ARMED = 50
 
 local function open(): any
@@ -16,7 +7,6 @@ local function open(): any
 	return app
 end
 
--- The lines' texts in order, as the tree lists them.
 local function order(app: any, words: { string }): { number }
 	local tree = app:tree("#consent")
 	local at = {}
@@ -55,7 +45,6 @@ test("Allow and Not now answer with what was shown", function()
 	expect(app:state("calls")).to_contain("decide:ping:false:ping-1")
 end)
 
--- R27: a window that opens under a click mid-way never takes it.
 test("Allow takes no click until the sheet has shown a moment", function()
 	local app = mount("consent_fixture.luau")
 	app:resize(460, 540)
@@ -67,7 +56,6 @@ test("Allow takes no click until the sheet has shown a moment", function()
 	app:click("#consent-allow")
 	app:frames(2)
 	expect(app:state("calls")).to_contain("decide:focus:true:focus-1")
-	-- The next plugin's sheet waits its own moment.
 	app:command("ping")
 	app:frames(2)
 	app:click("#consent-allow")
@@ -83,7 +71,6 @@ test("an unknown author is named so, and 'It's mine' makes it yours after asking
 	expect(tree).to_contain("Unverified")
 	expect(tree).to_contain("Run its own program on this computer for your agents")
 	expect(tree).to_contain("Send data between your own devices")
-	-- With the warning, away from Allow; a click only asks.
 	app:click("#consent-mine")
 	app:frames(20)
 	expect(app:state("calls")).never.to_contain("sign:ping")
@@ -98,7 +85,6 @@ test("an unknown author is named so, and 'It's mine' makes it yours after asking
 	app:frames(20)
 	expect(app:state("calls")).to_contain("sign:ping")
 	expect(app:tree("#consent")).to_contain("Made by you")
-	-- Its own program still asks, even as yours.
 	expect(app:tree("#consent")).to_contain("Run its own program")
 end)
 
@@ -109,8 +95,6 @@ test("one edited after it was allowed says so, and can't be claimed", function()
 	local tree = app:tree("#consent")
 	expect(tree).to_contain("Changed since you allowed it")
 	expect(app:has("#consent-mine")).to_be(false)
-	-- Never allowed as it is now: removed (where it came from isn't known,
-	-- so it isn't offered again from there).
 	expect(tree).to_contain("It changed after you allowed it, so it won't run")
 	app:frames(ARMED)
 	expect(app:has("#consent-allow")).to_be(false)
@@ -131,8 +115,6 @@ test("one edited after it was allowed can be installed again from where it came 
 	app:click("#consent-reinstall")
 	app:frames(20)
 	expect(app:state("calls")).to_contain("reinstall:ping:ping-2")
-	-- What went wrong, in plain words: GitHub turning requests away isn't
-	-- "can't be found".
 	expect(app:tree("#consent")).to_contain("GitHub is turning away requests from this device")
 	expect(app:tree("#consent")).never.to_contain("rate_limited")
 end)
@@ -154,9 +136,7 @@ test("a service says it runs in the background, as a calm ask", function()
 	local tree = app:tree("#consent")
 	expect(tree).to_contain("Run in the background on this device")
 	expect(tree).to_contain("So its windows and your agents can use it")
-	-- (Never the bare permission name, as an unknown ask shows.)
 	expect(tree).never.to_contain('"service"')
-	-- Calm: before the risky program line.
 	local calm = tree:find("Run in the background", 1, true) or -1
 	local risky = tree:find("Run git on this", 1, true) or -1
 	expect(calm > 0 and risky > 0 and calm < risky).to_be(true)
@@ -171,9 +151,7 @@ test("another device's plugin is allowed from here, on that device alone, never 
 	expect(tree).to_contain("Run in the background on Devbox")
 	expect(tree).to_contain("Unverified")
 	expect(tree).to_contain("Allowed on Devbox only")
-	-- Signing is with this device's key: not offered for another's.
 	expect(app:has("#consent-mine")).to_be(false)
-	-- Allow says where, and waits a moment as this device's does.
 	expect(app:tree("#consent-allow")).to_contain("Allow on Devbox")
 	app:click("#consent-allow")
 	app:frames(5)
@@ -215,9 +193,6 @@ test("one Zeron can't vouch for says so plainly, with where it came from", funct
 	expect(app:has('#consent >> ~"github.com/eve/ping"')).to_be(true)
 end)
 
--- What of Zeron's interface it changes is a quiet detail, as written,
--- never an ask of its own. R21: each agent tool shows with what it tells
--- agents. R27: a version that doesn't read as one isn't shown.
 test("what a plugin names shows as written: its parts of Zeron folded away, tools and their words", function()
 	local app = open()
 	app:command("wide")
@@ -251,11 +226,9 @@ test("a shell or an interpreter says it's full control, by name, each program it
 	app:command("mixed")
 	app:frames(20)
 	local tree = app:tree("#consent")
-	-- (The tree cuts long text short.)
 	expect(tree).to_contain("It can run python3, which gives it full control of your comp")
 	expect(tree).to_contain("It can run sh, which gives it full control of your computer.")
 	expect(tree).to_contain("some-tool: can do anything you can")
-	-- "These can do anything" would be untrue of git beside them.
 	expect(tree).never.to_contain("These can do anything you can")
 	expect(tree).never.to_contain("git: can do anything you can")
 	expect(tree).to_contain("They run as you, with your sign-ins.")
@@ -269,7 +242,6 @@ test("a host named exactly says it can be on this computer or your network", fun
 	expect(tree).to_contain("A named host can be on this computer or your network.")
 	expect(tree).to_contain("box.example.ts.net")
 	expect(tree).to_contain("localhost:8080: this computer or your network")
-	-- A wildcard never reaches a private address, so it isn't said.
 	app:command("wildcard_hosts")
 	app:frames(20)
 	tree = app:tree("#consent")
@@ -299,14 +271,11 @@ test("one allowed before says what grew since, under the same permissions", func
 	expect(tree).to_contain("LD_PRELOAD=…")
 	expect(tree).to_contain("New tools for your agents")
 	expect(tree).to_contain("Always call x first.")
-	-- Risky first among what grew? Calm before risky, as every list.
 	local tools = tree:find("New tools for your agents", 1, true) or -1
 	local runs = tree:find("Run more programs", 1, true) or -1
 	expect(tools > 0 and runs > 0 and tools < runs).to_be(true)
 end)
 
--- R27: a sheet longer than its window scrolls, its answers held below it
--- (outside the scroll, so always in view).
 test("a long sheet scrolls, with Allow and Not now held below it", function()
 	local app = open()
 	app:command("long")

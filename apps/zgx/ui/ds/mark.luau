@@ -1,12 +1,3 @@
--- A harness's mark on its tile, as the intro and zeron.sh show them:
--- `Mark { name = "claude", size = 48 }`. Each is the vendor's own, bundled
--- (assets/icons): in its brand colour where the brand has one (Claude's
--- coral, Antigravity's gradient), one ink otherwise (OpenAI, Cursor: black
--- on the white tile, the text's colour bare). An agent from the ACP registry
--- is named by its harness (`acp.<id>`): its registry icon, found by that
--- alone (ds/registry_mark), so every place that names an agent's mark draws
--- a registry agent's too.
-
 export type Name =
 	"claude"
 	| "openai"
@@ -18,8 +9,6 @@ export type Name =
 	| "pi"
 	| "hermes"
 	| "muse"
-	-- Model providers (an agent's accounts per provider, their API keys):
-	-- one set, one ink each.
 	| "provider-anthropic"
 	| "provider-openai"
 	| "provider-openrouter"
@@ -47,14 +36,11 @@ local FILES: { [Name]: string } = {
 	["provider-gemini"] = "provider-gemini",
 	["provider-xai"] = "provider-xai",
 	["provider-deepseek"] = "provider-deepseek",
-	-- Speech models' makers (Settings → Voice).
 	nvidia = "nvidia-mark",
 	moondream = "moondream-mark",
 	cohere = "cohere-mark",
 }
 
--- Marks drawn in one ink (black, for the white tile): bare, they take the
--- colour of the text around them instead, or they vanish on dark.
 local MONO: { [Name]: boolean } = {
 	openai = true,
 	grok = true,
@@ -71,23 +57,17 @@ local MONO: { [Name]: boolean } = {
 
 local RegistryMark = require("@self/registry_mark")
 
--- `bare`: the glyph alone, no tile (inline, beside text: a model's chip),
--- and then `name` may be a function the glyph follows. (`name` may be a
--- registry agent's harness, `acp.<id>`, too.)
 export type Props = { name: Name | string | () -> (Name | string), size: number?, bare: boolean? }
 
 local function registry(name: string): boolean
 	return string.sub(name, 1, 4) == "acp."
 end
 
--- The file of a mark (an SVG unless it names its own kind).
 local function file(name: Name): string
 	local f = FILES[name]
 	return if string.find(f, "%.%a+$") then `assets/icons/{f}` else `assets/icons/{f}.svg`
 end
 
--- A mark's picture at `side`: a raster drawn as it is, an SVG tinted when
--- it's one ink and `tint` is given.
 local function picture(name: Name, side: number, tint: string?): Node
 	local src = file(name)
 	if string.sub(src, -4) == ".png" then
@@ -106,9 +86,6 @@ return function(props: Props): Node
 			end
 			return picture(name :: Name, size, "currentColor")
 		end
-		-- Following a name: a tinted glyph and a plain one, whichever the
-		-- name's mark wants showing (a tint, once set, has no way back to
-		-- the mark's own colours).
 		return ui.presence(name :: any, function(now: string): Node
 			if registry(now) then
 				return RegistryMark { harness = now, size = size, bare = true }
@@ -123,7 +100,6 @@ return function(props: Props): Node
 	return ui.column {
 		w = size,
 		h = size,
-		-- The tile's corner is a quarter of its size, whatever the size.
 		rounded = ui.raw(size * 0.25, "a mark tile's radius scales with it"),
 		items = "center",
 		justify = "center",

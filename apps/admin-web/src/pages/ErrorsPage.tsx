@@ -234,7 +234,6 @@ export function ErrorsPage(props: ErrorsPageProps) {
 
   return (
     <div class="errors-page">
-      {/* 52px Page Header */}
       <header class="page-header">
         <div class="page-header-left">
           <button
@@ -315,7 +314,6 @@ export function ErrorsPage(props: ErrorsPageProps) {
         </div>
       </header>
 
-      {/* Open Typographic Overview Band + Borderless Activity Histogram */}
       <section class="overview-band" aria-label="Error summary">
         <div class="metrics-row">
           <button
@@ -386,7 +384,6 @@ export function ErrorsPage(props: ErrorsPageProps) {
         />
       </section>
 
-      {/* Single-Row Search & Facet Filter Bar */}
       <div class="filter-bar">
         <div class="filter-bar-left">
           <div class="inline-search">
@@ -537,7 +534,6 @@ export function ErrorsPage(props: ErrorsPageProps) {
         </div>
       </div>
 
-      {/* Adaptive Body: Full-Width Ledger <-> Resizable Split Inspector */}
       <div class="errors-body">
         <Show
           when={props.selectedId}

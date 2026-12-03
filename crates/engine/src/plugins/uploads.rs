@@ -1,14 +1,3 @@
-//! A `.zeron-plugin` file sent here from another of your devices
-//! (`StagePluginPackage`), piece by piece, then installed by `InstallPlugin
-//! {upload}` as a file on this device would be: verified, then waiting for
-//! a consent window like any other.
-//!
-//! The file is on the sending device, so this one can't read it by path;
-//! and a request crosses the relay as one message (replies come in pieces,
-//! requests don't), so a package travels as pieces of at most [`PIECE`].
-//! An upload is good only to whoever started it (`reviews::Origin`), for
-//! [`TTL`], up to [`package::MAX_PACKAGE_BYTES`].
-
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
@@ -19,11 +8,8 @@ use zeron_rpc::RpcError;
 use super::package;
 use super::reviews::Origin;
 
-/// How long an upload waits for its next piece or its install.
 pub const TTL: Duration = Duration::from_secs(10 * 60);
-/// The most one piece may carry (decoded): well under the relay's limits.
 pub const PIECE: usize = 384 << 10;
-/// At most this many outstanding at once; the oldest goes first.
 const MAX: usize = 8;
 
 struct Upload {
@@ -42,8 +28,6 @@ fn failed(message: impl Into<String>) -> RpcError {
 }
 
 impl Uploads {
-    /// Adds `data` (base64, at most [`PIECE`] decoded) to `upload`, or to a
-    /// new one when none is named: its id, and how many bytes it holds now.
     pub fn stage(&mut self, origin: Origin, upload: Option<&str>, data: &str) -> Result<(String, usize), RpcError> {
         self.prune();
         let piece = B64.decode(data.trim()).map_err(|_| failed("That piece of the plugin file didn't arrive whole; try again"))?;
@@ -81,7 +65,6 @@ impl Uploads {
         Ok((id, up.bytes.len()))
     }
 
-    /// The whole file of `upload`, taken (only by whoever sent it).
     pub fn take(&mut self, origin: &Origin, upload: &str) -> Result<Vec<u8>, RpcError> {
         self.prune();
         match self.open.remove(upload) {
@@ -105,7 +88,6 @@ mod tests {
         let laptop = Origin::Peer("laptop".into());
         let (id, held) = uploads.stage(laptop.clone(), None, &B64.encode(b"hello ")).unwrap();
         assert_eq!(held, 6);
-        // Another device can't add to it or take it.
         assert!(uploads.stage(Origin::Peer("desk".into()), Some(&id), &B64.encode(b"x")).is_err());
         let (_, held) = uploads.stage(laptop.clone(), Some(&id), &B64.encode(b"world")).unwrap();
         assert_eq!(held, 11);

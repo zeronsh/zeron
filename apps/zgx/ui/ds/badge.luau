@@ -1,19 +1,3 @@
--- Badges, tags and pills: small labels that say what something is or how
--- it stands. One look under them all, the sidebar's pull request badge
--- generalised: a colour's ink on a faint wash of the same colour, so any
--- colour makes one (a tone's, a pull request's state, a file's git status)
--- and it reads on glass and opaque, light and dark.
---
---   Badge { "Beta", tone = "accent" }            a label on a tone
---   Badge { "Merged", color = "$zeron.pr.merged", icon = "git-merge" }
---   Badge { "3", tone = "danger", look = "solid", shape = "pill" }
---   Tag { "frontend", on_remove = … }            a chip that can go
---   Count { n = 12 }                              a number in a pill
---   Dot { tone = "success" }                      a state's dot
---
--- And the git pages' badges, built on Badge: `PullRequest`, `Review`,
--- `Checks`, `FileStatus` and `DiffStat`.
-
 local Icon = require("@self/icon")
 local control = require("@self/control")
 local locale = require("@self/locale")
@@ -22,52 +6,35 @@ local FadeText = require("@self/fade_text")
 local M = {}
 
 export type Tone = "neutral" | "accent" | "info" | "success" | "warning" | "danger"
--- `soft`: ink on its wash (the default); `solid`: the colour filled, white
--- ink (a count that must be seen); `outline`: ink in a ring of it, no wash
--- (beside other badges, a quieter kind).
 export type Look = "soft" | "solid" | "outline"
 export type Size = "sm" | "md"
 
 export type Props = {
 	[number]: (string | Message | () -> string)?,
 	tone: Tone?,
-	-- Any colour token in place of a tone's (a pull request's state).
 	color: string?,
 	look: Look?,
 	size: Size?,
 	shape: ("rounded" | "pill")?,
 	icon: (Icon.Name | () -> Icon.Name)?,
-	-- A dot before the label in its colour (a live state).
 	dot: boolean?,
-	-- Numbers that change hold still (a count, a PR's number).
 	tabular: boolean?,
 	mono: boolean?,
 	tooltip: string?,
-	-- What finds it (a test, another plugin).
 	class: string?,
-	-- How long the pointer rests before its tooltip shows (ms).
 	tooltip_delay: number?,
-	-- The most it may take (points): past it, its label fades at its end.
 	max_w: number?,
 	label: Label?,
-	-- Lit (a badge that's a link, under the pointer): a colour's wash and
-	-- ink stronger.
 	lit: (() -> boolean)?,
 }
 
--- How strong a badge's ink is on any colour (the sidebar's pull request
--- badge's): for what draws a state's colour as a badge would, outside one
--- (a hover card's pull request row).
 M.INK = "$zeron.badge.ink"
 
--- Each size: its height, padding, gap, type and glyph.
 local SIZE = {
-	-- (Small: the sidebar's pull request badge, its 3-point gap kept.)
 	sm = { h = 16, px = "$space.1", gap = ui.raw(3, "the sidebar badge's glyph gap"), text = "$font.size.xs", icon = 11, radius = "$radius.sm" },
 	md = { h = 20, px = "$zeron.space.tight", gap = "$space.1", text = "$font.size.sm", icon = 12, radius = "$radius.md" },
 }
 
--- A solid badge's fill, by tone.
 local SOLID = {
 	neutral = "$text.tertiary",
 	accent = "$accent",
@@ -77,7 +44,6 @@ local SOLID = {
 	danger = "$palette.red.600",
 }
 
--- The ink of a badge: a tone's, or the colour given.
 local function ink_of(props: Props): string
 	if props.color then
 		return props.color
@@ -92,8 +58,6 @@ function M.Badge(props: Props): Node
 	local radius = if props.shape == "pill" then "$radius.full" else size.radius
 	local text = props[1]
 	local children: { any } = {}
-	-- Soft: the wash under it, its colour at the theme's strength (a
-	-- tone's own wash where it has one).
 	if look == "soft" then
 		if props.color or props.tone == nil or props.tone == "neutral" then
 			table.insert(children, ui.div {
@@ -134,8 +98,6 @@ function M.Badge(props: Props): Node
 	end
 	if text then
 		if props.max_w then
-			-- (Held to a width: its label fades at its end where it runs
-			-- long, as a list row's words do, never "…".)
 			table.insert(children, FadeText {
 				text,
 				shrink = 1,
@@ -172,8 +134,6 @@ function M.Badge(props: Props): Node
 			end
 			elseif look == "soft" and props.color then "$zeron.badge.ink"
 			else nil,
-		-- Solid fills with the tone's own colour, not its ink (the pale
-		-- inks of dark would wash out the white on them).
 		bg = if look == "solid" then (props.color or SOLID[props.tone or "neutral"]) else nil,
 		border = if look == "outline" then 1 else nil,
 		border_color = if look == "outline" then ink else nil,
@@ -186,16 +146,11 @@ function M.Badge(props: Props): Node
 	}
 end
 
--- A tag: a neutral chip (a label on a pull request, a filter applied),
--- with a × to remove it when it can go. `selected` lights it (a filter
--- that is on): the flat selected wash and a ring, never a shadow.
 export type TagProps = {
 	[number]: string,
 	icon: Icon.Name?,
-	-- A palette hue for a dot before it (a label's colour).
 	hue: string?,
 	selected: (boolean | () -> boolean)?,
-	-- Something's wrong with it (a token that doesn't parse): the danger's.
 	invalid: boolean?,
 	on_click: (() -> ())?,
 	on_remove: (() -> ())?,
@@ -217,10 +172,8 @@ function M.Tag(props: TagProps): Node
 			h = h - 6,
 			px = 0,
 			py = 0,
-			-- As far from the chip's end as from its top: past its own padding.
 			mr = ui.raw(if sm then -4 else -6, "the × in the chip's corner"),
 			justify = "center",
-			-- (Concentric with the tag: a token tokens.luau derives.)
 			rounded = "$zeron.tag.remove_radius",
 			bg = "#00000000",
 			color = "$text.tertiary",
@@ -271,8 +224,6 @@ function M.Tag(props: TagProps): Node
 	}
 end
 
--- A count in a pill: quiet by default (a tab's, a section's), a tone's
--- solid fill to be seen (unread, failing). Past `max` it says `max+`.
 export type CountProps = { n: number | () -> number, tone: Tone?, solid: boolean?, max: number? }
 
 function M.Count(props: CountProps): Node
@@ -290,8 +241,6 @@ function M.Count(props: CountProps): Node
 	}
 end
 
--- A state's dot: a tone's ink (or a colour), and a soft halo while
--- `pulse` says it is live.
 export type DotProps = { tone: Tone?, color: string?, size: number?, pulse: boolean?, label: string? }
 
 function M.Dot(props: DotProps): Node
@@ -321,9 +270,6 @@ function M.Dot(props: DotProps): Node
 	}
 end
 
--- A pull request's state, its glyph and number (or its state's name),
--- in the state's colour: open, merged, closed, draft. (Each name its
--- message's key.)
 export type PrState = "open" | "merged" | "closed" | "draft"
 local PR: { [PrState]: { icon: Icon.Name, label: string } } = {
 	open = { icon = "pull-request", label = "ds.badge.pr.open" },
@@ -349,7 +295,6 @@ function M.PullRequest(props: { state: PrState, number: number?, size: Size?, ti
 	}
 end
 
--- A review's verdict, as a chip.
 export type ReviewState = "approved" | "changes" | "commented" | "pending"
 local REVIEW: { [ReviewState]: { icon: Icon.Name, label: string } } = {
 	approved = { icon = "check-circle", label = "ds.badge.review.approved" },
@@ -363,7 +308,6 @@ function M.Review(props: { state: ReviewState, size: Size? }): Node
 	return M.Badge { locale.t(s.label), color = `$zeron.review.{props.state}`, icon = s.icon, size = props.size or "md" }
 end
 
--- A commit's checks: passing, failing or running, with how many passed.
 export type ChecksState = "passing" | "failing" | "running"
 local CHECKS: { [ChecksState]: { icon: Icon.Name, label: string } } = {
 	passing = { icon = "check-circle", label = "ds.badge.checks.passing" },
@@ -385,8 +329,6 @@ function M.Checks(props: { state: ChecksState, passed: number?, total: number?, 
 	}
 end
 
--- A file's git status: its letter in its colour (a list's column, as an
--- editor's tree shows it), or `look = "badge"` its name on a wash.
 export type FileState = "added" | "modified" | "deleted" | "renamed" | "untracked" | "conflict"
 local FILE: { [FileState]: { letter: string, label: string } } = {
 	added = { letter = "A", label = "ds.badge.file.added" },
@@ -411,14 +353,10 @@ function M.FileStatus(props: { status: FileState, look: ("letter" | "badge")? })
 		text_size = "$font.size.sm",
 		weight = "$font.weight.medium",
 		color = `$zeron.git.{props.status}`,
-		-- (zgx reads no `label` on a text: the tooltip names it.)
 		tooltip = locale.s(s.label),
 	}
 end
 
--- A diff's size: what it adds and takes away (+12 −3, a real minus), and
--- with `bar`, five blocks shared between them in proportion, as a list's
--- row shows a change's weight. Big numbers shorten (1.2k).
 local function short(n: number): string
 	if n >= 10000 then
 		return `{math.floor(n / 1000)}k`

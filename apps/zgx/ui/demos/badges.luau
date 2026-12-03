@@ -1,5 +1,3 @@
--- Badges, tags, pills, counts, dots, and the git pages' badges.
-
 local badge = require("@ds/badge")
 local people = require("@ds/people")
 local kit = require("@demos/kit")

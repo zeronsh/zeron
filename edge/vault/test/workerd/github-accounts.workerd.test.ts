@@ -1,8 +1,3 @@
-/**
- * Several GitHub logins on one user: the rules docs/design/cloud-device.md
- * states under "GitHub". A fake GitHub answers by bearer token, so every check
- * proves WHICH login's token asked.
- */
 import { env } from "cloudflare:workers";
 import { runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -21,20 +16,14 @@ interface FakeLogin {
   readonly login: string;
   readonly id: number;
   token: string;
-  /** Set: the token expires soon and refreshes with this. */
   refreshToken?: string;
   refreshAnswer?: "ok" | "bad_refresh_token" | "down";
   refreshes: number;
-  /** GitHub answers 401 to this login's token. */
   revoked?: boolean;
-  /** GitHub answers 500 to this login's API calls. */
   down?: boolean;
-  /** GitHub doesn't answer `/user` for it (a login lookup that fails). */
   anonymous?: boolean;
-  /** Revoked with GitHub: its user token no longer works. */
   userTokenRevoked?: boolean;
   readonly installations: { id: number; target: string; type?: string }[];
-  /** `owner/name` → may this login push. */
   repos: Record<string, boolean>;
 }
 
@@ -46,19 +35,14 @@ const person = (
   extra: Partial<FakeLogin> = {}
 ): FakeLogin => ({ login, id, token: `ghu_${login}_SECRET`, refreshes: 0, installations, repos, ...extra });
 
-/** GitHub's names are case-insensitive. */
 const sees = (who: FakeLogin, repo: string): boolean | undefined =>
   Object.entries(who.repos).find(([name]) => name.toLowerCase() === repo.toLowerCase())?.[1];
 
-/** The fake: `pending` is who approves the next device flow. */
 const fakeGithub = (...people: FakeLogin[]) => {
   const pending: FakeLogin[] = [];
   const asked: { url: string; token: string | undefined; method: string }[] = [];
-  /** Installation tokens GitHub revoked, and user tokens. */
   const revoked = { installation: new Set<string>(), user: new Set<string>() };
-  /** While true, GitHub doesn't answer revocations. */
   const outage = { revoke: false };
-  /** Called as GitHub mints an installation token (a test's hook into the middle of a grant). */
   const hooks: { onMint?: () => Promise<void> } = {};
   let minted = 0;
   vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
@@ -88,7 +72,6 @@ const fakeGithub = (...people: FakeLogin[]) => {
       const form = new URLSearchParams(typeof init?.body === "string" ? init.body : "");
       if (form.get("grant_type") === "refresh_token") {
         const who = people.find((p) => p.refreshToken === form.get("refresh_token"));
-        // Reuse of a rotated token is theft to GitHub: only the current one works.
         if (!who) return json({ error: "bad_refresh_token" });
         who.refreshes++;
         if (who.refreshAnswer === "bad_refresh_token") return json({ error: "bad_refresh_token" });
@@ -176,7 +159,6 @@ const connect = async (caller: VaultCaller, github: Fake, who: FakeLogin, device
   return done;
 };
 
-/** A user with a logical Cloud device, everything authorized through it. */
 const cloudUser = async () => {
   const ctx = await setup("cloud");
   const session = async (): Promise<TestDevice> => {
@@ -278,7 +260,6 @@ describe("the merged repository list", () => {
         manageUrl: "https://github.com/organizations/work-org/settings/installations/100"
       }
     ]);
-    // Asked with each login's own token; none of them comes back.
     expect(github.tokensAsking("/user/installations/100/")).toEqual([work.token]);
     expect(github.tokensAsking("/user/installations/200/")).toEqual([home.token]);
     expect(JSON.stringify(listing)).not.toContain("SECRET");
@@ -295,7 +276,6 @@ describe("the merged repository list", () => {
     const listing = value(await vault().githubListing(caller));
     expect(listing.repos.map((r) => r.fullName)).toEqual(["shared-org/app"]);
     expect(listing.repos[0]).toMatchObject({ account: "newer", accounts: ["newer", "older"], installationId: 300 });
-    // One installation record, reached by both: access isn't owned by a login.
     expect(listing.installations).toHaveLength(1);
     expect([...listing.installations[0]!.reachedBy].sort()).toEqual(["newer", "older"]);
   });
@@ -336,7 +316,6 @@ describe("a session's login", () => {
     const workGrant = value(await grant(onWork, "work-org/api"));
     expect(workGrant).toMatchObject({ provider: "github", account: "work-me", installationId: 100 });
     expect(workGrant.accessToken).toMatch(/^ghs_inst100_/);
-    // The older login, though the newer is active, and never a user token.
     expect(JSON.stringify(workGrant)).not.toContain("SECRET");
     expect(github.asked.some((a) => a.url === `${API}/repos/work-org/api` && a.token === work.token)).toBe(true);
 
@@ -375,7 +354,6 @@ describe("a session's login", () => {
     expect(value(await grant(old, "shared-org/app")).account).toBe("first");
     const fresh = await session();
     expect(value(await grant(fresh, "shared-org/app")).account).toBe("second");
-    // And both keep doing so.
     expect(value(await grant(old, "shared-org/app")).account).toBe("first");
     expect(value(await grant(fresh, "shared-org/app")).account).toBe("second");
   });
@@ -410,7 +388,6 @@ describe("a session's login", () => {
     expect(value(await grant(device, "shared-org/app")).account).toBe("writer");
     const mints = github.asked.filter((a) => a.url.endsWith("/access_tokens"));
     expect(mints).toHaveLength(2);
-    // Once chosen with everyone answering, it's kept.
     reader.repos["shared-org/app"] = true;
     expect(value(await grant(device, "shared-org/app")).account).toBe("writer");
   });
@@ -429,7 +406,6 @@ describe("a session's login", () => {
     const runner: VaultCaller = { userId, orgId: "org_test", kind: "runner", deviceId: child.deviceId };
     const inherited = value(await grant(child, "shared-org/app", parentSession.deviceId, runner));
     expect(inherited).toMatchObject({ account: "first", installationId: 300 });
-    // And its own record now holds, parent or no parent.
     expect(value(await grant(child, "shared-org/app", undefined, runner)).account).toBe("first");
   });
 
@@ -488,7 +464,6 @@ describe("one login's failure", () => {
     const devices = await Promise.all(Array.from({ length: 6 }, () => session()));
     const grants = await Promise.all(devices.map((device, i) => grant(device, i % 2 ? "work-org/api" : "home-user/blog")));
     grants.forEach((g, i) => expect(value(g).account).toBe(i % 2 ? "work-me" : "home-me"));
-    // Each login's single-use refresh token went up once.
     expect(work.refreshes).toBe(1);
     expect(home.refreshes).toBe(1);
     expect(github.tokensAsking("/repos/work-org/api").every((token) => token === work.token)).toBe(true);
@@ -513,7 +488,6 @@ describe("one login's failure", () => {
     expect(accounts.find((a) => a.account === "fine-me")?.status).toBe("connected");
 
     expect(value(await grant(onFine, "home-user/blog")).account).toBe("fine-me");
-    // Nothing else reaches it, and the refusal names who to reconnect.
     const refused = await grant(onDead, "work-org/api");
     expect(refused).toMatchObject({ ok: false, error: "needs_reconnect", status: 409 });
     expect(!refused.ok && refused.message).toContain("github_account_needs_reconnect");
@@ -536,7 +510,6 @@ describe("one login's failure", () => {
     expect(refused).toMatchObject({ ok: false, error: "needs_reconnect" });
     expect(!refused.ok && refused.message).toContain("first");
 
-    // Connecting it again carries on, same login.
     first.revoked = false;
     await connect(caller, github, first, [parent]);
     expect(value(await grant(running, "shared-org/app")).account).toBe("first");
@@ -553,7 +526,6 @@ describe("one login's failure", () => {
     const listing = value(await vault().githubListing(caller));
     expect(listing.repos.map((r) => r.fullName)).toEqual(["home-user/blog"]);
     expect(listing.unavailable).toEqual([expect.objectContaining({ account: "flaky", reason: "upstream" })]);
-    // Still connected: an outage says nothing about the login.
     expect(value(await vault().accounts(caller, "github")).find((a) => a.account === "flaky")?.status).toBe("connected");
   });
 
@@ -604,7 +576,6 @@ describe("disconnecting one login", () => {
     const left = value(await vault().forgetAccount(caller, "github", slot));
     expect(left.map((a) => a.account)).toEqual(["home-me"]);
 
-    // Its repositories, installation and cached tokens went with it.
     const listing = value(await vault().githubListing(caller));
     expect(listing.repos.map((r) => r.fullName)).toEqual(["home-user/blog"]);
     expect(listing.installations.map((i) => i.id)).toEqual([200]);
@@ -617,10 +588,8 @@ describe("disconnecting one login", () => {
     expect(refused).toMatchObject({ ok: false, error: "needs_reconnect", status: 409 });
     expect(!refused.ok && refused.message).toContain("github_account_disconnected");
     expect(!refused.ok && refused.message).toContain("work-me");
-    // The other session never noticed.
     expect(value(await grant(onHome, "home-user/blog")).account).toBe("home-me");
 
-    // The same login again (a new row): its sessions resume.
     await connect(caller, github, work, [parent]);
     expect(value(await grant(onWork, "work-org/api")).account).toBe("work-me");
   });
@@ -638,7 +607,6 @@ describe("disconnecting one login", () => {
     value(await vault().forgetAccount(caller, "github", slot));
 
     expect(await grant(running, "shared-org/app")).toMatchObject({ ok: false, error: "needs_reconnect" });
-    // A new session is free to use what's left, and the installation stays.
     expect(value(await grant(await session(), "shared-org/app")).account).toBe("second");
   });
 
@@ -667,14 +635,12 @@ describe("disconnecting one login", () => {
 });
 
 describe("what's already stored", () => {
-  /** What the object's constructor does to stored rows. */
   const restart = (instance: unknown) => {
     const object = instance as { migrateSingleRecord(): void; settleGithubLogins(): void };
     object.migrateSingleRecord();
     object.settleGithubLogins();
   };
 
-  /** Rewind the object to one login stored the old way: no identity, no sessions. */
   const toLegacy = (userId: string) =>
     runInDurableObject(accountStub(env, userId, "github"), (_instance, state) => {
       state.storage.sql.exec("UPDATE accounts SET identity = NULL");
@@ -721,7 +687,6 @@ describe("what's already stored", () => {
     const migrated = value(await vault().accounts(caller, "github"));
     expect(migrated).toEqual([expect.objectContaining({ account: "only-me", active: true, status: "connected" })]);
     expect(value(await grant(await session(), "work-org/api")).account).toBe("only-me");
-    // Connecting it again replaces it instead of adding a double.
     expect(await connect(caller, github, only, [parent])).toMatchObject({ alreadyConnected: true });
     expect(value(await vault().accounts(caller, "github")).map((a) => a.slot)).toEqual([migrated[0]!.slot]);
   });
@@ -756,7 +721,6 @@ describe("what's already stored", () => {
     shy.anonymous = false;
     expect(value(await grant(device, "work-org/api")).account).toBe("shy-me");
     expect(await sessionRows(userId)).toEqual([expect.objectContaining({ login: "login:shy-me", account: "shy-me" })]);
-    // Signing in as it now replaces it.
     expect(await connect(caller, github, shy, [parent])).toMatchObject({ alreadyConnected: true });
     expect(value(await vault().accounts(caller, "github"))).toHaveLength(1);
   });
@@ -771,7 +735,6 @@ describe("old clients on the new vault", () => {
     await connect(caller, github, work, [parent]);
     await connect(caller, github, home, [parent]);
 
-    // `githubRepos` is still a plain array of what an old client parses.
     const repos = value(await vault().githubRepos(caller));
     expect(Array.isArray(repos)).toBe(true);
     for (const repo of repos) {
@@ -784,14 +747,12 @@ describe("old clients on the new vault", () => {
       });
     }
 
-    // Status: one summary per provider, as before.
     const status = value(await vault().status(caller));
     const connections = status.connections.filter((c) => c.provider === "github");
     expect(connections).toHaveLength(1);
     expect(connections[0]).toMatchObject({ status: "connected", account: "home-me", accounts: 2, hasActive: true });
     expect(status.githubInstallUrl).toBe("https://github.com/apps/zeron-test/installations/new");
 
-    // A grant still answers the fields an old machine reads.
     const granted = value(await grant(await session(), "work-org/api"));
     expect(granted).toMatchObject({
       provider: "github",
@@ -801,7 +762,6 @@ describe("old clients on the new vault", () => {
       account: "work-me"
     });
 
-    // Its "Disconnect" still means all of GitHub.
     value(await vault().disconnect(caller, "github"));
     expect(value(await vault().accounts(caller, "github"))).toEqual([]);
     expect(await vault().githubRepos(caller)).toMatchObject({ ok: false, error: "not_found", status: 404 });
@@ -841,7 +801,6 @@ describe("revoking a disconnected login's tokens", () => {
     );
   const alarmAt = (userId: string) =>
     runInDurableObject(accountStub(env, userId, "github"), (_instance, state) => state.storage.getAlarm());
-  /** Make every queued revocation due now, then run the object's alarm. */
   const alarmNow = async (userId: string) => {
     await runInDurableObject(accountStub(env, userId, "github"), (_instance, state) => {
       state.storage.sql.exec("UPDATE github_revocations SET next_at = ?", Date.now() - 1);
@@ -860,7 +819,6 @@ describe("revoking a disconnected login's tokens", () => {
     const onWork = await session();
     const onWork2 = await session();
     const workTokens = [value(await grant(onWork, "shared-org/app")).accessToken];
-    // A second token for the same repository (the first nearly spent).
     await runInDurableObject(accountStub(env, userId, "github"), (_instance, state) => {
       state.storage.sql.exec("UPDATE github_tokens SET expires_at = ?", Date.now() + 10 * 60_000);
     });
@@ -869,7 +827,6 @@ describe("revoking a disconnected login's tokens", () => {
     await connect(caller, github, home, [parent]);
     const onHome = await session();
     const homeToken = value(await grant(onHome, "shared-org/app")).accessToken;
-    // Never one token for two logins, even on one repository.
     expect(workTokens).not.toContain(homeToken);
 
     value(await vault().forgetAccount(caller, "github", await slotOf(caller, "work-me")));
@@ -877,7 +834,6 @@ describe("revoking a disconnected login's tokens", () => {
     expect([...github.revoked.user]).toEqual(["work-me"]);
     expect(await queued(userId)).toEqual([]);
 
-    // The other login's session keeps its very token; the disconnected one's says why.
     expect(value(await grant(onHome, "shared-org/app")).accessToken).toBe(homeToken);
     const refused = await grant(onWork, "shared-org/app");
     expect(refused).toMatchObject({ ok: false, error: "needs_reconnect" });
@@ -900,7 +856,6 @@ describe("revoking a disconnected login's tokens", () => {
     expect(waiting.every((r) => r.attempts === 1 && r.next_at > Date.now())).toBe(true);
     expect(await alarmAt(userId)).not.toBeNull();
 
-    // Still down: tried again, later still.
     expect(await alarmNow(userId)).toBe(true);
     expect((await queued(userId)).every((r) => r.attempts === 2)).toBe(true);
 

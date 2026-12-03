@@ -1,8 +1,3 @@
-//! The subcommands that run the engine's own code ([`zeron_cli::EngineCommand`]),
-//! in a binary that links it: `zeron` itself, and `zeron-engine`, the helper
-//! an interface without the engine hands them to. Logging is set up by
-//! [`zeron_cli::run`] before these run.
-
 use zeron_cli::EngineCommand;
 
 use crate::{auth_cli, engine_config_from_env, ipc_cli, mcp_cli, plugin_cli};

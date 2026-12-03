@@ -53,7 +53,6 @@ import sh.zeron.android.design.ZIcons
 import uniffi.zeron_core.UsageWindowInfo
 import kotlin.math.roundToInt
 
-/** Whose agent logins a page shows: Cloud's vault, or a computer's CLIs. */
 sealed interface AccountsTarget {
     val harness: String
     val label: String
@@ -65,7 +64,6 @@ sealed interface AccountsTarget {
 
     data class Device(val deviceId: String, val name: String, override val harness: String, override val label: String) : AccountsTarget
 
-    /** As a route argument (`cloud:<harness>` · `device:<id>:<harness>`). */
     fun encode(): String = when (this) {
         is Cloud -> "cloud:${agent.harness}"
         is Device -> "device:$deviceId:$harness"
@@ -87,10 +85,6 @@ sealed interface AccountsTarget {
     }
 }
 
-/**
- * A Settings-style page (iOS Cloud pages): a round back button, the big
- * expressive title over a muted line, then grouped cards.
- */
 @Composable
 fun CloudPage(
     title: String,
@@ -124,7 +118,6 @@ fun CloudPage(
     }
 }
 
-/** A titled group of cards on a [CloudPage]. */
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 fun LazyListScope.cloudSection(title: String, footer: String? = null, key: String = title, content: @Composable ColumnScope.() -> Unit) {
     item(key) {
@@ -143,7 +136,6 @@ fun LazyListScope.cloudSection(title: String, footer: String? = null, key: Strin
     }
 }
 
-/** One grouped row: a tile, a title over a muted line, and a trailing accessory. */
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 fun CloudRow(
@@ -175,7 +167,6 @@ fun CloudRow(
 @Composable
 fun Chevron() = ZIcon(ZIcons.ChevronRight, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.outline)
 
-/** An agent's brand mark on a tile (Claude Code, Codex, …). */
 @Composable
 fun AgentTile(harness: String?, size: Dp = 40.dp) {
     Box(Modifier.size(size).clip(RoundedCornerShape(size * 0.35f)).background(chipContainer()), contentAlignment = Alignment.Center) {
@@ -183,7 +174,6 @@ fun AgentTile(harness: String?, size: Dp = 40.dp) {
     }
 }
 
-/** The filled capsule: the one way forward. */
 @Composable
 fun PrimaryCapsule(text: String, onClick: () -> Unit, modifier: Modifier = Modifier, @DrawableRes icon: Int? = null, enabled: Boolean = true, busy: Boolean = false) {
     Button(
@@ -195,7 +185,6 @@ fun PrimaryCapsule(text: String, onClick: () -> Unit, modifier: Modifier = Modif
     ) { CapsuleContent(text, icon, busy) }
 }
 
-/** A quieter tonal capsule beside or under the primary one. */
 @Composable
 fun SecondaryCapsule(text: String, onClick: () -> Unit, modifier: Modifier = Modifier, @DrawableRes icon: Int? = null, enabled: Boolean = true, busy: Boolean = false) {
     FilledTonalButton(
@@ -207,7 +196,6 @@ fun SecondaryCapsule(text: String, onClick: () -> Unit, modifier: Modifier = Mod
     ) { CapsuleContent(text, icon, busy) }
 }
 
-/** A text-only button ("Skip for now"). */
 @Composable
 fun PlainCapsule(text: String, onClick: () -> Unit, modifier: Modifier = Modifier) {
     TextButton(onClick = onClick, modifier = modifier.fillMaxWidth().heightIn(min = 48.dp)) {
@@ -229,7 +217,6 @@ private fun CapsuleContent(text: String, @DrawableRes icon: Int?, busy: Boolean)
     Text(text, style = MaterialTheme.typography.titleMedium)
 }
 
-/** One plan window's use ("Session · 42% · resets 4:10 PM"). */
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 fun UsageBar(window: UsageWindowInfo, modifier: Modifier = Modifier) {
@@ -263,7 +250,6 @@ fun UsageBar(window: UsageWindowInfo, modifier: Modifier = Modifier) {
     }
 }
 
-/** "4:10 PM" today, "Tue" this week, else "Mar 3". */
 fun resetLabel(ms: Long, now: Long = System.currentTimeMillis()): String {
     val delta = ms - now
     val pattern = when {
@@ -274,7 +260,6 @@ fun resetLabel(ms: Long, now: Long = System.currentTimeMillis()): String {
     return java.text.SimpleDateFormat(pattern, java.util.Locale.getDefault()).format(java.util.Date(ms))
 }
 
-/** Cloud as a whole is in trouble: a tonal card on top of its pages. */
 @Composable
 fun ProblemCard(problem: CloudStore.Problem, onBilling: () -> Unit, modifier: Modifier = Modifier) {
     Surface(
@@ -297,7 +282,6 @@ fun ProblemCard(problem: CloudStore.Problem, onBilling: () -> Unit, modifier: Mo
     }
 }
 
-/** A centred title over a muted paragraph: how onboarding steps and empty states open. */
 @Composable
 fun PageIntro(title: String, body: String, modifier: Modifier = Modifier, centered: Boolean = false) {
     Column(modifier, horizontalAlignment = if (centered) Alignment.CenterHorizontally else Alignment.Start) {
@@ -307,7 +291,6 @@ fun PageIntro(title: String, body: String, modifier: Modifier = Modifier, center
     }
 }
 
-/** A small "Done"/"Connected" check label for a row's trailing edge. */
 @Composable
 fun DoneLabel(text: String) {
     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -317,7 +300,6 @@ fun DoneLabel(text: String) {
     }
 }
 
-/** Fill the page with a centred spinner (a first read in flight). */
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 fun LazyListScope.loadingItem(key: String = "loading") {
     item(key) {

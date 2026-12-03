@@ -1,22 +1,4 @@
 #!/usr/bin/env bash
-# Two-device e2e smoke: real edge (wrangler dev), two headless engines, and the
-# zeron-rpc e2e_driver example proving the doc-queued cross-device command path:
-#
-#   B queues a Run into the chat doc -> nudge -> A (host) executes via the mock
-#   harness -> transcript + session status sync A -> edge -> B.
-#
-# Both engines run as the SAME user (alice@org1) on different devices — zeron's
-# one-user-many-devices model; chat/device rooms are claim-on-first-join per user.
-#
-# Usage: scripts/e2e-smoke.sh
-# Env:   ZERON_E2E_EDGE_PORT (default 27640), ZERON_E2E_KEEP_LOGS=1 to keep logs.
-#        ZERON_E2E_RELAY_A=1 / ZERON_E2E_RELAY_B=1 turn the relay layer on in that
-#        engine (docs/design/relay-layer.md), and on the edge if this script starts it.
-#        With both on, the driver also proves generation 3. ZERON_E2E_OLD_RETURNS=1
-#        then brings B back without the layer, as an old client would;
-#        ZERON_E2E_OLD_BIN=<zeron> makes that a real shipped build.
-#        ZERON_E2E_EDGE_OFF=1 leaves the edge's switch off, which every new engine
-#        must follow exactly as it does today.
 
 set -euo pipefail
 
@@ -45,8 +27,6 @@ cleanup() {
       kill "$pid" 2>/dev/null || true
     fi
   done
-  # The edge runs in its own process group — kill the whole wrangler group
-  # (npx → wrangler → workerd children).
   [[ -n "$EDGE_PID" ]] && kill -- -"$EDGE_PID" 2>/dev/null || true
   sleep 1
   for pid in "$A_PID" "$B_PID"; do
@@ -67,7 +47,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-wait_for() { # wait_for <description> <timeout_s> <command...>
+wait_for() {
   local what="$1" timeout="$2"; shift 2
   local waited=0
   until "$@" >/dev/null 2>&1; do
@@ -80,13 +60,10 @@ wait_for() { # wait_for <description> <timeout_s> <command...>
   done
 }
 
-# ── 1. Edge worker (wrangler dev, dev auth: bearer == user@org) ────────────────
 if curl -sf -m 3 "$EDGE_URL/health" | grep -q '"auth":"dev"'; then
   echo "edge: reusing healthy dev-mode worker on :$EDGE_PORT"
 else
   echo "edge: starting wrangler dev on :$EDGE_PORT"
-  # Monitor mode gives the background job its own process group on both macOS
-  # and Linux, without depending on the Linux-only `setsid` utility.
   set -m
   EDGE_VARS="--var AUTH_MODE:dev"
   if [[ -n "${ZERON_E2E_RELAY_A:-}${ZERON_E2E_RELAY_B:-}" && -z "${ZERON_E2E_EDGE_OFF:-}" ]]; then
@@ -99,23 +76,16 @@ else
   wait_for "edge /health" 90 curl -sf -m 3 "$EDGE_URL/health"
 fi
 
-# ── 2. Build the binaries (workspace target is warm in CI/dev) ─────────────────
 echo "build: zeron + e2e_driver"
-# Two invocations: a single one with `--example` builds ONLY the example
-# (the target filter applies across every -p), silently skipping the zeron
-# bin — the smoke then dies on "No such file or directory".
 (cd "$ROOT" && cargo build -q -p zeron)
 (cd "$ROOT" && cargo build -q -p zeron-rpc --example e2e_driver)
 ZERON="$ROOT/target/debug/zeron"
 DRIVER="$ROOT/target/debug/examples/e2e_driver"
 
-# ── 3. Two headless engines, one user, two devices ─────────────────────────────
 rm -rf "$A_DIR" "$B_DIR"
 mkdir -p "$A_DIR" "$B_DIR"
 
-# A debug build takes ZERON_RELAY_SNAPSHOT_LIMIT, so a small chat can stand in for one
-# too big to relay (the driver's whale check).
-start_engine() { # start_engine <data_dir> <ipc_port> <name> <log> <relay layer>
+start_engine() {
   ZERON_DATA_DIR="$1" ZERON_IPC_PORT="$2" ZERON_DEVICE_NAME="$3" \
     ZERON_EDGE_URL="$EDGE_URL" ZERON_EDGE_TOKEN="$TOKEN" ZERON_ORG_ID="$ORG" \
     ZERON_HARNESS=mock RUST_LOG=info,zeron_engine::doc_host::relay=debug ZERON_RELAY_LAYER="$5" ZERON_RELAY_SNAPSHOT_LIMIT=65536 \
@@ -160,7 +130,6 @@ RESTART
   fi
 fi
 
-# ── 4. Drive the cross-device flow through both IPCs ───────────────────────────
 "$DRIVER" "$A_PORT" "$B_PORT" "$A_DIR" "$B_DIR"
 STATUS=$?
 exit "$STATUS"

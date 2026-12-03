@@ -1,5 +1,3 @@
-//! Canonical editor selections survive persistence, queue editing and retries;
-//! provider text is produced only at each fresh-run or steering boundary.
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -192,8 +190,6 @@ fn expected(raw: &str, readable: &str, id: HarnessId) -> String {
             "[é file.rs](src/%C3%A9%20file.rs)",
         )
     } else if id == HarnessId::Opencode {
-        // OpenCode receives canonical identity and converts it locally so a
-        // disappearing project command cannot become ordinary slash text.
         raw.into()
     } else {
         readable.into()
@@ -324,8 +320,6 @@ async fn rich_selections_survive_fresh_warm_steer_and_attachment_delivery_for_ev
             .dispatch(CHAT, id, req.clone(), None)
             .await
             .unwrap();
-        // Images ride the live runtime's mailbox: replacing the runtime to
-        // inline them killed its background work.
         let Delivery::Steer(text, attachments) = receive(&mut rx).await else {
             panic!("an attachment must not replace the live runtime")
         };
@@ -340,8 +334,6 @@ async fn rich_selections_survive_fresh_warm_steer_and_attachment_delivery_for_ev
 async fn rich_selections_are_converted_once_on_startup_retry_for_every_harness() {
     for id in HARNESSES {
         let (_tmp, core, harness, mut rx) = setup(id).await;
-        // Startup retries are intentionally limited to an engine-injected
-        // resume: establish a real prior session before simulating its crash.
         core.sessions
             .dispatch(CHAT, id, request("seed session"), None)
             .await
@@ -459,8 +451,6 @@ async fn projectless_catalogs_use_the_session_directory_and_reject_unknown_targe
             )
             .await
             .unwrap();
-        // A new chat's catalog comes from home; an existing projectless chat
-        // runs, and lists, from its own scratch folder.
         assert_eq!(
             new_chat[0]["description"],
             std::env::var("HOME").unwrap(),

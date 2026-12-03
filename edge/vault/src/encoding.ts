@@ -1,9 +1,3 @@
-/**
- * Byte/text codecs shared by the vault. Hand-rolled on purpose: the vault has
- * zero runtime dependencies, and everything here must run identically in
- * workerd and in Node (the unit tier).
- */
-
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: false });
 
@@ -23,7 +17,6 @@ export const toBase64 = (bytes: Uint8Array): string => {
   return btoa(binary);
 };
 
-/** Strict standard base64 (padding optional). Throws on anything else. */
 export const fromBase64 = (text: string): Uint8Array<ArrayBuffer> => {
   const trimmed = text.trim();
   if (!/^[A-Za-z0-9+/]*={0,2}$/.test(trimmed)) throw new Error("invalid base64");
@@ -36,7 +29,6 @@ export const fromBase64 = (text: string): Uint8Array<ArrayBuffer> => {
 export const toBase64Url = (bytes: Uint8Array): string =>
   toBase64(bytes).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 
-/** base64url without padding (padding tolerated). Throws on other alphabets. */
 export const fromBase64Url = (text: string): Uint8Array<ArrayBuffer> => {
   if (!/^[A-Za-z0-9_-]*={0,2}$/.test(text)) throw new Error("invalid base64url");
   const std = text.replace(/=+$/, "").replace(/-/g, "+").replace(/_/g, "/");

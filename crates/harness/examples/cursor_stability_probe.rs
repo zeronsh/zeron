@@ -1,6 +1,3 @@
-//! Opt-in live test. Uses real Cursor quota in a disposable workspace.
-//! ZERON_CURSOR_STATE_DIR=$(mktemp -d) cargo run -p zeron-harness --example cursor_stability_probe -- sessions 20
-//! cargo run -p zeron-harness --example cursor_stability_probe -- models 1000
 use futures::StreamExt;
 use std::{
     path::PathBuf,
@@ -74,8 +71,6 @@ async fn turn(
                 AgentEvent::SessionStarted { session_id, .. } => id = session_id,
                 AgentEvent::TextDelta { text: chunk } => text.push_str(&chunk),
                 AgentEvent::ToolCall { .. } if !fault.is_empty() && !injected => {
-                    // Kill/drop only AFTER the requested side effect happened.
-                    // A later resume must not replay this already-executed command.
                     tokio::time::timeout(Duration::from_secs(10), async {
                         while std::fs::read_to_string(&effect_file)
                             .unwrap_or_default()
@@ -246,12 +241,9 @@ async fn parked(harness: &CursorHarness, count: usize) {
     );
 }
 
-// Queue faster than the SDK can complete turns, including channel backpressure.
 async fn burst(harness: &CursorHarness, count: usize, cancel: bool) {
     let workspace = tempfile::tempdir().unwrap();
     let nonce = format!("BURST-{}", uuid::Uuid::new_v4());
-    // Establish a completed checkpoint before testing cancellation of a later
-    // turn. An interrupted first turn may not have a provider checkpoint yet.
     let seed = if cancel {
         Some(
             turn(
@@ -348,7 +340,6 @@ async fn burst(harness: &CursorHarness, count: usize, cancel: bool) {
                 AgentEvent::TextDelta { text: chunk } => text.push_str(&chunk),
                 AgentEvent::Steered { .. } => steered += 1,
                 AgentEvent::ToolCall { .. } if cancel => {
-                    // Let the producer fill the harness queue before cancelling.
                     while !producer.is_finished() {
                         tokio::time::sleep(Duration::from_millis(10)).await;
                     }
@@ -410,8 +401,6 @@ async fn burst(harness: &CursorHarness, count: usize, cancel: bool) {
     );
 }
 
-// Each message introduces a new secret; no later prompt repeats the history.
-// Unlike the original seed-only probe this detects loss of any recent message.
 async fn history(harness: &CursorHarness, count: usize) {
     let workspace = tempfile::tempdir().unwrap();
     let tokens: Vec<_> = (0..=count)

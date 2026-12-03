@@ -1,11 +1,3 @@
-//! The ACP registry through the engine's RPCs, on an isolated engine: a
-//! registry served on the loopback lists a build of the fake ACP agent;
-//! `ListAcpRegistry` lists it as this device sees it (its build, checksum,
-//! icon, the agents Zeron drives itself marked built in); `AddAcpAgent`
-//! installs it and it becomes a harness, which `ListHarnesses` shows only to
-//! a client that asks for registry agents, with its icon, and whose models
-//! come from its own handshake; `RemoveAcpAgent` takes it away again.
-
 #![cfg(unix)]
 
 use std::io::Write;
@@ -34,7 +26,6 @@ fn fake_agent() -> Vec<u8> {
 async fn serve(files: Vec<(String, Vec<u8>)>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
-    // (The registry's URLs name this port: written once it's known.)
     let files: Vec<(String, Vec<u8>)> = files
         .into_iter()
         .map(|(p, b)| (p, String::from_utf8(b.clone()).map(|t| t.replace("PORT", &port.to_string()).into_bytes()).unwrap_or(b)))
@@ -90,7 +81,6 @@ async fn registry_agents_are_listed_added_as_harnesses_and_removed() {
               "distribution": { "npx": { "package": "@agentclientprotocol/claude-agent-acp@0.99.1" } } }
         ]
     });
-    // The registry an hour later: a newer build of the same agent.
     let mut newer = index.clone();
     newer["agents"][0]["version"] = json!("2.1.0");
     serve(vec![
@@ -116,7 +106,6 @@ async fn registry_agents_are_listed_added_as_harnesses_and_removed() {
     assert!(fake["icon"].as_str().is_some_and(|i| i.contains("<svg")), "{fake}");
     assert!(fake.get("added").is_none());
     assert_eq!(find(&listed["agents"], "id", "claude-acp").unwrap()["builtIn"], "claude-code");
-    // Zeron's own can't be added again.
     assert!(client.call(methods::ADD_ACP_AGENT, json!({ "id": "claude-acp" })).await.is_err());
 
     let added = client.call(methods::ADD_ACP_AGENT, json!({ "id": "fake-agent" })).await.unwrap();
@@ -126,12 +115,10 @@ async fn registry_agents_are_listed_added_as_harnesses_and_removed() {
     assert_eq!(harness["enabled"], true);
     assert!(harness["icon"].as_str().is_some());
 
-    // Only a client that asks sees it among the harnesses.
     let old = client.call(methods::LIST_HARNESSES, json!({})).await.unwrap();
     assert!(find(&old, "id", "acp.fake-agent").is_none());
     let new = client.call(methods::LIST_HARNESSES, json!({ "includeRegistry": true })).await.unwrap();
     assert!(find(&new, "id", "acp.fake-agent").is_some());
-    // Its models are its own, from its handshake.
     let models = client
         .call(methods::LIST_MODELS, json!({ "harness": "acp.fake-agent" }))
         .await
@@ -144,13 +131,10 @@ async fn registry_agents_are_listed_added_as_harnesses_and_removed() {
         .filter_map(|m| m["id"].as_str())
         .collect();
     assert_eq!(ids, ["grok-4-fast", "grok-4.5"], "{models}");
-    // Its icon stays with it once it has run (its slot resolved since).
     let listed = client.call(methods::LIST_HARNESSES, json!({ "includeRegistry": true })).await.unwrap();
     let after = find(&listed, "id", "acp.fake-agent").expect("still listed");
     assert!(after["icon"].as_str().is_some_and(|i| i.contains("<svg")), "the icon after a run: {after}");
 
-    // Its updates: the update coordinator's, as any agent's, the registry's
-    // version the latest.
     let statuses = client
         .call(methods::CHECK_HARNESS_UPDATES, json!({ "harness": "acp.fake-agent" }))
         .await
@@ -171,12 +155,10 @@ async fn registry_agents_are_listed_added_as_harnesses_and_removed() {
     let status = find(&statuses, "harness", "acp.fake-agent").unwrap();
     assert_eq!(status["latestVersion"], "2.1.0", "{status}");
     assert_eq!(status["phase"], "available");
-    // Auto when idle, as any agent's policy.
     client
         .call(methods::SET_HARNESS_UPDATE_POLICY, json!({ "harness": "acp.fake-agent", "policy": "auto-when-idle" }))
         .await
         .expect("a policy for a registry agent");
-    // …which takes it on its own, no chat running on it.
     let agent0 = zeron_proto::RegistryAgent::new("fake-agent").unwrap();
     let mut version = String::new();
     for _ in 0..100 {
@@ -193,7 +175,6 @@ async fn registry_agents_are_listed_added_as_harnesses_and_removed() {
     assert_eq!(status["phase"], "current");
     assert!(dir.path().join("agents/fake-agent/2.1.0").is_dir());
 
-    // Its environment: kept on this device, owner-only, handed to its launch.
     assert!(client
         .call(methods::SET_ACP_AGENT_ENV, json!({ "id": "fake-agent", "env": "not a pair" }))
         .await
@@ -214,7 +195,6 @@ async fn registry_agents_are_listed_added_as_harnesses_and_removed() {
     let (_, _, env) = zeron_harness::acp_registry::launch(agent).unwrap();
     assert!(env.contains(&("FAKE_KEY".to_owned(), "sk-1".to_owned())), "{env:?}");
 
-    // One of your own, through the same harness.
     let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../harness/tests/fixtures/fake-acp.sh");
     let own = client
         .call(

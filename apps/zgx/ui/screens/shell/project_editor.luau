@@ -1,22 +1,4 @@
--- Edit project: a project's name and its icon, from its header's right
--- click (the sidebar's "Edit project…"). One dialog for the window.
---
--- Its tile stands large at the head, as it will be everywhere (the sidebar,
--- the panel, the pickers, the palette), following every change; its name
--- beside it. Under them, what the tile wears:
---   Default  its repository's own logo (found as the shipping app finds it)
---            else its initial on a colour;
---   Emoji    one picked (search, recents, kinds, skin tone), on a wash of
---            the colour;
---   Image    a picture of yours (chosen, or dropped on the dialog), placed
---            in the tile's square by dragging and zooming, as Account's
---            photo is, cut here and kept by Zeron's edge.
--- What's chosen is the project's on every device (sessions.set_project_icon).
---
---   editor.open(id, start?, also?)  asks about that project (`also`: other
---                    projects, by id, given what's saved too: Settings →
---                    Projects' one row for a repository on Cloud's machines)
---   editor.Dialog()   the dialog, placed once in the window
+-- Edit project: a project's name and its icon, from its header's right click (the sidebar's "Edit project…").
 
 local ds = require("@ds")
 local sessions = require("@account/sessions")
@@ -26,9 +8,6 @@ local locale = require("@ds/locale")
 
 local M = {}
 
--- What's being edited: the project, its name, which kind of icon, the
--- emoji, the colour (nil: its own), an image already its (an https URL),
--- and a picture chosen now, to place and cut: { path, w, h }.
 type Picture = { path: string, w: number, h: number }
 local open = ui.state("project_edit_open", false)
 local editing = ui.state("project_edit_id", nil :: string?)
@@ -39,18 +18,12 @@ local emoji = ui.state("project_edit_emoji", nil :: string?)
 local hue = ui.state("project_edit_hue", nil :: string?)
 local image = ui.state("project_edit_image", nil :: string?)
 local picture = ui.state("project_edit_picture", nil :: Picture?)
--- Where the square is in the picture: its centre (0 to 1 each way) and how
--- far in (1: the picture's short side fills it).
 local zoom = ui.state("project_edit_zoom", 1)
 local centre = ui.state("project_edit_centre", { x = 0.5, y = 0.5 })
 local busy = ui.state("project_edit_busy", false)
--- What went wrong, as an error's key (shell.sidebar.project.edit.error.*),
--- and whether the name is wanted.
 local failed = ui.state("project_edit_failed", nil :: string?)
 local unnamed = ui.state("project_edit_unnamed", false)
 local dropping = ui.state("project_edit_dropping", false)
--- A picture uploaded while the dialog was open and not worn yet (its save
--- refused): let go of if the dialog closes without it.
 local uploaded = ui.state("project_edit_uploaded", nil :: string?)
 ui.effect(function()
 	if open:get() then
@@ -62,16 +35,12 @@ ui.effect(function()
 		projects.forget_icon(url)
 	end
 end)
--- The emoji picker's own: what was picked lately, and the skin tone.
 local recents = ui.persist("project_edit_emoji_recents", {} :: { string })
 local tone = ui.persist("project_edit_emoji_tone", 0)
 
--- The tile's side at the head, and the square a picture is placed in.
 local PREVIEW = 64
 local VIEW = 184
--- The stage the square stands in (the panel's width), and how tall.
 local STAGE_H = 232
--- A colour's swatch, and the ring round the one chosen.
 local SWATCH = 18
 local RING = 26
 
@@ -85,7 +54,6 @@ local function project(): sessions.Project?
 	return nil
 end
 
--- The colour shown: the one chosen, else the project's own.
 local function shown_hue(): string
 	local h = hue:get()
 	if h then
@@ -95,8 +63,6 @@ local function shown_hue(): string
 	return if id then look.hue(id) else "violet"
 end
 
--- `start` opens it somewhere else than as the project is (a fixture's
--- captures): `{ kind?, emoji?, hue?, picture?, zoom?, centre? }`.
 function M.open(id: string, start: { [string]: any }?, others: { string }?)
 	local p: sessions.Project? = nil
 	for _, q in sessions.now:peek().projects do
@@ -135,8 +101,6 @@ function M.open(id: string, start: { [string]: any }?, others: { string }?)
 	end)
 end
 
--- A picture to place: its size read, then the square starting in its
--- middle, filling it.
 local function take(path: string)
 	failed:set(nil)
 	projects.picture_size(path):after(function(size: any)
@@ -163,7 +127,6 @@ local function choose()
 	end)
 end
 
--- Files carried over the dialog: the first picture among them is taken.
 local function dropped(files: { any })
 	dropping:set(false)
 	for _, f in files do
@@ -176,7 +139,6 @@ local function dropped(files: { any })
 	failed:set("open")
 end
 
--- Points one of the picture's pixels takes in a square `side` wide.
 local function scale(side: number): number
 	local px = picture:get()
 	if not px then
@@ -184,7 +146,6 @@ local function scale(side: number): number
 	end
 	return side * zoom:get() / math.min(px.w, px.h)
 end
--- A centre moved back to where the picture still fills the square.
 local function placed(x: number, y: number): (number, number)
 	local px = picture:peek()
 	if not px then
@@ -200,7 +161,6 @@ local function settle()
 	local x, y = placed(c.x, c.y)
 	centre:set({ x = x, y = y })
 end
--- The square as the host cuts it: its corner and side, in pixels.
 local function crop(): { x: number, y: number, side: number }
 	local px = picture:peek() :: Picture
 	local c = centre:peek()
@@ -208,8 +168,6 @@ local function crop(): { x: number, y: number, side: number }
 	return { x = c.x * px.w - side / 2, y = c.y * px.h - side / 2, side = side }
 end
 
--- The picture placed in a square `side` wide (the stage's, the preview's):
--- drawn whole at its zoom, the square's part lined up on it.
 local function placed_picture(side: number): Node
 	return ui.image {
 		src = function(): string
@@ -237,21 +195,16 @@ local function placed_picture(side: number): Node
 	}
 end
 
--- A tile's corner at `side`, in the proportion ds/tile gives its preview
--- (the large radius at 64), so the square a picture is placed in is the
--- tile it will be.
 local function corner(side: number): number
 	local r = ui.theme.get("radius.xl") :: number
 	return math.floor(r * side / PREVIEW + 0.5)
 end
 
--- The head: the tile, large, as it will be, and the name beside it.
 local function head(): Node
 	local function tile(): Node
 		return ui.switch(function(): string
 			return if kind:get() == "image" and picture:get() then "placing" else "tile"
 		end, {
-			-- A picture being placed: the square of it as it's placed.
 			placing = ui.div {
 				w = PREVIEW,
 				h = PREVIEW,
@@ -335,8 +288,6 @@ local function head(): Node
 	}
 end
 
--- The colours: a swatch each, the one shown ringed (its own, until one is
--- chosen; choosing its own again is choosing none).
 local function colours(): Node
 	local swatches: { Node } = {}
 	for _, h in look.HUES do
@@ -345,8 +296,6 @@ local function colours(): Node
 		end
 		table.insert(
 			swatches,
-			-- (A ring round the colour, a gap between: two circles, one
-			-- centre.)
 			ui.button {
 				label = ui.t(`shell.sidebar.project.edit.hue.{h}`),
 				tooltip = locale.s(`shell.sidebar.project.edit.hue.{h}`),
@@ -386,8 +335,6 @@ local function colours(): Node
 	}
 end
 
--- Default: what it is (its repository's logo, or its initial), and its
--- colour.
 local function default_panel(): Node
 	return ui.column {
 		w_full = true,
@@ -410,8 +357,6 @@ local function default_panel(): Node
 end
 
 local function emoji_panel(): Node
-	-- (The picker and its emoji, 180 KB of data, loaded the first time the
-	-- panel shows, not with the window.)
 	local EmojiPicker = require("@ds/emoji_picker")
 	return ui.column {
 		w_full = true,
@@ -431,8 +376,6 @@ local function emoji_panel(): Node
 	}
 end
 
--- Image: nothing yet, a place to drop one (or choose); one chosen, the
--- stage to place it on; one already the project's, shown whole, to replace.
 local function image_panel(): Node
 	local from: { x: number, y: number, cx: number, cy: number }? = nil
 	local stage_w = ui.state("project_edit_stage_w", 420)
@@ -475,9 +418,6 @@ local function image_panel(): Node
 			settle()
 			return true
 		end,
-		-- The whole picture, dimmed (past the square, the stage clips it),
-		-- and the square of it that will be the tile, clear, in the tile's
-		-- own corner.
 		ui.div {
 			absolute = true,
 			left = function(): number
@@ -581,7 +521,6 @@ local function image_panel(): Node
 	end, { placing = placing_panel, kept = kept, empty = empty })
 end
 
--- What the project's icon becomes: nil for its default with its own colour.
 local function wanted(): sessions.ProjectIcon?
 	local k, h = kind:peek(), hue:peek()
 	if k == "emoji" and emoji:peek() then
@@ -625,12 +564,10 @@ local function save()
 		busy:set(false)
 		uploaded:set(nil)
 		open:set(false)
-		-- (An image of ours the project wore before, let go of.)
 		if before and before.image and before.image ~= image:peek() then
 			projects.forget_icon(before.image)
 		end
 	end
-	-- (And the others it was opened with, those still there.)
 	local targets: { sessions.Project } = { p :: sessions.Project }
 	for _, other in also:peek() do
 		for _, q in sessions.now:peek().projects do
@@ -676,7 +613,6 @@ local function save()
 			end)
 		end
 	end
-	-- A picture placed now: cut and kept first, then worn.
 	if kind:peek() == "image" and picture:peek() then
 		local px = picture:peek() :: Picture
 		projects.upload_icon(px.path, crop()):after(function(url: any)
@@ -712,7 +648,6 @@ function M.Dialog(): Node
 			id = "project-edit",
 			w_full = true,
 			gap = "$space.4",
-			-- A picture carried over any of it is taken (its head lit).
 			on_file_hover = function(inside: boolean)
 				dropping:set(inside)
 			end,

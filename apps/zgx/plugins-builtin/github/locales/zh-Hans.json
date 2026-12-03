@@ -62,7 +62,7 @@
       "choose_title": "选择项目",
       "choose_body": "选择项目以查看其拉取请求。",
       "norepo_title": "GitHub 上没有仓库",
-      "norepo_body": "未找到此 Mac 上该项目文件夹对应的 GitHub 仓库。"
+      "norepo_body": "未找到此电脑上该项目文件夹对应的 GitHub 仓库。"
     },
     "failed_title": "无法载入拉取请求",
     "try_again": "重试",
@@ -229,8 +229,8 @@
     "details": "详情"
   },
   "gh": {
-    "no_cli": "此 Mac 上没有 GitHub CLI：请安装 gh，然后使用 `gh auth login` 登录。",
-    "sign_in": "在此 Mac 上使用 `gh auth login` 登录 GitHub。",
+    "no_cli": "此电脑上没有 GitHub CLI：请安装 gh，然后使用 `gh auth login` 登录。",
+    "sign_in": "在此电脑上使用 `gh auth login` 登录 GitHub。",
     "not_found": "GitHub 找不到此内容，或你的账户无权查看。",
     "rate_limit": "已达到 GitHub 请求频率限制。请几分钟后重试。",
     "rate_limit_until": "已达到 GitHub 请求频率限制。Zeron 将在 {at} 再次尝试。",
@@ -242,7 +242,7 @@
     "not_pr": "这不是 GitHub 上的拉取请求。",
     "not_found": "GitHub 找不到此拉取请求，或你的账户无权查看。",
     "not_merged": "GitHub 未合并此拉取请求。",
-    "no_folder": "此项目的文件夹不在此 Mac 上。",
+    "no_folder": "此项目的文件夹不在此电脑上。",
     "no_repo": "未找到此文件夹对应的 GitHub 仓库。"
   },
   "git_slot": {

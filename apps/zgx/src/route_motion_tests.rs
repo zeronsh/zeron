@@ -1,15 +1,9 @@
-//! Composer focus and layout transitions on the real shell fixture.
-//! TestApp supplies the frame/timer clock; readiness is revision-based.
-
 use zgx::{
     input::{InputEvent, Key},
     scene::{NodeId, Rect},
 };
 use zgx_script::{ScriptHost, Value, testing::TestApp};
 
-// Characterization, not a reproduction of the reported visual glitch.
-// These snapshots observe the scene, not GPU pixels. See
-// docs/composer.md for the separate visual procedure.
 const FIELD: &str = "#chat-composer >> role:textbox";
 const BUILD: &str = "#shell-sidebar >> role:button \"Fix the build\"";
 const DOCS: &str = "#shell-sidebar >> role:button \"Write the docs\"";
@@ -116,8 +110,6 @@ impl Composer {
         }
     }
 
-    /// Same input in both shells. The reduced-motion shell supplies the
-    /// destination through real layout rather than duplicating its formulas.
     fn act(&mut self, action: impl Fn(&mut TestApp)) {
         action(&mut self.shown.app);
         action(&mut self.target.app);
@@ -229,8 +221,6 @@ fn select(app: &mut TestApp, anchor: usize, focus: usize) {
 }
 
 fn type_at_caret(app: &mut TestApp, text: &str) {
-    // TestApp::type_text clicks again; dispatch directly so typing really
-    // preserves the current caret/selection, including during a transition.
     app.ui.dispatch(InputEvent::Text(text.into()));
     app.settle();
 }
@@ -419,7 +409,6 @@ fn composer_character_typing_crosses_the_wrap_boundary_and_folds_back() {
     let compact = c.last().target.composer.height;
     let compact_width = c.last().presented.field.width;
     let mut text = String::new();
-    // Find the boundary with the actual font, without copying width rules.
     while c.last().target.composer.height <= compact + 1. {
         assert!(text.len() < 256, "never expanded: {:?}", c.trace);
         text.push('W');
@@ -551,10 +540,6 @@ fn a_new_chat_and_a_session_switch_the_composer_at_once() {
     c.at_target();
 }
 
-/// A send from a new chat: the composer slides down to the dock with its
-/// prompt and eases into its docked form on the way (no snap: its size
-/// passes through between), as the page's one slide; with motion reduced
-/// it's there at once. Any other move to or from a new chat snaps (above).
 #[test]
 fn a_send_from_a_new_chat_slides_the_composer_down_and_eases_it_docked() {
     let snaps = |shell: &Shell| {
@@ -637,8 +622,6 @@ fn composer_resize_theme_transparency_and_zoom_reflow_preserve_the_draft() {
             c.act(|app| {
                 app.ui.theme().set(theme).unwrap();
                 app.ui.set_zoom(zoom);
-                // The native host reflows at window points / zoom. Model
-                // that logical layout here; this does not validate GPU scale.
                 app.ui
                     .scene
                     .borrow_mut()
@@ -661,11 +644,6 @@ fn composer_resize_theme_transparency_and_zoom_reflow_preserve_the_draft() {
     }
 }
 
-/// Typing in a long draft costs what typing in a short one past the cap
-/// does: the composer's natural size can't change there (open, capped), so
-/// the draft isn't measured again. Measuring walked every line twice at each
-/// keystroke, past what the editor's span cache holds (a 5,000-line draft:
-/// 10,039 script calls and 47 ms a key; 30,000 lines: 294 ms).
 #[test]
 fn typing_in_a_long_draft_costs_what_a_short_one_does() {
     let per_key = |lines: usize| {
@@ -707,15 +685,6 @@ fn typing_in_a_long_draft_costs_what_a_short_one_does() {
     );
 }
 
-/// What comes and goes with the panel stands still and only fades a little
-/// (ds/motion `content`), never popping: the panel's tabs as it opens and
-/// closes, the page as the panel expands over it and gives it back. Over
-/// each, it stays where it's laid out (no drift: a hundredth of a point at
-/// most), its opacity passes through between, a step at a time, never
-/// under the fade's floor (0.3) as it shows, and ends where it goes (the
-/// page under the panel expanded, hidden; the panel's content, closed, at
-/// the floor in a panel that shows none of it); settled, the layout warns
-/// of nothing new. (ui/tests/shell_route_motion.test.luau has their widths.)
 #[test]
 fn the_panel_s_content_and_the_page_only_fade_as_they_come_and_go() {
     const FLOOR: f32 = 0.3;
@@ -729,9 +698,6 @@ fn the_panel_s_content_and_the_page_only_fade_as_they_come_and_go() {
             .map(|w| w.to_string())
             .collect()
     };
-    // (Where its right edge is painted: it stands at its column's side by
-    // the window's edge, the panel's content at the window's right, the
-    // page at its left.)
     let edge = |app: &mut TestApp, id: &str| -> f32 {
         let node = app.find(&format!("#{id}")).expect("it");
         app.ui.prepare_frame();
@@ -742,14 +708,12 @@ fn the_panel_s_content_and_the_page_only_fade_as_they_come_and_go() {
             b.x + b.width
         }
     };
-    // (What the fixture has before the panel ever opens.)
     let before = warnings(&mut app);
     let mut fade = |click: &str, id: &str, to: f32, what: &str| {
         app.click(click);
         let seen: Vec<(f32, f32, bool)> = (0..30)
             .map(|_| {
                 app.frames(1);
-                // (Whether its column shows: the panel under 2 points shows none.)
                 let shows = id == "shell-page-room" || app.opacity("shell-files") > 0.;
                 (app.opacity(id), edge(&mut app, id), shows)
             })
@@ -784,8 +748,6 @@ fn the_panel_s_content_and_the_page_only_fade_as_they_come_and_go() {
             (seen.last().unwrap().0 - to).abs() < 0.01,
             "{what}: {id} ends at {seen:?}"
         );
-        // At rest, nothing it holds is laid out in a box that shows none of
-        // it (`zgx inspect errors` names nothing new).
         app.frames(30);
         assert_eq!(
             warnings(&mut app),
@@ -813,13 +775,6 @@ fn the_panel_s_content_and_the_page_only_fade_as_they_come_and_go() {
     );
 }
 
-/// The sidebar folds and comes back as the panel opens and closes: its
-/// card's left edge and what's in it stand still as its right edge sweeps
-/// over them (no slide: the window's gap before it goes only with its last
-/// 5 points), what's in it only fades a little, from 0.3 (ds/motion
-/// `content`), and the page beside it keeps the gap between cards (4) as
-/// it follows the edge. (It used to slide 5 points with the gap closing on
-/// its own clock, the page's gap easing from 4 to 5 beside it.)
 #[test]
 fn the_sidebar_s_content_stands_still_and_only_fades_as_it_folds() {
     const FLOOR: f32 = 0.3;
@@ -845,7 +800,6 @@ fn the_sidebar_s_content_stands_still_and_only_fades_as_it_folds() {
             } else {
                 1.
             };
-            // (Its card more than the window's gap wide: the gap is whole.)
             if side.1 > 10. {
                 rows.push(row.expect("its row").0);
                 assert!(
@@ -876,8 +830,6 @@ fn the_sidebar_s_content_stands_still_and_only_fades_as_it_folds() {
     }
 }
 
-/// Inspect the composer pill, text viewport clip, scroll offset, topmost
-/// rendered text line, and caret bounds/visibility on the current frame.
 #[derive(Clone, Copy, Debug)]
 struct TextFrame {
     composer: Rect,
@@ -909,7 +861,6 @@ fn inspect_composer_text(app: &mut TestApp) -> TextFrame {
     let caret_painted_over = scene
         .plain_box(editor.caret)
         .is_some_and(|r| scene.painted_over(editor.caret, r));
-    // Find the topmost non-empty painted text node inside the editor.
     let mut stack = vec![editor.node];
     let mut top_line: Option<(Rect, Option<Rect>)> = None;
     while let Some(id) = stack.pop() {
@@ -980,9 +931,6 @@ fn assert_no_top_clip(frame: TextFrame, context: &str) {
         frame.line_top_full,
         vis_y
     );
-    // A wrapped paragraph is a single logical text node whose height is N * 22px;
-    // the full first visual line (at least min(line_height_full, 22px)) must stay
-    // completely unclipped at the top of the viewport on every frame.
     let first_visual_line = frame.line_height_full.min(22.0);
     assert!(
         frame.line_height_visible >= first_visual_line - 0.5,
@@ -998,7 +946,6 @@ fn assert_no_top_clip(frame: TextFrame, context: &str) {
 
 #[test]
 fn composer_resize_never_clips_top_of_text_and_keeps_text_position_stable() {
-    // 1. Expanded growth & shrink in both New-Chat (top-anchored) and Docked (bottom-anchored).
     for session in [false, true] {
         let mode = if session { "docked" } else { "new-chat" };
         let mut shell = Shell::new(false);
@@ -1008,7 +955,6 @@ fn composer_resize_never_clips_top_of_text_and_keeps_text_position_stable() {
         }
         shell.app.click(FIELD);
         shell.frames(2);
-        // Start with 3 lines (settled expanded).
         type_at_caret(&mut shell.app, "Line 1\nLine 2\nLine 3");
         shell.frames(40);
         let base = inspect_composer_text(&mut shell.app);
@@ -1016,10 +962,8 @@ fn composer_resize_never_clips_top_of_text_and_keeps_text_position_stable() {
         assert_no_top_clip(base, &format!("{mode} base 3 lines"));
         let base_warnings = zgx::inspect::layout_warnings(&shell.app.ui).len();
 
-        // Grow line by line (3 -> 4 -> 5 -> 6) via Shift+Enter / newline typing.
         for n in 4..=6 {
             type_at_caret(&mut shell.app, &format!("\nLine {n}"));
-            // Check IMMEDIATELY on frame 0 (before animation advances) and every frame through settle.
             let f0 = inspect_composer_text(&mut shell.app);
             assert_no_top_clip(f0, &format!("{mode} grow to {n} lines frame 0"));
             assert!(
@@ -1052,7 +996,6 @@ fn composer_resize_never_clips_top_of_text_and_keeps_text_position_stable() {
                     );
                 }
             }
-            // Settled, the textarea's own height matches its settled text height (n * 22).
             let settled = inspect_composer_text(&mut shell.app);
             assert!(
                 (settled.field.height - (n as f32) * 22.0).abs() <= 0.5,
@@ -1062,11 +1005,10 @@ fn composer_resize_never_clips_top_of_text_and_keeps_text_position_stable() {
             );
         }
 
-        // Shrink from 6 lines back to 2 lines: text stays stable relative to composer top.
         let field = shell.app.find(FIELD).unwrap();
         let editor = shell.app.ui.editor_within(field).unwrap();
         let len = editor.editor.borrow().text().len();
-        editor.set_selection(7, len); // keep "Line 1\n" -> replace tail with "Line 2"
+        editor.set_selection(7, len);
         type_at_caret(&mut shell.app, "Line 2");
         for step in 0..=35 {
             if step > 0 {
@@ -1080,7 +1022,6 @@ fn composer_resize_never_clips_top_of_text_and_keeps_text_position_stable() {
                 "{mode} shrink frame {step}: text shifted relative to composer top ({rel} vs {base_rel}): {f:?}"
             );
         }
-        // Settled back at 2 lines (below min 56px): editor height settles to 56px.
         let settled_shrink = inspect_composer_text(&mut shell.app);
         assert!(
             (settled_shrink.field.height - 56.0).abs() <= 0.5,
@@ -1092,10 +1033,7 @@ fn composer_resize_never_clips_top_of_text_and_keeps_text_position_stable() {
 
 #[test]
 fn composer_compact_to_expanded_transitions_never_clip_top_of_text() {
-    // Test: (a) Shift+Enter from compact, (b) typing across compact wrap boundary,
-    // (c) pasting 6 lines into compact, (d) pasting a long unwrapped paragraph that wraps
-    // to MORE lines at compact width than at expanded width.
-    let paragraph = "word ".repeat(55); // ~4 lines expanded, ~5 lines compact
+    let paragraph = "word ".repeat(55);
     let cases: [(&str, &str); 4] = [
         ("newline", "First line\nSecond line"),
         ("wrap-boundary", &"W".repeat(65)),
@@ -1114,7 +1052,6 @@ fn composer_compact_to_expanded_transitions_never_clip_top_of_text() {
         let compact_rel = compact.line_top_full - compact.composer.y;
         assert_no_top_clip(compact, &format!("{name} compact"));
 
-        // Replace / append payload from compact mode.
         let field = shell.app.find(FIELD).unwrap();
         let editor = shell.app.ui.editor_within(field).unwrap();
         editor.set_selection(0, 1);
@@ -1128,7 +1065,6 @@ fn composer_compact_to_expanded_transitions_never_clip_top_of_text() {
             let f = inspect_composer_text(&mut shell.app);
             assert_no_top_clip(f, &format!("{name} frame {step}"));
             let rel = f.line_top_full - f.composer.y;
-            // Compact -> expanded moves text.top monotonically from compact_rel (13.5) to expanded (17.0).
             assert!(
                 rel >= compact_rel - 0.5 && rel <= 18.0,
                 "{name} frame {step}: relative text top out of range ({rel}, compact={compact_rel}): {f:?}"
@@ -1141,8 +1077,6 @@ fn composer_compact_to_expanded_transitions_never_clip_top_of_text() {
         }
     }
 
-    // (e) Width-only resize while compact (target_geometry keeps previous width),
-    // immediately followed by typing across the NEW narrower compact wrap boundary.
     let mut shell = Shell::new(false);
     shell.app.click(BUILD);
     shell.frames(60);
@@ -1150,13 +1084,11 @@ fn composer_compact_to_expanded_transitions_never_clip_top_of_text() {
     shell.frames(2);
     type_at_caret(&mut shell.app, "short");
     shell.frames(30);
-    // Narrow window while still compact on 1 line.
     shell.app.ui.scene.borrow_mut().resize(760., 800.);
     shell.app.settle();
     shell.frames(10);
     let compact_narrow = inspect_composer_text(&mut shell.app);
     assert_no_top_clip(compact_narrow, "post-narrow compact");
-    // Cross the narrower compact room without crossing the old wider room.
     type_at_caret(&mut shell.app, &" m".repeat(26));
     for step in 0..=35 {
         if step > 0 {
@@ -1185,7 +1117,6 @@ fn composer_horizontal_window_resize_never_clips_top_of_text() {
         let base_rel = base.line_top_full - base.composer.y;
         assert_no_top_clip(base, &format!("{mode} wide"));
 
-        // Smoothly drag window narrower (causing repeated line wraps), then wider again.
         for width in [1100., 980., 860., 760., 680., 620., 760., 960., 1200.] {
             shell.app.ui.scene.borrow_mut().resize(width, 800.);
             shell.app.settle();
@@ -1203,8 +1134,6 @@ fn composer_horizontal_window_resize_never_clips_top_of_text() {
             }
         }
 
-        // Caret in the middle of a draft that wraps PAST the 240px cap when narrowed sharply:
-        // Pass-1 pill.width must expand editor_height before caret reveal runs so Line 1 stays unclipped.
         let field = shell.app.find(FIELD).unwrap();
         let editor = shell.app.ui.editor_within(field).unwrap();
         let len = editor.editor.borrow().text().len();
@@ -1212,7 +1141,6 @@ fn composer_horizontal_window_resize_never_clips_top_of_text() {
         let mid_para = "alpha beta gamma delta epsilon zeta eta theta ".repeat(14);
         type_at_caret(&mut shell.app, mid_para.trim_end());
         shell.frames(40);
-        // Place caret near line 2 (well inside 240px even when narrowed).
         let field = shell.app.find(FIELD).unwrap();
         let editor = shell.app.ui.editor_within(field).unwrap();
         editor.set_selection(40, 40);
@@ -1231,7 +1159,6 @@ fn composer_horizontal_window_resize_never_clips_top_of_text() {
 
 #[test]
 fn composer_mid_animation_interruption_and_headers_never_clip_top_of_text() {
-    // 1. Rapid mid-animation interruptions (grow -> paste more -> shrink -> grow).
     let mut shell = Shell::new(false);
     shell.app.click(BUILD);
     shell.frames(60);
@@ -1242,7 +1169,6 @@ fn composer_mid_animation_interruption_and_headers_never_clip_top_of_text() {
     let base = inspect_composer_text(&mut shell.app);
     let base_rel = base.line_top_full - base.composer.y;
 
-    // Grow to 5 lines, interrupt at frame 3 with 3 more lines, interrupt at frame 3 with shrink to 4, interrupt with +2.
     type_at_caret(&mut shell.app, "\nL4\nL5");
     for step in 0..3 {
         if step > 0 { shell.frames(1); }
@@ -1260,7 +1186,7 @@ fn composer_mid_animation_interruption_and_headers_never_clip_top_of_text() {
     let field = shell.app.find(FIELD).unwrap();
     let editor = shell.app.ui.editor_within(field).unwrap();
     let len = editor.editor.borrow().text().len();
-    editor.set_selection(11, len); // keep "L1\nL2\nL3\nL4"
+    editor.set_selection(11, len);
     type_at_caret(&mut shell.app, "");
     for step in 0..3 {
         if step > 0 { shell.frames(1); }
@@ -1276,8 +1202,6 @@ fn composer_mid_animation_interruption_and_headers_never_clip_top_of_text() {
         assert!(((f.line_top_full - f.composer.y) - base_rel).abs() <= 0.5);
     }
 
-    // 2. Cargo and question headers appearing/disappearing over a multi-line draft
-    // never clip the top of text or let the header overlap line 1.
     let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("ui/composer_fixture.luau");
     let mut app = TestApp::new(|runtime| ScriptHost::new(runtime, path));
     app.ui.scene.borrow_mut().resize(700., 600.);
@@ -1337,8 +1261,6 @@ fn composer_writing_new_lines_never_clips_caret_at_bottom_or_text_at_top() {
         assert_no_top_clip(first, &format!("{mode} line 1"));
         assert_caret_unclipped(first, &format!("{mode} line 1"));
 
-        // Press Shift+Enter (newline) line by line from 1 -> 13 (crossing compact->expanded,
-        // expanded min->3, 3->4..10->11 cap, and past cap 11->13).
         for line in 2..=13 {
             type_at_caret(&mut shell.app, "\n");
             let from_compact = session && line == 2;
@@ -1347,25 +1269,18 @@ fn composer_writing_new_lines_never_clips_caret_at_bottom_or_text_at_top() {
                     shell.frames(1);
                 }
                 let f = inspect_composer_text(&mut shell.app);
-                // Lines 1..=10 fit under the 240px viewport cap so line 1 must stay unclipped;
-                // at 11+ lines the viewport is capped and scrolls internally by design.
                 if line <= 10 {
                     assert_no_top_clip(f, &format!("{mode} newline to {line} frame {step}"));
                 }
-                // Compact (49px) -> Expanded (120px) starts at p=0 on frame 0 before the first
-                // animation tick; by frame 1 (16ms) line 2's caret must already be fully visible.
                 if !from_compact || step >= 1 {
                     assert_caret_unclipped(f, &format!("{mode} newline to {line} frame {step}"));
                 }
             }
-            // Type text on the newly created line and verify caret stays completely unclipped.
             type_at_caret(&mut shell.app, &format!("Line {line}"));
             let typed = inspect_composer_text(&mut shell.app);
             assert_caret_unclipped(typed, &format!("{mode} typed on line {line}"));
         }
 
-        // Also test auto-wrap growth (typing words across the right edge in expanded mode):
-        // top line and bottom caret must both stay unclipped on every single character.
         let field = shell.app.find(FIELD).unwrap();
         let editor = shell.app.ui.editor_within(field).unwrap();
         let len = editor.editor.borrow().text().len();
@@ -1387,7 +1302,6 @@ fn composer_writing_new_lines_never_clips_caret_at_bottom_or_text_at_top() {
 
 #[test]
 fn composer_skinny_to_multiline_glides_text_and_caret_smoothly() {
-    // 1. Shift+Enter from skinny (compact) -> multi-line (expanded), then Backspace back to skinny.
     let mut shell = Shell::new(false);
     shell.app.click(BUILD);
     shell.frames(60);
@@ -1412,14 +1326,12 @@ fn composer_skinny_to_multiline_glides_text_and_caret_smoothly() {
         let f = inspect_composer_text(&mut shell.app);
         assert_no_top_clip(f, &format!("skinny->multiline Shift+Enter frame {step}"));
         assert_caret_unclipped(f, &format!("skinny->multiline Shift+Enter frame {step}"));
-        // Line 1 left edge and Line 2 caret (at col 0) must glide together in lockstep.
         assert!(
             (f.caret_full.x - f.line_left_full).abs() <= 0.5,
             "frame {step}: caret drifted horizontally from text ({} vs {}): {f:?}",
             f.caret_full.x,
             f.line_left_full
         );
-        // Monotonic glide left (never jumps back right) with no 29.5px teleport.
         assert!(
             f.line_left_full <= prev.line_left_full + 0.5,
             "frame {step}: text moved backwards right ({} -> {}): {f:?}",
@@ -1447,7 +1359,6 @@ fn composer_skinny_to_multiline_glides_text_and_caret_smoothly() {
         "expected smooth multi-frame glide, got max_dx_text={max_dx_text}, max_dx_caret={max_dx_caret}"
     );
 
-    // Backspace back from expanded -> compact: smooth glide right, no frame-0 teleport.
     let expanded = prev;
     shell.app.key(Key::Backspace);
     let mut prev = inspect_composer_text(&mut shell.app);
@@ -1479,8 +1390,6 @@ fn composer_skinny_to_multiline_glides_text_and_caret_smoothly() {
         "expected settled contraction to return to compact.left"
     );
 
-    // 2. Typing across the skinny compact width boundary: text must stay on 1 line
-    // (never falsely wrap to line 2 and unwrap back to line 1) while gliding smoothly left.
     let mut shell = Shell::new(false);
     shell.app.click(BUILD);
     shell.frames(60);
@@ -1500,7 +1409,6 @@ fn composer_skinny_to_multiline_glides_text_and_caret_smoothly() {
         let after_tick = inspect_composer_text(&mut shell.app);
         if after_tick.composer.height > compact_h + 0.5 {
             expanded_triggered = true;
-            // Caret must stay on Line 1 across the entire expansion (no wrap-to-2 then unwrap-to-1 jump).
             assert!(
                 (before_tick.caret_full.y - before_tick.line_top_full).abs() <= 2.0,
                 "wrap trigger frame 0 falsely wrapped caret to line 2: {before_tick:?}"

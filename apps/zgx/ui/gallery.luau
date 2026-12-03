@@ -1,56 +1,38 @@
--- The design system's workbench: a page per component, grouped in a sidebar
--- that shows and hides, one theme at a time. The header's switches choose
--- light or dark and frosted (the window's glass) or opaque. Save any ds/
--- module or theme file and the page restyles in place.
---
--- Run: cargo run --release -- gallery
-
 ui.theme.strict("warn")
 local ds = require("@ds")
 local Dropdown = require("@ds/dropdown")
 local SidebarTypes = require("@ds/sidebar")
 local ComposerTypes = require("@ds/composer")
--- Pages built in files of their own (each its own work).
 local context_menu_page = require("@demos/context_menu")
 local command_palette_page = require("@demos/command_palette")
 local transcript_page = require("@demos/transcript")
 local syntax_page = require("@demos/syntax")
 local files_page = require("@demos/files")
 local code_editor_page = require("@demos/code_editor")
--- Groups of pages kept in files of their own (each a chat's work).
 local primitives_groups = require("@demos/primitives")
 local patterns_groups = require("@demos/patterns")
 -- Which of Zeron's built-in plugins run (Orchestrators' demos here).
 local plugins = require("@account/plugins")
 ds.setup()
 
--- What the workbench shows, kept across launches.
 local dark = ui.persist("dark", true)
--- Frosted or opaque: the app's one setting (ds.material), which components
--- follow too.
 local frosted = ds.material.frosted
 local sidebar = ui.persist("sidebar", true)
 local page = ui.persist("page", "buttons")
--- Where the workbench is (made once the pages are known, below; the App
--- shell's page reads it too: one router, as an app has one).
 local router: Router
--- The page a route shows: a page's own route, or the App shell's sessions.
 local function page_of(name: string): string
 	return if name == "sidebar_session" then "sidebar" else name
 end
 local function on_page(id: string): boolean
 	return page_of(router.route:get().name) == id
 end
--- The windows' own chrome (the traffic lights) in the theme shown.
 ui.effect(function()
 	ui.invoke("appearance", dark:get())
 end)
--- The demos' own state.
 local picked = ui.state("picked", 2)
 local on = ui.state("on", true)
 local density = ui.state("density", "regular")
 local project = ui.state("project", "comet-native" :: string?)
--- The composer's: its draft, a running turn, the model and the checkout.
 local draft = ui.state("draft", "")
 local turn = ui.state("turn", "idle")
 local running = ui.computed(function(): boolean
@@ -68,8 +50,6 @@ local DEVICES: { ds.ComposerDevice } = {
 	{ value = "cloud", label = "Cloud", cloud = true },
 }
 local branch = ui.state("branch", "zeron/zgx-onboarding-design-system" :: string?)
--- The agents, and their models with the reasoning each offers (low to
--- high) and the level it starts on.
 local HARNESSES: { ds.Harness } = {
 	{ id = "claude", label = "Claude", mark = "claude" },
 	{ id = "codex", label = "Codex", mark = "openai" },
@@ -122,8 +102,6 @@ local MODELS: { ds.Model } = {
 	{ value = "auto", label = "Auto", harness = "cursor" },
 	{ value = "big-pickle", label = "Big Pickle", harness = "opencode" },
 	{ value = "devin-2", label = "Devin 2", harness = "devin" },
-	-- Configured in place: its lead and sidekick are options (a card beside
-	-- its row; its rows under it once chosen).
 	{
 		value = "fusion",
 		label = "Fusion",
@@ -143,9 +121,7 @@ local MODELS: { ds.Model } = {
 }
 local effort = ui.state("effort", "high" :: string?)
 local fast = ui.state("fast", false)
--- The picks of the model's options (Fusion's lead and sidekick).
 local options = ui.state("model_options", {} :: { [string]: string })
--- The slider's own demo: a level of its own.
 local demo_effort = ui.state("demo_effort", "xhigh" :: string?)
 local BRANCHES: { Dropdown.Item } = {
 	{ value = "main", label = "main" },
@@ -153,16 +129,9 @@ local BRANCHES: { Dropdown.Item } = {
 	{ value = "zeron/composer", label = "zeron/composer" },
 }
 
--- The window's own geometry (not spacing): the title bar's strip, the
--- sidebar's width, where the toggle sits beside the window's buttons and how
--- far the header's title keeps from them while the sidebar is hidden.
 local TITLEBAR, SIDEBAR_W = 40, 220
--- The sidebar's width as its edge is dragged (kept across launches): no
--- narrower than its rows read, and always leaving the page this much.
 local SIDEBAR_MIN, PAGE_MIN = 160, 280
 local sidebar_w = ui.persist("sidebar_w", SIDEBAR_W)
--- The width it shows at: its width, or 0 hidden; eased as it shows or
--- hides, followed at once as its edge is dragged.
 local nav_w = ui.state("nav_w", if sidebar:peek() then sidebar_w:peek() else 0)
 local function show_sidebar(open: boolean)
 	sidebar:set(open)
@@ -171,26 +140,16 @@ end
 local root = ui.ref()
 local TOGGLE_X, TOGGLE_Y = 86, 6
 local CLEAR_OF_BUTTONS = 128
--- How far the page fades out at its foot, and where it first lines up under
--- the header: long enough to dissolve rather than cut off. And the header's
--- height: the page stops at it, so nothing runs behind its title.
 local FADE = 72
 local HEADER = 48
 
--- `foot`: pinned to the bottom of the page, over it (a chat's composer).
--- (`fill`: the page fills the window rather than scrolling in it, its demo
--- growing into the room left: for a demo with its own scroll views, a
--- transcript's or an editor's, so a wheel gesture over it never moves the
--- page instead.)
 type Page = { id: string, title: string, about: string, demo: () -> Node, foot: (() -> Node)?, fill: boolean? }
 type Group = { title: string, pages: { Page } }
 
--- A row of examples.
 local function row(...: Child): Node
 	return ui.row { gap = "$space.3", items = "center", flex_wrap = true, ... }
 end
 
--- A titled run of examples on a page.
 local function block(title: string, ...: Child): Node
 	return ui.column {
 		gap = "$space.3",
@@ -264,9 +223,6 @@ local GROUPS: { Group } = {
 					return ui.column { gap = "$zeron.space.hair", table.unpack(rows) }
 				end,
 			},
-			-- Every palette a window can wear, and the import
-			-- (demos/theme_library.luau), loaded on its own so a slip there
-			-- shows in its place.
 			(function(): Page
 				local ok, result = pcall(function()
 					return require("@demos/theme_library")
@@ -376,9 +332,6 @@ local GROUPS: { Group } = {
 					)
 				end,
 			},
-			-- The composer's states, a page of its own (demos/composer.luau),
-			-- loaded on its own so a slip there shows in its place and the
-			-- rest of the workbench carries on.
 			(function(): Page
 				local ok, result = pcall(function()
 					return require("@demos/composer")
@@ -513,7 +466,6 @@ local GROUPS: { Group } = {
 		title = "Shell",
 		pages = {
 			{
-				-- (Its id kept, so the page you were on stays chosen.)
 				id = "sidebar",
 				title = "App shell",
 				fill = true,
@@ -606,8 +558,6 @@ local GROUPS: { Group } = {
 							},
 						},
 					}
-					-- Many: forty projects more of twenty-five sessions each (a
-					-- thousand), to see the sidebar hold up.
 					local many = ui.persist("demo_sidebar_many", false)
 					local HUES = { "red", "orange", "amber", "lime", "green", "emerald", "teal", "cyan", "sky", "blue", "indigo", "violet", "purple", "fuchsia", "pink", "rose" }
 					local WORDS = { "Fix", "Port", "Refactor", "Speed up", "Test", "Design", "Rename", "Wire up", "Clean up", "Document" }
@@ -644,7 +594,6 @@ local GROUPS: { Group } = {
 						end
 						return all
 					end
-					-- The session open, for the pane beside the sidebar.
 					local by_id: { [string]: SidebarTypes.Session } = {}
 					for _, p in extra do
 						for _, s in p.sessions do
@@ -659,27 +608,16 @@ local GROUPS: { Group } = {
 							by_id[s.id] = s
 						end
 					end
-					-- A window: its title bar (the window's buttons, and the
-					-- sidebar's toggle beside them, where it stays at any width),
-					-- the sidebar, the open session.
-					-- The title bar's height (Zeron's).
 					local TITLE_H = 38
-					-- What the page shows behind it: a picture, as ds.Wallpaper draws
-					-- one (a card scene's sky standing in for your own), its effect.
 					local wallpaper = ui.persist("demo_sidebar_wallpaper", "violet-dusk")
 					if wallpaper:peek() ~= "none" and wallpaper:peek() ~= "violet-dusk" and wallpaper:peek() ~= "aurora" and wallpaper:peek() ~= "blossom" then
 						wallpaper:set("violet-dusk")
 					end
-					-- The title bar's files toggle (lit while they'd show).
 					local demo_files = ui.state("demo_sidebar_files", false)
-					-- The sidebar's width (dragged at its edge), and what collapsing
-					-- leaves: a rail of icons, or nothing (as Zeron's today).
 					local side_w = ui.persist("demo_sidebar_width", 256)
 					local side_mode = ui.persist("demo_sidebar_mode", "rail")
-					-- Its view options (its "…"), shared by it and its rail.
 					local organize = ui.persist("demo_sidebar_organize", "project" :: SidebarTypes.Organize)
 					local sort = ui.persist("demo_sidebar_sort", "updated" :: SidebarTypes.Sort)
-					-- Where sessions are put by hand: pinned, and sections of your own.
 					local places = ui.persist("demo_sidebar_places", { pinned = { "s-release" }, sections = {} } :: SidebarTypes.Places)
 					local details: SidebarTypes.Details = {
 						branch = ui.persist("demo_sidebar_show_branch", true),
@@ -689,7 +627,6 @@ local GROUPS: { Group } = {
 						location = ui.persist("demo_sidebar_show_location", true),
 					}
 					local MARA: SidebarTypes.User = { id = "mara", name = "Mara Okafor" }
-					-- The sidebar, or (`island`) its rail.
 					local function sidebar(island: boolean, lots: boolean?): Node
 						return ds.Sidebar {
 							compact = compact,
@@ -715,20 +652,9 @@ local GROUPS: { Group } = {
 					if effect:peek() == "blur" then
 						effect:set("none")
 					end
-					-- Faded as Zeron fades its wallpaper: from the top, full, to
-					-- nothing at the bottom, across its whole height.
 					local faded = ui.persist("demo_sidebar_faded", true)
-					-- How strongly an effect draws over the picture, and (ASCII) how
-					-- many cells hold a character.
 					local intensity = ui.persist("demo_sidebar_intensity", "medium")
 					local density = ui.persist("demo_sidebar_density", "medium")
-					-- Where the shell is: a new chat (the page's own route), or a
-					-- session (`sidebar_session`), in the workbench's one router.
-					-- Back and forward step through those opened: the title bar's
-					-- buttons, the mouse's and a trackpad's over the page, ⌘[ and ⌘].
-					-- Choosing in the sidebar moves the route (arriving with one
-					-- chosen, in place: no step back to a blank page); going back or
-					-- forward moves the choice.
 					ui.effect(function()
 						local id = chosen:get()
 						local now = router.route:peek()
@@ -755,18 +681,11 @@ local GROUPS: { Group } = {
 							chosen:set(nil)
 						end
 					end)
-					-- The page: its wallpaper (to the window's top, under the title
-					-- bar), the session open over it on a frosted card; an effect
-					-- draws over the picture.
 					local px = ui.state("demo_sidebar_px", 0.5)
 					local py = ui.state("demo_sidebar_py", 0.5)
 					local page_ref = ui.ref()
-					-- How the composer travels: Zeron's critically damped dock
-					-- spring (ω ≈ 27, between its 0.42 s and 0.47 s).
 					local DOCK: SpringOptions = { stiffness = 730, damping = 54 }
 					local dock_ref = ui.ref()
-					-- The composer, as the gallery's composer page has it.
-					-- The project a new chat works in, from the sidebar's projects.
 					local project = ui.state("demo_sidebar_project", "zeron" :: string?)
 					local project_choices: { ComposerTypes.Project } = {}
 					for _, p in projects do
@@ -776,7 +695,6 @@ local GROUPS: { Group } = {
 						return ds.Composer {
 							value = draft,
 							placeholder = placeholder,
-							-- A new chat's opens out, as the app's (and Zeron's) does.
 							expanded = below,
 							menus_below = below,
 							project = project,
@@ -804,14 +722,9 @@ local GROUPS: { Group } = {
 							end,
 						}
 					end
-					-- (The art is a new chat's canvas, as Zeron's: a session's page
-					-- has none.)
 					local function new_chat(): boolean
 						return chosen:get() == nil
 					end
-					-- A picture and its effect (ds.Wallpaper, as the main window's new
-					-- chat has it), laid from the page's right edge at the window's
-					-- width, so it holds still as the sidebar comes and goes.
 					local art = ds.Wallpaper {
 						key = function(): string
 							local w = wallpaper:get()
@@ -820,7 +733,6 @@ local GROUPS: { Group } = {
 						content = function(scene: string): Node
 							return ds.wallpaper.Picture { src = `assets/cards/{scene}/sky.webp`, w = 576, h = 768 }
 						end,
-						-- (The effects work on the picture's grid.)
 						picture = function(): any
 							return { w = 576, h = 768 }
 						end,
@@ -851,9 +763,6 @@ local GROUPS: { Group } = {
 							end
 						end,
 						art,
-						-- A session: what it is (the composer docked at its foot),
-						-- following the session chosen; a new chat, the art alone
-						-- (the composer floats over it).
 						ui.presence(function(): string?
 							return if by_id[chosen:get() or ""] then "session" else nil
 						end, function(): Node
@@ -863,7 +772,6 @@ local GROUPS: { Group } = {
 								if s then
 									last = s
 								end
-								-- (This shows only while a session is chosen, so there is one.)
 								return last :: SidebarTypes.Session
 							end
 							return ui.column {
@@ -882,7 +790,6 @@ local GROUPS: { Group } = {
 									end,
 									style = "heading",
 								},
-								-- (Its status a glyph of its kind; working, for 47s.)
 								ui.presence(function(): ds.StatusKind?
 									return session().status
 								end, function(kind: ds.StatusKind): Node
@@ -901,12 +808,6 @@ local GROUPS: { Group } = {
 								},
 							}
 						end, { absolute = true, left = 0, right = 0, top = 0, bottom = 0 }),
-						-- The composer: one, travelling between the pages as Zeron's
-						-- does (crates/ui/src/composer_dock.rs): docked at a session's
-						-- foot, lifted to a little over the middle of a new chat, its
-						-- width easing between the two, on one critically damped
-						-- spring (ω = 12 / its time: 0.42 s docking, 0.47 s rising).
-						-- What's typed travels with it.
 						ui.row {
 							absolute = true,
 							left = 0,
@@ -920,8 +821,6 @@ local GROUPS: { Group } = {
 								end
 								local page = page_ref.height or 0
 								local tall = dock_ref.height or 52
-								-- A new chat's: centred in the page under the title bar,
-								-- lifted a little over the middle.
 								local hero = TITLE_H + (page - TITLE_H - 96) / 2
 								local docked = page - 16 - tall / 2
 								return hero - docked
@@ -1009,17 +908,10 @@ local GROUPS: { Group } = {
 							overflow = "hidden",
 							border = 1,
 							border_color = "$border.subtle",
-							-- No fill: the gallery's own window shows through (frosted
-							-- glass or opaque, as it is set), as the sidebar sits in
-							-- the app.
 							relative = true,
-							-- The sidebar runs to the window's top (its hairline with
-							-- it); the page beside it, its wallpaper to the top too; the
-							-- title bar laid over both.
 							ui.row {
 								grow = 1,
 								min_h = 0,
-								-- (Built again as the data changes.)
 								ui.presence(function(): boolean
 									return many:get()
 								end, function(lots: boolean): Node
@@ -1027,12 +919,8 @@ local GROUPS: { Group } = {
 								end, { h_full = true }),
 								pane,
 							},
-							-- The rail, while it collapses to one: floating over the page at
-							-- the window's bottom left.
 							ui.div {
 								absolute = true,
-								-- The island's inset from the window's edges, as the
-								-- title bar's island has it.
 								left = ds.island.metrics().inset,
 								bottom = ds.island.metrics().inset,
 								ui.show(function(): boolean
@@ -1048,13 +936,10 @@ local GROUPS: { Group } = {
 								left = 0,
 								right = 0,
 								top = 0,
-								-- (Over the sidebar's top: the pointer goes through to it,
-								-- but for the bar's own controls.)
 								pointer_events = "none",
 								ds.TitleBar {
 									collapsed = collapsed,
 									lights = true,
-									-- As Zeron's: only over a new chat's art.
 									island = function(): boolean
 										return collapsed:get() and new_chat() and wallpaper:get() ~= "none"
 									end,
@@ -1066,8 +951,6 @@ local GROUPS: { Group } = {
 									end,
 									on_back = router.back,
 									on_forward = router.forward,
-									-- The page's own controls at the bar's other end: a
-									-- session's files' toggle, as the main window's.
 									actions = ui.show(function(): boolean
 										return not new_chat()
 									end, ds.IconButton {
@@ -1097,8 +980,6 @@ local GROUPS: { Group } = {
 		title = "Conversation",
 		pages = {
 			transcript_page :: Page,
-			-- A session's side chats and subagents (demos/session_lanes.luau),
-			-- loaded on its own so a slip there shows in its place.
 			(function(): Page
 				local ok, result = pcall(function()
 					return require("@demos/session_lanes")
@@ -1115,8 +996,6 @@ local GROUPS: { Group } = {
 					end,
 				}
 			end)(),
-			-- LaTeX math (demos/math.luau), loaded on its own so a slip there
-			-- shows in its place.
 			(function(): Page
 				local ok, result = pcall(function()
 					return require("@demos/math")
@@ -1148,7 +1027,6 @@ local GROUPS: { Group } = {
 				about = "The panel's browser tab: the address bar, a page, and annotation mode (the cursor, ⌘⇧I), whose picks are chips in the composer and numbered marks on the page.",
 				fill = true,
 				demo = function()
-					-- (Loaded on its own: a fault in the tab leaves the gallery up.)
 					local ok, built = pcall(function(): Node
 						local Browser = require("@app/screens/panel/browser")
 						local state = require("@app/screens/panel/state")
@@ -1157,7 +1035,6 @@ local GROUPS: { Group } = {
 						local key = "project:gallery-browser"
 						local tabs = state.of(key).tabs
 						local tab = if #tabs > 0 then tabs[1].id else state.open(key, "browser", { url = "https://example.com" })
-						-- Three picks, as the composer would carry them.
 						local function pick(index: number, element: string, text: string, note: string?): { [string]: any }
 							local chip = Annotation.chip({
 								index = index,
@@ -1277,8 +1154,6 @@ local GROUPS: { Group } = {
 				title = "Member card",
 				about = "A member's card: their number, a sky in characters, their badges. Move the pointer over one.",
 				demo = function()
-					-- A scene from assets/cards (manifest.json): its sky, then its
-					-- layers toward the viewer.
 					local function scene(slug: string, back: string, ...: string): { ds.CardLayer }
 						if slug == "salt-flats" then
 							return ds.CardScenes.layers(14)
@@ -1289,16 +1164,8 @@ local GROUPS: { Group } = {
 						end
 						return layers
 					end
-					-- A card from a seed: type any id (a member's) and see the card
-					-- it makes, the same at every launch and wherever it's drawn
-					-- (ds/card_seed): its scene among the stored count, its foil,
-					-- and where its character field starts.
 					local function seeded(): Node
 						local id = ui.persist("card_seed_demo", "user_mara")
-						-- The count stored with this member when their card was made:
-						-- twenty, so a scene added since (Black Hole was the 21st)
-						-- leaves their card where it is. A member made today gets
-						-- today's count, ds.CardScenes.COUNT.
 						local STORED = 20
 						return block(
 							"FROM A SEED",
@@ -1682,14 +1549,12 @@ local GROUPS: { Group } = {
 				title = "Statuses",
 				about = "What an agent is doing: a glyph and a name in a chat's header, a dot in a list.",
 				demo = function()
-					-- Working for 47 seconds when the page opened.
 					local started = os.time() - 47
 					local header: { Node } = {}
 					local HEADER_KINDS: { ds.StatusKind } = { "working", "waiting", "input", "approval", "failed", "limited", "done", "plan", "connecting" }
 					for _, kind in HEADER_KINDS do
 						table.insert(header, ds.Status { kind = kind, since = if kind == "working" then started else nil })
 					end
-					-- A sidebar's sessions, each with its dot.
 					local sessions: { { kind: ds.StatusKind, title: string } } = {
 						{ kind = "approval", title = "Ship the release notes" },
 						{ kind = "input", title = "Which branch should this rebase onto?" },
@@ -1785,9 +1650,6 @@ for _, extra in { patterns_groups, primitives_groups } do
 	end
 end
 local PAGES: { [string]: Page } = {}
--- Where the workbench is: a route per page. ⌘[ and ⌘] step back and
--- forward through the pages visited, as do the mouse's back and forward
--- buttons and a trackpad's swipe over the page.
 local ROUTES: { [string]: string } = {}
 for _, group in GROUPS do
 	for _, p in group.pages do
@@ -1795,15 +1657,12 @@ for _, group in GROUPS do
 		ROUTES[p.id] = `/{p.id}`
 	end
 end
--- (The App shell's sessions: its page, a session chosen.)
 ROUTES.sidebar_session = "/sidebar/session/:id"
 router = ui.router {
 	routes = ROUTES,
 	initial = ROUTES[page:peek()] or "/buttons",
 	scheme = "zeron-gallery",
 }
--- `page` follows the route, so the page is kept across launches; set from
--- outside (as devtools set it), it moves the route.
 ui.effect(function()
 	local id = page_of(router.route:get().name)
 	if page:peek() ~= id then
@@ -1817,7 +1676,6 @@ ui.effect(function()
 	end
 end)
 
--- The sidebar: the groups and their pages.
 local function nav(): Node
 	local items: { Node } = {}
 	for i, group in GROUPS do
@@ -1858,35 +1716,24 @@ local function nav(): Node
 		overflow = "hidden",
 		border_sides = { 0, 1, 0, 0 },
 		border_color = "$border.subtle",
-		-- Its empty top drags the window too; only its rows take the pointer.
 		pointer_events = "none",
 		ui.column {
 			w = function()
 				return sidebar_w:get()
 			end,
 			h_full = true,
-			-- Under the title bar: the window's buttons sit here (and it drags
-			-- the window).
 			ui.div { h = "$space.7", shrink = 0 },
-			-- The pages scroll when they run past the window, each end fading
-			-- only while there is more that way.
 			ui.scroll {
 				w_full = true,
 				grow = 1,
 				fade = { 16, 16 },
 				fade_overflow = true,
-				-- (The inset inside: a scroll clips inside its own padding.)
 				ui.column { w_full = true, px = "$space.3", pb = "$space.3", gap = "$zeron.list.gap", table.unpack(items) },
 			},
 		},
 	}
 end
 
--- The sidebar's edge: dragged, it resizes the sidebar (and so the page);
--- a hairline lights along it under the pointer and while it is held. The
--- press must land on the edge itself for it to keep the pointer (zgx
--- captures for the node pressed, not its parent), so the hairline takes no
--- pointer of its own.
 local GRAB = 10
 local function edge(): Node
 	local from_x, from_w = 0, 0
@@ -1938,8 +1785,6 @@ local function edge(): Node
 	)
 end
 
--- The sidebar's toggle, in the title bar beside the window's buttons
--- whether the sidebar shows or not.
 local function toggle(): Node
 	return ui.div {
 		absolute = true,
@@ -1948,7 +1793,6 @@ local function toggle(): Node
 		ds.IconButton {
 			label = "Toggle sidebar",
 			size = "lg",
-			-- Below: above it is the window's edge.
 			tooltip_side = "bottom",
 			on_click = function()
 				show_sidebar(not sidebar:peek())
@@ -1958,27 +1802,18 @@ local function toggle(): Node
 	}
 end
 
--- The header: the page's name, and how the workbench shows it.
 local function header(): Node
 	return ui.row {
 		h = TITLEBAR,
-		-- Clear of the window's buttons and the toggle while the sidebar is
-		-- hidden; while it shows, space.6, the page's own inset, so the title
-		-- and the page share one left edge. Easing with the sidebar's width,
-		-- so the title glides with it.
 		pl = ui.tween(sidebar, { from = CLEAR_OF_BUTTONS, to = ui.theme.get("space.6") :: number, duration = 200 }),
 		pr = "$space.3",
 		gap = "$space.2",
 		items = "center",
-		-- The header is the title bar: its empty space drags the window (the
-		-- page scrolls under it, so a strip beneath could not); its controls
-		-- take their own clicks.
 		window_drag = true,
 		ds.Text {
 			function()
 				return PAGES[page_of(router.route:get().name)].title
 			end,
-			-- As Zeron's title bar: body size, medium.
 			style = "body",
 			weight = "$font.weight.medium",
 			grow = 1,
@@ -1998,8 +1833,6 @@ local function header(): Node
 	}
 end
 
--- The pages' feet, each shown with its page: across the page's width, at
--- its bottom.
 local function feet(): { Node }
 	local out: { Node } = {}
 	for id, p in PAGES do
@@ -2013,8 +1846,6 @@ local function feet(): { Node }
 					end,
 					ui.div {
 						absolute = true,
-						-- (Insets take points, not spacing tokens: the page's
-						-- own side padding, and a little off the window's edge.)
 						left = 32,
 						right = 32,
 						bottom = 8,
@@ -2027,8 +1858,6 @@ local function feet(): { Node }
 	return out
 end
 
--- Each page as its route shows it: what it is for, its examples, rising in
--- as it comes.
 local views: { [string]: () -> Node } = {}
 for id, p in PAGES do
 	views[id] = function(): Node
@@ -2037,7 +1866,6 @@ for id, p in PAGES do
 			w_full = true,
 			h_full = if fill then true else nil,
 			px = "$space.6",
-			-- Clear of the fade at rest: content starts where it ends.
 			pt = ui.raw(if fill then FADE else FADE - HEADER, "where the scroll fade ends"),
 			pb = if fill then "$space.6" else "$space.8",
 			gap = "$space.6",
@@ -2051,10 +1879,7 @@ for id, p in PAGES do
 	end
 end
 
--- The page shown: its name, what it is for, its examples.
 local function content(): Node
-	-- The mouse's back and forward buttons and a trackpad's swipe over the
-	-- page step the history, as `router.view` would.
 	local function navigate(e)
 		if e.direction == "back" then
 			router.back()
@@ -2062,17 +1887,12 @@ local function content(): Node
 			router.forward()
 		end
 	end
-	-- Keyed by page, not route: choosing a session in the App shell moves
-	-- the route without building its page again.
 	return ui.presence(function(): string
 		return page_of(router.route:get().name)
 	end, function(id: string): Node
 		if PAGES[id].fill then
 			return ui.column { w_full = true, h_full = true, on_navigate = navigate, views[id]() }
 		end
-		-- The page stops at the header, fading out on the way to its edge as it
-		-- scrolls there (at rest nothing is under it), and at the window's
-		-- foot.
 		return ui.column {
 			w_full = true,
 			h_full = true,
@@ -2082,7 +1902,6 @@ local function content(): Node
 	end, { w_full = true, h_full = true })
 end
 
--- The projects of the dropdown at the window's edge.
 local EDGE_PROJECTS: { Dropdown.Item } = {
 	{ value = "tidepool", label = "tidepool" },
 	{ value = "comet-native", label = "comet-native" },
@@ -2102,13 +1921,11 @@ return ui.overlay {
 	bg = function()
 		return if frosted:get() then "$background" else "$zeron.window"
 	end,
-	-- The title bar's strip: it moves the window.
 	ui.div { absolute = true, left = 0, right = 0, top = 0, h = TITLEBAR, window_drag = true },
 	ui.row {
 		w_full = true,
 		h_full = true,
 		nav(),
-		-- The page, with the header over its top.
 		ui.overlay {
 			grow = 1,
 			min_w = 0,
@@ -2120,16 +1937,12 @@ return ui.overlay {
 	},
 	edge(),
 	toggle(),
-	-- On the dropdown page: one at the window's bottom-right corner, opening
-	-- down, so its panel goes past the window (zgx draws popups past it on
-	-- macOS; with too little room below, as over the Dock, it flips up).
 	ui.show(
 		function()
 			return on_page("dropdown")
 		end,
 		ui.div {
 			absolute = true,
-			-- (Insets take points, not spacing tokens.)
 			right = 16,
 			bottom = 12,
 			ds.Dropdown {

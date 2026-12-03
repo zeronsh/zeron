@@ -1,9 +1,3 @@
--- A reply streaming in fades its words in (ds/markdown's veil), links and
--- inline code too: as each fade ends, its colour is the run's own ink again,
--- which for a link or inline code is a function (the accent's, ds/look):
--- read, not handed on as the colour. (Handed on, each such fade's end was a
--- script error.)
-
 test("a streaming reply's links and inline code fade in and settle without an error", function()
 	local parts = {}
 	for i = 1, 30 do

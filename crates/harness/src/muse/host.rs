@@ -1,5 +1,3 @@
-//! One owned `muse serve` host: spawn, the `initialize` handshake, calls,
-//! and the host's own requests.
 use super::rpc::{Client, Failure, Inbound, Transport};
 use crate::{
     HarnessError,
@@ -8,16 +6,11 @@ use crate::{
 use serde_json::{Value, json};
 use std::{path::Path, time::Duration};
 
-/// The protocol envelope this driver speaks.
 const SCHEMA_VERSION: u64 = 1;
 
-/// How the host is launched.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Mode {
-    /// A coding session: the workspace is trusted, sandboxed unless the run
-    /// auto-approves everything, and optionally launched with Code Mode on.
     Session { sandbox: bool, code_mode: bool },
-    /// Model discovery and title generation: no shell, no writes, no log.
     ReadOnly,
 }
 
@@ -51,7 +44,6 @@ pub(super) struct Host {
     pub tail: crate::StderrTail,
     stderr_task: tokio::task::JoinHandle<()>,
     exit_deadline: Option<tokio::time::Instant>,
-    /// Capabilities the host granted at `initialize` (`sessionMcp`, …).
     pub granted: Vec<String>,
 }
 
@@ -71,9 +63,6 @@ impl Host {
         let mut cmd = Command::new(exe);
         crate::process::owned::configure(&mut cmd);
         crate::compose_child_path(&mut cmd, exe);
-        // An inherited API key would silently replace the user's own Muse
-        // login; a run's explicit one (a Cloud device's) still wins below.
-        // Zeron updates Muse itself: no background self-update mid-session.
         cmd.env_remove("META_API_KEY")
             .env("MUSE_NO_AUTO_UPDATE", "1");
         crate::apply_run_env(&mut cmd, run_env);
@@ -117,13 +106,10 @@ impl Host {
         self.transport.client.clone()
     }
 
-    /// The SS1.4 handshake: `initialize`, the envelope check, `initialized`.
     pub async fn initialize(&mut self, read_only: bool) -> Result<(), HarnessError> {
         self.initialize_with(read_only, false).await
     }
 
-    /// [`Self::initialize`], opting into Muse's experimental surface when
-    /// `experimental` (the account methods live there in 1.4).
     pub async fn initialize_with(
         &mut self,
         read_only: bool,
@@ -161,14 +147,9 @@ impl Host {
         self.transport.client.notify("initialized")
     }
 
-    /// The next frame the run must see. Host requests are answered here:
-    /// the approval/question they carry also arrives as a notification,
-    /// which is where the run acts on it.
     pub async fn next(&mut self) -> Result<Inbound, HarnessError> {
         loop {
             let frame = tokio::select! {
-                // Drain buffered output before reporting death: a descendant
-                // may keep stdout open, so EOF alone cannot govern liveness.
                 biased;
                 _ = async {
                     match self.exit_deadline {
@@ -204,9 +185,6 @@ impl Host {
         }
     }
 
-    /// Send `method` and wait for its answer; notifications that arrive
-    /// meanwhile are kept, in order, in `backlog`. The outer error is the
-    /// transport; the inner one Muse's refusal.
     pub async fn call(
         &mut self,
         method: &str,
@@ -230,7 +208,6 @@ impl Host {
     }
 }
 
-/// A refusal as the run's error.
 pub(super) fn failed(method: &str, failure: &Failure) -> HarnessError {
     HarnessError::Protocol(format!("Muse {method} failed: {}", failure.message))
 }

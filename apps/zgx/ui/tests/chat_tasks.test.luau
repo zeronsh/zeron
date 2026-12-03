@@ -1,7 +1,3 @@
--- A chat's background processes, as Zeron's tray has them
--- (background_tray.rs): Stop asks the chat's host to stop one, and says so
--- if it couldn't.
-
 test("Stop on a background process asks its host, and says when it couldn't", function()
 	local app = mount("chat_fixture.luau")
 	app:resize(900, 700)
@@ -9,7 +5,6 @@ test("Stop on a background process asks its host, and says when it couldn't", fu
 	app:frames(30)
 	app:command("task_running")
 	app:frames(30)
-	-- The tray stays folded to its header until opened.
 	expect(app:has('role:button "Open Running"')).to_be(true)
 	expect(app:has('role:tab "Fold Running"')).to_be(false)
 	app:click('role:button "Open Running"')
@@ -21,7 +16,6 @@ test("Stop on a background process asks its host, and says when it couldn't", fu
 	app:command("stop_fails")
 	app:click('role:button "Stop npm run dev"')
 	app:frames(10)
-	-- Said as an alert of the composer's deck, a tab beside Running.
 	expect(app:has('role:tab "Open Alerts"')).to_be(true)
 	app:click('role:tab "Open Alerts"')
 	app:frames(30)
@@ -39,12 +33,10 @@ test("a background process outlives the turn: its tray stays as the turn ends", 
 	app:frames(30)
 	expect(app:has('role:button "Open Running"')).to_be(true)
 	app:command("end_reply")
-	-- Through the turn's end, every frame: the tray is there.
 	for _ = 1, 30 do
 		app:frames(1)
 		expect(app:has('role:button "Open Running"')).to_be(true)
 	end
-	-- And still stoppable.
 	app:click('role:button "Open Running"')
 	app:frames(30)
 	app:click('role:button "Stop npm run dev"')
@@ -58,24 +50,19 @@ test("a chat's subagents run in the Running tray, and a row opens its subagent",
 	app:resize(900, 700)
 	app:command("go_s2")
 	app:frames(30)
-	-- None yet: no pill.
 	expect(app:has('role:button "Open Subagents"')).to_be(false)
 	app:command("subagents_running")
 	app:command("task_running")
 	app:frames(30)
-	-- Two agents and a process run: each its own, in the pill.
 	expect(app:has('role:button "Open Subagents"')).to_be(true)
 	expect(app:has('role:button "Open Running"')).to_be(true)
 	app:click('role:button "Open Subagents"')
 	app:frames(30)
-	-- A row opens its subagent in the session's panel; an agent has no Stop,
-	-- and the process is the other tab's.
 	expect(app:has('role:button "Stop scan the repo"')).to_be(false)
 	expect(app:has('role:button "Stop npm run dev"')).to_be(false)
 	app:click('role:button "Open read the docs"')
 	app:frames(5)
 	expect(app:state("calls")).to_contain("open_subagent:s2:d2")
-	-- The one that finished is folded apart, and opens from there.
 	expect(app:has('role:button "Open find the flaky test"')).to_be(false)
 	app:click('role:button "Show 1 finished"')
 	app:frames(30)
@@ -93,23 +80,17 @@ test("child chats a Zeron chat started run in the Subagents tray, as subagents d
 	expect(app:has('role:button "Open Subagents"')).to_be(false)
 	app:command("child_chats")
 	app:frames(30)
-	-- The pill, as for subagents.
 	expect(app:has('role:button "Open Subagents"')).to_be(true)
 	app:click('role:button "Open Subagents"')
 	app:frames(30)
-	-- The working one is a row of its own, with Stop: it's a chat, which its
-	-- host stops wherever it runs (a subagent of the agent's own has none).
 	expect(app:has('role:button "Open audit the parser"')).to_be(true)
 	expect(app:has('role:button "Stop audit the parser"')).to_be(true)
 	expect(app:has('role:button "Stop draft the release notes"')).to_be(false)
-	-- The one at rest is folded with the finished.
 	expect(app:has('role:button "Open draft the release notes"')).to_be(false)
 	app:click('role:button "Show 1 finished"')
 	app:frames(30)
 	expect(app:has('role:button "Open draft the release notes"')).to_be(true)
-	-- The person's own side chat isn't here.
 	expect(app:has('~"my own side chat"')).to_be(false)
-	-- A row opens its chat in the panel, as a side chat's tab.
 	app:click('role:button "Open audit the parser"')
 	app:frames(5)
 	expect(app:state("calls")).to_contain("open_lane:s2:side_chat:k1")
@@ -133,7 +114,6 @@ test("child chats a Zeron chat started share the tray with the agent's own subag
 	for _, title in { "scan the repo", "read the docs", "audit the parser" } do
 		expect(app:has(`role:button "Open {title}"`)).to_be(true)
 	end
-	-- Both finished fold together.
 	expect(app:has('role:button "Show 2 finished"')).to_be(true)
 	expect(app:has('~"my own side chat"')).to_be(false)
 end)
@@ -164,7 +144,6 @@ test("what a child asks is on its row of the Subagents tray, and answered there"
 	app:frames(30)
 	app:command("delegated")
 	app:frames(30)
-	-- Nothing opens itself, and it's no alert.
 	expect(app:state("chat_tray")).to_be(nil)
 	expect(app:tree()).never.to_contain("Alerts")
 	app:click('role:button "Open Subagents"')
@@ -173,17 +152,13 @@ test("what a child asks is on its row of the Subagents tray, and answered there"
 	app:click('role:button "Deny"')
 	app:frames(5)
 	expect(app:state("calls")).to_contain("respond_child:k1:r1:deny")
-	-- Answered once: the rest are out of reach while its chat hears of it...
 	app:click('role:button "Allow once"')
 	app:frames(5)
 	expect(app:state("calls")).never.to_contain("respond_child:k1:r1:once")
-	-- ...and back if it never does.
 	app:frames(270)
 	app:click('role:button "Allow once"')
 	app:frames(5)
 	expect(app:state("calls")).to_contain("respond_child:k1:r1:once")
-	-- Another ask in its place: a question, answered by one of its options,
-	-- or in its chat.
 	app:command("delegated_question")
 	app:frames(40)
 	expect(app:tree()).to_contain("Which branch should I audit?")
@@ -238,7 +213,6 @@ test("work handed to subagents is a row each: connecting as it's handed over, th
 	app:command("delegating")
 	app:frames(30)
 	expect(app:tree()).to_contain("Delegating to 2 subagents")
-	-- Nothing to open yet.
 	expect(app:has('#transcript >> role:button "Open Audit the parser"')).to_be(false)
 	app:command("delegated")
 	app:command("delegating_done")

@@ -1,6 +1,3 @@
-// The still picture for each card (twitter:image / og:image): the player at
-// the post's size, 2.5 device pixels a CSS pixel, the card at rest, written
-// to dist/@u/card.png. `node tools/images.mjs [username ...]`.
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -21,7 +18,6 @@ export async function renderImages(usernames) {
       const t0 = performance.now();
       await page.goto(`${url}/@${encodeURIComponent(u)}/player?theme=dark&arrive=0&still=1`, { waitUntil: "load" });
       await settle(page);
-      // Stripped to the picture: a generated image carries no metadata.
       const png = stripPng(await page.screenshot({ type: "png", omitBackground: false }));
       await writeFile(join(dist, `@${u}`, "card.png"), png);
       console.log(`@${u}: card.png ${png.length} bytes in ${Math.round(performance.now() - t0)} ms`);

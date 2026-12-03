@@ -89,11 +89,9 @@ import sh.zeron.android.design.ZIcon
 import sh.zeron.android.design.ZIcons
 import kotlin.coroutines.cancellation.CancellationException
 
-/** First run, in the desktop's steps (iOS `OnboardingViewController.Step`). */
 private enum class OnboardingStep(val label: String) {
     Appearance("appearance"), Sync("sync"), Github("github"), Agents("agents"), Notifications("notifications"), Done("done");
 
-    /** "2 of 5" (Done has no number). */
     val number: Int? get() = if (this == Done) null else ordinal + 1
     val previous: OnboardingStep? get() = entries.getOrNull(ordinal - 1)
     val next: OnboardingStep get() = entries.getOrNull(ordinal + 1) ?: Done
@@ -108,33 +106,23 @@ private fun onboardingPrefs(context: Context) = context.getSharedPreferences("on
 
 private fun onboardedKey(model: AppModel): String? = runCatching { model.client.value?.userId() }.getOrNull()?.let { "onboarded:$it" }
 
-/** First run after signing in: this account hasn't been through onboarding on this device (never the demo). */
 fun shouldShowOnboarding(context: Context, model: AppModel): Boolean {
     if (model.client.value == null || model.isDemo) return false
     val key = onboardedKey(model) ?: return false
     return !onboardingPrefs(context).getBoolean(key, false)
 }
 
-/** Onboarding is done for the signed-in account. */
 fun markOnboardingSeen(context: Context, model: AppModel) {
     val key = onboardedKey(model) ?: return
     onboardingPrefs(context).edit().putBoolean(key, true).apply()
 }
 
-/** "Claude Code", "Claude Code and Codex", "A, B and C". */
 private fun join(names: List<String>): String = when (names.size) {
     0 -> ""
     1 -> names[0]
     else -> names.dropLast(1).joinToString(", ") + " and " + names.last()
 }
 
-/**
- * First run (iOS `OnboardingViewController`): make it yours (a look and a
- * new-chat wallpaper), sync, connect GitHub, your agents, notifications,
- * then "You're all set". Opens on GitHub after signing in (or on `step`);
- * everything can be changed later in Settings. `onFinish(true)` asks for the
- * new-session page.
- */
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 fun OnboardingScreen(model: AppModel, step: String?, onFinish: (startSession: Boolean) -> Unit) {
@@ -144,7 +132,6 @@ fun OnboardingScreen(model: AppModel, step: String?, onFinish: (startSession: Bo
     var current by rememberSaveable { mutableStateOf(OnboardingStep.named(step) ?: OnboardingStep.Github) }
     var github by remember { mutableStateOf(false) }
     LaunchedEffect(Unit) { if (model.client.value != null) cloud.refresh() }
-    // The edge has answered that this account has no Cloud: its step (GitHub) and lines are left out.
     val cloudWithheld = cloud.info != null && !model.cloudOffered
     LaunchedEffect(cloudWithheld, current) { if (current == OnboardingStep.Github && cloudWithheld) current = OnboardingStep.Agents }
 
@@ -168,7 +155,6 @@ fun OnboardingScreen(model: AppModel, step: String?, onFinish: (startSession: Bo
     val notifications = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { go(OnboardingStep.Done) }
 
     Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
-        // The new-chat wallpaper behind every step, softened so text over it stays legible.
         WallpaperBackdrop(model.wallpaper, softened = current != OnboardingStep.Appearance)
         Column(
             Modifier
@@ -205,7 +191,6 @@ fun OnboardingScreen(model: AppModel, step: String?, onFinish: (startSession: Bo
                 }
             }
             if (current != OnboardingStep.Done) {
-                // Back on the left; Skip and the way forward on the right.
                 Row(Modifier.fillMaxWidth().padding(vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
                     if (previous != null) {
                         TextButton(onClick = { go(previous) }) { Text("Back", style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
@@ -244,7 +229,6 @@ fun OnboardingScreen(model: AppModel, step: String?, onFinish: (startSession: Bo
     }
 }
 
-/** The wallpaper behind the steps; blurred and veiled except where it's being picked. */
 @Composable
 private fun WallpaperBackdrop(store: WallpaperStore, softened: Boolean) {
     val state by store.state.collectAsState()
@@ -262,7 +246,6 @@ private fun WallpaperBackdrop(store: WallpaperStore, softened: Boolean) {
     Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background.copy(alpha = veil)))
 }
 
-/** The desktop's progress: a short bar per step, then "2 of 5". */
 @Composable
 private fun Progress(number: Int?, modifier: Modifier = Modifier) {
     Row(modifier.heightIn(min = 20.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -303,7 +286,6 @@ private fun Heading(title: String, detail: String) {
     }
 }
 
-/** A small muted label over its control. */
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 private fun Group(title: String, content: @Composable ColumnScope.() -> Unit) {
@@ -313,7 +295,6 @@ private fun Group(title: String, content: @Composable ColumnScope.() -> Unit) {
     }
 }
 
-/** Plain informational rows (tile, title, line) in one segmented card. */
 @Composable
 private fun InfoRows(rows: List<Triple<Int, String, String>>) {
     Column(verticalArrangement = Arrangement.spacedBy(ListItemDefaults.SegmentedGap)) {
@@ -322,8 +303,6 @@ private fun InfoRows(rows: List<Triple<Int, String, String>>) {
         }
     }
 }
-
-// ── pages ─────────────────────────────────────────────────────────────────
 
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
@@ -363,7 +342,6 @@ private fun AppearancePage(model: AppModel) {
         }
     }
     Group("New chat wallpaper") {
-        // The wallpaper as a new chat shows it, effect and all.
         AnimatedVisibility(wallpaper.set) {
             val dark = LocalDarkTheme.current
             val render by produceState<WallpaperStore.Render?>(null, wallpaper, dark) { value = store.render(dark) }
@@ -448,10 +426,6 @@ private fun GithubPage(model: AppModel, onConnect: () -> Unit) {
     }
 }
 
-/**
- * The agents Zeron can run: Cloud's (signed in from here, with your own
- * subscriptions) and the ones found on each of your computers.
- */
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 private fun AgentsPage(model: AppModel, cloudWithheld: Boolean) {
@@ -462,7 +436,6 @@ private fun AgentsPage(model: AppModel, cloudWithheld: Boolean) {
     val workspace by model.workspace.collectAsState()
     val hosts = workspace?.devices.orEmpty().filter { it.isExecutionHost }
     val client by model.client.collectAsState()
-    // Each computer's agents (null while asking).
     val found by produceState<Map<String, List<String>?>>(emptyMap(), hosts.map { it.id }, client) {
         val c = client ?: return@produceState
         val out = hosts.associate { it.id to null as List<String>? }.toMutableMap()
@@ -504,7 +477,6 @@ private fun AgentsPage(model: AppModel, cloudWithheld: Boolean) {
                                         model.signInToCloud(context, agent)
                                         view.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
                                     } catch (e: CancellationException) {
-                                        // The sign-in page was closed.
                                     } catch (e: Exception) {
                                         model.toast(CloudStore.message(e))
                                     } finally {
@@ -607,7 +579,6 @@ private fun DonePage(model: AppModel, cloudWithheld: Boolean, finish: (Boolean) 
     }
 }
 
-/** A row's trailing action: tonal, or filled when it's the way forward. */
 @Composable
 private fun RowButton(text: String, prominent: Boolean, @DrawableRes icon: Int? = null, onClick: () -> Unit) {
     val content: @Composable androidx.compose.foundation.layout.RowScope.() -> Unit = {

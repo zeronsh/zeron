@@ -1,9 +1,3 @@
--- The working ring where it can and can't be seen, a case at a time
--- (`ring_case`): what idle CPU is measured against. "shown" in the open;
--- "collapsed" in a zero-width clipped column (the sidebar folded);
--- "scrolled" in a list, scrolled out of view; "outside" past the window's
--- edge; "none" with no ring at all.
-
 ui.theme.strict("warn")
 local ds = require("@ds")
 ds.setup()
@@ -11,8 +5,6 @@ local status = require("@ds/status")
 
 local case = ui.shared("ring_case", "shown")
 
--- Two loops put in phase (`status.in_phase`) a moment apart, as rings that
--- show at different times are: where each stands, and the time between.
 local phase = ui.shared("ring_phase", {})
 do
 	local period = 4800
@@ -49,7 +41,6 @@ return ui.column {
 		id = "scrolled",
 		w = 200,
 		h = 100,
-		-- (Scrolled down past the ring at its top by whoever measures.)
 		ui.column { gap = 4, ring(), ui.div { h = 3000 } },
 	}),
 	ui.show(function(): boolean

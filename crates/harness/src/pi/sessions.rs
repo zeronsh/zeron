@@ -1,4 +1,3 @@
-//! Host-local UUID -> native file lookup. Never rewrite Pi's conversation files.
 use crate::HarnessError;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -13,8 +12,6 @@ pub(super) struct Store {
     agent: PathBuf,
     legacy: PathBuf,
 }
-/// Pi's settings directory: an explicit override, else `PI_CODING_AGENT_DIR`,
-/// else `~/.pi/agent`.
 pub(super) fn agent_dir(explicit: Option<PathBuf>) -> PathBuf {
     explicit.unwrap_or_else(|| {
         crate::model_context::root(
@@ -33,8 +30,6 @@ impl Store {
             legacy: home.join(".pi/pi-acp/session-map.json"),
         }
     }
-    /// Whether a steering mode is already set in the settings Pi loads for
-    /// `cwd` (global, then project).
     pub fn steering_mode_configured(&self, cwd: &Path) -> bool {
         [
             self.agent.join("settings.json"),
@@ -97,9 +92,6 @@ impl Store {
                 let record = json_file(&self.key(id));
                 let state = &record["emptyState"];
                 let file = record["sessionFile"].as_str().map(Path::new);
-                // Only our own post-ACK empty-session proof permits recreation.
-                // Deleted history, custom extension entries, and uncertain crashed
-                // prompts must never become a fresh conversation silently.
                 if state.is_null()
                     || record["cwd"] != json!(canonical(cwd)?)
                     || !file.is_some_and(|p| {
@@ -157,7 +149,6 @@ impl Store {
             }
         }
         for root in roots {
-            // Pi stores session files under per-project directories. No symlink traversal.
             let mut dirs = vec![(root, 0)];
             let mut seen = 0;
             while let Some((dir, depth)) = dirs.pop() {
@@ -191,14 +182,10 @@ impl Store {
         )))
     }
 }
-/// `canonicalize`, minus the `\\?\` verbatim prefix it adds on Windows: the
-/// path goes to Pi as `--session`, and Node handles the verbatim form
-/// unreliably; a record compared against a plain spelling never matches it.
 fn canonical(path: &Path) -> std::io::Result<PathBuf> {
     let path = path.canonicalize()?;
     Ok(if cfg!(windows) { plain(path) } else { path })
 }
-/// The plain drive or UNC form of a verbatim path.
 fn plain(path: PathBuf) -> PathBuf {
     if let Some(rest) = path.to_str().and_then(|p| p.strip_prefix(r"\\?\")) {
         return match rest.strip_prefix(r"UNC\") {
@@ -319,8 +306,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("session with spaces.jsonl");
         std::fs::write(&path, "{\"type\":\"session\",\"id\":\"old-id\"}\n").unwrap();
-        // Windows expands short names on canonicalization; the resolved path
-        // is its plain form, without the verbatim prefix (see `canonical`).
         let expected = canonical(&path).unwrap();
         let mut store = Store::new(Some(dir.path().join("index")), None);
         store.agent = dir.path().join("agent");

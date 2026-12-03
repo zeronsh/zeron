@@ -1,23 +1,12 @@
-/**
- * Chunked blob storage over a DO's SQLite. Durable Object SQL caps individual
- * values at ~2MB; session snapshots and diff sidecars can exceed that, so
- * named blobs are stored as ordered chunk rows.
- */
-
 export const CHUNK_BYTES = 1_500_000;
 
 export interface BlobStore {
   put(name: string, bytes: Uint8Array): void;
   get(name: string): Uint8Array | undefined;
   delete(name: string): void;
-  /** Its size in bytes (undefined: none), without reading it. */
   size(name: string): number | undefined;
-  /** Its bytes from `start` to the end, read a chunk row at a time: a blob
-   * larger than a DO can hold in memory streams through. */
   stream(name: string, start?: number): ReadableStream<Uint8Array>;
-  /** `bytes` added at its end (a new blob when there's none). */
   append(name: string, bytes: Uint8Array): void;
-  /** Renamed, replacing whatever `to` was: no bytes read or copied. */
   rename(from: string, to: string): void;
 }
 
@@ -54,8 +43,6 @@ export const createBlobStore = (sql: SqlStorage): BlobStore => {
       return row && (row.n as number) > 0 ? (row.b as number) : undefined;
     },
     stream(name, start = 0) {
-      // (Each row's length first, then one row read per pull: an appended
-      // blob's rows aren't all CHUNK_BYTES.)
       const rows = [...sql.exec("SELECT idx, LENGTH(bytes) AS n FROM blobs WHERE name = ? ORDER BY idx", name)].map(
         (r) => ({ idx: r.idx as number, n: r.n as number })
       );

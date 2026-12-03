@@ -1,9 +1,3 @@
-//! Opt-in real-model check that steering never aborts a running tool: the
-//! agent calls a slow MCP tool (15 s), the user steers while it runs, and the
-//! tool must still finish and its real result must reach the agent — then
-//! the steer is answered.
-//!
-//! ZERON_TEST_HARNESS=claude cargo test -p zeron-engine --test steer_tool_live -- --ignored --nocapture
 use std::{
     sync::Arc,
     time::{Duration, Instant},
@@ -17,8 +11,6 @@ use zeron_proto::{ChatConfig, McpServer, RunRequest, SandboxLevel, SessionStatus
 
 const CHAT: &str = "steer-tool";
 
-/// A stdio MCP server whose one tool takes 15 s. It records the call's start
-/// and whether it ran to completion.
 const SLOW_MCP: &str = r#"
 import json, os, sys, time
 d = os.environ["SLOW_MCP_DIR"]
@@ -180,7 +172,6 @@ async fn steering_never_aborts_a_running_tool() {
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    // Steer while the tool is running.
     tokio::time::sleep(Duration::from_secs(2)).await;
     let row = core
         .doc_host

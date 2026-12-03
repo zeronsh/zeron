@@ -1,27 +1,9 @@
--- What a drop does, over what it lands on, while files are carried over it
--- (Zeron's shell.rs `attachment_drop_overlay`): the area dimmed by the
--- scrim, "Drop to attach" on a small pill of the menus' glass in the middle
--- so it reads over whatever is under it, in either theme. There at once and
--- gone at once, as Zeron's is; it never takes the pointer (the drop goes to
--- what's under it).
---
--- `DropOverlay { shown = function() return carrying() end, id = "chat-drop" }`
--- (placed over the area, absolute, filling it).
---
--- `tone = "accent"` (an element dragged in to be referenced): no scrim; the
--- area washed and ringed in the accent and its words on an accent pill, so
--- the drop zone is plain to see in either theme while something is over it.
-
 local glass = require("@self/glass")
 local locale = require("@self/locale")
 
 export type Props = { shown: () -> boolean, id: string?, label: string?, tone: ("accent")? }
 
 return function(props: Props): Node
-	-- The pill: glass lying flat on the dimmed area (no drop shadow and no
-	-- hairline: a label over a page, not a menu over it. The menus' neutral
-	-- edge reads as a gray ring round a tinted theme's fill; Zeron's own
-	-- overlay draws none).
 	local pill = glass.style({
 		rounded = "$radius.full",
 		px = "$space.3",

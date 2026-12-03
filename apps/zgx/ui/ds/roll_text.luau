@@ -1,42 +1,13 @@
--- A label that rolls as it changes, as Zeron's chips do (crates/ui/src/
--- roll_text.rs, a port of Scritto's `<scritto-text>` roll): the characters
--- the old and new text share at either end stay put (the shared tail slides
--- to its new place), and the changed middle rolls: the old characters rise
--- out and shrink away as the new rise in from below, each softened by a
--- slight blur and tilt while it moves, staggered left to right, landing
--- dead still (no overshoot). The label's width glides between the two.
---
--- At rest it is a plain text (its truncation, wrapping and hit-testing as
--- ever); the rolling characters exist only for the moment a roll takes.
--- Reduced motion: no roll, the new text at once.
---
--- `RollText { function() return model_name() end, text_size = "$font.size.sm" }`
--- (the first entry: a function, a state, or a string). Other props style the
--- text; `ref`, `shrink`, `grow`, `min_w`, `max_w` go to its box. `anchor =
--- "end"` for a label held by its right edge: the old characters rise out
--- from that edge too. `rolls`: asked as the text changes, false for a change
--- that isn't one to watch (the new text at once). `glide = false`: the box
--- takes the new word's width at once rather than easing to it, for a label
--- whose box shows nothing of its own width (one that fills what holds it):
--- the roll the same, without laying the row out again every frame.
-
 local motion = require("@self/motion")
 local prefers = require("@self/prefers")
 
--- Scritto's roll: 550 ms, a glyph travelling .35 em from a .6 scale, tilted
--- 2 degrees and blurred .1 em while it moves, the starts spread over 30% of
--- the duration; Zeron's ease, out-quint (no overshoot).
 local DURATION, STAGGER = 550, 0.3
 local TRAVEL, REST_SCALE, TILT, BLUR = 0.35, 0.6, 2, 0.1
 local EASE = "outQuint"
 local TOTAL = math.ceil(DURATION * (1 + STAGGER)) + 40
 
--- The roll in flight: from what, to what (its number, so a later change
--- outruns it).
 type Roll = { from: string, to: string, id: number }
 
--- Props that belong to the box, not the text (`min_w` to both: a truncating
--- text needs it too).
 local BOX = { ref = true, shrink = true, grow = true, min_w = true, max_w = true, w = true }
 local BOTH = { min_w = true }
 
@@ -48,8 +19,6 @@ local function chars(s: string): { string }
 	return out
 end
 
--- How many characters the two share at the start, and at the end (never
--- overlapping in either).
 local function shared(a: { string }, b: { string }): (number, number)
 	local head = 0
 	while head < #a and head < #b and a[head + 1] == b[head + 1] do
@@ -67,7 +36,6 @@ local function join(list: { string }, from: number, to: number): string
 end
 
 return ui.component(function(props: { [any]: any }): Node
-	-- (A message, `ui.t`, reads as a state does: its text, followed.)
 	local source: string | State<string> | Message | (() -> string) = props[1]
 	local function read(): string
 		if type(source) == "function" then
@@ -77,11 +45,9 @@ return ui.component(function(props: { [any]: any }): Node
 		end
 		return source:get()
 	end
-	-- The text's style (all but the box's), and its size in points.
 	local style: { [any]: any } = {}
 	local box: { [any]: any } = {}
 	for k, v in props do
-		-- (`children`: what ui.component adds of a component's own.)
 		if k ~= 1 and k ~= "children" and k ~= "anchor" and k ~= "rolls" and k ~= "glide" then
 			if BOX[k] then
 				box[k] = v
@@ -91,9 +57,6 @@ return ui.component(function(props: { [any]: any }): Node
 			end
 		end
 	end
-	-- The interface's family unless one is given, as `ds.Text` sets it: its
-	-- texts come and go in a region of their own, and one left to inherit it
-	-- has fallen back to the platform's standard font (Times on macOS).
 	if style.font == nil then
 		style.font = "$font.sans"
 	end
@@ -136,22 +99,10 @@ return ui.component(function(props: { [any]: any }): Node
 		roll:set({ from = from, to = now, id = count })
 	end)
 
-	-- The rolling label. Each character rolls on its own, but stands where
-	-- the whole word, shaped as one text, puts it (its kerning kept): the
-	-- roll ends on the settled text exactly, and handing back to it moves
-	-- nothing. Where a character stands is measured, a frame before the
-	-- roll starts (the old text still showing): how wide the word is up to
-	-- and with it, less its own width. The box's width eases once, from the
-	-- old word's to the new's; the shared head stays, the shared tail slides.
 	local function rolling(r: Roll): Node
 		local a, b = chars(r.from), chars(r.to)
 		local head, tail = shared(a, b)
 		local em = size()
-		-- The strings to measure: the words, and where each character that
-		-- moves stands (`at`): the changed middle's, and the shared tail's
-		-- first. Its prefix up to and with it, and it alone; none of the
-		-- shared head, which stays as one text (a long label changing a
-		-- digit measures a few strings, not every prefix of both words).
 		local wanted: { [string]: boolean } = { [r.from] = true, [r.to] = true }
 		local function want(w: { string })
 			for i = math.max(head + 1, 2), math.min(#w - tail + 1, #w) do
@@ -176,7 +127,6 @@ return ui.component(function(props: { [any]: any }): Node
 					absolute = true,
 					left = 0,
 					top = 0,
-					-- Laid out, never drawn nor found.
 					invisible = true,
 					pointer_events = "none",
 					aria_hidden = true,
@@ -193,12 +143,10 @@ return ui.component(function(props: { [any]: any }): Node
 				})
 			)
 		end
-		-- Where character `i` of word `w` stands, shaped as the whole word.
 		local function at(w: { string }, i: number): number
 			if i <= 1 then
 				return 0
 			end
-			-- (Past its last character: its end.)
 			if i > #w then
 				return widths[join(w, 1, #w)] or 0
 			end
@@ -207,8 +155,6 @@ return ui.component(function(props: { [any]: any }): Node
 		local function width_of(word: string): number
 			return widths[word] or 0
 		end
-		-- Laid out from the end (`anchor = "end"`): a word's x from the box's
-		-- right edge less its width.
 		local box_w = ui.use_state(0)
 		local function offset(word: string): number
 			return if props.anchor == "end" then box_w:get() - width_of(word) else 0
@@ -247,8 +193,6 @@ return ui.component(function(props: { [any]: any }): Node
 			end
 			return out
 		end
-		-- Built once measured: the box at the old word's width, easing to
-		-- the new word's; the tail from where the old word had it.
 		local function view(): Node
 			local tail_from = offset(r.from) + at(a, #a - tail + 1)
 			local tail_to = function(): number
@@ -268,7 +212,6 @@ return ui.component(function(props: { [any]: any }): Node
 					end
 					else nil,
 			}
-			-- The shared head, where both words put it.
 			if head > 0 then
 				table.insert(
 					v,
@@ -287,8 +230,6 @@ return ui.component(function(props: { [any]: any }): Node
 			for _, g in changed(a, r.from, false) do
 				table.insert(v, g)
 			end
-			-- The shared tail, sliding from where the old word had it to
-			-- where the new one does.
 			if tail > 0 then
 				table.insert(
 					v,
@@ -304,7 +245,6 @@ return ui.component(function(props: { [any]: any }): Node
 			end
 			return ui.div(v :: any)
 		end
-		-- Until measured, the old text as it stood (and the measures, unseen).
 		return ui.div {
 			relative = true,
 			ui.presence(function(): string
@@ -312,15 +252,12 @@ return ui.component(function(props: { [any]: any }): Node
 			end, function(k: string): Node
 				return if k == "roll" then view() else text(r.from)
 			end),
-			-- (Gone once read: a word in the tree only where it shows.)
 			ui.show(function(): boolean
 				return not measured:get()
 			end, ui.div { absolute = true, left = 0, top = 0, w = 0, h = 0, overflow = "hidden", table.unpack(measures) }),
 		}
 	end
 
-	-- The roll lets go once it has run its course, counted from when it
-	-- started (measured), not from the change.
 	ui.effect(function()
 		local r = roll:get()
 		if not r then

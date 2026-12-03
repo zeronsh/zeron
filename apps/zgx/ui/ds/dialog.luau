@@ -1,30 +1,3 @@
--- Dialogs and sheets: panels that hold the window until they are answered.
--- Both are zgx's modal underneath, so focus is trapped in them (starting
--- on their first control) and goes back where it was as they close. Escape
--- and a click outside close them.
---
--- The modal's own panel is bare: it only places what stands in it, the
--- panel, a denser glass than a menu's (it sits over zgx's dim on the page,
--- not the platform's material). The whole panel moves as it opens and
--- closes, its glass with its content, and the modal stays until it has left.
---
--- A dialog asks one thing in the middle of the window: a title, a line
--- saying what it means, anything of the caller's, then its buttons at the
--- foot, the way on last. Its only marks are its words and its buttons: no
--- badge, no ×. A destructive one (`tone = "danger"`) says so with its red
--- confirm, the focus starting on Cancel so Enter can't take it by accident;
--- `confirm_text` makes the person type a word (the branch's name) first.
--- Any other takes Enter as its confirm.
---
---   Dialog { open = state, title = "Discard 3 changes?", body = "…",
---     tone = "danger", confirm = { label = "Discard", on_click = … } }
---
--- A sheet slides in from the window's end edge (or rises from its foot)
--- for longer work beside the page: a title, a body that scrolls, a foot.
--- With no foot to leave by, it has a × of its own.
---
---   Sheet { open = state, title = "New pull request", foot = …, …content }
-
 local locale = require("@self/locale")
 local motion = require("@self/motion")
 local Button = require("@self/button")
@@ -36,51 +9,28 @@ local material = require("@self/material")
 
 local M = {}
 
--- (Its words may be messages, `ui.t`, drawn as they are.)
--- `keep_open`: the confirm leaves it open (the caller closes it once its
--- work is done); `busy`, while true, the confirm spins in its label's
--- place and takes no click (an install on its way).
--- `disabled`, while true, the confirm takes no click and no Enter (nothing
--- typed yet).
 export type Action = { label: string | Message | () -> string, on_click: (() -> ())?, keep_open: boolean?, busy: (() -> boolean)?, disabled: (() -> boolean)? }
 export type DialogProps = {
 	open: State<boolean>,
 	title: string | Message | () -> string,
 	body: (string | Message | () -> string)?,
 	tone: ("default" | "danger")?,
-	-- A glyph over the title, for a dialog that wants one.
 	icon: Icon.Name?,
 	size: ("sm" | "md" | "lg")?,
 	confirm: Action?,
 	cancel: (string | Message | false)?,
-	-- A third way out, set apart at the foot's start ("Skip these updates").
 	aside: Action?,
-	-- A word to type before the confirm will go.
 	confirm_text: string?,
-	-- Whether a click outside closes it (not for one that must be answered).
 	dismissable: boolean?,
-	-- While true, nothing closes it — Cancel, Escape, a click outside — as
-	-- what the confirm started can't be taken back (a key being checked
-	-- and kept).
 	hold: (() -> boolean)?,
-	-- What stands in it built as it opens, after its children: choices
-	-- made from the data as it is then (its focus starts on their first).
 	build: (() -> Node)?,
 	[number]: Child,
 }
 
--- How the panel arrives and leaves (Zeron's dialog-in, its 180; leaving, a
--- little quicker than it came).
 local IN = { duration = 200, ease = "out(3)" }
--- How far a field's focus ring reaches past it: room kept round a dialog's
--- scrolling content so the ring shows whole.
 local RING = 3
--- The room kept between a dialog and the window's top and foot, and the
--- least its scrolling content shows however short the window.
 local MARGIN, MIN_ROOM = 24, 96
 
--- The window's height in points, followed (a large one where a host gives
--- none: a headless test lays a dialog out whole).
 local function window_height(): number
 	local window = (ui :: any).window
 	local size = if type(window) == "table" or type(window) == "userdata" then window.size else nil
@@ -91,13 +41,8 @@ local function window_height(): number
 end
 local OUT = { duration = 130, ease = "in(2)" }
 
--- The stage: the modal, kept up while the panel leaves. `phase` runs from 0
--- (gone) to 1 (here) and the caller's panel follows it; `panel` builds it,
--- and `w`, `h` and `placement` place it; `ref` is the bare panel's.
 local function stage(props: { open: State<boolean>, label: Label, dismissable: boolean, hold: (() -> boolean)?, w: any, h: any, placement: any, ref: any?, panel: (phase: State<number>) -> Node }): Node
 	local open = props.open
-	-- (From where it stands: open across a hot reload, it doesn't arrive
-	-- again.)
 	local phase = ui.use_state(if open:peek() then 1 else 0)
 	local shown = ui.use_state(open:peek())
 	local moving: any = nil
@@ -109,7 +54,6 @@ local function stage(props: { open: State<boolean>, label: Label, dismissable: b
 		end
 		if want then
 			shown:set(true)
-			-- (At once with motion reduced: ds/motion.)
 			local opening: TableParams = { value = 1, duration = IN.duration, ease = IN.ease }
 			moving = anime.animate(phase, motion.params(opening))
 		elseif shown:peek() then
@@ -129,8 +73,6 @@ local function stage(props: { open: State<boolean>, label: Label, dismissable: b
 			return shown:get()
 		end,
 		on_close = function()
-			-- (Held while its work is under way: Escape and a click outside
-			-- wait for it.)
 			if props.hold and props.hold() then
 				return
 			end
@@ -158,12 +100,9 @@ local function stage(props: { open: State<boolean>, label: Label, dismissable: b
 	}
 end
 
--- The panel: a dialog's glass, corner and shadow.
 local function panel(props: ContainerProps): ContainerProps
 	glass.style(props, "menu")
 	props.bg = function()
-		-- (As its glass above: solid where a popup can't blur, or what's behind shows
-		-- through sharp.)
 		return if material.menus_see_through() then "$zeron.dialog.tint" else "$zeron.dialog.solid"
 	end
 	props.rounded = "$zeron.dialog.radius"
@@ -171,8 +110,6 @@ local function panel(props: ContainerProps): ContainerProps
 	return props
 end
 
--- What a dialog says, built fresh each time it opens (a typed confirmation
--- starts empty).
 local DialogBody = ui.component(function(args: { props: DialogProps, close: () -> (), phase: State<number> }): Node
 	local props, close, phase = args.props, args.close, args.phase
 	local danger = props.tone == "danger"
@@ -189,7 +126,6 @@ local DialogBody = ui.component(function(args: { props: DialogProps, close: () -
 			return
 		end
 		local confirm = props.confirm
-		-- (Working: Enter, as a click, waits for it.)
 		if confirm and confirm.busy and confirm.busy() then
 			return
 		end
@@ -208,9 +144,6 @@ local DialogBody = ui.component(function(args: { props: DialogProps, close: () -
 		table.insert(children, props.build())
 	end
 	local has_field = #children > 0 or props.confirm_text ~= nil
-	-- Its words, its buttons and what's between them, measured as they lay
-	-- out: what's between them as tall as it is, up to the room the window
-	-- leaves, scrolling past that.
 	local head_h = ui.use_state(64)
 	local foot_h = ui.use_state(36)
 	local content_h = ui.use_state(0)
@@ -227,13 +160,10 @@ local DialogBody = ui.component(function(args: { props: DialogProps, close: () -
 	end
 	local function content_height(): number?
 		local h = content_h:get()
-		-- (Unmeasured yet: as tall as it is.)
 		return if h > 0 then math.min(h, room()) else nil
 	end
 	return ui.column(panel {
 		w_full = true,
-		-- (Its words and its buttons keep their height; what's between them
-		-- gives way and scrolls in a window too short for all of it.)
 		min_h = 0,
 		p = "$space.5",
 		gap = "$space.5",
@@ -265,15 +195,9 @@ local DialogBody = ui.component(function(args: { props: DialogProps, close: () -
 				then ui.text { props.body, text_size = "$font.size.md", line_height = 20, color = "$text.secondary", wrap = true }
 				else nil,
 		},
-		-- What it asks, scrolling when the window is too short for it all.
-		-- (Inset by a focus ring's reach inside the scroll, and drawn back out
-		-- by as much, so a field's ring isn't clipped and the fields stay
-		-- where they were.)
 		if #children > 0
 			then ui.scroll {
 				w_full = true,
-				-- (As tall as what's in it, up to what the window leaves once
-				-- its words, its buttons and its margins are placed.)
 				h = content_height,
 				m = ui.raw(-RING, "a focus ring's reach, given back"),
 				fade = { 12, 12 },
@@ -303,9 +227,6 @@ local DialogBody = ui.component(function(args: { props: DialogProps, close: () -
 					name = locale.t("ds.dialog.type_confirm.name", { word = props.confirm_text }),
 					w_full = true,
 					autofocus = true,
-					-- Enter confirms; leaving the field never does (an input's
-					-- commit also fires on leaving it changed: typed, then
-					-- Cancel, must not delete anything).
 					on_key = function(e: any): boolean?
 						if e.key == "Enter" and not (e.shift or e.cmd or e.alt or e.ctrl) then
 							go()
@@ -357,8 +278,6 @@ local DialogBody = ui.component(function(args: { props: DialogProps, close: () -
 					disabled = function()
 						return not ready()
 					end,
-					-- Nothing to type in: the way on has the focus, but for a
-					-- danger's, where that is Cancel, the first control.
 					on_mount = if has_field or danger
 						then nil
 						else function(el: Element)
@@ -395,14 +314,11 @@ export type SheetProps = {
 	title: string | Message | () -> string,
 	description: (string | Message | () -> string)?,
 	side: ("end" | "bottom")?,
-	-- Its width (end) or height (bottom).
 	size: number?,
-	-- What sits at its foot, over a hairline (its buttons).
 	foot: Node?,
 	[number]: Child,
 }
 
--- A sheet's way across: its own size, and the gap to the window's edge.
 local EDGE = 8
 
 M.Sheet = ui.component(function(props: SheetProps): Node
@@ -413,17 +329,12 @@ M.Sheet = ui.component(function(props: SheetProps): Node
 		table.insert(children, c)
 	end
 	local width = props.size or (ui.theme.get("zeron.dialog.sheet") :: number)
-	-- Tall as the window: zgx's modal has no height to take a percentage
-	-- of, but its foot sits `EDGE` off the window's, wherever its top is, so
-	-- where that foot lies says how tall the window is.
 	local box = ui.ref()
 	local foot = ui.use_state(nil :: number?)
 	if not bottom then
 		ui.effect(function()
 			foot:get()
 			if box:get() and (box.height or 0) > 0 then
-				-- A beat on, its top having settled with its height (and
-				-- again while that moves it).
 				ui.after(32, function()
 					local el = box:peek()
 					if el then
@@ -452,8 +363,6 @@ M.Sheet = ui.component(function(props: SheetProps): Node
 		ref = box,
 		placement = { x = if bottom then "center" else "end", y = "end", inset = EDGE },
 		panel = function(phase: State<number>): Node
-			-- (Moved by a box round it: the panel clips its corners, and what
-			-- moves inside a clip reads as overflowing it.)
 			return ui.column {
 				w_full = true,
 				h_full = true,
@@ -506,8 +415,6 @@ M.Sheet = ui.component(function(props: SheetProps): Node
 					w_full = true,
 					fade = { 12, 12 },
 					fade_overflow = true,
-					-- The inset on a column inside: a scroll clips inside its
-					-- own padding, and its fades would fall short of its edges.
 					ui.column { w_full = true, px = "$space.5", pb = "$space.5", gap = "$space.4", table.unpack(children) },
 				},
 				if props.foot

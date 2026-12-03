@@ -1,15 +1,3 @@
-//! Engine-side run recovery that applies to every provider:
-//! - boot recovery revives a turn the engine cut off with a continuation when
-//!   the provider already worked on it, and leaves alone what it must not
-//!   revive (native commands, open questions, an exhausted revival budget);
-//! - a graceful shutdown marks the turns it cuts off and the next boot picks
-//!   them back up, while a user's Stop is never undone;
-//! - a transient start failure retries with backoff, a deterministic one
-//!   surfaces at once;
-//! - a resume id the provider says is gone is retried once in a fresh
-//!   session (never the dead id again, whichever record still names it, and
-//!   the reply says so), which then replaces the stored id.
-
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -35,7 +23,6 @@ const CHAT: &str = "chat-recovery";
 const DEVICE: &str = "dev-recovery";
 
 type RequestLog = Arc<Mutex<Vec<RunRequest>>>;
-/// What a scripted run does, given its request and its 0-based call index.
 type Script =
     Arc<dyn Fn(&RunRequest, usize) -> Result<Vec<AgentEvent>, HarnessError> + Send + Sync>;
 
@@ -75,7 +62,6 @@ fn session_started(session_id: &str) -> AgentEvent {
     }
 }
 
-/// A full successful turn in session `session_id`.
 fn completed_turn(session_id: &str, text: &str) -> Vec<AgentEvent> {
     vec![
         session_started(session_id),
@@ -89,14 +75,12 @@ fn completed_turn(session_id: &str, text: &str) -> Vec<AgentEvent> {
     ]
 }
 
-/// Records every request and answers it from a script.
 struct ScriptedHarness {
     requests: RequestLog,
     script: Script,
 }
 
 impl ScriptedHarness {
-    /// Every run completes in session `session_id`.
     fn completing(requests: &RequestLog, session_id: &'static str) -> Self {
         Self {
             requests: requests.clone(),
@@ -145,7 +129,6 @@ impl Harness for ScriptedHarness {
     }
 }
 
-/// A [`ScriptedHarness`] registered as `id`, launching the CLI at `cli`.
 struct AsProvider {
     id: HarnessId,
     cli: Option<std::path::PathBuf>,
@@ -184,23 +167,16 @@ impl Harness for AsProvider {
     }
 }
 
-/// Streams a little output in session `hs-held`, then holds the turn open
-/// (or parks it on a question) until the engine interrupts it.
 struct HoldingHarness {
     ask: bool,
     on_interrupt: OnInterrupt,
 }
 
-/// What a [`HoldingHarness`] turn does when the engine interrupts it.
 #[derive(Clone, Copy)]
 enum OnInterrupt {
-    /// Its stream ends: the engine reads the turn as interrupted.
     End,
-    /// The turn finishes just then: a completed `Done`.
     Finish,
-    /// Nothing: the engine waits out its grace period.
     Ignore,
-    /// Its teardown surfaces an error: an errored `Done`.
     Fail,
 }
 
@@ -273,8 +249,6 @@ fn assemble(dir: &std::path::Path, harness: impl Harness + 'static) -> EngineCor
     registry.register(Arc::new(harness));
     let core = EngineCore::assemble(dir, Arc::new(registry), HarnessId::Mock, None)
         .expect("engine core assembles");
-    // Served, as the engine's port is right after assembly: a turn revived on
-    // boot waits for it.
     core.sessions.set_ipc_port(27699);
     core
 }
@@ -282,7 +256,6 @@ fn assemble(dir: &std::path::Path, harness: impl Harness + 'static) -> EngineCor
 fn data_dir(tmp: &tempfile::TempDir) -> std::path::PathBuf {
     let dir = tmp.path().join("data");
     std::fs::create_dir_all(&dir).unwrap();
-    // Pinned so manufactured entries count as this device's own.
     std::fs::write(dir.join("device-id"), DEVICE).unwrap();
     dir
 }
@@ -291,7 +264,6 @@ fn journal(dir: &std::path::Path) -> RunJournal {
     RunJournal::open(dir.join("orgs/dev-org/dev-user/journals")).unwrap()
 }
 
-/// Create + name the chat row so the auto-titler stays out of the request log.
 fn pre_title(core: &EngineCore) {
     core.workspace
         .create_space("space-recovery", &core.device_id, "/tmp", None, false)
@@ -360,9 +332,6 @@ fn now_ms() -> i64 {
         .as_millis() as i64
 }
 
-/// The on-disk state a kill -9 mid-turn leaves: the user's message, its
-/// reply still `streaming` (when `partial` is given), and a journal that
-/// never reached `Done`.
 fn manufacture_crash(
     dir: &std::path::Path,
     prompt: &str,
@@ -419,7 +388,6 @@ fn aborted_entry(core: &EngineCore) -> SessionMessageEntry {
         .expect("the cut-off entry stays, stamped aborted")
 }
 
-/// Long enough for a revival that was (wrongly) armed to reach the harness.
 async fn settle() {
     tokio::time::sleep(Duration::from_millis(400)).await;
 }
@@ -428,7 +396,6 @@ async fn settle() {
 async fn a_crash_before_any_output_resends_the_original_prompt() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = data_dir(&tmp);
-    // Started, but nothing streamed: the provider never worked on it.
     manufacture_crash(&dir, "long task", None, &[session_started("hs-crash")]);
     let requests: RequestLog = Default::default();
     let core = assemble(&dir, ScriptedHarness::completing(&requests, "hs-after"));
@@ -550,7 +517,6 @@ async fn revivals_stop_after_three_in_a_row_and_say_so() {
             },
         ],
     );
-    // Three revivals in a row already died with the engine (a crash loop).
     let ledger = journal(&dir);
     for _ in 0..3 {
         ledger.note_resume_attempt(CHAT, now_ms(), 0);
@@ -575,7 +541,6 @@ async fn a_message_the_user_sends_resets_the_revival_budget() {
     let dir = data_dir(&tmp);
     journal(&dir).note_resume_attempt(CHAT, now_ms(), 0);
     let requests: RequestLog = Default::default();
-    // The turn errors (no clean completion to reset the budget on its own).
     let core = assemble(
         &dir,
         ScriptedHarness {
@@ -608,7 +573,6 @@ async fn a_message_the_user_sends_resets_the_revival_budget() {
     core.shutdown().await;
 }
 
-/// Phase one of the shutdown tests: a turn streaming in a held run.
 async fn hold_a_turn(dir: &std::path::Path, ask: bool) -> EngineCore {
     let core = assemble(
         dir,
@@ -620,7 +584,6 @@ async fn hold_a_turn(dir: &std::path::Path, ask: bool) -> EngineCore {
     hold_a_turn_in(core, ask).await
 }
 
-/// [`hold_a_turn`] in an engine assembled by the caller.
 async fn hold_a_turn_in(core: EngineCore, ask: bool) -> EngineCore {
     pre_title(&core);
     queue_run(&core, "long task", "msg-user-1");
@@ -647,8 +610,6 @@ async fn hold_a_turn_in(core: EngineCore, ask: bool) -> EngineCore {
     core
 }
 
-/// A harness whose teardown reports an error (its pipe broke as the engine
-/// shut down) was cut off by the shutdown like any other: picked back up.
 #[tokio::test]
 async fn a_turn_whose_teardown_errors_during_shutdown_is_picked_back_up() {
     let tmp = tempfile::tempdir().unwrap();
@@ -707,7 +668,6 @@ async fn a_graceful_shutdown_mid_turn_is_picked_back_up() {
             "the session already holds the request: {:?}",
             log[0].prompt
         );
-        // Still carried, should the resumed session have started over.
         assert!(
             log[0].prompt.contains("<request>\nlong task\n</request>"),
             "{:?}",
@@ -715,7 +675,6 @@ async fn a_graceful_shutdown_mid_turn_is_picked_back_up() {
         );
         assert_eq!(log[0].resume.as_deref(), Some("hs-held"));
     }
-    // Still one user message, in the user's own words.
     let users: Vec<_> = entries_now(&core)
         .into_iter()
         .filter(|e| e.role == MessageRole::User)
@@ -725,7 +684,6 @@ async fn a_graceful_shutdown_mid_turn_is_picked_back_up() {
     core.shutdown().await;
     drop(core);
 
-    // The mark is spent: a further restart revives nothing.
     let core = assemble(&dir, ScriptedHarness::completing(&requests, "hs-held"));
     settle().await;
     assert_eq!(requests.lock().unwrap().len(), 1);
@@ -773,7 +731,6 @@ async fn a_shutdown_while_waiting_for_an_answer_is_not_revived() {
 async fn a_turn_that_finishes_during_shutdown_is_not_revived() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = data_dir(&tmp);
-    // Working when the shutdown began; done by the time it was stopped.
     let core = assemble(
         &dir,
         HoldingHarness {
@@ -800,8 +757,6 @@ async fn a_turn_that_finishes_during_shutdown_is_not_revived() {
 async fn a_shutdown_mark_over_a_finished_turn_is_ignored() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = data_dir(&tmp);
-    // An engine that marked its working turns up front, one of which then
-    // finished before it was stopped.
     manufacture_crash(
         &dir,
         "long task",
@@ -817,7 +772,6 @@ async fn a_shutdown_mark_over_a_finished_turn_is_ignored() {
     core.shutdown().await;
 }
 
-/// An engine over `dir` in `scope`, its account signed out.
 fn assemble_signed_out(dir: &std::path::Path, scope: WorkspaceScope) -> EngineCore {
     let registry = HarnessRegistry::new();
     registry.register(Arc::new(HoldingHarness {
@@ -844,8 +798,6 @@ fn assemble_signed_out(dir: &std::path::Path, scope: WorkspaceScope) -> EngineCo
 async fn a_shutdown_after_sign_out_is_not_revived() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = data_dir(&tmp);
-    // The runtime's own shutdown decides, from the auth state: no caller
-    // has to remember to.
     let core = hold_a_turn_in(assemble_signed_out(&dir, WorkspaceScope::Synced), false).await;
     core.shutdown().await;
     drop(core);
@@ -862,7 +814,6 @@ async fn a_shutdown_after_sign_out_is_not_revived() {
 async fn a_signed_out_local_engine_still_revives_after_shutdown() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = data_dir(&tmp);
-    // Signed out is a local engine's normal state, not a sign-out.
     let core = hold_a_turn_in(
         assemble_signed_out(&dir, WorkspaceScope::Development),
         false,
@@ -882,8 +833,6 @@ async fn a_signed_out_local_engine_still_revives_after_shutdown() {
     core.shutdown().await;
 }
 
-/// A harness whose first `failures` starts are refused with `kind`, run
-/// from the CLI at `cli`.
 fn refusing(
     requests: &RequestLog,
     kind: std::io::ErrorKind,
@@ -911,7 +860,6 @@ async fn a_transient_start_failure_retries_with_backoff() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = data_dir(&tmp);
     let requests: RequestLog = Default::default();
-    // Antivirus holding a freshly updated CLI: two refused spawns.
     let cli = tmp.path().join("mock-cli");
     std::fs::write(&cli, b"updated just now").unwrap();
     let core = assemble(
@@ -942,7 +890,6 @@ async fn a_refused_permission_without_a_fresh_cli_surfaces_at_once() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = data_dir(&tmp);
     let requests: RequestLog = Default::default();
-    // A CLI that lost its execute bit, untouched for a day: no retry fixes it.
     let cli = tmp.path().join("mock-cli");
     let file = std::fs::File::create(&cli).unwrap();
     file.set_modified(std::time::SystemTime::now() - Duration::from_secs(24 * 60 * 60))
@@ -1013,7 +960,6 @@ async fn a_resume_the_provider_rejects_retries_in_a_fresh_session() {
         wait_for(|| complete_assistant_count(&core) == 1, "first turn").await;
         core.shutdown().await;
     }
-    // The provider has since lost that conversation (its store was wiped).
     let core = assemble(
         &dir,
         ScriptedHarness {
@@ -1049,7 +995,6 @@ async fn a_resume_the_provider_rejects_retries_in_a_fresh_session() {
             log[2].prompt
         );
     }
-    // The fresh session replaces the dead id: the next turn resumes it.
     queue_run(&core, "third", "msg-user-3");
     wait_for(|| complete_assistant_count(&core) == 3, "third turn").await;
     assert_eq!(
@@ -1092,9 +1037,6 @@ async fn corrupt_session_fallback_replays_prior_history_via_turn_control() {
             let recovered = controls.turn.take_recovery_prompt();
             self.recovered_prompts.lock().unwrap().push(recovered.clone());
             let events = if request.resume.is_some() {
-                // Simulate an ACP driver hitting a corrupt trajectory DB on
-                // session/resume, opening a fresh session, and replaying the
-                // host-prepared recovery prompt.
                 let delivered = recovered.unwrap_or(request.prompt);
                 completed_turn("hs-recovered", &format!("replayed:{delivered}"))
             } else {
@@ -1132,7 +1074,6 @@ async fn corrupt_session_fallback_replays_prior_history_via_turn_control() {
             && replay.ends_with("\n\nwhat was the code?"),
         "unexpected recovery prompt: {replay}"
     );
-    // The current user message itself must not be duplicated inside <conversation>.
     let conv_section = replay.split("</conversation>").next().unwrap();
     assert!(
         !conv_section.contains("what was the code?"),
@@ -1149,7 +1090,6 @@ async fn a_rejected_resume_in_a_switched_chat_starts_fresh_and_says_so() {
     let pi_log: RequestLog = Default::default();
     let registry = HarnessRegistry::new();
     registry.register(Arc::new(ScriptedHarness::completing(&mock_log, "hs-mock")));
-    // Pi's first session is lost after a while; every later one sticks.
     registry.register(Arc::new(AsProvider {
         id: HarnessId::Pi,
         cli: None,
@@ -1180,14 +1120,12 @@ async fn a_rejected_resume_in_a_switched_chat_starts_fresh_and_says_so() {
                 .await
                 .unwrap();
             wait_for(|| complete_assistant_count(core) == replies, prompt).await;
-            // The provider marks ride the Done; let them land.
             tokio::time::sleep(Duration::from_millis(30)).await;
         }
     };
     turn(HarnessId::Mock, "one", "msg-user-1", 1).await;
     turn(HarnessId::Pi, "two", "msg-user-2", 2).await;
     turn(HarnessId::Mock, "three", "msg-user-3", 3).await;
-    // Back on Pi: the chat's record of Pi's session names `hs-pi`, gone now.
     turn(HarnessId::Pi, "four", "msg-user-4", 4).await;
     {
         let log = pi_log.lock().unwrap();
@@ -1202,16 +1140,12 @@ async fn a_rejected_resume_in_a_switched_chat_starts_fresh_and_says_so() {
         notes.iter().any(|n| n.contains("starts a new one")),
         "the reply says the session started over: {notes:?}"
     );
-    // The new session replaces the dead one.
     turn(HarnessId::Mock, "five", "msg-user-5", 5).await;
     turn(HarnessId::Pi, "six", "msg-user-6", 6).await;
     assert_eq!(pi_log.lock().unwrap()[3].resume.as_deref(), Some("hs-pi-2"));
     core.shutdown().await;
 }
 
-/// Holds a dispatch inside its own awaits, before its run starts: the
-/// engine reads the harness's CLI there (`binary_identity`), so the first
-/// CLI lookup once armed blocks until released.
 #[derive(Clone, Default)]
 struct DispatchGate {
     armed: Arc<std::sync::atomic::AtomicBool>,
@@ -1241,7 +1175,6 @@ impl DispatchGate {
     }
 }
 
-/// A [`ScriptedHarness`] whose CLI lookup passes through a [`DispatchGate`].
 struct GatedHarness {
     gate: DispatchGate,
     script: ScriptedHarness,
@@ -1278,7 +1211,6 @@ impl Harness for GatedHarness {
     ) -> Result<BoxStream<'static, Result<AgentEvent, HarnessError>>, HarnessError> {
         let gate = self.gate.clone();
         let started = self.script.run(request, controls).await;
-        // The next dispatch (the retry of a failed start) is held.
         if started.is_err() {
             gate.arm();
         }
@@ -1312,8 +1244,6 @@ async fn a_stop_between_a_failed_start_and_its_retry_ends_the_turn() {
     );
     pre_title(&core);
     queue_run(&core, "hello", "msg-user-1");
-    // The failed run is gone and its retry not started yet: no run is live
-    // for the Stop to find.
     wait_for(|| gate.entered(), "the retry to be on its way").await;
     assert!(!core.sessions.has_run(CHAT));
     core.sessions.interrupt(CHAT).await.unwrap();
@@ -1343,7 +1273,6 @@ async fn a_shutdown_during_a_start_retry_starts_nothing_and_revives_on_boot() {
     pre_title(&core);
     queue_run(&core, "hello", "msg-user-1");
     wait_for(|| !requests.lock().unwrap().is_empty(), "the failed start").await;
-    // Inside the retry's backoff.
     core.shutdown().await;
     settle().await;
     assert_eq!(
@@ -1381,7 +1310,6 @@ async fn a_revival_yields_to_a_message_sent_while_it_was_on_its_way() {
     );
     let requests: RequestLog = Default::default();
     let gate = DispatchGate::default();
-    // Boot recovery's revival is held before its run starts.
     gate.arm();
     let core = assemble(
         &dir,
@@ -1391,7 +1319,6 @@ async fn a_revival_yields_to_a_message_sent_while_it_was_on_its_way() {
         },
     );
     wait_for(|| gate.entered(), "the revival to be on its way").await;
-    // Meanwhile the user sends something new.
     core.sessions
         .dispatch(
             CHAT,
@@ -1418,8 +1345,6 @@ async fn a_revival_yields_to_a_message_sent_while_it_was_on_its_way() {
     core.shutdown().await;
 }
 
-/// A sign-out's shutdown that dies before it reached a turn (killed in its
-/// serial terminate loop) still never revives that turn.
 #[test]
 fn a_sign_out_shutdown_that_dies_midway_revives_nothing() {
     let tmp = tempfile::tempdir().unwrap();
@@ -1472,8 +1397,6 @@ fn a_stop_the_engine_dies_before_settling_is_not_revived() {
     {
         let engine = tokio::runtime::Runtime::new().unwrap();
         engine.block_on(async {
-            // A harness slow to let go: the stopped run settles only after
-            // its grace period.
             let core = assemble(
                 &dir,
                 HoldingHarness {
@@ -1488,7 +1411,6 @@ fn a_stop_the_engine_dies_before_settling_is_not_revived() {
             core.doc_host.flush_all();
             drop(core);
         });
-        // The engine dies before the stopped run has closed its journal.
         engine.shutdown_timeout(Duration::from_millis(100));
     }
     assert!(

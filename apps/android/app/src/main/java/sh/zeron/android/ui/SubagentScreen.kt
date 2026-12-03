@@ -59,34 +59,24 @@ import uniffi.zeron_core.SubagentRow
 import uniffi.zeron_core.SubagentState
 import uniffi.zeron_core.modelLabel
 
-/** Subagent labels shared by the companions sheet and the subagent page. */
 object SubagentFormat {
-    /** `claude-haiku-5` → "Haiku 5"; Claude's bare aliases capitalized. */
     fun model(id: String): String {
         val lower = id.lowercase()
         if (lower in listOf("haiku", "sonnet", "opus")) return lower.replaceFirstChar { it.uppercase() }
         val harness = if (lower.startsWith("claude")) "claude-code" else if (lower.startsWith("gpt")) "codex" else ""
         val label = runCatching { modelLabel(harness, id) }.getOrDefault(id)
         if (label != id || !lower.startsWith("claude-")) return label
-        // An id the catalog doesn't know yet: `claude-haiku-5` → "Haiku 5".
         val words = lower.removePrefix("claude-").split('-')
         val family = words.firstOrNull()?.replaceFirstChar { it.uppercase() } ?: return label
         val version = words.drop(1).takeWhile { it.length <= 2 && it.all(Char::isDigit) }.joinToString(".")
         return if (version.isEmpty()) family else "$family $version"
     }
 
-    /** "Haiku 5 · Explore". */
     fun detail(row: SubagentRow): String = listOfNotNull(row.model?.let(::model), row.kind).joinToString(" · ")
 
     fun elapsedSince(startedAtMs: Long, now: Long = System.currentTimeMillis()): String = elapsed(maxOf(0L, (now - startedAtMs) / 1000))
 }
 
-/**
- * What a subagent is doing (or did): its own transcript, read-only, live
- * while it runs (iOS `SubagentViewController`). A bar at the bottom says how
- * it's going — working and for how long, done, or failed — and that it runs
- * on its own. Subagents it spawns open the same way, one level in.
- */
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 fun SubagentScreen(
@@ -100,7 +90,6 @@ fun SubagentScreen(
 ) {
     val client by model.client.collectAsState()
     val core = client ?: return
-    // The root chat runs it, and its spawn list says how it's doing.
     val rootChatId = remember(docId) { docId.substringBefore("--sub--").ifEmpty { parentId } }
     val transcript = remember(docId) { TranscriptState() }
     var unavailable by remember { mutableStateOf(false) }
@@ -111,7 +100,6 @@ fun SubagentScreen(
         onDispose { transcript.close() }
     }
     val seenRows by remember { derivedStateOf { (transcript.frame?.rowCount() ?: 0u) > 0u } }
-    // Nothing arrives (host offline, doc gone): say so instead of spinning.
     LaunchedEffect(docId) {
         delay(10_000)
         if (!seenRows) unavailable = true
@@ -166,7 +154,6 @@ fun SubagentScreen(
     }
 }
 
-/** The subagent page's bottom bar: status glyph, what it's doing, how long. */
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 private fun SubagentStatusBar(state: SubagentState?, detail: String, startedAtMs: Long?, modifier: Modifier = Modifier) {

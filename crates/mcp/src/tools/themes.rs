@@ -1,9 +1,3 @@
-//! Theme tools: read, make, change, delete and wear the colours Zeron's
-//! window wears (the engine's `ListThemes` … `UseTheme`, over this device's
-//! theme files). A theme is data: no tool here asks the person, and only
-//! the person's own themes can be changed. The guide is
-//! apps/zgx/docs/themes.md, which `list_themes` links.
-
 use serde_json::{Value, json};
 use zeron_rpc::{RpcError, methods};
 
@@ -18,7 +12,6 @@ pub(super) const USE_THEME: &str = "use_theme";
 
 pub(super) const NAMES: [&str; 6] = [LIST_THEMES, GET_THEME, CREATE_THEME, UPDATE_THEME, DELETE_THEME, USE_THEME];
 
-/// A palette's fields, said once for every tool that takes one.
 macro_rules! palette_said {
     () => {
         "A palette is one scheme's colours, each \"#rrggbb\" (or \"#rrggbbaa\"): background (the window), raised (chips, selected rows), text, muted, faint (three text inks), accent, danger, warning, success, and syntax: 12 code colours in this order: comment, keyword, string, number, type, function, property, variable, punctuation, tag, attribute, invalid. Optional: shell (sidebar and title bar), card, terminal (its background) and ansi (16 terminal colours). Example dark palette: {\"background\":\"#14181f\",\"raised\":\"#232a35\",\"text\":\"#d8dee9\",\"muted\":\"#a3acb9\",\"faint\":\"#7c8594\",\"accent\":\"#7aa2f7\",\"danger\":\"#f7768e\",\"warning\":\"#e0af68\",\"success\":\"#9ece6a\",\"syntax\":[\"#5c6773\",\"#c792ea\",\"#c3e88d\",\"#f78c6c\",\"#ffcb6b\",\"#82aaff\",\"#d8dee9\",\"#d8dee9\",\"#a3acb9\",\"#f7768e\",\"#ffcb6b\",\"#f7768e\"]}. The window keeps text and code readable: `adjusted` in the reply lists any colour it wears darker or lighter than given."
@@ -116,8 +109,6 @@ fn plain(error: RpcError) -> String {
 }
 
 impl Tools {
-    /// A theme tool: its arguments go to the engine as they are (it reads
-    /// and checks them, saying what's wrong in words to fix it by).
     pub(super) async fn themes(&self, tool: &str, args: Value) -> Result<Value, String> {
         let args = if args.is_null() { json!({}) } else { args };
         if !args.is_object() {
@@ -148,8 +139,6 @@ mod tests {
     use std::sync::Arc;
     use zeron_rpc::{RpcReply, RpcService, memory_client};
 
-    /// The engine's theme half, on a data dir of its own: the catalogue it
-    /// answers from, as the engine does.
     struct Engine {
         dir: PathBuf,
     }
@@ -203,21 +192,18 @@ mod tests {
         let got = tools.call(GET_THEME, json!({ "id": "custom-ink" })).await.unwrap();
         assert_eq!(got["dark"], palette("tokyo-night"), "as given");
         assert_eq!(got["editable"], true);
-        // Read, changed, saved back.
         let mut dark = got["dark"].clone();
         dark["accent"] = json!("#ff3e9a");
         let changed = tools.call(UPDATE_THEME, json!({ "id": "custom-ink", "name": "Ink Pink", "dark": dark })).await.unwrap();
         assert_eq!(changed["variants"]["dark"], "custom-ink-dark");
         let again = tools.call(GET_THEME, json!({ "id": "custom-ink" })).await.unwrap();
         assert_eq!((again["name"].as_str(), again["dark"]["accent"].as_str()), (Some("Ink Pink"), Some("#ff3e9a")));
-        // Worn: list_themes says so.
         let used = tools.call(USE_THEME, json!({ "id": "custom-ink" })).await.unwrap();
         assert_eq!(used["chosen"], json!({ "light": "custom-ink-light", "dark": "custom-ink-dark" }));
         let listed = tools.call(LIST_THEMES, json!({})).await.unwrap();
         let ink = listed["themes"].as_array().unwrap().iter().find(|t| t["id"] == "custom-ink").unwrap();
         assert_eq!(ink["in_use"], json!(["light", "dark"]));
         assert_eq!(listed["wearing"]["dark"]["variant"], "custom-ink-dark");
-        // Gone, and its schemes back to the default.
         assert_eq!(tools.call(DELETE_THEME, json!({ "id": "custom-ink" })).await.unwrap(), json!({ "deleted": "custom-ink" }));
         let listed = tools.call(LIST_THEMES, json!({})).await.unwrap();
         assert_eq!(listed["wearing"]["dark"]["variant"], "zeron-dark");
@@ -237,7 +223,6 @@ mod tests {
             let err = tools.call(tool, args).await.unwrap_err();
             assert!(err.contains("built in") && err.contains("create_theme"), "{tool}: {err}");
         }
-        // A copy is yours.
         let copy = tools.call(CREATE_THEME, json!({ "name": "My Gruvbox", "light": gruvbox["light"], "dark": gruvbox["dark"] })).await.unwrap();
         assert_eq!(tools.call(GET_THEME, json!({ "id": copy["id"] })).await.unwrap()["editable"], true);
         let err = tools.call(USE_THEME, json!({ "id": "dracula", "slot": "light" })).await.unwrap_err();

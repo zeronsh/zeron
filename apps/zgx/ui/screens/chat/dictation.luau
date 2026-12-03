@@ -1,14 +1,5 @@
--- Dictation: hold the microphone or its shortcut, speak, let go, and the words
--- land in the draft you can still edit (src/dictation.rs records and
--- transcribes; Settings → Voice turns it on). Typing on meanwhile is fine: the
--- words land where the caret is when they arrive. Only another chat, or the
--- draft sent or cleared, throws them away; Send waits for them.
---
---   local dictation = Dictation.bind(draft, key, blocked, "main")
---   ds.Composer { dictation = dictation, … }
---
--- `key` names what the draft belongs to (another chat, another queued message:
--- another key), `blocked` says it can't be dictated into now.
+-- Dictation: hold the microphone or its shortcut, speak, let go, and the words land in the draft you can still edit (src/dictation.rs records and transcribes; Set
+
 local Button = require("@ds/button")
 local Icon = require("@ds/icon")
 local toast = require("@ds/toast")
@@ -22,12 +13,7 @@ M.active = ui.computed(function(): boolean
 	local p = M.state:get().phase
 	return p == "starting" or p == "listening" or p == "finalizing" or p == "late"
 end)
--- The voice bar's waveform: the microphone's loudness, one bar a 60 ms slot,
--- newest first (0 to 1), from the host as each slot fills while listening.
--- On its own, so what reads `state` doesn't run again at each slot.
 M.levels = ui.shared("dictation_levels", {} :: { number })
--- starting, listening or finalizing (else what it last was): the waveform's
--- mode, apart from the rest of `state`. Late is finalizing still.
 M.phase = ui.computed(function(): string
 	local p = M.state:get().phase
 	return if p == "late" then "finalizing" else p
@@ -52,7 +38,6 @@ local send_pressed = false
 
 local function valid(p: any): boolean
 	if binding == nil or p.binding ~= binding or binding.key() ~= p.key or binding.blocked() then return false end
-	-- (Sent, or cleared: not the draft the words were for.)
 	if p.text ~= "" and binding.value:peek() == "" then return false end
 	return binding.editor:peek() ~= nil
 end
@@ -92,8 +77,6 @@ function M.before_send(target: string?): boolean
 	return M.active:peek()
 end
 
--- How long the model stays ready after a dictation (Settings → Voice). (A
--- window with no dictation host, a fixture's, has nothing to tell.)
 ui.effect(function()
 	local seconds = prefs.dictation_keep:get()
 	pcall(function()
@@ -101,7 +84,6 @@ ui.effect(function()
 	end)
 end)
 
--- The model in use (Settings → Voice): another one loaded goes at once.
 ui.effect(function()
 	local model = prefs.dictation_model:get()
 	pcall(function()
@@ -109,13 +91,9 @@ ui.effect(function()
 	end)
 end)
 
--- Holding. A tap explains the gesture; it never inserts or sends anything.
 local TAP = 300
 local starting, held, since = false, false, 0
 local from_shortcut = ui.state("dictation_shortcut_held", false)
--- The shortcut's key (⌘D's D) until it comes up. Let go of ⌘ first and the
--- key, still down, repeats as a bare "d": typed into the draft, it would
--- throw the words away. Its repeats are swallowed; a fresh press types.
 local chord_key: string? = nil
 local function chord_part(e: any): boolean
 	return chord_key ~= nil and type(e.key) == "string" and string.lower(e.key) == chord_key
@@ -126,12 +104,10 @@ local function finish()
 	if starting or M.active:peek() then
 		local tap = ui.now() - since < TAP
 		op(if tap then "cancel" else "stop")
-		-- (Not while macOS asks for the microphone: nothing to explain.)
 		if tap and not M.state:peek().asking then toast.show { title = ui.t("chat.dictation.hold_hint"):get() } end
 	end
 end
 local function start(combo: string?, target: string?)
-	-- (Not on yet: Settings → Voice says how.)
 	if not prefs.dictation:peek() then route.settings("voice") return end
 	if starting or M.active:peek() then return end
 	starting, held, since = true, true, ui.now()
@@ -154,9 +130,6 @@ local function start(combo: string?, target: string?)
 		end
 	end)
 end
--- A Command chord may produce no key-up on macOS. Modifier state still
--- changes, including when the window loses focus. (Read now: the host
--- follows the keys only once something has, and ⌘ is down by the start.)
 local held_keys = ui.modifiers
 ui.effect(function()
 	if not from_shortcut:get() then return end
@@ -189,7 +162,6 @@ local function Mic(target: string): Node
 			if e.key == "Enter" or e.key == "Space" then finish(); return true end
 			return false
 		end,
-		-- An accessible click has no held press: once to start, again to finish.
 		on_click = function()
 			if ui.now() - released < 100 then return end
 			if M.active:peek() then op("stop") else start(nil, target) end
@@ -198,7 +170,6 @@ local function Mic(target: string): Node
 	}
 end
 
--- What `ds.Composer` takes as `dictation`.
 function M.bind(value: any, key: () -> string, blocked: () -> boolean, id: string): any
 	local own: any = {
 		editor = ui.ref(), value = value, key = key, blocked = blocked, id = id,
@@ -212,7 +183,6 @@ function M.bind(value: any, key: () -> string, blocked: () -> boolean, id: strin
 		cancel = M.cancel,
 		on_change = function() if pending and not valid(pending) then M.cancel() end end,
 		on_caret = function() if pending and not valid(pending) then M.cancel() end end,
-		-- (Pressing Send takes the focus; that's no reason to stop.)
 		on_blur = function() if not send_pressed and pending then M.cancel() end end,
 		on_send_press = function()
 			send_pressed = true
@@ -233,7 +203,6 @@ function M.bind(value: any, key: () -> string, blocked: () -> boolean, id: strin
 			return true
 		end,
 		before_send = function(): boolean return M.before_send(id) end,
-		-- `send`: the composer's own, set as it's built.
 	}
 	own.on_focus = function()
 		if binding ~= own then
@@ -244,7 +213,6 @@ function M.bind(value: any, key: () -> string, blocked: () -> boolean, id: strin
 	table.insert(bindings, own)
 	if binding == nil then binding = own end
 	ui.effect(function()
-		-- (Its edits followed, the draft not read.)
 		value:len()
 		key()
 		local no = blocked()
@@ -264,8 +232,6 @@ function M.bind(value: any, key: () -> string, blocked: () -> boolean, id: strin
 	return own
 end
 
--- The words into the draft, at its caret. Mid-composition (an IME's) they
--- wait for it to end: inserting would throw it away.
 local function composing(): boolean
 	local ok, yes = pcall(ui.call_sync, "dictation.composing")
 	return ok and yes == true
@@ -290,17 +256,12 @@ local function land(p: any, text: string)
 		op("cancel")
 		return
 	end
-	-- At the caret as the draft stands now (typing on was fine). One
-	-- paste is one native undo operation, selection replaced included.
 	local el = p.binding.editor:peek()
 	local now = p.binding.value:peek()
 	local a, b = el:selection_bytes()
 	a, b = math.min(a or #now, b or #now), math.max(a or #now, b or #now)
 	local applied = el:replace_selection(text)
 	if applied and p.send then
-		-- (The paste reaches the draft's state after this. Retiring the words
-		-- waits too: it runs the state's effect again, which would stop the
-		-- timer.)
 		local expected = string.sub(now, 1, a) .. text .. string.sub(now, b + 1)
 		ui.after(0, function()
 			if binding == p.binding and binding.key() == p.key and not binding.blocked() and binding.value:peek() == expected then
@@ -310,7 +271,7 @@ local function land(p: any, text: string)
 		end)
 		return
 	end
-	op("cancel") -- The words are in the draft: nothing keeps them.
+	op("cancel")
 end
 
 ui.effect(function()
@@ -321,7 +282,6 @@ ui.effect(function()
 	if s.phase == "final" then
 		land(p, s.text or "")
 	elseif s.phase == "late" then
-		-- Overdue, not over: the words still land if they come.
 		if not p.told then
 			p.told = true
 			toast.show { title = ui.t("chat.dictation.late"):get(), body = ui.t("chat.dictation.late_body"):get() }
