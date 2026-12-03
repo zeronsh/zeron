@@ -1571,7 +1571,7 @@ M.Sidebar = ui.component(function(props: Props): Node
 			else nil,
 	}
 	if card then
-		table.insert(holder, ui.div { absolute = true, left = 0, top = 0, w = ui.raw(5, "the window's gap"), h = ui.raw(42, "the top bar"), window_drag = true })
+		table.insert(holder, ui.div { absolute = true, left = 0, top = 0, w = ui.raw(5, "the window's gap"), h = ui.raw(props.top or ds.TitleBar.top_bar_height(), "the top bar"), window_drag = true })
 	end
 	table.insert(holder, bar)
 	table.insert(holder, rename_dialog())

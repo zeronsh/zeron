@@ -82,8 +82,8 @@
 			"lg": "0 12 32 0 #0000001f"
 		},
 		"font": {
-			"sans": "Geist",
-			"mono": "Geist Mono",
+			"sans": "{zeron.font.sans}",
+			"mono": "{zeron.font.mono}",
 			"size": { "xs": 11, "sm": 12, "md": 13, "lg": 15, "xl": 20, "xxl": 28 },
 			"line": { "xs": 14, "sm": 16, "md": 18, "lg": 20, "xl": 26, "xxl": 34 }
 		},
