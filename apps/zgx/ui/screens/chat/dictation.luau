@@ -205,6 +205,9 @@ function M.bind(value: any, key: () -> string, blocked: () -> boolean, id: strin
 		dictating = active_for(id),
 		mic = function(): Node return Mic(id) end,
 		levels = M.levels, phase = M.phase,
+		unlimited = function(): boolean
+			return prefs.dictation_model:get() == "elevenlabs-scribe"
+		end,
 		status = function(): string
 			local p = M.state:get().phase
 			return ui.t(if p == "finalizing" or p == "late" then "chat.dictation.transcribing" elseif p == "starting" then "chat.dictation.starting" else "ds.composer.listening"):get()
@@ -212,7 +215,7 @@ function M.bind(value: any, key: () -> string, blocked: () -> boolean, id: strin
 		cancel = M.cancel,
 		on_change = function() if pending and not valid(pending) then M.cancel() end end,
 		on_caret = function() if pending and not valid(pending) then M.cancel() end end,
-		on_blur = function() if not send_pressed and not mic_pressed and pending then M.cancel() end end,
+		on_blur = function() if not toggling() and not send_pressed and not mic_pressed and pending then M.cancel() end end,
 		on_send_press = function()
 			send_pressed = true
 			ui.after(0, function() send_pressed = false end)
@@ -248,7 +251,7 @@ function M.bind(value: any, key: () -> string, blocked: () -> boolean, id: strin
 		if pending and pending.binding == own and (no or not valid(pending)) then M.cancel() end
 	end)
 	ui.effect(function()
-		if ui.window.active:get() == false and pending then M.cancel() end
+		if not toggling() and ui.window.active:get() == false and pending then M.cancel() end
 	end)
 	ui.on_cleanup(function()
 		local at = table.find(bindings, own)

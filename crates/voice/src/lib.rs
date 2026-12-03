@@ -13,9 +13,12 @@ use std::{
 
 mod cloud;
 mod resample;
+mod sfx;
 pub use cloud::save_key;
 
 pub const MAX_SECONDS: usize = 60;
+pub const ONLINE_MAX_WORDS: usize = 1_500;
+pub const ONLINE_SAFETY_SECONDS: usize = 30 * 60;
 #[derive(serde::Deserialize, Clone)]
 pub struct Artifact {
     pub name: String,
@@ -375,14 +378,20 @@ struct Audio {
     failed: AtomicBool,
     full: AtomicBool,
     heard: AtomicBool,
+    seconds: usize,
 }
 impl Audio {
+    #[cfg(test)]
     fn with_capacity(capacity: usize) -> Self {
+        Self::lasting(capacity, MAX_SECONDS)
+    }
+    fn lasting(capacity: usize, seconds: usize) -> Self {
         Self {
             samples: Mutex::new(Vec::with_capacity(capacity)),
             failed: AtomicBool::new(false),
             full: AtomicBool::new(false),
             heard: AtomicBool::new(false),
+            seconds,
         }
     }
 }
@@ -412,7 +421,7 @@ where
 {
     if let Ok(mut samples) = a.samples.try_lock() {
         for frame in data.chunks_exact(channels) {
-            if samples.len() >= rate as usize * MAX_SECONDS {
+            if samples.len() >= rate as usize * a.seconds {
                 a.full.store(true, Ordering::Release);
                 break;
             }
@@ -495,17 +504,28 @@ pub struct Capture {
 }
 impl Capture {
     pub fn start(id: Option<&str>, level: Arc<AtomicU32>) -> Result<Self> {
+        Self::start_with_buffer(id, level, MAX_SECONDS, MAX_SECONDS)
+    }
+    pub(crate) fn start_streaming(id: Option<&str>, level: Arc<AtomicU32>) -> Result<Self> {
+        Self::start_with_buffer(id, level, 2, 15)
+    }
+    fn start_with_buffer(
+        id: Option<&str>,
+        level: Arc<AtomicU32>,
+        prealloc_seconds: usize,
+        cap_seconds: usize,
+    ) -> Result<Self> {
         let opened = OPENED.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if let Some((_, device)) = opened.filter(|(was, _)| Some(was.as_str()) == id)
             && let Ok(config) = device.default_input_config()
-            && let Ok(capture) = Self::open(&device, config, level.clone())
+            && let Ok(capture) = Self::open(&device, config, level.clone(), prealloc_seconds, cap_seconds)
         {
             return Ok(capture);
         }
         *OPENED.lock().unwrap_or_else(|e| e.into_inner()) = None;
         let (device, chosen) = input_device(id).context("No microphone available")?;
         let config = device.default_input_config()?;
-        let capture = Self::open(&device, config, level)?;
+        let capture = Self::open(&device, config, level, prealloc_seconds, cap_seconds)?;
         if let (Some(id), true) = (id, chosen) {
             *OPENED.lock().unwrap_or_else(|e| e.into_inner()) = Some((id.into(), device));
         }
@@ -515,10 +535,12 @@ impl Capture {
         device: &cpal::Device,
         config: cpal::SupportedStreamConfig,
         level: Arc<AtomicU32>,
+        prealloc_seconds: usize,
+        cap_seconds: usize,
     ) -> Result<Self> {
         let rate = config.sample_rate();
         let channels = config.channels() as usize;
-        let audio = Arc::new(Audio::with_capacity(rate as usize * MAX_SECONDS));
+        let audio = Arc::new(Audio::lasting(rate as usize * prealloc_seconds, cap_seconds));
         let a = audio.clone();
         let e = audio.clone();
         let err = move |_| e.failed.store(true, Ordering::Release);
@@ -603,7 +625,31 @@ impl Recording for Capture {
     }
 }
 
-const WARM_UP: Duration = Duration::from_millis(600);
+pub(crate) trait StreamingRecording {
+    fn sample_rate(&self) -> u32;
+    fn flowing(&self) -> bool;
+    fn failed(&self) -> bool;
+    fn drain_samples(&self) -> Vec<f32>;
+}
+impl StreamingRecording for Capture {
+    fn sample_rate(&self) -> u32 {
+        self.rate
+    }
+    fn flowing(&self) -> bool {
+        self.audio.heard.load(Ordering::Acquire)
+    }
+    fn failed(&self) -> bool {
+        self.audio.failed.load(Ordering::Acquire)
+    }
+    fn drain_samples(&self) -> Vec<f32> {
+        let mut samples = self.audio.samples.lock().unwrap_or_else(|e| e.into_inner());
+        let out = std::mem::take(&mut *samples);
+        self.audio.full.store(false, Ordering::Release);
+        out
+    }
+}
+
+pub(crate) const WARM_UP: Duration = Duration::from_millis(600);
 
 fn record<C: Recording>(
     job: &Job,
@@ -799,6 +845,16 @@ fn serve<C: Recording, M: Model>(
         }
         *running.lock().unwrap_or_else(|e| e.into_inner()) = Some(job.cancel.clone());
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if is_cloud(&job.dir) {
+                cached = None;
+                let manifest = model_for(&job.dir).context("No such speech model")?;
+                let cloud = cloud::Cloud::load(&job.dir, &manifest)?;
+                return cloud.realtime(
+                    &job,
+                    || Capture::start_streaming(job.device.as_deref(), job.level.clone()),
+                    sfx::play_limit_reached,
+                );
+            }
             run_job(
                 &job,
                 || start(&job),

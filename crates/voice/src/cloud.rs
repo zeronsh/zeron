@@ -1,10 +1,30 @@
 //! Online speech recognition: the recording goes to a provider (ElevenLabs
 //! Scribe) with the person's own API key, which stays in the model's folder
 //! on this device, readable by them alone.
-use anyhow::{Result, bail};
-use std::{fs::OpenOptions, io::Write, path::Path, time::Duration};
+use anyhow::{Context, Result, bail};
+use futures::{SinkExt, StreamExt};
+use std::{
+    fs::OpenOptions,
+    io::Write,
+    path::Path,
+    sync::atomic::Ordering,
+    time::{Duration, Instant},
+};
+use tokio_tungstenite::tungstenite::{
+    Message as WsMessage,
+    client::IntoClientRequest,
+    http::HeaderValue,
+};
 
-use crate::{Cancel, Manifest, cancelled_token, resample};
+use crate::{
+    Cancel, Event, Job, Manifest, ONLINE_MAX_WORDS, ONLINE_SAFETY_SECONDS, StreamingRecording,
+    WARM_UP, cancelled_token, resample,
+};
+
+const REALTIME_ENDPOINT: &str = "wss://api.elevenlabs.io/v1/speech-to-text/realtime";
+const REALTIME_MODEL: &str = "scribe_v2_realtime";
+const CHUNK_INTERVAL: Duration = Duration::from_millis(100);
+const FINAL_COMMIT_WAIT: Duration = Duration::from_millis(2_500);
 
 /// The file in the model's folder that holds the key.
 pub const KEY_FILE: &str = "api-key";
@@ -45,6 +65,7 @@ pub(crate) fn key(dir: &Path) -> Option<String> {
 pub struct Cloud {
     provider: String,
     key: String,
+    language: Option<String>,
 }
 impl Cloud {
     pub(crate) fn load(dir: &Path, m: &Manifest) -> Result<Self> {
@@ -54,7 +75,15 @@ impl Cloud {
         let Some(key) = key(dir) else {
             bail!("Add your {} API key in Settings → Voice.", m.name)
         };
-        Ok(Self { provider, key })
+        let language = match m.languages.as_slice() {
+            [one] => Some(one.clone()),
+            _ => None,
+        };
+        Ok(Self {
+            provider,
+            key,
+            language,
+        })
     }
     pub(crate) fn transcribe(
         &mut self,
@@ -68,6 +97,256 @@ impl Cloud {
             "elevenlabs" => self.elevenlabs(wav, cancel),
             other => bail!("Unknown speech provider: {other}"),
         }
+    }
+    pub(crate) fn realtime<C: StreamingRecording>(
+        &self,
+        job: &Job,
+        start: impl FnOnce() -> Result<C>,
+        on_limit: impl FnOnce(),
+    ) -> Result<Option<String>> {
+        match self.provider.as_str() {
+            "elevenlabs" => self.elevenlabs_realtime(
+                REALTIME_ENDPOINT,
+                ONLINE_MAX_WORDS,
+                Duration::from_secs(ONLINE_SAFETY_SECONDS as u64),
+                job,
+                start,
+                on_limit,
+            ),
+            other => bail!("Unknown speech provider: {other}"),
+        }
+    }
+    fn elevenlabs_realtime<C: StreamingRecording>(
+        &self,
+        endpoint: &str,
+        max_words: usize,
+        safety_limit: Duration,
+        job: &Job,
+        start: impl FnOnce() -> Result<C>,
+        on_limit: impl FnOnce(),
+    ) -> Result<Option<String>> {
+        if job.cancel.is_cancelled() || job.stop.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        let capture = start()?;
+        let rate = capture.sample_rate();
+        let mut resampler = resample::StreamResampler::new(rate)?;
+
+        let url = realtime_url(endpoint, self.language.as_deref());
+        let key = self.key.clone();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+
+        runtime.block_on(async move {
+            let mut request = url
+                .as_str()
+                .into_client_request()
+                .context("Invalid ElevenLabs realtime URL")?;
+            let mut key_header =
+                HeaderValue::from_str(&key).context("Invalid ElevenLabs API key")?;
+            key_header.set_sensitive(true);
+            request.headers_mut().insert("xi-api-key", key_header);
+
+            let opened = Instant::now();
+            let connect = tokio::time::timeout(
+                Duration::from_secs(15),
+                tokio_tungstenite::connect_async(request),
+            );
+            let (ws_stream, _) = tokio::select! {
+                biased;
+                _ = cancelled_token(&job.cancel) => return Ok(None),
+                res = connect => match res {
+                    Ok(Ok(pair)) => pair,
+                    Ok(Err(tokio_tungstenite::tungstenite::Error::Http(resp))) => {
+                        let status = resp.status().as_u16();
+                        let body = resp
+                            .body()
+                            .as_deref()
+                            .map(|b| String::from_utf8_lossy(b).into_owned())
+                            .unwrap_or_default();
+                        bail!(refusal(status, &body))
+                    }
+                    Ok(Err(_)) => bail!("Could not reach ElevenLabs. Check the connection."),
+                    Err(_) => bail!("ElevenLabs took too long to answer"),
+                },
+            };
+
+            while !capture.flowing()
+                && opened.elapsed() < WARM_UP
+                && !job.stop.load(Ordering::Acquire)
+                && !job.cancel.is_cancelled()
+                && !capture.failed()
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            if job.cancel.is_cancelled() {
+                return Ok(None);
+            }
+            if !job.stop.load(Ordering::Acquire) {
+                let _ = job.events.try_send(Event::Listening);
+            }
+
+            let (mut ws_tx, mut ws_rx) = ws_stream.split();
+            let mut acc = TranscriptAccumulator::default();
+            let mut sent_audio = false;
+            let mut limit_reached = false;
+            let mut tick = tokio::time::interval(CHUNK_INTERVAL);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let started = Instant::now();
+
+            let mut capture = Some(capture);
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = cancelled_token(&job.cancel) => {
+                        drop(capture.take());
+                        let _ = ws_tx.send(WsMessage::Close(None)).await;
+                        return Ok(None);
+                    }
+                    _ = tick.tick() => {
+                        let Some(cap) = capture.as_ref() else { break };
+                        if cap.failed() {
+                            drop(capture.take());
+                            let _ = ws_tx.send(WsMessage::Close(None)).await;
+                            bail!("Microphone disconnected. Your draft is safe.")
+                        }
+                        let raw = cap.drain_samples();
+                        if !raw.is_empty() && cap.flowing() {
+                            let pcm16k = resampler.push(&raw)?;
+                            if !pcm16k.is_empty() {
+                                sent_audio = true;
+                                let payload = audio_chunk_json(&pcm16k, false);
+                                if ws_tx.send(WsMessage::Text(payload)).await.is_err() {
+                                    drop(capture.take());
+                                    if !acc.text().is_empty() {
+                                        break;
+                                    }
+                                    bail!("ElevenLabs connection closed unexpectedly")
+                                }
+                            }
+                        }
+                        if job.stop.load(Ordering::Acquire) || started.elapsed() >= safety_limit {
+                            break;
+                        }
+                    }
+                    msg = ws_rx.next() => {
+                        match msg {
+                            Some(Ok(WsMessage::Text(txt))) => {
+                                match handle_server_message(&txt, &mut acc, false)? {
+                                    ServerAction::Continue => {}
+                                    ServerAction::Updated | ServerAction::Committed => {
+                                        if acc.word_count() >= max_words {
+                                            limit_reached = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            Some(Ok(WsMessage::Ping(p))) => {
+                                let _ = ws_tx.send(WsMessage::Pong(p)).await;
+                            }
+                            Some(Ok(WsMessage::Close(_))) | None => {
+                                drop(capture.take());
+                                if !acc.text().is_empty() {
+                                    break;
+                                }
+                                bail!("ElevenLabs connection closed unexpectedly")
+                            }
+                            Some(Ok(_)) => {}
+                            Some(Err(_)) => {
+                                drop(capture.take());
+                                if !acc.text().is_empty() {
+                                    break;
+                                }
+                                bail!("Could not reach ElevenLabs. Check the connection.")
+                            }
+                        }
+                    }
+                }
+            }
+
+            if job.cancel.is_cancelled() {
+                drop(capture.take());
+                let _ = ws_tx.send(WsMessage::Close(None)).await;
+                return Ok(None);
+            }
+
+            let tail_raw = if let Some(cap) = capture.take() {
+                let flowing = cap.flowing();
+                let failed = cap.failed();
+                let raw = cap.drain_samples();
+                drop(cap);
+                if failed {
+                    let _ = ws_tx.send(WsMessage::Close(None)).await;
+                    bail!("Microphone disconnected. Your draft is safe.")
+                }
+                if flowing && !limit_reached { raw } else { Vec::new() }
+            } else {
+                Vec::new()
+            };
+
+            if limit_reached {
+                on_limit();
+            }
+            let _ = job.events.try_send(Event::Finalizing);
+
+            let mut tail = if !tail_raw.is_empty() {
+                resampler.push(&tail_raw)?
+            } else {
+                Vec::new()
+            };
+            if !limit_reached && sent_audio {
+                tail.extend(resampler.flush()?);
+            }
+            if !tail.is_empty() {
+                sent_audio = true;
+            }
+
+            if sent_audio {
+                let commit_payload = audio_chunk_json(&tail, true);
+                let commit_sent = ws_tx.send(WsMessage::Text(commit_payload)).await.is_ok();
+                if commit_sent && (acc.has_partial() || !tail.is_empty() || acc.text().is_empty()) {
+                    let deadline = tokio::time::Instant::now() + FINAL_COMMIT_WAIT;
+                    loop {
+                        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                        if remaining.is_zero() {
+                            break;
+                        }
+                        tokio::select! {
+                            biased;
+                            _ = cancelled_token(&job.cancel) => {
+                                let _ = ws_tx.send(WsMessage::Close(None)).await;
+                                return Ok(None);
+                            }
+                            _ = tokio::time::sleep(remaining) => break,
+                            msg = ws_rx.next() => {
+                                match msg {
+                                    Some(Ok(WsMessage::Text(txt))) => {
+                                        match handle_server_message(&txt, &mut acc, true) {
+                                            Ok(ServerAction::Committed) => break,
+                                            Ok(_) => {}
+                                            Err(_) => break,
+                                        }
+                                    }
+                                    Some(Ok(WsMessage::Ping(p))) => {
+                                        let _ = ws_tx.send(WsMessage::Pong(p)).await;
+                                    }
+                                    Some(Ok(WsMessage::Close(_))) | None | Some(Err(_)) => break,
+                                    Some(Ok(_)) => {}
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            let _ = ws_tx.send(WsMessage::Close(None)).await;
+            if job.cancel.is_cancelled() {
+                return Ok(None);
+            }
+            Ok(Some(acc.text()))
+        })
     }
     fn elevenlabs(&self, wav: Vec<u8>, cancel: &Cancel) -> Result<String> {
         let boundary = format!("zeron-{:016x}", rand_u64());
@@ -206,9 +485,209 @@ fn rand_u64() -> u64 {
     h.finish()
 }
 
+fn realtime_url(endpoint: &str, language: Option<&str>) -> String {
+    let mut url = format!(
+        "{endpoint}?model_id={REALTIME_MODEL}&audio_format=pcm_16000&commit_strategy=vad"
+    );
+    if let Some(lang) = language
+        && !lang.is_empty()
+    {
+        url.push_str("&language_code=");
+        url.push_str(lang);
+    }
+    url
+}
+
+fn audio_chunk_json(samples_16k: &[f32], commit: bool) -> String {
+    let pcm = pcm16_le(samples_16k);
+    let b64 = base64_encode(&pcm);
+    serde_json::json!({
+        "message_type": "input_audio_chunk",
+        "audio_base_64": b64,
+        "commit": commit,
+        "sample_rate": 16_000,
+    })
+    .to_string()
+}
+
+fn pcm16_le(samples: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(samples.len() * 2);
+    for &s in samples {
+        out.extend_from_slice(&((s.clamp(-1.0, 1.0) * 32767.0) as i16).to_le_bytes());
+    }
+    out
+}
+
+fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(n & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+#[derive(Default)]
+struct TranscriptAccumulator {
+    committed: Vec<String>,
+    partial: String,
+}
+impl TranscriptAccumulator {
+    fn on_partial(&mut self, text: &str) {
+        self.partial = text.trim().to_owned();
+    }
+    fn on_committed(&mut self, text: &str) {
+        let trimmed = text.trim();
+        if !trimmed.is_empty() {
+            self.committed.push(trimmed.to_owned());
+        }
+        self.partial.clear();
+    }
+    fn has_partial(&self) -> bool {
+        !self.partial.is_empty()
+    }
+    fn word_count(&self) -> usize {
+        let committed_words: usize = self
+            .committed
+            .iter()
+            .map(|s| s.split_whitespace().count())
+            .sum();
+        committed_words + self.partial.split_whitespace().count()
+    }
+    fn text(&self) -> String {
+        let mut parts: Vec<&str> = self.committed.iter().map(|s| s.as_str()).collect();
+        if !self.partial.is_empty() {
+            parts.push(self.partial.as_str());
+        }
+        parts.join(" ")
+    }
+}
+
+enum ServerAction {
+    Continue,
+    Updated,
+    Committed,
+}
+
+fn handle_server_message(
+    raw: &str,
+    acc: &mut TranscriptAccumulator,
+    finalizing: bool,
+) -> Result<ServerAction> {
+    let Ok(json) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return Ok(ServerAction::Continue);
+    };
+    let kind = json["message_type"].as_str().unwrap_or("");
+    match kind {
+        "session_started" => Ok(ServerAction::Continue),
+        "partial_transcript" => {
+            if let Some(text) = json["text"].as_str() {
+                acc.on_partial(text);
+                return Ok(ServerAction::Updated);
+            }
+            Ok(ServerAction::Continue)
+        }
+        "committed_transcript" | "committed_transcript_with_timestamps" => {
+            if let Some(text) = json["text"].as_str() {
+                acc.on_committed(text);
+                return Ok(ServerAction::Committed);
+            }
+            Ok(ServerAction::Continue)
+        }
+        "commit_throttled" | "insufficient_audio_activity" => {
+            if finalizing {
+                Ok(ServerAction::Committed)
+            } else {
+                Ok(ServerAction::Continue)
+            }
+        }
+        "auth_error"
+        | "quota_exceeded"
+        | "rate_limited"
+        | "error"
+        | "transcriber_error"
+        | "input_error"
+        | "unaccepted_terms"
+        | "chunk_size_exceeded"
+        | "session_time_limit_exceeded" => {
+            if finalizing && !acc.text().is_empty() {
+                return Ok(ServerAction::Committed);
+            }
+            let detail = json["error"]
+                .as_str()
+                .or_else(|| json["message"].as_str())
+                .unwrap_or("");
+            bail!(ws_error(kind, detail))
+        }
+        _ => Ok(ServerAction::Continue),
+    }
+}
+
+fn ws_error(kind: &str, detail: &str) -> String {
+    match kind {
+        "auth_error" => {
+            "ElevenLabs rejected the API key. Check it in Settings → Voice.".into()
+        }
+        "quota_exceeded" => {
+            "Your ElevenLabs plan has run out of credits for dictation.".into()
+        }
+        "rate_limited" => {
+            "ElevenLabs is rate-limiting requests. Try again in a moment.".into()
+        }
+        _ => {
+            let trimmed = detail.trim();
+            if trimmed.is_empty() {
+                "ElevenLabs couldn't transcribe this recording.".into()
+            } else {
+                format!("ElevenLabs couldn't transcribe this recording: {trimmed}")
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU32},
+        mpsc,
+    };
+
+    struct MockStreamingCapture {
+        samples: Mutex<Vec<f32>>,
+        flowing: AtomicBool,
+        failed: AtomicBool,
+    }
+    impl StreamingRecording for MockStreamingCapture {
+        fn sample_rate(&self) -> u32 {
+            16_000
+        }
+        fn flowing(&self) -> bool {
+            self.flowing.load(Ordering::Acquire)
+        }
+        fn failed(&self) -> bool {
+            self.failed.load(Ordering::Acquire)
+        }
+        fn drain_samples(&self) -> Vec<f32> {
+            std::mem::take(&mut *self.samples.lock().unwrap())
+        }
+    }
     #[test]
     fn keys_are_kept_privately_and_trimmed() {
         let dir = tempfile::tempdir().unwrap();
@@ -265,5 +744,107 @@ mod tests {
         assert!(
             text.contains("filename=\"a.wav\"\r\nContent-Type: audio/wav\r\n\r\nRIFF\r\n--b--\r\n")
         );
+    }
+    #[test]
+    fn base64_encodes_standard_vectors() {
+        assert_eq!(base64_encode(b""), "");
+        assert_eq!(base64_encode(b"f"), "Zg==");
+        assert_eq!(base64_encode(b"fo"), "Zm8=");
+        assert_eq!(base64_encode(b"foo"), "Zm9v");
+        assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
+    }
+    #[test]
+    fn accumulator_tracks_committed_and_partial_words() {
+        let mut acc = TranscriptAccumulator::default();
+        acc.on_partial("hello world");
+        assert_eq!(acc.word_count(), 2);
+        acc.on_committed("hello world again");
+        assert_eq!(acc.word_count(), 3);
+        acc.on_partial("next sentence");
+        assert_eq!(acc.word_count(), 5);
+        assert_eq!(acc.text(), "hello world again next sentence");
+    }
+    #[test]
+    fn realtime_stops_at_word_limit_and_triggers_sfx_callback() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (addr, server_handle) = rt.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let handle = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                ws.send(WsMessage::Text(
+                    r#"{"message_type":"session_started","session_id":"s1"}"#.into(),
+                ))
+                .await
+                .unwrap();
+
+                while let Some(Ok(msg)) = ws.next().await {
+                    if let WsMessage::Text(txt) = msg {
+                        let v: serde_json::Value = serde_json::from_str(&txt).unwrap();
+                        if v["commit"].as_bool() == Some(true) {
+                            ws.send(WsMessage::Text(
+                                r#"{"message_type":"committed_transcript","text":"one two three four five"}"#.into(),
+                            ))
+                            .await
+                            .unwrap();
+                            break;
+                        } else {
+                            ws.send(WsMessage::Text(
+                                r#"{"message_type":"partial_transcript","text":"one two three four five"}"#.into(),
+                            ))
+                            .await
+                            .unwrap();
+                        }
+                    }
+                }
+            });
+            (addr, handle)
+        });
+
+        let cloud = Cloud {
+            provider: "elevenlabs".into(),
+            key: "sk_test".into(),
+            language: None,
+        };
+        let (events_tx, events_rx) = mpsc::sync_channel(8);
+        let job = Job {
+            dir: Default::default(),
+            stop: Arc::new(AtomicBool::new(false)),
+            cancel: Cancel::new(),
+            level: Arc::new(AtomicU32::new(0)),
+            device: None,
+            events: events_tx,
+        };
+        let limit_fired = Arc::new(AtomicBool::new(false));
+        let limit_flag = limit_fired.clone();
+        let endpoint = format!("ws://{addr}/v1/speech-to-text/realtime");
+        let result = cloud
+            .elevenlabs_realtime(
+                &endpoint,
+                5,
+                Duration::from_secs(30),
+                &job,
+                || {
+                    Ok(MockStreamingCapture {
+                        samples: Mutex::new(vec![0.2; 1_600]),
+                        flowing: AtomicBool::new(true),
+                        failed: AtomicBool::new(false),
+                    })
+                },
+                move || {
+                    limit_flag.store(true, Ordering::Release);
+                },
+            )
+            .unwrap();
+
+        rt.block_on(server_handle).unwrap();
+        assert_eq!(result.as_deref(), Some("one two three four five"));
+        assert!(limit_fired.load(Ordering::Acquire));
+        assert!(matches!(events_rx.try_recv().unwrap(), Event::Listening));
+        assert!(matches!(events_rx.try_recv().unwrap(), Event::Finalizing));
     }
 }
