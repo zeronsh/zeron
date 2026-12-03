@@ -12,7 +12,10 @@ export default function(pi) {
   pi.registerCommand('probe-input', {description:'Input dialog', handler: async (_args, ctx) => { const value = await ctx.ui.input('Probe input'); ctx.ui.notify(`answer:${value}`, 'info'); }});
   pi.registerProvider('zeron-probe', {
     baseUrl:'http://127.0.0.1:1', apiKey:'local-fake-key', api:'zeron-probe-api',
-    models:[{id:'mock', name:'Local mock', reasoning:true, input:['text'], cost:{input:0,output:0,cacheRead:0,cacheWrite:0}, contextWindow:128000,maxTokens:4096}],
+    models:[
+      {id:'mock', name:'Local mock', reasoning:true, input:['text','image'], cost:{input:0,output:0,cacheRead:0,cacheWrite:0}, contextWindow:128000,maxTokens:4096},
+      ...(existsSync('probe-model-gone') ? [] : [{id:'old', name:'Removed later', reasoning:true, input:['text'], cost:{input:0,output:0,cacheRead:0,cacheWrite:0}, contextWindow:128000,maxTokens:4096}]),
+    ],
     streamSimple(model, context, options) {
       const stream = new AssistantMessageEventStream();
       const plain = content => (typeof content === 'string' ? content : (content || []).filter(c=>c.type==='text').map(c=>c.text).join(''))
@@ -23,6 +26,9 @@ export default function(pi) {
       const system = text === 'system' ? 'system:'+[context.systemPrompt ?? []].flat().join('\n').includes('ZERON-PROBE-INSTRUCTIONS') : undefined;
       const tail = context.messages[context.messages.length - 1];
       const asked = tail?.role === 'toolResult' && tail.toolName === 'ask' ? 'ask-result:'+plain(tail.content) : undefined;
+      const echo = text === 'which-model' ? 'model:'+model.id
+        : text === 'images' ? 'images:'+(Array.isArray(last?.content) ? last.content.filter(c => c.type === 'image').length : 0)
+        : undefined;
       const batch = [];
       for (let i = context.messages.length - 1; i >= 0 && context.messages[i].role === 'user'; i--) {
         const content = plain(context.messages[i].content);
@@ -50,7 +56,7 @@ export default function(pi) {
         }
         msg.content.push({type:'text',text:''});
         stream.push({type:'text_start',contentIndex:0,partial:msg});
-        msg.content[0].text = 'MOCK:'+(asked ?? system ?? (gate ? batch.join('|') : text));
+        msg.content[0].text = 'MOCK:'+(asked ?? system ?? echo ?? (gate ? batch.join('|') : text));
         stream.push({type:'text_delta',contentIndex:0,delta:msg.content[0].text,partial:msg});
         stream.push({type:'text_end',contentIndex:0,content:msg.content[0].text,partial:msg});
         stream.push({type:'done',reason:'stop',message:msg});stream.end();

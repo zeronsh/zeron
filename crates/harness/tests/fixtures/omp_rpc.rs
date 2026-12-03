@@ -270,9 +270,23 @@ fn main() {
             ),
         },
     };
+    if resume.is_some()
+        && Path::new("saved-model-gone").exists()
+        && !args.iter().any(|a| a == "--model")
+    {
+        emit(
+            json!({"type":"notice","level":"error","message":"Could not restore model mock/gone","source":"session-model-restore"}),
+        );
+        std::process::exit(1);
+    }
     let v1_only = Path::new("v1-only").exists();
+    let input_limit = if Path::new("small-input").exists() {
+        2 * 1024 * 1024
+    } else {
+        64 * 1024 * 1024
+    };
     emit(
-        json!({"type":"ready","protocolVersion":1,"supportedProtocolVersions":if v1_only {json!([1])} else {json!([1,2])},"maxFrameBytes":MAX_FRAME,"maxReassembledFrameBytes":64 * 1024 * 1024}),
+        json!({"type":"ready","protocolVersion":1,"supportedProtocolVersions":if v1_only {json!([1])} else {json!([1,2])},"maxFrameBytes":MAX_FRAME,"maxReassembledFrameBytes":input_limit}),
     );
     emit(
         json!({"type":"extension_ui_request","id":"loaded","method":"notify","message":"extension loaded"}),
@@ -359,6 +373,15 @@ fn main() {
                     "system-prompt" => {
                         let at = args.iter().position(|a| a == "--append-system-prompt");
                         text = format!("system-prompt:{:?}", at.map(|i| args[i + 1].as_str()))
+                    }
+                    "images" => {
+                        text = format!("images:{}", v["images"].as_array().map_or(0, Vec::len))
+                    }
+                    "parse-error" => {
+                        emit(
+                            json!({"type":"response","command":"parse","success":false,"error":"Failed to parse command"}),
+                        );
+                        continue;
                     }
                     _ => {}
                 }
