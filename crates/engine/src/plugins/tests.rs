@@ -8188,3 +8188,144 @@ async fn plugins_cancelled_rescan_keeps_scan_lock_held_until_blocking_work_finis
         .unwrap();
     assert_eq!(gh["status"], "off", "github off preference must be preserved: {gh}");
 }
+
+#[tokio::test]
+async fn plugins_legacy_builtin_off_migrates_even_when_user_folder_shares_id() {
+    let f = fixture();
+    let shipped = f.data.join("app-plugins");
+    std::fs::create_dir_all(&shipped).unwrap();
+    write_plugin(&shipped, "git", serde_json::json!({ "name": "Git", "permissions": ["ui.add"] }), None);
+    write_plugin(&shipped, "github", serde_json::json!({ "name": "GitHub", "permissions": ["ui.add"] }), None);
+
+    // Pre-upgrade state: user plugins directory ALSO contains a conflicting
+    // `"github"` folder alongside a legacy (author_key: None, off: true) decision.
+    write_plugin(
+        f.plugins.plugins_dir(),
+        "github",
+        serde_json::json!({ "name": "User GitHub", "permissions": [] }),
+        None,
+    );
+    let mut legacy = State::default();
+    legacy.decisions.insert(
+        "github".into(),
+        status::Decision {
+            allowed: true,
+            author_key: None,
+            permissions: vec!["ui.add".into()],
+            content_hash: Some("deadbeef".into()),
+            off: true,
+            grants: None,
+            reask: false,
+        },
+    );
+    legacy.save(f.plugins.plugins_dir()).unwrap();
+
+    // First authoritative scan with both roots reporting `"github"` must copy
+    // the ambiguous legacy off decision into `builtin_off`, keep the user-side
+    // decision while the user folder exists, and keep the built-in off.
+    let upgraded = Plugins::new(&f.data, "dev-1");
+    call(
+        &upgraded,
+        methods::SET_BUILTIN_PLUGINS,
+        serde_json::json!({ "dir": shipped, "dev": true }),
+    )
+    .await
+    .unwrap();
+    let migrated = State::load(upgraded.plugins_dir());
+    assert!(migrated.builtin_off_migrated);
+    assert!(
+        migrated.builtin_off.contains("github"),
+        "ambiguous legacy off decision must copy into builtin_off: {migrated:?}"
+    );
+    assert!(
+        migrated.decisions.contains_key("github"),
+        "user-side decision must be retained while conflicting user folder exists"
+    );
+    let list = call(&upgraded, methods::LIST_PLUGINS, serde_json::json!({})).await.unwrap();
+    let builtin_gh = list["plugins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "github" && p["builtin"] == true)
+        .unwrap();
+    assert_eq!(builtin_gh["status"], "off");
+
+    // Removing the conflicting user folder later prunes the user-side decision
+    // while keeping the built-in disabled in `builtin_off`.
+    std::fs::remove_dir_all(upgraded.plugins_dir().join("github")).unwrap();
+    upgraded.rescan().await;
+    let after = State::load(upgraded.plugins_dir());
+    assert!(!after.decisions.contains_key("github"));
+    assert!(after.builtin_off.contains("github"));
+    let list_after = call(&upgraded, methods::LIST_PLUGINS, serde_json::json!({})).await.unwrap();
+    let builtin_gh_after = list_after["plugins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "github" && p["builtin"] == true)
+        .unwrap();
+    assert_eq!(
+        builtin_gh_after["status"], "off",
+        "built-in must stay off after conflicting user folder is removed: {builtin_gh_after}"
+    );
+}
+
+#[tokio::test]
+async fn plugins_stale_epoch_read_cannot_clear_newer_read_failure() {
+    let f = fixture();
+    let epoch_path = f.data.join(super::REVOCATION_EPOCH_FILE);
+    std::fs::write(&epoch_path, "0\n").unwrap();
+
+    // Pause Refresh A right after reading `Ok(0)` and before taking `snapshot`.
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    *f.plugins
+        .inner
+        .sync_epoch_before_snapshot_hook
+        .lock()
+        .unwrap() = Some(Box::new(move || {
+        let _ = entered_tx.send(());
+        let _ = release_rx.recv();
+    }));
+
+    let plugins_a = f.plugins.clone();
+    let thread_a = std::thread::spawn(move || plugins_a.sync_revocation_epoch_from_disk());
+    entered_rx.recv().expect("refresh A paused after reading Ok(0)");
+
+    // Replace `plugin-revocation-epoch` with a directory so any subsequent read
+    // fails deterministically across all platforms and user privileges.
+    std::fs::remove_file(&epoch_path).unwrap();
+    std::fs::create_dir(&epoch_path).unwrap();
+
+    // Start Refresh B concurrently: `revocation_epoch_io` must serialize B behind
+    // A's read-and-publish critical section so A cannot clear B's newer failure.
+    let plugins_b = f.plugins.clone();
+    let b_done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let b_done_flag = b_done.clone();
+    let thread_b = std::thread::spawn(move || {
+        let r = plugins_b.sync_revocation_epoch_from_disk();
+        b_done_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        r
+    });
+    std::thread::sleep(std::time::Duration::from_millis(25));
+    assert!(
+        !b_done.load(std::sync::atomic::Ordering::SeqCst),
+        "refresh B must serialize behind refresh A's read-and-publish critical section"
+    );
+
+    // Release A -> A publishes Ok(0) first, then B observes the unreadable epoch
+    // file and sets `revocation_epoch_unreadable = true` last.
+    release_tx.send(()).unwrap();
+    let _ = thread_a.join().unwrap();
+    let _ = thread_b.join().unwrap();
+    assert!(
+        f.plugins
+            .inner
+            .revocation_epoch_unreadable
+            .load(std::sync::atomic::Ordering::SeqCst),
+        "stale epoch read must NEVER clear a newer read failure"
+    );
+
+    // Clean up directory so tempdir cleanup is straightforward.
+    let _ = std::fs::remove_dir(&epoch_path);
+}

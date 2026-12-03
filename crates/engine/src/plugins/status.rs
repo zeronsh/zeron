@@ -361,6 +361,17 @@ fn parse_rollback_journal_strict(
 }
 
 impl State {
+    /// Fresh in-memory state when no pre-existing `.state.json` exists on disk:
+    /// already marked `builtin_off_migrated = true` so newly saved user-plugin
+    /// decisions sharing a future built-in ID are never misclassified as legacy
+    /// ≤0.3.23 built-in disable switches.
+    pub fn fresh() -> Self {
+        Self {
+            builtin_off_migrated: true,
+            ..Self::default()
+        }
+    }
+
     pub fn load_checked(plugins_dir: &Path) -> LoadState {
         match super::snapshot::load_and_recover_state_in_real_dir(
             plugins_dir,
@@ -386,7 +397,7 @@ impl State {
             super::snapshot::LoadRecovered::FileMissing { root_pin } => {
                 let root_pin = root_pin.with_state_provenance(false, None);
                 LoadState::Loaded {
-                    state: State::default(),
+                    state: State::fresh(),
                     journal_pending: false,
                     had_journal: false,
                     root_pin,

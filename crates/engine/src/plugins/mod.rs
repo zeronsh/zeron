@@ -876,11 +876,15 @@ struct Inner {
     /// write to deterministically test an external/concurrent key rotation.
     #[cfg(test)]
     auto_resign_before_write_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
-    /// Test-only one-shot hook invoked in `rescan_locked` right before taking
+    /// Test-only one-shot hook invoked in `rescan_with_guard` right before taking
     /// `self.inner.snapshot` to deterministically exercise concurrent epoch
     /// advances between `scan_blocking` and publication.
     #[cfg(test)]
     publish_before_snapshot_lock_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Test-only one-shot hook invoked in `sync_revocation_epoch_from_disk`
+    /// after reading the epoch file and before taking `self.inner.snapshot`.
+    #[cfg(test)]
+    sync_epoch_before_snapshot_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     account: Mutex<Option<AccountFn>>,
     links: Mutex<Option<Arc<zeron_rpc::LinkCache>>>,
     /// Serializes signing-key rotation/deletion against `auto_resign` manifest
@@ -930,6 +934,11 @@ struct Inner {
     /// strip owned-plugin outside-sandbox grants and persist
     /// `State::revocation_epoch == revocation_epoch` before granting or
     /// re-signing.
+    /// Serializes `<data_dir>/plugin-revocation-epoch` disk reads/writes with
+    /// their in-memory publication under `snapshot` so an older successful read
+    /// can never overwrite a newer read failure (or vice versa). Lock order is
+    /// always `resign_io` -> `state_io` -> `state` -> `revocation_epoch_io` -> `snapshot`.
+    revocation_epoch_io: Mutex<()>,
     revocation_epoch: AtomicU64,
     /// True when `<data_dir>/plugin-revocation-epoch` could not be read or
     /// parsed (fail closed: strip outside-sandbox grants and refuse re-signing
@@ -1493,7 +1502,7 @@ impl Plugins {
                     journal_pending,
                     Some(root_pin),
                 ),
-                status::LoadState::RootMissing => (State::default(), false, false, false, None),
+                status::LoadState::RootMissing => (State::fresh(), false, false, false, None),
                 status::LoadState::Unreadable(err) => {
                     tracing::warn!(
                         error = %err,
@@ -1577,6 +1586,8 @@ impl Plugins {
                 auto_resign_before_write_hook: Mutex::new(None),
                 #[cfg(test)]
                 publish_before_snapshot_lock_hook: Mutex::new(None),
+                #[cfg(test)]
+                sync_epoch_before_snapshot_hook: Mutex::new(None),
                 account: Mutex::new(None),
                 links: Mutex::new(None),
                 resign_io: Mutex::new(()),
@@ -1589,6 +1600,7 @@ impl Plugins {
                 journal_pending: AtomicBool::new(journal_pending),
                 deferred_resign: Mutex::new(initial_deferred_resign),
                 deferred_root_states: Mutex::new(HashMap::new()),
+                revocation_epoch_io: Mutex::new(()),
                 revocation_epoch: AtomicU64::new(revocation_epoch),
                 revocation_epoch_unreadable: AtomicBool::new(revocation_epoch_unreadable),
                 revocation_write_pending: AtomicBool::new(false),
@@ -2387,12 +2399,13 @@ impl Plugins {
         // `auto_resign` signer (dropped strictly before any `.await`).
         let epoch_record_result = {
             let _resign_guard = lock(&self.inner.resign_io);
-            match record_key_revocation_epoch(&self.inner.data_dir) {
-                Ok(epoch) => {
-                    // Synchronize the in-memory epoch advance with `snapshot`
-                    // publication so an in-flight scan built under an earlier
-                    // epoch can never publish stale grants after revocation.
-                    {
+            let record_res = {
+                let _epoch_io = lock(&self.inner.revocation_epoch_io);
+                match record_key_revocation_epoch(&self.inner.data_dir) {
+                    Ok(epoch) => {
+                        // Synchronize the in-memory epoch advance with `snapshot`
+                        // publication so an in-flight scan built under an earlier
+                        // epoch can never publish stale grants after revocation.
                         let _snap = lock(&self.inner.snapshot);
                         self.inner
                             .revocation_epoch
@@ -2403,28 +2416,31 @@ impl Plugins {
                         self.inner
                             .revocation_write_pending
                             .store(false, Ordering::SeqCst);
+                        Ok(())
                     }
-                    // Revoked already and revocation generation is now durable:
-                    // nothing to revoke on the edge, just never sign with the
-                    // old key again.
-                    signing::delete_key(&self.inner.data_dir);
-                    let _ = std::fs::remove_file(self.inner.data_dir.join(keys::REGISTRATION_FILE));
-                    Ok(())
+                    Err(error) => {
+                        let _snap = lock(&self.inner.snapshot);
+                        self.inner
+                            .revocation_write_pending
+                            .store(true, Ordering::SeqCst);
+                        Err(error)
+                    }
                 }
-                Err(error) => Err(error),
+            };
+            if record_res.is_ok() {
+                // Revoked already and revocation generation is now durable:
+                // nothing to revoke on the edge, just never sign with the
+                // old key again.
+                signing::delete_key(&self.inner.data_dir);
+                let _ = std::fs::remove_file(self.inner.data_dir.join(keys::REGISTRATION_FILE));
             }
+            record_res
         };
         if let Err(error) = epoch_record_result {
             tracing::warn!(
                 %error,
                 "plugins: couldn't durably record key revocation generation; keeping old key until retry"
             );
-            {
-                let _snap = lock(&self.inner.snapshot);
-                self.inner
-                    .revocation_write_pending
-                    .store(true, Ordering::SeqCst);
-            }
             let this = self.clone();
             let _ = tokio::task::spawn_blocking(move || {
                 this.strip_in_memory_outside_sandbox();
@@ -2711,11 +2727,6 @@ impl Plugins {
             // `Status::On`, `allowed`, and `snapshot` grants.
             state.own.clear();
         }
-        let user_present: Option<std::collections::BTreeSet<String>> = pruned_user
-            .pinned
-            .as_ref()
-            .ok()
-            .map(|(_, names)| names.iter().cloned().collect());
         let cache = lock(&self.inner.cache).clone();
         let failed = lock(&self.inner.lookup_failed).clone();
         let prior_entries = lock(&self.inner.snapshot).entries.clone();
@@ -2840,21 +2851,18 @@ impl Plugins {
             }
         };
 
-        let builtin_off_for = |id: &str, entries: &[Entry]| -> bool {
+        let builtin_off_for = |id: &str, _entries: &[Entry]| -> bool {
             if state_unreadable {
                 return true;
             }
-            let user_has_id = user_present.as_ref().is_some_and(|u| u.contains(id))
-                || entries.iter().any(|e| !e.item.builtin && e.item.id == id);
             if state.builtin_off_migrated {
                 state.builtin_off.contains(id)
             } else {
                 state.builtin_off.contains(id)
-                    || (!user_has_id
-                        && state
-                            .decisions
-                            .get(id)
-                            .is_some_and(|d| d.off && d.author_key.is_none()))
+                    || state
+                        .decisions
+                        .get(id)
+                        .is_some_and(|d| d.off && d.author_key.is_none())
             }
         };
 
@@ -3253,9 +3261,17 @@ impl Plugins {
     }
 
     /// Re-read `<data_dir>/plugin-revocation-epoch` from disk and return `true`
-    /// if the observed monotonic generation strictly increased.
+    /// if the observed monotonic generation strictly increased. Serialized under
+    /// `revocation_epoch_io` so an older successful read can never clear a newer
+    /// read failure (or vice versa).
     fn sync_revocation_epoch_from_disk(&self) -> bool {
-        match read_revocation_epoch(&self.inner.data_dir) {
+        let _epoch_io = lock(&self.inner.revocation_epoch_io);
+        let read_result = read_revocation_epoch(&self.inner.data_dir);
+        #[cfg(test)]
+        if let Some(hook) = lock(&self.inner.sync_epoch_before_snapshot_hook).take() {
+            hook();
+        }
+        match read_result {
             Ok(disk_epoch) => {
                 let _snap = lock(&self.inner.snapshot);
                 self.inner
@@ -3983,16 +3999,20 @@ impl Plugins {
             {
                 // Migrate legacy ≤0.3.23 built-in `off` decisions recorded in
                 // `decisions` before `builtin_off` was separated from user
-                // trust grants, preserving any same-ID user plugin decision.
+                // trust grants. When a user folder shares the same ID, copy the
+                // disable choice into `builtin_off` while retaining the user-side
+                // decision so removing the conflicting user folder later still
+                // keeps the built-in disabled.
                 for id in builtins {
-                    if !users.contains(id)
-                        && state
-                            .decisions
-                            .get(id)
-                            .is_some_and(|d| d.off && d.author_key.is_none())
+                    if state
+                        .decisions
+                        .get(id)
+                        .is_some_and(|d| d.off && d.author_key.is_none())
                     {
                         state.builtin_off.insert(id.clone());
-                        state.decisions.remove(id);
+                        if !users.contains(id) {
+                            state.decisions.remove(id);
+                        }
                     }
                 }
                 state.builtin_off_migrated = true;
