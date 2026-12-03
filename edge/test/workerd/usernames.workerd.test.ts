@@ -365,6 +365,9 @@ describe("the public card", () => {
     await claim("user_limit_read", "limitread");
     const read = (ip: string, path = "/cards/limitread") =>
       SELF.fetch(`https://edge.test${path}`, { headers: { "cf-connecting-ip": ip } });
+    const windowMs = 60_000;
+    const left = windowMs - (Date.now() % windowMs);
+    if (left < 25_000) await new Promise((resolve) => setTimeout(resolve, left + 100));
     const statuses = [];
     for (let i = 0; i < 60; i++) statuses.push((await read("203.0.113.7", i % 2 ? "/cards/limitread" : `/@probe${i}`)).status);
     expect(statuses.filter((s) => s === 429)).toEqual([]);
@@ -375,7 +378,7 @@ describe("the public card", () => {
     expect(await blocked.json()).toEqual({ error: "rate_limited" });
     expect((await read("203.0.113.7", "/@limitread/player")).status).toBe(429);
     expect((await read("198.51.100.9")).status).toBe(200);
-  });
+  }, 90_000);
 
   it("answers 404 for a name no one holds, and for one that can't be", async () => {
     for (const path of ["/cards/nobodyatall", "/cards/x", "/cards/a%20b", "/cards/", "/cards/a/b"]) {
