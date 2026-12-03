@@ -5989,6 +5989,11 @@ async fn run_session(session: Session) {
     let mut preempt_sent = false;
     let mut preempt_deadline: Option<tokio::time::Instant> = None;
     let mut progress_seq: u64 = 0;
+    // Antigravity loses a `session/cancel` that arrives before its turn has
+    // shown progress (verified live, 1.5.2: a steer 1.5 s into a Gemini 4
+    // Neon turn went unanswered until the preempt timed out; one at 6 s
+    // settled at once). Its preempt waits for the turn's first progress.
+    let cancel_waits_for_progress = harness == HarnessId::Antigravity;
     let mut interrupted = false;
     let mut interrupt_sent = false;
     let mut stopping = false;
@@ -6342,6 +6347,7 @@ async fn run_session(session: Session) {
                         && !preempt_sent
                         && turn.is_some()
                         && open_tools.is_empty()
+                        && (!cancel_waits_for_progress || progress_seq == prompt_seq)
                     {
                         client.notify("session/cancel", Some(cancel_params(harness, &session_id)));
                         preempt_sent = true;
@@ -6805,6 +6811,7 @@ async fn run_session(session: Session) {
                         if preempt_pending
                             && !preempt_sent
                             && open_tools.is_empty()
+                            && (!cancel_waits_for_progress || progress_seq == prompt_seq)
                         {
                             client.notify("session/cancel", Some(cancel_params(harness, &session_id)));
                             preempt_sent = true;
