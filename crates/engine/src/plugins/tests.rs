@@ -4791,6 +4791,7 @@ async fn plugins_new_plugin_rollback_clears_ownership_and_preserves_replacement_
     // RETAINED (never unlinked until `previous` has been durably restored to
     // `.state.json`), `state.own` stays clean, and `state_dirty=true` until
     // recovery/reconciliation heals `.state.json`.
+    f.plugins.rescan().await;
     let state_blocker = f.plugins.plugins_dir().join(super::status::STATE_FILE);
     std::fs::create_dir(&state_blocker).unwrap();
     std::fs::write(state_blocker.join("block"), "1").unwrap();
@@ -5491,6 +5492,7 @@ async fn plugins_new_plugin_rollback_clears_ownership_and_preserves_replacement_
 #[tokio::test]
 async fn plugins_round22_journal_scrub_root_swap_probe_resign_and_reinstall_rollback() {
     let f = fixture();
+    f.plugins.rescan().await;
     let (test_key, _) = super::signing::SigningKey::generate().unwrap();
     let test_pub_key = test_key.public();
 
@@ -5956,4 +5958,455 @@ async fn plugins_round22_journal_scrub_root_swap_probe_resign_and_reinstall_roll
         "failed reinstall must NOT strand the plugin inside .incoming"
     );
     std::fs::remove_file(&corrupt_rb).unwrap();
+}
+
+#[tokio::test]
+async fn plugins_round23_root_swap_key_rotation_pinned_sign_rollback_and_deferred_off() {
+    let (test_key, _) = super::signing::SigningKey::generate().unwrap();
+    let test_pub_key = test_key.public();
+
+    // 1. Finding #1: Swapping root B (empty `{}`) over root A (`own: ["a-own"]`)
+    //    WITHOUT running a rescan, then calling `NewPlugin` for `"b-new"`, must
+    //    reconcile root B first so root A's ownership is NEVER copied into root B.
+    let f1 = fixture();
+    call(
+        &f1.plugins,
+        methods::NEW_PLUGIN,
+        serde_json::json!({ "id": "a-own", "name": "A Own" }),
+    )
+    .await
+    .unwrap();
+    assert!(lock(&f1.plugins.inner.state).own.contains("a-own"));
+
+    let root_a_aside = f1.data.join("plugins-root-a-f1");
+    let root_b = f1.data.join("plugins-root-b-f1");
+    std::fs::create_dir_all(&root_b).unwrap();
+    std::fs::write(root_b.join(super::status::STATE_FILE), "{}").unwrap();
+    write_plugin(
+        &root_b,
+        "a-own",
+        serde_json::json!({ "name": "Untrusted A Own in B", "permissions": ["ui.add"] }),
+        None,
+    );
+    std::fs::rename(f1.plugins.plugins_dir(), &root_a_aside).unwrap();
+    std::fs::rename(&root_b, f1.plugins.plugins_dir()).unwrap();
+    // Do NOT rescan — call `NEW_PLUGIN` directly on swapped root B!
+    call(
+        &f1.plugins,
+        methods::NEW_PLUGIN,
+        serde_json::json!({ "id": "b-new", "name": "B New" }),
+    )
+    .await
+    .unwrap();
+    let b_disk = super::status::State::load(f1.plugins.plugins_dir());
+    assert!(b_disk.own.contains("b-new"));
+    assert!(
+        !b_disk.own.contains("a-own"),
+        "NewPlugin on swapped root B must NEVER copy root A's ownership into root B: {b_disk:?}"
+    );
+    assert!(!lock(&f1.plugins.inner.state).own.contains("a-own"));
+
+    // 2. Finding #2: `persist_state_locked` checks identity and writes through
+    //    the SAME handle: swapping root C over root B without rescanning causes
+    //    `persist_state_locked` to fail closed without touching root C's `.state.json`.
+    let root_b_aside = f1.data.join("plugins-root-b-f2");
+    let root_c = f1.data.join("plugins-root-c-f2");
+    std::fs::create_dir_all(&root_c).unwrap();
+    std::fs::write(root_c.join(super::status::STATE_FILE), r#"{"own":["c-only"]}"#).unwrap();
+    std::fs::rename(f1.plugins.plugins_dir(), &root_b_aside).unwrap();
+    std::fs::rename(&root_c, f1.plugins.plugins_dir()).unwrap();
+    {
+        let io = lock(&f1.plugins.inner.state_io);
+        let st = lock(&f1.plugins.inner.state).clone();
+        assert!(
+            f1.plugins.persist_state_locked(&io, &st, false).is_err(),
+            "persist_state_locked must refuse to write root B's state into swapped root C"
+        );
+    }
+    assert_eq!(
+        std::fs::read_to_string(f1.plugins.plugins_dir().join(super::status::STATE_FILE)).unwrap(),
+        r#"{"own":["c-only"]}"#,
+        "root C's .state.json must remain untouched on identity mismatch"
+    );
+
+    // 3. Finding #4: `auto_resign` binds inspection & manifest replacement to
+    //    the reconciled root handle and refuses to sign a same-ID plugin inside
+    //    a swapped root.
+    let f4 = fixture();
+    call(
+        &f4.plugins,
+        methods::NEW_PLUGIN,
+        serde_json::json!({ "id": "shared-id", "name": "Shared" }),
+    )
+    .await
+    .unwrap();
+    let f4_a = f4.data.join("plugins-f4-a");
+    let f4_b = f4.data.join("plugins-f4-b");
+    std::fs::create_dir_all(&f4_b).unwrap();
+    std::fs::write(f4_b.join(super::status::STATE_FILE), "{}").unwrap();
+    write_plugin(
+        &f4_b,
+        "shared-id",
+        serde_json::json!({ "name": "Untrusted B", "permissions": ["ui.add"] }),
+        None,
+    );
+    let b_manifest_before = std::fs::read(f4_b.join("shared-id/zeron-plugin.json")).unwrap();
+    std::fs::rename(f4.plugins.plugins_dir(), &f4_a).unwrap();
+    std::fs::rename(&f4_b, f4.plugins.plugins_dir()).unwrap();
+    f4.plugins.auto_resign("shared-id");
+    assert_eq!(
+        std::fs::read(f4.plugins.plugins_dir().join("shared-id/zeron-plugin.json")).unwrap(),
+        b_manifest_before,
+        "auto_resign must NEVER sign root B's same-ID plugin using root A's cached ownership"
+    );
+    assert!(!lock(&f4.plugins.inner.state).own.contains("shared-id"));
+
+    // 4. Finding #5: When `NewPlugin` starts with stale unpruned `own[id]` /
+    //    `decisions[id]` in memory (because the folder vanished before pruning)
+    //    and loses a publication collision (`AlreadyExists`), successful
+    //    rollback MUST also scrub live in-memory state so the next scan does
+    //    NOT keep the stale grant for the occupying directory.
+    let f5 = fixture();
+    f5.plugins.rescan().await;
+    {
+        let mut s = lock(&f5.plugins.inner.state);
+        s.own.insert("collide-id".into());
+        s.decisions.insert(
+            "collide-id".into(),
+            super::status::Decision {
+                allowed: true,
+                author_key: None,
+                permissions: vec!["ui.add".into()],
+                content_hash: Some("stale".into()),
+                off: false,
+                grants: None,
+                reask: false,
+            },
+        );
+    }
+    let staged_c = super::snapshot::stage_dir_tree_nofollow(
+        f5.plugins.plugins_dir(),
+        "collide-id",
+        &[("init.luau", b"return 1")],
+    )
+    .unwrap();
+    // Simulate a collision right when `publish()` runs by creating `collide-id`
+    // after `target_missing()`? Since `commit_staged_new_plugin` checks
+    // `target_missing()` first, place a directory via `stage_dir_tree_nofollow`
+    // and test the direct `commit_staged_new_plugin` scrubbing path when
+    // `.state.json` write fails & rolls back (or target already exists):
+    // First confirm target_missing() == Ok(true) scrubs live state even when
+    // subsequent `.state.json` write fails and rolls back!
+    let prev_state_blocker = f5.plugins.plugins_dir().join(super::status::STATE_FILE);
+    let _ = std::fs::remove_file(&prev_state_blocker);
+    std::fs::create_dir(&prev_state_blocker).unwrap();
+    std::fs::write(prev_state_blocker.join("lock"), "1").unwrap();
+    let err = f5
+        .plugins
+        .commit_staged_new_plugin(staged_c, "collide-id", b"{}".to_vec(), &test_pub_key)
+        .unwrap_err();
+    assert!(!err.to_string().is_empty());
+    std::fs::remove_dir_all(&prev_state_blocker).unwrap();
+    // Place an untrusted occupying directory at `collide-id` and verify live
+    // in-memory state was scrubbed (no stale own or decision retained!).
+    assert!(
+        !lock(&f5.plugins.inner.state).own.contains("collide-id"),
+        "rollback after target_missing must scrub stale own[id] from live in-memory state"
+    );
+    assert!(
+        !lock(&f5.plugins.inner.state).decisions.contains_key("collide-id"),
+        "rollback after target_missing must scrub stale decisions[id] from live in-memory state"
+    );
+    write_plugin(
+        f5.plugins.plugins_dir(),
+        "collide-id",
+        serde_json::json!({ "name": "Occupier", "permissions": ["ui.add"] }),
+        None,
+    );
+    f5.plugins.rescan().await;
+    assert_eq!(item(&f5.plugins, "collide-id").await["own"], false);
+    assert_ne!(item(&f5.plugins, "collide-id").await["status"], "on");
+
+    // 5. Finding #6: Turning off built-in `git` while initialized root A is
+    //    temporarily absent (`Ok(())`), observing temporary replacement root B,
+    //    and then restoring root A MUST retain and flush root A's acknowledged
+    //    `builtin_off: ["git"]`!
+    let f6 = fixture();
+    let shipped6 = f6.data.join("shipped-f6");
+    std::fs::create_dir_all(&shipped6).unwrap();
+    write_plugin(
+        &shipped6,
+        "git",
+        serde_json::json!({ "name": "Git", "permissions": ["ui.add"] }),
+        None,
+    );
+    call(
+        &f6.plugins,
+        methods::SET_BUILTIN_PLUGINS,
+        serde_json::json!({ "dir": shipped6, "dev": true }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(item(&f6.plugins, "git").await["status"], "on");
+
+    let f6_a = f6.data.join("plugins-f6-a");
+    std::fs::rename(f6.plugins.plugins_dir(), &f6_a).unwrap();
+    let off_reply = call(
+        &f6.plugins,
+        methods::SET_PLUGIN_OFF,
+        serde_json::json!({ "id": "git", "off": true }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(off_reply["status"], "off");
+
+    // Temporary replacement root B appears and is scanned: must NOT receive A's
+    // dirty state!
+    let f6_b = f6.data.join("plugins-f6-b");
+    std::fs::create_dir_all(&f6_b).unwrap();
+    std::fs::write(f6_b.join(super::status::STATE_FILE), "{}").unwrap();
+    std::fs::rename(&f6_b, f6.plugins.plugins_dir()).unwrap();
+    f6.plugins.rescan().await;
+    let b_disk_f6 = super::status::State::load(f6.plugins.plugins_dir());
+    assert!(
+        !b_disk_f6.builtin_off.contains("git") && b_disk_f6.own.is_empty(),
+        "temporary root B must NOT receive root A's deferred builtin_off: {b_disk_f6:?}"
+    );
+
+    // Original root A returns: its acknowledged `git` off-switch MUST be
+    // restored and flushed to root A's `.state.json`!
+    std::fs::rename(f6.plugins.plugins_dir(), &f6_b).unwrap();
+    std::fs::rename(&f6_a, f6.plugins.plugins_dir()).unwrap();
+    f6.plugins.rescan().await;
+    assert_eq!(
+        item(&f6.plugins, "git").await["status"],
+        "off",
+        "restoring root A after temporary root B must retain acknowledged builtin_off"
+    );
+    let a_disk_f6 = super::status::State::load(f6.plugins.plugins_dir());
+    assert!(
+        a_disk_f6.builtin_off.contains("git"),
+        "root A's .state.json must have acknowledged builtin_off flushed on return"
+    );
+
+    // 6. Finding #8: Recovery of an older completed publication journal whose
+    //    `committed.decisions` still contained a stale same-ID decision MUST
+    //    preserve `committed.own[pending_id]` while scrubbing
+    //    `committed.decisions[pending_id]` from both the returned `State` and
+    //    the healed `.state.json` on disk.
+    let f8_dir = tempfile::tempdir().unwrap();
+    let pub8 = f8_dir.path().join("pub-stale-dec");
+    std::fs::create_dir(&pub8).unwrap();
+    std::fs::write(pub8.join("init.luau"), "return 1").unwrap();
+    std::fs::write(
+        pub8.join("zeron-plugin.json"),
+        r#"{"id":"pub-stale-dec","name":"Pub","version":"0.1.0","entry":"init.luau","permissions":["ui.add"]}"#,
+    )
+    .unwrap();
+    let signed8 = super::sign_folder(&pub8, &test_key).unwrap().unwrap();
+    std::fs::write(pub8.join(super::snapshot::PUBLISH_TOKEN_FILE), "tok-pub8").unwrap();
+    let (pub8_dev, pub8_ino) = super::snapshot::dir_identity_nofollow(&pub8)
+        .unwrap()
+        .to_pair();
+    let mut prev8 = super::status::State::default();
+    prev8.own.insert("other-own".into());
+    let mut comm8 = prev8.clone();
+    comm8.own.insert("pub-stale-dec".into());
+    comm8.decisions.insert(
+        "pub-stale-dec".into(),
+        super::status::Decision {
+            allowed: true,
+            author_key: None,
+            permissions: vec!["messages.send".into()],
+            content_hash: Some("old-hash".into()),
+            off: false,
+            grants: None,
+            reask: false,
+        },
+    );
+    let j8 = super::status::StateRollbackJournal {
+        previous: prev8,
+        committed: comm8,
+        pending_id: "pub-stale-dec".into(),
+        staged_dir_dev: pub8_dev,
+        staged_dir_ino: pub8_ino,
+        publish_token: Some("tok-pub8".into()),
+        manifest_sha256: super::signing::sha256_hex(&signed8),
+        signing_key: Some(test_pub_key.clone()),
+    };
+    std::fs::write(
+        f8_dir.path().join(super::status::STATE_ROLLBACK_FILE),
+        serde_json::to_vec_pretty(&j8).unwrap(),
+    )
+    .unwrap();
+    match super::status::State::load_checked(f8_dir.path()) {
+        super::status::LoadState::Loaded { state: recovered, .. } => {
+            assert!(recovered.own.contains("pub-stale-dec"));
+            assert!(
+                !recovered.decisions.contains_key("pub-stale-dec"),
+                "completed-publication recovery must scrub stale committed.decisions[pending_id]"
+            );
+        }
+        _ => panic!("expected Loaded from completed publication journal"),
+    }
+    let disk8 = super::status::State::load(f8_dir.path());
+    assert!(disk8.own.contains("pub-stale-dec"));
+    assert!(
+        !disk8.decisions.contains_key("pub-stale-dec"),
+        "healed .state.json must NOT persist stale committed.decisions[pending_id]"
+    );
+
+    // 7. Finding #3: Key revocation while a pending rollback journal blocks
+    //    `update_state` on RO FS MUST persist `PENDING_OUTSIDE_RESET_FILE`,
+    //    immediately revoke outside-sandbox permissions in scans, block
+    //    `auto_resign` until the reset is durably saved, and once writable
+    //    strip outside-sandbox permissions in `.state.json`, clear the marker,
+    //    and re-sign with the new key WITHOUT preserving revoked permissions!
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let f3 = fixture();
+        call(
+            &f3.plugins,
+            methods::NEW_PLUGIN,
+            serde_json::json!({ "id": "host-own", "name": "Host Own" }),
+        )
+        .await
+        .unwrap();
+        let host_dir = f3.plugins.plugins_dir().join("host-own");
+        std::fs::write(
+            host_dir.join("zeron-plugin.json"),
+            r#"{"id":"host-own","name":"Host Own","version":"0.1.0","entry":"init.luau","permissions":["ui.add","messages.send"]}"#,
+        )
+        .unwrap();
+        f3.plugins.auto_resign("host-own");
+        f3.plugins.rescan().await;
+        let pre_hash = item(&f3.plugins, "host-own").await["hash"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        call(
+            &f3.plugins,
+            methods::DECIDE_PLUGIN,
+            serde_json::json!({ "id": "host-own", "allow": true, "hash": pre_hash }),
+        )
+        .await
+        .unwrap();
+        let allowed_before = item(&f3.plugins, "host-own").await["allowed"].clone();
+        assert!(
+            allowed_before
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v.as_str() == Some("messages.send")),
+            "precondition: outside-sandbox permission messages.send should be allowed: {allowed_before}"
+        );
+        let old_key = signing::load_key(&f3.data).unwrap().public();
+
+        // Put a pending rollback journal on disk + make plugins_dir read-only (0o555)
+        // so `update_state` cannot persist during `own_key_revoked`.
+        let prev3 = lock(&f3.plugins.inner.state).clone();
+        let mut comm3 = prev3.clone();
+        comm3.own.insert("other-pending".into());
+        let j3 = super::status::StateRollbackJournal {
+            previous: prev3,
+            committed: comm3,
+            pending_id: "other-pending".into(),
+            staged_dir_dev: 55,
+            staged_dir_ino: 66,
+            publish_token: Some("tok-f3".into()),
+            manifest_sha256: super::signing::sha256_hex(b"{}"),
+            signing_key: Some(test_pub_key.clone()),
+        };
+        std::fs::write(
+            f3.plugins.plugins_dir().join(super::status::STATE_ROLLBACK_FILE),
+            serde_json::to_vec_pretty(&j3).unwrap(),
+        )
+        .unwrap();
+        std::fs::set_permissions(f3.plugins.plugins_dir(), std::fs::Permissions::from_mode(0o555))
+            .unwrap();
+
+        f3.plugins.own_key_revoked(&old_key).await;
+        assert!(
+            f3.data.join(super::PENDING_OUTSIDE_RESET_FILE).is_file(),
+            "blocked key rotation must persist PENDING_OUTSIDE_RESET_FILE marker"
+        );
+        assert!(
+            f3.plugins
+                .inner
+                .pending_outside_reset
+                .load(std::sync::atomic::Ordering::SeqCst)
+        );
+        // Must NOT have re-signed with the new key while reset is still pending!
+        let new_key = signing::load_key(&f3.data).unwrap().public();
+        assert_ne!(new_key, old_key);
+        assert_ne!(
+            scan::inspect(&host_dir, true).sig,
+            SigCheck::Valid(new_key.clone()),
+            "auto_resign must wait until outside-sandbox permission reset is durably applied"
+        );
+        // Live scan must immediately withhold revoked outside-sandbox permission!
+        f3.plugins.rescan().await;
+        let during_ro = item(&f3.plugins, "host-own").await;
+        assert!(
+            !during_ro["allowed"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v.as_str() == Some("messages.send")),
+            "scan while reset is pending must NOT grant revoked messages.send: {during_ro}"
+        );
+
+        // Restore writability, start worker, trigger retry wakeup: journal heals,
+        // outside-sandbox permission is stripped & persisted to `.state.json`,
+        // marker is cleared, and `host-own` is re-signed with the new key while
+        // STILL requiring fresh consent for `messages.send`!
+        std::fs::set_permissions(f3.plugins.plugins_dir(), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        f3.plugins.start();
+        if let Some(tx) = lock(&f3.plugins.inner.kick).as_ref() {
+            let _ = tx.send(super::Kick::Rescan);
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if !f3.data.join(super::PENDING_OUTSIDE_RESET_FILE).exists()
+                && scan::inspect(&host_dir, true).sig == SigCheck::Valid(new_key.clone())
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "deferred outside-sandbox reset + re-sign did not complete once writable"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        f3.plugins.rescan().await;
+        let after_rot = item(&f3.plugins, "host-own").await;
+        assert!(
+            !after_rot["allowed"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v.as_str() == Some("messages.send")),
+            "re-signed plugin after key rotation must NOT retain revoked messages.send: {after_rot}"
+        );
+        assert!(
+            after_rot["ask"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v.as_str() == Some("messages.send")),
+            "re-signed plugin must ask again for messages.send: {after_rot}"
+        );
+        let disk_after = super::status::State::load(f3.plugins.plugins_dir());
+        assert!(
+            !disk_after
+                .decisions
+                .get("host-own")
+                .is_some_and(|d| d.permissions.iter().any(|p| p == "messages.send")),
+            "persisted .state.json must have revoked messages.send stripped"
+        );
+        f3.plugins.shutdown();
+    }
 }

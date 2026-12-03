@@ -1470,26 +1470,41 @@ fn exact_file_inventory(
     Ok(())
 }
 
-/// Whether two real directories contain the exact same recursive set of real
-/// regular files with identical SHA-256 contents.
+/// Verify that `dir` is a real directory whose recursive regular files are ALL
+/// readable real files (no symlinks/reparse points or transient read errors),
+/// returning their `{ rel_path -> hex_sha256 }` map.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub(crate) fn verify_dir_files_readable_checked(
+    dir: &Path,
+) -> Result<std::collections::BTreeMap<String, String>, PackageVerifyError> {
+    check_real_dir_typed(dir)?;
+    let mut files = std::collections::BTreeSet::new();
+    collect_real_files(dir, "", 0, &mut files)?;
+    let mut digests = std::collections::BTreeMap::new();
+    for rel in files {
+        let mut path = dir.to_path_buf();
+        for part in rel.split('/') {
+            path.push(part);
+        }
+        let sha = sha256_real_file_hex_checked(&path)?;
+        digests.insert(rel, sha);
+    }
+    Ok(digests)
+}
+
+/// Whether `existing_dir` is a real directory whose recursive real-file set
+/// and SHA-256 contents exactly match the already-verified `incoming_digests`.
 ///
-/// - Any error inspecting or reading `incoming_dir` (transient or integrity)
-///   returns `Err(...)` so callers never replace a healthy destination with an
-///   unreadable or damaged source.
 /// - Any [`PackageVerifyError::Transient`] error inspecting or reading
 ///   `existing_dir` returns `Err(Transient(...))` so callers never mistake a
 ///   temporary sharing lock or permission error for corruption.
 /// - [`PackageVerifyError::Integrity`] on `existing_dir`, or any inventory or
 ///   digest difference, returns `Ok(false)`.
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
-pub(crate) fn dir_files_match_checked(
+pub(crate) fn dir_matches_digests_checked(
     existing_dir: &Path,
-    incoming_dir: &Path,
+    incoming_digests: &std::collections::BTreeMap<String, String>,
 ) -> Result<bool, PackageVerifyError> {
-    check_real_dir_typed(incoming_dir)?;
-    let mut incoming_files = std::collections::BTreeSet::new();
-    collect_real_files(incoming_dir, "", 0, &mut incoming_files)?;
-
     match check_real_dir_typed(existing_dir) {
         Ok(()) => {}
         Err(err @ PackageVerifyError::Transient(_)) => return Err(err),
@@ -1501,28 +1516,43 @@ pub(crate) fn dir_files_match_checked(
         Err(err @ PackageVerifyError::Transient(_)) => return Err(err),
         Err(PackageVerifyError::Integrity(_)) => return Ok(false),
     }
-    if existing_files != incoming_files {
+    if existing_files.len() != incoming_digests.len()
+        || !existing_files.iter().all(|rel| incoming_digests.contains_key(rel))
+    {
         return Ok(false);
     }
 
-    for rel in &incoming_files {
-        let mut incoming_path = incoming_dir.to_path_buf();
+    for (rel, incoming_sha) in incoming_digests {
         let mut existing_path = existing_dir.to_path_buf();
         for part in rel.split('/') {
-            incoming_path.push(part);
             existing_path.push(part);
         }
-        let incoming_sha = sha256_real_file_hex_checked(&incoming_path)?;
         let existing_sha = match sha256_real_file_hex_checked(&existing_path) {
             Ok(hex) => hex,
             Err(err @ PackageVerifyError::Transient(_)) => return Err(err),
             Err(PackageVerifyError::Integrity(_)) => return Ok(false),
         };
-        if existing_sha != incoming_sha {
+        if existing_sha != *incoming_sha {
             return Ok(false);
         }
     }
     Ok(true)
+}
+
+/// Whether two real directories contain the exact same recursive set of real
+/// regular files with identical SHA-256 contents.
+///
+/// Always verifies readability and SHA-256 digests of EVERY file in
+/// `incoming_dir` FIRST (before checking for inventory/digest differences on
+/// `existing_dir`) so an early difference on `existing_dir` can never hide a
+/// later unreadable or symlinked file in `incoming_dir`.
+#[cfg(test)]
+pub(crate) fn dir_files_match_checked(
+    existing_dir: &Path,
+    incoming_dir: &Path,
+) -> Result<bool, PackageVerifyError> {
+    let incoming_digests = verify_dir_files_readable_checked(incoming_dir)?;
+    dir_matches_digests_checked(existing_dir, &incoming_digests)
 }
 
 fn bundled_plugins_complete_exact(
@@ -6272,6 +6302,32 @@ mod tests {
                 assert!(
                     matches!(res, Err(PackageVerifyError::Transient(_))),
                     "transient read error on incoming must propagate, got {res:?}"
+                );
+
+                // Finding #10: An early digest difference OR inventory mismatch
+                // on `existing` MUST NOT short-circuit before reading every
+                // remaining file in `incoming` (late unreadable files must
+                // still propagate `Err(Transient)`!).
+                std::fs::write(existing.join("ui/a_early.luau"), "return { old = 1 }").unwrap();
+                std::fs::write(incoming.join("ui/a_early.luau"), "return { new = 2 }").unwrap();
+                let late_incoming = incoming.join("ui/z_late.luau");
+                std::fs::write(&late_incoming, "return { late = true }").unwrap();
+                std::fs::write(existing.join("ui/z_late.luau"), "return { late = true }").unwrap();
+                std::fs::set_permissions(&late_incoming, std::fs::Permissions::from_mode(0o000))
+                    .unwrap();
+                let res_digest_diff = dir_files_match_checked(&existing, &incoming);
+                // Also remove `z_late.luau` from `existing` to force an inventory mismatch!
+                std::fs::remove_file(existing.join("ui/z_late.luau")).unwrap();
+                let res_inv_diff = dir_files_match_checked(&existing, &incoming);
+                std::fs::set_permissions(&late_incoming, std::fs::Permissions::from_mode(0o644))
+                    .unwrap();
+                assert!(
+                    matches!(res_digest_diff, Err(PackageVerifyError::Transient(_))),
+                    "early digest mismatch must NOT hide later unreadable incoming file: {res_digest_diff:?}"
+                );
+                assert!(
+                    matches!(res_inv_diff, Err(PackageVerifyError::Transient(_))),
+                    "inventory mismatch must NOT hide later unreadable incoming file: {res_inv_diff:?}"
                 );
             }
         }

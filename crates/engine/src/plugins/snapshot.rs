@@ -35,7 +35,7 @@ const REMOVE_BATCH_SIZE: usize = 64;
 /// Platform-specific filesystem identity of an already-open real directory
 /// handle, used to confirm that a published snapshot or registered built-in
 /// root is still the exact same directory object (not swapped out by pathname).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct DirIdentity {
     #[cfg(unix)]
     dev: u64,
@@ -1195,6 +1195,279 @@ pub enum RootPathMatch {
 }
 
 impl PinnedRoot {
+    /// Open an existing real directory without following links and capture its
+    /// exact OS directory identity on the open handle.
+    pub fn open_existing(dir: &Path) -> std::io::Result<Self> {
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsFd as _;
+            let root = unix_nofollow::open_dir_nofollow(dir)?;
+            let root_identity = unix_nofollow::fd_identity(root.as_fd())?;
+            Ok(Self {
+                root,
+                root_identity,
+            })
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsHandle as _;
+            let root = win_nofollow::open_dir_nofollow(dir)?;
+            let root_identity = win_nofollow::handle_identity(root.as_handle())?;
+            Ok(Self {
+                root,
+                root_identity,
+            })
+        }
+    }
+
+    /// Open a direct child real directory strictly relative to this pinned root
+    /// without following symlinks or NTFS junctions.
+    pub fn open_child_dir(&self, child: &str) -> Result<Self, String> {
+        validate_component(child, "child directory")?;
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsFd as _;
+            let child_cstr = unix_nofollow::cstr_name(std::ffi::OsStr::new(child))
+                .map_err(|e| e.to_string())?;
+            let child_fd = match unix_nofollow::openat_dir_nofollow_classified(
+                self.root.as_fd(),
+                &child_cstr,
+            ) {
+                Ok(unix_nofollow::OpenChildDir::RealDir(fd)) => fd,
+                Ok(unix_nofollow::OpenChildDir::NotFound) => {
+                    return Err("Its folder doesn't exist".into());
+                }
+                Ok(unix_nofollow::OpenChildDir::NotDirOrLink) => {
+                    return Err(super::files::LINK_ERROR.into());
+                }
+                Err(err) => return Err(err.to_string()),
+            };
+            let child_id =
+                unix_nofollow::fd_identity(child_fd.as_fd()).map_err(|e| e.to_string())?;
+            Ok(Self {
+                root: child_fd,
+                root_identity: child_id,
+            })
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsHandle as _;
+            let child_u16 = win_nofollow::encode_name(std::ffi::OsStr::new(child));
+            let child_h = match win_nofollow::open_child_dir_nofollow_classified(
+                self.root.as_handle(),
+                &child_u16,
+            ) {
+                Ok(win_nofollow::OpenChildDir::RealDir(h)) => h,
+                Ok(win_nofollow::OpenChildDir::NotFound) => {
+                    return Err("Its folder doesn't exist".into());
+                }
+                Ok(win_nofollow::OpenChildDir::NotDirOrReparse) => {
+                    return Err(super::files::LINK_ERROR.into());
+                }
+                Err(err) => return Err(err.to_string()),
+            };
+            let child_id =
+                win_nofollow::handle_identity(child_h.as_handle()).map_err(|e| e.to_string())?;
+            Ok(Self {
+                root: child_h,
+                root_identity: child_id,
+            })
+        }
+    }
+
+    /// Read `zeron-plugin.json` and hash every non-dot regular file strictly
+    /// relative to this pinned plugin directory handle without reopening any
+    /// pathname or following any symlink/junction.
+    pub fn read_plugin_for_signing(&self) -> Result<(Vec<u8>, FileHashes), String> {
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsFd as _;
+            fn walk_sign_fd(
+                dir_fd: std::os::fd::BorrowedFd<'_>,
+                prefix: &str,
+                depth: usize,
+                manifest: &mut Option<Vec<u8>>,
+                files: &mut FileHashes,
+                total_bytes: &mut u64,
+            ) -> Result<(), String> {
+                if depth > MAX_SNAPSHOT_DEPTH {
+                    return Err("Its folder is nested too deeply".into());
+                }
+                unix_nofollow::for_each_dir_entry_fd(dir_fd, |cname| {
+                    let name = cname
+                        .to_str()
+                        .map_err(|_| {
+                            CacheVerifyError::Invalid(
+                                "It has a file whose name isn't valid text".into(),
+                            )
+                        })?;
+                    if name.starts_with('.') {
+                        return Ok(());
+                    }
+                    let rel = if prefix.is_empty() {
+                        name.to_owned()
+                    } else {
+                        format!("{prefix}/{name}")
+                    };
+                    let st = unix_nofollow::lstat_at(dir_fd, cname)
+                        .map_err(CacheVerifyError::from_io)?;
+                    let kind = st.st_mode as u32 & libc::S_IFMT as u32;
+                    if kind == libc::S_IFLNK as u32 {
+                        return Err(CacheVerifyError::Invalid(super::files::LINK_ERROR.into()));
+                    }
+                    if kind == libc::S_IFDIR as u32 {
+                        let sub = unix_nofollow::openat_dir_nofollow(dir_fd, cname)
+                            .map_err(CacheVerifyError::from_io)?;
+                        walk_sign_fd(sub.as_fd(), &rel, depth + 1, manifest, files, total_bytes)
+                            .map_err(CacheVerifyError::Invalid)?;
+                    } else if kind == libc::S_IFREG as u32 {
+                        let (mut file, _) =
+                            unix_nofollow::openat_file_with_mode_nofollow(dir_fd, cname)
+                                .map_err(CacheVerifyError::from_io)?;
+                        if rel == MANIFEST_FILE {
+                            let bytes = read_bounded_checked(
+                                &mut file,
+                                MAX_MANIFEST_BYTES,
+                                "Its zeron-plugin.json can't be read",
+                            )?;
+                            *manifest = Some(bytes);
+                        } else {
+                            if files.len() >= super::files::MAX_FILES {
+                                return Err(CacheVerifyError::Invalid(format!(
+                                    "It has more than {} files",
+                                    super::files::MAX_FILES
+                                )));
+                            }
+                            let digest = hash_file_bounded_checked(
+                                &mut file,
+                                total_bytes,
+                                super::files::MAX_BYTES,
+                            )?;
+                            files.insert(rel, digest);
+                        }
+                    }
+                    Ok(())
+                })
+                .map_err(CacheVerifyError::into_string)
+            }
+            let mut manifest = None;
+            let mut files = FileHashes::new();
+            let mut total_bytes = 0u64;
+            walk_sign_fd(
+                self.root.as_fd(),
+                "",
+                0,
+                &mut manifest,
+                &mut files,
+                &mut total_bytes,
+            )?;
+            let manifest_bytes =
+                manifest.ok_or_else(|| "It has no zeron-plugin.json".to_string())?;
+            Ok((manifest_bytes, files))
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsHandle as _;
+            fn walk_sign_handle(
+                dir: std::os::windows::io::BorrowedHandle<'_>,
+                prefix: &str,
+                depth: usize,
+                manifest: &mut Option<Vec<u8>>,
+                files: &mut FileHashes,
+                total_bytes: &mut u64,
+            ) -> Result<(), String> {
+                if depth > MAX_SNAPSHOT_DEPTH {
+                    return Err("Its folder is nested too deeply".into());
+                }
+                win_nofollow::for_each_dir_entry_handle(dir, |name_u16, attrs| {
+                    let name = String::from_utf16(name_u16).map_err(|_| {
+                        CacheVerifyError::Invalid(
+                            "It has a file whose name isn't valid text".into(),
+                        )
+                    })?;
+                    if name.starts_with('.') {
+                        return Ok(());
+                    }
+                    if (attrs & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT)
+                        != 0
+                    {
+                        return Err(CacheVerifyError::Invalid(super::files::LINK_ERROR.into()));
+                    }
+                    let rel = if prefix.is_empty() {
+                        name
+                    } else {
+                        format!("{prefix}/{name}")
+                    };
+                    if (attrs & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY)
+                        != 0
+                    {
+                        let sub = match win_nofollow::open_child_dir_nofollow_classified(
+                            dir, name_u16,
+                        )
+                        .map_err(CacheVerifyError::from_io)?
+                        {
+                            win_nofollow::OpenChildDir::RealDir(h) => h,
+                            _ => {
+                                return Err(CacheVerifyError::Invalid(
+                                    super::files::LINK_ERROR.into(),
+                                ));
+                            }
+                        };
+                        walk_sign_handle(
+                            sub.as_handle(),
+                            &rel,
+                            depth + 1,
+                            manifest,
+                            files,
+                            total_bytes,
+                        )
+                        .map_err(CacheVerifyError::Invalid)?;
+                    } else {
+                        let mut file = win_nofollow::open_child_file_nofollow(dir, name_u16)
+                            .map_err(CacheVerifyError::from_io)?;
+                        if rel == MANIFEST_FILE {
+                            let bytes = read_bounded_checked(
+                                &mut file,
+                                MAX_MANIFEST_BYTES,
+                                "Its zeron-plugin.json can't be read",
+                            )?;
+                            *manifest = Some(bytes);
+                        } else {
+                            if files.len() >= super::files::MAX_FILES {
+                                return Err(CacheVerifyError::Invalid(format!(
+                                    "It has more than {} files",
+                                    super::files::MAX_FILES
+                                )));
+                            }
+                            let digest = hash_file_bounded_checked(
+                                &mut file,
+                                total_bytes,
+                                super::files::MAX_BYTES,
+                            )?;
+                            files.insert(rel, digest);
+                        }
+                    }
+                    Ok(())
+                })
+                .map_err(CacheVerifyError::into_string)
+            }
+            let mut manifest = None;
+            let mut files = FileHashes::new();
+            let mut total_bytes = 0u64;
+            walk_sign_handle(
+                self.root.as_handle(),
+                "",
+                0,
+                &mut manifest,
+                &mut files,
+                &mut total_bytes,
+            )?;
+            let manifest_bytes =
+                manifest.ok_or_else(|| "It has no zeron-plugin.json".to_string())?;
+            Ok((manifest_bytes, files))
+        }
+    }
+
     /// OS directory identity pinned by this handle.
     pub fn identity(&self) -> DirIdentity {
         self.root_identity
@@ -1288,6 +1561,21 @@ impl PinnedRoot {
     /// pinned `root` handle without reopening any pathname, syncing both the
     /// file and the pinned directory entry before returning.
     pub fn write_private_in_root(&self, name: &str, bytes: &[u8]) -> Result<(), String> {
+        self.write_file_in_root_mode(name, bytes, 0o600)
+    }
+
+    /// Atomically write a regular file (`0o644` on Unix) directly inside the
+    /// pinned `root` handle without reopening any pathname.
+    pub fn write_regular_in_root(&self, name: &str, bytes: &[u8]) -> Result<(), String> {
+        self.write_file_in_root_mode(name, bytes, 0o644)
+    }
+
+    fn write_file_in_root_mode(
+        &self,
+        name: &str,
+        bytes: &[u8],
+        #[cfg_attr(not(unix), allow(unused_variables))] unix_mode: u32,
+    ) -> Result<(), String> {
         validate_component(name, "file name")?;
         let temp_name = format!(".{name}.tmp-{}", crate::new_id());
         #[cfg(unix)]
@@ -1304,7 +1592,7 @@ impl PinnedRoot {
                     self.root.as_fd(),
                     &temp_cstr,
                     bytes,
-                    0o600,
+                    unix_mode as libc::mode_t,
                     true,
                     &mut created_temp,
                 )?;
@@ -3142,7 +3430,7 @@ mod unix_nofollow {
     /// Stream non-`.`/`..` entry names directly from an already-opened directory
     /// fd, stopping early if `visit` returns `Err` and propagating `readdir`
     /// I/O errors rather than treating them as EOF.
-    fn for_each_dir_entry_fd(
+    pub(super) fn for_each_dir_entry_fd(
         dir_fd: BorrowedFd<'_>,
         mut visit: impl FnMut(&CStr) -> Result<(), CacheVerifyError>,
     ) -> Result<(), CacheVerifyError> {
@@ -4272,7 +4560,7 @@ mod win_nofollow {
 
     /// Stream non-`.`/`..` entries directly from an open directory handle in
     /// bounded 16 KiB batches, stopping early if `visit` returns `Err`.
-    fn for_each_dir_entry_handle(
+    pub(super) fn for_each_dir_entry_handle(
         handle: BorrowedHandle<'_>,
         mut visit: impl FnMut(&[u16], u32) -> Result<(), CacheVerifyError>,
     ) -> Result<(), CacheVerifyError> {

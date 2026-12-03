@@ -812,6 +812,15 @@ struct Inner {
     /// Own plugin IDs whose `auto_resign` was deferred while a rollback journal
     /// or plugins root was pending/unavailable; drained on retry wakeups.
     deferred_resign: Mutex<HashSet<String>>,
+    /// Acknowledged dirty plugin choices (such as a built-in off-switch toggled
+    /// while an initialized root was temporarily missing) retained per root
+    /// identity so observing a temporary replacement root never discards them
+    /// before the original root returns.
+    deferred_root_states: Mutex<HashMap<snapshot::DirIdentity, State>>,
+    /// True when this device's signing key was revoked and owned plugins'
+    /// outside-sandbox permissions have not yet been durably cleared from
+    /// `.state.json` (mirrored by `PENDING_OUTSIDE_RESET_FILE` in `data_dir`).
+    pending_outside_reset: AtomicBool,
     /// True when startup failed to read `.state.json` due to an OS I/O error
     /// (not `NotFound`). While set, migration, pruning, and state saves are
     /// deferred so an unreadable `.state.json` is never overwritten with an
@@ -1069,6 +1078,60 @@ fn write_replace(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     result
 }
 
+/// Durable marker in `<data_dir>` recording that this device's signing key was
+/// revoked and outside-sandbox permissions on owned plugins must be stripped
+/// and persisted to `.state.json` before granting or re-signing them.
+const PENDING_OUTSIDE_RESET_FILE: &str = "plugin-outside-reset.pending";
+
+/// Strip outside-sandbox permissions from every owned plugin's saved decision
+/// so revoked-key rotation always requires fresh consent for host-escaping powers.
+fn strip_own_outside_sandbox(state: &mut State) -> bool {
+    let mut changed = false;
+    let own: Vec<String> = state.own.iter().cloned().collect();
+    for id in own {
+        if let Some(d) = state.decisions.get_mut(&id) {
+            let inside = capability::inside_sandbox(&d.allowed_record());
+            let had_outside = d
+                .permissions
+                .iter()
+                .any(|p| capability::OUTSIDE_SANDBOX.contains(&p.as_str()));
+            if had_outside || d.grants.as_ref() != Some(&inside) {
+                d.permissions
+                    .retain(|p| !capability::OUTSIDE_SANDBOX.contains(&p.as_str()));
+                d.grants = Some(inside);
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
+/// Sign an already-opened, root-bound plugin directory handle with `key`
+/// without reopening any path component (eliminating root-swap TOCTOU between
+/// ownership reconciliation and manifest replacement).
+fn sign_folder_in_pinned_dir(
+    dir: &snapshot::PinnedRoot,
+    key: &SigningKey,
+) -> Result<Option<Vec<u8>>, String> {
+    let (manifest_bytes, files) = dir.read_plugin_for_signing()?;
+    let manifest = manifest::Manifest::parse(&manifest_bytes)?;
+    if let Some(problem) = manifest.problem() {
+        return Err(problem.to_owned());
+    }
+    if !manifest.id.is_empty()
+        && let Err(error) = manifest::check_id(&manifest.id)
+    {
+        return Err(error);
+    }
+    if signing::check(&manifest, &files) == SigCheck::Valid(key.public()) {
+        return Ok(None);
+    }
+    let bytes = signing::pretty(&key.sign_manifest(&manifest.raw, &files));
+    dir.write_regular_in_root(MANIFEST_FILE, &bytes)
+        .map_err(|_| "Couldn't write its zeron-plugin.json".to_string())?;
+    Ok(Some(bytes))
+}
+
 /// Sign the plugin folder `dir` with `key` (its manifest rewritten in place).
 /// Returns the bytes written, or `None` when it was signed by `key` already.
 fn sign_folder(dir: &Path, key: &SigningKey) -> Result<Option<Vec<u8>>, String> {
@@ -1137,7 +1200,20 @@ impl Plugins {
     ) -> Self {
         let plugins_dir = data_dir.join(PLUGINS_DIR);
         let storage = plugins_dir.join(".storage");
-        let (state, state_unreadable, state_dirty, journal_pending, user_root_identity) =
+        let pending_outside_reset = match std::fs::symlink_metadata(
+            data_dir.join(PENDING_OUTSIDE_RESET_FILE),
+        ) {
+            Ok(_) => true,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "plugins: couldn't check pending outside-sandbox reset marker; failing closed"
+                );
+                true
+            }
+        };
+        let (mut state, state_unreadable, state_dirty, journal_pending, user_root_identity) =
             match State::load_checked(&plugins_dir) {
                 status::LoadState::Loaded {
                     state,
@@ -1159,6 +1235,9 @@ impl Plugins {
                     )
                 }
             };
+        if pending_outside_reset {
+            strip_own_outside_sandbox(&mut state);
+        }
         let cache = KeyCache::load(data_dir);
         let instance_id = crate::new_id();
         let empty = serde_json::json!({
@@ -1215,6 +1294,8 @@ impl Plugins {
                 state_dirty: AtomicBool::new(state_dirty),
                 journal_pending: AtomicBool::new(journal_pending),
                 deferred_resign: Mutex::new(HashSet::new()),
+                deferred_root_states: Mutex::new(HashMap::new()),
+                pending_outside_reset: AtomicBool::new(pending_outside_reset),
                 state_unreadable: AtomicBool::new(state_unreadable),
                 cache: Mutex::new(cache),
                 lookup_failed: Mutex::new(HashMap::new()),
@@ -1633,16 +1714,20 @@ impl Plugins {
     }
 
     /// Re-sign an own plugin after it changed (never one that isn't own).
-    /// Always reconciles any pending `.state.json.rollback` journal against its
-    /// recorded directory identity and publication evidence BEFORE signing, and
-    /// rechecks `state.own` afterward so a replacement plugin at a pending ID
-    /// is revoked rather than signed with this device's key.
+    /// Always reconciles any pending `.state.json.rollback` journal and flushes
+    /// any pending revoked-key outside-sandbox reset BEFORE signing, then opens
+    /// the plugin folder strictly relative to the reconciled root handle so a
+    /// concurrent root swap can never cause another root's same-ID plugin to be
+    /// signed with this device's key.
     fn auto_resign(&self, id: &str) {
-        if !lock(&self.inner.state).own.contains(id) {
+        if !lock(&self.inner.state).own.contains(id)
+            && !self.inner.state_unreadable.load(Ordering::SeqCst)
+            && !self.inner.pending_outside_reset.load(Ordering::SeqCst)
+        {
             lock(&self.inner.deferred_resign).remove(id);
             return;
         }
-        {
+        let (child_dir, expected_root_id) = {
             let io = lock(&self.inner.state_io);
             if !self.try_reload_unreadable_state_locked(&io) {
                 lock(&self.inner.deferred_resign).insert(id.to_owned());
@@ -1663,18 +1748,51 @@ impl Plugins {
                     return;
                 }
             }
-        }
+            if self.apply_pending_outside_reset_locked(&io).is_err() {
+                if lock(&self.inner.state).own.contains(id) {
+                    lock(&self.inner.deferred_resign).insert(id.to_owned());
+                } else {
+                    lock(&self.inner.deferred_resign).remove(id);
+                }
+                self.schedule_transient_retry();
+                return;
+            }
+            if !lock(&self.inner.state).own.contains(id) {
+                lock(&self.inner.deferred_resign).remove(id);
+                return;
+            }
+            let Some(expected_root_id) = *lock(&self.inner.user_root_identity) else {
+                lock(&self.inner.deferred_resign).insert(id.to_owned());
+                self.schedule_transient_retry();
+                return;
+            };
+            let root = match snapshot::PinnedRoot::open_existing(&self.inner.plugins_dir) {
+                Ok(root) if root.identity() == expected_root_id => root,
+                _ => {
+                    lock(&self.inner.deferred_resign).insert(id.to_owned());
+                    self.schedule_transient_retry();
+                    return;
+                }
+            };
+            let child_dir = match root.open_child_dir(id) {
+                Ok(child) => child,
+                Err(_) => {
+                    lock(&self.inner.deferred_resign).remove(id);
+                    return;
+                }
+            };
+            (child_dir, expected_root_id)
+        };
         lock(&self.inner.deferred_resign).remove(id);
-        if !lock(&self.inner.state).own.contains(id) {
-            return;
-        }
         let Some(key) = signing::load_key(&self.inner.data_dir) else {
             return;
         };
-        match sign_folder(&self.inner.plugins_dir.join(id), &key) {
+        match sign_folder_in_pinned_dir(&child_dir, &key) {
             Ok(Some(bytes)) => {
                 tracing::debug!(plugin = %id, "plugins: re-signed");
-                lock(&self.inner.written).insert(id.to_owned(), bytes);
+                if *lock(&self.inner.user_root_identity) == Some(expected_root_id) {
+                    lock(&self.inner.written).insert(id.to_owned(), bytes);
+                }
             }
             Ok(None) => {}
             // Broken right now (a half-saved manifest): it shows as broken.
@@ -1836,17 +1954,43 @@ impl Plugins {
         };
         cached.save(&self.inner.data_dir);
         // What runs outside their sandbox was allowed your own plugins as
-        // you: asked again (what stays inside it is kept).
-        let _ = self.update_state(|state| {
-            let own: Vec<String> = state.own.iter().cloned().collect();
-            for id in own {
-                if let Some(d) = state.decisions.get_mut(&id) {
-                    let inside = capability::inside_sandbox(&d.allowed_record());
-                    d.permissions.retain(|p| !capability::OUTSIDE_SANDBOX.contains(&p.as_str()));
-                    d.grants = Some(inside);
-                }
+        // you: durably record a pending permission reset BEFORE rotating the
+        // signing key so a pending rollback journal, unreadable state, or
+        // crash can NEVER let retries re-sign owned plugins with revoked
+        // outside-sandbox permissions intact.
+        self.inner
+            .pending_outside_reset
+            .store(true, Ordering::SeqCst);
+        if let Err(error) = crate::runner::write_private_atomic(
+            &self.inner.data_dir.join(PENDING_OUTSIDE_RESET_FILE),
+            b"1",
+        ) {
+            tracing::warn!(
+                %error,
+                "plugins: couldn't persist pending outside-sandbox reset marker; holding reset in memory"
+            );
+        }
+        {
+            let io = lock(&self.inner.state_io);
+            let mut st = lock(&self.inner.state);
+            if strip_own_outside_sandbox(&mut st) {
+                self.inner.state_gen.fetch_add(1, Ordering::SeqCst);
             }
-        });
+            drop(st);
+            for deferred in lock(&self.inner.deferred_root_states).values_mut() {
+                strip_own_outside_sandbox(deferred);
+            }
+            if self.try_reload_unreadable_state_locked(&io)
+                && matches!(
+                    self.reconcile_pending_journal_locked(&io),
+                    JournalReconcile::Clean | JournalReconcile::RootMissing
+                )
+            {
+                let _ = self.apply_pending_outside_reset_locked(&io);
+            } else {
+                self.schedule_transient_retry();
+            }
+        }
         let this = self.clone();
         let _ = tokio::task::spawn_blocking(move || {
             if signing::load_or_create_key(&this.inner.data_dir).is_ok() {
@@ -2082,6 +2226,9 @@ impl Plugins {
             self.inner.state_unreadable.load(Ordering::SeqCst) || state_indeterminate;
 
         let mut state = lock(&self.inner.state).clone();
+        if self.inner.pending_outside_reset.load(Ordering::SeqCst) {
+            strip_own_outside_sandbox(&mut state);
+        }
         if state_unreadable {
             // While `.state.json` or a pending rollback journal cannot be read
             // or verified, never advertise cached `own` / `Author::You` grants.
@@ -2460,7 +2607,8 @@ impl Plugins {
             || transient_builtin_retry
             || transient_snapshot_retry
             || state_unreadable
-            || self.inner.state_dirty.load(Ordering::SeqCst);
+            || self.inner.state_dirty.load(Ordering::SeqCst)
+            || self.inner.pending_outside_reset.load(Ordering::SeqCst);
         ScanOutcome {
             entries,
             owed,
@@ -2471,6 +2619,68 @@ impl Plugins {
             transient_retry,
             retry_epoch_before,
         }
+    }
+
+    fn stash_deferred_root_state(&self, root_id: snapshot::DirIdentity, state: State) {
+        const MAX_DEFERRED_ROOTS: usize = 16;
+        let mut map = lock(&self.inner.deferred_root_states);
+        if map.len() >= MAX_DEFERRED_ROOTS && !map.contains_key(&root_id) {
+            if let Some(evict) = map.keys().next().copied() {
+                map.remove(&evict);
+            }
+        }
+        map.insert(root_id, state);
+    }
+
+    /// Apply and durably persist any pending revoked-key outside-sandbox
+    /// permission reset under `state_io` before clearing the marker file in
+    /// `<data_dir>`. While this returns `Err`, callers must neither clear the
+    /// marker nor re-sign owned plugins.
+    fn apply_pending_outside_reset_locked(&self, io: &MutexGuard<'_, ()>) -> Result<(), String> {
+        if !self.inner.pending_outside_reset.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        if self.inner.state_unreadable.load(Ordering::SeqCst) {
+            return Err(STATE_UNREADABLE_ERROR.to_string());
+        }
+        if self.inner.journal_pending.load(Ordering::SeqCst) {
+            return Err("Couldn't save your plugin choices".to_string());
+        }
+        let current_state = {
+            let mut state = lock(&self.inner.state);
+            if strip_own_outside_sandbox(&mut state) {
+                self.inner.state_gen.fetch_add(1, Ordering::SeqCst);
+            }
+            state.clone()
+        };
+        for deferred in lock(&self.inner.deferred_root_states).values_mut() {
+            strip_own_outside_sandbox(deferred);
+        }
+        let persisted = match self.persist_state_locked(io, &current_state, false) {
+            Ok(true) => true,
+            Ok(false) => !self.inner.user_root_initialized.load(Ordering::SeqCst),
+            Err(err) => {
+                self.schedule_transient_retry();
+                return Err(err);
+            }
+        };
+        if !persisted {
+            self.schedule_transient_retry();
+            return Err(PLUGINS_ROOT_UNAVAILABLE_ERROR.to_string());
+        }
+        let marker = self.inner.data_dir.join(PENDING_OUTSIDE_RESET_FILE);
+        match std::fs::remove_file(&marker) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                self.schedule_transient_retry();
+                return Err(err.to_string());
+            }
+        }
+        self.inner
+            .pending_outside_reset
+            .store(false, Ordering::SeqCst);
+        Ok(())
     }
 
     /// If initial `.state.json` load hit an OS I/O or parse error, retry
@@ -2484,10 +2694,14 @@ impl Plugins {
         }
         match State::load_checked(&self.inner.plugins_dir) {
             status::LoadState::Loaded {
-                state: loaded,
+                state: mut loaded,
                 journal_pending,
                 root_identity,
             } => {
+                if self.inner.pending_outside_reset.load(Ordering::SeqCst) {
+                    strip_own_outside_sandbox(&mut loaded);
+                    lock(&self.inner.deferred_resign).extend(loaded.own.iter().cloned());
+                }
                 *lock(&self.inner.state) = loaded;
                 *lock(&self.inner.user_root_identity) = Some(root_identity);
                 self.inner.user_root_initialized.store(true, Ordering::SeqCst);
@@ -2518,10 +2732,11 @@ impl Plugins {
     /// directory identity and publication evidence via [`State::load_checked`].
     ///
     /// - If `<data>/plugins` now points to a DIFFERENT real directory than
-    ///   `user_root_identity`, immediately reloads the replacement root's
-    ///   authoritative state and clears the previous root's dirty flag so the
-    ///   old root's grants are NEVER flushed into the new root (and swapping
-    ///   the original root back later reloads and reconciles its journal).
+    ///   `user_root_identity`, stashes any acknowledged dirty state for the
+    ///   previous root (keyed by its identity so a temporary swap never loses
+    ///   an acknowledged off switch), immediately reloads the replacement
+    ///   root's authoritative state, and never flushes the old root's grants
+    ///   into the new root.
     /// - Live callers (`auto_resign`, `prune_state_with`, `update_state`,
     ///   `commit_staged_new_plugin`) MUST call this before mutating
     ///   `.state.json` or signing a plugin so a replacement directory placed at
@@ -2539,18 +2754,46 @@ impl Plugins {
         };
         let recorded_root_id = *lock(&self.inner.user_root_identity);
         if recorded_root_id != Some(current_root_id) {
+            if let Some(prev_id) = recorded_root_id
+                && self.inner.state_dirty.load(Ordering::SeqCst)
+                && !self.inner.journal_pending.load(Ordering::SeqCst)
+                && !self.inner.state_unreadable.load(Ordering::SeqCst)
+            {
+                let prev_state = lock(&self.inner.state).clone();
+                self.stash_deferred_root_state(prev_id, prev_state);
+            }
+            let had_journal = snapshot::file_exists_in_existing_real_dir(
+                &self.inner.plugins_dir,
+                status::STATE_ROLLBACK_FILE,
+            )
+            .unwrap_or(true);
             return match State::load_checked(&self.inner.plugins_dir) {
                 status::LoadState::Loaded {
-                    state: loaded,
+                    state: mut loaded,
                     journal_pending,
                     root_identity,
                 } => {
+                    let mut restored_deferred = false;
+                    if !had_journal
+                        && !journal_pending
+                        && let Some(deferred) =
+                            lock(&self.inner.deferred_root_states).remove(&root_identity)
+                    {
+                        loaded = deferred;
+                        restored_deferred = true;
+                    }
+                    if self.inner.pending_outside_reset.load(Ordering::SeqCst) {
+                        strip_own_outside_sandbox(&mut loaded);
+                        lock(&self.inner.deferred_resign).extend(loaded.own.iter().cloned());
+                    }
                     *lock(&self.inner.state) = loaded;
                     *lock(&self.inner.user_root_identity) = Some(root_identity);
                     self.inner.user_root_initialized.store(true, Ordering::SeqCst);
                     self.inner.state_unreadable.store(false, Ordering::SeqCst);
                     self.inner.journal_pending.store(journal_pending, Ordering::SeqCst);
-                    self.inner.state_dirty.store(journal_pending, Ordering::SeqCst);
+                    self.inner
+                        .state_dirty
+                        .store(journal_pending || restored_deferred, Ordering::SeqCst);
                     self.inner.state_gen.fetch_add(1, Ordering::SeqCst);
                     if journal_pending {
                         self.schedule_transient_retry();
@@ -2586,10 +2829,14 @@ impl Plugins {
             }
             Ok(true) => match State::load_checked(&self.inner.plugins_dir) {
                 status::LoadState::Loaded {
-                    state: recovered,
+                    state: mut recovered,
                     journal_pending,
                     root_identity,
                 } => {
+                    if self.inner.pending_outside_reset.load(Ordering::SeqCst) {
+                        strip_own_outside_sandbox(&mut recovered);
+                        lock(&self.inner.deferred_resign).extend(recovered.own.iter().cloned());
+                    }
                     *lock(&self.inner.state) = recovered;
                     *lock(&self.inner.user_root_identity) = Some(root_identity);
                     self.inner.user_root_initialized.store(true, Ordering::SeqCst);
@@ -2739,13 +2986,15 @@ impl Plugins {
 
     /// Persist `state` while holding `state_io`.
     ///
-    /// Always tries `save_in_existing_dir` first (never following links and
-    /// never calling `create_dir_all`). Only creates a brand-new `plugins_dir`
-    /// when `allow_create_fresh` is true AND `plugins_dir` has never existed in
-    /// this engine run (`!user_root_initialized`). If `plugins_dir` was already
-    /// initialized and is temporarily missing (`NotFound`), defers persistence
-    /// (`state_dirty = true`) and returns `Ok(false)` rather than recreating an
-    /// empty root that would prune user grants on the next scan.
+    /// Opens `<data>/plugins/` ONCE via [`snapshot::PinnedRoot::open_existing`],
+    /// verifies its exact OS directory identity on that open handle against
+    /// `user_root_identity`, and writes `.state.json` strictly through that
+    /// same handle (eliminating TOCTOU root-swap writes and never falling
+    /// through on identity lookup errors). Only creates a brand-new
+    /// `plugins_dir` when `allow_create_fresh` is true AND `plugins_dir` has
+    /// never existed in this engine run (`!user_root_initialized`), verifying
+    /// the newly created handle holds no pre-existing state or rollback file
+    /// before writing.
     fn persist_state_locked(
         &self,
         _io: &MutexGuard<'_, ()>,
@@ -2755,54 +3004,78 @@ impl Plugins {
         if self.inner.state_unreadable.load(Ordering::SeqCst) {
             return Err(STATE_UNREADABLE_ERROR.to_string());
         }
+        let bytes = serde_json::to_vec_pretty(state).unwrap_or_default();
         let recorded_root = *lock(&self.inner.user_root_identity);
-        if let (Some(expected_id), Ok(actual_id)) = (
-            recorded_root,
-            snapshot::dir_identity_nofollow(&self.inner.plugins_dir),
-        ) && actual_id != expected_id
-        {
-            return Err(PLUGINS_ROOT_UNAVAILABLE_ERROR.to_string());
-        }
-        match state.save_in_existing_dir(&self.inner.plugins_dir) {
-            Ok(()) => {
-                if recorded_root.is_none() {
-                    *lock(&self.inner.user_root_identity) =
-                        snapshot::dir_identity_nofollow(&self.inner.plugins_dir).ok();
+        let mark_dirty = || {
+            self.inner.state_dirty.store(true, Ordering::SeqCst);
+            let mut r = lock(&self.inner.transient_retry);
+            r.epoch = r.epoch.wrapping_add(1);
+        };
+        let pinned = match snapshot::PinnedRoot::open_existing(&self.inner.plugins_dir) {
+            Ok(root) => {
+                if let Some(expected_id) = recorded_root
+                    && root.identity() != expected_id
+                {
+                    mark_dirty();
+                    return Err(PLUGINS_ROOT_UNAVAILABLE_ERROR.to_string());
                 }
+                root
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                if allow_create_fresh && !self.inner.user_root_initialized.load(Ordering::SeqCst) {
+                    if let Some(parent) = self.inner.plugins_dir.parent() {
+                        std::fs::create_dir_all(parent)
+                            .map_err(|_| "Couldn't save your plugin choices".to_string())?;
+                    }
+                    match std::fs::create_dir(&self.inner.plugins_dir) {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                            mark_dirty();
+                            return Err(PLUGINS_ROOT_UNAVAILABLE_ERROR.to_string());
+                        }
+                        Err(_) => {
+                            mark_dirty();
+                            return Err("Couldn't save your plugin choices".to_string());
+                        }
+                    }
+                    let root = snapshot::PinnedRoot::open_existing(&self.inner.plugins_dir)
+                        .map_err(|_| {
+                            mark_dirty();
+                            PLUGINS_ROOT_UNAVAILABLE_ERROR.to_string()
+                        })?;
+                    if root.file_exists_in_root(status::STATE_FILE).unwrap_or(true)
+                        || root
+                            .file_exists_in_root(status::STATE_ROLLBACK_FILE)
+                            .unwrap_or(true)
+                    {
+                        mark_dirty();
+                        return Err(PLUGINS_ROOT_UNAVAILABLE_ERROR.to_string());
+                    }
+                    root
+                } else {
+                    if let Some(root_id) = recorded_root {
+                        self.stash_deferred_root_state(root_id, state.clone());
+                    }
+                    mark_dirty();
+                    return Ok(false);
+                }
+            }
+            Err(_) => {
+                mark_dirty();
+                return Err(PLUGINS_ROOT_UNAVAILABLE_ERROR.to_string());
+            }
+        };
+        match pinned.write_private_in_root(status::STATE_FILE, &bytes) {
+            Ok(()) => {
+                let id = pinned.identity();
+                *lock(&self.inner.user_root_identity) = Some(id);
+                lock(&self.inner.deferred_root_states).remove(&id);
                 self.inner.user_root_initialized.store(true, Ordering::SeqCst);
                 self.inner.state_dirty.store(false, Ordering::SeqCst);
                 Ok(true)
             }
             Err(err) => {
-                let missing = matches!(
-                    std::fs::symlink_metadata(&self.inner.plugins_dir),
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound
-                );
-                if missing {
-                    if allow_create_fresh
-                        && !self.inner.user_root_initialized.load(Ordering::SeqCst)
-                    {
-                        std::fs::create_dir_all(&self.inner.plugins_dir)
-                            .map_err(|_| "Couldn't save your plugin choices".to_string())?;
-                        state.save_in_existing_dir(&self.inner.plugins_dir)?;
-                        *lock(&self.inner.user_root_identity) =
-                            snapshot::dir_identity_nofollow(&self.inner.plugins_dir).ok();
-                        self.inner.user_root_initialized.store(true, Ordering::SeqCst);
-                        self.inner.state_dirty.store(false, Ordering::SeqCst);
-                        return Ok(true);
-                    }
-                    self.inner.state_dirty.store(true, Ordering::SeqCst);
-                    {
-                        let mut r = lock(&self.inner.transient_retry);
-                        r.epoch = r.epoch.wrapping_add(1);
-                    }
-                    return Ok(false);
-                }
-                self.inner.state_dirty.store(true, Ordering::SeqCst);
-                {
-                    let mut r = lock(&self.inner.transient_retry);
-                    r.epoch = r.epoch.wrapping_add(1);
-                }
+                mark_dirty();
                 Err(err)
             }
         }
@@ -2852,9 +3125,13 @@ impl Plugins {
                             .collect()
                     });
                 }
+                let _ = self.apply_pending_outside_reset_locked(&io);
             }
             JournalReconcile::RootMissing
-                if !self.inner.journal_pending.load(Ordering::SeqCst) => {}
+                if !self.inner.journal_pending.load(Ordering::SeqCst) =>
+            {
+                let _ = self.apply_pending_outside_reset_locked(&io);
+            }
             JournalReconcile::Pending => {
                 self.schedule_transient_retry();
                 return (user_present, false);
@@ -2913,6 +3190,9 @@ impl Plugins {
                 // missing or unavailable: defer until the user root returns
                 // cleanly so we never recreate `<data>/plugins/` empty and
                 // wipe user grants on the next scan.
+                if let Some(root_id) = *lock(&self.inner.user_root_identity) {
+                    self.stash_deferred_root_state(root_id, current_state);
+                }
                 self.inner.state_dirty.store(true, Ordering::SeqCst);
             }
         } else if user_present.is_some() && self.inner.state_dirty.load(Ordering::SeqCst) {
@@ -3269,9 +3549,18 @@ impl Plugins {
             return Err(failed(STATE_UNREADABLE_ERROR));
         }
         match self.reconcile_pending_journal_locked(&io) {
-            JournalReconcile::Clean => {}
+            JournalReconcile::Clean => {
+                if let Err(err) = self.apply_pending_outside_reset_locked(&io) {
+                    return Err(failed(err));
+                }
+            }
             JournalReconcile::RootMissing
-                if !self.inner.journal_pending.load(Ordering::SeqCst) => {}
+                if !self.inner.journal_pending.load(Ordering::SeqCst) =>
+            {
+                if let Err(err) = self.apply_pending_outside_reset_locked(&io) {
+                    return Err(failed(err));
+                }
+            }
             JournalReconcile::Pending | JournalReconcile::RootMissing => {
                 self.schedule_transient_retry();
                 return Err(failed("Couldn't save your plugin choices"));
@@ -3341,45 +3630,51 @@ impl Plugins {
             staged.cleanup();
             return Err(failed(STATE_UNREADABLE_ERROR));
         }
-        if !staged.root().root_matches_path(&self.inner.plugins_dir) {
+
+        // Layer 1: Always reconcile any root swap or pending rollback journal
+        // under `state_io` AND flush any pending outside-sandbox reset BEFORE
+        // checking that `staged.root()` matches the exact loaded root identity
+        // (so a root swap before the next scan can NEVER copy the previous
+        // root's cached ownership/decisions into a replacement root).
+        match self.reconcile_pending_journal_locked(&io) {
+            JournalReconcile::Clean => {}
+            JournalReconcile::Pending => {
+                self.inner.state_dirty.store(true, Ordering::SeqCst);
+                self.inner.journal_pending.store(true, Ordering::SeqCst);
+                self.schedule_transient_retry();
+                staged.cleanup();
+                return Err(failed("Couldn't save your plugin choices"));
+            }
+            JournalReconcile::RootMissing | JournalReconcile::Unavailable(_) => {
+                self.schedule_transient_retry();
+                staged.cleanup();
+                return Err(failed(PLUGINS_ROOT_UNAVAILABLE_ERROR));
+            }
+        }
+        if let Err(err) = self.apply_pending_outside_reset_locked(&io) {
+            staged.cleanup();
+            return Err(failed(err));
+        }
+        let staged_root_id = staged.root().identity();
+        if *lock(&self.inner.user_root_identity) != Some(staged_root_id)
+            || staged.root().check_root_path(&self.inner.plugins_dir)
+                != snapshot::RootPathMatch::Matches
+        {
             staged.cleanup();
             return Err(failed(PLUGINS_ROOT_UNAVAILABLE_ERROR));
         }
-
-        // Layer 1: Never overwrite or discard a pre-existing unresolved
-        // rollback journal (or dirty state) before resolving the journal
-        // against its recorded directory identity/publication evidence and
-        // durably reconciling `.state.json`.
-        let journal_exists = match staged
+        match staged
             .root()
             .file_exists_in_root(status::STATE_ROLLBACK_FILE)
         {
-            Ok(exists) => exists,
-            Err(_) => {
+            Ok(false) => {}
+            Ok(true) | Err(_) => {
                 self.inner.state_dirty.store(true, Ordering::SeqCst);
                 self.inner.journal_pending.store(true, Ordering::SeqCst);
                 self.schedule_transient_retry();
                 staged.cleanup();
                 return Err(failed("Couldn't save your plugin choices"));
             }
-        };
-        if journal_exists || self.inner.journal_pending.load(Ordering::SeqCst) {
-            if !matches!(
-                self.reconcile_pending_journal_locked(&io),
-                JournalReconcile::Clean
-            ) {
-                self.inner.state_dirty.store(true, Ordering::SeqCst);
-                self.inner.journal_pending.store(true, Ordering::SeqCst);
-                self.schedule_transient_retry();
-                staged.cleanup();
-                return Err(failed("Couldn't save your plugin choices"));
-            }
-        }
-        if staged.root().check_root_path(&self.inner.plugins_dir)
-            != snapshot::RootPathMatch::Matches
-        {
-            staged.cleanup();
-            return Err(failed(PLUGINS_ROOT_UNAVAILABLE_ERROR));
         }
         match staged.target_missing() {
             Ok(true) => {}
@@ -3392,13 +3687,19 @@ impl Plugins {
                 return Err(failed(format!("Couldn't make the folder for {id}")));
             }
         }
-        let mut previous = lock(&self.inner.state).clone();
-        // `<id>` was just confirmed absent inside the pinned root: clear any
-        // stale unpruned ownership/decision for `<id>` before recording either
-        // `previous` or `committed` so rollback can NEVER restore ownership to
-        // a replacement directory placed at `<id>`.
-        previous.own.remove(id);
-        previous.decisions.remove(id);
+        // `<id>` was just confirmed absent inside the exact loaded pinned root:
+        // scrub any stale unpruned ownership/decision for `<id>` from BOTH the
+        // live in-memory state and `previous` so neither a failed/colliding
+        // publication rollback nor a later scan can preserve stale grants.
+        let previous = {
+            let mut live = lock(&self.inner.state);
+            let removed_own = live.own.remove(id);
+            let removed_dec = live.decisions.remove(id).is_some();
+            if removed_own || removed_dec {
+                self.inner.state_gen.fetch_add(1, Ordering::SeqCst);
+            }
+            live.clone()
+        };
         let prev_bytes = serde_json::to_vec_pretty(&previous).unwrap_or_default();
         if self.inner.state_dirty.load(Ordering::SeqCst) {
             if staged
@@ -3411,6 +3712,7 @@ impl Plugins {
                 staged.cleanup();
                 return Err(failed("Couldn't save your plugin choices"));
             }
+            lock(&self.inner.deferred_root_states).remove(&staged_root_id);
             self.inner.state_dirty.store(false, Ordering::SeqCst);
         }
 
@@ -3450,6 +3752,10 @@ impl Plugins {
                 self.inner.state_dirty.store(true, Ordering::SeqCst);
                 self.inner.journal_pending.store(true, Ordering::SeqCst);
                 self.schedule_transient_retry();
+            } else {
+                self.inner.state_unreadable.store(true, Ordering::SeqCst);
+                *lock(&self.inner.user_root_identity) = None;
+                self.schedule_transient_retry();
             }
             staged.cleanup();
             return Err(failed("Couldn't save your plugin choices"));
@@ -3471,12 +3777,15 @@ impl Plugins {
                     .root()
                     .unlink_file_in_root(status::STATE_ROLLBACK_FILE)
                     .is_ok();
-            if !rollback_restored
-                && staged.root().check_root_path(&self.inner.plugins_dir)
-                    != snapshot::RootPathMatch::DifferentRoot
-            {
-                self.inner.state_dirty.store(true, Ordering::SeqCst);
-                self.inner.journal_pending.store(true, Ordering::SeqCst);
+            let root_match = staged.root().check_root_path(&self.inner.plugins_dir);
+            if !rollback_restored {
+                if root_match != snapshot::RootPathMatch::DifferentRoot {
+                    self.inner.state_dirty.store(true, Ordering::SeqCst);
+                    self.inner.journal_pending.store(true, Ordering::SeqCst);
+                } else {
+                    self.inner.state_unreadable.store(true, Ordering::SeqCst);
+                    *lock(&self.inner.user_root_identity) = None;
+                }
                 self.schedule_transient_retry();
             }
             staged.cleanup();
@@ -3492,9 +3801,14 @@ impl Plugins {
                     .root()
                     .unlink_file_in_root(status::STATE_ROLLBACK_FILE)
                     .is_ok();
-            if !rollback_restored && pre_publish_root != snapshot::RootPathMatch::DifferentRoot {
-                self.inner.state_dirty.store(true, Ordering::SeqCst);
-                self.inner.journal_pending.store(true, Ordering::SeqCst);
+            if !rollback_restored {
+                if pre_publish_root != snapshot::RootPathMatch::DifferentRoot {
+                    self.inner.state_dirty.store(true, Ordering::SeqCst);
+                    self.inner.journal_pending.store(true, Ordering::SeqCst);
+                } else {
+                    self.inner.state_unreadable.store(true, Ordering::SeqCst);
+                    *lock(&self.inner.user_root_identity) = None;
+                }
                 self.schedule_transient_retry();
             }
             staged.cleanup();
@@ -3502,6 +3816,7 @@ impl Plugins {
         }
         match staged.publish() {
             Ok(published) => {
+                lock(&self.inner.deferred_root_states).remove(&staged_root_id);
                 let cleared_rollback = published.root().sync_root().is_ok()
                     && published
                         .root()
@@ -3528,21 +3843,20 @@ impl Plugins {
                         self.inner.user_root_initialized.store(true, Ordering::SeqCst);
                         Ok(())
                     }
-                    snapshot::RootPathMatch::Indeterminate => {
-                        // Publication already committed in this root, but the
-                        // live root lookup temporarily failed: force a disk
-                        // reload (`state_unreadable = true`) before any future
-                        // save can overwrite `.state.json` with stale in-memory
-                        // pre-commit state.
+                    snapshot::RootPathMatch::Indeterminate
+                    | snapshot::RootPathMatch::DifferentRoot => {
+                        // Publication already committed in this root, so our
+                        // pre-commit in-memory state is now stale even if this
+                        // root returns before a scan observes a replacement:
+                        // invalidate cached identity and force a disk reload
+                        // before any future save can overwrite `.state.json`.
                         self.inner.state_unreadable.store(true, Ordering::SeqCst);
+                        *lock(&self.inner.user_root_identity) = None;
                         if !cleared_rollback {
                             self.inner.state_dirty.store(true, Ordering::SeqCst);
                             self.inner.journal_pending.store(true, Ordering::SeqCst);
                         }
                         self.schedule_transient_retry();
-                        Err(failed(PLUGINS_ROOT_UNAVAILABLE_ERROR))
-                    }
-                    snapshot::RootPathMatch::DifferentRoot => {
                         Err(failed(PLUGINS_ROOT_UNAVAILABLE_ERROR))
                     }
                 }
@@ -3556,12 +3870,15 @@ impl Plugins {
                         .root()
                         .unlink_file_in_root(status::STATE_ROLLBACK_FILE)
                         .is_ok();
-                if !rollback_restored
-                    && staged.root().check_root_path(&self.inner.plugins_dir)
-                        != snapshot::RootPathMatch::DifferentRoot
-                {
-                    self.inner.state_dirty.store(true, Ordering::SeqCst);
-                    self.inner.journal_pending.store(true, Ordering::SeqCst);
+                let root_match = staged.root().check_root_path(&self.inner.plugins_dir);
+                if !rollback_restored {
+                    if root_match != snapshot::RootPathMatch::DifferentRoot {
+                        self.inner.state_dirty.store(true, Ordering::SeqCst);
+                        self.inner.journal_pending.store(true, Ordering::SeqCst);
+                    } else {
+                        self.inner.state_unreadable.store(true, Ordering::SeqCst);
+                        *lock(&self.inner.user_root_identity) = None;
+                    }
                     self.schedule_transient_retry();
                 }
                 staged.cleanup();

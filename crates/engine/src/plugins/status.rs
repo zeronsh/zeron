@@ -323,13 +323,17 @@ fn parse_rollback_journal_strict(
     }
     // A `NewPlugin` journal is only written for a confirmed-absent target ID:
     // scrub any stale unpruned ownership/decision for `pending_id` from
-    // `previous` so rollback can never restore ownership to a replacement dir
-    // (including for journals already written by an earlier build).
+    // `previous` AND any stale same-ID `decision` from `committed` (including
+    // for journals already written by an earlier build) so neither rollback nor
+    // completed-publication recovery can restore stale grants onto a replacement
+    // or newly created plugin.
     let mut previous = journal.previous;
     previous.own.remove(&journal.pending_id);
     previous.decisions.remove(&journal.pending_id);
+    let mut committed = journal.committed;
+    committed.decisions.remove(&journal.pending_id);
     let prev_bytes = serde_json::to_vec_pretty(&previous).unwrap_or_default();
-    let committed_bytes = serde_json::to_vec_pretty(&journal.committed).unwrap_or_default();
+    let committed_bytes = serde_json::to_vec_pretty(&committed).unwrap_or_default();
     let probe = super::snapshot::JournalProbe {
         pending_id: journal.pending_id,
         staged_identity: (journal.staged_dir_dev, journal.staged_dir_ino),
@@ -340,7 +344,7 @@ fn parse_rollback_journal_strict(
     Ok((
         probe,
         previous,
-        journal.committed,
+        committed,
         prev_bytes,
         committed_bytes,
     ))
