@@ -590,7 +590,72 @@ describe("error telemetry D1 + FTS5 + admin.zeron.sh", () => {
       expect(res.status).toBe(500);
     }
 
-    // 7. Direct DO RPC read (GET /plugin-keys/:key) retries once with a fresh stub on transient blip -> 200.
+    // 7a. Direct DO RPC list read (GET /plugin-keys) retries once with a fresh stub on transient blip -> 200.
+    {
+      const { ctx, flush } = makeCtx();
+      let stubGets = 0;
+      let rpcCalls = 0;
+      const testEnv = {
+        ...env,
+        AUTH_MODE: "dev",
+        USER_DIRECTORY: {
+          idFromName: (n: string) => n,
+          get: () => {
+            stubGets += 1;
+            return {
+              pluginKeys: async () => {
+                rpcCalls += 1;
+                if (rpcCalls === 1) throw new Error("Network connection lost.");
+                return [];
+              }
+            };
+          }
+        }
+      } as unknown as Env;
+      const res = await worker.fetch(
+        new Request("https://edge.zeron.sh/plugin-keys", { headers: devAuthHeader }),
+        testEnv,
+        ctx
+      );
+      await flush();
+      expect(res.status).toBe(200);
+      expect(stubGets).toBe(2);
+      expect(rpcCalls).toBe(2);
+    }
+
+    // 7b. Prolonged GET /plugin-keys DO storage-reset outage across distinct Cloudflare reference ids ->
+    //     503 retryable + ONE grouped warning with normalized reference token.
+    for (const ref of ["vlb8kqpmf3jtli9l8bt577gc", "7qs9unvsmvrjl1pbu46uqojc"]) {
+      const { ctx, flush } = makeCtx();
+      let rpcCalls = 0;
+      const testEnv = {
+        ...env,
+        AUTH_MODE: "dev",
+        USER_DIRECTORY: {
+          idFromName: (n: string) => n,
+          get: () => ({
+            pluginKeys: async () => {
+              rpcCalls += 1;
+              throw new Error(
+                `Internal error while starting up Durable Object storage caused object to be reset; reference = ${ref}`
+              );
+            }
+          })
+        }
+      } as unknown as Env;
+      const res = await worker.fetch(
+        new Request("https://edge.zeron.sh/plugin-keys", { headers: devAuthHeader }),
+        testEnv,
+        ctx
+      );
+      await flush();
+      expect(rpcCalls).toBe(2);
+      expect(res.status).toBe(503);
+      expect(res.headers.get("retry-after")).toBe("1");
+      expect(await res.json()).toEqual({ error: "unavailable", retryable: true });
+    }
+
+    // 7c. Direct DO RPC read (GET /plugin-keys/:key) retries once with a fresh stub on transient blip -> 200.
     const key1 = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE";
     const key2 = "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI";
     {
@@ -809,6 +874,73 @@ describe("error telemetry D1 + FTS5 + admin.zeron.sh", () => {
       expect(await res.json()).toEqual({ error: "unavailable" });
     }
 
+    // 13. Prolonged DO storage-reset error on GET /chat2/:id/rows retries once per request,
+    //     returns 503 retryable, and groups distinct chat UUIDs + Cloudflare reference ids into ONE warning.
+    for (const [chatId, ref] of [
+      ["4d5f03a9-e6db-411e-93d0-0e631c6f2810", "9aejfa3bhph00pk3qjlgp587"],
+      ["6820c08d-6362-4f45-8c0b-cd8624801a8f", "fil2jka9dgiie71t7n45sgib"]
+    ] as const) {
+      const { ctx, flush } = makeCtx();
+      let fetchCalls = 0;
+      const testEnv = {
+        ...env,
+        AUTH_MODE: "dev",
+        CHAT_ROOMS: {
+          idFromName: (n: string) => n,
+          get: () => ({
+            fetch: async () => {
+              fetchCalls += 1;
+              throw new Error(
+                `Internal error in Durable Object storage caused object to be reset; reference = ${ref}`
+              );
+            }
+          })
+        }
+      } as unknown as Env;
+      const res = await worker.fetch(
+        new Request(`https://edge.zeron.sh/chat2/${chatId}/rows`, { headers: devAuthHeader }),
+        testEnv,
+        ctx
+      );
+      await flush();
+      expect(fetchCalls).toBe(2);
+      expect(res.status).toBe(503);
+      expect(res.headers.get("retry-after")).toBe("1");
+      expect(await res.json()).toEqual({ error: "unavailable", retryable: true });
+    }
+
+    // 14. Plain Cloudflare "internal error; reference = <id>" is NOT retried as transient, returns 500,
+    //     and collapses across distinct chat UUIDs + reference ids into ONE grouped error issue.
+    for (const [chatId, ref] of [
+      ["4d5f03a9-e6db-411e-93d0-0e631c6f2810", "kkq31m69kpt8cqtu254t4qv7"],
+      ["6820c08d-6362-4f45-8c0b-cd8624801a8f", "3h2amft9tofnags37mm7lnkg"]
+    ] as const) {
+      const { ctx, flush } = makeCtx();
+      let fetchCalls = 0;
+      const testEnv = {
+        ...env,
+        AUTH_MODE: "dev",
+        CHAT_ROOMS: {
+          idFromName: (n: string) => n,
+          get: () => ({
+            fetch: async () => {
+              fetchCalls += 1;
+              throw new Error(`internal error; reference = ${ref}`);
+            }
+          })
+        }
+      } as unknown as Env;
+      const res = await worker.fetch(
+        new Request(`https://edge.zeron.sh/chat2/${chatId}/rows`, { headers: devAuthHeader }),
+        testEnv,
+        ctx
+      );
+      await flush();
+      expect(fetchCalls).toBe(1);
+      expect(res.status).toBe(500);
+      expect(res.headers.get("retry-after")).toBeNull();
+    }
+
     const listRes = await SELF.fetch("https://admin.zeron.sh/api/errors/issues?status=all", {
       headers: { authorization: `Bearer ${env.ADMIN_TOKEN}` }
     });
@@ -830,6 +962,12 @@ describe("error telemetry D1 + FTS5 + admin.zeron.sh", () => {
     const postNudge = byFp.get("worker_error|edge|POST /device/cloud-:id/nudge|Error: Network connection lost.");
     expect(postNudge?.severity).toBe("warning");
     expect(postNudge?.eventCount).toBe(1);
+    // Direct DO RPC list read (GET /plugin-keys) storage-reset grouped across reference ids into ONE warning (eventCount 2):
+    const pluginKeysList = byFp.get(
+      "worker_error|edge|GET /plugin-keys|Error: Internal error while starting up Durable Object storage caused object to be reset; reference = <ref>"
+    );
+    expect(pluginKeysList?.severity).toBe("warning");
+    expect(pluginKeysList?.eventCount).toBe(2);
     // Direct DO RPC read (GET /plugin-keys/:key) grouped across distinct keys into ONE warning (eventCount 2):
     const pluginKeyRead = byFp.get("worker_error|edge|GET /plugin-keys/:key|Error: Network connection lost.");
     expect(pluginKeyRead?.severity).toBe("warning");
@@ -850,6 +988,16 @@ describe("error telemetry D1 + FTS5 + admin.zeron.sh", () => {
     const orgRelease = byFp.get("worker_error|edge|POST /auth/orgs|Error: Network connection lost.");
     expect(orgRelease?.severity).toBe("warning");
     expect(orgRelease?.eventCount).toBe(1);
-    expect(list.total).toBe(10);
+    // DO storage-reset on GET /chat2/:id/rows grouped across chat UUIDs + reference ids into ONE warning (eventCount 2):
+    const chatRowsReset = byFp.get(
+      "worker_error|edge|GET /chat2/:id/rows|Error: Internal error in Durable Object storage caused object to be reset; reference = <ref>"
+    );
+    expect(chatRowsReset?.severity).toBe("warning");
+    expect(chatRowsReset?.eventCount).toBe(2);
+    // Plain Cloudflare internal error on GET /chat2/:id/rows grouped across chat UUIDs + reference ids into ONE error (eventCount 2):
+    const chatRowsInternal = byFp.get("worker_error|edge|GET /chat2/:id/rows|Error: internal error; reference = <ref>");
+    expect(chatRowsInternal?.severity).toBe("error");
+    expect(chatRowsInternal?.eventCount).toBe(2);
+    expect(list.total).toBe(13);
   });
 });

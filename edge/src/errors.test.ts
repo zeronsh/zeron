@@ -42,6 +42,28 @@ describe("error scrubbing & fingerprinting", () => {
     const refB = normalizeMessageForFingerprint("Error: internal error; reference = 1122334455667788");
     expect(refA).toBe(refB);
     expect(refA).toBe("Error: internal error; reference = <ref>");
+
+    const doResetA = normalizeMessageForFingerprint(
+      "Error: Internal error in Durable Object storage caused object to be reset; reference = 9aejfa3bhph00pk3qjlgp587"
+    );
+    const doResetB = normalizeMessageForFingerprint(
+      "Error: Internal error in Durable Object storage caused object to be reset; reference = fil2jka9dgiie71t7n45sgib"
+    );
+    expect(doResetA).toBe(doResetB);
+    expect(doResetA).toBe(
+      "Error: Internal error in Durable Object storage caused object to be reset; reference = <ref>"
+    );
+
+    const doStartupA = normalizeMessageForFingerprint(
+      "Error: Internal error while starting up Durable Object storage caused object to be reset; reference = vlb8kqpmf3jtli9l8bt577gc"
+    );
+    const doStartupB = normalizeMessageForFingerprint(
+      "Error: Internal error while starting up Durable Object storage caused object to be reset; reference = 7qs9unvsmvrjl1pbu46uqojc"
+    );
+    expect(doStartupA).toBe(doStartupB);
+    expect(doStartupA).toBe(
+      "Error: Internal error while starting up Durable Object storage caused object to be reset; reference = <ref>"
+    );
   });
 
   it("extracts primary app frame from Rust and Luau stacks", () => {
@@ -90,7 +112,12 @@ describe("error scrubbing & fingerprinting", () => {
       "GET /vault/:orgId/devices/:id/token"
     );
     expect(normalizeLocationForFingerprint("GET /preview/org_01ABC/ws")).toBe("GET /preview/:orgId/ws");
-    expect(normalizeLocationForFingerprint("GET /plugin-keys/AbCdEf123456")).toBe("GET /plugin-keys/:key");
+    expect(normalizeLocationForFingerprint("GET /plugin-keys")).toBe("GET /plugin-keys");
+    expect(normalizeLocationForFingerprint("GET /plugin-keys/")).toBe("GET /plugin-keys");
+    expect(normalizeLocationForFingerprint("GET /plugin-keys/ayNNZUYQn4LtbMdGVWjawrHHLQmdpnafFUKiMfEZ7xg")).toBe(
+      "GET /plugin-keys/:key"
+    );
+    expect(normalizeLocationForFingerprint("GET /plugin-keys/AbCdEf123456/")).toBe("GET /plugin-keys/:key");
     expect(normalizeLocationForFingerprint("PUT /blob/chat_1/attachments/up_99")).toBe(
       "PUT /blob/:id/attachments/:uploadId"
     );
@@ -143,11 +170,41 @@ describe("error scrubbing & fingerprinting", () => {
     expect(
       isTransientDurableObjectError(new Error("Cannot resolve Durable Object due to transient issue."))
     ).toBe(true);
+    expect(
+      isTransientDurableObjectError(
+        new Error(
+          "Internal error in Durable Object storage caused object to be reset; reference = 9aejfa3bhph00pk3qjlgp587"
+        )
+      )
+    ).toBe(true);
+    expect(
+      isTransientDurableObjectError(
+        new Error(
+          "Internal error while starting up Durable Object storage caused object to be reset; reference = vlb8kqpmf3jtli9l8bt577gc"
+        )
+      )
+    ).toBe(true);
+    expect(
+      isTransientDurableObjectError(
+        new Error("Connection closed: this Durable Object instance is no longer active. Reconnect or retry the request.")
+      )
+    ).toBe(true);
     // Genuine errors and overload errors (which Cloudflare documents must NOT be retried):
     expect(isTransientDurableObjectError(new Error("Durable Object is overloaded. Requests queued for too long."))).toBe(false);
     expect(
       isTransientDurableObjectError(Object.assign(new Error("Network connection lost."), { overloaded: true }))
     ).toBe(false);
+    expect(
+      isTransientDurableObjectError(
+        Object.assign(
+          new Error(
+            "Internal error in Durable Object storage caused object to be reset; reference = 9aejfa3bhph00pk3qjlgp587"
+          ),
+          { overloaded: true }
+        )
+      )
+    ).toBe(false);
+    expect(isTransientDurableObjectError(new Error("internal error; reference = kkq31m69kpt8cqtu254t4qv7"))).toBe(false);
     expect(isTransientDurableObjectError(new Error("The Durable Object metadata was not updated"))).toBe(false);
     expect(isTransientDurableObjectError(new Error("Network connection lost while reading R2"))).toBe(false);
     expect(

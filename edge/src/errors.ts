@@ -128,12 +128,12 @@ export const scrubText = (input: string): string =>
 const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi;
 
 /** Normalize volatile tokens (UUIDs, hex pointers, timestamps, Cloudflare
- * internal error reference ids, large ints, temp paths) so recurring instances
- * of the same crash group into one issue. */
+ * reference ids, large ints, temp paths) so recurring instances of the same
+ * crash group into one issue. */
 export const normalizeMessageForFingerprint = (message: string): string => {
   const firstLine = message.split(/\r?\n/, 1)[0] ?? "";
   return firstLine
-    .replace(/\b(internal error;\s*reference\s*=\s*)[A-Za-z0-9._-]+/gi, "$1<ref>")
+    .replace(/;\s*reference\s*=\s*[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*/gi, "; reference = <ref>")
     .replace(UUID_RE, "<uuid>")
     .replace(/\b0x[0-9a-f]+\b/gi, "<hex>")
     .replace(/\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?\b/g, "<ts>")
@@ -152,7 +152,8 @@ const ROUTE_PATTERNS: ReadonlyArray<readonly [RegExp, string]> = [
   [/^\/device\/[^/]+(\/.*)?$/, "/device/:id$1"],
   [/^\/preview\/[^/]+\/ws$/, "/preview/:orgId/ws"],
   [/^\/preview\/[^/]+(\/.*)?$/, "/preview/:orgId$1"],
-  [/^\/plugin-keys\/[^/]+$/, "/plugin-keys/:key"],
+  [/^\/plugin-keys\/[^/]+\/?$/, "/plugin-keys/:key"],
+  [/^\/plugin-keys\/?$/, "/plugin-keys"],
   [/^\/(chat2|session)\/[^/]+(\/.*)?$/, "/$1/:id$2"],
   [/^\/(tail|stats|diff|snapshot|append)\/[^/]+(\/.*)?$/, "/$1/:id$2"],
   [/^\/(workspace|registry)\/[^/]+(\/.*)?$/, "/$1/:orgId$2"],
@@ -201,11 +202,11 @@ export const normalizeLocationForFingerprint = (location: string): string => {
     .trim();
 };
 
-/** True ONLY for known Cloudflare Durable Object runtime disconnect and
- * deploy-time code-update reset errors. Explicitly excludes `overloaded`
- * errors (which Cloudflare documents must NOT be retried). Must only be
- * consulted at a Durable Object call boundary (never as a blanket top-level
- * router catch). */
+/** True ONLY for known Cloudflare Durable Object runtime disconnect,
+ * storage-reset, and deploy-time code-update reset errors. Explicitly excludes
+ * `overloaded` errors (which Cloudflare documents must NOT be retried). Must
+ * only be consulted at a Durable Object call boundary (never as a blanket
+ * top-level router catch). */
 export const isTransientDurableObjectError = (err: unknown): boolean => {
   if (err && typeof err === "object" && (err as { overloaded?: unknown }).overloaded === true) {
     return false;
@@ -217,7 +218,9 @@ export const isTransientDurableObjectError = (err: unknown): boolean => {
     /^Network connection lost\.?$/i.test(msg) ||
     /^Durable Object reset because its code was updated\.?$/i.test(msg) ||
     /^The Durable Object's code has been updated\b/i.test(msg) ||
-    /^Cannot resolve Durable Object due to transient issue\.?$/i.test(msg)
+    /^Cannot resolve Durable Object due to transient issue\.?$/i.test(msg) ||
+    /^Internal error (?:in|while starting up) Durable Object storage caused object to be reset\b/i.test(msg) ||
+    /^Connection closed: this Durable Object instance is no longer active\b/i.test(msg)
   );
 };
 
