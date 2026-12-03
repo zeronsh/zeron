@@ -1,11 +1,3 @@
-//! `zeron sync` and `zeron quiesce`: the running engine's sync state and the
-//! Cloud sleep handshake, over its local IPC.
-
-/// `zeron sync`: dial the running engine's IPC and print per-room sync state.
-/// The introspection surface every 2026-08 incident was missing — "is this
-/// device's workspace room actually receiving?" as a one-liner.
-/// `zeron quiesce`'s exit status when the engine is busy (EX_TEMPFAIL); the
-/// edge's sleep workflow reads it (`QUIESCE_BUSY_EXIT`).
 const QUIESCE_BUSY_EXIT: i32 = 75;
 
 pub async fn quiesce_cli(ipc_port: u16, data_dir: &std::path::Path) -> anyhow::Result<()> {
@@ -56,9 +48,6 @@ pub async fn sync_cli(ipc_port: u16, data_dir: &std::path::Path) -> anyhow::Resu
             return "no room (dialing or edge-less)".into();
         };
         let get = |k: &str| room.get(k).and_then(|v| v.as_i64()).unwrap_or(0);
-        // REJECTED is loud and only shown when nonzero: rejected writes with
-        // a fresh-looking room is exactly the latched-session wedge
-        // (2026-08-04) this readout previously masked.
         let rejected = get("rejected");
         format!(
             "{} pushed {} · acked {} · rejoins {} probes {} resyncs {} drops {}{}",
@@ -99,8 +88,6 @@ pub async fn sync_cli(ipc_port: u16, data_dir: &std::path::Path) -> anyhow::Resu
     if chats.is_empty() {
         println!("Chats:     none open");
     }
-    // Chat rooms speak chat2: cursor/head tell "am I caught up?", pending
-    // tells "did my writes leave?", resets/rejected are the loud tells.
     let chat_line = |room: Option<&serde_json::Value>| -> String {
         let Some(room) = room else {
             return "no room (dialing or edge-less)".into();

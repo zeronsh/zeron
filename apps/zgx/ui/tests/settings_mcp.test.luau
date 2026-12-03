@@ -1,14 +1,7 @@
--- Settings → MCP: a section with nothing in it (no server added, nothing asked
--- for) takes no room, so the page's sections stand one step of its rhythm
--- apart whichever of them show. On ui/mcp_page_fixture.luau.
-
 local PAGE = "#settings-page"
 local NAV = "#settings-nav"
--- From the page's words to its first section, and what a line of text may
--- round to.
 local STEP, SLACK = 32, 2
 
--- A text's top and foot on the page.
 local function span(app: any, words: string): (number, number)
 	for line in app:tree(PAGE):gmatch("[^\n]+") do
 		if line:find(words, 1, true) then
@@ -21,7 +14,6 @@ local function span(app: any, words: string): (number, number)
 	error(`no "{words}" on the page:\n{app:tree(PAGE)}`)
 end
 
--- From the foot of the page's description to the top of a section's title.
 local function below(app: any, title: string): number
 	local _, foot = span(app, "Tools your agents can use")
 	local top = span(app, title)

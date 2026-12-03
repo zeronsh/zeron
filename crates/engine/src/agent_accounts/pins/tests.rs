@@ -1,6 +1,3 @@
-//! Pins against real accounts on disk: what a pinned chat's run gets, what
-//! stays as it was, and the hook that decides a chat's first run.
-
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -71,7 +68,6 @@ fn request() -> zeron_proto::RunRequest {
     .unwrap()
 }
 
-/// A device with the live login `acct-a` and a saved login `acct-b`.
 struct Device {
     _tmp: tempfile::TempDir,
     accounts: AgentAccounts,
@@ -99,7 +95,6 @@ fn row(id: &str, kind: AgentAuthKind) -> AgentAccount {
     .unwrap()
 }
 
-/// Answers every request with `status`/`body`, counting them.
 async fn fixed_server(status: &'static str, body: &'static str) -> (String, Arc<AtomicUsize>) {
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let url = format!("http://{}/", listener.local_addr().unwrap());
@@ -135,12 +130,10 @@ async fn a_pinned_claude_chat_runs_on_its_saved_accounts_token_and_the_live_logi
     let run = prepared(&env, "c1").await.unwrap();
     assert_eq!(run.env.get(TOKEN_ENV).map(String::as_str), Some("at-b"));
     assert_eq!(std::fs::read(config(d._tmp.path()).claude_creds_file()).unwrap(), live_before, "the live login is never touched");
-    // Another chat, and a run of no chat, are as they always were.
     assert!(prepared(&env, "c2").await.unwrap().env.is_empty());
     let mut titles = request();
     env.prepare(HarnessId::ClaudeCode, None, &mut titles).await.unwrap();
     assert!(titles.env.is_empty());
-    // Never over what another provider set.
     let mut set = request();
     set.env.insert(TOKEN_ENV.into(), "broker".into());
     env.prepare(HarnessId::ClaudeCode, Some("c1"), &mut set).await.unwrap();
@@ -163,23 +156,19 @@ async fn a_chat_pinned_to_the_live_login_or_a_gone_account_runs_as_without_a_pin
 async fn the_run_credential_follows_the_pin_so_a_parked_session_is_replaced() {
     let d = device();
     let env = PinRunEnvironment(d.accounts.clone());
-    // Never pinned: unknown, so nothing is replaced.
     assert_eq!(env.credential(HarnessId::ClaudeCode, Some("c1")).await, None);
     d.accounts.set_pin(HarnessId::ClaudeCode, "c1", Some(&d.saved));
     let pinned = env.credential(HarnessId::ClaudeCode, Some("c1")).await.expect("a credential");
     assert!(pinned.starts_with("claude:"), "{pinned}");
     assert_eq!(env.credential(HarnessId::ClaudeCode, Some("c1")).await, Some(pinned.clone()), "stable");
-    // A token Zeron has since refreshed is another credential.
     let mut slot = d.accounts.read_slot(HarnessId::ClaudeCode, &d.saved).unwrap();
     slot.credentials["claudeAiOauth"]["accessToken"] = "at-b2".into();
     d.accounts.write_slot(&slot).unwrap();
     assert_ne!(env.credential(HarnessId::ClaudeCode, Some("c1")).await, Some(pinned));
-    // A pin taken back moves it to the live login.
     d.accounts.set_pin(HarnessId::ClaudeCode, "c1", None);
     assert_eq!(env.credential(HarnessId::ClaudeCode, Some("c1")).await.as_deref(), Some("live"));
     assert!(prepared(&env, "c1").await.unwrap().env.is_empty());
     assert!(d.accounts.pins().is_empty(), "a taken-back pin isn't listed");
-    // A chat never pinned stays unknown after another's pin goes.
     assert_eq!(env.credential(HarnessId::ClaudeCode, Some("c9")).await, None);
 }
 
@@ -200,7 +189,6 @@ async fn a_token_about_to_expire_is_refreshed_first_and_kept_in_its_slot() {
     assert_eq!(hits.load(Ordering::SeqCst), 1);
     let slot = accounts.read_slot(HarnessId::ClaudeCode, &saved.id).unwrap();
     assert_eq!(slot.credentials["claudeAiOauth"]["refreshToken"], "rt-new", "the slot holds the rotated pair");
-    // A second run finds a token with time left: no second refresh.
     assert_eq!(prepared(&env, "c1").await.unwrap().env[TOKEN_ENV], "fresh");
     assert_eq!(hits.load(Ordering::SeqCst), 1);
 }
@@ -247,16 +235,11 @@ async fn a_chats_first_run_asks_the_hook_once_and_a_pinned_chat_isnt_asked() {
         let answer = (harness == HarnessId::ClaudeCode && chat == "c1").then(|| saved.clone());
         Box::pin(async move { answer })
     }));
-    // The hook answers an account: the chat is pinned there (the hook pins
-    // through the plugins' `pin`; here a stand-in that does not, so the run
-    // itself still gets the account's token).
     d.accounts.set_pin(HarnessId::ClaudeCode, "c1", Some(&d.saved));
     assert_eq!(prepared(&env, "c1").await.unwrap().env[TOKEN_ENV], "at-b");
     assert_eq!(asked.load(Ordering::SeqCst), 0, "a pinned chat isn't asked");
-    // A chat with no pin is asked; an answer of nothing leaves it on the live login.
     assert!(prepared(&env, "c2").await.unwrap().env.is_empty());
     assert_eq!(asked.load(Ordering::SeqCst), 1);
-    // Another harness, or a run of no chat, is never asked.
     let mut other = request();
     env.prepare(HarnessId::Codex, Some("c2"), &mut other).await.unwrap();
     env.prepare(HarnessId::ClaudeCode, None, &mut other).await.unwrap();
@@ -270,7 +253,6 @@ async fn the_hooks_account_runs_the_chat_when_nothing_pinned_it_yet() {
     let saved = d.saved.clone();
     let accounts = d.accounts.clone();
     d.accounts.set_pin_hook(Arc::new(move |harness, chat| {
-        // As the plugins' `preparing` does: answer, and pin the chat there.
         accounts.set_pin(harness, &chat, Some(&saved));
         let saved = saved.clone();
         Box::pin(async move { Some(saved) })
@@ -325,6 +307,5 @@ async fn a_pinned_muse_chat_runs_on_its_accounts_own_config_root() {
     let root = run.env.get("XDG_CONFIG_HOME").expect("its own root");
     assert!(root.contains("m1"), "{root}");
     assert_eq!(env.credential(HarnessId::Muse, Some("c1")).await.as_deref(), Some("m1"));
-    // A Muse chat that isn't pinned follows the selected account, as before.
     assert_eq!(env.credential(HarnessId::Muse, Some("c2")).await.as_deref(), Some(OWN_LOGIN));
 }

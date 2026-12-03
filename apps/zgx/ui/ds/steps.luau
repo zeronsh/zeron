@@ -1,11 +1,3 @@
--- Progress through a flow: a dot per step, the current one drawn out long.
--- `Steps { count = 4, current = state }` (current counts from 1). Moving on,
--- the new step springs out as the last one draws in, and each dot eases to
--- its colour as it is reached or left. `count` may be a function (a flow
--- that grows or shortens as it goes): the dots there stay, a dot coming
--- fades in at its place and one going fades out, the rest sliding to
--- theirs.
-
 export type Props = { count: number | () -> number, current: State<number> | () -> number }
 
 local DOT, LONG = 6, 20
@@ -37,8 +29,6 @@ return function(props: Props): Node
 		end
 		return ui.row { gap = "$space.1", items = "center", table.unpack(dots) }
 	end
-	-- (Each dot is its place's: a step's dot stays its node as the count
-	-- changes around it.)
 	local places = ui.computed(function(): { number }
 		local out: { number } = {}
 		for i = 1, count() do

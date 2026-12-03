@@ -1,19 +1,3 @@
-//! Zeron plugins, engine side (the plugins contract, v1).
-//!
-//! Folders under `<data>/plugins/<id>/` are watched, hashed, checked against
-//! their ed25519 signature and the user's decisions, and listed to the app
-//! (`ListPlugins` / `WatchPlugins`). A plugin that is `on` gets an immutable
-//! snapshot the app loads from. Own plugins are re-signed with this device's
-//! key as they change. Tool calls from agents reach the app through a broker
-//! (`CallPluginTool` → `ServePluginTools`), and plugins talk to the same
-//! plugin on the account's other devices over the device links
-//! (`PluginSend` → `PluginDeliver` → `WatchPluginChannel`).
-//!
-//! The pure parts live in submodules: [`manifest`], [`files`], [`signing`],
-//! [`status`] (state file + decision table), [`scan`], [`keys`],
-//! [`snapshot`], [`broker`], [`scaffold`]; [`templates`] stores whole-app
-//! templates for agents. This file does the IO around them.
-
 pub mod agents;
 pub mod broker;
 pub mod capability;
@@ -61,10 +45,6 @@ pub const PLUGINS_DIR: &str = "plugins";
 pub const TEMPLATES_DIR: &str = "templates";
 pub const REMOVED_DIR: &str = ".removed";
 
-/// Forget what plugin `id` kept under `plugins_dir/.storage`: `zeron.store`
-/// (the app's and its service's), its settings, and its database with
-/// SQLite's files beside it. A plugin installed later under the id starts
-/// with none of it.
 pub(crate) fn forget_storage(plugins_dir: &Path, id: &str) {
     let storage = plugins_dir.join(".storage");
     for end in ["json", "settings.json", "sqlite3", "sqlite3-wal", "sqlite3-shm"] {
@@ -73,8 +53,6 @@ pub(crate) fn forget_storage(plugins_dir: &Path, id: &str) {
     let _ = std::fs::remove_file(Services::store_path(&storage, id));
 }
 
-/// Take away what removing plugins left in `plugins_dir/.removed` (each is
-/// moved there first, so it's gone from the list at once, then deleted).
 pub(crate) fn sweep_removed(plugins_dir: &Path) {
     let removed = plugins_dir.join(REMOVED_DIR);
     let Ok(listed) = std::fs::read_dir(&removed) else { return };
@@ -89,35 +67,20 @@ pub(crate) fn sweep_removed(plugins_dir: &Path) {
         }
     }
 }
-/// `PluginSend`'s `data`, serialized (checked again where it lands).
 pub const MAX_SEND_BYTES: usize = 64 * 1024;
-/// A service call's `args` from another device, serialized.
 pub const MAX_CALL_BYTES: usize = 1024 * 1024;
-/// The author Zeron's own plugins say they are across devices: never a
-/// key, so never the same as one.
 pub const BUILTIN_AUTHOR: &str = "zeron";
-/// How often this device looks for signing keys added on the account's
-/// other devices, and rescans so authors looked up longer ago than
-/// `keys::CACHE_TTL_SECS` are looked up again (a key revoked elsewhere
-/// stops counting within the hour).
 const NEW_KEYS_EVERY: Duration = Duration::from_secs(15 * 60);
-/// A peer's word (`CheckPluginKey`) looks this device's key up at most this often.
 const OWN_KEY_CHECK_APART: Duration = Duration::from_secs(5);
-/// Until those checks can run (auth not ready, the edge not answering).
 const KEYS_RETRY: Duration = Duration::from_secs(30);
 
 const RESCAN_DEBOUNCE: Duration = Duration::from_millis(200);
 const RESIGN_DEBOUNCE: Duration = Duration::from_millis(300);
-/// A failed key lookup isn't retried sooner than this (sign-in resets it).
 const LOOKUP_RETRY: Duration = Duration::from_secs(5 * 60);
 const LOOKUP_NOW_TIMEOUT: Duration = Duration::from_secs(5);
 const DELIVER_TIMEOUT: Duration = Duration::from_secs(15);
-/// How long a device's windows watch another's service events per `@watch`,
-/// and how often this device renews its own while a window is open.
 const WATCH_FOR: Duration = Duration::from_secs(10 * 60);
 const WATCH_RENEW: Duration = Duration::from_secs(4 * 60);
-/// The extra a call to another device waits for its link beyond the call's
-/// own timeout (which the other device keeps).
 const LINK_SLACK: Duration = Duration::from_secs(10);
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -132,7 +95,6 @@ fn now_secs() -> i64 {
     chrono::Utc::now().timestamp()
 }
 
-/// The methods this module answers.
 pub fn handles(method: &str) -> bool {
     matches!(
         method,
@@ -179,17 +141,12 @@ pub fn handles(method: &str) -> bool {
         || themes::handles(method)
 }
 
-/// How long `PluginStatus` waits for the window's account.
 const STATUS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
 
-/// The map of where plugins can go, as the main window wrote it
-/// (`DescribeElements`).
 pub const ELEMENTS_FILE: &str = ".elements.json";
 
 type AccountFn = Arc<dyn Fn() -> Option<String> + Send + Sync>;
-/// Posts a plugin's notification: `(source, title, body, session)` → outcome.
 type NotifyFn = Arc<dyn Fn(&str, &str, &str, Option<&str>) -> String + Send + Sync>;
-/// This device's chats' and projects' folders (a service's `zeron.folders`).
 type FoldersFn = Arc<dyn Fn() -> Vec<String> + Send + Sync>;
 
 enum Kick {
@@ -197,10 +154,6 @@ enum Kick {
     Paths(Vec<PathBuf>),
 }
 
-/// Whether a watcher event may mean something changed. inotify reports
-/// reads too (a file opened, or closed unwritten): counted, every read of a
-/// plugin's files (a rescan's own, a check's) set off another rescan, and
-/// kept the re-sign's debounce from ever going quiet.
 fn is_change(event: &notify::Event) -> bool {
     use notify::event::{AccessKind, AccessMode, EventKind};
     match event.kind {
@@ -209,7 +162,6 @@ fn is_change(event: &notify::Event) -> bool {
     }
 }
 
-/// The engine's plugin service. Cheap to clone.
 #[derive(Clone)]
 pub struct Plugins {
     inner: Arc<Inner>,
@@ -222,10 +174,7 @@ struct Inner {
     device_name: Mutex<String>,
     workspace: Mutex<Option<crate::WorkspaceHost>>,
     directory: Mutex<Option<Arc<dyn KeyDirectory>>>,
-    /// Told when a directory is set or who is signed in may have changed:
-    /// key checks wait for both.
     can_look_up: Arc<tokio::sync::Notify>,
-    /// Scans of every plugin folder (tests).
     #[cfg(test)]
     scans: std::sync::atomic::AtomicUsize,
     account: Mutex<Option<AccountFn>>,
@@ -241,53 +190,27 @@ struct Inner {
     scan_lock: tokio::sync::Mutex<()>,
     retention: Mutex<Retention>,
     sweep_scheduled: AtomicBool,
-    /// Manifest bytes the auto re-sign last wrote, per id.
     written: Mutex<HashMap<String, Vec<u8>>>,
     tools: Arc<ToolBroker>,
     channel: Arc<Slot>,
-    /// The window, told when the theme methods change the theme files.
     themes: Arc<Slot>,
     kick: Mutex<Option<mpsc::UnboundedSender<Kick>>>,
     tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     watch: Mutex<Option<crate::fs_watch::FsWatch>>,
-    /// The plugins dir as the watcher reports it (canonical).
     root: Mutex<Option<PathBuf>>,
-    /// Zeron's own plugins, the app's folder of them (`SetBuiltinPlugins`).
     builtin_dir: Mutex<Option<PathBuf>>,
-    /// Zeron's own plugins' folder, watched as yours are: an edit to one
-    /// (developing Zeron) loads as it's saved, not at the next rescan.
     builtin_watch: Mutex<Option<crate::fs_watch::FsWatch>>,
-    /// Plugins' services (plugins/service).
     services: Services,
-    /// The agents' usage, accounts and models, as plugins reach them
-    /// (plugins/agents), and their events.
     agents: agents::Agents,
-    /// Devices whose windows watch this device's service events, by plugin:
-    /// each until it renews.
     watchers: Mutex<HashMap<String, HashMap<String, Instant>>>,
-    /// The (plugin, device) services this device's windows watch.
     watching: Mutex<HashSet<(String, String)>>,
     notifier: Mutex<Option<NotifyFn>>,
-    /// Where this device's chats and projects are (`zeron.folders`).
     folders: Mutex<Option<FoldersFn>>,
-    /// One-time capabilities for Zeron's consent window (`ReviewPlugin`,
-    /// `ReviewTemplate`): what allowing and signing need.
     reviews: Mutex<reviews::Reviews>,
-    /// Plugin files on their way here from another of your devices
-    /// (`StagePluginPackage`).
     uploads: Mutex<uploads::Uploads>,
-    /// The ticket of the sign-in just made (`Auth::step_up`), which
-    /// registering a new key needs.
     step_up: Mutex<Option<StepUpFn>>,
-    /// Signing keys added on the account's other devices that this device
-    /// noticed (`PluginSigningKey`'s `new_keys`).
     new_keys: Mutex<Vec<keys::KeyRow>>,
-    /// What the host says about the account's signing keys (a key added on
-    /// another device, this device's revoked): `{id, kind, words}`, carried
-    /// on the plugin list for the app's own strip, newest last.
     key_notices: Mutex<Vec<serde_json::Value>>,
-    /// When this device's own key was last looked up on a peer's word
-    /// (`CheckPluginKey`): at most every few seconds.
     own_key_checked: Mutex<Option<Instant>>,
 }
 
@@ -303,7 +226,6 @@ struct DecideParams {
     id: String,
     allow: bool,
     hash: String,
-    /// `ReviewPlugin`'s capability: needed to allow.
     #[serde(default)]
     review: Option<String>,
 }
@@ -339,7 +261,6 @@ struct SignParams {
     id: Option<String>,
     #[serde(default)]
     path: Option<String>,
-    /// `ReviewPlugin`'s capability for the plugin signed.
     #[serde(default)]
     review: Option<String>,
 }
@@ -390,11 +311,8 @@ struct DeliverParams {
     author_key: Option<String>,
     #[serde(default)]
     data: serde_json::Value,
-    /// A service's event (`zeron.emit`) for windows here, not a message.
     #[serde(default)]
     event: Option<String>,
-    /// From another device whose id the link didn't say: `from` is only
-    /// what it claimed.
     #[serde(skip)]
     unverified_from: bool,
 }
@@ -412,7 +330,6 @@ struct ServiceParams {
     timeout: Option<f64>,
 }
 
-/// `ServePluginCall`'s params (and a call on this device, as one).
 #[derive(Deserialize, serde::Serialize)]
 struct ServeParams {
     plugin: String,
@@ -428,12 +345,10 @@ struct ServeParams {
     args: serde_json::Value,
     #[serde(default)]
     timeout: Option<f64>,
-    /// From another device whose id the link didn't say.
     #[serde(skip)]
     unverified_from: bool,
 }
 
-/// `PluginDeliver` outcomes (and the sender's `offline`).
 pub mod outcome {
     pub const DELIVERED: &str = "delivered";
     pub const NOT_INSTALLED: &str = "not_installed";
@@ -443,13 +358,10 @@ pub mod outcome {
     pub const TOO_BIG: &str = "too_big";
 }
 
-/// `<plugin>__<tool>`, with `-` → `_`.
 pub fn mcp_name(plugin: &str, tool: &str) -> String {
     format!("{plugin}__{tool}").replace('-', "_")
 }
 
-/// Write `bytes` beside `path` and rename it over (readers never see half a
-/// file). The temp name starts with a dot, so hashing and watching skip it.
 fn write_replace(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
@@ -461,8 +373,6 @@ fn write_replace(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     result
 }
 
-/// Sign the plugin folder `dir` with `key` (its manifest rewritten in place).
-/// Returns the bytes written, or `None` when it was signed by `key` already.
 fn sign_folder(dir: &Path, key: &SigningKey) -> Result<Option<Vec<u8>>, String> {
     let inspected = scan::inspect(dir, false);
     let Some(manifest) = inspected.manifest.as_ref() else {
@@ -486,13 +396,10 @@ fn sign_folder(dir: &Path, key: &SigningKey) -> Result<Option<Vec<u8>>, String> 
 }
 
 impl Plugins {
-    /// The service for the engine whose data dir is `data_dir`. Nothing runs
-    /// until [`Self::start`].
     pub fn new(data_dir: &Path, device_id: &str) -> Self {
         Self::with_services(data_dir, device_id, service::Config::default())
     }
 
-    /// [`Self::new`], its services run by `config` (tests: a short idle).
     pub fn with_services(data_dir: &Path, device_id: &str, config: service::Config) -> Self {
         let plugins_dir = data_dir.join(PLUGINS_DIR);
         let storage = plugins_dir.join(".storage");
@@ -565,7 +472,6 @@ impl Plugins {
         plugins
     }
 
-    /// How a service's `zeron.notify` is posted (the engine's banners).
     pub fn set_notifier(
         &self,
         notify: impl Fn(&str, &str, &str, Option<&str>) -> String + Send + Sync + 'static,
@@ -573,19 +479,14 @@ impl Plugins {
         *lock(&self.inner.notifier) = Some(Arc::new(notify));
     }
 
-    /// Where this device's chats and projects are, for a service's
-    /// `zeron.folders()` (the engine's workspace; a test's own).
     pub fn set_folders(&self, folders: impl Fn() -> Vec<String> + Send + Sync + 'static) {
         *lock(&self.inner.folders) = Some(Arc::new(folders));
     }
 
-    /// Plugins' agent ops and events (the engine sets their host and feeds).
     pub fn agents(&self) -> &agents::Agents {
         &self.inner.agents
     }
 
-    /// Follow what the engine learns of accounts, sessions and chats, for
-    /// plugins' events, while the plugins service runs.
     pub fn follow_agents(
         &self,
         accounts: watch::Receiver<Option<zeron_proto::AgentAccountsSnapshot>>,
@@ -600,13 +501,11 @@ impl Plugins {
         &self.inner.plugins_dir
     }
 
-    /// Where key lookups and registration go (the edge, or a stand-in).
     pub fn set_directory(&self, directory: Arc<dyn KeyDirectory>) {
         *lock(&self.inner.directory) = Some(directory);
         self.inner.can_look_up.notify_one();
     }
 
-    /// Who is signed in (`None` = signed out). Key lookups are cached per account.
     pub fn set_account(&self, account: impl Fn() -> Option<String> + Send + Sync + 'static) {
         *lock(&self.inner.account) = Some(Arc::new(account));
         self.inner.can_look_up.notify_one();
@@ -620,25 +519,14 @@ impl Plugins {
         *lock(&self.inner.links) = Some(links);
     }
 
-    /// Follow `auth`: the account for lookups, and on every sign-in change a
-    /// key registration and a rescan.
     pub fn attach_auth(&self, auth: crate::Auth) {
         let for_account = auth.clone();
         self.set_account(move || for_account.user_id());
         let for_step_up = auth.clone();
         *lock(&self.inner.step_up) = Some(Arc::new(move || for_step_up.step_up()));
-        // Signed in on an engine with no edge of its own (local mode, where
-        // the first sign-in happens): its keys are looked up and registered
-        // with the edge it signs in against.
         if self.directory().is_none() && auth.workos_enabled() {
             self.set_directory(Arc::new(keys::EdgeDirectory::new(auth.edge_url(), Arc::new(auth.clone()))));
         }
-        // A fresh ticket (a sign-in, before it's announced and the app
-        // restarts the engine; a step-up): this device's key registered with
-        // it while it's here.
-        // Through the edge it signs in against, with the session's own
-        // bearer: the engine may have no edge of its own (local mode, where
-        // the first sign-in happens), and the sign-in isn't announced yet.
         let weak = Arc::downgrade(&self.inner);
         let fresh: Arc<dyn KeyDirectory> = Arc::new(keys::EdgeDirectory::new(auth.edge_url(), auth.session_bearer()));
         auth.on_fresh_ticket(Arc::new(move |account: String| {
@@ -655,7 +543,6 @@ impl Plugins {
         let weak = Arc::downgrade(&self.inner);
         let mut states = auth.watch_state();
         let task = runtime.spawn(async move {
-            // Once for the account as it is now, then on every change.
             let mut first = true;
             loop {
                 if !std::mem::take(&mut first) && states.changed().await.is_err() {
@@ -697,7 +584,6 @@ impl Plugins {
         }
     }
 
-    /// Watch the folder, run the debounce worker, scan once, register the key.
     pub fn start(&self) {
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return;
@@ -717,8 +603,6 @@ impl Plugins {
             this.register_key().await;
             this.rescan().await;
         });
-        // This device's windows' watches on other devices' services, renewed
-        // while a window is open.
         let weak = Arc::downgrade(&self.inner);
         let renew = runtime.spawn(async move {
             loop {
@@ -745,11 +629,6 @@ impl Plugins {
             }
         });
         let weak = Arc::downgrade(&self.inner);
-        // At start (as soon as auth and the edge answer: retried every
-        // half minute until they do), then every 15 minutes. Signed out (no
-        // account, or no directory to ask), nothing until that changes:
-        // there are no keys to look for and no lookups to renew, and a
-        // rescan each half minute only hashed every plugin folder again.
         let can_look_up = self.inner.can_look_up.clone();
         let new_keys = runtime.spawn(async move {
             loop {
@@ -757,7 +636,6 @@ impl Plugins {
                 let plugins = Plugins { inner };
                 if plugins.directory().is_none() || plugins.account().is_none() {
                     drop(plugins);
-                    // (A change since the look left a permit: on at once.)
                     can_look_up.notified().await;
                     continue;
                 }
@@ -793,9 +671,6 @@ impl Plugins {
         *lock(&self.inner.watch) = Some(watch);
     }
 
-    /// Watches Zeron's own plugins' folder: any change there rescans (the
-    /// worker's debounce), so a built-in plugin edited in a checkout
-    /// reloads as it's saved. In an installed app the folder never changes.
     fn watch_builtin(&self, dir: &Path) {
         let Some(tx) = lock(&self.inner.kick).clone() else { return };
         let watch = crate::fs_watch::FsWatchHub::global().watch(dir, notify::RecursiveMode::Recursive, move |event: &notify::Event| {
@@ -815,8 +690,6 @@ impl Plugins {
         }
         self.inner.tools.drop_pending();
         self.inner.services.shutdown();
-        // Its host holds the engine (doc host, sessions, workspace), and the
-        // engine holds these plugins: let go, so the graph can be freed.
         self.inner.agents.shutdown();
     }
 
@@ -826,8 +699,6 @@ impl Plugins {
         }
     }
 
-    /// Debounce: rescan 200 ms after the last change (300 ms when an own
-    /// plugin is re-signed first).
     async fn worker(weak: Weak<Inner>, mut rx: mpsc::UnboundedReceiver<Kick>) {
         while let Some(first) = rx.recv().await {
             let Some(inner) = weak.upgrade() else { return };
@@ -863,7 +734,6 @@ impl Plugins {
         }
     }
 
-    /// Fold one watcher event into the pending work.
     fn note(&self, kick: Kick, scan: &mut bool, resign: &mut HashSet<String>) {
         let paths = match kick {
             Kick::Rescan => {
@@ -887,7 +757,6 @@ impl Plugins {
                 *scan = true;
                 continue;
             };
-            // `.loaded`, `.removed`, `.state.json`, dotfiles inside a plugin.
             if parts.iter().any(|part| part.starts_with('.')) {
                 continue;
             }
@@ -898,7 +767,6 @@ impl Plugins {
             if parts.len() == 2 && parts[1] == MANIFEST_FILE {
                 let written = lock(&self.inner.written).get(id).cloned();
                 if written.is_some_and(|bytes| std::fs::read(&path).is_ok_and(|now| now == bytes)) {
-                    // Our own write.
                     continue;
                 }
             }
@@ -906,7 +774,6 @@ impl Plugins {
         }
     }
 
-    /// Re-sign an own plugin after it changed (never one that isn't own).
     fn auto_resign(&self, id: &str) {
         if !lock(&self.inner.state).own.contains(id) {
             return;
@@ -920,7 +787,6 @@ impl Plugins {
                 lock(&self.inner.written).insert(id.to_owned(), bytes);
             }
             Ok(None) => {}
-            // Broken right now (a half-saved manifest): it shows as broken.
             Err(error) => tracing::debug!(plugin = %id, %error, "plugins: not re-signed"),
         }
     }
@@ -932,16 +798,12 @@ impl Plugins {
         }
     }
 
-    /// Register this device's key for the signed-in account (retried next
-    /// start, or next sign-in, when it fails).
     async fn register_key(&self) {
         if let Some(account) = self.account() {
             self.register_key_as(&account).await;
         }
     }
 
-    /// [`Self::register_key`] in the background, when this device's key
-    /// isn't registered for the account signed in.
     fn spawn_register(&self) {
         let (Some(account), Ok(runtime)) = (self.account(), tokio::runtime::Handle::try_current()) else {
             return;
@@ -954,14 +816,12 @@ impl Plugins {
         }
     }
 
-    /// [`Self::register_key`] for `account` (a sign-in not yet announced).
     async fn register_key_as(&self, account: &str) {
         if let Some(directory) = self.directory() {
             self.register_key_through(directory.as_ref(), account).await;
         }
     }
 
-    /// Register this device's key for `account` through `directory`.
     async fn register_key_through(&self, directory: &dyn KeyDirectory, account: &str) {
         let account = account.to_owned();
         let step_up = lock(&self.inner.step_up).clone().and_then(|f| f());
@@ -984,25 +844,18 @@ impl Plugins {
         }
     }
 
-    /// Revoke the keys owed a revoke on the account signed in now.
     async fn settle_revokes(&self) {
         if let (Some(directory), Some(account)) = (self.directory(), self.account()) {
             keys::settle_revokes(&self.inner.data_dir, directory.as_ref(), &account).await;
         }
     }
 
-    /// Before signing out: this device's key revoked on the edge (or owed
-    /// a revoke when it can't be reached) and its private half deleted, so
-    /// nobody signs as this account with it again. (`SignOut`, with the
-    /// session still there to revoke with.)
     pub async fn retire_signing_key(&self) {
         let directory = self.directory();
         keys::retire_key(&self.inner.data_dir, directory.as_deref(), self.account().as_deref()).await;
         lock(&self.inner.new_keys).clear();
     }
 
-    /// Look for signing keys added on the account's other devices since
-    /// last time; each is posted as a notice and kept for `PluginSigningKey`.
     async fn look_for_new_keys(&self) -> bool {
         let (Some(directory), Some(account)) = (self.directory(), self.account()) else {
             return false;
@@ -1034,11 +887,6 @@ impl Plugins {
         }
     }
 
-    /// Whether this device's key is still registered: one revoked from
-    /// another device (or gone from the edge) stops being yours at once. The
-    /// key is deleted, a fresh one made (registered with the next sign-in's
-    /// ticket), plugins it signed checked again like anyone's, your own
-    /// plugins re-signed and asked about again, and you're told.
     async fn check_own_key(&self) -> bool {
         let (Some(directory), Some(account)) = (self.directory(), self.account()) else {
             return false;
@@ -1049,9 +897,7 @@ impl Plugins {
         let registered = keys::Registration::load(&self.inner.data_dir).covers(&key, &account);
         *lock(&self.inner.own_key_checked) = Some(Instant::now());
         let revoked = match directory.lookup(&key).await {
-            // Revoked on this account (whatever this device's file says).
             Ok(keys::Lookup::Found { revoked: true, mine: true, .. }) => true,
-            // Registered here, and now gone or someone else's.
             Ok(keys::Lookup::Found { mine: false, .. }) | Ok(keys::Lookup::Unknown) => registered,
             Ok(keys::Lookup::Found { .. }) => false,
             Err(error) => {
@@ -1067,7 +913,6 @@ impl Plugins {
 
     async fn own_key_revoked(&self, key: &str) {
         tracing::warn!("plugins: this device's signing key was revoked elsewhere; making a new one");
-        // Revoked already: nothing to revoke, just never sign with it again.
         signing::delete_key(&self.inner.data_dir);
         let _ = std::fs::remove_file(self.inner.data_dir.join(keys::REGISTRATION_FILE));
         let cached = {
@@ -1078,8 +923,6 @@ impl Plugins {
             cache.clone()
         };
         cached.save(&self.inner.data_dir);
-        // What runs outside their sandbox was allowed your own plugins as
-        // you: asked again (what stays inside it is kept).
         let _ = self.update_state(|state| {
             let own: Vec<String> = state.own.iter().cloned().collect();
             for id in own {
@@ -1112,8 +955,6 @@ impl Plugins {
         self.kick(Kick::Rescan);
     }
 
-    /// Tell `device` a key was revoked, so it checks its own now rather
-    /// than at its next regular check (best effort: offline, it checks then).
     fn tell_key_revoked(&self, device: String) {
         let (Some(links), Ok(runtime)) = (lock(&self.inner.links).clone(), tokio::runtime::Handle::try_current()) else {
             return;
@@ -1129,9 +970,6 @@ impl Plugins {
         });
     }
 
-    /// Said by the host (the app's toasts, from the plugin list, in its
-    /// own words from `kind` and `device`, the other device's name) and as
-    /// a desktop banner: once per `id`.
     fn key_notice(&self, id: &str, kind: &str, device: Option<&str>, title: &str, words: &str) {
         {
             let mut notices = lock(&self.inner.key_notices);
@@ -1148,8 +986,6 @@ impl Plugins {
         }
     }
 
-    /// A peer said it revoked a key (`CheckPluginKey`): this device's own
-    /// looked up now, unless it was a moment ago.
     async fn check_own_key_soon(&self) {
         let recent = lock(&self.inner.own_key_checked).is_some_and(|at| at.elapsed() < OWN_KEY_CHECK_APART);
         if !recent {
@@ -1157,15 +993,11 @@ impl Plugins {
         }
     }
 
-    /// The account's key checks: this device's own key's standing, and keys
-    /// added on other devices. Whether they could run (signed in, edge up).
     async fn check_keys(&self) -> bool {
         let own = self.check_own_key().await;
         let others = self.look_for_new_keys().await;
         own && others
     }
-
-    // ── Scanning ────────────────────────────────────────────────────────────
 
     fn scan_blocking(&self) -> (Vec<Entry>, Vec<String>, bool) {
         #[cfg(test)]
@@ -1208,8 +1040,6 @@ impl Plugins {
                 scan::entry(inspected, author, &state)
             })
             .collect();
-        // Zeron's own, from the app's folder of them. A folder of yours by
-        // the same name gives way, said so.
         if let Some(dir) = lock(&self.inner.builtin_dir).clone() {
             for dir in scan::plugin_dirs(&dir) {
                 let inspected = scan::inspect(&dir, true);
@@ -1243,7 +1073,6 @@ impl Plugins {
                     current.insert(entry.item.id.clone(), inspected.hash[..16].to_owned());
                     entry.item.snapshot = Some(path.display().to_string());
                 }
-                // It changed while it was copied: the change's own rescan follows.
                 Err(error) => {
                     tracing::debug!(plugin = %entry.item.id, %error, "plugins: no snapshot yet")
                 }
@@ -1254,9 +1083,6 @@ impl Plugins {
         (entries, owed, keeps)
     }
 
-    /// Forget own ids and decisions whose folder is gone (yours, or Zeron's
-    /// own for its off switch). Under the scan lock, which installs hold
-    /// while they swap a folder.
     fn prune_state(&self) {
         let names = |dir: &Path| -> Vec<String> {
             scan::plugin_dirs(dir)
@@ -1280,7 +1106,6 @@ impl Plugins {
         }
     }
 
-    /// Scan every plugin folder and push the list (and tools) if it changed.
     pub async fn rescan(&self) {
         let _guard = self.inner.scan_lock.lock().await;
         let this = self.clone();
@@ -1345,7 +1170,6 @@ impl Plugins {
             .iter()
             .filter(|e| e.allows("tools"))
             .flat_map(|e| {
-                // A plugin with a service answers with no window open.
                 let open = window || service_plan(e).is_some();
                 e.item.tools.iter().map(move |tool| {
                     serde_json::json!({
@@ -1403,7 +1227,6 @@ impl Plugins {
         }
     }
 
-    /// One lookup; the result lands in the cache (or the failure list).
     async fn look_up(
         &self,
         directory: &dyn KeyDirectory,
@@ -1430,10 +1253,6 @@ impl Plugins {
         }
     }
 
-    /// Who signed with `key`, as the scan says it (own key, account, the
-    /// `plugin-keys.json` cache, the lookups given up on), without waiting:
-    /// a key still owed is looked up, so the next ask answers better. For a
-    /// template package's signer (plugins/template_packages.rs).
     pub fn author_of(&self, key: &str) -> Author {
         let cache = lock(&self.inner.cache).clone();
         let own_key = signing::load_key(&self.inner.data_dir).map(|k| k.public());
@@ -1445,15 +1264,9 @@ impl Plugins {
         if resolved.is_err() {
             self.spawn_lookups(vec![key.to_owned()]);
         }
-        // What a template's install is decided by: stale or unchecked is
-        // Unknown, never the last author known.
         keys::for_granting(resolved, gave_up)
     }
 
-    /// Who signed with `key`, waiting (briefly) on the edge if need be.
-    /// `ListTemplates`' reply with who signed each template from someone
-    /// else (as known now), and the packages waiting for you, each with its
-    /// signer.
     fn with_template_authors(&self, mut reply: serde_json::Value) -> serde_json::Value {
         let Some(list) = reply.get_mut("templates").and_then(|t| t.as_array_mut()) else {
             return reply;
@@ -1463,8 +1276,6 @@ impl Plugins {
             if let Some(key) = entry["imported"]["key"].as_str().map(str::to_owned) {
                 entry["imported"]["author"] = serde_json::json!(self.author_of(&key));
             }
-            // Where it came from (never a local path), and a newer version
-            // found there.
             if let Some(source) = entry["imported"]
                 .as_object_mut()
                 .and_then(|i| i.remove("source"))
@@ -1518,16 +1329,10 @@ impl Plugins {
         .await
         {
             Ok(Some(entry)) => entry.author(),
-            // Stale or offline: Unknown, never the last author known (a
-            // revoked key would keep passing for its owner).
             _ => Author::unknown(keys::COULD_NOT_CHECK),
         }
     }
 
-    /// Whether `new` is another live key of the account that signed with
-    /// `old` ([`keys::same_account`]), asked of the edge now (never the
-    /// cache: a key revoked a minute ago mustn't take a plugin over).
-    /// Offline, signed out or slow: no.
     pub(super) async fn same_account(&self, old: &str, new: &str) -> bool {
         if old == new {
             return false;
@@ -1545,9 +1350,6 @@ impl Plugins {
         keys::same_account(&old, &new)
     }
 
-    /// The plugin `id`: Zeron's own when a folder of yours squats its id
-    /// (that folder is listed Broken beside it, and what's kept under the id
-    /// is the built-in's).
     fn entry(&self, id: &str) -> Option<Entry> {
         let entries = lock(&self.inner.entries);
         entries
@@ -1575,8 +1377,6 @@ impl Plugins {
         state.save(&self.inner.plugins_dir).map_err(failed)
     }
 
-    /// Native MCP servers for a local run: plugins `on`, with `native`
-    /// allowed and an `mcp` entry, each started from its snapshot.
     pub fn native_mcp_servers(&self) -> Vec<zeron_proto::McpServer> {
         lock(&self.inner.entries)
             .iter()
@@ -1585,8 +1385,6 @@ impl Plugins {
                 let mcp = e.mcp()?;
                 let snapshot = e.item.snapshot.as_ref()?;
                 let command = match mcp.command.strip_prefix("./") {
-                    // (The manifest's path is `/`-separated: joined part by
-                    // part, it's this platform's own, `\` on Windows.)
                     Some(rest) => rest
                         .split('/')
                         .filter(|part| !part.is_empty())
@@ -1606,11 +1404,6 @@ impl Plugins {
             .collect()
     }
 
-    /// Use up a consent-window review for `subject` as shown (`hash`):
-    /// only by whom it was minted for (`reviews::Origin`): this device's own
-    /// app, or (a plugin's) the verified device that asked for it over the
-    /// link. Never an agent's token, never an unverified dial; a template's
-    /// and a signing are this device's app's alone.
     fn redeem_review(
         &self,
         kind: reviews::Kind,
@@ -1629,9 +1422,6 @@ impl Plugins {
         lock(&self.inner.reviews).redeem(kind, &origin, subject, hash, review)
     }
 
-    /// `SignPlugin`'s review: for the plugin `id` names, or `path` when it's
-    /// a folder in the plugins folder, as it is now. Anything else (a folder
-    /// elsewhere, no review) is refused.
     async fn redeem_sign_review(
         &self,
         id: Option<&str>,
@@ -1652,7 +1442,6 @@ impl Plugins {
         let Some(id) = id else {
             return Err(failed("Only a plugin in your plugins folder can be signed, by its id"));
         };
-        // Signing is with this device's key: its own app's alone.
         if !zeron_rpc::caller().is_local() {
             return Err(reviews::needed("Signing a plugin"));
         }
@@ -1660,8 +1449,6 @@ impl Plugins {
         let hash = self.entry(&id).map(|e| e.item.hash).unwrap_or_default();
         self.redeem_review(reviews::Kind::Plugin, &id, &hash, review)
     }
-
-    // ── Methods ─────────────────────────────────────────────────────────────
 
     pub async fn dispatch(
         &self,
@@ -1680,10 +1467,6 @@ impl Plugins {
             }
             methods::REVIEW_PLUGIN | methods::REVIEW_TEMPLATE => {
                 let p: ReviewParams = parse_params(params)?;
-                // This device's app, or (a plugin's) another of the
-                // account's devices as the edge verified the link: its
-                // consent window shows this plugin as listed here. The
-                // review is good only to whoever asked for it.
                 let origin = reviews::Origin::of(&zeron_rpc::caller())
                     .filter(|origin| method == methods::REVIEW_PLUGIN || *origin == reviews::Origin::Local)
                     .ok_or_else(|| reviews::needed("A review"))?;
@@ -1711,12 +1494,7 @@ impl Plugins {
             }
             methods::DECIDE_PLUGIN => {
                 let p: DecideParams = parse_params(params)?;
-                // Allowing is Zeron's consent window's alone: this device's
-                // app's, or another of the account's devices' (its Settings →
-                // Plugins), with a review minted for this plugin as shown,
-                // for whoever decides.
                 if p.allow {
-                    // (Changed since it was shown: say so, keeping the review.)
                     self.rescan().await;
                     if self.entry(&p.id).is_some_and(|e| e.item.hash != p.hash) {
                         return Err(failed("It changed while you were looking; review it again"));
@@ -1730,8 +1508,6 @@ impl Plugins {
                 if entry.item.hash != p.hash {
                     return Err(failed("It changed while you were looking; review it again"));
                 }
-                // Changed since you allowed it: it's removed or installed
-                // again, never allowed as it is now.
                 if p.allow && entry.item.status == Status::Tampered {
                     return Err(failed(format!(
                         "{} changed after you allowed it. Remove it, or install it again from where it came from",
@@ -1746,8 +1522,6 @@ impl Plugins {
                             .unwrap_or_else(|| "It can't be turned on".into()),
                     ));
                 }
-                // Allowed for who made it as known now: a stale or offline
-                // lookup is Unknown, and what was shown must still hold.
                 if p.allow
                     && !entry.item.own
                     && !entry.item.builtin
@@ -1785,7 +1559,6 @@ impl Plugins {
                 let entry = self
                     .entry(&p.id)
                     .ok_or_else(|| failed(format!("There's no plugin {}", p.id)))?;
-                // Zeron's own: on or off is all there is to decide.
                 if entry.item.builtin {
                     self.update_state(|state| {
                         let mut decision = state.decisions.get(&p.id).cloned().unwrap_or_else(|| entry.facts().record(true));
@@ -1802,7 +1575,6 @@ impl Plugins {
                 let mut decision = match existing {
                     Some(decision) if decision.allowed => decision,
                     Some(_) => return Err(failed(format!("Allow {} first", entry.item.name))),
-                    // Own and asking for nothing: on without a decision.
                     None => entry.facts().record(true),
                 };
                 decision.off = p.off;
@@ -1814,12 +1586,7 @@ impl Plugins {
             }
             methods::REMOVE_PLUGIN => {
                 let p: IdParams = parse_params(params)?;
-                // A folder of yours under a built-in's id is taken away, but
-                // what's kept under the id (its decision, storage) is the
-                // built-in's, and stays.
                 let builtin = self.entry(&p.id).is_some_and(|e| e.item.builtin);
-                // (One plain name, joined so it stays in the plugins folder on
-                // every system: never `C:`, a device name or a trailing dot.)
                 let dir = match zeron_plugin_guard::path::join(&self.inner.plugins_dir, &p.id) {
                     Ok(dir) if !p.id.starts_with('.') && !p.id.contains('/') => dir,
                     _ => return Err(failed(format!("There's no plugin {}", p.id))),
@@ -1835,8 +1602,6 @@ impl Plugins {
                 std::fs::create_dir_all(&removed).map_err(|_| failed("Couldn't remove it"))?;
                 std::fs::rename(&dir, removed.join(format!("{}-{}", p.id, now_secs())))
                     .map_err(|_| failed("Couldn't remove it"))?;
-                // Gone from the list now; its files go with it (what can't
-                // be deleted yet goes when the engine next starts).
                 let plugins_dir = self.inner.plugins_dir.clone();
                 let _ = tokio::task::spawn_blocking(move || sweep_removed(&plugins_dir)).await;
                 if builtin {
@@ -1847,8 +1612,6 @@ impl Plugins {
                     state.decisions.remove(&p.id);
                     state.own.remove(&p.id);
                 })?;
-                // What it kept (`zeron.store`, its settings, its database)
-                // goes with it.
                 forget_storage(&self.inner.plugins_dir, &p.id);
                 install::forget_found(&self.inner.plugins_dir, &p.id);
                 self.rescan().await;
@@ -1882,13 +1645,11 @@ impl Plugins {
                         p.description.as_deref().unwrap_or(""),
                         &p.permissions,
                     )?;
-                    // Its README, linking the guide (signed with the rest).
                     let (guide, _) = guides::ensure(&this.inner.data_dir);
                     let _ = std::fs::write(
                         dir.join(guides::README),
                         guides::plugin_readme(p.name.trim(), &guide),
                     );
-                    // Own before it's signed: the watcher's re-sign sees it as own.
                     let key = signing::load_or_create_key(&this.inner.data_dir)?;
                     this.update_state(|state| {
                         state.own.insert(id.clone());
@@ -1914,13 +1675,8 @@ impl Plugins {
             }
             methods::SIGN_PLUGIN => {
                 let p: SignParams = parse_params(params)?;
-                // Signing makes a plugin yours: the consent window's alone,
-                // with a review minted for this plugin as shown. Only a
-                // plugin in the plugins folder can be signed.
                 self.redeem_sign_review(p.id.as_deref(), p.path.as_deref(), p.review.as_deref())
                     .await?;
-                // Only a folder in the plugins folder: this device's key
-                // signs nothing anywhere else (it would vouch for it as you).
                 let not_here = || failed("Only a plugin in your plugins folder can be signed");
                 let id = match (p.id, p.path) {
                     (Some(id), _) => id,
@@ -1955,9 +1711,6 @@ impl Plugins {
                     if let Some(id) = &id_for_sign {
                         let own = lock(&this.inner.state).own.contains(id);
                         if !own {
-                            // Someone else's, signed and intact: never taken
-                            // over (it would keep what they were allowed, as
-                            // yours, with whatever was changed in it).
                             if let SigCheck::Valid(theirs) = scan::inspect(&dir_for_sign, true).sig
                                 && theirs != key.public()
                             {
@@ -1965,8 +1718,6 @@ impl Plugins {
                             }
                         }
                         this.update_state(|state| {
-                            // Taken as yours: what was allowed for whoever it
-                            // was before is asked again.
                             if !own {
                                 state.decisions.remove(id);
                             }
@@ -1985,8 +1736,6 @@ impl Plugins {
                 .await
                 .map_err(|_| failed("Couldn't sign it"))?
                 .map_err(failed)?;
-                // Signed with a key the edge doesn't know yet: registered
-                // now if a fresh sign-in's ticket is here (else at the next).
                 self.spawn_register();
                 match id {
                     Some(id) => {
@@ -2116,7 +1865,6 @@ impl Plugins {
                 let p: TemplateParams = parse_params(params)?;
                 let dir = self.inner.data_dir.join(TEMPLATES_DIR);
                 let data_dir = self.inner.data_dir.clone();
-                // Who asked, when it wasn't this device's app (for the record).
                 let by = zeron_rpc::caller().record();
                 if let Some(by) = &by {
                     tracing::info!(method, id = ?p.id, %by, "templates: asked by an agent or another device");
@@ -2154,7 +1902,6 @@ impl Plugins {
                 .map_err(failed)?;
                 RpcReply::value(&self.with_template_authors(reply))
             }
-            // From a link: fetched and verified, then imported as a file is.
             methods::IMPORT_TEMPLATE if params.get("url").and_then(|u| u.as_str()).is_some_and(|u| !u.trim().is_empty()) => {
                 if params.get("path").and_then(|p| p.as_str()).is_some_and(|p| !p.trim().is_empty()) {
                     return Err(failed("Give a template file (`path`) or a link (`url`), not both"));
@@ -2217,8 +1964,6 @@ impl Plugins {
                     review: Option<String>,
                 }
                 let p: PackageParams = parse_params(params)?;
-                // Allowing a template is Zeron's template consent window's
-                // alone, with a review minted for this package as shown.
                 if method == methods::DECIDE_TEMPLATE && p.allow {
                     let pending = p.pending.as_deref().unwrap_or_default().trim();
                     self.redeem_review(
@@ -2228,8 +1973,6 @@ impl Plugins {
                         p.review.as_deref(),
                     )?;
                 }
-                // R29: an agent exports to Zeron's exports folder only; a
-                // path of its choosing is the person's (their save dialog).
                 if method == methods::EXPORT_TEMPLATE
                     && !zeron_rpc::caller().is_local()
                     && p.path.as_deref().is_some_and(|path| !path.trim().is_empty())
@@ -2250,8 +1993,6 @@ impl Plugins {
                             let Some(id) = id else {
                                 return Err("Say which template (`id`).".to_string());
                             };
-                            // Where it's asked to go, if that's a folder of
-                            // yours; else Zeron's exports folder.
                             let path = match path {
                                 Some(path) => {
                                     template_packages::check_export_path(&path, &this.inner.data_dir, Some(&crate::repos::home_dir()))?;
@@ -2302,19 +2043,14 @@ impl Plugins {
                         out[key] = v.clone();
                     }
                 }
-                // Its service here: running, what it serves, its last log lines.
                 if entry.item.service.is_some() {
                     let status = self.inner.services.status(&entry.item.id);
                     out["service"] = if status.is_null() { serde_json::json!({ "running": false }) } else { status };
                 }
-                // What it did to your agents' accounts and models here, and
-                // what its row says (a listener failing, a loop stopped).
                 let agents = self.inner.agents.status(&entry.item.id);
                 if !agents.is_null() {
                     out["agents"] = agents;
                 }
-                // The window's account: where the plugin's nodes are, and
-                // what its row says (the app answers this call itself).
                 let tool = if p.snapshot { "@snapshot" } else { "@status" };
                 match self
                     .inner
@@ -2356,7 +2092,6 @@ impl Plugins {
                 RpcReply::value(&map)
             }
             methods::CHECK_PLUGIN_KEY => {
-                // Nothing in it is trusted: it only hastens the check.
                 let this = self.clone();
                 if let Ok(runtime) = tokio::runtime::Handle::try_current() {
                     runtime.spawn(async move { this.check_own_key_soon().await });
@@ -2364,9 +2099,6 @@ impl Plugins {
                 RpcReply::value(&serde_json::json!({ "checking": true }))
             }
             methods::PLUGIN_SIGNING_KEY => {
-                // Settings → Account: the account's keys (`keys: true`), and
-                // revoking one (`revoke: <key>`; this device's own is also
-                // deleted here, and a fresh one made at the next sign-in).
                 #[derive(Deserialize, Default)]
                 struct KeyParams {
                     #[serde(default)]
@@ -2381,7 +2113,6 @@ impl Plugins {
                     if own.as_deref() == Some(revoke.as_str()) {
                         self.retire_signing_key().await;
                     } else {
-                        // Whose device it's on, to tell it at once.
                         let device = directory
                             .keys_since(0)
                             .await
@@ -2393,7 +2124,6 @@ impl Plugins {
                         }
                     }
                     lock(&self.inner.new_keys).retain(|row| row.key != revoke);
-                    // Plugins it signed are checked again: no longer verified.
                     lock(&self.inner.cache).0.remove(&revoke);
                     self.kick(Kick::Rescan);
                     return RpcReply::value(&serde_json::json!({ "revoked": revoke }));
@@ -2414,8 +2144,6 @@ impl Plugins {
                 let registered = self.account().is_some_and(|account| {
                     keys::Registration::load(&self.inner.data_dir).covers(&key.public(), &account)
                 });
-                // Only the public half, ever: the private key never leaves
-                // the engine.
                 let new_keys = lock(&self.inner.new_keys).clone();
                 let mut reply = serde_json::json!({ "key": key.public(), "registered": registered, "new_keys": new_keys });
                 if let Some(rows) = listed {
@@ -2436,7 +2164,6 @@ impl Plugins {
         }
     }
 
-    /// `VerifyPlugin`'s reply for any folder.
     async fn verify(&self, dir: &Path) -> serde_json::Value {
         let probe = dir.to_path_buf();
         let root = std::fs::canonicalize(&self.inner.plugins_dir).ok();
@@ -2496,8 +2223,6 @@ impl Plugins {
         } else {
             p.args
         };
-        // Its service answers it, window or not; a tool it doesn't serve
-        // goes to the window.
         if let Some(plan) = self.entry(&plugin).as_ref().and_then(service_plan) {
             let call = serde_json::json!({
                 "kind": "tool",
@@ -2598,7 +2323,6 @@ impl Plugins {
                         .and_then(|v| v.as_str())
                         .unwrap_or(outcome::OFFLINE)
                         .to_owned(),
-                    // An engine from before plugins.
                     Ok(Err(RpcError::UnknownMethod(_))) => outcome::NOT_INSTALLED.to_owned(),
                     Ok(Err(_)) | Err(_) => {
                         if reply.is_err() {
@@ -2618,8 +2342,6 @@ impl Plugins {
         RpcReply::value(&serde_json::json!({ "results": results }))
     }
 
-    /// The receiving side of `PluginSend` (and of a service's events, sent
-    /// to the devices watching it).
     async fn deliver(&self, p: DeliverParams) -> &'static str {
         self.ensure_scanned().await;
         let Some(entry) = self.entry(&p.plugin) else {
@@ -2629,7 +2351,6 @@ impl Plugins {
         if !entry.allows(needs) {
             return outcome::NOT_ALLOWED;
         }
-        // Its size where it lands, whatever the sender checked.
         let size = serde_json::to_vec(&p.data).map_or(usize::MAX, |b| b.len())
             + p.event.as_ref().map_or(0, String::len);
         if size > MAX_SEND_BYTES {
@@ -2655,11 +2376,6 @@ impl Plugins {
         }
     }
 
-    /// Both sides have to be the same author, failing closed: Zeron's own
-    /// only with Zeron's own; a signed one only with one signed by the same
-    /// key, or by a key of the same account (each looked up now: stale or
-    /// offline is Unknown, which matches nothing); unsigned only with
-    /// unsigned (the ids, already equal, are all there is).
     async fn same_author(&self, entry: &Entry, there: Option<&str>) -> bool {
         let here = author_identity(entry);
         let (here, there) = match (here.as_deref(), there) {
@@ -2668,7 +2384,6 @@ impl Plugins {
             }
             (None, None) => return true,
             (Some(here), Some(there)) => (here.to_owned(), there.to_owned()),
-            // Exactly one side signed.
             _ => return false,
         };
         if here == there {
@@ -2679,10 +2394,6 @@ impl Plugins {
     }
 }
 
-// ── Services ────────────────────────────────────────────────────────────────
-
-/// What `entry`'s service runs as, while it may run here: on, allowed
-/// `service`, with a service and a snapshot.
 fn service_plan(entry: &Entry) -> Option<Plan> {
     let item = &entry.item;
     let file = item.service.clone()?;
@@ -2702,7 +2413,6 @@ fn service_plan(entry: &Entry) -> Option<Plan> {
     })
 }
 
-/// What services borrow from the plugins module.
 struct ServiceHooks {
     inner: Weak<Inner>,
 }
@@ -2751,9 +2461,6 @@ impl service::Hooks for ServiceHooks {
         }
     }
 
-    /// R11: the snapshot a service loads from is the version allowed, or it
-    /// isn't loaded: it's removed, and a rescan makes it again from the
-    /// plugin's (checked) folder.
     fn verify(&self, plan: &service::Plan) -> Result<(), String> {
         let Err(why) = snapshot::verify_hash(&plan.dir, &plan.hash) else {
             return Ok(());
@@ -2767,7 +2474,6 @@ impl service::Hooks for ServiceHooks {
     }
 }
 
-/// Where plugins' agent events go, and what each plugin was allowed here.
 struct AgentSink {
     inner: Weak<Inner>,
 }
@@ -2784,8 +2490,6 @@ impl agents::Sink for AgentSink {
     fn to_window(&self, plugin: &str, listener: &str, event: &str, data: serde_json::Value) {
         let Some(inner) = self.inner.upgrade() else { return };
         let plugins = Plugins { inner };
-        // As a service's event to this device's windows, named `zeron:…`
-        // (no service's event can be: `zeron.emit` names are its own).
         plugins.inner.channel.push(serde_json::json!({
             "plugin": plugin,
             "from": plugins.here(),
@@ -2832,10 +2536,8 @@ impl agents::Sink for AgentSink {
     }
 }
 
-/// How long a service's listener may take over one event.
 const AGENT_EVENT_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// `PluginAgents`' params (the app's window).
 #[derive(Deserialize)]
 struct AgentsParams {
     plugin: String,
@@ -2857,7 +2559,6 @@ struct ListenerParam {
     opts: serde_json::Value,
 }
 
-/// `ServePluginAgents`' params (another device of yours).
 #[derive(Deserialize, serde::Serialize)]
 struct ServeAgentsParams {
     plugin: String,
@@ -2883,7 +2584,6 @@ fn agents_reply(result: Result<serde_json::Value, agents::Refused>) -> serde_jso
 }
 
 impl Plugins {
-    /// `PluginAgents`: a window's op, here or on the device it names.
     async fn plugin_agents(&self, p: AgentsParams) -> serde_json::Value {
         self.ensure_scanned().await;
         let here = self.device_name(&self.inner.device_id);
@@ -2940,9 +2640,6 @@ impl Plugins {
         }
     }
 
-    /// `ServePluginAgents`: another of your devices asking for its plugin's
-    /// op here. The plugin must be installed and on here, the same version
-    /// by the same author, and what this device allowed it decides.
     async fn serve_agents(&self, p: ServeAgentsParams) -> serde_json::Value {
         self.ensure_scanned().await;
         let here = self.device_name(&self.inner.device_id);
@@ -2977,8 +2674,6 @@ impl Plugins {
         if serde_json::to_vec(&p.args).map_or(usize::MAX, |b| b.len()) > MAX_CALL_BYTES {
             return Refusal::new(reason::BAD_CALL, "That call's arguments are too big").to_json();
         }
-        // A window's own (the default for new chats is that window's), or
-        // only the window here says what it listens for.
         if matches!(p.op.as_str(), "set_default_model" | "listen") {
             return Refusal::new(reason::BAD_CALL, format!("\"{}\" is a window's own, on its device", p.op)).to_json();
         }
@@ -2988,21 +2683,17 @@ impl Plugins {
         agents_reply(self.inner.agents.call(&p.plugin, args).await)
     }
 
-    /// This device, as `{ id, name }`.
     fn here(&self) -> serde_json::Value {
         let id = &self.inner.device_id;
         serde_json::json!({ "id": id, "name": self.device_name(id) })
     }
 
-    /// Run what should run, after a scan.
     fn sync_services(&self) {
         let (plans, on): (Vec<Plan>, HashSet<String>) = {
             let entries = lock(&self.inner.entries);
             let on = entries.iter().filter(|e| e.item.status == Status::On).map(|e| e.item.id.clone()).collect();
             (entries.iter().filter_map(service_plan).collect(), on)
         };
-        // Listeners of plugins no longer on here are forgotten; a service
-        // that may no longer run here hears nothing.
         self.inner.agents.retain(&on);
         for id in &on {
             if !plans.iter().any(|p| p.plugin == *id) {
@@ -3012,7 +2703,6 @@ impl Plugins {
         self.inner.services.sync(plans);
     }
 
-    /// `zeron.emit`: to this device's windows, and to the devices watching.
     fn emit_event(&self, plugin: &str, event: &str, data: serde_json::Value) {
         self.inner.channel.push(serde_json::json!({
             "plugin": plugin,
@@ -3062,8 +2752,6 @@ impl Plugins {
         }
     }
 
-    /// `CallPluginService`: a window's call to its service here or on
-    /// another device. Always a value: `{ok, value}` or a refusal.
     async fn call_service(&self, p: ServiceParams) -> serde_json::Value {
         self.ensure_scanned().await;
         let here = self.device_name(&self.inner.device_id);
@@ -3093,7 +2781,6 @@ impl Plugins {
         self.forward_call(&target, call).await
     }
 
-    /// One call to another device's service, over the device link.
     async fn forward_call(&self, target: &str, call: ServeParams) -> serde_json::Value {
         let name = self.device_name(target);
         let Some(links) = lock(&self.inner.links).clone() else {
@@ -3120,15 +2807,12 @@ impl Plugins {
                 Refusal::new(reason::OFFLINE, format!("{name} can't be reached right now ({error})")).to_json()
             }
             Err(_) => {
-                // Perhaps a dead link: the next call dials again.
                 links.invalidate(target);
                 Refusal::new(reason::TIMEOUT, format!("{name} didn't answer within {} s", wait.as_secs())).to_json()
             }
         }
     }
 
-    /// A call for this device's service (`ServePluginCall`, or one from a
-    /// window here): `{ok, value}` or a refusal with its reason.
     async fn serve_call(&self, p: ServeParams) -> serde_json::Value {
         match self.serve_inner(p).await {
             Ok(value) => serde_json::json!({ "ok": true, "value": value }),
@@ -3163,8 +2847,6 @@ impl Plugins {
         if !entry.allows("service") {
             return Err(Refusal::new(reason::NOT_APPROVED, format!("{name}'s service isn't allowed on {here} yet")));
         }
-        // Every caller says its version (an engine before that said none,
-        // and was let through).
         if entry.item.version != p.version {
             return Err(Refusal::new(
                 reason::VERSION_MISMATCH,
@@ -3174,7 +2856,6 @@ impl Plugins {
                 ),
             ));
         }
-        // From another device: its size checked where it lands.
         if p.from != self.inner.device_id
             && serde_json::to_vec(&p.args).map_or(usize::MAX, |b| b.len()) > MAX_CALL_BYTES
         {
@@ -3189,8 +2870,6 @@ impl Plugins {
         let plan = service_plan(&entry)
             .ok_or_else(|| Refusal::new(reason::NOT_LOADED, format!("{name} isn't ready on {here} yet")))?;
         if p.method == "@watch" {
-            // Only another of your devices is sent events (never an id
-            // that isn't one: `trusted_from` empties it).
             if !p.from.is_empty() && p.from != self.inner.device_id {
                 lock(&self.inner.watchers)
                     .entry(p.plugin.clone())
@@ -3219,16 +2898,12 @@ impl Plugins {
     }
 }
 
-/// A call's timeout: what it asks (seconds), within the service's bounds.
 fn clamp_timeout(asked: Option<f64>) -> Duration {
     asked
         .filter(|s| s.is_finite() && *s > 0.0)
         .map_or(service::DEFAULT_TIMEOUT, |s| Duration::from_secs_f64(s).min(service::MAX_TIMEOUT))
 }
 
-/// Whether two resolved authors are the same account: this device's key
-/// and the account's other devices' keys are; two verified keys are when
-/// they have the same username. Unknown matches nothing.
 pub fn same_account(a: &Author, b: &Author) -> bool {
     let mine = |x: &Author| matches!(x, Author::You | Author::Verified { mine: true, .. });
     match (a, b) {
@@ -3238,11 +2913,8 @@ pub fn same_account(a: &Author, b: &Author) -> bool {
     }
 }
 
-/// What a device that isn't vouched for is called (`from`).
 pub const UNKNOWN_DEVICE: &str = "unknown";
 
-/// Who a plugin's author is across devices: Zeron for its own, else its
-/// signing key (none when unsigned).
 fn author_identity(entry: &Entry) -> Option<String> {
     if entry.item.builtin {
         return Some(BUILTIN_AUTHOR.to_owned());
@@ -3251,10 +2923,6 @@ fn author_identity(entry: &Entry) -> Option<String> {
 }
 
 impl Plugins {
-    /// `from` as the request's caller vouches for it: this device's own app
-    /// says who it is; another device is the one the edge verified on the
-    /// link (`Caller::Peer{device}`). Anything else (a dial the edge didn't
-    /// verify, an agent) is unknown: empty, and never sent events.
     fn trusted_from(&self, claimed: String, unverified: &mut bool) -> String {
         match zeron_rpc::caller() {
             zeron_rpc::Caller::Local => claimed,
@@ -3266,7 +2934,6 @@ impl Plugins {
         }
     }
 
-    /// `{id, name}` of who sent it, as vouched for (`trusted_from`).
     fn sender(&self, from: &str, unverified: bool) -> serde_json::Value {
         if from.is_empty() && unverified {
             return serde_json::json!({ "id": UNKNOWN_DEVICE, "name": "Another device", "unverified": true });
@@ -3279,7 +2946,6 @@ impl Plugins {
     }
 }
 
-/// A watch receiver as a stream: the current value at once, then each change.
 fn watch_stream(rx: watch::Receiver<serde_json::Value>) -> BoxStream<'static, serde_json::Value> {
     futures::stream::unfold((rx, false), |(mut rx, emitted)| async move {
         if emitted {

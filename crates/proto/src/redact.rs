@@ -1,43 +1,7 @@
-//! Redaction for CLI / agent output that may reach a log line or the UI.
-//!
-//! Sign-in flows surface what an agent printed (its last line on failure, its
-//! stderr in debug logs). That text can carry authorization urls (with
-//! `state`, PKCE challenges, codes), device/user codes, and — from a buggy or
-//! verbose CLI — tokens. [`redact_output`] keeps the human part ("Device code
-//! request failed: 503") and replaces the rest. The doc fold runs a
-//! command's output tail through it before the tail enters a chat's doc
-//! (zeron-doc `command_output_tail`). (Harness crash diagnostics use the
-//! narrower credential-marker redaction in zeron-harness's crate root.)
-
-/// `text` with terminal escapes stripped and every secret-shaped token
-/// replaced:
-/// - url query strings and fragments (`?state=…`, `#code=…`) and userinfo;
-/// - device / user codes (`ABCD-1234`);
-/// - the value after a label naming a secret (`token: …`, `state=…`,
-///   `"password": "…"`, OpenCode / Pi's `"access"` / `"refresh"`), whatever
-///   it looks like — a quoted value through its closing quote;
-/// - an `Authorization` / `Proxy-Authorization` value through end-of-line
-///   (only its scheme word — `Bearer`, `Digest`, … — stays);
-/// - JWTs (`eyJ…`), vendor-prefixed keys (`sk-…`, `ghp_…`, `gho_…`, `xai-…`,
-///   …), the value after `Bearer`, and long base64 / hex runs.
 pub fn redact_output(text: &str) -> String {
     redact_with(&strip_ansi(text), Redactor::default())
 }
 
-/// [`redact_output`], hardened for a command's output, which persists in a
-/// chat's doc (synced to the person's other devices and the cloud) where a
-/// sign-in error is only shown:
-/// - private key blocks (`-----BEGIN … PRIVATE KEY-----` … `-----END …`,
-///   PEM and OpenSSH) are dropped whole, an unterminated one to the end;
-/// - an env-style assignment (`AWS_SECRET_ACCESS_KEY=…`, `export PATH=…`:
-///   an uppercase `KEY=`) hides its value, whatever the key;
-/// - keys naming a password, private key or webhook (`DB_PASS`, `pwd`,
-///   `private_key`, `slack_webhook`) are secret labels too;
-/// - (as everywhere) url userinfo and queries, webhook urls' paths
-///   ([`WEBHOOK_HOSTS`]), JWTs, vendor keys and long opaque runs.
-///
-/// A command that prints secrets by nature keeps none of its output: see
-/// [`command_prints_secrets`].
 pub fn redact_command_output(text: &str) -> String {
     let text = drop_private_keys(&strip_ansi(text));
     redact_with(
@@ -49,8 +13,6 @@ pub fn redact_command_output(text: &str) -> String {
     )
 }
 
-/// What a command's output is replaced with when the command prints
-/// secrets by nature ([`command_prints_secrets`]).
 pub const SECRET_OUTPUT_WITHHELD: &str = "(output not kept: may contain secrets)";
 
 fn redact_with(text: &str, mut redactor: Redactor) -> String {
@@ -72,51 +34,32 @@ fn redact_with(text: &str, mut redactor: Redactor) -> String {
     redactor.finish()
 }
 
-/// What follows a label.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Label {
-    /// An ordinary secret (`token`, `password`, `access`, …): its value is
-    /// hidden whatever it looks like — `password: bearer` included.
     Secret,
-    /// `Authorization` / `Proxy-Authorization`: the scheme word may stay;
-    /// every parameter and credential after it is hidden.
     Authorization,
 }
 
-/// Where the redactor is within a line.
 #[derive(Debug, Clone, Copy, Default)]
 enum State {
     #[default]
     Text,
-    /// A bare label (`state`, `"password"`, `Authorization`) whose `=` / `:`
-    /// may come as the next word. Ends with the line.
     Separator(Label),
-    /// The separator has been seen: the next word is the value.
     Value(Label),
-    /// Inside a hidden value — through `quote`'s closing quote when it was
-    /// quoted, else through end-of-line. `masked` once its `[redacted]` is
-    /// written.
     Hidden { quote: Option<char>, masked: bool },
 }
 
 #[derive(Default)]
 struct Redactor {
     out: String,
-    /// Whitespace not yet written: dropped when it falls inside a hidden
-    /// value, so `"correct horse battery staple"` becomes `"[redacted]"`.
     space: String,
-    /// The previous whole word, lowercased.
     previous: String,
     state: State,
-    /// A command's output ([`redact_command_output`]): env-style
-    /// assignments and the wider set of secret keys are hidden too.
     command: bool,
 }
 
 impl Redactor {
     fn space(&mut self, c: char) {
-        // Line-scoped states end with the line. A pending value (`token:` at
-        // the end of a line) still hides the next word.
         if c == '\n' && matches!(self.state, State::Separator(_) | State::Hidden { .. }) {
             self.state = State::Text;
         }
@@ -139,7 +82,6 @@ impl Redactor {
         self.previous = word.to_ascii_lowercase();
     }
 
-    /// `part` — a word, or what's left of one — in the current state.
     fn segment(&mut self, part: &str) {
         if part.is_empty() {
             return;
@@ -172,7 +114,6 @@ impl Redactor {
         }
     }
 
-    /// A word outside any value.
     fn text(&mut self, part: &str) {
         if let Some(parts) = parse_label(part) {
             let kind = label_kind(parts.key, &self.previous)
@@ -180,31 +121,24 @@ impl Redactor {
                     (self.command && command_secret_key(parts.key)).then_some(Label::Secret)
                 })
                 .or_else(|| {
-                    // `KEY=value`: an environment variable's value, hidden
-                    // whatever its name (only with `=` attached: `ERROR:`
-                    // is a heading, not a key).
                     let assigned = parts.rest.is_some_and(|rest| {
                         part[..part.len() - rest.len()].ends_with('=') && !rest.is_empty()
                     });
                     (self.command && assigned && is_env_key(parts.key)).then_some(Label::Secret)
                 });
             match (kind, parts.rest) {
-                // `token`, `"password"`: the separator may follow.
                 (Some(label), None) => {
                     let word = redact_word(part, &self.previous);
                     self.emit(&word);
                     self.state = State::Separator(label);
                     return;
                 }
-                // `token:`, `password=hunter2`, `Authorization:Bearer`.
                 (Some(label), Some(rest)) => {
                     self.emit(&part[..part.len() - rest.len()]);
                     self.state = State::Value(label);
                     self.segment(rest);
                     return;
                 }
-                // `expires_in:3600`, `code:503` after `status`: keep the
-                // key, read what follows it on its own.
                 (None, Some(rest)) if !rest.is_empty() => {
                     self.emit(&part[..part.len() - rest.len()]);
                     self.segment(rest);
@@ -213,7 +147,6 @@ impl Redactor {
                 _ => {}
             }
         }
-        // A quoted item with more after it (`"x","token":"y"}`).
         if let Some(end) = quoted_item_end(part)
             && end < part.len()
         {
@@ -222,7 +155,6 @@ impl Redactor {
             self.segment(&part[end..]);
             return;
         }
-        // Compact lists (`a=1,token=2`); a url keeps its commas.
         if !part.contains("://")
             && let Some(comma) = part.find(',')
             && comma + 1 < part.len()
@@ -235,9 +167,7 @@ impl Redactor {
         self.emit(&word);
     }
 
-    /// The value after an ordinary secret label: hidden, always.
     fn secret_value(&mut self, part: &str) {
-        // A nested object: its own keys are labels.
         if part == "{" {
             self.emit(part);
             return;
@@ -269,9 +199,6 @@ impl Redactor {
         }
     }
 
-    /// The first word of an `Authorization` value: a scheme word stays, and
-    /// everything after it is hidden through end-of-line (or the value's
-    /// closing quote).
     fn authorization_value(&mut self, part: &str) {
         let quote = opening_quote(part);
         let body = match quote {
@@ -303,7 +230,6 @@ impl Redactor {
         self.state = State::Hidden { quote, masked };
     }
 
-    /// A word inside a hidden value: one `[redacted]` stands for all of it.
     fn hidden(&mut self, part: &str, quote: Option<char>, mut masked: bool) {
         let close = quote.and_then(|quote| find_closing(part, quote));
         let content = &part[..close.unwrap_or(part.len())];
@@ -324,11 +250,8 @@ impl Redactor {
     }
 }
 
-/// A word that starts with a label: `key`, `key:`, `"key":`, `--key=value`.
 struct LabelParts<'a> {
     key: &'a str,
-    /// `None` for a bare key (its separator may be the next word), else what
-    /// follows the separator (possibly nothing).
     rest: Option<&'a str>,
 }
 
@@ -343,7 +266,6 @@ fn parse_label(word: &str) -> Option<LabelParts<'_>> {
         .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')))
         .unwrap_or(body.len());
     let key = &body[..key_len];
-    // A token-shaped "key" is a secret, never a label to print.
     if !key.starts_with(|c: char| c.is_ascii_alphabetic())
         || key.len() > 64
         || looks_like_secret(key)
@@ -361,7 +283,6 @@ fn parse_label(word: &str) -> Option<LabelParts<'_>> {
         return Some(LabelParts { key, rest: None });
     }
     let rest = strip_separator(after)?;
-    // `https://…` is a url, not a label.
     if rest.starts_with("//") {
         return None;
     }
@@ -371,15 +292,11 @@ fn parse_label(word: &str) -> Option<LabelParts<'_>> {
     })
 }
 
-/// What `key` labels. `access` / `refresh` (OpenCode's and Pi's OAuth
-/// fields) match exactly — `accessible:` is not a secret — while the other
-/// names match anywhere in the key (`id_token`, `x-api-key`, `passwd`).
 fn label_kind(key: &str, previous: &str) -> Option<Label> {
     let key = key.to_ascii_lowercase();
     if matches!(key.as_str(), "authorization" | "proxy-authorization") {
         return Some(Label::Authorization);
     }
-    // `status code: 503` is a response code, not a secret.
     let previous = previous.trim_matches(|c: char| !c.is_ascii_alphanumeric());
     if key == "code"
         && matches!(
@@ -393,9 +310,6 @@ fn label_kind(key: &str, previous: &str) -> Option<Label> {
         .then_some(Label::Secret)
 }
 
-/// Keys a command's output hides beyond [`SECRET_KEYS`], matched by a whole
-/// `_`/`-`/`.` separated word of the key (`DB_PASS`, `pwd`, `private_key`;
-/// `passed` and `compass` stay readable) or anywhere for `webhook`.
 fn command_secret_key(key: &str) -> bool {
     let key = key.to_ascii_lowercase();
     key.contains("webhook")
@@ -406,8 +320,6 @@ fn command_secret_key(key: &str) -> bool {
             .any(|w| matches!(w, "pass" | "pwd" | "passwd" | "private" | "pat" | "dsn"))
 }
 
-/// An environment variable's name: `AWS_SECRET_ACCESS_KEY`, `PATH`, `HOME`
-/// (uppercase letters, digits and `_`, starting with a letter).
 fn is_env_key(key: &str) -> bool {
     key.len() >= 2
         && key.starts_with(|c: char| c.is_ascii_uppercase())
@@ -416,10 +328,6 @@ fn is_env_key(key: &str) -> bool {
             .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
 }
 
-/// `text` without its private key blocks: from a `-----BEGIN … PRIVATE
-/// KEY-----` line through its `-----END …` line, one marker line instead.
-/// An unterminated block (the output was cut, or the key printed oddly) is
-/// dropped to the end.
 fn drop_private_keys(text: &str) -> String {
     if !text.contains("PRIVATE KEY") {
         return text.to_owned();
@@ -434,7 +342,6 @@ fn drop_private_keys(text: &str) -> String {
             if line.ends_with('\n') {
                 out.push('\n');
             }
-            // A key on one line (`…KEY----- MII… -----END …KEY-----`).
             if line.contains("-----END") {
                 inside = false;
             }
@@ -451,14 +358,7 @@ fn drop_private_keys(text: &str) -> String {
     out
 }
 
-/// Programs and invocations whose output is a secret by nature: their
-/// output is never kept, not even redacted ([`SECRET_OUTPUT_WITHHELD`]).
-/// `command` is the whole command line as the harness gave it — several
-/// commands (`a | b`, `a && b`, `a; b`) and a shell wrapper (`bash -lc
-/// '…'`, Codex's `/usr/bin/zsh -lc '…'`) are looked through.
 pub fn command_prints_secrets(command: &str) -> bool {
-    // Quotes go: `zsh -lc 'env'` is `env` (a quoted file name reads the
-    // same unquoted).
     let flat: String = command
         .chars()
         .map(|c| {
@@ -475,8 +375,6 @@ pub fn command_prints_secrets(command: &str) -> bool {
 
 fn segment_prints_secrets(words: Vec<&str>) -> bool {
     let mut words = words.as_slice();
-    // What runs another command: `sudo`, `exec`, `time`, `VAR=x`, a shell's
-    // `-c` / `-lc`.
     loop {
         let Some((first, rest)) = words.split_first() else {
             return false;
@@ -504,8 +402,6 @@ fn segment_prints_secrets(words: Vec<&str>) -> bool {
     let has = |w: &str| args.contains(&w);
     match name {
         "printenv" => true,
-        // `env` alone (or with options/assignments only) lists the
-        // environment; `env FOO=1 cmd` runs `cmd`.
         "env" => args.iter().all(|a| a.starts_with('-') || a.contains('=')),
         "export" | "declare" | "typeset" => args.is_empty() || has("-p") || has("-x"),
         "set" => args.is_empty(),
@@ -540,8 +436,6 @@ fn segment_prints_secrets(words: Vec<&str>) -> bool {
     }
 }
 
-/// A file whose contents are secrets: `.env*`, `*credentials*`, `*.pem`,
-/// `*.key`, an ssh key (`id_*`), `.netrc`, `.pgpass`.
 fn secret_file(arg: &str) -> bool {
     if arg.starts_with('-') {
         return false;
@@ -555,8 +449,6 @@ fn secret_file(arg: &str) -> bool {
         || matches!(base.as_str(), ".netrc" | ".pgpass" | ".npmrc" | ".pypirc")
 }
 
-/// Hosts whose url path IS the credential (a webhook's token rides it):
-/// only the host is kept.
 pub const WEBHOOK_HOSTS: &[&str] = &[
     "hooks.slack.com",
     "discord.com",
@@ -570,14 +462,12 @@ pub const WEBHOOK_HOSTS: &[&str] = &[
     "chat.googleapis.com",
 ];
 
-/// `host` is a webhook host ([`WEBHOOK_HOSTS`], or a `*.webhook.office.com`).
 fn webhook_host(host: &str) -> bool {
     let host = host.to_ascii_lowercase();
     let host = host.split(':').next().unwrap_or(&host);
     WEBHOOK_HOSTS.contains(&host) || host.ends_with(".webhook.office.com")
 }
 
-/// `part` after a leading `=>`, `:` or `=`.
 fn strip_separator(part: &str) -> Option<&str> {
     part.strip_prefix("=>")
         .or_else(|| part.strip_prefix(':'))
@@ -592,8 +482,6 @@ fn opening_quote(part: &str) -> Option<char> {
     part.chars().next().filter(|c| is_quote(*c))
 }
 
-/// Byte index of the first unescaped `quote` in `text` (`\"` is JSON's
-/// escaped quote, not the end of the string).
 fn find_closing(text: &str, quote: char) -> Option<usize> {
     let mut escaped = false;
     for (ix, c) in text.char_indices() {
@@ -608,13 +496,11 @@ fn find_closing(text: &str, quote: char) -> Option<usize> {
     None
 }
 
-/// The end (exclusive) of a leading `"quoted"` item.
 fn quoted_item_end(part: &str) -> Option<usize> {
     let quote = opening_quote(part)?;
     find_closing(&part[1..], quote).map(|close| close + 2)
 }
 
-/// An HTTP authorization scheme word (`Bearer`, GitHub's `token`, …).
 fn is_auth_scheme(word: &str) -> bool {
     matches!(
         word.to_ascii_lowercase().as_str(),
@@ -622,8 +508,6 @@ fn is_auth_scheme(word: &str) -> bool {
     )
 }
 
-/// A hidden value's marker: a device code keeps its own, so a sign-in hint
-/// still reads right.
 fn mask(value: &str) -> &'static str {
     if looks_like_device_code(value) {
         "[code]"
@@ -632,10 +516,6 @@ fn mask(value: &str) -> &'static str {
     }
 }
 
-/// An unquoted value after a secret label, with its trailing punctuation
-/// kept. Always redacted — a short PIN or OTP (`otp: 1234`) is still a
-/// secret; status codes stay readable because `status code` is not a label
-/// (see [`label_kind`]).
 fn redact_labeled_value(word: &str) -> String {
     const EDGE: &[char] = &['"', '\'', '`', ',', ';', ')', '}', ']'];
     let start = word.len() - word.trim_start_matches(EDGE).len();
@@ -649,7 +529,6 @@ fn redact_labeled_value(word: &str) -> String {
 
 const REDACTED: &str = "[redacted]";
 
-/// Key names whose values are secrets, matched anywhere in a key.
 const SECRET_KEYS: &[&str] = &[
     "token",
     "secret",
@@ -666,11 +545,8 @@ const SECRET_KEYS: &[&str] = &[
     "otp",
 ];
 
-/// Generic words that are secrets only as a whole key: OpenCode / Pi keep
-/// OAuth tokens under `access` and `refresh`.
 const EXACT_SECRET_KEYS: &[&str] = &["access", "refresh"];
 
-/// Vendor key prefixes (the value follows the prefix).
 const SECRET_PREFIXES: &[&str] = &[
     "sk-",
     "sk_",
@@ -715,7 +591,6 @@ fn redact_core(core: &str) -> String {
     if let Some(scheme_end) = core.find("://") {
         return redact_url(core, scheme_end);
     }
-    // key=value, key:value, "key":"value" — keep the key, drop a secret value.
     for sep in ['=', ':'] {
         if let Some(at) = core.find(sep) {
             let key = core[..at].trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_');
@@ -735,8 +610,6 @@ fn redact_core(core: &str) -> String {
     core.to_string()
 }
 
-/// A url without its userinfo, query and fragment: the page is kept (it
-/// tells the user where the sign-in went), the parameters are not.
 fn redact_url(url: &str, scheme_end: usize) -> String {
     let (scheme, rest) = url.split_at(scheme_end + 3);
     let cut = rest.find(['?', '#']).unwrap_or(rest.len());
@@ -780,12 +653,9 @@ fn looks_like_secret(token: &str) -> bool {
     {
         return true;
     }
-    // A file path is not a secret (and is what makes an error actionable).
     if token.starts_with(['/', '~', '.']) || token.matches('/').count() >= 3 {
         return false;
     }
-    // Long opaque runs: base64/base64url/hex of 32+ chars with letters AND
-    // digits (a long english word doesn't qualify).
     token.len() >= 32
         && token
             .chars()
@@ -795,8 +665,6 @@ fn looks_like_secret(token: &str) -> bool {
         && !token.contains("..")
 }
 
-/// `ABCD-1234`, `WXYZ-98765`: two or more dash-joined groups of 4+
-/// uppercase letters/digits, with at least one digit.
 fn looks_like_device_code(token: &str) -> bool {
     let groups: Vec<&str> = token.split('-').collect();
     groups.len() >= 2
@@ -808,7 +676,6 @@ fn looks_like_device_code(token: &str) -> bool {
         && token.chars().any(|c| c.is_ascii_digit())
 }
 
-/// Terminal escape sequences (colours, cursor moves, OSC hyperlinks) removed.
 pub fn strip_ansi(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
@@ -892,21 +759,16 @@ mod tests {
         );
     }
 
-    /// Every case of the consolidated security review (the seven leaks and
-    /// the spaced-status regression) plus the earlier rounds', in one table.
     #[test]
     fn adversarial_matrix() {
         let cases = [
-            // Scheme words are passed through after `Authorization` only.
             ("password: bearer", "password: [redacted]"),
             (" token: token", " token: [redacted]"),
             ("secret = Basic", "secret = [redacted]"),
-            // Compact `Authorization:Bearer` still hides the credential.
             (
                 "Authorization:Bearer abc123def",
                 "Authorization:Bearer [redacted]",
             ),
-            // Parameterised schemes: every parameter, through end-of-line.
             (
                 "Authorization: Digest username=alice response=abc123 nonce=xyz",
                 "Authorization: Digest [redacted]",
@@ -931,7 +793,6 @@ mod tests {
                 r#"-H "Authorization: token ghx""#,
                 r#"-H "Authorization: token [redacted]"#,
             ),
-            // Quoted values through their closing quote, JSON escapes too.
             (
                 r#""password": "correct horse battery staple""#,
                 r#""password": "[redacted]""#,
@@ -948,7 +809,6 @@ mod tests {
                 "password: \"unterminated secret\nvisible line",
                 "password: \"[redacted]\nvisible line",
             ),
-            // OpenCode / Pi OAuth fields, exact keys only.
             (
                 r#""access": "short-access-secret""#,
                 r#""access": "[redacted]""#,
@@ -967,13 +827,11 @@ mod tests {
             ("accessible: yes", "accessible: yes"),
             ("refreshing: true", "refreshing: true"),
             ("access denied", "access denied"),
-            // Status codes stay readable, spaced separator included.
             ("status code : 503", "status code : 503"),
             ("status code: 503", "status code: 503"),
             ("status code:503", "status code:503"),
             ("HTTP code: 429", "HTTP code: 429"),
             ("exit code: 1", "exit code: 1"),
-            // Earlier rounds.
             ("otp: 1234", "otp: [redacted]"),
             (
                 "Authorization: token abc123def",
@@ -982,8 +840,6 @@ mod tests {
             ("Code: WXYZ-9876", "Code: [code]"),
             (r#""code": "ABCD-1234""#, r#""code": "[code]""#),
             ("--token=abc tail", "--token=[redacted] tail"),
-            // An unquoted value keeps the rest of its word (a comma may be
-            // part of the secret).
             ("a=1,token=2,b=3", "a=1,token=[redacted]"),
             (
                 "https://auth.example/cb?code=abc&state=xyz",
@@ -1034,12 +890,10 @@ mod tests {
         }
         assert!(out.contains("AWS_SECRET_ACCESS_KEY=[redacted]"), "{out}");
         assert!(out.contains("export GITHUB_TOKEN=[redacted]"), "{out}");
-        // Not secrets: a heading, a count, a word that merely contains `pass`.
         assert!(
             out.contains("Tests passed: 5 compass=north ERROR: failed"),
             "{out}"
         );
-        // The sign-in redactor is unchanged: env-style keys only in commands.
         assert_eq!(redact_output("RUST_LOG=debug"), "RUST_LOG=debug");
     }
 
@@ -1050,10 +904,8 @@ mod tests {
             redact_command_output(pem),
             "before\n[private key redacted]\nafter\n"
         );
-        // Cut before its end: dropped through the end.
         let cut = "x\n-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjE\nmore";
         assert_eq!(redact_command_output(cut), "x\n[private key redacted]\n");
-        // A public key or certificate stays.
         let cert = "-----BEGIN CERTIFICATE-----\nabc\n-----END CERTIFICATE-----";
         assert_eq!(redact_command_output(cert), cert);
     }
@@ -1209,7 +1061,6 @@ mod tests {
             redact_output("digest 3f786850e387550fdab836ed7e6dc881de23001b"),
             "digest [redacted]"
         );
-        // Paths stay readable.
         let path = "/tmp/zeron/data/agent-accounts/.login-0123456789abcdef/auth.json";
         assert_eq!(redact_output(path), path);
     }

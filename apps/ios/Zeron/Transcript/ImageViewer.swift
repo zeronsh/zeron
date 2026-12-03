@@ -1,8 +1,5 @@
 import UIKit
 
-/// Full-screen, zoomable image with drag-to-dismiss. Presented with a
-/// zoom transition from the tapped thumbnail (iOS 18+ `.zoom`), so the image
-/// morphs out of the transcript and back.
 final class ImageViewer: UIViewController, UIScrollViewDelegate {
     private let image: UIImage
     private let scroll = UIScrollView()

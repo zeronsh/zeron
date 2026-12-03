@@ -1,20 +1,7 @@
-//! The desktop's thinking orb for platform canvases. Geometry, clock, audio
-//! response and state crossfades come from `zeron-orb`, exactly as the GPUI
-//! widget runs them; the platform only strokes lines and fills disks.
-//!
-//! Frames are flat `f32` lists so a 30 fps loop crosses the FFI with two
-//! buffers instead of hundreds of records:
-//! - `lines`: `[x1, y1, x2, y2, width, white, alpha]` per segment;
-//! - `dots`: `[x, y, radius, white, alpha]` per disk, back to front.
-//!
-//! Coordinates are logical points in a `size × size` box. `white` is ink
-//! (0 = darkest on paper); dark appearances paint `1 - white`. Paint lines,
-//! then dots, onto a transparent canvas.
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use zeron_orb::{OrbAnimator, OrbSize, OrbState, engine::Frame};
 
-/// The four tuned size presets (inline 20, avatar 64, large 96, hero 128).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum OrbPreset {
     Inline,
@@ -34,10 +21,8 @@ impl From<OrbPreset> for OrbSize {
     }
 }
 
-/// What the voice orb is showing, in call terms.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum VoiceOrb {
-    /// No call: the calm form of a muted orchestrator.
     Idle,
     Connecting,
     Listening,
@@ -75,14 +60,11 @@ impl VoiceOrb {
 
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct OrbFrame {
-    /// Edge length of the artwork box, in logical points.
     pub size: f32,
     pub lines: Vec<f32>,
     pub dots: Vec<f32>,
 }
 
-/// One animated orb. Calls are cheap and safe from any thread; drive
-/// [`OrbRenderer::next_frame`] from the display link.
 #[derive(uniffi::Object)]
 pub struct OrbRenderer {
     inner: Mutex<Inner>,
@@ -93,12 +75,10 @@ struct Inner {
     frame: Frame,
 }
 
-/// Below this the desktop paint path skips a primitive too.
 const MIN_ALPHA: f32 = 0.02;
 
 #[uniffi::export]
 impl OrbRenderer {
-    /// Crossfades state changes over 300 ms, like the desktop voice orbs.
     #[uniffi::constructor]
     pub fn new(preset: OrbPreset, orb: VoiceOrb) -> Arc<Self> {
         Arc::new(Self {
@@ -115,7 +95,6 @@ impl OrbRenderer {
         inner.animator.set_state(orb.into(), &inner.frame);
     }
 
-    /// Normalized 0…1 peaks; they speed the motion up, never the geometry.
     pub fn set_audio_levels(&self, microphone: f32, speaker: f32) {
         self.inner
             .lock()
@@ -124,8 +103,6 @@ impl OrbRenderer {
             .set_audio_levels(microphone, speaker, Instant::now());
     }
 
-    /// Advance to now and return the frame to paint. Time only accumulates
-    /// while `animating`; reduced motion shows the static representative frame.
     pub fn next_frame(&self, animating: bool, reduced_motion: bool) -> OrbFrame {
         let inner = &mut *self.inner.lock().unwrap();
         inner

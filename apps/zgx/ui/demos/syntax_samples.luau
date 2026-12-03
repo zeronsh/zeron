@@ -1,7 +1,3 @@
--- Samples for the Syntax highlighting page: a short, real-looking piece of
--- each language, with the constructs that are hard to colour (nested and
--- multi-line comments, raw strings, interpolation, heredocs, JSX).
-
 local S: { [string]: string } = {}
 
 S.rust = [==[

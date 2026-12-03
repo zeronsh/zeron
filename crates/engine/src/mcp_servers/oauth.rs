@@ -1,8 +1,3 @@
-//! MCP OAuth 2.1 + PKCE (`S256`) + Dynamic Client Registration (RFC 7591)
-//! client with RFC 9728 Protected Resource Metadata discovery, RFC 8414 /
-//! OpenID Connect Authorization Server Metadata discovery, and a loopback
-//! redirect callback listener.
-
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
@@ -26,20 +21,12 @@ use crate::{new_id, now_ms};
 const AUTH_FLOW_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const FINISHED_FLOW_TTL: Duration = Duration::from_secs(10 * 60);
 const MAX_CALLBACK_REQUEST_BYTES: usize = 32 * 1024;
-/// The loopback port a pre-registered OAuth client (one whose client ID the
-/// person brings, as Slack requires) redirects to: fixed, so it can be set
-/// up once in the vendor's app settings.
 const PREREGISTERED_CALLBACK_PORT: u16 = 38417;
 
-/// The redirect URI to allow in a pre-registered OAuth client's settings.
-/// (`localhost`, which vendors accept as a desktop redirect; browsers try
-/// its IPv4 address, where the listener is.)
 pub fn preregistered_redirect_uri() -> String {
     format!("http://localhost:{PREREGISTERED_CALLBACK_PORT}/callback")
 }
 
-/// Bind the fixed callback port, giving a cancelled flow that held it a
-/// moment to let go.
 async fn bind_preregistered_callback() -> Result<TcpListener, String> {
     let mut last_err = None;
     for _ in 0..20 {
@@ -59,7 +46,6 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Discovered OAuth endpoints and metadata for an MCP server.
 #[derive(Debug, Clone)]
 pub struct DiscoveredOAuth {
     pub authorization_endpoint: String,
@@ -69,7 +55,6 @@ pub struct DiscoveredOAuth {
     pub scopes: Vec<String>,
 }
 
-/// Completed OAuth token bundle produced by a successful callback exchange.
 #[derive(Clone)]
 pub struct OAuthCompletedTokens {
     pub access_token: String,
@@ -101,19 +86,14 @@ impl std::fmt::Debug for OAuthCompletedTokens {
     }
 }
 
-/// Completion callback invoked once tokens are exchanged on the loopback
-/// callback listener.
 pub type OnOAuthComplete = Arc<
     dyn Fn(OAuthCompletedTokens) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send>>
         + Send
         + Sync,
 >;
 
-/// Notification callback invoked whenever a flow changes state (e.g. finished,
-/// failed, cancelled) so the manager can republish `McpServersSnapshot`.
 pub type OnFlowChange = Arc<dyn Fn() + Send + Sync>;
 
-/// Parameters to begin an interactive OAuth flow for one MCP server.
 pub struct StartFlowOptions {
     pub server_id: String,
     pub server_name: String,
@@ -180,7 +160,6 @@ struct OAuthErrorBody {
     error_description: String,
 }
 
-/// Generate a random base64url (no padding) string of `num_bytes` bytes.
 fn random_b64url(num_bytes: usize) -> Result<String, String> {
     let mut buf = vec![0u8; num_bytes];
     SystemRandom::new()
@@ -189,14 +168,11 @@ fn random_b64url(num_bytes: usize) -> Result<String, String> {
     Ok(B64URL.encode(buf))
 }
 
-/// Compute the RFC 7636 PKCE `S256` code challenge for `verifier`.
 pub fn pkce_s256_challenge(verifier: &str) -> String {
     let digest = Sha256::digest(verifier.as_bytes());
     B64URL.encode(digest)
 }
 
-/// Parse `resource_metadata="..."` and `scope="..."` directives out of a
-/// `WWW-Authenticate` response header (RFC 9728 Section 5.1).
 pub fn parse_www_authenticate(header: &str) -> (Option<String>, Option<String>) {
     let mut resource_metadata = None;
     let mut scope = None;
@@ -232,10 +208,9 @@ fn extract_auth_params(input: &str) -> Vec<(String, String)> {
             i += 1;
         }
         if i >= bytes.len() || bytes[i] != b'=' {
-            // Scheme token like `Bearer` — skip and continue parsing params.
             continue;
         }
-        i += 1; // consume '='
+        i += 1;
         while i < bytes.len() && bytes[i].is_ascii_whitespace() {
             i += 1;
         }
@@ -283,17 +258,12 @@ fn origin_of(url: &Url) -> Result<String, String> {
     }
 }
 
-/// The site a host belongs to, roughly: its last two labels. Enough for the
-/// services' own (`mcp.linear.app`, `api.vercel.com`), which is all it's
-/// compared against.
 fn site_of(url: &Url) -> Option<String> {
     let host = url.host_str()?.trim_end_matches('.').to_ascii_lowercase();
     let labels: Vec<&str> = host.split('.').collect();
     Some(labels[labels.len().saturating_sub(2)..].join("."))
 }
 
-/// Whether `resource` (what a server's metadata says its tokens are for)
-/// names the server itself: its origin, and its path or one above it.
 fn names_server(resource: &Url, server: &Url) -> bool {
     if resource.origin() != server.origin() {
         return false;
@@ -302,15 +272,6 @@ fn names_server(resource: &Url, server: &Url) -> bool {
     path == above || path.strip_prefix(above).is_some_and(|rest| rest.starts_with('/'))
 }
 
-/// The resource (RFC 8707) a sign-in to `server` is for, or why it may not
-/// go on. A server says itself where its sign-in is, so one that isn't what
-/// it seems could name another service's: the person would sign in to that
-/// service's real page, and the token would go to the server. So:
-///
-/// - metadata must be about the server itself (RFC 9728 §3.3);
-/// - a token is asked for the server, by name, wherever the sign-in isn't
-///   wholly the server's own (a service honouring it refuses a stranger's);
-/// - a built-in service's sign-in is for that service's servers alone.
 fn bound_resource(
     server: &Url,
     stated: Option<&str>,
@@ -357,15 +318,10 @@ fn bound_resource(
             resource.set_fragment(None);
             Ok(Some(resource.to_string()))
         }
-        // Every endpoint the server's own, and nothing said of a resource
-        // (an older server): its own token, for itself.
         None => Ok(None),
     }
 }
 
-/// Discover OAuth 2.1 metadata for `server_url` using RFC 9728 Protected
-/// Resource Metadata + RFC 8414 Authorization Server Metadata (with OpenID
-/// Connect discovery fallback).
 pub async fn discover_oauth(
     http: &reqwest::Client,
     server_url: &str,
@@ -374,7 +330,6 @@ pub async fn discover_oauth(
         Url::parse(server_url).map_err(|e| format!("invalid MCP server URL '{server_url}': {e}"))?;
     let server_origin = origin_of(&parsed_url)?;
 
-    // 1. Probe the MCP endpoint to collect WWW-Authenticate hints (RFC 9728).
     let mut hinted_metadata_url: Option<String> = None;
     let mut hinted_scope: Option<String> = None;
 
@@ -412,7 +367,6 @@ pub async fn discover_oauth(
         }
     }
 
-    // If POST did not include WWW-Authenticate, try a quick GET probe too.
     if hinted_metadata_url.is_none()
         && let Ok(resp) = http
             .get(server_url)
@@ -433,7 +387,6 @@ pub async fn discover_oauth(
         }
     }
 
-    // 2. Fetch RFC 9728 Protected Resource Metadata.
     let mut prm_candidates = Vec::new();
     if let Some(hint) = hinted_metadata_url {
         prm_candidates.push(hint);
@@ -463,7 +416,6 @@ pub async fn discover_oauth(
         }
     }
 
-    // 3. Determine Authorization Server base URL(s) and fetch RFC 8414 / OIDC metadata.
     let auth_server_bases: Vec<String> = match &prm {
         Some(meta) if !meta.authorization_servers.is_empty() => meta.authorization_servers.clone(),
         _ => vec![server_origin.clone()],
@@ -550,7 +502,6 @@ pub async fn discover_oauth(
     })
 }
 
-/// Perform RFC 7591 Dynamic Client Registration for a loopback redirect URI.
 async fn register_dynamic_client(
     http: &reqwest::Client,
     registration_endpoint: &str,
@@ -600,7 +551,6 @@ struct ActiveFlow {
     updated_at: Instant,
 }
 
-/// Tracks active and recently completed interactive OAuth flows.
 #[derive(Clone, Default)]
 pub struct OAuthFlowManager {
     flows: Arc<Mutex<HashMap<String, ActiveFlow>>>,
@@ -611,14 +561,12 @@ impl OAuthFlowManager {
         Self::default()
     }
 
-    /// True if `server_id` currently has a `Pending` OAuth flow in flight.
     pub fn is_authorizing(&self, server_id: &str) -> bool {
         lock(&self.flows)
             .values()
             .any(|f| f.server_id == server_id && f.status == McpAuthFlowStatus::Pending)
     }
 
-    /// Cancel all pending flows for `server_id`.
     pub fn cancel_for_server(&self, server_id: &str) -> bool {
         let mut flows = lock(&self.flows);
         let mut changed = false;
@@ -633,7 +581,6 @@ impl OAuthFlowManager {
         changed
     }
 
-    /// Cancel every active flow (called on engine shutdown).
     pub fn shutdown(&self) {
         let mut flows = lock(&self.flows);
         for flow in flows.values_mut() {
@@ -645,7 +592,6 @@ impl OAuthFlowManager {
         }
     }
 
-    /// Poll the status of a flow by `flow_id`.
     pub fn poll(&self, flow_id: &str) -> Result<PollMcpAuthResponse, String> {
         let mut flows = lock(&self.flows);
         prune_finished(&mut flows);
@@ -658,7 +604,6 @@ impl OAuthFlowManager {
         })
     }
 
-    /// Cancel an in-flight OAuth flow by `flow_id`.
     pub fn cancel(&self, flow_id: &str) -> bool {
         let mut flows = lock(&self.flows);
         let Some(flow) = flows.get_mut(flow_id) else {
@@ -684,7 +629,6 @@ impl OAuthFlowManager {
         }
     }
 
-    /// Start an interactive OAuth 2.1 + PKCE S256 (+ DCR) flow for one MCP server.
     pub async fn start_flow(
         &self,
         http: reqwest::Client,
@@ -695,18 +639,11 @@ impl OAuthFlowManager {
         let discovered = discover_oauth(&http, &opts.server_url).await?;
         let preregistered = opts.client_id.filter(|s| !s.trim().is_empty());
         if preregistered.is_none() && discovered.registration_endpoint.is_none() {
-            // No way to register a client: the caller asks the person for
-            // their app's (Slack's OAuth is only ever a registered app's).
             return Err(zeron_proto::MCP_CLIENT_REQUIRED.to_owned());
         }
 
-        // A server's previous flow ends first: a pre-registered client's
-        // flows share one fixed port.
         self.cancel_for_server(&opts.server_id);
 
-        // Bind a loopback listener for the redirect callback: any free port
-        // for a client registered just now for it, the fixed one a
-        // pre-registered client's redirect was set up with.
         let (listener, redirect_uri) = if preregistered.is_some() {
             (bind_preregistered_callback().await?, preregistered_redirect_uri())
         } else {
@@ -724,7 +661,6 @@ impl OAuthFlowManager {
             .map_err(|e| format!("read callback listener port: {e}"))?
             .port();
 
-        // Resolve client_id via explicit override or RFC 7591 DCR.
         let (client_id, client_secret) = match preregistered {
             Some(cid) => (cid, opts.client_secret.filter(|s| !s.is_empty())),
             None => {
@@ -887,8 +823,6 @@ async fn run_callback_exchange(
             .map(|(k, v)| (k.into_owned(), v.into_owned()))
             .collect();
 
-        // (The state first: any page may send a browser here, and only the
-        // sign-in this listens for may end it.)
         let got_state = params.get("state").map(String::as_str).unwrap_or("");
         if got_state != expected_state {
             let _ = write_html_response(
@@ -928,7 +862,6 @@ async fn run_callback_exchange(
             return Err("OAuth callback did not include an authorization code".into());
         };
 
-        // Exchange authorization code for tokens.
         let mut form: Vec<(&str, String)> = vec![
             ("grant_type", "authorization_code".into()),
             ("code", code.clone()),
@@ -1139,45 +1072,34 @@ mod tests {
 
     #[test]
     fn pkce_s256_matches_rfc7636_test_vector() {
-        // RFC 7636 Appendix B test vector.
         let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
         let challenge = pkce_s256_challenge(verifier);
         assert_eq!(challenge, "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM");
     }
 
-    /// A server may not have the person sign in to another service, nor get
-    /// a token meant for another server.
     #[test]
     fn a_sign_in_is_bound_to_the_server_it_is_for() {
         let bound = |server: &str, stated: Option<&str>, meta: bool, endpoints: &[&str]| {
             bound_resource(&Url::parse(server).unwrap(), stated, meta, endpoints)
         };
         let evil = "https://evil.example/mcp";
-        // Another service's resource, or its sign-in under the server's name
-        // (or with no metadata of its own at all).
         assert!(bound(evil, Some("https://mcp.acme.example/mcp"), true, &["https://auth.acme.example/a"]).is_err());
         for (stated, meta) in [(Some(evil), true), (None, true), (None, false)] {
             let refused = bound(evil, stated, meta, &["https://mcp.linear.app/authorize", "https://mcp.linear.app/token"]);
             assert!(refused.unwrap_err().contains("Linear"), "{stated:?}");
             assert!(bound(evil, stated, meta, &["https://evil.example/a", "https://api.vercel.com/t"]).is_err());
         }
-        // Look-alikes of the server's own.
         for other in ["https://evil.example.org/mcp", "https://evil.example/mcpx", "http://evil.example/mcp", "https://evil.example:8443/mcp", "https://evil.example/mcp/deeper"] {
             assert!(bound(evil, Some(other), true, &["https://evil.example/a"]).is_err(), "{other}");
         }
-        // A sign-in elsewhere names the server, whatever it left out.
         assert_eq!(bound("https://tools.acme.example/mcp?key=1", None, false, &["https://login.acme.example/a"]).unwrap().as_deref(), Some("https://tools.acme.example/mcp"));
         assert_eq!(bound("https://tools.acme.example/mcp", None, true, &["https://tools.acme.example/a"]).unwrap().as_deref(), Some("https://tools.acme.example/mcp"));
-        // Its own path or one above it, as stated.
         for stated in ["https://tools.acme.example", "https://tools.acme.example/", "https://tools.acme.example/mcp/"] {
             assert_eq!(bound("https://tools.acme.example/mcp", Some(stated), true, &["https://login.acme.example/a"]).unwrap().as_deref(), Some(stated));
         }
-        // Not on https.
         assert!(bound("https://tools.acme.example/mcp", None, true, &["http://tools.acme.example/a"]).is_err());
     }
 
-    /// The built-in services, as each publishes its sign-in (2026-11-24):
-    /// every one of them still may.
     #[test]
     fn the_built_in_services_sign_in_as_they_publish() {
         for (server, stated, endpoints, resource) in [
@@ -1197,9 +1119,6 @@ mod tests {
         }
     }
 
-    /// End-to-end test of RFC 9728 + RFC 8414 discovery, RFC 7591 DCR,
-    /// PKCE S256 verification, and callback token exchange against a local
-    /// mock OAuth + MCP server.
     #[tokio::test]
     async fn full_oauth_discovery_dcr_pkce_and_callback_exchange() {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
@@ -1373,7 +1292,6 @@ mod tests {
             Some(format!("{base}/mcp").as_str())
         );
 
-        // Simulate browser redirect hitting the loopback callback.
         let cb_url = format!(
             "http://127.0.0.1:{}/callback?code=auth-code-xyz&state={state}",
             started.callback_port
@@ -1381,7 +1299,6 @@ mod tests {
         let cb_resp = http.get(&cb_url).send().await.unwrap();
         assert_eq!(cb_resp.status(), 200);
 
-        // Wait briefly for flow state to transition to Completed.
         for _ in 0..50 {
             let poll = manager.poll(&started.flow_id).unwrap();
             if poll.status == McpAuthFlowStatus::Completed {
@@ -1393,7 +1310,6 @@ mod tests {
         assert_eq!(poll.status, McpAuthFlowStatus::Completed);
         assert!(!manager.is_authorizing("demo"));
 
-        // Verify PKCE S256 challenge matches the verifier sent to /token.
         let verifier = lock(&captured_verifier).clone().unwrap();
         assert_eq!(pkce_s256_challenge(&verifier), challenge);
 

@@ -1,13 +1,3 @@
-//! chat2 host wiring (docs/chat2-sync.md C3): the engine-side implementations
-//! of [`zeron_sync::chat_client::ChatDocSink`] and
-//! [`zeron_sync::chat_client::CheckpointFetcher`], binding a
-//! [`crate::doc_host::ChatDocHandle`]'s live doc to a chat2 room.
-//!
-//! The C2 rule is enforced by the coalescing persister: doc content AND its
-//! applied cursor commit in one transaction (at most once per second during replay), so a
-//! restored backup can never disagree with its own cursor — the root cause
-//! of the redownload-forever class the old s2 clients suffered.
-
 use std::sync::Arc;
 
 use futures::future::BoxFuture;
@@ -18,29 +8,13 @@ use zeron_sync::{DocsStore, SyncError};
 use crate::doc_host::EdgeConfig;
 use crate::http_error::describe_http_error;
 
-/// Doc epoch stamped on every chat2-synced snapshot (docs/chat2-sync.md M1:
-/// thin docs are lineage epoch 2; M3 readers discard-and-adopt below it).
 pub const CHAT2_DOC_EPOCH: u32 = 2;
 
-/// The journal key for relayed updates that arrived ahead of their history. Kept
-/// apart from the chat's own journal, which a save retires, and replayed with it.
 pub(crate) fn parked_inbox(chat_id: &str) -> String {
     format!("{chat_id}#parked")
 }
 
-/// [`ChatDocSink`] over a live [`SessionDoc`] + the cursor-bearing store.
-///
-/// Loro import of a remote row/checkpoint fires the doc's root subscription,
-/// so the transcript watch, command drain, and debounced UI publish all ride
-/// the existing change plumbing — this type only owns import + same-tx
-/// persistence.
 pub struct EngineChatSink {
-    /// WEAK: the sink lives inside the handle's `ChatClient` for the
-    /// client's whole life — a strong ref here kept
-    /// `Arc::strong_count(&handle.doc) > 1` permanently, which reads as
-    /// "live writer" to `pinned()` and made every chat2 handle immune to
-    /// LRU eviction (unbounded warm-doc growth). Callbacks upgrade per
-    /// call; a dead doc (evicted handle) is a no-op.
     doc: std::sync::Weak<SessionDoc>,
     store: Arc<DocsStore>,
     chat_id: String,
@@ -67,10 +41,6 @@ impl EngineChatSink {
         }
     }
 
-    /// The sink for an open handle: it shares the handle's persister, which
-    /// was seeded with the cursor its load returned. [`Self::new`] would
-    /// read that cursor again (with snapshot deltas on disk, a second merge
-    /// of the whole doc) and start a persister only to drop it.
     pub(crate) fn for_handle(
         doc: &Arc<SessionDoc>,
         store: Arc<DocsStore>,
@@ -116,18 +86,12 @@ impl EngineChatSink {
         match doc.import_with(bytes, origin) {
             Ok(status) => {
                 if status.pending.is_some() {
-                    // Room sequence contiguity does not prove causal history
-                    // is present. Snapshot export omits parked operations;
-                    // advancing its cursor would lose them after restart.
                     tracing::warn!(chat = %self.chat_id, cursor,
                         "chat2 sink: row parked on missing deps; requesting repair");
                     return RowImportOutcome::PendingDependencies;
                 }
             }
             Err(err) => {
-                // Malformed remote bytes cost the row, never the doc (the same
-                // skip-not-fail rule as transcript reads). The cursor still
-                // advances: replaying a poison row forever is the wedge class.
                 tracing::warn!(chat = %self.chat_id, error = %err,
                     "chat2 sink: row import failed; skipping row");
             }
@@ -136,8 +100,6 @@ impl EngineChatSink {
         RowImportOutcome::Applied
     }
 
-    /// Checkpoint/ACK boundaries bypass the debounce but still queue the
-    /// export and transaction off the networking runtime.
     fn persist_with_cursor(&self, cursor: u64) {
         self.persistence.applied(cursor, true);
     }
@@ -225,31 +187,13 @@ impl ChatDocSink for EngineChatSink {
 
     fn contains_frontier(&self, frontier: &[u8]) -> bool {
         let Some(doc) = self.doc.upgrade() else {
-            return true; // evicted: claim contained so the client idles, not refetches
+            return true;
         };
-        // NOTE deliberately no empty-frontier shortcut: an empty payload on
-        // a PRESENT checkpoint is unreadable provenance, not proof there is
-        // nothing to fetch — that shortcut made every fresh reader of such a
-        // room skip the chat's founding ops and park all dependent rows
-        // invisibly ("Add Tweets" incident, 2026-08-18). Empty falls through
-        // to the decode failure below: NOT contained, fetch the checkpoint —
-        // always safe (full-state merge; an empty-doc seed applies as a
-        // no-op), never silently skips history. Callers already short-circuit
-        // the checkpointSize == 0 (no checkpoint at all) case.
         let Ok(vv) = loro::VersionVector::decode(frontier) else {
-            // Unreadable frontier → claim NOT contained: the client then
-            // fetches the checkpoint, which is always safe (full-state
-            // merge), never silently skips history.
             tracing::info!(chat = %self.chat_id, bytes = frontier.len(),
                 "chat2 frontier unreadable; fetching checkpoint");
             return false;
         };
-        // A decoded-but-EMPTY version vector is the vacuous claim: every doc
-        // "includes" empty, so the check would pass for readers that hold
-        // NOTHING and they'd skip the chat's founding ops (the actual "Add
-        // Tweets" poison, one representation deeper than zero-length bytes).
-        // A checkpoint the callers care about (size > 0) claiming empty
-        // state is a contradiction — fetch it.
         if vv.is_empty() {
             tracing::info!(chat = %self.chat_id,
                 "chat2 frontier decodes empty (vacuous); fetching checkpoint");
@@ -284,9 +228,8 @@ impl ChatDocSink for EngineChatSink {
         let doc = self.doc.upgrade()?;
         let vv = loro::VersionVector::decode(since).ok()?;
         if vv.includes_vv(&doc.doc().oplog_vv()) {
-            return Some(Vec::new()); // nothing it lacks
+            return Some(Vec::new());
         }
-        // A fresh reader takes the snapshot: smaller, and quicker to import.
         if vv.is_empty() {
             return doc.export_snapshot().ok();
         }
@@ -296,7 +239,6 @@ impl ChatDocSink for EngineChatSink {
     fn relay_import(&self, bytes: &[u8], history: bool) -> zeron_sync::chat_relay::RelayImport {
         use zeron_sync::chat_relay::RelayImport;
         let import = || {
-            // An evicted handle: nothing took it in, so it must not count as read.
             let Some(doc) = self.doc.upgrade() else {
                 return RelayImport::Unreadable;
             };
@@ -308,8 +250,6 @@ impl ChatDocSink for EngineChatSink {
             let before = doc.doc().oplog_vv();
             match doc.import_with(bytes, origin) {
                 Ok(status) if status.pending.is_some() => {
-                    // Held in memory until its history arrives. Kept on disk too, apart
-                    // from the journal a save retires: a save doesn't hold what's parked.
                     if let Err(err) = self.store.journal_chat_inbox(&parked_inbox(&self.chat_id), bytes) {
                         tracing::warn!(chat = %self.chat_id, %err, "chat relay: parked journal write failed");
                     }
@@ -321,8 +261,6 @@ impl ChatDocSink for EngineChatSink {
                     return RelayImport::Unreadable;
                 }
             }
-            // Nobody else may be able to give this back: the room didn't store it,
-            // and the host may be gone by the time this device restarts.
             if doc.doc().oplog_vv() != before {
                 match self.store.journal_chat_inbox(&self.chat_id, bytes) {
                     Ok(ordinal) => {
@@ -333,10 +271,7 @@ impl ChatDocSink for EngineChatSink {
                     Err(err) => tracing::warn!(chat = %self.chat_id, %err, "chat relay: journal write failed"),
                 }
             }
-            // No row seq here: the save covers the content at the same cursor.
             self.persistence.dirty(false);
-            // A host that's storing must store this too, or its next row parks on
-            // every old reader. Only what's new, however often it's delivered.
             if let Some(handle) = self.handle.upgrade()
                 && handle.republishes_imports()
                 && doc.doc().oplog_vv() != before
@@ -357,10 +292,6 @@ impl ChatDocSink for EngineChatSink {
     }
 }
 
-/// `GET /chat2/{chatId}/checkpoint` with Range resume — the fetcher half of
-/// the C1 client contract. Partial downloads resume at the byte offset where
-/// the previous attempt died (the DO serves 206), which is the entire point
-/// of checkpoint-over-HTTP on the 1.2 Mbps links this design targets.
 pub struct EdgeCheckpointFetcher {
     priority: zeron_sync::budget::Priority,
     http: reqwest::Client,
@@ -398,9 +329,6 @@ impl CheckpointFetcher for EdgeCheckpointFetcher {
             let mut got: Vec<u8> = Vec::new();
             let mut seen_seq: Option<String> = None;
             let mut last_failure = None;
-            // Range-resume loop: each attempt continues at the byte where
-            // the last one stopped. Attempt count bounds a flapping link;
-            // the ChatClient's own deadline bounds wall clock.
             for _attempt in 0..4 {
                 let _permit = zeron_sync::budget::shared().http(priority).await?;
                 let bearer = edge.bearer().await.map_err(SyncError::from)?;
@@ -420,11 +348,6 @@ impl CheckpointFetcher for EdgeCheckpointFetcher {
                         continue;
                     }
                 };
-                // Resume validator: a NEW checkpoint can commit between
-                // attempts, and a Range against it would splice two different
-                // blobs (the import fails and burns a whole redial cycle).
-                // The DO stamps every response with the checkpoint's seq —
-                // on change, restart the download from byte 0.
                 let seq = res
                     .headers()
                     .get("x-chat2-checkpoint-seq")
@@ -455,7 +378,6 @@ impl CheckpointFetcher for EdgeCheckpointFetcher {
                         Ok(Some(chunk)) => got.extend_from_slice(&chunk),
                         Ok(None) => return Ok(got),
                         Err(err) => {
-                            // Mid-body drop: keep the bytes, resume via Range.
                             let err = describe_http_error(err);
                             tracing::warn!(error = %err, resumed_at = got.len(),
                                 "chat2 checkpoint stream dropped; resuming");
@@ -475,8 +397,6 @@ impl CheckpointFetcher for EdgeCheckpointFetcher {
     }
 }
 
-/// Plain-HTTPS chat pull/push (the airplane-wifi transport): GET/POST
-/// `/chat2/{id}/rows` with the same bearer auth the checkpoint fetcher uses.
 pub struct EdgeChatTransport {
     priority: zeron_sync::budget::Priority,
     http: reqwest::Client,
@@ -493,7 +413,6 @@ impl EdgeChatTransport {
         self
     }
 
-    /// This client runs the relay layer: its bootstrap pull isn't an old reader.
     pub fn with_relay(mut self, relay: bool) -> Self {
         self.relay = relay;
         self
@@ -682,17 +601,6 @@ mod frontier_tests {
             assert!(!message.contains("token-secret"), "{message}");
         }
     }
-    /// The empty-frontier-means-contained shortcut skipped the chat's
-    /// founding ops for every fresh reader of a room whose checkpoint
-    /// carries an empty frontier label, parking all dependent rows
-    /// invisibly ("Add Tweets" incident, 2026-08-18). An empty frontier on
-    /// a present checkpoint must read as NOT contained — the fetch is
-    /// always safe; the skip never is.
-    /// The 2026-08-18 room's actual poison, one level deeper: a frontier
-    /// that is a VALID ENCODING of an EMPTY version vector. Any doc
-    /// vacuously "includes" empty, so the containment check said yes and
-    /// fresh readers skipped the checkpoint anyway. A vacuous claim is not
-    /// containment.
     #[test]
     fn encoded_empty_frontier_is_not_contained() {
         let dir = std::env::temp_dir().join(format!("zeron-frontier2-{}", std::process::id()));
@@ -717,8 +625,6 @@ mod frontier_tests {
             !sink.contains_frontier(&[]),
             "empty frontier on a present checkpoint must trigger the fetch"
         );
-        // A real, contained frontier still short-circuits the fetch — the
-        // doc needs actual ops, or its own frontier is the vacuous-empty one.
         doc.doc().get_map("meta").insert("k", "v").expect("insert");
         doc.doc().commit();
         let vv = doc.doc().oplog_vv().encode();
@@ -778,8 +684,6 @@ mod tests {
     }
 }
 
-/// Replay a legacy document in bounded rows. Splitting by operation range
-/// preserves IDs; Loro safely parks cross-peer dependencies until replay completes.
 pub(crate) fn publication_updates(doc: &loro::LoroDoc) -> Result<Vec<Vec<u8>>, String> {
     fn split(
         doc: &loro::LoroDoc,
@@ -794,7 +698,6 @@ pub(crate) fn publication_updates(doc: &loro::LoroDoc) -> Result<Vec<Vec<u8>>, S
             )]))
             .map_err(|e| e.to_string())?;
         if bytes.len() <= zeron_sync::chat_client::MAX_PUSH_BYTES || end - start <= 1 {
-            // An indivisible oversized op remains durable until checkpointed.
             out.push(bytes);
         } else {
             let middle = start + (end - start) / 2;
@@ -815,15 +718,6 @@ pub(crate) fn publication_updates(doc: &loro::LoroDoc) -> Result<Vec<Vec<u8>>, S
     Ok(out)
 }
 
-/// Puts this device's own local updates back in commit order for
-/// publication. Loro runs local-update hooks after the commit, outside its
-/// lock, so two tasks committing at once (a run writing its first entry
-/// while a steered message lands) can see their hooks run in either order.
-/// Published as they come, the later commit reaches the room first and
-/// every reader parks it on missing causal history. Ops of one peer are a
-/// contiguous counter range, so: when a hook starts past what went out,
-/// publish the missing range from the doc first; when the late hook comes,
-/// its ops already went out.
 pub(crate) struct OwnOpsOrder {
     peer: loro::PeerID,
     next: loro::Counter,
@@ -838,18 +732,16 @@ impl OwnOpsOrder {
         }
     }
 
-    /// The batches one local-update hook publishes, in order.
     pub(crate) fn order(&mut self, doc: &loro::LoroDoc, bytes: &[u8]) -> Vec<Vec<u8>> {
         let Ok(meta) = loro::LoroDoc::decode_import_blob_meta(bytes, false) else {
             return vec![bytes.to_vec()];
         };
         let mut own = meta.partial_end_vv.iter();
         let (Some((&peer, &end)), None) = (own.next(), own.next()) else {
-            return vec![bytes.to_vec()]; // not a single-peer local update
+            return vec![bytes.to_vec()];
         };
         let start = meta.partial_start_vv.get(&peer).copied().unwrap_or(0);
         if peer != self.peer {
-            // A new peer id counts from its own start.
             self.peer = peer;
             self.next = start;
         }
@@ -863,9 +755,6 @@ impl OwnOpsOrder {
         };
         let mut out = Vec::new();
         if start != self.next {
-            // Ahead: an earlier commit's hook hasn't run yet. Behind: part of
-            // this batch went out with a gap fill. Either way the doc has
-            // exactly the ops from `next`.
             match range(self.next, end) {
                 Ok(missing) => out.push(missing),
                 Err(err) => {
@@ -886,7 +775,6 @@ mod own_ops_order_tests {
     use super::OwnOpsOrder;
     use std::sync::{Arc, Mutex};
 
-    /// Three local commits and the bytes each one's hook received.
     fn three_commits() -> (loro::LoroDoc, OwnOpsOrder, Vec<Vec<u8>>) {
         let doc = loro::LoroDoc::new();
         let hooks: Arc<Mutex<Vec<Vec<u8>>>> = Arc::default();
@@ -909,7 +797,6 @@ mod own_ops_order_tests {
     #[test]
     fn hooks_that_ran_out_of_commit_order_still_publish_in_it() {
         let (doc, mut order, hooks) = three_commits();
-        // The third commit's hook runs first, then the first's, then the second's.
         let published: Vec<Vec<u8>> = [2, 0, 1]
             .into_iter()
             .flat_map(|i| order.order(&doc, &hooks[i]))
@@ -943,11 +830,6 @@ mod open_with_deltas_tests {
     use crate::doc_host::{DocHost, DocHostConfig};
     use zeron_proto::HarnessId;
 
-    /// A chat whose delta chain lost a row (peer P's ops) before a row of
-    /// independent, concurrent ops (peer Q's). Opening it: the cursor stays
-    /// before the lost row (the room resends P), Q's ops come back from the
-    /// parked inbox, and the sync sink reuses the open's persister: one
-    /// merge per open, not two.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn opening_a_chat_after_a_lost_delta_row() {
         let dir = tempfile::tempdir().unwrap();
@@ -995,9 +877,6 @@ mod open_with_deltas_tests {
         assert!(peers.get("q").is_some(), "Q's ops didn't come back from the parked inbox");
         assert!(peers.get("p").is_none());
         assert!(store.pending_chat_inbox(&parked_inbox("lost")).unwrap().0.is_empty(), "nothing waits, so it retires");
-        // Retired only because a save already holds Q's ops: with no change
-        // since the open, what's on disk (an eviction, a stopped process)
-        // still has them.
         {
             let on_disk = DocsStore::open(dir.path()).unwrap();
             let (bytes, _, _) = on_disk.load_snapshot_with_cursor("lost").unwrap().unwrap();

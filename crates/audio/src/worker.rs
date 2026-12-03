@@ -1,5 +1,3 @@
-//! Poll on an audio worker, never GPUI or a hardware callback. Exact 10 ms
-//! DSP windows retain partial frames between polls; network frames are 20 ms.
 use crate::{
     AudioError,
     aec::{DSP_SAMPLES, EchoProcessor},
@@ -74,7 +72,6 @@ impl AudioWorker {
         while self.mic.len() >= DSP_SAMPLES {
             let mut frame = std::array::from_fn(|_| self.mic.pop_front().unwrap());
             self.echo.capture(&mut frame)?;
-            // Exact 48 -> 24 kHz decimation with a pair average after AEC.
             self.network
                 .extend(frame.chunks_exact(2).map(|s| (s[0] + s[1]) * 0.5));
             if self.network.len() == 480 {

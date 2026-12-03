@@ -1,5 +1,3 @@
-//! Canonical JSON, content hashes and ed25519 signatures (contract "Signing").
-
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -11,16 +9,12 @@ use sha2::Digest as _;
 use super::manifest::Manifest;
 
 pub const PAYLOAD_PREFIX: &str = "zeron-plugin:v1\n";
-/// A template package's (plugins/template_packages.rs): its own domain, so a
-/// plugin's signature never verifies as a template's, or the reverse.
 pub const TEMPLATE_PAYLOAD_PREFIX: &str = "zeron-template:v1\n";
 pub const KEY_PROOF_PREFIX: &str = "zeron-plugin-key:v1:";
 pub const KEY_FILE: &str = "plugin-signing-key";
 
 pub type FileHashes = BTreeMap<String, String>;
 
-/// Objects with keys sorted bytewise, no whitespace, arrays in order —
-/// independent of whether serde_json preserves insertion order.
 pub fn canonical_json(value: &serde_json::Value) -> Vec<u8> {
     let mut out = Vec::new();
     write_canonical(value, &mut out);
@@ -80,7 +74,6 @@ fn files_value(files: &FileHashes) -> serde_json::Value {
     )
 }
 
-/// hex sha256 of `canonical(manifest without signature) + "\n" + canonical(F)`.
 pub fn content_hash(manifest: &Manifest, files: &FileHashes) -> String {
     let mut bytes = canonical_json(&manifest.unsigned_value());
     bytes.push(b'\n');
@@ -88,14 +81,10 @@ pub fn content_hash(manifest: &Manifest, files: &FileHashes) -> String {
     sha256_hex(&bytes)
 }
 
-/// The bytes a plugin's signature covers: the manifest with `signature =
-/// {key, files}`.
 pub fn payload(manifest: &serde_json::Value, key: &str, files: &FileHashes) -> Vec<u8> {
     payload_for(PAYLOAD_PREFIX, manifest, key, files)
 }
 
-/// The bytes a signature covers in `prefix`'s domain (a plugin's, a
-/// template package's): the manifest with `signature = {key, files}`.
 pub fn payload_for(prefix: &str, manifest: &serde_json::Value, key: &str, files: &FileHashes) -> Vec<u8> {
     let mut value = manifest.clone();
     if let Some(object) = value.as_object_mut() {
@@ -109,15 +98,11 @@ pub fn payload_for(prefix: &str, manifest: &serde_json::Value, key: &str, files:
     bytes
 }
 
-/// What a manifest's signature says about the files on disk.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SigCheck {
     Unsigned,
-    /// `signature.files` differs from the files on disk.
     FilesDiffer,
-    /// Malformed, or the ed25519 check failed.
     BadSignature,
-    /// Checks out, by this public key (b64url).
     Valid(String),
 }
 
@@ -134,9 +119,6 @@ pub fn check(manifest: &Manifest, files: &FileHashes) -> SigCheck {
     verify(PAYLOAD_PREFIX, &manifest.raw, &signature.key, &signature.sig, files)
 }
 
-/// `check` in `prefix`'s domain, for a manifest as raw JSON (a template
-/// package's, which isn't a plugin `Manifest`): its `signature = {key,
-/// files, sig}` against `files`.
 pub fn check_raw(prefix: &str, manifest: &serde_json::Value, files: &FileHashes) -> SigCheck {
     let Some(signature) = manifest.get("signature") else {
         return SigCheck::Unsigned;
@@ -161,7 +143,6 @@ pub fn check_raw(prefix: &str, manifest: &serde_json::Value, files: &FileHashes)
     verify(prefix, manifest, key, sig, files)
 }
 
-/// The ed25519 check of `sig` by `key` over `prefix`'s payload.
 fn verify(prefix: &str, manifest: &serde_json::Value, key: &str, sig: &str, files: &FileHashes) -> SigCheck {
     let (Ok(key_bytes), Ok(sig_bytes)) = (B64URL.decode(key), B64URL.decode(sig)) else {
         return SigCheck::BadSignature;
@@ -176,7 +157,6 @@ fn verify(prefix: &str, manifest: &serde_json::Value, key: &str, sig: &str, file
     }
 }
 
-/// This device's signing key.
 pub struct SigningKey {
     pair: Ed25519KeyPair,
 }
@@ -196,7 +176,6 @@ impl SigningKey {
         Ok((key, der.as_ref().to_vec()))
     }
 
-    /// The public key, b64url without padding.
     pub fn public(&self) -> String {
         B64URL.encode(self.pair.public_key().as_ref())
     }
@@ -205,13 +184,10 @@ impl SigningKey {
         B64URL.encode(self.pair.sign(message).as_ref())
     }
 
-    /// `b64url(sig("zeron-plugin-key:v1:" + key))` for `POST /plugin-keys`.
     pub fn proof(&self) -> String {
         self.sign(format!("{KEY_PROOF_PREFIX}{}", self.public()).as_bytes())
     }
 
-    /// `manifest` with a fresh `signature` over `files` (key order kept: an
-    /// existing `signature` is replaced where it stands).
     pub fn sign_manifest(
         &self,
         manifest: &serde_json::Value,
@@ -220,7 +196,6 @@ impl SigningKey {
         self.sign_manifest_for(PAYLOAD_PREFIX, manifest, files)
     }
 
-    /// `sign_manifest` in `prefix`'s domain (a template package's).
     pub fn sign_manifest_for(
         &self,
         prefix: &str,
@@ -240,30 +215,19 @@ impl SigningKey {
     }
 }
 
-/// Read `<data>/plugin-signing-key`, if there is one.
 pub fn load_key(data_dir: &Path) -> Option<SigningKey> {
     let der = std::fs::read(data_dir.join(KEY_FILE)).ok()?;
     SigningKey::from_pkcs8(&der)
 }
 
-/// This device's proof for a device-room dial to `target` on `conn_id` at
-/// `ts` (epoch ms): `(public key, signature)` over
-/// [`zeron_rpc::caller_proof_message`], both b64url. `None` without a key
-/// (never made here: an unregistered key would prove nothing). The private
-/// key never leaves this module.
 pub fn device_link_proof(data_dir: &Path, target: &str, conn_id: &str, ts: i64) -> Option<(String, String)> {
     let key = load_key(data_dir)?;
     let message = zeron_rpc::caller_proof_message(target, conn_id, ts);
     Some((key.public(), key.sign(message.as_bytes())))
 }
 
-/// Held while the key file is read and made, so two first uses at once
-/// (the service starting and a sign-in landing) agree on one key: without
-/// it, each made its own, and the one registered could be the one whose
-/// file lost.
 static KEY_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// Read the key, or make and store one (0600).
 pub fn load_or_create_key(data_dir: &Path) -> Result<SigningKey, String> {
     let _held = KEY_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     load_or_create_locked(data_dir)
@@ -279,17 +243,12 @@ fn load_or_create_locked(data_dir: &Path) -> Result<SigningKey, String> {
     Ok(key)
 }
 
-/// Delete the current key (and any set aside by older versions as
-/// `plugin-signing-key.revoked-<unix>`) and make a fresh one. A retired
-/// private key is never kept: whoever holds it can sign as it.
 pub fn rotate_key(data_dir: &Path) -> Result<SigningKey, String> {
     let _held = KEY_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     delete_locked(data_dir)?;
     load_or_create_locked(data_dir)
 }
 
-/// Delete this device's key, and old ones set aside (the next use makes
-/// a fresh one).
 pub fn delete_key(data_dir: &Path) {
     let _held = KEY_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Err(error) = delete_locked(data_dir) {
@@ -311,7 +270,6 @@ fn delete_locked(data_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// The manifest as Zeron writes it: 2-space indent, trailing newline.
 pub fn pretty(value: &serde_json::Value) -> Vec<u8> {
     let mut bytes = serde_json::to_vec_pretty(value).unwrap_or_default();
     bytes.push(b'\n');
@@ -349,10 +307,8 @@ mod tests {
         let as_template = key.sign_manifest_for(TEMPLATE_PAYLOAD_PREFIX, &raw, &files());
         assert!(matches!(check(&manifest(as_plugin.clone()), &files()), SigCheck::Valid(_)));
         assert!(matches!(check_raw(TEMPLATE_PAYLOAD_PREFIX, &as_template, &files()), SigCheck::Valid(_)));
-        // A plugin's signature isn't a template's, and the reverse.
         assert_eq!(check_raw(TEMPLATE_PAYLOAD_PREFIX, &as_plugin, &files()), SigCheck::BadSignature);
         assert_eq!(check(&manifest(as_template.clone()), &files()), SigCheck::BadSignature);
-        // Its files changed: told apart from a bad signature.
         let other: FileHashes = [("init.luau".to_string(), sha256_hex(b"print(2)"))].into_iter().collect();
         assert_eq!(check_raw(TEMPLATE_PAYLOAD_PREFIX, &as_template, &other), SigCheck::FilesDiffer);
         assert_eq!(check_raw(TEMPLATE_PAYLOAD_PREFIX, &raw, &files()), SigCheck::Unsigned);
@@ -360,8 +316,6 @@ mod tests {
 
     #[test]
     fn plugins_payload_bytes_are_pinned() {
-        // A fixed manifest's plugin payload, byte for byte: a refactor of the
-        // prefixes can't move what existing signatures cover.
         let raw = serde_json::json!({ "name": "Pin", "id": "pin" });
         let bytes = payload(&raw, "KEY", &files());
         let expected = format!(
@@ -395,22 +349,18 @@ mod tests {
         let signed = key.sign_manifest(&raw, &files());
         let parsed = manifest(signed.clone());
         assert_eq!(check(&parsed, &files()), SigCheck::Valid(key.public()));
-        // Content hash ignores the signature.
         assert_eq!(
             content_hash(&parsed, &files()),
             content_hash(&manifest(raw.clone()), &files())
         );
         assert_eq!(check(&manifest(raw), &files()), SigCheck::Unsigned);
 
-        // A changed manifest field breaks it.
         let mut edited = signed.clone();
         edited["version"] = serde_json::json!("2");
         assert_eq!(check(&manifest(edited), &files()), SigCheck::BadSignature);
-        // A forged sig breaks it.
         let mut forged = signed.clone();
         forged["signature"]["sig"] = serde_json::json!(key.sign(b"something else"));
         assert_eq!(check(&manifest(forged), &files()), SigCheck::BadSignature);
-        // Malformed.
         let mut junk = signed.clone();
         junk["signature"] = serde_json::json!("nope");
         assert_eq!(check(&manifest(junk), &files()), SigCheck::BadSignature);

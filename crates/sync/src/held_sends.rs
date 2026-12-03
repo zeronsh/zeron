@@ -1,8 +1,3 @@
-//! The durable outbox for sends waiting on attachment bytes
-//! (attachment_store.rs): a row exists from the moment the user sends until
-//! the message is in the chat, across restarts. Rows hold metadata only; the
-//! bytes stay in the sender's own staging area.
-
 use rusqlite::{OptionalExtension, params};
 
 use crate::attachment_store::{HeldPayload, HeldSend};
@@ -25,8 +20,6 @@ fn read_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawRow> {
     ))
 }
 
-/// A row this build can't read (a downgrade) stays in the table for the build
-/// that wrote it.
 fn decode((id, chat_id, payload, created_at, failure): RawRow) -> Option<HeldSend> {
     match serde_json::from_str(&payload) {
         Ok(payload) => Some(HeldSend {
@@ -44,7 +37,6 @@ fn decode((id, chat_id, payload, created_at, failure): RawRow) -> Option<HeldSen
 }
 
 impl DocsStore {
-    /// Hold a send. Idempotent on `id`.
     pub fn hold_send(
         &self,
         id: &str,
@@ -62,7 +54,6 @@ impl DocsStore {
         })
     }
 
-    /// Every held send, in send order.
     pub fn held_sends(&self) -> Result<Vec<HeldSend>, StoreError> {
         store_blocking(|| {
             let conn = self.conn();
@@ -76,7 +67,6 @@ impl DocsStore {
         })
     }
 
-    /// One chat's held sends, in send order.
     pub fn held_sends_for(&self, chat_id: &str) -> Result<Vec<HeldSend>, StoreError> {
         store_blocking(|| {
             let conn = self.conn();
@@ -91,8 +81,6 @@ impl DocsStore {
         })
     }
 
-    /// The next send of a chat still trying: failed rows wait for the user and
-    /// don't hold up what was sent after them.
     pub fn next_held_send(&self, chat_id: &str) -> Result<Option<HeldSend>, StoreError> {
         store_blocking(|| {
             let row = self
@@ -108,7 +96,6 @@ impl DocsStore {
         })
     }
 
-    /// Whether a later send of this chat must queue behind a held one.
     pub fn has_active_held_send(&self, chat_id: &str) -> Result<bool, StoreError> {
         store_blocking(|| {
             Ok(self.conn().query_row(
@@ -119,7 +106,6 @@ impl DocsStore {
         })
     }
 
-    /// Stop trying; the send stays, as a failed message, for the user to retry.
     pub fn fail_held_send(&self, id: &str, why: &str) -> Result<(), StoreError> {
         store_blocking(|| {
             self.conn().execute(
@@ -130,8 +116,6 @@ impl DocsStore {
         })
     }
 
-    /// The user asked to try again: failed sends of the chat resume, with a
-    /// fresh day of retries. Returns how many came back.
     pub fn retry_held_sends(&self, chat_id: &str, now: i64) -> Result<usize, StoreError> {
         store_blocking(|| {
             Ok(self.conn().execute(
@@ -142,8 +126,6 @@ impl DocsStore {
         })
     }
 
-    /// The message is in the chat, or its person removed it. `false`: it was
-    /// already gone.
     pub fn remove_held_send(&self, id: &str) -> Result<bool, StoreError> {
         store_blocking(|| {
             Ok(self
@@ -153,7 +135,6 @@ impl DocsStore {
         })
     }
 
-    /// One held send by its id.
     pub fn held_send(&self, id: &str) -> Result<Option<HeldSend>, StoreError> {
         store_blocking(|| {
             let row = self
@@ -204,7 +185,6 @@ mod tests {
             store.hold_send("a", "c1", &payload("first"), 10).unwrap();
             store.hold_send("b", "c1", &payload("second"), 20).unwrap();
             store.hold_send("x", "c2", &payload("other"), 15).unwrap();
-            // Idempotent: a resumed send doesn't add a row.
             store.hold_send("a", "c1", &payload("first"), 10).unwrap();
         }
         let store = DocsStore::open(dir.path()).unwrap();
@@ -241,7 +221,6 @@ mod tests {
         assert!(!store.has_active_held_send("c1").unwrap());
         assert!(store.next_held_send("c1").unwrap().is_none());
 
-        // Retry brings it back with a fresh clock.
         assert_eq!(store.retry_held_sends("c1", 99).unwrap(), 1);
         let back = store.next_held_send("c1").unwrap().unwrap();
         assert_eq!((back.id.as_str(), back.created_at), ("a", 99));

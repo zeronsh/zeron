@@ -1,7 +1,5 @@
 name: macOS tests
 
-# Called by ci.yml, which decides which of these run (scripts/ci/plan.py) and
-# holds the runners for them (scripts/ci/admit.py).
 on:
   workflow_call:
     inputs:
@@ -27,22 +25,13 @@ permissions:
   contents: read
 
 env:
-  # Pull requests and main leave out slow and soak tests (scripts/ci/nextest.toml `ci` profile).
   NEXTEST_PROFILE: ${{ github.event_name == 'schedule' && 'default' || 'ci' }}
-  # Tests run on the dev profile (workspace crates at opt-level 0, dependencies at 2 as configured in
-  # Cargo.toml) instead of --release: a cold build is several times cheaper. No debug info is needed.
   CARGO_PROFILE_DEV_DEBUG: 0
 
-# Every macOS job starts with `rustup update stable`: runner images are not uniform (one image may ship
-# rustc 1.98.0 and another 1.98.1) and rust-cache keys include the rustc version, so a job that lands
-# on an older image would otherwise miss the cache that `main` seeded.
 jobs:
-  # Updater, preview, CoreText and `zeron` command-line tests. Everything is compiled once (one cargo
-  # invocation, so dependencies are built once) and then run.
   macos-native:
     if: inputs.native
     runs-on: macos-latest
-    # A cold cache (first run, eviction, toolchain bump) takes about 32 minutes; warm is about 10.
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -56,20 +45,15 @@ jobs:
           cache-on-failure: true
       - name: Install cargo-nextest
         run: |
-          # Pinned release, verified against a checksum.
           version=0.9.146
           sha256=39785160b3c2f6ed9a765049cf4fa79f3b39aa02eb7598a5a0e2a1a0b9ffb9a8
           curl --proto '=https' --tlsv1.2 -fsSL --retry 5 -o "$RUNNER_TEMP/nextest.tar.gz" \
             "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-$version/cargo-nextest-$version-universal-apple-darwin.tar.gz"
           echo "$sha256  $RUNNER_TEMP/nextest.tar.gz" | shasum -a 256 -c -
-          # macOS 26 runners ship rustup from the system package manager, so
-          # ~/.cargo/bin no longer exists. A run-scoped bin dir on PATH also
-          # keeps the verified binary out of the rust-cache'd ~/.cargo.
           bin="$RUNNER_TEMP/nextest-bin"
           mkdir -p "$bin"
           tar -xzf "$RUNNER_TEMP/nextest.tar.gz" -C "$bin" cargo-nextest
           echo "$bin" >> "$GITHUB_PATH"
-      # The `zeron` binaries (`-p zeron --bins`) are compiled with the tests.
       - name: Build tests and the binaries
         run: |
           cargo nextest run --config-file scripts/ci/nextest.toml --no-run --locked \
@@ -77,8 +61,6 @@ jobs:
             --lib --bins --tests
       - name: Updater, preview, CoreText and command-line tests
         run: |
-          # zeron-text's coretext tests are macOS-only (#![cfg(target_os = "macos")]); its other
-          # tests run on Linux in ios-core.
           cargo nextest run --config-file scripts/ci/nextest.toml --no-fail-fast --locked \
             -p zeron-update -p zeron-preview -p zeron-text -p zeron \
             --lib --bins --tests \
@@ -90,9 +72,6 @@ jobs:
           path: rust-toolchain.toml
           key: ${{ inputs.pass-key }}-macos-native
 
-  # The iOS checks that do not need Apple tooling run on Linux: Rust mobile core tests, and "the
-  # committed Swift bindings are current" (the UniFFI metadata is identical for any target, so the
-  # bindings are generated from the host build of the library).
   ios-core:
     if: inputs.ios
     runs-on: ubuntu-24.04
@@ -108,12 +87,6 @@ jobs:
       - name: Rust mobile core tests
         if: ${{ !inputs.build-only }}
         run: cargo test --locked -p zeron-text -p zeron-markdown -p zeron-client -p zeron-mobile
-      # Only for the simulator tests, which link these bindings (they run when the app,
-      # the FFI crate or the client changes, see scripts/ci/plan.py).
-      # The committed bindings: the Swift file the app compiles, and the C header and
-      # module map the simulator job links (apps/ios/CoreFFI). scripts/ios/build-core.sh
-      # refreshes all three. Only crates/mobile defines the FFI, so this runs with the
-      # simulator tests (see scripts/ci/plan.py).
       - name: Generated bindings are current
         if: ${{ !contains(fromJSON(inputs.skip), 'ios-tests') }}
         run: |
@@ -131,11 +104,6 @@ jobs:
           path: rust-toolchain.toml
           key: ${{ inputs.pass-key }}-ios-core
 
-  # iOS unit tests in the simulator (pull requests: when the app, the FFI crate or the
-  # client changes). Independent of ios-core: the bindings it links are committed
-  # (apps/ios/CoreFFI), and ios-core checks they are current.
-  # Do not boot the simulator in the background: hundreds of launchd_sim daemons starve the 3-vCPU
-  # VM and slow every other step down by minutes. xcodebuild boots it when needed.
   ios-tests:
     if: ${{ inputs.ios && !contains(fromJSON(inputs.skip), 'ios-tests') }}
     runs-on: macos-latest
@@ -144,7 +112,6 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Select an available iPhone simulator
         run: |
-          # The app targets iOS 26: use the newest Xcode 26 and the newest iOS runtime installed.
           xcode=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -1 || true)
           if [ -n "$xcode" ]; then echo "DEVELOPER_DIR=$xcode/Contents/Developer" >> "$GITHUB_ENV"; fi
           python3 - <<'PYTHON'
@@ -168,8 +135,6 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: true
-      # The dev profile (workspace crates unoptimized, dependencies at opt-level 2): the
-      # unit tests don't need the optimized core the app ships, and it builds in about half the time.
       - name: Build the Rust core for the simulator
         run: |
           IPHONEOS_DEPLOYMENT_TARGET=26.0 cargo build --locked -p zeron-mobile --lib --target aarch64-apple-ios-sim
@@ -181,7 +146,6 @@ jobs:
         if: ${{ !inputs.build-only }}
         working-directory: apps/ios
         env:
-          # Reuse the core built above instead of rebuilding it in the Xcode build phase.
           ZERON_SKIP_CORE: 1
         run: |
           xcodebuild -project Zeron.xcodeproj -scheme Zeron \

@@ -1,14 +1,6 @@
-/**
- * Counts the SQLite rows a Durable Object writes, as Cloudflare bills them:
- * each statement's `rowsWritten` (index entries included), plus every
- * `setAlarm`. Memory-only and reset when the object restarts; a room puts it
- * on `/stats` so its write cost can be read off a live object.
- */
 export class WriteMeter {
   private written = 0;
   private alarms = 0;
-  /** `rowsWritten` is only final once the statement ran, which a later
-   * statement (or a read of the meter) guarantees for a write. */
   private last?: SqlStorageCursor<Record<string, SqlStorageValue>>;
 
   constructor(private readonly inner: SqlStorage) {}
@@ -20,7 +12,6 @@ export class WriteMeter {
     return cursor;
   }
 
-  /** Count one `setAlarm`. */
   alarm(): void {
     this.alarms += 1;
   }

@@ -26,7 +26,6 @@ describe("authenticated preview coordination on workerd", () => {
     const room = env.PREVIEW_ROOMS.get(env.PREVIEW_ROOMS.idFromName(`preview1/org/${user}`));
     await runInDurableObject(room, (_instance, state) => { expect(state.getWebSockets().length).toBe(2); });
     const gone = next(a); b.send(new Uint8Array([1,2,3]));
-    // The close handshake completes before presence is removed.
     await new Promise<void>(resolve => b.addEventListener("close", () => resolve(), { once: true }));
     b.close(); expect((await gone).type).toBe("gone");
     a.close(); other.close();

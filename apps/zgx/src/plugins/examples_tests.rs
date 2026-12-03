@@ -1,9 +1,3 @@
-//! The example plugins (plugins-dev/) in Zeron's real shell, headless: the
-//! shell fixture (ui/shell_fixture.luau, sessions made up, no engine) with
-//! each example loaded from its folder as the bridge loads a snapshot,
-//! granted what its manifest asks, and its records made from the shell's
-//! own sessions as the bridge makes them.
-
 use std::path::{Path, PathBuf};
 
 use serde_json::json;
@@ -15,7 +9,6 @@ fn example(id: &str) -> Item {
     from(Path::new(env!("CARGO_MANIFEST_DIR")).join("plugins-dev").join(id), id)
 }
 
-/// A plugin of Zeron's own (plugins-builtin/).
 pub(super) fn builtin(id: &str) -> Item {
     from(Path::new(env!("CARGO_MANIFEST_DIR")).join("plugins-builtin").join(id), id)
 }
@@ -33,19 +26,12 @@ fn from(dir: PathBuf, id: &str) -> Item {
 
 pub(super) type Heard = std::rc::Rc<std::cell::RefCell<Vec<(String, String)>>>;
 
-/// GitHub as a test plays it, for the GitHub plugin (which asks it through
-/// gh, `plugin.github.run`): its pull request (`pr`, in the shape the
-/// viewer reads, made GitHub's GraphQL here), `diff`, each branch's pull
-/// request (`branches`, GraphQL's shape), the board's pages (`list`), who
-/// you are (`viewer`), the repository a folder is (`repository`), and `fail`
-/// to say no to everything. Changed as a test goes.
 pub(super) type World = std::rc::Rc<std::cell::RefCell<serde_json::Value>>;
 
 pub(super) fn world(value: serde_json::Value) -> World {
     std::rc::Rc::new(std::cell::RefCell::new(value))
 }
 
-/// The viewer's shape of a pull request, as GitHub's GraphQL gives one.
 fn graphql_pr(d: &serde_json::Value) -> serde_json::Value {
     let nodes = |v: &serde_json::Value| json!({ "nodes": v.as_array().cloned().unwrap_or_default() });
     let checks: Vec<serde_json::Value> = d["statusCheckRollup"]
@@ -80,9 +66,6 @@ fn graphql_pr(d: &serde_json::Value) -> serde_json::Value {
     out
 }
 
-/// What gh prints for `asked` (`{ program, args, stdin }`) in `world`, or
-/// None: it never answers (a body with "HELD"); a body with "REFUSED" is
-/// one GitHub says no to.
 fn gh_answer(world: &serde_json::Value, asked: &serde_json::Value) -> Option<serde_json::Value> {
     let args: Vec<String> = asked["args"].as_array().into_iter().flatten().filter_map(|a| a.as_str().map(str::to_string)).collect();
     let stdin = asked["stdin"].as_str().unwrap_or_default();
@@ -99,7 +82,6 @@ fn gh_answer(world: &serde_json::Value, asked: &serde_json::Value) -> Option<ser
     if let Some(why) = world["fail"].as_str() {
         return fail(why);
     }
-    // A folder's remotes (`remotes`, by folder): none, no repository.
     if asked["program"] == "git" && args == ["remote", "-v"] {
         let cwd = asked["cwd"].as_str().unwrap_or_default();
         return match world["remotes"][cwd].as_str() {
@@ -108,11 +90,9 @@ fn gh_answer(world: &serde_json::Value, asked: &serde_json::Value) -> Option<ser
         };
     }
     if args.first().map(String::as_str) == Some("repo") {
-        // (gh not knowing the remotes' host: a proxy's, say.)
         if world["gh_unknown_host"] == true {
             return fail("none of the git remotes configured for this repository point to a known GitHub host");
         }
-        // (At scale, each folder its own: /work/r7 is o/r7.)
         if world["repos_by_cwd"] == true {
             let cwd = asked["cwd"].as_str().unwrap_or_default();
             return match cwd.rsplit('/').next().filter(|n| n.starts_with('r')) {
@@ -124,8 +104,6 @@ fn gh_answer(world: &serde_json::Value, asked: &serde_json::Value) -> Option<ser
     }
     if args.iter().any(|a| a.contains("v3.diff")) {
         let diff = world["diff"].as_str().unwrap_or_default().to_string();
-        // (`-i`: GitHub's status and headers first; its ETag, and a 304
-        // for one asked again with it unchanged.)
         if args.iter().any(|a| a == "-i") {
             let etag = world["diff_etag"].as_str().unwrap_or_default();
             if !etag.is_empty() && args.iter().any(|a| a == &format!("If-None-Match: {etag}")) {
@@ -140,14 +118,11 @@ fn gh_answer(world: &serde_json::Value, asked: &serde_json::Value) -> Option<ser
         let body: serde_json::Value = serde_json::from_str(stdin).unwrap_or_default();
         let (query, vars) = (body["query"].as_str().unwrap_or_default(), &body["variables"]);
         if query.contains("pullRequest(number") {
-            // (The repository's merge settings, and what you may do there.)
             let mut repository = world["repo"].as_object().cloned().unwrap_or_default();
             repository.insert("pullRequest".into(), graphql_pr(&world["pr"]));
             return out(json!({ "data": { "viewer": { "login": viewer }, "repository": repository } }));
         }
         if query.contains("associatedPullRequests") {
-            // (The Git plugin's History: each commit's author and pull
-            // request, by alias, from `commits`.)
             let mut repository = serde_json::Map::new();
             for part in query.split("object(oid: \"").skip(1) {
                 let sha = part.split('"').next().unwrap_or_default();
@@ -161,8 +136,6 @@ fn gh_answer(world: &serde_json::Value, asked: &serde_json::Value) -> Option<ser
         if query.contains("mergePullRequest") {
             return out(json!({ "data": { "mergePullRequest": { "pullRequest": { "merged": true } } } }));
         }
-        // Many repositories at once: `r<n>` for repository `o<n>/n<n>`, its
-        // branches `b<n>_<k>`; and the quota, as `rateLimit` says it.
         if query.contains("pullRequests(headRefName") && vars.get("o1").is_some() {
             let mut data = serde_json::Map::new();
             let vars = vars.as_object().cloned().unwrap_or_default();
@@ -170,8 +143,6 @@ fn gh_answer(world: &serde_json::Value, asked: &serde_json::Value) -> Option<ser
                 let Some((repo, _)) = k.strip_prefix('b').and_then(|rest| rest.split_once('_')) else { continue };
                 let alias = format!("r{repo}");
                 let branch = branch.as_str().unwrap_or_default();
-                // (`by_repo`: each repository's own branches, `owner/name`
-                // to branch to pull request; else `branches`, any's.)
                 let pr = if world["by_repo"].is_object() {
                     let name = format!("{}/{}", vars[&format!("o{repo}")].as_str().unwrap_or_default(), vars[&format!("n{repo}")].as_str().unwrap_or_default());
                     &world["by_repo"][name.as_str()][branch]
@@ -227,12 +198,9 @@ fn gh_answer(world: &serde_json::Value, asked: &serde_json::Value) -> Option<ser
         }
         return out(json!({ "data": { "done": true } }));
     }
-    // A REST write (a comment): GitHub's answer, as you.
     out(json!({ "id": 1, "user": { "login": viewer } }))
 }
 
-/// GitHub played by `world` for plugin `id` (its `run`), each run heard as
-/// `("run", what it asked)`, and its database a real one of the test's own.
 fn fake_github(host: &ScriptHost, id: &str, world: World, heard: Heard) {
     let (w, h) = (world, heard);
     host.async_action(format!("plugin.{id}.run"), move |asked: zgx_script::Value| {
@@ -261,28 +229,23 @@ fn fake_github(host: &ScriptHost, id: &str, world: World, heard: Heard) {
     });
 }
 
-/// What the plugin ran, as asked (`{ program, args, stdin }`), in order.
 fn runs(heard: &Heard) -> Vec<serde_json::Value> {
     heard.borrow().iter().filter(|(k, _)| k == "run").map(|(_, v)| serde_json::from_str(v).unwrap()).collect()
 }
 
-/// Whether `run` is gh with these words among its args or body.
 fn ran(run: &serde_json::Value, words: &[&str]) -> bool {
     let all = format!("{} {}", run["args"], run["stdin"].as_str().unwrap_or_default());
     run["program"] == "gh" && words.iter().all(|w| all.contains(w))
 }
 
-/// The shell with `items` loaded.
 fn shell(items: Vec<Item>) -> TestApp {
     shell_hearing(items).0
 }
 
-/// The shell with `items` loaded, and what their own actions heard.
 fn shell_hearing(items: Vec<Item>) -> (TestApp, Heard) {
     shell_with(items, world(json!({ "viewer": "ada" })))
 }
 
-/// `shell_hearing`, GitHub played by `world`.
 pub(super) fn shell_with(items: Vec<Item>, github: World) -> (TestApp, Heard) {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("ui/shell_fixture.luau");
     let heard: Heard = Heard::default();
@@ -302,14 +265,12 @@ pub(super) fn shell_with(items: Vec<Item>, github: World) -> (TestApp, Heard) {
         for item in &items {
             let id = item.id().to_string();
             expose_own(&host, &id);
-            // (Its own words, as the bridge publishes them.)
             super::locales::publish(&host, &id, Path::new(item.json["snapshot"].as_str().unwrap()));
             for name in ["result", "ack", "menus", "toast", "problem", "open_tab", "add_page", "github_watch", "open_url", "setting_status", "cost"] {
                 let (heard, key) = (heard.clone(), format!("plugin.{id}.{name}"));
                 host.action(key.clone(), move |v: zgx_script::Value| heard.borrow_mut().push((key.clone(), v.to_json())));
             }
             {
-                // (Storage as the host keeps it: written, then published.)
                 let store = host.shared(&format!("plugin.{id}.store"), json_value(&serde_json::json!({})));
                 host.action(format!("plugin.{id}.store_set"), move |v: zgx_script::Value| {
                     let json: serde_json::Value = serde_json::from_str(&v.to_json()).unwrap();
@@ -339,7 +300,6 @@ pub(super) fn shell_with(items: Vec<Item>, github: World) -> (TestApp, Heard) {
     (app, heard)
 }
 
-/// Each plugin's records, from the shell's sessions (as the bridge's).
 fn publish_records(app: &TestApp, items: &[Item]) {
     let sources = records::Sources {
         sessions: value_json(&app.host.shared("sessions", zgx_script::Value::Nil).signal().with_untracked(zgx_script::Value::clone)),
@@ -358,18 +318,14 @@ fn session_status_says_what_the_open_session_is_doing() {
     let mut app = shell(items.clone());
     assert_eq!(app.error(), None, "the shell with the example failed");
     publish_records(&app, &items);
-    // No session open: nothing in a header that isn't there.
     assert!(app.find("session-status").is_none());
     app.click("#shell-sidebar >> role:button \"Fix the build\"");
     app.frames(30);
     assert_eq!(app.text("session-status"), "Working", "{}", app.tree());
-    // It finishes: the word follows.
     app.host.run_command("finish");
     app.frames(10);
     publish_records(&app, &items);
-    // (A finished session has no status left to say.)
     assert_eq!(app.text("session-status"), "", "it follows its session's record");
-    // Another session: its own.
     app.click("#shell-sidebar >> role:button \"Ship the release\"");
     app.frames(30);
     assert_eq!(app.text("session-status"), "Waiting for you");
@@ -391,8 +347,6 @@ fn focus_shows_only_what_s_working_or_needs_you() {
 }
 
 
-/// A branch's pull request as GitHub's GraphQL gives it (the badges'
-/// fields), `extra` laid over it.
 fn branch_pr(number: u64, state: &str, extra: serde_json::Value) -> serde_json::Value {
     let mut pr = json!({
         "number": number, "title": "Plugins: class targets", "url": format!("https://github.com/zeronsh/zgx/pull/{number}"),
@@ -405,8 +359,6 @@ fn branch_pr(number: u64, state: &str, extra: serde_json::Value) -> serde_json::
     pr
 }
 
-/// The badges asked again (the plugin's command: GitHub › Refresh pull
-/// requests), and the window given until `done`.
 fn refresh_until(app: &mut TestApp, done: impl Fn(&mut TestApp) -> bool) -> bool {
     assert!(app.host.run_command("github/refresh"), "no refresh command");
     app.wait_until(done)
@@ -420,23 +372,15 @@ fn github_shows_each_session_s_pull_request_beside_its_title() {
     assert_eq!(app.error(), None, "the shell with GitHub failed");
     publish_records(&app, &items);
     app.frames(10);
-    // It asks gh which repository the session's project folder is, then
-    // GitHub for its branch's pull request: none yet, no badge.
     assert!(app.wait_until(|_| runs(&heard).iter().any(|r| ran(r, &["repo", "view"]) && r["cwd"] == "/work/atlas")), "{:?}", runs(&heard));
     assert!(app.wait_until(|_| runs(&heard).iter().any(|r| ran(r, &["pullRequests(headRefName", "fix/build"]))), "{:?}", runs(&heard));
     assert!(!app.target(".github-pr-badge").is_ok());
-    // GitHub has one: its badge, in a1's row, with its number.
     github.borrow_mut()["branches"]["fix/build"] = branch_pr(1264, "OPEN", json!({}));
     assert!(refresh_until(&mut app, |app| app.target("#shell-sidebar >> .session-row >> .github-pr-badge").is_ok()), "{}", app.tree());
     assert!(app.tree().contains("\"1264\""), "{}", app.tree());
-    // Its state and title are the session card's to say: resting on the
-    // row shows them there, under the branch; the badge has no tooltip.
     app.hover(".github-pr-badge");
     assert!(app.wait_until(|app| app.find(".session-card >> .github-pr-card-row").is_some()), "no pull request in the session card: {}", app.tree());
-    // (The sidebar's own badge there too: its number, its state's glyph.)
     assert!(app.find(".session-card >> .github-pr-card-row >> \"1264\"").is_some(), "{}", app.tree());
-    // A click: its session, then the pull request in that chat's panel,
-    // named by its title.
     app.click(".github-pr-badge");
     app.frames(5);
     {
@@ -446,11 +390,8 @@ fn github_shows_each_session_s_pull_request_beside_its_title() {
         let tab: serde_json::Value = serde_json::from_str(tab).unwrap();
         assert_eq!((tab["session"].as_str(), tab["kind"].as_str(), tab["data"]["number"].as_f64()), (Some("a1"), Some("github-pr"), Some(1264.)));
         assert_eq!(tab["title"].as_str(), Some("Plugins: class targets"));
-        // (As the host takes it: a kind of letters, digits, - and _.)
         assert!(super::surfaces::tab(&tab).is_ok(), "the host refuses it: {tab}");
     }
-    // As the pull request moves, each worth saying once: a review asked of
-    // you, changes requested, failing checks.
     let notes = |heard: &Heard| heard.borrow().iter().filter(|(k, _)| k == "plugin.github.notify").map(|(_, v)| v.clone()).collect::<Vec<String>>();
     let rollup = |state: &str| json!({ "nodes": [{ "commit": { "statusCheckRollup": { "state": state } } }] });
     let asked_of_you = json!({ "nodes": [{ "requestedReviewer": { "login": "ada" } }] });
@@ -465,12 +406,9 @@ fn github_shows_each_session_s_pull_request_beside_its_title() {
         github.borrow_mut()["branches"]["fix/build"] = branch_pr(1264, "OPEN", step);
         assert!(refresh_until(&mut app, |_| notes(&heard).len() == n + 1), "{:?}", notes(&heard));
     }
-    // Nothing new: nothing said.
     assert!(app.host.run_command("github/refresh"));
     app.frames(30);
     assert_eq!(notes(&heard).len(), 3);
-    // Merged: the same badge, and a notification. One first seen already
-    // merged (a2's branch) is only noted.
     github.borrow_mut()["branches"]["fix/build"] = branch_pr(1264, "MERGED", json!({}));
     github.borrow_mut()["branches"]["docs"] = branch_pr(7, "MERGED", json!({ "title": "Old", "headRefName": "docs" }));
     assert!(refresh_until(&mut app, |_| notes(&heard).len() == 4), "{:?}", notes(&heard));
@@ -484,14 +422,6 @@ fn github_shows_each_session_s_pull_request_beside_its_title() {
     }
 }
 
-/// GitHub's watch at scale, measured (ignored: `cargo test --release
-/// github_scale -- --ignored --nocapture`; `GITHUB_SCALE_JSON=<path>` writes
-/// the numbers): 500 repositories on this Mac, 1,500 sessions in them
-/// (ui/shell_fixture's `scale`), gh played by a stub that counts what it's
-/// asked. Simulated time (frames at 60 a second): gh runs a minute idle and
-/// with one session working, and how long a visible session's new pull
-/// request takes to show. CPU: the window's time per simulated minute with
-/// the plugin, less the shell's own without it.
 #[test]
 #[ignore]
 fn github_scale() {
@@ -511,8 +441,6 @@ fn github_scale() {
             "graphql_repositories": graphql.iter().map(|r| r["stdin"].as_str().unwrap_or_default().matches("repository(owner").count()).sum::<usize>(),
         })
     };
-    // (`GITHUB_SCALE_REAL_GAP`: seconds of real time after each simulated
-    // minute, for code that paces itself by the wall clock.)
     let gap = std::env::var("GITHUB_SCALE_REAL_GAP").ok().and_then(|g| g.parse::<f64>().ok()).unwrap_or(0.);
     let span = |app: &mut TestApp, minutes: usize| -> f64 {
         let mut busy = 0.;
@@ -526,7 +454,6 @@ fn github_scale() {
         }
         busy * 1000. / minutes as f64
     };
-    // The shell alone, as a floor.
     let shell_ms = {
         let (mut app, _) = shell_with(vec![], world(json!({ "viewer": "ada" })));
         assert!(app.host.run_command("scale"));
@@ -539,22 +466,17 @@ fn github_scale() {
     assert!(app.host.run_command("scale"));
     app.frames(10);
     publish_records(&app, &items);
-    // The first five minutes: each repository found, then asked.
     let start_ms = span(&mut app, 5);
     let start = kinds(&heard, 0);
-    // Ten idle minutes.
     let mark = runs(&heard).len();
     let idle_ms = span(&mut app, 10);
     let idle = kinds(&heard, mark);
-    // Ten minutes with an old session working.
     assert!(app.host.run_command("scale_work"));
     app.frames(10);
     publish_records(&app, &items);
     let mark = runs(&heard).len();
     let active_ms = span(&mut app, 10);
     let active = kinds(&heard, mark);
-    // A pull request opened for a session on screen: seconds until its
-    // badge shows.
     let shown = |app: &mut TestApp| app.texts().iter().any(|t| t == "4242");
     github.borrow_mut()["branches"]["r1-1"] = branch_pr(4242, "OPEN", json!({ "headRefName": "r1-1" }));
     let mut frames = 0;
@@ -581,7 +503,6 @@ fn github_scale() {
     assert_eq!(app.error(), None);
 }
 
-/// The repositories a GraphQL ask covered (`o/r7` …), and its branches.
 fn asked_repositories(run: &serde_json::Value) -> (Vec<String>, usize) {
     let body: serde_json::Value = serde_json::from_str(run["stdin"].as_str().unwrap_or_default()).unwrap_or_default();
     let vars = body["variables"].as_object().cloned().unwrap_or_default();
@@ -595,8 +516,6 @@ fn asked_repositories(run: &serde_json::Value) -> (Vec<String>, usize) {
     (repos, branches)
 }
 
-/// The shell at scale (500 repositories, 1,500 sessions), GitHub played by
-/// `world`, once every recent repository is found.
 fn github_at_scale(world_json: serde_json::Value) -> (TestApp, Heard, World) {
     let items = vec![builtin("github")];
     let github = world(world_json);
@@ -604,12 +523,10 @@ fn github_at_scale(world_json: serde_json::Value) -> (TestApp, Heard, World) {
     assert!(app.host.run_command("scale"));
     app.frames(10);
     publish_records(&app, &items);
-    // (Each recent session's folder looked up, a few at a time.)
     app.frames(60 * 60);
     (app, heard, github)
 }
 
-/// How many GraphQL asks since `from` covered `repo`.
 fn asks_of(heard: &Heard, from: usize, repo: &str) -> usize {
     runs(heard)[from..].iter().filter(|r| r["args"][1] == "graphql" && asked_repositories(r).0.iter().any(|x| x == repo)).count()
 }
@@ -619,12 +536,9 @@ fn github_asks_many_repositories_at_once_and_only_as_often_as_they_matter() {
     let (mut app, heard, _) = github_at_scale(json!({ "viewer": "ada", "repos_by_cwd": true, "branches": {} }));
     assert_eq!(app.error(), None);
     let all = runs(&heard);
-    // Old sessions out of sight aren't looked up or asked about: r168 on.
     let old: Vec<String> = all.iter().filter_map(|r| r["cwd"].as_str()).filter(|c| c.trim_start_matches("/work/r").parse::<usize>().is_ok_and(|n| n > 167)).map(str::to_string).collect();
     assert!(old.is_empty(), "old sessions' folders were looked up: {old:?}\n{:?}", app.texts().iter().filter(|t| t.starts_with("Session") || t.starts_with("Repo")).collect::<Vec<_>>());
     let graphql: Vec<&serde_json::Value> = all.iter().filter(|r| r["args"][1] == "graphql").collect();
-    // Batches: 50 repositories and 150 branches at most each, and every
-    // recent repository asked.
     let mut covered = std::collections::BTreeSet::new();
     for r in &graphql {
         let (repos, branches) = asked_repositories(r);
@@ -634,8 +548,6 @@ fn github_asks_many_repositories_at_once_and_only_as_often_as_they_matter() {
     assert!(covered.contains("o/r1") && covered.contains("o/r167"), "{covered:?}");
     assert!(!covered.contains("o/r168") && !covered.contains("o/r300"), "an old repository was asked");
     assert!(graphql.len() < 20, "{} asks for 167 repositories", graphql.len());
-    // Ten minutes: what's on screen every half minute; the rest of the
-    // recent ones, at most once; the old ones never.
     let mark = runs(&heard).len();
     app.frames(10 * 60 * 60);
     let texts = app.texts();
@@ -645,7 +557,6 @@ fn github_asks_many_repositories_at_once_and_only_as_often_as_they_matter() {
     let quiet = (150..=167).find(|i| !on_screen.contains(i)).unwrap();
     assert!(asks_of(&heard, mark, &format!("o/r{quiet}")) <= 1, "a recent repository out of sight was asked often");
     assert_eq!(asks_of(&heard, mark, "o/r300"), 0);
-    // An old one starts working: asked within the half minute, and often.
     assert!(app.host.run_command("scale_work"));
     app.frames(10);
     publish_records(&app, &[builtin("github")]);
@@ -657,15 +568,9 @@ fn github_asks_many_repositories_at_once_and_only_as_often_as_they_matter() {
     assert_eq!(app.error(), None);
 }
 
-/// Wheeling the sidebar down at scale while pull requests arrive: every
-/// frame, the rows only move up. (The user saw it jump back a step every
-/// few steps.) Returns each frame's backward moves, in points.
 fn sidebar_backsteps(steps: usize) -> (Vec<(usize, f32)>, TestApp) {
     let (mut app, _heard, github) = github_at_scale(json!({ "viewer": "ada", "repos_by_cwd": true, "branches": {} }));
-    // As rows come into view, GitHub has their pull requests, and the
-    // engine (watching what shows) tells them too.
     let engine = app.host.shared("plugin.github.github", json_value(&json!({})));
-    // (The host keeps what its watches last said, hundreds of sessions'.)
     let mut told = serde_json::Map::new();
     for n in 1..=500usize {
         let (i, k) = ((n - 1) / 3 + 1, (n - 1) % 3 + 1);
@@ -704,8 +609,6 @@ fn sidebar_backsteps(steps: usize) -> (Vec<(usize, f32)>, TestApp) {
         let before = rows(&mut app);
         let Some((anchor, _)) = before.get(before.len() / 2).cloned() else { break };
         app.scroll(&format!("#shell-sidebar >> role:button \"{anchor}\""), 24.);
-        // (Frame to frame: a row lower than it was the frame before moved
-        // back; the wheel's own step, too little, is a step not taken.)
         let mut last = before.clone();
         let mut moved = false;
         for _ in 0..12 {
@@ -740,18 +643,12 @@ fn sidebar_backsteps(steps: usize) -> (Vec<(usize, f32)>, TestApp) {
 #[test]
 fn the_sidebar_never_scrolls_back_as_pull_requests_arrive() {
     let (back, mut app) = sidebar_backsteps(40);
-    // (It went down the list, badges in its rows.)
     assert!(app.texts().iter().any(|t| t == "Session 25"), "{:?}", app.texts());
     assert!(app.texts().iter().filter(|t| t.parse::<u32>().is_ok()).count() >= 10);
     assert!(back.is_empty(), "the sidebar moved back while wheeled down: {back:?}");
     assert_eq!(app.error(), None);
 }
 
-/// The GitHub plugin's watch (watch.luau, pulls, gh, the SDK) in a plugin
-/// of the test's own, whose text in each sidebar row counts how often it's
-/// read: `a1:<number>:<reads>`. (`GITHUB_ISOLATION_FROM`: another
-/// watch.luau, and with it the SDK's whole-map `watch_pr`, to see the test
-/// fail on the design before.)
 fn counting_watch() -> Item {
     let src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("plugins-builtin/github");
     let dir = std::env::temp_dir().join(format!("zgx-counting-watch-{}", std::process::id()));
@@ -806,7 +703,6 @@ zeron.place {
     from(dir.path().to_path_buf(), "github")
 }
 
-/// Row `id`'s text from the counting watch: its number and its reads.
 fn reads_of(app: &mut TestApp, id: &str) -> Option<(String, u32)> {
     let text = app.texts().into_iter().find(|t| t.starts_with(&format!("{id}:")))?;
     let mut parts = text.split(':').skip(1);
@@ -823,14 +719,12 @@ fn a_pull_request_moving_tells_only_its_own_row() {
     assert!(app.wait_until(|app| reads_of(app, "a1").is_some() && reads_of(app, "a2").is_some()), "{:?}", app.texts());
     app.frames(120);
     let (_, a2) = reads_of(&mut app, "a2").unwrap();
-    // The engine tells a1's pull request: a1's row reads it; a2's isn't told.
     app.host.shared("plugin.github.github", json_value(&json!({}))).set(json_value(&json!({ "a1": {
         "number": 77, "title": "From the engine", "url": "https://github.com/zeronsh/zgx/pull/77", "state": "open", "base": "main", "head": "fix/build", "ci": "passed", "review": "approved",
     } })));
     assert!(app.wait_until(|app| reads_of(app, "a1").is_some_and(|(n, _)| n == "77")), "{:?}", app.texts());
     app.frames(30);
     assert_eq!(reads_of(&mut app, "a2").unwrap().1, a2, "a2's row was read again for a1's pull request (the engine's)");
-    // gh tells a2's: a2's row reads it; a1's isn't told.
     let (_, a1) = reads_of(&mut app, "a1").unwrap();
     github.borrow_mut()["branches"]["docs"] = branch_pr(7, "OPEN", json!({ "headRefName": "docs" }));
     assert!(refresh_until(&mut app, |app| reads_of(app, "a2").is_some_and(|(n, _)| n == "7")), "{:?}", app.texts());
@@ -857,14 +751,12 @@ fn github_asks_less_as_its_quota_runs_low_and_not_at_all_near_its_end() {
     let mark = runs(&heard).len();
     app.frames(10 * 60 * 60);
     let full = count(mark);
-    // A fifth left: a quarter as often.
     github.borrow_mut()["rate_remaining"] = json!(1000);
     app.frames(60 * 60);
     let mark = runs(&heard).len();
     app.frames(10 * 60 * 60);
     let low = count(mark);
     assert!(low * 2 <= full, "with a fifth of the quota left: {low} asks, {full} with all of it");
-    // One percent left, resetting in ten minutes: nothing until it does.
     let reset = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() + 600;
     let iso = {
         let days = (reset / 86400) as i64;
@@ -885,7 +777,6 @@ fn github_asks_less_as_its_quota_runs_low_and_not_at_all_near_its_end() {
     let mark = runs(&heard).len();
     app.frames(7 * 60 * 60);
     assert_eq!(count(mark), 0, "asked with the quota nearly spent");
-    // Reset: asked again.
     github.borrow_mut()["rate_remaining"] = json!(4900);
     app.frames(5 * 60 * 60);
     assert!(count(mark) > 0, "never asked again after the reset");
@@ -899,11 +790,8 @@ fn github_leaves_what_the_engine_watches_to_the_engine() {
     let (mut app, heard) = shell_with(items.clone(), github.clone());
     publish_records(&app, &items);
     assert!(app.wait_until(|_| runs(&heard).iter().any(|r| ran(r, &["pullRequests(headRefName", "fix/build"]))), "{:?}", runs(&heard));
-    // The sessions on screen are watched by the engine too.
     let watched = |heard: &Heard| heard.borrow().iter().rev().find(|(k, _)| k == "plugin.github.github_watch").map(|(_, v)| v.clone()).unwrap_or_default();
     assert!(watched(&heard).contains("\"a1\""), "{}", watched(&heard));
-    // The engine says a1's: shown, from there; and gh asks of it no more
-    // at a half minute's pace.
     app.host.shared("plugin.github.github", json_value(&json!({}))).set(json_value(&json!({ "a1": {
         "number": 77, "title": "From the engine", "url": "https://github.com/zeronsh/zgx/pull/77", "state": "open", "base": "main", "head": "fix/build", "ci": "failed", "review": "unknown",
     } })));
@@ -915,8 +803,6 @@ fn github_leaves_what_the_engine_watches_to_the_engine() {
     assert_eq!(app.error(), None);
 }
 
-/// The fixture's sessions made `chats` (each `[id, folder, branch]`), as
-/// the engine would say them, and the plugin's records made again.
 fn sessions_in(app: &mut TestApp, items: &[Item], chats: &[(&str, &str, &str)]) {
     let shared = app.host.shared("sessions", zgx_script::Value::Nil);
     let mut sessions = value_json(&shared.signal().with_untracked(zgx_script::Value::clone));
@@ -933,13 +819,9 @@ fn sessions_in(app: &mut TestApp, items: &[Item], chats: &[(&str, &str, &str)]) 
 #[test]
 fn github_shows_a_session_only_its_own_repository_s_pull_request() {
     let items = vec![builtin("github")];
-    // Your one open pull request from a `main`, in a repository none of the
-    // sessions is in (a class's: head `main`, base `feedback`).
     let unrelated = branch_pr(4711, "OPEN", json!({ "headRefName": "main", "baseRefName": "feedback", "url": "https://github.com/class/lab-3/pull/4711" }));
     let github = world(json!({
         "viewer": "ada",
-        // (gh can't place the remotes, which go through a local proxy:
-        // the folders' own remotes say which repositories they are.)
         "gh_unknown_host": true,
         "remotes": {
             "/work/atlas": "origin\thttp://127.0.0.1:7457/github.com/zeronsh/zgx.git (fetch)\norigin\thttp://127.0.0.1:7457/github.com/zeronsh/zgx.git (push)\n",
@@ -949,24 +831,16 @@ fn github_shows_a_session_only_its_own_repository_s_pull_request() {
             "zeronsh/zgx": { "fix/build": branch_pr(1300, "OPEN", json!({ "isCrossRepository": false })) },
             "class/lab-3": { "main": unrelated },
         },
-        // (What a search of your pull requests by branch alone would find.)
         "branches": { "main": unrelated },
     }));
     let (mut app, heard) = shell_with(items.clone(), github.clone());
-    // Two sessions on `main` in different repositories, one on `main` in a
-    // folder that isn't here (no repository to tell), and one on a branch
-    // with its own pull request in its own repository.
     sessions_in(&mut app, &items, &[("a1", "/work/atlas", "fix/build"), ("a2", "/work/atlas", "main"), ("a3", "/work/notes", "main"), ("b1", "/srv/borealis", "main")]);
-    // (Each found, asked, and asked again.)
     app.frames(5 * 60);
     assert!(app.host.run_command("github/refresh"));
     app.frames(5 * 60);
-    // The sessions on `main`: none, never the unrelated repository's.
     assert!(!app.tree().contains("4711"), "another repository's pull request shown: {}", app.tree());
-    // a1's, from its own repository: shown.
     assert!(app.wait_until(|app| app.tree().contains("\"1300\"")), "{}\n{:?}", app.tree(), runs(&heard));
     assert!(runs(&heard).iter().any(|r| r["program"] == "git" && r["cwd"] == "/work/notes"), "{:?}", runs(&heard));
-    // (Each badge a link named by its pull request.)
     assert_eq!(app.tree().matches("link \"Open pull request ").count(), 1, "{}", app.tree());
     assert!(!runs(&heard).iter().any(|r| ran(r, &["search(", "head:"])), "searched by branch alone: {:?}", runs(&heard));
     assert_eq!(app.error(), None);
@@ -975,25 +849,18 @@ fn github_shows_a_session_only_its_own_repository_s_pull_request() {
 #[test]
 fn github_doesn_t_take_a_fork_s_pull_request_for_a_session_s_own() {
     let items = vec![builtin("github")];
-    // Someone's fork opened one from their own `fix/build`: not this session's.
     let github = world(json!({ "viewer": "ada", "repository": "zeronsh/zgx", "branches": { "fix/build": branch_pr(679, "OPEN", json!({ "isCrossRepository": true })) } }));
     let (mut app, heard) = shell_with(items.clone(), github.clone());
     publish_records(&app, &items);
     assert!(app.wait_until(|_| runs(&heard).iter().any(|r| ran(r, &["pullRequests(headRefName", "fix/build"]))), "{:?}", runs(&heard));
     app.frames(30);
     assert!(!app.target(".github-pr-badge").is_ok(), "{}", app.tree());
-    // Its own, once there is one: that one.
     github.borrow_mut()["branches"]["fix/build"] = branch_pr(1300, "OPEN", json!({ "isCrossRepository": false }));
     assert!(refresh_until(&mut app, |app| app.tree().contains("\"1300\"")), "{}", app.tree());
 }
 
-/// The network as a test has it: none. Every request answered 404 at once
-/// (a GitHub picture that isn't there: the face keeps its gradient), so no
-/// test waits on the internet.
 fn offline(host: &ScriptHost) {
     host.fetcher(|request: zgx_script::Request| {
-        // (One picture there is: a badge-shaped PNG, for a test that needs
-        // a picture to come.)
         let picture = request.url.to_lowercase().contains("flaky.example");
         async move {
             if picture {
@@ -1004,18 +871,12 @@ fn offline(host: &ScriptHost) {
     });
 }
 
-/// GitHub's viewer in a plugin tab's placeholder, as the panel draws one
-/// (ui/github_viewer_fixture.luau: the design system set up as the app sets
-/// it up), GitHub played by `github` (its `pr`, its `diff`).
 fn viewer(github: serde_json::Value) -> TestApp {
     viewer_with(github).0
 }
 
-/// A badge-shaped picture, 324 × 56, one grey.
 const BADGE_PNG: &[u8] = &[137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 1, 68, 0, 0, 0, 56, 8, 6, 0, 0, 0, 133, 125, 129, 200, 0, 0, 0, 168, 73, 68, 65, 84, 120, 218, 237, 212, 33, 1, 0, 0, 12, 195, 176, 201, 159, 235, 93, 198, 73, 64, 12, 20, 52, 109, 7, 64, 23, 17, 0, 12, 17, 192, 16, 1, 12, 17, 192, 16, 1, 12, 17, 192, 16, 1, 12, 17, 192, 16, 1, 12, 17, 192, 16, 1, 12, 17, 192, 16, 1, 12, 17, 192, 16, 1, 12, 17, 192, 16, 1, 12, 17, 192, 16, 1, 12, 17, 192, 16, 1, 12, 17, 192, 16, 1, 12, 17, 192, 16, 1, 12, 17, 192, 16, 1, 12, 17, 192, 16, 1, 12, 17, 192, 16, 1, 12, 17, 192, 16, 1, 12, 17, 192, 16, 1, 12, 17, 192, 16, 1, 48, 68, 0, 67, 4, 48, 68, 0, 67, 4, 48, 68, 0, 67, 4, 48, 68, 0, 67, 4, 48, 68, 0, 67, 4, 48, 68, 0, 67, 4, 48, 68, 0, 67, 4, 48, 68, 0, 67, 4, 48, 68, 0, 67, 4, 248, 117, 131, 237, 152, 218, 37, 241, 144, 45, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130];
 
-/// `viewer`, and what the plugin asked: each run of gh, each link opened
-/// (`open_url`), each picture fetched (`fetch`).
 fn viewer_with(github: serde_json::Value) -> (TestApp, Heard) {
     let entry = crate::ui_dir().join("github_viewer_fixture.luau");
     let item = builtin("github");
@@ -1023,19 +884,13 @@ fn viewer_with(github: serde_json::Value) -> (TestApp, Heard) {
     let calls: Heard = Heard::default();
     let asked = calls.clone();
     let app = TestApp::new(move |runtime| {
-        // (Zeron's design system lent as the app lends it, from ui/.)
         let host = super::lend_design_system(ScriptHost::new(runtime, &entry), &entry);
         host.shared("zgx.window.size", zgx_script::window_size_value(600., 1200.));
         {
-            // (Offline, as `offline`, and what was asked of the network heard.)
             let calls = calls.clone();
             host.fetcher(move |request: zgx_script::Request| {
                 calls.borrow_mut().push(("fetch".into(), request.url.clone()));
-                // (A bot's button, its address an SVG's, answers as a picture
-                // drawn at 2x a badge's size, 324 × 56: the test host reads
-                // no SVG, and the size it asks for is what's tested.)
                 let svg = request.url.ends_with(".svg");
-                // (A flaky server: its first answer to each picture fails.)
                 let url = request.url.clone();
                 let lower = url.to_lowercase();
                 let flaky_first = lower.contains("flaky.example") && calls.borrow().iter().filter(|(k, v)| k == "fetch" && v.to_lowercase() == lower).count() == 1;
@@ -1053,7 +908,6 @@ fn viewer_with(github: serde_json::Value) -> (TestApp, Heard) {
         }
         expose_surface(&host);
         expose_own(&host, "github");
-        // (Its own words, as the bridge publishes them.)
         super::locales::publish(&host, "github", &super::builtin_dir().join("github"));
         for name in ["result", "ack", "menus", "toast", "problem", "open_tab", "add_page", "github_watch", "store_set", "cost"] {
             host.action(format!("plugin.github.{name}"), |_| {});
@@ -1066,7 +920,6 @@ fn viewer_with(github: serde_json::Value) -> (TestApp, Heard) {
         host.set_plugins(item.plugin().into_iter().collect());
         host
     });
-    // (Room for all of it: a click lands only inside the window.)
     app.ui.scene.borrow_mut().resize(600., 1200.);
     app.frames(10);
     (app, asked)
@@ -1111,21 +964,15 @@ fn github_s_viewer_shows_the_pull_request_s_header_and_description() {
     });
     let (mut app, asked) = viewer_with(json!({ "viewer": "ada", "pr": detail }));
     assert_eq!(app.error(), None);
-    // Asked of GitHub by the plugin itself: gh's GraphQL, this pull request.
     assert!(runs(&asked).iter().any(|r| ran(r, &["graphql", "pullRequest(number", "\"number\":1264", "\"owner\":\"zeronsh\""])), "{:?}", runs(&asked));
     let tree = app.tree();
     assert!(!tree.contains("\"placeholder\""), "the plugin fills its tab: {tree}");
-    // The design system's header (its badge says the state and number), its
-    // checks folded to a line in the gallery's words, its description.
     for text in ["Pull request 1264, open", "Plugins: class targets", "ada", "plugin/targets", "main", "+120", "−8", "Why", "Selectors by class.", "one", "two", "1 of 3 passed · Tests failed"] {
         assert!(tree.contains(&format!("\"{text}\"")), "{text}: {tree}");
     }
-    // A check failed: the checks come first, before the description.
     let at = |text: &str| tree.find(&format!("\"{text}\"")).unwrap_or_else(|| panic!("{text}: {tree}"));
     assert!(at("1 of 3 passed · Tests failed") < at("Selectors by class."), "{tree}");
-    // One line, its outcome the glyph's: no words of their own to open it.
     assert!(!tree.contains("\"See what failed\""), "{tree}");
-    // Folded to a line; a click shows each, as Zeron's viewer says them.
     assert!(!tree.contains("\"Tests\""));
     app.click("#github-pr-checks >> role:button \"Checks: 1 of 3 passed, Tests failed\"");
     app.frames(5);
@@ -1133,7 +980,6 @@ fn github_s_viewer_shows_the_pull_request_s_header_and_description() {
     for text in ["Tests", "Failure", "Lint", "In progress", "Build", "Passed"] {
         assert!(tree.contains(&format!("\"{text}\"")), "{text}: {tree}");
     }
-    // No design lint left over.
     assert_eq!(app.error(), None);
 }
 
@@ -1142,8 +988,6 @@ fn github_s_viewer_opens_at_once_from_what_it_kept() {
     let detail = json!({ "title": "Kept title", "body": "", "url": "https://github.com/zeronsh/zgx/pull/1264", "number": 1264, "state": "OPEN" });
     let (mut app, _asked) = viewer_with(json!({ "viewer": "ada", "pr": detail }));
     assert!(app.tree().contains("\"Kept title\""), "{}", app.tree());
-    // (What's kept is the plugin's own database: the same page read again
-    // shows it before GitHub answers. Reloading the scripts keeps it.)
     app.host.reload().unwrap();
     app.frames(2);
     assert!(app.wait_until(|app| app.tree().contains("\"Kept title\"")), "{}", app.tree());
@@ -1177,18 +1021,15 @@ fn github_s_viewer_shows_each_file_s_diff_in_code() {
     app.click("#github-pr-tabs >> role:tab \"Code\"");
     app.frames(10);
     let tree = app.tree();
-    // A side pane's width: the files in their card, the first open in place.
     for text in ["src/a.rs", "ui/b.luau", "-old a", "+new a"] {
         assert!(tree.contains(&format!("\"{text}\"")), "{text}: {tree}");
     }
     assert!(!tree.contains("\"+one b\""), "only the open file's");
-    // The diff, from GitHub's REST API as a diff.
     assert!(runs(&asked).iter().any(|r| ran(r, &["repos/zeronsh/zgx/pulls/1264", "v3.diff"])), "{:?}", runs(&asked));
     app.click("#github-pr-code >> role:button \"ui/b.luau\"");
     app.frames(10);
     let tree = app.tree();
     assert!(tree.contains("\"+one b\"") && tree.contains("\"+two b\""), "{tree}");
-    // A click on an open file folds its diff away.
     app.click("#github-pr-code >> role:button \"src/a.rs\"");
     app.frames(10);
     let tree = app.tree();
@@ -1197,7 +1038,6 @@ fn github_s_viewer_shows_each_file_s_diff_in_code() {
 
 #[test]
 fn github_s_viewer_asks_for_a_diff_again_only_if_it_changed() {
-    // (No revisions to key it by: asked of GitHub each time it opens.)
     let detail = json!({
         "title": "T", "body": "", "url": "https://github.com/zeronsh/zgx/pull/1264", "number": 1264, "state": "OPEN",
         "files": [ { "path": "src/a.rs", "additions": 1, "deletions": 1, "changeType": "MODIFIED" } ],
@@ -1208,8 +1048,6 @@ fn github_s_viewer_asks_for_a_diff_again_only_if_it_changed() {
     app.click("#github-pr-tabs >> role:tab \"Code\"");
     assert!(app.wait_until(|app| app.tree().contains("\"+new a\"")), "{}", app.tree());
     assert_eq!(diffs(&asked).len(), 1);
-    // Opened again (drawn anew): asked with its ETag, GitHub's 304, the
-    // diff kept.
     app.host.set_state("github_fixture.width", zgx_script::Value::from(420.)).unwrap();
     app.frames(10);
     app.click("#github-pr-tabs >> role:tab \"Code\"");
@@ -1238,15 +1076,12 @@ fn github_s_viewer_shows_what_was_said_and_comments_as_you() {
     assert_eq!(app.error(), None);
     let tree = app.tree();
     let at = |text: &str| tree.find(&format!("\"{text}\"")).unwrap_or_else(|| panic!("{text}: {tree}"));
-    // In order: ada commented, kai asked for changes, lin approved.
     assert!(at("commented") < at("asked for changes") && at("asked for changes") < at("approved"), "{tree}");
     assert!(tree.contains("\"Looks close.\"") && tree.contains("\"Ship it.\""));
-    // A picture GitHub's editor put in as HTML: drawn, from the web.
     assert!(app.wait_until(|_| asked.borrow().iter().any(|(k, v)| k == "fetch" && v == "https://github.com/user-attachments/assets/abc")), "{:?}", asked.borrow());
     app.type_text("#github-pr-activity >> role:textbox \"Comment\"", "Thanks!");
     app.click("#github-pr-activity >> role:button \"Comment\"");
     app.frames(10);
-    // GitHub's REST API, as you; then the pull request again.
     let runs = runs(&asked);
     let sent = runs.iter().position(|r| ran(r, &["POST", "repos/zeronsh/zgx/issues/1264/comments", "Thanks!"])).unwrap_or_else(|| panic!("{runs:?}"));
     assert!(runs[sent..].iter().any(|r| ran(r, &["pullRequest(number"])), "{runs:?}");
@@ -1254,9 +1089,6 @@ fn github_s_viewer_shows_what_was_said_and_comments_as_you() {
 
 #[test]
 fn github_s_viewer_draws_a_bot_s_html_as_github_does() {
-    // A bot's footer, as [code]smith writes it: two linked buttons, each a
-    // <picture> of a dark and a light SVG, on one line with a space between,
-    // then its small print (<sup>, a <code> handle) on the next.
     let body = concat!(
         "Looks fine.\n\n<!-- codesmith:footer -->\n---\n",
         "<a href=\"https://app.example/view?pr=1&amp;ref=footer\"><picture>",
@@ -1281,22 +1113,16 @@ fn github_s_viewer_draws_a_bot_s_html_as_github_does() {
     app.click("#github-pr-tabs >> role:tab \"Activity\"");
     app.frames(10);
     assert_eq!(app.error(), None);
-    // The two buttons side by side, one line of pictures, each a link.
     let line = "#github-pr-activity >> .github-pictures";
     for name in ["View with [code]smith", "Autofix with [code]smith"] {
         assert!(app.target(&format!("{line} >> role:link \"{name}\"")).is_ok(), "{name}: {}", app.tree());
     }
     let tree = app.tree();
-    // Each its theme's source (the window is dark), never the light ones.
     for src in ["https://assets.example/view-dark.svg", "https://assets.example/fix-dark.svg"] {
         assert!(app.wait_until(|_| asked.borrow().iter().any(|(k, v)| k == "fetch" && v == src)), "{src}: {:?}", asked.borrow());
     }
     assert!(!asked.borrow().iter().any(|(k, v)| k == "fetch" && v.contains("-light.svg")), "{:?}", asked.borrow());
-    // The small print as words (its handle as code), none of the HTML.
     assert!(tree.contains("Need help on this PR? Tag") && tree.contains("@codesmith-bot") && tree.contains("with what you need."), "{tree}");
-    // A <details>: folded to its summary, as GitHub folds it; opened, what
-    // it holds (a break a line's end, entities read); a <p>'s link a link,
-    // its <b> bold.
     assert!(tree.contains("Build logs") && !tree.contains("first line"), "{tree}");
     app.click("role:button \"Show Build logs\"");
     app.frames(10);
@@ -1306,15 +1132,12 @@ fn github_s_viewer_draws_a_bot_s_html_as_github_does() {
     for raw in ["<sup>", "<code>", "<a ", "<picture", "codesmith:footer", "![", "&amp;", "<details", "<summary", "<br", "<p>", "<b>", "**"] {
         assert!(!tree.contains(raw), "{raw}: {tree}");
     }
-    // At a badge's height (the SVG asked for no size), never its own
-    // drawn size or the column's width.
     let named = format!("{line} >> role:link \"View with [code]smith\"");
     let fits = |app: &mut TestApp| {
         let b = app.bounds(&named);
         b.height > 20. && b.height < 36. && b.width > 100. && b.width < 300.
     };
     assert!(app.wait_until(fits), "{:?}", app.bounds(&named));
-    // A button opens its link where links go (entities read).
     app.click(&format!("{line} >> role:link \"View with [code]smith\""));
     app.frames(5);
     assert!(asked.borrow().iter().any(|(k, v)| k == "open_url" && v == "\"https://app.example/view?pr=1&ref=footer\""), "{:?}", asked.borrow());
@@ -1322,18 +1145,13 @@ fn github_s_viewer_draws_a_bot_s_html_as_github_does() {
 
 #[test]
 fn a_picture_that_fails_to_load_is_asked_for_again() {
-    // A screenshot whose first fetch fails (a busy server, a dropped
-    // connection): asked again, it shows, rather than staying blank.
     let src = "https://flaky.example/shot.png";
     let detail = json!({
         "title": "T", "body": format!("Before:\n\n![shot]({src})"), "url": "https://github.com/zeronsh/zgx/pull/1264", "number": 1264, "state": "OPEN",
     });
     let (mut app, asked) = viewer_with(json!({ "viewer": "ada", "pr": detail }));
-    // (Asked again as the same address, its host in capitals: the same
-    // picture, a new source to zgx.)
     let fetched = |asked: &Heard| asked.borrow().iter().filter(|(k, v)| k == "fetch" && v.to_lowercase() == src).count();
     assert!(app.wait_until(|_| fetched(&asked) >= 1), "{:?}", asked.borrow());
-    // (The design system asks again 6 s on.)
     let mut again = false;
     for _ in 0..4 {
         if app.wait_until(|_| fetched(&asked) >= 2) {
@@ -1343,7 +1161,6 @@ fn a_picture_that_fails_to_load_is_asked_for_again() {
     }
     assert!(again, "asked once only: {:?}", asked.borrow());
     assert!(app.wait_until(|app| app.target("role:button \"View shot\"").is_ok()), "{}", app.tree());
-    // A click looks at it whole, in the design system's lightbox.
     app.click("role:button \"View shot\"");
     assert!(app.wait_until(|app| app.target("\"Image viewer\"").is_ok()), "{}", app.tree());
     assert_eq!(app.error(), None);
@@ -1365,24 +1182,18 @@ fn github_s_viewer_merges_closes_and_reviews_a_pull_request() {
     app.frames(10);
     assert_eq!(app.error(), None);
     let tree = app.tree();
-    // Where it stands, how it goes in, what becomes of its branch.
-    // (The tree prints long words cut: their start.)
     for text in ["\"Ready to merge\"", "\"Approved by theo, every check passed, no conflicts with", "\"How it goes in\"", "\"The 3 commits become one on main", "\"Merge commit\"", "\"Rebase and merge\"", "\"Delete the branch after\"", "\"zeron/primitives goes from GitHub."] {
         assert!(tree.contains(text), "{text}: {tree}");
     }
-    // A verdict: someone else's, still open.
     app.click("#github-pr-review >> role:button \"Approve\"");
     app.frames(10);
     assert!(runs(&asked).iter().any(|r| ran(r, &["addPullRequestReview", "\"event\":\"APPROVE\"", "PR_1"])), "{:?}", runs(&asked));
-    // Merged, squashed, against the head it was read at; then its branch
-    // deleted on GitHub; then the pull request read again.
     app.click("#github-pr-merge >> role:button \"Squash and merge\"");
     app.frames(10);
     let all = runs(&asked);
     let merged = all.iter().position(|r| ran(r, &["mergePullRequest", "\"how\":\"SQUASH\"", &head])).unwrap_or_else(|| panic!("{all:?}"));
     assert!(all[merged..].iter().any(|r| ran(r, &["DELETE", "repos/zeronsh/zgx/git/refs/heads/zeron/primitives"])), "{all:?}");
     assert!(all[merged..].iter().any(|r| ran(r, &["pullRequest(number"])), "{all:?}");
-    // Closing, from the header's menu.
     app.click("role:button \"More\"");
     app.frames(5);
     app.click("role:menuitem \"Close pull request\"");
@@ -1416,7 +1227,6 @@ fn github_s_viewer_says_what_stands_in_a_merge_s_way_and_what_became_of_one() {
         let tree = app.tree();
         assert!(tree.contains(&format!("\"{said}\"")), "{said}: {tree}");
     }
-    // Not yours to merge: where it stands, without the button.
     let (mut app, _) = viewer_with(json!({ "viewer": "ada", "pr": with(json!({ "state": "OPEN", "mergeStateStatus": "CLEAN" })), "repo": { "viewerPermission": "READ" } }));
     app.frames(10);
     let tree = app.tree();
@@ -1425,9 +1235,6 @@ fn github_s_viewer_says_what_stands_in_a_merge_s_way_and_what_became_of_one() {
 
 #[test]
 fn a_picture_in_a_pull_request_tab_opens_in_the_lightbox_over_the_window() {
-    // The viewer in a chat's panel tab, as the app places it (not the
-    // fixture's placeholder): a click on a picture opens the design
-    // system's lightbox over the whole window.
     let items = vec![builtin("github")];
     let detail = json!({
         "title": "T", "body": "Before:\n\n![shot](https://flaky.example/shot.png)", "url": "https://github.com/zeronsh/zgx/pull/1264", "number": 1264, "state": "OPEN",
@@ -1437,7 +1244,6 @@ fn a_picture_in_a_pull_request_tab_opens_in_the_lightbox_over_the_window() {
     publish_records(&app, &items);
     app.click("#shell-sidebar >> role:button \"Fix the build\"");
     app.frames(10);
-    // (The host's part: the plugin's tab asked for, in the session's panel.)
     app.host.set_state("shell_fixture.plugins", json_value(&json!(true))).unwrap();
     app.frames(5);
     let request = json!([{ "seq": 1, "kind": "panel_tab", "title": "GitHub", "value": { "plugin": "github", "session": "a1", "kind": "github-pr", "title": "T", "icon": "pull-request", "data": { "url": "https://github.com/zeronsh/zgx/pull/1264", "number": 1264 } } }]);
@@ -1451,7 +1257,6 @@ fn a_picture_in_a_pull_request_tab_opens_in_the_lightbox_over_the_window() {
     let viewer = app.bounds("\"Image viewer\"");
     let window = app.bounds("#shell");
     assert!(viewer.width >= window.width - 1. && viewer.height >= window.height - 1., "over the window, not the pane: {viewer:?} in {window:?}");
-    // And the picture in it, at a size (not a blank viewer).
     assert!(app.wait_until(|app| app.bounds("\"Image viewer\" >> \"Image\"").width > 100.), "{:?}", app.bounds("\"Image viewer\" >> \"Image\""));
 }
 
@@ -1466,13 +1271,9 @@ fn github_s_viewer_opens_its_links_where_zeron_opens_links() {
     app.click("role:link \"Open on GitHub\"");
     app.frames(5);
     assert!(asked.borrow().iter().any(|(k, v)| k == "open_url" && v == "\"https://github.com/zeronsh/zgx/pull/1264\""), "{:?}", asked.borrow());
-    // A file's way to GitHub is at the end of its diff's head, at the
-    // window's width: the file as it is at the pull request's head.
     app.ui.scene.borrow_mut().resize(1100., 1200.);
     app.frames(10);
     app.click("#github-pr-tabs >> role:tab \"Code\"");
-    // (The width is taken a beat after it changes: the split layout, with
-    // the file's link in its diff's head, comes then.)
     assert!(app.wait_until(|app| app.target("role:link \"Open src/a.rs on GitHub\"").is_ok()), "{}", app.tree());
     app.click("role:link \"Open src/a.rs on GitHub\"");
     app.frames(10);
@@ -1496,15 +1297,11 @@ fn github_s_viewer_shows_review_threads_on_their_lines_and_in_activity() {
     app.frames(10);
     assert_eq!(app.error(), None);
     let tree = app.tree();
-    // Under line 11 of the new side: the added line.
     let line = tree.find("\"+let x = y.clone();\"").unwrap_or_else(|| panic!("{tree}"));
     let said = tree.find("\"Why the clone?\"").unwrap_or_else(|| panic!("{tree}"));
     assert!(said > line, "the thread sits under its line: {tree}");
-    // Its people's GitHub pictures, asked of GitHub by the plugin itself
-    // ("network"): their gradient while none has come.
     assert!(asked.borrow().iter().any(|(k, v)| k == "fetch" && v == "https://github.com/lin.png?size=96"), "{:?}", asked.borrow());
     assert!(app.find(".github-thread >> role:button \"Resolve\"").is_some(), "unresolved, so it can be: {tree}");
-    // Not yours: no way to edit or delete it.
     assert!(app.find(".github-thread >> role:button \"Delete\"").is_none(), "{tree}");
     app.click("#github-pr-tabs >> role:tab \"Activity\"");
     app.frames(10);
@@ -1515,8 +1312,6 @@ fn github_s_viewer_shows_review_threads_on_their_lines_and_in_activity() {
     assert!(asked.borrow().iter().any(|(k, v)| k == "open_url" && v.contains("discussion_r1")), "{:?}", asked.borrow());
 }
 
-/// A pull request with a thread on line 10 of src/a.rs (lin's comment, and
-/// yours when `mine`), its diff, for the comment tests.
 fn threaded(head: &str, mine: bool) -> serde_json::Value {
     let mut comments = vec![json!({ "id": "RC_1", "author": { "login": "lin" }, "body": "Keep?", "createdAt": "2026-11-01T12:00:00Z" })];
     if mine {
@@ -1536,8 +1331,6 @@ fn threaded(head: &str, mine: bool) -> serde_json::Value {
 
 #[test]
 fn a_review_comment_s_actions_sit_in_its_own_corner_one_comment_at_a_time() {
-    // A resolved thread: lin's comment (a way to it on GitHub), then yours
-    // (edit, delete, the way to it).
     let mut world = threaded(&"c".repeat(40), true);
     let thread = &mut world["pr"]["reviewThreads"][0];
     thread["isResolved"] = json!(true);
@@ -1554,8 +1347,6 @@ fn a_review_comment_s_actions_sit_in_its_own_corner_one_comment_at_a_time() {
             inner.x >= outer.x - 0.5 && inner.y >= outer.y - 0.5 && inner.x + inner.width <= outer.x + outer.width + 0.5 && inner.y + inner.height <= outer.y + outer.height + 0.5
         }};
     }
-    // Under the pointer, yours: its actions, in its own box, at its top
-    // right; lin's stay hidden.
     app.hover(&format!("{mine} >> \"Yes, keep it.\""));
     app.frames(20);
     let (card, actions) = (app.bounds(mine), app.bounds(&bar(mine)));
@@ -1563,20 +1354,17 @@ fn a_review_comment_s_actions_sit_in_its_own_corner_one_comment_at_a_time() {
     assert!((card.x + card.width - (actions.x + actions.width)).abs() < 0.5 && (actions.y - card.y).abs() < 0.5, "its top right: {card:?} {actions:?}");
     let (om, ol) = (app.opacity(&bar(mine)), app.opacity(&bar(lin)));
     assert!(om > 0.99 && ol < 0.01, "{om} {ol}");
-    // Never over the thread's head (Resolved).
     let resolved = app.bounds(".github-thread >> role:button \"Resolved\"");
     assert!(actions.y >= resolved.y + resolved.height, "{resolved:?} {actions:?}");
     for name in ["Edit", "Delete", "Open on GitHub"] {
         assert!(app.find(&format!("{} >> \"{name}\"", bar(mine))).is_some(), "{name}: {}", app.tree());
     }
-    // lin's under the pointer: lin's alone.
     app.hover(&format!("{lin} >> \"Keep?\""));
     app.frames(20);
     let (a, b) = (app.bounds(lin), app.bounds(&bar(lin)));
     assert!(inside!(a, b), "{a:?} {b:?}");
     assert!(app.opacity(&bar(lin)) > 0.99 && app.opacity(&bar(mine)) < 0.01);
     assert!(app.find(&format!("{} >> \"Delete\"", bar(lin))).is_none(), "not yours: {}", app.tree());
-    // By the keys: Tab reaches them, and the one with focus shows its own.
     app.hover("#github-pr-tabs");
     app.frames(20);
     let mut reached = false;
@@ -1600,8 +1388,6 @@ fn github_s_viewer_comments_on_a_line_replies_and_resolves() {
     app.click("#github-pr-tabs >> role:tab \"Code\"");
     app.frames(10);
     assert_eq!(app.error(), None);
-    // + on the added line (new line 11), under the pointer: a box under it;
-    // sent, a line comment, by GitHub's REST API, at the head commit.
     app.hover("\"+new\"");
     app.frames(5);
     app.click("role:button \"Comment on line 11\"");
@@ -1619,7 +1405,6 @@ fn github_s_viewer_comments_on_a_line_replies_and_resolves() {
         );
         assert!(runs[at..].iter().any(|r| ran(r, &["pullRequest(number"])), "then the pull request again");
     }
-    // One GitHub refuses: it goes, its words back in the box, and why said.
     app.hover("\"+new\"");
     app.frames(5);
     app.click("role:button \"Comment on line 11\"");
@@ -1635,7 +1420,6 @@ fn github_s_viewer_comments_on_a_line_replies_and_resolves() {
     }
     app.click(".github-writer >> role:button \"Cancel\"");
     app.frames(5);
-    // The thread on line 10: Reply, then Resolve, by its id (GraphQL).
     app.click(".github-thread >> role:button \"Reply\"");
     app.frames(5);
     app.type_text(".github-thread >> role:textbox \"Reply\"", "Yes.");
@@ -1648,8 +1432,6 @@ fn github_s_viewer_comments_on_a_line_replies_and_resolves() {
         assert!(runs.iter().any(|r| ran(r, &["addPullRequestReviewThreadReply", "PRRT_1", "Yes."])), "{runs:?}");
         assert!(runs.iter().any(|r| ran(r, &["resolveReviewThread", "PRRT_1"])), "{runs:?}");
     }
-    // Sent and not yet answered: on its line at once, as you, by your name
-    // on GitHub (the pull request's `viewer`).
     app.hover("\"+new\"");
     app.frames(5);
     app.click("role:button \"Comment on line 11\"");
@@ -1669,9 +1451,6 @@ fn github_s_viewer_edits_and_deletes_your_own_comments() {
     app.click("#github-pr-tabs >> role:tab \"Code\"");
     app.frames(10);
     assert_eq!(app.error(), None);
-    // Yours (GitHub says you wrote it): Edit, in place; saved, GitHub's
-    // GraphQL as you, and the new words at once.
-    // (Its actions show under the pointer.)
     app.hover("\"ada: Yes, keep it.\"");
     app.frames(10);
     app.click(".github-thread >> role:button \"Edit\"");
@@ -1681,9 +1460,6 @@ fn github_s_viewer_edits_and_deletes_your_own_comments() {
     app.click(".github-thread >> role:button \"Save\"");
     app.frames(10);
     assert!(runs(&asked).iter().any(|r| ran(r, &["updatePullRequestReviewComment", "RC_2", "Yes, keep it for now."])), "{:?}", runs(&asked));
-    // Delete: said once more; then gone at once, GitHub asked.
-    // (The pull request read back is GitHub's copy here, which the fake
-    // doesn't change: the comment has its old words again.)
     app.hover("\"ada: Yes, keep it.\"");
     app.frames(10);
     app.click(".github-thread >> role:button \"Delete\"");
@@ -1692,14 +1468,9 @@ fn github_s_viewer_edits_and_deletes_your_own_comments() {
     app.click(".github-thread >> role:button \"Delete comment\"");
     app.frames(10);
     assert!(runs(&asked).iter().any(|r| ran(r, &["deletePullRequestReviewComment", "RC_2"])), "{:?}", runs(&asked));
-    // (GitHub's copy here still has it until the pull request is read back
-    // without it; the comment others wrote stays either way.)
     assert!(app.tree().contains("\"Keep?\""), "{}", app.tree());
 }
 
-/// GitHub's board in its page's placeholder, as the page area draws one
-/// (ui/github_board_fixture.luau), GitHub, the records and storage played
-/// here.
 fn board() -> (TestApp, Heard) {
     let entry = crate::ui_dir().join("github_board_fixture.luau");
     let item = builtin("github");
@@ -1729,13 +1500,10 @@ fn board() -> (TestApp, Heard) {
         expose_surface(&host);
         expose_own(&host, "github");
         super::locales::publish(&host, "github", &super::builtin_dir().join("github"));
-        // (Its projects' folders: "files.read".)
         host.shared("plugin.github.records", zgx_script::Value::Nil).set(json_value(&json!({ "profile": {}, "projects": {
             "p1": { "name": "Atlas", "path": "/work/atlas", "repository": "commit:atlas", "created": 200, "here": true },
             "p2": { "name": "Borealis", "path": "/work/borealis" },
-            // (Atlas again, newer, on another device.)
             "p3": { "name": "atlas-box", "path": "/srv/atlas", "repository": "commit:atlas", "created": 300, "here": false },
-            // (A repository first added elsewhere: its name, this device's clone.)
             "p4": { "name": "Cedar", "path": "/srv/cedar", "repository": "commit:cedar", "created": 100, "here": false },
             "p5": { "name": "cedar-clone", "path": "/work/cedar", "repository": "commit:cedar", "created": 200, "here": true },
         } })));
@@ -1751,7 +1519,6 @@ fn board() -> (TestApp, Heard) {
             host.action("plugin.github.problem", move |v: zgx_script::Value| calls.borrow_mut().push(("problem".into(), v.to_json())));
         }
         {
-            // (Storage as the host keeps it: written, then published.)
             let (calls, store) = (calls.clone(), host.shared("plugin.github.store", json_value(&json!({}))));
             host.action("plugin.github.store_set", move |v: zgx_script::Value| {
                 let json: serde_json::Value = serde_json::from_str(&v.to_json()).unwrap();
@@ -1782,7 +1549,6 @@ fn github_s_board_lists_a_repository_once_however_many_clones_it_has() {
     for clone in ["atlas-box", "cedar-clone"] {
         assert!(!tree.contains(clone), "{clone} is one of a repository's clones: {tree}");
     }
-    // Named by its oldest, opened from the clone on this device.
     app.click("\"Cedar\"");
     app.frames(10);
     assert!(runs(&asked).iter().any(|r| ran(r, &["repo", "view"]) && r["cwd"] == "/work/cedar"), "{:?}", runs(&asked));
@@ -1797,8 +1563,6 @@ fn github_s_board_lists_a_project_s_pull_requests_by_filter_and_opens_one() {
     let tree = app.tree();
     assert!(!tree.contains("\"placeholder\""), "the plugin fills its page: {tree}");
     assert!(tree.contains("\"Choose a project to see its pull requests.\""), "{tree}");
-    // A project, from the picker: gh says which repository its folder is,
-    // then its pull requests (yours first), searched on GitHub.
     app.click("role:button \"Project\"");
     app.frames(10);
     app.click("\"Atlas\"");
@@ -1809,27 +1573,21 @@ fn github_s_board_lists_a_project_s_pull_requests_by_filter_and_opens_one() {
     for text in ["zeronsh/zgx", "Pull request 1, open", "Pull request 2, draft", "First fix", "Second draft", "ada · Approved · CI passed", "ada · Draft · CI passed", "2 of 3"] {
         assert!(tree.contains(&format!("\"{text}\"")), "{text}: {tree}");
     }
-    // Kept for the next run.
     assert!(asked.borrow().iter().any(|(k, v)| k == "store_set" && v.contains("\"p1\"")), "{:?}", asked.borrow());
-    // The next page, after the first.
     app.click("role:button \"Load more\"");
     app.frames(10);
     let tree = app.tree();
     assert!(tree.contains("\"Third\"") && tree.contains("\"3 of 3\"") && !tree.contains("\"Load more\""), "{tree}");
-    // Searched as you type.
     app.type_text("role:textbox \"Search pull requests\"", "draft");
     app.frames(10);
     let tree = app.tree();
     assert!(tree.contains("\"Second draft\"") && !tree.contains("\"First fix\""), "{tree}");
     app.fill("role:textbox \"Search pull requests\"", "");
     app.frames(5);
-    // Reviewing: what waits for your review.
     app.click("#github-board-filters >> role:tab \"Reviewing\"");
     app.frames(10);
     assert!(app.tree().contains("\"Review me\""), "{}", app.tree());
     assert!(runs(&asked).iter().any(|r| ran(r, &["search(", "review-requested:@me"])), "{:?}", runs(&asked));
-    // A row: the pull request in the page's own panel (Zeron's right pane),
-    // as a tab.
     app.click("#github-board-filters >> role:tab \"Authored\"");
     app.frames(10);
     app.click("role:button \"#1 First fix\"");
@@ -1847,8 +1605,6 @@ fn github_s_board_lists_a_project_s_pull_requests_by_filter_and_opens_one() {
 
 #[test]
 fn github_s_page_is_titled_in_the_language_shown() {
-    // Its sidebar entry follows Settings → Language as it changes: listed
-    // again under the same id, in the plugin's own words.
     let items = vec![builtin("github")];
     let (mut app, heard) = shell_hearing(items.clone());
     publish_records(&app, &items);
@@ -1857,7 +1613,6 @@ fn github_s_page_is_titled_in_the_language_shown() {
         heard.borrow().iter().filter(|(k, _)| k == "plugin.github.add_page").filter_map(|(_, v)| serde_json::from_str::<serde_json::Value>(v).ok()).filter_map(|v| v["title"].as_str().map(str::to_string)).collect()
     };
     assert_eq!(titles(&heard).last().map(String::as_str), Some("Pull requests"), "{:?}", titles(&heard));
-    // (As Settings → Language sets it: the app's script, screens/language.)
     app.host.set_state("settings_language", json_value(&json!("zh-Hans"))).unwrap();
     app.frames(10);
     assert_eq!(titles(&heard).last().map(String::as_str), Some("拉取请求"), "{:?}", titles(&heard));
@@ -1873,40 +1628,31 @@ fn a_plugin_s_page_survives_a_reload_and_takes_its_place_in_the_history() {
     let (mut app, _) = shell_hearing(items.clone());
     assert_eq!(app.error(), None);
     publish_records(&app, &items);
-    // (The bridge's part: the page the plugin listed, for the sidebar.)
     let pages = || json_value(&serde_json::json!([{ "plugin": "github", "plugin_name": "GitHub", "id": "pulls", "title": "Pull requests", "icon": "pull-request" }]));
     app.host.shared("plugins.pages", zgx_script::Value::Nil).set(pages());
     app.frames(10);
-    // A chat first, then the board: a route of its own, so that chat can be
-    // gone back to from it.
     app.click("#shell-sidebar >> role:button \"Fix the build\"");
     app.frames(20);
     app.click(".plugin-page-row");
     app.frames(20);
     let on_board = |app: &mut TestApp| app.target(".github-board").is_ok();
     assert!(on_board(&mut app), "the board in its page: {}", app.tree());
-    // A page of its own: the new chat's page under it isn't seen, its
-    // composer (and what plugins put round it) gone with it.
     assert!(app.find("#chat-composer >> role:textbox").is_none(), "{}", app.tree());
     assert!(app.target("#plugin-page-area >> .github-board").is_ok(), "{}", app.tree());
-    // Its own right pane: the title bar's toggle opens it beside the board.
     assert!(app.bounds("#panel").width < 1., "closed: {}", app.tree());
     assert!(app.host.run_command("shell.toggle_files"));
     assert!(app.wait_until(|app| app.bounds("#panel").width > 200.), "{}", app.tree());
     assert!(on_board(&mut app));
     app.host.run_command("shell.toggle_files");
     app.frames(30);
-    // The scripts reloaded (a save, a template switched): still there.
     app.host.reload().unwrap();
     app.frames(20);
     app.host.shared("plugins.pages", zgx_script::Value::Nil).set(pages());
     app.frames(10);
     assert!(on_board(&mut app), "kept across a reload: {}", app.tree());
-    // A session, then back to the board, then forward to the session.
     app.click("#shell-sidebar >> role:button \"Fix the build\"");
     app.frames(20);
     assert!(!on_board(&mut app));
-    // (The chat's page back as it was, its composer with it.)
     assert!(app.wait_until(|app| app.find("#chat-composer >> role:textbox").is_some()), "{}", app.tree());
     app.host.run_command("router.back");
     app.frames(20);
@@ -1916,11 +1662,6 @@ fn a_plugin_s_page_survives_a_reload_and_takes_its_place_in_the_history() {
     assert!(!on_board(&mut app), "forward to the session");
 }
 
-/// What a new chat's wallpaper holds on the GPU, state by state: the shell
-/// drawn offscreen by zgx's own renderer (no window), Parallax scenes
-/// loaded, and the renderer's memory report read after each (its layers,
-/// each by node, and its image textures). Run on purpose, as audit_shots:
-/// `cargo test --bin zeron-zgx wallpaper_gpu_memory -- --ignored --nocapture`.
 #[test]
 #[ignore]
 fn wallpaper_gpu_memory() {
@@ -1944,8 +1685,6 @@ fn wallpaper_gpu_memory() {
     gpu.install_text(&mut app.ui.scene.borrow_mut());
     app.ui.refresh_text_geometry();
     let set = |app: &TestApp, name: &str, value: serde_json::Value| app.host.set_state(name, json_value(&value)).unwrap();
-    // Drawn for a while (pictures decode off the thread; crossfades end),
-    // then the renderer's lines.
     let measure = |app: &mut TestApp, gpu: &mut GpuRenderer, label: &str| -> (usize, usize, usize, usize) {
         let all = [zgx::scene::Rect { x: 0., y: 0., width: w, height: h }];
         for _ in 0..12 {
@@ -1955,8 +1694,6 @@ fn wallpaper_gpu_memory() {
             let _ = app.ui.scene.borrow_mut().flush();
             gpu.render(&app.ui.scene.borrow(), &all).unwrap();
         }
-        // (At rest: the window idle trims what a fade held for drawing, zgx
-        // #1416.)
         gpu.trim();
         let mut report = zgx::memory::Report::default();
         gpu.memory(&mut report);
@@ -1976,7 +1713,6 @@ fn wallpaper_gpu_memory() {
         );
         let tree = app.tree();
         for l in report.lines.iter().filter(|l| l.area == "gpu layer") {
-            // (Which node: its line in the tree, by its number.)
             let id = l.name.split_whitespace().next().unwrap_or("");
             let node = tree.lines().find(|t| t.trim_start().starts_with(&format!("{id} "))).map(str::trim).unwrap_or("(not in the tree)");
             eprintln!("    {}  <- {node}", l.name);
@@ -1992,17 +1728,13 @@ fn wallpaper_gpu_memory() {
     set(&app, "plugin.parallax-scenes.settings", json!({ "scene": "violet-dusk", "parallax": "off" }));
     measure(&mut app, &mut gpu, "scene, no effect, parallax off");
     set(&app, "plugin.parallax-scenes.settings", json!({ "scene": "violet-dusk", "parallax": "normal" }));
-    // The page's width in pixels: what the effect's layer may take.
     let page_px = (app.bounds("#shell-page").width * scale).round() as usize + 4;
     for effect in ["scanlines", "dither", "none"] {
         set(&app, "shell_wallpaper_plugin_effect", json!(effect));
         let (layers, live, ..) = measure(&mut app, &mut gpu, &format!("scene, {effect} (after a change)"));
-        // One layer at most (the effect draws in the wallpaper's own box),
-        // no wider than the page: changing effects leaves none behind.
         assert!(layers <= 1, "{effect}: {layers} layers");
         assert!(live <= page_px * (h * scale) as usize * 4 + page_px * 16, "{effect}: {live} bytes");
     }
-    // The pointer over the page: the scene's layers move.
     set(&app, "shell_wallpaper_plugin_effect", json!("scanlines"));
     set(&app, "shell_wallpaper_px", json!(0.2));
     set(&app, "shell_wallpaper_py", json!(0.3));
@@ -2016,12 +1748,9 @@ fn wallpaper_gpu_memory() {
     for effect in ["none", "scanlines"] {
         set(&app, "shell_wallpaper_effect", json!(effect));
         let (layers, live, ..) = measure(&mut app, &mut gpu, &format!("image, {effect}"));
-        // A picture alone draws straight; under an effect, one page-wide layer.
         assert_eq!(layers, if effect == "none" { 0 } else { 1 }, "image, {effect}");
         assert!(live <= page_px * (h * scale) as usize * 4 + page_px * 16, "image, {effect}: {live} bytes");
     }
-    // A camera's photo, 4032 × 3024: as picked, then as it's kept now (no
-    // larger than covering the screen it's shown on, here the render's).
     let dir = std::env::temp_dir().join(format!("zgx-wallpaper-gpu-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let photo = dir.join("photo.png");
@@ -2049,17 +1778,12 @@ fn wallpaper_gpu_memory() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Parallax scenes (plugins-builtin/parallax-scenes): used as the wallpaper
-/// (its page's Zeron row), its scene stands in a new chat's background
-/// place, under the effect, as its settings say; let go, it's gone.
 #[test]
 fn parallax_scenes_draws_a_new_chat_s_background_as_its_settings_say() {
     let items = vec![builtin("parallax-scenes")];
     let mut app = shell(items.clone());
     assert_eq!(app.error(), None, "the shell with Parallax scenes failed");
-    // On, and replacing the place (as the host lists it).
     let manifest: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(Path::new(items[0].json["snapshot"].as_str().unwrap()).join("zeron-plugin.json")).unwrap()).unwrap();
-    // Its settings page: a scene and how far it moves, as Zeron checks them.
     let declared = super::settings::declared("parallax-scenes", &manifest, true);
     assert_eq!(declared.iter().map(|s| s.id.clone()).collect::<Vec<_>>(), ["wallpaper", "scene", "parallax"]);
     app.host.shared("plugins", zgx_script::Value::Nil).set(json_value(&json!({
@@ -2072,11 +1796,9 @@ fn parallax_scenes_draws_a_new_chat_s_background_as_its_settings_say() {
     assert!(app.find("parallax-scene").is_some(), "its scene in the place: {}", app.tree());
     assert!(app.find(".scene-aurora").is_some(), "the scene its settings name");
     assert!(app.bounds("parallax-scene").width > 400., "it fills the background: {:?}", app.bounds("parallax-scene"));
-    // Another scene set: it follows.
     app.host.shared("plugin.parallax-scenes.settings", zgx_script::Value::Nil).set(json_value(&json!({ "scene": "wheat", "parallax": "off" })));
     app.frames(30);
     assert!(app.find(".scene-wheat").is_some(), "{}", app.tree());
-    // Let go (Appearance's None back): the place, and the scene, go.
     app.host.set_state("shell_wallpaper_plugin", zgx_script::Value::from("")).unwrap();
     app.frames(30);
     assert!(app.find("parallax-scene").is_none());
@@ -2090,14 +1812,11 @@ fn greeter_reads_its_settings_and_hears_each_change() {
     let items = vec![example("settings-demo")];
     let (mut app, heard) = shell_hearing(items.clone());
     assert_eq!(app.error(), None, "the shell with Greeter failed");
-    // Its values as the bridge publishes them: the manifest's defaults,
-    // then what's set on its page (kept by the book, as the bridge keeps it).
     let dir = std::env::temp_dir().join(format!("zgx-greeter-settings-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let mut book = settings::Book::new(Some(dir.clone()));
     let snapshot = PathBuf::from(items[0].json["snapshot"].as_str().unwrap());
     book.sync(&[settings::On { id: "settings-demo".into(), name: "Greeter".into(), hash: "h1".into(), builtin: false }], |_| settings::manifest_in(&snapshot));
-    // Not one of Zeron's own: its permission row is left out.
     assert!(!book.list().to_string().contains("screen-recording"), "{}", book.list());
     let own = app.host.shared("plugin.settings-demo.settings", zgx_script::Value::Nil);
     let publish = |book: &settings::Book| own.set(json_value(&serde_json::Value::Object(book.values("settings-demo"))));
@@ -2106,7 +1825,6 @@ fn greeter_reads_its_settings_and_hears_each_change() {
     assert_eq!(app.text("greeter"), "Hello", "its defaults: {}", app.tree());
     let toasts = |heard: &Heard| heard.borrow().iter().filter(|(k, _)| k == "plugin.settings-demo.toast").count();
     assert_eq!(toasts(&heard), 0, "the values it starts with aren't changes");
-    // Set on its page: it follows, and hears each change.
     book.set("settings-demo", "words", &json!("Hi")).unwrap();
     book.set("settings-demo", "tone", &json!("excited")).unwrap();
     publish(&book);
@@ -2114,7 +1832,6 @@ fn greeter_reads_its_settings_and_hears_each_change() {
     assert_eq!(app.text("greeter"), "Hi!");
     let said: Vec<String> = heard.borrow().iter().filter(|(k, _)| k == "plugin.settings-demo.toast").map(|(_, v)| v.clone()).collect();
     assert!(said.iter().any(|s| s.contains("words is now Hi")) && said.iter().any(|s| s.contains("tone is now excited")), "{said:?}");
-    // It reports a status for a setting, and clears it again.
     let statuses = |heard: &Heard| -> Vec<String> { heard.borrow().iter().filter(|(k, _)| k == "plugin.settings-demo.setting_status").map(|(_, v)| v.clone()).collect() };
     assert!(statuses(&heard).last().is_some_and(|s| s.contains("\"status\":null")), "starting with words, nothing to say: {:?}", statuses(&heard));
     book.set("settings-demo", "words", &json!("")).unwrap();
@@ -2123,7 +1840,6 @@ fn greeter_reads_its_settings_and_hears_each_change() {
     let last = statuses(&heard).last().cloned().unwrap_or_default();
     let asked: serde_json::Value = serde_json::from_str(&last).unwrap();
     assert_eq!((asked["id"].as_str(), asked["status"]["badge"].as_str(), asked["status"]["tone"].as_str()), (Some("words"), Some("Empty"), Some("warning")), "{last}");
-    // As the bridge takes it: kept for the page while it's on.
     assert!(book.set_status("settings-demo", "words", &asked["status"]).unwrap());
     assert_eq!(book.list()[0]["status"]["words"]["badge"], "Empty");
     book.set("settings-demo", "words", &json!("Hey")).unwrap();
@@ -2139,11 +1855,9 @@ fn greeter_reads_its_settings_and_hears_each_change() {
 
 #[test]
 fn a_plugin_s_icon_is_the_svg_in_its_folder_and_nothing_outside_it() {
-    // GitHub ships the GitHub mark.
     let github = builtin("github");
     let svg = super::icon_svg(&github.json).expect("GitHub's icon");
     assert!(svg.trim_start().starts_with("<svg"), "{svg}");
-    // One naming nothing, or a file outside its folder, has none.
     assert!(super::icon_svg(&example("focus").json).is_none());
     let dir = std::env::temp_dir().join(format!("zgx-icon-test-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -2157,10 +1871,6 @@ fn a_plugin_s_icon_is_the_svg_in_its_folder_and_nothing_outside_it() {
 
 #[test]
 fn the_design_system_s_icons_are_its_assets_inlined() {
-    // A plugin lent the design system loads no file outside its own folder,
-    // so ds/icon draws each glyph from ui/ds/icon_svgs.luau as code: every
-    // icon in ui/assets/icons/ui must be there, as it is on the disk
-    // (tools/icon_svgs.py writes it).
     let ui = crate::ui_dir();
     let table = std::fs::read_to_string(ui.join("ds/icon_svgs.luau")).unwrap();
     let mut n = 0;
@@ -2177,9 +1887,6 @@ fn the_design_system_s_icons_are_its_assets_inlined() {
     assert_eq!(table.matches("]==],").count(), n, "an icon inlined that's no longer in assets/icons/ui: run tools/icon_svgs.py");
 }
 
-/// How long the viewer takes with a long description (`PERF_BODY`: a JSON
-/// file with `body`): building, scrolling, and a version bump. A look, not
-/// a test: `PERF_BODY=… cargo test --bin zeron-zgx perf_long_description -- --ignored --nocapture`.
 #[test]
 #[ignore]
 fn perf_long_description() {
@@ -2191,11 +1898,9 @@ fn perf_long_description() {
         let (mut app, _) = viewer_with(json!({ "viewer": "ada", "pr": detail, "repo": { "viewerPermission": "WRITE" } }));
         assert!(app.wait_until(|app| app.target("#github-pr-merge").is_ok()));
         let built = t0.elapsed();
-        // Idle frames: nothing changes.
         let t1 = std::time::Instant::now();
         app.frames(30);
         let idle = t1.elapsed() / 30;
-        // Scrolling the page.
         let mut worst = std::time::Duration::ZERO;
         let t2 = std::time::Instant::now();
         for _ in 0..30 {
@@ -2205,12 +1910,10 @@ fn perf_long_description() {
             worst = worst.max(t.elapsed());
         }
         let scroll = t2.elapsed() / 30;
-        // Typing in the review box (a state change beside the description).
         let t3 = std::time::Instant::now();
         app.type_text("#github-pr-review >> role:textbox \"Comment\"", "hello world");
         app.frames(5);
         let typed = t3.elapsed();
-        // The pull request read again (Refresh): the page built again.
         let t4 = std::time::Instant::now();
         app.click("role:button \"Refresh\"");
         app.frames(10);
@@ -2219,9 +1922,6 @@ fn perf_long_description() {
     }
 }
 
-/// The cost of each frame while the panel toggles with a pull request open
-/// in it (`PERF_BODY`: a JSON file with `body`). A look, not a test:
-/// `PERF_BODY=… cargo test --bin zeron-zgx perf_panel_toggle -- --ignored --nocapture`.
 #[test]
 #[ignore]
 fn perf_panel_toggle() {
@@ -2240,8 +1940,6 @@ fn perf_panel_toggle() {
         app.host.shared("plugins.request", zgx_script::Value::Nil).set(json_value(&request));
         app.frames(10);
         assert!(app.wait_until(|app| app.target("#panel >> #github-pr-merge").is_ok()), "{}", app.tree());
-        // (Real text: shaped and measured as the window shapes it, and
-        // painted by the GPU, so a frame costs what it costs.)
         let (w, h) = (1200., 800.);
         app.ui.scene.borrow_mut().resize(w, h);
         let mut gpu = zgx_gpu::GpuRenderer::new((w * 2.) as u32, (h * 2.) as u32).unwrap();
@@ -2279,7 +1977,6 @@ fn perf_panel_toggle() {
                 paints += report.paint_nodes;
             }
             lines.push(format!("{pass}: avg {:?} worst {worst:?} layout_nodes {layouts} paint_nodes {paints}", total / 20));
-            // What comes after the motion (a rebuild deferred past it).
             let mut after = std::time::Duration::ZERO;
             let mut worst_after = std::time::Duration::ZERO;
             let mut layouts_after = 0;
@@ -2309,10 +2006,6 @@ fn perf_panel_toggle() {
     }
 }
 
-/// The cost of each frame while a pull request scrolls in the panel
-/// (`PERF_BODY`: a JSON file with `body`; `PERF_STATES`: states to set
-/// first, `name=json;name=json`, a wallpaper and a material). A look, not a
-/// test: `PERF_BODY=… cargo test --bin zeron-zgx perf_scroll_pane -- --ignored --nocapture`.
 #[test]
 #[ignore]
 fn perf_scroll_pane() {
@@ -2363,7 +2056,6 @@ fn perf_scroll_pane() {
     let _ = app.ui.scene.borrow_mut().flush();
     let all = [zgx::scene::Rect { x: 0., y: 0., width: w, height: h }];
     gpu.render(&app.ui.scene.borrow(), &all).unwrap();
-    // Idle: nothing changes.
     let mut idle = std::time::Duration::ZERO;
     for _ in 0..20 {
         let t = std::time::Instant::now();
@@ -2372,7 +2064,6 @@ fn perf_scroll_pane() {
         gpu.render(&app.ui.scene.borrow(), &report.damage).unwrap();
         idle += t.elapsed();
     }
-    // Scrolling the pull request, a wheel tick a frame.
     let mut total = std::time::Duration::ZERO;
     let mut worst = std::time::Duration::ZERO;
     let (mut layouts, mut paints, mut composites, mut damage_px) = (0, 0, 0, 0.);
@@ -2403,7 +2094,6 @@ fn perf_scroll_pane() {
     );
 }
 
-/// The app's language, as Settings → General → Language sets it.
 fn choose_language(app: &mut TestApp, language: &str) {
     app.host.set_state("settings_language", zgx_script::Value::from(language)).expect("the language state");
     app.frames(20);
@@ -2418,11 +2108,8 @@ fn a_plugin_s_own_words_follow_the_language_chosen_and_fall_back_to_its_english(
     app.click("#shell-sidebar >> role:button \"Fix the build\"");
     app.frames(30);
     assert_eq!(app.text("session-words"), "Working", "{}", app.tree());
-    // Chinese, chosen: its own words in Chinese, at once.
     choose_language(&mut app, "zh-Hans");
     assert_eq!(app.text("session-words"), "正在处理");
-    // A language it lacks (Zeron has it too: English's parent rules): its
-    // English.
     choose_language(&mut app, "en");
     assert_eq!(app.text("session-words"), "Working");
 }
@@ -2441,9 +2128,6 @@ fn a_plugin_without_locales_says_what_it_did_in_any_language() {
 
 #[test]
 fn the_design_system_lent_to_a_plugin_has_zeron_s_words_from_the_first_load() {
-    // A plugin loads before the app's script: the lent design system finds
-    // Zeron's catalog loaded (lend_design_system's script), and follows
-    // the language chosen.
     let dir = std::env::temp_dir().join(format!("zgx-lent-ds-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -2475,9 +2159,6 @@ ui.contribute { target = "#page-title", after = ui.text { id = "lent-words", loc
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// The cost of each frame as a pull request with a big diff opens in the
-/// panel (72 files, ~21k lines). A look, not a test:
-/// `cargo test --bin zeron-zgx perf_open_pane -- --ignored --nocapture`.
 #[test]
 #[ignore]
 fn perf_open_pane() {
@@ -2513,7 +2194,6 @@ fn perf_open_pane() {
     let _ = app.ui.scene.borrow_mut().flush();
     let all = [zgx::scene::Rect { x: 0., y: 0., width: w, height: h }];
     gpu.render(&app.ui.scene.borrow(), &all).unwrap();
-    // The tab asked for: the panel opens with the pull request in it.
     let request = json!([{ "seq": 1, "kind": "panel_tab", "title": "GitHub", "value": { "plugin": "github", "session": "a1", "kind": "github-pr", "title": "T", "icon": "pull-request", "data": { "url": "https://github.com/zeronsh/zgx/pull/1264", "number": 1264 } } }]);
     app.host.shared("plugins.request", zgx_script::Value::Nil).set(json_value(&request));
     let mut frames = Vec::new();
@@ -2538,7 +2218,6 @@ fn perf_open_pane() {
     };
     let total: std::time::Duration = frames.iter().map(|(d, _)| *d).sum();
     eprintln!("PERF open: 120 frames took {total:?}; the viewer built {builds} time(s); worst frames: {}", worst.join(", "));
-    // Then the Code tab: the diff parsed and its list built.
     let t = std::time::Instant::now();
     app.click("#github-pr-tabs >> role:tab \"Code\"");
     let mut frames2 = Vec::new();
@@ -2553,10 +2232,6 @@ fn perf_open_pane() {
     eprintln!("PERF code tab: 60 frames took {:?}; worst {worst2:?}; error {:?}", t.elapsed(), app.error());
 }
 
-/// Each frame's cost while the panel's edge is dragged with a pull request
-/// in it (`PERF_BODY`: a JSON file with `body`), against the same drag with
-/// the panel empty, real fonts and the GPU drawing. A look, not a test:
-/// `PERF_BODY=… cargo test --release --bin zeron-zgx perf_resize_pane -- --ignored --nocapture`.
 #[test]
 #[ignore]
 fn perf_resize_pane() {
@@ -2595,7 +2270,6 @@ fn perf_resize_pane() {
         let _ = app.ui.scene.borrow_mut().flush();
         let all = [zgx::scene::Rect { x: 0., y: 0., width: w, height: h }];
         gpu.render(&app.ui.scene.borrow(), &all).unwrap();
-        // The edge dragged to and fro, a few points a frame, around 640.
         let start: f64 = app.host.states().iter().find(|(n, _)| n.ends_with("shell_files_width")).and_then(|(_, v)| v.to_json().parse().ok()).unwrap_or(760.);
         let (mut cpu_t, mut gpu_t, mut worst) = (std::time::Duration::ZERO, std::time::Duration::ZERO, std::time::Duration::ZERO);
         let (mut layouts, mut paints) = (0usize, 0usize);
@@ -2640,11 +2314,6 @@ fn perf_resize_pane() {
     }
 }
 
-// -- Zeron's Git plugin (plugins-builtin/git) ---------------------------------
-
-/// A checkout as the device's Git service answers for it: its status, what
-/// changed in each scope, a file's diff, its history and branches. `fail`
-/// (method → "reason: words") refuses a method as the engine would.
 fn git_world() -> serde_json::Value {
     let file = |path: &str, status: &str, add: u64, del: u64, stage: &str, rev: &str| {
         json!({ "path": path, "status": status, "add": add, "del": del, "stage": stage, "rev": rev })
@@ -2687,7 +2356,6 @@ fn git_world() -> serde_json::Value {
     })
 }
 
-/// What the plugin asked of its service, in order: `{ method, args, device }`.
 fn service_calls(heard: &Heard) -> Vec<serde_json::Value> {
     heard.borrow().iter().filter(|(k, _)| k == "service").map(|(_, v)| serde_json::from_str(v).unwrap()).collect()
 }
@@ -2696,16 +2364,11 @@ fn asked_service(heard: &Heard, method: &str) -> Vec<serde_json::Value> {
     service_calls(heard).into_iter().filter(|c| c["method"] == method).collect()
 }
 
-/// The Git tab in a plugin tab's place (ui/git_fixture.luau), session s1 on
-/// device "box" in /work/atlas, its service played by `service` (and
-/// GitHub, when `with_github`, played by `github`).
 fn git_tab(service: serde_json::Value, github: Option<serde_json::Value>) -> (TestApp, Heard, World) {
     git_tab_within(service, github, zgx_script::Limits::default())
 }
 
-/// `git_tab`, its scripts run within `limits`.
 fn git_tab_within(service: serde_json::Value, github: Option<serde_json::Value>, limits: zgx_script::Limits) -> (TestApp, Heard, World) {
-    // The session as each plugin may read it: s1, its folder on "box".
     let records = json!({ "sessions": { "s1": {
         "title": "Fix the build", "status": "done", "device": "box", "cwd": "/work/atlas",
         "branch": "feature/graph", "project": "atlas",
@@ -2713,13 +2376,10 @@ fn git_tab_within(service: serde_json::Value, github: Option<serde_json::Value>,
     git_in_within("git_fixture.luau", records, service, github, limits)
 }
 
-/// The Git plugin (and GitHub's, with `github`) in `fixture` (ui/), the
-/// session records `records`, the device's service played by `service`.
 fn git_in(fixture: &str, records: serde_json::Value, service: serde_json::Value, github: Option<serde_json::Value>) -> (TestApp, Heard, World) {
     git_in_within(fixture, records, service, github, zgx_script::Limits::default())
 }
 
-/// `git_in`, its scripts run within `limits` (heap, and time per call).
 fn git_in_within(
     fixture: &str,
     records: serde_json::Value,
@@ -2755,9 +2415,6 @@ fn git_in_within(
             fake_github(&host, &id, gh.clone(), calls.clone());
             plugins.extend(item.plugin());
         }
-        // Menus a plugin offers others (plugin_menus), routed as the bridge
-        // routes them: each plugin's items kept, each plugin told those for
-        // its own menus, one chosen run in the plugin that added it.
         let all_menus: std::rc::Rc<std::cell::RefCell<std::collections::BTreeMap<String, Vec<serde_json::Value>>>> = Default::default();
         let ids: Vec<String> = items.iter().map(|i| i.id().to_string()).collect();
         let publish = {
@@ -2801,7 +2458,6 @@ fn git_in_within(
                 calls_state.set(json_value(&now));
             });
         }
-        // The device's Git service: each call heard, answered as `service` says.
         let (w, h) = (played.clone(), calls.clone());
         host.async_action("plugin.git.service_call", move |asked: zgx_script::Value| {
             let asked: serde_json::Value = serde_json::from_str(&asked.to_json()).unwrap_or_default();
@@ -2828,13 +2484,10 @@ fn git_in_within(
     (app, heard, service)
 }
 
-/// The Git service on "box" says `data` (`zeron.emit("changed", data)`), as
-/// the host's inbox brings another device's events.
 fn tell_git(app: &mut TestApp, data: serde_json::Value) {
     tell_git_n(app, data, 1);
 }
 
-/// `data` said `n` times at once (before the window draws again).
 fn tell_git_n(app: &mut TestApp, data: serde_json::Value, n: usize) {
     let inbox = app.host.shared("plugin.git.inbox", json_value(&json!([])));
     let mut now: serde_json::Value = serde_json::from_str(&inbox.signal().with_untracked(zgx_script::Value::clone).to_json()).unwrap_or(json!([]));
@@ -2860,30 +2513,22 @@ fn git_s_changes_show_a_session_s_work_tree_on_its_device() {
     let (mut app, heard, _) = git_tab(git_world(), None);
     assert_eq!(app.error(), None);
     assert!(app.wait_until(|app| app.find("role:checkbox \"src/graph.rs\"").is_some()), "{}", app.tree());
-    // Asked of the service on the session's device, in its folder.
     let status = asked_service(&heard, "status");
     assert!(!status.is_empty() && status[0]["device"] == "box" && status[0]["args"]["cwd"] == "/work/atlas", "{status:?}");
     let changes = asked_service(&heard, "changes");
     assert_eq!(changes[0]["args"]["scope"], "working", "{changes:?}");
     let tree = app.tree();
-    // The branch, how far ahead of its base, push, the files, the commit.
-    // (How far it is from its base: History's pill, the branch switcher's.)
     let missing: Vec<&str> = ["Push 2", "graph.rs", "history.md", "old.rs", "Commit 2 files", "Ada Lovelace", "What changed, and why"]
         .into_iter()
         .filter(|t| !tree.contains(t))
         .collect();
     assert!(missing.is_empty(), "{missing:?}: {tree}");
-    // (The branch's chip rolls its name in a letter at a time.)
     assert!(app.find("#git-branch >> role:button \"Branch\"").is_some());
     assert!(!tree.contains("\"placeholder\""), "the plugin fills its tab: {tree}");
-    // A file's diff, asked between the trees the list came from, beside
-    // the list at the window's width.
     assert!(app.wait_until(|_| !asked_service(&heard, "diff").is_empty()));
     let diff = &asked_service(&heard, "diff")[0];
     assert_eq!((diff["args"]["b"].as_str(), diff["args"]["path"].as_str()), (Some("t1"), Some("src/graph.rs")), "{diff}");
     assert!(app.wait_until(|app| app.tree().contains("fn rows(n: usize) {}")), "{}", app.tree());
-    // Its device says it changed, and nothing moved: its status is asked
-    // again, the files aren't.
     let (before, asked) = (asked_service(&heard, "changes").len(), asked_service(&heard, "status").len());
     tell_git(&mut app, json!({ "root": "/work/atlas", "cwds": ["/work/atlas"] }));
     assert!(app.wait_until(|_| asked_service(&heard, "status").len() > asked));
@@ -2896,47 +2541,37 @@ fn git_s_changes_show_a_session_s_work_tree_on_its_device() {
 fn git_asks_again_only_as_its_device_says_and_while_it_shows() {
     let (mut app, heard, _) = git_tab(git_world(), None);
     assert!(app.wait_until(|app| app.find("role:checkbox \"src/graph.rs\"").is_some()), "{}", app.tree());
-    // Asked with its device keeping watch, and listening for what it says.
     assert_eq!(asked_service(&heard, "status")[0]["args"]["watch"], json!(true));
     assert!(!asked_service(&heard, "@watch").is_empty(), "{:?}", service_calls(&heard));
     let status = || asked_service(&heard, "status").len();
     app.frames(30);
     let quiet = status();
-    // Nothing heard: nothing asked (no loop on its own answers), for half
-    // a minute.
     app.frames(30 * 60);
     assert_eq!(status(), quiet, "asked with nothing heard");
-    // A change said: asked once.
     tell_git(&mut app, json!({ "root": "/work/atlas", "cwds": ["/work/atlas"] }));
     assert!(app.wait_until(|_| status() == quiet + 1));
     app.frames(120);
     assert_eq!(status(), quiet + 1, "one change, one ask");
-    // Another checkout's change: nothing.
     tell_git(&mut app, json!({ "root": "/work/other", "cwds": ["/work/other"] }));
     app.frames(120);
     assert_eq!(status(), quiet + 1, "asked for another checkout's change");
-    // Changes said while it's asking: once more after, not once each.
     tell_git_n(&mut app, json!({ "root": "/work/atlas", "cwds": ["/work/atlas"] }), 5);
     assert!(app.wait_until(|_| status() >= quiet + 2));
     app.frames(120);
     assert_eq!(status(), quiet + 3, "five said at once: asked, then once more");
     let shown = status();
-    // The window hidden: a change is kept, not asked.
     let window = app.host.shared("zgx.window.shown", zgx_script::Value::Bool(true));
     window.set(zgx_script::Value::Bool(false));
     app.frames(5);
     tell_git(&mut app, json!({ "root": "/work/atlas", "cwds": ["/work/atlas"] }));
     app.frames(120);
     assert_eq!(status(), shown, "asked while the window is hidden");
-    // Shown again: asked once, for what changed meanwhile.
     window.set(zgx_script::Value::Bool(true));
     assert!(app.wait_until(|_| status() == shown + 1));
     app.frames(120);
     assert_eq!(status(), shown + 1);
-    // A minute with nothing heard: asked once, the net under a missed one.
     app.frames(61 * 60);
     assert_eq!(status(), shown + 2, "the minute's safety ask");
-    // Another app in front, then this one again: asked once as it comes back.
     let front = app.host.shared("zgx.window.active", zgx_script::Value::Bool(true));
     front.set(zgx_script::Value::Bool(false));
     app.frames(30);
@@ -2945,7 +2580,6 @@ fn git_asks_again_only_as_its_device_says_and_while_it_shows() {
     assert!(app.wait_until(|_| status() == shown + 3));
     app.frames(120);
     assert_eq!(status(), shown + 3);
-    // The tab closed: nothing more, a minute on.
     git_fixture(&mut app, "mode", zgx_script::Value::from("empty"));
     let closed = status();
     tell_git(&mut app, json!({ "root": "/work/atlas", "cwds": ["/work/atlas"] }));
@@ -2958,20 +2592,16 @@ fn git_asks_again_only_as_its_device_says_and_while_it_shows() {
 fn git_stages_and_discards_after_asking() {
     let (mut app, heard, world) = git_tab(git_world(), None);
     assert!(app.wait_until(|app| app.find("role:checkbox \"src/graph.rs\"").is_some()), "{}", app.tree());
-    // A box: staged at once, asked of the service (and so read back).
     world.borrow_mut()["changes"]["working"]["files"][2]["stage"] = json!("all");
     app.click("role:checkbox \"docs/history.md\"");
     assert!(app.wait_until(|_| !asked_service(&heard, "stage").is_empty()));
     assert_eq!(asked_service(&heard, "stage")[0]["args"]["paths"], json!(["docs/history.md"]));
     assert!(app.tree().contains("Commit 3 files"), "{}", app.tree());
-    // Discarding asks first, and only the confirm does it.
-    // (Its Discard shows under the pointer, as a person's does.)
     app.hover("role:button \"src/graph.rs\"");
     app.frames(5);
     app.click("role:button \"src/graph.rs\" >> role:button \"Discard changes\"");
     assert!(app.wait_until(|app| app.find("role:dialog \"Discard the changes to graph.rs?\"").is_some()), "{}", app.tree());
     assert!(asked_service(&heard, "discard").is_empty());
-    // (Once it has arrived: it moves as it opens.)
     app.frames(40);
     app.click("role:dialog \"Discard the changes to graph.rs?\" >> role:button \"Discard\"");
     assert!(app.wait_until(|_| !asked_service(&heard, "discard").is_empty()));
@@ -2983,13 +2613,11 @@ fn git_stages_and_discards_after_asking() {
 fn git_commits_and_pushes_and_a_refused_push_pulls_first() {
     let (mut app, heard, world) = git_tab(git_world(), None);
     assert!(app.wait_until(|app| app.find("role:checkbox \"src/graph.rs\"").is_some()), "{}", app.tree());
-    // A commit, with its message; then its push.
     app.type_text("role:textbox \"Commit message\"", "Draw the lanes");
     app.frames(5);
     app.click("#git-commit >> role:button \"Commit 2 files\"");
     assert!(app.wait_until(|_| !asked_service(&heard, "commit").is_empty()), "{}", app.tree());
     assert_eq!(asked_service(&heard, "commit")[0]["args"]["message"], "Draw the lanes");
-    // A push the remote refuses: why, and Pull, then push.
     world.borrow_mut()["fail"]["push"] = json!("failed: rejected: ! [rejected] feature/graph (fetch first)");
     app.click("role:button \"Push 2\"");
     assert!(app.wait_until(|app| app.tree().contains("The branch moved on origin")), "{:?}\n{}", service_calls(&heard).iter().map(|c| c["method"].to_string()).collect::<Vec<_>>(), app.tree());
@@ -3035,7 +2663,6 @@ fn git_s_scopes_branch_and_last_turn() {
     app.click("role:listbox \"What changed\" >> \"Branch\"");
     assert!(app.wait_until(|_| asked_service(&heard, "changes").iter().any(|c| c["args"]["scope"] == "branch")), "{:?}", service_calls(&heard));
     assert!(app.wait_until(|app| !app.tree().contains("history.md")), "only the branch's files: {}", app.tree());
-    // The branch has no commit box: commits are the work tree's.
     assert!(app.find("#git-commit").is_none());
     app.click("#git-scope >> role:button \"What changed\"");
     app.frames(10);
@@ -3051,17 +2678,12 @@ fn git_s_history_draws_the_graph_and_opens_a_commit() {
     history_of(&mut app);
     assert!(app.wait_until(|app| app.find("role:button \"Merge main into feature/graph\"").is_some()), "{}", app.tree());
     let tree = app.tree();
-    // A line each: subject, refs (HEAD's branch, a remote's, a tag), when.
-    // (The list stands beside the commit here: no room for ids.)
     let missing: Vec<&str> = ["Merge main into feature/graph", "Draw the lanes", "Fix the build", "First", "v1.0", "origin/main", "feature/graph"]
         .into_iter()
         .filter(|t| !tree.contains(t))
         .collect();
     assert!(missing.is_empty(), "{missing:?}: {tree}");
-    // Git alone: no pull request, no picture.
     assert!(!app.tree().contains("Open pull request") && !app.tree().contains("on GitHub"), "{}", app.tree());
-    // A commit clicked: a tab of its own (Zeron's commit tab), titled by
-    // its subject, known by its id; the list stays as it was.
     app.click("role:button \"Merge main into feature/graph\"");
     app.frames(5);
     let tabs = || heard.borrow().iter().filter(|(k, _)| k == "plugin.git.open_tab").map(|(_, v)| serde_json::from_str::<serde_json::Value>(v).unwrap()).collect::<Vec<_>>();
@@ -3069,24 +2691,17 @@ fn git_s_history_draws_the_graph_and_opens_a_commit() {
     assert_eq!((tab["kind"].as_str(), tab["title"].as_str(), tab["icon"].as_str(), tab["data"]["key"].as_str()), (Some("git-commit"), Some("Merge main into feature/graph"), Some("git-commit"), Some(format!("commit:{}", "1".repeat(40)).as_str())), "{tab}");
     assert_eq!(tab["data"]["commit"]["sha"], "1".repeat(40));
     assert!(app.find("#git-commit-head").is_none() && app.find("#git-back").is_none(), "no commit in the list's place: {}", app.tree());
-    // Clicked again: asked again, the same key (the panel brings it forward).
     app.click("role:button \"Merge main into feature/graph\"");
     app.frames(5);
     assert_eq!(tabs().len(), 2);
     assert_eq!(tabs()[1]["data"]["key"], tab["data"]["key"]);
-    // The commit's tab: its own files, asked by its sha; no band of the
-    // checkout's over it.
     app.host.set_state("git_fixture.commit", json_value(&tab["data"]["commit"])).unwrap();
     git_fixture(&mut app, "view", zgx_script::Value::from("commit"));
     assert!(app.wait_until(|_| asked_service(&heard, "changes").iter().any(|c| c["args"]["scope"] == "commit")), "{:?}", service_calls(&heard));
     let asked = asked_service(&heard, "changes").into_iter().find(|c| c["args"]["scope"] == "commit").unwrap();
     assert_eq!(asked["args"]["sha"], "1".repeat(40));
-    // (Its files fade in: there, if not yet seen.)
     assert!(app.wait_until(|app| app.tree().contains("#git-commit-files")), "{}", app.tree());
     assert!(app.find("#git-head").is_none(), "{}", app.tree());
-    // Its head's words stand on the files card's words, the card's box
-    // hanging past them; the id chip's word too.
-    // (The card's first word: its first file's status letter.)
     assert!(app.wait_until(|app| app.find("#git-commit-files >> \"A\"").is_some()), "{}", app.tree());
     let (subject, card_word) = (app.bounds("#git-commit-head >> \"Merge main into feature/graph\""), app.bounds("#git-commit-files >> \"A\""));
     assert!((subject.x - card_word.x).abs() < 0.5, "text on text: {subject:?} {card_word:?}");
@@ -3097,7 +2712,6 @@ fn git_s_history_draws_the_graph_and_opens_a_commit() {
 
 #[test]
 fn git_s_graph_lanes_follow_branches_and_merges() {
-    // (The layout alone, run in a VM: graph.luau is plain Luau.)
     let mut app = TestApp::inline(&format!(
         r#"
 local graph = (function() {} end)()
@@ -3118,8 +2732,6 @@ return ui.text {{ id = "out", `{{widest}}|` .. table.concat(out, " ") }}
 "#,
         std::fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("plugins-builtin/git/graph.luau")).unwrap()
     ));
-    // The merge in lane 1, its second parent opening lane 2; each parent
-    // down its lane; both meeting again at their parent, in lane 1.
     assert_eq!(app.text("out"), "2|1:1>1@0.5-1,1>2@0.5-1 1:1>1@0-0.5,1>1@0.5-1,2>2@0-1 2:1>1@0-1,2>2@0-0.5,2>2@0.5-1 1:1>1@0-0.5,2>1@0-0.5");
 }
 
@@ -3128,7 +2740,6 @@ fn git_s_empty_page_rows_open_its_tab() {
     let (mut app, heard, _) = git_tab(git_world(), None);
     git_fixture(&mut app, "mode", zgx_script::Value::from("empty"));
     assert!(app.wait_until(|app| app.find("#git-open-changes").is_some()), "{}", app.tree());
-    // After the panel's own rows, as they are.
     let tree = app.tree();
     assert!(tree.find("Browser").unwrap() < tree.find("\"Changes\"").unwrap(), "{tree}");
     app.click("#git-open-history");
@@ -3137,8 +2748,6 @@ fn git_s_empty_page_rows_open_its_tab() {
     let tab: serde_json::Value = serde_json::from_str(&tab).unwrap();
     assert_eq!((tab["kind"].as_str(), tab["title"].as_str(), tab["icon"].as_str(), tab["data"]["session"].as_str()), (Some("git-history"), Some("History"), Some("git-commit"), Some("s1")), "{tab}");
     assert!(super::surfaces::tab(&tab).is_ok(), "the host refuses it: {tab}");
-    // Their letters, C and H, as the home hears them (`panel_key`): a press
-    // is a new `n`; one already there as the rows appear isn't.
     assert!(app.tree().contains("\"C\"") && app.tree().contains("\"H\""), "{}", app.tree());
     let opened = |heard: &Heard| heard.borrow().iter().filter(|(k, _)| k == "plugin.git.open_tab").map(|(_, v)| serde_json::from_str::<serde_json::Value>(v).unwrap()).collect::<Vec<_>>();
     app.host.set_state("git_fixture.panel_key", json_value(&json!({ "key": "C", "n": 1 }))).unwrap();
@@ -3154,8 +2763,6 @@ fn git_s_empty_page_rows_open_its_tab() {
 
 #[test]
 fn github_puts_create_pull_request_and_its_pull_request_in_git_s_slot() {
-    // A pushed branch ahead of main, no pull request yet: Create pull
-    // request, opening GitHub's own page for it.
     let github = json!({ "viewer": "ada", "repository": "zeronsh/zeron", "branches": {} });
     let (mut app, heard, _) = git_tab(git_world(), Some(github.clone()));
     assert_eq!(app.error(), None);
@@ -3164,8 +2771,6 @@ fn github_puts_create_pull_request_and_its_pull_request_in_git_s_slot() {
     app.frames(5);
     let opened: Vec<String> = heard.borrow().iter().filter(|(k, _)| k == "plugin.github.open_url").map(|(_, v)| v.clone()).collect();
     assert!(opened.iter().any(|u| u.contains("https://github.com/zeronsh/zeron/compare/main...feature/graph?expand=1")), "{opened:?}");
-    // GitHub has one now: its badge in Create's place, a click opening it in
-    // the chat's panel.
     let (mut app, heard, _) = git_tab(
         git_world(),
         Some(json!({ "viewer": "ada", "repository": "zeronsh/zeron", "branches": { "feature/graph": branch_pr(77, "OPEN", json!({ "headRefName": "feature/graph", "title": "Graph lanes" })) } })),
@@ -3181,7 +2786,6 @@ fn github_puts_create_pull_request_and_its_pull_request_in_git_s_slot() {
 
 #[test]
 fn git_s_tab_opens_to_the_scope_it_was_asked_for() {
-    // (The panel home's branch row: its +N −M opens the branch's changes.)
     let (mut app, heard, _) = git_tab(git_world(), None);
     assert!(app.wait_until(|app| app.find("role:checkbox \"src/graph.rs\"").is_some()), "{}", app.tree());
     git_fixture(&mut app, "scope", zgx_script::Value::from("branch"));
@@ -3191,8 +2795,6 @@ fn git_s_tab_opens_to_the_scope_it_was_asked_for() {
 
 #[test]
 fn git_puts_the_branch_s_totals_in_the_panel_home_and_opens_its_changes() {
-    // The real panel home (ui/panel_home_fixture.luau), chat-1 on device
-    // "d" in /proj on zeron/panel-home; Git's service says what it adds.
     let records = json!({ "sessions": { "chat-1": {
         "title": "Parent", "status": "idle", "device": "d", "cwd": "/proj", "branch": "zeron/panel-home", "project": "p1",
     } }, "files_read": true });
@@ -3203,37 +2805,27 @@ fn git_puts_the_branch_s_totals_in_the_panel_home_and_opens_its_changes() {
     assert!(app.wait_until(|app| app.find("#git-branch-totals").is_some()), "{}", app.tree());
     let tree = app.tree();
     assert!(tree.contains("+2034") && tree.contains("−51"), "{tree}");
-    // Asked of the session's device, in its folder: the plugin's service, not core.
     let asked = asked_service(&heard, "branch_totals");
     assert_eq!((asked[0]["device"].as_str(), asked[0]["args"]["cwd"].as_str()), (Some("d"), Some("/proj")), "{asked:?}");
-    // In the branch's row, after its name.
     assert!(app.find("#panel-home-branch >> #git-branch-totals").is_some(), "{tree}");
-    // A click: Changes, at the branch's scope.
     app.click("#git-branch-totals");
     app.frames(5);
     let (_, tab) = heard.borrow().iter().find(|(k, _)| k == "plugin.git.open_tab").cloned().expect("a tab asked for");
     let tab: serde_json::Value = serde_json::from_str(&tab).unwrap();
     assert_eq!((tab["kind"].as_str(), tab["session"].as_str()), (Some("git-changes"), Some("chat-1")), "{tab}");
-    // The scope is the session's, set as it opens: a Changes tab already
-    // there, brought forward, shows the branch too.
     assert!(app.wait_until(|_| asked_service(&heard, "changes").iter().any(|c| c["args"]["scope"] == "branch")), "{:?}", service_calls(&heard));
 }
 
-/// What Git asked the composer to carry (`zeron.compose_comment`), in order.
 fn composed_comments(heard: &Heard) -> Vec<serde_json::Value> {
     heard.borrow().iter().filter(|(k, _)| k == "plugin.git.compose_comment").map(|(_, v)| serde_json::from_str(v).unwrap()).collect()
 }
 
 #[test]
 fn git_s_diff_comments_go_to_the_chat_s_draft_and_mark_their_lines() {
-    // The window's width: src/graph.rs chosen, its diff beside the list:
-    // " fn lanes() {}" (1), "-fn rows() {}" (old 2), "+fn rows(n: usize) {}"
-    // (2), "+fn lines() {}" (3).
     let (mut app, heard, _) = git_tab(git_world(), None);
     assert!(app.wait_until(|app| app.find("\"+fn lines() {}\"").is_some()), "{}", app.tree());
     assert_eq!(app.error(), None);
 
-    // One line: its +, a box under it; said, a chip's worth to the composer.
     app.hover("\"+fn lines() {}\"");
     app.frames(5);
     app.click("role:button \"Comment on line 3\"");
@@ -3253,8 +2845,6 @@ fn git_s_diff_comments_go_to_the_chat_s_draft_and_mark_their_lines() {
     );
     assert!(app.find(".git-comment-writer").is_none(), "the box goes: {}", app.tree());
 
-    // A range: dragged from line 1's + down to line 2; the box under its
-    // last line; its first and last lines, all three lines' code.
     app.hover("\" fn lanes() {}\"");
     app.frames(5);
     app.drag("role:button \"Comment on line 1\"", "\"+fn rows(n: usize) {}\"");
@@ -3273,8 +2863,6 @@ fn git_s_diff_comments_go_to_the_chat_s_draft_and_mark_their_lines() {
         "{range}"
     );
 
-    // While the composer carries them: a quiet mark on their lines; one's
-    // chip pointed at, its lines lit; taken off, no mark.
     let (k1, k2) = (one["key"].as_str().unwrap().to_owned(), range["key"].as_str().unwrap().to_owned());
     let mark = |line: &str| format!("\"{line}\" >> .diff-mark");
     let bar = |line: &str| format!("\"{line}\" >> .diff-mark-bar");
@@ -3292,7 +2880,6 @@ fn git_s_diff_comments_go_to_the_chat_s_draft_and_mark_their_lines() {
     app.frames(5);
     assert!(app.opacity(&mark("+fn lines() {}")) < 0.01, "its chip taken off: no mark");
     assert!(app.opacity(&mark(" fn lanes() {}")) > 0.99);
-    // Another chat's comment marks nothing here.
     app.host.set_state("git_fixture.composed", json_value(&json!({ k1: { "session": "s2", "hovered": false } }))).unwrap();
     app.frames(5);
     assert!(app.opacity(&mark("+fn lines() {}")) < 0.01);
@@ -3301,8 +2888,6 @@ fn git_s_diff_comments_go_to_the_chat_s_draft_and_mark_their_lines() {
 
 #[test]
 fn github_puts_the_branch_s_pull_request_under_it_in_the_panel_home() {
-    // The real panel home, chat-1 on zeron/panel-home in /proj; GitHub
-    // knows that branch's pull request, open, its checks passed.
     let records = json!({ "sessions": { "chat-1": {
         "title": "Parent", "status": "idle", "device": "d", "cwd": "/proj", "branch": "zeron/panel-home", "project": "p1",
     } }, "files_read": true });
@@ -3316,25 +2901,20 @@ fn github_puts_the_branch_s_pull_request_under_it_in_the_panel_home() {
     let (mut app, heard, _) = git_in("panel_home_fixture.luau", records.clone(), git_world(), Some(github));
     assert_eq!(app.error(), None);
     assert!(app.wait_until(|app| app.find("#github-panel-pr").is_some()), "{}", app.tree());
-    // Under the branch's row, in the home's details, by number and title.
     assert!(app.find("#panel-home-details >> #github-panel-pr").is_some(), "{}", app.tree());
     let (branch, row) = (app.bounds("#panel-home-branch"), app.bounds("#github-panel-pr"));
     assert!(row.y >= branch.y + branch.height - 0.5, "{branch:?} {row:?}");
     assert!((row.height - branch.height).abs() < 0.5, "the home's own row metric: {branch:?} {row:?}");
     let tree = app.tree();
     assert!(tree.contains("Panel home details"), "{tree}");
-    // Its trail: the sidebar's pull request badge (its number) and a checks
-    // badge, never a bare glyph.
     assert!(app.find("#github-panel-pr >> .github-panel-pr-badges >> \"1200\"").is_some(), "{tree}");
     assert!(app.find("#github-panel-pr >> .github-panel-pr-badges >> \"Passing\"").is_some(), "{tree}");
-    // A click: the pull request, in the chat's panel.
     app.click("#github-panel-pr");
     app.frames(5);
     let (_, tab) = heard.borrow().iter().find(|(k, _)| k == "plugin.github.open_tab").cloned().expect("a tab asked for");
     let tab: serde_json::Value = serde_json::from_str(&tab).unwrap();
     assert_eq!((tab["kind"].as_str(), tab["data"]["number"].as_i64()), (Some("github-pr"), Some(1200)), "{tab}");
 
-    // No pull request for the branch: nothing, and no room taken.
     let github = json!({ "viewer": "ada", "repository": "zeronsh/zeron", "branches": {} });
     let (mut app, heard, _) = git_in("panel_home_fixture.luau", records, git_world(), Some(github));
     assert!(app.wait_until(|_| runs(&heard).iter().any(|r| ran(r, &["graphql", "pullRequests"]))), "{:?}", runs(&heard));
@@ -3344,7 +2924,6 @@ fn github_puts_the_branch_s_pull_request_under_it_in_the_panel_home() {
 }
 
 
-/// The History tab (its own kind of tab, "git-history").
 fn history_of(app: &mut TestApp) {
     git_fixture(app, "view", zgx_script::Value::from("history"));
     assert!(app.wait_until(|app| app.find("role:button \"Merge main into feature/graph\"").is_some()), "{}", app.tree());
@@ -3352,11 +2931,7 @@ fn history_of(app: &mut TestApp) {
 
 #[test]
 fn history_s_refs_keep_to_their_room_and_fold_the_rest() {
-    // The merge carries five refs (Zeron's rule: 45% of the commit's room,
-    // the subject never under 80, each badge at most 112, the rest "+N").
     let refs = ["HEAD -> zeron/create-readme-update-pr", "origin/zeron/create-readme-update-pr", "tag: v1.0.0-release-candidate", "origin/main", "release/9"];
-    // (The branch and its own remote are one badge; release/9 is a local
-    // branch with a slash, told from a remote's by the service's list.)
     let names = ["zeron/create-readme-update-pr", "v1.0.0-release-candidate", "origin/main", "release/9"];
     let mut w = git_world();
     w["history"]["commits"][0]["refs"] = json!(refs);
@@ -3372,10 +2947,8 @@ fn history_s_refs_keep_to_their_room_and_fold_the_rest() {
         let main = app.bounds(&format!("{row} >> .git-commit-main"));
         let area = app.bounds(&format!("{row} >> .git-commit-refs"));
         let subject = app.bounds(&format!("{row} >> \"Merge main into feature/graph\""));
-        // The subject keeps its 80 (fading past it), the refs their 45%.
         assert!(subject.width >= 79.5, "{width}: subject {subject:?}");
         assert!(area.width <= main.width * 0.45 + 0.5, "{width}: refs {area:?} in {main:?}");
-        // What shows and what's folded add up to them all.
         let shown = names.iter().filter(|n| {
             let at = format!("{row} >> .git-commit-refs >> \"{n}\"");
             app.find(&at).is_some() && app.shown(&at)
@@ -3387,8 +2960,6 @@ fn history_s_refs_keep_to_their_room_and_fold_the_rest() {
         } else {
             assert!(shown >= 1, "the window shows some: {}", app.tree());
         }
-        // Each at most 112 (its label fading past it): the area holds no
-        // more than that a badge, "+N" and the gaps between.
         let most = shown as f32 * 112.0 + if more > 0 { 40.0 } else { 0.0 } + (shown as f32) * 5.0 + 0.5;
         assert!(area.width <= most, "{width}: {area:?}, {shown} shown, +{more}");
     }
@@ -3397,9 +2968,6 @@ fn history_s_refs_keep_to_their_room_and_fold_the_rest() {
 
 #[test]
 fn history_s_graph_goes_compact_when_narrow_and_back_with_room() {
-    // Two lanes (the merge's): 30 wide at their 12; compact, one rail, 18
-    // (Zeron's rule: compact once the subject would get under 160 beside
-    // the columns, back only once it has 184).
     let (mut app, _heard, _) = git_tab(git_world(), None);
     history_of(&mut app);
     let row = "role:button \"Merge main into feature/graph\"";
@@ -3413,14 +2981,11 @@ fn history_s_graph_goes_compact_when_narrow_and_back_with_room() {
     assert!((graph(&mut app) - 30.0).abs() < 0.5, "room enough: its lanes {}", graph(&mut app));
     at(&mut app, 240.0);
     assert!((graph(&mut app) - 18.0).abs() < 0.5, "narrow: compact {}", graph(&mut app));
-    // Wider, but not by enough: still compact (no flicker at the edge).
     at(&mut app, 290.0);
     assert!((graph(&mut app) - 18.0).abs() < 0.5, "still compact {}", graph(&mut app));
     at(&mut app, 340.0);
     assert!((graph(&mut app) - 30.0).abs() < 0.5, "room again: its lanes {}", graph(&mut app));
-    // The rows kept through it all: only their graphs redrew.
     assert_eq!(app.find(row), node, "the row was built again");
-    // Compact, the pointer still lights its path and quiets the rest.
     at(&mut app, 240.0);
     app.hover(&format!("{row} >> \"Merge main into feature/graph\""));
     app.frames(30);
@@ -3431,30 +2996,23 @@ fn history_s_graph_goes_compact_when_narrow_and_back_with_room() {
 
 #[test]
 fn history_lights_the_path_under_the_pointer_and_quiets_the_rest() {
-    // The merge (1) and "Draw the lanes" (2) are one path, the branch's
-    // first parents; "Fix the build" (4) came in by the merge, a path of its
-    // own (Zeron's graph focus).
     let (mut app, _heard, _) = git_tab(git_world(), None);
     history_of(&mut app);
     app.frames(10);
     let row = |subject: &str| format!("role:button \"{subject}\"");
     let words = |app: &mut TestApp, subject: &str| app.opacity(&format!("{} >> .git-commit-words", row(subject)));
     let lit = |app: &mut TestApp, subject: &str| app.opacity(&format!("{} >> .git-graph-lit", row(subject)));
-    // At rest: all as they are, nothing lit.
     assert!(words(&mut app, "Fix the build") > 0.99 && lit(&mut app, "Fix the build") < 0.01);
-    // A row under the pointer: its own path lit, the other rows' words quieter.
     app.hover(&format!("{} >> \"Draw the lanes\"", row("Draw the lanes")));
     app.frames(30);
     assert!(lit(&mut app, "Draw the lanes") > 0.99, "lit: {}", lit(&mut app, "Draw the lanes"));
     assert!(words(&mut app, "Draw the lanes") > 0.99 && words(&mut app, "Merge main into feature/graph") > 0.99, "its path stays as it is");
     let quiet = words(&mut app, "Fix the build");
     assert!((quiet - 0.6).abs() < 0.05, "off the path: {quiet}");
-    // Another path: the merged branch's.
     app.hover(&format!("{} >> \"Fix the build\"", row("Fix the build")));
     app.frames(30);
     assert!(words(&mut app, "Fix the build") > 0.99);
     assert!((words(&mut app, "Draw the lanes") - 0.6).abs() < 0.05);
-    // Away: it fades back, nothing lit.
     app.hover("#git-head");
     app.frames(40);
     assert!(app.wait_until(|app| words(app, "Draw the lanes") > 0.99 && lit(app, "Fix the build") < 0.01));
@@ -3475,20 +3033,14 @@ fn github_puts_faces_pull_requests_and_its_menu_items_in_git_s_history() {
     });
     let (mut app, heard, _) = git_tab(git_world(), Some(github));
     history_of(&mut app);
-    // One ask of GitHub for the rows in view, through gh.
     assert!(app.wait_until(|_| runs(&heard).iter().any(|r| ran(r, &["graphql", "associatedPullRequests", "zeronsh"]))), "{:?}", runs(&heard));
-    // The merge's pull request, by GitHub's word, in its row; a picture
-    // over the faces GitHub knows.
     assert!(app.wait_until(|app| app.tree().contains("1142")), "{}", app.tree());
     assert!(app.find("role:button \"Merge main into feature/graph\" >> role:link \"Open pull request #1142: Graph lanes\"").is_some(), "{}", app.tree());
     assert!(app.tree().contains("img \"ada on GitHub\""), "{}", app.tree());
-    // Asked once: kept in its database, the next look asks nothing.
     let asked = runs(&heard).iter().filter(|r| ran(r, &["associatedPullRequests"])).count();
     assert_eq!(asked, 1, "one batch for the rows: {:?}", runs(&heard));
-    // Its menu items, offered to Git's commit menu alone (plugin_menus)…
     let offered = app.host.shared("plugin.git.menu_items", zgx_script::Value::Nil).signal().get().to_json();
     assert!(offered.contains("View on GitHub") && offered.contains("Copy GitHub link") && offered.contains("git.commit"), "{offered}");
-    // …and, chosen in Git's menu, run in GitHub's plugin with the commit.
     app.host
         .set_state(
             "git_fixture.menu_ask",
@@ -3501,8 +3053,6 @@ fn github_puts_faces_pull_requests_and_its_menu_items_in_git_s_history() {
         "{:?}",
         heard.borrow().iter().filter(|(k, _)| k.contains("open_url")).collect::<Vec<_>>()
     );
-    // Opened: the commit's head has its pull request and its page.
-    // The commit's own tab (as a click opens it): GitHub's word in its head.
     app.host.set_state("git_fixture.commit", json_value(&json!({ "sha": "1".repeat(40), "subject": "Merge main into feature/graph", "parents": ["2".repeat(40), "4".repeat(40)], "author": "Ada Lovelace", "email": "ada@example.com", "at": 1_790_000_000, "refs": [] }))).unwrap();
     git_fixture(&mut app, "view", zgx_script::Value::from("commit"));
     assert!(app.wait_until(|app| app.find("#github-commit-head").is_some()), "{}", app.tree());
@@ -3517,13 +3067,10 @@ fn git_s_history_searches_shows_every_branch_and_says_what_it_found() {
     w["status"]["base_behind"] = json!(1);
     let (mut app, heard, world) = git_tab(w, None);
     history_of(&mut app);
-    // How far from its base, as a pill.
     let tree = app.tree();
     assert!(tree.contains("↑3") && tree.contains("↓1"), "{tree}");
-    // Every branch: asked of git with `all`.
     app.click("role:checkbox \"Every branch\"");
     assert!(app.wait_until(|_| asked_service(&heard, "history").iter().any(|c| c["args"]["all"] == true)), "{:?}", service_calls(&heard));
-    // A search: asked once typing rests; none found, said.
     world.borrow_mut()["history"] = json!({ "commits": [], "more": false });
     app.type_text("role:textbox \"Search\"", "lanes");
     assert!(app.wait_until(|_| asked_service(&heard, "history").iter().any(|c| c["args"]["query"] == "lanes")), "{:?}", service_calls(&heard));
@@ -3541,10 +3088,8 @@ fn git_s_branch_scope_compares_with_the_base_chosen_and_says_renames() {
     app.click("#git-scope >> role:button \"What changed\"");
     app.frames(10);
     app.click("role:listbox \"What changed\" >> \"Branch\"");
-    // A rename says what it was; a list cut short says how much shows.
     assert!(app.wait_until(|app| app.tree().contains("src/walk.rs → src/lanes.rs")), "{}", app.tree());
     assert!(app.tree().contains("showing 1 of 5200"), "{}", app.tree());
-    // Another base: asked against it.
     assert!(app.find("#git-base >> role:button \"Compare with\"").is_some(), "{}", app.tree());
     app.click("#git-base >> role:button \"Compare with\"");
     app.frames(10);
@@ -3556,7 +3101,6 @@ fn git_s_branch_scope_compares_with_the_base_chosen_and_says_renames() {
 
 #[test]
 fn git_s_base_stands_beside_the_scope_and_failures_say_what_git_said() {
-    // No base known (the status says none) and git refusing Changes.
     let mut w = git_world();
     w["status"]["base"] = json!(null);
     w["fail"]["changes"] = json!("failed: git: fatal: bad object HEAD");
@@ -3566,34 +3110,22 @@ fn git_s_base_stands_beside_the_scope_and_failures_say_what_git_said() {
     app.frames(10);
     app.click("role:listbox \"What changed\" >> \"Branch\"");
     assert!(app.wait_until(|app| app.find("#git-head >> #git-base").is_some()), "{}", app.tree());
-    // At the band's start: what Changes is of, then "against" its base, on
-    // one line; the branch and ⋯ at the end.
     let (band, scope, base, controls) = (app.bounds("#git-head"), app.bounds("#git-scope"), app.bounds("#git-base"), app.bounds("#git-head-controls"));
     assert!(scope.x - band.x < 1.0, "the scope first: {band:?} {scope:?}");
     assert!(base.x >= scope.x + scope.width && (base.y - scope.y).abs() < 2.0, "beside it: {scope:?} {base:?}");
     assert!(controls.x > base.x + base.width, "{base:?} {controls:?}");
-    // No base yet: said plainly, no "…".
     assert!(app.find("#git-base >> \"Choose a branch\"").is_some(), "{}", app.tree());
-    // One control twice: the scope, the base and the branch chips one
-    // height; "against" between the two with the same gap each side,
-    // chip edge to word; every word on one line.
     let (scope_chip, base_chip, branch_chip) = (app.bounds("#git-scope >> role:button"), app.bounds("#git-base >> role:button"), app.bounds("#git-branch >> role:button"));
     assert!((scope_chip.height - base_chip.height).abs() < 0.5 && (base_chip.height - branch_chip.height).abs() < 0.5, "{scope_chip:?} {base_chip:?} {branch_chip:?}");
     let against = app.bounds("#git-base >> \"against\"");
     let (left, right) = (against.x - (scope_chip.x + scope_chip.width), base_chip.x - (against.x + against.width));
     assert!((left - right).abs() < 0.5, "gaps {left} | {right}");
-    // (The base is the scope's own control, so its word stands for both:
-    // the scope's is still rolling to its new name here, a letter at a
-    // time.)
     let base_word = app.bounds("#git-base >> \"Choose a branch\"");
     let (f_against, f_base) = (against.y + against.height, base_word.y + base_word.height);
     assert!((f_base - f_against).abs() < 0.5, "one line: {against:?} {base_word:?}");
-    // What git said, cleaned, as the title; what to do under it. Never the
-    // bare "git couldn't do it".
     assert!(app.wait_until(|app| app.tree().contains("Bad object HEAD")), "{}", app.tree());
     assert!(app.tree().contains("Git stopped in this chat's folder"), "{}", app.tree());
     assert!(!app.tree().contains("git couldn't do it"), "{}", app.tree());
-    // A base that isn't there: said so.
     world.borrow_mut()["fail"]["changes"] = json!("failed: no_ref: release/9");
     app.click("#git-scope >> role:button \"What changed\"");
     app.frames(10);
@@ -3603,14 +3135,10 @@ fn git_s_base_stands_beside_the_scope_and_failures_say_what_git_said() {
     app.frames(10);
     app.click("role:listbox \"What changed\" >> \"Branch\"");
     assert!(app.wait_until(|app| app.tree().contains("There's no branch named release/9 here")), "{}", app.tree());
-    // A narrow pane: the base goes under the scope only when it must.
     git_fixture(&mut app, "width", zgx_script::Value::from(300.0));
     app.frames(20);
     let (scope, base, band) = (app.bounds("#git-scope"), app.bounds("#git-base"), app.bounds("#git-head"));
     assert!(base.y >= scope.y + scope.height - 0.5 && base.y + base.height <= band.y + band.height + 0.5, "under it, in the band: {scope:?} {base:?} {band:?}");
-    // Wrapped: its first word starts where the scope chip's word does.
-    // (The scope's word, by its first letter: still rolling, it rolls up
-    // and down, never sideways.)
     let first = if app.find("#git-scope >> role:button >> \"Branch\"").is_some() { "#git-scope >> role:button >> \"Branch\"" } else { "#git-scope >> role:button >> \"B\"" };
     let (scope_word, against) = (app.bounds(first), app.bounds("#git-base >> \"against\""));
     assert!((scope_word.x - against.x).abs() < 0.5, "text on text: {scope_word:?} {against:?}");
@@ -3621,7 +3149,6 @@ fn git_s_base_stands_beside_the_scope_and_failures_say_what_git_said() {
     assert_eq!(app.error(), None);
 }
 
-/// A diff of `n` lines put in, the first long, for the diff view's tests.
 fn long_diff(n: usize) -> String {
     let mut text = String::from("diff --git a/src/graph.rs b/src/graph.rs\n--- a/src/graph.rs\n+++ b/src/graph.rs\n");
     text.push_str(&format!("@@ -1,1 +1,{} @@ fn lanes()\n-short\n", n));
@@ -3632,7 +3159,6 @@ fn long_diff(n: usize) -> String {
     text
 }
 
-/// The Git tab at a pane's width, src/graph.rs open in place.
 fn open_diff(n: usize) -> TestApp {
     let mut w = git_world();
     w["diff"]["text"] = json!(long_diff(n));
@@ -3646,25 +3172,17 @@ fn open_diff(n: usize) -> TestApp {
 
 #[test]
 fn git_s_tabs_are_changes_or_history_and_a_commit_opens_its_own() {
-    // Changes: no switch to History in its band (History is a tab of its
-    // own); at its end, what it's of, the branch, ⋯.
     let (mut app, _heard, _) = git_tab(git_world(), None);
     git_fixture(&mut app, "width", zgx_script::Value::from(420.0));
     assert!(app.wait_until(|app| app.find("#git-head >> #git-scope").is_some()), "{}", app.tree());
     assert!(app.find("#git-head >> role:tablist").is_none() && app.find("role:tab \"History\"").is_none(), "{}", app.tree());
-    // Changes too: the band's ⋯ ends where the card head's last toggle does.
     let (more, wrap) = (app.bounds("#git-more"), app.bounds("#diff-view >> role:checkbox \"Wrap long lines\""));
     assert!((more.x + more.width - (wrap.x + wrap.width)).abs() < 0.5, "one right edge: {more:?} {wrap:?}");
     assert!((more.width - wrap.width).abs() < 0.5, "one size: {more:?} {wrap:?}");
     assert!(app.find("#git-back").is_none());
-    // History at a pane's width: no way back over the list; a commit opened
-    // in its place, the way back at the band's start, its title starting
-    // the page under the band with no back row of its own.
     history_of(&mut app);
     assert!(app.find("#git-head >> #git-scope").is_none(), "no scope in History: {}", app.tree());
     assert!(app.find("#git-back").is_none(), "{}", app.tree());
-    // The band's last control and the card head's end on one edge, the
-    // card's inner inset; trailing controls one gap apart, one size.
     let edge = |r: (f32, f32)| r.0 + r.1;
     let more = app.bounds("#git-more");
     let refresh = app.bounds("#git-history-tools >> role:button \"Fetch\"");
@@ -3675,8 +3193,6 @@ fn git_s_tabs_are_changes_or_history_and_a_commit_opens_its_own() {
     let band_gap = more.x - (branch.x + branch.width);
     let card_gap = refresh.x - (toggle.x + toggle.width);
     assert!((band_gap - card_gap).abs() < 0.5, "one gap: {band_gap} {card_gap}");
-    // A commit opens in a tab of its own: the list stays, with no way back
-    // to need.
     app.click("role:button \"Merge main into feature/graph\"");
     app.frames(10);
     assert!(app.find("#git-commit-head").is_none() && app.find("#git-back").is_none(), "{}", app.tree());
@@ -3684,13 +3200,6 @@ fn git_s_tabs_are_changes_or_history_and_a_commit_opens_its_own() {
     assert_eq!(app.error(), None);
 }
 
-/// What scrolling one of Git's lists costs, frame by frame, on a large
-/// repository (`GIT_PERF_JSON`: a service answer as `git_world`'s, with
-/// thousands of commits, hundreds of files and a long diff): each wheel step
-/// one frame, its time and its phases (zgx's trace), and the rows built
-/// (`count`, a tree line pattern) at rest and as it goes. Run on purpose:
-/// `GIT_PERF_JSON=… GIT_PERF=history,files,diff,split,wrap cargo test
-/// --release --bin zeron-zgx git_scroll_cost -- --ignored --nocapture`.
 #[test]
 #[ignore]
 fn git_scroll_cost() {
@@ -3713,11 +3222,9 @@ fn git_scroll_cost() {
                 "#git-history"
             }
             "files" => {
-                // (At a pane's width: the list alone, no diff beside it.)
                 git_fixture(&mut app, "width", zgx_script::Value::from(420.0));
                 "#git-changes-list"
             }
-            // (A diff's line: a node with no role, its label the line.)
             _ => "#git-diff",
         };
         assert!(app.wait_until(|app| app.find(target).is_some()), "{surface}: {}", app.tree());
@@ -3726,8 +3233,6 @@ fn git_scroll_cost() {
             app.click(&format!("role:checkbox \"{toggle}\""));
         }
         if surface != "history" && surface != "files" && surface != "hover" {
-            // (Its lines come once the device answers and they're read: a
-            // hunk's header shows then.)
             assert!(app.wait_until(|app| app.texts().iter().any(|t| t.starts_with("@@")) || app.error().is_some()), "{surface} lines: {}", app.tree());
             assert_eq!(app.error(), None, "{surface}");
         }
@@ -3735,13 +3240,7 @@ fn git_scroll_cost() {
         if let Ok(out) = std::env::var("GIT_PERF_TREE") {
             std::fs::write(out, app.tree()).unwrap();
         }
-        // Rows mounted in the list (zgx's own count: a row past them panics
-        // saying how many), and the texts on screen, untruncated.
-        // (What's mounted, as texts: a list that builds every row holds
-        // them all, one that builds what's in view about the same at rest
-        // and as it scrolls.)
         let count = |app: &mut TestApp| -> usize { app.texts().len() };
-        // (The texts seen on the way: many more than at rest, or it never moved.)
         let mut seen: std::collections::HashSet<String> = app.texts().into_iter().collect();
         let first_seen = seen.len();
         let at_rest = count(&mut app);
@@ -3749,8 +3248,6 @@ fn git_scroll_cost() {
         let mut times = Vec::new();
         let mut phases: std::collections::BTreeMap<&'static str, Vec<f64>> = Default::default();
         let mut most = 0;
-        // (Hovering: the rows in view, one a frame, each lighting its path
-        // as the last fades.)
         let subjects: Vec<String> = world["history"]["commits"].as_array().map(|c| c.iter().take(18).filter_map(|c| c["subject"].as_str().map(str::to_string)).collect()).unwrap_or_default();
         for step in 0..240 {
             let start = std::time::Instant::now();
@@ -3783,7 +3280,6 @@ fn git_scroll_cost() {
     }
 }
 
-/// A diff of `n` lines in one hunk, code-like, for the large-diff tests.
 fn big_diff(n: usize) -> String {
     let mut text = String::from("diff --git a/src/graph.rs b/src/graph.rs\n--- a/src/graph.rs\n+++ b/src/graph.rs\n");
     text.push_str(&format!("@@ -1,{n} +1,{n} @@ impl Lanes {{\n"));
@@ -3800,15 +3296,8 @@ fn big_diff(n: usize) -> String {
 
 #[test]
 fn a_large_diff_loads_within_a_plugin_s_memory() {
-    // Eight thousand lines, the window's width (the diff beside the list).
     let mut w = git_world();
     w["diff"]["text"] = json!(big_diff(8000));
-    // What this holds to is the plugin's memory, its own limit (32 MB), as
-    // ever. Its time per call is given room: on a machine loaded past its
-    // cores (a load of 50 as the whole suite runs beside other builds), the
-    // syntax lexer's call over 8,000 lines came past a debug build's 500 ms,
-    // a budget for a runaway, which this isn't. (zgx-script's tests hold
-    // the budget itself.)
     let limits = zgx_script::Limits { load: std::time::Duration::from_secs(30), call: std::time::Duration::from_secs(30), ..Default::default() };
     let (mut app, _heard, _) = git_tab_within(w, None, limits);
     assert!(app.wait_until(|app| app.find("#git-diff").is_some()), "{}", app.tree());
@@ -3830,11 +3319,9 @@ fn a_diff_wraps_long_lines_and_reads_side_by_side() {
         app.find(id).map(|_| app.bounds(id).height)
     };
     assert!(line(&mut app).is_some_and(|h| h <= 24.0), "one line, scrolled: {:?}", line(&mut app));
-    // Wrapped: as tall as its text, measured; the rest as they were.
     app.click("role:checkbox \"Wrap long lines\"");
     assert!(app.wait_until(|app| line(app).is_some_and(|h| h > 40.0)), "{:?}\n{}", line(&mut app), app.tree());
     app.click("role:checkbox \"Wrap long lines\"");
-    // Side by side: what was taken out beside what was put in.
     app.click("role:checkbox \"Side by side\"");
     assert!(app.wait_until(|app| app.tree().contains("-short │ +a very long")), "{}", app.tree());
     assert!(app.tree().contains("@@ -1,1 +1,4 @@") && app.tree().contains("fn lanes()"), "{}", app.tree());
@@ -3851,23 +3338,14 @@ fn an_open_file_s_row_sticks_while_its_lines_scroll() {
     let before = top_of(&mut app, row).unwrap();
     app.scroll("#git-changes-list", 900.0);
     app.frames(10);
-    // Scrolled well past it, its row stands at the list's top, over its lines.
     let after = top_of(&mut app, row);
     assert!(after.is_some_and(|y| (y - list_top).abs() < 6.0 && y < before + 1.0), "list {list_top}, row {before} → {after:?}\n{}", app.tree());
 }
 
-/// Every list's rows hover alike: a Changes file row (ds/git, ds/git_changes),
-/// a History row (the Git plugin), a GitHub board row and a pull request's
-/// file rows (the GitHub plugin, through ds/git_changes) all draw through
-/// the design system's list row (ds/list_row), and the sidebar's rows
-/// through the same flat Surface it is: the theme's `$hover` wash, the flat
-/// selection, no edge, no lift, no shadow, no corner of its own in a card.
-/// (Read from their source: a test sees no painted colours.)
 #[test]
 fn every_list_row_hovers_by_the_design_system_s_one_recipe() {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let read = |p: &str| std::fs::read_to_string(dir.join(p)).unwrap_or_else(|e| panic!("{p}: {e}"));
-    // The recipe: a flat Surface, edge to edge, no edge or shadow of its own.
     let recipe = read("ui/ds/list_row.luau");
     for must in ["require(\"@self/surface\")", "depth = \"flat\"", "rounded = 0", "border = 0", "M.HOVER, M.PRESSED, M.SELECTED = \"$hover\", \"$pressed\", \"$zeron.selected.flat.bg\""] {
         assert!(recipe.contains(must), "ds/list_row lacks {must}");
@@ -3875,13 +3353,10 @@ fn every_list_row_hovers_by_the_design_system_s_one_recipe() {
     for never in ["shadow", "inset_shadow", "border_color"] {
         assert!(!recipe.contains(&format!("{never} =")), "ds/list_row draws a {never}");
     }
-    // The Surface's flat depth: the wash under the pointer, the flat
-    // selection, no ring or lift.
     let surface = read("ui/ds/surface.luau");
     assert!(surface.contains("hover = { bg = \"$hover\" }, active = { bg = \"$pressed\" }"), "Surface's hover isn't the theme's wash");
     let flat = surface.split("depth = \"flat\",").nth(1).unwrap_or_default().split("},").next().unwrap_or_default();
     assert!(flat.contains("$zeron.selected.flat.bg") && !flat.contains("shadow") && !flat.contains("ring"), "flat selection: {flat}");
-    // Every list on it, none washing itself.
     for (file, uses) in [
         ("ui/ds/git.luau", "require(\"@self/list_row\")"),
         ("plugins-builtin/git/history.luau", "require(\"@ds/list_row\")"),
@@ -3892,17 +3367,12 @@ fn every_list_row_hovers_by_the_design_system_s_one_recipe() {
         assert!(!src.contains("then \"$hover\" else"), "{file} washes a row itself");
         assert!(!src.contains("\"$selection.item\" elseif"), "{file} selects a row itself");
     }
-    // The sidebar's rows: the same flat Surface.
     for file in ["ui/ds/session_row.luau", "ui/ds/sidebar.luau"] {
         let src = read(file);
         assert!(src.contains("Surface {") && src.contains("depth = \"flat\""), "{file}'s rows aren't the flat Surface");
     }
 }
 
-/// Settings, sealed from plugins (`#shell-settings`, `hook = false`), lays
-/// its pages out at their full width with plugins loaded, its rows
-/// clickable, whether plugins load before Settings opens or while it's
-/// open (the window reloads with them, as the bridge's do).
 #[test]
 fn settings_pages_lay_out_at_full_width_with_plugins_loaded() {
     let items = vec![builtin("parallax-scenes"), builtin("git"), builtin("github")];
@@ -3912,8 +3382,6 @@ fn settings_pages_lay_out_at_full_width_with_plugins_loaded() {
         app.host.run_command("shell.settings");
         app.frames(30);
         if late {
-            // (One of them, its own actions answered: the others' services
-            // aren't played here.)
             let items = &items[..1];
             for item in items {
                 expose_own(&app.host, item.id());
@@ -3938,11 +3406,6 @@ fn settings_pages_lay_out_at_full_width_with_plugins_loaded() {
     }
 }
 
-// ── Your agents: usage, accounts, models (plugins/agents in the engine) ──
-
-/// The shell with `items`, each plugin's agent ops answered by `answer`
-/// (`op` → its value, or `{ "refuse": "<reason>: <words>" }`), each one
-/// heard as `("agents", asked)`.
 fn shell_with_agents(items: Vec<Item>, answer: serde_json::Value) -> (TestApp, Heard) {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("ui/shell_fixture.luau");
     let heard: Heard = Heard::default();
@@ -3985,7 +3448,6 @@ fn shell_with_agents(items: Vec<Item>, answer: serde_json::Value) -> (TestApp, H
     (app, heard)
 }
 
-/// An event in plugin `id`'s inbox, as the bridge brings one (this device's).
 fn tell(app: &mut TestApp, id: &str, event: &str, data: serde_json::Value) {
     let inbox = app.host.shared(&format!("plugin.{id}.inbox"), json_value(&json!([])));
     let mut now: serde_json::Value = serde_json::from_str(&inbox.signal().with_untracked(zgx_script::Value::clone).to_json()).unwrap_or(json!([]));
@@ -4003,7 +3465,6 @@ fn said(heard: &Heard, key: &str) -> Vec<String> {
     heard.borrow().iter().filter(|(k, _)| k == key).map(|(_, v)| v.clone()).collect()
 }
 
-/// A plugin of the test's own: `init` its window, granted `permissions`.
 fn own_plugin(id: &str, permissions: &[&str], init: &str) -> (tempfile::TempDir, Item) {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join(id);
@@ -4060,20 +3521,16 @@ end)
     assert_eq!(app.error(), None);
     app.frames(10);
     let asked: Vec<serde_json::Value> = said(&heard, "agents").iter().map(|s| serde_json::from_str(s).unwrap()).collect();
-    // The engine's told what it listens for: the threshold, not the one stopped.
     let last_listen = asked.iter().rev().find(|a| a["op"] == "listen").expect("it listened");
     let listeners = last_listen["listeners"].as_array().unwrap();
     assert_eq!(listeners.len(), 1, "{listeners:?}");
     assert_eq!(listeners[0]["event"], "usage.threshold");
     assert_eq!(listeners[0]["opts"]["below"], 10);
     let key = listeners[0]["key"].as_str().unwrap().to_owned();
-    // Usage read (no device: this one), and a refusal said with its reason.
     assert!(asked.iter().any(|a| a["op"] == "usage" && a["args"]["provider"] == "claude-code"), "{asked:?}");
     let toasts = said(&heard, "plugin.watcher.toast");
     assert!(toasts.iter().any(|t| t.contains("usage 1 60")), "{toasts:?}");
     assert!(toasts.iter().any(|t| t.contains("switch not_allowed")), "{toasts:?}");
-    // Its event, for its listener: heard. Another key's, or a service's
-    // event of the same name: not this listener's.
     tell(&mut app, "watcher", "zeron:usage.threshold", json!({ "listener": key, "data": { "remaining": 5 } }));
     tell(&mut app, "watcher", "zeron:usage.threshold", json!({ "listener": "w999", "data": { "remaining": 1 } }));
     tell(&mut app, "watcher", "usage.threshold", json!({ "remaining": 2 }));
@@ -4081,7 +3538,6 @@ end)
     assert_eq!(toasts.iter().filter(|t| t.contains("usage.threshold")).count(), 1, "{toasts:?}");
     assert!(toasts.iter().any(|t| t.contains("usage.threshold 5")), "{toasts:?}");
     assert!(!toasts.iter().any(|t| t.contains("never")), "{toasts:?}");
-    // What Zeron says of it (a listener failing, a loop stopped): its row says so.
     tell(&mut app, "watcher", "zeron:plugin.notice", json!({ "listener": "@notice", "data": { "notice": "Its usage.changed listener failed (3 times in a row): boom" } }));
     let problems = said(&heard, "plugin.watcher.problem");
     assert!(problems.iter().any(|p| p.contains("Its usage.changed listener failed (3 times in a row)")), "{problems:?}");
@@ -4148,11 +3604,6 @@ end)
     assert_eq!(app.error(), None);
 }
 
-/// Every copy of the SDK in this repository (Zeron's own plugins, the
-/// examples) is the canonical one (plugins-sdk/zeron.luau), byte for byte: a
-/// copy is signed into each plugin and Zeron's own ship as they lie, so a
-/// stale one goes out without the helpers the guide documents. Fix with
-/// `for f in apps/zgx/plugins-{builtin,dev}/*/zeron.luau; do cp apps/zgx/plugins-sdk/zeron.luau "$f"; done`.
 #[test]
 fn sdk_copies_match_canonical() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));

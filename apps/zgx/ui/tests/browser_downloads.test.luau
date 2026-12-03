@@ -1,9 +1,3 @@
--- The browser tab's downloads: a page's download opens the save dialog
--- with its name; while it saves, a line under the bar says how far, then
--- Saved with Show in Finder, and a × puts it away; a cancelled dialog
--- leaves nothing; a failure says why. On the panel in ui/panel_fixture.luau
--- (its page and its download stood in for).
-
 local function calls(app: any): string
 	return app:state("test_web_calls") or ""
 end
@@ -32,7 +26,6 @@ test("browser downloads: the save dialog, how far, Saved and Show in Finder, the
 	app:command("test.web_download")
 	app:frames(5)
 	expect(calls(app)).to_contain("download:ask:report.pdf")
-	-- (The stand-in's dialog answers at once: saving, nothing read yet.)
 	expect(line(app)).to_be("report.pdf, Saving…")
 	app:command("test.web_download_step")
 	app:frames(5)

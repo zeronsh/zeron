@@ -1,18 +1,9 @@
-// Builds the static site into dist/: the card's script, style and fonts, the
-// scenes' art and manifest (from apps/zgx), and for each mock member the
-// share page (/@u), the player (/@u/player), the public card (/cards/u) and
-// a place for its picture (/@u/card.png, made by images.mjs). Plus the index,
-// the embed test page and a _headers file (Cloudflare's format) with the
-// headers the player needs. `node tools/build.mjs [--site https://zeron.sh]`.
 import { cp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { artFor } from "../site/card.js";
 import { publicCard, renderEmbedTest, renderIndex, renderPlayer, renderShare, urlsFor } from "../site/pages.mjs";
 
-/** The static files a card page needs, into `into` (served at /card): the
- * script, the page script, the style, the fonts and the art with its
- * manifest. The edge's deploy copies the same into its public/ folder. */
 export async function copyAssets(into) {
   await mkdir(into, { recursive: true });
   for (const f of ["card.js", "card-page.js", "card.css"]) await cp(join(root, "site", f), join(into, f));
@@ -29,7 +20,6 @@ const arg = (name, fallback) => {
   return i >= 0 ? process.argv[i + 1] : fallback;
 };
 
-// The player's CSP: no scripts but its own, framed only by X and itself.
 const FRAME_ANCESTORS = "frame-ancestors 'self' https://x.com https://*.x.com https://twitter.com https://*.twitter.com";
 export const PLAYER_CSP = `default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; ${FRAME_ANCESTORS}`;
 export const PAGE_CSP = `default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-ancestors 'self'`;
@@ -49,12 +39,6 @@ export async function build({ site = "" } = {}) {
     await writeFile(join(dir, "player", "index.html"), renderPlayer(card, urls));
     await writeFile(join(dist, "cards", `${m.username}.json`), JSON.stringify(card));
   }
-  // The gallery's cards as comparison fixtures (tools/fixtures/gallery.json):
-  // players only, under /_gallery, with their taglines and badge styles.
-  // The gallery's cards as comparison fixtures (tools/fixtures/gallery.json):
-  // players only, under /_gallery, with their taglines, badge styles and art
-  // inline (fields the public card doesn't carry, so these pages render the
-  // data block themselves).
   const fixtures = JSON.parse(await readFile(join(here, "fixtures", "gallery.json"), "utf8")).members;
   for (const m of fixtures) {
     const card = { ...publicCard({ ...m, firstName: m.displayName ?? m.firstName }), tagline: m.tagline, badges: m.badges, art: artFor(manifest, m.scene, "/card/art") };

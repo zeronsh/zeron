@@ -1,23 +1,15 @@
-//! Charts as vector paint in the chart's own coordinates: the desktop's
-//! domains, ticks, label thinning and marks (`crates/ui/src/visuals.rs`).
-//! The legend band above the plot doubles as the readout while a finger
-//! scrubs the plot (the desktop's hover).
-
 use zeron_visual::{Align, Chart, ChartKind, TextSize, Weight};
 
 use super::Rgba;
 use super::paint::{Face, Paint, TextCtx};
 use super::palette::Palette;
 
-/// Gaps between the plot and its axis labels.
 const AXIS_GAP: f32 = 8.0;
-/// Between the legend band and the plot.
 pub(crate) const LEGEND_GAP: f32 = 8.0;
 const LEGEND_GAP_X: f32 = 14.0;
 const LEGEND_GAP_Y: f32 = 2.0;
 const SWATCH: f32 = 8.0;
 
-/// What a finger over the plot picks out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) struct Hover {
     pub category: Option<usize>,
@@ -118,7 +110,6 @@ fn show_legend(chart: &Chart) -> bool {
     chart.legend && chart.series.len() > 1 && chart.series.iter().any(|s| !s.name.is_empty())
 }
 
-/// Legend entries flowed into rows at `width`: (x, row) per entry.
 fn flow(widths: &[f32], width: f32) -> Vec<(f32, usize)> {
     let (mut x, mut row) = (0.0f32, 0usize);
     widths
@@ -135,8 +126,6 @@ fn flow(widths: &[f32], width: f32) -> Vec<(f32, usize)> {
         .collect()
 }
 
-/// The legend band's height at `width` (one line when there's no legend,
-/// kept for the readout).
 pub(crate) fn legend_height(
     ctx: &mut TextCtx,
     _palette: &Palette,
@@ -157,7 +146,6 @@ pub(crate) fn legend_height(
 }
 
 struct Plan {
-    /// x, y, w, h in chart coordinates.
     plot: [f32; 4],
     lo: f64,
     hi: f64,
@@ -181,8 +169,6 @@ fn plan(ctx: &mut TextCtx, chart: &Chart, width: f32, legend: f32) -> Plan {
         (0.0, 1.0, Vec::new())
     };
     let n = categories(chart).max(1);
-    // The left gutter fits the widest value tick, or the category labels on
-    // a horizontal bar chart.
     let left = if horizontal {
         chart
             .x
@@ -205,7 +191,6 @@ fn plan(ctx: &mut TextCtx, chart: &Chart, width: f32, legend: f32) -> Plan {
         (width - left - right).max(0.0),
         (legend + LEGEND_GAP + chart.height - bottom - top).max(0.0),
     ];
-    // Thin the category labels until they don't collide.
     let label_stride = if horizontal || scatter {
         1
     } else {
@@ -230,7 +215,6 @@ fn plan(ctx: &mut TextCtx, chart: &Chart, width: f32, legend: f32) -> Plan {
     }
 }
 
-/// What's under (x, y) in chart coordinates.
 pub(crate) fn hover_at(
     ctx: &mut TextCtx,
     chart: &Chart,
@@ -250,7 +234,6 @@ pub(crate) fn hover_at(
             for (p, (vx, vy)) in series.points.iter().enumerate() {
                 let sx = px + pw * ((vx - plan.x_lo) / (plan.x_hi - plan.x_lo)) as f32;
                 let sy = py + ph * (1.0 - ((vy - plan.lo) / (plan.hi - plan.lo)) as f32);
-                // A fingertip, not a cursor: a wider catch than the desktop's.
                 let d = (sx - x).hypot(sy - y);
                 if d < 24.0 && best.is_none_or(|(bd, _, _)| d < bd) {
                     best = Some((d, s, p));
@@ -278,7 +261,6 @@ pub(crate) fn hover_at(
     }
 }
 
-/// The whole chart (legend band and plot) at `width`.
 pub(crate) fn paint(
     ctx: &mut TextCtx,
     palette: &Palette,
@@ -294,8 +276,6 @@ pub(crate) fn paint(
     out
 }
 
-/// One entry in the legend band: a series (swatch, name, value while
-/// scrubbing) or a readout line.
 struct LegendItem {
     swatch: Option<Rgba>,
     name: String,
@@ -327,8 +307,6 @@ fn paint_legend(
     hover: Hover,
 ) {
     let line = ctx.line_height(TextSize::Sm);
-    // Readout first (the hovered category, or the hovered point's values),
-    // then series entries with their values while scrubbing.
     let mut items: Vec<LegendItem> = Vec::new();
     if let Some(label) = hover.category.and_then(|i| chart.x.get(i)) {
         items.push(LegendItem::text(
@@ -371,7 +349,6 @@ fn paint_legend(
         .floor()
         .max(1.0) as usize;
     for ((x, row), item) in flow(&widths, width).into_iter().zip(&items) {
-        // What doesn't fit the band is dropped (the band's height is fixed).
         if row >= rows {
             break;
         }
@@ -423,7 +400,6 @@ fn paint_plot(
     let vx = |v: f64| ox + pw * value_t(v);
     let (grid, muted) = (palette.border, palette.muted);
 
-    // Gridlines and value ticks.
     for tick in &plan.ticks {
         let label = chart.format.format(*tick);
         if horizontal {
@@ -557,7 +533,6 @@ fn paint_plot(
             let base = vy(0.0f64.clamp(plan.lo, plan.hi));
             for series in &chart.series {
                 let color = palette.color(series.color);
-                // Gaps split a series into runs.
                 let mut runs: Vec<Vec<[f32; 2]>> = vec![Vec::new()];
                 for (i, v) in series.values.iter().enumerate() {
                     match v {

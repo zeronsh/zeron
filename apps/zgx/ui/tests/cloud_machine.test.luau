@@ -1,14 +1,6 @@
--- A chat's Cloud machine on its composer. First what's said and offered
--- (screens/chat/cloud_machine, pure functions); then, on ui/chat_fixture.luau
--- with the edge answered by ui/cloud_stub.luau, what the composer does with it:
--- its state on the notice line, the one alert in the tray behind the pill, the
--- sizes it opens to, and what a pick asks of the host. Settings → Cloud's
--- default size is on ui/shell_fixture.luau.
-
 local logic = require("../screens/chat/cloud_machine")
 local TurnState = require("../screens/chat/turn_state")
 
--- (All findable by one filter: `zgx test ui "Cloud machine:"`.)
 local named_test = test
 local function test(name: string, body: () -> ())
 	named_test(`Cloud machine: {name}`, body)
@@ -46,8 +38,6 @@ local function row_named(p: any, id: string): any
 	return nil
 end
 
--- ── What's said ────────────────────────────────────────────────────────────
-
 test("the rate reads as the edge gives it, with no trailing places", function()
 	expect(logic.rate(1)).to_be("1×")
 	expect(logic.rate(0.5)).to_be("0.5×")
@@ -73,8 +63,6 @@ test("each state has its own line, and an alert's state leaves the line to it", 
 	expect((logic.line(session({ state = "starting" })) :: any).spinner).to_be(true)
 	expect(text({ state = "provisioning" })).to_be("Starting a Cloud machine…")
 	expect(text({ state = "stopping" })).to_be("Its Cloud machine is going to sleep…")
-	-- (Up, it has nothing to say: a notice is an alert, in the pill for as long
-	-- as the chat's open.)
 	expect(text({ state = "ready" })).to_be(nil)
 	expect(text({ state = "error", error = "No room" })).to_be(nil)
 	expect(text({ state = "data_expired" })).to_be(nil)
@@ -95,9 +83,7 @@ test("a machine up that installs a release before it answers says so, until it's
 	expect(updating.text).to_be("Updating its Cloud machine…")
 	expect(updating.spinner).to_be(true)
 	expect(logic.line(session({ state = "ready" }))).to_be(nil)
-	-- (Said as it wakes too, should the stage come before ready does.)
 	expect((logic.line(session({ state = "starting", stage = "updating" })) :: any).text).to_be("Updating its Cloud machine…")
-	-- A stage left on a machine gone to sleep is not this.
 	expect((logic.line(session({ state = "sleeping", stage = "updating" })) :: any).text).to_be("Cloud machine asleep — it wakes when you send")
 end)
 
@@ -106,10 +92,8 @@ test("a wake far slower than normal says so plainly, until it's up", function()
 	expect(slow.text).to_be("Waking its Cloud machine is taking longer than usual…")
 	expect(slow.spinner).to_be(true)
 	expect(slow.tone).to_be(nil)
-	-- Up with no engine heard from yet: still slow.
 	expect((logic.line(session({ state = "ready", stage = "slow" })) :: any).text).to_be("Waking its Cloud machine is taking longer than usual…")
 	expect(logic.line(session({ state = "ready" }))).to_be(nil)
-	-- It raises no alert: it isn't a failure.
 	expect(alert_of(session({ state = "starting", stage = "slow" }))).to_be(nil)
 end)
 
@@ -122,7 +106,6 @@ test("a chat whose machine rebuilt its store says so quietly, until put away", f
 	expect(a.dismissable).to_be(true)
 	expect(a.action).to_be(nil)
 	expect(logic.deck_alert(a, nil).tone).to_be("info")
-	-- Put away: gone, for that rebuild.
 	local map = logic.dismiss({}, "c1", a.kind, a.level)
 	local function with(m: any): any
 		return function(kind: string, level: string): boolean
@@ -130,14 +113,11 @@ test("a chat whose machine rebuilt its store says so quietly, until put away", f
 		end
 	end
 	expect(alert_of(session({ state = "ready", restored = at }), { dismissed = with(map) })).to_be(nil)
-	-- Kept as long as that rebuild is news; a later one says so again.
 	expect(logic.settle(map, session({ state = "ready", restored = at }), NOW)).to_be(map)
 	expect((alert_of(session({ state = "ready", restored = NOW - 60 }), { dismissed = with(map) }) :: any).kind).to_be("restored")
 	local moved = logic.settle(map, session({ state = "ready", restored = NOW - 60 }), NOW)
 	expect(moved.c1).to_be(nil)
-	-- A week on, it isn't news.
 	expect(alert_of(session({ state = "ready", restored = NOW - 8 * DAY }))).to_be(nil)
-	-- Anything worth acting on comes first.
 	local warn = { used = 41, capacity = 50, level = "warn" }
 	expect((alert_of(session({ state = "ready", restored = at, disk = warn })) :: any).kind).to_be("disk")
 end)
@@ -151,8 +131,6 @@ end)
 test("an unknown reason a machine can't wake isn't called disk_too_small", function()
 	expect(alert_of(session({ wake_blocked = { reason = "something_new" } }))).to_be(nil)
 end)
-
--- ── One alert at a time ────────────────────────────────────────────────────
 
 test("alerts never compete: the worst is the one raised", function()
 	local warn = { used = 41, capacity = 50, level = "warn" }
@@ -228,8 +206,6 @@ test("files gone says the conversation is kept, and where a fresh machine comes 
 	expect(a.action).to_be("fresh")
 end)
 
--- ── The sizes ──────────────────────────────────────────────────────────────
-
 test("every size is listed; those too small are disabled and say what they hold", function()
 	local s = session({ wake_blocked = { reason = "disk_too_small", needed = 150 } })
 	local p = logic.picker(s, MACHINES, alert_of(s))
@@ -241,7 +217,6 @@ test("every size is listed; those too small are disabled and say what they hold"
 	expect(large.specs).to_be("4 vCPU · 16 GB memory · 111 GB disk")
 	expect(large.rate).to_be("2× credits")
 	expect(row_named(p, "small").reason).to_be("holds 20 GB")
-	-- The one in use says so, not what it holds.
 	expect(row_named(p, "default").disabled).to_be(true)
 	expect(row_named(p, "default").current).to_be(true)
 	expect(row_named(p, "default").reason).to_be("Current")
@@ -263,7 +238,6 @@ test("nothing big enough says so and offers a new chat, its files left alone", f
 	for _, r in p.rows do
 		expect(r.disabled).to_be(true)
 	end
-	-- (It doesn't go on asking for a pick there's no way to make.)
 	expect(p.body).to_be("This chat's machine can't wake: it needs 900 GB of disk.")
 	expect(p.note).to_contain("No machine holds the 900 GB")
 	expect(p.note).to_contain("this chat and its files stay as they are")
@@ -293,7 +267,6 @@ test("a machine in a turn waits for it to end before it restarts", function()
 	local p = logic.picker(s, MACHINES, alert_of(s), { running = true })
 	expect(row_named(p, "xlarge").disabled).to_be(true)
 	expect(row_named(p, "xlarge").reason).to_be("after this turn")
-	-- (Nothing's lost by waiting, so it isn't "nothing fits".)
 	expect(p.none_fit).to_be(false)
 end)
 
@@ -305,11 +278,8 @@ test("the default's rows are every size on the grid, the one chosen Current", fu
 	expect(rows[4].trail).to_be(nil)
 	expect(rows[3].current).to_be(true)
 	expect(rows[3].trail).to_be("Current")
-	-- (Nothing's out of reach as a default.)
 	expect((rows[1] :: any).disabled).to_be(nil)
 end)
-
--- ── The working word ───────────────────────────────────────────────────────
 
 local function turn(fields: any): string?
 	local t: any = { streaming = true, live = false, started = NOW - 120, now = NOW }
@@ -329,7 +299,6 @@ end)
 test("a reply its host stopped reporting reads as interrupted, not working", function()
 	expect(turn({})).to_be("Interrupted")
 	expect(turn({ cloud = session({ state = "ready" }) })).to_be("Interrupted")
-	-- (Just begun, it may be heard of before its session says so.)
 	expect(turn({ started = NOW - 5 })).to_be(nil)
 	expect(turn({ started = NOW - TurnState.GRACE - 1 })).to_be("Interrupted")
 end)
@@ -352,7 +321,6 @@ end)
 test("a prompt on its way says its machine is waking, and otherwise keeps Sending", function()
 	expect(turn({ sending = true })).to_be(nil)
 	expect(turn({ sending = true, cloud = session({ state = "starting" }) })).to_be("Waking its Cloud machine…")
-	-- Asleep, the send wakes it: said at once, before the edge says so.
 	expect(turn({ sending = true, cloud = session({ state = "sleeping" }) })).to_be("Waking its Cloud machine…")
 	expect(turn({ sending = true, host_unreachable = true })).to_be(nil)
 end)
@@ -373,21 +341,15 @@ test("a prompt's machine coming up is its first setup step, starting or waking, 
 	expect(new.step).to_be("start")
 	expect(new.text).to_be("Starting a Cloud machine…")
 	expect(new.summary).to_be("Set up the Cloud machine")
-	-- Not known yet (a new chat's): starting.
 	expect(step({ state = "provisioning", unknown = true }).text).to_be("Starting a Cloud machine…")
 	expect(step(session({ state = "starting", stage = "clone" })).text).to_be("Waking its Cloud machine — cloning the repository…")
 	expect(step(session({ state = "starting", stage = "slow" })).step).to_be("wake")
-	-- Up, it says nothing; a failure, nothing either (the deck says why).
 	expect(step(session({ state = "ready" }))).to_be(nil)
 	expect(step(session({ state = "error" }))).to_be(nil)
 	expect(step(session({ state = "sleeping" }), { wake_failed = true })).to_be(nil)
 	expect(step(session({ state = "data_expired" }))).to_be(nil)
-	-- One that can't wake holds the send (the deck says so): nothing spins.
 	expect(step(session({ state = "sleeping", wake_blocked = { reason = "disk_too_small", needed = 150 } }))).to_be(nil)
-	-- Still uploading its files in the outbox: nothing's gone to the machine.
 	expect(step(session({ state = "sleeping" }), { held = true })).to_be(nil)
-	-- The machine's own setup steps under it say how it's coming up: their
-	-- reply's foot doesn't say it again.
 	local function foot(s: any): any
 		return TurnState.of({ streaming = true, live = false, now = NOW, cloud = s, setup = true } :: any)
 	end
@@ -399,13 +361,9 @@ end)
 test("a send's machine step stays from its start until the machine's own steps come", function()
 	local starting = TurnState.of({ streaming = true, sending = true, live = false, now = NOW, cloud = session({ state = "provisioning" }) } :: any)
 	expect(starting and starting.step).to_be("start")
-	-- Up: nothing more to say of it, so the step it showed stays (not
-	-- "Sending…" before the machine's own steps).
 	local up: any = { streaming = true, sending = true, live = false, now = NOW, cloud = session({ state = "ready" }) }
 	expect(TurnState.of(up)).to_be(nil)
 	expect(TurnState.keep_step(starting, TurnState.of(up), up)).to_be(starting)
-	-- Never one not shown before (a send to a machine already up), nor past
-	-- a failed wake, a reply begun, or a machine gone to sleep.
 	expect(TurnState.keep_step(nil, nil, up)).to_be(nil)
 	expect(TurnState.keep_step(starting, nil, table.clone(up) :: any)).to_be(starting)
 	local failed = table.clone(up)
@@ -416,7 +374,6 @@ test("a send's machine step stays from its start until the machine's own steps c
 	expect(TurnState.keep_step(starting, nil, replied)).to_be(nil)
 	local asleep: any = { streaming = true, sending = true, live = false, now = NOW, cloud = session({ state = "error" }) }
 	expect(TurnState.keep_step(starting, nil, asleep)).to_be(nil)
-	-- What else is said takes its place.
 	local updating = { text = "Updating its Cloud machine…", spinner = true, step = "wake" }
 	expect(TurnState.keep_step(starting, updating :: any, up)).to_be(updating)
 end)
@@ -429,12 +386,9 @@ end)
 test("a prompt waiting on a machine that updates first says so", function()
 	expect(turn({ sending = true, cloud = session({ state = "ready", stage = "updating" }) })).to_be("Updating its Cloud machine…")
 	expect(turn({ sending = true, cloud = session({ state = "ready" }) })).to_be(nil)
-	-- A turn it was cut off in waits for the update too.
 	expect(turn({ cloud = session({ state = "ready", stage = "updating" }) })).to_be("Resuming — updating its Cloud machine…")
 	expect(turn({ cloud = session({ state = "ready" }) })).to_be("Interrupted")
 end)
-
--- ── Held sends and long waits ──────────────────────────────────────────────
 
 test("asleep is quiet, until there's something to send", function()
 	local s = session({ state = "sleeping" })
@@ -478,7 +432,6 @@ test("what's on its way is read from the engine's waiting messages, past ones le
 	expect(#waiting).to_be(1)
 	expect(waiting[1].at).to_be(now - 3 * DAY)
 	expect((failed :: any).message).to_be("m-c")
-	-- (An engine without it: nothing waits.)
 	local none, no_failure = logic.waiting_of(nil, now)
 	expect(#none).to_be(0)
 	expect(no_failure).to_be(nil)
@@ -497,13 +450,9 @@ test("what waited long is said before a waking machine runs it", function()
 	local queued = alert_of(session({ state = "sleeping" }), { queued_old = { count = 2, age = 3 * 86400 } })
 	expect(queued.kind).to_be("queued_old")
 	expect(queued.title).to_be("2 queued messages send when it wakes")
-	-- (Up, its queue runs as turns end: nothing to warn of.)
 	expect(alert_of(session({ state = "ready" }), { queued_old = { count = 2, age = 3 * 86400 } })).to_be(nil)
-	-- Worse things first.
 	expect(alert_of(session({ state = "error" }), { queued_old = { count = 1, age = 2 * 86400 } }).kind).to_be("failed")
 end)
-
--- ── As the deck takes it ───────────────────────────────────────────────────
 
 local function deck(fields: any, opts: any?, picks: any?): any
 	local s = session(fields)
@@ -522,7 +471,6 @@ test("the alert reaches the deck with every size under it, those too small disab
 	expect(large.title).to_be("Large")
 	expect(large.disabled).to_be(true)
 	expect(large.action).to_be(nil)
-	-- The cells say only what it is; the trailing slot says why it's out of reach.
 	expect(table.concat(large.cells, "|")).to_be("4 vCPU|16 GB memory|111 GB disk|2× credits")
 	expect(large.trail).to_be("holds 111 GB")
 	expect(xlarge.disabled).to_be(false)
@@ -573,8 +521,6 @@ test("nothing big enough: its way on is the new chat", function()
 	expect(d.note).to_contain("No machine holds the 900 GB")
 end)
 
--- ── Dismissal ──────────────────────────────────────────────────────────────
-
 test("put away stays away until the level worsens", function()
 	local map = logic.dismiss({}, "c1", "disk", "warn")
 	expect(logic.dismissed(map, "c1", "disk", "warn")).to_be(true)
@@ -588,13 +534,10 @@ test("a level falling moves what's remembered with it", function()
 		return session({ state = "ready", disk = { used = 1, capacity = 50, level = level } })
 	end
 	local put = logic.dismiss({}, "c1", "disk", "critical")
-	-- Still critical: nothing moved, the same map.
 	expect(logic.settle(put, disk("critical"), NOW) == put).to_be(true)
-	-- Down to warn: warn stays away, critical is news again.
 	local lower = logic.settle(put, disk("warn"), NOW)
 	expect(logic.dismissed(lower, "c1", "disk", "warn")).to_be(true)
 	expect(logic.dismissed(lower, "c1", "disk", "critical")).to_be(false)
-	-- Clear: forgotten, so filling up again warns again.
 	local clear = logic.settle(lower, disk("ok"), NOW)
 	expect(clear.c1).to_be(nil)
 	expect(logic.dismissed(clear, "c1", "disk", "warn")).to_be(false)
@@ -610,8 +553,6 @@ test("an alert put away isn't raised, and the next one down is", function()
 	})
 	expect(a.kind).to_be("disk")
 end)
-
--- ── On the composer ────────────────────────────────────────────────────────
 
 local function cloud_calls(app: any): { string }
 	return (app:state("cloud_stub_calls") :: any) or {}
@@ -655,8 +596,6 @@ local function open_deck(app: any)
 	app:frames(10)
 end
 
--- The chat fixture's s2, on a Cloud machine, as the edge says `case`; the deck
--- opened as the person would, if `open`.
 local function on_cloud(case: string, open: boolean?): any
 	local app = mount("chat_fixture.luau")
 	app:resize(960, 760)
@@ -665,7 +604,6 @@ local function on_cloud(case: string, open: boolean?): any
 	app:command("cloud_stub.offer")
 	app:command(`cloud_stub.session.{case}`)
 	app:command("session_on_cloud")
-	-- (Past the reads' gap: the session as just set.)
 	app:wait("#never-shown", { timeout_ms = 300 })
 	app:frames(30)
 	if open then
@@ -680,7 +618,6 @@ local function to_case(app: any, case: string)
 	app:frames(30)
 end
 
--- A size's row in the deck.
 local function size(name: string): string
 	return in_deck(`role:listitem "{name}"`)
 end
@@ -695,7 +632,6 @@ test("nothing opens itself: each alert waits in the pill for the person", functi
 	end
 end)
 
--- The glyphs: the tab's, and any an alert's row wears of its own.
 local function glyphs_in(app: any, sel: string, indent: string): number
 	local n = 0
 	for line in app:tree(sel):gmatch("[^\n]+") do
@@ -735,7 +671,6 @@ test("asleep raises no pill of its own; with a draft, it's said", function()
 	app:type('role:textbox "Message"', "Ship it")
 	app:frames(10)
 	expect(app:has('role:button "Open Alerts"')).to_be(true)
-	-- Let go of the draft: quiet again.
 	app:fill('role:textbox "Message"', "")
 	app:frames(10)
 	expect(app:has('role:button "Open Alerts"')).to_be(false)
@@ -779,7 +714,6 @@ test("a machine that's up says nothing, and the deck goes", function()
 	expect(app:has('role:button "Open Alerts"')).to_be(false)
 	expect(app:has('role:tab "Fold Alerts"')).to_be(false)
 	expect(app:state("chat_tray")).to_be(nil)
-	-- Nor, with a draft, that it can't be reached.
 	app:type('role:textbox "Message"', "Ship it")
 	app:frames(10)
 	expect(app:has('role:button "Open Alerts"')).to_be(false)
@@ -805,14 +739,12 @@ test("wake-blocked opens to what it needs and every size", function()
 	local app = on_cloud("blocked", true)
 	expect(showing(app, in_deck('~"Machine can\'t wake"'))).to_be(true)
 	expect(showing(app, in_deck('~"it needs 150 GB of disk"'))).to_be(true)
-	-- All four, the ones too small disabled, saying what they hold.
 	local large = app:tree(size("Large"))
 	expect(string.match(large, "[^\n]+")).to_contain("disabled")
 	expect(app:has(`{size("Large")} >> ~"holds 111 GB"`)).to_be(true)
 	expect(app:has(`{size("Large")} >> ~"2× credits"`)).to_be(true)
 	expect(app:has(`{size("Large")} >> role:button`)).to_be(false)
 	expect(app:has(`{size("Small")} >> ~"holds 20 GB"`)).to_be(true)
-	-- The one in use reads as current, and isn't dimmed like the rest.
 	expect(app:has(`{size("Standard")} >> ~"Current"`)).to_be(true)
 	expect(app:has(`{size("Standard")} >> ~"holds"`)).to_be(false)
 	local xlarge = app:tree(size("Extra large"))
@@ -821,15 +753,10 @@ test("wake-blocked opens to what it needs and every size", function()
 		expect(app:has(`{size("Extra large")} >> ~"{cell}"`)).to_be(true)
 	end
 	expect(app:has(`{size("Extra large")} >> ~"5.56× credits"`)).to_be(true)
-	-- It can't be let go: it's in the way until it's dealt with.
 	expect(app:has(in_deck('role:button ~"Dismiss"'))).to_be(false)
 	expect(app:error()).to_be(nil)
 end)
 
--- Each size row's cells and trailing words, by their edges, as the tree lays
--- them out, and the row's own box. (Its name is its label: the tree doesn't list
--- it again. What it lines up with is the first cell, which only stays put while
--- the name's column does.)
 local function grid_rows(app: any): { any }
 	local rows: { any } = {}
 	local at: any = nil
@@ -859,9 +786,6 @@ test("the sizes are a grid: every column on one line, at every width, nothing pa
 			app:frames(20)
 			local rows = grid_rows(app)
 			expect(#rows).to_be(4)
-			-- As many cells in each row, each ending on its column's line. (A row
-			-- with words in its trailing slot has those after them; one with a
-			-- pick, a button rather than a text.)
 			local cells = math.huge
 			for _, r in rows do
 				cells = math.min(cells, #r.texts)
@@ -870,7 +794,6 @@ test("the sizes are a grid: every column on one line, at every width, nothing pa
 				for c = 1, cells do
 					expect(r.texts[c].right).to_be(rows[1].texts[c].right)
 				end
-				-- Nothing runs past the row, whatever's in its trailing slot.
 				for _, t in r.texts do
 					expect(t.right <= r.right).to_be(true)
 				end
@@ -886,7 +809,6 @@ test("short of room the columns go in order, from every row at once", function()
 		app:resize(width, 760)
 		app:wait("#never-shown", { timeout_ms = 120 })
 		app:frames(20)
-		-- (Extra large: cells alone, its slot's a button.)
 		for _, r in grid_rows(app) do
 			if r.name == "Extra large" then
 				return #r.texts
@@ -897,7 +819,6 @@ test("short of room the columns go in order, from every row at once", function()
 	local wide, narrower = shown_cells(960), shown_cells(560)
 	expect(wide).to_be(4)
 	expect(narrower < wide).to_be(true)
-	-- The disk's the last of them to go.
 	shown_cells(480)
 	expect(app:has(`{size("Extra large")} >> ~"400 GB disk"`)).to_be(true)
 end)
@@ -923,7 +844,6 @@ test("picking a size that fits wakes the chat on it; it's asleep already, so no 
 	app:frames(30)
 	expect(asked(app, "cloud.wake:s2:xlarge")).to_be(true)
 	expect(asked_like(app, "cloud.sleep:")).to_be(0)
-	-- It's waking now: the alert's gone, the notice says so.
 	expect(app:has(in_deck('~"Machine can\'t wake"'))).to_be(false)
 	expect(showing(app, in_deck('~"Waking its Cloud machine…"'))).to_be(true)
 end)
@@ -943,7 +863,6 @@ test("nothing big enough offers a new chat in its project, and wakes nothing", f
 	expect(showing(app, in_deck('~"No machine holds the 900 GB"'))).to_be(true)
 	expect(app:has(`{size("Extra large")} >> ~"holds 400 GB"`)).to_be(true)
 	expect(app:has(in_deck('role:button "Wake here"'))).to_be(false)
-	-- (No size to wake it on: it doesn't pretend otherwise.)
 	expect(app:has(in_deck('~"Pick a size"'))).to_be(false)
 	app:click(in_deck('role:button "Start a new chat"'))
 	app:frames(30)
@@ -957,22 +876,18 @@ test("the disk warning is put away until it worsens, not message by message", fu
 	local app = on_cloud("disk_warn", true)
 	expect(showing(app, in_deck('~"Disk 83% full"'))).to_be(true)
 	expect(showing(app, in_deck('~"42 of 50 GB on this chat\'s machine"'))).to_be(true)
-	-- It takes no modal: the composer's there to write in.
 	expect(app:has("role:dialog")).to_be(false)
 	app:type('role:textbox "Message"', "Still here")
 	app:click(in_deck('role:button "Dismiss Disk 83% full"'))
 	app:frames(30)
 	expect(app:has('role:button "Open Alerts"')).to_be(false)
-	-- Messages go by, and the same level reads again: still away.
 	to_case(app, "disk_warn")
 	expect(app:has('role:button "Open Alerts"')).to_be(false)
-	-- It worsens: back, in the pill.
 	to_case(app, "disk_critical")
 	expect(app:has('role:button "Open Alerts"')).to_be(true)
 	expect(app:state("chat_tray")).to_be(nil)
 	open_deck(app)
 	expect(showing(app, in_deck('~"Disk 96% full"'))).to_be(true)
-	-- All clear and full again: back too.
 	app:click(in_deck('role:button "Dismiss Disk 96% full"'))
 	app:frames(30)
 	to_case(app, "disk_ok")
@@ -985,7 +900,6 @@ test("the disk warning opens to the same sizes; a machine that's up sleeps, then
 	expect(app:has(`{size("Standard")} >> ~"Current"`)).to_be(true)
 	app:click(`{size("Large")} >> role:button "Move here"`)
 	app:frames(30)
-	-- In that order: the edge refuses a new size on a machine that's up.
 	local calls = table.concat(cloud_calls(app), ",")
 	local slept = string.find(calls, "cloud.sleep:s2", 1, true)
 	local woke = string.find(calls, "cloud.wake:s2:large", 1, true)
@@ -1013,9 +927,7 @@ test("files going soon is one quiet word; later on, only that it's asleep", func
 	expect(showing(app, in_deck('~"Cloud machine asleep"'))).to_be(true)
 	expect(app:has(in_deck('~"Its files are deleted"'))).to_be(false)
 	to_case(app, "expiring")
-	-- (On its row, and said in full under it.)
 	expect(showing(app, in_deck('role:listitem ~"Its files are deleted in 3 days"'))).to_be(true)
-	-- (Not two alerts for one machine.)
 	expect(app:has(in_deck('~"Cloud machine asleep"'))).to_be(false)
 	app:click(in_deck('role:button "Wake it now"'))
 	app:frames(30)
@@ -1037,9 +949,6 @@ test("files gone explains itself and offers a fresh machine", function()
 	local app = on_cloud("expired", true)
 	expect(showing(app, in_deck('role:listitem ~"The conversation is kept"'))).to_be(true)
 	expect(showing(app, in_deck('~"acme/atlas, on the same branch"'))).to_be(true)
-	-- (Its files are already gone: nothing to ask first. And not a wake: an
-	-- expired machine only comes back through the fresh route, on the size new
-	-- chats start on.)
 	app:click(in_deck('role:button "Start a fresh machine"'))
 	app:frames(30)
 	expect(asked(app, "cloud.retry:s2:default")).to_be(true)
@@ -1075,7 +984,6 @@ test("at rest, it reads the sessions rarely and draws nothing for them", functio
 	local app = on_cloud("sleeping")
 	local before = asked_like(app, "cloud.sessions")
 	app:wait("#never-shown", { timeout_ms = 3400 })
-	-- (Asleep isn't settling: no read in the close follow's 3 s.)
 	expect(asked_like(app, "cloud.sessions")).to_be(before)
 end)
 
@@ -1100,7 +1008,6 @@ test("the restored note sits in the deck until dismissed, and stays away", funct
 	app:click(in_deck('role:button "Dismiss This chat was restored from its server copy"'))
 	app:frames(30)
 	expect(app:has('role:button "Open Alerts"')).to_be(false)
-	-- Read again, the same rebuild: still away.
 	to_case(app, "restored")
 	expect(app:has('role:button "Open Alerts"')).to_be(false)
 end)
@@ -1122,12 +1029,10 @@ test("woken, it keeps following closely a while: an update is said only once it'
 	expect(asked_like(app, "cloud.sessions") > before).to_be(true)
 end)
 
--- The transcript's foot, under the newest reply: what it says.
 local function says(app: any, words: string): boolean
 	return app:has(`#transcript >> ~"{words}"`)
 end
 
--- s2 on Cloud as `case`, a reply under way, then its host gone quiet.
 local function stalled(case: string): any
 	local app = on_cloud(case)
 	app:command("start_reply")
@@ -1140,7 +1045,6 @@ end
 test("a reply whose machine went to sleep says so, not its working word", function()
 	local app = stalled("sleeping")
 	expect(says(app, "Interrupted — its Cloud machine went to sleep")).to_be(true)
-	-- (No working word beside it: that's what it stands in for.)
 	expect(app:has('#transcript >> "Working"')).to_be(false)
 	expect(app:error()).to_be(nil)
 end)
@@ -1208,7 +1112,6 @@ local function sent(app: any, words: string): boolean
 	return string.find(app:state("calls") or "", `send:s2:{words}`, 1, true) ~= nil
 end
 
--- The queue: from the folded pill, or, the deck open on another tab, its tab.
 local function open_queue(app: any)
 	if app:has('role:button "Open Queued"') then
 		app:click('role:button "Open Queued"')
@@ -1223,7 +1126,6 @@ test("a send to a machine that can't wake is held, shown queued, and the alert s
 	local app = on_cloud("blocked")
 	send_to(app, "Fix the flaky test")
 	expect(sent(app, "Fix the flaky test")).to_be(false)
-	-- (Kept: nothing to type again.)
 	open_queue(app)
 	local row = 'role:listitem ~"Fix the flaky test"'
 	expect(app:has(row)).to_be(true)
@@ -1231,7 +1133,6 @@ test("a send to a machine that can't wake is held, shown queued, and the alert s
 	app:click('role:tab "Open Alerts"')
 	app:frames(30)
 	expect(showing(app, in_deck('~"Your message will send once you pick a size"'))).to_be(true)
-	-- A size picked: it goes, on its own, once.
 	app:click(`{size("Extra large")} >> role:button "Wake here"`)
 	app:frames(30)
 	expect(sent(app, "Fix the flaky test")).to_be(true)
@@ -1245,7 +1146,6 @@ local function sends_of(app: any, words: string): number
 	return count
 end
 
--- A size picked with the next send refused: what was held is tried once.
 local function wake_refused(app: any, words: string)
 	send_to(app, words)
 	app:command("send_fails")
@@ -1258,7 +1158,6 @@ end
 test("a held message whose send is refused stays, and goes again by its Send", function()
 	local app = on_cloud("blocked")
 	wake_refused(app, "Try me")
-	-- Tried once, not again and again; still there, and said.
 	expect(sends_of(app, "Try me")).to_be(1)
 	expect(app:has([[~"didn't send"]])).to_be(true)
 	open_queue(app)
@@ -1266,7 +1165,6 @@ test("a held message whose send is refused stays, and goes again by its Send", f
 	expect(app:has(row)).to_be(true)
 	app:frames(60)
 	expect(sends_of(app, "Try me")).to_be(1)
-	-- The person sends it: once more, and it's gone.
 	app:click(`{row} >> role:button "Send next"`)
 	app:frames(30)
 	expect(sends_of(app, "Try me")).to_be(2)
@@ -1321,7 +1219,6 @@ test("every outbox send shows with Remove, uploading or stopped, and Remove take
 		expect(app:has(`{row} >> role:button "Remove"`)).to_be(true)
 		expect(app:has(`{row} >> role:button "Send next"`)).to_be(false)
 	end
-	-- Asked once whether the engine can, by a send that isn't there.
 	local _, asked = string.gsub(app:state("calls"), "remove_held:s2:zgx%-asks%-whether%-it%-can", "")
 	expect(asked).to_be(1)
 	app:hover(outbox_row("Gave up"))
@@ -1378,7 +1275,6 @@ test("a held message goes as soon as a size is picked, however long it waited", 
 	send_to(app, "From before")
 	app:command("cloud_stub.age_held")
 	app:frames(10)
-	-- Its row: why it waits, and Remove; nothing to send it by.
 	open_queue(app)
 	local row = 'role:listitem ~"From before"'
 	expect(app:tree(`{row} >> role:button "Waits for a size"`)).to_contain("disabled")
@@ -1398,7 +1294,6 @@ test("a message held ten days sends once, as new, once a size is picked", functi
 	send_to(app, "Ten days on")
 	app:command("cloud_stub.age_held_ten_days")
 	app:frames(10)
-	-- Past any message's week, and still held: nothing let it go.
 	open_queue(app)
 	expect(app:has('role:listitem ~"Ten days on"')).to_be(true)
 	expect(sent(app, "Ten days on")).to_be(false)
@@ -1409,10 +1304,8 @@ test("a message held ten days sends once, as new, once a size is picked", functi
 	local calls = app:state("calls")
 	local _, count = string.gsub(calls, "send:s2:Ten days on", "")
 	expect(count).to_be(1)
-	-- Sent without the time it was written: its clock starts now.
 	expect(calls).never.to_contain("stamped:Ten days on")
 	expect(app:has('role:listitem ~"Ten days on"')).to_be(false)
-	-- And nothing sends it again: not another wake, not a reload of the hold.
 	app:command("cloud_stub.session.ready")
 	app:frames(30)
 	local _, after = string.gsub(app:state("calls"), "send:s2:Ten days on", "")
@@ -1460,12 +1353,9 @@ test("a message the store refused says why in the chat, and goes again from ther
 	expect(app:state("calls")).to_contain("retry:s2:m-o1")
 end)
 
--- ── Settings → Cloud ───────────────────────────────────────────────────────
-
 local PAGE = "#settings-page"
 local NAV = "#settings-nav"
 
--- (A radio's line says "checked" or "unchecked": one contains the other.)
 local function chosen_size(app: any, name: string): boolean
 	local line = string.match(app:tree(`{PAGE} >> role:radiogroup "Default machine" >> role:radio "{name}"`), "[^\n]+") or ""
 	return string.find(line, " unchecked", 1, true) == nil and string.find(line, " checked", 1, true) ~= nil
@@ -1504,7 +1394,6 @@ test("Settings → Cloud lists every size with its rate, none held back", functi
 	expect(chosen_size(app, "Extra large")).to_be(false)
 end)
 
--- Each size row's cell texts' right edges, in Settings.
 local function settings_cells(app: any): { { number } }
 	local rows: { { number } } = {}
 	local at: { number }? = nil
@@ -1585,15 +1474,10 @@ test("an old edge offers no choice, and no section", function()
 	expect(app:has(`{PAGE} >> ~"credits used"`)).to_be(true)
 end)
 
--- ── A send's machine coming up, in the transcript ─────────────────────────
-
--- A step's tool row under the prompt (ds/activity's, the reply's own): its
--- words, findable in the transcript.
 local function step_row(words: string): string
 	return `#transcript >> role:button "{words}"`
 end
 
--- Sent, a frame or two on: what shows at once.
 local function send_now(app: any, words: string)
 	app:type('role:textbox "Message"', words)
 	app:key("Enter")

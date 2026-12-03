@@ -46,12 +46,6 @@ import kotlin.coroutines.cancellation.CancellationException
 
 private const val CLOUD = "cloud"
 
-/**
- * Settings → Providers (iOS `ProvidersViewController`), as on the desktop:
- * pick a device (a computer or Cloud), then turn its agents on or off and
- * choose the account each runs on. A computer's agents and logins live on
- * that computer; Cloud's live in its vault.
- */
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 fun ProvidersScreen(model: AppModel, target: String?, onBack: () -> Unit, onOpenAccounts: (AccountsTarget) -> Unit, onOpenCloud: () -> Unit) {
@@ -65,12 +59,10 @@ fun ProvidersScreen(model: AppModel, target: String?, onBack: () -> Unit, onOpen
     val computers = workspace?.devices.orEmpty().filter { it.isExecutionHost }
     val cloudOffered = model.cloudOffered
 
-    // The device shown: the one asked for, else the last one, else a computer online.
     var selected by remember {
         val remembered = prefs.getString("providersDevice", null)?.takeIf { r -> r == CLOUD || computers.any { it.id == r } }
         mutableStateOf(target ?: remembered ?: computers.firstOrNull { it.online }?.id ?: computers.firstOrNull()?.id ?: CLOUD)
     }
-    // Remembered Cloud, but this account isn't offered it: a computer.
     if (selected == CLOUD && !model.isDemo && cloud.info != null && !cloud.available && computers.isNotEmpty()) selected = computers.first().id
     val onCloud = selected == CLOUD
     val device = computers.firstOrNull { it.id == selected }
@@ -109,7 +101,6 @@ fun ProvidersScreen(model: AppModel, target: String?, onBack: () -> Unit, onOpen
         loadAccounts(id)
     }
 
-    // Each device on first show; back from an agent's accounts re-reads them.
     LaunchedEffect(selected, client) { load(selected) }
 
     fun select(id: String) {
@@ -145,7 +136,6 @@ fun ProvidersScreen(model: AppModel, target: String?, onBack: () -> Unit, onOpen
                 model.signInToCloud(context, agent)
                 view.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
             } catch (e: CancellationException) {
-                // The page was closed.
             } catch (e: Exception) {
                 model.toast(CloudStore.message(e))
             } finally {
@@ -168,7 +158,6 @@ fun ProvidersScreen(model: AppModel, target: String?, onBack: () -> Unit, onOpen
     ) {
         CloudPage("Providers", "Agents and their accounts on each device", onBack) {
             item("devices") {
-                // The device switcher: every computer that runs agents, then Cloud.
                 Row(
                     Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 8.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -203,7 +192,6 @@ fun ProvidersScreen(model: AppModel, target: String?, onBack: () -> Unit, onOpen
                                 logins == null -> failed[selected] ?: if (online) "Installed" else "Offline"
                                 else -> accountSummary(mine.firstOrNull { it.active }?.let(::deviceAccountTitle), mine.size, showsNone = rules.signsIn)
                             }
-                            // Every agent with logins opens its accounts — to add the first one too.
                             val opens = h.installed && (rules.signsIn || mine.isNotEmpty())
                             CloudRow(
                                 i, sorted.size, h.label, detail,
@@ -216,7 +204,6 @@ fun ProvidersScreen(model: AppModel, target: String?, onBack: () -> Unit, onOpen
                                             Switch(
                                                 checked = h.installed && h.offered,
                                                 onCheckedChange = { setEnabled(h, it) },
-                                                // The last agent standing stays on: new sessions need one.
                                                 enabled = online && h.installed && !(h.offered && enabledCount <= 1),
                                             )
                                             if (opens) Chevron()
@@ -244,7 +231,6 @@ fun ProvidersScreen(model: AppModel, target: String?, onBack: () -> Unit, onOpen
     }
 }
 
-/** Cloud's agents: each with the login (or key) it uses, or a way to sign in. */
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 private fun CloudAgentRows(
@@ -286,7 +272,6 @@ private fun CloudAgentRows(
 
 fun deviceAccountTitle(a: DeviceAccountInfo): String = a.email ?: a.displayName ?: if (a.apiKey) "API key" else "Account"
 
-/** "you@acme.dev · 2 accounts", "1 account", "No account". */
 fun accountSummary(active: String?, count: Int, showsNone: Boolean = true): String? = when {
     active != null && count > 1 -> "$active · $count accounts"
     active != null -> active

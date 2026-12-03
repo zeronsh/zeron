@@ -1,4 +1,3 @@
-/** Durable wake receipts. The opaque token fences ACKs against newer work. */
 export const NUDGE_PAGE = 64;
 export const NUDGE_CAP = 4096;
 export type PendingNudge = { chat_id: string; token: string };
@@ -17,8 +16,6 @@ export function enqueueNudge(sql: SqlStorage, chatId: string): boolean {
   const exists = [...sql.exec("SELECT 1 FROM pending_nudges WHERE chat_id=?", chatId)].length > 0;
   const count = [...sql.exec("SELECT count(*) AS n FROM pending_nudges")][0].n as number;
   if (!exists && count >= NUDGE_CAP) {
-    // Never silently discard an accepted wake. New senders retain their command
-    // and retry a 503; a durable reconciliation covers older best-effort senders.
     sql.exec("INSERT INTO nudge_reconcile VALUES (1,?) ON CONFLICT(id) DO UPDATE SET token=excluded.token", crypto.randomUUID());
     return false;
   }

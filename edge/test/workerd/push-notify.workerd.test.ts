@@ -54,7 +54,6 @@ describe("session notifications on a real RegistryRoom", () => {
       { kind: "chats", id: "c1", op: "upsert", hlc: hlc(), set: { title: "Fix login" } },
       session("working", null)
     ]);
-    // Heartbeat: nothing. Question, then completion: one each. Failure: off.
     await push(stub, [session("working", null)]);
     await push(stub, [session("awaitingInput", null)]);
     await push(stub, [session("working", null)]);
@@ -62,7 +61,6 @@ describe("session notifications on a real RegistryRoom", () => {
     await push(stub, [session("idle", "turn-1")]);
     await push(stub, [session("errored", "turn-1")]);
     const s = await stats(stub);
-    // No APNs key in tests: decided and logged, not sent.
     expect(s.pushConfigured).toBe(false);
     expect(s.pushLog.map((e) => [e.category, e.device, e.result])).toEqual([
       ["input", "ios-1", "not configured"],

@@ -1,22 +1,5 @@
 name: deploy
 
-# Autodeploy the edge Worker + Durable Objects (session/device rooms, R2,
-# WorkOS auth routes, Cloud control plane) on every push to main that touches
-# edge/, and the credential vault (edge/vault) — behind its own approval —
-# when edge/vault/ changes. Skips gracefully until the CLOUDFLARE_API_TOKEN
-# secret is configured (until then: `npm -C edge run deploy` from a
-# wrangler-authenticated machine).
-#
-# The token needs: Workers Scripts (edit), Workers Routes (edit) on zeron.sh,
-# Workers R2 Storage (edit), Workflows (edit). Account id is pinned in
-# edge/wrangler.jsonc. One-time setup: create the `vault-production`
-# environment (Settings → Environments) with required reviewers.
-#
-# The token is an environment secret, never a repository one: the edge,
-# landing and www-redirect jobs read it from `cloudflare`, the vault from
-# `vault-production`. Both environments admit main only, so a dispatch from
-# any other branch fails at those jobs instead of deploying it.
-
 on:
   push:
     branches: [main]
@@ -27,12 +10,6 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  # ── credential vault (edge/vault) ───────────────────────────────────────
-  # Its own deploy with its own approval: the `vault-production` GitHub
-  # environment carries required reviewers (and may hold its own
-  # CLOUDFLARE_API_TOKEN). Change detection lives in a separate, ungated job
-  # because an environment gate applies before a job's first step — folding
-  # detection into the gated job would ask for approval on every push.
   vault-changes:
     runs-on: ubuntu-latest
     outputs:
@@ -84,12 +61,6 @@ jobs:
         run: npx wrangler deploy
 
   edge:
-    # The edge's VAULT service binding needs the vault worker to exist, so a
-    # vault change deploys (and is approved) first. A skipped vault job (no
-    # vault change) must not block the edge: `!cancelled()` replaces the
-    # implicit success() gate, then we allow exactly success or skipped — a
-    # failed or rejected vault deploy, or failed change detection, stops the
-    # edge too.
     needs: [vault-changes, vault]
     if: >-
       !cancelled()
@@ -98,13 +69,10 @@ jobs:
     runs-on: ubuntu-latest
     environment: cloudflare
     env:
-      # `secrets` is not a valid context in step `if:` expressions — surface
-      # the token through job env and gate on that instead.
       CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          # `github.event.before` may precede several commits in a batched push.
           fetch-depth: 0
       - name: detect edge changes
         id: changed
@@ -138,8 +106,6 @@ jobs:
         if: steps.changed.outputs.changed == 'true'
         working-directory: edge
         run: npm test
-      # The member card pages' static files (apps/card-web/site, its art)
-      # into edge/public, which wrangler uploads as the worker's assets.
       - name: card assets
         if: steps.changed.outputs.changed == 'true'
         working-directory: edge
@@ -149,7 +115,6 @@ jobs:
         working-directory: edge
         run: npx wrangler deploy
 
-  # Static landing page (zeron.sh) — assets-only worker, no build step.
   landing:
     runs-on: ubuntu-latest
     environment: cloudflare
@@ -186,7 +151,6 @@ jobs:
         working-directory: apps/landing
         run: npx wrangler@4 deploy
 
-  # www.zeron.sh → zeron.sh 301 (see apps/www-redirect/wrangler.jsonc).
   www-redirect:
     runs-on: ubuntu-latest
     environment: cloudflare

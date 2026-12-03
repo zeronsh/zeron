@@ -1,12 +1,3 @@
-//! A picture pasted into the composer (a screenshot, an image editor's or a
-//! browser's copy): the clipboard holds pixels, not a file, and a message's
-//! attachments are files, so the host writes it out as a PNG and the
-//! composer carries that, as Zeron's composer does (`paste_image`).
-//!
-//!   chat.paste_image   the clipboard's image as a PNG in this app's own
-//!                      temporary folder: its path, or nil when the
-//!                      clipboard holds no image
-
 use std::{
     cell::RefCell,
     path::{Path, PathBuf},
@@ -34,14 +25,10 @@ pub fn install(host: &ScriptHost, platform: Rc<RefCell<Option<PlatformService>>>
     });
 }
 
-/// Where pasted pictures are kept until they're sent: this app's own folder
-/// in the system's temporary one.
 fn folder() -> PathBuf {
     std::env::temp_dir().join("zeron-zgx-pasted")
 }
 
-/// `pixels` (RGBA8, `w` by `h`) as a PNG of its own in `dir`, named for when
-/// it was pasted: its path.
 fn write_png(dir: &Path, w: u32, h: u32, pixels: &[u8]) -> Result<PathBuf, String> {
     if w == 0 || h == 0 || pixels.len() != w as usize * h as usize * 4 {
         return Err("The clipboard's picture is empty".into());
@@ -70,8 +57,6 @@ fn write_png(dir: &Path, w: u32, h: u32, pixels: &[u8]) -> Result<PathBuf, Strin
     Ok(path)
 }
 
-/// `work` on a thread of its own, its answer awaited here (None only if it
-/// panicked), as images.rs's.
 async fn off_thread<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Option<T> {
     let (tx, mut rx) = zgx::task::latest();
     std::thread::spawn(move || {

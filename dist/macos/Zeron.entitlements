@@ -4,8 +4,6 @@
 <dict>
 	<key>com.apple.security.device.audio-input</key>
 	<true/>
-	<!-- Files the user drops, pastes or picks (and the Downloads folder) stay
-	     readable under the hardened runtime, as in Zed (zed-industries/zed#43609). -->
 	<key>com.apple.security.files.user-selected.read-write</key>
 	<true/>
 	<key>com.apple.security.files.downloads.read-write</key>

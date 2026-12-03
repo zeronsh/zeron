@@ -1,10 +1,4 @@
 {
-  // The landing page's staging copy, at https://site-staging.zeron.sh: the
-  // same build as wrangler.jsonc deploys, on its own worker
-  // (zeron-landing-staging), which holds only that domain and so can never
-  // take zeron.sh.
-  // Deploy: `npx wrangler deploy -c wrangler.staging.jsonc` (it builds and
-  // tests first, as production's does).
   "$schema": "https://unpkg.com/wrangler/config-schema.json",
   "name": "zeron-landing-staging",
   "compatibility_date": "2026-07-01",

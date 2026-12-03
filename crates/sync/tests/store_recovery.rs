@@ -1,6 +1,3 @@
-//! A damaged `docs.sqlite3` is found at open, kept aside, and rebuilt with what
-//! can still be read, rather than failing every read of every chat for good.
-
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
@@ -8,8 +5,6 @@ use zeron_sync::DocsStore;
 
 const PAGE: u64 = 4096;
 
-/// A store with a few chats' snapshots, ledger entries, and enough outbox rows
-/// to span many pages, closed with everything in its main file.
 fn store_with_data(dir: &Path) {
     let store = DocsStore::open(dir).unwrap();
     for i in 0..5 {
@@ -28,7 +23,6 @@ fn pages(path: &Path) -> u64 {
     std::fs::metadata(path).unwrap().len() / PAGE
 }
 
-/// Overwrite page `n` (0-based) with garbage, as a torn restore would.
 fn smash_page(path: &Path, n: u64) {
     let mut file = std::fs::OpenOptions::new().read(true).write(true).open(path).unwrap();
     file.seek(SeekFrom::Start(n * PAGE)).unwrap();
@@ -68,7 +62,6 @@ fn a_damaged_page_is_found_and_the_rest_is_kept() {
     let dir = tempfile::tempdir().unwrap();
     store_with_data(dir.path());
     let path = dir.path().join("docs.sqlite3");
-    // Inside the outbox, past the small tables at the front.
     let n = pages(&path);
     assert!(n > 20, "the store spans {n} pages");
     smash_page(&path, n - 5);
@@ -79,12 +72,10 @@ fn a_damaged_page_is_found_and_the_rest_is_kept() {
     assert!(recovery.kept_at.exists(), "the damaged file is kept for diagnosis");
     assert_eq!(kept_copies(dir.path()).len(), 1);
     assert!(recovery.salvaged_rows > 5, "{recovery:?}");
-    // What lives in undamaged pages came across: every chat and the ledger.
     for i in 0..5 {
         assert_eq!(store.load_snapshot(&format!("chat-{i}")).unwrap(), Some(vec![i as u8; 300]));
         assert!(store.is_processed(&format!("cmd-{i}")).unwrap(), "cmd-{i}");
     }
-    // And it's a working store again.
     store.save_snapshot("chat-new", b"after").unwrap();
     assert_eq!(store.load_snapshot("chat-new").unwrap(), Some(b"after".to_vec()));
     drop(store);
@@ -140,7 +131,6 @@ fn a_read_that_hits_damage_while_running_is_noticed() {
     store_with_data(dir.path());
     let path = dir.path().join("docs.sqlite3");
     let store = DocsStore::open(dir.path()).unwrap();
-    // Damaged under a store that's already open, as a bad restore would be.
     let n = pages(&path);
     for page in 2..n {
         smash_page(&path, page);
@@ -165,7 +155,6 @@ fn a_sleep_leaves_the_database_file_whole_and_the_wal_empty() {
     assert!(std::fs::metadata(&wal).map(|m| m.len()).unwrap_or(0) > 0, "writes are in the WAL");
     assert!(store.flush_for_sleep());
     assert_eq!(std::fs::metadata(&wal).map(|m| m.len()).unwrap_or(0), 0);
-    // The file alone, as a snapshot would see it, is the whole store.
     let copy = tempfile::tempdir().unwrap();
     std::fs::copy(dir.path().join("docs.sqlite3"), copy.path().join("docs.sqlite3")).unwrap();
     let alone = DocsStore::open(copy.path()).unwrap();

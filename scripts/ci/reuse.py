@@ -1,42 +1,3 @@
-"""Skip CI jobs that already passed on exactly the same inputs.
-
-A job's result depends on the files it builds and reads, not on which commit
-they came from. plan.py fingerprints every suite's inputs in the tree being
-tested (for a pull request, the merge with the current main) and asks the
-Actions cache whether each of the suite's jobs already passed with that
-fingerprint. Jobs record a pass as their last step (a tiny cache entry keyed
-`<suite key>-<job>`); see the "Record the pass" steps in the suite workflows.
-
-A suite's inputs:
-
-  - COMMON: the workspace manifest and lockfile, the toolchain and ci.yml;
-  - SUITE_INPUTS: its workflow, the CI scripts and actions it runs (not the
-    planner and scheduler), and the non-Rust files it uses;
-  - for Rust suites, the directories of the workspace packages it tests and of
-    every workspace package those depend on (Cargo.toml path dependencies, of
-    every kind), plus any file outside those directories that their Rust
-    sources name with a relative path ("../../../dist/macos/Info.plist",
-    CARGO_MANIFEST_DIR.join("../harness/tests/fixtures")), found by scanning
-    the sources on every run.
-
-Git object ids identify the contents, so the fingerprint is the hash of the
-sorted (path, object id) list. The ids come from `git ls-tree` on the checked
-out commit: no file needs to be read except the Rust sources that are scanned.
-
-Which passes count: a pull request trusts its own earlier runs and main's (a
-fork only main's, unless CI_FORK_REUSE=own: its earlier runs could have
-forged a pass for the fingerprint of the commit it asks to merge); main
-trusts only main's; the merge queue, the last gate before main, reuses
-nothing. If a pull request changes a Rust build file no selected suite's
-fingerprint covers, nothing is reused either (fail closed).
-The `ci:full` label and manual runs reuse nothing.
-
-Two refinements: a suite's gated jobs and optional steps (plan.py's JOB_PATHS
-and FLAG_PATHS) are part of its fingerprint, since they change what its jobs
-check; and the workspace version (Cargo.toml) and the workspace packages'
-versions (Cargo.lock) are left out, since a version bump changes no code.
-"""
-
 from __future__ import annotations
 
 import fnmatch
@@ -52,9 +13,6 @@ VERSION = "v1"
 COMMON = [
     "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/**", ".github/workflows/ci.yml",
 ]
-# The CI files a suite runs. plan.py, admit.py, reuse.py and emergency.py decide
-# which suites run and when, not whether their tests pass, so they are no input
-# (a change to what a fingerprint means bumps VERSION instead).
 LINUX_SETUP = [".github/actions/linux-ci/**", "scripts/ci/apt-install.sh", "scripts/ci/install-nextest.sh"]
 NEXTEST = ["scripts/ci/nextest.toml"]
 
@@ -73,13 +31,10 @@ SUITE_INPUTS: dict[str, list[str]] = {
     "ios": [".github/workflows/macos.yml", "apps/ios/**", "scripts/ios/**"],
     "android": [".github/workflows/android.yml", "apps/android/**", "scripts/android/**",
                 "apps/ios/Zeron/Fonts/**", "apps/ios/Zeron/Assets.xcassets/**"],
-    # apps/zgx is a workspace of its own: all of it (sources, lockfile, Luau UI
-    # and tests, plugins, SDK) is an input; its path dependencies are in SUITE_PACKAGES.
     "zgx": [".github/workflows/zgx-tests.yml", "scripts/ci/test-zgx.sh", "scripts/ci/zgx-known-failures.txt",
             "apps/zgx/**"] + NEXTEST,
 }
 
-# The workspace packages each suite builds and tests (their dependencies are added).
 SUITE_PACKAGES: dict[str, list[str]] = {
     "core": ["zeron-harness", "zeron-engine", "zeron-sync", "zeron-update", "zeron-doc", "zeron-preview",
              "zeron-mcp", "zeron-proto", "zeron-rpc", "zeron-orb", "zeron-voice-session", "zeron-voice-media",
@@ -89,17 +44,12 @@ SUITE_PACKAGES: dict[str, list[str]] = {
     "macos": ["zeron-update", "zeron-preview", "zeron-text", "zeron"],
     "ios": ["zeron-mobile", "zeron-text", "zeron-markdown", "zeron-client"],
     "android": ["zeron-mobile"],
-    # zeron-engine's plugin tests, and the root crates apps/zgx builds against.
     "zgx": ["zeron-engine", "zatex", "zeron-theme", "zeron-preview-label", "zeron-cli", "zeron-launch",
             "zeron-notify", "zeron-proto", "zeron-update", "zeron-visual", "zeron-plugin-guard",
             "zeron-visual-gpu"],
 }
 
-# A ../ path that names something (a bare "../.." names no file); "/../x" as in
-# concat!(env!("CARGO_MANIFEST_DIR"), "/../x") too.
 RELATIVE_PATH = re.compile(r'"/?((?:\.\./)+[^"\\\n{}./][^"\\\n{}]*)"')
-# Paths the scan cannot follow: the package directory's parent reached in code.
-# A suite whose sources do this reads the whole workspace (fail closed).
 UNFOLLOWABLE = re.compile(r'CARGO_MANIFEST_DIR[^;]{0,200}?(?:\.parent\(\)|\.ancestors\(\)|join\(\s*"\.\.")')
 EVERYTHING = ["crates/**", "apps/**", "scripts/**", "dist/**", "edge/**"]
 DEPENDENCY_TABLES = ("dependencies", "dev-dependencies", "build-dependencies")
@@ -116,7 +66,6 @@ def matches(path: str, patterns: list[str]) -> bool:
 
 
 def tree_index(root: str = ".") -> dict[str, str]:
-    """path -> git object id for every file of HEAD (submodules: their commit)."""
     out = subprocess.run(["git", "-C", root, "ls-tree", "-r", "-z", "--full-tree", "HEAD"],
                          check=True, capture_output=True).stdout.decode()
     index = {}
@@ -128,7 +77,6 @@ def tree_index(root: str = ".") -> dict[str, str]:
 
 
 class Workspace:
-    """Workspace packages and their path dependencies, from the Cargo.toml files."""
 
     def __init__(self, root: str = "."):
         self.root = root
@@ -136,7 +84,7 @@ class Workspace:
             manifest = tomllib.load(f)
         workspace = manifest["workspace"]
         shared = workspace.get("dependencies", {})
-        self.dirs: dict[str, str] = {}  # package -> directory
+        self.dirs: dict[str, str] = {}
         manifests: dict[str, dict] = {}
         for member in workspace["members"]:
             with open(os.path.join(root, member, "Cargo.toml"), "rb") as f:
@@ -170,7 +118,6 @@ class Workspace:
             self.deps[by_dir[member]] = found
 
     def closure(self, packages: list[str]) -> set[str]:
-        """The directories of `packages` and of everything they depend on."""
         seen: set[str] = set()
         stack = [p for p in packages if p in self.dirs]
         while stack:
@@ -182,7 +129,6 @@ class Workspace:
         return {self.dirs[p] for p in seen}
 
     def references(self, dirs: set[str], index: dict[str, str]) -> set[str]:
-        """Paths outside `dirs` that Rust sources in `dirs` name relatively."""
         found: set[str] = set()
         for top in dirs:
             for target in self._named_paths(top, index):
@@ -191,7 +137,6 @@ class Workspace:
         return found
 
     def _named_paths(self, top: str, index: dict[str, str]) -> set[str]:
-        """Every existing path a Rust file under `top` names with a ../ path."""
         cache = self.__dict__.setdefault("_named", {})
         if top in cache:
             return cache[top]
@@ -206,7 +151,6 @@ class Workspace:
                 if UNFOLLOWABLE.search(text):
                     named.add("*")
                 for literal in RELATIVE_PATH.findall(text):
-                    # include_str!/include_bytes! resolve from the file, CARGO_MANIFEST_DIR from the package.
                     for base in (rel_dir, top):
                         target = posixpath.normpath(posixpath.join(base, literal))
                         if not target.startswith("..") and exists(target, index):
@@ -227,24 +171,19 @@ VERSION_KEY = re.compile(r'^version\s*=\s*"[^"]*"\s*$', re.MULTILINE)
 
 
 def without_versions(path: str, root: str) -> str | None:
-    """Cargo.toml without the workspace version, Cargo.lock without the workspace
-    packages' versions (a version bump changes no code); None for other files."""
     if path not in ("Cargo.toml", "Cargo.lock"):
         return None
     with open(os.path.join(root, path), encoding="utf-8") as f:
         text = f.read()
     if path == "Cargo.toml":
-        # Only [workspace.package] has a bare `version = "..."` line; dependencies use inline tables.
         return hashlib.sha256(VERSION_KEY.sub("", text).encode()).hexdigest()
     blocks = text.split("\n\n")
-    # Workspace packages are the [[package]] entries without a `source`.
     kept = [VERSION_KEY.sub("", b) if "[[package]]" in b and "\nsource = " not in b else b for b in blocks]
     return hashlib.sha256("\n\n".join(kept).encode()).hexdigest()
 
 
 def fingerprint(suite: str, index: dict[str, str], patterns: list[str], dirs: set[str],
                 variant: str = "", root: str | None = None) -> str:
-    """Hash of every (path, object id) a suite depends on. `dirs` are file or directory paths."""
     prefixes = tuple(d.rstrip("/") + "/" for d in dirs)
     lines = []
     for path, oid in index.items():
@@ -260,7 +199,6 @@ def fingerprint(suite: str, index: dict[str, str], patterns: list[str], dirs: se
 
 def suite_keys(suites: list[str], root: str = ".", variants: dict[str, str] | None = None) -> tuple[dict[str, str], dict[str, list[str]],
                                                              dict[str, tuple[list[str], set[str]]]]:
-    """Per suite: cache key prefix, the paths outside its packages it reads, and its inputs."""
     index = tree_index(root)
     workspace = Workspace(root)
     keys: dict[str, str] = {}
@@ -285,20 +223,16 @@ def suite_keys(suites: list[str], root: str = ".", variants: dict[str, str] | No
 
 
 def covered(path: str, inputs: dict[str, tuple[list[str], set[str]]]) -> bool:
-    """Whether some suite's fingerprint includes `path`."""
     for patterns, dirs in inputs.values():
         if path in dirs or any(path.startswith(d.rstrip("/") + "/") for d in dirs) or matches(path, patterns):
             return True
     return False
 
 
-# Changed files here that no fingerprint covers mean the inputs are not understood:
-# nothing is reused (fail closed).
 BUILD_PATHS = ["crates/**", "apps/zeron/**", "apps/zgx/**", "Cargo.toml", "Cargo.lock", ".cargo/**", "rust-toolchain.toml"]
 
 
 def passed_jobs(api, repo: str, key: str, trusted_refs: set[str]) -> set[str]:
-    """Jobs recorded as passed under `key` on a trusted ref."""
     data = api(f"/repos/{repo}/actions/caches?key={key}-&per_page=100")
     jobs = set()
     for cache in data.get("actions_caches", []):

@@ -1,6 +1,5 @@
 /target
 **/*.rs.bk
-# Local-only scratch space — holds signing/notary credentials, never commit.
 /ignore/
 *.pdb
 .DS_Store
@@ -10,7 +9,7 @@ node_modules
 .wrangler
 build/
 edge/dist/
-# the card pages' static files, copied in by `npm -C edge run card-assets`
+apps/admin-web/dist/
 edge/public/
 .agents
 .claude

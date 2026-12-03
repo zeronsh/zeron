@@ -1,14 +1,3 @@
-//! Workspace view models — plain data, rebuilt from the registry replica and
-//! cheap to diff (every row carries a content-hash `revision`, and unchanged
-//! rows keep their `Arc` across snapshots).
-//!
-//! Ordering mirrors the desktop sidebar (`Shell::sidebar_visible_order`,
-//! "In one list" + "Last updated"): pinned sessions in their shared manual
-//! order, then the user's sections (each in its placed order), then everything
-//! else by recency ([`zeron_proto::view::sort_active`] keys). Archived and
-//! child (side/subagent) chats never appear in the active lists, and a chat
-//! pointing at a deleted project is hidden (projectless chats are first-class).
-
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
@@ -24,13 +13,8 @@ use zeron_proto::{
 use crate::catalog;
 use crate::connectivity::{PRESENCE_FRESH_MS, SendState};
 
-/// Size of the project color palette [`ProjectRef::color_index`] indexes —
-/// the desktop's monogram palette (`ui/src/shell/project_icon.rs`).
 pub const PROJECT_COLOR_COUNT: u32 = 8;
 
-/// Stable palette slot for a project, exactly as the desktop picks its
-/// monogram tone: 32-bit FNV-1a of the project's path (`"home"` without a
-/// project), so a project has the same color on every device.
 pub fn project_color_index(space_path: &str) -> u32 {
     let hash = space_path.bytes().fold(2_166_136_261u32, |h, b| {
         (h ^ u32::from(b)).wrapping_mul(16_777_619)
@@ -38,8 +22,6 @@ pub fn project_color_index(space_path: &str) -> u32 {
     hash % PROJECT_COLOR_COUNT
 }
 
-/// Compact age label for list rows: `now`, `34m`, `4h`, `2d` (legacy
-/// `relativeTime`). Future timestamps read as `now`.
 pub fn relative_time_label(at_ms: i64, now_ms: i64) -> String {
     let secs = (now_ms - at_ms).max(0) / 1000;
     match secs {
@@ -57,22 +39,17 @@ pub struct ProjectRef {
     pub color_index: u32,
 }
 
-/// One session row, as every list renders it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SessionRow {
     pub id: String,
-    /// Content hash of every field below — equal ⇒ nothing to redraw.
     pub revision: u64,
-    /// Display title ("New session" when untitled).
     pub title: String,
     pub has_title: bool,
     pub preview: Option<String>,
-    /// `None` = projectless session (runs in the host's home folder).
     pub project: Option<ProjectRef>,
     pub device_id: String,
     pub device_name: Option<String>,
     pub device_online: bool,
-    /// Runs on its own Cloud machine (which a send wakes).
     pub is_cloud: bool,
     pub harness: Option<String>,
     pub harness_label: Option<String>,
@@ -82,15 +59,9 @@ pub struct SessionRow {
     pub branch: Option<String>,
     pub cwd: Option<String>,
     pub indicator: ChatIndicator,
-    /// Native host status (45s staleness-gated). Stop/busy logic keys off
-    /// this; terminal reports and outgoing sends are not native run evidence.
     pub host_indicator: ChatIndicator,
-    /// Run start of the live turn while Working/AwaitingInput.
     pub working_since_ms: Option<i64>,
-    /// `last_message_at`, falling back to `created_at` (the sort key).
     pub last_activity_ms: i64,
-    /// [`relative_time_label`] of `last_activity_ms` at derive time (the 1 Hz
-    /// re-derive refreshes it; it changes at most once a minute).
     pub time_label: String,
     pub created_at_ms: i64,
     pub unseen: bool,
@@ -98,31 +69,15 @@ pub struct SessionRow {
     pub pinned: bool,
     pub section_id: Option<String>,
     pub pull_request: Option<ChangeRequestSummary>,
-    /// Oldest unadopted send from this device, if any.
     pub send_state: Option<SendState>,
     pub parent_chat_id: Option<String>,
-    /// A child its parent's agent delegated to ([`zeron_proto::ChildKind::Subagent`]).
     pub delegated: bool,
-    /// What it waits on while [`ChatIndicator::Waiting`], first things first,
-    /// each in a line ("Codex · Mac mini · Fix the parser"): empty when it
-    /// only blocks on another chat mid-turn.
     pub waiting_on: Vec<String>,
-    /// Since when (ms).
     pub waiting_since_ms: Option<i64>,
-    /// A subagent it delegated to asks the person for approval or an answer.
     pub child_asks: bool,
-    /// Sync room generation (2 = chat2; 1 = legacy, not dialable).
     pub room_gen: u32,
-    /// Asleep until then (ms; the Activity view's Asleep), as
-    /// [`Chat::sleep_state`] reads it at derive time. `None` when awake or
-    /// woken.
     pub sleep_until_ms: Option<i64>,
-    /// Woke from sleep then (ms: its time came, or it asked for the person)
-    /// and not seen since. `None` otherwise.
     pub woke_at_ms: Option<i64>,
-    /// Waiting ([`ChatIndicator::Waiting`]) on a background process its
-    /// agent said it waits on: one the person may stop waiting on
-    /// (`StopWaiting`). A background agent's wait isn't theirs to end.
     pub waits_on_process: bool,
 }
 
@@ -134,7 +89,6 @@ pub struct SectionView {
     pub sessions: Vec<Arc<SessionRow>>,
 }
 
-/// The "Threads" page — the desktop sidebar.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct FrontPage {
     pub pinned: Vec<Arc<SessionRow>>,
@@ -151,29 +105,17 @@ pub struct ProjectView {
     pub device_id: String,
     pub device_name: Option<String>,
     pub device_online: bool,
-    /// Lives on Cloud alone: a GitHub repository each session clones.
     pub is_cloud: bool,
-    /// The GitHub repository (`owner/name`) behind it, when known: Cloud
-    /// can run its sessions when it reaches it.
     pub github_repo: Option<String>,
     pub git_detected: bool,
     pub created_at_ms: i64,
-    /// The repository project this checkout belongs to
-    /// ([`zeron_proto::view::project_key`]): clones and worktrees of one
-    /// repository, on any device, share it.
     pub group_key: String,
-    /// The group's name — its representative checkout's — shared by every
-    /// member, like `color_index`.
     pub group_name: String,
-    /// Most urgent indicator among its active sessions (Idle when none).
     pub indicator: ChatIndicator,
     pub unseen_count: u32,
-    /// Active sessions, recency order (the desktop's by-project grouping).
     pub sessions: Vec<Arc<SessionRow>>,
 }
 
-/// Sessions with a change request, by provider state. (The proto carries no
-/// draft flag yet — drafts read as Open.)
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct PullRequestGroups {
     pub open: Vec<Arc<SessionRow>>,
@@ -190,9 +132,7 @@ pub struct DeviceView {
     pub last_seen_ms: Option<i64>,
     pub version: Option<String>,
     pub capabilities: Vec<String>,
-    /// Can run sessions (desktop/server engines — not phones).
     pub is_execution_host: bool,
-    /// This device.
     pub is_self: bool,
     pub session_count: u32,
 }
@@ -209,32 +149,22 @@ pub enum SearchField {
 pub struct SearchHit {
     pub session: Arc<SessionRow>,
     pub score: u32,
-    /// The strongest field that matched.
     pub field: SearchField,
 }
 
-/// Everything the workspace screens render. Immutable; replaced wholesale.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct WorkspaceSnapshot {
-    /// Bumped only when content changed.
     pub revision: u64,
     pub computed_at_ms: i64,
-    /// Sidebar preferences are known (cached or synced) — pin/section edits
-    /// are allowed. False on a fresh install before the first registry sync.
     pub pins_ready: bool,
-    /// The registry has reached this device at least once (or demo).
     pub synced: bool,
     pub front: FrontPage,
     pub projects: Vec<ProjectView>,
-    /// Active sessions without a project.
     pub projectless: Vec<Arc<SessionRow>>,
     pub pull_requests: PullRequestGroups,
     pub archived: Vec<Arc<SessionRow>>,
     pub devices: Vec<DeviceView>,
-    /// Cloud's per-session machines: never listed, but a chat hosted on one
-    /// still needs its version and capabilities.
     cloud_machines: Vec<DeviceView>,
-    /// Every chat row (archived and children included), by id.
     pub sessions: HashMap<String, Arc<SessionRow>>,
     children: HashMap<String, Vec<Arc<SessionRow>>>,
     content_hash: u64,
@@ -249,7 +179,6 @@ impl WorkspaceSnapshot {
         self.projects.iter().find(|p| p.id == space_id)
     }
 
-    /// Any device by id, a Cloud session machine included.
     pub fn device(&self, device_id: &str) -> Option<&DeviceView> {
         self.devices
             .iter()
@@ -257,7 +186,6 @@ impl WorkspaceSnapshot {
             .find(|d| d.id == device_id)
     }
 
-    /// Execution hosts (new-session / new-project pickers).
     pub fn execution_devices(&self) -> Vec<DeviceView> {
         self.devices
             .iter()
@@ -266,7 +194,6 @@ impl WorkspaceSnapshot {
             .collect()
     }
 
-    /// Side chats / subagent chats hanging off `parent_id`, recency order.
     pub fn children(&self, parent_id: &str) -> &[Arc<SessionRow>] {
         self.children.get(parent_id).map_or(&[], Vec::as_slice)
     }
@@ -275,9 +202,6 @@ impl WorkspaceSnapshot {
         self.content_hash
     }
 
-    /// Case-insensitive search over titles, project names, branches and
-    /// previews. Every whitespace-separated term must match some field.
-    /// Active sessions rank above archived ones; ties break by recency.
     pub fn search(&self, query: &str, limit: usize) -> Vec<SearchHit> {
         let terms: Vec<String> = query.split_whitespace().map(|t| t.to_lowercase()).collect();
         if terms.is_empty() {
@@ -347,21 +271,16 @@ fn score_row(row: &SessionRow, terms: &[String]) -> Option<(u32, SearchField)> {
     best.map(|(_, field)| (total, field))
 }
 
-/// Inputs that are not in the registry replica.
 pub(crate) struct DeriveContext<'a> {
     pub self_device_id: &'a str,
     pub now: DateTime<Utc>,
-    /// Newest presence heartbeat per device (epoch ms).
     pub presence: &'a HashMap<String, i64>,
     pub change_requests: &'a [CheckoutChangeRequestStatus],
-    /// Oldest-unadopted-send state per chat (open sessions only).
     pub send_states: &'a HashMap<String, SendState>,
     pub synced: bool,
     pub previous: Option<&'a WorkspaceSnapshot>,
 }
 
-/// A device's display name, or `None` when it has none worth showing (blank,
-/// or the engine's legacy `unknown-device` sentinel). Never an id.
 pub(crate) fn device_display_name(device: &Device) -> Option<String> {
     let name = device.name.trim();
     (!name.is_empty() && name != "unknown-device").then(|| name.to_owned())
@@ -369,8 +288,6 @@ pub(crate) fn device_display_name(device: &Device) -> Option<String> {
 
 const CLOUD_NAME: &str = "Cloud";
 
-/// A Cloud device: the logical one Cloud projects belong to, or a session's
-/// own machine.
 pub(crate) fn is_cloud_device(device_id: &str) -> bool {
     device_id.starts_with(zeron_proto::CLOUD_DEVICE_PREFIX)
 }
@@ -399,8 +316,6 @@ fn sort_recency(rows: &mut [&Chat]) {
     rows.sort_by(|a, b| sort_key(b).cmp(&sort_key(a)).then_with(|| a.id.cmp(&b.id)));
 }
 
-/// desktop `change_request_for_chat`: the latest resolution for the chat's
-/// own (device, repo root, branch, checkout).
 pub(crate) fn change_request_for_chat<'a>(
     chat: &Chat,
     statuses: &'a [CheckoutChangeRequestStatus],
@@ -474,12 +389,9 @@ struct RowContext<'a> {
     sessions: HashMap<&'a str, &'a Session>,
     pinned: HashSet<&'a str>,
     section_of: HashMap<&'a str, &'a str>,
-    /// Chats a delegated child of which asks the person something.
     asking_under: HashSet<&'a str>,
 }
 
-/// One thing a chat waits on: a child chat's agent, its device where that's
-/// another one, and its task; anything else by its label.
 fn waiting_line(on: &zeron_proto::WaitingOn, chat: &Chat, rc: &RowContext<'_>) -> String {
     let mut parts: Vec<String> = Vec::new();
     if on.kind == WaitingKind::SubagentChat {
@@ -501,8 +413,6 @@ fn build_row(chat: &Chat, rc: &RowContext<'_>, cx: &DeriveContext<'_>) -> Arc<Se
     let session = rc.sessions.get(chat.id.as_str()).copied();
     let send_state = cx.send_states.get(&chat.id).copied();
     let host_indicator = zeron_proto::view::native_display_status(chat, session, cx.now);
-    // A delegated child isn't listed: what it asks the person shows on its
-    // parent, unless that is at work (it answers what it can).
     let child_asks = rc.asking_under.contains(chat.id.as_str());
     let own = display_status(chat, session, cx.now);
     let indicator = match own {
@@ -519,7 +429,6 @@ fn build_row(chat: &Chat, rc: &RowContext<'_>, cx: &DeriveContext<'_>) -> Arc<Se
     let waits_on_process = indicator == ChatIndicator::Waiting
         && zeron_proto::view::waiting(session, cx.now)
             .is_some_and(|w| w.on.iter().any(|on| on.kind == WaitingKind::Process));
-    // (Still waiting while a child's ask shows over it.)
     let waiting = session.filter(|_| own == ChatIndicator::Waiting);
     let waiting_on = waiting
         .and_then(|s| zeron_proto::view::waiting(Some(s), cx.now))
@@ -541,7 +450,6 @@ fn build_row(chat: &Chat, rc: &RowContext<'_>, cx: &DeriveContext<'_>) -> Arc<Se
         .map(|space| ProjectRef {
             id: space.id.clone(),
             name: space.display_name().to_owned(),
-            // Clones of one repository share their representative's color.
             color_index: project_color_index(&representative_space(rc.all_spaces, space).path),
         });
     let device = rc.devices.get(chat.device_id.as_str());
@@ -620,7 +528,6 @@ fn build_row(chat: &Chat, rc: &RowContext<'_>, cx: &DeriveContext<'_>) -> Arc<Se
         waits_on_process,
     };
     row.revision = hash_row(&row);
-    // Unchanged rows keep their Arc across snapshots (pointer-equal diffing).
     if let Some(previous) = cx.previous.and_then(|p| p.sessions.get(&chat.id))
         && previous.revision == row.revision
         && **previous == row
@@ -630,7 +537,6 @@ fn build_row(chat: &Chat, rc: &RowContext<'_>, cx: &DeriveContext<'_>) -> Arc<Se
     Arc::new(row)
 }
 
-/// Build the whole snapshot. Pure given its inputs.
 pub(crate) fn derive(
     state: &WorkspaceState,
     prefs: Option<&SidebarPreferences>,
@@ -678,7 +584,6 @@ pub(crate) fn derive(
         .map(|chat| (chat.id.clone(), build_row(chat, &rc, cx)))
         .collect();
 
-    // Active = not archived, top-level, project alive (or projectless).
     let mut active: Vec<&Chat> = state
         .chats
         .iter()
@@ -692,7 +597,6 @@ pub(crate) fn derive(
     sort_recency(&mut active);
     let row = |chat: &Chat| rows[&chat.id].clone();
 
-    // Front page.
     let active_ids: HashSet<&str> = active.iter().map(|c| c.id.as_str()).collect();
     let mut seen: HashSet<&str> = HashSet::new();
     let pinned: Vec<Arc<SessionRow>> = pinned_order
@@ -706,7 +610,6 @@ pub(crate) fn derive(
             id: section.id.clone(),
             name: section.name.clone(),
             collapsed: section.collapsed,
-            // Members keep their placed order, as on desktop.
             sessions: section
                 .session_ids
                 .iter()
@@ -725,7 +628,6 @@ pub(crate) fn derive(
         .map(|c| row(c))
         .collect();
 
-    // Projects (creation order), sessions by recency.
     let mut spaces: Vec<&Space> = state.spaces.iter().collect();
     spaces.sort_by(|a, b| {
         a.created_at
@@ -830,8 +732,6 @@ pub(crate) fn derive(
             is_self: device.id == cx.self_device_id,
             session_count: active.iter().filter(|c| c.device_id == device.id).count() as u32,
         })
-        // Cloud's per-session machines aren't devices to pick or list; Cloud
-        // is offered on its own.
         .partition(|device| {
             device
                 .capabilities
@@ -984,7 +884,6 @@ mod tests {
         assert_eq!(row.device_name.as_deref(), Some("Cloud"));
         let devices: Vec<&str> = snapshot.devices.iter().map(|d| d.id.as_str()).collect();
         assert_eq!(devices, ["mac"]);
-        // Unlisted, but its chats still read what it can do.
         let machine = snapshot.device("cloud-s1").expect("a Cloud machine is still found by id");
         assert_eq!(machine.capabilities, ["cloud-session"]);
     }
@@ -1072,17 +971,14 @@ mod tests {
                 asks: false,
             }
         );
-        // It asks the person: its parent, waiting, says so.
         let mut state = state;
         state.sessions[1].status = SessionStatus::AwaitingInput;
         let snapshot = derive(&state);
         assert_eq!(snapshot.session("parent").unwrap().indicator, ChatIndicator::AwaitingInput);
-        // At work, it's its own to look at first.
         state.sessions[0].status = SessionStatus::Working;
         state.sessions[0].waiting = None;
         let snapshot = derive(&state);
         assert_eq!(snapshot.session("parent").unwrap().indicator, ChatIndicator::Working);
-        // Blocked on another chat mid-turn: Waiting, its turn running.
         state.sessions[0].blocked_on_wait = true;
         state.sessions[1].status = SessionStatus::Working;
         let snapshot = derive(&state);

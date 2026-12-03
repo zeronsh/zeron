@@ -1,23 +1,3 @@
--- Notices in the page: a callout (saying something about what is around
--- it: a setting that needs a restart, a branch behind its base; its title
--- over its body, the actions under them) and a banner (one line: the title,
--- its body after it, the actions at the far end; about the whole of a page
--- or panel: offline, a sync failing). Each is a tone (info, success,
--- warning, danger, or neutral) whose glyph and ink say how much it matters,
--- a title and a line, an action or two, and a × to put it away.
---
--- The two are one notice in two layouts, and share one frame: a rounded
--- card, as the page's other cards are, with the tone's wash inside and its
--- edge round it. A banner that runs across a window or panel, edge to edge
--- under its title bar, says `edge = true`: there its sides are the panel's
--- own, so it squares its corners and keeps only a hairline under it. (A
--- square strip with a hairline, set among rounded cards, looked pasted in.)
---
--- `Callout { tone = "warning", title = "Behind main by 12 commits", body = "…",
---   action = { label = "Update branch", on_click = … } }`
--- `Banner { tone = "danger", title = "Tests failed", body = "2 of 318.", action = { label = "See what failed" } }`
--- `Banner { edge = true, tone = "danger", title = "Can't reach GitHub", action = { label = "Retry", on_click = … } }`
-
 local Button = require("@self/button")
 local IconButton = require("@self/icon_button").IconButton
 local Icon = require("@self/icon")
@@ -27,7 +7,6 @@ local locale = require("@self/locale")
 
 local M = {}
 
--- (Its words may be messages, `ui.t`, drawn as they are.)
 export type Tone = "neutral" | "info" | "success" | "warning" | "danger"
 export type Action = { label: string | Message, on_click: (() -> ())?, primary: boolean? }
 export type Props = {
@@ -38,12 +17,9 @@ export type Props = {
 	action: Action?,
 	actions: { Action }?,
 	on_dismiss: (() -> ())?,
-	-- A banner across a window or panel, edge to edge: square, a hairline
-	-- under it. Off, it is a rounded card like everything round it.
 	edge: boolean?,
 }
 
--- Each tone's glyph.
 local GLYPH: { [Tone]: Icon.Name } = {
 	neutral = "info-circle",
 	info = "info-circle",
@@ -56,8 +32,6 @@ local function actions(props: Props, size: "sm" | "md"): { Node }
 	local list = props.actions or (if props.action then { props.action } else {})
 	local out: { Node } = {}
 	for i, a in list do
-		-- The first, or one marked primary, is the way on; any other is
-		-- quiet beside it.
 		local lead = a.primary or (i == 1 and not list[2])
 		table.insert(out, Button {
 			a.label,
@@ -81,8 +55,6 @@ local function glyph(props: Props, size: number): Node
 	}
 end
 
--- The notice's frame, laid onto its row: the tone's wash, and round it the
--- tone's edge as a card's border, or, edge to edge, as a hairline under it.
 local function frame(row: { [any]: any }, tone: Tone, edge: boolean): Node
 	row.role = if tone == "danger" or tone == "warning" then "alert" else "status"
 	row.w_full = true
@@ -97,9 +69,6 @@ local function frame(row: { [any]: any }, tone: Tone, edge: boolean): Node
 	return ui.row(row)
 end
 
--- A callout: the title on the glyph's line, the body under it, the actions
--- at its end (under the text when there is a body, so a long line keeps its
--- room).
 function M.Callout(props: Props): Node
 	local tone: Tone = props.tone or "info"
 	local acts = actions(props, "md")
@@ -132,13 +101,10 @@ function M.Callout(props: Props): Node
 	end
 	return frame({
 		gap = "$space.3",
-		-- One line: everything on its centre; with a body, the glyph on the
-		-- title's line.
 		items = if has_body then "start" else "center",
 		pl = "$space.4",
 		pr = if dismiss then "$space.2" else "$space.4",
 		py = "$space.3",
-		-- The glyph on the title's first line (18 high: centred on it).
 		ui.div { pt = if has_body then ui.raw(1, "centres the 16 glyph on an 18 line") else 0, glyph(props, 16) },
 		ui.column {
 			grow = 1,
@@ -151,7 +117,6 @@ function M.Callout(props: Props): Node
 		},
 		if dismiss
 			then ui.div {
-				-- In the corner: as far from the top as from the end, concentric.
 				mt = ui.raw(-4, "as far from the top as from the end"),
 				theme = { zeron = { icon_button = { radius = control.nest("$radius.xl", 1, "$space.2") } } },
 				dismiss,
@@ -160,14 +125,11 @@ function M.Callout(props: Props): Node
 	}, tone, props.edge == true)
 end
 
--- A banner: one line, the glyph, the title in the primary ink and the body
--- after it (fading where the line runs out), the actions at the far end.
 function M.Banner(props: Props): Node
 	local tone: Tone = props.tone or "info"
 	return frame({
 		min_h = 40,
 		px = "$space.4",
-		-- Its buttons as far from the end as from its top and foot.
 		pr = ui.raw(6, "a 28 button's room in the 40 strip"),
 		py = "$space.1",
 		gap = "$space.2",

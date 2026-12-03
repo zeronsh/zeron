@@ -1,0 +1,425 @@
+import { env, SELF } from "cloudflare:test";
+import { beforeAll, beforeEach, describe, expect, it } from "vitest";
+import migrationSql from "../../migrations/0001_errors.sql?raw";
+import { handleAdminDashboard } from "../../src/admin-ui";
+import { captureWorkerError, runErrorRetentionCron } from "../../src/errors";
+import type { Env } from "../../src/env";
+
+const applyMigration = async (db: D1Database) => {
+  const statements: string[] = [];
+  let buf = "";
+  let inTrigger = false;
+  for (const rawLine of migrationSql.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("--")) continue;
+    buf += `${rawLine}\n`;
+    if (/^CREATE\s+TRIGGER\b/i.test(line)) inTrigger = true;
+    if (inTrigger) {
+      if (/\bEND;\s*$/i.test(line)) {
+        statements.push(buf.trim());
+        buf = "";
+        inTrigger = false;
+      }
+    } else if (line.endsWith(";")) {
+      statements.push(buf.trim());
+      buf = "";
+    }
+  }
+  if (buf.trim()) statements.push(buf.trim());
+  for (const stmt of statements) {
+    await db.prepare(stmt).run();
+  }
+};
+
+const clearTables = async (db: D1Database) => {
+  await db.batch([
+    db.prepare("DELETE FROM error_events"),
+    db.prepare("DELETE FROM error_issue_users"),
+    db.prepare("DELETE FROM error_issues")
+  ]);
+};
+
+const workosControl = (path: string, body: unknown) =>
+  fetch(`https://api.workos.com/${path}`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(body)
+  });
+
+const extractCookie = (res: Response, name: string): string | undefined => {
+  const raw = res.headers.getSetCookie?.() ?? [res.headers.get("set-cookie") ?? ""];
+  for (const header of raw) {
+    const first = header.split(";")[0]?.trim() ?? "";
+    if (first.startsWith(`${name}=`)) return first;
+  }
+  return undefined;
+};
+
+describe("error telemetry D1 + FTS5 + admin.zeron.sh", () => {
+  beforeAll(async () => {
+    await applyMigration(env.ERRORS_DB);
+  });
+
+  beforeEach(async () => {
+    await clearTables(env.ERRORS_DB);
+  });
+
+  it("ingests crashes, groups by fingerprint, tracks affected users, and searches via FTS5", async () => {
+    const stack = `
+   0: zgx::compose::virtual_list
+             at /Users/alice/.cargo/git/checkouts/zgx/e9055ac/crates/zgx/src/compose.rs:4715:29
+   1: zeron_zgx::chat::render_transcript
+             at apps/zgx/src/chat.rs:9338:12`;
+
+    const r1 = await SELF.fetch("https://edge.test/telemetry/errors", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: "Bearer user_alice@org_acme"
+      },
+      body: JSON.stringify({
+        kind: "panic",
+        severity: "error",
+        source: "desktop",
+        message: "duplicate virtual list child key for 550e8400-e29b-41d4-a716-446655440000",
+        stack,
+        appVersion: "0.3.16",
+        engineVersion: "0.3.16",
+        platform: "macos",
+        arch: "aarch64",
+        screen: "chat",
+        breadcrumbs: [{ at: Date.now() - 500, category: "nav", message: "opened chat /Users/alice/repo" }],
+        context: { thread: "main", note: "Bearer supersecrettoken123456" }
+      })
+    });
+    expect(r1.status).toBe(202);
+    const body1 = (await r1.json()) as { accepted: number; issueIds: string[] };
+    expect(body1.accepted).toBe(1);
+
+    const r2 = await SELF.fetch("https://edge.test/telemetry/errors", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: "Bearer user_bob@org_acme"
+      },
+      body: JSON.stringify({
+        kind: "panic",
+        severity: "fatal",
+        source: "desktop",
+        message: "duplicate virtual list child key for 11111111-2222-3333-4444-555555555555",
+        stack,
+        appVersion: "0.3.16",
+        platform: "windows",
+        arch: "x86_64",
+        screen: "chat"
+      })
+    });
+    expect(r2.status).toBe(202);
+    const body2 = (await r2.json()) as { accepted: number; issueIds: string[] };
+    expect(body2.issueIds[0]).toBe(body1.issueIds[0]);
+
+    const r3 = await SELF.fetch("https://edge.test/telemetry/errors", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        events: [
+          {
+            kind: "luau_error",
+            source: "desktop",
+            message: "attempt to index nil with 'username'",
+            location: "ui/screens/onboarding/card.luau:88",
+            stack: "ui/screens/onboarding/card.luau:88: in function render",
+            appVersion: "0.3.15",
+            platform: "linux",
+            installId: "inst-anon-1",
+            screen: "onboarding"
+          }
+        ]
+      })
+    });
+    expect(r3.status).toBe(202);
+
+    const adminHeaders = { authorization: `Bearer ${env.ADMIN_TOKEN}` };
+
+    const statsRes = await SELF.fetch("https://admin.zeron.sh/api/errors/stats?range=7d", { headers: adminHeaders });
+    expect(statsRes.status).toBe(200);
+    const stats = (await statsRes.json()) as {
+      eventsInRange: number;
+      openIssues: number;
+      fatalIssues: number;
+      affectedUsers: number;
+    };
+    expect(stats.eventsInRange).toBe(3);
+    expect(stats.openIssues).toBe(2);
+    expect(stats.fatalIssues).toBe(1);
+    expect(stats.affectedUsers).toBe(3);
+
+    const searchRes = await SELF.fetch("https://admin.zeron.sh/api/errors/issues?q=compose.rs:4715", {
+      headers: adminHeaders
+    });
+    expect(searchRes.status).toBe(200);
+    const searchData = (await searchRes.json()) as {
+      total: number;
+      issues: { id: string; eventCount: number; affectedUsers: number; severity: string }[];
+      facets: { severities: string[]; kinds: string[]; sources: string[]; platforms: string[]; versions: string[] };
+    };
+    expect(searchData.total).toBe(1);
+    expect(searchData.issues[0]!.id).toBe(body1.issueIds[0]);
+    expect(searchData.issues[0]!.eventCount).toBe(2);
+    expect(searchData.issues[0]!.affectedUsers).toBe(2);
+    expect(searchData.issues[0]!.severity).toBe("fatal");
+    expect(searchData.facets.severities).toEqual(["fatal", "error"]);
+    expect(searchData.facets.kinds).toEqual(["luau_error", "panic"]);
+    expect(searchData.facets.sources).toEqual(["desktop"]);
+    expect(searchData.facets.platforms).toEqual(["linux", "macos", "windows"]);
+    expect(searchData.facets.versions).toEqual(["0.3.15", "0.3.16"]);
+
+    const resolvedListRes = await SELF.fetch("https://admin.zeron.sh/api/errors/issues?status=resolved", {
+      headers: adminHeaders
+    });
+    expect(resolvedListRes.status).toBe(200);
+    const resolvedList = (await resolvedListRes.json()) as {
+      facets: { severities: string[]; kinds: string[]; sources: string[]; platforms: string[]; versions: string[] };
+    };
+    expect(resolvedList.facets).toEqual({
+      severities: [],
+      kinds: [],
+      sources: [],
+      platforms: [],
+      versions: []
+    });
+
+    const detailRes = await SELF.fetch(`https://admin.zeron.sh/api/errors/issues/${body1.issueIds[0]}`, {
+      headers: adminHeaders
+    });
+    expect(detailRes.status).toBe(200);
+    const detail = (await detailRes.json()) as {
+      events: { stack: string; breadcrumbs: { message: string }[]; context: { note: string } }[];
+      affectedUsers: { userId: string | null }[];
+      breakdowns: { byPlatform: { name: string; count: number }[] };
+    };
+    expect(detail.events).toHaveLength(2);
+    const aliceEvent = detail.events.find((e) => e.breadcrumbs?.length);
+    expect(aliceEvent?.stack).not.toContain("/Users/alice");
+    expect(aliceEvent?.breadcrumbs[0]!.message).toContain("/Users/<redacted>/repo");
+    expect(aliceEvent?.context.note).toBe("Bearer <redacted>");
+    expect(detail.affectedUsers.map((u) => u.userId).sort()).toEqual(["user_alice", "user_bob"]);
+    expect(detail.breakdowns.byPlatform.map((p) => p.name).sort()).toEqual(["macos", "windows"]);
+
+    const patchRes = await SELF.fetch(`https://admin.zeron.sh/api/errors/issues/${body1.issueIds[0]}`, {
+      method: "PATCH",
+      headers: { ...adminHeaders, "content-type": "application/json" },
+      body: JSON.stringify({ status: "resolved", notes: "Fixed in #1600" })
+    });
+    expect(patchRes.status).toBe(200);
+    const patched = (await patchRes.json()) as { issue: { status: string; resolvedVersion: string; notes: string } };
+    expect(patched.issue.status).toBe("resolved");
+    expect(patched.issue.resolvedVersion).toBe("0.3.16");
+    expect(patched.issue.notes).toBe("Fixed in #1600");
+
+    await SELF.fetch("https://edge.test/telemetry/errors", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        kind: "panic",
+        source: "desktop",
+        message: "duplicate virtual list child key for 22222222-2222-3333-4444-555555555555",
+        stack,
+        appVersion: "0.3.16"
+      })
+    });
+    const stillResolved = (await (
+      await SELF.fetch(`https://admin.zeron.sh/api/errors/issues/${body1.issueIds[0]}`, { headers: adminHeaders })
+    ).json()) as { issue: { status: string } };
+    expect(stillResolved.issue.status).toBe("resolved");
+
+    await SELF.fetch("https://edge.test/telemetry/errors", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        kind: "panic",
+        source: "desktop",
+        message: "duplicate virtual list child key for 33333333-2222-3333-4444-555555555555",
+        stack,
+        appVersion: "0.3.17"
+      })
+    });
+    const reopened = (await (
+      await SELF.fetch(`https://admin.zeron.sh/api/errors/issues/${body1.issueIds[0]}`, { headers: adminHeaders })
+    ).json()) as { issue: { status: string; lastVersion: string } };
+    expect(reopened.issue.status).toBe("open");
+    expect(reopened.issue.lastVersion).toBe("0.3.17");
+  });
+
+  it("authenticates admin.zeron.sh via WorkOS AuthKit and enforces Cloudflare-side ADMIN_ACCESS live", async () => {
+    await workosControl("__users", { id: "user_admin_1", email: "founder@zeron.sh", first_name: "Ada", last_name: "Lovelace" });
+    await workosControl("__users", { id: "user_outsider_1", email: "outsider@gmail.com", first_name: "Eve" });
+    await workosControl("__memberships", { user_id: "user_admin_1", organization_id: "org_zeron_staff", role: "admin" });
+
+    const prodEnv: Env = {
+      ...(env as unknown as Env),
+      AUTH_MODE: "workos",
+      WORKOS_CLIENT_ID: "client_test",
+      WORKOS_API_KEY: "sk_workos_test",
+      ADMIN_SESSION_SECRET: "session-secret-test",
+      ADMIN_ACCESS: "org_zeron_staff"
+    };
+
+    const rootRes = await handleAdminDashboard(new Request("https://admin.zeron.sh/"), prodEnv, new URL("https://admin.zeron.sh/"));
+    expect(rootRes.status).toBe(200);
+    expect(rootRes.headers.get("content-type")).toContain("text/html");
+    const edgeOnAdmin = await handleAdminDashboard(
+      new Request("https://admin.zeron.sh/chat2/abc/ws"),
+      prodEnv,
+      new URL("https://admin.zeron.sh/chat2/abc/ws")
+    );
+    expect(edgeOnAdmin.status).toBe(404);
+
+    const unauth = await handleAdminDashboard(
+      new Request("https://admin.zeron.sh/api/errors/issues"),
+      prodEnv,
+      new URL("https://admin.zeron.sh/api/errors/issues")
+    );
+    expect(unauth.status).toBe(401);
+
+    const loginRes = await handleAdminDashboard(
+      new Request("https://admin.zeron.sh/auth/login"),
+      prodEnv,
+      new URL("https://admin.zeron.sh/auth/login")
+    );
+    expect(loginRes.status).toBe(302);
+    const authorizeUrl = new URL(loginRes.headers.get("location")!);
+    expect(authorizeUrl.origin).toBe("https://api.workos.com");
+    expect(authorizeUrl.searchParams.get("redirect_uri")).toBe("https://admin.zeron.sh/auth/callback");
+    const state = authorizeUrl.searchParams.get("state")!;
+    const stateCookie = extractCookie(loginRes, "__Host-zeron_admin_state");
+    expect(stateCookie).toBeTruthy();
+
+    const deniedCb = await handleAdminDashboard(
+      new Request(`https://admin.zeron.sh/auth/callback?code=code:user_outsider_1&state=${state}`, {
+        headers: { cookie: stateCookie! }
+      }),
+      prodEnv,
+      new URL(`https://admin.zeron.sh/auth/callback?code=code:user_outsider_1&state=${state}`)
+    );
+    expect(deniedCb.status).toBe(403);
+    expect(await deniedCb.text()).toContain("outsider@gmail.com");
+
+    const okCb = await handleAdminDashboard(
+      new Request(`https://admin.zeron.sh/auth/callback?code=code:user_admin_1&state=${state}`, {
+        headers: { cookie: stateCookie! }
+      }),
+      prodEnv,
+      new URL(`https://admin.zeron.sh/auth/callback?code=code:user_admin_1&state=${state}`)
+    );
+    expect(okCb.status).toBe(302);
+    expect(okCb.headers.get("location")).toBe("/");
+    const sessionCookie = extractCookie(okCb, "__Host-zeron_admin");
+    expect(sessionCookie).toBeTruthy();
+
+    const meRes = await handleAdminDashboard(
+      new Request("https://admin.zeron.sh/api/me", { headers: { cookie: sessionCookie! } }),
+      prodEnv,
+      new URL("https://admin.zeron.sh/api/me")
+    );
+    expect(meRes.status).toBe(200);
+    const me = (await meRes.json()) as { authenticated: boolean; user: { email: string; userId: string } };
+    expect(me.authenticated).toBe(true);
+    expect(me.user.email).toBe("founder@zeron.sh");
+
+    const revokedEnv: Env = { ...prodEnv, ADMIN_ACCESS: "other@zeron.sh" };
+    const revokedRes = await handleAdminDashboard(
+      new Request("https://admin.zeron.sh/api/errors/issues", { headers: { cookie: sessionCookie! } }),
+      revokedEnv,
+      new URL("https://admin.zeron.sh/api/errors/issues")
+    );
+    expect(revokedRes.status).toBe(403);
+  });
+
+  it("prunes expired raw events via retention cron without breaking FTS5", async () => {
+    const now = Date.now();
+    await SELF.fetch("https://edge.test/telemetry/errors", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        kind: "panic",
+        source: "desktop",
+        message: "old crash to prune",
+        createdAt: now - 10 * 86_400_000
+      })
+    });
+    await SELF.fetch("https://edge.test/telemetry/errors", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        kind: "panic",
+        source: "desktop",
+        message: "fresh crash to keep",
+        createdAt: now
+      })
+    });
+
+    const pruned = await runErrorRetentionCron(
+      { ERRORS_DB: env.ERRORS_DB, ERROR_RETENTION_DAYS: "5" },
+      now,
+      true
+    );
+    expect(pruned.deleted).toBe(1);
+
+    const searchOld = await SELF.fetch("https://admin.zeron.sh/api/errors/issues?q=old+crash+prune", {
+      headers: { authorization: `Bearer ${env.ADMIN_TOKEN}` }
+    });
+    const searchFresh = await SELF.fetch("https://admin.zeron.sh/api/errors/issues?q=fresh+crash+keep", {
+      headers: { authorization: `Bearer ${env.ADMIN_TOKEN}` }
+    });
+    expect(((await searchFresh.json()) as { total: number }).total).toBe(1);
+    const oldData = (await searchOld.json()) as { issues: { id: string }[] };
+    const oldDetail = (await (
+      await SELF.fetch(`https://admin.zeron.sh/api/errors/issues/${oldData.issues[0]!.id}`, {
+        headers: { authorization: `Bearer ${env.ADMIN_TOKEN}` }
+      })
+    ).json()) as { events: unknown[] };
+    expect(oldDetail.events).toHaveLength(0);
+  });
+
+  it("captures unhandled Worker exceptions via captureWorkerError and defaults native_crash to fatal", async () => {
+    const boom = new TypeError("Cannot read properties of undefined (reading 'orgId')");
+    await captureWorkerError(
+      { ERRORS_DB: env.ERRORS_DB },
+      boom,
+      { handler: "fetch", method: "POST", path: "/cloud/org_123/wake?token=secret_abc123456789", host: "edge.zeron.sh" }
+    );
+
+    const nativeRes = await SELF.fetch("https://edge.test/telemetry/errors", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        kind: "native_crash",
+        source: "desktop",
+        message: "EXC_BAD_ACCESS (SIGSEGV) at KERN_INVALID_ADDRESS",
+        platform: "macos"
+      })
+    });
+    expect(nativeRes.status).toBe(202);
+
+    const listRes = await SELF.fetch("https://admin.zeron.sh/api/errors/issues?status=all", {
+      headers: { authorization: `Bearer ${env.ADMIN_TOKEN}` }
+    });
+    expect(listRes.status).toBe(200);
+    const data = (await listRes.json()) as {
+      issues: { kind: string; severity: string; source: string; sampleLocation: string | null; title: string }[];
+    };
+
+    const workerIssue = data.issues.find((i) => i.kind === "worker_error");
+    expect(workerIssue).toBeTruthy();
+    expect(workerIssue!.source).toBe("edge");
+    expect(workerIssue!.severity).toBe("error");
+    expect(workerIssue!.sampleLocation).toBe("POST /cloud/org_123/wake");
+    expect(workerIssue!.title).toContain("TypeError");
+
+    const nativeIssue = data.issues.find((i) => i.kind === "native_crash");
+    expect(nativeIssue).toBeTruthy();
+    expect(nativeIssue!.severity).toBe("fatal");
+    expect(nativeIssue!.source).toBe("desktop");
+  });
+});

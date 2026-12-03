@@ -1,13 +1,7 @@
-//! `zeron plugin …`: make, sign, check and list plugins through the running
-//! Zeron (the same local connection `zeron mcp` uses). `zeron template …`
-//! does the same for templates (whole replacements of Zeron's interface).
-
 use serde_json::{Value, json};
 use zeron_cli::{PluginCommand, TemplateCommand};
 use zeron_rpc::methods;
 
-/// The running engine's local connection, as this person (`zeron mcp …`
-/// shares it).
 pub(crate) async fn connect(
     ipc_port: u16,
     data_dir: &std::path::Path,
@@ -36,8 +30,6 @@ pub async fn run_template(
     data_dir: &std::path::Path,
 ) -> anyhow::Result<()> {
     use zeron_engine::plugins::{TEMPLATES_DIR, templates};
-    // The escape hatch: putting Zeron's own back needs no running Zeron and
-    // nothing set up; the app picks up `.active` when it next starts.
     let client = match connect(ipc_port, data_dir).await {
         Ok(client) => client,
         Err(_) if matches!(&command, TemplateCommand::Use { id } if id.trim() == templates::ZERON) =>
@@ -122,7 +114,6 @@ pub async fn run_template(
     Ok(())
 }
 
-/// `midnight  Midnight 1.0.0  in use  errors (ds/tokens.luau: …)`.
 fn template_line(item: &Value) -> String {
     let mut line = format!(
         "{}  {} {}",
@@ -221,7 +212,6 @@ pub async fn run(
             }
         }
         PluginCommand::Export { id, to } => {
-            // `to` is already a full path (the parser made it one).
             let mut params = json!({ "id": id });
             if let Some(to) = to {
                 params["to"] = json!(to.display().to_string());
@@ -238,7 +228,6 @@ pub async fn run(
     Ok(())
 }
 
-/// `512 bytes`, `12.3 KB`, `4.1 MB`.
 fn size(bytes: u64) -> String {
     match bytes {
         1 => "1 byte".into(),
@@ -259,7 +248,6 @@ fn str_of<'a>(value: &'a Value, key: &str) -> &'a str {
     value.get(key).and_then(Value::as_str).unwrap_or("")
 }
 
-/// `you`, `@ada`, or `someone unknown`.
 fn author(author: &Value) -> String {
     match str_of(author, "kind") {
         "you" => "you".into(),
@@ -271,7 +259,6 @@ fn author(author: &Value) -> String {
     }
 }
 
-/// `focus 1.2.0  by @ada  on`.
 fn line(item: &Value) -> String {
     let status = str_of(item, "status");
     let mut line = format!(
@@ -298,7 +285,6 @@ fn line(item: &Value) -> String {
     line
 }
 
-/// The engine's message, without transport wrapping.
 fn plain(error: zeron_rpc::RpcError) -> String {
     match error {
         zeron_rpc::RpcError::Failed(message) => message,

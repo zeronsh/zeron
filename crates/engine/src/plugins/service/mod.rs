@@ -1,23 +1,3 @@
-//! Plugin services: a plugin's headless half (`"service": "service.luau"`,
-//! with the `service` permission), run by the engine on each device that
-//! allowed the plugin, callable by the plugin's windows and agents from this
-//! device or another (plugins/mod.rs routes those calls here).
-//!
-//! Lifecycle, per plugin:
-//! - **On demand.** A service starts on its first call, tool call or timer,
-//!   and once when its version is first seen (to learn its timers; it stops
-//!   again at once when it has none).
-//! - **Idle.** With nothing in flight for [`Config::idle`], it stops. Its
-//!   timers stay with the host, which starts it again when one is due.
-//! - **Updates.** A new version loads beside the old one, which goes on
-//!   serving until the new one has loaded, then finishes its calls in
-//!   flight and stops. A version that doesn't load fails calls with why.
-//!
-//! Failures are the plugin's business: each comes back with a reason (see
-//! [`reason`]) and is never retried, except one case. A method the service
-//! marked `safe` runs once more when the VM ended during the call (out of
-//! memory, a crash, a stop), since running it twice does no harm.
-
 pub mod commands;
 pub mod vm;
 
@@ -33,42 +13,24 @@ use zeron_plugin_guard::net;
 pub use vm::{Described, Failure, Kind, Limits};
 use vm::{Done, Ops, Spec, Vm};
 
-/// Why a call didn't get an answer from the service, as callers branch on.
 pub mod reason {
-    /// The plugin isn't installed on that device.
     pub const NOT_INSTALLED: &str = "not_installed";
-    /// It's there but can't run (tampered, broken).
     pub const BROKEN: &str = "broken";
-    /// That device hasn't allowed it (or its service) yet.
     pub const NOT_APPROVED: &str = "not_approved";
-    /// Turned off on that device.
     pub const OFF: &str = "off";
-    /// That version of the plugin has no service.
     pub const NO_SERVICE: &str = "no_service";
-    /// That device has another version of it.
     pub const VERSION_MISMATCH: &str = "version_mismatch";
-    /// Someone else's plugin by the same id is installed there.
     pub const OTHER_AUTHOR: &str = "other_author";
-    /// Its service.luau failed to load there (the message says why).
     pub const NOT_LOADED: &str = "not_loaded";
-    /// The service serves no method (or tool) by that name.
     pub const UNKNOWN_METHOD: &str = "unknown_method";
-    /// The handler failed: error(), or an op it awaited was refused.
     pub const FAILED: &str = "failed";
-    /// The service stopped during the call and the method isn't `safe`, so
-    /// it wasn't run again (it may or may not have done its work).
     pub const INTERRUPTED: &str = "interrupted";
-    /// No answer within the call's timeout.
     pub const TIMEOUT: &str = "timeout";
-    /// That device can't be reached.
     pub const OFFLINE: &str = "offline";
-    /// That device's engine is from before plugin services.
     pub const OLD_ENGINE: &str = "old_engine";
-    /// The call itself is wrong (no method, a bad device).
     pub const BAD_CALL: &str = "bad_call";
 }
 
-/// A refused or failed call: a [`reason`] and words for a person.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Refusal {
     pub reason: &'static str,
@@ -83,28 +45,21 @@ impl Refusal {
         }
     }
 
-    /// `{ ok: false, reason, message }`, as `CallPluginService` answers.
     pub fn to_json(&self) -> Json {
         json!({ "ok": false, "reason": self.reason, "message": self.message })
     }
 }
 
-/// What should run for one plugin: from its entry while it's on here.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Plan {
     pub plugin: String,
     pub name: String,
     pub version: String,
     pub hash: String,
-    /// Its snapshot (immutable files).
     pub dir: PathBuf,
-    /// Its service's file, relative to `dir`.
     pub entry: String,
-    /// What this device allowed it.
     pub allowed: Vec<String>,
-    /// The programs its manifest names.
     pub commands: Vec<String>,
-    /// The hosts its manifest names (`network.hosts`; none: any public).
     pub hosts: Vec<String>,
 }
 
@@ -114,43 +69,26 @@ impl Plan {
     }
 }
 
-/// What the host lends services (plugins/mod.rs implements it).
 pub trait Hooks: Send + Sync + 'static {
-    /// `zeron.emit`: to the plugin's windows here and those watching.
     fn emit(&self, plugin: &str, event: &str, data: Json);
-    /// `zeron.notify`, as `PostNotification` posts (an outcome word).
     fn notify(&self, plugin: &str, title: &str, body: &str, session: Option<&str>) -> String;
-    /// This device's `{ id, name }`.
     fn device(&self) -> Json;
-    /// `zeron.folders`: this device's chats' and projects' folders.
     fn folders(&self) -> Vec<String> {
         Vec::new()
     }
-    /// Whether `plan`'s snapshot is still what was allowed, checked before
-    /// each load (a changed one is never run).
     fn verify(&self, _plan: &Plan) -> Result<(), String> {
         Ok(())
     }
-    /// `zeron.usage`, `zeron.switch_account`, `zeron.set_model`, …: asked
-    /// of the engine for `plugin`, which checks what this device allowed it
-    /// (plugins/agents). `done` with the answer, or why not.
     fn agents(&self, _plugin: &str, _args: Json, done: Done) {
         done(Err("Usage, accounts and models aren't available here".into()));
     }
-    /// The `zeron.on` listeners `plugin`'s service registered, as it loaded:
-    /// the engine tells each its events (`Kind::Event`).
     fn listeners(&self, _plugin: &str, _listeners: &[(String, String, Json)]) {}
 }
 
 #[derive(Debug, Clone)]
 pub struct Config {
-    /// A service with nothing in flight this long stops.
     pub idle: Duration,
-    /// How often the host looks at a busy service (calls or ops in
-    /// flight); an idle one is looked at as it would stop, and timers as
-    /// they are due.
     pub tick: Duration,
-    /// How long a service may take to load.
     pub load_timeout: Duration,
     pub limits: Limits,
 }
@@ -166,21 +104,16 @@ impl Default for Config {
     }
 }
 
-/// A call's timeout unless it asks another, and the most it may ask.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 pub const MAX_TIMEOUT: Duration = Duration::from_secs(300);
-/// What `zeron.emit` sends at once, at most (its JSON).
 pub const MAX_EMIT_BYTES: usize = 64 * 1024;
-/// A service's log lines kept for `PluginStatus`.
 const LOG_LINES: usize = 50;
-/// What a fetch answers with, at most.
 const MAX_FETCH_BYTES: usize = 16 * 1024 * 1024;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// The engine's plugin services. Cheap to clone.
 #[derive(Clone)]
 pub struct Services {
     inner: Arc<Shared>,
@@ -194,17 +127,12 @@ struct Shared {
     closed: AtomicBool,
 }
 
-/// One plugin's service, across its VMs.
 struct Slot {
     plugin: String,
     state: Mutex<SlotState>,
-    /// One start at a time.
     start: tokio::sync::Mutex<()>,
     log: Mutex<VecDeque<String>>,
-    /// Wakes its looker (`supervisor`): a VM started, timers set, or the
-    /// slot gone.
     wake: Arc<tokio::sync::Notify>,
-    /// Times its looker looked (tests).
     #[cfg(test)]
     looks: std::sync::atomic::AtomicUsize,
 }
@@ -219,15 +147,11 @@ impl Drop for Slot {
 struct SlotState {
     plan: Option<Plan>,
     running: Option<Running>,
-    /// What it serves, for the hash it said so for.
     described: Option<(String, Described)>,
-    /// Why that hash's service didn't load.
     failed: Option<(String, String)>,
     timers: Vec<Timer>,
-    /// A new version is loading: the old one serves meanwhile.
     swapping: bool,
     supervisor: Option<tokio::task::JoinHandle<()>>,
-    /// VMs started (status, tests).
     starts: u32,
 }
 
@@ -255,7 +179,6 @@ impl Slot {
 }
 
 impl Services {
-    /// Services whose `zeron.store` files live in `store_dir`.
     pub fn new(store_dir: &Path, config: Config) -> Self {
         Self {
             inner: Arc::new(Shared {
@@ -276,7 +199,6 @@ impl Services {
         self.inner.hooks.get().cloned()
     }
 
-    /// `zeron.store`'s file for `plugin`.
     pub fn store_path(store_dir: &Path, plugin: &str) -> PathBuf {
         store_dir.join(format!("{plugin}.service.json"))
     }
@@ -304,9 +226,6 @@ impl Services {
             .is_some_and(|s| Arc::ptr_eq(s, slot))
     }
 
-    /// What should run now (after each scan): services not in `plans` stop;
-    /// a changed plan loads its version beside the running one; a version
-    /// not seen yet loads once to learn its timers.
     pub fn sync(&self, plans: Vec<Plan>) {
         if self.inner.closed.load(Ordering::SeqCst) {
             return;
@@ -348,8 +267,6 @@ impl Services {
         }
     }
 
-    /// Load `plan`'s VM in the background: the running one (if any) serves
-    /// until it has loaded.
     fn load_beside(&self, slot: Arc<Slot>, plan: Plan) {
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return;
@@ -365,8 +282,6 @@ impl Services {
             let loaded = this.ensure(&slot, &plan, false).await;
             let mut st = lock(&slot.state);
             st.swapping = false;
-            // Only learning its timers (nothing ran before, nothing's in
-            // flight): with none, it stops again at once.
             if let Ok(running) = loaded
                 && !swap
                 && running.described.timers.is_empty()
@@ -379,8 +294,6 @@ impl Services {
         });
     }
 
-    /// The running VM for `plan`, started if need be. A caller (`serve_old`)
-    /// is served by the old version while a new one loads; the loader isn't.
     async fn ensure(&self, slot: &Arc<Slot>, plan: &Plan, serve_old: bool) -> Result<Running, Refusal> {
         let usable = |st: &SlotState, swapping_ok: bool| -> Option<Running> {
             st.running
@@ -447,7 +360,6 @@ impl Services {
             Err(why) => {
                 vm.stop();
                 let mut st = lock(&slot.state);
-                // Not the old version either: it's no longer what's installed.
                 if let Some(old) = st.running.take_if(|r| r.plan != *plan) {
                     old.vm.stop();
                 }
@@ -501,7 +413,6 @@ impl Services {
         };
         slot.note(format!("started ({} {})", plan.name, plan.version));
         hooks.listeners(&plan.plugin, &described.listeners);
-        // The old version finishes its calls in flight, then stops.
         if let Some(old) = old {
             old.vm.stop();
         }
@@ -509,7 +420,6 @@ impl Services {
         Ok(running)
     }
 
-    /// Call the service `plan` runs: a method, a tool or a timer.
     pub async fn call(
         &self,
         plan: &Plan,
@@ -548,7 +458,6 @@ impl Services {
                 Ok(Ok(Err(Failure::Error(why)))) => return Err(Refusal::new(reason::FAILED, why)),
                 Ok(Ok(Err(Failure::Unknown))) => return Err(unknown()),
                 Ok(Err(_)) => {
-                    // It ended before answering: the next ensure starts another.
                     {
                         let mut st = lock(&slot.state);
                         if let Some(dead) = st.running.take_if(|r| r.vm.same(&running.vm)) {
@@ -582,13 +491,11 @@ impl Services {
         unreachable!("the loop returns")
     }
 
-    /// The tools `plan`'s service answers (starting it if need be).
     pub async fn tools(&self, plan: &Plan) -> Result<Vec<String>, Refusal> {
         let slot = self.slot(&plan.plugin);
         Ok(self.ensure(&slot, plan, true).await?.described.tools)
     }
 
-    /// One looker per slot: stops it when idle, fires its timers.
     fn supervise(&self, slot: &Arc<Slot>) {
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return;
@@ -599,7 +506,6 @@ impl Services {
             .as_ref()
             .is_some_and(|task| !task.is_finished())
         {
-            // (What it waits for may have changed: a VM started.)
             slot.wake.notify_one();
             return;
         }
@@ -607,7 +513,6 @@ impl Services {
         st.supervisor = Some(runtime.spawn(supervisor(weak_slot, weak_shared)));
     }
 
-    /// How `plugin`'s service stands (`PluginStatus`), or null without one.
     pub fn status(&self, plugin: &str) -> Json {
         let Some(slot) = lock(&self.inner.slots).get(plugin).cloned() else {
             return Json::Null;
@@ -650,7 +555,6 @@ impl Services {
         out
     }
 
-    /// Stop every service (Zeron quitting).
     pub fn shutdown(&self) {
         self.inner.closed.store(true, Ordering::SeqCst);
         let slots: Vec<Arc<Slot>> = lock(&self.inner.slots).drain().map(|(_, s)| s).collect();
@@ -660,7 +564,6 @@ impl Services {
     }
 }
 
-/// Stop a slot's VM and its looker for good.
 fn retire(slot: &Arc<Slot>, why: &str) {
     let mut st = lock(&slot.state);
     if let Some(running) = st.running.take() {
@@ -672,9 +575,6 @@ fn retire(slot: &Arc<Slot>, why: &str) {
     }
 }
 
-/// The slot's looker: stops its VM once idle, fires its timers. It sleeps
-/// until the next of those is due (a busy VM is looked at each tick), and
-/// with no VM and no timers until woken (`Slot::wake`).
 async fn supervisor(slot: Weak<Slot>, shared: Weak<Shared>) {
     let Some(wake) = slot.upgrade().map(|slot| slot.wake.clone()) else {
         return;
@@ -693,8 +593,6 @@ async fn supervisor(slot: Weak<Slot>, shared: Weak<Shared>) {
         slot.looks.fetch_add(1, Ordering::SeqCst);
         let (fire, plan, next) = {
             let mut st = lock(&slot.state);
-            // When the VM is next looked at: a busy one each tick, an idle
-            // one as it would be idle long enough to stop.
             let mut look_at = None;
             if let Some(running) = &st.running {
                 let status = running.vm.status();
@@ -752,7 +650,6 @@ async fn supervisor(slot: Weak<Slot>, shared: Weak<Shared>) {
     }
 }
 
-/// The world, as one plugin's permissions on this device let it reach it.
 struct PluginOps {
     plan: Plan,
     hooks: Arc<dyn Hooks>,
@@ -771,10 +668,6 @@ impl Ops for PluginOps {
                 }
                 let (allowed, hooks) = (self.plan.commands.clone(), self.hooks.clone());
                 self.runtime.spawn_blocking(move || {
-                    // A git that commits or pushes in one of this device's
-                    // chats' or projects' folders runs that checkout's hooks
-                    // (pre-commit, pre-push), as git does for you; anywhere
-                    // else, or reading, none.
                     let trusted = |dir: &Path| hooks.folders().iter().any(|f| dir.starts_with(f));
                     done(commands::run_trusting(&args, &allowed, &trusted))
                 });
@@ -787,7 +680,6 @@ impl Ops for PluginOps {
                 self.runtime.spawn(async move { done(fetch(&http, &policy, &args).await) });
             }
             "folders" => {
-                // (Where its chats are: as much as "sessions.read" says.)
                 if !self.plan.allows("sessions.read") {
                     return done(Err(format!("{name} wasn't allowed to see your chats")));
                 }
@@ -803,7 +695,6 @@ impl Ops for PluginOps {
                     return done(Err("A notification needs a title".into()));
                 }
                 let (hooks, plugin) = (self.hooks.clone(), self.plan.plugin.clone());
-                // Said as the plugin's: "Git: …".
                 let title = format!("{name}: {title}");
                 self.runtime.spawn_blocking(move || {
                     let body = args["body"].as_str().unwrap_or_default();
@@ -812,7 +703,6 @@ impl Ops for PluginOps {
                 });
             }
             "agents" => {
-                // (Each op's permission is the engine's to check: agents.rs.)
                 let (hooks, plugin) = (self.hooks.clone(), self.plan.plugin.clone());
                 let _runtime = self.runtime.enter();
                 hooks.agents(&plugin, args, done);
@@ -834,8 +724,6 @@ impl Ops for PluginOps {
             if !folder.is_dir() {
                 return Err(format!("zeron.watch: there's no folder at \"{}\"", folder.display()));
             }
-            // (Events name the folder as the system knows it: /private/tmp
-            // for /tmp.)
             let root = std::fs::canonicalize(&folder).unwrap_or(folder.clone());
             let heard = heard.clone();
             handles.push(crate::fs_watch::FsWatchHub::global().watch(
@@ -870,7 +758,6 @@ impl Ops for PluginOps {
             self.log(&format!("zeron.emit(\"{event}\") dropped: an event's name, and 64 KB of data at most"));
             return;
         }
-        // (On the VM's thread: the host sends to other devices on the runtime.)
         let _runtime = self.runtime.enter();
         self.hooks.emit(&self.plan.plugin, event, data);
     }
@@ -885,13 +772,10 @@ impl Ops for PluginOps {
 
 impl PluginOps {
     fn policy(&self) -> net::Policy {
-        // (Checked when the manifest was: a bad list never gets here.)
         net::Policy::new(&self.plan.hosts).unwrap_or_default()
     }
 }
 
-/// A URL a plugin's request may go to (and each redirect's): http(s), a
-/// host its manifest allows, an address literal that's public or named.
 fn check_url(policy: &net::Policy, url: &reqwest::Url) -> Result<(), String> {
     if !matches!(url.scheme(), "http" | "https") {
         return Err("zeron.fetch reaches http and https addresses only".into());
@@ -900,20 +784,15 @@ fn check_url(policy: &net::Policy, url: &reqwest::Url) -> Result<(), String> {
         return Err("zeron.fetch doesn't take credentials in an address".into());
     }
     let port = url.port_or_known_default().unwrap_or(0);
-    // (As the URL parser wrote it: `0x7f.1` is `127.0.0.1` by now.)
     let name = url.host_str().ok_or("That address has no host")?.to_owned();
     let ip = name.trim_start_matches('[').trim_end_matches(']').parse::<std::net::IpAddr>().ok();
     policy.host(&name, port)?;
-    // (A name is checked as it resolves: `GuardedResolver`.)
     if let Some(ip) = ip {
         policy.address(&name, port, ip)?;
     }
     Ok(())
 }
 
-/// Names resolved, then each address checked before anything connects to
-/// it: a name that resolves (or later rebinds) to this device, your
-/// network or instance metadata never reaches it.
 struct GuardedResolver {
     policy: net::Policy,
 }
@@ -944,8 +823,6 @@ impl reqwest::dns::Resolve for GuardedResolver {
     }
 }
 
-/// A plugin's HTTP client: its hosts' rules at every connection and
-/// redirect, and never a proxy from the environment.
 fn guarded_client(hosts: &[String]) -> Result<reqwest::Client, String> {
     let policy = net::Policy::new(hosts)?;
     let redirects = policy.clone();
@@ -965,11 +842,6 @@ fn guarded_client(hosts: &[String]) -> Result<reqwest::Client, String> {
         .map_err(|e| format!("The network isn't available: {e}"))
 }
 
-/// `zeron.fetch`: `{ url, method?, headers?, body?, timeout? }` → `{ status,
-/// headers, body }` (http and https only; the body as text, 16 MB at most).
-/// Where it may go is plugin-guard's `net` (R15): public addresses, or the
-/// hosts the manifest names; checked again on every redirect and at every
-/// address a name resolves to.
 async fn fetch(http: &reqwest::Client, policy: &net::Policy, args: &Json) -> Result<Json, String> {
     let url = args["url"].as_str().unwrap_or_default();
     let parsed = reqwest::Url::parse(url).map_err(|_| format!("\"{url}\" isn't a web address"))?;
@@ -992,7 +864,6 @@ async fn fetch(http: &reqwest::Client, policy: &net::Policy, args: &Json) -> Res
         request = request.body(body.to_owned());
     }
     let mut response = request.send().await.map_err(|e| {
-        // (Say the rule that stopped it, not reqwest's wrapping of it.)
         let mut source: Option<&dyn std::error::Error> = Some(&e);
         let mut deepest = e.to_string();
         while let Some(s) = source {

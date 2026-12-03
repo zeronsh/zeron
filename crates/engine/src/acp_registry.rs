@@ -1,21 +1,3 @@
-//! The ACP registry on this device (Settings → Providers → Add an agent):
-//! the registry's agents as this device sees them, and adding, updating and
-//! removing one. The registry's index is fetched here, never by an app, and
-//! kept in `{data_dir}/acp-registry/` (with each agent's icon), so the
-//! page shows the last copy at once and a device offline still lists it.
-//! Installs and launches are [`zeron_harness::acp_registry`]'s; an added
-//! agent is a harness like any other ([`HarnessRegistry::register_registry_agent`]).
-//!
-//!   ListAcpRegistry { refresh? }  → { agents: [Listing], fetchedAt?, offline }
-//!   AddAcpAgent { id }            → { agent: Listing, harnesses }  (also updates)
-//!   RemoveAcpAgent { id }         → { harnesses }
-//!   GetAcpAgentEnv { id }         → { env }   (`KEY=VALUE` a line)
-//!   SetAcpAgentEnv { id, env }    → { env }
-//!   AddOwnAgent { name, command, env } → { agent, harnesses }
-//!
-//! All three are forwardable (`targetDeviceId`): an agent is added to the
-//! device Providers shows.
-
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -29,16 +11,13 @@ use zeron_rpc::{RpcError, RpcReply, methods};
 
 use crate::registry::HarnessRegistry;
 
-/// A fresh enough copy: the CDN's own max-age.
 const FRESH: Duration = Duration::from_secs(5 * 60);
 const ICON_FETCHES: usize = 8;
 
-/// One agent as the page shows it.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Listing {
     pub id: String,
-    /// Its harness id once added (`acp.<id>`), else the one it would get.
     pub harness: String,
     pub name: String,
     pub version: String,
@@ -50,31 +29,20 @@ pub struct Listing {
     pub repository: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub website: Option<String>,
-    /// How it would install here: `binary`, `npx` or `uvx` (none: no build
-    /// for this device).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kind: Option<reg::Kind>,
-    /// What this device lacks to run it.
     pub readiness: Readiness,
-    /// The host a binary downloads from.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
-    /// A binary checked against the registry's sha256 (true), one the
-    /// registry publishes no checksum for (false); none for packages.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub checksum: Option<bool>,
-    /// The built-in harness Zeron drives this agent with, if it does.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub built_in: Option<String>,
-    /// The version added on this device, if it is.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub added: Option<String>,
-    /// Being added (or updated) now.
     pub adding: bool,
-    /// No longer in the registry (added before it left).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub delisted: bool,
-    /// One of your own (`own.<slug>`), never the registry's.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub own: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -107,9 +75,6 @@ pub struct AcpRegistry {
 
 static SERVICE: OnceLock<Arc<AcpRegistry>> = OnceLock::new();
 
-/// Sets the registry up for this engine: its added agents live under its
-/// data dir, and each is registered as a harness. (Not on a Cloud device:
-/// it runs only the agents it's provisioned with.)
 pub fn start(data_dir: &Path, registry: &HarnessRegistry) {
     reg::set_agents_root(data_dir.join("agents"));
     let _ = SERVICE.set(Arc::new(AcpRegistry::new(data_dir.join("acp-registry"))));
@@ -121,15 +86,10 @@ pub fn start(data_dir: &Path, registry: &HarnessRegistry) {
     }
 }
 
-/// Whether an added agent is the registry's (its updates the registry's), not
-/// one of your own.
 pub(crate) fn from_registry(agent: RegistryAgent) -> bool {
     reg::record(agent).is_some_and(|r| r.kind != reg::Kind::Own)
 }
 
-/// The registry's current version of an added agent: the update
-/// coordinator's feed (`LatestSource::Registry`). The copy kept serves when
-/// the registry can't be reached.
 pub(crate) async fn latest_version(harness: HarnessId) -> Result<String, String> {
     let agent = harness.registry().ok_or("not an agent from the registry")?;
     let service = service().map_err(|e| e.to_string())?;
@@ -143,10 +103,6 @@ pub(crate) async fn latest_version(harness: HarnessId) -> Result<String, String>
         .ok_or_else(|| "it's no longer in the ACP registry".into())
 }
 
-/// Installs the registry's build of an added agent: the update
-/// coordinator's install (`UpdatePlan::Registry`), under its exclusive
-/// lease. `expected`: the version the check found, refused if the registry
-/// has moved on since (check again first).
 pub(crate) async fn install_latest(agent: RegistryAgent, expected: Option<&str>) -> Result<(), String> {
     let service = service().map_err(|e| e.to_string())?;
     let current = service.cache().entries.iter().find(|e| e.id == agent.registry_id()).map(|e| e.version.clone());
@@ -180,10 +136,8 @@ pub(crate) fn handles(method: &str) -> bool {
     )
 }
 
-/// How long an agent's sign-in, as it last said it, stands.
 const SIGN_IN_FRESH: std::time::Duration = std::time::Duration::from_secs(5 * 60);
 
-/// Each added agent's sign-in as it last said it (asking starts it).
 fn sign_ins()
 -> &'static Mutex<std::collections::HashMap<RegistryAgent, (std::time::Instant, zeron_harness::acp::RegistrySignIn)>> {
     static SIGN_INS: OnceLock<
@@ -192,7 +146,6 @@ fn sign_ins()
     SIGN_INS.get_or_init(Default::default)
 }
 
-/// A sign-in or sign-out ran: what the agent said before no longer stands.
 pub(crate) fn forget_sign_in(agent: RegistryAgent) {
     sign_ins().lock().unwrap_or_else(PoisonError::into_inner).remove(&agent);
 }
@@ -273,8 +226,6 @@ pub(crate) async fn dispatch(
             let p: IdParams = parse(params)?;
             let agent = agent_of(&p.id)?;
             let harness = HarnessId::Registry(agent);
-            // Added already: an update, through the update coordinator (its
-            // lease waits out the agent's chats), the one updater there is.
             let record = match (reg::record(agent), updates) {
                 (Some(_), Some(updates)) => {
                     updates.check_one(harness).await.map_err(RpcError::Failed)?;
@@ -403,7 +354,6 @@ impl AcpRegistry {
         cache
     }
 
-    /// The copy kept on disk, read once.
     fn load_saved(&self, cache: &mut Cache) {
         if let Some(entries) = std::fs::read(self.dir.join("registry.json"))
             .ok()
@@ -429,9 +379,6 @@ impl AcpRegistry {
         }
     }
 
-    /// Fetches the index unless the copy is fresh (or `force`), then any
-    /// icons not yet kept. Errs when the registry can't be reached: the
-    /// copy kept still lists.
     async fn refresh(&self, force: bool) -> Result<(), String> {
         let _one = self.refreshing.lock().await;
         let (etag, fresh, empty) = {
@@ -494,8 +441,6 @@ impl AcpRegistry {
         }
     }
 
-    /// Every agent of the registry, then any added here that has since
-    /// left it, in the registry's order (by name).
     fn listings(&self, cache: &Cache) -> Vec<Listing> {
         let records: BTreeMap<String, reg::Record> =
             reg::records().into_iter().map(|r| (r.id.clone(), r)).collect();
@@ -566,12 +511,10 @@ impl AcpRegistry {
         out
     }
 
-    /// Adds (or updates to the registry's version) one agent.
     async fn add(&self, id: &str) -> Result<reg::Record, RpcError> {
         if reg::built_in(id).is_some() {
             return Err(RpcError::Failed("Zeron drives this agent itself".into()));
         }
-        // The registry's current entry (a fresh copy if this one is missing).
         let mut entry = self.cache().entries.iter().find(|e| e.id == id).cloned();
         if entry.is_none() {
             let _ = self.refresh(true).await;

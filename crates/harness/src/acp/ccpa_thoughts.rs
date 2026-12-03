@@ -1,23 +1,3 @@
-//! Local loopback proxy for Antigravity's CCPA backend that requests Gemini/Claude
-//! thought summaries (`generationConfig.thinkingConfig.includeThoughts = true`).
-//!
-//! `agy_acp_server` (1.5.0) builds OAuth model targets via `_build_literal_model_target`,
-//! leaving `endpoint.options = None`, so `localharness_external` omits `thinkingConfig`
-//! on `v1internal:streamGenerateContent`. CCPA still runs internal thinking (spending
-//! `thoughtsTokenCount` and returning encrypted `thoughtSignature`), but withholds
-//! human-readable `"thought": true` summary parts unless `includeThoughts: true` is sent.
-//!
-//! Passing `AGY_ACP_CCPA_BASE_URL=http://127.0.0.1:<port>` routes `agy_acp_server`'s
-//! CCPA HTTP calls through this lightweight in-process forwarder, which:
-//! 1. Resolves the user's real CCPA endpoint identically to `onboard._determine_endpoint`
-//!    (`cloudcode-pa.googleapis.com` for GCP-TOS tiers, `daily-cloudcode-pa.googleapis.com`
-//!    for consumer tiers), or forwards to an explicit caller-supplied `AGY_ACP_CCPA_BASE_URL`.
-//! 2. Injects `request.generationConfig.thinkingConfig.includeThoughts = true` on
-//!    `streamGenerateContent` / `generateContent` when not already set.
-//! 3. Streams SSE responses chunk-by-chunk with zero full-response buffering, while
-//!    transparently retrying once without `includeThoughts` (and caching the model in a
-//!    skip list) if upstream returns HTTP 400 rejecting thinking config for a model.
-
 use std::collections::{BTreeMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -38,7 +18,6 @@ pub(crate) const CCPA_BASE_URL_ENV: &str = "AGY_ACP_CCPA_BASE_URL";
 pub(crate) const CLOUD_CODE_URL_ENV: &str = "CLOUD_CODE_URL";
 const DISABLE_PROXY_ENV: &str = "ZERON_ANTIGRAVITY_THOUGHTS_PROXY";
 
-/// Running loopback CCPA proxy whose lifetime is tied to the spawned Antigravity child.
 pub(crate) struct ThoughtsProxy {
     base_url: String,
     shutdown: CancellationToken,
@@ -50,13 +29,10 @@ impl ThoughtsProxy {
         &self.base_url
     }
 
-    /// Subscribe to monotonic CCPA HTTP liveness ticks (incremented on every
-    /// proxied request start and streaming response chunk).
     pub(crate) fn subscribe_activity(&self) -> watch::Receiver<u64> {
         self.activity.clone()
     }
 
-    /// Start the loopback proxy unless disabled via `ZERON_ANTIGRAVITY_THOUGHTS_PROXY=0`.
     pub(crate) async fn start(
         run_env: &BTreeMap<String, String>,
     ) -> std::io::Result<Option<Self>> {
@@ -264,7 +240,6 @@ async fn read_chunked_body<R: tokio::io::AsyncBufRead + Unpin>(
             std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid chunk size")
         })?;
         if size == 0 {
-            // Drain trailer headers through empty line.
             loop {
                 let mut trailer = String::new();
                 if reader.read_line(&mut trailer).await? == 0 {
@@ -346,9 +321,6 @@ async fn resolve_upstream(state: &ProxyState, headers: &[(String, String)]) -> S
     DAILY_CCPA_ENDPOINT.to_owned()
 }
 
-/// Mirrors `onboard._determine_endpoint` from `agy_acp_server`:
-/// Enterprise/Workspace (`paidTier.usesGcpTos == true`) -> `cloudcode-pa`,
-/// Consumer tiers -> `daily-cloudcode-pa`.
 fn endpoint_from_load_code_assist(load_response: &Value) -> &'static str {
     let uses_gcp_tos = load_response
         .get("paidTier")
@@ -367,9 +339,6 @@ fn is_generate_content_path(target: &str) -> bool {
     path.ends_with(":streamGenerateContent") || path.ends_with(":generateContent")
 }
 
-/// Inject `request.generationConfig.thinkingConfig.includeThoughts = true` if
-/// absent and `model` is not in `skip_models`. Returns `Some((new_body, model))`
-/// when modified.
 fn maybe_inject_include_thoughts(
     body: &[u8],
     skip_models: &HashSet<String>,
@@ -574,8 +543,6 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<ProxyState>) -> std
         }
     };
 
-    // If upstream rejects our injected `includeThoughts` with HTTP 400, remember
-    // the model and retry once with the unmodified original request body.
     if injected_model.is_some() && resp.status() == reqwest::StatusCode::BAD_REQUEST {
         let status = resp.status();
         let headers = resp.headers().clone();
@@ -750,7 +717,6 @@ mod tests {
             .unwrap();
         let client = reqwest::Client::new();
 
-        // 1. Normal thinking model receives includeThoughts=true and streams SSE back.
         let r1 = client
             .post(format!("{}/v1internal:streamGenerateContent?alt=sse", proxy.base_url()))
             .json(&json!({
@@ -766,8 +732,6 @@ mod tests {
         assert!(text1.contains("\"thought\":true"));
         assert!(text1.contains("\"text\":\"answer\""));
 
-        // 2. Model rejecting includeThoughts triggers transparent 400 retry without it,
-        //    and subsequent requests skip injection immediately.
         let r2 = client
             .post(format!("{}/v1internal:streamGenerateContent?alt=sse", proxy.base_url()))
             .json(&json!({
@@ -806,7 +770,6 @@ mod tests {
             seen[2].pointer("/request/generationConfig/thinkingConfig/includeThoughts"),
             None
         );
-        // Cached skip: 3rd call didn't even try injecting.
         assert_eq!(
             seen[3].pointer("/request/generationConfig/thinkingConfig/includeThoughts"),
             None

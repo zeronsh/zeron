@@ -1,5 +1,3 @@
-/** Mirror of src/device-room.ts frame encoding for smoke tests (plain JS). */
-
 const writeUleb128 = (n) => {
   const out = [];
   do {

@@ -15,13 +15,15 @@ const signedConnGrant = async (
   userId: string,
   id: string,
   ts = nextTs(),
-  forceRefresh?: boolean
+  forceRefresh?: boolean,
+  failedGeneration?: number
 ): Promise<ConnectionGrantRequest> => ({
   id,
   deviceId: device.deviceId,
   ts,
   sig: await device.grantSig(userId, `conn:${id}`, ts),
-  ...(forceRefresh !== undefined ? { forceRefresh } : {})
+  ...(forceRefresh !== undefined ? { forceRefresh } : {}),
+  ...(failedGeneration !== undefined ? { failedGeneration } : {})
 });
 
 const signedConnGrantMany = async (
@@ -73,7 +75,6 @@ describe("VaultConnections CRUD, views & encryption", () => {
   it("supports CRUD, kind filtering, partial updates, disconnectAuth, delete, and never leaks secrets", async () => {
     const { userId, caller, device } = await setup();
 
-    // 1. Public/no-auth MCP connection
     const noAuth = value(
       await vault().putConnection(caller, "mcp:docs", {
         name: "Public Docs",
@@ -95,7 +96,6 @@ describe("VaultConnections CRUD, views & encryption", () => {
       authorizedDevices: ["*"]
     });
 
-    // 2. Headers-auth plugin connection
     const headerSecret = "Bearer SECRET_HEADER_VALUE_9999";
     const apiKeySecret = "x-api-SECRET_KEY_8888";
     const plugin = value(
@@ -128,7 +128,6 @@ describe("VaultConnections CRUD, views & encryption", () => {
       authorizedDevices: ["*"]
     });
 
-    // 3. OAuth connection without material -> needs_auth
     const pending = value(
       await vault().putConnection(caller, "mcp:github", {
         name: "GitHub MCP",
@@ -140,7 +139,6 @@ describe("VaultConnections CRUD, views & encryption", () => {
     expect(pending.status).toBe("needs_auth");
     expect(pending.scopes).toEqual(["repo", "read:user"]);
 
-    // List all & filter by kind
     const all = value(await vault().listConnections(caller));
     expect(all.disabled).toBe(false);
     expect(all.connections.map((c) => c.id).sort()).toEqual(["mcp:docs", "mcp:github", "plugin:linear"]);
@@ -151,7 +149,6 @@ describe("VaultConnections CRUD, views & encryption", () => {
     const onlyPlugin = value(await vault().listConnections(caller, "plugin"));
     expect(onlyPlugin.connections.map((c) => c.id)).toEqual(["plugin:linear"]);
 
-    // Partial update preserves sealed material and clears accountLabel when null
     const updated = value(
       await vault().updateConnection(caller, "plugin:linear", {
         name: "Linear Prod",
@@ -164,27 +161,26 @@ describe("VaultConnections CRUD, views & encryption", () => {
     expect(updated.authorizedDevices).toEqual([device.deviceId]);
     expect(updated.headerKeys).toEqual(["Authorization", "X-API-Key"]);
 
-    // Grant works after update with original sealed headers intact
     const grant = value(await vault().grantConnection(caller, await signedConnGrant(device, userId, "plugin:linear")));
     expect(grant).toEqual({
       id: "plugin:linear",
       url: "https://mcp.linear.app/sse",
       transport: "sse",
       headers: { Authorization: headerSecret, "X-API-Key": apiKeySecret },
-      generation: 2
+      generation: 2,
+      configRevision: 4
     });
 
-    // No-auth grant returns empty headers
     const docsGrant = value(await vault().grantConnection(caller, await signedConnGrant(device, userId, "mcp:docs")));
     expect(docsGrant).toEqual({
       id: "mcp:docs",
       url: "https://docs.example.com/mcp",
       transport: "http",
       headers: {},
-      generation: 1
+      generation: 1,
+      configRevision: 1
     });
 
-    // Secrets never appear in views, audit log, or SQLite storage
     const audit = value(await devicesStub(env, userId).auditLog(userId));
     const surfaces: Record<string, string> = {
       list: JSON.stringify(all),
@@ -198,7 +194,6 @@ describe("VaultConnections CRUD, views & encryption", () => {
       expect(text.includes(apiKeySecret), `${surface} leaked apiKeySecret`).toBe(false);
     }
 
-    // disconnectConnectionAuth wipes envelope, sets needs_auth, keeps config
     const disconnected = value(await vault().disconnectConnectionAuth(caller, "plugin:linear"));
     expect(disconnected).toMatchObject({
       id: "plugin:linear",
@@ -213,7 +208,6 @@ describe("VaultConnections CRUD, views & encryption", () => {
       status: 409
     });
 
-    // deleteConnection removes row idempotently; recreating bumps generation (never repeats AAD)
     expect(value(await vault().deleteConnection(caller, "plugin:linear"))).toEqual({ deleted: true });
     expect(value(await vault().deleteConnection(caller, "plugin:linear"))).toEqual({ deleted: false });
     expect(await vault().grantConnection(caller, await signedConnGrant(device, userId, "plugin:linear"))).toMatchObject({
@@ -257,13 +251,11 @@ describe("VaultConnections CRUD, views & encryption", () => {
     expect(grant.headers).toEqual({ Authorization: "Bearer rotate-me" });
     expect(grant.generation).toBe(before.generation);
 
-    // Persisted re-wrapped under current KEK with same generation & AAD
     const after = (await storedConnection(userId, "mcp:rotate"))!;
     expect(after.generation).toBe(before.generation);
     expect(envelopeKid(after.envelope!)).toBe(current.current.kid);
     expect(await open(current, after.envelope!, aad)).toMatchObject({ rewrap: false });
 
-    // Copying Alice's envelope into Bob's DO fails AAD verification
     const bob = await setup();
     value(
       await vault().putConnection(bob.caller, "mcp:rotate", {
@@ -335,12 +327,10 @@ describe("VaultConnections grants, device authorization, runners & kill switches
       })
     );
 
-    // Runner listConnections filters to enabled + authorized (wildcard or parent match)
     const runnerList = value(await vault().listConnections(runner));
     expect(runnerList.disabled).toBe(false);
     expect(runnerList.connections.map((c) => c.id).sort()).toEqual(["mcp:all", "mcp:cloud-only"]);
 
-    // Runner cannot mutate connections
     expect(
       await vault().putConnection(runner, "mcp:evil", { name: "Evil", url: "https://evil.example.com/mcp", authKind: "none" })
     ).toMatchObject({ ok: false, error: "forbidden", status: 403 });
@@ -356,18 +346,15 @@ describe("VaultConnections grants, device authorization, runners & kill switches
       status: 403
     });
 
-    // Runner cannot draw grant for another device even with valid signature
     expect(
       await vault().grantConnection(runner, await signedConnGrant(laptop, userId, "mcp:laptop-only"))
     ).toMatchObject({ ok: false, error: "forbidden", status: 403 });
 
-    // Cloud child authorized via parent gets mcp:cloud-only via real VaultApi RPC
     const cloudGrant = value(
       await exports.VaultApi.grantConnection(runner, await signedConnGrant(cloudChild, userId, "mcp:cloud-only"))
     );
     expect(cloudGrant.headers).toEqual({ Authorization: "Bearer cloud" });
 
-    // Batch grant returns authorized grants and reports missing/unauthorized/disabled
     const batch = value(
       await vault().grantConnections(
         runner,
@@ -389,7 +376,6 @@ describe("VaultConnections grants, device authorization, runners & kill switches
       ])
     );
 
-    // Other laptop gets wildcard, denied laptop-only & cloud-only
     value(await vault().grantConnection(caller, await signedConnGrant(otherLaptop, userId, "mcp:all")));
     expect(await vault().grantConnection(caller, await signedConnGrant(otherLaptop, userId, "mcp:laptop-only"))).toMatchObject({
       ok: false,
@@ -426,7 +412,6 @@ describe("VaultConnections grants, device authorization, runners & kill switches
       })
     );
 
-    // Revoking parent blocks child grants AND runner listConnections
     value(await vault().revokeDevice(caller, cloudParentId));
     expect(await vault().grantConnection(runner, await signedConnGrant(cloudChild, userId, "mcp:one"))).toMatchObject({
       ok: false,
@@ -439,7 +424,6 @@ describe("VaultConnections grants, device authorization, runners & kill switches
       status: 403
     });
 
-    // Global kill switch -> 503 for everything
     const globalOff = vault({ VAULT_DISABLED: "1" });
     expect(await globalOff.listConnections(caller)).toMatchObject({ ok: false, error: "disabled", status: 503 });
     expect(await globalOff.grantConnection(caller, await signedConnGrant(laptop, userId, "mcp:one"))).toMatchObject({
@@ -448,7 +432,6 @@ describe("VaultConnections grants, device authorization, runners & kill switches
       status: 503
     });
 
-    // Per-user kill switch blocks grants, writes, and runner listing
     value(await vault().setDisabled(caller, true));
     expect(await vault().grantConnection(caller, await signedConnGrant(laptop, userId, "mcp:one"))).toMatchObject({
       ok: false,
@@ -465,7 +448,6 @@ describe("VaultConnections grants, device authorization, runners & kill switches
     });
     expect(await vault().listConnections(runner)).toMatchObject({ ok: false, error: "disabled", status: 403 });
 
-    // User listConnections reports disabled: true; disconnectConnectionAuth & deleteConnection still work!
     const whileDisabled = value(await vault().listConnections(caller));
     expect(whileDisabled.disabled).toBe(true);
     expect(whileDisabled.connections).toHaveLength(2);
@@ -481,7 +463,6 @@ describe("VaultConnections OAuth single-flight refresh & SSRF defense", () => {
     const { userId, caller, device: laptop } = await setup("laptop");
     const cloud = await enroll(caller, "cloud");
 
-    // 1. Fresh token (1 hour left) -> no refresh
     value(
       await vault().putConnection(caller, "mcp:oauth", {
         name: "OAuth MCP",
@@ -509,13 +490,11 @@ describe("VaultConnections OAuth single-flight refresh & SSRF defense", () => {
       headers: { Authorization: "Bearer at-initial-SECRET" },
       generation: 1
     });
-    // Grant must NEVER expose refreshToken or clientSecret
     expect(JSON.stringify(freshGrant)).not.toContain("rt-1-SECRET");
     expect(JSON.stringify(freshGrant)).not.toContain("csec-1-SECRET");
     expect(noCalls.calls).toHaveLength(0);
     vi.restoreAllMocks();
 
-    // 2. Replace with expiring token (2 min left, within 5 min window) -> single-flight concurrent refresh
     value(
       await vault().putConnection(caller, "mcp:oauth", {
         name: "OAuth MCP",
@@ -569,7 +548,6 @@ describe("VaultConnections OAuth single-flight refresh & SSRF defense", () => {
     expect(g2).toMatchObject({ headers: { Authorization: "Bearer at-refreshed-1" }, generation: 3 });
     expect((await storedConnection(userId, "mcp:oauth"))?.generation).toBe(3);
 
-    // Verify form-urlencoded params and redirect: "manual"
     const call0 = upstream.calls[0]!;
     expect(call0.init?.redirect).toBe("manual");
     const params = new URLSearchParams(call0.body);
@@ -581,7 +559,6 @@ describe("VaultConnections OAuth single-flight refresh & SSRF defense", () => {
     expect(params.get("resource")).toBe("https://mcp.example.com/v1");
     vi.restoreAllMocks();
 
-    // 3. Force refresh uses the rotated refresh_token ("rt-2-rotated") and preserves it if omitted from response
     const upstream2 = mockUpstream({
       [TOKEN_URL]: () => json({ access_token: "at-refreshed-2", expires_in: 3600 })
     });
@@ -590,7 +567,6 @@ describe("VaultConnections OAuth single-flight refresh & SSRF defense", () => {
     expect(new URLSearchParams(upstream2.calls[0]!.body).get("refresh_token")).toBe("rt-2-rotated");
     vi.restoreAllMocks();
 
-    // Another force refresh proves rt-2-rotated was preserved when omitted
     const upstream3 = mockUpstream({
       [TOKEN_URL]: () => json({ access_token: "at-refreshed-3", expires_in: 3600 })
     });
@@ -626,7 +602,6 @@ describe("VaultConnections OAuth single-flight refresh & SSRF defense", () => {
       error: "needs_reconnect",
       status: 409
     });
-    // Subsequent grant stops hitting upstream once marked reauth_required
     expect(await vault().grantConnection(caller, await signedConnGrant(device, userId, "mcp:reauth"))).toMatchObject({
       ok: false,
       error: "needs_reconnect",
@@ -637,7 +612,6 @@ describe("VaultConnections OAuth single-flight refresh & SSRF defense", () => {
     const listed = value(await vault().listConnections(caller));
     const conn = listed.connections.find((c) => c.id === "mcp:reauth");
     expect(conn?.status).toBe("reauth_required");
-    // Its code alone: the endpoint's free text is neither shown nor logged.
     expect(conn?.lastError).toBe("invalid_grant");
   });
 
@@ -654,10 +628,8 @@ describe("VaultConnections OAuth single-flight refresh & SSRF defense", () => {
         await vault().putConnection(caller, id, { name: "Moves", url: "https://a.example.com/mcp", authKind: material.kind, material })
       );
       const before = value(await vault().grantConnection(caller, await signedConnGrant(device, userId, id)));
-      // Elsewhere on the same origin: as it was.
       expect(value(await vault().updateConnection(caller, id, { url: "https://a.example.com/v2/mcp" })).status).toBe("connected");
       expect(value(await vault().grantConnection(caller, await signedConnGrant(device, userId, id))).headers).toEqual(before.headers);
-      // Another host, port or name: nothing goes there.
       const moved = value(await vault().updateConnection(caller, id, { url: "https://b.example.net/mcp" }));
       expect(moved.status).toBe("needs_auth");
       const stored = await storedConnection(userId, id);
@@ -689,7 +661,6 @@ describe("VaultConnections OAuth single-flight refresh & SSRF defense", () => {
       ).toMatchObject({ ok: false, error: "bad_request", status: 400 });
     }
 
-    // Non-443 port rejected for OAuth tokenEndpoint
     expect(
       await vault().putConnection(caller, "mcp:ssrf-port", {
         name: "Bad Port",
@@ -704,7 +675,6 @@ describe("VaultConnections OAuth single-flight refresh & SSRF defense", () => {
       })
     ).toMatchObject({ ok: false, error: "bad_request", status: 400 });
 
-    // Redirect from tokenEndpoint is refused and never followed
     value(
       await vault().putConnection(caller, "mcp:redir", {
         name: "Redirect",
@@ -730,5 +700,321 @@ describe("VaultConnections OAuth single-flight refresh & SSRF defense", () => {
     });
     expect(upstream.calls).toHaveLength(1);
     expect(upstream.calls[0]!.init?.redirect).toBe("manual");
+  });
+
+  it("skips redundant forceRefresh when vault generation already advanced past failedGeneration", async () => {
+    const { userId, caller, device: laptop } = await setup("laptop");
+    const cloud = await enroll(caller, "cloud");
+
+    value(
+      await vault().putConnection(caller, "mcp:dedup", {
+        name: "Dedup MCP",
+        url: "https://mcp.example.com/v1",
+        authKind: "oauth",
+        material: {
+          kind: "oauth",
+          accessToken: "at-gen1",
+          refreshToken: "rt-gen1",
+          expiresAt: Date.now() + 60 * 60_000,
+          tokenEndpoint: TOKEN_URL,
+          clientId: "cid-1"
+        }
+      })
+    );
+
+    const g1 = value(await vault().grantConnection(caller, await signedConnGrant(laptop, userId, "mcp:dedup")));
+    expect(g1.generation).toBe(1);
+
+    const upstream = mockUpstream({
+      [TOKEN_URL]: () => json({ access_token: "at-gen2", refresh_token: "rt-gen2", expires_in: 3600 })
+    });
+    const g2 = value(
+      await vault().grantConnection(caller, await signedConnGrant(laptop, userId, "mcp:dedup", undefined, true, 1))
+    );
+    expect(g2).toMatchObject({ headers: { Authorization: "Bearer at-gen2" }, generation: 2 });
+    expect(upstream.count(TOKEN_URL)).toBe(1);
+
+    const g2FromCloud = value(
+      await vault().grantConnection(caller, await signedConnGrant(cloud, userId, "mcp:dedup", undefined, true, 1))
+    );
+    expect(g2FromCloud).toMatchObject({ headers: { Authorization: "Bearer at-gen2" }, generation: 2 });
+    expect(upstream.count(TOKEN_URL)).toBe(1);
+  });
+
+  it("retries OAuth refresh with client_secret_basic and without scope on provider rejection", async () => {
+    const { userId, caller, device } = await setup();
+
+    value(
+      await vault().putConnection(caller, "mcp:fallback", {
+        name: "Strict IdP",
+        url: "https://mcp.example.com/v1",
+        authKind: "oauth",
+        material: {
+          kind: "oauth",
+          accessToken: "at-old",
+          refreshToken: "rt-1",
+          expiresAt: Date.now() - 10_000,
+          tokenEndpoint: TOKEN_URL,
+          clientId: "cid-basic",
+          clientSecret: "sec-basic",
+          scopes: ["read", "extra:unsupported"]
+        }
+      })
+    );
+
+    const upstream = mockUpstream({
+      [TOKEN_URL]: (call) => {
+        const headers = new Headers(call.init?.headers);
+        const auth = headers.get("authorization") ?? "";
+        const params = new URLSearchParams(call.body);
+        if (!auth.startsWith("Basic ")) {
+          return json({ error: "invalid_client" }, 401);
+        }
+        if (params.has("scope")) {
+          return json({ error: "invalid_scope" }, 400);
+        }
+        return json({ access_token: "at-basic-noscope", refresh_token: "rt-2", expires_in: 3600 });
+      }
+    });
+
+    const grant = value(await vault().grantConnection(caller, await signedConnGrant(device, userId, "mcp:fallback")));
+    expect(grant).toMatchObject({ headers: { Authorization: "Bearer at-basic-noscope" }, generation: 2 });
+    expect(upstream.count(TOKEN_URL)).toBe(3);
+  });
+
+  it("marks reauth_required on forceRefresh without refresh_token and on final 400 invalid_client", async () => {
+    const { userId, caller, device } = await setup();
+
+    value(
+      await vault().putConnection(caller, "mcp:norefresh", {
+        name: "No Refresh",
+        url: "https://mcp.example.com/v1",
+        authKind: "oauth",
+        material: {
+          kind: "oauth",
+          accessToken: "at-rejected",
+          expiresAt: Date.now() + 3_600_000,
+          tokenEndpoint: TOKEN_URL,
+          clientId: "cid-1"
+        }
+      })
+    );
+    const forced = await vault().grantConnection(
+      caller,
+      await signedConnGrant(device, userId, "mcp:norefresh", undefined, true, 1)
+    );
+    expect(forced).toMatchObject({ ok: false, error: "needs_reconnect", status: 409 });
+    const listed1 = value(await vault().listConnections(caller));
+    expect(listed1.connections.find((c) => c.id === "mcp:norefresh")?.status).toBe("reauth_required");
+
+    value(
+      await vault().putConnection(caller, "mcp:badclient", {
+        name: "Bad Client",
+        url: "https://mcp.example.com/v1",
+        authKind: "oauth",
+        material: {
+          kind: "oauth",
+          accessToken: "at-old",
+          refreshToken: "rt-1",
+          expiresAt: Date.now() - 10_000,
+          tokenEndpoint: TOKEN_URL,
+          clientId: "id!a(b)*c",
+          clientSecret: "sec'1:2 3"
+        }
+      })
+    );
+    const seenAuthHeaders: string[] = [];
+    const upstream = mockUpstream({
+      [TOKEN_URL]: (call) => {
+        const auth = new Headers(call.init?.headers).get("authorization");
+        if (auth) seenAuthHeaders.push(auth);
+        return json({ error: "invalid_client" }, 400);
+      }
+    });
+    const bad = await vault().grantConnection(caller, await signedConnGrant(device, userId, "mcp:badclient"));
+    expect(bad).toMatchObject({ ok: false, error: "needs_reconnect", status: 409 });
+    expect(upstream.count(TOKEN_URL)).toBe(2);
+    expect(seenAuthHeaders).toHaveLength(1);
+    const decodedBasic = atob(seenAuthHeaders[0]!.slice("Basic ".length));
+    expect(decodedBasic).toBe("id%21a%28b%29*c:sec%271%3A2+3");
+    const listed2 = value(await vault().listConnections(caller));
+    expect(listed2.connections.find((c) => c.id === "mcp:badclient")?.status).toBe("reauth_required");
+  });
+
+  it("maps unrecognized provider OAuth error strings to HTTP status rather than persisting them", async () => {
+    const { userId, caller, device } = await setup();
+    value(
+      await vault().putConnection(caller, "mcp:customerr", {
+        name: "Custom Error",
+        url: "https://mcp.example.com/v1",
+        authKind: "oauth",
+        material: {
+          kind: "oauth",
+          accessToken: "at-old",
+          refreshToken: "rt-1",
+          expiresAt: Date.now() - 10_000,
+          tokenEndpoint: TOKEN_URL,
+          clientId: "cid-1"
+        }
+      })
+    );
+    mockUpstream({
+      [TOKEN_URL]: () => json({ error: "acct_secret_identifier_99", error_description: "leak" }, 500)
+    });
+    const res = await vault().grantConnection(caller, await signedConnGrant(device, userId, "mcp:customerr"));
+    expect(res.ok).toBe(false);
+    const listed = value(await vault().listConnections(caller));
+    const conn = listed.connections.find((c) => c.id === "mcp:customerr");
+    expect(conn?.lastError).toBe("HTTP 500");
+    expect(conn?.lastError).not.toContain("acct_secret_identifier_99");
+  });
+
+  it("re-validates fast batch members after a slow sibling OAuth refresh settles", async () => {
+    const { userId, caller, device } = await setup();
+    value(
+      await vault().putConnection(caller, "mcp:fast", {
+        name: "Fast",
+        url: "https://fast.example.com/mcp",
+        authKind: "headers",
+        material: { kind: "headers", headers: { Authorization: "Bearer fast-secret" } }
+      })
+    );
+    value(
+      await vault().putConnection(caller, "mcp:slow", {
+        name: "Slow",
+        url: "https://slow.example.com/mcp",
+        authKind: "oauth",
+        material: {
+          kind: "oauth",
+          accessToken: "at-old",
+          refreshToken: "rt-1",
+          expiresAt: Date.now() - 10_000,
+          tokenEndpoint: TOKEN_URL,
+          clientId: "cid-1"
+        }
+      })
+    );
+
+    let releaseSlow!: () => void;
+    let slowStarted!: () => void;
+    const slowGate = new Promise<void>((r) => {
+      releaseSlow = r;
+    });
+    const slowInFlight = new Promise<void>((r) => {
+      slowStarted = r;
+    });
+    mockUpstream({
+      [TOKEN_URL]: async () => {
+        slowStarted();
+        await slowGate;
+        return json({ access_token: "at-fresh", refresh_token: "rt-2", expires_in: 3600 });
+      }
+    });
+
+    const batchPromise = vault().grantConnections(
+      caller,
+      await signedConnGrantMany(device, userId, ["mcp:fast", "mcp:slow"])
+    );
+    await slowInFlight;
+    value(await vault().updateConnection(caller, "mcp:fast", { enabled: false }));
+    releaseSlow();
+
+    const reply = value(await batchPromise);
+    expect(reply.grants.map((g) => g.id)).toEqual(["mcp:slow"]);
+    expect(reply.missing).toEqual([
+      expect.objectContaining({ id: "mcp:fast", error: "not_authorized" })
+    ]);
+  });
+
+  it("keeps configRevision stable across OAuth token refresh and advances it on same-URL account replacement", async () => {
+    const userId = `u-cfgrev-${crypto.randomUUID()}`;
+    const caller: VaultCaller = { userId, orgId: "org-1", kind: "user" };
+    const device = await makeDevice("dev-cfgrev");
+    value(
+      await vault().enrollDevice(caller, {
+        deviceId: device.deviceId,
+        kind: "laptop",
+        publicKey: device.publicKey
+      })
+    );
+
+    const created = value(
+      await vault().putConnection(caller, "mcp:linear", {
+        name: "Linear",
+        url: "https://mcp.linear.app/mcp",
+        authKind: "oauth",
+        accountLabel: "alice@example.com",
+        material: {
+          kind: "oauth",
+          accessToken: "at-alice-1",
+          refreshToken: "rt-alice-1",
+          expiresAt: Date.now() + 3600_000,
+          tokenEndpoint: TOKEN_URL,
+          clientId: "cid"
+        }
+      })
+    );
+    expect(created.configRevision).toBe(1);
+
+    const g1 = value(await vault().grantConnection(caller, await signedConnGrant(device, userId, "mcp:linear")));
+    expect(g1.configRevision).toBe(1);
+    expect(g1.generation).toBe(1);
+
+    mockUpstream({
+      [TOKEN_URL]: () => json({ access_token: "at-alice-2", refresh_token: "rt-alice-2", expires_in: 3600 })
+    });
+    const g2 = value(
+      await vault().grantConnection(caller, await signedConnGrant(device, userId, "mcp:linear", undefined, true, 1))
+    );
+    expect(g2.generation).toBeGreaterThan(g1.generation);
+    expect(g2.configRevision).toBe(1);
+    const listedAfterRefresh = value(await vault().listConnections(caller, "mcp"));
+    expect(listedAfterRefresh.connections[0]?.configRevision).toBe(1);
+
+    const replaced = value(
+      await vault().putConnection(caller, "mcp:linear", {
+        name: "Linear",
+        url: "https://mcp.linear.app/mcp",
+        authKind: "oauth",
+        accountLabel: "bob@example.com",
+        material: {
+          kind: "oauth",
+          accessToken: "at-bob-1",
+          refreshToken: "rt-bob-1",
+          expiresAt: Date.now() + 3600_000,
+          tokenEndpoint: TOKEN_URL,
+          clientId: "cid"
+        }
+      })
+    );
+    expect(replaced.configRevision).toBe(2);
+    const g3 = value(await vault().grantConnection(caller, await signedConnGrant(device, userId, "mcp:linear")));
+    expect(g3.configRevision).toBe(2);
+    expect(g3.headers.Authorization).toBe("Bearer at-bob-1");
+
+    const disconnected = value(await vault().disconnectConnectionAuth(caller, "mcp:linear"));
+    expect(disconnected.configRevision).toBe(3);
+
+    expect(value(await vault().deleteConnection(caller, "mcp:linear"))).toEqual({ deleted: true });
+    const recreated = value(
+      await vault().putConnection(caller, "mcp:linear", {
+        name: "Linear",
+        url: "https://mcp.linear.app/mcp",
+        authKind: "oauth",
+        accountLabel: "carol@example.com",
+        material: {
+          kind: "oauth",
+          accessToken: "at-carol-1",
+          refreshToken: "rt-carol-1",
+          expiresAt: Date.now() + 3600_000,
+          tokenEndpoint: TOKEN_URL,
+          clientId: "cid"
+        }
+      })
+    );
+    expect(recreated.configRevision).toBeGreaterThan(disconnected.configRevision);
+    const g4 = value(await vault().grantConnection(caller, await signedConnGrant(device, userId, "mcp:linear")));
+    expect(g4.configRevision).toBe(recreated.configRevision);
+    expect(g4.headers.Authorization).toBe("Bearer at-carol-1");
   });
 });

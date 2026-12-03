@@ -1,14 +1,3 @@
-/**
- * zeron-vault — the credential vault Worker (docs/design/cloud-device.md,
- * "Credential vault"). Holds users' provider credentials encrypted under a
- * KEK kept in Worker secrets (crypto.ts) and hands out short-lived grants
- * (access tokens, never refresh tokens) to enrolled, authorized devices.
- *
- * There is deliberately no HTTP surface: `fetch` is a constant 404 and the
- * Worker has no routes or workers.dev URL. The main edge Worker reaches it
- * through the `VAULT` service binding (`entrypoint: "VaultApi"`), passing the
- * identity it already verified; `VaultApi` implements `VaultRpc` (api.ts).
- */
 import { WorkerEntrypoint } from "cloudflare:workers";
 import type {
   ConnectionGrant,

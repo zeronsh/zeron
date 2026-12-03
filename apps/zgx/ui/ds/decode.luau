@@ -1,26 +1,3 @@
--- Screens decoding out of characters, and dissolving back into them: the
--- intro scene's own (zgx's `characters`, its 5 by 7 font of ` .-+xXS80#@`
--- and its reveal, from zgx-gpu's image_effects.wgsl, MIT), as layer
--- shaders over any subtree. Two fronts share one look:
---
--- `decode.shader` opens from a point: `layer_shader = decode.shader,
--- layer_params = decode.params`, then animate `layerParam0` from 0 to
--- `decode.FULL`. `layerParam0` to `3`: front, band, ragged, a font pixel in
--- points; `4`, `5`: where it opens, in points from the middle. The front is
--- measured out to a rounded box at 1 (the subtree's half-extents).
---
--- `decode.collapse` closes onto a rounded rect: everything farther from it
--- than the front is gone. `layerParam0` to `3` as above, front and band in
--- points; `4` to `7`: the rect (x, y, w, h, points in the subtree); `8`: its
--- corner radius. Animate `layerParam0` from `decode.reach(rect, w, h)` down
--- to 0, and what's left is the rect's own shape, its edge in characters.
---
--- Either way: ahead of the front, nothing; across its band, characters
--- scrambling; behind it the content fades in under its glyphs, and further
--- behind the glyphs go, leaving the content exactly as drawn.
-
--- The font and the cells' own random numbers, shared with every shader that
--- draws characters (the member card's sky too).
 local GLYPHS = [[
 fn glyph(i:u32)->vec2<u32> {
  switch i {
@@ -109,22 +86,14 @@ fn layer(input:LayerInput)->vec4<f32> {
  return decoded(input,cell,cell_size,px,into,behind);
 }]])
 
--- A collapse's band, in points.
 local COLLAPSE_BAND = 120
 
--- The front a collapse onto `rect` starts from, in a `w` by `h` subtree:
--- past its farthest corner and the band behind the front, so all of it
--- shows as drawn.
 local function reach(rect: { x: number, y: number, w: number, h: number }, w: number, h: number): number
 	local dx = math.max(rect.x, w - rect.x - rect.w)
 	local dy = math.max(rect.y, h - rect.y - rect.h)
 	return math.sqrt(dx * dx + dy * dy) + COLLAPSE_BAND * 2.4
 end
 
--- The front a `decode.shader` must reach for the screen to be whole when it
--- opens from (`ox`, `oy`), points from the middle of a `w` by `h` subtree:
--- past its farthest corner (in the shader's own measure) and the band behind
--- the front. `FULL` is this from the middle.
 local function full(ox: number, oy: number, w: number, h: number): number
 	local hw, hh = w / 2, h / 2
 	local far = 0
@@ -138,19 +107,13 @@ local function full(ox: number, oy: number, w: number, h: number): number
 end
 
 return {
-	-- WGSL: `glyph(i)` (` .-+xXS80#@`, 5 by 7) and `cell_hash(c)`.
 	GLYPHS = GLYPHS,
 	shader = shader,
-	-- Nothing shown; a band of 0.45, ragged 0.14, a font pixel of 2 points
-	-- (the scene's), opening from the middle.
 	params = { { 0, 0.45, 0.14, 2 }, { 0, 0, 0, 0 } },
-	-- `layerParam0` with the screen whole: past every corner and its band.
 	FULL = 2.4,
 	full = full,
 
 	collapse = collapse,
-	-- Everything shown (a front past any screen), the band, ragged 0.5 of
-	-- it, the same font pixel; no rect yet.
 	collapse_params = { { 100000, COLLAPSE_BAND, 0.5, 2 }, { 0, 0, 0, 0 }, { 0, 0, 0, 0 } },
 	reach = reach,
 }

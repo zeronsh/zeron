@@ -1,7 +1,3 @@
--- A reply's activity group between its words, the reply selectable as the
--- transcript's is: what src/chat.rs's selection tests press on. Here, beside
--- app.luau, as a mounted script loads modules from its own directory down.
-
 ui.theme.strict("warn")
 local ds = require("@ds")
 ds.setup()

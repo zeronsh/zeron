@@ -9,11 +9,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.painterResource
 import sh.zeron.android.R
 
-/**
- * Zeron's icon set — the same glyphs the desktop (assets/icons,
- * Solar Linear + Zeron's hand-drawn additions) and iOS draw, compiled to
- * VectorDrawables at build time by scripts/android/svg2vd.py.
- */
 object ZIcons {
     val NewSession = R.drawable.zi_pen_new_square
     val Search = R.drawable.zi_magnifer
@@ -54,7 +49,6 @@ object ZIcons {
     val Moon = R.drawable.zi_moon
     val Magic = R.drawable.zi_magic_stick_3
     val Info = R.drawable.zi_info_circle
-    /** The desktop's status glyphs: an approval asked (a shield with a question), a question asked. */
     val StatusApproval = R.drawable.zi_status_approval
     val StatusInput = R.drawable.zi_status_input
     val Logout = R.drawable.zi_logout_2

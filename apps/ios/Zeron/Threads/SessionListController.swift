@@ -1,14 +1,10 @@
 import UIKit
 
-/// Shared list machinery for every session list (front page, folders,
-/// search): diffable by id, reconfigure-in-place on content
-/// changes, fixed row heights, swipe + context actions.
 class SessionListController: UIViewController, UICollectionViewDelegate {
     enum Item: Hashable {
         case folder(String)
         case session(String)
         case header(String)
-        /// "Show N more" at a section's foot (Activity's Archived).
         case more(String)
     }
 
@@ -19,11 +15,8 @@ class SessionListController: UIViewController, UICollectionViewDelegate {
     private(set) var folders: [String: FolderRowVM] = [:]
     private var headers: [String: String] = [:]
     private var token: AnyObject?
-    /// Show drag handles in edit mode (Pinned).
     var reorderable = false
-    /// The Archived list: rows offer Unarchive instead of Archive / Pin / Move.
     var archivedRows = false
-    /// The session open beside this list (iPad sidebar): drawn as current.
     var currentChatId: String? {
         didSet {
             guard oldValue != currentChatId, dataSource != nil else { return }
@@ -33,13 +26,9 @@ class SessionListController: UIViewController, UICollectionViewDelegate {
             dataSource.apply(s, animatingDifferences: false)
         }
     }
-    /// Headers are disclosure rows that fold their section (front page).
     var collapsible = false
-    /// Long-press drags a session between the list's sections (front page);
-    /// `dropTarget` names what each section means as a destination.
     var movesAcrossSections = false
     private(set) var collapsed = Set(UserDefaults.standard.stringArray(forKey: "collapsedSections") ?? [])
-    /// Activity's shelves start folded: the ones opened, kept apart.
     private(set) var openShelves = Set(UserDefaults.standard.stringArray(forKey: ActivityList.Keys.openShelves) ?? [])
     private var headerStates: [String: SectionHeaderCell.State] = [:]
 
@@ -66,7 +55,6 @@ class SessionListController: UIViewController, UICollectionViewDelegate {
         if movesAcrossSections {
             collectionView.dragDelegate = self
             collectionView.dropDelegate = self
-            // Off by default on iPhone.
             collectionView.dragInteractionEnabled = true
         }
         view.addSubview(collectionView)
@@ -120,16 +108,12 @@ class SessionListController: UIViewController, UICollectionViewDelegate {
         }
         token = app.observe { [weak self] in self?.reload(animated: true) }
         reload(animated: false)
-        // Text size changes: fixed row heights change with the category.
         registerForTraitChanges([UITraitPreferredContentSizeCategory.self]) { (self: SessionListController, _) in
             var s = self.dataSource.snapshot()
             s.reconfigureItems(s.itemIdentifiers)
             self.dataSource.apply(s, animatingDifferences: false)
             self.collectionView.collectionViewLayout.invalidateLayout()
         }
-        // Pull to re-probe sync (health + room redial) when a network looks stale.
-        // (The control is captured directly: a primary action's `sender` is
-        // nil, so ending via `action.sender` left the spinner running forever.)
         let refresh = UIRefreshControl()
         refresh.addAction(UIAction { [weak self, weak refresh] _ in
             guard let self else { return refresh?.endRefreshing() ?? () }
@@ -139,7 +123,6 @@ class SessionListController: UIViewController, UICollectionViewDelegate {
         collectionView.refreshControl = refresh
     }
 
-    /// Subclasses build their sections from the app model.
     func buildSections() -> [(id: String, header: String?, folders: [FolderRowVM], sessions: [SessionRowVM])] { [] }
 
     func reload(animated: Bool) {
@@ -193,14 +176,11 @@ class SessionListController: UIViewController, UICollectionViewDelegate {
         dataSource.apply(snapshot, animatingDifferences: animated && view.window != nil)
     }
 
-    /// Subclasses follow the scroll (the front page fades its wallpaper).
     func listDidScroll(_ scrollView: UIScrollView) {}
 
     func scrollViewDidScroll(_ scrollView: UIScrollView) {
         listDidScroll(scrollView)
     }
-
-    // MARK: Navigation
 
     func collectionView(_ collectionView: UICollectionView, didSelectItemAt indexPath: IndexPath) {
         collectionView.deselectItem(at: indexPath, animated: true)
@@ -229,8 +209,6 @@ class SessionListController: UIViewController, UICollectionViewDelegate {
         reload(animated: true)
     }
 
-    /// Whether section `id` is folded: as the person left it, Activity's
-    /// shelves folded until opened.
     func isCollapsed(_ id: String) -> Bool {
         ActivityList.Section.shelves.contains(id) ? !openShelves.contains(id) : collapsed.contains(id)
     }
@@ -245,21 +223,15 @@ class SessionListController: UIViewController, UICollectionViewDelegate {
         }
     }
 
-    /// How many of section `id`'s sessions aren't shown yet ("Show N more").
     func moreCount(_ id: String) -> Int { 0 }
 
-    /// "Show N more" tapped: show the next few.
     func showMore(_ id: String) {}
 
-    /// Long-press actions for a collapsible section header.
     func headerMenu(_ id: String) -> UIMenu? { nil }
 
-    /// What dropping a dragged session into list section `id` means; nil
-    /// where sessions can't be dropped.
     func dropTarget(_ id: String) -> SessionDropTarget? { nil }
 
     func openSession(_ id: String) {
-        // iPad: sessions open beside the sidebar.
         if let split = splitViewController as? SplitRootController, !split.isCollapsed {
             split.openSession(id)
             return
@@ -276,15 +248,11 @@ class SessionListController: UIViewController, UICollectionViewDelegate {
         navigationController?.pushViewController(FolderViewController(app: app, folder: f), animated: true)
     }
 
-    // MARK: Actions
-
     private func sessionId(_ path: IndexPath) -> String? {
         if case let .session(id) = dataSource.itemIdentifier(for: path) { return id }
         return nil
     }
 
-    /// An archived row (the Archived list, or Activity's Archived shelf):
-    /// Unarchive instead of Archive / Pin / Move.
     private func isArchivedRow(_ path: IndexPath) -> Bool {
         if archivedRows { return true }
         let sections = dataSource.snapshot().sectionIdentifiers
@@ -319,9 +287,6 @@ class SessionListController: UIViewController, UICollectionViewDelegate {
         }
         archive.image = UIImage(systemName: "archivebox.fill")
         archive.backgroundColor = Palette.secondary
-        // Activity: Sleep (or, asleep, Wake) where Move stands; it lists no
-        // sections to move into. A chat under way isn't archived (as the
-        // desktop's Archive: stop it first).
         if app.activityOn, let vm = sessions[id] {
             let underWay = vm.status == .working
             if vm.sleepUntil != nil {
@@ -366,8 +331,6 @@ class SessionListController: UIViewController, UICollectionViewDelegate {
                 ])
             }
             if self.app.activityOn {
-                // Activity lists no sections (nothing to move into); Sleep or
-                // Wake, and Stop Waiting on a process it waits on.
                 var activity: [UIMenuElement] = [self.sleepMenu(vm)]
                 if vm.canStopWaiting {
                     activity.append(UIAction(title: "Stop Waiting", image: UIImage(systemName: "xmark.circle")) { _ in self.app.stopWaiting(id) })
@@ -392,10 +355,6 @@ class SessionListController: UIViewController, UICollectionViewDelegate {
         }
     }
 
-    // MARK: Sleep
-
-    /// Sleep's times (each saying when it wakes) and Custom…, or, asleep,
-    /// Wake.
     func sleepMenu(_ vm: SessionRowVM) -> UIMenuElement {
         let id = vm.id
         if vm.sleepUntil != nil {
@@ -410,7 +369,6 @@ class SessionListController: UIViewController, UICollectionViewDelegate {
         return UIMenu(title: "Sleep", image: UIImage(systemName: "moon"), children: times)
     }
 
-    /// The swipe's Sleep: its times as an action sheet.
     func presentSleepSheet(_ id: String, from view: UIView) {
         let sheet = UIAlertController(title: "Sleep Until", message: nil, preferredStyle: .actionSheet)
         for p in ActivityList.presets(now: Date()) {
@@ -422,7 +380,6 @@ class SessionListController: UIViewController, UICollectionViewDelegate {
         present(sheet, animated: true)
     }
 
-    /// Custom…: the system date picker, from tomorrow at 9.
     func presentCustomSleep(_ id: String) {
         let picker = SleepPickerViewController(title: sessions[id]?.title) { [weak self] until in
             self?.app.sleep(id, until: until)
@@ -481,15 +438,11 @@ class SessionListController: UIViewController, UICollectionViewDelegate {
     }
 }
 
-/// Where a dragged session lands. Pinned and the user's sections keep a placed
-/// order (shared with desktop); Recent is by activity, so only membership moves.
 enum SessionDropTarget: Equatable {
     case pinned
     case section(String)
     case recent
 }
-
-// MARK: Drag between sections
 
 extension SessionListController: UICollectionViewDragDelegate, UICollectionViewDropDelegate {
     func collectionView(_ collectionView: UICollectionView, itemsForBeginning session: UIDragSession, at indexPath: IndexPath) -> [UIDragItem] {
@@ -508,7 +461,6 @@ extension SessionListController: UICollectionViewDragDelegate, UICollectionViewD
               let path = destinationIndexPath,
               let slot = dropSlot(for: id, at: path)
         else { return UICollectionViewDropProposal(operation: .cancel) }
-        // Recent sorts by activity: a drag within it has nothing to place.
         if slot.target == .recent, currentTarget(of: id) == .recent {
             return UICollectionViewDropProposal(operation: .cancel)
         }
@@ -523,8 +475,6 @@ extension SessionListController: UICollectionViewDragDelegate, UICollectionViewD
         else { return }
         let source = currentTarget(of: id)
         if slot.target == .recent, source == .recent { return }
-        // Show the row in its slot at once; the synced state follows. A
-        // folded destination opens, as desktop's does, to show where it went.
         var snapshot = dataSource.snapshot()
         let section = snapshot.sectionIdentifiers[path.section]
         if isCollapsed(section) { setCollapsed(section, false) }
@@ -562,14 +512,10 @@ extension SessionListController: UICollectionViewDragDelegate, UICollectionViewD
         dataSource.snapshot().sectionIdentifiers[path.section]
     }
 
-    /// The destination the session sits in now.
     private func currentTarget(of id: String) -> SessionDropTarget? {
         dataSource.snapshot().sectionIdentifier(containingItem: .session(id)).flatMap(dropTarget)
     }
 
-    /// Where a drop at `path` places `id`: the destination, the section's items
-    /// without the dragged row, the row's index among them, and its session
-    /// neighbours. A drop above a section's header has no slot.
     private func dropSlot(for id: String, at path: IndexPath) -> (target: SessionDropTarget, items: [Item], index: Int, after: String?, before: String?)? {
         let snapshot = dataSource.snapshot()
         guard path.section < snapshot.numberOfSections else { return nil }
@@ -590,15 +536,9 @@ extension SessionListController: UICollectionViewDragDelegate, UICollectionViewD
     }
 }
 
-/// Front page, laid out like the desktop sidebar: Pinned and the user's
-/// sections inline as foldable groups, then everything else under Recent.
-/// Fold state persists; long-press a header for its actions.
 class SessionsViewController: SessionListController {
-    /// Search from the iPad sidebar: non-empty shows matches instead of sections.
     var query = "" { didSet { if query != oldValue { reload(animated: true) } } }
 
-    /// The chat wallpaper behind the top of the front page. Fixed behind the
-    /// list, fading out as the list scrolls up over it.
     private let wallpaper = WallpaperView()
 
     override func viewDidLoad() {
@@ -614,8 +554,6 @@ class SessionsViewController: SessionListController {
         navigationItem.rightBarButtonItem?.accessibilityIdentifier = "sessions-options"
     }
 
-    /// iPhone: search lives in the bottom bar (the system's toolbar-integrated
-    /// field) and filters this list in place.
     func enableToolbarSearch() {
         guard navigationItem.searchController == nil else { return }
         let search = UISearchController(searchResultsController: nil)
@@ -625,7 +563,6 @@ class SessionsViewController: SessionListController {
         navigationItem.searchController = search
         navigationItem.preferredSearchBarPlacement = .integrated
         navigationItem.searchBarPlacementAllowsToolbarIntegration = true
-        // Otherwise the list opens scrolled past the large title.
         navigationItem.hidesSearchBarWhenScrolling = false
     }
 
@@ -655,9 +592,6 @@ class SessionsViewController: SessionListController {
         return out
     }
 
-    /// Activity: Pinned above, then one list (every other chat, sections
-    /// and all, the one back last first), then its shelves at the foot,
-    /// each folded until opened: Working, Asleep, Archived.
     private func activitySections() -> [(id: String, header: String?, folders: [FolderRowVM], sessions: [SessionRowVM])] {
         var out: [(id: String, header: String?, folders: [FolderRowVM], sessions: [SessionRowVM])] = []
         let now = Date()
@@ -680,8 +614,6 @@ class SessionsViewController: SessionListController {
         return out
     }
 
-    /// Activity's Archived shows its first 10, then 25 more a tap (the
-    /// desktop's shelf).
     private var archivedShown = 10
     private var archivedTotal = 0
 
@@ -697,7 +629,6 @@ class SessionsViewController: SessionListController {
 
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
-        // Desktop hero: 72% of the viewport, at most 760pt.
         wallpaper.frame = CGRect(x: 0, y: 0, width: view.bounds.width, height: min(view.bounds.height * 0.72, 760))
     }
 
@@ -707,9 +638,7 @@ class SessionsViewController: SessionListController {
     }
 
     override func dropTarget(_ id: String) -> SessionDropTarget? {
-        // Search results and project groups aren't places a session is put.
         guard query.trimmingCharacters(in: .whitespaces).isEmpty else { return nil }
-        // Activity orders itself: only Pinned is a place a session is put.
         if app.activityOn { return id == "pinned" ? .pinned : nil }
         switch id {
         case "pinned": return .pinned
@@ -735,8 +664,6 @@ class SessionsViewController: SessionListController {
         ])
     }
 
-    /// Settings → Activity, from the "…" menu: in the tab's own stack on
-    /// iPhone, a sheet over the sidebar on iPad.
     func openActivitySettings() {
         let settings = ActivitySettingsViewController(app: app)
         if let nav = navigationController, splitViewController == nil || splitViewController?.isCollapsed == true {
@@ -762,8 +689,6 @@ class SessionsViewController: SessionListController {
 
     func optionsMenu() -> UIMenu {
         UIMenu(children: [
-            // Activity: the view itself, and the way to its settings. (Rebuilt
-            // on each open, as what it turns off is.)
             UIDeferredMenuElement.uncached { [weak self] done in
                 guard let self else { return done([]) }
                 let app = self.app
@@ -776,9 +701,6 @@ class SessionsViewController: SessionListController {
                     },
                 ])])
             },
-            // Rebuilt on each open: Settings flips Activity and grouping too.
-            // What Activity stands aside from (sections, grouping) is out of
-            // reach while it's on.
             UIDeferredMenuElement.uncached { [weak self] done in
                 guard let self else { return done([]) }
                 let app = self.app
@@ -813,14 +735,12 @@ class SessionsViewController: SessionListController {
     }
 }
 
-/// One folder's sessions (Pinned, a user section, Archived).
 final class FolderViewController: SessionListController {
     private let folder: FolderRowVM
 
     init(app: AppModel, folder: FolderRowVM) {
         self.folder = folder
         super.init(app: app)
-        // The front page's bottom bar is the front page's alone.
         hidesBottomBarWhenPushed = true
     }
 
@@ -832,7 +752,6 @@ final class FolderViewController: SessionListController {
         title = folder.name
         navigationItem.largeTitleDisplayMode = .always
         if folder.id == "pinned" {
-            // Pins are an ordered list: drag to reorder (synced to desktop).
             navigationItem.rightBarButtonItem = editButtonItem
             reorderable = true
             reload(animated: false)
@@ -888,7 +807,6 @@ final class FolderViewController: SessionListController {
             self.navigationController?.popViewController(animated: true)
         })
         alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
-        // iPad presents action sheets as popovers: anchor it to the ⋯ button.
         alert.popoverPresentationController?.barButtonItem = navigationItem.rightBarButtonItem
         present(alert, animated: true)
     }
@@ -900,7 +818,6 @@ extension SessionsViewController: UISearchResultsUpdating {
     }
 }
 
-/// Search tab: live results as you type (matching runs in the core).
 final class SearchViewController: SessionListController, UISearchResultsUpdating {
     private var query = ""
 

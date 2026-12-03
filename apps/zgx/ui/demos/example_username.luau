@@ -1,18 +1,3 @@
--- Setup, right after the account is made and before the card: choosing a
--- username. It's what the card is for: its address (zeron.sh/c/mara) is
--- the username, so there is no card without one, and it's chosen once.
--- The username is the whole screen, as the organization's name is on its
--- step: one field, the address it makes on the line under it (checked a
--- beat after the typing stops: being checked, free, taken, reserved, or
--- not a username yet), and the way on, open only once it's free.
---
--- What's typed is taken as it will be kept: lowercased (a username is
--- the same in any case), a leading @ and the spaces round it dropped. What
--- can't be kept is said on the line, not fixed in the field: the field
--- shows what was typed, the line what it would be. The rule is the
--- backend's: letters, digits, _ and -, starting with a letter or digit,
--- 3 to 20 characters.
-
 local ds = require("@ds")
 local kit = require("@demos/example_kit")
 local Icon = require("@ds/icon")
@@ -22,14 +7,10 @@ local shown = ui.state("ex_un_state", "ready")
 local check = ui.state("ex_un_check", "available")
 local failed = ui.state("ex_un_failed", false)
 
--- Usernames already spoken for, and the ones nobody gets.
 local TAKEN = { theo = true, priya = true, jonas = true, ada = true, graham = true, sam = true, lin = true }
 local RESERVED = { admin = true, zeron = true, api = true, www = true, support = true, help = true, settings = true, login = true, signup = true, about = true, me = true }
 local MIN, MAX = 3, 20
 
--- What was typed, as a username is kept: lowercase, no leading @, no
--- spaces round it. What's left is a username only if it's letters, digits
--- and _; the line says what's wrong otherwise.
 local function normalise(raw: string): string
 	local s = string.lower(raw)
 	s = string.gsub(s, "^%s+", "")
@@ -38,8 +19,6 @@ local function normalise(raw: string): string
 	return s
 end
 
--- What stands in the way of a username, before anyone is asked: "empty",
--- "invalid", "start", "short", "long", "reserved"; or nothing.
 local function problem(u: string): string?
 	if u == "" then
 		return "empty"
@@ -57,8 +36,6 @@ local function problem(u: string): string?
 	return nil
 end
 
--- Asked a beat after the typing stops; the last question asked is the one
--- answered. (The state switch's "checking" holds the question open.)
 local attempt = 0
 local function look_up(u: string)
 	attempt += 1
@@ -79,9 +56,6 @@ local function look_up(u: string)
 	end)
 end
 
--- What the address line says at its end: a glyph and a word in the ink of
--- the news, one at a time, in a slot that keeps one line's height whatever
--- it says.
 local function status(kind: string, glyph: Node?, label: string, ink: string): Node
 	return ui.show(function()
 		return check:get() == kind
@@ -107,7 +81,6 @@ return {
 		ui.effect(function()
 			local s = shown:get()
 			failed:set(s == "failed")
-			-- What each state shows typed.
 			local samples: { [string]: string } = {
 				ready = "mara",
 				failed = "mara",
@@ -177,8 +150,6 @@ return {
 			state = shown,
 			w = 680,
 			h = 500,
-			-- Between the account and the card: nothing to go back to, and
-			-- no skipping (a username is the card; skipping was at sign-in).
 			kit.step {
 				continue = {
 					label = function()
@@ -195,9 +166,6 @@ return {
 				},
 				kit.form {
 					title = "Claim your username",
-					-- Gone wrong, the line under the title says so, in the
-					-- danger's ink, and the button offers another go: nothing
-					-- else moves.
 					body = function()
 						return if failed:get()
 							then `Couldn't save @{handle()}. Nothing was changed.`

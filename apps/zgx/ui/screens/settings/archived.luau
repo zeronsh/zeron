@@ -1,12 +1,4 @@
--- Settings → Archived: the sessions put away, hidden from the sidebar until
--- restored (Zeron's: crates/ui/src/settings/archived.rs). Searched from one
--- field and laid out by when each last moved (today, yesterday, this week,
--- earlier), each group a card of settings rows (as Plugins' are, washed
--- edge to edge under the pointer): its project's tile, its title, where it
--- ran, its harness and how long ago. Under the pointer a row's corner
--- restores it or deletes it; its menu has both and Open. Delete all, at the title's end, asks once more, naming how many
--- (and the Cloud machines that go with them), and deletes the ones archived
--- as it was asked: one restored meanwhile stays.
+-- Settings → Archived: the sessions put away, hidden from the sidebar until restored (Zeron's: crates/ui/src/settings/archived.rs).
 
 local ds = require("@ds")
 local SessionRow = require("@ds/session_row")
@@ -19,15 +11,11 @@ local route = require("@app/screens/shell/route")
 
 local M = {}
 
--- How many show before "Show more", and how many more it shows.
 M.SHOWN = 50
 local query = ui.state("settings_archived_query", "")
 local shown = ui.state("settings_archived_shown", M.SHOWN)
--- The session "Delete session?" asks about.
 local deleting = ui.state("settings_archived_deleting", nil :: string?)
 local delete_open = ui.state("settings_archived_delete_open", false)
--- Delete all: the sessions it asks about (as they were when it was asked),
--- and how many it's still deleting.
 local delete_all_open = ui.state("settings_archived_delete_all_open", false)
 local delete_all_ids = ui.state("settings_archived_delete_all_ids", {} :: { string })
 local busy = ui.state("settings_archived_busy", 0)
@@ -52,13 +40,10 @@ local function project_of(id: string?): sessions.Project?
 	end
 	return nil
 end
--- A Cloud session's: its machine is its own (deleted with it), never named.
 function M.on_cloud(c: sessions.Chat): boolean
 	local d = device_of(c.device)
 	return string.sub(c.device or "", 1, 6) == "cloud-" or (d ~= nil and (d.cloud == true or d.platform == "cloud"))
 end
--- Where it ran: its project, and the computer (not a Cloud machine, nor
--- one no longer known).
 function M.where(c: sessions.Chat): string
 	local parts: { string } = {}
 	local p = project_of(c.project)
@@ -77,8 +62,6 @@ local function day_of(at: number): number
 	d.hour, d.min, d.sec = 0, 0, 0
 	return os.time(d)
 end
--- Its group by when it last moved: today, yesterday, this week (the six
--- days before), earlier.
 M.GROUPS = { "today", "yesterday", "week", "earlier" }
 function M.group_of(at: number, now: number): string
 	local today = day_of(now)
@@ -139,10 +122,6 @@ local function ask_delete(id: string)
 	delete_open:set(true)
 end
 
--- A session's row, as a settings list's rows are (Plugins', Templates'):
--- its project's tile, its title and where it ran, washed edge to edge under
--- the pointer (Settings.CatalogRow). At its end its harness's mark and how
--- long ago; under the pointer, Restore and Delete in their place.
 local Row = ui.component(function(props: { now: State<any> }): Node
 	local now = props.now
 	local over = ui.use_state(false)
@@ -153,7 +132,6 @@ local Row = ui.component(function(props: { now: State<any> }): Node
 		local x = c()
 		return { id = x.id, title = title_of(x), time = x.updated, agent = x.agent :: any, harness = x.harness, device = x.device }
 	end
-	-- (Its project's tile; one no longer known, a quiet tile of its mark.)
 	local lead = ui.presence(function(): string
 		return c().project or ""
 	end, function(pid: string): Node
@@ -256,22 +234,15 @@ local Row = ui.component(function(props: { now: State<any> }): Node
 	}
 end)
 
--- A group: its name over a card of its rows, a hairline between them (each
--- its session's, kept as others come and go; each as tall as `Settings.Row`
--- with a 28 tile makes it).
 local function group(g: Group, _i: number, now: State<any>): Node
 	local chats = ui.computed(function(): { sessions.Chat }
 		return (now:get() :: Group).chats
 	end)
-	-- A row's height: all alike (read once, not for each of thousands; a 28
-	-- tile leads it).
 	local row_h = ui.computed(function(): number
 		return ds.Settings.truncated_row_h(28)
 	end)
-	-- (A group's key is its name: it stays the same group.)
 	return ds.Settings.Section {
 		title = ui.t(`settings.archived.group.{g.key}`),
-		-- (Thousands can be archived: only the rows the page shows are built.)
 		ds.Settings.EachList(chats, function(_c: sessions.Chat, _j: State<number>, n: State<any>): Node
 			return Row { now = n }
 		end, {
@@ -288,7 +259,6 @@ local function group(g: Group, _i: number, now: State<any>): Node
 	}
 end
 
--- Delete all's line: how many, and the Cloud machines that go with them.
 function M.delete_all_body(count: number, on_cloud: number): string
 	local what = locale.s("settings.archived.sessions", { n = count })
 	if on_cloud == 1 and count == 1 then
@@ -300,7 +270,6 @@ function M.delete_all_body(count: number, on_cloud: number): string
 end
 
 local function delete_all()
-	-- (The ones still archived: one restored since it was asked stays.)
 	local still: { [string]: boolean } = {}
 	for _, c in all() do
 		still[c.id] = true
@@ -345,16 +314,12 @@ local function delete_all_button(): Node
 		function(): boolean
 			return #all() > 0
 		end,
-		-- (Its ink, not its ghost's box, on the text edge: at the title's end
-		-- the cards' end edge, gone under it when narrow the words' edge. Out
-		-- by the ghost's own padding either side.)
 		ui.div {
 			mx = ui.raw(-((ui.theme.get("zeron.space.snug") :: number?) or 10), "the ghost's own padding"),
 			ds.Button {
 				id = "archived-delete-all",
 				tone = "ghost",
 				size = "sm",
-				-- (Deleting: its spinner, as every working button's.)
 				busy = function(): boolean
 					return busy:get() > 0
 				end,
@@ -390,7 +355,6 @@ function M.view(): Node
 			return if n == 0 then locale.s("settings.archived.description_none") else locale.s("settings.archived.description", { n = n })
 		end,
 		trail = delete_all_button(),
-		-- (At the top right, on the title's line, as Plugins' is.)
 		trail_top = true,
 		ui.show(
 			function(): boolean

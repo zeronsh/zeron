@@ -1,23 +1,3 @@
-//! What a streaming reply costs a chunk, by how much of it is already there:
-//! a long reply (about 40 KB: headings, tables, code, `$` amounts, inline and
-//! display math) arrives in small chunks, the way the host sends it (the
-//! whole text so far in `chat.draft`, src/chat.rs `publish_draft`), and each
-//! chunk's work is timed:
-//!
-//! - `parse`: the transcript's parse alone (ds/markdown_find `parse` with
-//!   the reply's key: the math read first, then `ui.markdown`, pictures
-//!   together), on `ui/markdown_stream_fixture.luau`;
-//! - `frame`: the frame after the chunk lands, in the chat fixture's
-//!   transcript (`ui/chat_fixture.luau`, a reply in text blocks as the host
-//!   sends one, fading in as it arrives): everything a chunk sets off,
-//!   with a frame after it where nothing is new beside it (what drawing
-//!   the reply costs alone) and the calls into scripts a chunk makes.
-//!
-//! The per-chunk cost must not grow with the reply. A benchmark, not a
-//! check (timings vary by machine): run it in release and read the table,
-//!
-//!     cargo test --release --test streaming_cost -- --ignored --nocapture
-
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -29,7 +9,6 @@ fn ui_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("ui"))
 }
 
-/// A long reply of `parts` sections, each about 700 bytes.
 fn reply(parts: usize) -> String {
     let mut out = String::new();
     for i in 1..=parts {
@@ -46,7 +25,6 @@ fn reply(parts: usize) -> String {
     out
 }
 
-/// The cut points: `size` bytes a chunk, on character boundaries.
 fn chunks(text: &str, size: usize) -> Vec<usize> {
     let mut at = Vec::new();
     let mut end = 0;
@@ -60,7 +38,6 @@ fn chunks(text: &str, size: usize) -> Vec<usize> {
     at
 }
 
-/// Medians of `samples` (`(length, time)`) in buckets of `bucket` bytes.
 fn table(name: &str, samples: &[(usize, Duration)], bucket: usize) {
     eprintln!("{name}: per-chunk time by reply length (median, p90; µs)");
     let mut from = 0;
@@ -91,7 +68,6 @@ fn a_streaming_reply_costs_a_chunk_what_is_new() {
     let cuts = chunks(&text, CHUNK);
     eprintln!("reply: {} bytes in {} chunks of {CHUNK}", text.len(), cuts.len());
 
-    // The parse alone.
     let app = TestApp::new(|runtime| ScriptHost::new(runtime, ui_dir().join("markdown_stream_fixture.luau")));
     app.frames(2);
     let source = app.host.shared("bench.text", Value::from(""));
@@ -105,7 +81,6 @@ fn a_streaming_reply_costs_a_chunk_what_is_new() {
     assert_eq!(app.error(), None);
     table("parse", &parse, BUCKET);
 
-    // The transcript: the frame each chunk sets off.
     let app = TestApp::new(|runtime| ScriptHost::new(runtime, ui_dir().join("chat_fixture.luau")));
     app.ui.scene.borrow_mut().resize(900., 700.);
     app.frames(2);
@@ -120,7 +95,6 @@ fn a_streaming_reply_costs_a_chunk_what_is_new() {
     let mut calls = Vec::new();
     for &end in &cuts {
         let start = Instant::now();
-        // (As the host sends it: the words twice, the text block's and the reply's.)
         let words = Value::from(&text[..end]);
         draft.set(Value::record([
             ("id", Value::from("live")),
@@ -132,7 +106,6 @@ fn a_streaming_reply_costs_a_chunk_what_is_new() {
         app.frames(1);
         frame.push((end, start.elapsed()));
         calls.push((end, Duration::from_micros(app.calls() - called)));
-        // (A frame with nothing new: what drawing the reply costs alone.)
         let start = Instant::now();
         app.frames(1);
         idle.push((end, start.elapsed()));

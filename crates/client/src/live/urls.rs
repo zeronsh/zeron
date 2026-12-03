@@ -1,8 +1,3 @@
-//! Edge endpoint shapes (edge/src — registry-room.ts, chat2 room, device
-//! room, auth routes). WebSocket auth rides the URL query (`?token=`) because
-//! sockets can't set headers; HTTP endpoints take a Bearer header.
-
-/// `http(s)://host` → `ws(s)://host` (any non-`http` scheme maps to `wss`).
 pub(crate) fn ws_base(edge: &str) -> String {
     let edge = edge.trim_end_matches('/');
     if let Some(rest) = edge.strip_prefix("http://") {
@@ -38,8 +33,6 @@ pub(crate) fn registry_ws(edge: &str, org_id: &str, token: &str, device_id: &str
     )
 }
 
-/// `relay`: this client runs the relay layer. A beat without it marks the device as
-/// one that can't follow, and holds the whole account's chats on stored rows.
 pub(crate) fn registry_rows(
     edge: &str,
     org_id: &str,
@@ -71,7 +64,6 @@ pub(crate) fn registry_push(edge: &str, org_id: &str, device_id: &str) -> String
     )
 }
 
-/// A phone's APNs registration (POST) / removal (DELETE).
 pub(crate) fn registry_push_target(edge: &str, org_id: &str, device_id: &str) -> String {
     format!(
         "{}/registry/{}/push-target?device={}",
@@ -99,14 +91,10 @@ pub(crate) fn chat_checkpoint(edge: &str, chat_id: &str) -> String {
     )
 }
 
-/// How a chat pull describes its reader to the room.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PullReader {
-    /// No relay layer: what shipped phones send. The room treats it as an old reader.
     Stored,
-    /// Runs the layer, and this pull is only a head start on its socket.
     Relay,
-    /// Runs the layer, but sockets don't work here: it needs stored rows.
     Socketless,
 }
 

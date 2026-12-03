@@ -1,9 +1,3 @@
--- ds.PrivateText: hidden, an address is a blurred stand-in that is never
--- the address (no text anywhere holds it), the same stand-in every time,
--- its separators kept; a click shows that one, another hides it; the
--- setting switches every address at once. On ui/private_fixture.luau, and
--- the settings pages on ui/shell_fixture.luau.
-
 local EMAILS = { "mara@halcyon.dev", "theo.lindqvist@halcyon.dev", "ines_duarte+zeron@north-wind.io" }
 
 local function shows(app: any, text: string): boolean
@@ -34,7 +28,6 @@ test("a stand-in is the same every time, as long as the address, its separators 
 			end
 		end
 	end
-	-- Different addresses, different stand-ins.
 	expect(first[1]).never.to_be(first[2])
 end)
 
@@ -64,9 +57,7 @@ test("a click shows that one address, another hides it, the rest staying hidden"
 	app:click('#private-line >> role:switch "Show email"')
 	app:frames(10)
 	expect(app:tree("#private-line"):find("mara@halcyon.dev", 1, true) ~= nil).to_be(true)
-	-- (Said as a switch, on while the address shows.)
 	expect(app:tree('#private-line >> role:switch "Show email"')).never.to_contain("unchecked")
-	-- (The rows' copies of it stay hidden: the reveal is that instance's.)
 	local _, count = app:tree("#private"):gsub("mara@halcyon%.dev", "")
 	expect(count).to_be(1)
 	app:click('#private-line >> role:switch "Show email"')
@@ -107,7 +98,6 @@ test("Settings' switch hides every address in the app at once", function()
 	app:click('#settings-nav >> "Account"')
 	app:frames(30)
 	expect(shows(app, "ada@example.net")).to_be(false)
-	-- Off again: every one plain, in place.
 	app:click('#settings-nav >> "General"')
 	app:frames(20)
 	app:click('#settings-page >> role:switch "Hide email addresses"')

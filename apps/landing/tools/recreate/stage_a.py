@@ -1,5 +1,3 @@
-"""Stage A: the text and image nodes of the app's layout tree that the
-reference capture actually shows (a node's box must hold ink)."""
 import json, re, sys
 import numpy as np
 from PIL import Image
@@ -25,7 +23,7 @@ for i, n in enumerate(tree):
     x, y, w, h = n["box"]
     if w <= 0 or h <= 0: continue
     if x >= 1320 or y >= 840: continue
-    if badge and badge[0] - 2 <= x <= badge[0] + badge[2] and y < 40: continue  # the agents' updates badge: not part of the picture
+    if badge and badge[0] - 2 <= x <= badge[0] + badge[2] and y < 40: continue
     kind = "img" if n.get("role") == "img" else "text" if n.get("text") and (n.get("role") == "text" or (leaf and n.get("role") is None)) else None
     if not kind or ink(n["box"]) < 10: continue
     out.append({"n": n["n"], "kind": kind, "box": n["box"], **({"text": n["text"]} if kind == "text" else {}), **({"id": n["id"]} if n.get("id") else {})})

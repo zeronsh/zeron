@@ -1,4 +1,4 @@
-import { handleAttachmentBlob } from "../../src/attachment-blobs";
+import { handleAttachmentBlob, handleToolSidecarBlob } from "../../src/attachment-blobs";
 import { chatRoute } from "../../src/chat-route";
 import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
 import { authenticate } from "../../src/auth";
@@ -24,6 +24,8 @@ import { handleVaultRoute } from "../../src/vault-routes";
 import { handleUserDirectoryRoute } from "../../src/user-directory";
 import { handleOnboardingRoute } from "../../src/onboarding-routes";
 import { handlePluginKeyRoute } from "../../src/plugin-keys";
+import { handleAdminDashboard, isAdminHost } from "../../src/admin-ui";
+import { handleErrorIngest } from "../../src/errors";
 export { DeviceRoom } from "../../src/device-room";
 export { ChatRoom } from "../../src/chat-room";
 export { PreviewRoom } from "../../src/preview-room";
@@ -33,12 +35,8 @@ export { CloudIndex } from "../../src/cloud/cloud-index";
 export { UserDirectory } from "../../src/user-directory";
 export { DeleteWorkflow, ProvisionWorkflow, SleepWorkflow, WakeWorkflow } from "../../src/cloud/workflows";
 
-/** Bare SQLite-backed DO; tests reach its real `ctx.storage.sql` via
- * `runInDurableObject` (the cloudflare-os TEST_OVERSEER pattern). */
 export class TestLogRoom extends DurableObject {}
 
-// ── VAULT stand-in: the `VaultApi` RPC surface, recording every call.
-//    Behavior keys off the caller's user id so tests can pick an outcome.
 type Caller = { userId: string; orgId: string; kind: string; deviceId?: string };
 const vaultCalls: { method: string; args: unknown[] }[] = [];
 const STATUS = { connections: [], devices: [], available: true };
@@ -57,7 +55,6 @@ export class VaultStub extends WorkerEntrypoint {
     if (caller.userId.startsWith("vault-down")) return { ok: false, error: "unavailable", message: "KMS down", status: 503 };
     return { ok: true, value };
   }
-  /** `rebind*` users have connections that remember what they're authorized for. */
   private connections(caller: Caller) {
     if (!caller.userId.startsWith("rebind")) return STATUS;
     const mine = rebindConnections.get(caller.userId) ?? new Map<string, string[]>();
@@ -201,20 +198,16 @@ export class VaultStub extends WorkerEntrypoint {
 const json = (value: unknown, status = 200) =>
   new Response(JSON.stringify(value), { status, headers: { "content-type": "application/json" } });
 
-/**
- * The production routing seam, in src/index.ts's order, minus the routes
- * that need loro's WASM (which cannot load in this tier): releases, admin + runner
- * pre-bearer routes, the hosted model list, bearer gate, runner policy, /cloud, /vault, preview,
- * /device (with Cloud auto-wake), /registry, /chat2 and /blob (with the
- * runner gates) — all through the production `forward`.
- */
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
+    if (isAdminHost(url)) return handleAdminDashboard(request, env, url);
     const release = await releaseRoute(request, env, url);
     if (release) return release;
     const modelList = await modelListRoute(request, env, url);
     if (modelList) return modelList;
+    const errorIngest = await handleErrorIngest(request, env, url);
+    if (errorIngest) return errorIngest;
     const admin = await handleAdminRoute(request, env, url);
     if (admin) return admin;
     const billing = await handleBillingPublicRoute(request, env, url);
@@ -281,15 +274,7 @@ export default {
       return handleAttachmentBlob(request, env, auth, parts[1], parts[3]);
     }
     if (parts[0] === "blob" && parts[1] && parts[2] && parts.length === 3) {
-      const admission = await runnerChatGate(env, auth, parts[1]);
-      if (admission.refused) return admission.refused;
-      const key = `blob/${auth.userId}/${parts[1]}/${parts[2]}`;
-      if (request.method === "PUT") {
-        await env.BLOBS.put(key, await request.arrayBuffer());
-        return json({ ok: true });
-      }
-      const object = await env.BLOBS.get(key);
-      return object ? new Response(object.body) : json({ error: "not_found" }, 404);
+      return handleToolSidecarBlob(request, env, auth, parts[1], parts[2], 1024 * 1024);
     }
     return new Response("test fixture", { status: 404 });
   }

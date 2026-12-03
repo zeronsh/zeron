@@ -1,13 +1,3 @@
-//! managed installs for acp agents distributed as prebuilt zip archives
-//! (the ACP registry's `binary` distribution), such as Google's Antigravity
-//! server.
-//!
-//! same contract as the npm installs in [`crate::adapter_install`]: the pinned
-//! archive lands ONCE in `~/.zeron/adapters/<name>/<version>`, extraction runs
-//! in a `.tmp-*` sibling that is renamed into place only after the entry
-//! resolves and the marker is written, so a killed download never passes for
-//! a working install.
-
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -19,37 +9,27 @@ use tokio::io::AsyncWriteExt;
 use crate::HarnessError;
 use crate::adapter_install::{OK_MARKER, adapters_root, install_lock};
 
-/// a pinned archive: where to fetch it and which file inside runs the agent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ArchivePin {
     pub name: &'static str,
     pub version: &'static str,
     pub url: &'static str,
-    /// path of the executable relative to the archive root.
     pub entry: &'static str,
     pub sha512: &'static str,
 }
 
-/// multi-hundred-megabyte archives outlast any whole-request deadline on a
-/// slow link, so only a stalled stream counts as a failure.
 const STALL_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_ARCHIVE_BYTES: u64 = 768 * 1024 * 1024;
 const MAX_EXTRACTED_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const MAX_ARCHIVE_ENTRIES: usize = 4_096;
 
-/// an archive or standalone binary release whose integrity is proven by a
-/// manifest SHA-512/SHA-256 digest and/or post-extraction verification (vendor
-/// code signature, version probe) rather than a pin hardcoded in zeron's source.
 pub struct VerifiedRelease<'a> {
     pub name: &'a str,
     pub version: &'a str,
     pub url: &'a str,
     pub entry: &'a str,
-    /// lowercase hex SHA-512 of the downloaded artifact, verified when present.
     pub sha512: Option<&'a str>,
-    /// lowercase hex SHA-256 of the downloaded artifact, verified when present.
     pub sha256: Option<&'a str>,
-    /// written as the install marker once verification passes.
     pub marker: &'a str,
 }
 
@@ -95,7 +75,6 @@ fn install_dir(name: &str, version: &str) -> Option<PathBuf> {
     adapters_root().map(|root| root.join(name).join(version))
 }
 
-/// the entry of a completed install whose marker matches, `None` when absent.
 pub fn installed_entry_with_marker(
     name: &str,
     version: &str,
@@ -110,12 +89,10 @@ pub fn installed_entry_with_marker(
     entry.is_file().then_some(entry)
 }
 
-/// the entry of a completed install, `None` when absent.
 pub fn installed_entry(pin: &ArchivePin) -> Option<PathBuf> {
     installed_entry_with_marker(pin.name, pin.version, pin.entry, pin.sha512)
 }
 
-/// the marker of every completed-looking version directory under `name`.
 pub(crate) fn installed_versions(name: &str) -> Vec<(String, String)> {
     let Some(root) = adapters_root().map(|root| root.join(name)) else {
         return Vec::new();
@@ -141,8 +118,6 @@ pub async fn ensure_installed(
     install(Source::from(&pin), display_name, |_| async { Ok(()) }).await
 }
 
-/// install a release that has no pinned digest. `verify` inspects the
-/// extracted tree before it is committed; any error discards the download.
 pub async fn install_verified<F, Fut>(
     release: &VerifiedRelease<'_>,
     display_name: &str,
@@ -567,8 +542,6 @@ fn extract_zip_blocking(archive_path: &Path, dest: &Path) -> Result<(), HarnessE
     Ok(())
 }
 
-/// archives built off-unix can lose the executable bit, and the entry spawns
-/// sibling helper binaries of its own.
 #[cfg(unix)]
 fn mark_executables(dir: &Path, entry_path: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
@@ -699,8 +672,6 @@ mod tests {
         );
     }
 
-    /// runs in a child process, since installs resolve through the
-    /// process-wide `ZERON_ADAPTERS_DIR`.
     #[test]
     fn verified_installs_commit_only_after_verification_passes() {
         if std::env::var_os("ZERON_TEST_VERIFIED_INSTALL").is_none() {
@@ -802,7 +773,6 @@ mod tests {
                     None
                 );
 
-                // Verify .tar.gz + SHA-512 path.
                 let mut tgz_buf = Vec::new();
                 {
                     let enc = flate2::write::GzEncoder::new(
@@ -836,7 +806,6 @@ mod tests {
                     .unwrap();
                 assert_eq!(tgz_entry, root.join("verified-tgz/1.5.15/antigravity"));
 
-                // Verify standalone raw binary (.exe) + SHA-512 path.
                 let exe_bytes = b"MZ-fake-cli-binary".to_vec();
                 let exe_sha512 = format!("{:x}", Sha512::digest(&exe_bytes));
                 let exe_url = serve(exe_bytes.clone(), "cli_windows_x64.exe").await;
@@ -857,7 +826,6 @@ mod tests {
             });
     }
 
-    /// answer every request with `body`, returning the url to fetch it.
     async fn serve(body: Vec<u8>, filename: &str) -> String {
         use tokio::io::AsyncReadExt;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

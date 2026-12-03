@@ -1,25 +1,11 @@
-//! What agents are told of Zeron's interface, to make a template of it: the
-//! catalog of screens (each module, its file, what it draws and the elements
-//! it names: `#id`s and `.class`es), written into Zeron's own copy as
-//! `.catalog.json` (`live`). The engine reads it for `describe_app` and
-//! `create_template`.
-//!
-//! The elements are read from each screen's source: zgx's live report
-//! (`host.elements`, behind `describe_elements`) says what the running
-//! window has and where plugins can place, but not which file made it, and
-//! a template is edited file by file.
-
 use std::{collections::BTreeSet, path::Path};
 
-/// `screens/shell/sidebar.luau` → `@app/screens/shell/sidebar`;
-/// `screens/chat/init.luau` → `@app/screens/chat`.
 pub fn module_of(rel: &str) -> String {
     let stem = rel.strip_suffix(".luau").unwrap_or(rel);
     let stem = stem.strip_suffix("/init").unwrap_or(stem);
     format!("@app/{stem}")
 }
 
-/// A module's name for a list: "Shell › Sidebar".
 pub fn title(module: &str) -> String {
     let stem = module.strip_prefix("@app/screens/").unwrap_or(module);
     stem.split('/')
@@ -35,8 +21,6 @@ pub fn title(module: &str) -> String {
         .join(" › ")
 }
 
-/// Every screen of the main window under `ui/screens` (but onboarding's,
-/// its own window), with what it draws and the elements it names.
 pub fn catalog(ui: &Path) -> serde_json::Value {
     let mut screens = Vec::new();
     for (rel, path) in super::live::files(&ui.join("screens"), |rel| rel.ends_with(".luau")) {
@@ -57,10 +41,6 @@ pub fn catalog(ui: &Path) -> serde_json::Value {
     serde_json::json!({ "screens": screens })
 }
 
-/// The elements a module's source names, as selectors: each `id = "…"` as
-/// `#id`, each class in a `class = "…"` (every string on that line, for a
-/// class chosen by a condition) as `.class`. A part filled in as it runs
-/// (`` `plugin-{id}` ``) shows as `*`. Ids first, then classes, each sorted.
 pub fn elements(source: &str) -> Vec<String> {
     let mut ids = BTreeSet::new();
     let mut classes = BTreeSet::new();
@@ -80,8 +60,6 @@ pub fn elements(source: &str) -> Vec<String> {
     ids.into_iter().chain(classes).collect()
 }
 
-/// Where `name = ` starts as a property (not `ids =`, `my_id =`, `id ==`),
-/// past the `=`.
 fn prop_at(code: &str, name: &str) -> Option<usize> {
     let pattern = format!("{name} = ");
     let mut from = 0;
@@ -97,9 +75,6 @@ fn prop_at(code: &str, name: &str) -> Option<usize> {
     None
 }
 
-/// The string literals in `code` ("…", '…', or `…` with each `{…}` as `*`),
-/// stopping at the first thing that isn't one, `if`/`then`/`else` or a
-/// condition between them.
 fn strings(code: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut chars = code.char_indices().peekable();
@@ -133,8 +108,6 @@ fn strings(code: &str) -> Vec<String> {
     out
 }
 
-/// What a screen draws, from its module's opening comment: its first
-/// sentence, or as much as fits a line.
 pub fn describe(source: &str) -> String {
     let mut words = String::new();
     for line in source.lines() {
@@ -156,7 +129,6 @@ pub fn describe(source: &str) -> String {
     first.trim_end_matches(':').to_string()
 }
 
-/// `value` into `path`, unless it holds it already: whether it wrote.
 pub fn write_if_changed(path: &Path, value: &serde_json::Value) -> bool {
     let bytes = serde_json::to_vec_pretty(value).unwrap_or_default();
     super::live::put(path, &bytes).unwrap_or(false)

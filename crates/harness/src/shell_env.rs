@@ -1,41 +1,6 @@
-//! Login-shell environment snapshot.
-//!
-//! GUI/service launches (Dock, Finder, launchd, systemd) never run the user's
-//! shell init, so the daemon's own PATH misses everything the shell shapes:
-//! nvm's shell function, fnm multishells, asdf/mise shims, custom npm
-//! prefixes, nix profiles, `~/.zshrc` exports. The hardcoded known-location
-//! lists in the resolvers cover the common managers, but the only fix that
-//! works for *any* setup is asking the user's actual shell: spawn it once as
-//! an interactive login shell, have it print its environment between markers,
-//! and keep the PATH it reports. If `codex`/`claude` runs in their terminal,
-//! it resolves here too. A few other variables the rc files commonly own
-//! (corporate CA bundles, the SSH agent socket, the locale) are kept as well
-//! and handed to agent children that lack them ([`child_env_defaults`]).
-//!
-//! The snapshot is captured once per process (cached, including a negative
-//! result) and is defensive about hostile shell init:
-//! - `-lic` first (interactive login — nvm and friends load in rc files),
-//!   falling back to `-lc` if that produces nothing (some rc files hang or
-//!   `exec` a multiplexer when interactive).
-//! - The shell runs in its own session, without a controlling terminal: an
-//!   interactive shell cannot take over the terminal zeron was started from.
-//! - Output is read on a side thread into a shared buffer; the poll loop
-//!   returns as soon as the end marker appears, so init that blocks *after*
-//!   printing (or grandchildren inheriting the pipe) can't wedge us.
-//! - A hard per-attempt timeout kills the shell, and the candidate shells
-//!   ($SHELL, the passwd entry, the platform default) share one overall
-//!   budget. macOS falls back to launchd's PATH when no shell answers.
-//!
-//! Set `ZERON_NO_LOGIN_SHELL=1` to disable the snapshot entirely.
-
 use std::ffi::{OsStr, OsString};
 use std::sync::OnceLock;
 
-/// Variables besides PATH that user shell init commonly owns and agent
-/// children need: TLS trust for corporate proxies (OpenSSL, Node, Python),
-/// the SSH agent for git over SSH, the locale, and mise's record of the PATH
-/// entries it added (it must travel with the shell's PATH, or `mise x` can
-/// rebuild PATH behind a same-named wrapper that then re-runs itself).
 #[cfg_attr(not(unix), allow(dead_code))]
 const CAPTURED_VARS: [&str; 9] = [
     "SSL_CERT_FILE",
@@ -70,16 +35,10 @@ fn snapshot() -> Option<&'static Snapshot> {
     CACHE.get_or_init(|| None).as_ref()
 }
 
-/// The PATH the user's login shell reports, captured once and cached for the
-/// life of the process. `None` when disabled, non-unix, no usable shell, or
-/// the shell never produced a parseable snapshot.
 pub fn login_shell_path() -> Option<&'static OsStr> {
     snapshot()?.path.as_deref()
 }
 
-/// The PATH the user's own sessions get, beyond this process's: the login
-/// shell's on Unix; on Windows the persisted user + machine PATH, read fresh
-/// so a toolchain installed after zeron started is found without a restart.
 pub(crate) fn user_path() -> Option<OsString> {
     #[cfg(windows)]
     {
@@ -91,10 +50,6 @@ pub(crate) fn user_path() -> Option<OsString> {
     }
 }
 
-/// Variables an agent child should get because our own environment lacks
-/// them: the login shell's values for [`CAPTURED_VARS`], and on macOS a UTF-8
-/// `LC_CTYPE` when a Dock launch left no locale at all (Node and Python
-/// otherwise fall back to ASCII for file names and output).
 pub(crate) fn child_env_defaults() -> Vec<(OsString, OsString)> {
     let captured = snapshot().map(|s| s.vars.as_slice()).unwrap_or_default();
     defaults_for(
@@ -122,8 +77,6 @@ fn defaults_for(
     defaults
 }
 
-/// Kick off the snapshot on a background thread so the first harness resolve
-/// doesn't pay the shell-startup latency inline. Call at daemon startup.
 pub fn prewarm() {
     #[cfg(unix)]
     {
@@ -149,12 +102,9 @@ mod unix {
 
     const BEGIN_MARKER: &str = "__ZERON_SHELL_ENV_BEGIN__";
     const END_MARKER: &str = "__ZERON_SHELL_ENV_END__";
-    /// Enough for any sane environment; a runaway rc file can't OOM us.
     const MAX_OUTPUT: usize = 2 * 1024 * 1024;
     const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(5);
-    /// All candidate shells together: the first resolve may block on this.
     const TOTAL_BUDGET: Duration = Duration::from_secs(10);
-    /// After the shell exits, wait this long for the pipe to flush.
     const EXIT_FLUSH_GRACE: Duration = Duration::from_millis(250);
 
     pub(super) fn capture() -> Option<Snapshot> {
@@ -181,15 +131,11 @@ mod unix {
         None
     }
 
-    /// The user's shells, most specific first: `$SHELL`, then the passwd
-    /// entry, then well-known defaults. Non-executables and nologin shells
-    /// are skipped; each is tried until one answers.
     fn user_shells() -> Vec<PathBuf> {
         let mut candidates: Vec<PathBuf> = Vec::new();
         if let Some(s) = std::env::var_os("SHELL").filter(|s| !s.is_empty()) {
             candidates.push(PathBuf::from(s));
         }
-        // systemd/launchd services often start without SHELL — passwd has it.
         if let Some(p) = passwd_shell() {
             candidates.push(p);
         }
@@ -208,8 +154,6 @@ mod unix {
     }
 
     fn passwd_shell() -> Option<PathBuf> {
-        // SAFETY: getpwuid's static buffer is only read here, and callers are
-        // serialized through the OnceLock init above.
         unsafe {
             let pw = libc::getpwuid(libc::getuid());
             if pw.is_null() || (*pw).pw_shell.is_null() {
@@ -233,9 +177,6 @@ mod unix {
             .unwrap_or_default()
     }
 
-    /// Flag sets to try, most-loaded first. csh/tcsh reject `-l` combined with
-    /// `-c`; fish runs config.fish for every invocation, so `-l` alone loads
-    /// everything without interactive-mode side effects.
     fn attempt_flag_sets(shell: &Path) -> Vec<Vec<&'static str>> {
         match shell_name(shell).as_str() {
             "csh" | "tcsh" => vec![vec!["-c"]],
@@ -244,9 +185,6 @@ mod unix {
         }
     }
 
-    /// The probe command in the shell's own language. Nushell discards the
-    /// values of non-final statements (so `echo` prints nothing) and has no
-    /// `env` builtin: print the markers and run the external `env`.
     fn script(shell: &Path) -> String {
         if shell_name(shell) == "nu" {
             format!("print '{BEGIN_MARKER}'; ^env; print '{END_MARKER}'")
@@ -255,8 +193,6 @@ mod unix {
         }
     }
 
-    /// Run the probe per flag set until one yields a parseable PATH. Each
-    /// attempt gets `timeout`, cut short by the shared `deadline`.
     fn snapshot_shell(shell: &Path, timeout: Duration, deadline: Instant) -> Option<Snapshot> {
         let script = script(shell);
         for flags in attempt_flag_sets(shell) {
@@ -277,11 +213,6 @@ mod unix {
         snapshot_shell(shell, timeout, Instant::now() + timeout * 4)?.path
     }
 
-    /// Spawn the shell and collect stdout until the end marker appears, the
-    /// child exits (plus a flush grace), or the timeout kills it. The reader
-    /// lives on its own thread appending into a shared buffer, so a shell that
-    /// blocks after printing — or a grandchild that inherits the pipe and
-    /// never closes it — can't hang us on EOF.
     fn run_and_capture(shell: &Path, flags: &[&str], script: &str, timeout: Duration) -> Vec<u8> {
         let mut cmd = std::process::Command::new(shell);
         cmd.args(flags)
@@ -289,13 +220,8 @@ mod unix {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
-            // Let rc files detect (and skip work for) this probe, mirroring
-            // VSCODE_RESOLVING_ENVIRONMENT; TERM=dumb quiets fancy prompts.
             .env("ZERON_RESOLVING_ENVIRONMENT", "1")
             .env("TERM", "dumb");
-        // SAFETY: setsid is async-signal-safe. A new session has no
-        // controlling terminal, so an interactive shell's job control cannot
-        // take the terminal's foreground from the zeron that launched it.
         unsafe {
             cmd.pre_exec(|| {
                 libc::setsid();
@@ -305,9 +231,7 @@ mod unix {
         let Ok(mut child) = cmd.spawn() else {
             return Vec::new();
         };
-        // The shell leads its own session and process group.
         let kill = |child: &mut std::process::Child| {
-            // SAFETY: the group is the probe's own fresh session.
             unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
             let _ = child.kill();
             let _ = child.wait();
@@ -343,7 +267,6 @@ mod unix {
                 let b = buf
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                // Only scan the unscanned tail (minus marker-length overlap).
                 let from = scanned.saturating_sub(END_MARKER.len());
                 if find_subslice(&b[from..], END_MARKER.as_bytes()).is_some() {
                     break;
@@ -375,8 +298,6 @@ mod unix {
         b.clone()
     }
 
-    /// launchd's own PATH (`launchctl setenv` / a LaunchAgent): what a Dock
-    /// launch would have inherited had the user configured one.
     #[cfg(target_os = "macos")]
     fn launchctl_path() -> Option<OsString> {
         let mut child = std::process::Command::new("/bin/launchctl")
@@ -401,10 +322,6 @@ mod unix {
         (!trimmed.is_empty()).then(|| OsString::from_vec(trimmed.to_vec()))
     }
 
-    /// Extract PATH and [`CAPTURED_VARS`] from the `env` dump between the
-    /// LAST begin marker and the first end marker after it (rc noise printed
-    /// before our command — or a marker echoed by init itself — lands before
-    /// the real one). No PATH means the attempt failed.
     fn parse_snapshot(output: &[u8]) -> Option<Snapshot> {
         let begin = rfind_subslice(output, BEGIN_MARKER.as_bytes())?;
         let after = &output[begin + BEGIN_MARKER.len()..];
@@ -459,7 +376,6 @@ mod unix {
             path
         }
 
-        /// A fake $SHELL skeleton: consume flags, exec the `-c` payload.
         const RUN_PAYLOAD: &str = r#"
 while [ "$#" -gt 0 ]; do
   if [ "$1" = "-c" ]; then shift; exec /bin/sh -c "$1"; fi
@@ -498,15 +414,12 @@ exit 1
                     "LANG=de_DE.UTF-8",
                 ]
             );
-            // Without a PATH the attempt failed, whatever else it printed.
             let output = format!("{BEGIN_MARKER}\nLANG=C\n{END_MARKER}\n");
             assert!(parse_snapshot(output.as_bytes()).is_none());
         }
 
         #[test]
         fn ignores_marker_echoed_by_init() {
-            // rc noise that happens to contain the begin marker but no PATH
-            // after it must not shadow the real snapshot.
             let output =
                 format!("{BEGIN_MARKER}\ngarbage\n{BEGIN_MARKER}\nPATH=/real/bin\n{END_MARKER}\n");
             let path = parse_snapshot(output.as_bytes()).unwrap().path.unwrap();
@@ -537,7 +450,6 @@ exit 1
         #[test]
         fn probe_runs_in_its_own_session() {
             let dir = tempfile::tempdir().unwrap();
-            // Report the shell's session id in place of a PATH entry.
             let shell = fake_shell(
                 dir.path(),
                 &format!(
@@ -552,15 +464,12 @@ exit 1
                 .and_then(|rest| rest.split(':').next())
                 .and_then(|sid| sid.parse().ok())
                 .expect("session id reported");
-            // SAFETY: getsid(0) only reads our own session id.
             assert_ne!(sid, unsafe { libc::getsid(0) });
         }
 
         #[test]
         fn falls_back_when_interactive_attempt_hangs() {
             let dir = tempfile::tempdir().unwrap();
-            // Simulates rc files that wedge only in interactive mode (`exec
-            // tmux` and friends): sleep forever when -i is present.
             let shell = fake_shell(
                 dir.path(),
                 &format!(
@@ -568,9 +477,6 @@ exit 1
                 ),
             );
             let start = Instant::now();
-            // Generous enough for the fallback attempt's exec of a freshly
-            // written script: under a full parallel test run that alone has
-            // taken ~2s on macOS.
             let path = snapshot_path(&shell, Duration::from_secs(3)).unwrap();
             assert!(
                 path.to_string_lossy()
@@ -578,8 +484,6 @@ exit 1
                 "got: {}",
                 path.to_string_lossy()
             );
-            // First attempt burned ~3s then was killed; the whole resolve must
-            // not have waited out the sleep.
             assert!(start.elapsed() < Duration::from_secs(15));
         }
 
@@ -624,7 +528,6 @@ mod tests {
             defaults_for(&[], |_| false, true),
             pairs(&[("LC_CTYPE", "en_US.UTF-8")])
         );
-        // The shell's own locale wins over the fallback.
         assert_eq!(
             defaults_for(&pairs(&[("LANG", "fr_FR.UTF-8")]), |_| false, true),
             pairs(&[("LANG", "fr_FR.UTF-8")])

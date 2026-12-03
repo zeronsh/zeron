@@ -6,26 +6,8 @@ import { createBoatFake } from "./test/workerd/boat-fake.ts";
 import { createStripeFake } from "./test/workerd/stripe-fake.ts";
 import { createWorkOsFake } from "./test/workerd/workos-fake.ts";
 
-// Runtime-real test tier: runs inside actual workerd via
-// @cloudflare/vitest-pool-workers, against a real SQLite-backed Durable
-// Object, so platform limits like the ~2MB SQLITE_TOOBIG row cap (the
-// 2026-08-05 whale sync freeze) are the runtime's own, not FakeSql constants.
-// `npm run test:workerd`.
-//
-// loro-wasm does NOT work in this tier: the pool's test runner evaluates
-// modules where wasm codegen is disallowed, while a real worker compiles the
-// base64-inlined module at startup (deployed edge and `wrangler dev` are
-// fine). loro-on-workerd coverage lives in the wrangler-dev scripts
-// (scripts/whale-check.mjs, scripts/fold-check.mjs).
-//
-// Cloud tier: real CloudAccount/CloudIndex DOs and real Workflows
-// (Miniflare's engine), with Boat replaced by an in-process fake reached as
-// the outbound service (every fetch to https://boat.test), the VAULT
-// binding pointed at a recording stub entrypoint in the fixture, and a
-// throwaway ES256 pair so runner JWTs are real.
 const runnerKeys = generateKeyPairSync("ec", { namedCurve: "P-256" });
 
-/** Boat, Stripe and WorkOS fakes behind Miniflare's one outbound service. */
 const outbound = () => {
   const boat = createBoatFake();
   const stripe = createStripeFake();
@@ -43,8 +25,12 @@ export default defineConfig({
       miniflare: {
         compatibilityDate: "2026-07-01",
         compatibilityFlags: ["nodejs_compat"],
+        d1Databases: ["ERRORS_DB"],
         r2Buckets: ["BLOBS", "RELEASES", "CARD_IMAGES"],
-        ratelimits: { CARD_READS: { namespace_id: "1", simple: { limit: 60, period: 60 } } },
+        ratelimits: {
+          CARD_READS: { namespace_id: "1", simple: { limit: 60, period: 60 } },
+          ERROR_INGEST: { namespace_id: "2", simple: { limit: 60, period: 60 } }
+        },
         durableObjects: {
           DEVICE_ROOMS: { className: "DeviceRoom", useSQLite: true },
           TEST_LOG: { className: "TestLogRoom", useSQLite: true },
@@ -64,7 +50,6 @@ export default defineConfig({
         serviceBindings: {
           VAULT: { name: kCurrentWorker, entrypoint: "VaultStub" }
         },
-        r2Buckets: ["BLOBS", "RELEASES", "CARD_IMAGES"],
         bindings: {
           AUTH_MODE: "dev",
           WORKOS_CLIENT_ID: "test-only",
@@ -93,13 +78,10 @@ export default defineConfig({
     })
   ],
   resolve: {
-    // Mirror wrangler.jsonc: workerd cannot fetch loro's WASM by URL; the
-    // base64 entry inlines it.
     alias: { "loro-crdt": "loro-crdt/base64" }
   },
   test: {
     include: ["test/workerd/**/*.test.ts"],
-    // Cloud lifecycle tests drive real Workflows end to end.
     testTimeout: 30_000
   }
 });

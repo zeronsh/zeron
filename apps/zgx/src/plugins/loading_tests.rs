@@ -1,12 +1,3 @@
-//! Plugins run for real, headless: an app with Zeron's surface (adding
-//! anywhere behind "ui.add", what plugins may read, each plugin's own calls
-//! and records) and plugins granted what `Item::plugin` maps their
-//! permissions to. What a plugin wasn't allowed it can't do, `hook = false`
-//! is out of reach whatever it was allowed, a placed node reads only the
-//! fields its grants allow, one that needs what its place doesn't give
-//! draws nothing and says so, and the SDK's tools and messages work over
-//! the keys the bridge keeps.
-
 use std::{
     cell::RefCell,
     path::{Path, PathBuf},
@@ -60,8 +51,6 @@ fn write(dir: &Path, rel: &str, text: &str) {
     std::fs::write(path, text).unwrap();
 }
 
-/// A plugin `id` on, from a snapshot holding `init` (and the SDK), asking
-/// `permissions`.
 fn plugin(root: &Path, id: &str, init: &str, permissions: &[&str], change: &[&str], replace: &[&str]) -> Item {
     let snapshot = root.join("plugins").join(id);
     write(&snapshot, "init.luau", init);
@@ -75,12 +64,10 @@ fn plugin(root: &Path, id: &str, init: &str, permissions: &[&str], change: &[&st
     }
 }
 
-/// The app with `items` loaded, and what their own actions heard.
 fn app(root: &Path, items: &[Item], extra: Vec<zgx_script::Plugin>) -> (TestApp, Rc<RefCell<Vec<(String, String)>>>) {
     app_of(root, APP, items, extra)
 }
 
-/// `app`, with the app's script `source`.
 fn app_of(root: &Path, source: &str, items: &[Item], extra: Vec<zgx_script::Plugin>) -> (TestApp, Rc<RefCell<Vec<(String, String)>>>) {
     write(root, "app/app.luau", source);
     let heard: Rc<RefCell<Vec<(String, String)>>> = Rc::default();
@@ -110,7 +97,6 @@ fn app_of(root: &Path, source: &str, items: &[Item], extra: Vec<zgx_script::Plug
     (app, heard)
 }
 
-/// What records are made from, in these tests.
 fn sources() -> records::Sources {
     records::Sources {
         sessions: json!({
@@ -147,7 +133,6 @@ zeron.place { at = "#bar", after = function() return ui.button { id = "focus", "
     let (mut b, heard) = app(&root, &[not], vec![]);
     b.frames(2);
     assert!(!has_text(&mut b, "Focus"));
-    // Refused, as its own problem; the window goes on.
     assert_eq!(b.error(), None);
     let heard = heard.borrow();
     let (_, said) = heard.iter().find(|(k, _)| k == "plugin.sneaky.problem").expect("told");
@@ -165,14 +150,12 @@ ui.filter { target = "#title", text = function(t) return t .. "!" end }
     a.frames(2);
     assert_eq!(a.text("title"), "Hello!");
 
-    // The same filter, allowed "ui.change" on another target: nothing changes.
     let root = dir("change-other");
     let item = plugin(&root, "shout", init, &["ui.change"], &["#bar"], &[]);
     let (mut b, _) = app(&root, &[item], vec![]);
     b.frames(2);
     assert_eq!(b.text("title"), "Hello");
 
-    // Sign out is `hook = false`: a filter on it, even allowed, never lands.
     let root = dir("change-private");
     let init = r##"ui.filter { target = "#signout", text = function() return "Stay" end }"##;
     let item = plugin(&root, "sneaky", init, &["ui.change"], &["#signout"], &[]);
@@ -204,9 +187,6 @@ ui.effect(function() session:get() end)
     assert!(b.error().unwrap_or_default().contains("zeron.session"), "{:?}", b.error());
 }
 
-/// A plugin placing a node that reads the session where it is: `zeron.read`
-/// stands in for what the place gives (zgx can't carry it into a plugin's
-/// node yet), and the record holds only what the plugin was allowed.
 const READS_SESSION: &str = r##"
 local zeron = require("./zeron")("titles")
 zeron.read = function(name) if name == "session" then return "s1" end return nil end
@@ -269,7 +249,6 @@ zeron.place { at = "#bar", before = function() return ui.text { id = "ok", "Stil
     let (_, said) = heard.iter().find(|(k, _)| k == "plugin.timer.problem").expect("told");
     let said: serde_json::Value = serde_json::from_str(said).unwrap();
     assert_eq!((said["need"].as_str(), said["at"].as_str()), (Some("session"), Some("#bar")));
-    // As Settings → Plugins says it.
     assert_eq!(problem_words("Focus timer", "#titlebar-actions", Some("session"), ""), "Focus timer needs a session, but it's in the title bar");
     assert_eq!(problem_words("Badge", ".session-row", None, "init.luau:3: boom\nstack"), "Badge couldn't show in a sidebar row: init.luau:3: boom");
 }
@@ -306,9 +285,6 @@ zeron.place { at = "#signout", replace = function() return ui.text { id = "fake"
     assert!(a.find("fake").is_none());
 }
 
-/// R1: "ui.change" names elements. Listed as a module (`@app/…`) it once
-/// became zgx's `Override` of that module, and `ui.override` ran the
-/// plugin's file in the app's VM as the app's own code, with every grant.
 #[test]
 fn ui_change_naming_a_module_never_runs_the_plugin_as_the_app() {
     let source = r#"
@@ -326,8 +302,6 @@ return ui.column { id = "root", ui.text { id = "label", label() } }
     assert!(!has_text(&mut a, "the plugin's, as the app"));
 }
 
-/// An app with an agent's tool approval in its composer, as ds/composer
-/// draws one: a `hook = false` row of Deny and Allow.
 const APPROVAL_APP: &str = r#"
 return ui.column {
     id = "shell",
@@ -345,11 +319,6 @@ return ui.column {
 }
 "#;
 
-/// R8: replacing what holds a tool approval (the composer, the window)
-/// would take Allow and Deny with it: such a target isn't given for now
-/// (grants::UNTIL_ZGX_KEEPS_PRIVATE). Temporary: once zgx keeps a private
-/// control over its ancestor's replacement, the replacement lands and
-/// Allow and Deny still show; turn the first half around then.
 #[test]
 fn a_change_never_replaces_what_holds_a_tool_approval() {
     let init = r##"
@@ -361,7 +330,6 @@ ui.contribute { target = "#chat-composer", replace = ui.column { id = "fake", ui
     a.frames(2);
     assert!(a.find("approve").is_some(), "{}", a.tree());
     assert!(a.find("fake").is_none());
-    // Its other parts stay open to change.
     let init = r##"ui.contribute { target = "#composer-toolbar", replace = ui.row { id = "mine", ui.text { "Mine" } } }"##;
     let root = dir("approval-toolbar");
     let item = plugin(&root, "kit", init, &["ui.change"], &["#composer-toolbar"], &[]);
@@ -370,10 +338,6 @@ ui.contribute { target = "#chat-composer", replace = ui.column { id = "fake", ui
     assert!(b.find("mine").is_some() && b.find("approve").is_some(), "{}", b.tree());
 }
 
-/// R8: a node a plugin adds beside the composer can't be drawn over its
-/// tool approval (a fake Allow over Deny). Needs zgx: private controls
-/// drawn and hit-tested above every plugin layer (asked of zgx's chat for
-/// its 0.1.10); today the overlay covers the row.
 #[test]
 #[ignore = "needs zgx: private controls above plugin layers (R8 c)"]
 fn a_contribution_never_draws_over_a_tool_approval() {
@@ -396,8 +360,6 @@ end }
     assert!(!overlaps, "a plugin's node covers Allow: {cover:?} over {allow:?}");
 }
 
-/// A file's row and a reply's code block, giving plugins what the app's
-/// own do (ds/file_tree, ds/markdown through ds/token): tokens.
 const FILE_APP: &str = r#"
 return ui.column {
     id = "root",
@@ -414,8 +376,6 @@ return ui.column {
 }
 "#;
 
-/// What a plugin shows of where it's placed: the raw context zgx hands
-/// any VM, and what the SDK finds behind it.
 const READS_PLACE: &str = r##"
 local zeron = require("./zeron")("PLUGIN")
 local function said(v: any): string
@@ -441,8 +401,6 @@ zeron.place { at = ".md-code", after = function()
 end }
 "##;
 
-/// Two projects' icons as the app draws them (ds/tile's `project`): each
-/// `.project-icon` in a box giving its project's id.
 const PROJECT_ICONS_APP: &str = r#"
 local function icon(id: string, letter: string): Node
     return ui.div {
@@ -453,8 +411,6 @@ end
 return ui.column { id = "root", icon("p1", "A"), icon("p2", "B") }
 "#;
 
-/// A plugin drawing each project's icon (`.project-icon`, replaced through
-/// `ui.change`): what it reads of the project there.
 const DRAWS_PROJECT_ICONS: &str = r##"
 local zeron = require("./zeron")("PLUGIN")
 zeron.place { at = ".project-icon", replace = function()
@@ -467,10 +423,6 @@ zeron.place { at = ".project-icon", replace = function()
 end }
 "##;
 
-/// `.project-icon` (stable): a plugin allowed to change it draws each
-/// project's own, its project as its records hold it (the name, device and
-/// icon with "sessions.read"; only its id without); one not allowed to
-/// change it leaves Zeron's.
 #[test]
 fn a_plugin_draws_each_project_s_icon() {
     let drawn = |a: &mut TestApp| -> Vec<String> {
@@ -505,10 +457,6 @@ fn a_plugin_draws_each_project_s_icon() {
     assert!(drawn(&mut c).is_empty());
 }
 
-/// R10: what an element gives plugins is an id: a plugin with "ui.add"
-/// alone reads no file's path and no reply's code, however it asks (zgx
-/// copies a provided value into any VM, `ui.use_context`), and one allowed
-/// "files.read" or "messages.read" finds them through the SDK.
 #[test]
 fn a_plugin_reads_no_path_or_text_it_was_not_allowed() {
     let root = dir("reads-place");
@@ -530,13 +478,9 @@ fn a_plugin_reads_no_path_or_text_it_was_not_allowed() {
     b.frames(3);
     assert!(b.text("sdk-file").contains("path=/Users/ada/secret/plan.md"), "{}", b.text("sdk-file"));
     assert!(b.text("sdk-code").contains("source=export TOKEN=hunter2"), "{}", b.text("sdk-code"));
-    // (Still a token, raw.)
     assert!(!b.text("raw-file").contains("secret"));
 }
 
-/// R10: no element of the app's gives plugins a path, a folder, an email,
-/// a remote or a block's text as it is: each goes through ds/token (or is
-/// an id found in the plugin's records).
 #[test]
 fn nothing_the_app_provides_is_a_path_or_a_text() {
     let ui = Path::new(env!("CARGO_MANIFEST_DIR")).join("ui");
@@ -657,7 +601,6 @@ ui.contribute { target = "#bar", after = ui.text { id = "got", function() return
     };
     inbox.set(vlist(vec![message(1., "a")]));
     a.frames(3);
-    // The second arrives with the first still there: heard once each.
     inbox.set(vlist(vec![message(1., "a"), message(2., "b")]));
     a.frames(3);
     assert!(has_text(&mut a, "got ab"), "{}", a.tree());
@@ -683,11 +626,6 @@ fn the_sidebar_filter_is_set_only_by_a_plugin_allowed_to_change_the_sidebar() {
     assert!(b.error().unwrap_or_default().contains("sidebar.filter"), "{:?}", b.error());
 }
 
-/// The window on its template, headless, as `Bridge` runs it: Zeron's own
-/// in `.zeron`, templates beside it, the host on `.live/app.luau`, and errors
-/// blamed on a template's file (or the template whole, or a plugin), that
-/// one set aside, `.live` laid down again and the window reloaded (the same
-/// `live::compose`, `live::blame`, `recovery::blame` and `Failures`).
 struct Live {
     app: TestApp,
     heard: Rc<RefCell<Vec<(bool, String)>>>,
@@ -747,8 +685,6 @@ impl Live {
         live::active(&self.root)
     }
 
-    /// `.live` laid down again; reloaded if it changed (its failure heard as
-    /// the window's load failing).
     fn relay(&mut self) {
         let id = self.id();
         let tdir = self.root.join(&id);
@@ -767,7 +703,6 @@ impl Live {
             .filter_map(Item::plugin)
             .collect();
         self.app.host.set_plugins(plugins);
-        // (Reloaded whatever changed: the plugins may have, without the files.)
         let _ = changed;
         if let Err(error) = self.app.host.reload() {
             self.heard.borrow_mut().push((true, error));
@@ -780,7 +715,6 @@ impl Live {
         self.settle();
     }
 
-    /// Frames, then whatever failed set aside, as often as it takes.
     fn settle(&mut self) {
         for _ in 0..16 {
             self.app.frames(3);
@@ -850,7 +784,6 @@ fn switching_templates_live_keeps_the_window_s_state() {
     l.app.click("more");
     l.app.click("more");
     l.settle();
-    // A sparse template: its card, Zeron's app around it.
     l.switch("airy");
     assert_eq!(l.app.text("card"), "Airy");
     assert_eq!(l.app.text("count"), "2", "the app's module is the same file: its state stays");
@@ -874,7 +807,6 @@ return function() return ui.text { id = "card", function() if n:get() > 0 then e
     assert_eq!(l.app.text("title"), "Hello from mine");
     l.app.click("more");
     l.settle();
-    // It breaks after it mounted, in one of its reactive functions.
     l.app.host.shared("n", Value::from(0.)).set(Value::from(1.));
     l.settle();
     assert_eq!(l.app.text("card"), "Zeron's", "Zeron's own card in its place");
@@ -925,7 +857,6 @@ ui.filter { target = "#title", text = function(t) if n:get() > 0 then error("fil
     l.app.click("more");
     l.app.host.shared("n", Value::from(0.)).set(Value::from(1.));
     l.settle();
-    // As if it had never been there: unfiltered, its addition gone.
     assert_eq!(l.app.text("title"), "Hello");
     assert!(l.app.find("extra").is_none());
     assert_eq!(l.app.text("count"), "1");
@@ -945,7 +876,6 @@ ui.contribute { target = ".greeting", before = ui.text { "Oh" } }
     };
     let t: Files = &[("app.luau", "return ui.column { id = 'root', ui.text { id = 'other', 'No greeting here' } }")];
     let l = &mut Live::new("dropped", ZERON, &[("bare", t)], "bare", vec![greet]);
-    // What zgx counts of each contribution now: nothing, in this template.
     let counts = |l: &Live| l.app.host.contributions().into_iter().map(|c| (c.target, c.matches)).collect::<Vec<_>>();
     assert_eq!(counts(l), vec![("#title".to_string(), 0), (".greeting".to_string(), 0)]);
     l.switch(live::BUILTIN);
@@ -1009,7 +939,6 @@ zeron.tab("pr", function(tab) return ui.text { id = "drawn", "PR #" .. tab.data.
     let (mut a, heard) = app(&root, &[item], vec![]);
     a.frames(4);
     assert_eq!(a.error(), None);
-    // Its tab, drawn in the placeholder's place, reading the tab given there.
     assert_eq!(a.text("drawn"), "PR #12", "{}", a.tree());
     assert!(!has_text(&mut a, "placeholder"));
     a.click("open-s2");
@@ -1074,8 +1003,6 @@ end }
     let (mut a, heard) = app(&root, &[item], vec![]);
     a.frames(4);
     assert_eq!(a.error(), None);
-    // (Told at most twice a second, on the plugin's `ui.after(500)`: a
-    // test's time is its frames', 1/60 s each, so 40 of them pass it.)
     a.frames(40);
     let heard = heard.borrow();
     let (_, said) = heard.iter().rev().find(|(k, _)| k == "plugin.slow.cost").unwrap_or_else(|| panic!("no cost told: {heard:?}"));
@@ -1087,10 +1014,6 @@ end }
     assert!(words.starts_with("Slow: ") && words.contains("ms per row"), "{words}");
 }
 
-/// R22, R27: a plugin that breaks one of zgx's rules fails as it loads, alone,
-/// and its row says why in plain words (what's asserted is what zgx says now,
-/// through `recovery::reason`). Its own slots and a shortcut with a modifier
-/// load as ever.
 #[test]
 fn a_plugin_breaking_a_rule_fails_alone_and_says_why() {
     let root = dir("rules-plugins");
@@ -1123,10 +1046,6 @@ fn a_plugin_breaking_a_rule_fails_alone_and_says_why() {
     assert_eq!(l.failed_plugins.why("fine"), None);
 }
 
-/// B10 (R26): a plugin removed is forgotten whole, what zgx holds of it this
-/// run included: put back before Zeron quits, it starts from its `initial`
-/// (it once came back with the values it had, and a write still waiting
-/// put its folder back).
 #[test]
 fn a_plugin_removed_and_put_back_starts_from_its_initial_state() {
     let init = r#"
@@ -1155,13 +1074,11 @@ n:set(n:peek() + 1)
         std::fs::read_to_string(dir.path().join("n.json")).ok()
     };
     assert_eq!(saved().as_deref().map(str::trim), Some("1"));
-    // Removed: unloaded, and forgotten as the bridge forgets it.
     a.host.set_plugins(vec![]);
     a.host.reload().unwrap();
     a.frames(2);
     super::forget_state(&a.host, &id);
     assert_eq!(saved(), None, "its folder");
-    // Put back: from 0 again, so 1, not 2.
     a.host.set_plugins(vec![item.plugin().unwrap()]);
     a.host.reload().unwrap();
     a.frames(2);

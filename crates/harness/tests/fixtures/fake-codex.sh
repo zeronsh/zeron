@@ -1,30 +1,21 @@
 #!/bin/sh
-# Fake Codex app-server for zeron-harness tests.
-#
-# Speaks scripted JSON-RPC 2.0 over stdio: initialize handshake, thread
-# start/resume, then a scenario picked from the turn/start prompt text. Driven
-# by crates/harness/tests/codex.rs.
 
 emit() { printf '%s\n' "$1"; }
 rid() { printf '%s' "$1" | sed 's/.*"id":\([0-9]*\).*/\1/'; }
 has() { case "$1" in *"$2"*) return 0 ;; *) return 1 ;; esac; }
 
-fail_turn() { # $1 = request id, $2 = message
+fail_turn() {
   emit "{\"id\":$1,\"result\":{\"turn\":{\"id\":\"t-bad\"}}}"
   emit "{\"method\":\"turn/failed\",\"params\":{\"turn\":{\"id\":\"t-bad\",\"error\":{\"message\":\"$2\"}}}}"
 }
 
-# (A warm start's test counts launches.)
 [ -n "$FAKE_LAUNCH_LOG" ] && echo "launch $$" >> "$FAKE_LAUNCH_LOG"
 
-# ---- handshake -------------------------------------------------------------
-read -r line || exit 1 # initialize
+read -r line || exit 1
 has "$line" '"method":"initialize"' || exit 1
 has "$line" '"experimentalApi":true' || exit 1
 has "$line" '"name":"zeron-native"' || exit 1
 if [ -n "$FAKE_CODEX_REJECT_OPT_OUT" ] && has "$line" 'optOutNotificationMethods'; then
-  # An app-server that predates notification opt-outs: refuse, then expect
-  # the handshake again without them.
   emit "{\"id\":$(rid "$line"),\"error\":{\"code\":-32602,\"message\":\"unknown field optOutNotificationMethods\"}}"
   read -r line || exit 1
   has "$line" '"method":"initialize"' || exit 1
@@ -33,10 +24,9 @@ fi
 init_line="$line"
 emit "{\"id\":$(rid "$line"),\"result\":{\"userAgent\":\"fake-codex\"}}"
 
-read -r line || exit 1 # initialized notification (no reply)
+read -r line || exit 1
 has "$line" '"method":"initialized"' || exit 1
 
-# ---- thread start / resume -------------------------------------------------
 read -r line || exit 1
 if has "$line" '"method":"account/read"'; then
   emit "{\"id\":$(rid "$line"),\"result\":{\"account\":null,\"requiresOpenaiAuth\":false}}"
@@ -47,25 +37,19 @@ if has "$line" '"method":"config/read"'; then
   read -r line || exit 1
 fi
 if has "$line" '"method":"plugin/installed"'; then
-  # No plugins, so none of their MCP servers to switch off.
   emit "{\"id\":$(rid "$line"),\"result\":{\"marketplaces\":[]}}"
   read -r line || exit 1
 fi
 thread_line="$line"
 if has "$line" 'crash-on-thread-start'; then
-  # The app-server dies under thread/start: the run must report why.
   echo 'thread 1 panicked at config.rs: bad toml in mcp_servers' >&2
   exit 3
 fi
 if has "$line" '"method":"skills/list"'; then
-  # Skill discovery probe: answer with two cwd groups sharing one skill
-  # (dedupe by identity) and settle; no thread ever starts.
   emit "{\"id\":$(rid "$line"),\"result\":{\"data\":[{\"cwd\":\"/w\",\"skills\":[{\"name\":\"imagegen\",\"path\":\"/skills/imagegen/SKILL.md\",\"description\":\"Model-facing paragraph about images.\",\"interface\":{\"displayName\":\"Image Gen\",\"shortDescription\":\"Generate or edit images\"}},{\"name\":\"bare\",\"path\":\"/skills/bare/SKILL.md\",\"description\":\"No interface block\"}]},{\"cwd\":\"/x\",\"skills\":[{\"name\":\"imagegen\",\"path\":\"/skills/imagegen/SKILL.md\",\"description\":\"dupe\",\"interface\":{\"shortDescription\":\"dupe\"}}]}]}}"
   exec sleep 30
 fi
 if has "$line" '"method":"model/list"'; then
-  # Live model discovery: force pagination and put the default model second,
-  # proving the harness consumes nextCursor and honors isDefault.
   has "$line" '"includeHidden":false' || exit 1
   has "$line" '"limit":20' || exit 1
   emit "{\"id\":$(rid "$line"),\"result\":{\"data\":[{\"id\":\"gpt-5.6-terra\",\"model\":\"gpt-5.6-terra\",\"displayName\":\"GPT-5.6-Terra\",\"description\":\"Balanced agentic coding model for everyday work.\",\"hidden\":false,\"supportedReasoningEfforts\":[{\"reasoningEffort\":\"low\"},{\"reasoningEffort\":\"high\"}],\"additionalSpeedTiers\":[],\"serviceTiers\":[],\"defaultServiceTier\":null,\"isDefault\":false},{\"id\":\"gpt-6-astra\",\"model\":\"gpt-6-astra\",\"displayName\":\"GPT-6-Astra\",\"description\":\"Our most capable model for complex, demanding work.\",\"hidden\":false,\"supportedReasoningEfforts\":[{\"reasoningEffort\":\"low\"},{\"reasoningEffort\":\"medium\"},{\"reasoningEffort\":\"high\"},{\"reasoningEffort\":\"xhigh\"},{\"reasoningEffort\":\"max\"},{\"reasoningEffort\":\"ultra\"}],\"additionalSpeedTiers\":[\"fast\"],\"serviceTiers\":[{\"id\":\"priority\",\"name\":\"Fast\"}],\"defaultServiceTier\":null,\"isDefault\":true}],\"nextCursor\":\"page-2\"}}"
@@ -81,22 +65,16 @@ if has "$line" '"method":"thread/resume"'; then
   elif has "$line" '"threadId":"resume-with-child-v2"'; then
     emit "{\"id\":$(rid "$line"),\"result\":{\"thread\":{\"id\":\"th-resumed\",\"turns\":[{\"items\":[{\"type\":\"subAgentActivity\",\"id\":\"spawn-alpha\",\"kind\":\"started\",\"agentThreadId\":\"child-alpha\",\"agentPath\":\"/root/alpha\"},{\"type\":\"subAgentActivity\",\"id\":\"subagent-completed-old\",\"kind\":\"completed\",\"agentThreadId\":\"child-alpha\",\"agentPath\":\"/root/alpha\"}]}]}}}"
   elif has "$line" '"threadId":"resume-fail"'; then
-    # Missing rollout (live 0.164.0 wording): reject, expect the fresh-start
-    # fallback.
     emit "{\"id\":$(rid "$line"),\"error\":{\"code\":-32600,\"message\":\"no rollout found for thread id resume-fail\"}}"
     read -r line || exit 1
     has "$line" '"method":"thread/start"' || exit 1
     emit "{\"id\":$(rid "$line"),\"result\":{\"thread\":{\"id\":\"th-fresh\"}}}"
   elif has "$line" '"threadId":"resume-empty"'; then
-    # An empty rollout file (live 0.164.0 wording): unreadable for good, so
-    # the same fresh-start fallback.
     emit "{\"id\":$(rid "$line"),\"error\":{\"code\":-32603,\"message\":\"failed to read thread: thread-store internal error: failed to read session metadata /h/sessions/2026/10/23/rollout-2026-10-23T10-00-00-resume-empty.jsonl: rollout at /h/sessions/2026/10/23/rollout-2026-10-23T10-00-00-resume-empty.jsonl is empty\"}}"
     read -r line || exit 1
     has "$line" '"method":"thread/start"' || exit 1
     emit "{\"id\":$(rid "$line"),\"result\":{\"thread\":{\"id\":\"th-fresh\"}}}"
   elif has "$line" '"threadId":"resume-archived"'; then
-    # Archived (live 0.164.0 wording): expect thread/unarchive, then the
-    # resume again.
     emit "{\"id\":$(rid "$line"),\"error\":{\"code\":-32600,\"message\":\"session resume-archived is archived. Run \`codex unarchive resume-archived\` to unarchive it first.\"}}"
     read -r line || exit 1
     has "$line" '"method":"thread/unarchive"' && has "$line" '"threadId":"resume-archived"' || exit 1
@@ -105,10 +83,8 @@ if has "$line" '"method":"thread/resume"'; then
     has "$line" '"method":"thread/resume"' || exit 1
     emit "{\"id\":$(rid "$line"),\"result\":{\"thread\":{\"id\":\"th-unarchived\"}}}"
   elif has "$line" '"threadId":"resume-in-plan"'; then
-    # A thread left in plan mode (live 0.164.0 resume shape).
     emit "{\"id\":$(rid "$line"),\"result\":{\"thread\":{\"id\":\"th-resumed\"},\"model\":\"gpt-resumed\",\"reasoningEffort\":\"medium\",\"collaborationMode\":{\"mode\":\"plan\",\"settings\":{\"model\":\"gpt-resumed\",\"reasoning_effort\":\"medium\",\"developer_instructions\":\"# Plan Mode\"}}}}"
   elif has "$line" '"threadId":"resume-broken"'; then
-    # A failure a fresh thread would share: no thread/start may follow.
     emit "{\"id\":$(rid "$line"),\"error\":{\"code\":-32603,\"message\":\"failed to load configuration\"}}"
     while read -r line; do
       has "$line" '"method":"thread/start"' && emit "{\"id\":$(rid "$line"),\"result\":{\"thread\":{\"id\":\"th-wrongly-fresh\"}}}"
@@ -123,7 +99,6 @@ else
   exit 1
 fi
 
-# ---- first turn ------------------------------------------------------------
 read -r turnline || exit 1
 tid=$(rid "$turnline")
 
@@ -195,8 +170,6 @@ case "$turnline" in
 
 
 *scenario:lease-shutdown*)
-  # Keep the child alive until the harness escalates and reaps it. The update
-  # writer must not acquire its gate just because the host drops the stream.
   trap '' TERM
   printf '%s\n' "$$" > lease-child.pid
   emit "{\"id\":$tid,\"result\":{\"turn\":{\"id\":\"t-1\"}}}"
@@ -218,7 +191,6 @@ case "$turnline" in
   ;;
 
 *scenario:view-image*)
-  # `view_image` (live 0.164.0 shape): started and completed arrive together.
   emit "{\"id\":$tid,\"result\":{\"turn\":{\"id\":\"t-1\"}}}"
   emit '{"method":"item/started","params":{"item":{"type":"imageView","id":"exec-view-1","path":"/Users/me/Documents/Codex/mockup.png"},"threadId":"th-1","turnId":"t-1","startedAtMs":1792848136768},"emittedAtMs":1792848136769}'
   emit '{"method":"item/completed","params":{"item":{"type":"imageView","id":"exec-view-1","path":"/Users/me/Documents/Codex/mockup.png"},"threadId":"th-1","turnId":"t-1","completedAtMs":1792848136769},"emittedAtMs":1792848136772}'
@@ -262,7 +234,6 @@ case "$turnline" in
   ;;
 
 *scenario:happy*)
-  # Verify the turn/start + thread/start params the harness must send.
   for want in '"method":"turn/start"' '"effort":"ultra"' '"model":"gpt-5.6-sol"' \
     '"sandboxPolicy":{"type":"dangerFullAccess"}' \
     '"approvalPolicy":"never"' '"summary":"auto"' \
@@ -273,7 +244,6 @@ case "$turnline" in
     '"serviceTier":"fast"'; do
     has "$thread_line" "$want" || { fail_turn "$tid" "thread param missing: $want"; exit 0; }
   done
-  # Full access is the wire as it was before access modes and plan mode.
   for unwanted in 'approvalsReviewer' 'collaborationMode'; do
     if has "$thread_line" "$unwanted" || has "$turnline" "$unwanted"; then
       fail_turn "$tid" "full access sent $unwanted"; exit 0
@@ -282,17 +252,14 @@ case "$turnline" in
   for want in '"optOutNotificationMethods":[' '"turn/diff/updated"' '"item/fileChange/outputDelta"'; do
     has "$init_line" "$want" || { fail_turn "$tid" "initialize opt-out missing: $want"; exit 0; }
   done
-  # Command output stays on: a command that outlives its turn shows its tail.
   if has "$init_line" '"item/commandExecution/outputDelta"'; then
     fail_turn "$tid" "initialize opted out of command output"; exit 0
   fi
   emit "{\"id\":$tid,\"result\":{\"turn\":{\"id\":\"t-1\"}}}"
   emit '{"method":"turn/started","params":{"turn":{"id":"t-1"}}}'
-  # Deltas — both field spellings must be accepted.
   emit '{"method":"item/agentMessage/delta","params":{"itemId":"m1","delta":"Hello"}}'
   emit '{"method":"item/reasoning/textDelta","params":{"itemId":"r1","textDelta":"thinking hard"}}'
   emit '{"method":"item/reasoning/summaryTextDelta","params":{"itemId":"r1","delta":"summary"}}'
-  # Item lifecycles.
   emit '{"method":"item/started","params":{"item":{"id":"c1","type":"commandExecution","command":"ls -la"}}}'
   emit '{"method":"item/completed","params":{"item":{"id":"c1","type":"commandExecution","command":"ls -la","status":"completed","exitCode":1}}}'
   emit '{"method":"item/started","params":{"item":{"id":"f1","type":"fileChange","changes":[{"path":"/tmp/new.rs","kind":"add"}]}}}'
@@ -301,13 +268,9 @@ case "$turnline" in
   emit '{"method":"item/completed","params":{"item":{"id":"mcp1","type":"mcpToolCall","server":"linear","tool":"search","status":"failed"}}}'
   emit '{"method":"item/started","params":{"item":{"id":"w1","type":"webSearch","query":"rust"}}}'
   emit '{"method":"item/completed","params":{"item":{"id":"w1","type":"webSearch","query":"rust"}}}'
-  # Completion-only lifecycle: must still open AND close the tool call.
   emit '{"method":"item/completed","params":{"item":{"id":"td1","type":"todoList","items":[{"text":"a","completed":true},{"text":"b","completed":false}]}}}'
-  # Streamed agentMessage: completed text must NOT re-emit.
   emit '{"method":"item/completed","params":{"item":{"id":"m1","type":"agentMessage","text":"Hello world"}}}'
-  # Never-streamed agentMessage: completed text is the fallback delta.
   emit '{"method":"item/completed","params":{"item":{"id":"m2","type":"agentMessage","text":"unstreamed tail"}}}'
-  # Unknown notification methods must be tolerated.
   emit '{"method":"some/unknownNotification","params":{"x":1}}'
   emit '{"method":"thread/tokenUsage/updated","params":{"tokenUsage":{"last":{"inputTokens":42,"outputTokens":7}}}}'
   emit '{"method":"turn/completed","params":{"turn":{"id":"t-1"}}}'
@@ -329,42 +292,26 @@ case "$turnline" in
   ;;
 
 *scenario:subagent*)
-  # Multi-agent v2 child-thread routing: registration via subAgentActivity,
-  # tagged child items, consumed child turn bookkeeping (must never settle
-  # the parent turn), tagged Done on thread/closed.
   emit "{\"id\":$tid,\"result\":{\"turn\":{\"id\":\"t-1\"}}}"
   emit '{"method":"turn/started","params":{"threadId":"th-1","turn":{"id":"t-1"}}}'
-  # Parent spawn item registers the child (call id = the parent chip).
   emit '{"method":"item/started","params":{"threadId":"th-1","item":{"id":"call_alpha","type":"subAgentActivity","kind":"started","agentThreadId":"child-1","agentPath":"/root/alpha"}}}'
   emit '{"method":"item/completed","params":{"threadId":"th-1","item":{"id":"call_alpha","type":"subAgentActivity","kind":"started","agentThreadId":"child-1","agentPath":"/root/alpha"}}}'
-  # The wire also emits subAgentActivity about the ROOT during collab runs:
-  # no chip, no registration.
   emit '{"method":"item/started","params":{"threadId":"th-1","item":{"id":"call_root","type":"subAgentActivity","kind":"interacted","agentThreadId":"th-1","agentPath":"/root"}}}'
-  # Child traffic: status is consumed; item lifecycles arrive tagged.
   emit '{"method":"thread/status/changed","params":{"threadId":"child-1","status":{"type":"running"}}}'
   emit '{"method":"item/agentMessage/delta","params":{"threadId":"child-1","itemId":"cm1","delta":"child says hi"}}'
   emit '{"method":"item/started","params":{"threadId":"child-1","item":{"id":"cs1","type":"commandExecution","command":"echo hi"}}}'
   emit '{"method":"item/completed","params":{"threadId":"child-1","item":{"id":"cs1","type":"commandExecution","command":"echo hi","status":"completed","exitCode":0}}}'
-  # The parent steering the child (collab send_message): a userMessage item
-  # on the CHILD thread — tagged UserMessage, emitted once (completed only).
   emit '{"method":"item/started","params":{"threadId":"child-1","item":{"id":"cu1","type":"userMessage","text":"also check the rebuild"}}}'
   emit '{"method":"item/completed","params":{"threadId":"child-1","item":{"id":"cu1","type":"userMessage","text":"also check the rebuild"}}}'
-  # The child settles ITS turn — the parent turn must keep running.
   emit '{"method":"turn/completed","params":{"threadId":"child-1","turn":{"id":"ct-1"}}}'
   emit '{"method":"item/agentMessage/delta","params":{"threadId":"th-1","itemId":"m1","delta":"parent still going"}}'
-  # Unknown method addressed to the child must fall through, not vanish.
   emit '{"method":"thread/somethingBrandNew","params":{"threadId":"child-1"}}'
-  # Child closes → tagged terminal; the spawn chip resolves on the parent.
   emit '{"method":"thread/closed","params":{"threadId":"child-1"}}'
   emit '{"method":"item/completed","params":{"threadId":"th-1","item":{"id":"subagent-completed-alpha","type":"subAgentActivity","kind":"completed","agentThreadId":"child-1","agentPath":"/root/alpha"}}}'
   emit '{"method":"turn/completed","params":{"threadId":"th-1","turn":{"id":"t-1"}}}'
   ;;
 
-# NOTE: steer-race before steer — `case` takes the first matching glob.
 *scenario:steer-item*)
-  # Live shape (0.159.3): an accepted turn/steer joins the turn only when
-  # the reply streaming ahead of it finishes — its userMessage item carries
-  # the clientUserMessageId it was sent with as `clientId`.
   emit "{\"id\":$tid,\"result\":{\"turn\":{\"id\":\"t-1\"}}}"
   emit '{"method":"turn/started","params":{"threadId":"th-1","turn":{"id":"t-1"}}}'
   emit '{"method":"item/agentMessage/delta","params":{"threadId":"th-1","itemId":"m1","delta":"first"}}'
@@ -381,21 +328,16 @@ case "$turnline" in
   ;;
 
 *scenario:stale-completion*)
-  # A completion for a turn other than the one in flight must not settle it.
   emit "{\"id\":$tid,\"result\":{\"turn\":{\"id\":\"t-1\"}}}"
   emit '{"method":"turn/started","params":{"threadId":"th-1","turn":{"id":"t-1"}}}'
   emit '{"method":"item/agentMessage/delta","params":{"threadId":"th-1","itemId":"m1","delta":"before"}}'
   emit '{"method":"turn/completed","params":{"threadId":"th-1","turn":{"id":"t-zombie","status":"completed"}}}'
   emit '{"method":"item/agentMessage/delta","params":{"threadId":"th-1","itemId":"m1","delta":"after"}}'
   emit '{"method":"turn/completed","params":{"threadId":"th-1","turn":{"id":"t-1","status":"completed"}}}'
-  # A duplicate of the settled turn's completion is stale too.
   emit '{"method":"turn/completed","params":{"threadId":"th-1","turn":{"id":"t-1","status":"completed"}}}'
   ;;
 
 *scenario:stop-before-announce*)
-  # The turn/start response lands before the app-server registers the turn:
-  # an interrupt now is rejected ("no active turn to interrupt", live
-  # 0.159.3). The stop must wait for turn/started.
   emit "{\"id\":$tid,\"result\":{\"turn\":{\"id\":\"t-1\"}}}"
   emit '{"method":"item/agentMessage/delta","params":{"threadId":"th-1","itemId":"m1","delta":"working"}}'
   if read -t 1 early; then
@@ -412,13 +354,8 @@ case "$turnline" in
   ;;
 
 *scenario:background-commands*)
-  # A command still running after its turn is background work; an
-  # interrupted turn's foreground command is killed without item/completed
-  # (live, 0.159.3) and must not pin the runtime once its process is gone.
   emit "{\"id\":$tid,\"result\":{\"turn\":{\"id\":\"t-1\"}}}"
   emit '{"method":"turn/started","params":{"threadId":"th-1","turn":{"id":"t-1"}}}'
-  # processId names Codex's own exec session, not an OS process: only
-  # thread/backgroundTerminals/list can tell it still runs.
   emit '{"method":"item/started","params":{"threadId":"th-1","item":{"type":"commandExecution","id":"bg","command":"npm run dev","processId":"codex-pty-7","status":"inProgress"}}}'
   emit '{"method":"turn/completed","params":{"threadId":"th-1","turn":{"id":"t-1","status":"completed"}}}'
   read -r next || exit 1
@@ -444,8 +381,6 @@ case "$turnline" in
   ;;
 
 *scenario:background-terminate*)
-  # A command outliving its turn streams output, and a host stop terminates
-  # its exec session by processId; its item/completed follows the exit.
   emit "{\"id\":$tid,\"result\":{\"turn\":{\"id\":\"t-1\"}}}"
   emit '{"method":"turn/started","params":{"threadId":"th-1","turn":{"id":"t-1"}}}'
   emit '{"method":"item/started","params":{"threadId":"th-1","item":{"type":"commandExecution","id":"bg","command":"/usr/bin/zsh -lc '"'"'npm run dev'"'"'","processId":"codex-pty-7","status":"inProgress"}}}'
@@ -466,10 +401,8 @@ case "$turnline" in
   sid=$(rid "$steerline")
   has "$steerline" '"method":"turn/steer"' ||
     { emit "{\"id\":$sid,\"result\":{}}"; emit '{"method":"turn/failed","params":{"turn":{"id":"t-1","error":{"message":"expected turn/steer"}}}}'; exit 0; }
-  # The turn completed under the steer: reject, then announce completion.
   emit "{\"id\":$sid,\"error\":{\"code\":-32602,\"message\":\"turn already completed\"}}"
   emit '{"method":"turn/completed","params":{"turn":{"id":"t-1"}}}'
-  # The harness must fall back to a follow-up turn/start carrying the text.
   read -r followline || exit 1
   fid=$(rid "$followline")
   if has "$steerline" '"type":"skill"'; then
@@ -505,8 +438,6 @@ case "$turnline" in
   ;;
 
 *scenario:approve*)
-  # Supervised: codex asks before anything it does not know to be safe, in
-  # a read-only sandbox, and every approval round-trips as an input question.
   for want in '"approvalPolicy":"untrusted"' '"sandbox":"read-only"' '"approvalsReviewer":"user"'; do
     has "$thread_line" "$want" || { fail_turn "$tid" "supervised thread param missing: $want"; exit 0; }
   done
@@ -527,9 +458,6 @@ case "$turnline" in
   ;;
 
 *scenario:auto-edits*)
-  # Auto-accept edits: the workspace is writable (network on) and codex asks
-  # to step outside it. A file change is accepted without asking; a command
-  # and a permission grant are asked (the test answers No).
   for want in '"approvalPolicy":"untrusted"' '"sandbox":"workspace-write"' '"approvalsReviewer":"user"'; do
     has "$thread_line" "$want" || { fail_turn "$tid" "auto-edits thread param missing: $want"; exit 0; }
   done
@@ -555,10 +483,6 @@ case "$turnline" in
   ;;
 
 *scenario:plan*)
-  # Plan mode rides turn/start as the `plan` collaboration mode, repeating
-  # the turn's model and effort; the proposed plan arrives as a `plan` item.
-  # Leaving plan (and going supervised) is the next turn's explicit
-  # `default`, and a later plain turn still names it.
   for want in '"collaborationMode":{' '"mode":"plan"' '"model":"gpt-5.6-sol"' '"reasoning_effort":"ultra"' \
     '"developer_instructions":null' '"approvalPolicy":"never"'; do
     has "$turnline" "$want" || { fail_turn "$tid" "plan turn param missing: $want"; exit 0; }
@@ -589,8 +513,6 @@ case "$turnline" in
   ;;
 
 *scenario:leave-plan*)
-  # A resumed thread still in plan mode, on a run that is not: the turn
-  # names `default`, with the model and effort the thread reported.
   for want in '"collaborationMode":{' '"mode":"default"' '"model":"gpt-resumed"' '"reasoning_effort":"medium"'; do
     has "$turnline" "$want" || { fail_turn "$tid" "leave-plan turn param missing: $want"; exit 0; }
   done
@@ -625,8 +547,6 @@ case "$turnline" in
   ;;
 
 *scenario:stop-in-place*)
-  # A turn stop: turn/interrupt ends the turn, the app-server stays up, and
-  # the next prompt is a turn/start on the same thread.
   emit "{\"id\":$tid,\"result\":{\"turn\":{\"id\":\"t-1\"}}}"
   emit '{"method":"turn/started","params":{"turn":{"id":"t-1"}}}'
   emit '{"method":"item/agentMessage/delta","params":{"itemId":"m1","delta":"working"}}'
@@ -645,9 +565,6 @@ case "$turnline" in
   ;;
 
 *scenario:reconfigure*)
-  # Model changes sent mid-turn (A -> B -> A, then a plain follow-up): none
-  # may ride turn/steer, which carries no model. Each starts its own turn
-  # with the configuration it was sent with.
   emit "{\"id\":$tid,\"result\":{\"turn\":{\"id\":\"t-1\"}}}"
   emit '{"method":"turn/started","params":{"turn":{"id":"t-1"}}}'
   emit '{"method":"item/agentMessage/delta","params":{"itemId":"m1","delta":"working"}}'
@@ -675,13 +592,10 @@ case "$turnline" in
   emit "{\"id\":$tid,\"result\":{\"turn\":{\"id\":\"t-1\"}}}"
   emit '{"method":"turn/started","params":{"turn":{"id":"t-1"}}}'
   emit '{"method":"item/agentMessage/delta","params":{"itemId":"m1","delta":"working"}}'
-  # Ignore turn/interrupt entirely — forces the SIGTERM escalation path.
   exec sleep 30
   ;;
 
 *scenario:retry-errors*)
-  # Live shapes (0.164.0 schema): retries announce themselves as `error`
-  # with willRetry; the final error repeats as turn.error.
   resets=$(( $(date +%s) + 2 * 3600 + 600 ))
   emit "{\"id\":$tid,\"result\":{\"turn\":{\"id\":\"t-1\"}}}"
   emit '{"method":"turn/started","params":{"threadId":"th-1","turn":{"id":"t-1"}}}'
@@ -693,7 +607,6 @@ case "$turnline" in
   ;;
 
 *scenario:crash-after-error*)
-  # A final error, then the app-server dies before the turn's end.
   emit "{\"id\":$tid,\"result\":{\"turn\":{\"id\":\"t-1\"}}}"
   emit '{"method":"turn/started","params":{"threadId":"th-1","turn":{"id":"t-1"}}}'
   emit '{"method":"error","params":{"threadId":"th-1","turnId":"t-1","willRetry":false,"error":{"message":"unexpected status 401 Unauthorized: Incorrect API key provided","codexErrorInfo":{"httpConnectionFailed":{"httpStatusCode":401}}}}}'
@@ -702,7 +615,6 @@ case "$turnline" in
   ;;
 
 *scenario:foreign-interrupt*)
-  # Interrupted by another client of the thread, not by us.
   emit "{\"id\":$tid,\"result\":{\"turn\":{\"id\":\"t-1\"}}}"
   emit '{"method":"turn/started","params":{"threadId":"th-1","turn":{"id":"t-1"}}}'
   emit '{"method":"item/agentMessage/delta","params":{"threadId":"th-1","itemId":"m1","delta":"half an ans"}}'

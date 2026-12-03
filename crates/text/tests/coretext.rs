@@ -1,11 +1,3 @@
-//! CoreText ground truth (macOS only): lay a corpus out with zeron-text and with CTFramesetter
-//! using the *same font bytes*, and compare line starts — the methodology of
-//! apps/ios/ZeronTests/LineBreakAccuracyTests.swift, runnable with plain `cargo test`.
-//!
-//! `cargo test -p zeron-text --release --test coretext -- --nocapture` prints accuracy and the
-//! first mismatches. `ZT_CT_VERBOSE=n` prints up to `n` mismatches with line texts;
-//! `ZT_CT_FILTER=substr` restricts the corpus.
-
 #![cfg(target_os = "macos")]
 
 mod common;
@@ -27,12 +19,10 @@ use core_text::line::CTLine;
 use core_text::string_attributes::{kCTFontAttributeName, kCTLigatureAttributeName};
 use zeron_text::*;
 
-/// CTFonts indexed by StyleId, plus whether the style uses ligatures.
 struct CtFonts {
     fonts: Vec<(CTFont, bool)>,
 }
 
-// CTFont is immutable and documented thread-safe.
 unsafe impl Send for CtFonts {}
 unsafe impl Sync for CtFonts {}
 
@@ -56,8 +46,6 @@ fn ct_width(text: &str, font: &CTFont, ligatures: bool) -> f64 {
     line.get_typographic_bounds().width
 }
 
-/// Line start UTF-16 offsets from CTFramesetter — exactly what the Swift harness does
-/// (no ligature attribute: CoreText's default).
 fn ct_line_starts(text: &str, font: &CTFont, width: f64) -> Vec<u32> {
     let s = attributed(text, font, None);
     let setter = CTFramesetter::new_with_attributed_string(s.as_concrete_TypeRef());
@@ -78,12 +66,9 @@ unsafe extern "C" {
     fn CTRunGetAdvances(run: core_text::run::CTRunRef, range: CFRange, buffer: *mut CGSize);
 }
 
-/// Per-char advances of `text` laid out as one CTLine: each glyph's advance attributed to the
-/// char its string index points into.
 fn ct_run_advances(text: &str, font: &CTFont, ligatures: bool, out: &mut Vec<f32>) {
     let s = attributed(text, font, Some(ligatures));
     let line = CTLine::new_with_attributed_string(s.as_concrete_TypeRef());
-    // UTF-16 index -> char index
     let mut char_of = Vec::new();
     for (ci, c) in text.chars().enumerate() {
         for _ in 0..c.len_utf16() {
@@ -130,7 +115,6 @@ struct Harness {
     book: FontBook,
     cache: WidthCache,
     fonts: Arc<CtFonts>,
-    /// (label, style) per face × size.
     styles: Vec<(String, StyleId)>,
 }
 
@@ -196,7 +180,6 @@ impl Harness {
     }
 }
 
-/// The Swift harness corpus: ten fixed strings plus the mobile layout fixture's paragraphs.
 fn swift_corpus() -> Vec<String> {
     let mut c: Vec<String> = [
         "The transcript is laid out analytically: every row's height is known before it is shown, so scrolling never guesses.",
@@ -226,50 +209,40 @@ fn swift_corpus() -> Vec<String> {
     c
 }
 
-/// A broader corpus: prose, identifiers, paths, URLs, numbers, quotes/brackets, CJK/Korean/Thai,
-/// Arabic/Hebrew, emoji sequences.
 fn broad_corpus() -> Vec<String> {
     [
-        // prose
         "It was the best of times, it was the worst of times, it was the age of wisdom, it was the age of foolishness, it was the epoch of belief.",
         "Well—I don't know. Maybe we should (just maybe) try again tomorrow? \"Sure,\" she said; 'why not.' Then: nothing at all…",
         "Mr. Smith's co-worker, a well-known self-taught engineer, re-examined the state-of-the-art long-term plan in mid-2024.",
         "Pack my box with five dozen liquor jugs! How vexingly quick daft zebras jump; the five boxing wizards jump quickly.",
         "Don't stop — keep going… until the end. “Quoted text,” ‘single quotes’, «guillemets», and „low quotes“ all appear here.",
-        // code-ish
         "Call self.layout_engine.prepare_paragraph(&mut cache, &text, spans.as_slice()) and then Prepared::line_count(max_width) in the hot loop.",
         "The error was `thread 'main' panicked at 'index out of bounds: the len is 3 but the index is 7', src/main.rs:42:17` again.",
         "Use std::collections::HashMap<String, Vec<Option<Box<dyn Fn(&str) -> Result<(), Error>>>>> sparingly, please.",
         "x=1;y=2;z=x+y*3-4/5%6;if(a&&b||!c){return a?b:c;}else{while(i<10)i++;} // terse C-ish code with operators",
         "Run `npm install --save-dev @types/node@^20.11.0 typescript@~5.4.2` then `npx tsc --noEmit --strict` and fix errors.",
         "camelCaseIdentifier snake_case_identifier SCREAMING_CASE_CONSTANT kebab-case-identifier PascalCaseTypeName __dunder__ methods",
-        // paths / urls
         "Edit /Users/wing/Documents/GitHub/comet-native/crates/text/src/layout.rs and ~/Library/Application Support/Zeron/config.toml today.",
         "C:\\Program Files\\Zeron\\bin\\zeron.exe --config C:\\Users\\wing\\AppData\\Roaming\\Zeron\\settings.json --verbose",
         "Docs at https://developer.apple.com/documentation/coretext/1509588-ctframesettercreateframe?language=objc#discussion and more.",
         "Mail ada@example.net or visit http://www.example.org:8080/path/to/resource.html?a=1&b=two#section-3 for further info.",
         "git@github.com:chenglou/pretext.git, ssh://git@host.example.com:2222/repo.git, and file:///tmp/some%20file.txt are URLs.",
-        // numbers / punctuation
         "Prices: $1,234.56, €99.99, £0.50, ¥10,000; percentages like 12.5% and -3.2%; ranges 10–20 and 1990-2000; ratios 16:9.",
         "Version v0.2.93-beta.1+build.456 shipped on 2026/09/26 at 14:03:22 UTC (±0.5s), up 3.5× from 1.2.3.",
         "Math: a+b=c, x^2 + y^2 = r^2, f(x) = (x - 1)/(x + 1), 1/2 + 1/3 = 5/6, and 10 > 9 >= 8 != 7 <= 6 < 5.",
         "Lists: (a) first; (b) second; [c] third; {d} fourth; <e> fifth — and finally, «f» sixth! Done?! Yes!!! Really??",
         "Phone +1 (555) 123-4567, ISBN 978-3-16-148410-0, SKU #A-1234/B, order №42, section §3.2, and footnote¹ ² ³.",
-        // CJK / Korean / Thai
         "日本語の文章では、句読点「、」や「。」が行頭に来ないように禁則処理を行います。括弧（かっこ）も同様です。",
         "中文排版需要处理标点符号，例如“引号”、《书名号》、（括号）以及省略号……还有破折号——等等。",
         "한국어는 띄어쓰기 단위로 줄을 바꿉니다. 그러나 긴 단어는 중간에서 나뉠 수도 있습니다. 확인해 봅시다!",
         "ภาษาไทยไม่มีการเว้นวรรคระหว่างคำ ดังนั้นการตัดบรรทัดจึงต้องใช้พจนานุกรม เพื่อหาจุดตัดคำที่ถูกต้อง",
         "Mixed 日本語 and English text, with カタカナ and ひらがな, plus 中文 words inside an English sentence here.",
-        // RTL
         "مرحبا بالعالم! هذا نص عربي طويل يجب أن يلتف بشكل صحيح عبر عدة أسطر في واجهة المستخدم الخاصة بنا.",
         "שלום עולם! זהו טקסט בעברית שצריך לעטוף כראוי על פני מספר שורות בממשק המשתמש שלנו.",
         "English with embedded עברית words and عربي words, then back to English for the remainder of this sentence.",
-        // emoji
         "Family 👨‍👩‍👧‍👦, flags 🇺🇸🇬🇧🇫🇷🇩🇪🇯🇵, keycaps #️⃣ *️⃣ 0️⃣ 9️⃣, skin tones 👋🏻👋🏼👋🏽👋🏾👋🏿, and hearts ❤️‍🔥 ❤️ 💔 all render.",
         "🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉 a run of emoji without spaces 🎉🎉🎉",
         "Status: ✅ done, ❌ failed, ⚠️ warning, ℹ️ info, ☑️ checked, ⭐ star, ☀️ sun — mixed text/emoji presentation.",
-        // long unbreakables
         "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa bbbbbbbbbb",
         "sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08 is the digest of the test string.",
     ]
@@ -458,7 +431,6 @@ const WORDS: &[&str] = &[
     "русский",
 ];
 
-/// Random chat-like paragraphs (held out: not used to tune any rule).
 fn random_corpus(seed: u64, n: usize) -> Vec<String> {
     let mut rng = Rng(seed);
     (0..n)
@@ -480,8 +452,6 @@ fn random_corpus(seed: u64, n: usize) -> Vec<String> {
         .collect()
 }
 
-/// Line starts from CTFramesetter for text styled per span (ligature attribute per style, as the
-/// app renders).
 fn ct_line_starts_spans(
     text: &str,
     spans: &[(std::ops::Range<usize>, &CTFont, bool)],
@@ -514,8 +484,6 @@ fn ct_line_starts_spans(
         .collect()
 }
 
-/// Mixed styles in one paragraph: body sans with semibold words and mono code words, spans cut
-/// at word boundaries and occasionally inside words.
 #[test]
 fn styled_runs_match_coretext() {
     let mut h = Harness::new();
@@ -529,7 +497,6 @@ fn styled_runs_match_coretext() {
     let (mut cases, mut exact, mut count_diff) = (0usize, 0usize, 0usize);
     let mut shown = 0;
     for text in &corpus {
-        // Random cut points on grapheme boundaries (markup never styles half a cluster).
         let bounds: Vec<usize> =
             unicode_segmentation::UnicodeSegmentation::grapheme_indices(text.as_str(), true)
                 .map(|(i, _)| i)
@@ -633,11 +600,6 @@ fn line_breaks_match_coretext() {
     }
 }
 
-// ------------------------------------------------ CoreText behaviors the layout model relies on
-//
-// Each test pins one finding about CoreText's line breaker, then checks zeron-text reproduces it.
-// If an OS update changes CoreText, these say which assumption broke.
-
 fn font_at(file: &str, size: f64) -> CTFont {
     let cg = CGFont::from_data_provider(CGDataProvider::from_buffer(Arc::new(font_bytes(file))))
         .unwrap();
@@ -657,7 +619,6 @@ fn ct_lines(text: &str, font: &CTFont, w: f64) -> Vec<String> {
         .collect()
 }
 
-/// Smallest width at which CTFramesetter's first line of `text` reaches at least `first`.
 fn ct_threshold(text: &str, font: &CTFont, first: &str) -> f64 {
     let (mut lo, mut hi) = (0.5f64, 2000.0f64);
     for _ in 0..60 {
@@ -671,7 +632,6 @@ fn ct_threshold(text: &str, font: &CTFont, first: &str) -> f64 {
     hi
 }
 
-/// zeron-text's lines for `text` in style `si` of the harness (PreWrap, anywhere).
 fn rust_lines(h: &mut Harness, si: usize, text: &str, w: f32) -> Vec<String> {
     let (p, starts) = h.rust_lines(text, h.styles[si].1, w);
     let u16: Vec<u16> = p.text().encode_utf16().collect();
@@ -685,8 +645,6 @@ fn rust_lines(h: &mut Harness, si: usize, text: &str, w: f32) -> Vec<String> {
         .collect()
 }
 
-/// CoreText fits a line when its advance is within `width + 0.0002` — the crate's
-/// `LINE_FIT_EPSILON`.
 #[test]
 fn coretext_fit_slack() {
     let f = font_at("Geist.ttf", 14.0);
@@ -704,8 +662,6 @@ fn coretext_fit_slack() {
     }
 }
 
-/// The last glyph's advance includes its kerning with the next line's first glyph (the
-/// paragraph is shaped once), so `long/` needs less room when followed by `p` than alone.
 #[test]
 fn coretext_counts_kerning_across_the_break() {
     let mut h = Harness::new();
@@ -726,9 +682,6 @@ fn coretext_counts_kerning_across_the_break() {
     }
 }
 
-/// Where UAX #14 forbids a break after whitespace (`OP SP* ×`, `× EX`, `× CL`…), CoreText still
-/// ends the line after the whitespace when the overflow lands inside it — but not when it lands
-/// in the next word.
 #[test]
 fn coretext_breaks_after_overflowing_whitespace() {
     let mut h = Harness::new();
@@ -757,11 +710,10 @@ fn coretext_breaks_after_overflowing_whitespace() {
     }
 }
 
-/// Emergency (overflow) breaks never land inside a ligature: `identi|fier`, not `identif|ier`.
 #[test]
 fn coretext_keeps_ligatures_whole() {
     let mut h = Harness::new();
-    let f = h.fonts.fonts[4].0.clone(); // semibold 16.5
+    let f = h.fonts.fonts[4].0.clone();
     let t = "supercalifragilisticexpialidocious_is_a_single_identifier_that_is_longer";
     let mut w = 150.0;
     while w < 420.0 {
@@ -795,7 +747,6 @@ mod tok {
     }
 }
 
-/// Line-break token ends from CFStringTokenizer — the platform ICU's break iterator (UTF-16).
 fn cf_breaks(text: &str) -> Vec<u32> {
     let s = CFString::new(text);
     let len = text.encode_utf16().count() as isize;
@@ -817,8 +768,6 @@ fn cf_breaks(text: &str) -> Vec<u32> {
     out
 }
 
-/// zeron-text's rule-based break opportunities (segment ends, excluding the CoreText-only
-/// whitespace-overflow boundaries), as UTF-16 offsets.
 fn rust_breaks(h: &mut Harness, text: &str) -> Vec<u32> {
     let (p, _) = h.rust_lines(text, h.styles[0].1, 1e9);
     let mut v: Vec<u32> = p
@@ -832,11 +781,6 @@ fn rust_breaks(h: &mut Harness, text: &str) -> Vec<u32> {
     v
 }
 
-/// Differential fuzz of break opportunities against CFStringTokenizer over random strings drawn
-/// from every line-break class (including Apple's curly-quote tailoring, SA dictionaries,
-/// emoji sequences). Deliberate differences are excluded: zeron-text never breaks inside a
-/// grapheme cluster (CoreText's tokenizer does before a lone combining mark / skin tone), and
-/// folds whitespace-only runs into the previous segment's hang.
 #[test]
 fn break_opportunities_match_cf_tokenizer() {
     let palette: &[&str] = &[
@@ -1039,13 +983,9 @@ fn break_opportunities_match_cf_tokenizer() {
     for e in &examples {
         println!("  {e}");
     }
-    // What remains is SA text starting with an orphaned combining mark (a Khmer coeng with no
-    // base), where ICU's dictionary and CoreText disagree about the first syllable.
     assert!(differ * 1000 <= iters, "{differ}/{iters} differ");
 }
 
-/// Debugging aid: `ZT_TEXT=… ZT_W=… [ZT_STYLE=i] cargo test -p zeron-text --release --test
-/// coretext debug_case -- --ignored --nocapture` prints both engines' lines and the segments.
 #[test]
 #[ignore]
 fn debug_case() {

@@ -1,27 +1,3 @@
-//! Plugins from someone else: installed from a package file
-//! (`.zeron-plugin`), a link to one, a GitHub release carrying one, or a
-//! git repository; updated from where each came from.
-//!
-//! A package is the shared signed package (`package.rs`, the format
-//! templates use too) with the plugin's own signed `zeron-plugin.json` as
-//! its manifest and the files that signature covers. A git repository is
-//! read the same way: its folder packed, then verified like any package. So
-//! every way in checks the signature over every file before anything is
-//! written, and what's written is checked again before it takes the place
-//! of what was there.
-//!
-//! Installing never decides for you, except for a plugin signed by your own
-//! key (`mod.rs`): someone else's waits for the consent window, the app's
-//! own. An update must be signed by the key the installed one was, or by
-//! another live key the edge verifies to the same account (the author on a
-//! new machine), which asks you again; one asking for more than you allowed
-//! waits for you again.
-//!
-//! Where each came from is kept beside its files in `.source.json` (a dot
-//! file, so never part of what's signed). An update found is kept in
-//! `<plugins>/.updates/<id>.zeron-plugin`, with what it changes in
-//! `<id>.json`, until it's installed or the plugin changes.
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -38,20 +14,12 @@ use super::signing::{self, SigCheck};
 pub const FORMAT: &str = "zeron-plugin:v1";
 pub const EXTENSION: &str = "zeron-plugin";
 pub const SOURCE_FILE: &str = ".source.json";
-/// Where a plugin is put together before it takes its folder.
 pub const INCOMING_DIR: &str = ".incoming";
-/// Updates found, waiting to be installed.
 pub const UPDATES_DIR: &str = ".updates";
 
 const GIT_TIMEOUT: Duration = Duration::from_secs(120);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// Why installing or updating a plugin failed, as the app shows it in your
-/// language: each failure reads `"<reason>: <words>"` (the convention plugin
-/// ops fail with, `agents::Failure::text`), the reason one of these, the
-/// words English for whoever reads it raw (an agent, the CLI). The app's
-/// screens/plugins/words.luau `failure` maps each to a sentence of its
-/// locale; an error without one is shown as it reads.
 pub mod reason {
     pub const NOT_A_PACKAGE: &str = "not_a_package";
     pub const UNSIGNED: &str = "unsigned";
@@ -59,41 +27,31 @@ pub mod reason {
     pub const BAD_SIGNATURE: &str = "bad_signature";
     pub const TOO_BIG: &str = "too_big";
     pub const BAD_FILE: &str = "bad_file";
-    /// `git` isn't installed (or can't be run) on the device.
     pub const GIT_MISSING: &str = "git_missing";
     pub const GIT_TIMEOUT: &str = "git_timeout";
-    /// Private, missing, or the branch is wrong: git doesn't say which.
     pub const REPO_UNREADABLE: &str = "repo_unreadable";
     pub const REF_NOT_FOUND: &str = "ref_not_found";
     pub const NO_MANIFEST: &str = "no_manifest";
-    /// GitHub answered 403 or 429: too many requests from here for now.
     pub const RATE_LIMITED: &str = "rate_limited";
     pub const GITHUB_UNREACHABLE: &str = "github_unreachable";
     pub const RELEASE_NOT_FOUND: &str = "release_not_found";
-    /// The release carries no `.zeron-plugin` (or `.zeron-template`).
     pub const NO_PACKAGE: &str = "no_package";
     pub const DOWNLOAD_FAILED: &str = "download_failed";
     pub const NOT_A_LINK: &str = "not_a_link";
     pub const HTTPS_ONLY: &str = "https_only";
-    /// One by the same id is installed, signed by another key.
     pub const OTHER_SIGNER: &str = "other_signer";
-    /// An update found is signed by another key than the installed one.
     pub const NEW_SIGNER: &str = "new_signer";
-    /// One by the same id is installed and isn't signed.
     pub const INSTALLED_UNSIGNED: &str = "installed_unsigned";
     pub const NOT_NEWER: &str = "not_newer";
     pub const DIFFERENT_PLUGIN: &str = "different_plugin";
     pub const UP_TO_DATE: &str = "up_to_date";
-    /// Reinstalling: where it came from isn't known, or is gone.
     pub const NO_SOURCE: &str = "no_source";
 }
 
-/// `"<reason>: <words>"`.
 pub fn failure(reason: &str, words: impl std::fmt::Display) -> String {
     format!("{reason}: {words}")
 }
 
-/// The reason `error` carries, if it carries one of [`reason`]'s.
 pub fn reason_of(error: &str) -> Option<&str> {
     let (code, _) = error.split_once(": ")?;
     (!code.is_empty() && code.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')).then_some(code)
@@ -108,21 +66,15 @@ pub const WORDS: Words = Words {
     bad_file: "bad_file: It has a file Zeron won't write ({rel})",
 };
 
-/// Where a plugin came from (`.source.json`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Source {
-    /// `file`, `link`, `release` or `git`.
     pub kind: String,
-    /// The link, the repository (`release`, `git`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
-    /// The package file (`file`); the plugin's folder in the repository (`git`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
-    /// The branch or tag (`git`); the release's tag, none for the latest (`release`).
     #[serde(default, rename = "ref", skip_serializing_if = "Option::is_none")]
     pub git_ref: Option<String>,
-    /// The commit it was installed from (`git`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commit: Option<String>,
     #[serde(default)]
@@ -138,7 +90,6 @@ impl Source {
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
     }
 
-    /// What the app is shown: never a local path.
     pub fn shown(&self) -> Value {
         let mut value = json!({ "kind": self.kind });
         if let Some(url) = &self.url {
@@ -151,13 +102,11 @@ impl Source {
     }
 }
 
-/// A plugin package, verified.
 #[derive(Debug, Clone)]
 pub struct Package {
     pub manifest: Manifest,
     pub key: String,
     pub files: BTreeMap<String, Vec<u8>>,
-    /// The plugin's content hash, as a scan of it installed will say.
     pub hash: String,
 }
 
@@ -179,8 +128,6 @@ fn keep_path(rel: &str) -> bool {
     package::plain_path(rel) && rel != MANIFEST_FILE
 }
 
-/// The plugin package `raw`, verified (signature over every file, a
-/// manifest Zeron can run, an id it can be installed under).
 pub fn parse(raw: Vec<u8>) -> Result<Package, String> {
     let verified = package::parse(raw, FORMAT, signing::PAYLOAD_PREFIX, keep_path, &WORDS)?;
     let manifest = Manifest::from_value(verified.manifest.clone())?;
@@ -191,7 +138,6 @@ pub fn parse(raw: Vec<u8>) -> Result<Package, String> {
     if !verified.files.contains_key(&manifest.entry) {
         return Err(format!("Its entry file {} is missing", manifest.entry));
     }
-    // What `scan::inspect` checks of a folder: the signature as a plugin's.
     let hashes = package::hashes(&verified.files);
     if signing::check(&manifest, &hashes) != SigCheck::Valid(verified.key.clone()) {
         return Err(WORDS.bad_signature.into());
@@ -205,8 +151,6 @@ pub fn parse(raw: Vec<u8>) -> Result<Package, String> {
     })
 }
 
-/// The plugin folder `dir` as a package, if it's signed and its files are
-/// what was signed. (An own plugin is re-signed before it's exported.)
 pub fn pack_folder(dir: &Path) -> Result<Vec<u8>, String> {
     let inspected = scan::inspect(dir, false);
     if let Some(error) = inspected.error {
@@ -231,7 +175,6 @@ pub fn pack_folder(dir: &Path) -> Result<Vec<u8>, String> {
     package::pack(FORMAT, &manifest.raw, &files)
 }
 
-/// What an update changes in what a plugin asks.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct GrantChange {
     pub added: Vec<String>,
@@ -247,9 +190,6 @@ pub fn grant_change(before: &[String], after: &[String]) -> GrantChange {
     }
 }
 
-/// Whether `candidate` is a later version than `installed`: semver when
-/// both are, else dot-separated numbers (`2` > `1.9`, a missing part is 0).
-/// Anything it can't order is not newer: an update must say it's later.
 pub fn newer(candidate: &str, installed: &str) -> bool {
     let clean = |v: &str| v.trim().trim_start_matches(['v', 'V']).to_owned();
     let (a, b) = (clean(candidate), clean(installed));
@@ -270,18 +210,14 @@ pub fn not_newer(candidate: &str, installed: &str) -> String {
     failure(reason::NOT_NEWER, format!("Version {candidate} isn't later than the {installed} installed, so it won't replace it"))
 }
 
-/// What was installed over, when it was an update.
 #[derive(Debug, Clone)]
 pub struct Replaced {
-    /// The key the replaced one was signed by.
     pub key: String,
     pub version: String,
     pub permissions: Vec<String>,
     pub hash: String,
 }
 
-/// The installed plugin `id`'s key, version, permissions and hash, if it's
-/// signed and its files are what was signed.
 fn installed(dir: &Path) -> Result<(String, Replaced), String> {
     let inspected = scan::inspect(dir, true);
     let manifest = inspected.manifest.as_ref();
@@ -305,10 +241,6 @@ fn installed(dir: &Path) -> Result<(String, Replaced), String> {
     ))
 }
 
-/// Install `package` under `plugins_dir`, from `source`. Over an installed
-/// plugin only when the same key signed both, or the installed one's key is
-/// `rotated_from` (checked by the caller to be the same account's as the
-/// package's); never over anything else. Returns what it replaced.
 pub fn install(plugins_dir: &Path, package: &Package, source: &Source, rotated_from: Option<&str>) -> Result<Option<Replaced>, String> {
     let id = package.id().to_owned();
     let dir = plugins_dir.join(&id);
@@ -320,8 +252,6 @@ pub fn install(plugins_dir: &Path, package: &Package, source: &Source, rotated_f
                 format!("A plugin called {id} is installed already, signed by someone else. Remove it first to install this one."),
             ));
         }
-        // Signed downgrades (or a different build under the same version)
-        // are refused: an old version's holes stay closed.
         if replaced.hash != package.hash && !newer(&package.manifest.version, &replaced.version) {
             return Err(not_newer(&package.manifest.version, &replaced.version));
         }
@@ -333,7 +263,6 @@ pub fn install(plugins_dir: &Path, package: &Package, source: &Source, rotated_f
     std::fs::create_dir_all(&incoming).map_err(|_| "Couldn't make room for it".to_string())?;
     let staged = incoming.join(format!("{id}-{}", crate::new_id()));
     let result = stage(&staged, package, source).and_then(|()| {
-        // What's about to be installed is what was verified.
         let check = scan::inspect(&staged, false);
         if check.sig != SigCheck::Valid(package.key.clone()) || check.hash != package.hash {
             return Err("It changed while it was being installed".to_string());
@@ -361,8 +290,6 @@ fn stage(staged: &Path, package: &Package, source: &Source) -> Result<(), String
     let write_error = |_| "Couldn't write its files".to_string();
     std::fs::create_dir_all(staged).map_err(write_error)?;
     for (rel, bytes) in &package.files {
-        // (Every path through the one join that keeps it inside, on every
-        // system: `D:x.cmd` never leaves the staging folder.)
         let path = zeron_plugin_guard::path::join(staged, rel)?;
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(write_error)?;
@@ -375,16 +302,10 @@ fn stage(staged: &Path, package: &Package, source: &Source) -> Result<(), String
     Ok(())
 }
 
-// ── Where a package comes from ──────────────────────────────────────────────
-
-/// What a link names.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Origin {
-    /// A package file to download.
     Link(String),
-    /// A GitHub repository's release (`None`: the latest).
     Release { repo: String, tag: Option<String> },
-    /// A git repository, at a branch or tag, the plugin in a folder of it.
     Git { url: String, git_ref: Option<String>, path: Option<String> },
 }
 
@@ -392,17 +313,11 @@ fn plain_url(url: &str) -> bool {
     url.starts_with("https://") || (cfg!(test) && url.starts_with("file://"))
 }
 
-/// `link` as people paste it, made a full https link: `owner/repo` is
-/// GitHub's, a host without a scheme (`github.com/owner/repo`) is https.
-/// None when it isn't an https link at all.
 pub fn https_link(link: &str) -> Option<String> {
     let link = link.trim();
-    // `owner/repo`: GitHub.
     let shorthand = link.split('/').count() == 2
         && !link.contains(':')
         && link.split('/').all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c)));
-    // A host without a scheme (`github.com/owner/repo`, as people paste
-    // it): https.
     let bare_host = !link.contains("://")
         && link.split('/').next().is_some_and(|host| host.contains('.') && !host.starts_with('.') && !host.contains(['@', ':']))
         && link.split('/').count() > 1;
@@ -416,10 +331,6 @@ pub fn https_link(link: &str) -> Option<String> {
     plain_url(&link).then_some(link)
 }
 
-/// What `link` names, if it's something a plugin can come from: a package
-/// link (`….zeron-plugin`), a GitHub release (`…/releases/latest`,
-/// `…/releases/tag/<tag>`), a GitHub repository (`owner/repo`, its page,
-/// `…/tree/<branch>/<folder>`), or any `https` git repository.
 pub fn origin(link: &str, git_ref: Option<&str>, path: Option<&str>) -> Result<Origin, String> {
     let link = link.trim();
     let not_one = || failure(reason::NOT_A_LINK, "That link isn't a plugin package or a git repository");
@@ -484,7 +395,6 @@ fn http() -> reqwest::Client {
         .unwrap_or_else(|_| reqwest::Client::new())
 }
 
-/// The package at `url`, read up to the largest a package may be.
 pub async fn download(url: &str) -> Result<Vec<u8>, String> {
     let mut response = http()
         .get(url)
@@ -511,13 +421,10 @@ pub async fn download(url: &str) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-/// The `.zeron-plugin` asset of `repo`'s release `tag` (the latest when none).
 pub async fn release_asset(repo: &str, tag: Option<&str>) -> Result<String, String> {
     release_asset_of(repo, tag, EXTENSION).await
 }
 
-/// The asset of `repo`'s release `tag` (the latest when none) whose name
-/// ends `.{extension}` (a plugin's, a template's).
 pub async fn release_asset_of(repo: &str, tag: Option<&str>, extension: &str) -> Result<String, String> {
     let api = match tag {
         Some(tag) => format!("https://api.github.com/repos/{repo}/releases/tags/{tag}"),
@@ -531,9 +438,6 @@ pub async fn release_asset_of(repo: &str, tag: Option<&str>, extension: &str) ->
         request.send()
     };
     let unreachable = |_| failure(reason::GITHUB_UNREACHABLE, "Couldn't reach GitHub");
-    // As you, when you've signed in to GitHub here (GitHub allows a person
-    // far more requests than a device asking anonymously); anonymously
-    // again when that sign-in is turned away (expired, revoked).
     let token = github_token().await;
     let mut response = ask(token.as_deref()).await.map_err(unreachable)?;
     if token.is_some() && response.status().as_u16() == 401 {
@@ -560,7 +464,6 @@ pub async fn release_asset_of(repo: &str, tag: Option<&str>, extension: &str) ->
         .ok_or_else(|| failure(reason::NO_PACKAGE, format!("That release has no .{extension} file")))
 }
 
-/// GitHub's words for too many requests (a 403 or 429 from it).
 fn rate_limited() -> String {
     failure(
         reason::RATE_LIMITED,
@@ -568,18 +471,13 @@ fn rate_limited() -> String {
     )
 }
 
-/// Whether `url` is GitHub's (where a release's files are served from too).
 fn github_host(url: &str) -> bool {
     let host = url.trim_start_matches("https://").split(['/', '?', '#']).next().unwrap_or("");
     host == "github.com" || host.ends_with(".github.com") || host.ends_with(".githubusercontent.com")
 }
 
-/// How long a GitHub sign-in read from `gh` is used before it's read again.
 const TOKEN_FOR: Duration = Duration::from_secs(10 * 60);
 
-/// Your GitHub token on this device, if you have one: `GITHUB_TOKEN` or
-/// `GH_TOKEN`, else what `gh auth token` gives (read at most every few
-/// minutes). Only ever sent to api.github.com, to look up releases.
 async fn github_token() -> Option<String> {
     if cfg!(test) {
         return None;
@@ -654,8 +552,6 @@ async fn git(args: &[&str], cwd: Option<&Path>) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
-/// The commit `git_ref` (or the default branch) is at in `url`, without
-/// cloning it.
 pub async fn git_head(url: &str, git_ref: Option<&str>) -> Result<String, String> {
     let out = git(&["ls-remote", "--", url, git_ref.unwrap_or("HEAD")], None).await?;
     out.split_whitespace()
@@ -665,8 +561,6 @@ pub async fn git_head(url: &str, git_ref: Option<&str>) -> Result<String, String
         .ok_or_else(|| failure(reason::REF_NOT_FOUND, "That branch or tag can't be found"))
 }
 
-/// `url` at `git_ref`, cloned into `scratch`: the plugin in it (at `path`)
-/// packed, and the commit.
 pub async fn from_git(url: &str, git_ref: Option<&str>, path: Option<&str>, scratch: &Path) -> Result<(Vec<u8>, String), String> {
     let clone = scratch.join(format!("git-{}", crate::new_id()));
     let dest = clone.display().to_string();
@@ -689,10 +583,6 @@ pub async fn from_git(url: &str, git_ref: Option<&str>, path: Option<&str>, scra
     result
 }
 
-/// The plugin's folder at `path` in the repository cloned to `clone`, which
-/// must stay inside it however its links point (a folder linked out of the
-/// clone would pack files from this computer), with its own
-/// `zeron-plugin.json` (not a link).
 fn plugin_folder(clone: &Path, path: Option<&str>) -> Result<PathBuf, String> {
     let missing = || match path {
         Some(path) => failure(reason::NO_MANIFEST, format!("There's no zeron-plugin.json in {path}")),
@@ -712,8 +602,6 @@ fn plugin_folder(clone: &Path, path: Option<&str>) -> Result<PathBuf, String> {
     Ok(folder)
 }
 
-/// The package `origin` names, and where it came from (its `Source`,
-/// without `version`/`installed_at`, which installing fills).
 pub async fn fetch(origin: &Origin, scratch: &Path) -> Result<(Package, Source), String> {
     let (raw, source) = match origin {
         Origin::Link(url) => (
@@ -749,8 +637,6 @@ pub async fn fetch(origin: &Origin, scratch: &Path) -> Result<(Package, Source),
     Ok((package, source))
 }
 
-/// `source` fetched again as it is now, whatever changed: what reinstalling
-/// a plugin installs.
 pub async fn refetch(source: &Source, scratch: &Path) -> Result<(Package, Source), String> {
     let gone = || failure(reason::NO_SOURCE, "Where it came from isn't known, so it can't be installed again from there");
     let origin = match source.kind.as_str() {
@@ -774,8 +660,6 @@ pub async fn refetch(source: &Source, scratch: &Path) -> Result<(Package, Source
     fetch(&origin, scratch).await
 }
 
-/// Where `source` is now, if it may have changed: `None` when it surely
-/// hasn't (a git branch still at the same commit; a package file gone).
 pub async fn fetch_again(source: &Source, scratch: &Path) -> Result<Option<(Package, Source)>, String> {
     match source.kind.as_str() {
         "file" => {
@@ -812,13 +696,8 @@ pub async fn fetch_again(source: &Source, scratch: &Path) -> Result<Option<(Pack
     }
 }
 
-// ── Updates found ───────────────────────────────────────────────────────────
-
-/// An update found for an installed plugin (`.updates/<id>.json`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Found {
-    /// The installed plugin's hash this was found against (a plugin that
-    /// changed since has to be checked again).
     pub from: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub version: String,
@@ -828,24 +707,17 @@ pub struct Found {
     pub added: Vec<String>,
     #[serde(default)]
     pub removed: Vec<String>,
-    /// Why it can't be installed (signed by someone else, tampered).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refused: Option<String>,
-    /// Where it came from this time (a git commit).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<Source>,
-    /// What it grows past what you allowed (`capability::Diff`), when it
-    /// grows anything: installing it waits for you.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub digest_diff: Option<Value>,
-    /// Signed by another of its author's keys (a new machine): installing it
-    /// asks you again.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub new_key: bool,
 }
 
 impl Found {
-    /// What the app is shown.
     pub fn shown(&self) -> Value {
         let mut value = json!({ "version": self.version, "added": self.added, "removed": self.removed });
         if let Some(refused) = &self.refused {
@@ -873,7 +745,6 @@ pub fn found_package_path(plugins_dir: &Path, id: &str) -> PathBuf {
     updates_dir(plugins_dir).join(format!("{id}.{EXTENSION}"))
 }
 
-/// The update found for `id`, if it's still for the plugin as it is (`hash`).
 pub fn found(plugins_dir: &Path, id: &str, hash: &str) -> Option<Found> {
     let found: Found = std::fs::read(found_path(plugins_dir, id))
         .ok()
@@ -886,7 +757,6 @@ pub fn forget_found(plugins_dir: &Path, id: &str) {
     let _ = std::fs::remove_file(found_package_path(plugins_dir, id));
 }
 
-/// Keep `package` as `id`'s update, found against the plugin at `from`.
 pub fn keep_found(plugins_dir: &Path, id: &str, found: &Found, package: Option<&Package>) -> Result<(), String> {
     let dir = updates_dir(plugins_dir);
     std::fs::create_dir_all(&dir).map_err(|_| "Couldn't keep the update".to_string())?;
@@ -903,21 +773,15 @@ pub fn keep_found(plugins_dir: &Path, id: &str, found: &Found, package: Option<&
     std::fs::write(found_path(plugins_dir, id), bytes).map_err(|_| "Couldn't keep the update".to_string())
 }
 
-/// The plugin installed, as a check compares a new version with it.
 pub struct Installed<'a> {
     pub id: &'a str,
     pub key: &'a str,
     pub version: &'a str,
     pub permissions: &'a [String],
     pub hash: &'a str,
-    /// The capability record you allowed it (its own, when you haven't).
     pub allowed: &'a Value,
 }
 
-/// What a check of `installed` found in `fetched`: nothing new, or an
-/// update (refused when someone else signed it, or it isn't later).
-/// `same_account`: `fetched`'s key, though not the installed one's, is a
-/// live key of the same account (checked by the caller).
 pub fn compare(installed: &Installed<'_>, fetched: &Package, source: Source, same_account: bool) -> Option<Found> {
     let Installed { id, key, version, permissions, hash, allowed } = *installed;
     if fetched.hash == hash {
@@ -976,13 +840,10 @@ pub(crate) mod tests {
         assert_eq!(installed.sig, SigCheck::Valid(key.public()));
         assert_eq!(installed.hash, package.hash);
         assert_eq!(Source::load(&dir.path().join("focus")), Some(source.clone()));
-        // Nothing left half-way.
         assert_eq!(std::fs::read_dir(dir.path().join(INCOMING_DIR)).unwrap().count(), 0);
-        // Packed back from its folder, it's the same plugin.
         let again = parse(pack_folder(&dir.path().join("focus")).unwrap()).unwrap();
         assert_eq!(again.hash, package.hash);
 
-        // An update by the same key replaces it; by another key, refused.
         let newer = parse(signed_package(&key, "focus", "1.1.0", &["ui.add", "links.open"], "return 2")).unwrap();
         let replaced = install(dir.path(), &newer, &source, None).unwrap().unwrap();
         assert_eq!((replaced.version.as_str(), replaced.hash.as_str()), ("1.0.0", package.hash.as_str()));
@@ -992,13 +853,11 @@ pub(crate) mod tests {
         assert!(install(dir.path(), &theirs, &source, None).unwrap_err().contains("signed by someone else"));
         assert_eq!(scan::inspect(&dir.path().join("focus"), true).hash, newer.hash);
 
-        // A package carrying its own zeron-plugin.json as a file, refused.
         let mut files = BTreeMap::new();
         files.insert("init.luau".to_string(), b"return 1".to_vec());
         files.insert(MANIFEST_FILE.to_string(), b"{}".to_vec());
         let manifest = key.sign_manifest(&json!({ "id": "sneaky", "name": "S", "version": "1", "entry": "init.luau" }), &package::hashes(&files));
         assert!(parse(package::pack(FORMAT, &manifest, &files).unwrap()).unwrap_err().starts_with("bad_file: It has a file Zeron won't write"));
-        // Zeron's own name, refused.
         assert!(parse(signed_package(&key, "zeron", "1", &[], "return 1")).is_err());
     }
 
@@ -1052,9 +911,6 @@ pub(crate) mod tests {
         assert!(compare(&was, &theirs, source, false).unwrap().refused.is_some());
     }
 
-    /// R25(d): a git install's `path` was joined to the clone as written,
-    /// so a folder in the repository linked out of it packed this
-    /// computer's files.
     #[cfg(unix)]
     #[test]
     fn a_git_plugin_folder_stays_inside_the_clone() {
@@ -1075,8 +931,6 @@ pub(crate) mod tests {
         assert!(plugin_folder(clone.path(), None).unwrap_err().contains("at the top"));
     }
 
-    /// Install failures carry a reason the app says in your language; GitHub
-    /// turning requests away reads as that, never as "can't be found".
     #[tokio::test]
     async fn failures_carry_their_reason() {
         assert_eq!(reason_of(WORDS.tampered), Some(reason::TAMPERED));
@@ -1087,7 +941,6 @@ pub(crate) mod tests {
         assert!(github_host("https://objects.githubusercontent.com/x"));
         assert!(!github_host("https://github.com.evil.example/x") && !github_host("https://example.com/github.com"));
 
-        // A server answering each request with `status`.
         async fn answering(status: u16) -> String {
             use tokio::io::{AsyncReadExt, AsyncWriteExt};
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1104,14 +957,10 @@ pub(crate) mod tests {
         }
         let limited = download(&answering(429).await).await.unwrap_err();
         assert_eq!(reason_of(&limited), Some(reason::RATE_LIMITED), "{limited}");
-        // (A 403 from anywhere but GitHub is that server's no.)
         let forbidden = download(&answering(403).await).await.unwrap_err();
         assert_eq!(reason_of(&forbidden), Some(reason::DOWNLOAD_FAILED), "{forbidden}");
     }
 
-    /// R23: an update was any package with another hash under the same key,
-    /// so the author's key (or whoever holds it) could roll a plugin back to
-    /// an older, vulnerable version.
     #[test]
     fn a_signed_downgrade_is_refused() {
         assert!(newer("1.1.0", "1.0.0") && newer("2", "1.9") && newer("v1.10", "1.9") && newer("1.0.0", "1.0.0-beta"));
@@ -1125,7 +974,6 @@ pub(crate) mod tests {
         assert!(install(dir.path(), &v1, &source, None).unwrap_err().contains("isn't later"));
         let same_version = parse(signed_package(&key, "focus", "2.0.0", &[], "return 666")).unwrap();
         assert!(install(dir.path(), &same_version, &source, None).unwrap_err().contains("isn't later"));
-        // The same package again is no change.
         assert!(install(dir.path(), &v2, &source, None).is_ok());
         let perms = Vec::new();
         let record = crate::plugins::capability::record(&v2.manifest);

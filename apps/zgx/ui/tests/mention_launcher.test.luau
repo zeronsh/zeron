@@ -1,12 +1,3 @@
--- The composer's `@` list as a launcher (ds/mention_launcher,
--- screens/chat/completions): the chat's files, its other chats and what the
--- draft carries, in sections under scopes (All, Files, Chats, Attachments)
--- that Tab and Shift+Tab go through; what's typed narrows every section;
--- each scope says when it has nothing. A pick inserts a file's mention, a
--- chat's, or a reference to what's attached, which goes out as
--- "(attachment: <its name>)" (its name alone once it's no longer attached).
--- On the chat page (ui/chat_fixture.luau).
-
 local BOX = 'role:textbox "Message"'
 
 local function settle(app: any)
@@ -21,13 +12,10 @@ local function chat(): any
 	return app
 end
 
--- A footer key's label as ds/kbd gives it: macOS's glyph (↑ said "Up
--- Arrow", ↵ as it is), elsewhere the platform's word ("Up", "Enter").
 local function key_label(tree: string, mac: string, other: string): string
 	return if tree:find(`img "{mac}"`, 1, true) then mac else other
 end
 
--- The rows shown, in order, and the section headings among them.
 local function rows(app: any): { string }
 	local out = {}
 	local inside = false
@@ -96,7 +84,6 @@ test("Tab and Shift+Tab go through the scopes, each listing its own kind; the ar
 	local attached = rows(app)
 	expect(attached).to_contain("zgx.png")
 	expect(attached).never.to_contain("Long chat")
-	-- Round to All, then back with Shift+Tab to Attachments.
 	app:key("Tab")
 	settle(app)
 	expect(rows(app)).to_contain("# Chats")
@@ -104,7 +91,6 @@ test("Tab and Shift+Tab go through the scopes, each listing its own kind; the ar
 	settle(app)
 	expect(rows(app)).never.to_contain("Long chat")
 	expect(rows(app)).to_contain("zgx.png")
-	-- The second row lit, then taken: the second attachment.
 	app:key("ArrowDown")
 	app:key("Enter")
 	settle(app)
@@ -113,7 +99,6 @@ end)
 
 test("an `@` before what's written, the caret back past it, lists the other chats too; a draft with none lists them once one is typed", function()
 	local app = chat()
-	-- (The caret put back just past an `@` at its start.)
 	app:fill(BOX, "@ please look")
 	settle(app)
 	app:key("cmd+ArrowUp")
@@ -193,19 +178,16 @@ test("what's attached, picked, goes as its mention by name; removing it deletes 
 	settle(app)
 	expect(app:wait('~"look at"', { timeout_ms = 2000 })).to_be(true)
 	expect(app:state("calls")).to_contain("look at [zgx.png](zeron-attachment:3)")
-	-- Taken off before it goes: inline chip mentioning it is deleted.
 	app:command("drop_pictures")
 	settle(app)
 	app:type(BOX, "then @photo")
 	settle(app)
 	app:key("Enter")
 	settle(app)
-	-- (Its × shows under the pointer.)
 	app:hover('role:button "photo.heic"')
 	app:frames(10)
 	app:click('role:button "Remove photo.heic"')
 	settle(app)
-	-- (The keys back in the draft, at its end.)
 	app:type(BOX, "")
 	app:key("End")
 	app:key("Enter")
@@ -218,20 +200,16 @@ test("what's attached, picked, goes as its mention by name; removing it deletes 
 	expect(second).never.to_contain("](zeron-attachment:2)")
 end)
 
--- The bubble's words (its paragraph's text).
 local function said(app: any, id: string): string
 	return app:tree(`#{id}`):match('text "([^"]*Look at[^"]*)"') or app:tree(`#{id}`)
 end
 
--- (Messages sent before the mentions had links: their words as they were.)
 test("an older prompt's \"(attachment: <name>)\" for what it carries is that one's chip; for what it doesn't, or other words, words", function()
 	local app = chat()
 	app:command("attachment_turn")
 	settle(app)
 	local words = said(app, "au1")
-	-- (The chip shows its name alone.)
 	expect(words).to_be("Look at zgx.png not (attachment: gone.png)")
-	-- A prompt that carries nothing: its words as they are.
 	expect(said(app, "au2")).to_be("Also Look at (attachment: zgx.png) here")
 end)
 
@@ -252,8 +230,6 @@ test("round trip: an attachment picked in the draft goes as its mention, and the
 	expect(tree).never.to_contain("zeron-attachment")
 end)
 
--- Whether the launcher shows (in the tree and not hidden), and what has the
--- keys.
 local function open_now(app: any): boolean
 	for line in app:tree():gmatch("[^\n]+") do
 		if line:find("#mention-popover", 1, true) then
@@ -286,7 +262,6 @@ test("a tab clicked switches to it and the launcher stays, the draft keeping the
 		expect(field_has_keys(app)).to_be(true)
 		expect(app:text(BOX)).to_be("look @")
 	end
-	-- Still typed at: the query narrows the tab shown.
 	app:key("Tab")
 	app:frames(5)
 	app:type(BOX, "")
@@ -310,8 +285,6 @@ test("a click on the launcher's blank room keeps it; a click on a row inserts it
 	expect(field_has_keys(app)).to_be(true)
 end)
 
--- Where what's at each row's end (its folder or kind, its project and
--- when it moved) ends, by row: its last text on the row's right half.
 local function place_ends(app: any): { [string]: number }
 	local out: { [string]: number } = {}
 	local row: string? = nil
@@ -321,7 +294,6 @@ local function place_ends(app: any): { [string]: number }
 			row = option
 		else
 			local x, w = line:match('^%s*@%d+ text "[^"]*" (%-?%d+),%-?%d+ (%d+)x%d+$')
-			-- (On the row's right half: not its name.)
 			if row and x and tonumber(w) and (tonumber(w) :: number) > 12 and (tonumber(x) :: number) > 440 then
 				out[row] = math.max(out[row] or 0, (tonumber(x) :: number) + (tonumber(w) :: number))
 			end
@@ -330,9 +302,6 @@ local function place_ends(app: any): { [string]: number }
 	return out
 end
 
--- (A row with no time has its place at the row's end, not in the middle;
--- one with a time, its time there: the same edge. No room is kept for ↵:
--- on the lit row it lies over that end, which fades out under it.)
 test("every row is one line, what's at its end ending at the same place on each, and lighting a row moves nothing", function()
 	local app = chat()
 	app:type(BOX, "@")
@@ -351,7 +320,6 @@ test("every row is one line, what's at its end ending at the same place on each,
 	for name, ends in before do
 		expect(`{name}: {after[name]}`).to_be(`{name}: {ends}`)
 	end
-	-- ↵ over the lit row's end: it ends where every row's text does.
 	local tree = app:tree("#mention-launcher")
 	local key = tree:match(`img "{key_label(tree, "↵", "Enter")}" (%-?%d+,%-?%d+ %d+x%d+)`)
 	local x, w = (key or ""):match("^(%-?%d+),%-?%d+ (%d+)x")

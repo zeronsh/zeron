@@ -1,81 +1,3 @@
-/**
- * UserDirectory — ONE Durable Object (`users1`) recording every WorkOS user
- * (name, email, profile picture, when they joined: WorkOS `created_at`) and
- * every organization with its members.
- *
- * Fed by WorkOS webhooks (`user.*`, `organization.*` and
- * `organization_membership.*`: created, updated, deleted) at
- * `POST /workos/webhook`, signed with the endpoint's secret
- * (`WORKOS_WEBHOOK_SECRET`). Deliveries can arrive out of order and retry,
- * so a write lands only when its `updated_at` is at least the stored one;
- * a delete leaves a tombstone (id, joined, deleted) with the profile cleared,
- * and nothing revives it.
- *
- * Membership rows name a user and an org, not directory rows, so they can
- * land before either. `GET /admin/organizations` joins them on read: a member
- * shows the user's current profile, and a member whose user or org was
- * deleted drops out however the deliveries were ordered.
- *
- * Every user gets a user number (#1, #2, …) the first time they're recorded:
- * stored, never changed or reused, and kept by a tombstone. Users recorded
- * before numbers existed were numbered once, in join order.
- *
- * `GET /admin/users[?format=csv]` and `GET /admin/organizations[?format=csv]`
- * (ADMIN_TOKEN) read the tables back.
- *
- * Badges: an operator defines a badge once (`POST /admin/badges`, id like
- * `cloud-tester`) and grants or revokes it for users
- * (`POST /admin/badges/{grant|revoke}`). A new badge is a new row, not new
- * code. Grants name a user id, not a directory row, so a user can hold a
- * badge before their first webhook lands. Earned badges (earned-badges.ts,
- * V3 BETA) are the exception: code defines them, and the directory grants
- * each from what it stores (when the user first held a name), never by hand.
- * A card shows its badges in the order they were defined, so two cards with
- * the same badges show them alike.
- *
- * Usernames: a member card's URL (card-routes.ts). `usernames` holds every
- * name ever given, lowercase, keyed by name, so a name can't be held twice
- * however claims race. A user's name is the row without `retired_at`; a
- * retired row keeps its name out of circulation, so no one takes over a
- * deleted user's URL. The scene count a card derives from (card.ts) and the
- * time of the claim (`first_claimed_at`) are stored on the user at their
- * first name, not with the name: a rename or a new claim after an operator's
- * clear keeps the card and what the first claim earned. Operators set or clear names at
- * `POST /admin/usernames/{set|clear|face}`.
- *
- * Org creations: each user creates at most one org (`POST /auth/orgs`).
- * `org_creations` holds one row per user: a claim taken before WorkOS is
- * called, so concurrent requests can't both create, and then the org it made.
- * A failed create gives its claim back; a claim older than
- * `ORG_CLAIM_STALE_MS` that never got an org was left by a create that died
- * mid-way, and the next request takes it over. The admin lists show who
- * created which org.
- *
- * Invitations (`POST /auth/orgs/{id}/invitations`): `invite_quota` and
- * `invite_quota_day` count the addresses each user sent in the current hour
- * and day, `INVITES_PER_HOUR` and `INVITES_PER_DAY` at most.
- * Step-ups (step-up.ts): `step_ups` holds the hash of each live sign-in
- * ticket, its user and expiry; a deletion drops a user's.
- * Images (`PUT /auth/me/images`): `user_images` counts each user's against
- * `MAX_IMAGES_PER_USER`, `MAX_IMAGE_BYTES_PER_USER` and
- * `IMAGE_UPLOADS_PER_DAY`, and names what goes with them (user-images.ts).
- * Org locks: `org_locks` serialises role changes, removals and admins'
- * deletions per org (`lockOrg`), so an org is never left without an admin.
- * Onboarding (`/onboarding`, onboarding-routes.ts): `onboarding_done` holds
- * each page a user has finished and when they first did, at most
- * `MAX_ONBOARDING_PAGES` per user.
- * Plugin keys (`/plugin-keys`, plugin-keys.ts): `plugin_keys` binds each
- * plugin signing key (raw ed25519, b64url) to the account that registered
- * it, at most `PLUGIN_KEYS_PER_DAY` new ones a user a day. Revoked rows stay,
- * so a key is never re-bound; deleting a user revokes theirs.
- *
- * Settings (auth-routes.ts): `PATCH /auth/me` writes the renamed user with the
- * webhook's own `upsert` right away, and an org's member list reads names,
- * pictures and usernames through `profiles`.
- *
- * Writes are one row per sign-up or profile change, so a single instance is
- * not a hotspot.
- */
 import { DurableObject } from "cloudflare:workers";
 import { CARD_SCENES, HOLOS, cardFirstName, deriveCard, type CardFace, type Holo } from "./card";
 import { forgetCard } from "./card-cache";
@@ -88,38 +10,24 @@ import { deleteUserBlobs } from "./user-images";
 
 export const USER_DIRECTORY_NAME = "users1";
 
-/** The badge a card shows first, ahead of the order badges were defined in. */
 const LEADING_BADGE = "maintainer";
 
-/** A new row's user number. Conflict updates never set `user_number`, so a
- * number is taken only on first insert. */
 const NEXT_USER_NUMBER = "(SELECT COALESCE(MAX(user_number), 0) + 1 FROM users)";
 
-/** How long an org-creation claim without an org holds before another
- * request may take it over. */
 export const ORG_CLAIM_STALE_MS = 5 * 60_000;
 
-/** Invitation addresses one user may send an hour, and in 24 hours. */
 export const INVITES_PER_HOUR = 20;
 export const INVITES_PER_DAY = 50;
-/** Onboarding pages stored per user. */
 export const MAX_ONBOARDING_PAGES = 500;
-/** New plugin signing keys one user may register in 24 hours. */
 export const PLUGIN_KEYS_PER_DAY = 20;
-/** Images (`PUT /auth/me/images`) one user may hold, their bytes together,
- * and how many they may put in 24 hours (deleted ones count). */
 export const MAX_IMAGES_PER_USER = 100;
 export const MAX_IMAGE_BYTES_PER_USER = 20_000_000;
 export const IMAGE_UPLOADS_PER_DAY = 200;
-/** How long an org's role lock holds before it lapses (a request that died). */
 export const ORG_LOCK_MS = 30_000;
 
-/** Availability checks and claims one user may make a minute. */
 const USERNAME_ATTEMPTS_PER_MINUTE = 60;
-/** Users tracked at once; past this the window starts over for everyone. */
 const MAX_TRACKED_ATTEMPTS = 10_000;
 
-/** The fields of a WorkOS user object this directory keeps (wire names). */
 export interface WorkOsUser {
   readonly id: string;
   readonly email: string;
@@ -132,47 +40,30 @@ export interface WorkOsUser {
 
 export interface DirectoryUser {
   readonly userId: string;
-  /** 1 for the first user recorded; assigned once, never reused. */
   readonly userNumber: number;
   readonly email: string | null;
   readonly name: string | null;
   readonly firstName: string | null;
   readonly lastName: string | null;
   readonly profilePictureUrl: string | null;
-  /** ISO 8601, WorkOS `created_at`. */
   readonly joinedAt: string;
   readonly updatedAt: string;
   readonly deletedAt: string | null;
-  /** Null until they claim one, and once it's cleared or they're deleted. */
   readonly username: string | null;
-  /** ISO 8601, when they first held a name (claimed or set); null if never.
-   * Never changes once set: what decides earned badges. */
   readonly firstClaimedAt: string | null;
-  /** Badges held, oldest grant first. */
   readonly badges: readonly UserBadge[];
-  /** Onboarding pages finished, first finished first. */
   readonly onboardingDone: readonly string[];
-  /** The org they created through `POST /auth/orgs`, if any. */
   readonly createdOrgId: string | null;
 }
 
-/** Everything the public can read about a member, in this order. New fields
- * here are public: no email, user id, surname, picture, org, operator note or
- * timestamp, ever (usernames.workerd.test.ts pins the exact set). */
 export interface PublicCard extends CardFace {
   readonly username: string;
-  /** `cardFirstName`: never a surname or an initial. */
   readonly firstName: string;
   readonly userNumber: number;
-  /** `YYYY-MM-DD`, UTC. */
   readonly joinedOn: string;
-  /** In the order the badges were defined, oldest first: the same order on
-   * every card. */
   readonly badges: readonly { readonly id: string; readonly name: string; readonly icon: string | null }[];
 }
 
-/** Why a username wasn't given. Only an operator sees `username_retired`
- * apart from `username_taken`. */
 export type UsernameError =
   | "rate_limited"
   | "unknown_user"
@@ -184,64 +75,50 @@ export type UsernameError =
 export type UsernameResult = { readonly error?: undefined; readonly card: PublicCard } | { readonly error: UsernameError };
 
 export interface Badge {
-  /** Stable id, e.g. `cloud-tester`. */
   readonly id: string;
   readonly name: string;
   readonly description: string | null;
-  /** Free-form icon name for clients to map; null = their default. */
   readonly icon: string | null;
-  /** Epoch ms the badge was first defined. */
   readonly createdAt: number;
-  /** How many users hold it. */
   readonly holders: number;
 }
 
 export interface UserBadge {
   readonly id: string;
-  /** Epoch ms. */
   readonly grantedAt: number;
   readonly note: string | null;
 }
 
-/** The fields of a WorkOS organization object this directory keeps. */
 export interface WorkOsOrganization {
   readonly id: string;
   readonly name: string;
   readonly external_id: string | null;
-  /** Domain names only; WorkOS's objects also carry verification state. */
   readonly domains: readonly string[];
   readonly created_at: string;
   readonly updated_at: string;
 }
 
-/** The fields of a WorkOS organization membership this directory keeps. */
 export interface WorkOsMembership {
   readonly id: string;
   readonly organization_id: string;
   readonly user_id: string;
-  /** Role slug, e.g. `admin`. */
   readonly role: string | null;
-  /** `active`, `inactive` or `pending`. */
   readonly status: string;
   readonly created_at: string;
   readonly updated_at: string;
 }
 
-/** `claimOrgCreation`: go ahead under `claimId`, or the user already created
- * `organizationId` (null while their first create is still running). */
 export type OrgCreationClaim = { readonly claimId: string } | { readonly organizationId: string | null };
 
 export interface OrganizationMember {
   readonly membershipId: string;
   readonly userId: string;
-  /** Null until the user's own webhook lands, as is the rest of the profile. */
   readonly userNumber: number | null;
   readonly email: string | null;
   readonly name: string | null;
   readonly profilePictureUrl: string | null;
   readonly role: string | null;
   readonly status: string;
-  /** ISO 8601, when the membership was created. */
   readonly joinedAt: string;
 }
 
@@ -250,33 +127,24 @@ export interface DirectoryOrganization {
   readonly name: string | null;
   readonly externalId: string | null;
   readonly domains: readonly string[];
-  /** ISO 8601, WorkOS `created_at`. */
   readonly createdAt: string;
   readonly updatedAt: string;
   readonly deletedAt: string | null;
-  /** Who created it through `POST /auth/orgs`; null for orgs made otherwise
-   * or before that was recorded. */
   readonly createdBy: string | null;
-  /** Active members; `members` also lists inactive and pending ones. */
   readonly memberCount: number;
-  /** Oldest membership first. */
   readonly members: readonly OrganizationMember[];
 }
 
-/** `profiles`: what an org's member list shows of a user. */
 export interface MemberProfile {
   readonly email: string | null;
   readonly firstName: string | null;
   readonly lastName: string | null;
   readonly profilePictureUrl: string | null;
   readonly username: string | null;
-  /** What they do, under their name (`PATCH /auth/me {title}`); null for none. */
   readonly title: string | null;
-  /** Their own photo's key in BLOBS (`avatars/{key}`); null for none. */
   readonly photoKey: string | null;
 }
 
-/** `registerPluginKey`'s answer. */
 export type PluginKeyRegistration =
   | "registered"
   | "key_taken"
@@ -285,25 +153,17 @@ export type PluginKeyRegistration =
   | "rate_limited"
   | "step_up_required";
 
-/** `GET /plugin-keys/:key`: who signed with it, never their user id. */
 export interface PluginKeyLookup {
   readonly key: string;
-  /** The owner's current username; null if they have none. */
   readonly username: string | null;
-  /** Whether it's the viewer's own key. */
   readonly mine: boolean;
   readonly revoked: boolean;
-  /** Not revoked, and its owner holds a live username: the only keys an
-   * engine may show as "Made by @username". Anything else reads as Unknown. */
   readonly verified: boolean;
-  /** `pluginKeyFingerprint`: what a person compares. */
   readonly fingerprint: string;
-  /** When it was first registered, epoch ms. */
   readonly firstSeen: number;
   readonly revokedAt: number | null;
 }
 
-/** One of the caller's keys in `GET /plugin-keys`. Times are epoch ms. */
 export interface PluginKeyRow {
   readonly key: string;
   readonly fingerprint: string;
@@ -312,8 +172,6 @@ export interface PluginKeyRow {
   readonly revokedAt: number | null;
 }
 
-/** A key's fingerprint: the first 16 bytes of SHA-256 over the raw key,
- * lowercase hex in groups of four (`3f9a 0c12 …`). */
 export const pluginKeyFingerprint = async (key: string): Promise<string> => {
   const raw = Uint8Array.from(atob(key.replaceAll("-", "+").replaceAll("_", "/")), (c) => c.charCodeAt(0));
   const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", raw)).subarray(0, 16);
@@ -321,15 +179,12 @@ export const pluginKeyFingerprint = async (key: string): Promise<string> => {
   return hex.match(/.{4}/g)!.join(" ");
 };
 
-/** `reserveImage`'s answer. */
 export type ImageReservation = "ok" | "too_many" | "too_large" | "rate_limited" | "deleted_user";
 
 const fullName = (first: string | null, last: string | null): string | null =>
   [first, last].filter(Boolean).join(" ") || null;
 
 export class UserDirectory extends DurableObject<Env> {
-  /** In memory: this is the one instance, so it sees every attempt, and an
-   * eviction only forgives a window. */
   private readonly usernameAttempts = new Map<string, { windowStart: number; count: number }>();
 
   constructor(ctx: DurableObjectState, env: Env) {
@@ -343,14 +198,10 @@ export class UserDirectory extends DurableObject<Env> {
     this.ctx.storage.sql.exec("CREATE UNIQUE INDEX IF NOT EXISTS users_by_number ON users (user_number)");
     this.numberUsers();
     if (!columns.includes("card_scenes")) this.ctx.storage.sql.exec("ALTER TABLE users ADD COLUMN card_scenes INTEGER");
-    // An operator's choice of scene and foil for a card (null: the seed's).
     if (!columns.includes("card_scene")) this.ctx.storage.sql.exec("ALTER TABLE users ADD COLUMN card_scene INTEGER");
     if (!columns.includes("card_holo")) this.ctx.storage.sql.exec("ALTER TABLE users ADD COLUMN card_holo TEXT");
-    // What they do, and their own photo (Settings → Profile): the edge's,
-    // not WorkOS's, which keeps neither.
     if (!columns.includes("title")) this.ctx.storage.sql.exec("ALTER TABLE users ADD COLUMN title TEXT");
     if (!columns.includes("photo_key")) this.ctx.storage.sql.exec("ALTER TABLE users ADD COLUMN photo_key TEXT");
-    // When the user first held a name, epoch ms: set once (`recordName`).
     if (!columns.includes("first_claimed_at")) this.ctx.storage.sql.exec("ALTER TABLE users ADD COLUMN first_claimed_at INTEGER");
     this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS usernames (
       username TEXT PRIMARY KEY, user_id TEXT NOT NULL, claimed_at INTEGER NOT NULL, retired_at INTEGER,
@@ -365,7 +216,6 @@ export class UserDirectory extends DurableObject<Env> {
       user_id TEXT NOT NULL, badge_id TEXT NOT NULL, granted_at INTEGER NOT NULL, note TEXT,
       PRIMARY KEY (user_id, badge_id))`);
     this.ctx.storage.sql.exec("CREATE INDEX IF NOT EXISTS user_badges_by_badge ON user_badges (badge_id)");
-    // An earned badge an operator took back from a user: the award skips them.
     this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS earned_badge_waivers (
       user_id TEXT NOT NULL, badge_id TEXT NOT NULL, waived_at INTEGER NOT NULL, PRIMARY KEY (user_id, badge_id))`);
     this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS organizations (
@@ -385,17 +235,13 @@ export class UserDirectory extends DurableObject<Env> {
       key TEXT PRIMARY KEY, user_id TEXT NOT NULL, device_id TEXT,
       created_at INTEGER NOT NULL, revoked_at INTEGER)`);
     this.ctx.storage.sql.exec("CREATE INDEX IF NOT EXISTS plugin_keys_user ON plugin_keys(user_id)");
-    // step-up.ts: one row per live sign-in ticket, by its hash.
     this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS step_ups (
       token_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL)`);
     this.ctx.storage.sql.exec("CREATE INDEX IF NOT EXISTS step_ups_user ON step_ups(user_id)");
-    // Images put through `PUT /auth/me/images`: their owner's quota, and what
-    // goes when the owner does. Deleted rows stay a day for the upload count.
     this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS user_images (
       image_key TEXT PRIMARY KEY, user_id TEXT NOT NULL, bytes INTEGER NOT NULL,
       created_at INTEGER NOT NULL, deleted_at INTEGER)`);
     this.ctx.storage.sql.exec("CREATE INDEX IF NOT EXISTS user_images_user ON user_images(user_id)");
-    // A role change or removal in an org at a time (`lockOrg`).
     this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS org_locks (
       org_id TEXT PRIMARY KEY, holder TEXT NOT NULL, expires_at INTEGER NOT NULL)`);
     this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS invite_quota_day (
@@ -403,18 +249,6 @@ export class UserDirectory extends DurableObject<Env> {
     this.backfillEarnedBadges();
   }
 
-  /**
-   * Define the earned badges, date the first claim of every user named before
-   * claims were dated, and grant each earned badge to every live user who
-   * earned it and doesn't hold it. On every start; a no-op once caught up.
-   *
-   * A user named before `first_claimed_at` existed is dated by their oldest
-   * `usernames` row: renamed and cleared names stay as retired rows with
-   * their `claimed_at`, so that is the first claim. When an operator released
-   * every name they held (the rows are gone, `card_scenes` remains), the
-   * claim is unknown but came before now, so now is its date: before the
-   * cutoff that earns the badge, as the claim did; after it, it doesn't.
-   */
   private backfillEarnedBadges(): void {
     this.ctx.storage.transactionSync(() => {
       for (const b of EARNED_BADGES) {
@@ -447,8 +281,6 @@ export class UserDirectory extends DurableObject<Env> {
     });
   }
 
-  /** Grant `userId` what their stored first claim earned, dated by it. A
-   * badge they hold stays as it is. */
   private awardEarnedBadges(userId: string): void {
     const [row] = this.ctx.storage.sql.exec("SELECT first_claimed_at, deleted_at FROM users WHERE user_id = ?", userId).toArray();
     if (!row || row.deleted_at !== null) return;
@@ -465,8 +297,6 @@ export class UserDirectory extends DurableObject<Env> {
     );
   }
 
-  /** Number every user still without one — the rows recorded before numbers
-   * existed — in join order, after the highest number held. */
   private numberUsers(): void {
     this.ctx.storage.transactionSync(() => {
       let next = (this.ctx.storage.sql.exec("SELECT COALESCE(MAX(user_number), 0) AS n FROM users").one().n as number) + 1;
@@ -479,7 +309,6 @@ export class UserDirectory extends DurableObject<Env> {
     });
   }
 
-  /** Define a badge, or rename/redescribe one (its id and creation time stay). */
   defineBadge(badge: { readonly id: string; readonly name: string; readonly description: string | null; readonly icon: string | null }): Badge {
     this.ctx.storage.sql.exec(
       `INSERT INTO badges (badge_id, name, description, icon, created_at) VALUES (?, ?, ?, ?, ?)
@@ -510,14 +339,10 @@ export class UserDirectory extends DurableObject<Env> {
     }));
   }
 
-  /** Grant `badgeId` to each user (`"all"` = every live directory user).
-   * Re-granting keeps the first grant. Undefined when the badge isn't defined;
-   * otherwise how many users newly hold it. */
   grantBadge(badgeId: string, userIds: readonly string[] | "all", note: string | null): number | undefined {
     if (!this.badgeExists(badgeId)) return undefined;
     const now = Date.now();
     if (userIds === "all") {
-      // Counted by RETURNING rows: `rowsWritten` also counts index writes.
       return [
         ...this.ctx.storage.sql.exec(
           `INSERT OR IGNORE INTO user_badges (user_id, badge_id, granted_at, note)
@@ -545,14 +370,11 @@ export class UserDirectory extends DurableObject<Env> {
     return granted;
   }
 
-  /** Take `badgeId` back from each user. Answers how many held it. */
   revokeBadge(badgeId: string, userIds: readonly string[]): number {
     let revoked = 0;
     const earned = isEarnedBadge(badgeId);
     this.ctx.storage.transactionSync(() => {
       for (const userId of userIds) {
-        // An earned badge stays taken: the award (and the restart backfill)
-        // skips a waived user, whatever they earned.
         if (earned) {
           this.ctx.storage.sql.exec(
             "INSERT OR IGNORE INTO earned_badge_waivers (user_id, badge_id, waived_at) VALUES (?, ?, ?)",
@@ -573,9 +395,6 @@ export class UserDirectory extends DurableObject<Env> {
     return revoked;
   }
 
-  /** Lift an operator's waiver of an earned badge and award it again to each
-   * user who earned it, dated by what earned it. Answers how many now newly
-   * hold it. */
   restoreEarnedBadge(badgeId: string, userIds: readonly string[]): number {
     let restored = 0;
     this.ctx.storage.transactionSync(() => {
@@ -595,8 +414,6 @@ export class UserDirectory extends DurableObject<Env> {
     return [...this.ctx.storage.sql.exec("SELECT 1 FROM badges WHERE badge_id = ?", badgeId)].length > 0;
   }
 
-  /** Record a user's current profile; stale or post-delete writes are no-ops.
-   * A new user takes the next user number. Answers whether the row changed. */
   upsert(user: WorkOsUser): boolean {
     const cursor = this.ctx.storage.sql.exec(
       `INSERT INTO users (user_id, email, first_name, last_name, profile_picture_url, created_at, updated_at, recorded_at, user_number)
@@ -618,17 +435,12 @@ export class UserDirectory extends DurableObject<Env> {
     return cursor.rowsWritten > 0;
   }
 
-  /** Tombstone a deleted user: keep id, number and joined date, drop the
-   * profile, badges and onboarding, and retire their username. Answers that
-   * name. */
   remove(user: WorkOsUser, deletedAt: string): string | null {
     const username = this.username(user.id);
-    // (Their photo's object goes with the caller: `photoKey` first.)
     this.retireUsername(user.id);
     this.ctx.storage.sql.exec("DELETE FROM user_badges WHERE user_id = ?", user.id);
     this.ctx.storage.sql.exec("DELETE FROM earned_badge_waivers WHERE user_id = ?", user.id);
     this.ctx.storage.sql.exec("DELETE FROM onboarding_done WHERE user_id = ?", user.id);
-    // Their plugins stop reading as theirs (or anyone's).
     this.ctx.storage.sql.exec("UPDATE plugin_keys SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL", Date.now(), user.id);
     this.ctx.storage.sql.exec("DELETE FROM step_ups WHERE user_id = ?", user.id);
     this.ctx.storage.sql.exec(
@@ -647,13 +459,11 @@ export class UserDirectory extends DurableObject<Env> {
     return username;
   }
 
-  /** The user's own photo's key, or null (deleted users have none). */
   photoKey(userId: string): string | null {
     const [row] = this.ctx.storage.sql.exec("SELECT photo_key FROM users WHERE user_id = ?", userId).toArray();
     return (row?.photo_key as string | null | undefined) ?? null;
   }
 
-  /** The user's name, or null. */
   username(userId: string): string | null {
     const [row] = this.ctx.storage.sql
       .exec("SELECT username FROM usernames WHERE user_id = ? AND retired_at IS NULL", userId)
@@ -661,9 +471,6 @@ export class UserDirectory extends DurableObject<Env> {
     return (row?.username as string | undefined) ?? null;
   }
 
-  /** The live profiles (and current usernames) of those of `userIds` the
-   * directory has: an org's member list joins on this before asking WorkOS
-   * for the rest. Keyed by user id; deleted users are left out. */
   profiles(userIds: readonly string[]): Record<string, MemberProfile> {
     const found: Record<string, MemberProfile> = {};
     for (const userId of new Set(userIds)) {
@@ -689,8 +496,6 @@ export class UserDirectory extends DurableObject<Env> {
     return found;
   }
 
-  /** Set a live user's title (null clears it). False when the directory
-   * doesn't have them live (not recorded yet, or deleted). */
   setTitle(userId: string, title: string | null): boolean {
     return (
       [...this.ctx.storage.sql.exec("UPDATE users SET title = ? WHERE user_id = ? AND deleted_at IS NULL RETURNING user_id", title, userId)]
@@ -698,9 +503,6 @@ export class UserDirectory extends DurableObject<Env> {
     );
   }
 
-  /** Set a live user's photo key (null clears it). Answers the key it
-   * replaced, for the caller to delete; undefined when the directory doesn't
-   * have them live. */
   setPhoto(userId: string, key: string | null): { readonly replaced: string | null } | undefined {
     let answer: { readonly replaced: string | null } | undefined;
     this.ctx.storage.transactionSync(() => {
@@ -716,7 +518,6 @@ export class UserDirectory extends DurableObject<Env> {
     this.ctx.storage.sql.exec("UPDATE usernames SET retired_at = ? WHERE user_id = ? AND retired_at IS NULL", Date.now(), userId);
   }
 
-  /** Whether `userId` used up their attempts this minute (and count this one). */
   private overAttemptLimit(userId: string): boolean {
     const now = Date.now();
     const seen = this.usernameAttempts.get(userId);
@@ -726,16 +527,12 @@ export class UserDirectory extends DurableObject<Env> {
     return false;
   }
 
-  /** Why this user can't hold a name, if any. */
   private userRefusal(userId: string): "unknown_user" | "deleted_user" | undefined {
     const [row] = this.ctx.storage.sql.exec("SELECT deleted_at FROM users WHERE user_id = ?", userId).toArray();
     if (!row) return "unknown_user";
     return row.deleted_at === null ? undefined : "deleted_user";
   }
 
-  /** A user was given a name at `now`: their first name, however it came,
-   * sets the stored scene count and the claim's time, once, and grants what
-   * that claim earned. Later names change neither. */
   private recordName(userId: string, scenes: number, now: number): void {
     this.ctx.storage.sql.exec(
       "UPDATE users SET card_scenes = COALESCE(card_scenes, ?), first_claimed_at = COALESCE(first_claimed_at, ?) WHERE user_id = ?",
@@ -746,15 +543,11 @@ export class UserDirectory extends DurableObject<Env> {
     this.awardEarnedBadges(userId);
   }
 
-  /** Whether a name is free; undefined past the attempt limit. A retired name
-   * isn't, and reads no differently from a held one. */
   checkUsername(userId: string, username: string): boolean | undefined {
     if (this.overAttemptLimit(userId)) return undefined;
     return this.ctx.storage.sql.exec("SELECT 1 FROM usernames WHERE username = ?", username).toArray().length === 0;
   }
 
-  /** A user takes their one name, `scenes` being today's count. The same claim
-   * again succeeds, so a client can retry one whose answer it lost. */
   claimUsername(userId: string, username: string, scenes: number): UsernameResult {
     if (this.overAttemptLimit(userId)) return { error: "rate_limited" };
     return this.ctx.storage.transactionSync((): UsernameResult => {
@@ -778,9 +571,6 @@ export class UserDirectory extends DurableObject<Env> {
     });
   }
 
-  /** An operator gives a user a name, retiring any they held. A name retired
-   * from this same user comes back to them; one held by or retired from anyone
-   * else stays where it is. */
   setUsername(userId: string, username: string, scenes: number): UsernameResult {
     return this.ctx.storage.transactionSync((): UsernameResult => {
       const refusal = this.userRefusal(userId);
@@ -801,17 +591,12 @@ export class UserDirectory extends DurableObject<Env> {
     });
   }
 
-  /** An operator picks a card's scene and foil, over what its seed gives
-   * (null puts that one back to the seed's). Answers the user's name, or
-   * undefined if the user isn't a live directory user. */
   setCardFace(userId: string, scene: number | null, holo: Holo | null): string | null | undefined {
     if (this.userRefusal(userId)) return undefined;
     this.ctx.storage.sql.exec("UPDATE users SET card_scene = ?, card_holo = ? WHERE user_id = ?", scene, holo, userId);
     return this.username(userId);
   }
 
-  /** An operator takes a user's name away. It stays retired unless `release`
-   * frees it for someone else. Answers the name, or null if they held none. */
   clearUsername(userId: string, release: boolean): string | null {
     const username = this.username(userId);
     if (!username) return null;
@@ -820,7 +605,6 @@ export class UserDirectory extends DurableObject<Env> {
     return username;
   }
 
-  /** The public card behind a name; undefined unless a live user holds it. */
   card(username: string): PublicCard | undefined {
     const [row] = this.ctx.storage.sql
       .exec(
@@ -839,7 +623,6 @@ export class UserDirectory extends DurableObject<Env> {
         LEADING_BADGE
       )
       .toArray();
-    // Field by field, never spread from a row: a new column must not go public.
     const seeded = deriveCard(row.user_id as string, row.card_scenes as number);
     const scene = row.card_scene === null ? seeded.scene : (row.card_scene as number);
     const holo = row.card_holo === null ? seeded.holo : (row.card_holo as Holo);
@@ -856,7 +639,6 @@ export class UserDirectory extends DurableObject<Env> {
     };
   }
 
-  /** Take the user's one org creation before calling WorkOS. */
   claimOrgCreation(userId: string): OrgCreationClaim {
     return this.ctx.storage.transactionSync((): OrgCreationClaim => {
       const now = Date.now();
@@ -876,7 +658,6 @@ export class UserDirectory extends DurableObject<Env> {
     });
   }
 
-  /** Record the org a claim created. */
   finishOrgCreation(userId: string, claimId: string, orgId: string): void {
     this.ctx.storage.sql.exec(
       "UPDATE org_creations SET org_id = ?, created_at = ? WHERE user_id = ? AND claim_id = ? AND org_id IS NULL",
@@ -887,14 +668,10 @@ export class UserDirectory extends DurableObject<Env> {
     );
   }
 
-  /** Give a claim back when its create didn't happen. */
   releaseOrgCreation(userId: string, claimId: string): void {
     this.ctx.storage.sql.exec("DELETE FROM org_creations WHERE user_id = ? AND claim_id = ? AND org_id IS NULL", userId, claimId);
   }
 
-  /** Count `count` invitation addresses against the user's hour and day;
-   * false (and nothing counted) when that would pass `INVITES_PER_HOUR` or
-   * `INVITES_PER_DAY`. */
   takeInviteQuota(userId: string, count: number): boolean {
     return this.ctx.storage.transactionSync(() => {
       const now = Date.now();
@@ -920,8 +697,6 @@ export class UserDirectory extends DurableObject<Env> {
     });
   }
 
-  /** Mint a sign-in's step-up ticket (step-up.ts) for `userId`: store its
-   * hash, keep at most `max` live per user (oldest go), drop expired ones. */
   issueStepUp(userId: string, tokenHash: string, ttlMs: number, max: number): number {
     const now = Date.now();
     const expiresAt = now + ttlMs;
@@ -945,7 +720,6 @@ export class UserDirectory extends DurableObject<Env> {
     return expiresAt;
   }
 
-  /** Whether `tokenHash` is a live ticket of `userId`'s (nothing used up). */
   hasStepUp(userId: string, tokenHash: string | undefined): boolean {
     if (!tokenHash) return false;
     return (
@@ -955,7 +729,6 @@ export class UserDirectory extends DurableObject<Env> {
     );
   }
 
-  /** Use up a live ticket of `userId`'s; false when it isn't one. */
   useStepUp(userId: string, tokenHash: string | undefined): boolean {
     if (!tokenHash) return false;
     return (
@@ -970,7 +743,6 @@ export class UserDirectory extends DurableObject<Env> {
     );
   }
 
-  /** Count an image of `bytes` against its owner's quota before it's stored. */
   reserveImage(userId: string, imageKey: string, bytes: number): ImageReservation {
     return this.ctx.storage.transactionSync((): ImageReservation => {
       if (this.userRefusal(userId) === "deleted_user") return "deleted_user";
@@ -996,7 +768,6 @@ export class UserDirectory extends DurableObject<Env> {
     });
   }
 
-  /** An image of `userId`'s is gone (deleted, or never stored). */
   dropImage(userId: string, imageKey: string): void {
     this.ctx.storage.sql.exec(
       "UPDATE user_images SET deleted_at = ? WHERE image_key = ? AND user_id = ? AND deleted_at IS NULL",
@@ -1006,8 +777,6 @@ export class UserDirectory extends DurableObject<Env> {
     );
   }
 
-  /** Every live image of `userId`'s, marked gone: for the caller to delete
-   * with the account. */
   takeImages(userId: string): string[] {
     return this.ctx.storage.sql
       .exec("UPDATE user_images SET deleted_at = ? WHERE user_id = ? AND deleted_at IS NULL RETURNING image_key", Date.now(), userId)
@@ -1015,9 +784,6 @@ export class UserDirectory extends DurableObject<Env> {
       .map((row) => row.image_key as string);
   }
 
-  /** Take `orgId`'s role lock for `holder`, so only one role change, removal
-   * or admin's deletion runs in it at a time. False while someone else holds
-   * it; a lock older than `ORG_LOCK_MS` lapses. */
   lockOrg(orgId: string, holder: string): boolean {
     const now = Date.now();
     return (
@@ -1040,7 +806,6 @@ export class UserDirectory extends DurableObject<Env> {
     this.ctx.storage.sql.exec("DELETE FROM org_locks WHERE org_id = ? AND holder = ?", orgId, holder);
   }
 
-  /** The onboarding pages a user finished: page id → ISO time first done. */
   onboarding(userId: string): Record<string, string> {
     const done: Record<string, string> = {};
     for (const row of this.ctx.storage.sql.exec(
@@ -1052,8 +817,6 @@ export class UserDirectory extends DurableObject<Env> {
     return done;
   }
 
-  /** Record pages as finished, keeping the first time for any already done.
-   * Undefined (and nothing recorded) past `MAX_ONBOARDING_PAGES`. */
   markOnboarding(userId: string, pageIds: readonly string[]): Record<string, string> | undefined {
     const recorded = this.ctx.storage.transactionSync(() => {
       const held = new Set(
@@ -1070,11 +833,6 @@ export class UserDirectory extends DurableObject<Env> {
     return recorded ? this.onboarding(userId) : undefined;
   }
 
-  /** Bind a plugin signing key (proof already checked) to `userId`. A new
-   * key needs a sign-in's step-up ticket (`stepUpHash`, step-up.ts), used up
-   * here. The same key again from its owner is a no-op that succeeds without
-   * one, so an engine can retry a registration whose answer it lost. A
-   * revoked key stays revoked. */
   registerPluginKey(userId: string, key: string, deviceId: string | null, stepUpHash?: string): PluginKeyRegistration {
     return this.ctx.storage.transactionSync((): PluginKeyRegistration => {
       const [row] = this.ctx.storage.sql.exec("SELECT user_id, revoked_at FROM plugin_keys WHERE key = ?", key).toArray();
@@ -1100,11 +858,6 @@ export class UserDirectory extends DurableObject<Env> {
     });
   }
 
-  /** Who a plugin key belongs to, as `viewerId` may see it: never the owner's
-   * user id. Undefined for a key never registered, and, to anyone but its
-   * owner, for a live key whose owner has no username: nothing vouches for
-   * it, so it reads as unknown to every engine, old ones included. Read
-   * straight from storage on every call, so a revocation shows at once. */
   async pluginKey(key: string, viewerId: string): Promise<PluginKeyLookup | undefined> {
     const [row] = this.ctx.storage.sql.exec("SELECT user_id, created_at, revoked_at FROM plugin_keys WHERE key = ?", key).toArray();
     if (!row) return undefined;
@@ -1124,8 +877,6 @@ export class UserDirectory extends DurableObject<Env> {
     };
   }
 
-  /** The device a live key of `userId`'s was registered from (device-link.ts),
-   * or null: not theirs, revoked, or registered without one. */
   pluginKeyDevice(key: string, userId: string): string | null {
     const [row] = this.ctx.storage.sql
       .exec("SELECT device_id FROM plugin_keys WHERE key = ? AND user_id = ? AND revoked_at IS NULL", key, userId)
@@ -1133,8 +884,6 @@ export class UserDirectory extends DurableObject<Env> {
     return (row?.device_id as string | null | undefined) ?? null;
   }
 
-  /** A user's plugin keys, oldest first, revoked ones included. With `since`
-   * (epoch ms), only those registered or revoked after it. */
   async pluginKeys(userId: string, since?: number): Promise<PluginKeyRow[]> {
     const rows = this.ctx.storage.sql
       .exec(
@@ -1157,8 +906,6 @@ export class UserDirectory extends DurableObject<Env> {
     );
   }
 
-  /** Revoke one of the user's keys (the first revocation's time stays).
-   * False when the key isn't theirs. */
   revokePluginKey(userId: string, key: string): boolean {
     const [row] = this.ctx.storage.sql.exec("SELECT user_id FROM plugin_keys WHERE key = ?", key).toArray();
     if (row?.user_id !== userId) return false;
@@ -1210,8 +957,6 @@ export class UserDirectory extends DurableObject<Env> {
     });
   }
 
-  /** Record an org's current details; stale or post-delete writes are no-ops.
-   * Answers whether the row changed. */
   upsertOrganization(org: WorkOsOrganization): boolean {
     const cursor = this.ctx.storage.sql.exec(
       `INSERT INTO organizations (org_id, name, external_id, domains, created_at, updated_at, recorded_at)
@@ -1231,8 +976,6 @@ export class UserDirectory extends DurableObject<Env> {
     return cursor.rowsWritten > 0;
   }
 
-  /** Tombstone a deleted org: keep id and creation date, drop the details
-   * (an org is often named after its one person). */
   removeOrganization(org: WorkOsOrganization, deletedAt: string): void {
     this.ctx.storage.sql.exec(
       `INSERT INTO organizations (org_id, created_at, updated_at, deleted_at, recorded_at)
@@ -1248,8 +991,6 @@ export class UserDirectory extends DurableObject<Env> {
     );
   }
 
-  /** Record a membership's current role and status; stale or post-delete
-   * writes are no-ops. Answers whether the row changed. */
   upsertMembership(membership: WorkOsMembership): boolean {
     const cursor = this.ctx.storage.sql.exec(
       `INSERT INTO organization_memberships (membership_id, org_id, user_id, role, status, created_at, updated_at, recorded_at)
@@ -1270,7 +1011,6 @@ export class UserDirectory extends DurableObject<Env> {
     return cursor.rowsWritten > 0;
   }
 
-  /** Tombstone a removed membership, which nothing revives. */
   removeMembership(membership: WorkOsMembership, deletedAt: string): void {
     this.ctx.storage.sql.exec(
       `INSERT INTO organization_memberships (membership_id, org_id, user_id, role, status, created_at, updated_at, deleted_at, recorded_at)
@@ -1339,9 +1079,6 @@ export class UserDirectory extends DurableObject<Env> {
 export const userDirectoryStub = (env: Pick<Env, "USER_DIRECTORY">) =>
   env.USER_DIRECTORY ? env.USER_DIRECTORY.get(env.USER_DIRECTORY.idFromName(USER_DIRECTORY_NAME)) : undefined;
 
-// ── webhook signature ───────────────────────────────────────────────────────
-
-/** How far a webhook's signed timestamp may drift (the WorkOS SDK default). */
 export const WORKOS_SIGNATURE_TOLERANCE_MS = 180_000;
 
 const hex = (bytes: ArrayBuffer): string =>
@@ -1354,7 +1091,6 @@ const timingSafeEqual = (a: string, b: string): boolean => {
   return diff === 0;
 };
 
-/** Sign `payload` the way WorkOS does: hex HMAC-SHA256 of `{ms}.{body}`. */
 export const signWorkOsPayload = async (secret: string, timestampMs: number, payload: string): Promise<string> => {
   const key = await crypto.subtle.importKey(
     "raw",
@@ -1366,7 +1102,6 @@ export const signWorkOsPayload = async (secret: string, timestampMs: number, pay
   return hex(await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(`${timestampMs}.${payload}`)));
 };
 
-/** `WorkOS-Signature: t={ms}, v1={hex}` over the raw body, within tolerance. */
 export const verifyWorkOsSignature = async (
   secret: string,
   header: string | null,
@@ -1386,9 +1121,6 @@ export const verifyWorkOsSignature = async (
   return timingSafeEqual(signature, await signWorkOsPayload(secret, timestamp, payload));
 };
 
-// ── routes ──────────────────────────────────────────────────────────────────
-
-/** WorkOS events are a few KB; anything larger isn't one. */
 const MAX_WEBHOOK_BODY = 256 * 1024;
 
 const isObject = (value: unknown): value is Record<string, unknown> =>
@@ -1396,7 +1128,6 @@ const isObject = (value: unknown): value is Record<string, unknown> =>
 
 const optionalString = (value: unknown): string | null => (typeof value === "string" && value ? value : null);
 
-/** The user in a `user.*` event's `data`, or undefined if it isn't one. */
 const parseUser = (data: unknown): WorkOsUser | undefined => {
   if (!isObject(data)) return undefined;
   const { id, email, created_at, updated_at } = data;
@@ -1413,7 +1144,6 @@ const parseUser = (data: unknown): WorkOsUser | undefined => {
   };
 };
 
-/** The organization in an `organization.*` event's `data`, or undefined. */
 const parseOrganization = (data: unknown): WorkOsOrganization | undefined => {
   if (!isObject(data)) return undefined;
   const { id, name, domains, created_at, updated_at } = data;
@@ -1431,7 +1161,6 @@ const parseOrganization = (data: unknown): WorkOsOrganization | undefined => {
   };
 };
 
-/** The membership in an `organization_membership.*` event's `data`, or undefined. */
 const parseMembership = (data: unknown): WorkOsMembership | undefined => {
   if (!isObject(data)) return undefined;
   const { id, organization_id, user_id, role, status, created_at, updated_at } = data;
@@ -1463,7 +1192,6 @@ const csvResponse = (filename: string, header: string, rows: readonly (readonly 
 
 const BADGE_ID_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
 const USER_ID_RE = /^user_[A-Za-z0-9]{1,64}$/;
-/** One grant/revoke call; `"all"` covers the whole directory in one statement. */
 const MAX_BADGE_USERS = 5000;
 
 const readJson = async (request: Request): Promise<Record<string, unknown> | undefined> => {
@@ -1475,24 +1203,12 @@ const readJson = async (request: Request): Promise<Record<string, unknown> | und
   }
 };
 
-/** A string of at most `max` chars, null when absent; false when invalid. */
 const optionalText = (value: unknown, max: number): string | null | false =>
   value === undefined || value === null ? null : typeof value === "string" && value.length <= max ? value || null : false;
 
 const earnedBadgeError = (id: string): Response =>
   jsonError(409, "earned_badge", `${id} is earned: never defined, nor granted to "all" (earned-badges.ts).`);
 
-/**
- * `/admin/badges`:
- *   GET                                   — every badge with its holder count
- *   POST {id, name, description?, icon?}  — define (or rename) a badge
- *   POST /grant  {badgeId, userIds | "all", note?} — answers {granted}
- *   POST /revoke {badgeId, userIds}       — answers {revoked}
- * An earned badge (earned-badges.ts) can't be defined, and can be granted only
- * to listed users (409 otherwise). Revoking one waives it for those users, so
- * the award never gives it back; granting it lifts the waiver and awards it
- * again only if they earned it, dated by what earned it.
- */
 const handleBadgeRoute = async (
   request: Request,
   directory: DurableObjectStub<UserDirectory>,
@@ -1553,16 +1269,6 @@ const handleBadgeRoute = async (
   return json({ granted });
 };
 
-/**
- * `/admin/usernames`:
- *   POST /set   {userId, username}  — give or change a name; reserved names are
- *                                     allowed here, retired ones are not
- *   POST /clear {userId, release?}  — answers {cleared}, the name taken away.
- *                                     It stays retired unless `release` frees it.
- *   POST /face  {userId, scene, holo} — an operator's pick of the card's scene
- *                                     (0-based) and foil over the seed's; null
- *                                     puts either back. Answers the card.
- */
 const handleUsernameAdminRoute = async (
   request: Request,
   directory: DurableObjectStub<UserDirectory>,
@@ -1601,13 +1307,6 @@ const handleUsernameAdminRoute = async (
   return json(result.card);
 };
 
-/**
- * `POST /workos/webhook` (WorkOS-signed, no bearer), `GET /admin/users`,
- * `GET /admin/organizations`, `/admin/badges[/grant|/revoke]` and
- * `/admin/usernames/{set|clear|face}` (ADMIN_TOKEN) — routed BEFORE the bearer gate. Events other than the created, updated and
- * deleted of users, organizations and memberships are acknowledged so WorkOS
- * stops retrying.
- */
 export const handleUserDirectoryRoute = async (
   request: Request,
   env: Env,
@@ -1701,13 +1400,11 @@ export const handleUserDirectoryRoute = async (
   }
   const eventId = event.id;
   const deletedAt = typeof event.created_at === "string" ? event.created_at : new Date().toISOString();
-  /** A delete answers nothing and always lands; an upsert answers whether it did. */
   const apply = async (write: () => Promise<boolean | void>): Promise<Response> => {
     try {
       return json({ received: true, applied: (await write()) ?? true });
     } catch (e) {
       console.error("users: applying a webhook failed", eventId, String(e));
-      // WorkOS retries a non-2xx: nothing is lost.
       return jsonError(503, "unavailable", "Try again.");
     }
   };
@@ -1719,8 +1416,6 @@ export const handleUserDirectoryRoute = async (
       if (!user) return jsonError(400, "bad_request", "Event data must be a WorkOS user.");
       if (event.event !== "user.deleted") return apply(() => directory.upsert(user));
       return apply(async () => {
-        // (Their own photo and images go too: auth-routes.ts keeps them at
-        // avatars/{key}.)
         const photoKey = await directory.photoKey(user.id);
         const images = await directory.takeImages(user.id);
         const username = await directory.remove(user, deletedAt);

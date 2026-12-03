@@ -8,9 +8,7 @@ import "../styles/global.css";
 interface Props {
   title?: string;
   description?: string;
-  /** Where the nav's Download goes on this page. */
   downloads?: string;
-  /** The landing page counts its own views (public/telemetry.js). */
   telemetry?: boolean;
 }
 const { title = SITE.title, description = SITE.description, downloads, telemetry = false } = Astro.props;

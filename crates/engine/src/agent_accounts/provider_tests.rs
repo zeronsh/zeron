@@ -1,7 +1,3 @@
-//! Grok / Devin / OpenCode / Pi / Hermes accounts against fake credential
-//! stores in temp dirs, fake CLIs and a local mock of every provider
-//! endpoint — never a real login, token or network call.
-
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -16,7 +12,6 @@ fn write(path: &Path, contents: &str) {
     std::fs::write(path, contents).unwrap();
 }
 
-/// A JWT whose payload is `claims` (unsigned — only claims are mined).
 fn jwt(claims: serde_json::Value) -> String {
     format!(
         "e30.{}.sig",
@@ -36,8 +31,6 @@ fn chatgpt_access(email: &str, account_id: &str, plan: &str) -> String {
 
 type Handler = dyn Fn(&str, &str, &str) -> (u16, String) + Send + Sync;
 
-/// A local stand-in for provider endpoints: `handler(method, path+query,
-/// body)` answers every request; `hits` records `"METHOD path"`.
 struct MockServer {
     base: String,
     hits: Arc<Mutex<Vec<String>>>,
@@ -90,9 +83,6 @@ impl MockServer {
                     let mut first = head.lines().next().unwrap_or("").split_whitespace();
                     let method = first.next().unwrap_or("").to_string();
                     let path = first.next().unwrap_or("").to_string();
-                    // (A preview scan elsewhere in the test process probes
-                    // every local listener with `HEAD /`: not a request any
-                    // code here made, so not recorded.)
                     if method != "HEAD" {
                         lock(&hits).push(format!("{method} {path}"));
                     }
@@ -130,7 +120,6 @@ fn accounts_with(root: &Path, endpoints: ProbeEndpoints) -> (AgentAccounts, Agen
     )
 }
 
-/// Endpoints that all point at `base` (a mock), with slot refresh allowed.
 fn mocked(base: &str) -> ProbeEndpoints {
     ProbeEndpoints {
         claude_usage: format!("{base}/api/oauth/usage"),
@@ -202,8 +191,6 @@ fn query_param(url: &str, name: &str) -> String {
         .into_owned()
 }
 
-/// A fake CLI under `dir/bin` (the isolated config uses `dir/<agent>` as
-/// each agent's home).
 #[cfg(unix)]
 fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
@@ -219,8 +206,6 @@ fn mode(path: &Path) -> u32 {
     use std::os::unix::fs::PermissionsExt;
     std::fs::metadata(path).unwrap().permissions().mode() & 0o777
 }
-
-// ── Grok ────────────────────────────────────────────────────────────────────
 
 fn grok_auth(user: &str, email: &str, key: &str) -> serde_json::Value {
     serde_json::json!({
@@ -249,7 +234,6 @@ fn grok_auth_prefers_auth_x_ai_and_keys_by_identity() {
     );
     let detected = parse_grok_auth(auth).unwrap();
     assert_eq!(detected.account_key, "user-1");
-    // The slot holds only the selected issuer's token set.
     assert_eq!(
         detected.store_key.as_deref(),
         Some("https://auth.x.ai::client-1")
@@ -262,8 +246,6 @@ fn grok_auth_prefers_auth_x_ai_and_keys_by_identity() {
     assert_eq!(detected.profile.plan.as_deref(), Some("SuperGrok Heavy"));
     assert!(detected.identity_known);
 
-    // No identity at all: keyed by the stable issuer::client map key, never
-    // the rotating access token.
     let bare = serde_json::json!({ "https://auth.x.ai::c": { "key": "rotating" } });
     let detected = parse_grok_auth(bare.clone()).unwrap();
     assert_eq!(detected.account_key, "oidc:https://auth.x.ai::c");
@@ -298,13 +280,10 @@ fn grok_usage_uses_the_grok_build_share_of_the_period() {
     assert_eq!(snapshot.windows[0].label, "Week");
     assert!((snapshot.windows[0].used_fraction - 0.45).abs() < 1e-6);
     assert!(snapshot.windows[0].resets_at.is_some());
-    // Blended percent when the product breakdown is missing.
     let blended = serde_json::json!({ "config": { "creditUsagePercent": 12.0 } });
     let snapshot = grok_usage_snapshot(&blended).unwrap();
     assert_eq!(snapshot.windows[0].label, "Period");
     assert!(grok_usage_snapshot(&serde_json::json!({ "config": {} })).is_none());
-    // A week with nothing used yet (live reply): protobuf JSON leaves the
-    // zero figures out.
     let unused = serde_json::json!({ "config": {
         "currentPeriod": { "type": "USAGE_PERIOD_TYPE_WEEKLY", "start": "2026-11-17T09:46:58Z", "end": "2026-11-24T09:46:58Z" },
         "onDemandCap": { "val": 0 },
@@ -331,7 +310,6 @@ async fn grok_logins_snapshot_swap_and_forget() {
     assert_eq!(grok[0].plan_label.as_deref(), Some("SuperGrok Heavy"));
     let a_id = grok[0].id.clone();
 
-    // The CLI signs in as someone else: both are kept, B is live.
     write(&live, &grok_auth("user-b", "b@x.ai", "key-b").to_string());
     let grok = rows(&accounts.list(false).await.unwrap(), HarnessId::Grok);
     assert_eq!(grok.len(), 2);
@@ -341,8 +319,6 @@ async fn grok_logins_snapshot_swap_and_forget() {
             .any(|a| a.email.as_deref() == Some("b@x.ai") && a.active)
     );
 
-    // Switching back rewrites the live store, 0600, and never leaves the
-    // lock file held.
     let snapshot = accounts.activate(HarnessId::Grok, &a_id).await.unwrap();
     assert!(
         rows(&snapshot, HarnessId::Grok)
@@ -355,7 +331,6 @@ async fn grok_logins_snapshot_swap_and_forget() {
     #[cfg(unix)]
     assert_eq!(mode(&live), 0o600);
 
-    // A saved login is just forgotten.
     let b_id = grok
         .iter()
         .find(|a| a.email.as_deref() == Some("b@x.ai"))
@@ -367,8 +342,6 @@ async fn grok_logins_snapshot_swap_and_forget() {
         HarnessId::Grok,
     );
     assert_eq!(grok.len(), 1);
-    // The live (and only) one signs grok out of that issuer, so it isn't
-    // re-detected — the only account stays removable (#546 parity).
     let grok = rows(
         &accounts.forget(HarnessId::Grok, &a_id).await.unwrap(),
         HarnessId::Grok,
@@ -379,9 +352,6 @@ async fn grok_logins_snapshot_swap_and_forget() {
     assert!(written.get("https://auth.x.ai::client-1").is_none());
 }
 
-/// Removing a per-provider agent's live login drops that store entry only:
-/// other issuers (Grok), other providers' logins and API keys (OpenCode)
-/// stay; Devin's key file goes.
 #[tokio::test]
 async fn forgetting_a_live_login_signs_out_only_that_login() {
     let tmp = tempfile::tempdir().unwrap();
@@ -405,8 +375,6 @@ async fn forgetting_a_live_login_signs_out_only_that_login() {
         &config.devin_credentials_file,
         "windsurf_api_key = \"devin-key-1234\"\n",
     );
-    // (OpenCode's Anthropic API key is a login of its own provider: it
-    // stays when the ChatGPT one goes.)
     let not_key = |a: &AgentAccount| a.auth_kind != Some(AgentAuthKind::ApiKey);
     let snapshot = accounts.list(false).await.unwrap();
     for harness in [HarnessId::Grok, HarnessId::Opencode, HarnessId::Devin] {
@@ -439,7 +407,6 @@ async fn forgetting_a_live_login_signs_out_only_that_login() {
     assert!(opencode.get("openai").is_none());
     assert_eq!(opencode["anthropic"]["key"], "sk-ant-keep");
     assert!(!config.devin_credentials_file.exists());
-    // Nothing comes back on the next list (but the key, still OpenCode's).
     let snapshot = accounts.list(false).await.unwrap();
     for harness in [HarnessId::Grok, HarnessId::Opencode, HarnessId::Devin] {
         assert!(
@@ -455,7 +422,6 @@ async fn a_rejected_saved_grok_token_refreshes_once_against_its_issuer() {
     let hits = issuer_hits.clone();
     let server = MockServer::start(move |method, path, body| match (method, path) {
         ("GET", p) if p.starts_with("/v1/billing") => {
-            // Only the refreshed token is accepted.
             (200, r#"{"config":{"creditUsagePercent":30}}"#.to_string())
         }
         ("POST", "/oauth2/token") => {
@@ -469,7 +435,6 @@ async fn a_rejected_saved_grok_token_refreshes_once_against_its_issuer() {
         _ => (404, String::new()),
     })
     .await;
-    // Billing rejects every token but "fresh".
     let billing = MockServer::start(|_, _, _| (401, String::new())).await;
     let tmp = tempfile::tempdir().unwrap();
     let mut endpoints = mocked(&server.base);
@@ -490,11 +455,9 @@ async fn a_rejected_saved_grok_token_refreshes_once_against_its_issuer() {
         store_key: detected.store_key,
     };
     accounts.write_slot(&slot).unwrap();
-    // The LIVE login is never refreshed by zeron.
     let live = accounts.grok_usage(&slot, true).await;
     assert!(matches!(live, Err(ProbeError::Unauthorized { .. })));
     assert_eq!(issuer_hits.load(Ordering::SeqCst), 0);
-    // A saved one is — once — and the rotated pair lands in its slot.
     let saved = accounts.grok_usage(&slot, false).await;
     assert_eq!(issuer_hits.load(Ordering::SeqCst), 1);
     assert!(
@@ -505,7 +468,6 @@ async fn a_rejected_saved_grok_token_refreshes_once_against_its_issuer() {
     assert_eq!(stored.credentials["key"], "fresh");
     assert_eq!(stored.credentials["refresh_token"], "rotated");
 
-    // An issuer outside xAI never receives the refresh token.
     let mut evil = slot.clone();
     evil.credentials["oidc_issuer"] = "https://auth.x.ai.evil.example".into();
     let before = issuer_hits.load(Ordering::SeqCst);
@@ -514,10 +476,6 @@ async fn a_rejected_saved_grok_token_refreshes_once_against_its_issuer() {
     assert_eq!(issuer_hits.load(Ordering::SeqCst), before);
 }
 
-/// Antigravity's usage is its `/usage`: a fresh access token from the
-/// login's refresh token, its tiers from `loadCodeAssist`, then its
-/// project's limits (the token file's `project_id`; else the one
-/// `loadCodeAssist` names). A dead refresh token reads "sign in again".
 #[tokio::test]
 async fn antigravity_usage_is_its_projects_limits_and_its_paid_plan() {
     let server = MockServer::start(|method, path, body| match (method, path) {
@@ -581,7 +539,6 @@ async fn antigravity_usage_is_its_projects_limits_and_its_paid_plan() {
     assert_eq!(labels, ["Claude & GPT Session", "Claude & GPT Week"]);
     assert!((usage.windows[0].used_fraction - 0.4).abs() < 1e-6, "{usage:?}");
     assert_eq!(usage.plan_label.as_deref(), Some("Google AI Ultra"));
-    // The access token it asked with is the refreshed one.
     assert_eq!(server.hits("POST /v1internal:retrieveUserQuotaSummary"), 1);
 
     let unfiled = slot("google:b", serde_json::json!({ "refresh_token": "grt-b", "client_id": "cid" }));
@@ -593,7 +550,6 @@ async fn antigravity_usage_is_its_projects_limits_and_its_paid_plan() {
     let keychain = slot("google:d", serde_json::Value::Null);
     assert!(matches!(accounts.antigravity_usage(&keychain).await, Err(ProbeError::NoCredentials { .. })));
 
-    // And the list the app asks for probes it.
     accounts.write_slot(&filed).unwrap();
     let listed = rows(&accounts.list(true).await.unwrap(), HarnessId::Antigravity);
     let row = listed.iter().find(|a| a.email.as_deref() == Some("ada@gmail.com")).expect("listed");
@@ -633,12 +589,10 @@ sleep 30
             .iter()
             .any(|p| p.message.as_deref() == Some("Enter the code WXYZ-9876 when asked."))
     );
-    // No live login before: the new one is connected, and it's a slot.
     let grok = rows(&accounts.list(false).await.unwrap(), HarnessId::Grok);
     assert_eq!(grok.len(), 1);
     assert!(grok[0].active && grok[0].email.as_deref() == Some("new@x.ai"));
     assert!(config.grok_home.join("auth.json").exists());
-    // The throwaway home is reclaimed.
     let leftovers = std::fs::read_dir(config.data_dir.join("agent-accounts"))
         .unwrap()
         .flatten()
@@ -646,8 +600,6 @@ sleep 30
         .count();
     assert_eq!(leftovers, 0);
 }
-
-// ── Devin ───────────────────────────────────────────────────────────────────
 
 #[test]
 fn devin_credentials_round_trip_and_key_by_digest() {
@@ -737,7 +689,6 @@ async fn devin_swaps_and_learns_its_identity_from_the_usage_probe() {
     );
     assert!((devin[0].usage_windows[0].used_fraction - 0.5).abs() < 1e-6);
     let a_id = devin[0].id.clone();
-    // A later detection of the same key keeps the learned identity.
     let devin = rows(&accounts.list(false).await.unwrap(), HarnessId::Devin);
     assert_eq!(devin[0].email.as_deref(), Some("a@devin.ai"));
 
@@ -793,8 +744,6 @@ done
         AgentLoginStatus::Done,
         "{polls:?}"
     );
-    // The sign-in page (not the url in the handshake) reached the app, with
-    // its loopback port for the remote requester's tunnel.
     let page = polls
         .iter()
         .find_map(|p| p.url.clone())
@@ -805,7 +754,6 @@ done
         !routes.is_registered(&start.login_id),
         "route dropped once done"
     );
-    // No live login before → the fresh key is connected.
     let text = std::fs::read_to_string(&config.devin_credentials_file).unwrap();
     assert!(text.contains("fresh-devin-key-9999"));
     let devin = rows(&accounts.list(false).await.unwrap(), HarnessId::Devin);
@@ -813,10 +761,6 @@ done
     assert!(devin[0].active);
 }
 
-// ── Sign-ins that install their agent first ─────────────────────────────────
-
-/// An installer override: `installed` until `install` runs, which takes
-/// `takes` (a future it awaits) and then marks it installed.
 fn installer(
     installed: Arc<std::sync::atomic::AtomicBool>,
     takes: impl Fn() -> futures::future::BoxFuture<'static, Result<(), String>> + Send + Sync + 'static,
@@ -836,9 +780,6 @@ fn installer(
     }
 }
 
-/// An agent that isn't installed is installed first — the poll says so —
-/// and its sign-in then runs under the same login id: its page and device
-/// code reach the app, and its outcome is this login's.
 #[cfg(unix)]
 #[tokio::test]
 async fn a_sign_in_installs_its_agent_first_then_relays_the_agents_own_sign_in() {
@@ -863,7 +804,6 @@ printf '{"active_provider":"openai-codex","credential_pool":{"openai-codex":[{"i
         })
     }));
     let start = accounts.start_login(HarnessId::Hermes).await.unwrap();
-    // No page yet: it arrives with a poll, once installed.
     assert_eq!(start.url, "");
     let first = accounts.poll_login(&start.login_id).await.unwrap();
     assert_eq!(first.status, AgentLoginStatus::Pending);
@@ -889,11 +829,9 @@ printf '{"active_provider":"openai-codex","credential_pool":{"openai-codex":[{"i
             .any(|p| p.message.as_deref() == Some("Enter the code QRST-5678 when asked."))
     );
     assert!(config.hermes_home.join("auth.json").exists());
-    // Only this login's bookkeeping was left, and it's gone now.
     assert!(lock(&accounts.inner.flows).is_empty());
 }
 
-/// An install that fails says why and how to go on.
 #[tokio::test]
 async fn a_sign_in_whose_agent_wont_install_says_why() {
     let tmp = tempfile::tempdir().unwrap();
@@ -918,9 +856,6 @@ async fn a_sign_in_whose_agent_wont_install_says_why() {
     );
 }
 
-/// Cancelling a sign-in mid-install stops the install (its future is
-/// dropped, and with it the installer's process group); a new start for
-/// the agent supersedes one still installing.
 #[tokio::test]
 async fn cancelling_a_sign_in_mid_install_stops_the_install() {
     struct Dropped(Arc<std::sync::atomic::AtomicUsize>);
@@ -950,9 +885,7 @@ async fn cancelling_a_sign_in_mid_install_stops_the_install() {
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(dropped.load(Ordering::SeqCst), 1, "the install was dropped");
     assert!(accounts.poll_login(&start.login_id).await.is_err());
-    // A second start replaces a first still installing.
     let first = accounts.start_login(HarnessId::Grok).await.unwrap();
-    // (Its install under way.)
     tokio::time::sleep(Duration::from_millis(50)).await;
     let second = accounts.start_login(HarnessId::Grok).await.unwrap();
     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -965,9 +898,6 @@ async fn cancelling_a_sign_in_mid_install_stops_the_install() {
     accounts.cancel_login(&second.login_id);
 }
 
-/// Only sign-ins that run the agent's own CLI wait for it: Claude's, and
-/// the ChatGPT / Copilot / Claude sign-ins of OpenCode and Pi, are the
-/// engine's own.
 #[test]
 fn only_sign_ins_that_run_the_agents_cli_install_it() {
     for harness in [
@@ -986,11 +916,6 @@ fn only_sign_ins_that_run_the_agents_cli_install_it() {
     }
 }
 
-// ── Antigravity ─────────────────────────────────────────────────────────────
-
-/// A fake Antigravity ACP server: its Google sign-in writes a token file
-/// (refresh token `refresh`) under the `GEMINI_HOME` it's given — a
-/// throwaway one, in file mode — after printing its sign-in page.
 #[cfg(unix)]
 fn fake_agy(dir: &Path, refresh: &str) -> PathBuf {
     script(
@@ -1021,17 +946,9 @@ done
     )
 }
 
-/// On this computer, Antigravity's sign-in asks Google every time (a file
-/// login in a home of its own, never the session already here), and each
-/// Google account it saves is a row named by its address: the first one
-/// goes live in Antigravity's token file (its settings set to that
-/// sign-in), a second waits to be switched to, and removing the live one
-/// signs Zeron's Antigravity out of it.
 #[cfg(unix)]
 #[tokio::test]
 async fn antigravity_signs_in_to_a_google_account_each_switchable_by_its_address() {
-    // Each Google login's address, in the `id_token` its refresh answers
-    // with (as Google's does), looked up once per login.
     let lookups = Arc::new(AtomicUsize::new(0));
     let seen = lookups.clone();
     let google = MockServer::start(move |_, path, body| match path {
@@ -1052,7 +969,6 @@ async fn antigravity_signs_in_to_a_google_account_each_switchable_by_its_address
     let endpoints = mocked(&google.base);
     let (accounts, config) = accounts_with(tmp.path(), endpoints);
     let gemini = config.antigravity_home.clone().unwrap();
-    // Settings naming no method yet (a first run's), and one of its own.
     write(
         &gemini.join("antigravity-acp/settings.json"),
         r#"{"theme": "dark"}"#,
@@ -1071,8 +987,6 @@ async fn antigravity_signs_in_to_a_google_account_each_switchable_by_its_address
             .iter()
             .any(|p| p.url.as_deref() == Some("https://accounts.google.com/o/oauth2/auth?client_id=cid"))
     );
-    // Live: its token file as the server writes it, the settings switched
-    // to the Google sign-in it's for and the rest kept.
     let live = zeron_harness::acp::antigravity_token_file(&gemini);
     let token: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&live).unwrap()).unwrap();
     assert_eq!(token["refresh_token"], "grt-a");
@@ -1084,7 +998,6 @@ async fn antigravity_signs_in_to_a_google_account_each_switchable_by_its_address
     .unwrap();
     assert_eq!(settings["auth"]["type"], "oauth-personal");
     assert_eq!(settings["theme"], "dark");
-    // No throwaway home left behind.
     assert!(
         !std::fs::read_dir(config.root_dir())
             .unwrap()
@@ -1106,11 +1019,9 @@ async fn antigravity_signs_in_to_a_google_account_each_switchable_by_its_address
     assert_eq!(a.email.as_deref(), Some("ada@gmail.com"));
     assert_eq!(b.email.as_deref(), Some("bea@gmail.com"));
     assert_eq!(lookups.load(Ordering::SeqCst), 2);
-    // The second didn't replace the first.
     let token: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&live).unwrap()).unwrap();
     assert_eq!(token["refresh_token"], "grt-a");
 
-    // Switching writes the other account's token file.
     let switched = accounts.activate(HarnessId::Antigravity, &b.id).await.unwrap();
     let token: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&live).unwrap()).unwrap();
     assert_eq!(token["refresh_token"], "grt-b");
@@ -1118,7 +1029,6 @@ async fn antigravity_signs_in_to_a_google_account_each_switchable_by_its_address
     assert!(now.iter().find(|r| r.id == b.id).unwrap().active);
     assert!(!now.iter().find(|r| r.id == a.id).unwrap().active);
 
-    // Removing the live one signs Zeron's Antigravity out of it.
     let left = accounts.forget(HarnessId::Antigravity, &b.id).await.unwrap();
     assert!(!live.exists());
     assert!(!zeron_harness::acp::antigravity_reads_token_file(&gemini));
@@ -1127,8 +1037,6 @@ async fn antigravity_signs_in_to_a_google_account_each_switchable_by_its_address
     assert_eq!(left[0].id, a.id);
 }
 
-/// Antigravity set to Gemini Enterprise keeps its server's own sign-in, the
-/// method its settings name: a personal Google sign-in never replaces it.
 #[cfg(unix)]
 #[tokio::test]
 async fn antigravity_set_to_another_method_keeps_its_servers_own_sign_in() {
@@ -1137,8 +1045,6 @@ async fn antigravity_set_to_another_method_keeps_its_servers_own_sign_in() {
     let gemini = config.antigravity_home.clone().unwrap();
     let settings = gemini.join("antigravity-acp/settings.json");
     write(&settings, r#"{"auth": {"type": "oauth-business"}}"#);
-    // A server that signs in without saving anything where this home keeps
-    // an Enterprise login.
     let agent = script(
         tmp.path(),
         "agy",
@@ -1324,9 +1230,6 @@ async fn antigravity_unified_cli_paste_login_switches_accounts_and_refreshes_usa
     let (accounts, config) = accounts_with(tmp.path(), mocked(&base));
     let gemini = config.antigravity_home.clone().unwrap();
 
-    // 1. Account A starts in PasteCode mode with an already-expired access token
-    //    so we exercise both fresh userinfo lookup (via fallback refresh) and
-    //    CLI-backed usage refresh.
     let cli_a = fake_unified_antigravity_cli(
         tmp.path(),
         "cli-a",
@@ -1344,7 +1247,6 @@ async fn antigravity_unified_cli_paste_login_switches_accounts_and_refreshes_usa
         "unexpected paste-login url: {}",
         start_a.url
     );
-    // Empty paste is rejected without consuming the flow.
     assert!(accounts.complete_login(&start_a.login_id, "   ").await.is_err());
 
     let snap_a = accounts
@@ -1361,8 +1263,6 @@ async fn antigravity_unified_cli_paste_login_switches_accounts_and_refreshes_usa
     assert_eq!(mode(&live_oauth), 0o600);
     assert!(zeron_harness::acp::antigravity_reads_token_file(&gemini));
 
-    // Usage probe sees expired expiry (2020-01-01), calls fake unified CLI to
-    // refresh into `ya29.refreshed-a`, and queries CCPA quota successfully!
     let with_usage = rows(&accounts.list(true).await.unwrap(), HarnessId::Antigravity);
     assert_eq!(with_usage.len(), 1);
     assert_eq!(with_usage[0].plan_label.as_deref(), Some("Google AI Pro"));
@@ -1372,7 +1272,6 @@ async fn antigravity_unified_cli_paste_login_switches_accounts_and_refreshes_usa
         with_usage[0].usage_error
     );
 
-    // 2. Account B signs in, switches live, then forgets cleanly.
     let cli_b = fake_unified_antigravity_cli(
         tmp.path(),
         "cli-b",
@@ -1409,15 +1308,12 @@ async fn antigravity_unified_cli_paste_login_switches_accounts_and_refreshes_usa
     assert!(!live_oauth.exists());
     assert_eq!(rows(&after_forget, HarnessId::Antigravity).len(), 1);
 
-    // 3. Abandoned paste-code login cancels cleanly.
     accounts.override_cli(HarnessId::Antigravity, cli_a);
     let abandoned = accounts.start_login(HarnessId::Antigravity).await.unwrap();
     accounts.cancel_login(&abandoned.login_id);
     assert!(accounts.complete_login(&abandoned.login_id, "late-code").await.is_err());
     server_task.abort();
 }
-
-// ── OpenCode / Pi ───────────────────────────────────────────────────────────
 
 fn openai_entry(email: &str, account: &str) -> serde_json::Value {
     serde_json::json!({
@@ -1455,7 +1351,6 @@ async fn opencode_swaps_one_provider_entry_and_leaves_the_rest() {
 
     write(file, &store(openai_entry("b@example.com", "acct-b")));
     let listed = rows(&accounts.list(false).await.unwrap(), HarnessId::Opencode);
-    // Two ChatGPT logins, and the Anthropic API key, shown by its tail only.
     assert_eq!(listed.len(), 3);
     let key = listed
         .iter()
@@ -1475,7 +1370,6 @@ async fn opencode_swaps_one_provider_entry_and_leaves_the_rest() {
     #[cfg(unix)]
     assert_eq!(mode(file), 0o600);
 
-    // A store that no longer parses is never overwritten.
     write(file, "{ not json");
     let err = accounts
         .write_keyed_entry(
@@ -1514,8 +1408,6 @@ async fn pi_swaps_under_its_lockfile_and_groups_rows_per_provider() {
         "lock released"
     );
 
-    // A lock held by pi makes the swap wait, then give up — never write
-    // underneath it.
     std::fs::create_dir(config.pi_agent_dir.join("auth.json.lock")).unwrap();
     let blocked = accounts.write_keyed_entry(
         HarnessId::Pi,
@@ -1559,10 +1451,8 @@ async fn an_opaque_pi_claude_token_is_identified_once_then_matched_by_token() {
     assert_eq!(pi[0].plan_label.as_deref(), Some("Claude Max 20×"));
     assert!(pi[0].active && pi[0].switchable);
     assert_eq!(server.hits("GET /api/oauth/profile"), 1);
-    // The same token again: matched to its slot, no network.
     accounts.list(false).await.unwrap();
     assert_eq!(server.hits("GET /api/oauth/profile"), 1);
-    // Pi refreshed (new pair): one more lookup, SAME account.
     write(&file, &entry("r2"));
     let pi = rows(&accounts.list(false).await.unwrap(), HarnessId::Pi);
     assert_eq!(pi.len(), 1);
@@ -1586,9 +1476,7 @@ async fn an_unidentifiable_live_token_is_listed_but_not_switchable() {
     assert!(rows[0].active && !rows[0].switchable);
     assert_eq!(rows[0].email.as_deref(), Some("GitHub account"));
     assert_eq!(rows[0].provider.as_deref(), Some("github-copilot"));
-    // Nothing was snapshotted without an identity.
     assert!(accounts.read_slots(HarnessId::Opencode).is_empty());
-    // A failed lookup isn't retried on every list.
     accounts.list(false).await.unwrap();
     assert_eq!(server.hits("GET /user"), 1);
 }
@@ -1626,7 +1514,6 @@ async fn chatgpt_sign_in_for_pi_lands_on_the_loopback_and_connects_the_first_log
             assert_eq!(loopback_port(&start.url), Some(port));
             assert_eq!(query_param(&start.url, "originator"), "pi");
             let state = query_param(&start.url, "state");
-            // A stray without our state neither finishes nor kills it.
             assert!(
                 browser_get(port, "/auth/callback?code=x&state=nope")
                     .await
@@ -1652,7 +1539,6 @@ async fn chatgpt_sign_in_for_pi_lands_on_the_loopback_and_connects_the_first_log
         "first login connected"
     );
     assert_eq!(live["openai-codex"]["type"], "oauth");
-    // A second account is saved next to it — the live one stays.
     sign_in("good-code-second").await;
     let live: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
@@ -1667,7 +1553,6 @@ async fn chatgpt_sign_in_for_pi_lands_on_the_loopback_and_connects_the_first_log
         pi.iter()
             .all(|a| a.plan_label.as_deref() == Some("ChatGPT Pro"))
     );
-    // OpenCode has no Claude sign-in of its own: refused, saying what works.
     let refused = accounts
         .start_login_with(HarnessId::Opencode, Some("anthropic"), None)
         .await
@@ -1675,10 +1560,6 @@ async fn chatgpt_sign_in_for_pi_lands_on_the_loopback_and_connects_the_first_log
     assert!(refused.to_string().contains("API key"), "{refused}");
 }
 
-/// Signing in again as the live account (its tokens dead or revoked) makes
-/// the fresh login live — otherwise the next list would snapshot the dead
-/// live tokens straight back over the fresh slot (#546, for per-provider
-/// stores too).
 #[tokio::test]
 async fn re_signing_in_the_live_chatgpt_account_replaces_its_dead_tokens() {
     let server = MockServer::start(|method, path, _| match (method, path) {
@@ -1721,7 +1602,6 @@ async fn re_signing_in_the_live_chatgpt_account_replaces_its_dead_tokens() {
         serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
     assert_eq!(live["openai-codex"]["refresh"], "fresh-refresh");
     assert_eq!(live["anthropic"]["key"], "sk-ant-keep");
-    // A list afterwards keeps the fresh tokens in the slot.
     let pi = rows(&accounts.list(false).await.unwrap(), HarnessId::Pi);
     assert_eq!(pi.len(), 1);
     assert!(pi[0].active);
@@ -1729,9 +1609,6 @@ async fn re_signing_in_the_live_chatgpt_account_replaces_its_dead_tokens() {
     assert_eq!(slot.credentials["refresh"], "fresh-refresh");
 }
 
-/// A live login zeron can't identify (an opaque token whose profile call
-/// failed) is never replaced by a new sign-in — it has no slot, so it would
-/// be lost.
 #[tokio::test]
 async fn a_new_login_never_replaces_an_unidentified_live_one() {
     let user_calls = Arc::new(AtomicUsize::new(0));
@@ -1744,7 +1621,6 @@ async fn a_new_login_never_replaces_an_unidentified_live_one() {
         ("POST", "/login/oauth/access_token") => {
             (200, r#"{"access_token":"gho_new","token_type":"bearer"}"#.into())
         }
-        // The live token's lookup fails; the new login's succeeds.
         ("GET", "/user") if calls.fetch_add(1, Ordering::SeqCst) == 0 => (401, String::new()),
         ("GET", "/user") => (200, r#"{"id":42,"login":"octo"}"#.into()),
         _ => (404, String::new()),
@@ -1938,8 +1814,6 @@ async fn keyed_logins_probe_the_vendor_behind_them() {
     assert!((usage.windows[0].used_fraction - 0.1).abs() < 1e-6);
 }
 
-// ── Hermes ──────────────────────────────────────────────────────────────────
-
 fn hermes_auth() -> serde_json::Value {
     serde_json::json!({
         "version": 1,
@@ -1988,19 +1862,15 @@ async fn hermes_lists_its_own_pool_read_only() {
     write(&file, &auth);
     let hermes = rows(&accounts.list(true).await.unwrap(), HarnessId::Hermes);
     let order: Vec<_> = hermes.iter().map(|a| a.email.clone().unwrap()).collect();
-    // The provider in use first, by priority; then the rest.
     assert_eq!(
         order,
         [
             "first@example.com",
             "second@example.com",
             "nous@example.com",
-            // A key: its label and last four characters, never more.
             "OPENROUTER_API_KEY"
         ]
     );
-    // Each provider's first entry is the one its models run on: one in use
-    // per provider group.
     assert!(hermes[0].active && !hermes[1].active && hermes[2].active && hermes[3].active);
     let groups: Vec<_> = hermes.iter().map(|a| a.provider.clone().unwrap()).collect();
     assert_eq!(
@@ -2017,7 +1887,6 @@ async fn hermes_lists_its_own_pool_read_only() {
         hermes[3].usage_error.as_deref(),
         Some("API keys have no plan usage")
     );
-    // zeron never writes Hermes' pool: no switch, no forget, no slot files.
     assert!(
         accounts
             .activate(HarnessId::Hermes, &hermes[1].id)
@@ -2070,7 +1939,6 @@ echo 'Added openai-codex OAuth credential #1: "new@example.com"'
     assert_eq!(hermes.len(), 1);
     assert_eq!(hermes[0].email.as_deref(), Some("new@example.com"));
     assert!(config.hermes_home.join("auth.json").exists());
-    // Only the device-code providers are offered.
     assert!(
         accounts
             .start_login_with(HarnessId::Hermes, Some("anthropic"), None)
@@ -2100,8 +1968,6 @@ async fn a_failed_cli_sign_in_reports_the_clis_last_words() {
     );
 }
 
-// ── output scanning + reasons ───────────────────────────────────────────────
-
 #[test]
 fn device_codes_and_urls_are_found_in_coloured_cli_output() {
     let hermes = "  1. Open: \u{1b}[94mhttps://portal.nousresearch.com/device?code=AB12-CD34\u{1b}[0m\n  2. If prompted, enter code: AB12-CD34\n";
@@ -2112,7 +1978,6 @@ fn device_codes_and_urls_are_found_in_coloured_cli_output() {
     );
     let codex_style = "2. Enter this code:\n     \u{1b}[94mQRST-5678\u{1b}[0m\n";
     assert_eq!(scan_device_code(codex_style).as_deref(), Some("QRST-5678"));
-    // A loopback login's output has no code; foreign hosts don't match.
     assert_eq!(
         scan_device_code("open https://auth.openai.com/oauth?x in your browser"),
         None
@@ -2125,8 +1990,6 @@ fn device_codes_and_urls_are_found_in_coloured_cli_output() {
         scan_https_url("see https://evil.example/x.ai", &["x.ai"]),
         None
     );
-    // Grok and Hermes pages: vendor host on a label boundary, https, no
-    // userinfo and no explicit port; a later good url is still found.
     for output in [
         "see https://evilx.ai/device",
         "see https://x.ai.evil.example/device",
@@ -2192,11 +2055,6 @@ fn usage_reasons_name_each_providers_vendor_and_cli() {
     );
 }
 
-// ── review hardening: grok entries, endpoints, the secret writer ────────────
-
-/// A multi-issuer `auth.json`: a switch merges only the slot's issuer entry
-/// back, leaving every other issuer's entry — including tokens refreshed
-/// after the snapshot — exactly as the CLI left them.
 #[tokio::test]
 async fn a_grok_switch_leaves_other_issuers_entries_alone() {
     let tmp = tempfile::tempdir().unwrap();
@@ -2222,7 +2080,6 @@ async fn a_grok_switch_leaves_other_issuers_entries_alone() {
         &with_sso(grok_auth("user-b", "b@x.ai", "key-b"), "sso-1"),
     );
     accounts.list(false).await.unwrap();
-    // The CLI refreshes the other issuer after the snapshots were taken.
     write(
         &live,
         &with_sso(grok_auth("user-b", "b@x.ai", "key-b"), "sso-2-refreshed"),
@@ -2236,7 +2093,6 @@ async fn a_grok_switch_leaves_other_issuers_entries_alone() {
         "sso-2-refreshed"
     );
     assert_eq!(written.as_object().unwrap().len(), 2);
-    // Rows don't form per-issuer groups: one Grok login is live at a time.
     let grok = rows(&accounts.list(false).await.unwrap(), HarnessId::Grok);
     assert!(grok.iter().all(|a| a.provider.is_none()));
 }
@@ -2253,23 +2109,22 @@ fn credential_defined_endpoints_must_be_the_vendors_own_https_hosts() {
     assert!(ok("https://inference.codeium.com", DEVIN_SERVERS).is_some());
     assert!(ok("https://portal.nousresearch.com", NOUS_PORTALS).is_some());
     for raw in [
-        "http://auth.x.ai",               // not https
-        "https://auth.x.ai.evil.example", // look-alike suffix
-        "https://evilx.ai",               // not a subdomain
-        "https://user:pw@auth.x.ai",      // userinfo
-        "https://auth.x.ai?next=evil",    // query
-        "https://auth.x.ai#frag",         // fragment
-        "https://auth.x.ai/oauth2/token", // a path, not a base
-        "https://auth.x.ai:8443",         // explicit port
-        "https://1.2.3.4",                // IP literal
-        "auth.x.ai",                      // no scheme for a vendor url
+        "http://auth.x.ai",
+        "https://auth.x.ai.evil.example",
+        "https://evilx.ai",
+        "https://user:pw@auth.x.ai",
+        "https://auth.x.ai?next=evil",
+        "https://auth.x.ai#frag",
+        "https://auth.x.ai/oauth2/token",
+        "https://auth.x.ai:8443",
+        "https://1.2.3.4",
+        "auth.x.ai",
         "file:///etc/passwd",
-        "http://127.0.0.1:9", // loopback only in tests
+        "http://127.0.0.1:9",
     ] {
         assert_eq!(ok(raw, GROK_ISSUERS), None, "{raw}");
     }
     assert!(trusted_base("http://127.0.0.1:9", GROK_ISSUERS, true).is_some());
-    // GitHub Enterprise Cloud: `<tenant>.ghe.com` only, https only.
     let ghe = |raw: &str| {
         copilot_api_base(
             &serde_json::json!({ "enterpriseUrl": raw }),
@@ -2292,14 +2147,9 @@ fn credential_defined_endpoints_must_be_the_vendors_own_https_hosts() {
         "localhost",
         "company.ghe.com?x=1",
         "10.0.0.1",
-        // Any plain host outside ghe.com — the review's case: the file
-        // alone must never pick where the GitHub token goes.
         "evil.example",
         "https://evil.example",
-        // Self-hosted GHES: skipped (its REST root is /api/v3, and the
-        // host isn't one zeron can vouch for).
         "github.company.com",
-        // Look-alikes and nesting.
         "ghe.com",
         "company.ghe.com.evil.example",
         "a.b.ghe.com",
@@ -2312,8 +2162,6 @@ fn credential_defined_endpoints_must_be_the_vendors_own_https_hosts() {
     );
 }
 
-/// Devin's sign-in page is opened on the requesting device: only a
-/// Devin / Windsurf / Codeium https page of the expected shape qualifies.
 #[test]
 fn devin_sign_in_urls_must_be_devins_own_pages() {
     for url in [
@@ -2326,7 +2174,6 @@ fn devin_sign_in_urls_must_be_devins_own_pages() {
         assert!(devin_login_url(url), "{url}");
     }
     for url in [
-        // The review's case: any https host used to pass.
         "https://evil.example/auth/cli/?redirect_uri=http://localhost:1455/callback",
         "https://evildevin.ai/auth/cli/continue",
         "https://app.devin.ai.evil.example/auth/cli/continue",
@@ -2335,12 +2182,10 @@ fn devin_sign_in_urls_must_be_devins_own_pages() {
         "https://app.devin.ai:8443/auth/cli/continue",
         "http://app.devin.ai/auth/cli/continue",
         "https://1.2.3.4/auth/cli/continue",
-        // Wrong page shapes.
         "https://app.devin.ai/?redirect_uri=http://localhost:1455/callback",
         "https://app.devin.ai/settings",
         "https://app.devin.ai/editor/signinx",
         "https://app.devin.ai/x/auth/cli/continue",
-        // A redirect that isn't a loopback http callback.
         "https://app.devin.ai/auth/cli/continue?redirect_uri=https://evil.example/cb",
         "https://app.devin.ai/auth/cli/continue?redirect_uri=http://evil.example:1455/cb",
         "https://app.devin.ai/auth/cli/continue?redirect_uri=http://localhost/cb",
@@ -2349,7 +2194,6 @@ fn devin_sign_in_urls_must_be_devins_own_pages() {
     ] {
         assert!(!devin_login_url(url), "{url}");
     }
-    // The log fallback applies the same rule.
     let tmp = tempfile::tempdir().unwrap();
     let logs = tmp.path().join("logs");
     write(
@@ -2367,7 +2211,6 @@ fn devin_sign_in_urls_must_be_devins_own_pages() {
 async fn untrusted_endpoints_in_credentials_are_never_sent_a_secret() {
     let server = MockServer::start(|_, _, _| (200, "{}".into())).await;
     let tmp = tempfile::tempdir().unwrap();
-    // Production endpoints: a loopback url in a credential is NOT trusted.
     let (accounts, config) = accounts_with(tmp.path(), ProbeEndpoints::default());
     write(
         &config.devin_credentials_file,
@@ -2398,8 +2241,6 @@ async fn untrusted_endpoints_in_credentials_are_never_sent_a_secret() {
     );
     let hermes = rows(&snapshot, HarnessId::Hermes);
     assert_eq!(hermes[0].usage_error, devin[0].usage_error);
-    // The Copilot login is identified locally (no request to the host its
-    // file names): switchable, labelled by that host, usage skipped.
     let copilot = rows(&snapshot, HarnessId::Opencode);
     assert!(copilot[0].switchable && copilot[0].active);
     assert_eq!(
@@ -2414,10 +2255,6 @@ async fn untrusted_endpoints_in_credentials_are_never_sent_a_secret() {
     );
 }
 
-/// Throwaway sign-in homes hold whatever a CLI writes (fresh tokens, in
-/// modes the CLI picks): the accounts root and every login home are 0700
-/// before a CLI starts — an older, looser root included — and Devin's
-/// recording browser's url file is 0600.
 #[cfg(unix)]
 #[test]
 fn the_accounts_root_and_sign_in_homes_are_owner_only() {
@@ -2449,8 +2286,6 @@ fn the_accounts_root_and_sign_in_homes_are_owner_only() {
     assert_eq!(mode(&devin.url_file), 0o600);
     assert_eq!(std::fs::read_to_string(&devin.url_file).unwrap(), "");
 
-    // The recording browser appends to that file without loosening it, and
-    // creates a missing one owner-only too.
     let browser = ensure_recording_browser(&root).unwrap();
     let missing = devin.home.join("fresh-url");
     for file in [&devin.url_file, &missing] {
@@ -2467,14 +2302,10 @@ fn the_accounts_root_and_sign_in_homes_are_owner_only() {
         );
     }
 
-    // Slot dirs are owner-only too.
     let slots = accounts.slots_dir(HarnessId::Grok).unwrap();
     assert_eq!(mode(&slots), 0o700);
 }
 
-/// A self-hosted GHES Copilot login (a host zeron never sends the token to)
-/// still switches: keyed by a fingerprint of its token, snapshotted without
-/// any network call, and restored byte-for-byte after switching away.
 #[tokio::test]
 async fn a_self_hosted_ghes_login_switches_away_and_back_without_the_network() {
     let server = MockServer::start(|_, path, _| match path {
@@ -2499,7 +2330,6 @@ async fn a_self_hosted_ghes_login_switches_away_and_back_without_the_network() {
         serde_json::json!({ "github-copilot": copilot, "zen": { "type": "api", "key": "k" } })
             .to_string()
     };
-    // github.com login first (identified over the mocked API), then GHES.
     write(file, &store(&dotcom));
     let dotcom_id = rows(&accounts.list(false).await.unwrap(), HarnessId::Opencode)[0]
         .id
@@ -2516,7 +2346,6 @@ async fn a_self_hosted_ghes_login_switches_away_and_back_without_the_network() {
         Some("Usage skipped — this login names a server zeron doesn't recognize")
     );
     let ghes_id = ghes_row.id.clone();
-    // Keyed by a fingerprint — the token itself is never the account key.
     let slot = accounts.read_slot(HarnessId::Opencode, &ghes_id).unwrap();
     assert!(
         slot.account_key.starts_with("github-copilot:enterprise:"),
@@ -2525,7 +2354,6 @@ async fn a_self_hosted_ghes_login_switches_away_and_back_without_the_network() {
     );
     assert!(!slot.account_key.contains("ghes-github-token"));
 
-    // Switch away to the github.com login…
     accounts
         .activate(HarnessId::Opencode, &dotcom_id)
         .await
@@ -2534,7 +2362,6 @@ async fn a_self_hosted_ghes_login_switches_away_and_back_without_the_network() {
         serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
     assert_eq!(written["github-copilot"]["refresh"], "gho_dotcom");
     assert_eq!(written["zen"]["key"], "k");
-    // …and back: the GHES entry is restored exactly.
     accounts
         .activate(HarnessId::Opencode, &ghes_id)
         .await
@@ -2548,8 +2375,6 @@ async fn a_self_hosted_ghes_login_switches_away_and_back_without_the_network() {
         .collect();
     assert_eq!(listed.len(), 2);
     assert!(listed.iter().any(|a| a.id == ghes_id && a.active));
-    // Only the github.com login was ever looked up; no request carried the
-    // GHES token anywhere (its usage was skipped before any request).
     assert_eq!(server.hits("GET /user"), 1);
     let hits = lock(&server.hits).clone();
     assert!(
@@ -2559,9 +2384,6 @@ async fn a_self_hosted_ghes_login_switches_away_and_back_without_the_network() {
     );
 }
 
-/// The secret writer: random exclusive temp file, 0600 before any byte,
-/// renamed over the target (replacing a symlink rather than writing through
-/// it), and nothing left behind.
 #[cfg(unix)]
 #[test]
 fn secret_writes_are_exclusive_owner_only_and_never_follow_symlinks() {
@@ -2571,7 +2393,6 @@ fn secret_writes_are_exclusive_owner_only_and_never_follow_symlinks() {
     let target = dir.join("auth.json");
     std::fs::write(&target, "old").unwrap();
     std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
-    // The old predictable temp name, pre-planted by someone else.
     let planted = dir.join(format!("auth.tmp-{}", std::process::id()));
     std::fs::write(&planted, "planted").unwrap();
     std::fs::set_permissions(&planted, std::fs::Permissions::from_mode(0o666)).unwrap();
@@ -2583,7 +2404,6 @@ fn secret_writes_are_exclusive_owner_only_and_never_follow_symlinks() {
         "narrowed even though the target was 0644"
     );
     assert_eq!(std::fs::read_to_string(&planted).unwrap(), "planted");
-    // A symlink at the target is replaced, never written through.
     let victim = dir.join("victim");
     std::fs::write(&victim, "keep").unwrap();
     let link = dir.join("link.json");
@@ -2597,14 +2417,12 @@ fn secret_writes_are_exclusive_owner_only_and_never_follow_symlinks() {
             .is_symlink()
     );
     assert_eq!(mode(&link), 0o600);
-    // No temp files survive a write.
     let names: Vec<String> = std::fs::read_dir(dir)
         .unwrap()
         .flatten()
         .map(|e| e.file_name().to_string_lossy().into_owned())
         .collect();
     assert!(names.iter().all(|n| !n.ends_with(".tmp")), "{names:?}");
-    // Non-secret writes keep the target's mode.
     let config = dir.join("config.json");
     std::fs::write(&config, "{}").unwrap();
     std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o640)).unwrap();
@@ -2612,8 +2430,6 @@ fn secret_writes_are_exclusive_owner_only_and_never_follow_symlinks() {
     assert_eq!(mode(&config), 0o640);
 }
 
-/// OpenCode takes no lock of its own: zeron serialises its writers on a
-/// sidecar lock (released after the write) and never leaves it held.
 #[test]
 fn opencode_writes_hold_a_zeron_side_lock_only_while_writing() {
     let tmp = tempfile::tempdir().unwrap();
@@ -2631,13 +2447,10 @@ fn opencode_writes_hold_a_zeron_side_lock_only_while_writing() {
         serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
     assert_eq!(written["other"]["key"], "k");
     assert_eq!(written["openai"]["access"], "a");
-    // Released: another writer can take it at once.
     let held = FileLock::acquire(&lock).unwrap();
     drop(held);
 }
 
-/// A failing CLI's last words reach the dialog without the authorize url's
-/// parameters, the device code or anything token-shaped.
 #[cfg(unix)]
 #[tokio::test]
 async fn a_failed_sign_ins_output_is_redacted_before_the_ui_sees_it() {
@@ -2658,10 +2471,6 @@ async fn a_failed_sign_ins_output_is_redacted_before_the_ui_sees_it() {
     );
 }
 
-// ── Codex banked resets ─────────────────────────────────────────────────────
-
-/// Codex's `auth.json` for `account_id` (`tokens.account_id` and the
-/// id token's claim agree, as the CLI writes them).
 fn codex_auth(email: &str, account_id: &str) -> String {
     let id_token = jwt(serde_json::json!({
         "email": email,
@@ -2735,7 +2544,6 @@ async fn codex_usage_loads_for_a_login_whose_key_carries_the_user_id() {
 
 #[tokio::test]
 async fn codex_banked_resets_list_persist_and_redeem_against_the_mock() {
-    // Who the usage endpoint says the token belongs to (a mismatch: another).
     let answers_for = Arc::new(Mutex::new("acct-ada".to_string()));
     let consumed = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
     let (who, sent) = (answers_for.clone(), consumed.clone());
@@ -2774,7 +2582,6 @@ async fn codex_banked_resets_list_persist_and_redeem_against_the_mock() {
     let (accounts, config) = accounts_with(tmp.path(), mocked(&server.base));
     write(&config.codex_home.join("auth.json"), &codex_auth("ada@example.com", "acct-ada"));
 
-    // The probe loads the credits alongside the usage.
     let codex = rows(&accounts.list(true).await.unwrap(), HarnessId::Codex);
     assert_eq!(codex.len(), 1);
     let credits = codex[0].codex_reset_credits.clone().expect("credits listed");
@@ -2783,13 +2590,10 @@ async fn codex_banked_resets_list_persist_and_redeem_against_the_mock() {
     assert!((codex[0].usage_windows[0].used_fraction - 1.0).abs() < 1e-6);
     let account = codex[0].id.clone();
 
-    // They're in the on-disk usage cache: a restarted engine shows them
-    // before it probes again.
     let (restarted, _) = accounts_with(tmp.path(), mocked(&server.base));
     let cold = rows(&restarted.list(false).await.unwrap(), HarnessId::Codex);
     assert_eq!(cold[0].codex_reset_credits.as_ref().map(|c| c.available_count), Some(2));
 
-    // Redeeming checks the account, then sends Codex's own request.
     let outcome = accounts
         .consume_codex_reset_credit(&account, "credit-1", "key-1")
         .await
@@ -2800,7 +2604,6 @@ async fn codex_banked_resets_list_persist_and_redeem_against_the_mock() {
         [serde_json::json!({ "redeem_request_id": "key-1", "credit_id": "credit-1" })]
     );
 
-    // The token answering for another account: no redemption is sent...
     *lock(&answers_for) = "acct-someone-else".into();
     let refused = accounts
         .consume_codex_reset_credit(&account, "credit-2", "key-2")
@@ -2808,7 +2611,6 @@ async fn codex_banked_resets_list_persist_and_redeem_against_the_mock() {
         .unwrap_err();
     assert!(refused.to_string().contains("different account"), "{refused}");
     assert_eq!(server.hits("POST /backend-api/wham/rate-limit-reset-credits/consume"), 1);
-    // ...and a fresh engine's probe shows no numbers for it.
     let fresh = tempfile::tempdir().unwrap();
     let (other, config) = accounts_with(fresh.path(), mocked(&server.base));
     write(&config.codex_home.join("auth.json"), &codex_auth("ada@example.com", "acct-ada"));
@@ -2816,12 +2618,9 @@ async fn codex_banked_resets_list_persist_and_redeem_against_the_mock() {
     assert!(refused[0].usage_windows.is_empty());
     assert!(refused[0].codex_reset_credits.is_none());
 
-    // Nothing to redeem with: refused before any request.
     assert!(accounts.consume_codex_reset_credit(&account, "", "key-3").await.is_err());
     assert!(accounts.consume_codex_reset_credit("no-such-account", "credit-2", "key-4").await.is_err());
 }
-
-// ── per-provider accounts (Pi, OpenCode, Hermes) ────────────────────────────
 
 fn copilot_entry(github_token: &str) -> serde_json::Value {
     serde_json::json!({
@@ -2838,7 +2637,6 @@ async fn copilot_device_sign_in_for_pi_exchanges_the_session_and_keeps_chatgpt()
     let polled = polls.clone();
     let server = MockServer::start(move |method, path, body| match (method, path) {
         ("POST", "/login/device/code") => {
-            // pi's own Copilot app: Copilot's token exchange serves only it.
             assert!(body.contains("client_id=Iv1.b507a08c87ecfe98"), "{body}");
             (
                 200,
@@ -2901,8 +2699,6 @@ async fn copilot_device_sign_in_for_pi_exchanges_the_session_and_keeps_chatgpt()
     assert_eq!(server.hits("POST /models/claude-opus-5/policy"), 1);
     assert_eq!(server.hits("POST /models/gpt-6/policy"), 0);
 
-    // pi's entry shape: the GitHub token refreshes, the Copilot session is
-    // the access token; the first Copilot login is in use at once.
     let live: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
     let copilot = &live["github-copilot"];
@@ -2914,7 +2710,6 @@ async fn copilot_device_sign_in_for_pi_exchanges_the_session_and_keeps_chatgpt()
         copilot["availableModelIds"],
         serde_json::json!(["gpt-6", "claude-opus-5"])
     );
-    // The ChatGPT login beside it is untouched, and so is everything else.
     assert_eq!(live["openai-codex"], chatgpt);
     assert_eq!(live["openrouter"]["key"], "sk-or-keep");
 
@@ -2984,7 +2779,6 @@ async fn switching_one_providers_account_never_touches_another_providers_login()
     write(&file, &store(openai_entry("b@example.com", "acct-b")));
     let pi = rows(&accounts.list(false).await.unwrap(), HarnessId::Pi);
     assert_eq!(pi.len(), 3);
-    // One in use per provider group: b's ChatGPT, and the Copilot login.
     let in_use = |rows: &[AgentAccount], provider: &str| -> Vec<String> {
         rows.iter()
             .filter(|a| a.provider.as_deref() == Some(provider) && a.active)
@@ -3055,7 +2849,6 @@ fn copilot_sessions_name_their_own_api_and_models() {
         oauth::copilot_api_from_token("tid=1;exp=2").as_deref(),
         Some("https://api.individual.githubcopilot.com")
     );
-    // A token naming any other host is never sent there.
     assert_eq!(
         oauth::copilot_api_from_token("proxy-ep=proxy.evil.example;x"),
         None
@@ -3069,7 +2862,6 @@ fn copilot_sessions_name_their_own_api_and_models() {
         { "id": "a", "model_picker_enabled": false, "policy": { "state": "enabled" } },
         { "id": "b", "model_picker_enabled": false, "policy": { "state": "unconfigured" } },
     ]});
-    // An individual account whose picker flags are all off: pi's fallback.
     let (available, enable) = oauth::copilot_model_choices(&catalog, true).unwrap();
     assert_eq!(
         (available, enable),
@@ -3080,12 +2872,8 @@ fn copilot_sessions_name_their_own_api_and_models() {
     assert!(oauth::copilot_model_choices(&serde_json::json!({}), true).is_none());
 }
 
-// ── API keys (Pi, OpenCode, Hermes) ─────────────────────────────────────────
-
 const OR_KEY: &str = "sk-or-v1-0123456789abcdefZEROTESTkeyWXYZ";
 
-/// A mock provider that accepts `OR_KEY` (Bearer) on OpenRouter's key-info
-/// path and refuses anything else.
 async fn key_server() -> MockServer {
     MockServer::start(|method, path, _| match (method, path) {
         ("GET", "/api/v1/key") => (200, r#"{"data":{"label":"x"}}"#.into()),
@@ -3094,8 +2882,6 @@ async fn key_server() -> MockServer {
     .await
 }
 
-/// Everything zeron wrote for itself under `root` (slots, usage cache,
-/// pins…) and every file of the agents' stores, as one string.
 fn every_file(root: &Path) -> String {
     fn walk(dir: &Path, out: &mut String) {
         for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
@@ -3114,7 +2900,6 @@ fn every_file(root: &Path) -> String {
     out
 }
 
-/// Every log line (any level, any target) while `run` runs, as text.
 async fn logged<T>(run: impl std::future::Future<Output = T>) -> (T, String) {
     #[derive(Clone, Default)]
     struct Sink(Arc<Mutex<Vec<u8>>>);
@@ -3151,30 +2936,24 @@ async fn a_pi_api_key_is_checked_then_stored_as_pi_stores_it_and_never_shown_or_
 
     let (snapshot, log) = logged(accounts.add_api_key(HarnessId::Pi, "openrouter", OR_KEY, None)).await;
     let snapshot = snapshot.unwrap();
-    // Checked with the provider, once, before anything was written.
     assert_eq!(server.hits("GET /api/v1/key"), 1);
-    // Pi's own shape, beside the untouched ChatGPT login, owner-only.
     let live: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
     assert_eq!(live["openrouter"], serde_json::json!({ "type": "api_key", "key": OR_KEY }));
     assert_eq!(live["openai-codex"], chatgpt);
     #[cfg(unix)]
     assert_eq!(mode(&file), 0o600);
-    // Listed by its last four characters, in use, switchable.
     let key_row = rows(&snapshot, HarnessId::Pi)
         .into_iter()
         .find(|a| a.provider.as_deref() == Some("openrouter"))
         .unwrap();
-    // Unnamed: "API key" and its last four, over its provider.
     assert_eq!(key_row.email.as_deref(), Some("API key ···WXYZ"));
     assert_eq!(key_row.plan_label.as_deref(), Some("OpenRouter"));
     assert_eq!(key_row.auth_kind, Some(AgentAuthKind::ApiKey));
     assert!(key_row.active && key_row.switchable);
-    // Never in what the UI gets, never logged, never in its slot's id.
     let wire = serde_json::to_string(&snapshot).unwrap();
     assert!(!wire.contains(OR_KEY) && !wire.contains("ZEROTESTkey"), "{wire}");
     assert!(!log.contains(OR_KEY) && !log.contains("ZEROTESTkey"), "{log}");
-    // Its slot (for switching back) is the device's own, owner-only.
     let slot = accounts
         .read_slots(HarnessId::Pi)
         .into_iter()
@@ -3186,16 +2965,13 @@ async fn a_pi_api_key_is_checked_then_stored_as_pi_stores_it_and_never_shown_or_
         let slot_file = accounts.slots_dir(HarnessId::Pi).unwrap().join(format!("{}.json", slot.id));
         assert_eq!(mode(&slot_file), 0o600);
     }
-    // Usage is never probed with a key (no request carries it but the check).
     accounts.list(true).await.unwrap();
-    // (Only the ChatGPT login's usage was asked after.)
     assert_eq!(server.hits("GET /api/v1/key"), 1);
     assert!(
         lock(&server.hits).iter().all(|h| h == "GET /api/v1/key" || h == "GET /backend-api/wham/usage"),
         "{:?}",
         lock(&server.hits)
     );
-    // Removed like any login: the entry goes, the rest stays.
     let left = rows(&accounts.forget(HarnessId::Pi, &key_row.id).await.unwrap(), HarnessId::Pi);
     assert!(left.iter().all(|a| a.provider.as_deref() != Some("openrouter")));
     let live: serde_json::Value =
@@ -3209,7 +2985,6 @@ async fn a_refused_or_malformed_key_is_never_stored_echoed_or_sent_on() {
     let server = key_server().await;
     let tmp = tempfile::tempdir().unwrap();
     let (accounts, config) = accounts_with(tmp.path(), mocked(&server.base));
-    // The provider refuses it: said plainly, the key nowhere in the words.
     let wrong = "sk-or-v1-WRONGwrongWRONGwrong0000";
     let mocked_refusal = MockServer::start(|_, _, _| (401, format!(r#"{{"error":"bad key {}"}}"#, "sk-or-v1-WRONGwrongWRONGwrong0000"))).await;
     let (refusing, _) = accounts_with(tmp.path(), mocked(&mocked_refusal.base));
@@ -3220,8 +2995,6 @@ async fn a_refused_or_malformed_key_is_never_stored_echoed_or_sent_on() {
         .to_string();
     assert!(err.contains("didn't accept that key"), "{err}");
     assert!(!err.contains(wrong) && !err.contains("WRONG"), "{err}");
-    // Not a key at all (a Pi command, a variable, a sentence): refused
-    // before any request.
     for bad in ["!rm -rf ~", "$OPENROUTER_API_KEY", "sk-or v1 two words", "short", "-sk-or-flaglike"] {
         let err = accounts
             .add_api_key(HarnessId::Pi, "openrouter", bad, None)
@@ -3231,7 +3004,6 @@ async fn a_refused_or_malformed_key_is_never_stored_echoed_or_sent_on() {
         assert!(err.contains("doesn't look like"), "{bad}: {err}");
     }
     assert_eq!(server.hits("GET"), 0);
-    // A provider Zeron doesn't add keys for.
     assert!(accounts.add_api_key(HarnessId::Pi, "acme", OR_KEY, None).await.is_err());
     assert!(accounts.add_api_key(HarnessId::ClaudeCode, "anthropic", OR_KEY, None).await.is_err());
     assert!(!config.pi_agent_dir.join("auth.json").exists());
@@ -3255,7 +3027,6 @@ async fn opencode_keys_use_its_shape_and_opencode_2s_own_database_is_left_alone(
     #[cfg(unix)]
     assert_eq!(mode(&config.opencode_auth_file), 0o600);
 
-    // OpenCode 2.x reads its own database, not auth.json: refused, said so.
     let tmp2 = tempfile::tempdir().unwrap();
     let (accounts2, config2) = accounts_with(tmp2.path(), mocked(&server.base));
     let db = config2.opencode_auth_file.with_file_name("opencode.db");
@@ -3307,18 +3078,15 @@ echo 'Added openrouter credential #1: "api-key-1"'
     assert_eq!(std::fs::read_to_string(&seen).unwrap(), OR_KEY, "read from stdin");
     let hermes = rows(&snapshot, HarnessId::Hermes);
     assert_eq!(hermes.len(), 1);
-    // (Hermes' "api-key-1" is no name: it reads as an unnamed key.)
     assert_eq!(hermes[0].email.as_deref(), Some("API key ···WXYZ"));
     assert_eq!(hermes[0].plan_label.as_deref(), Some("OpenRouter"));
     assert!(!hermes[0].switchable);
     let wire = serde_json::to_string(&snapshot).unwrap();
     assert!(!wire.contains(OR_KEY), "{wire}");
     assert!(!log.contains(OR_KEY), "{log}");
-    // Hermes keeps it in its own store; zeron keeps no copy of its own.
     assert!(accounts.read_slots(HarnessId::Hermes).is_empty());
     assert!(!every_file(&config.data_dir).contains(OR_KEY));
 
-    // Hermes failing (even echoing the key): its words, the key blanked.
     let loud = script(
         tmp.path(),
         "hermes-loud",
@@ -3355,7 +3123,6 @@ async fn a_key_and_a_sign_in_of_one_provider_switch_between_each_other() {
     let claude = serde_json::json!({ "type": "oauth", "refresh": "rt-1", "access": "at-1", "expires": 1 });
     write(&file, &serde_json::json!({ "anthropic": claude }).to_string());
     let key = "sk-ant-api03-ZEROTESTanthropicKEYabcd";
-    // A Claude login is live: the key is saved beside it, not swapped in.
     let snapshot = accounts.add_api_key(HarnessId::Pi, "anthropic", key, None).await.unwrap();
     let anthropic: Vec<_> = rows(&snapshot, HarnessId::Pi)
         .into_iter()
@@ -3367,7 +3134,6 @@ async fn a_key_and_a_sign_in_of_one_provider_switch_between_each_other() {
     assert_eq!(live["anthropic"], claude);
     let key_row = anthropic.iter().find(|a| a.auth_kind == Some(AgentAuthKind::ApiKey)).unwrap();
     assert!(!key_row.active);
-    // Switched to: the key is the entry; and back: the Claude login again.
     accounts.activate(HarnessId::Pi, &key_row.id).await.unwrap();
     let live: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
@@ -3393,13 +3159,10 @@ async fn a_refresh_the_agent_made_since_the_last_list_is_kept_when_switching_awa
     );
     let pi = rows(&accounts.list(false).await.unwrap(), HarnessId::Pi);
     let a_id = pi.iter().find(|r| r.email.as_deref() == Some("a@example.com")).unwrap().id.clone();
-    // Pi refreshes b's login (a single-use refresh token, rotated) — and
-    // zeron switches before any list sees it.
     let mut rotated = openai_entry("b@example.com", "acct-b");
     rotated["refresh"] = serde_json::json!("refresh-acct-b-ROTATED");
     write(&file, &serde_json::json!({ "openai-codex": rotated }).to_string());
     accounts.activate(HarnessId::Pi, &a_id).await.unwrap();
-    // b's slot holds the rotated token, not the spent one.
     let b_slot = accounts
         .read_slots(HarnessId::Pi)
         .into_iter()
@@ -3434,8 +3197,6 @@ async fn claude_for_pi_signs_in_as_pis_own_login_on_this_device_or_for_another()
     let file = config.pi_agent_dir.join("auth.json");
     let chatgpt = openai_entry("a@example.com", "acct-a");
     write(&file, &serde_json::json!({ "openai-codex": chatgpt }).to_string());
-    // Started for another device (its browser finishes it): its callback is
-    // served to that device alone, and the provider rode with the request.
     let start = accounts
         .start_login_with(HarnessId::Pi, Some("anthropic"), Some("device-a"))
         .await
@@ -3445,7 +3206,6 @@ async fn claude_for_pi_signs_in_as_pis_own_login_on_this_device_or_for_another()
     assert_eq!(loopback_port(&start.url), Some(port));
     assert!(routes.is_registered(&start.login_id));
     let state = query_param(&start.url, "state");
-    // The device that caught the browser's redirect replays it here.
     let relayed = accounts
         .relay_callback(&start.login_id, "device-a", &format!("/callback?code=c-1&state={state}"))
         .await
@@ -3453,7 +3213,6 @@ async fn claude_for_pi_signs_in_as_pis_own_login_on_this_device_or_for_another()
     assert_eq!(relayed.status, 200);
     let polls = settle(&accounts, &start.login_id).await;
     assert_eq!(polls.last().unwrap().status, AgentLoginStatus::Done, "{polls:?}");
-    // Pi's own entry shape; the ChatGPT login beside it untouched.
     let live: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
     assert_eq!(live["anthropic"]["type"], "oauth");
@@ -3465,13 +3224,9 @@ async fn claude_for_pi_signs_in_as_pis_own_login_on_this_device_or_for_another()
     let claude = pi.iter().find(|a| a.provider.as_deref() == Some("anthropic")).unwrap();
     assert_eq!(claude.email.as_deref(), Some("ada@claude.test"));
     assert!(claude.active);
-    // Another device can't replay a login that isn't its own.
     assert!(!routes.is_registered(&start.login_id) || accounts.relay_callback(&start.login_id, "device-b", "/callback").await.is_err());
 }
 
-/// Anthropic's profile endpoint rate limited (a 429, as it answered on a
-/// real sign-in): the token response names the account, so Pi's Claude
-/// sign-in still finishes, and is still that account on the next list.
 #[tokio::test]
 async fn claude_for_pi_signs_in_when_the_profile_is_rate_limited() {
     let server = MockServer::start(|method, path, _body| match (method, path) {
@@ -3516,7 +3271,6 @@ async fn keys_are_named_by_default_or_as_asked_renamed_and_two_keys_stay_two_row
     let tmp = tempfile::tempdir().unwrap();
     let (accounts, config) = accounts_with(tmp.path(), mocked(&server.base));
     let second = "sk-or-v1-9876543210fedcbaZEROTESTkeyA1B2";
-    // The first unnamed: its provider and last four. The second named.
     accounts.add_api_key(HarnessId::Pi, "openrouter", OR_KEY, None).await.unwrap();
     let snapshot = accounts
         .add_api_key(HarnessId::Pi, "openrouter", second, Some("  Work  "))
@@ -3530,40 +3284,28 @@ async fn keys_are_named_by_default_or_as_asked_renamed_and_two_keys_stay_two_row
     let first = keys.iter().find(|a| a.email.as_deref() == Some("API key ···WXYZ")).unwrap();
     assert_eq!(first.plan_label.as_deref(), Some("OpenRouter"));
     let work = keys.iter().find(|a| a.email.as_deref() == Some("Work")).unwrap();
-    // Named: the last four nowhere (the name tells it apart).
     assert_eq!(work.plan_label.as_deref(), Some("OpenRouter · API key"));
-    // One in use for the provider (the first: the second came beside it).
     assert!(first.active && !work.active);
-    // Live, the second is still the first's (the name changes nothing live).
     let live: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(config.pi_agent_dir.join("auth.json")).unwrap()).unwrap();
     assert_eq!(live["openrouter"]["key"], OR_KEY);
 
-    // Renamed, no key asked; kept across lists (the agent's store has no
-    // name, the slot does).
     let renamed = accounts.rename_account(HarnessId::Pi, &first.id, "Personal").await.unwrap();
     assert!(rows(&renamed, HarnessId::Pi).iter().any(|a| a.id == first.id && a.email.as_deref() == Some("Personal")));
     let again = rows(&accounts.list(false).await.unwrap(), HarnessId::Pi);
     assert!(again.iter().any(|a| a.id == first.id && a.email.as_deref() == Some("Personal")));
-    // A name never looks like a key — whichever key (the check never reads
-    // this one: a refusal must say nothing about it).
     for keylike in ["my sk-or-v1-0123 key", "ZEROTESTkeyWXYZ0123456", OR_KEY, "AIzaSyB", "work xai-123"] {
         let err = accounts.rename_account(HarnessId::Pi, &first.id, keylike).await.unwrap_err();
         assert!(err.to_string().contains("looks like a key"), "{keylike}: {err}");
     }
     assert!(accounts.add_api_key(HarnessId::Pi, "openrouter", OR_KEY, Some("sk-or-test")).await.is_err());
-    // A short run that happens to be in the key is just a name: no answer
-    // depends on the key's contents.
     for short in ["0123", "v1-0123", "WXYZ team"] {
         accounts.rename_account(HarnessId::Pi, &first.id, short).await.unwrap();
     }
-    // Emptied: its default name again.
     let reset = accounts.rename_account(HarnessId::Pi, &first.id, "  ").await.unwrap();
     assert!(rows(&reset, HarnessId::Pi).iter().any(|a| a.id == first.id
         && a.email.as_deref() == Some("API key ···WXYZ")
         && a.plan_label.as_deref() == Some("OpenRouter")));
-    // A login isn't renamed (it goes by its own address); a stranger's id
-    // is no path.
     write(
         &config.pi_agent_dir.join("auth.json"),
         &serde_json::json!({ "openai-codex": openai_entry("a@example.com", "acct-a"), "openrouter": { "type": "api_key", "key": OR_KEY } }).to_string(),
@@ -3572,7 +3314,6 @@ async fn keys_are_named_by_default_or_as_asked_renamed_and_two_keys_stay_two_row
     let login = pi.iter().find(|a| a.provider.as_deref() == Some("openai-codex")).unwrap();
     assert!(accounts.rename_account(HarnessId::Pi, &login.id, "Mine").await.is_err());
     assert!(accounts.rename_account(HarnessId::Pi, "../../etc/passwd", "x").await.is_err());
-    // The names travel in the list; no key ever does.
     let wire = serde_json::to_string(&accounts.list(false).await.unwrap()).unwrap();
     assert!(!wire.contains("ZEROTESTkey"), "{wire}");
 }
@@ -3600,7 +3341,6 @@ printf '{"credential_pool":{"openrouter":[{"id":"k9","label":"Work","auth_type":
         .unwrap();
     let hermes = rows(&snapshot, HarnessId::Hermes);
     assert_eq!(hermes[0].email.as_deref(), Some("Work"));
-    // Hermes names its own: not renamed here.
     assert!(accounts.rename_account(HarnessId::Hermes, &hermes[0].id, "Other").await.is_err());
 }
 
@@ -3618,12 +3358,10 @@ async fn hermes_lists_only_what_hermes_itself_would_use() {
                       "source": "device_code",
                       "access_token": chatgpt_access("first@example.com", "acct-1", "pro") },
                 ],
-                // Borrowed from the GitHub CLI: Hermes never picks it.
                 "copilot": [
                     { "id": "g1", "label": "gh auth token", "auth_type": "oauth", "priority": 0,
                       "source": "gh_cli", "access_token": "gho_borrowed" },
                 ],
-                // Seeded from a variable: counted only while it holds a key.
                 "deepseek": [
                     { "id": "d1", "label": "DEEPSEEK_API_KEY", "auth_type": "api_key", "priority": 0,
                       "source": "env:ZERON_TEST_HERMES_DEEPSEEK", "access_token": "sk-ds" },
@@ -3640,7 +3378,6 @@ async fn hermes_lists_only_what_hermes_itself_would_use() {
     let hermes = rows(&accounts.list(false).await.unwrap(), HarnessId::Hermes);
     let providers: Vec<_> = hermes.iter().map(|a| a.provider.clone().unwrap()).collect();
     assert_eq!(providers, ["openai-codex", "deepseek"]);
-    // One per provider, each in use for its provider's models; none switchable.
     assert!(hermes.iter().all(|a| a.active && !a.switchable));
 }
 
@@ -3694,7 +3431,6 @@ fn a_keys_name_is_judged_without_the_key() {
 
 #[tokio::test]
 async fn a_switch_over_a_login_it_cant_identify_is_refused_and_the_login_kept() {
-    // Claude's profile call rate limited: the live login goes unidentified.
     let server = MockServer::start(|method, path, _| match (method, path) {
         ("GET", "/v1/models") => (200, r#"{"data":[]}"#.into()),
         ("GET", "/api/oauth/profile") => (429, r#"{"error":"rate_limited"}"#.into()),
@@ -3716,7 +3452,6 @@ async fn a_switch_over_a_login_it_cant_identify_is_refused_and_the_login_kept() 
         .unwrap();
     let err = accounts.activate(HarnessId::Pi, &key_row.id).await.unwrap_err();
     assert!(err.to_string().contains("Couldn't confirm the login in use"), "{err}");
-    // The login no slot holds is still Pi's, untouched.
     let live: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
     assert_eq!(live["anthropic"], claude);

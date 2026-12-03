@@ -1,13 +1,7 @@
--- Connect GitHub, mounted on its own with GitHub made up here (no engine in
--- a test host): the step tests/providers_stability.test.luau drives. The
--- host's calls (account/github) are stubbed; `ui.command`s change what the
--- engine would report (the repositories GitHub lets Cloud see, the account).
-
 ui.theme.strict("warn")
 local ds = require("@ds")
 ds.setup()
 local github = require("@account/github")
--- (A component, as the app's step is built inside one.)
 local step = ui.component(require("@screens/onboarding/github"))
 
 local stub = github :: any

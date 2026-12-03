@@ -1,24 +1,3 @@
-/**
- * Member cards over HTTP. A card needs a username, and a username is claimed
- * once: there is no self-service rename, and operators fix mistakes through
- * `/admin/usernames` (user-directory.ts).
- *
- * Public, routed before the bearer gate (every route through card-gate.ts):
- *   GET /cards/:username          — a card as JSON, CORS-open
- *   GET /c/:username              — a card's page (`zeron.sh/c/*` and `/@*` route
- *                                   here; `/@:username` is the same page): the
- *                                   card drawn by apps/card-web, with X's Player Card
- *                                   and Open Graph tags, so a post shows it
- *   GET /@:username/player        — the card alone, the iframe X shows in a post
- *   GET /@:username/card.png      — its still picture (card-image.ts)
- * The pages' script, style, fonts and art are static assets at /card/*.
- *
- * Signed in, routed after the gate, so a Cloud runner's token is refused
- * (runner-policy.ts): the user id is always the token's `sub`, never input.
- *   GET  /username                  — the caller's username, or null
- *   GET  /username/check?username=  — {available, reason?: invalid|reserved|taken}
- *   POST /username {username}       — claim; a repeat of the same claim succeeds
- */
 import { renderPlayer, renderShare, urlsFor } from "../../apps/card-web/site/pages.mjs";
 import type { Verified } from "./auth";
 import { CARD_TTL_SECONDS, MISSING_CARD_TTL_SECONDS, cacheCard, cachedCard, forgetCard } from "./card-cache";
@@ -31,28 +10,17 @@ import { userDirectoryStub, type PublicCard } from "./user-directory";
 
 const MAX_CLAIM_BODY = 1024;
 
-// `/c/name` is the address a card goes by (c for card): an `@` at the start of
-// a pasted link reads as a mention in many apps, which then miss the rest of
-// it. `/@name` answers too.
 const PAGE_PATH = /^\/(?:@|%40|c\/)/i;
-/** `/c/name` or `/@name`, each with `/player` or `/card.png` after it. */
 const PAGE_NAME = /^\/(?:@|%40|c\/)([^/]*)(?:\/(player|card\.png))?\/?$/i;
 
-/** The X handle the share page names as the card's site. */
 const X_SITE = "@zeron";
 
-/** What the pages may load: their own script, style, fonts and art, no
- * inline script; the player may be framed by X (and ourselves), the page
- * by ourselves alone. */
 const PAGE_SOURCES = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'";
 export const PAGE_CSP = `${PAGE_SOURCES}; frame-ancestors 'self'`;
 export const PLAYER_CSP = `${PAGE_SOURCES}; frame-ancestors 'self' https://x.com https://*.x.com https://twitter.com https://*.twitter.com`;
 
 const unavailable = (): Response => jsonError(503, "unavailable", "The user directory isn't set up on this server.");
 
-/** A card's HTML, as apps/card-web renders it: the share page or the player
- * (`kind`), from the request's own origin, so staging's pages name staging's
- * player and picture and zeron.sh's name zeron.sh's. */
 const cardPage = (card: PublicCard, kind: "page" | "player", site: string): Response => {
   const urls = urlsFor(card, site);
   const html = kind === "player" ? renderPlayer(card, urls) : renderShare(card, urls, { site: X_SITE });
@@ -68,7 +36,6 @@ const cardPage = (card: PublicCard, kind: "page" | "player", site: string): Resp
   });
 };
 
-/** A page for a name no one holds: plain, and not for search engines. */
 const missingPage = (): Response =>
   new Response(
     `<!doctype html>
@@ -108,8 +75,6 @@ const cardJson = (card: PublicCard | null): Response =>
     }
   });
 
-/** `/cards/:username`, `/@:username`, `/@:username/player` and
- * `/@:username/card.png`; undefined when none of these. */
 export const handlePublicCardRoute = async (
   request: Request,
   env: Env,
@@ -143,7 +108,6 @@ export const handlePublicCardRoute = async (
   return cardPage(card, kind, url.origin);
 };
 
-/** `/username[/check]`, past the bearer gate; undefined when neither. */
 export const handleUsernameRoute = async (
   request: Request,
   env: Env,
@@ -178,7 +142,6 @@ export const handleUsernameRoute = async (
   const claimed = await directory.claimUsername(auth.userId, username, CARD_SCENES);
   switch (claimed.error) {
     case undefined:
-      // A cached "no one has this" would hide the new card.
       await forgetCard(username);
       return json(claimed.card);
     case "rate_limited":
@@ -189,7 +152,6 @@ export const handleUsernameRoute = async (
     case "username_retired":
       return jsonError(409, "username_taken", "That username is taken.");
     case "unknown_user":
-      // Sign-up and its webhook race; the client can retry.
       return jsonError(409, "not_ready", "Your account is still being set up. Try again in a moment.");
     case "deleted_user":
       return jsonError(403, "deleted_user", "This account has been deleted.");

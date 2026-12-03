@@ -1,9 +1,5 @@
 name: Preview networking
 
-# Called by ci.yml when edge/ changes. The Rust networking tests run in
-# core-tests (ui-tests.yml, Linux) and macos-native (macos.yml); this keeps the
-# edge coordinator and the credential vault (edge/vault, its own package), in
-# one job: each takes seconds, a runner of its own cost more than the tests.
 on:
   workflow_call:
     inputs:

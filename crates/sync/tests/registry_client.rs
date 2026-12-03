@@ -1,8 +1,3 @@
-//! RegistryClient integration tests against the in-process mock server
-//! (`registry::mock_server`), which runs the SAME merge fn as the client and
-//! speaks the DO's JSON WS protocol. TS↔Rust interop is proven separately by
-//! the `--ignored` live-edge test (registry_edge.rs) and scripts/e2e-smoke.sh.
-
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -78,7 +73,6 @@ async fn two_clients_converge_and_stream_live_updates() {
     let doc_a = new_doc("dev-a");
     let doc_b = new_doc("dev-b");
 
-    // A writes while OFFLINE; the batches queue locally.
     {
         let mut doc = doc_a.lock().unwrap();
         doc.upsert_device(&device("dev-a")).unwrap();
@@ -93,13 +87,11 @@ async fn two_clients_converge_and_stream_live_updates() {
     wait_until(|| doc_a.lock().unwrap().pending_len() == 0).await;
     assert_eq!(server.row_count(), 2);
 
-    // B joins fresh and receives the full state.
     let client_b = RegistryClient::connect(&server.url(), doc_b.clone(), "dev-b")
         .await
         .expect("b connects");
     wait_until(|| doc_b.lock().unwrap().read_chats().unwrap().len() == 1).await;
 
-    // Live propagation: B renames, A observes.
     {
         let mut doc = doc_b.lock().unwrap();
         assert!(doc.rename_chat("chat-1", "from b").unwrap());
@@ -115,7 +107,6 @@ async fn two_clients_converge_and_stream_live_updates() {
     })
     .await;
 
-    // Working-status flip propagates the other way.
     {
         let mut doc = doc_a.lock().unwrap();
         doc.upsert_session(&Session {
@@ -167,7 +158,6 @@ async fn cursor_delta_sync_on_reconnect() {
     let cursor_before = doc_a.lock().unwrap().cursor();
     assert!(cursor_before > 0);
 
-    // While A is away, B lands more rows.
     let doc_b = new_doc("dev-b");
     {
         let mut doc = doc_b.lock().unwrap();
@@ -181,7 +171,6 @@ async fn cursor_delta_sync_on_reconnect() {
     wait_until(|| doc_b.lock().unwrap().pending_len() == 0).await;
     client_b.shutdown().await;
 
-    // A reconnects with its cursor and catches up via the delta.
     let client_a = RegistryClient::connect(&server.url(), doc_a.clone(), "dev-a")
         .await
         .expect("a reconnects");
@@ -205,8 +194,6 @@ async fn unacked_writes_replay_idempotently_after_reconnect() {
     wait_until(|| doc.lock().unwrap().pending_len() == 0).await;
     let seq_before = server.seq();
 
-    // Simulate an ack lost to a dropped connection: mark the pending batch
-    // un-flighted and replay it through a fresh session.
     {
         let mut d = doc.lock().unwrap();
         d.rename_chat("chat-1", "replayed").unwrap();
@@ -217,10 +204,6 @@ async fn unacked_writes_replay_idempotently_after_reconnect() {
     assert_eq!(seq_after_first, seq_before + 1);
     client.shutdown().await;
 
-    // Manually re-enqueue the same logical write (same value, fresh clock
-    // would win; instead we assert the SERVER state is unchanged when the
-    // exact same batch replays — covered at the merge layer — and that a
-    // reconnect with nothing pending doesn't grow seq).
     let client = RegistryClient::connect(&server.url(), doc.clone(), "dev-a")
         .await
         .expect("reconnects");
@@ -256,12 +239,9 @@ async fn server_wipe_reseeds_from_client_rows() {
     assert_eq!(server.row_count(), 2);
     client.shutdown().await;
 
-    // Operator wipe: rows gone, seq back to 0.
     server.reset();
     assert_eq!(server.row_count(), 0);
 
-    // The client reconnects, detects the seq regression, and re-seeds —
-    // automatically, with the data intact.
     let client = RegistryClient::connect(&server.url(), doc.clone(), "dev-a")
         .await
         .expect("reconnects");
@@ -275,7 +255,6 @@ async fn server_wipe_reseeds_from_client_rows() {
             .and_then(|v| v.as_str()),
         Some("kept title")
     );
-    // And the local view never flickered.
     assert_eq!(doc.lock().unwrap().read_chats().unwrap().len(), 1);
     client.shutdown().await;
 }
@@ -295,7 +274,6 @@ async fn gc_floor_forces_full_resync() {
     wait_until(|| doc_a.lock().unwrap().pending_len() == 0).await;
     client.shutdown().await;
 
-    // B pushes more rows; then the server GC-jumps past A's cursor.
     let doc_b = new_doc("dev-b");
     {
         let mut d = doc_b.lock().unwrap();
@@ -329,7 +307,6 @@ async fn presence_beats_reach_peers() {
         .expect("b connects");
     client_a.set_presence(123_456);
     wait_until(|| client_b.presence().get("dev-a") == Some(&123_456)).await;
-    // And the hello reply carries existing presence to late joiners.
     let doc_c = new_doc("dev-c");
     let client_c = RegistryClient::connect(&server.url(), doc_c, "dev-c")
         .await
@@ -355,7 +332,6 @@ async fn probe_answers_and_stats_flow() {
     tokio::time::sleep(Duration::from_millis(200)).await;
     let after = client.stats();
     assert_eq!(after.probes, before.probes + 1);
-    // The probe was answered — no disconnect happened.
     assert!(after.connected);
     assert_eq!(after.disconnects, 0);
     drop(events);
@@ -368,7 +344,6 @@ async fn persisted_doc_survives_restart_with_docs_store() {
     let dir = tempfile::tempdir().unwrap();
     let store = DocsStore::open(dir.path()).unwrap();
 
-    // Session 1: write, sync, persist, "shut down".
     let doc = new_doc("dev-a");
     {
         let mut d = doc.lock().unwrap();
@@ -381,15 +356,13 @@ async fn persisted_doc_survives_restart_with_docs_store() {
     wait_until(|| doc.lock().unwrap().pending_len() == 0).await;
     {
         let mut d = doc.lock().unwrap();
-        d.rename_chat("chat-1", "offline rename").unwrap(); // will stay unacked
+        d.rename_chat("chat-1", "offline rename").unwrap();
         let bytes = d.to_bytes().unwrap();
         store.save_snapshot(REGISTRY_DOC_ID, &bytes).unwrap();
-        // Roll back the rename's push by dropping the connection first.
         d.mark_disconnected();
     }
     client.shutdown().await;
 
-    // Session 2: restore, reconnect — the offline rename pushes.
     let bytes = store
         .load_snapshot(REGISTRY_DOC_ID)
         .unwrap()
@@ -416,9 +389,6 @@ async fn persisted_doc_survives_restart_with_docs_store() {
 
 #[tokio::test]
 async fn churn_stays_bounded_no_history_growth() {
-    // The wedge regression: 2,000 status flips on the same row must leave the
-    // server with ONE row and delta-syncing clients with tiny catch-ups —
-    // history is discarded the moment it stops being true.
     let server = MockRegistryServer::start().await;
     let doc = new_doc("dev-a");
     {
@@ -455,17 +425,14 @@ async fn churn_stays_bounded_no_history_growth() {
         }
         if i % 100 == 0 {
             client.nudge();
-            // Let the queue drain periodically so the test bounds memory too.
             wait_until(|| doc.lock().unwrap().pending_len() == 0).await;
         }
     }
     client.nudge();
     wait_until(|| doc.lock().unwrap().pending_len() == 0).await;
-    // 2,001 writes → 2 rows. No log, no replay, nothing to compact.
     assert_eq!(server.row_count(), 2);
     client.shutdown().await;
 
-    // A fresh device catches up with 2 rows, not 2,001 updates.
     let doc_b = new_doc("dev-b");
     let client_b = RegistryClient::connect(&server.url(), doc_b.clone(), "dev-b")
         .await
@@ -507,12 +474,6 @@ async fn applied_events_fire_for_republish() {
     client_b.shutdown().await;
 }
 
-/// HTTPS-transport seam for the pure-offline tests below: pulls answer with
-/// an empty delta; the FIRST push ack comes back unreadable (a captive
-/// portal / proxy interposing on the response body), later pushes ack
-/// properly. The regression: an unreadable ack used to be silently ignored,
-/// leaving the batch marked in-flight — and with no socket session there is
-/// no disconnect to un-mark it, so the write was stranded until restart.
 struct FlakyAckTransport {
     push_calls: Arc<std::sync::atomic::AtomicU64>,
 }
@@ -554,7 +515,6 @@ async fn unreadable_http_ack_retries_instead_of_stranding_the_batch() {
         d.upsert_chat(&chat("chat-1", "dev-a")).unwrap();
         assert_eq!(d.pending_len(), 1);
     }
-    // The WS side never connects (dead port): every sync runs over HTTPS.
     let client = RegistryClient::connect_via_transport(
         Arc::new(zeron_sync::StaticUrl("ws://127.0.0.1:1/ws".into())),
         doc.clone(),
@@ -567,17 +527,12 @@ async fn unreadable_http_ack_retries_instead_of_stranding_the_batch() {
     .await
     .expect("transport clients construct immediately");
 
-    // Cycle 1 push gets the unreadable ack; the batch must become pushable
-    // again so a later cycle (here: the next dial backoff) retries and the
-    // proper ack clears it.
     wait_until(|| doc.lock().unwrap().pending_len() == 0).await;
     assert!(
         push_calls.load(std::sync::atomic::Ordering::SeqCst) >= 2,
         "the stranded batch must be re-pushed after the unreadable ack"
     );
 
-    // The empty pulls also latched the synced flag — server truth has been
-    // heard this process even though no socket ever joined.
     let stats = client.stats();
     assert!(stats.synced, "HTTP pull apply must latch synced");
     assert!(!stats.connected, "no WS session ever joined");

@@ -1,33 +1,8 @@
--- The changed files of a commit or a pull request as one list, drawn for
--- the worst case: a thousand files. Zeron's own Changes panel is a single
--- virtualized list at line granularity (changes.rs: every file header,
--- hunk header and line a row of its own; a folded file keeps no body
--- rows), and this does the same with `ui.list`, so a thousand files cost
--- what the visible slice costs. The list stands in a card of its own with
--- what there is as the card's head (the count, the lines, a commit's
--- stage-all box) and the filter under it; in the list, the folders as
--- headers that fold, each file a row; at a pane's width a file opens its
--- diff in place under its row (one scroll surface: the list never pushes
--- anything else away), and at the window's width a file is chosen for the
--- diff beside the list. The card's scrollbar is the app's rail, over the
--- rows while they scroll and gone otherwise.
---
--- `Changes.panel { files, filter, lead, extra, narrow, folded, open,
--- chosen, on_choose, box, after, on_comment, reveal, offset, on_frame }`
--- is the card; `Changes.list { … }` the list alone; `Changes.files(many)`
--- the files, four or a thousand.
---
--- The list itself is the design system's (ds/git_changes), which the GitHub
--- plugin draws from too; this file is the journey's files (four, or a
--- thousand) and each open file's diff (badge.luau's two hunks).
-
 local Changes = require("@ds/git_changes")
 local git = require("@demos/git_parts")
 
 local M = {}
 
--- Whether the pages show a thousand files (the demo's switch, in the Git
--- window beside the width's).
 M.many = git.many
 
 M.HEAD, M.GROUP, M.FILE, M.HUNK, M.LINE = Changes.HEAD, Changes.GROUP, Changes.FILE, Changes.HUNK, Changes.LINE
@@ -39,8 +14,6 @@ export type Panel = Changes.Panel
 M.totals = Changes.totals
 M.count = Changes.count
 
--- A thousand files, the same every time: real-looking paths over the
--- repository's own folders, each with a status and its lines.
 local DIRS = {
 	"crates/ui/src",
 	"crates/ui/src/settings",
@@ -103,12 +76,10 @@ for _, f in git.FILES do
 end
 local MANY = thousand()
 
--- The files: four, or a thousand.
 function M.files(many: boolean): { File }
 	return if many then MANY else FEW
 end
 
--- Every open file's diff is badge.luau's, as the pages have it.
 local function with_lines<T>(props: T): T
 	local p = table.clone(props :: any)
 	if not p.lines then
