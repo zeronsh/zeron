@@ -40,7 +40,7 @@ import {
   type AdminSession
 } from "./admin-auth";
 import { openAdminSecret, sealAdminSecret } from "./admin-crypto";
-import { ensureAdminHardeningSchema } from "./admin-schema";
+import { AdminSchemaNotReadyError, assertAdminHardeningSchemaReady } from "./admin-schema";
 import type { Env } from "./env";
 import { getUser, listOrgs, WorkOsAuthFailed } from "./workos";
 
@@ -324,7 +324,7 @@ export const resolveAdminMcpAuth = async (
   }
   let revoked: { revoked: number } | null;
   try {
-    await ensureAdminHardeningSchema(env.ERRORS_DB);
+    await assertAdminHardeningSchemaReady(env.ERRORS_DB);
     revoked = await env.ERRORS_DB.prepare(
       `SELECT 1 AS revoked FROM admin_oauth_refresh_families
        WHERE family_id = ?1 AND revoked_at IS NOT NULL
@@ -753,7 +753,12 @@ export const handleAdminOAuthRoute = async (
         "set-cookie": clearConsentHeader
       });
     }
-    await ensureAdminHardeningSchema(env.ERRORS_DB);
+    try {
+      await assertAdminHardeningSchemaReady(env.ERRORS_DB);
+    } catch (err) {
+      const msg = err instanceof AdminSchemaNotReadyError ? err.message : "Database schema is not ready.";
+      return errorPage("Database migration required", msg, 503, "", { "set-cookie": clearConsentHeader });
+    }
 
     // Issue a purely random opaque authorization code; store only its SHA-256 digest
     // and AES-256-GCM sealed grant payload in D1 so WorkOS identity PII never appears in callback URLs.
@@ -802,7 +807,12 @@ export const handleAdminOAuthRoute = async (
     if (!env.ERRORS_DB) {
       return oauthError("server_error", "ERRORS_DB is not configured on this Worker.", 503);
     }
-    await ensureAdminHardeningSchema(env.ERRORS_DB);
+    try {
+      await assertAdminHardeningSchemaReady(env.ERRORS_DB);
+    } catch (err) {
+      const msg = err instanceof AdminSchemaNotReadyError ? err.message : "Database schema is not ready.";
+      return oauthError("temporarily_unavailable", msg, 503);
+    }
     const params = await parseTokenParams(request);
     if (!params) {
       return oauthError("invalid_request", "Could not parse token request body.");

@@ -11,7 +11,7 @@
  *   sandboxed iframe (`/r/<slug>`).
  */
 import { pageAssetKey, pageBlobKey, publicPagesOrigin, serveSandboxedPageHtml } from "./admin-pages";
-import { ensureAdminHardeningSchema } from "./admin-schema";
+import { AdminSchemaNotReadyError, assertAdminHardeningSchemaReady } from "./admin-schema";
 import type { Env } from "./env";
 import { servePagesKit } from "./pages-kit";
 
@@ -314,7 +314,17 @@ export const handlePublicPagesHost = async (
 
   // GET /a/:assetId — uploaded media assets, strictly gated by active public page's live version
   if (parts.length === 2 && parts[0] === "a" && parts[1] && /^as_[a-f0-9]{12,32}$/.test(parts[1])) {
-    await ensureAdminHardeningSchema(env.ERRORS_DB);
+    try {
+      await assertAdminHardeningSchemaReady(env.ERRORS_DB);
+    } catch (err) {
+      if (err instanceof AdminSchemaNotReadyError) {
+        return new Response("Service Unavailable", {
+          status: 503,
+          headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" }
+        });
+      }
+      throw err;
+    }
     const assetRow = await env.ERRORS_DB.prepare(
       `SELECT a.id, a.content_type, a.r2_key, a.created_at
        FROM admin_page_assets a

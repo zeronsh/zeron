@@ -1181,59 +1181,90 @@ export const tryCarryReviewAcrossRebaseService = async (
 
   if (autoPost) {
     const writeTok = await getBotTokenForRepo(env, { repo: options.repo, permissions: "write" });
-    if (writeTok.ok) {
-      const md = formatGitHubReviewMarkdown({
-        grade: prior.grade ?? "—",
-        score: prior.score ?? 0,
-        penalty: prior.penalty ?? 0,
-        riskTier: prior.risk_tier,
-        headSha: currentHeadSha,
-        mode: priorMode,
-        coverage: carriedCoverage,
-        summary: prior.summary ?? "Carried forward from previous review after verifying identical commit patches.",
-        findings: priorFindings,
-        droppedCount: priorDropped.length,
-        boatVmUsed: false,
-        usage: null,
-        model: prior.model,
-        adminUrl: `${adminOrigin}/prs/${options.repo}/${options.prNumber}`
+    if (!writeTok.ok) {
+      steps.push({
+        ts: nowMs,
+        stage: "posting",
+        message: "Auto-post to GitHub unavailable",
+        detail: writeTok.error
       });
-      const hasVerifiedP0 = priorFindings.some((f) => f.severity === "P0" && f.verified);
-      const posted = await submitGitHubPullReview(writeTok.token, options.repo, options.prNumber, {
-        commitId: currentHeadSha,
-        body: md,
-        event: hasVerifiedP0 ? "REQUEST_CHANGES" : "COMMENT"
-      });
-      if (posted.ok) {
-        postedToGithubAt = nowMs;
-        postedReviewId = String(posted.id);
-        postedBy = posted.login || "zeronsh[bot]";
+    } else {
+      const prePostPr = await fetchSinglePullRequest(writeTok.token, options.repo, options.prNumber);
+      if (
+        !prePostPr.ok ||
+        prePostPr.pr.headSha !== currentHeadSha ||
+        (currentBaseSha && prePostPr.pr.baseSha !== currentBaseSha)
+      ) {
         steps.push({
           ts: nowMs,
           stage: "posting",
-          message: `Posted carried review to GitHub on ${currentHeadSha.slice(0, 8)} as ${postedBy}`
+          message: prePostPr.ok
+            ? `Skipped GitHub auto-post: PR revision moved during rebase carry (${currentHeadSha.slice(0, 8)} → ${prePostPr.pr.headSha.slice(0, 8)})`
+            : "Skipped GitHub auto-post: unable to verify current PR revision",
+          ...(prePostPr.ok ? {} : { detail: prePostPr.error })
         });
-        await env.ERRORS_DB.prepare(
-          `INSERT INTO admin_pr_comments
-             (id, repo, pr_number, github_comment_id, kind, author_login, author_avatar, body, review_state, html_url, posted_via_admin, created_at, updated_at)
-           VALUES (?, ?, ?, ?, 'review', ?, ?, ?, ?, ?, 1, ?, ?)
-           ON CONFLICT(id) DO UPDATE SET body = excluded.body, updated_at = excluded.updated_at`
-        )
-          .bind(
-            `gh_review_${posted.id}`,
-            options.repo,
-            options.prNumber,
-            posted.id,
-            postedBy,
-            posted.avatarUrl,
-            md,
-            posted.effectiveEvent ?? (hasVerifiedP0 ? "REQUEST_CHANGES" : "COMMENT"),
-            posted.htmlUrl,
-            nowMs,
-            nowMs
+      } else {
+        const md = formatGitHubReviewMarkdown({
+          grade: prior.grade ?? "—",
+          score: prior.score ?? 0,
+          penalty: prior.penalty ?? 0,
+          riskTier: prior.risk_tier,
+          headSha: currentHeadSha,
+          mode: priorMode,
+          coverage: carriedCoverage,
+          summary: prior.summary ?? "Carried forward from previous review after verifying identical commit patches.",
+          findings: priorFindings,
+          droppedCount: priorDropped.length,
+          boatVmUsed: false,
+          usage: null,
+          model: prior.model,
+          adminUrl: `${adminOrigin}/prs/${options.repo}/${options.prNumber}`
+        });
+        const hasVerifiedP0 = priorFindings.some((f) => f.severity === "P0" && f.verified);
+        const posted = await submitGitHubPullReview(writeTok.token, options.repo, options.prNumber, {
+          commitId: currentHeadSha,
+          body: md,
+          event: hasVerifiedP0 ? "REQUEST_CHANGES" : "COMMENT",
+          requireCommitPin: true
+        });
+        if (posted.ok) {
+          postedToGithubAt = nowMs;
+          postedReviewId = String(posted.id);
+          postedBy = posted.login || "zeronsh[bot]";
+          steps.push({
+            ts: nowMs,
+            stage: "posting",
+            message: `Posted carried review to GitHub on ${currentHeadSha.slice(0, 8)} as ${postedBy}`
+          });
+          await env.ERRORS_DB.prepare(
+            `INSERT INTO admin_pr_comments
+               (id, repo, pr_number, github_comment_id, kind, author_login, author_avatar, body, review_state, html_url, posted_via_admin, created_at, updated_at)
+             VALUES (?, ?, ?, ?, 'review', ?, ?, ?, ?, ?, 1, ?, ?)
+             ON CONFLICT(id) DO UPDATE SET body = excluded.body, updated_at = excluded.updated_at`
           )
-          .run()
-          .catch(() => undefined);
+            .bind(
+              `gh_review_${posted.id}`,
+              options.repo,
+              options.prNumber,
+              posted.id,
+              postedBy,
+              posted.avatarUrl,
+              md,
+              posted.effectiveEvent ?? (hasVerifiedP0 ? "REQUEST_CHANGES" : "COMMENT"),
+              posted.htmlUrl,
+              nowMs,
+              nowMs
+            )
+            .run()
+            .catch(() => undefined);
+        } else {
+          steps.push({
+            ts: nowMs,
+            stage: "posting",
+            message: "Auto-post to GitHub failed",
+            detail: posted.error
+          });
+        }
       }
     }
   }
@@ -1244,28 +1275,32 @@ export const tryCarryReviewAcrossRebaseService = async (
     message: `Carried ${prior.grade ?? "—"} (${prior.score ?? 0}/5) across rebase without re-running LLM ($0.00)`
   });
 
-  await env.ERRORS_DB.prepare(
-    `INSERT INTO admin_pr_reviews
-       (id, repo, pr_number, head_sha, base_sha, status, stage, mode, focus, model, provider,
-        risk_tier, specialists_json, coverage_json, diff_patch_id, commit_patch_ids_json,
-        carried_from_review_id, carried_from_head_sha,
-        use_boat_vm, boat_sandbox_id, boat_vm_status, boat_logs_json,
-        summary, pr_impact, score, grade, penalty,
-        findings_json, dropped_findings_json, resolved_json, steps_json,
-        input_tokens, cached_input_tokens, output_tokens, reasoning_tokens, total_tokens, llm_calls, estimated_cost_usd,
-        error_message, triggered_by_user_id, triggered_by_email,
-        posted_to_github_at, posted_review_id, posted_by, created_at, started_at, completed_at)
-     VALUES (?, ?, ?, ?, ?, 'completed', 'completed', ?, ?, ?, ?,
-             ?, ?, ?, ?, ?,
-             ?, ?,
-             0, NULL, 'unused', '[]',
-             ?, ?, ?, ?, ?,
-             ?, ?, ?, ?,
-             0, 0, 0, 0, 0, 0, 0,
-             NULL, ?, ?,
-             ?, ?, ?, ?, ?, ?)`
-  )
-    .bind(
+  const counts = gradeFindings(priorFindings).counts;
+  // Insert the carried review, conditionally promote the PR summary ONLY if the PR row still
+  // matches both verified SHAs and no newer completed review won, and update review_count in one
+  // atomic D1 batch without ever overwriting admin_pull_requests.head_sha / base_sha.
+  await env.ERRORS_DB.batch([
+    env.ERRORS_DB.prepare(
+      `INSERT INTO admin_pr_reviews
+         (id, repo, pr_number, head_sha, base_sha, status, stage, mode, focus, model, provider,
+          risk_tier, specialists_json, coverage_json, diff_patch_id, commit_patch_ids_json,
+          carried_from_review_id, carried_from_head_sha,
+          use_boat_vm, boat_sandbox_id, boat_vm_status, boat_logs_json,
+          summary, pr_impact, score, grade, penalty,
+          findings_json, dropped_findings_json, resolved_json, steps_json,
+          input_tokens, cached_input_tokens, output_tokens, reasoning_tokens, total_tokens, llm_calls, estimated_cost_usd,
+          error_message, triggered_by_user_id, triggered_by_email,
+          posted_to_github_at, posted_review_id, posted_by, created_at, started_at, completed_at)
+       VALUES (?, ?, ?, ?, ?, 'completed', 'completed', ?, ?, ?, ?,
+               ?, ?, ?, ?, ?,
+               ?, ?,
+               0, NULL, 'unused', '[]',
+               ?, ?, ?, ?, ?,
+               ?, ?, ?, ?,
+               0, 0, 0, 0, 0, 0, 0,
+               NULL, ?, ?,
+               ?, ?, ?, ?, ?, ?)`
+    ).bind(
       reviewId,
       options.repo,
       options.prNumber,
@@ -1299,27 +1334,31 @@ export const tryCarryReviewAcrossRebaseService = async (
       nowMs,
       nowMs,
       nowMs
-    )
-    .run();
-
-  const counts = gradeFindings(priorFindings).counts;
-  await env.ERRORS_DB.prepare(
-    `UPDATE admin_pull_requests SET
-       head_sha = ?,
-       base_sha = CASE WHEN ? != '' THEN ? ELSE base_sha END,
-       latest_review_id = ?,
-       latest_score = ?,
-       latest_grade = ?,
-       open_p0_count = ?,
-       open_p1_count = ?,
-       open_p2_count = ?,
-       review_count = COALESCE((SELECT COUNT(*) FROM admin_pr_reviews WHERE repo = ? AND pr_number = ?), 0)
-     WHERE repo = ? AND pr_number = ?`
-  )
-    .bind(
-      currentHeadSha,
-      currentBaseSha,
-      currentBaseSha,
+    ),
+    env.ERRORS_DB.prepare(
+      `UPDATE admin_pull_requests SET
+         latest_review_id = ?1,
+         latest_score = ?2,
+         latest_grade = ?3,
+         open_p0_count = ?4,
+         open_p1_count = ?5,
+         open_p2_count = ?6
+       WHERE repo = ?7 AND pr_number = ?8
+         AND (head_sha = '' OR head_sha = ?9)
+         AND (base_sha = '' OR base_sha = ?10)
+         AND (
+           latest_review_id IS NULL
+           OR latest_review_id = ?1
+           OR NOT EXISTS (
+             SELECT 1 FROM admin_pr_reviews cur
+             WHERE cur.id = admin_pull_requests.latest_review_id
+               AND cur.status = 'completed'
+               AND (admin_pull_requests.head_sha = '' OR cur.head_sha = admin_pull_requests.head_sha)
+               AND (admin_pull_requests.base_sha = '' OR cur.base_sha = admin_pull_requests.base_sha)
+               AND COALESCE(cur.completed_at, cur.created_at) >= ?11
+           )
+         )`
+    ).bind(
       reviewId,
       prior.score,
       prior.grade,
@@ -1328,11 +1367,16 @@ export const tryCarryReviewAcrossRebaseService = async (
       counts.p2,
       options.repo,
       options.prNumber,
-      options.repo,
-      options.prNumber
-    )
-    .run()
-    .catch(() => undefined);
+      currentHeadSha,
+      currentBaseSha,
+      nowMs
+    ),
+    env.ERRORS_DB.prepare(
+      `UPDATE admin_pull_requests SET
+         review_count = COALESCE((SELECT COUNT(*) FROM admin_pr_reviews WHERE repo = ? AND pr_number = ?), 0)
+       WHERE repo = ? AND pr_number = ?`
+    ).bind(options.repo, options.prNumber, options.repo, options.prNumber)
+  ]);
 
   const saved = await env.ERRORS_DB.prepare(`SELECT * FROM admin_pr_reviews WHERE id = ?`)
     .bind(reviewId)

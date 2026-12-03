@@ -403,6 +403,9 @@ export const getBotTokenForRepo = async (
     };
   }
 
+  const isWrite = options.permissions === "write";
+  const writeUnavailableError = `Auto-posting requires the Zeron Bot GitHub App to be installed on "${verified.fullName}" (personal GitHub tokens are not used for automated writes).`;
+
   if (env.VAULT) {
     try {
       const res = await env.VAULT.adminGithubBotToken({
@@ -417,7 +420,18 @@ export const getBotTokenForRepo = async (
       if (res.status === 403 || res.error === "forbidden") {
         return { ok: false, error: res.message };
       }
-      // If Zeron Bot is simply not installed on this personal/external repo, fall back cleanly to the owner's token.
+      // Never use another admin's personal GitHub token for automated writes (review posts).
+      if (isWrite) {
+        return {
+          ok: false,
+          error:
+            res.status === 404 || res.error === "not_found" || res.error === "unavailable" || res.error === "disabled"
+              ? writeUnavailableError
+              : res.message
+        };
+      }
+      // For read-only sync/inspection on verified external repos without Zeron Bot installed,
+      // fall back cleanly to the verified owner's token.
       if (res.status === 404 || res.error === "not_found" || res.error === "unavailable" || res.error === "disabled") {
         return {
           ok: true,
@@ -428,7 +442,10 @@ export const getBotTokenForRepo = async (
       }
       return { ok: false, error: res.message };
     } catch {
-      // Fall back to verified owner token if Vault RPC is unreachable for a verified external repo
+      if (isWrite) {
+        return { ok: false, error: writeUnavailableError };
+      }
+      // Fall back to verified owner token for read-only access if Vault RPC is unreachable
       return {
         ok: true,
         token: ownerProof.token,
@@ -436,6 +453,10 @@ export const getBotTokenForRepo = async (
         identityLabel: `@${ownerProof.login}`
       };
     }
+  }
+
+  if (isWrite) {
+    return { ok: false, error: writeUnavailableError };
   }
 
   return {
@@ -1306,20 +1327,86 @@ export const compareRepoCommits = async (
   return { ok: true, commits: parseRawCommitRefs(body.commits), files };
 };
 
+const GITHUB_API_ORIGIN = new URL(GITHUB_API).origin;
+const PINNED_REF_RE = /^[A-Za-z0-9._-]{4,128}$/;
+
+/**
+ * Validate a repo-relative path for GitHub Contents API lookups.
+ * Rejects dot segments (`.` / `..`), empty interior segments, backslashes, query/fragment
+ * delimiters, null bytes, and percent-encoded traversal sequences so URL normalization can
+ * never escape `/repos/{owner}/{repo}/contents`.
+ */
+export const sanitizeRepoRelativePath = (
+  rawPath: string,
+  options?: { readonly allowEmpty?: boolean }
+): string | null => {
+  const allowEmpty = options?.allowEmpty ?? false;
+  if (typeof rawPath !== "string") return null;
+  if (/[\0\\?#\r\n]/.test(rawPath)) return null;
+  const trimmed = rawPath.trim().replace(/^\/+|\/+$/g, "");
+  if (!trimmed) {
+    return allowEmpty ? "" : null;
+  }
+  const segments = trimmed.split("/");
+  const cleanSegments: string[] = [];
+  for (const seg of segments) {
+    if (!seg || seg === "." || seg === "..") return null;
+    if (/%2e|%2f|%5c|%00/i.test(seg)) return null;
+    try {
+      const decoded = decodeURIComponent(seg);
+      if (decoded === "." || decoded === ".." || /[/\\\0]/.test(decoded)) {
+        return null;
+      }
+    } catch {
+      // Non-UTF8 / literal percent sign without encoded dot/slash; encodeURIComponent will safely escape `%`.
+    }
+    cleanSegments.push(seg);
+  }
+  return cleanSegments.join("/");
+};
+
+const buildGitHubContentsUrl = (
+  repo: string,
+  rawPath: string,
+  ref: string,
+  allowEmpty: boolean
+): URL | null => {
+  if (!isValidRepoName(repo)) return null;
+  const cleanRef = typeof ref === "string" ? ref.trim() : "";
+  if (!cleanRef || !PINNED_REF_RE.test(cleanRef) || cleanRef.includes("..")) return null;
+  const cleanPath = sanitizeRepoRelativePath(rawPath, { allowEmpty });
+  if (cleanPath === null) return null;
+
+  const expectedPrefix = `/repos/${repo}/contents`;
+  const encodedSuffix = cleanPath ? `/${cleanPath.split("/").map(encodeURIComponent).join("/")}` : "";
+  let url: URL;
+  try {
+    url = new URL(`${GITHUB_API}${expectedPrefix}${encodedSuffix}`);
+    url.searchParams.set("ref", cleanRef);
+  } catch {
+    return null;
+  }
+  if (url.origin !== GITHUB_API_ORIGIN) return null;
+  if (allowEmpty && cleanPath === "") {
+    if (url.pathname !== expectedPrefix) return null;
+  } else if (!url.pathname.startsWith(`${expectedPrefix}/`) || url.pathname === `${expectedPrefix}/`) {
+    return null;
+  }
+  return url;
+};
+
 export const fetchRepoFileContent = async (
   token: string,
   repo: string,
   path: string,
   ref: string
 ): Promise<string | undefined> => {
-  const cleanPath = path.replace(/^\/+/, "").split("/").map(encodeURIComponent).join("/");
-  const resp = await fetch(
-    `${GITHUB_API}/repos/${repo}/contents/${cleanPath}?ref=${encodeURIComponent(ref)}`,
-    {
-      headers: ghHeaders(token, { accept: "application/vnd.github.raw+json" }),
-      signal: AbortSignal.timeout(GITHUB_READ_TIMEOUT_MS)
-    }
-  ).catch(() => null);
+  const targetUrl = buildGitHubContentsUrl(repo, path, ref, false);
+  if (!targetUrl) return undefined;
+  const resp = await fetch(targetUrl.toString(), {
+    headers: ghHeaders(token, { accept: "application/vnd.github.raw+json" }),
+    signal: AbortSignal.timeout(GITHUB_READ_TIMEOUT_MS)
+  }).catch(() => null);
   if (!resp?.ok) return undefined;
   const text = await resp.text().catch(() => undefined);
   return text !== undefined && text.length <= 350_000 ? text : text?.slice(0, 350_000);
@@ -1338,12 +1425,12 @@ export const listRepoDirectory = async (
   path: string,
   ref: string
 ): Promise<readonly RepoDirEntry[] | undefined> => {
-  const cleanPath = path.replace(/^\/+|\/+$/g, "");
-  const suffix = cleanPath ? `/${cleanPath.split("/").map(encodeURIComponent).join("/")}` : "";
-  const resp = await fetch(
-    `${GITHUB_API}/repos/${repo}/contents${suffix}?ref=${encodeURIComponent(ref)}`,
-    { headers: ghHeaders(token), signal: AbortSignal.timeout(GITHUB_READ_TIMEOUT_MS) }
-  ).catch(() => null);
+  const targetUrl = buildGitHubContentsUrl(repo, path, ref, true);
+  if (!targetUrl) return undefined;
+  const resp = await fetch(targetUrl.toString(), {
+    headers: ghHeaders(token),
+    signal: AbortSignal.timeout(GITHUB_READ_TIMEOUT_MS)
+  }).catch(() => null);
   if (!resp?.ok) return undefined;
   const body = (await resp.json().catch(() => null)) as unknown;
   if (!Array.isArray(body)) return undefined;
@@ -1627,7 +1714,8 @@ export const findGitHubPullReviewByMarker = async (
   token: string,
   repo: string,
   prNumber: number,
-  marker: string
+  marker: string,
+  maxPages = 10
 ): Promise<
   | {
       readonly ok: true;
@@ -1641,10 +1729,17 @@ export const findGitHubPullReviewByMarker = async (
             readonly submittedAt: number;
           }
         | null;
+      /**
+       * True when our local page scan cap was hit before exhausting GitHub's review history
+       * (either `rel="next"` was still present or the final scanned page returned a full 100 items),
+       * so absence of the marker is NOT proven.
+       */
+      readonly incomplete: boolean;
     }
   | { readonly ok: false; readonly error: string }
 > => {
-  for (let page = 1; page <= 5; page++) {
+  const pageCap = Math.max(1, maxPages);
+  for (let page = 1; page <= pageCap; page++) {
     let resp: Response;
     try {
       resp = await fetch(
@@ -1683,13 +1778,21 @@ export const findGitHubPullReviewByMarker = async (
             avatarUrl: typeof user.avatar_url === "string" ? user.avatar_url : null,
             state: typeof r.state === "string" ? r.state : "COMMENTED",
             submittedAt: submittedMs
-          }
+          },
+          incomplete: false
         };
       }
     }
-    if (items.length < 100) break;
+    const linkHeader = resp.headers.get("link") ?? "";
+    const hasNextPage = /<[^>]+>\s*;\s*rel="next"/i.test(linkHeader);
+    if (!hasNextPage && items.length < 100) {
+      return { ok: true, found: null, incomplete: false };
+    }
+    if (page === pageCap) {
+      return { ok: true, found: null, incomplete: true };
+    }
   }
-  return { ok: true, found: null };
+  return { ok: true, found: null, incomplete: true };
 };
 
 export const submitGitHubPullReview = async (
@@ -1701,6 +1804,10 @@ export const submitGitHubPullReview = async (
     readonly body: string;
     readonly event: "APPROVE" | "REQUEST_CHANGES" | "COMMENT";
     readonly comments?: readonly { readonly path: string; readonly line: number; readonly side?: "LEFT" | "RIGHT"; readonly body: string }[];
+    /** Invoked immediately before every POST attempt (initial and 422 fallbacks); throwing aborts dispatch. */
+    readonly beforeDispatch?: () => void | Promise<void>;
+    /** When true, 422 fallbacks keep `commit_id` pinned and never submit an unpinned review body. */
+    readonly requireCommitPin?: boolean;
   }
 ): Promise<
   | {
@@ -1735,6 +1842,7 @@ export const submitGitHubPullReview = async (
   });
 
   const postReview = async (payload: Record<string, unknown>) => {
+    await options.beforeDispatch?.();
     const resp = await fetch(`${GITHUB_API}/repos/${repo}/pulls/${prNumber}/reviews`, {
       method: "POST",
       headers: ghHeaders(token, { "content-type": "application/json" }),
@@ -1757,10 +1865,17 @@ export const submitGitHubPullReview = async (
     ({ resp, data } = await postReview(buildPayload(false, true, effectiveEvent)));
   }
 
-  // Fallback 2: if GitHub still returns 422 (e.g. stale commit_id after a new push,
-  // or REQUEST_CHANGES/APPROVE disallowed on a draft/own PR), retry as COMMENT
-  // without commit_id so the formatted review still lands on the PR.
-  if (resp.status === 422 && (Boolean(options.commitId) || effectiveEvent !== "COMMENT")) {
+  // Fallback 2: if GitHub still returns 422:
+  // - When `requireCommitPin` is set (automated reviews), only downgrade REQUEST_CHANGES/APPROVE
+  //   to COMMENT while KEEPING `commit_id` pinned (so a stale commit never posts an unpinned review).
+  // - Otherwise, retry as COMMENT without commit_id so manual reviews still land.
+  if (options.requireCommitPin) {
+    if (resp.status === 422 && effectiveEvent !== "COMMENT") {
+      if (options.comments && options.comments.length > 0) fallbackWithoutInline = true;
+      effectiveEvent = "COMMENT";
+      ({ resp, data } = await postReview(buildPayload(false, true, effectiveEvent)));
+    }
+  } else if (resp.status === 422 && (Boolean(options.commitId) || effectiveEvent !== "COMMENT")) {
     if (options.comments && options.comments.length > 0) fallbackWithoutInline = true;
     effectiveEvent = "COMMENT";
     ({ resp, data } = await postReview(buildPayload(false, false, effectiveEvent)));

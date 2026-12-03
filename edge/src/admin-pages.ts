@@ -18,7 +18,7 @@ import {
   verifyCookiePayload,
   type AdminActor
 } from "./admin-auth";
-import { ensureAdminHardeningSchema } from "./admin-schema";
+import { AdminSchemaNotReadyError, assertAdminHardeningSchemaReady } from "./admin-schema";
 import type { Env } from "./env";
 import { servePagesKit } from "./pages-kit";
 
@@ -700,7 +700,16 @@ export const publishPage = async (
   }
 
   const hash = await sha256Hex(htmlBytes);
-  await ensureAdminHardeningSchema(db);
+  try {
+    await assertAdminHardeningSchemaReady(db);
+  } catch (err) {
+    return {
+      ok: false,
+      error: "schema_not_ready",
+      message: err instanceof AdminSchemaNotReadyError ? err.message : "Database schema is not ready.",
+      status: 503
+    };
+  }
 
   // Update existing page
   const existingRef = input.pageId?.trim();
@@ -710,70 +719,57 @@ export const publishPage = async (
       return { ok: false, error: "not_found", message: `Page '${existingRef}' was not found.`, status: 404 };
     }
 
-    let nextSlug = existing.slug;
-    if (input.slug !== undefined && input.slug !== null && input.slug.trim()) {
-      const normalized = normalizeSlug(input.slug);
+    const hasRequestedSlug = input.slug !== undefined && input.slug !== null && input.slug.trim().length > 0;
+    let requestedSlug: string | undefined;
+    if (hasRequestedSlug) {
+      const normalized = normalizeSlug(input.slug!);
       if (!normalized || RESERVED_SLUGS.has(normalized)) {
         return { ok: false, error: "invalid_slug", message: "slug must contain URL-safe letters/numbers and cannot be a reserved path.", status: 400 };
       }
       if (normalized !== existing.slug && (await isSlugTaken(db, normalized, existing.id))) {
         return { ok: false, error: "slug_taken", message: `Slug '${normalized}' is already used by another page.`, status: 409 };
       }
-      nextSlug = normalized;
+      requestedSlug = normalized;
     }
 
-    const nextDescription = description !== undefined ? description : existing.description;
+    const hasRequestedDescription = input.description !== undefined;
+    const requestedDescription = hasRequestedDescription ? (description ?? null) : undefined;
 
-    // Idempotent no-op if HTML bytes are identical
+    // Idempotent no-op if HTML bytes are identical.
+    // Only write explicitly supplied metadata columns so concurrent slug/description/visibility
+    // PATCHes are never overwritten by stale values from the initial read.
     if (hash === existing.current_hash) {
       const visibilityChanged = requestedVisibility !== undefined && requestedVisibility !== existing.visibility;
-      const metaChanged =
-        title !== existing.title ||
-        nextDescription !== existing.description ||
-        nextSlug !== existing.slug ||
-        visibilityChanged;
+      const titleChanged = title !== existing.title;
+      const descriptionChanged = hasRequestedDescription && requestedDescription !== existing.description;
+      const slugChanged = hasRequestedSlug && requestedSlug !== existing.slug;
+      const metaChanged = titleChanged || descriptionChanged || slugChanged || visibilityChanged;
 
       if (metaChanged) {
-        if (requestedVisibility !== undefined) {
-          await db
-            .prepare(
-              `UPDATE admin_pages
-               SET title = ?1, description = ?2, slug = ?3, visibility = ?4,
-                   updated_by_id = ?5, updated_by_email = ?6, updated_by_name = ?7, updated_at = ?8
-               WHERE id = ?9 AND deleted_at IS NULL`
-            )
-            .bind(
-              title,
-              nextDescription,
-              nextSlug,
-              requestedVisibility,
-              actor.userId,
-              actor.email,
-              actor.name,
-              nowMs,
-              existing.id
-            )
-            .run();
-        } else {
-          await db
-            .prepare(
-              `UPDATE admin_pages
-               SET title = ?1, description = ?2, slug = ?3,
-                   updated_by_id = ?4, updated_by_email = ?5, updated_by_name = ?6, updated_at = ?7
-               WHERE id = ?8 AND deleted_at IS NULL`
-            )
-            .bind(
-              title,
-              nextDescription,
-              nextSlug,
-              actor.userId,
-              actor.email,
-              actor.name,
-              nowMs,
-              existing.id
-            )
-            .run();
-        }
+        const setClauses: string[] = [];
+        const bindValues: unknown[] = [];
+        const addSet = (col: string, val: unknown) => {
+          bindValues.push(val);
+          setClauses.push(`${col} = ?${bindValues.length}`);
+        };
+        addSet("title", title);
+        if (hasRequestedDescription) addSet("description", requestedDescription);
+        if (hasRequestedSlug) addSet("slug", requestedSlug);
+        if (requestedVisibility !== undefined) addSet("visibility", requestedVisibility);
+        addSet("updated_by_id", actor.userId);
+        addSet("updated_by_email", actor.email);
+        addSet("updated_by_name", actor.name);
+        addSet("updated_at", nowMs);
+        bindValues.push(existing.id);
+
+        await db
+          .prepare(
+            `UPDATE admin_pages
+             SET ${setClauses.join(", ")}
+             WHERE id = ?${bindValues.length} AND deleted_at IS NULL`
+          )
+          .bind(...bindValues)
+          .run();
 
         if (visibilityChanged && requestedVisibility) {
           await recordAudit(
@@ -786,14 +782,18 @@ export const publishPage = async (
             nowMs
           );
         }
-        if (title !== existing.title || nextDescription !== existing.description || nextSlug !== existing.slug) {
+        if (titleChanged || descriptionChanged || slugChanged) {
           await recordAudit(
             db,
             existing.id,
             existing.current_version,
             "update_meta",
             actor,
-            { title, slug: nextSlug },
+            {
+              ...(titleChanged ? { title } : {}),
+              ...(descriptionChanged ? { description: requestedDescription } : {}),
+              ...(slugChanged ? { slug: requestedSlug } : {})
+            },
             nowMs
           );
         }
@@ -819,73 +819,79 @@ export const publishPage = async (
       .first<{ max_ver: number }>();
     const nextVersion = Number(maxRow?.max_ver ?? existing.current_version) + 1;
 
-    // Only write `visibility` when explicitly requested so concurrent unpublishes are never clobbered.
-    const updatePageStmt =
-      requestedVisibility !== undefined
-        ? db
-            .prepare(
-              `UPDATE admin_pages
-               SET slug = ?1, title = ?2, description = ?3, visibility = ?4,
-                   updated_by_id = ?5, updated_by_email = ?6, updated_by_name = ?7,
-                   current_version = ?8, current_hash = ?9, current_size_bytes = ?10, updated_at = ?11
-               WHERE id = ?12 AND deleted_at IS NULL`
-            )
-            .bind(
-              nextSlug,
-              title,
-              nextDescription,
-              requestedVisibility,
-              actor.userId,
-              actor.email,
-              actor.name,
-              nextVersion,
-              hash,
-              htmlBytes.byteLength,
-              nowMs,
-              existing.id
-            )
-        : db
-            .prepare(
-              `UPDATE admin_pages
-               SET slug = ?1, title = ?2, description = ?3,
-                   updated_by_id = ?4, updated_by_email = ?5, updated_by_name = ?6,
-                   current_version = ?7, current_hash = ?8, current_size_bytes = ?9, updated_at = ?10
-               WHERE id = ?11 AND deleted_at IS NULL`
-            )
-            .bind(
-              nextSlug,
-              title,
-              nextDescription,
-              actor.userId,
-              actor.email,
-              actor.name,
-              nextVersion,
-              hash,
-              htmlBytes.byteLength,
-              nowMs,
-              existing.id
-            );
+    // Only write `slug`, `description`, and `visibility` when explicitly supplied so concurrent
+    // PATCH edits (e.g. renames, description edits, or unpublishes) during the R2 upload are preserved.
+    const updateSet: string[] = [];
+    const updateBinds: unknown[] = [];
+    const addUpdate = (col: string, val: unknown) => {
+      updateBinds.push(val);
+      updateSet.push(`${col} = ?${updateBinds.length}`);
+    };
+    if (hasRequestedSlug) addUpdate("slug", requestedSlug);
+    addUpdate("title", title);
+    if (hasRequestedDescription) addUpdate("description", requestedDescription);
+    if (requestedVisibility !== undefined) addUpdate("visibility", requestedVisibility);
+    addUpdate("updated_by_id", actor.userId);
+    addUpdate("updated_by_email", actor.email);
+    addUpdate("updated_by_name", actor.name);
+    addUpdate("current_version", nextVersion);
+    addUpdate("current_hash", hash);
+    addUpdate("current_size_bytes", htmlBytes.byteLength);
+    addUpdate("updated_at", nowMs);
+    updateBinds.push(existing.id);
+
+    const updatePageStmt = db
+      .prepare(
+        `UPDATE admin_pages
+         SET ${updateSet.join(", ")}
+         WHERE id = ?${updateBinds.length} AND deleted_at IS NULL`
+      )
+      .bind(...updateBinds);
+
+    // When description is omitted, inherit the live page row's current description atomically inside the batch.
+    const insertVersionStmt = hasRequestedDescription
+      ? db
+          .prepare(
+            `INSERT INTO admin_page_versions
+               (page_id, version, title, description, note, content_hash, size_bytes, created_by_id, created_by_email, created_by_name, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)`
+          )
+          .bind(
+            existing.id,
+            nextVersion,
+            title,
+            requestedDescription,
+            note,
+            hash,
+            htmlBytes.byteLength,
+            actor.userId,
+            actor.email,
+            actor.name,
+            nowMs
+          )
+      : db
+          .prepare(
+            `INSERT INTO admin_page_versions
+               (page_id, version, title, description, note, content_hash, size_bytes, created_by_id, created_by_email, created_by_name, created_at)
+             SELECT ?1, ?2, ?3, description, ?4, ?5, ?6, ?7, ?8, ?9, ?10
+             FROM admin_pages
+             WHERE id = ?1 AND deleted_at IS NULL`
+          )
+          .bind(
+            existing.id,
+            nextVersion,
+            title,
+            note,
+            hash,
+            htmlBytes.byteLength,
+            actor.userId,
+            actor.email,
+            actor.name,
+            nowMs
+          );
 
     await db.batch([
-      db
-        .prepare(
-          `INSERT INTO admin_page_versions
-             (page_id, version, title, description, note, content_hash, size_bytes, created_by_id, created_by_email, created_by_name, created_at)
-           VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)`
-        )
-        .bind(
-          existing.id,
-          nextVersion,
-          title,
-          nextDescription,
-          note,
-          hash,
-          htmlBytes.byteLength,
-          actor.userId,
-          actor.email,
-          actor.name,
-          nowMs
-        ),
+      insertVersionStmt,
       ...buildVersionAssetLinkStmts(db, existing.id, nextVersion, input.html, nowMs),
       updatePageStmt
     ]);
@@ -1166,7 +1172,16 @@ export const rollbackPage = async (
     return { ok: false, error: "version_not_found", message: `Version v${version} was not found for this page.`, status: 404 };
   }
 
-  await ensureAdminHardeningSchema(db);
+  try {
+    await assertAdminHardeningSchemaReady(db);
+  } catch (err) {
+    return {
+      ok: false,
+      error: "schema_not_ready",
+      message: err instanceof AdminSchemaNotReadyError ? err.message : "Database schema is not ready.",
+      status: 503
+    };
+  }
   // Ensure legacy pre-migration versions have immutable versioned asset links populated
   // in the same atomic transaction that switches `current_version`.
   const rollbackStmts: D1PreparedStatement[] = [];
@@ -1315,7 +1330,16 @@ export const uploadPageAsset = async (
     linkedPageId = page.id;
   }
 
-  await ensureAdminHardeningSchema(db);
+  try {
+    await assertAdminHardeningSchemaReady(db);
+  } catch (err) {
+    return {
+      ok: false,
+      error: "schema_not_ready",
+      message: err instanceof AdminSchemaNotReadyError ? err.message : "Database schema is not ready.",
+      status: 503
+    };
+  }
   const assetId = `as_${randomHex(10)}`;
   const key = pageAssetKey(assetId);
   await blobs.put(key, bytes, { httpMetadata: { contentType: ct } });

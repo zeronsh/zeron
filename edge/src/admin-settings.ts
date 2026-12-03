@@ -181,9 +181,8 @@ export const saveAdminSettings = async (
   nowMs = Date.now()
 ): Promise<AdminSettings> => {
   if (!env.ERRORS_DB) throw new Error("ERRORS_DB is not configured.");
-  const current = await loadAdminSettings(env);
 
-  let syncedRepos = [...current.syncedRepos];
+  let validatedRepos: string[] | undefined;
   if (Array.isArray(patch.syncedRepos)) {
     const verifiedMap = await listVerifiedExternalRepos(env);
     let cachedUserAccounts: readonly ResolvedAdminGithubToken[] | null = null;
@@ -264,37 +263,56 @@ export const saveAdminSettings = async (
       clean.push(record.fullName);
     }
 
-    syncedRepos = clean.slice(0, 30);
+    validatedRepos = clean.slice(0, 30);
   }
 
-  const next: AdminSettings = {
-    syncedRepos,
-    autoSyncEnabled: typeof patch.autoSyncEnabled === "boolean" ? patch.autoSyncEnabled : current.autoSyncEnabled,
-    defaultModel:
-      typeof patch.defaultModel === "string" && patch.defaultModel.trim().length > 0 && patch.defaultModel.trim().length <= 80
-        ? patch.defaultModel.trim()
-        : current.defaultModel,
-    defaultReasoningEffort: isValidReasoningEffort(patch.defaultReasoningEffort)
-      ? patch.defaultReasoningEffort
-      : current.defaultReasoningEffort,
-    reviewDepth:
-      patch.reviewDepth === "quick" || patch.reviewDepth === "full" || patch.reviewDepth === "deep"
-        ? patch.reviewDepth
-        : current.reviewDepth,
-    enableSpecialists: typeof patch.enableSpecialists === "boolean" ? patch.enableSpecialists : current.enableSpecialists,
-    enableBoatVm: typeof patch.enableBoatVm === "boolean" ? patch.enableBoatVm : current.enableBoatVm,
-    boatMachine:
-      patch.boatMachine === "small" || patch.boatMachine === "default" || patch.boatMachine === "large"
-        ? patch.boatMachine
-        : current.boatMachine,
-    autoPostReviews: typeof patch.autoPostReviews === "boolean" ? patch.autoPostReviews : current.autoPostReviews,
-    customInstructions:
-      typeof patch.customInstructions === "string"
-        ? patch.customInstructions.slice(0, 8000)
-        : current.customInstructions,
-    updatedBy: actor.email,
-    updatedAt: nowMs
+  // Only update columns explicitly supplied and validated in this PATCH on conflict so concurrent
+  // saves on disjoint settings (e.g. syncedRepos vs autoPostReviews) never overwrite each other.
+  const hasAutoSync = typeof patch.autoSyncEnabled === "boolean";
+  const hasDefaultModel =
+    typeof patch.defaultModel === "string" &&
+    patch.defaultModel.trim().length > 0 &&
+    patch.defaultModel.trim().length <= 80;
+  const hasReasoningEffort = isValidReasoningEffort(patch.defaultReasoningEffort);
+  const hasReviewDepth =
+    patch.reviewDepth === "quick" || patch.reviewDepth === "full" || patch.reviewDepth === "deep";
+  const hasEnableSpecialists = typeof patch.enableSpecialists === "boolean";
+  const hasEnableBoatVm = typeof patch.enableBoatVm === "boolean";
+  const hasBoatMachine =
+    patch.boatMachine === "small" || patch.boatMachine === "default" || patch.boatMachine === "large";
+  const hasAutoPostReviews = typeof patch.autoPostReviews === "boolean";
+  const hasCustomInstructions = typeof patch.customInstructions === "string";
+
+  const insertVals = {
+    syncedRepos: validatedRepos ?? [...DEFAULT_ADMIN_SETTINGS.syncedRepos],
+    autoSyncEnabled: hasAutoSync ? patch.autoSyncEnabled! : DEFAULT_ADMIN_SETTINGS.autoSyncEnabled,
+    defaultModel: hasDefaultModel ? patch.defaultModel!.trim() : DEFAULT_ADMIN_SETTINGS.defaultModel,
+    defaultReasoningEffort: hasReasoningEffort
+      ? patch.defaultReasoningEffort!
+      : DEFAULT_ADMIN_SETTINGS.defaultReasoningEffort,
+    reviewDepth: hasReviewDepth ? patch.reviewDepth! : DEFAULT_ADMIN_SETTINGS.reviewDepth,
+    enableSpecialists: hasEnableSpecialists ? patch.enableSpecialists! : DEFAULT_ADMIN_SETTINGS.enableSpecialists,
+    enableBoatVm: hasEnableBoatVm ? patch.enableBoatVm! : DEFAULT_ADMIN_SETTINGS.enableBoatVm,
+    boatMachine: hasBoatMachine ? patch.boatMachine! : DEFAULT_ADMIN_SETTINGS.boatMachine,
+    autoPostReviews: hasAutoPostReviews ? patch.autoPostReviews! : DEFAULT_ADMIN_SETTINGS.autoPostReviews,
+    customInstructions: hasCustomInstructions
+      ? patch.customInstructions!.slice(0, 8000)
+      : DEFAULT_ADMIN_SETTINGS.customInstructions
   };
+
+  const conflictUpdates: string[] = [];
+  if (validatedRepos !== undefined) conflictUpdates.push("synced_repos_json = excluded.synced_repos_json");
+  if (hasAutoSync) conflictUpdates.push("auto_sync_enabled = excluded.auto_sync_enabled");
+  if (hasDefaultModel) conflictUpdates.push("default_model = excluded.default_model");
+  if (hasReasoningEffort) conflictUpdates.push("default_reasoning_effort = excluded.default_reasoning_effort");
+  if (hasReviewDepth) conflictUpdates.push("review_depth = excluded.review_depth");
+  if (hasEnableSpecialists) conflictUpdates.push("enable_specialists = excluded.enable_specialists");
+  if (hasEnableBoatVm) conflictUpdates.push("enable_boat_vm = excluded.enable_boat_vm");
+  if (hasBoatMachine) conflictUpdates.push("boat_machine = excluded.boat_machine");
+  if (hasAutoPostReviews) conflictUpdates.push("auto_post_reviews = excluded.auto_post_reviews");
+  if (hasCustomInstructions) conflictUpdates.push("custom_instructions = excluded.custom_instructions");
+  conflictUpdates.push("updated_by = excluded.updated_by");
+  conflictUpdates.push("updated_at = excluded.updated_at");
 
   await env.ERRORS_DB.prepare(
     `INSERT INTO admin_settings
@@ -303,36 +321,25 @@ export const saveAdminSettings = async (
         auto_post_reviews, custom_instructions, updated_by, updated_at)
      VALUES ('default', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(id) DO UPDATE SET
-       synced_repos_json = excluded.synced_repos_json,
-       auto_sync_enabled = excluded.auto_sync_enabled,
-       default_model = excluded.default_model,
-       default_reasoning_effort = excluded.default_reasoning_effort,
-       review_depth = excluded.review_depth,
-       enable_specialists = excluded.enable_specialists,
-       enable_boat_vm = excluded.enable_boat_vm,
-       boat_machine = excluded.boat_machine,
-       auto_post_reviews = excluded.auto_post_reviews,
-       custom_instructions = excluded.custom_instructions,
-       updated_by = excluded.updated_by,
-       updated_at = excluded.updated_at`
+       ${conflictUpdates.join(",\n       ")}`
   )
     .bind(
-      JSON.stringify(next.syncedRepos),
-      next.autoSyncEnabled ? 1 : 0,
-      next.defaultModel,
-      next.defaultReasoningEffort,
-      next.reviewDepth,
-      next.enableSpecialists ? 1 : 0,
-      next.enableBoatVm ? 1 : 0,
-      next.boatMachine,
-      next.autoPostReviews ? 1 : 0,
-      next.customInstructions,
-      next.updatedBy,
-      next.updatedAt
+      JSON.stringify(insertVals.syncedRepos),
+      insertVals.autoSyncEnabled ? 1 : 0,
+      insertVals.defaultModel,
+      insertVals.defaultReasoningEffort,
+      insertVals.reviewDepth,
+      insertVals.enableSpecialists ? 1 : 0,
+      insertVals.enableBoatVm ? 1 : 0,
+      insertVals.boatMachine,
+      insertVals.autoPostReviews ? 1 : 0,
+      insertVals.customInstructions,
+      actor.email,
+      nowMs
     )
     .run();
 
-  return next;
+  return loadAdminSettings(env);
 };
 
 export const handleAdminSettingsApi = async (

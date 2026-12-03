@@ -1,20 +1,29 @@
 /**
- * Idempotent runtime guard for migration `0009_admin_hardening.sql` tables & columns.
+ * Strict read-only schema readiness verification for migration `0009_admin_hardening.sql`.
  *
- * Fast path (normal deployed DBs): two read-only catalog checks once per Worker isolate,
- * zero DDL writes, cached in a WeakSet keyed by D1Database.
- *
- * Fallback path (if a Worker deploys against a DB still at 0008): idempotently applies
- * the 0009 schema & backfills before serving OAuth, Pages asset, or ChatGPT refresh traffic.
- *
- * Never swallows real D1 outages — throws so fail-closed auth paths still return HTTP 503.
+ * Schema mutations belong strictly to the formal D1 migrator (`wrangler d1 execute`),
+ * never to out-of-band Worker runtime DDL (which would collide with `ALTER TABLE` or
+ * leave partial backfills). Verified databases are cached per isolate in a WeakSet so
+ * steady-state overhead is two read-only catalog queries once per isolate.
  */
 
-let ensuredHardeningDbs: WeakSet<D1Database> | undefined;
+export class AdminSchemaNotReadyError extends Error {
+  readonly code = "admin_schema_not_ready";
+  readonly status = 503;
 
-export const ensureAdminHardeningSchema = async (db: D1Database): Promise<void> => {
-  if (!ensuredHardeningDbs) ensuredHardeningDbs = new WeakSet<D1Database>();
-  if (ensuredHardeningDbs.has(db)) return;
+  constructor(missing: readonly string[]) {
+    super(
+      `Admin database schema is missing migration 0009_admin_hardening.sql (${missing.join(", ")}). Apply D1 migrations before serving traffic.`
+    );
+    this.name = "AdminSchemaNotReadyError";
+  }
+}
+
+let verifiedHardeningDbs: WeakSet<D1Database> | undefined;
+
+export const assertAdminHardeningSchemaReady = async (db: D1Database): Promise<void> => {
+  if (!verifiedHardeningDbs) verifiedHardeningDbs = new WeakSet<D1Database>();
+  if (verifiedHardeningDbs.has(db)) return;
 
   const [tablesRes, codeColsRes] = await Promise.all([
     db
@@ -25,10 +34,7 @@ export const ensureAdminHardeningSchema = async (db: D1Database): Promise<void> 
              'admin_page_version_assets',
              'admin_oauth_refresh_families',
              'admin_refresh_locks',
-             'admin_page_asset_links',
-             'admin_pages',
-             'admin_oauth_codes',
-             'admin_oauth_refresh_tokens'
+             'admin_oauth_codes'
            )`
       )
       .all<{ name: string }>(),
@@ -38,90 +44,15 @@ export const ensureAdminHardeningSchema = async (db: D1Database): Promise<void> 
   const tables = new Set((tablesRes.results ?? []).map((r) => r.name));
   const hasEncryptedGrant = (codeColsRes.results ?? []).some((c) => c.name === "encrypted_grant");
 
-  if (
-    tables.has("admin_page_version_assets") &&
-    tables.has("admin_oauth_refresh_families") &&
-    tables.has("admin_refresh_locks") &&
-    (!tables.has("admin_oauth_codes") || hasEncryptedGrant)
-  ) {
-    ensuredHardeningDbs.add(db);
-    return;
+  const missing: string[] = [];
+  if (!tables.has("admin_page_version_assets")) missing.push("table:admin_page_version_assets");
+  if (!tables.has("admin_oauth_refresh_families")) missing.push("table:admin_oauth_refresh_families");
+  if (!tables.has("admin_refresh_locks")) missing.push("table:admin_refresh_locks");
+  if (!tables.has("admin_oauth_codes") || !hasEncryptedGrant) missing.push("column:admin_oauth_codes.encrypted_grant");
+
+  if (missing.length > 0) {
+    throw new AdminSchemaNotReadyError(missing);
   }
 
-  if (!tables.has("admin_page_version_assets")) {
-    await db
-      .prepare(
-        `CREATE TABLE IF NOT EXISTS admin_page_version_assets (
-           page_id TEXT NOT NULL,
-           version INTEGER NOT NULL,
-           asset_id TEXT NOT NULL,
-           created_at INTEGER NOT NULL,
-           PRIMARY KEY (page_id, version, asset_id)
-         )`
-      )
-      .run();
-    await db
-      .prepare(
-        `CREATE INDEX IF NOT EXISTS idx_admin_page_version_assets_asset
-         ON admin_page_version_assets(asset_id)`
-      )
-      .run();
-    if (tables.has("admin_page_asset_links") && tables.has("admin_pages")) {
-      await db
-        .prepare(
-          `INSERT OR IGNORE INTO admin_page_version_assets (page_id, version, asset_id, created_at)
-           SELECT l.page_id, p.current_version, l.asset_id, l.created_at
-           FROM admin_page_asset_links l
-           INNER JOIN admin_pages p ON p.id = l.page_id`
-        )
-        .run();
-    }
-  }
-
-  if (tables.has("admin_oauth_codes") && !hasEncryptedGrant) {
-    try {
-      await db.prepare(`ALTER TABLE admin_oauth_codes ADD COLUMN encrypted_grant TEXT`).run();
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (!/duplicate column/i.test(msg)) throw err;
-    }
-  }
-
-  if (!tables.has("admin_oauth_refresh_families")) {
-    await db
-      .prepare(
-        `CREATE TABLE IF NOT EXISTS admin_oauth_refresh_families (
-           family_id TEXT PRIMARY KEY,
-           client_id TEXT NOT NULL,
-           user_id TEXT NOT NULL,
-           revoked_at INTEGER,
-           created_at INTEGER NOT NULL
-         )`
-      )
-      .run();
-    if (tables.has("admin_oauth_refresh_tokens")) {
-      await db
-        .prepare(
-          `INSERT OR IGNORE INTO admin_oauth_refresh_families (family_id, client_id, user_id, revoked_at, created_at)
-           SELECT family_id, MIN(client_id), MIN(user_id), MAX(revoked_at), MIN(created_at)
-           FROM admin_oauth_refresh_tokens
-           GROUP BY family_id`
-        )
-        .run();
-    }
-  }
-
-  if (!tables.has("admin_refresh_locks")) {
-    await db
-      .prepare(
-        `CREATE TABLE IF NOT EXISTS admin_refresh_locks (
-           connection_id TEXT PRIMARY KEY,
-           owner_id TEXT NOT NULL,
-           expires_at INTEGER NOT NULL
-         )`
-      )
-      .run();
-  }
-
-  ensuredHardeningDbs.add(db);
+  verifiedHardeningDbs.add(db);
 };

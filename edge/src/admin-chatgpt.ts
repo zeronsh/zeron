@@ -30,7 +30,7 @@ import {
   type AdminActor
 } from "./admin-auth";
 import { openAdminSecret, sealAdminSecret, sha256Base64Url } from "./admin-crypto";
-import { ensureAdminHardeningSchema } from "./admin-schema";
+import { AdminSchemaNotReadyError, assertAdminHardeningSchemaReady } from "./admin-schema";
 import type { Env } from "./env";
 
 export const OPENAI_ISSUER = "https://auth.openai.com";
@@ -224,7 +224,7 @@ const readJsonWithTimeout = async (
 
 const ensureRefreshLocksTable = async (env: Env): Promise<void> => {
   if (!env.ERRORS_DB) return;
-  await ensureAdminHardeningSchema(env.ERRORS_DB);
+  await assertAdminHardeningSchemaReady(env.ERRORS_DB);
 };
 
 const tryAcquireRefreshLease = async (
@@ -284,24 +284,10 @@ const ensurePoolStatsTable = async (env: Env): Promise<void> => {
   if (!ensuredPoolStatsDb) ensuredPoolStatsDb = new WeakSet<D1Database>();
   if (ensuredPoolStatsDb.has(env.ERRORS_DB)) return;
   try {
-    await env.ERRORS_DB.prepare(
-      `CREATE TABLE IF NOT EXISTS admin_chatgpt_pool_stats (
-         connection_id TEXT PRIMARY KEY,
-         owner_user_id TEXT NOT NULL DEFAULT '',
-         owner_email TEXT,
-         auth_method TEXT NOT NULL DEFAULT 'codex_oauth',
-         enabled INTEGER NOT NULL DEFAULT 1,
-         last_used_at INTEGER NOT NULL DEFAULT 0,
-         use_count INTEGER NOT NULL DEFAULT 0,
-         error_count INTEGER NOT NULL DEFAULT 0,
-         rate_limited_until INTEGER NOT NULL DEFAULT 0,
-         last_status_code INTEGER,
-         updated_at INTEGER NOT NULL DEFAULT 0
-       )`
-    ).run();
+    await assertAdminHardeningSchemaReady(env.ERRORS_DB);
     ensuredPoolStatsDb.add(env.ERRORS_DB);
   } catch {
-    // Best-effort; queries below also guard against missing table.
+    // Read-only readiness check: callers handle missing table gracefully or return 503.
   }
 };
 
@@ -760,7 +746,14 @@ export const refreshStoredChatGptToken = async (
   | { readonly ok: false; readonly error: string }
 > => {
   if (!env.ERRORS_DB) return { ok: false, error: "ERRORS_DB not configured" };
-  await ensureRefreshLocksTable(env);
+  try {
+    await ensureRefreshLocksTable(env);
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof AdminSchemaNotReadyError ? err.message : "Database schema is not ready."
+    };
+  }
 
   let targetId = connectionId?.trim();
   if (!targetId) {
@@ -1908,8 +1901,17 @@ export const handleAdminChatGptApi = async (
   if ((sub === "" || sub === "/") && request.method === "DELETE") {
     const idParam = url.searchParams.get("id")?.trim();
     const targetParam = url.searchParams.get("target")?.trim();
-    await ensurePoolStatsTable(env);
-    await ensureRefreshLocksTable(env);
+    try {
+      await ensureRefreshLocksTable(env);
+    } catch (err) {
+      return json(
+        {
+          error: "schema_not_ready",
+          message: err instanceof AdminSchemaNotReadyError ? err.message : "Database schema is not ready."
+        },
+        503
+      );
+    }
     if (targetParam === "openai_api") {
       await env.ERRORS_DB.prepare(`DELETE FROM admin_connections WHERE id = ?`).bind(WORKSPACE_OPENAI_KEY_ID).run();
     } else if (idParam && idParam !== "all") {

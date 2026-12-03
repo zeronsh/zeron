@@ -39,6 +39,7 @@ import {
   listCommitChecks,
   listPullRequestFilesChecked,
   listRepoDirectory,
+  sanitizeRepoRelativePath,
   searchRepoCode,
   submitGitHubPullReview,
   type GitHubPrSummary
@@ -236,6 +237,7 @@ interface PendingSandboxCleanupState {
 interface PendingD1PrSummaryUpdate {
   readonly reviewId: string;
   readonly headSha: string;
+  readonly baseSha?: string;
   readonly completedAt: number;
   readonly score: number;
   readonly grade: string;
@@ -252,6 +254,7 @@ interface PendingD1SyncState {
 const STAGE_ALARM_DELAY_MS = 25;
 const TRANSIENT_RETRY_DELAY_MS = 3_000;
 const TERMINAL_RETRY_DELAY_MS = 10_000;
+const TERMINAL_D1_SLOW_RETRY_DELAY_MS = 5 * 60_000;
 const MAX_TERMINAL_RETRY_ATTEMPTS = 5;
 const MAX_SCOPING_REVISION_RETRIES = 3;
 const STAGE_WATCHDOG_MS = 120_000;
@@ -1182,18 +1185,29 @@ export class PrReviewer extends DurableObject<Env> {
     if (cleanup.entries.length > 0 && cleanup.attempts < MAX_TERMINAL_RETRY_ATTEMPTS) {
       return true;
     }
-    const d1Sync = this.loadPendingD1Sync();
-    if (d1Sync && d1Sync.attempts < MAX_TERMINAL_RETRY_ATTEMPTS) {
+    // Keep pending terminal D1 sync eligible indefinitely (fast backoff up to
+    // MAX_TERMINAL_RETRY_ATTEMPTS, then slow capped backoff) until D1 commits.
+    if (this.loadPendingD1Sync()) {
       return true;
     }
     return false;
   }
 
   private terminalRetryDelayMs(): number {
-    const cleanupAttempts = this.loadPendingCleanup().attempts;
-    const d1Attempts = this.loadPendingD1Sync()?.attempts ?? 0;
-    const maxAttempt = Math.max(1, cleanupAttempts, d1Attempts);
-    return TERMINAL_RETRY_DELAY_MS * Math.min(4, maxAttempt);
+    const cleanup = this.loadPendingCleanup();
+    const d1Sync = this.loadPendingD1Sync();
+    const delays: number[] = [];
+    if (cleanup.entries.length > 0 && cleanup.attempts < MAX_TERMINAL_RETRY_ATTEMPTS) {
+      delays.push(TERMINAL_RETRY_DELAY_MS * Math.min(4, Math.max(1, cleanup.attempts)));
+    }
+    if (d1Sync) {
+      if (d1Sync.attempts < MAX_TERMINAL_RETRY_ATTEMPTS) {
+        delays.push(TERMINAL_RETRY_DELAY_MS * Math.min(4, Math.max(1, d1Sync.attempts)));
+      } else {
+        delays.push(TERMINAL_D1_SLOW_RETRY_DELAY_MS);
+      }
+    }
+    return delays.length > 0 ? Math.min(...delays) : TERMINAL_RETRY_DELAY_MS;
   }
 
   private async syncAlarm(
@@ -1405,7 +1419,7 @@ export class PrReviewer extends DurableObject<Env> {
     }
 
     const pendingD1 = this.loadPendingD1Sync();
-    if (pendingD1 && pendingD1.attempts < MAX_TERMINAL_RETRY_ATTEMPTS) {
+    if (pendingD1) {
       pendingD1.attempts += 1;
       this.savePendingD1Sync(pendingD1);
       const ok = await this.flushTerminalD1(state, pendingD1.prSummaryUpdate);
@@ -1642,6 +1656,7 @@ export class PrReviewer extends DurableObject<Env> {
     const stmts: D1PreparedStatement[] = [this.buildStateRowUpdateStmt(db, state)];
     if (prSummaryUpdate) {
       const targetHead = prSummaryUpdate.headSha || state.headSha || "";
+      const targetBase = prSummaryUpdate.baseSha || state.baseSha || "";
       const targetCompletedAt = prSummaryUpdate.completedAt || state.completedAt || Date.now();
       stmts.push(
         db
@@ -1654,7 +1669,8 @@ export class PrReviewer extends DurableObject<Env> {
                open_p1_count = ?5,
                open_p2_count = ?6
              WHERE repo = ?7 AND pr_number = ?8
-               AND (head_sha = '' OR ?9 = '' OR head_sha = ?9)
+               AND (head_sha = '' OR head_sha = ?9)
+               AND (base_sha = '' OR base_sha = ?10)
                AND (
                  latest_review_id IS NULL
                  OR latest_review_id = ?1
@@ -1662,10 +1678,9 @@ export class PrReviewer extends DurableObject<Env> {
                    SELECT 1 FROM admin_pr_reviews cur
                    WHERE cur.id = admin_pull_requests.latest_review_id
                      AND cur.status = 'completed'
-                     AND (
-                       (admin_pull_requests.head_sha != '' AND cur.head_sha = admin_pull_requests.head_sha AND COALESCE(cur.completed_at, cur.created_at) >= ?10)
-                       OR (admin_pull_requests.head_sha = '' AND COALESCE(cur.completed_at, cur.created_at) >= ?10)
-                     )
+                     AND (admin_pull_requests.head_sha = '' OR cur.head_sha = admin_pull_requests.head_sha)
+                     AND (admin_pull_requests.base_sha = '' OR cur.base_sha = admin_pull_requests.base_sha)
+                     AND COALESCE(cur.completed_at, cur.created_at) >= ?11
                  )
                )`
           )
@@ -1679,6 +1694,7 @@ export class PrReviewer extends DurableObject<Env> {
             state.repo,
             state.prNumber,
             targetHead,
+            targetBase,
             targetCompletedAt
           )
       );
@@ -1755,6 +1771,21 @@ export class PrReviewer extends DurableObject<Env> {
       const state = this.loadState();
       if (!state) return json({ error: "not_found" }, 404);
       const live = await this.reconcileInterruptedIfNeeded(state);
+      if (live.status !== "running" && live.status !== "queued") {
+        const pendingD1 = this.loadPendingD1Sync();
+        if (pendingD1) {
+          const ok = await this.flushTerminalD1(live, pendingD1.prSummaryUpdate);
+          if (ok) {
+            this.savePendingD1Sync(null);
+            await this.syncAlarm(live, Date.now());
+          } else {
+            const scheduled = await this.ctx.storage.getAlarm().catch(() => null);
+            if (scheduled === null) {
+              await this.syncAlarm(live, Date.now());
+            }
+          }
+        }
+      }
       return json(live);
     }
 
@@ -1985,9 +2016,11 @@ export class PrReviewer extends DurableObject<Env> {
 
       const [filesRes, fetchedAgentsMd, fetchedPriorReview] = await Promise.all([
         listPullRequestFilesChecked(botTok.token, payload.repo, payload.prNumber, 10, candidatePr.changedFiles),
-        fetchRepoFileContent(botTok.token, payload.repo, "AGENTS.md", candidatePr.baseSha || candidatePr.baseRef).then(
-          (v) => v ?? fetchRepoFileContent(botTok.token, payload.repo, "CLAUDE.md", candidatePr.baseSha || candidatePr.baseRef)
-        ),
+        candidatePr.baseSha
+          ? fetchRepoFileContent(botTok.token, payload.repo, "AGENTS.md", candidatePr.baseSha).then(
+              (v) => v ?? fetchRepoFileContent(botTok.token, payload.repo, "CLAUDE.md", candidatePr.baseSha)
+            )
+          : Promise.resolve(undefined),
         this.env.ERRORS_DB
           ? this.env.ERRORS_DB.prepare(
               `SELECT id, findings_json FROM admin_pr_reviews
@@ -2603,9 +2636,12 @@ export class PrReviewer extends DurableObject<Env> {
       }
 
       if (call.name === "read_file") {
-        const path = typeof args.path === "string" ? args.path.trim() : "";
+        const rawPath = typeof args.path === "string" ? args.path.trim() : "";
+        const path = sanitizeRepoRelativePath(rawPath, { allowEmpty: false });
+        if (!path) return JSON.stringify({ error: `Invalid repository path: ${rawPath}` });
         const which = args.ref === "base" ? "base" : "head";
-        const ref = which === "base" ? pr.baseSha || pr.baseRef : pr.headSha || pr.headRef;
+        const ref = which === "base" ? pr.baseSha : pr.headSha;
+        if (!ref) return JSON.stringify({ error: `Missing pinned commit SHA for ${which}` });
         const cacheKey = `${which}:${path}`;
         let content = fileContentCache.get(cacheKey);
         if (content === undefined) {
@@ -2649,9 +2685,12 @@ export class PrReviewer extends DurableObject<Env> {
       }
 
       if (call.name === "list_directory") {
-        const path = typeof args.path === "string" ? args.path.trim().replace(/^\/+|\/+$/g, "") : "";
+        const rawPath = typeof args.path === "string" ? args.path.trim() : "";
+        const path = sanitizeRepoRelativePath(rawPath, { allowEmpty: true });
+        if (path === null) return JSON.stringify({ error: `Invalid repository directory path: ${rawPath}` });
         const which = args.ref === "base" ? "base" : "head";
-        const ref = which === "base" ? pr.baseSha || pr.baseRef : pr.headSha || pr.headRef;
+        const ref = which === "base" ? pr.baseSha : pr.headSha;
+        if (!ref) return JSON.stringify({ error: `Missing pinned commit SHA for ${which}` });
         const cacheKey = `${which}:${path}`;
         let cached = dirListingCache.get(cacheKey);
         if (cached === undefined) {
@@ -2671,7 +2710,8 @@ export class PrReviewer extends DurableObject<Env> {
         const q = typeof args.query === "string" ? args.query.trim() : "";
         if (!q) return "Empty query";
         const which = args.ref === "base" ? "base" : "head";
-        const ref = which === "base" ? pr.baseSha || pr.baseRef : pr.headSha || pr.headRef;
+        const ref = which === "base" ? pr.baseSha : pr.headSha;
+        if (!ref) return JSON.stringify({ error: `Missing pinned commit SHA for ${which}` });
         const limit = Math.min(15, Math.max(1, Number(args.limit) || 8));
         const cacheKey = `${which}:${limit}:${q.toLowerCase()}`;
         let cached = codeSearchCache.get(cacheKey);
@@ -3782,6 +3822,7 @@ export class PrReviewer extends DurableObject<Env> {
               readonly submittedAt: number;
             }
           | null = null;
+        let lookupIncomplete = false;
 
         // If a previous posting attempt was interrupted mid-flight, reconcile existing GitHub reviews
         // by our stable review marker before deciding whether to dispatch a new submission.
@@ -3796,6 +3837,7 @@ export class PrReviewer extends DurableObject<Env> {
             throw new Error(`HTTP 503 reconciling prior GitHub review post: ${existingRes.error}`);
           }
           reconciledExisting = existingRes.found;
+          lookupIncomplete = existingRes.incomplete;
         }
 
         if (reconciledExisting) {
@@ -3808,72 +3850,105 @@ export class PrReviewer extends DurableObject<Env> {
             stage: "posting",
             message: `Reconciled existing GitHub review #${reconciledExisting.id} posted by ${state.postedBy}`
           });
-        } else {
-          // Final cancellation recheck immediately before dispatching the GitHub review request.
-          this.checkCanceled(state);
-          checkpoint.postAttempted = true;
-          this.saveCheckpoint(checkpoint);
-
-          const commitId = checkpoint.pr?.headSha || state.headSha;
-          const posted = await submitGitHubPullReview(freshWriteTok.token, payload.repo, payload.prNumber, {
-            commitId,
-            body: md,
-            event: reviewEvent,
-            comments: inlineComments
+        } else if (lookupIncomplete) {
+          state.steps.push({
+            ts: Date.now(),
+            stage: "posting",
+            message: "Skipped GitHub auto-post retry to avoid duplicate review",
+            detail:
+              "Prior review submission could not be confirmed within the review history scan limit; keeping result in dashboard without resubmitting."
           });
-          if (posted.ok) {
-            const postedNow = Date.now();
-            const effectiveEvent = posted.effectiveEvent ?? reviewEvent;
-            state.postedToGithubAt = postedNow;
-            state.postedReviewId = String(posted.id);
-            state.postedBy = posted.login || "zeronsh[bot]";
-            this.writeSqlJson("current", state);
-            const fallbackNotes: string[] = [];
-            if (posted.fallbackWithoutInline) fallbackNotes.push("summary only");
-            if (effectiveEvent !== reviewEvent) fallbackNotes.push(`as ${effectiveEvent}`);
-            state.steps.push({
-              ts: postedNow,
-              stage: "posting",
-              message: `Posted review to GitHub as ${state.postedBy}${fallbackNotes.length > 0 ? ` (${fallbackNotes.join(", ")})` : ""}`
-            });
-            if (this.env.ERRORS_DB) {
-              await Promise.all([
-                this.env.ERRORS_DB.prepare(
-                  `UPDATE admin_pr_reviews SET posted_to_github_at = ?, posted_review_id = ?, posted_by = ? WHERE id = ?`
-                )
-                  .bind(postedNow, String(posted.id), state.postedBy, payload.reviewId)
-                  .run()
-                  .catch(() => undefined),
-                this.env.ERRORS_DB.prepare(
-                  `INSERT INTO admin_pr_comments
-                     (id, repo, pr_number, github_comment_id, kind, author_login, author_avatar, body, review_state, html_url, posted_via_admin, created_at, updated_at)
-                   VALUES (?, ?, ?, ?, 'review', ?, ?, ?, ?, ?, 1, ?, ?)
-                   ON CONFLICT(id) DO UPDATE SET body = excluded.body, updated_at = excluded.updated_at`
-                )
-                  .bind(
-                    `gh_review_${posted.id}`,
-                    payload.repo,
-                    payload.prNumber,
-                    posted.id,
-                    posted.login || "zeronsh[bot]",
-                    posted.avatarUrl,
-                    md,
-                    effectiveEvent,
-                    posted.htmlUrl,
-                    postedNow,
-                    postedNow
-                  )
-                  .run()
-                  .catch(() => undefined)
-              ]);
-            }
-          } else {
+        } else {
+          // Verify the PR's head and base SHAs have not moved since scoping before dispatching.
+          const reviewedHeadSha = checkpoint.pr?.headSha || state.headSha;
+          const reviewedBaseSha = checkpoint.pr?.baseSha || state.baseSha;
+          const currentPrRes = await fetchSinglePullRequest(freshWriteTok.token, payload.repo, payload.prNumber);
+          this.checkCanceled(state);
+          if (!currentPrRes.ok) {
             state.steps.push({
               ts: Date.now(),
               stage: "posting",
-              message: "Auto-post to GitHub failed",
-              detail: posted.error
+              message: "Skipped GitHub auto-post: unable to verify current PR revision",
+              detail: currentPrRes.error
             });
+          } else if (
+            currentPrRes.pr.headSha !== reviewedHeadSha ||
+            (reviewedBaseSha && currentPrRes.pr.baseSha !== reviewedBaseSha)
+          ) {
+            state.steps.push({
+              ts: Date.now(),
+              stage: "posting",
+              message: `Skipped GitHub auto-post: PR revision moved while reviewing (${reviewedHeadSha.slice(0, 8)} → ${currentPrRes.pr.headSha.slice(0, 8)})`,
+              detail: `Reviewed ${reviewedBaseSha.slice(0, 8)}..${reviewedHeadSha.slice(0, 8)}; current PR is ${currentPrRes.pr.baseSha.slice(0, 8)}..${currentPrRes.pr.headSha.slice(0, 8)}. Saved review for the reviewed revision in the dashboard.`
+            });
+          } else {
+            // Final cancellation recheck immediately before dispatching the GitHub review request.
+            this.checkCanceled(state);
+            checkpoint.postAttempted = true;
+            this.saveCheckpoint(checkpoint);
+
+            const posted = await submitGitHubPullReview(freshWriteTok.token, payload.repo, payload.prNumber, {
+              commitId: reviewedHeadSha,
+              body: md,
+              event: reviewEvent,
+              comments: inlineComments,
+              beforeDispatch: () => this.checkCanceled(state),
+              requireCommitPin: true
+            });
+            if (posted.ok) {
+              const postedNow = Date.now();
+              const effectiveEvent = posted.effectiveEvent ?? reviewEvent;
+              state.postedToGithubAt = postedNow;
+              state.postedReviewId = String(posted.id);
+              state.postedBy = posted.login || "zeronsh[bot]";
+              this.writeSqlJson("current", state);
+              const fallbackNotes: string[] = [];
+              if (posted.fallbackWithoutInline) fallbackNotes.push("summary only");
+              if (effectiveEvent !== reviewEvent) fallbackNotes.push(`as ${effectiveEvent}`);
+              state.steps.push({
+                ts: postedNow,
+                stage: "posting",
+                message: `Posted review to GitHub as ${state.postedBy}${fallbackNotes.length > 0 ? ` (${fallbackNotes.join(", ")})` : ""}`
+              });
+              if (this.env.ERRORS_DB) {
+                await Promise.all([
+                  this.env.ERRORS_DB.prepare(
+                    `UPDATE admin_pr_reviews SET posted_to_github_at = ?, posted_review_id = ?, posted_by = ? WHERE id = ?`
+                  )
+                    .bind(postedNow, String(posted.id), state.postedBy, payload.reviewId)
+                    .run()
+                    .catch(() => undefined),
+                  this.env.ERRORS_DB.prepare(
+                    `INSERT INTO admin_pr_comments
+                       (id, repo, pr_number, github_comment_id, kind, author_login, author_avatar, body, review_state, html_url, posted_via_admin, created_at, updated_at)
+                     VALUES (?, ?, ?, ?, 'review', ?, ?, ?, ?, ?, 1, ?, ?)
+                     ON CONFLICT(id) DO UPDATE SET body = excluded.body, updated_at = excluded.updated_at`
+                  )
+                    .bind(
+                      `gh_review_${posted.id}`,
+                      payload.repo,
+                      payload.prNumber,
+                      posted.id,
+                      posted.login || "zeronsh[bot]",
+                      posted.avatarUrl,
+                      md,
+                      effectiveEvent,
+                      posted.htmlUrl,
+                      postedNow,
+                      postedNow
+                    )
+                    .run()
+                    .catch(() => undefined)
+                ]);
+              }
+            } else {
+              state.steps.push({
+                ts: Date.now(),
+                stage: "posting",
+                message: "Auto-post to GitHub failed",
+                detail: posted.error
+              });
+            }
           }
         }
       }
@@ -3901,6 +3976,7 @@ export class PrReviewer extends DurableObject<Env> {
     await this.persistTerminalState(state, {
       reviewId: payload.reviewId,
       headSha: checkpoint.pr?.headSha || state.headSha,
+      baseSha: checkpoint.pr?.baseSha || state.baseSha,
       completedAt,
       score: graded.score,
       grade: graded.grade,

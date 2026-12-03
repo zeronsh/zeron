@@ -589,4 +589,140 @@ describe("Zeron Pages (MCP + Admin API + isolated pages.zeron.sh)", () => {
     expect(resDir.headers.get("content-security-policy")).toContain("frame-src 'self'");
     expect(resSlug.headers.get("content-security-policy")).toContain("frame-src 'self'");
   });
+
+  it("hardening v3: preserves concurrent slug/description edits during publish and fails closed (503) without DDL when migration 0009 is missing", async () => {
+    const customEnv = makeEnv();
+
+    // [f_7] Create a public page, then simulate a concurrent PATCH rename + description edit
+    // landing while publish_page is awaiting R2 write (both content-changing and identical-content paths).
+    const created = await mcpCall(customEnv, "publish_page", {
+      slug: "orig-public-slug",
+      title: "Original Title",
+      description: "Original Description",
+      visibility: "public",
+      html: "<!doctype html><html><body><h1>Version 1</h1></body></html>"
+    });
+    const pageId = (created.result?.structuredContent as { page: { id: string } }).page.id;
+
+    let renameTriggered = false;
+    const realPut = customEnv.BLOBS.put.bind(customEnv.BLOBS);
+    const racingEnv = {
+      ...customEnv,
+      BLOBS: {
+        ...customEnv.BLOBS,
+        get: customEnv.BLOBS.get.bind(customEnv.BLOBS),
+        delete: customEnv.BLOBS.delete.bind(customEnv.BLOBS),
+        put: async (key: string, value: unknown, options?: unknown) => {
+          if (!renameTriggered && key.startsWith("admin-pages/")) {
+            renameTriggered = true;
+            // Concurrent PATCH renames slug and updates description AFTER publishPage read the initial row
+            // and BEFORE publishPage commits its D1 batch!
+            const patchRes = await callAdmin(
+              `https://admin.zeron.sh/api/pages/${pageId}`,
+              {
+                method: "PATCH",
+                headers: { authorization: "Bearer test-admin-token-secret", "content-type": "application/json" },
+                body: JSON.stringify({ slug: "renamed-live-slug", description: "Renamed Live Description" })
+              },
+              customEnv
+            );
+            expect(patchRes.status).toBe(200);
+          }
+          return realPut(key, value as Parameters<typeof realPut>[1], options as Parameters<typeof realPut>[2]);
+        }
+      } as unknown as R2Bucket
+    };
+
+    // Content-changing publish omitting slug and description MUST keep the concurrent rename & description
+    const pubV2 = await mcpCall(racingEnv, "publish_page", {
+      pageId,
+      title: "Version 2 Title",
+      html: "<!doctype html><html><body><h1>Version 2 Content</h1></body></html>"
+    });
+    expect(renameTriggered).toBe(true);
+    const pageAfterV2 = pubV2.result?.structuredContent?.page as {
+      slug: string;
+      description: string | null;
+      title: string;
+      currentVersion: number;
+    };
+    expect(pageAfterV2.slug).toBe("renamed-live-slug");
+    expect(pageAfterV2.description).toBe("Renamed Live Description");
+    expect(pageAfterV2.title).toBe("Version 2 Title");
+    expect(pageAfterV2.currentVersion).toBe(2);
+
+    // Public URL resolves under the renamed slug and NOT the stale pre-rename slug
+    expect((await callPublic("https://pages.zeron.sh/renamed-live-slug", { method: "GET" }, customEnv)).status).toBe(200);
+    expect((await callPublic("https://pages.zeron.sh/orig-public-slug", { method: "GET" }, customEnv)).status).toBe(404);
+
+    // Immutable version 2 row also inherited the live concurrently updated description inside the same D1 batch
+    const v2Row = await env.ERRORS_DB.prepare(
+      "SELECT description FROM admin_page_versions WHERE page_id = ?1 AND version = 2"
+    )
+      .bind(pageId)
+      .first<{ description: string | null }>();
+    expect(v2Row?.description).toBe("Renamed Live Description");
+
+    // Identical-content publish changing ONLY title also preserves slug & description (even if renamed concurrently)
+    const noopPub = await mcpCall(customEnv, "publish_page", {
+      pageId,
+      title: "Version 2 Retitled",
+      html: "<!doctype html><html><body><h1>Version 2 Content</h1></body></html>"
+    });
+    const pageAfterNoop = noopPub.result?.structuredContent?.page as {
+      slug: string;
+      description: string | null;
+      title: string;
+    };
+    expect(pageAfterNoop.slug).toBe("renamed-live-slug");
+    expect(pageAfterNoop.description).toBe("Renamed Live Description");
+    expect(pageAfterNoop.title).toBe("Version 2 Retitled");
+
+    // [f_5] & [f_10] Unmigrated D1 (missing migration 0009 schema) MUST return clean HTTP 503
+    // WITHOUT executing any runtime CREATE TABLE / ALTER TABLE DDL statements!
+    const executedSql: string[] = [];
+    const unmigratedDb = {
+      prepare: (sql: string) => {
+        executedSql.push(sql);
+        const stmt = {
+          bind: () => stmt,
+          first: async () => null,
+          run: async () => ({ success: true }),
+          all: async () => {
+            // Simulate a database at migration 0008 (missing 0009 tables and encrypted_grant column)
+            if (sql.includes("sqlite_master")) {
+              return { results: [{ name: "admin_oauth_codes" }] };
+            }
+            if (sql.includes("PRAGMA table_info")) {
+              return { results: [{ name: "code_hash" }] };
+            }
+            return { results: [] };
+          }
+        };
+        return stmt;
+      },
+      batch: async () => {
+        throw new Error("batch should not run when schema is not ready");
+      }
+    } as unknown as D1Database;
+
+    const unmigratedEnv = { ...customEnv, ERRORS_DB: unmigratedDb };
+    const pub503 = await callAdmin(
+      "https://admin.zeron.sh/api/pages",
+      {
+        method: "POST",
+        headers: { authorization: "Bearer test-admin-token-secret", "content-type": "application/json" },
+        body: JSON.stringify({ title: "Should 503", html: "<h1>503</h1>" })
+      },
+      unmigratedEnv
+    );
+    expect(pub503.status).toBe(503);
+    const pub503Body = (await pub503.json()) as { error: string; message?: string };
+    expect(pub503Body.error).toBe("schema_not_ready");
+    expect(pub503Body.message).toContain("0009_admin_hardening.sql");
+
+    const asset503 = await callPublic("https://pages.zeron.sh/a/as_0123456789abcdef", { method: "GET" }, unmigratedEnv);
+    expect(asset503.status).toBe(503);
+    expect(executedSql.some((s) => /\b(CREATE|ALTER)\s+TABLE\b/i.test(s))).toBe(false);
+  });
 });

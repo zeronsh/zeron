@@ -31,6 +31,7 @@ export const createAdminReviewFake = () => {
   let pr74Mode: "original" | "rebased_identical" | "rebased_modified" | "rebased_mode_changed" = "original";
   let pr42ShiftPending = false;
   let pr42FailPage2 = false;
+  let pr42ReviewPages = 0;
   const usedSingleUseRefreshTokens = new Set<string>();
 
   const samplePr42 = {
@@ -294,8 +295,14 @@ export const createAdminReviewFake = () => {
       pr74Mode = "original";
       pr42ShiftPending = false;
       pr42FailPage2 = false;
+      pr42ReviewPages = 0;
       usedSingleUseRefreshTokens.clear();
       return json({ ok: true });
+    }
+    if (p === "/__set_pr42_review_pages" && request.method === "POST") {
+      const b = (body ?? {}) as { pages?: number };
+      pr42ReviewPages = typeof b.pages === "number" ? Math.max(0, b.pages) : 0;
+      return json({ ok: true, pr42ReviewPages });
     }
     if (p === "/__shift_pr42_once" && request.method === "POST") {
       pr42ShiftPending = true;
@@ -605,6 +612,25 @@ export const createAdminReviewFake = () => {
         p === "/repos/zeronsh/zeron/pulls/74/reviews")
     ) {
       const prNum = p.includes("/42/") ? 42 : p.includes("/76/") ? 76 : 74;
+      if (prNum === 42 && pr42ReviewPages > 0) {
+        const page = Math.max(1, Number(url.searchParams.get("page") ?? "1") || 1);
+        if (page > pr42ReviewPages) {
+          return json([]);
+        }
+        const dummy = Array.from({ length: 100 }, (_, i) => ({
+          id: 100_000 + page * 1000 + i,
+          html_url: `https://github.com/zeronsh/zeron/pull/42#pullrequestreview-${100_000 + page * 1000 + i}`,
+          state: "COMMENTED",
+          body: `historical review page=${page} idx=${i}`,
+          submitted_at: "2026-12-01T00:00:00Z",
+          user: { login: "reviewer", avatar_url: null }
+        }));
+        const headers: Record<string, string> = { "content-type": "application/json" };
+        if (page < pr42ReviewPages) {
+          headers.link = `<https://api.github.com/repos/zeronsh/zeron/pulls/42/reviews?per_page=100&page=${page + 1}>; rel="next"`;
+        }
+        return new Response(JSON.stringify(dummy), { status: 200, headers });
+      }
       return json(submittedReviews.filter((r) => r.prNumber === prNum).map((r) => r.review));
     }
 
