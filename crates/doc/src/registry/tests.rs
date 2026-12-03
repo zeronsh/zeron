@@ -996,6 +996,38 @@ fn state_frames_delta_replace_and_reseed() {
 }
 
 #[test]
+fn a_write_queued_behind_a_batch_held_over_https_waits_for_it() {
+    // The HTTPS fallback holds the upsert creating a chat when the socket
+    // comes back; a rename queued meanwhile must not reach the room first
+    // (an update on a row not yet there is acked as a no-op).
+    let mut doc = RegistryDoc::new("dev-a");
+    doc.upsert_chat(&chat("chat-1", "dev-a")).unwrap();
+    let https = doc.take_pushable_over_https();
+    assert_eq!(https.len(), 1);
+    assert!(doc.rename_chat("chat-1", "Renamed").unwrap());
+    assert!(doc.take_pushable().is_empty(), "the socket waits behind it");
+    // A socket drop leaves what HTTPS holds its own.
+    doc.mark_disconnected();
+    assert!(doc.take_pushable().is_empty());
+    assert_eq!(doc.take_pushable_over_https().len(), 1, "HTTPS goes on in order");
+    doc.release_https();
+    // Released, the socket takes both, the upsert first.
+    let socket = doc.take_pushable();
+    assert_eq!(socket.len(), 2);
+    assert_eq!(socket[0].batch, https[0].batch);
+    assert!(socket[1].ops.iter().any(|op| op.id == "chat-1"
+        && op.set.as_ref().and_then(|s| s.get("title")) == Some(&serde_json::json!("Renamed"))));
+    // Acked over HTTPS instead, the socket goes straight on to the rename.
+    let mut doc = RegistryDoc::new("dev-a");
+    doc.upsert_chat(&chat("chat-1", "dev-a")).unwrap();
+    let https = doc.take_pushable_over_https();
+    assert!(doc.rename_chat("chat-1", "Renamed").unwrap());
+    assert!(doc.take_pushable().is_empty());
+    assert!(doc.ack_batch(&https[0].batch, 1));
+    assert_eq!(doc.take_pushable().len(), 1);
+}
+
+#[test]
 fn reconnect_replay_is_idempotent() {
     let mut doc = RegistryDoc::new("dev-a");
     doc.upsert_chat(&chat("chat-1", "dev-a")).unwrap();
@@ -3283,6 +3315,7 @@ fn single(batch: &str, op: RowOp) -> PendingBatch {
         batch: batch.into(),
         ops: vec![op],
         in_flight: false,
+        over_https: false,
     }
 }
 
@@ -3426,6 +3459,7 @@ fn load_splits_a_queued_batch_too_big_to_send() {
         batch: "b-old".into(),
         ops,
         in_flight: false,
+        over_https: false,
     });
     let bytes = doc.to_bytes().unwrap();
     let (loaded, _) = RegistryDoc::from_saved(&bytes, &[], &[], "dev-a").unwrap();
@@ -3503,6 +3537,7 @@ fn load_drops_only_the_writes_the_room_can_never_accept() {
             batch: "b-6".into(),
             ops: vec![raw_op_of_len("good-3", 900), raw_op_of_len("too-big-2", 24_000)],
             in_flight: false,
+            over_https: false,
         },
         single("b-7", raw_op_of_len("good-4", 900)),
     ];

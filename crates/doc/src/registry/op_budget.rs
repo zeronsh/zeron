@@ -12,6 +12,10 @@ use super::{MAX_OP_BYTES, OpKind, RowOp, fits_op_budget};
 /// The longest a string is left at when an op is cut to fit.
 const MIN_CUT_STRING: usize = 64;
 
+/// The field naming a hosted row's device (edge/src/registry-runner.ts's
+/// `HOST_FIELD`): a Cloud runner's room refuses a create without it.
+const HOST_FIELD: &str = "deviceId";
+
 /// `op` as one or more ops that each fit the room's limit, with the same
 /// effect: field writes are spread over several ops (the first keeps the
 /// op's kind, the rest are `update`s that land on the row it wrote), and a
@@ -27,10 +31,20 @@ pub(super) fn fit_op(op: RowOp) -> Vec<RowOp> {
         // the room refuses such an id anyway.
         return vec![op];
     };
+    // The host field first: only the first piece can create the row, and a
+    // runner's room refuses a create naming no host, skipping it while the
+    // batch is still acked (and the later pieces are updates of a row that
+    // isn't there). A field big enough to close that piece must not push
+    // the host into a later one.
+    let mut fields: Vec<(String, Value)> = set.into_iter().collect();
+    if let Some(i) = fields.iter().position(|(key, _)| key == HOST_FIELD) {
+        let host = fields.remove(i);
+        fields.insert(0, host);
+    }
     let mut pieces: Vec<RowOp> = Vec::new();
     let mut current = piece(&op, op.op);
     let mut cut: Vec<String> = Vec::new();
-    for (key, value) in set {
+    for (key, value) in fields {
         let alone = with_field(&piece(&op, OpKind::Update), &op, &key, value.clone());
         let value = if fits_op_budget(&alone) {
             value
@@ -108,6 +122,30 @@ pub(super) fn chunk_groups(
     let mut bytes = 0;
     for group in groups {
         let group_bytes: usize = group.iter().map(|op| serialized_len(op) + 1).sum();
+        if group.len() > max_ops || group_bytes > MAX_BATCH_BYTES {
+            // One op's pieces, too many or too big for a batch even alone (a
+            // reseeded row wider than the room's frame): sent as consecutive
+            // batches, the creating piece first, rather than as one the room
+            // can't take (a socket closes on it with no refusal naming it,
+            // and it replays on every reconnect). Only that row's writes
+            // give up landing together.
+            let mut current: Vec<RowOp> = Vec::new();
+            let mut current_bytes = 0;
+            for op in group {
+                let op_bytes = serialized_len(&op) + 1;
+                if !current.is_empty()
+                    && (current.len() >= max_ops || current_bytes + op_bytes > MAX_BATCH_BYTES)
+                {
+                    chunks.push(std::mem::take(&mut current));
+                    current_bytes = 0;
+                }
+                current_bytes += op_bytes;
+                current.push(op);
+            }
+            chunks.push(current);
+            bytes = current_bytes;
+            continue;
+        }
         match chunks.last_mut() {
             Some(last)
                 if last.len() + group.len() <= max_ops
@@ -402,6 +440,59 @@ mod tests {
             }
         }
         assert_eq!(merged, set);
+    }
+
+    #[test]
+    fn a_split_upsert_names_its_host_in_the_piece_that_creates_the_row() {
+        // `config` fits alone but leaves no room for `cwd`; in key order the
+        // first piece would close before `deviceId`, and a runner's room
+        // refuses a create naming no host.
+        let mut set = BTreeMap::new();
+        set.insert("config".to_string(), Value::String("c".repeat(15_000)));
+        set.insert("cwd".to_string(), Value::String("d".repeat(4_000)));
+        set.insert("deviceId".to_string(), Value::String("dev-cloud".into()));
+        set.insert("title".to_string(), Value::String("t".into()));
+        let mut upsert = op(set.clone());
+        upsert.kind = "chats".into();
+        let pieces = fit_op(upsert);
+        assert!(pieces.len() > 1);
+        assert!(pieces.iter().all(fits_op_budget));
+        assert_eq!(pieces[0].op, OpKind::Upsert);
+        assert_eq!(
+            pieces[0].set.as_ref().unwrap().get("deviceId"),
+            Some(&Value::String("dev-cloud".into()))
+        );
+        let written: usize = pieces.iter().map(|p| p.set.as_ref().unwrap().len()).sum();
+        assert_eq!(written, set.len());
+    }
+
+    #[test]
+    fn a_row_too_big_for_one_batch_goes_in_consecutive_batches() {
+        // One op's pieces past a batch's bytes (a reseeded row wider than
+        // the room's frame): never one batch the room can't take.
+        let mut set = BTreeMap::new();
+        for i in 0..80 {
+            set.insert(format!("f{i:02}"), Value::String("x".repeat(15_000)));
+        }
+        let pieces = fit_op(op(set));
+        let total: usize = pieces.iter().map(|p| serialized_len(p) + 1).sum();
+        assert!(total > MAX_BATCH_BYTES);
+        let small = op(BTreeMap::from([("note".to_string(), Value::String("n".into()))]));
+        let chunks = chunk_groups(vec![pieces.clone(), vec![small.clone()]], 400);
+        assert!(chunks.len() > 1);
+        assert!(chunks.iter().all(|c| !batch_too_big(c, 400)));
+        // In order, the creating piece first, each op once.
+        let flat: Vec<&RowOp> = chunks.iter().flatten().collect();
+        assert_eq!(flat.len(), pieces.len() + 1);
+        assert_eq!(flat[0].op, OpKind::Upsert);
+        for (sent, piece) in flat.iter().zip(&pieces) {
+            assert_eq!(*sent, piece);
+        }
+        assert_eq!(*flat.last().unwrap(), &small);
+        // Too many pieces for the op count is split the same way.
+        let many: Vec<RowOp> = (0..5).map(|_| small.clone()).collect();
+        let chunks = chunk_groups(vec![many], 2);
+        assert_eq!(chunks.iter().map(Vec::len).collect::<Vec<_>>(), vec![2, 2, 1]);
     }
 
     #[test]

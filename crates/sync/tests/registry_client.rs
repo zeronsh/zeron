@@ -726,13 +726,14 @@ impl zeron_sync::registry::RegistryTransport for RefusingTransport {
         Box::pin(async move {
             let v: serde_json::Value = serde_json::from_str(&body).expect("push body is json");
             let batch = v["batch"].as_str().expect("batch id").to_owned();
-            let ids: Vec<String> = v["ops"]
-                .as_array()
-                .unwrap()
+            let ops = v["ops"].as_array().unwrap();
+            let ids: Vec<String> = ops
                 .iter()
                 .map(|op| op["id"].as_str().unwrap().to_owned())
                 .collect();
-            if ids.iter().any(|id| id == "poison") {
+            // The create of row `poison` is what's refused; an update of it
+            // is a no-op the room acks (its row isn't there).
+            if ops.iter().any(|op| op["id"] == "poison" && op["op"] == "upsert") {
                 let refusal = if named {
                     serde_json::json!({"error":"invalid_op","message":"chats/poison: bad id",
                         "batch": batch, "permanent": true})
@@ -790,4 +791,42 @@ async fn https_sync_continues_past_a_refused_batch() {
 #[tokio::test]
 async fn https_sync_retires_a_batch_refused_for_good() {
     refused_batch_over_https(true).await;
+}
+
+#[tokio::test]
+async fn https_sync_keeps_writes_to_a_row_whose_create_it_keeps_for_a_retry() {
+    // The queue as a cycle that kept the refused create leaves it: a rename
+    // of that chat queued while the create was in flight is a batch of its
+    // own, and so is an unrelated chat.
+    let acked = Arc::new(Mutex::new(Vec::new()));
+    let doc = new_doc("dev-a");
+    {
+        let mut d = doc.lock().unwrap();
+        d.upsert_chat(&chat("poison", "dev-a")).unwrap();
+        assert_eq!(d.take_pushable_over_https().len(), 1);
+        assert!(d.rename_chat("poison", "Renamed").unwrap());
+        d.upsert_chat(&chat("chat-3", "dev-a")).unwrap();
+        d.release_https();
+        assert_eq!(d.pending_len(), 3);
+    }
+    let client = RegistryClient::connect_via_transport(
+        Arc::new(zeron_sync::StaticUrl("ws://127.0.0.1:1/ws".into())),
+        doc.clone(),
+        "dev-a",
+        zeron_sync::RegistryTuning::default(),
+        Arc::new(RefusingTransport {
+            named: false,
+            acked: acked.clone(),
+        }),
+    )
+    .await
+    .expect("transport clients construct immediately");
+    // The unrelated chat lands; the rename waits with the create it needs
+    // (sent, the room would ack it as a no-op and it would be gone).
+    wait_until(|| acked.lock().unwrap().iter().any(|id| id == "chat-3")).await;
+    wait_until(|| client.stats().rejected >= 1).await;
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(!acked.lock().unwrap().iter().any(|id| id == "poison"));
+    assert_eq!(doc.lock().unwrap().pending_len(), 2);
+    client.shutdown().await;
 }

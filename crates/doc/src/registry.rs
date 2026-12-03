@@ -427,6 +427,13 @@ pub struct PendingBatch {
     /// restart implies a fresh connection.
     #[serde(default, skip_serializing)]
     pub in_flight: bool,
+    /// True while the HTTPS fallback holds it ([`RegistryDoc::take_pushable_over_https`]):
+    /// the socket's push stops at it instead of going on to the batches
+    /// queued after it, so no later write reaches the room before it (an
+    /// update overtaking the upsert that creates its row is a no-op there,
+    /// and acked).
+    #[serde(default, skip_serializing)]
+    pub over_https: bool,
 }
 
 // ── the doc ─────────────────────────────────────────────────────────────────
@@ -891,6 +898,7 @@ impl RegistryDoc {
                     batch,
                     ops,
                     in_flight: false,
+                    over_https: false,
                 });
             }
         }
@@ -1038,22 +1046,54 @@ impl RegistryDoc {
         }
     }
 
-    /// Batches to push: everything not already in flight on this connection.
+    /// Batches for the socket to push: those not already in flight, in
+    /// order, up to the first the HTTPS fallback still holds. What is queued
+    /// after that one waits for it ([`Self::release_https`]): sent now, it
+    /// could reach the room first.
     pub fn take_pushable(&mut self) -> Vec<PendingBatch> {
+        self.take_for(false)
+    }
+
+    /// [`Self::take_pushable`] for the HTTPS fallback: marked as its own,
+    /// and up to the first batch the socket still has in flight.
+    pub fn take_pushable_over_https(&mut self) -> Vec<PendingBatch> {
+        self.take_for(true)
+    }
+
+    fn take_for(&mut self, https: bool) -> Vec<PendingBatch> {
         let mut out = Vec::new();
         for batch in &mut self.pending {
-            if !batch.in_flight {
-                batch.in_flight = true;
-                out.push(batch.clone());
+            if batch.in_flight {
+                if batch.over_https != https {
+                    break;
+                }
+                continue;
             }
+            batch.in_flight = true;
+            batch.over_https = https;
+            out.push(batch.clone());
         }
         out
     }
 
-    /// Connection dropped: everything unacked becomes pushable again.
+    /// Connection dropped: everything unacked it sent becomes pushable
+    /// again. What the HTTPS fallback holds stays its own until it lets go.
     pub fn mark_disconnected(&mut self) {
         for batch in &mut self.pending {
-            batch.in_flight = false;
+            if !batch.over_https {
+                batch.in_flight = false;
+            }
+        }
+    }
+
+    /// The HTTPS fallback is done with what it took: whatever it didn't
+    /// retire becomes pushable again, on either transport.
+    pub fn release_https(&mut self) {
+        for batch in &mut self.pending {
+            if batch.over_https {
+                batch.in_flight = false;
+                batch.over_https = false;
+            }
         }
     }
 
@@ -1109,6 +1149,7 @@ impl RegistryDoc {
                 batch,
                 ops,
                 in_flight: false,
+                over_https: false,
             });
         }
         self.coalesce_unsent();
@@ -1220,6 +1261,7 @@ impl RegistryDoc {
                     batch,
                     ops: ops.into_iter().flatten().collect(),
                     in_flight: false,
+                    over_https: false,
                 }));
             return 0;
         }
@@ -1237,6 +1279,7 @@ impl RegistryDoc {
                 batch,
                 ops,
                 in_flight: false,
+                over_https: false,
             });
         }
         // Merged ops replay to the same rows, but say so for every row the

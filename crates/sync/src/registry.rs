@@ -13,7 +13,7 @@
 //! frames — a probe that goes unanswered past its deadline tears the session
 //! down for a fresh dial.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -372,6 +372,7 @@ impl RegistryClient {
             events: events.clone(),
             shutdown: shutdown_rx,
             nudge_rx,
+            nudge_tx: nudge_tx.clone(),
             probe_rx,
             redial_rx,
             presence_rx,
@@ -504,6 +505,9 @@ struct Actor {
     events: broadcast::Sender<RegistryEvent>,
     shutdown: watch::Receiver<bool>,
     nudge_rx: mpsc::Receiver<()>,
+    /// Wakes the socket's push: the HTTPS fallback, done, hands back what it
+    /// held (and what waited behind it) to a socket that joined meanwhile.
+    nudge_tx: mpsc::Sender<()>,
     probe_rx: mpsc::Receiver<()>,
     redial_rx: mpsc::Receiver<()>,
     presence_rx: mpsc::Receiver<i64>,
@@ -914,10 +918,32 @@ impl Actor {
         let presence = self.presence.clone();
         let stats = self.stats.clone();
         let busy = self.sync_busy.clone();
+        let nudge = self.nudge_tx.clone();
         tokio::spawn(async move {
-            let batches: Vec<PendingBatch> = lock(&doc).take_pushable();
+            let batches: Vec<PendingBatch> = lock(&doc).take_pushable_over_https();
             let mut push_failed = false;
+            // The rows of batches kept for a retry: a later batch writing one
+            // waits with them (the update to a row a kept upsert creates is a
+            // no-op in the room, and acked, so it would be lost), and its
+            // own rows then wait too. Batches touching none of them go on.
+            let mut kept: HashSet<(String, String)> = HashSet::new();
+            let rows = |batch: &PendingBatch| {
+                batch
+                    .ops
+                    .iter()
+                    .map(|op| (op.kind.clone(), op.id.clone()))
+                    .collect::<Vec<_>>()
+            };
             for batch in &batches {
+                if batch
+                    .ops
+                    .iter()
+                    .any(|op| kept.contains(&(op.kind.clone(), op.id.clone())))
+                {
+                    kept.extend(rows(batch));
+                    push_failed = true;
+                    continue;
+                }
                 let body =
                     serde_json::json!({ "batch": batch.batch, "ops": batch.ops }).to_string();
                 match transport.push(body).await {
@@ -968,7 +994,8 @@ impl Actor {
                                 let _ = events.send(RegistryEvent::Applied);
                             }
                         } else {
-                            tracing::warn!(batch = %batch.batch, reason = %reason, "registry: http push refused; skipping it");
+                            tracing::warn!(batch = %batch.batch, reason = %reason, "registry: http push refused; keeping it, and what writes its rows, for a retry");
+                            kept.extend(rows(batch));
                             push_failed = true;
                         }
                     }
@@ -979,12 +1006,15 @@ impl Actor {
                     }
                 }
             }
+            // What it took and didn't retire is pushable again (it was
+            // marked in flight as the fallback's: a socket that joined
+            // meanwhile stopped at it, so as not to overtake it), and the
+            // socket, if up, pushes it now, in order.
+            lock(&doc).release_https();
             if push_failed {
-                // take_pushable marked them in flight; nothing will clear
-                // that until the next socket disconnect — un-mark so the
-                // next cycle (HTTP or WS) retries them.
-                lock(&doc).mark_disconnected();
+                tracing::debug!("registry: http push left batches for the next cycle");
             }
+            let _ = nudge.try_send(());
             let since = lock(&doc).cursor();
             match transport.fetch(since).await {
                 Ok(body) => {
