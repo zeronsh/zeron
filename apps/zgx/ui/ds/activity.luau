@@ -239,6 +239,7 @@ end
 
 local CALLS_OPEN = ui.state("activity_calls_open", {} :: { [string]: boolean })
 local GROUPS_CHOSEN = ui.state("activity_groups_chosen", {} :: { [string]: boolean })
+local anon_gen = 0
 
 local THOUGHT_LINES = 4
 local THOUGHT_FADE = 1.5
@@ -741,7 +742,6 @@ return ui.component(function(props: Props): Node
 	end
 	local opened = ui.computed(open)
 	local group_key = key or tostring(own)
-	local anon_gen = 0
 	local prev_dirty: { DirtyEntry }? = nil
 	local tools = ui.computed(function(): { Tool }
 		local raw = props.tools()

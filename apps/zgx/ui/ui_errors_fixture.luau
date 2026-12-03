@@ -25,6 +25,8 @@ local model_open = ui.state("ui_errors_model_open", 0)
 local ask_chosen = ui.state("ui_errors_ask_chosen", {} :: { [string]: boolean })
 local git_wrap = ui.state("ui_errors_git_wrap", true)
 local git_split = ui.state("ui_errors_git_split", false)
+local git_files_mode = ui.state("ui_errors_git_files_mode", "both")
+local activity_mount = ui.state("ui_errors_activity_mount", "v1" :: string?)
 local each_list = ui.state("ui_errors_each_list", {
 	{ id = "row-1", label = "First row" },
 	{ id = "row-1", label = "Duplicate row" },
@@ -430,10 +432,14 @@ return ui.scroll {
 				return TOOLS
 			end,
 		},
-		Activity {
-			key = "ui-errors-activity-two",
-			tools = second_tools,
-		},
+		ui.presence(function(): string?
+			return activity_mount:get()
+		end, function(): Node
+			return Activity {
+				key = "ui-errors-activity-two",
+				tools = second_tools,
+			}
+		end, { w_full = true }),
 		Settings.EachList(each_list, function(item: any): Node
 			return ui.row {
 				class = "each-list-row",
@@ -476,7 +482,12 @@ return ui.scroll {
 				bare = true,
 				wrap = git_wrap,
 				split = git_split,
-				files = { dup_git_file_1, dup_git_file_2 },
+				files = function()
+					if git_files_mode:get() == "second_only" then
+						return { dup_git_file_2 }
+					end
+					return { dup_git_file_1, dup_git_file_2 }
+				end,
 				lines = function(f: any)
 					if f == dup_git_file_1 then
 						return dup_git_lines_1

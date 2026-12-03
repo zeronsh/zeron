@@ -181,6 +181,9 @@ local List = ui.component(function(props: ListProps): Node
 	local file_pairs: { [string]: { git.Pair } } = {}
 	local files_by: { [string]: File } = {}
 	local row_of: { [string]: Row } = {}
+	type DupFile = { ref: File, base: string, lines: { git.Line }?, fk: string }
+	local dup_gen = 0
+	local prev_dup: { DupFile }? = nil
 	local rows = ui.computed(function(): { Row }
 		local q = string.lower(filter:get())
 		local fold = folded:get()
@@ -194,8 +197,16 @@ local List = ui.component(function(props: ListProps): Node
 			end
 		end
 		local counts: { [string]: number } = {}
+		local base_counts: { [string]: number } = {}
+		local has_dup = false
 		for _, f in shown do
 			counts[f.dir] = (counts[f.dir] or 0) + 1
+			local bk = fkey(f)
+			local n = (base_counts[bk] or 0) + 1
+			base_counts[bk] = n
+			if n > 1 then
+				has_dup = true
+			end
 		end
 		local order: { string } = {}
 		local by_dir: { [string]: { File } } = {}
@@ -207,7 +218,32 @@ local List = ui.component(function(props: ListProps): Node
 			table.insert(by_dir[f.dir], f)
 		end
 		local grouped = #order > 1 and not bare
-		local seen_file: { [string]: number } = {}
+		local prev_by_ref: { [File]: { number } }? = nil
+		local prev_used: { [number]: boolean }? = nil
+		local cur_ref_count: { [File]: number }? = nil
+		local prev = prev_dup
+		if has_dup and prev and #prev > 0 then
+			local by_r: { [File]: { number } } = {}
+			for pi = 1, #prev do
+				local r = prev[pi].ref
+				local list = by_r[r]
+				if not list then
+					list = {}
+					by_r[r] = list
+				end
+				table.insert(list, pi)
+			end
+			local cur_r: { [File]: number } = {}
+			for _, f in shown do
+				if base_counts[fkey(f)] > 1 then
+					cur_r[f] = (cur_r[f] or 0) + 1
+				end
+			end
+			prev_by_ref = by_r
+			prev_used = {}
+			cur_ref_count = cur_r
+		end
+		local next_dup: { DupFile }? = if has_dup then {} else nil
 		for _, dir in order do
 			if grouped then
 				table.insert(out, { key = `g:{dir}`, kind = "group", h = M.GROUP, dir = dir, index = counts[dir] })
@@ -217,20 +253,39 @@ local List = ui.component(function(props: ListProps): Node
 			end
 			for _, f in by_dir[dir] do
 				local base_fk = fkey(f)
-				local occ = (seen_file[base_fk] or 0) + 1
-				seen_file[base_fk] = occ
-				local fk = if occ == 1 then base_fk else `{base_fk}\0{occ}`
-				while files_by[fk] ~= nil do
-					occ += 1
-					seen_file[base_fk] = occ
-					fk = `{base_fk}\0{occ}`
+				local want_lines = bare or (narrow and opened[f.path])
+				local lines: { git.Line }? = if want_lines then (if props.lines then props.lines(f) or {} else {}) else nil
+				local fk = base_fk
+				if base_counts[base_fk] > 1 then
+					local reused: string? = nil
+					if prev and prev_by_ref and prev_used and cur_ref_count then
+						local list = prev_by_ref[f]
+						if list and #list == 1 and cur_ref_count[f] == 1 then
+							local pi = list[1]
+							local e = prev[pi]
+							if not prev_used[pi] and e.base == base_fk and e.lines == lines and files_by[e.fk] == nil and base_counts[e.fk] == nil then
+								prev_used[pi] = true
+								reused = e.fk
+							end
+						end
+					end
+					if reused then
+						fk = reused
+					else
+						repeat
+							dup_gen += 1
+							fk = `{base_fk}\0d:{dup_gen}`
+						until files_by[fk] == nil and base_counts[fk] == nil
+					end
+					if next_dup then
+						table.insert(next_dup, { ref = f, base = base_fk, lines = lines, fk = fk })
+					end
 				end
 				files_by[fk] = f
 				if not bare then
 					table.insert(out, { key = `f:{fk}`, kind = "file", h = M.FILE, file = f, entry = fk, label = if grouped then f.name else (f.title or f.path) })
 				end
-				if bare or (narrow and opened[f.path]) then
-					local lines = if props.lines then props.lines(f) or {} else {}
+				if want_lines and lines then
 					file_lines[fk] = lines
 					if bare then
 						table.insert(out, { key = `t:{fk}`, kind = "pad", h = ui.theme.get("space.1") :: number })
@@ -280,6 +335,7 @@ local List = ui.component(function(props: ListProps): Node
 				end
 			end
 		end
+		prev_dup = if next_dup and #next_dup > 0 then next_dup else nil
 		if #out > 0 and out[1].kind == "file" then
 			table.insert(out, 1, { key = "pad:top", kind = "pad", h = gap })
 		end

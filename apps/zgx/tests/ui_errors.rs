@@ -131,6 +131,25 @@ fn tool_detail_short_truncated_execution_key_and_sparse_blob() {
         "recreated anonymous inline diff row inherited previous expansion:\n{tree}"
     );
 
+    app.click(r#"role:button "Edited inline.rs""#);
+    app.frames(15);
+    assert!(app.tree().contains("inline-diff-beta"));
+    app.host.set_state("ui_errors_activity_mount", Value::Nil).unwrap();
+    app.frames(15);
+    app.host
+        .set_state("ui_errors_missing_mode", Value::from("edit_inline_a"))
+        .unwrap();
+    app.host
+        .set_state("ui_errors_activity_mount", Value::from("v2"))
+        .unwrap();
+    app.frames(20);
+    assert_eq!(app.error(), None, "remounting Activity with anonymous replacement errored");
+    let tree = app.tree();
+    assert!(
+        !tree.contains("inline-diff-alpha") && !tree.contains("inline-diff-beta"),
+        "remounted anonymous Activity row inherited previous expansion key:\n{tree}"
+    );
+
     app.click(r#"role:button "Ran short truncated""#);
     app.frames(20);
     assert_eq!(app.error(), None, "short truncated output errored");
@@ -214,6 +233,22 @@ fn session_tabs_mark_install_row_dropdown_and_composer_ask() {
         "duplicate Git file entries should each keep their own diff lines:\n{tree}"
     );
 
+    app.host
+        .set_state("ui_errors_git_files_mode", Value::from("second_only"))
+        .unwrap();
+    app.frames(20);
+    assert_eq!(app.error(), None, "removing first duplicate Git file entry errored");
+    let after_remove = app.tree();
+    assert!(
+        !after_remove.contains("first-occ") && after_remove.contains("second-occ"),
+        "surviving duplicate Git entry retained removed entry's diff text:\n{after_remove}"
+    );
+    let survivor_h = app.bounds(".diff-line").height;
+    assert!(survivor_h > 24.0, "surviving Git diff row should stay wrapped (h={survivor_h})");
+
+    app.host
+        .set_state("ui_errors_git_files_mode", Value::from("both"))
+        .unwrap();
     app.host
         .set_state("ui_errors_git_split", Value::Bool(true))
         .unwrap();
