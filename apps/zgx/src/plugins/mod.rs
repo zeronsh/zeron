@@ -207,6 +207,10 @@ pub struct Bridge {
     /// prior user-plugin rows preserved across an unready reconnect have their
     /// snapshots and grants withheld until the active engine confirms them.
     user_root_confirmed: Cell<bool>,
+    /// Monotonic count of accepted `heard()` list frames, used to detect when
+    /// a subsequent authoritative watch frame arrived while a `ListPlugins`
+    /// recovery RPC was in flight before the RPC failed (e.g. connection close).
+    watch_seq: Cell<u64>,
     ui: zgx::widgets::WeakUi,
     looks: looks::Cache,
     records: RefCell<HashMap<String, Shared>>,
@@ -737,6 +741,7 @@ pub fn install(cx: &mut WindowContext, host: &ScriptHost) {
         connection_gen: Cell::new(0),
         roots_ready: Cell::new((true, true)),
         user_root_confirmed: Cell::new(false),
+        watch_seq: Cell::new(0),
         ui: cx.ui.downgrade(),
         looks: looks::Cache::default(),
         records: RefCell::default(),
@@ -1413,6 +1418,7 @@ impl Bridge {
         if !accept_frame_version(&mut self.list_version.borrow_mut(), frame) {
             return;
         }
+        self.watch_seq.set(self.watch_seq.get().wrapping_add(1));
         if let (Some(prev), Some(cur)) = (prev_instance.as_deref(), frame["instance"].as_str())
             && prev != cur
         {
@@ -1652,6 +1658,7 @@ impl Bridge {
     ) {
         let me = Rc::downgrade(&self.me());
         let conn_gen = self.connection_gen.get();
+        let start_watch_seq = self.watch_seq.get();
         self.tasks.spawn(async move {
             let refreshed =
                 crate::auth::after_setup(|| async { call("ListPlugins", json!({})).await }).await;
@@ -1685,6 +1692,13 @@ impl Bridge {
                             user_ready
                         }
                     })
+                },
+                |id, entry| {
+                    b.watch_seq.get() != start_watch_seq
+                        && authoritative_item(&b.items.borrow(), id)
+                            .and_then(Item::plugin)
+                            .is_some_and(|p| p.entry == entry)
+                        && entry.is_file()
                 },
                 |list| b.heard(list),
                 || b.apply(),
@@ -3657,10 +3671,12 @@ fn classify_missing_entry_failures(
 /// freshness BEFORE mutating recovery state so a stale unready RPC reply can
 /// never overwrite readiness from a newer watch frame and strand recovery in
 /// `reconnect_reissue`. Defers token-matched entries whose authoritative root
-/// is unready (on both `Ok` and `Err` outcomes), promotes still-current ready
-/// entries to verified reload, applies `list` via `on_heard` ONLY if the frame
-/// is not stale (otherwise `on_apply`), then withdraws any exact ready
-/// requested entries still unresolved without holding a `RefCell` borrow.
+/// is unready (on both `Ok` and `Err` outcomes), honors entries already
+/// restored by a subsequent authoritative watch frame if the RPC reply is lost,
+/// promotes still-current ready entries to verified reload, applies `list` via
+/// `on_heard` ONLY if the frame is not stale (otherwise `on_apply`), then
+/// withdraws any exact ready requested entries still unresolved without holding
+/// a `RefCell` borrow.
 #[allow(clippy::too_many_arguments)]
 fn finish_missing_entry_rescan(
     missing_snapshots: &RefCell<recovery::MissingSnapshots>,
@@ -3669,6 +3685,7 @@ fn finish_missing_entry_rescan(
     refreshed: Result<Json, String>,
     is_root_ready_in_frame: impl Fn(&str, &Json) -> bool,
     is_root_ready_now: impl Fn(&str) -> bool,
+    is_restored_by_watch: impl Fn(&str, &Path) -> bool,
     on_heard: impl FnOnce(&Json),
     on_apply: impl FnOnce(),
     mut on_unresolved: impl FnMut(&str),
@@ -3727,18 +3744,30 @@ fn finish_missing_entry_rescan(
         ready_req
     } else {
         let mut ready_req = Vec::new();
+        let mut restored_req = Vec::new();
         let mut unready_req = Vec::new();
         for req in requested {
-            if is_root_ready_now(&req.id) {
-                ready_req.push(req.clone());
-            } else {
+            if !is_root_ready_now(&req.id) {
                 unready_req.push(req.clone());
+            } else if is_restored_by_watch(&req.id, &req.entry) {
+                restored_req.push(req.clone());
+            } else {
+                ready_req.push(req.clone());
             }
         }
         if !unready_req.is_empty() {
             missing_snapshots
                 .borrow_mut()
                 .defer_pending_until_ready(&unready_req);
+        }
+        if !restored_req.is_empty() {
+            let promotion = missing_snapshots
+                .borrow_mut()
+                .rescan_succeeded(&restored_req);
+            if promotion.promoted_any {
+                on_apply();
+            }
+            ready_req.extend(restored_req);
         }
         ready_req
     };
@@ -3962,6 +3991,7 @@ mod tests {
             Ok(json!({ "plugins": [] })),
             |_, _| true,
             |_| true,
+            |_, _| false,
             |_| apply(&loaded),
             || apply(&loaded),
             fail_plugin,
@@ -4000,6 +4030,7 @@ mod tests {
             Ok(json!({ "plugins": [] })),
             |_, _| true,
             |_| true,
+            |_, _| false,
             |_| {
                 if missing2.borrow_mut().take_verified_reload(&loaded, &ready_all) {
                     reloads2.set(reloads2.get() + 1);
@@ -4043,6 +4074,7 @@ mod tests {
             Err("rpc failed".into()),
             |_, _| true,
             |_| true,
+            |_, _| false,
             |_| {},
             || {},
             |id| {
@@ -4094,6 +4126,7 @@ mod tests {
             Err("stale timeout".into()),
             |_, _| true,
             |_| true,
+            |_, _| false,
             |_| heard5.set(heard5.get() + 1),
             || {},
             |id| withdrawn5.borrow_mut().push(id.to_string()),
@@ -4105,6 +4138,7 @@ mod tests {
             Ok(json!({ "plugins": [] })),
             |_, _| true,
             |_| true,
+            |_, _| false,
             |_| heard5.set(heard5.get() + 1),
             || {},
             |id| withdrawn5.borrow_mut().push(id.to_string()),
@@ -4121,6 +4155,7 @@ mod tests {
             Ok(json!({ "plugins": [] })),
             |_, _| true,
             |_| true,
+            |_, _| false,
             |_| {
                 heard5.set(heard5.get() + 1);
                 if missing5.borrow_mut().take_verified_reload(&loaded_v2, &ready_all) {
@@ -4167,6 +4202,7 @@ mod tests {
                 Ok(stale_frame),
                 |_, _| true,
                 |_| true,
+                |_, _| false,
                 |_| heard6.set(heard6.get() + 1),
                 || {
                     if missing6.borrow_mut().take_verified_reload(&loaded_v2_both, &ready_all) {
@@ -4217,6 +4253,7 @@ mod tests {
             Ok(json!({ "instance": "eng-3", "revision": 1, "roots": { "user": true, "builtin": false }, "plugins": [] })),
             |_id, list| list["roots"]["builtin"].as_bool().unwrap_or(true),
             |_| false,
+            |_, _| false,
             |_| {},
             || {},
             |id| withdrawn8.borrow_mut().push(id.to_string()),
@@ -4252,6 +4289,7 @@ mod tests {
             Err("transient rpc error".into()),
             |_, _| true,
             |id| id == "github", // `git` root became unready while RPC was in flight; `github` stayed ready
+            |_, _| false,
             |_| {},
             || {},
             |id| withdrawn8b.borrow_mut().push(id.to_string()),
@@ -4291,6 +4329,7 @@ mod tests {
             Ok(json!({ "instance": "eng-4", "revision": 1, "roots": { "user": true, "builtin": false }, "plugins": [] })),
             |_id, list| list["roots"]["builtin"].as_bool().unwrap_or(true),
             |_id| true,
+            |_, _| false,
             |_| heard9.set(heard9.get() + 1),
             || {
                 if missing9.borrow_mut().take_verified_reload(&loaded, &ready_all) {
@@ -4348,11 +4387,12 @@ mod tests {
             Ok(json!({ "instance": "eng-5", "revision": 1, "plugins": [] })),
             |_, _| true,
             |_| true,
+            |_, _| false,
             |_| {},
             || applied10.set(applied10.get() + 1),
             |id| withdrawn10.borrow_mut().push(id.to_string()),
         );
-        // Late Err reply for request 1 must also be ignored.
+        // Late Err reply for request 1 (even if a watch frame restored the file) must also be ignored.
         finish_missing_entry_rescan(
             &missing10,
             &ver10,
@@ -4360,8 +4400,9 @@ mod tests {
             Err("late failure".into()),
             |_, _| true,
             |_| true,
+            |_, _| true,
             |_| {},
-            || {},
+            || applied10.set(applied10.get() + 1),
             |id| withdrawn10.borrow_mut().push(id.to_string()),
         );
         assert_eq!(applied10.get(), 0);
@@ -4374,6 +4415,7 @@ mod tests {
             Ok(json!({ "instance": "eng-5", "revision": 4, "plugins": [] })),
             |_, _| true,
             |_| true,
+            |_, _| false,
             |_| {
                 if missing10.borrow_mut().take_verified_reload(&loaded, &ready_all) {
                     applied10.set(applied10.get() + 1);
@@ -4384,6 +4426,48 @@ mod tests {
         );
         assert_eq!(applied10.get(), 1);
         assert!(withdrawn10.borrow().is_empty());
+
+        // Ordering 10: Lost ListPlugins reply (`Err("closed")`) after the engine already
+        // restored the snapshot and sent a ready WatchPlugins frame still wanting that exact
+        // entry must complete the verified reload via `on_apply` instead of withdrawing.
+        let missing11 = RefCell::new(recovery::MissingSnapshots::default());
+        let withdrawn11: RefCell<Vec<String>> = RefCell::default();
+        let applied11 = Cell::new(0usize);
+        let req11 = classify_missing_entry_failures(
+            &missing11,
+            &err,
+            &loaded,
+            |_| true,
+            |id| withdrawn11.borrow_mut().push(id.to_string()),
+        )
+        .unwrap();
+        assert_eq!(req11.len(), 1);
+        assert!(git_entry.is_file());
+        finish_missing_entry_rescan(
+            &missing11,
+            &list_version,
+            &req11,
+            Err("closed".into()),
+            |_, _| true,
+            |_| true,
+            |id, entry| id == "git" && entry == git_entry.as_path() && entry.is_file(),
+            |_| {},
+            || {
+                if missing11.borrow_mut().take_verified_reload(&loaded, &ready_all) {
+                    applied11.set(applied11.get() + 1);
+                }
+            },
+            |id| withdrawn11.borrow_mut().push(id.to_string()),
+        );
+        assert_eq!(
+            applied11.get(),
+            1,
+            "lost rescan reply after watch-confirmed restoration must complete verified reload"
+        );
+        assert!(
+            withdrawn11.borrow().is_empty(),
+            "plugin already restored by watch frame must NOT be withdrawn on lost RPC reply"
+        );
 
         // Monotonic frame version check: rejects older rev from same engine instance,
         // accepts newer rev, and resets cleanly on a new engine instance (restart).

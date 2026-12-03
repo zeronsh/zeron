@@ -7855,33 +7855,53 @@ async fn plugins_forged_manifest_rejected_on_fresh_restart_against_embedded_dige
 }
 
 #[tokio::test]
-async fn plugins_entry_with_user_root_stays_bound_to_published_snapshot_root() {
+async fn plugins_entry_with_context_stays_bound_to_published_snapshot_root_and_epoch() {
     let f = fixture();
     let plugins_dir = f.data.join("plugins");
     write_plugin(
         &plugins_dir,
         "demo",
-        serde_json::json!({ "name": "Demo", "permissions": [] }),
+        serde_json::json!({ "name": "Demo", "permissions": ["files"] }),
         None,
     );
     let _ = call(&f.plugins, methods::LIST_PLUGINS, serde_json::json!({})).await.unwrap();
-    let (entry_a, root_a) = f
+    let (entry_a, root_a, epoch_a) = f
         .plugins
-        .entry_with_user_root("demo")
+        .entry_with_context("demo")
         .expect("demo entry must be published");
     let pin_a = root_a.expect("published snapshot must capture root A pin");
     assert_eq!(entry_a.item.id, "demo");
+    assert_eq!(epoch_a, 0);
 
-    // Replace the plugins directory with a distinct root B containing an identical
-    // copy and reconcile `inner.user_root_pin` to root B WITHOUT publishing a new
-    // `ScanSnapshot` yet (simulating the window between root reconciliation and
-    // snapshot publication).
+    // 1. Advance live revocation epoch (as `own_key_revoked` does under `resign_io`)
+    //    WITHOUT publishing a new `ScanSnapshot` yet: `entry_with_context` must
+    //    still report epoch 0 alongside the epoch-0 entry so `DECIDE_PLUGIN`'s
+    //    commit check detects `live_epoch (1) != reviewed_epoch (0)` and rejects.
+    let new_epoch = super::record_key_revocation_epoch(&f.data).unwrap();
+    assert_eq!(new_epoch, 1);
+    f.plugins
+        .inner
+        .revocation_epoch
+        .fetch_max(new_epoch, std::sync::atomic::Ordering::SeqCst);
+    let (_entry_after_revoke, _root_after_revoke, epoch_after_revoke) = f
+        .plugins
+        .entry_with_context("demo")
+        .expect("epoch-0 entry still published");
+    assert_eq!(
+        epoch_after_revoke, 0,
+        "published snapshot epoch must stay bound to the scan that produced the entry"
+    );
+
+    // 2. Replace the plugins directory with a distinct root B containing an identical
+    //    copy and reconcile `inner.user_root_pin` to root B WITHOUT publishing a new
+    //    `ScanSnapshot` yet (simulating the window between root reconciliation and
+    //    snapshot publication).
     let root_b_dir = f.data.join("plugins-root-b");
     std::fs::create_dir_all(&root_b_dir).unwrap();
     write_plugin(
         &root_b_dir,
         "demo",
-        serde_json::json!({ "name": "Demo", "permissions": [] }),
+        serde_json::json!({ "name": "Demo", "permissions": ["files"] }),
         None,
     );
     let moved_a = f.data.join("plugins-root-a-old");
@@ -7893,23 +7913,25 @@ async fn plugins_entry_with_user_root_stays_bound_to_published_snapshot_root() {
     assert!(!pin_a.same_root(&pin_b));
     *f.plugins.inner.user_root_pin.lock().unwrap() = Some(pin_b.clone());
 
-    // `entry_with_user_root` MUST still return root A's pin paired with root A's
-    // entry so `DECIDE_PLUGIN`'s commit check detects the mismatch against `pin_b`.
-    let (stale_entry, stale_root) = f
+    // `entry_with_context` MUST still return root A's pin and epoch 0 paired with
+    // root A's entry so `DECIDE_PLUGIN`'s commit check detects both mismatches.
+    let (stale_entry, stale_root, stale_epoch) = f
         .plugins
-        .entry_with_user_root("demo")
+        .entry_with_context("demo")
         .expect("root A entry still published");
     assert_eq!(stale_entry.item.hash, entry_a.item.hash);
+    assert_eq!(stale_epoch, 0);
     let stale_pin = stale_root.expect("snapshot pin must remain bound to root A");
     assert!(stale_pin.same_root(&pin_a));
     assert!(!stale_pin.same_root(&pin_b));
 
-    // After an authoritative rescan publishes root B's entries, the snapshot pin
-    // atomically advances to root B.
+    // After an authoritative rescan publishes root B's entries under epoch 1,
+    // both the snapshot pin and revocation epoch atomically advance together.
     let _ = call(&f.plugins, methods::LIST_PLUGINS, serde_json::json!({})).await.unwrap();
-    let (_entry_b, root_b) = f
+    let (_entry_b, root_b, epoch_b) = f
         .plugins
-        .entry_with_user_root("demo")
+        .entry_with_context("demo")
         .expect("root B entry published");
     assert!(root_b.expect("snapshot pin updated to root B").same_root(&pin_b));
+    assert_eq!(epoch_b, 1, "snapshot epoch must advance atomically after authoritative rescan");
 }

@@ -164,10 +164,12 @@ const ROUTE_PATTERNS: ReadonlyArray<readonly [RegExp, string]> = [
   [/^\/blob\/[^/]+\/attachments\/[^/]+$/, "/blob/:id/attachments/:uploadId"],
   [/^\/blob\/[^/]+\/[^/]+$/, "/blob/:id/:partId"],
   [/^\/attachments\/[^/]+$/, "/attachments/:id"],
+  [/^\/auth\/me\/images\/[^/]+\/?$/, "/auth/me/images/:key"],
+  [/^\/auth\/avatars\/[^/]+\/?$/, "/auth/avatars/:key"],
   [/^\/auth\/orgs\/[^/]+\/(members|invitations)\/[^/]+(\/.*)?$/, "/auth/orgs/:orgId/$1/:id$2"],
   [/^\/auth\/orgs\/[^/]+(\/.*)?$/, "/auth/orgs/:orgId$1"],
   [/^\/(cards|c)\/[^/]+(\/.*)?$/, "/$1/:username$2"],
-  [/^\/@[^/]+(\/.*)?$/, "/@:username$1"]
+  [/^\/(?:@|%40)[^/]+(\/.*)?$/i, "/@:username$1"]
 ];
 
 /** Normalize dynamic route parameters and UUIDs in an HTTP request path so
@@ -655,11 +657,13 @@ export const withEdgeFetchErrorHandling = async (
   } catch (err) {
     if (err instanceof TransientDurableObjectError) {
       console.warn("edge: transient Durable Object disconnect", request.method, url.pathname, String(err));
-      // Only advertise client-side HTTP replay for safe idempotent HTTP methods
-      // (GET/HEAD) where the failing DO operation itself was safe to retry. A
-      // post-write read failing inside a POST/PUT/PATCH/DELETE must NEVER tell
-      // the client to replay the entire write request.
-      const clientSafeToRetry = err.safeToRetry && (request.method === "GET" || request.method === "HEAD");
+      // Only advertise client-side HTTP replay for safe idempotent non-WebSocket
+      // HTTP reads (GET/HEAD) where the failing DO operation itself was safe to
+      // retry. A post-write read or WebSocket upgrade must NEVER tell the client
+      // to replay a potentially state-changing request or handshake.
+      const isWebSocketUpgrade = request.headers.get("upgrade")?.toLowerCase() === "websocket";
+      const clientSafeToRetry =
+        err.safeToRetry && (request.method === "GET" || request.method === "HEAD") && !isWebSocketUpgrade;
       if (err.afterRetry || !clientSafeToRetry) {
         ctx.waitUntil(
           captureWorkerError(env, err, {

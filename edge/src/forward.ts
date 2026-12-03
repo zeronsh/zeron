@@ -52,9 +52,10 @@ export const callDurableObjectRpc = async <Stub, R>(
  *   stub on a known transient Cloudflare DO disconnect/reset; if the retry also
  *   fails transiently, throws `TransientDurableObjectError({ safeToRetry: true, afterRetry: true })`.
  * - Non-idempotent writes (`POST`/`PUT`/`DELETE`) and WebSocket upgrades run
- *   once; on a transient DO disconnect/reset, throws `TransientDurableObjectError`
- *   with `safeToRetry: false` for writes (unknown commit outcome) and `true` for
- *   GET/HEAD (including pre-handshake WebSocket upgrades).
+ *   once; on a transient DO disconnect/reset, throws
+ *   `TransientDurableObjectError({ safeToRetry: false, afterRetry: false })`
+ *   so neither the Worker nor the client replays a potentially state-changing
+ *   write or WebSocket handshake.
  * - Non-transient errors are rethrown untouched. */
 export const fetchDurableObject = async (
   ns: DurableObjectNamespace,
@@ -68,8 +69,7 @@ export const fetchDurableObject = async (
       return await stub.fetch(makeRequest());
     } catch (err) {
       if (isTransientDurableObjectError(err)) {
-        const safeToRetry = request.method === "GET" || request.method === "HEAD";
-        throw new TransientDurableObjectError(err, { safeToRetry, afterRetry: false });
+        throw new TransientDurableObjectError(err, { safeToRetry: false, afterRetry: false });
       }
       throw err;
     }

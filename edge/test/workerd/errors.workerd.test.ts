@@ -1013,6 +1013,81 @@ describe("error telemetry D1 + FTS5 + admin.zeron.sh", () => {
       expect(await res.json()).toEqual({ error: "internal_error" });
     }
 
+    // 16. WebSocket upgrade (GET /preview/:orgId/ws) hitting a transient DO disconnect:
+    //     must NOT retry automatically AND must NOT advertise retryable/Retry-After to clients
+    //     because the preview room mutates device/catalog state before accepting the socket.
+    {
+      const { ctx, flush } = makeCtx();
+      let fetchCalls = 0;
+      const testEnv = {
+        ...env,
+        AUTH_MODE: "dev",
+        PREVIEW_ROOMS: {
+          idFromName: (n: string) => n,
+          get: () => ({
+            fetch: async () => {
+              fetchCalls += 1;
+              throw new Error("Network connection lost.");
+            }
+          })
+        }
+      } as unknown as Env;
+      const res = await worker.fetch(
+        new Request("https://edge.zeron.sh/preview/org_1/ws?device=dev-1", {
+          headers: {
+            ...devAuthHeader,
+            upgrade: "websocket"
+          }
+        }),
+        testEnv,
+        ctx
+      );
+      await flush();
+      expect(fetchCalls).toBe(1);
+      expect(res.status).toBe(503);
+      expect(res.headers.get("retry-after")).toBeNull();
+      expect(await res.json()).toEqual({ error: "unavailable" });
+    }
+
+    // 17. DELETE /auth/me/images/:key across two distinct 32-hex image keys hitting a transient
+    //     DO disconnect during dropImage -> single grouped warning under DELETE /auth/me/images/:key.
+    for (const imgKey of ["0123456789abcdef0123456789abcdef", "fedcba9876543210fedcba9876543210"]) {
+      const { ctx, flush } = makeCtx();
+      let dropCalls = 0;
+      const testEnv = {
+        ...env,
+        AUTH_MODE: "dev",
+        BLOBS: {
+          head: async () => ({
+            customMetadata: { owner: "user_1", kind: "image" }
+          }),
+          delete: async () => undefined
+        },
+        USER_DIRECTORY: {
+          idFromName: (n: string) => n,
+          get: () => ({
+            dropImage: async () => {
+              dropCalls += 1;
+              throw new Error("Network connection lost.");
+            }
+          })
+        }
+      } as unknown as Env;
+      const res = await worker.fetch(
+        new Request(`https://edge.zeron.sh/auth/me/images/${imgKey}`, {
+          method: "DELETE",
+          headers: devAuthHeader
+        }),
+        testEnv,
+        ctx
+      );
+      await flush();
+      expect(dropCalls).toBe(1);
+      expect(res.status).toBe(503);
+      expect(res.headers.get("retry-after")).toBeNull();
+      expect(await res.json()).toEqual({ error: "unavailable" });
+    }
+
     const listRes = await SELF.fetch("https://admin.zeron.sh/api/errors/issues?status=all", {
       headers: { authorization: `Bearer ${env.ADMIN_TOKEN}` }
     });
@@ -1077,6 +1152,14 @@ describe("error telemetry D1 + FTS5 + admin.zeron.sh", () => {
     const imageRollbackWarn = byFp.get("worker_error|edge|PUT /auth/me/images|Error: Network connection lost.");
     expect(imageRollbackWarn?.severity).toBe("warning");
     expect(imageRollbackWarn?.eventCount).toBe(1);
-    expect(list.total).toBe(15);
+    // WebSocket upgrade on GET /preview/:orgId/ws records a grouped warning without advertising client replay:
+    const previewWsWarn = byFp.get("worker_error|edge|GET /preview/:orgId/ws|Error: Network connection lost.");
+    expect(previewWsWarn?.severity).toBe("warning");
+    expect(previewWsWarn?.eventCount).toBe(1);
+    // DELETE /auth/me/images/:key collapses distinct 32-hex image keys into ONE warning (eventCount 2):
+    const imageDeleteWarn = byFp.get("worker_error|edge|DELETE /auth/me/images/:key|Error: Network connection lost.");
+    expect(imageDeleteWarn?.severity).toBe("warning");
+    expect(imageDeleteWarn?.eventCount).toBe(2);
+    expect(list.total).toBe(17);
   });
 });

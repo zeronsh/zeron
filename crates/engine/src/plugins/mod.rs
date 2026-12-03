@@ -739,6 +739,11 @@ struct ScanSnapshot {
     /// atomically alongside `entries` so `DECIDE_PLUGIN` binds reviewed
     /// consent to the exact root that produced the entry.
     user_root_pin: Option<snapshot::RootPin>,
+    /// Revocation epoch under which `entries` were authorized, stored
+    /// atomically alongside `entries` so `DECIDE_PLUGIN` rejects consent if
+    /// signing-key revocation advanced the epoch after the reviewed entry was
+    /// produced.
+    revocation_epoch: u64,
     roots_ready: (bool, bool),
     /// True when the packaged built-in root failed integrity verification on
     /// the latest scan (distinct from transient I/O errors or pre-registration
@@ -790,6 +795,8 @@ struct ScanOutcome {
     /// enumeration, inspections, and snapshots were produced; re-verified
     /// against live `plugins_dir` and `user_root_pin` before publishing.
     scanned_user_root: Option<snapshot::PinnedRoot>,
+    /// Revocation epoch under which this scan's entries were authorized.
+    revocation_epoch: u64,
     /// True when the user plugins root changed mid-scan and this scan must be
     /// discarded without publishing entries, tools, or services.
     root_changed: bool,
@@ -1558,6 +1565,7 @@ impl Plugins {
                     revision: 0,
                     entries: Vec::new(),
                     user_root_pin: None,
+                    revocation_epoch: 0,
                     roots_ready: (false, false),
                     builtin_integrity_failed: false,
                     state_unreadable,
@@ -2625,6 +2633,7 @@ impl Plugins {
                 transient_retry: true,
                 retry_epoch_before,
                 scanned_user_root: None,
+                revocation_epoch: 0,
                 root_changed: true,
             };
         }
@@ -2632,6 +2641,9 @@ impl Plugins {
             self.inner.state_unreadable.load(Ordering::SeqCst) || pruned_user.state_indeterminate;
 
         let mut state = pruned_user.state;
+        let scanned_revocation_epoch = state
+            .revocation_epoch
+            .min(self.inner.revocation_epoch.load(Ordering::SeqCst));
         if self.state_needs_revocation_reset(&state) {
             strip_own_outside_sandbox(&mut state);
         }
@@ -3028,6 +3040,7 @@ impl Plugins {
                 transient_retry: true,
                 retry_epoch_before,
                 scanned_user_root: None,
+                revocation_epoch: 0,
                 root_changed: true,
             };
         }
@@ -3110,6 +3123,7 @@ impl Plugins {
                 transient_retry: true,
                 retry_epoch_before,
                 scanned_user_root: None,
+                revocation_epoch: 0,
                 root_changed: true,
             };
         }
@@ -3146,6 +3160,7 @@ impl Plugins {
             transient_retry,
             retry_epoch_before,
             scanned_user_root,
+            revocation_epoch: scanned_revocation_epoch,
             root_changed: false,
         }
     }
@@ -4044,6 +4059,7 @@ impl Plugins {
             if outcome.scanned_user_root.is_some() || outcome.roots_ready.0 {
                 snap.user_root_pin = matched_user_pin;
             }
+            snap.revocation_epoch = outcome.revocation_epoch;
             snap.roots_ready = outcome.roots_ready;
             snap.builtin_integrity_failed = outcome.builtin_integrity_failed;
             snap.state_unreadable = outcome.state_unreadable;
@@ -4329,10 +4345,10 @@ impl Plugins {
     }
 
     fn entry(&self, id: &str) -> Option<Entry> {
-        self.entry_with_user_root(id).map(|(entry, _)| entry)
+        self.entry_with_context(id).map(|(entry, _, _)| entry)
     }
 
-    fn entry_with_user_root(&self, id: &str) -> Option<(Entry, Option<snapshot::RootPin>)> {
+    fn entry_with_context(&self, id: &str) -> Option<(Entry, Option<snapshot::RootPin>, u64)> {
         let snap = lock(&self.inner.snapshot);
         let entry = snap
             .entries
@@ -4340,7 +4356,7 @@ impl Plugins {
             .find(|e| e.item.id == id && e.item.builtin)
             .or_else(|| snap.entries.iter().find(|e| e.item.id == id))
             .cloned()?;
-        Some((entry, snap.user_root_pin.clone()))
+        Some((entry, snap.user_root_pin.clone(), snap.revocation_epoch))
     }
 
     fn item(&self, id: &str) -> Result<RpcReply, RpcError> {
@@ -4912,9 +4928,8 @@ impl Plugins {
                     self.redeem_review(reviews::Kind::Plugin, &p.id, &p.hash, p.review.as_deref())?;
                 }
                 self.rescan().await;
-                let reviewed_epoch = self.inner.revocation_epoch.load(Ordering::SeqCst);
-                let (entry, reviewed_root) = self
-                    .entry_with_user_root(&p.id)
+                let (entry, reviewed_root, reviewed_epoch) = self
+                    .entry_with_context(&p.id)
                     .ok_or_else(|| failed(format!("There's no plugin {}", p.id)))?;
                 if entry.item.hash != p.hash {
                     return Err(failed("It changed while you were looking; review it again"));

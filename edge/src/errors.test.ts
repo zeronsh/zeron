@@ -118,6 +118,28 @@ describe("error scrubbing & fingerprinting", () => {
       "GET /plugin-keys/:key"
     );
     expect(normalizeLocationForFingerprint("GET /plugin-keys/AbCdEf123456/")).toBe("GET /plugin-keys/:key");
+    expect(
+      normalizeLocationForFingerprint("DELETE /auth/me/images/0123456789abcdef0123456789abcdef")
+    ).toBe("DELETE /auth/me/images/:key");
+    expect(
+      normalizeLocationForFingerprint("GET /auth/avatars/fedcba9876543210fedcba9876543210")
+    ).toBe("GET /auth/avatars/:key");
+    expect(normalizeLocationForFingerprint("GET /%40alice/card.png")).toBe("GET /@:username/card.png");
+    expect(
+      computeFingerprint(
+        "worker_error",
+        "edge",
+        "Error: Network connection lost.",
+        "DELETE /auth/me/images/0123456789abcdef0123456789abcdef"
+      )
+    ).toBe(
+      computeFingerprint(
+        "worker_error",
+        "edge",
+        "Error: Network connection lost.",
+        "DELETE /auth/me/images/fedcba9876543210fedcba9876543210"
+      )
+    );
     expect(normalizeLocationForFingerprint("PUT /blob/chat_1/attachments/up_99")).toBe(
       "PUT /blob/:id/attachments/:uploadId"
     );
