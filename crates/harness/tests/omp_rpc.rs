@@ -179,6 +179,24 @@ async fn agent_dir_is_forced_only_when_explicit() {
 }
 
 #[tokio::test]
+async fn system_instructions_append_to_the_system_prompt() {
+    for (instructions, expected) in [
+        (
+            Some("line1\nline2"),
+            r#"reply:system-prompt:Some("line1\nline2")"#,
+        ),
+        (Some("  \n"), "reply:system-prompt:None"),
+        (None, "reply:system-prompt:None"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let h = harness().with_session_store(dir.path().join("index"));
+        let mut req = request(dir.path(), "system-prompt");
+        req.system_instructions = instructions.map(str::to_owned);
+        assert_eq!(text(&collect_in(&h, req).await), expected);
+    }
+}
+
+#[tokio::test]
 async fn resumes_the_same_session_after_process_shutdown() {
     let dir = tempfile::tempdir().unwrap();
     let h = harness().with_session_store(dir.path().join("index"));
