@@ -684,6 +684,33 @@ export const listPullRequestComments = async (
   return out;
 };
 
+const formatGitHubApiError = (
+  data: Record<string, unknown> | undefined,
+  status: number,
+  fallbackLabel: string
+): string => {
+  const base = (typeof data?.message === "string" && data.message.trim()) || `${fallbackLabel} (HTTP ${status})`;
+  const errors = Array.isArray(data?.errors) ? data.errors : [];
+  if (errors.length === 0) return base;
+  const details = errors
+    .slice(0, 3)
+    .map((e) => {
+      if (typeof e === "string") return e.trim();
+      if (typeof e === "object" && e !== null) {
+        const obj = e as Record<string, unknown>;
+        if (typeof obj.message === "string" && obj.message.trim()) return obj.message.trim();
+        const parts = [obj.resource, obj.field, obj.code]
+          .filter((x): x is string => typeof x === "string" && Boolean(x.trim()));
+        if (parts.length > 0) return parts.join(".");
+      }
+      return "";
+    })
+    .filter(Boolean);
+  return details.length > 0 ? `${base}: ${details.join("; ")}` : base;
+};
+
+const GITHUB_WRITE_TIMEOUT_MS = 30_000;
+
 export const postGitHubIssueComment = async (
   token: string,
   repo: string,
@@ -696,13 +723,14 @@ export const postGitHubIssueComment = async (
   const resp = await fetch(`${GITHUB_API}/repos/${repo}/issues/${prNumber}/comments`, {
     method: "POST",
     headers: ghHeaders(token, { "content-type": "application/json" }),
-    body: JSON.stringify({ body })
+    body: JSON.stringify({ body }),
+    signal: AbortSignal.timeout(GITHUB_WRITE_TIMEOUT_MS)
   });
   const data = (await resp.json().catch(() => undefined)) as Record<string, unknown> | undefined;
   if (!resp.ok || !data || typeof data.id !== "number") {
     return {
       ok: false,
-      error: (typeof data?.message === "string" && data.message) || `GitHub comment failed (HTTP ${resp.status})`
+      error: formatGitHubApiError(data, resp.status, "GitHub comment failed")
     };
   }
   const user = (data.user && typeof data.user === "object" ? data.user : {}) as Record<string, unknown>;
@@ -733,14 +761,15 @@ export const postGitHubInlineComment = async (
       path: options.path,
       line: options.line,
       side: options.side ?? "RIGHT"
-    })
+    }),
+    signal: AbortSignal.timeout(GITHUB_WRITE_TIMEOUT_MS)
   });
   const data = (await resp.json().catch(() => undefined)) as Record<string, unknown> | undefined;
   if (!resp.ok || !data || typeof data.id !== "number") {
     return {
       ok: false,
       status: resp.status,
-      error: (typeof data?.message === "string" && data.message) || `GitHub inline comment failed (HTTP ${resp.status})`
+      error: formatGitHubApiError(data, resp.status, "GitHub inline comment failed")
     };
   }
   const user = (data.user && typeof data.user === "object" ? data.user : {}) as Record<string, unknown>;
@@ -764,13 +793,25 @@ export const submitGitHubPullReview = async (
     readonly comments?: readonly { readonly path: string; readonly line: number; readonly side?: "LEFT" | "RIGHT"; readonly body: string }[];
   }
 ): Promise<
-  | { readonly ok: true; readonly id: number; readonly htmlUrl: string; readonly login: string; readonly avatarUrl: string | null; readonly fallbackWithoutInline?: boolean }
+  | {
+      readonly ok: true;
+      readonly id: number;
+      readonly htmlUrl: string;
+      readonly login: string;
+      readonly avatarUrl: string | null;
+      readonly fallbackWithoutInline?: boolean;
+      readonly effectiveEvent?: "APPROVE" | "REQUEST_CHANGES" | "COMMENT";
+    }
   | { readonly ok: false; readonly error: string }
 > => {
-  const buildPayload = (includeInline: boolean) => ({
-    ...(options.commitId ? { commit_id: options.commitId } : {}),
+  const buildPayload = (
+    includeInline: boolean,
+    includeCommitId: boolean,
+    event: "APPROVE" | "REQUEST_CHANGES" | "COMMENT"
+  ) => ({
+    ...(includeCommitId && options.commitId ? { commit_id: options.commitId } : {}),
     body: options.body,
-    event: options.event,
+    event,
     ...(includeInline && options.comments && options.comments.length > 0
       ? {
           comments: options.comments.map((c) => ({
@@ -783,30 +824,42 @@ export const submitGitHubPullReview = async (
       : {})
   });
 
-  let resp = await fetch(`${GITHUB_API}/repos/${repo}/pulls/${prNumber}/reviews`, {
-    method: "POST",
-    headers: ghHeaders(token, { "content-type": "application/json" }),
-    body: JSON.stringify(buildPayload(true))
-  });
-  let data = (await resp.json().catch(() => undefined)) as Record<string, unknown> | undefined;
-  let fallbackWithoutInline = false;
-
-  // Anara Reviewer pattern: if GitHub rejects an off-diff inline line with 422,
-  // retry submitting the review body without the failing inline anchors.
-  if (resp.status === 422 && options.comments && options.comments.length > 0) {
-    fallbackWithoutInline = true;
-    resp = await fetch(`${GITHUB_API}/repos/${repo}/pulls/${prNumber}/reviews`, {
+  const postReview = async (payload: Record<string, unknown>) => {
+    const resp = await fetch(`${GITHUB_API}/repos/${repo}/pulls/${prNumber}/reviews`, {
       method: "POST",
       headers: ghHeaders(token, { "content-type": "application/json" }),
-      body: JSON.stringify(buildPayload(false))
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(GITHUB_WRITE_TIMEOUT_MS)
     });
-    data = (await resp.json().catch(() => undefined)) as Record<string, unknown> | undefined;
+    const data = (await resp.json().catch(() => undefined)) as Record<string, unknown> | undefined;
+    return { resp, data };
+  };
+
+  let effectiveEvent: "APPROVE" | "REQUEST_CHANGES" | "COMMENT" = options.event;
+  let fallbackWithoutInline = false;
+
+  let { resp, data } = await postReview(buildPayload(true, true, effectiveEvent));
+
+  // Fallback 1: if GitHub rejects an off-diff inline anchor with 422,
+  // retry submitting the review body without inline comments.
+  if (resp.status === 422 && options.comments && options.comments.length > 0) {
+    fallbackWithoutInline = true;
+    ({ resp, data } = await postReview(buildPayload(false, true, effectiveEvent)));
+  }
+
+  // Fallback 2: if GitHub still returns 422 (e.g. stale commit_id after a new push,
+  // or REQUEST_CHANGES/APPROVE disallowed on a draft/own PR), retry as COMMENT
+  // without commit_id so the formatted review still lands on the PR.
+  if (resp.status === 422 && (Boolean(options.commitId) || effectiveEvent !== "COMMENT")) {
+    if (options.comments && options.comments.length > 0) fallbackWithoutInline = true;
+    effectiveEvent = "COMMENT";
+    ({ resp, data } = await postReview(buildPayload(false, false, effectiveEvent)));
   }
 
   if (!resp.ok || !data || typeof data.id !== "number") {
     return {
       ok: false,
-      error: (typeof data?.message === "string" && data.message) || `GitHub review submit failed (HTTP ${resp.status})`
+      error: formatGitHubApiError(data, resp.status, "GitHub review submit failed")
     };
   }
   const user = (data.user && typeof data.user === "object" ? data.user : {}) as Record<string, unknown>;
@@ -816,7 +869,8 @@ export const submitGitHubPullReview = async (
     htmlUrl: typeof data.html_url === "string" ? data.html_url : "",
     login: typeof user.login === "string" ? user.login : "unknown",
     avatarUrl: typeof user.avatar_url === "string" ? user.avatar_url : null,
-    ...(fallbackWithoutInline ? { fallbackWithoutInline } : {})
+    ...(fallbackWithoutInline ? { fallbackWithoutInline } : {}),
+    ...(effectiveEvent !== options.event ? { effectiveEvent } : {})
   };
 };
 

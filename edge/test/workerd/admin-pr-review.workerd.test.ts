@@ -1,4 +1,4 @@
-import { env } from "cloudflare:test";
+import { env, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { beforeAll, beforeEach, describe, expect, it } from "vitest";
 import errorsMigrationSql from "../../migrations/0001_errors.sql?raw";
 import pagesMigrationSql from "../../migrations/0002_pages.sql?raw";
@@ -831,6 +831,175 @@ describe("PR Review Dashboard, Settings, ChatGPT & GitHub Connections, PrReviewe
       .bind(rowId)
       .first<{ status: string }>();
     expect(row).toBeNull();
+  });
+
+  it("self-heals interrupted reviews via DO watchdog alarm, PR list/detail reads, and missing-DO reconciliation", async () => {
+    const customEnv = makeEnv();
+    const now = Date.now();
+
+    // Seed PR #42 into D1
+    await callAdmin(
+      "https://admin.zeron.sh/api/prs/sync",
+      {
+        method: "POST",
+        headers: authHeaders({ "content-type": "application/json" }),
+        body: JSON.stringify({ repos: ["zeronsh/zeron"], state: "open" })
+      },
+      customEnv
+    );
+
+    const seedStuckReviewInD1 = async (reviewId: string, status: "running" | "queued", createdAt: number) => {
+      await env.ERRORS_DB.prepare(
+        `INSERT INTO admin_pr_reviews
+           (id, repo, pr_number, head_sha, base_sha, status, stage, mode, model, provider,
+            use_boat_vm, boat_vm_status, steps_json, triggered_by_user_id, triggered_by_email, created_at, started_at)
+         VALUES (?, 'zeronsh/zeron', 42, 'head2222', 'base1111', ?, 'specialists', 'full', 'gpt-6.2-sol', 'chatgpt',
+                 0, 'unused', ?, 'u1', 'alice@zeron.sh', ?, ?)`
+      )
+        .bind(
+          reviewId,
+          status,
+          JSON.stringify([{ ts: createdAt, stage: "specialists", message: "Tool · get_file_patch(a.ts)" }]),
+          createdAt,
+          createdAt
+        )
+        .run();
+    };
+
+    const seedOrphanedDoState = async (reviewId: string, startedAt: number) => {
+      const stub = customEnv.PR_REVIEWERS!.get(customEnv.PR_REVIEWERS!.idFromName(`rev/${reviewId}`));
+      await runInDurableObject(stub, async (_instance, state) => {
+        const persisted = {
+          reviewId,
+          repo: "zeronsh/zeron",
+          prNumber: 42,
+          headSha: "head2222",
+          baseSha: "base1111",
+          status: "running",
+          stage: "specialists",
+          mode: "full",
+          focus: null,
+          model: "gpt-6.2-sol",
+          provider: "chatgpt",
+          riskTier: "high",
+          specialists: ["security"],
+          useBoatVm: false,
+          boatSandboxId: null,
+          boatVmStatus: "unused",
+          boatLogs: [],
+          summary: null,
+          prImpact: null,
+          score: null,
+          grade: null,
+          penalty: null,
+          findings: [],
+          droppedFindings: [],
+          resolved: [],
+          steps: [{ ts: startedAt, stage: "specialists", message: "Tool · get_file_patch(a.ts)" }],
+          usage: {
+            inputTokens: 0,
+            cachedInputTokens: 0,
+            outputTokens: 0,
+            reasoningTokens: 0,
+            totalTokens: 0,
+            llmCalls: 0,
+            estimatedCostUsd: 0
+          },
+          errorMessage: null,
+          postedToGithubAt: null,
+          postedReviewId: null,
+          postedBy: null,
+          startedAt,
+          completedAt: null,
+          lastHeartbeatAt: startedAt,
+          canceled: false
+        };
+        state.storage.sql.exec(
+          `INSERT INTO review_state (id, state_json, updated_at) VALUES ('current', ?, ?)
+           ON CONFLICT(id) DO UPDATE SET state_json = excluded.state_json, updated_at = excluded.updated_at`,
+          JSON.stringify(persisted),
+          startedAt
+        );
+        await state.storage.setAlarm(Date.now() + 60_000);
+      });
+      return stub;
+    };
+
+    // 1. Orphaned DO healed automatically by watchdog alarm()
+    await seedStuckReviewInD1("rev_orphaned_alarm", "running", now - 90_000);
+    const alarmStub = await seedOrphanedDoState("rev_orphaned_alarm", now - 90_000);
+    const alarmRan = await runDurableObjectAlarm(alarmStub);
+    expect(alarmRan).toBe(true);
+
+    const alarmRow = await env.ERRORS_DB.prepare(
+      `SELECT status, stage, error_message, completed_at FROM admin_pr_reviews WHERE id = ?`
+    )
+      .bind("rev_orphaned_alarm")
+      .first<{ status: string; stage: string; error_message: string | null; completed_at: number | null }>();
+    expect(alarmRow?.status).toBe("failed");
+    expect(alarmRow?.stage).toBe("failed");
+    expect(alarmRow?.error_message).toContain("worker restarted or evicted");
+    expect(alarmRow?.completed_at).toBeTruthy();
+
+    // 2. Orphaned DO healed immediately on GET /api/prs list (activeRuns drops to 0)
+    await seedStuckReviewInD1("rev_orphaned_list", "running", now - 120_000);
+    await seedOrphanedDoState("rev_orphaned_list", now - 120_000);
+
+    const listRes = await callAdmin("https://admin.zeron.sh/api/prs?state=all", { headers: authHeaders() }, customEnv);
+    expect(listRes.status).toBe(200);
+    const listBody = (await listRes.json()) as { metrics: { activeRuns: number } };
+    expect(listBody.metrics.activeRuns).toBe(0);
+
+    const listRow = await env.ERRORS_DB.prepare(`SELECT status FROM admin_pr_reviews WHERE id = ?`)
+      .bind("rev_orphaned_list")
+      .first<{ status: string }>();
+    expect(listRow?.status).toBe("failed");
+
+    // 3. Stale queued review with NO Durable Object state healed on poll
+    await seedStuckReviewInD1("rev_missing_do", "queued", now - 60_000);
+    const pollMissingRes = await callAdmin(
+      "https://admin.zeron.sh/api/prs/zeronsh/zeron/42/reviews/rev_missing_do",
+      { headers: authHeaders() },
+      customEnv,
+      now
+    );
+    expect(pollMissingRes.status).toBe(200);
+    const pollMissingBody = (await pollMissingRes.json()) as {
+      review: { status: string; errorMessage: string | null };
+    };
+    expect(pollMissingBody.review.status).toBe("failed");
+    expect(pollMissingBody.review.errorMessage).toContain("worker state was lost");
+  });
+
+  it("falls back from REQUEST_CHANGES + inline comments + stale commit_id to COMMENT on GitHub HTTP 422", async () => {
+    const { submitGitHubPullReview } = await import("../../src/admin-github");
+
+    const res = await submitGitHubPullReview("ghs_bot_write_token", "zeronsh/zeron", 42, {
+      commitId: "stale_sha_1234",
+      body: "force-422-fallback formatted review summary",
+      event: "REQUEST_CHANGES",
+      comments: [{ path: "edge/src/auth.ts", line: 999, body: "Off-diff anchor" }]
+    });
+
+    expect(res.ok).toBe(true);
+    if (res.ok) {
+      expect(res.id).toBeGreaterThan(0);
+      expect(res.fallbackWithoutInline).toBe(true);
+      expect(res.effectiveEvent).toBe("COMMENT");
+    }
+
+    const ghState = (await (await fetch("https://api.github.com/__state")).json()) as {
+      calls: { method: string; path: string; body?: { event?: string; commit_id?: string; comments?: unknown[] } }[];
+    };
+    const reviewPosts = ghState.calls.filter(
+      (c) => c.method === "POST" && c.path === "/repos/zeronsh/zeron/pulls/42/reviews"
+    );
+    expect(reviewPosts).toHaveLength(3);
+    expect(reviewPosts[0]?.body?.comments?.length).toBe(1);
+    expect(reviewPosts[1]?.body?.comments).toBeUndefined();
+    expect(reviewPosts[1]?.body?.event).toBe("REQUEST_CHANGES");
+    expect(reviewPosts[2]?.body?.event).toBe("COMMENT");
+    expect(reviewPosts[2]?.body?.commit_id).toBeUndefined();
   });
 });
 

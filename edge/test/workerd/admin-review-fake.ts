@@ -250,7 +250,18 @@ export const createAdminReviewFake = () => {
     }
 
     if (request.method === "POST" && p === "/repos/zeronsh/zeron/pulls/42/reviews") {
-      const b = (body ?? {}) as { body?: string; event?: string };
+      const b = (body ?? {}) as { body?: string; event?: string; commit_id?: string; comments?: unknown[] };
+      if (typeof b.body === "string" && b.body.includes("force-422-fallback")) {
+        if (Array.isArray(b.comments) && b.comments.length > 0) {
+          return json({ message: "Validation Failed", errors: [{ message: "line could not be resolved" }] }, 422);
+        }
+        if (b.commit_id || b.event !== "COMMENT") {
+          return json(
+            { message: "Validation Failed", errors: [{ message: "Can not request changes on a draft pull request" }] },
+            422
+          );
+        }
+      }
       const auth = request.headers.get("authorization") ?? "";
       const login = auth.includes("ghp_") || auth.includes("ghu_") ? "alice-gh" : "zeronsh[bot]";
       const id = nextReviewId++;

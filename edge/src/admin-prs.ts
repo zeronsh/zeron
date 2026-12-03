@@ -311,6 +311,87 @@ const rowToReviewView = (row: ReviewRow): PrReviewRunView => ({
   completedAt: row.completed_at
 });
 
+const STALE_QUEUED_NO_DO_MS = 30_000;
+const STALE_UNREACHABLE_REVIEW_MS = 15 * 60_000;
+
+const lastReviewActivityMs = (row: Pick<ReviewRow, "steps_json" | "started_at" | "created_at">): number => {
+  const steps = safeJson<ReviewStepEntry[]>(row.steps_json, []);
+  const lastStepTs = steps.length > 0 ? steps[steps.length - 1]!.ts : 0;
+  return Math.max(lastStepTs || 0, row.started_at ?? 0, row.created_at ?? 0);
+};
+
+const markOrphanedReviewFailedInD1 = async (
+  db: D1Database,
+  row: Pick<ReviewRow, "id" | "stage" | "steps_json">,
+  message: string,
+  nowMs: number
+): Promise<void> => {
+  const steps = safeJson<ReviewStepEntry[]>(row.steps_json, []);
+  steps.push({ ts: nowMs, stage: "failed", message });
+  await db
+    .prepare(
+      `UPDATE admin_pr_reviews
+       SET status = 'failed', stage = 'failed', error_message = ?, completed_at = ?, steps_json = ?
+       WHERE id = ? AND status IN ('queued', 'running')`
+    )
+    .bind(message, nowMs, JSON.stringify(steps.slice(-80)), row.id)
+    .run()
+    .catch(() => undefined);
+};
+
+const reconcileActiveReviews = async (
+  env: Env,
+  rows: readonly Pick<ReviewRow, "id" | "status" | "stage" | "steps_json" | "started_at" | "created_at">[],
+  nowMs = Date.now()
+): Promise<boolean> => {
+  if (!env.ERRORS_DB) return false;
+  const active = rows.filter((r) => r.status === "queued" || r.status === "running");
+  if (active.length === 0) return false;
+
+  let changed = false;
+  await Promise.all(
+    active.slice(0, 10).map(async (row) => {
+      const lastActivity = lastReviewActivityMs(row);
+      const idleMs = Math.max(0, nowMs - lastActivity);
+      if (env.PR_REVIEWERS) {
+        try {
+          const stub = env.PR_REVIEWERS.get(env.PR_REVIEWERS.idFromName(`rev/${row.id}`));
+          const res = await stub.fetch("https://pr-reviewer.internal/status");
+          if (res.ok) {
+            const live = (await res.json()) as { status?: string };
+            if (live.status && live.status !== "queued" && live.status !== "running") {
+              changed = true;
+            }
+            return;
+          }
+          if (res.status === 404 && idleMs >= STALE_QUEUED_NO_DO_MS) {
+            await markOrphanedReviewFailedInD1(
+              env.ERRORS_DB!,
+              row,
+              `Review never started or worker state was lost while in stage '${row.stage}'. Click Retry to run again.`,
+              nowMs
+            );
+            changed = true;
+            return;
+          }
+        } catch {
+          // Fall through to timestamp-based staleness check
+        }
+      }
+      if (idleMs >= STALE_UNREACHABLE_REVIEW_MS) {
+        await markOrphanedReviewFailedInD1(
+          env.ERRORS_DB!,
+          row,
+          `Review timed out after ${Math.max(1, Math.round(idleMs / 60_000))}m without progress in stage '${row.stage}'. Click Retry to run again.`,
+          nowMs
+        );
+        changed = true;
+      }
+    })
+  );
+  return changed;
+};
+
 const buildUpsertSyncedPrStmt = (
   db: D1Database,
   repo: string,
@@ -639,6 +720,22 @@ export const listPullRequestsService = async (
     loadAdminSettings(env)
   ]);
 
+  let activeRuns = reviewMetricsRow?.active_cnt ?? 0;
+  if (activeRuns > 0) {
+    const activeRows = await env.ERRORS_DB.prepare(
+      `SELECT id, status, stage, steps_json, started_at, created_at
+       FROM admin_pr_reviews
+       WHERE status IN ('queued', 'running')
+       ORDER BY created_at DESC LIMIT 10`
+    ).all<Pick<ReviewRow, "id" | "status" | "stage" | "steps_json" | "started_at" | "created_at">>();
+    if (await reconcileActiveReviews(env, activeRows.results)) {
+      const recount = await env.ERRORS_DB.prepare(
+        `SELECT COUNT(*) AS cnt FROM admin_pr_reviews WHERE status IN ('queued', 'running')`
+      ).first<{ cnt: number | null }>();
+      activeRuns = recount?.cnt ?? 0;
+    }
+  }
+
   const repoSet = new Set<string>([...settings.syncedRepos, ...repoRows.results.map((r) => r.repo)]);
 
   return {
@@ -650,7 +747,7 @@ export const listPullRequestsService = async (
       needsReview: metricsRow?.needs_review_cnt ?? 0,
       reviewed: metricsRow?.reviewed_cnt ?? 0,
       blockingP0P1: metricsRow?.blocking_cnt ?? 0,
-      activeRuns: reviewMetricsRow?.active_cnt ?? 0,
+      activeRuns,
       avgScore: metricsRow?.avg_score !== null && metricsRow?.avg_score !== undefined
         ? Math.round(metricsRow.avg_score * 10) / 10
         : null,
@@ -739,7 +836,7 @@ export const getPullRequestDetailService = async (
   const wantRefresh = Boolean(options.refreshFromGitHub);
 
   // Run D1 reads + connection status lookups in parallel immediately (zero GitHub wait on warm cache)
-  const [initialPrRow, reviewRows, initialCommentRows, chatgptConn, githubConn] = await Promise.all([
+  const [initialPrRow, initialReviewRows, initialCommentRows, chatgptConn, githubConn] = await Promise.all([
     db
       .prepare(`SELECT * FROM admin_pull_requests WHERE repo = ? AND pr_number = ?`)
       .bind(repo, prNumber)
@@ -757,8 +854,16 @@ export const getPullRequestDetailService = async (
   ]);
 
   let prRow = initialPrRow;
+  let reviewRows = initialReviewRows;
   let commentRows = initialCommentRows;
   let files: readonly PrFileSummary[] = [];
+
+  if (await reconcileActiveReviews(env, reviewRows.results, nowMs)) {
+    reviewRows = await db
+      .prepare(`SELECT * FROM admin_pr_reviews WHERE repo = ? AND pr_number = ? ORDER BY created_at DESC LIMIT 20`)
+      .bind(repo, prNumber)
+      .all<ReviewRow>();
+  }
 
   // Only call GitHub / Vault when PR is missing from D1, explicit refresh requested, or diff files requested
   if (!prRow || wantRefresh || wantFiles) {
@@ -891,6 +996,7 @@ export const triggerPrReviewService = async (
     }
   }
 
+  const initialSteps = JSON.stringify([{ ts: nowMs, stage: "queued", message: `Queued by ${actor.email}` }]);
   await env.ERRORS_DB.prepare(
     `INSERT INTO admin_pr_reviews
        (id, repo, pr_number, head_sha, base_sha, status, stage, mode, focus, model, provider,
@@ -907,7 +1013,7 @@ export const triggerPrReviewService = async (
       options.focus?.trim() || null,
       model,
       useBoatVm ? 1 : 0,
-      JSON.stringify([{ ts: nowMs, stage: "queued", message: `Queued by ${actor.email}` }]),
+      initialSteps,
       actor.userId,
       actor.email,
       nowMs
@@ -933,13 +1039,32 @@ export const triggerPrReviewService = async (
     triggeredByEmail: actor.email
   };
 
-  const startRes = await stub.fetch("https://pr-reviewer.internal/start", {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify(startPayload)
-  });
+  let startRes: Response;
+  try {
+    startRes = await stub.fetch("https://pr-reviewer.internal/start", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(startPayload)
+    });
+  } catch (err) {
+    const errMsg = `Failed to start PrReviewer DO: ${err instanceof Error ? err.message : String(err)}`;
+    await markOrphanedReviewFailedInD1(
+      env.ERRORS_DB,
+      { id: reviewId, stage: "queued", steps_json: initialSteps },
+      errMsg,
+      Date.now()
+    );
+    return { ok: false, status: 500, error: errMsg };
+  }
   if (!startRes.ok) {
-    return { ok: false, status: 500, error: `Failed to start PrReviewer DO (HTTP ${startRes.status})` };
+    const errMsg = `Failed to start PrReviewer DO (HTTP ${startRes.status})`;
+    await markOrphanedReviewFailedInD1(
+      env.ERRORS_DB,
+      { id: reviewId, stage: "queued", steps_json: initialSteps },
+      errMsg,
+      Date.now()
+    );
+    return { ok: false, status: 500, error: errMsg };
   }
 
   const saved = await env.ERRORS_DB.prepare(`SELECT * FROM admin_pr_reviews WHERE id = ?`)
@@ -948,7 +1073,11 @@ export const triggerPrReviewService = async (
   return { ok: true, review: rowToReviewView(saved!) };
 };
 
-export const getPrReviewService = async (env: Env, reviewId: string): Promise<PrReviewRunView | null> => {
+export const getPrReviewService = async (
+  env: Env,
+  reviewId: string,
+  nowMs = Date.now()
+): Promise<PrReviewRunView | null> => {
   if (!env.ERRORS_DB) return null;
   const row = await env.ERRORS_DB.prepare(`SELECT * FROM admin_pr_reviews WHERE id = ?`)
     .bind(reviewId)
@@ -957,41 +1086,68 @@ export const getPrReviewService = async (env: Env, reviewId: string): Promise<Pr
   const view = rowToReviewView(row);
 
   // If actively running, overlay fresh live progress from the Durable Object
-  if ((view.status === "queued" || view.status === "running") && env.PR_REVIEWERS) {
-    try {
-      const stub = env.PR_REVIEWERS.get(env.PR_REVIEWERS.idFromName(`rev/${reviewId}`));
-      const res = await stub.fetch("https://pr-reviewer.internal/status");
-      if (res.ok) {
-        const live = (await res.json()) as Partial<PrReviewRunView>;
-        return {
-          ...view,
-          status: live.status ?? view.status,
-          stage: live.stage ?? view.stage,
-          riskTier: live.riskTier ?? view.riskTier,
-          specialists: live.specialists ?? view.specialists,
-          boatSandboxId: live.boatSandboxId ?? view.boatSandboxId,
-          boatVmStatus: live.boatVmStatus ?? view.boatVmStatus,
-          boatLogs: live.boatLogs ?? view.boatLogs,
-          summary: live.summary ?? view.summary,
-          prImpact: live.prImpact ?? view.prImpact,
-          score: live.score ?? view.score,
-          grade: live.grade ?? view.grade,
-          penalty: live.penalty ?? view.penalty,
-          findings: live.findings ?? view.findings,
-          droppedFindings: live.droppedFindings ?? view.droppedFindings,
-          resolved: live.resolved ?? view.resolved,
-          steps: live.steps ?? view.steps,
-          usage: live.usage ?? view.usage,
-          errorMessage: live.errorMessage ?? view.errorMessage,
-          postedToGithubAt: live.postedToGithubAt ?? view.postedToGithubAt,
-          postedReviewId: live.postedReviewId ?? view.postedReviewId,
-          postedBy: live.postedBy ?? view.postedBy,
-          startedAt: live.startedAt ?? view.startedAt,
-          completedAt: live.completedAt ?? view.completedAt
-        };
+  if (view.status === "queued" || view.status === "running") {
+    const idleMs = Math.max(0, nowMs - lastReviewActivityMs(row));
+    if (env.PR_REVIEWERS) {
+      try {
+        const stub = env.PR_REVIEWERS.get(env.PR_REVIEWERS.idFromName(`rev/${reviewId}`));
+        const res = await stub.fetch("https://pr-reviewer.internal/status");
+        if (res.ok) {
+          const live = (await res.json()) as Partial<PrReviewRunView>;
+          return {
+            ...view,
+            status: live.status ?? view.status,
+            stage: live.stage ?? view.stage,
+            riskTier: live.riskTier ?? view.riskTier,
+            specialists: live.specialists ?? view.specialists,
+            boatSandboxId: live.boatSandboxId ?? view.boatSandboxId,
+            boatVmStatus: live.boatVmStatus ?? view.boatVmStatus,
+            boatLogs: live.boatLogs ?? view.boatLogs,
+            summary: live.summary ?? view.summary,
+            prImpact: live.prImpact ?? view.prImpact,
+            score: live.score ?? view.score,
+            grade: live.grade ?? view.grade,
+            penalty: live.penalty ?? view.penalty,
+            findings: live.findings ?? view.findings,
+            droppedFindings: live.droppedFindings ?? view.droppedFindings,
+            resolved: live.resolved ?? view.resolved,
+            steps: live.steps ?? view.steps,
+            usage: live.usage ?? view.usage,
+            errorMessage: live.errorMessage ?? view.errorMessage,
+            postedToGithubAt: live.postedToGithubAt ?? view.postedToGithubAt,
+            postedReviewId: live.postedReviewId ?? view.postedReviewId,
+            postedBy: live.postedBy ?? view.postedBy,
+            startedAt: live.startedAt ?? view.startedAt,
+            completedAt: live.completedAt ?? view.completedAt
+          };
+        }
+        if (res.status === 404 && idleMs >= STALE_QUEUED_NO_DO_MS) {
+          await markOrphanedReviewFailedInD1(
+            env.ERRORS_DB,
+            row,
+            `Review never started or worker state was lost while in stage '${row.stage}'. Click Retry to run again.`,
+            nowMs
+          );
+          const refreshed = await env.ERRORS_DB.prepare(`SELECT * FROM admin_pr_reviews WHERE id = ?`)
+            .bind(reviewId)
+            .first<ReviewRow>();
+          return refreshed ? rowToReviewView(refreshed) : view;
+        }
+      } catch {
+        // Fall through to timestamp-based staleness check
       }
-    } catch {
-      // fall back to D1 snapshot
+    }
+    if (idleMs >= STALE_UNREACHABLE_REVIEW_MS) {
+      await markOrphanedReviewFailedInD1(
+        env.ERRORS_DB,
+        row,
+        `Review timed out after ${Math.max(1, Math.round(idleMs / 60_000))}m without progress in stage '${row.stage}'. Click Retry to run again.`,
+        nowMs
+      );
+      const refreshed = await env.ERRORS_DB.prepare(`SELECT * FROM admin_pr_reviews WHERE id = ?`)
+        .bind(reviewId)
+        .first<ReviewRow>();
+      return refreshed ? rowToReviewView(refreshed) : view;
     }
   }
   return view;
@@ -1179,6 +1335,7 @@ export const submitPrReviewService = async (
   });
   if (!submitted.ok) return { ok: false, status: 502, error: submitted.error };
 
+  const effectiveEvent = submitted.effectiveEvent ?? options.event;
   const id = `gh_review_${submitted.id}`;
   await env.ERRORS_DB.prepare(
     `INSERT INTO admin_pr_comments
@@ -1193,8 +1350,8 @@ export const submitPrReviewService = async (
       submitted.id,
       submitted.login,
       submitted.avatarUrl,
-      bodyText || `Submitted review: ${options.event}`,
-      options.event,
+      bodyText || `Submitted review: ${effectiveEvent}`,
+      effectiveEvent,
       submitted.htmlUrl,
       nowMs,
       nowMs
@@ -1392,7 +1549,7 @@ export const handleAdminPrsApi = async (
 
   // GET /api/prs/:owner/:repo/:number/reviews/:reviewId
   if (parts.length === 5 && parts[3] === "reviews" && request.method === "GET") {
-    const rev = await getPrReviewService(env, decodeURIComponent(parts[4]!));
+    const rev = await getPrReviewService(env, decodeURIComponent(parts[4]!), nowMs);
     if (!rev || rev.repo !== repo || rev.prNumber !== prNumber) {
       return json({ error: "not_found" }, 404);
     }
@@ -1405,7 +1562,17 @@ export const handleAdminPrsApi = async (
     if (!env.PR_REVIEWERS) return json({ error: "unavailable" }, 503);
     const stub = env.PR_REVIEWERS.get(env.PR_REVIEWERS.idFromName(`rev/${reviewId}`));
     const res = await stub.fetch("https://pr-reviewer.internal/cancel", { method: "POST" });
-    return json({ ok: res.ok });
+    if (!res.ok) {
+      await env.ERRORS_DB.prepare(
+        `UPDATE admin_pr_reviews
+         SET status = 'canceled', stage = 'canceled', completed_at = COALESCE(completed_at, ?)
+         WHERE id = ? AND repo = ? AND pr_number = ? AND status IN ('queued', 'running')`
+      )
+        .bind(nowMs, reviewId, repo, prNumber)
+        .run()
+        .catch(() => undefined);
+    }
+    return json({ ok: true });
   }
 
   // POST /api/prs/:owner/:repo/:number/comments

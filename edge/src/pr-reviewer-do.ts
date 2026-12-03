@@ -140,8 +140,14 @@ interface ReviewRuntimeState {
   postedBy: string | null;
   startedAt: number | null;
   completedAt: number | null;
+  lastHeartbeatAt?: number;
   canceled: boolean;
 }
+
+const HEARTBEAT_ALARM_MS = 120_000;
+const STALE_HEARTBEAT_MS = 6 * 60_000;
+const MAX_REVIEW_RUNTIME_MS = 15 * 60_000;
+const LLM_FETCH_TIMEOUT_MS = 180_000;
 
 interface LlmToolDef {
   readonly type: "function";
@@ -344,6 +350,7 @@ const extractFromResponseObject = (body: Record<string, unknown>): LlmResponseRe
 
 export class PrReviewer extends DurableObject<Env> {
   private runtime: ReviewRuntimeState | null = null;
+  private executingInMemory = false;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -374,15 +381,100 @@ export class PrReviewer extends DurableObject<Env> {
     return null;
   }
 
+  private async syncWatchdogAlarm(state: ReviewRuntimeState, now: number): Promise<void> {
+    try {
+      if (state.status === "running" || state.status === "queued") {
+        await this.ctx.storage.setAlarm(now + HEARTBEAT_ALARM_MS);
+      } else {
+        await this.ctx.storage.deleteAlarm();
+      }
+    } catch (err) {
+      console.error("PrReviewer alarm sync error:", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  private async cleanupOrphanedBoatSandbox(state: ReviewRuntimeState): Promise<void> {
+    if (!state.boatSandboxId || state.boatVmStatus === "cleaned" || !this.env.BOAT_API_KEY) return;
+    const sandboxId = state.boatSandboxId;
+    try {
+      const provider = new BoatProvider({
+        apiKey: this.env.BOAT_API_KEY,
+        base: this.env.BOAT_API_BASE
+      });
+      await provider.delete(sandboxId);
+      state.boatVmStatus = "cleaned";
+      state.steps.push({
+        ts: Date.now(),
+        stage: "cleanup",
+        message: `Tore down orphaned Boat.dev VM (${sandboxId})`
+      });
+    } catch (err) {
+      console.error("PrReviewer orphaned Boat VM cleanup failed:", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  private async reconcileInterruptedIfNeeded(
+    state: ReviewRuntimeState,
+    now = Date.now()
+  ): Promise<ReviewRuntimeState> {
+    if (state.status !== "running" && state.status !== "queued") return state;
+    const lastStepTs = state.steps.length > 0 ? state.steps[state.steps.length - 1]!.ts : 0;
+    const lastBeat = Math.max(state.lastHeartbeatAt ?? 0, lastStepTs, state.startedAt ?? 0);
+    const idleMs = lastBeat > 0 ? Math.max(0, now - lastBeat) : 0;
+    const elapsedMs = state.startedAt ? Math.max(0, now - state.startedAt) : idleMs;
+
+    let failReason: string | null = null;
+    if (!this.executingInMemory) {
+      failReason = `Review interrupted (worker restarted or evicted during '${state.stage}'). Click Retry to run again.`;
+    } else if (idleMs >= STALE_HEARTBEAT_MS) {
+      failReason = `Review timed out after ${Math.max(1, Math.round(idleMs / 60_000))}m without progress in stage '${state.stage}'. Click Retry to run again.`;
+    } else if (elapsedMs >= MAX_REVIEW_RUNTIME_MS) {
+      failReason = `Review exceeded maximum runtime (${Math.max(1, Math.round(elapsedMs / 60_000))}m) in stage '${state.stage}'. Click Retry to run again.`;
+    }
+
+    if (!failReason) return state;
+
+    state.canceled = true;
+    state.status = "failed";
+    state.stage = "failed";
+    state.errorMessage = failReason;
+    state.completedAt = now;
+    state.steps.push({ ts: now, stage: "failed", message: failReason });
+    if (state.steps.length > 80) state.steps = state.steps.slice(-80);
+    await this.cleanupOrphanedBoatSandbox(state);
+    await this.persistState(state);
+    await this.syncPrUsageRollup(state.repo, state.prNumber);
+    return state;
+  }
+
+  override async alarm(): Promise<void> {
+    const state = this.loadState();
+    if (!state) {
+      await this.ctx.storage.deleteAlarm().catch(() => undefined);
+      return;
+    }
+    if (state.status !== "running" && state.status !== "queued") {
+      await this.ctx.storage.deleteAlarm().catch(() => undefined);
+      return;
+    }
+    const reconciled = await this.reconcileInterruptedIfNeeded(state, Date.now());
+    if (reconciled.status === "running" || reconciled.status === "queued") {
+      await this.syncWatchdogAlarm(reconciled, Date.now());
+    }
+  }
+
   private async persistState(state: ReviewRuntimeState): Promise<void> {
     this.runtime = state;
     const now = Date.now();
+    state.lastHeartbeatAt = now;
     this.ctx.storage.sql.exec(
       `INSERT INTO review_state (id, state_json, updated_at) VALUES ('current', ?, ?)
        ON CONFLICT(id) DO UPDATE SET state_json = excluded.state_json, updated_at = excluded.updated_at`,
       JSON.stringify(state),
       now
     );
+
+    await this.syncWatchdogAlarm(state, now);
 
     if (!this.env.ERRORS_DB) return;
     const u = state.usage ?? emptyReviewUsage();
@@ -416,6 +508,9 @@ export class PrReviewer extends DurableObject<Env> {
          llm_calls = ?,
          estimated_cost_usd = ?,
          error_message = ?,
+         posted_to_github_at = COALESCE(?, posted_to_github_at),
+         posted_review_id = COALESCE(?, posted_review_id),
+         posted_by = COALESCE(?, posted_by),
          started_at = ?,
          completed_at = ?
        WHERE id = ?`
@@ -449,6 +544,9 @@ export class PrReviewer extends DurableObject<Env> {
         u.llmCalls,
         u.estimatedCostUsd,
         state.errorMessage,
+        state.postedToGithubAt,
+        state.postedReviewId,
+        state.postedBy,
         state.startedAt,
         state.completedAt,
         state.reviewId
@@ -492,7 +590,8 @@ export class PrReviewer extends DurableObject<Env> {
     if (url.pathname === "/status" && request.method === "GET") {
       const state = this.loadState();
       if (!state) return json({ error: "not_found" }, 404);
-      return json(state);
+      const live = await this.reconcileInterruptedIfNeeded(state);
+      return json(live);
     }
 
     if (url.pathname === "/cancel" && request.method === "POST") {
@@ -514,8 +613,11 @@ export class PrReviewer extends DurableObject<Env> {
         return json({ error: "bad_request" }, 400);
       }
       const existing = this.loadState();
-      if (existing && (existing.status === "running" || existing.status === "completed")) {
-        return json({ ok: true, state: existing });
+      if (existing) {
+        const reconciled = await this.reconcileInterruptedIfNeeded(existing);
+        if (reconciled.status === "running" || reconciled.status === "completed") {
+          return json({ ok: true, state: reconciled });
+        }
       }
       const now = Date.now();
       const initial: ReviewRuntimeState = {
@@ -552,10 +654,17 @@ export class PrReviewer extends DurableObject<Env> {
         postedBy: null,
         startedAt: now,
         completedAt: null,
+        lastHeartbeatAt: now,
         canceled: false
       };
-      await this.persistState(initial);
-      this.ctx.waitUntil(this.executeReview(payload, initial));
+      this.executingInMemory = true;
+      try {
+        await this.persistState(initial);
+        this.ctx.waitUntil(this.executeReview(payload, initial));
+      } catch (err) {
+        this.executingInMemory = false;
+        throw err;
+      }
       return json({ ok: true, state: initial }, 202);
     }
 
@@ -1076,7 +1185,7 @@ export class PrReviewer extends DurableObject<Env> {
         }
 
         const curlArgs = [
-          `curl -sS -o /tmp/.resp.out -w '__HTTP_STATUS__:%{http_code}\\n' -X POST ${shellQuote(endpoint)}`,
+          `curl -sS --max-time 165 -o /tmp/.resp.out -w '__HTTP_STATUS__:%{http_code}\\n' -X POST ${shellQuote(endpoint)}`,
           `-H 'content-type: application/json'`,
           `-H 'accept: text/event-stream'`,
           `-H ${shellQuote(`authorization: Bearer ${cred.accessToken}`)}`,
@@ -1192,7 +1301,12 @@ export class PrReviewer extends DurableObject<Env> {
               authorization: `Bearer ${cred.apiKey}`
             };
 
-        const resp = await fetch(endpoint, { method: "POST", headers, body: JSON.stringify(body) });
+        const resp = await fetch(endpoint, {
+          method: "POST",
+          headers,
+          body: JSON.stringify(body),
+          signal: AbortSignal.timeout(LLM_FETCH_TIMEOUT_MS)
+        });
         if (!resp.ok) {
           const text = await resp.text().catch(() => "");
           if (isChatGpt && resp.status === 401) {
@@ -1259,10 +1373,12 @@ export class PrReviewer extends DurableObject<Env> {
             items,
             turn < maxTurns - 1 ? passTools : []
           );
+          this.checkCanceled(state);
           if (result.text) lastText = result.text;
           if (result.toolCalls.length === 0) break;
 
           for (const tc of result.toolCalls) {
+            this.checkCanceled(state);
             items.push({
               type: "function_call",
               call_id: tc.callId,
@@ -1532,7 +1648,13 @@ export class PrReviewer extends DurableObject<Env> {
             body: formatFindingInlineComment(f)
           }));
         const reviewEvent = graded.counts.p0 > 0 ? "REQUEST_CHANGES" : "COMMENT";
-        const posted = await submitGitHubPullReview(botTok.token, payload.repo, payload.prNumber, {
+        // Mint a fresh write-scoped bot token right before posting so long runs never fail on a stale token
+        const freshWriteTok = await getBotTokenForRepo(this.env, {
+          repo: payload.repo,
+          permissions: "write"
+        }).catch(() => null);
+        const postToken = freshWriteTok?.ok ? freshWriteTok.token : botTok.token;
+        const posted = await submitGitHubPullReview(postToken, payload.repo, payload.prNumber, {
           commitId: pr.headSha,
           body: md,
           event: reviewEvent,
@@ -1540,13 +1662,17 @@ export class PrReviewer extends DurableObject<Env> {
         });
         if (posted.ok) {
           const postedNow = Date.now();
+          const effectiveEvent = posted.effectiveEvent ?? reviewEvent;
           state.postedToGithubAt = postedNow;
           state.postedReviewId = String(posted.id);
           state.postedBy = posted.login || "zeronsh[bot]";
+          const fallbackNotes: string[] = [];
+          if (posted.fallbackWithoutInline) fallbackNotes.push("summary only");
+          if (effectiveEvent !== reviewEvent) fallbackNotes.push(`as ${effectiveEvent}`);
           state.steps.push({
             ts: postedNow,
             stage: "posting",
-            message: `Posted review to GitHub as ${state.postedBy}${posted.fallbackWithoutInline ? " (summary only)" : ""}`
+            message: `Posted review to GitHub as ${state.postedBy}${fallbackNotes.length > 0 ? ` (${fallbackNotes.join(", ")})` : ""}`
           });
           if (this.env.ERRORS_DB) {
             await Promise.all([
@@ -1570,7 +1696,7 @@ export class PrReviewer extends DurableObject<Env> {
                   posted.login || "zeronsh[bot]",
                   posted.avatarUrl,
                   md,
-                  reviewEvent,
+                  effectiveEvent,
                   posted.htmlUrl,
                   postedNow,
                   postedNow
@@ -1583,7 +1709,7 @@ export class PrReviewer extends DurableObject<Env> {
           state.steps.push({
             ts: Date.now(),
             stage: "posting",
-            message: "Auto-post to GitHub skipped",
+            message: "Auto-post to GitHub failed",
             detail: posted.error
           });
         }
@@ -1632,18 +1758,22 @@ export class PrReviewer extends DurableObject<Env> {
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       if (msg === "REVIEW_CANCELED") {
-        state.status = "canceled";
-        state.stage = "canceled";
+        // Preserve already-persisted failed state if watchdog alarm marked it failed
+        if (state.status !== "failed") {
+          state.status = "canceled";
+          state.stage = "canceled";
+        }
       } else {
         state.status = "failed";
         state.stage = "failed";
         state.errorMessage = msg;
         state.steps.push({ ts: Date.now(), stage: "failed", message: msg });
       }
-      state.completedAt = Date.now();
+      state.completedAt = state.completedAt ?? Date.now();
       await this.persistState(state);
       await this.syncPrUsageRollup(payload.repo, payload.prNumber);
     } finally {
+      this.executingInMemory = false;
       // ALWAYS tear down any ephemeral Boat.dev sandbox so no orphan sandboxes leak billing
       const cleanupProvider = boatProvider as BoatProvider | null;
       const cleanupSandboxId = activeSandboxId as string | null;
