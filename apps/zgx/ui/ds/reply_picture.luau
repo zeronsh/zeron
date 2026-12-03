@@ -86,25 +86,20 @@ end
 local DECODED = ui.state("reply_picture_decoded", {} :: { [string]: { w: number, h: number } })
 local PROBED_CAP = 256
 local probed: { [string]: { w: number, h: number } } = {}
-local probed_len = 0
+local probed_ring: { string } = {}
+local probed_head = 1
 local function remember_probed(file: string, w: number, h: number)
 	if probed[file] == nil then
-		if probed_len >= PROBED_CAP then
-			table.clear(probed)
-			probed_len = 0
+		local evicted = probed_ring[probed_head]
+		if evicted ~= nil then
+			probed[evicted] = nil
 		end
-		probed_len += 1
+		probed_ring[probed_head] = file
+		probed_head = if probed_head >= PROBED_CAP then 1 else probed_head + 1
 	end
 	probed[file] = { w = w, h = h }
 end
-local function size_of(file: string?): (number?, number?)
-	if not file or file == "" then
-		return nil, nil
-	end
-	local d = DECODED:get()[file]
-	if d then
-		return d.w, d.h
-	end
+local function probe_header(file: string): (number?, number?)
 	local cached = probed[file]
 	if cached then
 		return cached.w, cached.h
@@ -116,16 +111,35 @@ local function size_of(file: string?): (number?, number?)
 	remember_probed(file, w, h)
 	return w, h
 end
+local function size_of(file: string?): (number?, number?)
+	if not file or file == "" then
+		return nil, nil
+	end
+	local d = DECODED:get()[file]
+	if d then
+		return d.w, d.h
+	end
+	return probe_header(file)
+end
 
 local function decoded(file: string, s: { w: number, h: number })
 	if file == "" or s.w <= 0 or s.h <= 0 then
 		return
 	end
-	local prev = DECODED:peek()[file] or probed[file]
-	remember_probed(file, s.w, s.h)
-	if not prev or prev.w ~= s.w or prev.h ~= s.h then
-		DECODED:set_key(file, { w = s.w, h = s.h })
+	local d = DECODED:peek()[file]
+	if d then
+		if d.w ~= s.w or d.h ~= s.h then
+			DECODED:set_key(file, { w = s.w, h = s.h })
+		end
+		remember_probed(file, s.w, s.h)
+		return
 	end
+	local hw, hh = probe_header(file)
+	if hw == s.w and hh == s.h then
+		return
+	end
+	remember_probed(file, s.w, s.h)
+	DECODED:set_key(file, { w = s.w, h = s.h })
 end
 
 local BROKEN = ui.state("reply_picture_broken", {} :: { [string]: string })

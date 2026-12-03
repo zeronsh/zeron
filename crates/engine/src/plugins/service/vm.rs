@@ -19,6 +19,13 @@ pub const MAX_STORE_BYTES: usize = 1 << 20;
 const MAX_DEPTH: usize = 64;
 const OUT_OF_MEMORY: &str = "not enough memory";
 const IDLE_GC_THRESHOLD: usize = 32 << 20;
+const IDLE_GC_GROWTH: usize = 16 << 20;
+const STOPPING_BUDGET: Duration = Duration::from_secs(2);
+
+#[cfg(target_pointer_width = "64")]
+const DEFAULT_MEMORY: usize = 512 << 20;
+#[cfg(not(target_pointer_width = "64"))]
+const DEFAULT_MEMORY: usize = 256 << 20;
 
 #[derive(Debug, Clone)]
 pub struct Limits {
@@ -30,8 +37,8 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            memory: 0,
-            slice: Duration::MAX,
+            memory: DEFAULT_MEMORY,
+            slice: Duration::from_secs(30),
             drain: Duration::from_secs(60),
         }
     }
@@ -115,6 +122,7 @@ pub struct Status {
     in_flight: AtomicUsize,
     pending: AtomicUsize,
     last: Mutex<Instant>,
+    stopped: AtomicBool,
     ended: AtomicBool,
 }
 
@@ -124,6 +132,7 @@ impl Status {
             in_flight: AtomicUsize::new(0),
             pending: AtomicUsize::new(0),
             last: Mutex::new(Instant::now()),
+            stopped: AtomicBool::new(false),
             ended: AtomicBool::new(false),
         }
     }
@@ -215,6 +224,7 @@ impl Vm {
     }
 
     pub fn stop(&self) {
+        self.status.stopped.store(true, Ordering::Release);
         let _ = self.tx.send(ToVm::Stop);
     }
 
@@ -321,7 +331,8 @@ fn run(
         next_watch: Cell::new(1),
     });
     let deadline: Rc<Cell<Option<Instant>>> = Rc::default();
-    let (lua, entry) = match setup(&spec, &ops, &tx, &state, &deadline) {
+    let draining: Rc<Cell<bool>> = Rc::default();
+    let (lua, entry) = match setup(&spec, &ops, &tx, &state, &deadline, &draining) {
         Ok(vm) => vm,
         Err(error) => {
             let _ = loaded.send(Err(error));
@@ -329,9 +340,10 @@ fn run(
         }
     };
     let needs_gc = Cell::new(false);
-    let enter = |f: &dyn Fn() -> mlua::Result<()>| -> mlua::Result<()> {
-        let next_deadline = (limits.slice != Duration::MAX)
-            .then(|| Instant::now().checked_add(limits.slice))
+    let mut idle_gc_at = IDLE_GC_THRESHOLD;
+    let enter_with = |budget: Duration, f: &dyn Fn() -> mlua::Result<()>| -> mlua::Result<()> {
+        let next_deadline = (budget != Duration::MAX)
+            .then(|| Instant::now().checked_add(budget))
             .flatten();
         deadline.set(next_deadline);
         let result = f();
@@ -343,6 +355,13 @@ fn run(
         }
         result
     };
+    let enter = |stopping: Option<Instant>, f: &dyn Fn() -> mlua::Result<()>| -> mlua::Result<()> {
+        let budget = match stopping {
+            Some(until) => limits.slice.min(until.saturating_duration_since(Instant::now())),
+            None => limits.slice,
+        };
+        enter_with(budget, f)
+    };
 
     let source = match read_source(&spec.dir, &spec.entry) {
         Ok(source) => source,
@@ -352,7 +371,7 @@ fn run(
         }
     };
     let chunk_name = format!("@{}", spec.entry);
-    if let Err(error) = enter(&|| lua.load(source.as_str()).set_name(chunk_name.as_str()).set_mode(ChunkMode::Text).exec()) {
+    if let Err(error) = enter(None, &|| lua.load(source.as_str()).set_name(chunk_name.as_str()).set_mode(ChunkMode::Text).exec()) {
         let _ = loaded.send(Err(lua_message(&error)));
         return;
     }
@@ -368,20 +387,33 @@ fn run(
     }
 
     let mut stopping: Option<Instant> = None;
+    let begin_stop = |stopping: &mut Option<Instant>| {
+        if stopping.is_none() {
+            *stopping = Some(Instant::now() + limits.drain);
+            draining.set(true);
+            state.watches.borrow_mut().clear();
+        }
+    };
     loop {
         if state.dead.get() {
             break;
         }
+        if stopping.is_none() && status.stopped.load(Ordering::Acquire) {
+            begin_stop(&mut stopping);
+        }
         if let Some(until) = stopping
             && (state.replies.borrow().is_empty() || Instant::now() >= until)
         {
-            let _ = enter(&|| entry.stopping.call::<()>(()));
+            draining.set(true);
+            let _ = enter_with(limits.slice.min(STOPPING_BUDGET), &|| entry.stopping.call::<()>(()));
             break;
         }
         if needs_gc.get() && !status.busy() {
             needs_gc.set(false);
-            if lua.used_memory() > IDLE_GC_THRESHOLD {
+            if lua.used_memory() > idle_gc_at {
                 let _ = lua.gc_collect();
+                let live = lua.used_memory();
+                idle_gc_at = IDLE_GC_THRESHOLD.max(live.saturating_add((live / 2).max(IDLE_GC_GROWTH)));
             }
         }
         let mut wake = state.sleepers.borrow().peek().map(|Reverse((at, _))| *at);
@@ -402,6 +434,9 @@ fn run(
                 Err(_) => break,
             },
         };
+        if stopping.is_none() && status.stopped.load(Ordering::Acquire) {
+            begin_stop(&mut stopping);
+        }
         match message {
             Some(ToVm::Call {
                 kind,
@@ -413,7 +448,7 @@ fn run(
                 let id = state.next_reply.get();
                 state.next_reply.set(id + 1);
                 state.replies.borrow_mut().insert(id, reply);
-                let result = enter(&|| {
+                let result = enter(stopping, &|| {
                     let args = to_lua(&lua, &args, 0)?;
                     let call = to_lua(&lua, &call, 0)?;
                     entry.dispatch.call::<()>((kind.as_str(), name.as_str(), args, call, id))
@@ -426,7 +461,7 @@ fn run(
             }
             Some(ToVm::Done { op, result }) => {
                 status.pending.fetch_sub(1, Ordering::SeqCst);
-                let outcome = enter(&|| {
+                let outcome = enter(stopping, &|| {
                     let (ok, value) = match &result {
                         Ok(value) => (true, to_lua(&lua, value, 0)?),
                         Err(why) => (false, Value::String(lua.create_string(why)?)),
@@ -438,14 +473,11 @@ fn run(
                 }
             }
             Some(ToVm::Heard { watch, seen }) => state.heard(watch, seen),
-            Some(ToVm::Stop) => {
-                stopping.get_or_insert(Instant::now() + limits.drain);
-                state.watches.borrow_mut().clear();
-            }
+            Some(ToVm::Stop) => begin_stop(&mut stopping),
             None => {}
         }
         for (watch, pending) in state.watches_due() {
-            let outcome = enter(&|| {
+            let outcome = enter(stopping, &|| {
                 let changed = lua.create_table()?;
                 for (place, paths) in &pending {
                     let value = match paths {
@@ -470,7 +502,7 @@ fn run(
             };
             let Some(op) = due else { break };
             status.pending.fetch_sub(1, Ordering::SeqCst);
-            if let Err(error) = enter(&|| entry.done.call::<()>((op, true, Value::Nil))) {
+            if let Err(error) = enter(stopping, &|| entry.done.call::<()>((op, true, Value::Nil))) {
                 ops.log(&format!("a task failed: {}", lua_message(&error)));
             }
         }
@@ -494,6 +526,7 @@ fn setup(
     tx: &mpsc::Sender<ToVm>,
     state: &Rc<State>,
     deadline: &Rc<Cell<Option<Instant>>>,
+    draining: &Rc<Cell<bool>>,
 ) -> Result<(Lua, Entry), String> {
     let fail = |e: mlua::Error| lua_message(&e);
     let lua = Lua::new_with(
@@ -502,14 +535,18 @@ fn setup(
     )
     .map_err(fail)?;
     lua.set_memory_limit(spec.limits.memory).map_err(fail)?;
-    if spec.limits.slice != Duration::MAX {
-        let ticks = Cell::new(0u32);
-        let watched = deadline.clone();
-        lua.set_interrupt(move |_| {
-            let tick = ticks.get().wrapping_add(1);
-            ticks.set(tick);
-            if tick.is_multiple_of(256)
-                && let Some(deadline) = watched.get()
+    let ticks = Cell::new(0u32);
+    let watched = deadline.clone();
+    let in_drain = draining.clone();
+    let cancel = state.status.clone();
+    lua.set_interrupt(move |_| {
+        let tick = ticks.get().wrapping_add(1);
+        ticks.set(tick);
+        if tick.is_multiple_of(256) {
+            if !in_drain.get() && cancel.stopped.load(Ordering::Acquire) {
+                return Err(mlua::Error::RuntimeError("the service is stopping".into()));
+            }
+            if let Some(deadline) = watched.get()
                 && Instant::now() > deadline
             {
                 return Err(mlua::Error::RuntimeError(
@@ -517,9 +554,9 @@ fn setup(
                         .into(),
                 ));
             }
-            Ok(VmState::Continue)
-        });
-    }
+        }
+        Ok(VmState::Continue)
+    });
 
     let globals = lua.globals();
     for name in ["loadstring", "require"] {

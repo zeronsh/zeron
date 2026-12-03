@@ -5,7 +5,8 @@ local M = {}
 local DEFAULT_HUES = { "violet", "blue", "emerald", "sky", "amber", "rose", "lime", "teal", "orange", "indigo", "pink", "cyan" }
 local HUE_CACHE_CAP = 512
 local hue_cache: { [string]: string } = {}
-local hue_cache_len = 0
+local hue_ring: { string } = {}
+local hue_head = 1
 
 export type Copy = { id: string, repository: string?, created: number? }
 
@@ -31,12 +32,13 @@ function M.hue_of(key: string): string
 		n = (n * 31 + string.byte(key, i)) % 9973
 	end
 	local hue = DEFAULT_HUES[n % #DEFAULT_HUES + 1]
-	if hue_cache_len >= HUE_CACHE_CAP then
-		table.clear(hue_cache)
-		hue_cache_len = 0
+	local evicted = hue_ring[hue_head]
+	if evicted ~= nil then
+		hue_cache[evicted] = nil
 	end
+	hue_ring[hue_head] = key
+	hue_head = if hue_head >= HUE_CACHE_CAP then 1 else hue_head + 1
 	hue_cache[key] = hue
-	hue_cache_len += 1
 	return hue
 end
 

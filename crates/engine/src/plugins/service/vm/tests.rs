@@ -211,28 +211,84 @@ async fn running_out_of_memory_ends_the_vm() {
 }
 
 #[tokio::test]
-async fn default_limits_allow_large_allocations_and_unbounded_slices() {
+async fn default_limits_allow_large_allocations_with_finite_containment() {
     let defaults = Limits::default();
-    assert_eq!(defaults.memory, 0);
-    assert_eq!(defaults.slice, Duration::MAX);
+    assert!(defaults.memory >= (256 << 20));
+    assert!(defaults.slice >= Duration::from_secs(10) && defaults.slice < Duration::MAX);
     let script = r#"
 local zeron = require("./zeron")("svc")
+local kept = {}
 
 zeron.serve("big", function()
-	local keep = {}
+	local temp = {}
 	local chunk = string.rep("a", 1024)
 	for i = 1, 72000 do
-		keep[i] = chunk .. tostring(i)
+		temp[i] = chunk .. tostring(i)
 	end
-	return #keep
+	return #temp
+end)
+
+zeron.serve("retain", function()
+	local chunk = string.rep("b", 1024)
+	for i = 1, 40000 do
+		kept[i] = chunk .. tostring(i)
+	end
+	return #kept
+end)
+
+zeron.serve("peek", function(args)
+	return #kept[args.i]
 end)
 "#;
     let dir = folder(&[("service.luau", script)]);
     let (vm, described, _) = start(dir.path(), defaults).await;
     described.unwrap();
-    let reply = ask(&vm, "big", json!({})).await.unwrap().unwrap();
-    assert_eq!(reply, json!(72000));
+    assert_eq!(ask(&vm, "big", json!({})).await.unwrap().unwrap(), json!(72000));
+    assert_eq!(ask(&vm, "retain", json!({})).await.unwrap().unwrap(), json!(40000));
+    for i in 1..=20 {
+        assert_eq!(ask(&vm, "peek", json!({ "i": i })).await.unwrap().unwrap(), json!(1024 + i.to_string().len()));
+    }
     assert!(!vm.status().ended());
+}
+
+#[tokio::test]
+async fn stopping_interrupts_a_stuck_callback_and_ends_the_vm() {
+    let script = r#"
+local zeron = require("./zeron")("svc")
+
+zeron.serve("spin", function()
+	while true do end
+end)
+
+zeron.on_stop(function()
+	while true do end
+end)
+"#;
+    let dir = folder(&[("service.luau", script)]);
+    let limits = Limits {
+        slice: Duration::from_secs(30),
+        drain: Duration::from_secs(30),
+        ..Limits::default()
+    };
+    let (vm, described, _) = start(dir.path(), limits).await;
+    described.unwrap();
+    let call = vm.call(Kind::Method, "spin", json!({}), json!({}));
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let t0 = Instant::now();
+    vm.stop();
+    let reply = tokio::time::timeout(Duration::from_secs(2), call).await.unwrap().unwrap();
+    match reply {
+        Err(Failure::Error(why)) => assert!(why.contains("stopping"), "{why}"),
+        other => panic!("{other:?}"),
+    }
+    for _ in 0..400 {
+        if vm.status().ended() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(vm.status().ended(), "stuck VM did not exit after stop");
+    assert!(t0.elapsed() < Duration::from_secs(4), "stop took too long: {:?}", t0.elapsed());
 }
 
 #[tokio::test]

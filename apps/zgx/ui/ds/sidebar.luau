@@ -3207,36 +3207,40 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 				slots:set(jumps)
 			end
 		end)
-		local base_heights = ui.computed(function(): { number }
+		local base_heights = ui.computed(function(): { compact_slot: number?, room_h: number, items: { number }? }
+			local gap_after = list_gap()
+			local room_h = (ui.theme.get("zeron.space.hair") :: number?) or 2
+			if compact:get() then
+				return { compact_slot = SLOT + gap_after, room_h = room_h, items = nil }
+			end
 			local s = sh:get()
-			local is_compact = compact:get()
 			local show_loc = details.location:get()
 			local show_br = details.branch:get()
 			local ix = index:get()
-			local gap_after = list_gap()
 			local out = table.create(#s.items, 0) :: { number }
 			for i, it in s.items do
 				if it.kind == "session" then
-					if is_compact then
-						out[i] = SLOT + gap_after
-					else
-						local sess = it.s :: Session
-						local stored = ix.archived[sess.id]
-						local proj = ix.project_of[sess.id] or (if stored and stored.project then ix.by_project[stored.project] else nil)
-						local det = SessionRow.detail(if proj then proj.name else nil, sess.device, sess.branch, it.by :: Organize, show_loc, show_br)
-						out[i] = (if det == "" then SLOT else TALL) + gap_after
-					end
+					local sess = it.s :: Session
+					local stored = ix.archived[sess.id]
+					local proj = ix.project_of[sess.id] or (if stored and stored.project then ix.by_project[stored.project] else nil)
+					local det = SessionRow.detail(if proj then proj.name else nil, sess.device, sess.branch, it.by :: Organize, show_loc, show_br)
+					out[i] = (if det == "" then SLOT else TALL) + gap_after
 				elseif it.kind == "gap" then
 					out[i] = 0
+				elseif it.kind == "room" then
+					out[i] = room_h
 				else
 					out[i] = it.base()
 				end
 			end
-			return out
+			return { compact_slot = nil, room_h = room_h, items = out }
 		end)
 		local heights = ui.computed(function(): { number }
 			local s = sh:get()
 			local bases = base_heights:get()
+			local compact_slot = bases.compact_slot
+			local base_items = bases.items
+			local room_h = bases.room_h
 			local t = clock:get()
 			local d = drag:get()
 			local out = table.create(#s.items) :: { number }
@@ -3247,7 +3251,17 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 					local g = it.gap :: Gap
 					h = g.h * value(g.a, t)
 				else
-					h = bases[i]
+					if compact_slot ~= nil then
+						if it.kind == "session" then
+							h = compact_slot
+						elseif it.kind == "room" then
+							h = room_h
+						else
+							h = it.base()
+						end
+					else
+						h = (base_items :: { number })[i]
+					end
 					if d and it.s and it.s.id == d.id then
 						h *= 1 - value(leaving, t)
 					end

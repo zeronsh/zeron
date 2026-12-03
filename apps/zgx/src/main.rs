@@ -485,19 +485,20 @@ fn finished_in_zeron_app() -> bool {
         .is_some_and(|settings| settings["onboardingCompleted"].as_bool() == Some(true))
 }
 
-const TIME_BUDGET: Duration = Duration::from_secs(24 * 60 * 60);
+const LOAD_BUDGET: Duration = Duration::from_secs(30);
+const CALL_BUDGET: Duration = Duration::from_secs(5);
 
 #[cfg(target_pointer_width = "64")]
-const PLUGIN_MEMORY_LIMIT: usize = 16 << 30;
+const PLUGIN_MEMORY_LIMIT: usize = 512 << 20;
 #[cfg(not(target_pointer_width = "64"))]
-const PLUGIN_MEMORY_LIMIT: usize = 1 << 30;
+const PLUGIN_MEMORY_LIMIT: usize = 256 << 20;
 
 pub(crate) fn script_limits() -> zgx_script::Limits {
     zgx_script::Limits {
         memory: 0,
         plugin_memory: PLUGIN_MEMORY_LIMIT,
-        load: TIME_BUDGET,
-        call: TIME_BUDGET,
+        load: LOAD_BUDGET,
+        call: CALL_BUDGET,
     }
 }
 
@@ -1103,12 +1104,12 @@ mod script_limits_tests {
     use zgx_script::{Plugin, ScriptHost, testing::TestApp};
 
     #[test]
-    fn desktop_script_limits_are_generous_and_overflow_safe() {
+    fn desktop_script_limits_are_generous_and_bounded() {
         let limits = super::script_limits();
         assert_eq!(limits.memory, 0);
-        assert!(limits.plugin_memory >= (1 << 30));
-        assert!(limits.load >= Duration::from_secs(60 * 60));
-        assert!(limits.call >= Duration::from_secs(60 * 60));
+        assert!(limits.plugin_memory >= (256 << 20) && limits.plugin_memory <= (512 << 20));
+        assert!(limits.load >= Duration::from_secs(10) && limits.load <= Duration::from_secs(60));
+        assert!(limits.call >= Duration::from_secs(1) && limits.call <= Duration::from_secs(10));
         let now = Instant::now();
         assert!(now.checked_add(limits.load).is_some());
         assert!(now.checked_add(limits.call).is_some());
