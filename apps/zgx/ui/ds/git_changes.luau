@@ -153,7 +153,7 @@ local List = ui.component(function(props: ListProps): Node
 	local bare = props.bare == true
 	local one_column = if props.columns then props.columns == 1 else narrow
 	local offset = props.offset or ui.use_state(0)
-	local span = ui.use_state(nil :: { path: string, from: number, to: number }?)
+	local span = ui.use_state(nil :: { entry: string, path: string, from: number, to: number }?)
 	local drag_tag = `{props.id or "changes-list"}:range`
 	local split = props.split or git.prefs.split
 	local wrap = props.wrap or git.prefs.wrap
@@ -352,6 +352,11 @@ local List = ui.component(function(props: ListProps): Node
 			end
 			row_of[r.key] = r
 		end
+		for k in measured do
+			if row_of[k] == nil then
+				measured[k] = nil
+			end
+		end
 		return out
 	end)
 	local heights = ui.computed(function(): { number }
@@ -532,7 +537,7 @@ local List = ui.component(function(props: ListProps): Node
 			end
 			local function mark(): string?
 				local now = span:get()
-				if now and at and now.path == f.path and at >= math.min(now.from, now.to) and at <= math.max(now.from, now.to) then
+				if now and at and now.entry == entry and now.path == f.path and at >= math.min(now.from, now.to) and at <= math.max(now.from, now.to) then
 					return "lit"
 				end
 				return if props.marks and target then props.marks(f.path, git.line_key(target)) else nil
@@ -543,8 +548,8 @@ local List = ui.component(function(props: ListProps): Node
 				local from = at
 				slot_extra = {
 					on_drag = function(): any
-						span:set({ path = f.path, from = from, to = from })
-						return { tag = drag_tag, path = f.path, at = from }
+						span:set({ entry = entry, path = f.path, from = from, to = from })
+						return { tag = drag_tag, entry = entry, path = f.path, at = from }
 					end,
 					drag_preview = function(): Node
 						return ui.div { w = 1, h = 1 }
@@ -557,12 +562,12 @@ local List = ui.component(function(props: ListProps): Node
 				}
 				row_extra = {
 					drop_when = function(payload: any): boolean
-						return type(payload) == "table" and payload.tag == drag_tag and payload.path == f.path
+						return type(payload) == "table" and payload.tag == drag_tag and payload.entry == entry and payload.path == f.path
 					end,
 					on_drag_over = function(payload: any)
 						local now = span:peek()
-						if not now or now.to ~= from then
-							span:set({ path = f.path, from = payload.at, to = from })
+						if not now or now.entry ~= entry or now.to ~= from then
+							span:set({ entry = entry, path = f.path, from = payload.at, to = from })
 						end
 					end,
 					on_drop = function(payload: any)
@@ -623,6 +628,9 @@ local List = ui.component(function(props: ListProps): Node
 			return ui.div {
 				w_full = true,
 				on_resize = function(size)
+					if row_of[key] == nil then
+						return
+					end
 					if math.abs((measured[key] or M.LINE) - size.h) > 0.5 then
 						measured[key] = size.h
 						remeasure:set(remeasure:peek() + 1)
@@ -653,6 +661,9 @@ local List = ui.component(function(props: ListProps): Node
 		return ui.div {
 			w_full = true,
 			on_resize = function(size)
+				if row_of[key] == nil then
+					return
+				end
 				if math.abs((measured[key] or 0) - size.h) > 0.5 then
 					measured[key] = size.h
 					remeasure:set(remeasure:peek() + 1)
