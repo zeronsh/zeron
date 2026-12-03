@@ -67,11 +67,15 @@ ToolDetail.fetch = function(blob_ref: string): any
 end
 
 local whole_calls = ui.state("ui_errors_whole_calls", "")
+local missing_mode = ui.state("ui_errors_missing_mode", "both")
 
 ToolDetail.fetch_output = function(chat: string, id: string, execution_key: string?): any
-	whole_calls:set(`{whole_calls:peek()}{chat}/{id}\n`)
+	whole_calls:set(`{whole_calls:peek()}{chat}/{id}/{execution_key or ""}\n`)
 	if id == "short-trunc" then
 		return settled({ kind = "output", text = "full-line-1\nfull-line-2\nfull-line-3\nfull-line-4\nfull-line-5", trimmed = false, exit_code = 0 })
+	end
+	if id == "exec-trunc#run-2" and execution_key == nil then
+		return settled({ kind = "output", text = "unkeyed-hash-full", trimmed = false, exit_code = 0 })
 	end
 	if id == "exec-trunc" and execution_key == "run-2" then
 		return settled({ kind = "output", text = "exec-full-head\nexec-full-tail", trimmed = false, exit_code = 1 })
@@ -99,6 +103,16 @@ local TOOLS = {
 		output = "short 1\nshort 2\nshort 3\nshort 4\n",
 		output_truncated = true,
 		output_lines = 120,
+		chat = "c1",
+	},
+	{
+		id = "exec-trunc#run-2",
+		kind = "exec",
+		verb = "Ran",
+		target = "unkeyed hash id",
+		output = "unkeyed-preview",
+		output_truncated = true,
+		output_lines = 40,
 		chat = "c1",
 	},
 	{
@@ -141,16 +155,68 @@ local TOOLS = {
 		target = "collision blob",
 		output_ref = "output:c1/short-trunc",
 	},
-}
-
-local SECOND_TOOLS = {
 	{
-		kind = "exec",
-		verb = "Ran",
-		target = "other group missing id",
-		output = "other-group-secret",
+		id = "bad-diff",
+		kind = "edit",
+		verb = "Edited",
+		target = "malformed.rs",
+		diff = { kind = "diff", path = "malformed.rs", lines = "not-a-table" :: any },
 	},
 }
+
+local function second_tools(): { any }
+	local mode = missing_mode:get()
+	if mode == "second_only" then
+		return {
+			{
+				kind = "exec",
+				verb = "Ran",
+				target = "missing second",
+				output = "missing-second-output",
+			},
+		}
+	end
+	if mode == "identical_both" then
+		return {
+			{
+				kind = "exec",
+				verb = "Ran",
+				target = "same anon",
+				output = "same-anon-out",
+			},
+			{
+				kind = "exec",
+				verb = "Ran",
+				target = "same anon",
+				output = "same-anon-out",
+			},
+		}
+	end
+	if mode == "identical_one" then
+		return {
+			{
+				kind = "exec",
+				verb = "Ran",
+				target = "same anon",
+				output = "same-anon-out",
+			},
+		}
+	end
+	return {
+		{
+			kind = "exec",
+			verb = "Ran",
+			target = "other group missing id",
+			output = "other-group-secret",
+		},
+		{
+			kind = "exec",
+			verb = "Ran",
+			target = "missing second",
+			output = "missing-second-output",
+		},
+	}
+end
 
 local dropdown_items = ui.computed(function(): { Dropdown.Item }
 	if dropdown_empty_mode:get() then
@@ -300,9 +366,7 @@ return ui.scroll {
 		},
 		Activity {
 			key = "ui-errors-activity-two",
-			tools = function()
-				return SECOND_TOOLS
-			end,
+			tools = second_tools,
 		},
 		Settings.EachList(each_list, function(item: any): Node
 			return ui.row {

@@ -24,11 +24,11 @@ fn mount_fixture() -> TestApp {
 fn tool_detail_short_truncated_execution_key_and_sparse_blob() {
     let mut app = mount_fixture();
 
-    app.click(r#"role:button "Ran 7 commands · 1 failed""#);
+    app.click(r#"role:button "Ran 8 commands · edited 1 file · 1 failed""#);
     app.frames(25);
     assert_eq!(app.error(), None, "activity group with duplicate and missing ids errored");
 
-    app.click(r#"role:button "Ran 1 command""#);
+    app.click(r#"role:button "Ran 2 commands""#);
     app.frames(20);
     assert_eq!(app.error(), None, "second activity group errored");
 
@@ -53,6 +53,51 @@ fn tool_detail_short_truncated_execution_key_and_sparse_blob() {
         .map(|(_, v)| v);
     assert_eq!(calls, Some(Value::from("")));
 
+    app.click(r#"role:button "Ran other group missing id""#);
+    app.frames(15);
+    assert_eq!(app.error(), None, "opening first missing-id row in second group errored");
+    assert!(app.tree().contains("other-group-secret"));
+    assert!(!app.tree().contains("missing-second-output"));
+
+    app.host
+        .set_state("ui_errors_missing_mode", Value::from("second_only"))
+        .unwrap();
+    app.frames(20);
+    assert_eq!(app.error(), None, "removing first missing-id row errored");
+    let tree = app.tree();
+    assert!(
+        !tree.contains("Ran other group missing id"),
+        "removed missing-id row label persisted onto surviving row:\n{tree}"
+    );
+    assert!(
+        tree.contains("Ran missing second"),
+        "surviving missing-id row missing:\n{tree}"
+    );
+    assert!(
+        !tree.contains("missing-second-output"),
+        "surviving missing-id row inherited removed row expansion:\n{tree}"
+    );
+
+    app.host
+        .set_state("ui_errors_missing_mode", Value::from("identical_both"))
+        .unwrap();
+    app.frames(20);
+    assert_eq!(app.error(), None, "switching to identical anonymous rows errored");
+    app.click(r#"role:button "Ran same anon" [1]"#);
+    app.frames(15);
+    assert!(app.tree().contains("same-anon-out"));
+
+    app.host
+        .set_state("ui_errors_missing_mode", Value::from("identical_one"))
+        .unwrap();
+    app.frames(20);
+    assert_eq!(app.error(), None, "shrinking identical anonymous rows errored");
+    assert!(
+        !app.tree().contains("same-anon-out"),
+        "ambiguous shrink of identical anonymous rows inherited expansion:\n{}",
+        app.tree()
+    );
+
     app.click(r#"role:button "Ran short truncated""#);
     app.frames(20);
     assert_eq!(app.error(), None, "short truncated output errored");
@@ -64,12 +109,24 @@ fn tool_detail_short_truncated_execution_key_and_sparse_blob() {
     assert_eq!(app.error(), None, "expanding short truncated output errored");
     assert!(app.tree().contains("full-line-5"), "expected fetched whole output");
 
+    app.click(r#"role:button "Ran unkeyed hash id""#);
+    app.frames(20);
+    assert_eq!(app.error(), None, "unkeyed hash-id output errored");
+    app.click(r#"role:button "Show all 40 lines""#);
+    app.frames(20);
+    assert_eq!(app.error(), None, "expanding unkeyed hash-id output errored");
+    assert!(app.tree().contains("unkeyed-hash-full"));
+
     app.click(r#"role:button "Ran exec key truncated""#);
     app.frames(20);
     assert_eq!(app.error(), None, "9-line truncated output with execution_key errored");
     let tree = app.tree();
     assert!(tree.contains("L9"), "expected 9 cleaned lines:\n{tree}");
     assert!(tree.contains("Exit code 1"), "expected exit code pill:\n{tree}");
+    assert!(
+        tree.contains("Show all 50 lines"),
+        "execution-keyed row must stay folded and not reuse unkeyed hash-id open/cache state:\n{tree}"
+    );
 
     app.click(r#"role:button "Show all 50 lines""#);
     app.frames(20);
@@ -93,6 +150,10 @@ fn tool_detail_short_truncated_execution_key_and_sparse_blob() {
         tree.contains("blob-cache-isolated"),
         "generic blob ref must not reuse whole-output cache:\n{tree}"
     );
+
+    app.click(r#"role:button "Edited malformed.rs""#);
+    app.frames(20);
+    assert_eq!(app.error(), None, "malformed diff payload errored");
 }
 
 #[test]

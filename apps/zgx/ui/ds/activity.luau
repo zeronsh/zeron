@@ -160,7 +160,9 @@ local function tool_pictures(now: () -> Tool, shown: ReplyPicture.Pictures): Nod
 		end
 		return out
 	end
-	return ReplyPicture.Thumbs { pictures = shown, items = entries, group = `tool:{now().id}`, set = entries }
+	local t = now()
+	local group_id = (t :: any)._list_key or t.id or ""
+	return ReplyPicture.Thumbs { pictures = shown, items = entries, group = `tool:{group_id}`, set = entries }
 end
 
 local Opened = ui.component(function(props: { now: () -> Tool, pictures: ReplyPicture.Pictures? }): Node
@@ -290,6 +292,46 @@ local function gap_counter(): (text: string) -> number
 		return n
 	end
 end
+
+local NIL_KEY: any = {}
+
+local function tuple_part(s: any): string
+	if type(s) == "string" then
+		return `1:{#s}:{s}`
+	end
+	return "0:"
+end
+
+local function fallback_identity(t: any): string?
+	if type(t.execution_key) == "string" and t.execution_key ~= "" then
+		return `exec:{#t.execution_key}:{t.execution_key}`
+	end
+	if type(t.output_ref) == "string" and t.output_ref ~= "" then
+		return `out:{#t.output_ref}:{t.output_ref}`
+	end
+	if type(t.diff_ref) == "string" and t.diff_ref ~= "" then
+		return `diff:{#t.diff_ref}:{t.diff_ref}`
+	end
+	if type(t.subagent) == "table" and type(t.subagent.ref) == "string" and t.subagent.ref ~= "" then
+		return `sub:{#t.subagent.ref}:{t.subagent.ref}`
+	end
+	return nil
+end
+
+local function tool_sig(t: any): string
+	local has_call = type(t.call) == "string"
+	local call_head = if has_call then string.sub(t.call, 1, 64) else nil
+	local call_len = if has_call then tostring(#t.call) else nil
+	return `{tuple_part(t.id)}|{tuple_part(t.kind)}|{tuple_part(t.verb)}|{tuple_part(t.target)}|{tuple_part(call_head)}|{tuple_part(call_len)}`
+end
+
+type DirtyEntry = {
+	ref: any,
+	sig: string,
+	call: any,
+	out: any,
+	key: string,
+}
 
 local function key_of(t: any): string
 	if type(t) ~= "table" then
@@ -513,11 +555,12 @@ local function row(
 		return if open_subagent then (now() :: any).subagent else nil
 	end
 	local opens = t.call ~= nil or lane() ~= nil or OPENS[t.kind] == true or has_pictures()
-	local label: string | () -> string = if t.target then `{t.verb} {line_of(t)}` else t.verb
-	local verb: string | () -> string = t.verb
+	local verb_text = t.verb or ""
+	local label: string | () -> string = if t.target then `{verb_text} {line_of(t)}` else verb_text
+	local verb: string | () -> string = verb_text
 	if t.kind == "cloud" or t.kind == "git" then
 		verb = function(): string
-			return now().verb
+			return now().verb or ""
 		end
 		label = verb
 	end
@@ -528,7 +571,8 @@ local function row(
 				return locale.s("ds.activity.open_subagent", { title = sub.title or locale.s("ds.activity.subagent") })
 			end
 			local n = now()
-			return if n.target then `{n.verb} {line_of(n)}` else n.verb
+			local v = n.verb or ""
+			return if n.target then `{v} {line_of(n)}` else v
 		end
 	end
 	return ui.column {
@@ -695,50 +739,246 @@ return ui.component(function(props: Props): Node
 	end
 	local opened = ui.computed(open)
 	local group_key = key or tostring(own)
+	local anon_gen = 0
+	local prev_dirty: { DirtyEntry }? = nil
 	local tools = ui.computed(function(): { Tool }
 		local raw = props.tools()
 		if type(raw) ~= "table" then
+			prev_dirty = nil
 			return {}
 		end
 		local n_raw = #raw
 		if n_raw == 0 then
+			prev_dirty = nil
 			return raw
 		end
 		if n_raw == 1 then
 			local first = raw[1]
 			if type(first) == "table" and type(first.id) == "string" and first.id ~= "" then
+				prev_dirty = nil
 				return raw
 			end
 		end
-		local seen: { [string]: number } = {}
+		local id_counts: { [string]: number } = {}
 		local dirty = false
 		for i = 1, n_raw do
 			local t = raw[i]
-			if type(t) ~= "table" or type(t.id) ~= "string" or t.id == "" or seen[t.id] ~= nil then
+			if type(t) ~= "table" or type(t.id) ~= "string" or t.id == "" or id_counts[t.id] ~= nil then
 				dirty = true
 				break
 			end
-			seen[t.id] = 1
+			id_counts[t.id] = 1
 		end
 		if not dirty then
+			prev_dirty = nil
 			return raw
 		end
-		table.clear(seen)
-		local out: { Tool } = {}
+		table.clear(id_counts)
+		local fb_counts: { [string]: number } = {}
+		local rows: { any } = {}
 		for i = 1, n_raw do
 			local t = raw[i]
 			if type(t) == "table" then
-				local missing_id = type(t.id) ~= "string" or t.id == ""
-				local base = if not missing_id then t.id else `__tool_{i}`
-				local n = (seen[base] or 0) + 1
-				seen[base] = n
-				if n > 1 or missing_id then
-					local copy: any = table.clone(t)
-					copy._list_key = if missing_id then `{group_key}\0{base}` else `{group_key}\0{base}\0{n}`
-					table.insert(out, copy)
-				else
-					table.insert(out, t)
+				table.insert(rows, t)
+				if type(t.id) == "string" and t.id ~= "" then
+					id_counts[t.id] = (id_counts[t.id] or 0) + 1
 				end
+				local fb = fallback_identity(t)
+				if fb then
+					fb_counts[fb] = (fb_counts[fb] or 0) + 1
+				end
+			end
+		end
+		local used_keys: { [string]: boolean } = {}
+		local assigned: { [number]: string } = {}
+		local pending: { number } = {}
+		local pending_sig: { [number]: string } = {}
+		local pending_call: { [number]: any } = {}
+		local pending_out: { [number]: any } = {}
+		for i = 1, #rows do
+			local t = rows[i]
+			if type(t.id) == "string" and t.id ~= "" and id_counts[t.id] == 1 then
+				used_keys[t.id] = true
+			end
+		end
+		for i = 1, #rows do
+			local t = rows[i]
+			if type(t.id) == "string" and t.id ~= "" and id_counts[t.id] == 1 then
+				continue
+			end
+			local fb = fallback_identity(t)
+			if fb and fb_counts[fb] == 1 then
+				local k = `{group_key}\0fb\0{fb}`
+				if not used_keys[k] then
+					used_keys[k] = true
+					assigned[i] = k
+					continue
+				end
+			end
+			table.insert(pending, i)
+			pending_sig[i] = tool_sig(t)
+			pending_call[i] = if type(t.call) == "string" then t.call else NIL_KEY
+			pending_out[i] = if type(t.output) == "string" then t.output else NIL_KEY
+		end
+		local next_dirty: { DirtyEntry } = {}
+		if #pending > 0 then
+			local prev = prev_dirty
+			local prev_used: { [number]: boolean } = {}
+			if prev and #prev > 0 then
+				local by_ref: { [any]: { number } } = {}
+				for pi = 1, #prev do
+					local r = prev[pi].ref
+					local list = by_ref[r]
+					if not list then
+						list = {}
+						by_ref[r] = list
+					end
+					table.insert(list, pi)
+				end
+				local cur_ref_count: { [any]: number } = {}
+				for _, idx in pending do
+					local r = rows[idx]
+					cur_ref_count[r] = (cur_ref_count[r] or 0) + 1
+				end
+				for _, idx in pending do
+					local r = rows[idx]
+					local list = by_ref[r]
+					if list and #list == 1 and cur_ref_count[r] == 1 then
+						local pi = list[1]
+						local cand = prev[pi].key
+						if not prev_used[pi] and not used_keys[cand] and prev[pi].sig == pending_sig[idx] then
+							prev_used[pi] = true
+							used_keys[cand] = true
+							assigned[idx] = cand
+						end
+					end
+				end
+				local prev_exact: { [string]: { [any]: { [any]: { number } } } } = {}
+				local cur_exact_count: { [string]: { [any]: { [any]: number } } } = {}
+				for pi = 1, #prev do
+					if not prev_used[pi] then
+						local e = prev[pi]
+						local by_c = prev_exact[e.sig]
+						if not by_c then
+							by_c = {}
+							prev_exact[e.sig] = by_c
+						end
+						local by_o = by_c[e.call]
+						if not by_o then
+							by_o = {}
+							by_c[e.call] = by_o
+						end
+						local list = by_o[e.out]
+						if not list then
+							list = {}
+							by_o[e.out] = list
+						end
+						table.insert(list, pi)
+					end
+				end
+				for _, idx in pending do
+					if not assigned[idx] then
+						local sig, c, o = pending_sig[idx], pending_call[idx], pending_out[idx]
+						local by_c = cur_exact_count[sig]
+						if not by_c then
+							by_c = {}
+							cur_exact_count[sig] = by_c
+						end
+						local by_o = by_c[c]
+						if not by_o then
+							by_o = {}
+							by_c[c] = by_o
+						end
+						by_o[o] = (by_o[o] or 0) + 1
+					end
+				end
+				for _, idx in pending do
+					if not assigned[idx] then
+						local sig, c, o = pending_sig[idx], pending_call[idx], pending_out[idx]
+						local by_c = prev_exact[sig]
+						local by_o = if by_c then by_c[c] else nil
+						local list = if by_o then by_o[o] else nil
+						local cur_n = cur_exact_count[sig][c][o]
+						if list and cur_n >= #list then
+							for _, pi in list do
+								local cand = prev[pi].key
+								if not prev_used[pi] and not used_keys[cand] then
+									prev_used[pi] = true
+									used_keys[cand] = true
+									assigned[idx] = cand
+									break
+								end
+							end
+						end
+					end
+				end
+				local prev_sig: { [string]: { number } } = {}
+				local cur_sig_count: { [string]: number } = {}
+				for pi = 1, #prev do
+					if not prev_used[pi] then
+						local sig = prev[pi].sig
+						local list = prev_sig[sig]
+						if not list then
+							list = {}
+							prev_sig[sig] = list
+						end
+						table.insert(list, pi)
+					end
+				end
+				for _, idx in pending do
+					if not assigned[idx] then
+						local sig = pending_sig[idx]
+						cur_sig_count[sig] = (cur_sig_count[sig] or 0) + 1
+					end
+				end
+				for _, idx in pending do
+					if not assigned[idx] then
+						local sig = pending_sig[idx]
+						local list = prev_sig[sig]
+						if list and cur_sig_count[sig] >= #list then
+							for _, pi in list do
+								local cand = prev[pi].key
+								if not prev_used[pi] and not used_keys[cand] then
+									prev_used[pi] = true
+									used_keys[cand] = true
+									assigned[idx] = cand
+									break
+								end
+							end
+						end
+					end
+				end
+			end
+			for _, idx in pending do
+				local k = assigned[idx]
+				if not k then
+					repeat
+						anon_gen += 1
+						k = `{group_key}\0__anon:{anon_gen}`
+					until not used_keys[k]
+					used_keys[k] = true
+					assigned[idx] = k
+				end
+				table.insert(next_dirty, {
+					ref = rows[idx],
+					sig = pending_sig[idx],
+					call = pending_call[idx],
+					out = pending_out[idx],
+					key = k,
+				})
+			end
+		end
+		prev_dirty = if #next_dirty > 0 then next_dirty else nil
+		local out: { Tool } = {}
+		for i = 1, #rows do
+			local t = rows[i]
+			local k = assigned[i]
+			if k then
+				local copy: any = table.clone(t)
+				copy._list_key = k
+				table.insert(out, copy)
+			else
+				table.insert(out, t)
 			end
 		end
 		return out
