@@ -170,6 +170,8 @@ async fn transcript_survives_open_racing_create_chat() {
                         resume: None,
                         env: Default::default(),
                         extra_mcp: Vec::new(),
+                        system_instructions: None,
+                        disable_native_subagents: false,
                     },
                     message_id: "msg-race-1".into(),
                 },

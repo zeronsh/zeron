@@ -132,6 +132,26 @@ pub async fn run(
                 .await?;
             println!("Removed {name}.");
         }
+        McpCommand::Servers { args } => {
+            let mut full = vec!["servers".to_owned()];
+            full.extend(args);
+            zeron_mcp::cli::run_mcp_command(&full)?;
+        }
+        McpCommand::Tools { args } => {
+            let mut full = vec!["tools".to_owned()];
+            full.extend(args);
+            zeron_mcp::cli::run_mcp_command(&full)?;
+        }
+        McpCommand::Schema { args } => {
+            let mut full = vec!["schema".to_owned()];
+            full.extend(args);
+            zeron_mcp::cli::run_mcp_command(&full)?;
+        }
+        McpCommand::Call { args } => {
+            let mut full = vec!["call".to_owned()];
+            full.extend(args);
+            zeron_mcp::cli::run_mcp_command(&full)?;
+        }
     }
     Ok(())
 }

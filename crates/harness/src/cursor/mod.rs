@@ -451,9 +451,19 @@ impl Harness for CursorHarness {
         tokio::spawn(stdin_writer(stdin, stdin_rx));
         // The SDK takes images with the text; the path refs ride the text too.
         let images = load_images(&request.attachments).await;
+        let prompt_instructions = crate::PromptInstructions::new(
+            HarnessId::Cursor,
+            request.system_instructions.as_deref(),
+            request.resume.as_deref(),
+            false,
+        );
+        let (initial_prompt, initial_instructions_attached) = prompt_instructions.prepare(
+            &request.prompt,
+            crate::starts_with_slash_command(&request.prompt),
+        );
         let first = json!({
             "op": "run",
-            "prompt": request.prompt,
+            "prompt": initial_prompt,
             "cwd": request.cwd,
             "model": request.model,
             // Typed parameter picks (thinking/context/effort/fast/…) — the
@@ -470,7 +480,8 @@ impl Harness for CursorHarness {
             "imageBudget": INLINE_IMAGES_TOTAL,
             "silenceTimeoutMs": u64::try_from(self.silence_timeout.as_millis()).unwrap_or(u64::MAX),
         });
-        let _ = stdin_tx.send(first.to_string());
+        let initial_instructions_attached =
+            stdin_tx.send(first.to_string()).is_ok() && initial_instructions_attached;
 
         let (event_tx, event_rx) = mpsc::channel::<Result<AgentEvent, HarnessError>>(256);
         tokio::spawn(run_session(Session {
@@ -487,6 +498,8 @@ impl Harness for CursorHarness {
             kill_grace: self.kill_grace,
             stop_timeout: self.stop_timeout,
             stderr_tail,
+            prompt_instructions,
+            initial_instructions_attached,
         }));
 
         Ok(futures::stream::unfold(event_rx, |mut rx| async move {
@@ -789,6 +802,8 @@ struct Session {
     kill_grace: Duration,
     stop_timeout: Duration,
     stderr_tail: crate::StderrTail,
+    prompt_instructions: crate::PromptInstructions,
+    initial_instructions_attached: bool,
 }
 
 fn new_message_id() -> String {
@@ -810,7 +825,12 @@ async fn run_session(session: Session) {
         kill_grace,
         stop_timeout,
         stderr_tail,
+        mut prompt_instructions,
+        initial_instructions_attached,
     } = session;
+    let mut active_turn_instructions_attached = initial_instructions_attached;
+    let mut pending_steer_instructions: std::collections::VecDeque<bool> =
+        std::collections::VecDeque::new();
     let RunControls {
         realtime: _,
         execution_lease: _execution_lease,
@@ -917,6 +937,7 @@ async fn run_session(session: Session) {
                                 .unwrap_or_default()
                                 .to_owned();
                             session_id = Some(agent_id.clone());
+                            prompt_instructions.bind_session_id(&agent_id);
                             let model = frame
                                 .get("model")
                                 .and_then(Value::as_str)
@@ -937,6 +958,9 @@ async fn run_session(session: Session) {
                         }
                         "steered" => {
                             pending_steers = pending_steers.saturating_sub(1);
+                            if let Some(attached) = pending_steer_instructions.pop_front() {
+                                active_turn_instructions_attached |= attached;
+                            }
                             parked = false;
                             any_done = false;
                             let prev = std::mem::replace(&mut assistant_message_id, new_message_id());
@@ -957,6 +981,23 @@ async fn run_session(session: Session) {
                             for ev in map_shim_frame(&frame, interrupted || stopping) {
                                 let is_done = matches!(ev, AgentEvent::Done { .. });
                                 let failed = matches!(ev, AgentEvent::Done { status: DoneStatus::Errored, .. });
+                                let proves_accepted = matches!(
+                                    ev,
+                                    AgentEvent::TextDelta { .. }
+                                        | AgentEvent::ReasoningDelta { .. }
+                                        | AgentEvent::ToolCall { .. }
+                                        | AgentEvent::ToolResult { .. }
+                                        | AgentEvent::Usage { .. }
+                                        | AgentEvent::Done { status: DoneStatus::Completed, .. }
+                                );
+                                if proves_accepted
+                                    && std::mem::take(&mut active_turn_instructions_attached)
+                                {
+                                    prompt_instructions.acknowledge_sent(true);
+                                }
+                                if is_done {
+                                    active_turn_instructions_attached = false;
+                                }
                                 // Stamp the session id onto Dones the mapper
                                 // couldn't know.
                                 let ev = if let AgentEvent::Done { status, result, error, .. } = ev {
@@ -997,7 +1038,11 @@ async fn run_session(session: Session) {
                     pending_steers += 1;
                     parked = false;
                     any_done = false;
-                    let mut line = json!({ "op": "steer", "prompt": msg.prompt });
+                    let (delivered, attached) = prompt_instructions.prepare(
+                        &msg.prompt,
+                        crate::starts_with_slash_command(&msg.prompt),
+                    );
+                    let mut line = json!({ "op": "steer", "prompt": delivered });
                     if !msg.attachments.is_empty() {
                         line["images"] = load_images(&msg.attachments).await;
                     }
@@ -1008,7 +1053,9 @@ async fn run_session(session: Session) {
                         line["model"] = json!(next.model);
                         line["modelOptions"] = Value::Object(next.model_options);
                     }
-                    let _ = stdin_tx.send(line.to_string());
+                    if stdin_tx.send(line.to_string()).is_ok() {
+                        pending_steer_instructions.push_back(attached);
+                    }
                 }
                 None => {
                     steering_open = false;

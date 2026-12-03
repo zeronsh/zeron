@@ -183,10 +183,11 @@ fn codex_mcp_overrides(mcp: &zeron_proto::McpServer) -> Vec<(String, Value)> {
 }
 
 /// Dotted `thread/start` config overrides for extra MCP servers
-/// ([`RunRequest::extra_mcp`], plugins and managed servers). Unlike Zeron's own
-/// server they get no `default_tools_approval_mode` or custom timeout: their
-/// tools are approved (or refused) under the chat's access mode like any
-/// user-configured server.
+/// ([`RunRequest::extra_mcp`], plugins and opt-in direct servers). Unlike
+/// Zeron's own server they get no `default_tools_approval_mode` or custom
+/// `tool_timeout_sec` (their tools are approved or refused under the chat's
+/// access mode), but they do get a 30 s `startup_timeout_sec` so cold starts
+/// and upstream OAuth refreshes don't trip Codex's 10 s handshake default.
 fn codex_extra_mcp_overrides(extras: &[zeron_proto::McpServer]) -> Vec<(String, Value)> {
     extras
         .iter()
@@ -196,11 +197,13 @@ fn codex_extra_mcp_overrides(extras: &[zeron_proto::McpServer]) -> Vec<(String, 
                 Some(http) => vec![
                     (key("url"), http.url.clone().into()),
                     (key("http_headers"), json!(http.headers)),
+                    (key("startup_timeout_sec"), 30.into()),
                 ],
                 None => vec![
                     (key("command"), mcp.command.clone().into()),
                     (key("args"), json!(mcp.args)),
                     (key("env"), json!(mcp.env)),
+                    (key("startup_timeout_sec"), 30.into()),
                 ],
             }
         })
@@ -891,6 +894,8 @@ impl Harness for CodexHarness {
             && live.plan == next.plan
             && live.code_mode == next.code_mode
             && live.zeron_mcp_only == next.zeron_mcp_only
+            && live.system_instructions == next.system_instructions
+            && live.disable_native_subagents == next.disable_native_subagents
     }
     /// `turn/start` carries model, effort, service tier, approval policy,
     /// sandbox and collaboration mode, and each sticks for later turns — so
@@ -901,7 +906,13 @@ impl Harness for CodexHarness {
     /// `thread/resume` config overrides, so switching either starts a fresh
     /// thread.
     fn reconfigures_in_place(&self, live: &RunRequest, next: &RunRequest) -> bool {
+        // Crossing FullAccess <-> restricted switches between CLI-only and the
+        // CompactBridge MCP server installed at `thread/start`, so it requires
+        // a new thread rather than an in-place turn reconfigure.
+        let same_transport = (live.effective_access() == zeron_proto::AccessMode::FullAccess)
+            == (next.effective_access() == zeron_proto::AccessMode::FullAccess);
         live.cwd == next.cwd
+            && same_transport
             && live.code_mode == next.code_mode
             && live.zeron_mcp_only == next.zeron_mcp_only
             && (next.model.is_some() || live.model.is_none())
@@ -1080,6 +1091,8 @@ impl Harness for CodexHarness {
         request.auto_approve = false;
         request.access = AccessMode::Supervised;
         request.plan = false;
+        request.system_instructions = None;
+        request.disable_native_subagents = false;
         self.run_with_mode(request, controls, true, false, None).await
     }
 }
@@ -1665,6 +1678,15 @@ async fn run_session(session: Session) {
             p.insert("config".into(), config);
         }
         p.insert("cwd".into(), Value::String(request.cwd.clone()));
+        if let Some(instr) = request
+            .system_instructions
+            .as_deref()
+            .filter(|_| !title_only)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            p.insert("developerInstructions".into(), Value::String(instr.to_owned()));
+        }
         if let Some(mcp) = request.mcp.as_ref().filter(|_| !title_only) {
             // Zeron's own MCP server as dotted config overrides on top of the
             // user's `mcp_servers` table (the same layer the title run uses
@@ -1675,12 +1697,21 @@ async fn run_session(session: Session) {
                 .as_object_mut()
                 .expect("thread/start config overrides are an object");
             overrides.extend(codex_mcp_overrides(mcp));
-            // Delegation goes through that server's side chats only. The
-            // engine doesn't ask this of Codex yet: see
-            // `crate::switches_native_subagents`.
-            if mcp.side_chats_only() {
-                overrides.extend(agent_tools_off());
-            }
+        }
+        // Delegation goes through Zeron chats only. The engine doesn't ask this
+        // of Codex yet: see `crate::switches_native_subagents`.
+        if !title_only
+            && (request.disable_native_subagents
+                || request
+                    .mcp
+                    .as_ref()
+                    .is_some_and(zeron_proto::McpServer::side_chats_only))
+        {
+            p.entry("config")
+                .or_insert_with(|| json!({}))
+                .as_object_mut()
+                .expect("thread/start config overrides are an object")
+                .extend(agent_tools_off());
         }
         if !title_only && !request.extra_mcp.is_empty() {
             p.entry("config")
@@ -3434,6 +3465,8 @@ mod tests {
             resume: None,
             env: Default::default(),
             extra_mcp: Vec::new(),
+            system_instructions: None,
+            disable_native_subagents: false,
         }
     }
 
@@ -3511,14 +3544,23 @@ mod tests {
     fn access_and_plan_changes_apply_in_place() {
         let harness = CodexHarness::new();
         let live = run_request(AccessMode::FullAccess, false);
+        // Plan mode change within FullAccess keeps CLI-only transport and applies in place.
+        let plan_full = run_request(AccessMode::FullAccess, true);
+        assert!(!harness.same_runtime(&live, &plan_full));
+        assert!(harness.reconfigures_in_place(&live, &plan_full));
+        // Crossing FullAccess <-> restricted changes CLI-only <-> CompactBridge
+        // transport, so it must restart the thread rather than apply in place.
         for next in [
             run_request(AccessMode::Supervised, false),
             run_request(AccessMode::AutoAcceptEdits, false),
-            run_request(AccessMode::FullAccess, true),
         ] {
             assert!(!harness.same_runtime(&live, &next), "{next:?}");
-            assert!(harness.reconfigures_in_place(&live, &next), "{next:?}");
+            assert!(!harness.reconfigures_in_place(&live, &next), "{next:?}");
         }
+        // Switching between two restricted modes keeps CompactBridge and applies in place.
+        let supervised = run_request(AccessMode::Supervised, false);
+        let auto_edits = run_request(AccessMode::AutoAcceptEdits, false);
+        assert!(harness.reconfigures_in_place(&supervised, &auto_edits));
         // A request that auto-approves is the same full-access runtime.
         let mut auto = run_request(AccessMode::Supervised, false);
         auto.auto_approve = true;
@@ -3828,11 +3870,12 @@ mod mcp_injection_tests {
                 .any(|k| k.ends_with("default_tools_approval_mode")),
             "a plugin's tools are never pre-approved"
         );
-        assert_eq!(overrides.len(), 3);
+        assert_eq!(overrides["mcp_servers.plugin-focus.startup_timeout_sec"], 30);
+        assert_eq!(overrides.len(), 4);
     }
 
     #[test]
-    fn codex_extra_mcp_overrides_emit_http_url_and_headers_without_auto_approve_or_custom_timeout() {
+    fn codex_extra_mcp_overrides_emit_http_url_headers_and_startup_timeout_without_auto_approve() {
         let http_extra = zeron_proto::McpServer {
             name: "linear".into(),
             command: "/opt/zeron/zeron".into(),
@@ -3853,11 +3896,11 @@ mod mcp_injection_tests {
             overrides["mcp_servers.linear.http_headers"],
             json!({ "Authorization": "Bearer run-token" })
         );
+        assert_eq!(overrides["mcp_servers.linear.startup_timeout_sec"], 30);
         assert!(!overrides.contains_key("mcp_servers.linear.command"));
         assert!(!overrides.contains_key("mcp_servers.linear.default_tools_approval_mode"));
         assert!(!overrides.contains_key("mcp_servers.linear.tool_timeout_sec"));
-        assert!(!overrides.contains_key("mcp_servers.linear.startup_timeout_sec"));
-        assert_eq!(overrides.len(), 2);
+        assert_eq!(overrides.len(), 3);
     }
 }
 

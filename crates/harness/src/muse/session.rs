@@ -50,7 +50,10 @@ const OPEN_TIMEOUT: Duration = Duration::from_secs(60);
 /// What a request in flight was for.
 enum Pending {
     /// A prompt's `turn/start`; `turn` is the id it would start.
-    Prompt { turn: String },
+    Prompt {
+        turn: String,
+        instructions_attached: bool,
+    },
     /// Anything else: only a refusal matters.
     Other(&'static str),
 }
@@ -91,6 +94,7 @@ pub(super) struct Runner {
     /// isn't (`account::explain_no_models`).
     pub exe: Option<std::path::PathBuf>,
     lost_context: Option<String>,
+    prompt_instructions: crate::PromptInstructions,
 }
 
 impl Runner {
@@ -102,6 +106,12 @@ impl Runner {
     ) -> Self {
         let client = host.client();
         let root = workspace_root(Path::new(&request.cwd));
+        let prompt_instructions = crate::PromptInstructions::new(
+            HarnessId::Muse,
+            request.system_instructions.as_deref(),
+            request.resume.as_deref(),
+            false,
+        );
         Self {
             host,
             client,
@@ -129,6 +139,7 @@ impl Runner {
             turn: TurnControl::default(),
             exe: None,
             lost_context: None,
+            prompt_instructions,
         }
     }
 
@@ -298,20 +309,41 @@ impl Runner {
         }
         self.started(model.unwrap_or_else(|| "default".into()))
             .await?;
-        if let Some(message) = self.lost_context.take() {
-            self.emit(AgentEvent::Error { message }).await?;
+        let lost_context = self.lost_context.take();
+        if let Some(message) = lost_context.as_ref() {
+            self.emit(AgentEvent::Error {
+                message: message.clone(),
+            })
+            .await?;
         }
-        let prompt = if self.read_only {
-            format!(
-                "{}\n\n<session_request>\n{}\n</session_request>",
-                crate::TITLE_INSTRUCTIONS,
-                self.request.prompt
+        // Re-initialize instruction tracking now that we know the real session id
+        // and whether resume fell back to a fresh session (`lost_context`).
+        self.prompt_instructions = crate::PromptInstructions::new(
+            HarnessId::Muse,
+            self.request.system_instructions.as_deref(),
+            self.request.resume.as_deref(),
+            lost_context.is_some(),
+        );
+        self.prompt_instructions.bind_session_id(&self.session);
+        let (prompt, instructions_attached) = if self.read_only {
+            (
+                format!(
+                    "{}\n\n<session_request>\n{}\n</session_request>",
+                    crate::TITLE_INSTRUCTIONS,
+                    self.request.prompt
+                ),
+                false,
             )
         } else {
-            self.request.prompt.clone()
+            self.prompt_instructions.prepare(
+                &self.request.prompt,
+                crate::starts_with_slash_command(&self.request.prompt),
+            )
         };
         let attachments = self.request.attachments.clone();
-        let turn = self.submit(&prompt, &attachments, "queue").await?;
+        let turn = self
+            .submit(&prompt, &attachments, "queue", instructions_attached)
+            .await?;
         self.active = Some(turn);
         self.first = true;
         for frame in backlog {
@@ -348,6 +380,7 @@ impl Runner {
         prompt: &str,
         attachments: &[String],
         if_busy: &str,
+        instructions_attached: bool,
     ) -> Result<String, HarnessError> {
         let turn = command_id();
         let mut input = Vec::new();
@@ -377,8 +410,13 @@ impl Runner {
             params["reasoningEffort"] = json!(effort);
         }
         let id = self.client.request("turn/start", params)?;
-        self.pending
-            .insert(id, Pending::Prompt { turn: turn.clone() });
+        self.pending.insert(
+            id,
+            Pending::Prompt {
+                turn: turn.clone(),
+                instructions_attached,
+            },
+        );
         Ok(turn)
     }
 
@@ -394,8 +432,16 @@ impl Runner {
                 self.set_model(&model)?;
             }
         }
+        let (delivered, instructions_attached) = if self.read_only {
+            (steer.prompt.clone(), false)
+        } else {
+            self.prompt_instructions.prepare(
+                &steer.prompt,
+                crate::starts_with_slash_command(&steer.prompt),
+            )
+        };
         let turn = self
-            .submit(&steer.prompt, &steer.attachments, "steer")
+            .submit(&delivered, &steer.attachments, "steer", instructions_attached)
             .await?;
         self.deliveries.push_back(());
         if self.active.is_none() {
@@ -503,7 +549,15 @@ impl Runner {
             return Ok(());
         };
         match (pending, result) {
-            (Pending::Prompt { turn }, Ok(ack)) => {
+            (
+                Pending::Prompt {
+                    turn,
+                    instructions_attached,
+                },
+                Ok(ack),
+            ) => {
+                self.prompt_instructions
+                    .acknowledge_sent(instructions_attached);
                 let absorbed = string(&ack, "turnId").to_owned();
                 if absorbed.is_empty() || self.owns(&absorbed) {
                     return Ok(());
@@ -518,7 +572,7 @@ impl Runner {
                     self.joined.insert(absorbed);
                 }
             }
-            (Pending::Prompt { turn }, Err(failure)) => {
+            (Pending::Prompt { turn, .. }, Err(failure)) => {
                 let message = format!("Muse could not take the message: {}", failure.message);
                 self.deliveries.pop_front();
                 if self.active.as_deref() == Some(&turn) {

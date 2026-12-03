@@ -56,6 +56,8 @@ fn run_request(prompt: &str) -> RunRequest {
         resume: None,
         env: Default::default(),
         extra_mcp: Vec::new(),
+        system_instructions: None,
+        disable_native_subagents: false,
     }
 }
 

@@ -52,6 +52,8 @@ fn request(mode: &str) -> RunRequest {
             .into_iter()
             .collect(),
         extra_mcp: Vec::new(),
+        system_instructions: None,
+        disable_native_subagents: false,
     }
 }
 

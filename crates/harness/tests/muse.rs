@@ -65,6 +65,8 @@ fn request(dir: &Path, scenario: &str, prompt: &str) -> RunRequest {
         .into_iter()
         .collect(),
         extra_mcp: Vec::new(),
+        system_instructions: None,
+        disable_native_subagents: false,
     }
 }
 

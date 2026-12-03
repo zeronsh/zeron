@@ -809,6 +809,21 @@ impl Client {
                 Backend::Demo(demo)
             }
             _ => Backend::Live(Box::new({
+                crate::crash::install_panic_hook(&inner.config.data_dir, &inner.config.device_id);
+                let initial_bearer = match &credentials {
+                    Credentials::WorkOs { tokens, .. } => Some(tokens.access_token.clone()),
+                    Credentials::Dev { user_id, org_id } => Some(if org_id.is_empty() {
+                        user_id.clone()
+                    } else {
+                        format!("{user_id}@{org_id}")
+                    }),
+                    Credentials::Demo(_) => None,
+                };
+                crate::crash::maybe_spawn_startup_upload(
+                    inner.config.data_dir.clone(),
+                    inner.config.edge_base().to_owned(),
+                    initial_bearer,
+                );
                 catalog::DiskCatalog::new(&inner.config.data_dir).warm_labels();
                 inner.load_restored_dismissed();
                 LiveBackend::new(

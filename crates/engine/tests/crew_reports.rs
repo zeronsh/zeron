@@ -416,6 +416,8 @@ async fn a_wake_runs_as_the_orchestrator_is_set_not_as_its_last_run_did() {
         resume: None,
         env: Default::default(),
         extra_mcp: Vec::new(),
+        system_instructions: None,
+        disable_native_subagents: false,
     };
     call(
         &rpc,
@@ -1325,6 +1327,8 @@ async fn older_engine_sends(rpc: &Arc<EngineRpc>, from: &str, title: &str, to: &
         resume: None,
         env: Default::default(),
         extra_mcp: Vec::new(),
+        system_instructions: None,
+        disable_native_subagents: false,
     };
     call(
         rpc,

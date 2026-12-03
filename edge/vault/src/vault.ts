@@ -508,7 +508,8 @@ export class Vault implements VaultRpc {
         request.id,
         request.deviceId,
         verified.value.parentId,
-        request.forceRefresh
+        request.forceRefresh,
+        request.failedGeneration
       );
       await this.audit(userId, {
         event: grant.ok ? "conn_grant" : "conn_grant_denied",

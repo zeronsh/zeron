@@ -16,6 +16,11 @@
 use zeron_cli::{Engines, Launch};
 
 fn main() -> anyhow::Result<()> {
+    // Fast-path stateless agent CLI (`zeron mcp servers|tools|schema|call`,
+    // `zeron tool list|schema|call`): runs before clap, tokio, or engine setup.
+    if let Some(result) = zeron_mcp::cli::try_fast_path() {
+        return result;
+    }
     match std::env::args().nth(1).as_deref() {
         Some("--noop-browser") => Ok(()),
         // An agent's Zeron MCP tools on stdio, forwarded to the engine's own

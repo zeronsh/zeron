@@ -43,8 +43,12 @@ export default defineConfig({
       miniflare: {
         compatibilityDate: "2026-07-01",
         compatibilityFlags: ["nodejs_compat"],
+        d1Databases: ["ERRORS_DB"],
         r2Buckets: ["BLOBS", "RELEASES", "CARD_IMAGES"],
-        ratelimits: { CARD_READS: { namespace_id: "1", simple: { limit: 60, period: 60 } } },
+        ratelimits: {
+          CARD_READS: { namespace_id: "1", simple: { limit: 60, period: 60 } },
+          ERROR_INGEST: { namespace_id: "2", simple: { limit: 60, period: 60 } }
+        },
         durableObjects: {
           DEVICE_ROOMS: { className: "DeviceRoom", useSQLite: true },
           TEST_LOG: { className: "TestLogRoom", useSQLite: true },
@@ -64,7 +68,6 @@ export default defineConfig({
         serviceBindings: {
           VAULT: { name: kCurrentWorker, entrypoint: "VaultStub" }
         },
-        r2Buckets: ["BLOBS", "RELEASES", "CARD_IMAGES"],
         bindings: {
           AUTH_MODE: "dev",
           WORKOS_CLIENT_ID: "test-only",

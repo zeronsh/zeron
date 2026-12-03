@@ -131,6 +131,13 @@ pub struct LocalMcpServer {
     pub last_error: Option<String>,
     #[serde(default)]
     pub reauth_required: bool,
+    #[serde(default)]
+    pub oauth_generation: u64,
+    /// Monotonic local revision bumped on every edit, enable/disable, sign-in,
+    /// token refresh, or disconnect so concurrent refreshes never mix snapshots
+    /// or overwrite newer auth state.
+    #[serde(default)]
+    pub config_revision: u64,
     pub updated_at: i64,
 }
 
@@ -156,6 +163,8 @@ impl Default for LocalMcpServer {
             account_label: None,
             last_error: None,
             reauth_required: false,
+            oauth_generation: 0,
+            config_revision: 0,
             updated_at: 0,
         }
     }
@@ -168,7 +177,7 @@ impl std::fmt::Debug for LocalMcpServer {
             .field("name", &self.name)
             .field("preset", &self.preset)
             .field("transport", &self.transport)
-            .field("url", &self.url)
+            .field("url_origin", &self.url.as_deref().and_then(super::gateway::url_origin))
             .field("command", &self.command)
             .field("args", &self.args)
             .field("env_keys", &self.env.keys().collect::<Vec<_>>())
@@ -189,6 +198,7 @@ impl std::fmt::Debug for LocalMcpServer {
             .field("account_label", &self.account_label)
             .field("last_error", &self.last_error)
             .field("reauth_required", &self.reauth_required)
+            .field("config_revision", &self.config_revision)
             .field("updated_at", &self.updated_at)
             .finish()
     }
@@ -290,16 +300,22 @@ impl LocalMcpServer {
 #[derive(Clone)]
 pub struct ResolvedLocalUpstream {
     pub url: String,
+    pub transport: McpTransport,
     pub headers: BTreeMap<String, String>,
     pub is_oauth: bool,
+    pub generation: Option<i64>,
+    pub config_revision: u64,
 }
 
 impl std::fmt::Debug for ResolvedLocalUpstream {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ResolvedLocalUpstream")
-            .field("url", &self.url)
+            .field("url_origin", &super::gateway::url_origin(&self.url))
+            .field("transport", &self.transport)
             .field("header_keys", &self.headers.keys().collect::<Vec<_>>())
             .field("is_oauth", &self.is_oauth)
+            .field("generation", &self.generation)
+            .field("config_revision", &self.config_revision)
             .finish()
     }
 }
@@ -316,6 +332,9 @@ struct LocalStoreFile {
 pub struct LocalStore {
     path: PathBuf,
     servers: Mutex<Vec<LocalMcpServer>>,
+    /// Monotonic counter ensuring every configuration/auth change gets a
+    /// strictly newer revision (even across deletes/re-creates).
+    next_revision: std::sync::atomic::AtomicU64,
     /// Per-server single-flight mutex for local OAuth `refresh_token` grants.
     refresh_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
@@ -345,11 +364,18 @@ impl LocalStore {
                 Vec::new()
             }
         };
+        let max_rev = servers.iter().map(|s| s.config_revision).max().unwrap_or(0);
         Self {
             path,
             servers: Mutex::new(servers),
+            next_revision: std::sync::atomic::AtomicU64::new(max_rev.saturating_add(1)),
             refresh_locks: Mutex::new(HashMap::new()),
         }
+    }
+
+    fn bump_revision(&self) -> u64 {
+        self.next_revision
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
     }
 
     pub fn path(&self) -> &Path {
@@ -378,6 +404,7 @@ impl LocalStore {
     /// Insert or replace a server entry and persist atomically at `0600`.
     pub fn upsert(&self, mut server: LocalMcpServer) -> Result<McpServerView, String> {
         server.updated_at = now_ms();
+        server.config_revision = self.bump_revision();
         let mut servers = lock(&self.servers);
         if let Some(existing) = servers.iter_mut().find(|s| s.id == server.id) {
             *existing = server.clone();
@@ -394,6 +421,7 @@ impl LocalStore {
             return Ok(None);
         };
         server.enabled = enabled;
+        server.config_revision = self.bump_revision();
         server.updated_at = now_ms();
         let view = server.to_view();
         self.persist_locked(&servers)?;
@@ -408,6 +436,7 @@ impl LocalStore {
             return Ok(false);
         }
         self.persist_locked(&servers)?;
+        lock(&self.refresh_locks).remove(id);
         Ok(true)
     }
 
@@ -434,21 +463,35 @@ impl LocalStore {
         }
         server.reauth_required = false;
         server.last_error = None;
+        server.oauth_generation = server.oauth_generation.saturating_add(1);
+        server.config_revision = self.bump_revision();
         server.updated_at = now_ms();
         let view = server.to_view();
         self.persist_locked(&servers)?;
         Ok(Some(view))
     }
 
-    /// Keep what a refresh of `previous` answered, unless that's no longer
-    /// what the server signs in with.
-    fn replace_oauth_tokens(&self, id: &str, previous: &str, refreshed: LocalOAuthState) -> Result<bool, String> {
+    /// Keep what a refresh started at `(expected_revision, expected_generation)`
+    /// answered, unless the server was edited, reauthorized, disconnected,
+    /// disabled, or deleted in the meantime. Advances `oauth_generation` while
+    /// preserving `config_revision` so active sessions bound to the same
+    /// origin/URL/account can seamlessly retry a 401 with the renewed token.
+    fn replace_oauth_tokens_at_revision(
+        &self,
+        id: &str,
+        expected_revision: u64,
+        expected_generation: u64,
+        refreshed: LocalOAuthState,
+    ) -> Result<Option<(u64, u64)>, String> {
         let mut servers = lock(&self.servers);
         let Some(server) = servers.iter_mut().find(|s| s.id == id) else {
-            return Ok(false);
+            return Ok(None);
         };
-        if server.oauth.as_ref().is_none_or(|now| now.access_token != previous) {
-            return Ok(false);
+        if server.config_revision != expected_revision
+            || server.oauth_generation != expected_generation
+            || !server.enabled
+        {
+            return Ok(None);
         }
         if !refreshed.scopes.is_empty() {
             server.oauth_scopes = refreshed.scopes.clone();
@@ -456,9 +499,12 @@ impl LocalStore {
         server.oauth = Some(refreshed);
         server.reauth_required = false;
         server.last_error = None;
+        server.oauth_generation = server.oauth_generation.saturating_add(1);
         server.updated_at = now_ms();
+        let generation = server.oauth_generation;
+        let rev = server.config_revision;
         self.persist_locked(&servers)?;
-        Ok(true)
+        Ok(Some((generation, rev)))
     }
 
     pub fn disconnect_auth(&self, id: &str) -> Result<Option<McpServerView>, String> {
@@ -471,15 +517,29 @@ impl LocalStore {
         server.headers.clear();
         server.reauth_required = false;
         server.last_error = None;
+        server.config_revision = self.bump_revision();
         server.updated_at = now_ms();
         let view = server.to_view();
         self.persist_locked(&servers)?;
         Ok(Some(view))
     }
 
-    fn mark_oauth_error(&self, id: &str, reauth_required: bool, error: String) {
+    /// Commit an OAuth refresh error ONLY if `(config_revision, oauth_generation)`
+    /// still match the snapshot that started the refresh (never overwriting a
+    /// newer sign-in, token renewal, or configuration edit).
+    fn mark_oauth_error_at_revision(
+        &self,
+        id: &str,
+        expected_revision: u64,
+        expected_generation: u64,
+        reauth_required: bool,
+        error: String,
+    ) {
         let mut servers = lock(&self.servers);
-        if let Some(server) = servers.iter_mut().find(|s| s.id == id) {
+        if let Some(server) = servers.iter_mut().find(|s| s.id == id)
+            && server.config_revision == expected_revision
+            && server.oauth_generation == expected_generation
+        {
             server.reauth_required = reauth_required;
             server.last_error = Some(error);
             server.updated_at = now_ms();
@@ -515,26 +575,48 @@ impl LocalStore {
         force_refresh: bool,
         http: &reqwest::Client,
     ) -> Result<ResolvedLocalUpstream, String> {
+        self.resolve_upstream_with_generation(id, force_refresh, None, http)
+            .await
+    }
+
+    /// Like [`Self::resolve_upstream`], carrying `failed_generation` when
+    /// forcing a refresh after an upstream 401 so a concurrent caller that
+    /// already advanced the token is never double-refreshed.
+    pub async fn resolve_upstream_with_generation(
+        &self,
+        id: &str,
+        force_refresh: bool,
+        failed_generation: Option<i64>,
+        _http: &reqwest::Client,
+    ) -> Result<ResolvedLocalUpstream, String> {
+        let snapshot_target = |s: &LocalMcpServer| -> Result<(String, McpTransport), String> {
+            if !s.enabled {
+                return Err(format!("MCP server '{id}' is disabled"));
+            }
+            if s.transport == McpTransport::Stdio {
+                return Err(format!("MCP server '{id}' uses stdio, not HTTP"));
+            }
+            let url = s
+                .url
+                .clone()
+                .filter(|u| !u.trim().is_empty())
+                .ok_or_else(|| format!("MCP server '{id}' has no URL"))?;
+            Ok((url, s.transport))
+        };
+
         let server = self
             .get(id)
             .ok_or_else(|| format!("MCP server '{id}' not found"))?;
-        if !server.enabled {
-            return Err(format!("MCP server '{id}' is disabled"));
-        }
-        if server.transport == McpTransport::Stdio {
-            return Err(format!("MCP server '{id}' uses stdio, not HTTP"));
-        }
-        let url = server
-            .url
-            .clone()
-            .filter(|u| !u.trim().is_empty())
-            .ok_or_else(|| format!("MCP server '{id}' has no URL"))?;
+        let (url, transport) = snapshot_target(&server)?;
 
         match server.auth_kind {
             McpAuthKind::None => Ok(ResolvedLocalUpstream {
                 url,
+                transport,
                 headers: BTreeMap::new(),
                 is_oauth: false,
+                generation: None,
+                config_revision: server.config_revision,
             }),
             McpAuthKind::Bearer => {
                 let token = server
@@ -546,8 +628,11 @@ impl LocalStore {
                 headers.insert("Authorization".into(), format!("Bearer {token}"));
                 Ok(ResolvedLocalUpstream {
                     url,
+                    transport,
                     headers,
                     is_oauth: false,
+                    generation: None,
+                    config_revision: server.config_revision,
                 })
             }
             McpAuthKind::Headers => {
@@ -556,8 +641,11 @@ impl LocalStore {
                 }
                 Ok(ResolvedLocalUpstream {
                     url,
+                    transport,
                     headers: server.headers.clone(),
                     is_oauth: false,
+                    generation: None,
+                    config_revision: server.config_revision,
                 })
             }
             McpAuthKind::OAuth => {
@@ -569,14 +657,19 @@ impl LocalStore {
                 let expiring = oauth
                     .expires_at
                     .is_some_and(|exp| exp - now <= OAUTH_REFRESH_LEAD_MS);
+                let already_advanced = force_refresh
+                    && failed_generation.is_some_and(|fg| (server.oauth_generation as i64) > fg);
 
-                if !force_refresh && !expiring {
+                if (!force_refresh || already_advanced) && !expiring {
                     let mut headers = server.headers.clone();
                     headers.insert("Authorization".into(), format_oauth_header(&oauth));
                     return Ok(ResolvedLocalUpstream {
                         url,
+                        transport,
                         headers,
                         is_oauth: true,
+                        generation: Some(server.oauth_generation as i64),
+                        config_revision: server.config_revision,
                     });
                 }
 
@@ -585,11 +678,20 @@ impl LocalStore {
                 let gate = self.refresh_lock_for(id);
                 let _guard = gate.lock().await;
 
-                // Re-read after acquiring the gate: a concurrent waiter may
-                // have already refreshed the token.
+                // Re-read ONE consistent snapshot after acquiring the gate so
+                // enabled state, URL, transport, headers, and OAuth state always
+                // come from the exact same revision.
                 let current = self
                     .get(id)
                     .ok_or_else(|| format!("MCP server '{id}' not found"))?;
+                let (cur_url, cur_transport) = snapshot_target(&current)?;
+                if current.auth_kind != McpAuthKind::OAuth {
+                    return Err(format!(
+                        "MCP server '{id}' auth configuration changed during refresh"
+                    ));
+                }
+                let current_rev = current.config_revision;
+                let current_gen = current.oauth_generation;
                 let current_oauth = current
                     .oauth
                     .clone()
@@ -598,22 +700,28 @@ impl LocalStore {
                 let current_expiring = current_oauth
                     .expires_at
                     .is_some_and(|exp| exp - now <= OAUTH_REFRESH_LEAD_MS);
-                if (!force_refresh && !current_expiring)
-                    || (force_refresh && current_oauth.access_token != previous_token)
-                {
+                let current_advanced = force_refresh
+                    && (failed_generation.is_some_and(|fg| (current_gen as i64) > fg)
+                        || current_oauth.access_token != previous_token);
+                if (!force_refresh && !current_expiring) || (current_advanced && !current_expiring) {
                     let mut headers = current.headers.clone();
                     headers.insert("Authorization".into(), format_oauth_header(&current_oauth));
                     return Ok(ResolvedLocalUpstream {
-                        url,
+                        url: cur_url,
+                        transport: cur_transport,
                         headers,
                         is_oauth: true,
+                        generation: Some(current_gen as i64),
+                        config_revision: current_rev,
                     });
                 }
 
                 let Some(refresh_token) = current_oauth.refresh_token.clone() else {
                     if current_oauth.expires_at.is_some_and(|exp| exp <= now) || force_refresh {
-                        self.mark_oauth_error(
+                        self.mark_oauth_error_at_revision(
                             id,
+                            current_rev,
+                            current_gen,
                             true,
                             "access token expired and no refresh token is stored".into(),
                         );
@@ -622,30 +730,51 @@ impl LocalStore {
                     let mut headers = current.headers.clone();
                     headers.insert("Authorization".into(), format_oauth_header(&current_oauth));
                     return Ok(ResolvedLocalUpstream {
-                        url,
+                        url: cur_url,
+                        transport: cur_transport,
                         headers,
                         is_oauth: true,
+                        generation: Some(current_gen as i64),
+                        config_revision: current_rev,
                     });
                 };
 
-                let refreshed = refresh_local_oauth_token(http, &current_oauth, &refresh_token)
+                let token_http = build_oauth_token_client().map_err(|e| e.message)?;
+                let refreshed = refresh_local_oauth_token(&token_http, &current_oauth, &refresh_token)
                     .await
                     .map_err(|err| {
-                        self.mark_oauth_error(id, err.reauth_required, err.message.clone());
+                        self.mark_oauth_error_at_revision(
+                            id,
+                            current_rev,
+                            current_gen,
+                            err.reauth_required,
+                            err.message.clone(),
+                        );
                         err.message
                     })?;
 
-                // Signed out, signed in again or moved while it was asked for:
-                // what's there now stands.
-                if !self.replace_oauth_tokens(id, &current_oauth.access_token, refreshed.clone())? {
-                    return Err(format!("MCP server '{id}' changed while its sign-in was renewed"));
-                }
+                // Signed out, signed in again, edited, or disabled while refreshing:
+                // commit ONLY if the snapshot revision & generation still match.
+                let Some((next_gen, next_rev)) = self.replace_oauth_tokens_at_revision(
+                    id,
+                    current_rev,
+                    current_gen,
+                    refreshed.clone(),
+                )?
+                else {
+                    return Err(format!(
+                        "MCP server '{id}' changed while its sign-in was renewed"
+                    ));
+                };
                 let mut headers = current.headers.clone();
                 headers.insert("Authorization".into(), format_oauth_header(&refreshed));
                 Ok(ResolvedLocalUpstream {
-                    url,
+                    url: cur_url,
+                    transport: cur_transport,
                     headers,
                     is_oauth: true,
+                    generation: Some(next_gen as i64),
+                    config_revision: next_rev,
                 })
             }
         }
@@ -683,8 +812,158 @@ struct OAuthRefreshResponse {
 struct OAuthErrorBody {
     #[serde(default)]
     error: String,
-    #[serde(default)]
-    error_description: String,
+}
+
+/// Hard cap on OAuth token endpoint responses (matches Vault worker's 64 KiB cap).
+const MAX_OAUTH_TOKEN_RESPONSE_BYTES: usize = 64 * 1024;
+const OAUTH_TOKEN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Build a dedicated fail-closed HTTP client for OAuth token refresh that
+/// NEVER follows redirects (preventing cross-origin 307/308 forwarding of
+/// `refresh_token` and `client_secret` or HTTPS downgrades).
+fn build_oauth_token_client() -> Result<reqwest::Client, LocalRefreshError> {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(OAUTH_TOKEN_TIMEOUT)
+        .user_agent(concat!("zeron/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|e| LocalRefreshError {
+            reauth_required: false,
+            message: format!("failed to construct OAuth token HTTP client: {e}"),
+        })
+}
+
+/// RFC 6749 §2.3.1 `application/x-www-form-urlencoded` encoding for Basic
+/// client authentication components.
+fn form_encode_basic_component(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for &b in input.as_bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'*' => {
+                out.push(b as char);
+            }
+            b' ' => out.push('+'),
+            other => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "%{other:02X}");
+            }
+        }
+    }
+    out
+}
+
+/// Finite allowlist of recognized RFC 6749 / RFC 6750 OAuth error codes mapped
+/// to static strings. Any unrecognized provider string maps to `None` (HTTP
+/// status only) so provider-controlled identifiers or tokens never reach logs
+/// or persisted diagnostics.
+fn sanitized_oauth_error_code(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "invalid_request" => Some("invalid_request"),
+        "invalid_client" => Some("invalid_client"),
+        "invalid_grant" => Some("invalid_grant"),
+        "unauthorized_client" => Some("unauthorized_client"),
+        "unsupported_grant_type" => Some("unsupported_grant_type"),
+        "invalid_scope" => Some("invalid_scope"),
+        "access_denied" => Some("access_denied"),
+        "server_error" => Some("server_error"),
+        "temporarily_unavailable" => Some("temporarily_unavailable"),
+        "invalid_token" => Some("invalid_token"),
+        "insufficient_scope" => Some("insufficient_scope"),
+        _ => None,
+    }
+}
+
+async fn post_local_refresh(
+    http: &reqwest::Client,
+    current: &LocalOAuthState,
+    refresh_token: &str,
+    basic_auth: bool,
+) -> Result<(reqwest::StatusCode, bytes::Bytes), LocalRefreshError> {
+    use base64::Engine as _;
+    use futures::StreamExt as _;
+
+    let parsed_url = reqwest::Url::parse(&current.token_endpoint).map_err(|_| LocalRefreshError {
+        reauth_required: false,
+        message: "invalid OAuth token endpoint URL".into(),
+    })?;
+    let is_loopback = matches!(
+        parsed_url.host_str(),
+        Some("127.0.0.1" | "localhost" | "[::1]" | "::1")
+    );
+    if parsed_url.scheme() != "https" && !(parsed_url.scheme() == "http" && is_loopback) {
+        return Err(LocalRefreshError {
+            reauth_required: false,
+            message: "refusing non-HTTPS OAuth token endpoint".into(),
+        });
+    }
+
+    let mut form: Vec<(&str, String)> = vec![
+        ("grant_type", "refresh_token".into()),
+        ("refresh_token", refresh_token.to_owned()),
+    ];
+    let mut req = http
+        .post(&current.token_endpoint)
+        .header("Accept", "application/json");
+    if basic_auth
+        && let Some(secret) = current
+            .client_secret
+            .as_deref()
+            .filter(|s| !s.is_empty())
+    {
+        let encoded_pair = format!(
+            "{}:{}",
+            form_encode_basic_component(&current.client_id),
+            form_encode_basic_component(secret)
+        );
+        let b64 = base64::engine::general_purpose::STANDARD.encode(encoded_pair.as_bytes());
+        req = req.header("Authorization", format!("Basic {b64}"));
+    } else {
+        form.push(("client_id", current.client_id.clone()));
+        if let Some(secret) = current
+            .client_secret
+            .as_deref()
+            .filter(|s| !s.is_empty())
+        {
+            form.push(("client_secret", secret.to_owned()));
+        }
+    }
+    if let Some(resource) = current.resource.as_deref().filter(|r| !r.is_empty()) {
+        form.push(("resource", resource.to_owned()));
+    }
+
+    let response = req
+        .form(&form)
+        .send()
+        .await
+        .map_err(|e| LocalRefreshError {
+            reauth_required: false,
+            message: format!("OAuth token refresh request failed: {}", e.without_url()),
+        })?;
+    let status = response.status();
+    if status.is_redirection() {
+        return Err(LocalRefreshError {
+            reauth_required: false,
+            message: format!("OAuth token endpoint redirect refused (HTTP {})", status.as_u16()),
+        });
+    }
+    let mut body = Vec::new();
+    let mut stream = response.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let bytes = chunk.map_err(|e| LocalRefreshError {
+            reauth_required: false,
+            message: format!("read OAuth refresh response: {}", e.without_url()),
+        })?;
+        if body.len().saturating_add(bytes.len()) > MAX_OAUTH_TOKEN_RESPONSE_BYTES {
+            return Err(LocalRefreshError {
+                reauth_required: false,
+                message: format!(
+                    "OAuth refresh response exceeded {MAX_OAUTH_TOKEN_RESPONSE_BYTES} byte limit"
+                ),
+            });
+        }
+        body.extend_from_slice(&bytes);
+    }
+    Ok((status, bytes::Bytes::from(body)))
 }
 
 async fn refresh_local_oauth_token(
@@ -692,58 +971,44 @@ async fn refresh_local_oauth_token(
     current: &LocalOAuthState,
     refresh_token: &str,
 ) -> Result<LocalOAuthState, LocalRefreshError> {
-    let mut form: Vec<(&str, String)> = vec![
-        ("grant_type", "refresh_token".into()),
-        ("refresh_token", refresh_token.to_owned()),
-        ("client_id", current.client_id.clone()),
-    ];
-    if let Some(secret) = current
-        .client_secret
-        .as_deref()
-        .filter(|s| !s.is_empty())
+    let (mut status, mut body) = post_local_refresh(http, current, refresh_token, false).await?;
+
+    // Retry once with RFC 6749 §2.3.1 client_secret_basic if a client_secret
+    // is configured and the provider rejected client_secret_post.
+    if !status.is_success()
+        && current
+            .client_secret
+            .as_deref()
+            .is_some_and(|s| !s.is_empty())
     {
-        form.push(("client_secret", secret.to_owned()));
+        let code = serde_json::from_slice::<OAuthErrorBody>(&body)
+            .ok()
+            .map(|p| p.error)
+            .unwrap_or_default();
+        if status.as_u16() == 401 || matches!(code.as_str(), "invalid_client" | "unauthorized_client") {
+            (status, body) = post_local_refresh(http, current, refresh_token, true).await?;
+        }
     }
-    if let Some(resource) = current.resource.as_deref().filter(|r| !r.is_empty()) {
-        form.push(("resource", resource.to_owned()));
-    }
-
-    let response = http
-        .post(&current.token_endpoint)
-        .header("Accept", "application/json")
-        .form(&form)
-        .send()
-        .await
-        .map_err(|e| LocalRefreshError {
-            reauth_required: false,
-            message: format!("OAuth token refresh request failed: {e}"),
-        })?;
-
-    let status = response.status();
-    let body = response.bytes().await.map_err(|e| LocalRefreshError {
-        reauth_required: false,
-        message: format!("read OAuth refresh response: {e}"),
-    })?;
 
     if !status.is_success() {
         let parsed = serde_json::from_slice::<OAuthErrorBody>(&body).ok();
-        let code = parsed.as_ref().map(|p| p.error.as_str()).unwrap_or("");
+        let code = parsed
+            .as_ref()
+            .and_then(|p| sanitized_oauth_error_code(&p.error))
+            .unwrap_or("");
         let reauth = matches!(
             code,
             "invalid_grant" | "invalid_client" | "unauthorized_client" | "access_denied"
-        ) || status.as_u16() == 400
-            || status.as_u16() == 401;
-        let detail = parsed
-            .map(|p| {
-                if !p.error_description.is_empty() {
-                    format!("{}: {}", p.error, p.error_description)
-                } else if !p.error.is_empty() {
-                    p.error
-                } else {
-                    format!("HTTP {status}")
-                }
-            })
-            .unwrap_or_else(|| format!("HTTP {status}"));
+        ) || status.as_u16() == 401
+            || (status.as_u16() == 400
+                && !matches!(code, "temporarily_unavailable" | "server_error"));
+        // Persist/expose ONLY allowlisted RFC 6749 error code + HTTP status;
+        // never free-form provider `error_description`.
+        let detail = if !code.is_empty() {
+            format!("{code} (HTTP {})", status.as_u16())
+        } else {
+            format!("HTTP {}", status.as_u16())
+        };
         return Err(LocalRefreshError {
             reauth_required: reauth,
             message: format!("OAuth refresh failed ({detail})"),
@@ -845,10 +1110,32 @@ mod tests {
                 ..Default::default()
             })
             .unwrap();
-        assert!(store.replace_oauth_tokens("s", "old", tokens("new")).unwrap());
-        assert!(!store.replace_oauth_tokens("s", "old", tokens("stale")).unwrap());
+        let initial = store.get("s").unwrap();
+        let rev0 = initial.config_revision;
+        let gen0 = initial.oauth_generation;
+        let (gen1, rev1) = store
+            .replace_oauth_tokens_at_revision("s", rev0, gen0, tokens("new"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(rev1, rev0, "token renewal keeps config_revision stable");
+        assert!(gen1 > gen0);
+        // Stale generation cannot commit or overwrite status with an error.
+        assert!(
+            store
+                .replace_oauth_tokens_at_revision("s", rev0, gen0, tokens("stale"))
+                .unwrap()
+                .is_none()
+        );
+        store.mark_oauth_error_at_revision("s", rev0, gen0, true, "stale error".into());
+        assert!(!store.get("s").unwrap().reauth_required);
+        // Disconnecting bumps config_revision so in-flight refreshes cannot re-attach tokens.
         store.disconnect_auth("s").unwrap();
-        assert!(!store.replace_oauth_tokens("s", "new", tokens("late")).unwrap());
+        assert!(
+            store
+                .replace_oauth_tokens_at_revision("s", rev1, gen1, tokens("late"))
+                .unwrap()
+                .is_none()
+        );
         assert!(store.get("s").unwrap().oauth.is_none());
     }
 
@@ -918,5 +1205,21 @@ mod tests {
 
         assert!(reloaded.delete("my-tool").unwrap());
         assert!(reloaded.list_views().is_empty());
+    }
+
+    #[test]
+    fn sanitized_oauth_error_code_allowlist_rejects_arbitrary_identifiers() {
+        assert_eq!(sanitized_oauth_error_code("invalid_grant"), Some("invalid_grant"));
+        assert_eq!(sanitized_oauth_error_code("  INVALID_CLIENT  "), Some("invalid_client"));
+        assert_eq!(sanitized_oauth_error_code("insufficient_scope"), Some("insufficient_scope"));
+        assert_eq!(
+            sanitized_oauth_error_code("temporarily_unavailable"),
+            Some("temporarily_unavailable")
+        );
+        // Provider-controlled short identifier-shaped strings must be mapped to None.
+        assert_eq!(sanitized_oauth_error_code("acct_secret_12345"), None);
+        assert_eq!(sanitized_oauth_error_code("tok-9f8e7d6c"), None);
+        assert_eq!(sanitized_oauth_error_code("user_email_foo"), None);
+        assert_eq!(sanitized_oauth_error_code(""), None);
     }
 }

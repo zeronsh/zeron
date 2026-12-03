@@ -247,6 +247,8 @@ fn run_request(harness: HarnessId, prompt: &str) -> RunRequest {
         mcp: None,
         env: Default::default(),
         extra_mcp: Vec::new(),
+        system_instructions: None,
+        disable_native_subagents: false,
     }
 }
 

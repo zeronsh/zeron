@@ -1425,6 +1425,8 @@ pub(crate) fn deliver_with(
                 worktree: None,
                 env: Default::default(),
                 extra_mcp: Vec::new(),
+                system_instructions: None,
+                disable_native_subagents: false,
             };
             doc_host
                 .queue_command_with_transfers(
