@@ -30,10 +30,12 @@ export interface AdminSettings {
   readonly updatedAt: number;
 }
 
+export const DEFAULT_REVIEW_MODEL = "gpt-6.2-sol";
+
 export const DEFAULT_ADMIN_SETTINGS: AdminSettings = {
   syncedRepos: ["zeronsh/zeron"],
   autoSyncEnabled: true,
-  defaultModel: CLOUD_MODELS.codex[0]?.id ?? "gpt-6.2-sol",
+  defaultModel: DEFAULT_REVIEW_MODEL,
   defaultReasoningEffort: "high",
   reviewDepth: "full",
   enableSpecialists: true,
@@ -270,14 +272,14 @@ export const handleAdminSettingsApi = async (
         chatgpt,
         github
       },
-      models: CLOUD_MODELS.codex.map((m, idx) => ({
+      models: CLOUD_MODELS.codex.map((m) => ({
         id: m.id,
         label: m.label,
         description: m.description,
         defaultEffort: "high" as ReasoningEffort,
         efforts: m.reasoningLevels,
         reasoningLevels: m.reasoningLevels,
-        ...(idx === 0 ? { isDefault: true } : {})
+        ...(m.id === DEFAULT_REVIEW_MODEL ? { isDefault: true } : {})
       }))
     });
   }

@@ -1141,5 +1141,326 @@ describe("PR Review Dashboard, Settings, ChatGPT & GitHub Connections, PrReviewe
     expect(reviewPosts[2]?.body?.event).toBe("COMMENT");
     expect(reviewPosts[2]?.body?.commit_id).toBeUndefined();
   });
+
+  it("resumes a checkpointed review after isolate eviction/restart and caps repeated stage failures with Boat VM cleanup", async () => {
+    const customEnv = makeEnv();
+    const now = Date.now();
+
+    // Seed PR #42 into D1
+    await callAdmin(
+      "https://admin.zeron.sh/api/prs/sync",
+      {
+        method: "POST",
+        headers: authHeaders({ "content-type": "application/json" }),
+        body: JSON.stringify({ repos: ["zeronsh/zeron"], state: "open" })
+      },
+      customEnv
+    );
+
+    // 1. Simulate a review evicted mid-posting after grading (like a deploy or DO eviction)
+    const resumeId = "rev_resume_posting";
+    await env.ERRORS_DB.prepare(
+      `INSERT INTO admin_pr_reviews
+         (id, repo, pr_number, head_sha, base_sha, status, stage, mode, model, provider,
+          use_boat_vm, boat_vm_status, steps_json, triggered_by_user_id, triggered_by_email, created_at, started_at)
+       VALUES (?, 'zeronsh/zeron', 42, 'head2222', 'base1111', 'running', 'posting', 'full', 'gpt-6.2-sol', 'chatgpt',
+               0, 'unused', '[]', 'u1', 'alice@zeron.sh', ?, ?)`
+    )
+      .bind(resumeId, now - 60_000, now - 60_000)
+      .run();
+
+    const resumeStub = customEnv.PR_REVIEWERS!.get(customEnv.PR_REVIEWERS!.idFromName(`rev/${resumeId}`));
+    await runInDurableObject(resumeStub, async (_instance, state) => {
+      const persistedState = {
+        reviewId: resumeId,
+        repo: "zeronsh/zeron",
+        prNumber: 42,
+        headSha: "head2222",
+        baseSha: "base1111",
+        status: "running",
+        stage: "posting",
+        mode: "full",
+        focus: null,
+        model: "gpt-6.2-sol",
+        provider: "chatgpt",
+        riskTier: "high",
+        specialists: ["security"],
+        useBoatVm: false,
+        boatSandboxId: null,
+        boatVmStatus: "unused",
+        boatLogs: [],
+        summary: "Auth guard bypass verified.",
+        prImpact: "high",
+        score: null,
+        grade: null,
+        penalty: null,
+        findings: [],
+        droppedFindings: [],
+        resolved: [],
+        steps: [{ ts: now - 5_000, stage: "verifying", message: "Verified 1 finding" }],
+        usage: {
+          inputTokens: 120_000,
+          cachedInputTokens: 60_000,
+          outputTokens: 8_000,
+          reasoningTokens: 4_000,
+          totalTokens: 128_000,
+          llmCalls: 4,
+          estimatedCostUsd: 0.2275
+        },
+        errorMessage: null,
+        postedToGithubAt: null,
+        postedReviewId: null,
+        postedBy: null,
+        startedAt: now - 60_000,
+        completedAt: null,
+        lastHeartbeatAt: now - 5_000,
+        canceled: false
+      };
+      const payload = {
+        reviewId: resumeId,
+        repo: "zeronsh/zeron",
+        prNumber: 42,
+        mode: "full",
+        model: "gpt-6.2-sol",
+        reasoningEffort: "high",
+        enableSpecialists: true,
+        useBoatVm: false,
+        boatMachine: "default",
+        autoPostReviews: true,
+        customInstructions: "",
+        adminOrigin: "https://admin.zeron.sh",
+        triggeredByUserId: "u1",
+        triggeredByEmail: "alice@zeron.sh"
+      };
+      const checkpoint = {
+        nextStage: "posting",
+        stageAttempts: { scoping: 1, analyzing: 1, "specialists:security": 1, verifying: 1, posting: 1 },
+        activeSandboxId: null,
+        boatCheckedOut: false,
+        boatUsedByAgent: false,
+        preferBoatEgress: false,
+        pr: {
+          number: 42,
+          title: "Tighten admin auth checks",
+          body: "",
+          state: "open",
+          draft: false,
+          authorLogin: "alice-gh",
+          headRef: "feat/auth",
+          headSha: "head2222",
+          baseRef: "main",
+          baseSha: "base1111",
+          additions: 24,
+          deletions: 6,
+          changedFiles: 1
+        },
+        files: [
+          {
+            filename: "edge/src/auth.ts",
+            status: "modified",
+            additions: 24,
+            deletions: 6,
+            patch: "@@ -10,4 +10,8 @@\n+const ok = token.startsWith(expected);"
+          }
+        ],
+        summary: "Auth guard bypass verified.",
+        prImpact: "high",
+        verifiedFindings: [
+          {
+            id: "f_1",
+            path: "edge/src/auth.ts",
+            line: 10,
+            severity: "P1",
+            category: "security",
+            title: "Prefix check instead of constant-time compare",
+            impact: "Auth bypass",
+            scenario: "Supply matching prefix",
+            fix: "Use constant-time compare",
+            evidence: "edge/src/auth.ts:10",
+            verified: true
+          }
+        ],
+        droppedFindings: [],
+        resolved: []
+      };
+      const upsert = (id: string, val: unknown) =>
+        state.storage.sql.exec(
+          `INSERT INTO review_state (id, state_json, updated_at) VALUES (?, ?, ?)
+           ON CONFLICT(id) DO UPDATE SET state_json = excluded.state_json, updated_at = excluded.updated_at`,
+          id,
+          JSON.stringify(val),
+          now - 5_000
+        );
+      upsert("current", persistedState);
+      upsert("payload", payload);
+      upsert("checkpoint", checkpoint);
+      // Distant watchdog alarm left behind by the evicted isolate
+      await state.storage.setAlarm(now + 120_000);
+    });
+
+    // Polling GET /status on a cold isolate must NOT kill the checkpointed review — it pulls the alarm forward!
+    const statusRes = await callAdmin(
+      `https://admin.zeron.sh/api/prs/zeronsh/zeron/42/reviews/${resumeId}`,
+      { headers: authHeaders() },
+      customEnv
+    );
+    expect(statusRes.status).toBe(200);
+    const firstPoll = (await statusRes.json()) as { review: { status: string } };
+    expect(["running", "completed"]).toContain(firstPoll.review.status);
+
+    // Wait briefly for the pulled-forward alarm to finish posting and complete
+    let resumed: {
+      status: string;
+      grade: string | null;
+      score: number | null;
+      postedToGithubAt: number | null;
+      postedReviewId: string | null;
+      steps: { message: string }[];
+      errorMessage: string | null;
+    } | null = null;
+    for (let i = 0; i < 30; i++) {
+      const r = await callAdmin(
+        `https://admin.zeron.sh/api/prs/zeronsh/zeron/42/reviews/${resumeId}`,
+        { headers: authHeaders() },
+        customEnv
+      );
+      resumed = ((await r.json()) as { review: typeof resumed }).review;
+      if (resumed && ["completed", "failed", "canceled"].includes(resumed.status)) break;
+      await new Promise((resolve) => setTimeout(resolve, 60));
+    }
+
+    expect(resumed?.errorMessage).toBeNull();
+    expect(resumed?.status).toBe("completed");
+    expect(resumed?.grade).toBe("C+");
+    expect(resumed?.score).toBe(3);
+    expect(resumed?.postedToGithubAt).toBeTruthy();
+    expect(resumed?.postedReviewId).toBeTruthy();
+    expect(resumed?.steps.some((s) => s.message.includes("Resuming 'posting' after worker restart (attempt 2/3)"))).toBe(true);
+
+    // 2. Stage retry cap: once a stage exhausts 3 attempts, fail cleanly and tear down any orphaned Boat VM
+    const { BoatProvider } = await import("../../src/cloud/providers/boat");
+    const boatClient = new BoatProvider({
+      apiKey: customEnv.BOAT_API_KEY!,
+      base: customEnv.BOAT_API_BASE
+    });
+    const createdVm = await boatClient.create({
+      machine: "default",
+      ttlSeconds: 900,
+      env: { ZERON_REVIEW_ID: "rev_retry_cap" }
+    });
+    const orphanVmId = createdVm.sandboxId;
+
+    const capId = "rev_retry_cap";
+    await env.ERRORS_DB.prepare(
+      `INSERT INTO admin_pr_reviews
+         (id, repo, pr_number, head_sha, base_sha, status, stage, mode, model, provider,
+          use_boat_vm, boat_sandbox_id, boat_vm_status, steps_json, triggered_by_user_id, triggered_by_email, created_at, started_at)
+       VALUES (?, 'zeronsh/zeron', 42, 'head2222', 'base1111', 'running', 'specialists', 'full', 'gpt-6.2-sol', 'chatgpt',
+               1, ?, 'running', '[]', 'u1', 'alice@zeron.sh', ?, ?)`
+    )
+      .bind(capId, orphanVmId, now - 60_000, now - 60_000)
+      .run();
+
+    const capStub = customEnv.PR_REVIEWERS!.get(customEnv.PR_REVIEWERS!.idFromName(`rev/${capId}`));
+    await runInDurableObject(capStub, async (_instance, state) => {
+      const upsert = (id: string, val: unknown) =>
+        state.storage.sql.exec(
+          `INSERT INTO review_state (id, state_json, updated_at) VALUES (?, ?, ?)
+           ON CONFLICT(id) DO UPDATE SET state_json = excluded.state_json, updated_at = excluded.updated_at`,
+          id,
+          JSON.stringify(val),
+          now - 5_000
+        );
+      upsert("current", {
+        reviewId: capId,
+        repo: "zeronsh/zeron",
+        prNumber: 42,
+        headSha: "head2222",
+        baseSha: "base1111",
+        status: "running",
+        stage: "specialists",
+        mode: "full",
+        focus: null,
+        model: "gpt-6.2-sol",
+        provider: "chatgpt",
+        riskTier: "high",
+        specialists: ["security"],
+        useBoatVm: true,
+        boatSandboxId: orphanVmId,
+        boatVmStatus: "running",
+        boatLogs: [],
+        summary: null,
+        prImpact: null,
+        score: null,
+        grade: null,
+        penalty: null,
+        findings: [],
+        droppedFindings: [],
+        resolved: [],
+        steps: [],
+        usage: {
+          inputTokens: 0,
+          cachedInputTokens: 0,
+          outputTokens: 0,
+          reasoningTokens: 0,
+          totalTokens: 0,
+          llmCalls: 0,
+          estimatedCostUsd: 0
+        },
+        errorMessage: null,
+        postedToGithubAt: null,
+        postedReviewId: null,
+        postedBy: null,
+        startedAt: now - 60_000,
+        completedAt: null,
+        lastHeartbeatAt: now - 5_000,
+        canceled: false
+      });
+      upsert("payload", {
+        reviewId: capId,
+        repo: "zeronsh/zeron",
+        prNumber: 42,
+        mode: "full",
+        model: "gpt-6.2-sol",
+        reasoningEffort: "high",
+        enableSpecialists: true,
+        useBoatVm: true,
+        boatMachine: "default",
+        autoPostReviews: true,
+        customInstructions: "",
+        adminOrigin: "https://admin.zeron.sh",
+        triggeredByUserId: "u1",
+        triggeredByEmail: "alice@zeron.sh"
+      });
+      upsert("checkpoint", {
+        nextStage: "specialists",
+        stageAttempts: { scoping: 1, analyzing: 1, "specialists:security": 3 },
+        activeSandboxId: orphanVmId,
+        boatCheckedOut: true,
+        boatUsedByAgent: true,
+        preferBoatEgress: false,
+        chosenSpecialists: ["security"],
+        completedSpecialists: []
+      });
+      await state.storage.setAlarm(now + 60_000);
+    });
+
+    const capAlarmRan = await runDurableObjectAlarm(capStub);
+    expect(capAlarmRan).toBe(true);
+
+    const capRow = await env.ERRORS_DB.prepare(
+      `SELECT status, stage, error_message, boat_vm_status FROM admin_pr_reviews WHERE id = ?`
+    )
+      .bind(capId)
+      .first<{ status: string; stage: string; error_message: string | null; boat_vm_status: string }>();
+    expect(capRow?.status).toBe("failed");
+    expect(capRow?.error_message).toContain("interrupted repeatedly");
+    expect(capRow?.boat_vm_status).toBe("cleaned");
+
+    const boatState = (await (await fetch("https://boat.test/__state")).json()) as {
+      sandboxes: { id: string; deleted: boolean }[];
+    };
+    expect(boatState.sandboxes.find((s) => s.id === orphanVmId)?.deleted).toBe(true);
+  });
 });
 

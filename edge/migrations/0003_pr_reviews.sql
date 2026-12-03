@@ -5,7 +5,7 @@ CREATE TABLE IF NOT EXISTS admin_settings (
   id TEXT PRIMARY KEY,
   synced_repos_json TEXT NOT NULL DEFAULT '["zeronsh/zeron"]',
   auto_sync_enabled INTEGER NOT NULL DEFAULT 1,
-  default_model TEXT NOT NULL DEFAULT 'gpt-5.4',
+  default_model TEXT NOT NULL DEFAULT 'gpt-6.2-sol',
   default_reasoning_effort TEXT NOT NULL DEFAULT 'high',
   review_depth TEXT NOT NULL DEFAULT 'full',
   enable_specialists INTEGER NOT NULL DEFAULT 1,

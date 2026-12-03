@@ -400,13 +400,16 @@ export const listRepoPullRequests = async (
   return { ok: true, prs };
 };
 
+const GITHUB_READ_TIMEOUT_MS = 25_000;
+
 export const fetchSinglePullRequest = async (
   token: string,
   repo: string,
   prNumber: number
 ): Promise<{ readonly ok: true; readonly pr: GitHubPrSummary } | { readonly ok: false; readonly error: string }> => {
   const resp = await fetch(`${GITHUB_API}/repos/${repo}/pulls/${prNumber}`, {
-    headers: ghHeaders(token)
+    headers: ghHeaders(token),
+    signal: AbortSignal.timeout(GITHUB_READ_TIMEOUT_MS)
   });
   if (!resp.ok) {
     return { ok: false, error: `GitHub PR #${prNumber} fetch failed (HTTP ${resp.status})` };
@@ -430,7 +433,7 @@ export const listPullRequestFilesChecked = async (
   for (let page = 1; page <= maxPages; page++) {
     const resp = await fetch(
       `${GITHUB_API}/repos/${repo}/pulls/${prNumber}/files?per_page=100&page=${page}`,
-      { headers: ghHeaders(token) }
+      { headers: ghHeaders(token), signal: AbortSignal.timeout(GITHUB_READ_TIMEOUT_MS) }
     );
     if (!resp.ok) {
       if (page === 1) {
@@ -477,10 +480,11 @@ export const fetchRepoFileContent = async (
   const resp = await fetch(
     `${GITHUB_API}/repos/${repo}/contents/${cleanPath}?ref=${encodeURIComponent(ref)}`,
     {
-      headers: ghHeaders(token, { accept: "application/vnd.github.raw+json" })
+      headers: ghHeaders(token, { accept: "application/vnd.github.raw+json" }),
+      signal: AbortSignal.timeout(GITHUB_READ_TIMEOUT_MS)
     }
-  );
-  if (!resp.ok) return undefined;
+  ).catch(() => null);
+  if (!resp?.ok) return undefined;
   const text = await resp.text().catch(() => undefined);
   return text !== undefined && text.length <= 350_000 ? text : text?.slice(0, 350_000);
 };
@@ -502,9 +506,9 @@ export const listRepoDirectory = async (
   const suffix = cleanPath ? `/${cleanPath.split("/").map(encodeURIComponent).join("/")}` : "";
   const resp = await fetch(
     `${GITHUB_API}/repos/${repo}/contents${suffix}?ref=${encodeURIComponent(ref)}`,
-    { headers: ghHeaders(token) }
-  );
-  if (!resp.ok) return undefined;
+    { headers: ghHeaders(token), signal: AbortSignal.timeout(GITHUB_READ_TIMEOUT_MS) }
+  ).catch(() => null);
+  if (!resp?.ok) return undefined;
   const body = (await resp.json().catch(() => null)) as unknown;
   if (!Array.isArray(body)) return undefined;
   return body
@@ -535,7 +539,8 @@ export const searchRepoCode = async (
   const resp = await fetch(
     `${GITHUB_API}/search/code?q=${q}&per_page=${Math.min(25, Math.max(1, limit))}`,
     {
-      headers: ghHeaders(token, { accept: "application/vnd.github.text-match+json" })
+      headers: ghHeaders(token, { accept: "application/vnd.github.text-match+json" }),
+      signal: AbortSignal.timeout(GITHUB_READ_TIMEOUT_MS)
     }
   ).catch(() => null);
   if (!resp?.ok) return [];
@@ -572,7 +577,7 @@ export const listCommitChecks = async (
 ): Promise<readonly CommitCheckRunSummary[]> => {
   const resp = await fetch(
     `${GITHUB_API}/repos/${repo}/commits/${encodeURIComponent(ref)}/check-runs?per_page=50`,
-    { headers: ghHeaders(token) }
+    { headers: ghHeaders(token), signal: AbortSignal.timeout(GITHUB_READ_TIMEOUT_MS) }
   ).catch(() => null);
   if (!resp?.ok) return [];
   const body = (await resp.json().catch(() => null)) as { check_runs?: unknown[] } | null;
