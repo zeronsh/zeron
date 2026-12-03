@@ -10,8 +10,15 @@ only where it differs from `../pi/PROTOCOL.md`. Upstream reference:
 
 - `--no-themes` is not an OMP flag (unknown flags exit), so it is not passed.
 - `--mode rpc-ui` enables the tool UI context, so the agent's `ask` tool reaches
-  Zeron as `select` / `editor` dialogs. `set_ask_dialog` is not enabled; one
-  question per dialog keeps the shared Pi dialog mapping.
+  Zeron as dialogs. From 19.1.0 it sends one `form` request (an HTML `<form>`)
+  per call, and an unanswered `form` blocks the call: Zeron answers it at once
+  with `{cancelled:true, timedOut:true}`, so OMP submits the form's defaults
+  and the turn goes on (a bare `cancelled` aborts the turn). The form is not
+  shown. Older releases send `select` / `editor`, which Zeron asks.
+  `set_ask_dialog` is not enabled.
+- `RunRequest::system_instructions` (Zeron's CLI-first instructions) ride
+  `--append-system-prompt`, as on Pi. OMP then skips the user's
+  `APPEND_SYSTEM.md` for that run.
 - `--allow-home` stops OMP from moving a chat started in `$HOME` to a temp dir.
 - `PI_CODING_AGENT_DIR` (OMP reads Pi's variable name) is set only for an
   explicit agent directory, and then `OMP_PROFILE`/`PI_PROFILE` are removed:

@@ -42,12 +42,16 @@ withdrawn queue, and terminates the owned process tree after a grace period.
 
 Extension and `ask` dialogs (`select`, `confirm`, `input`, `editor`) use Zeron
 questions; timeouts, OMP cancellations and interruption remove pending
-questions. Notifications and OMP error notices appear in the transcript.
+questions. OMP 19.1+ asks `ask` questions as one HTML `form`, which Zeron does
+not show yet: it is answered at once with the form's defaults, so the turn goes
+on. Notifications and OMP error notices appear in the transcript.
 Terminal-only extension UI is not rendered.
 
-Zeron's delegation uses the Pi MCP bridge loaded with `--extension`. Its tools
-are registered as essential, because OMP hides discoverable extension tools
-from the model until searched.
+Zeron's tools follow the run's mode (`docs/mcp.md`). CLI-first runs get the
+`zeron` CLI and its instructions through `--append-system-prompt`, which
+replaces the user's `APPEND_SYSTEM.md` for that run. MCP runs use the Pi MCP
+bridge loaded with `--extension`; its tools are registered as essential,
+because OMP hides discoverable extension tools from the model until searched.
 
 Validation:
 

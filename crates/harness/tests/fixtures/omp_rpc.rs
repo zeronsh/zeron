@@ -356,6 +356,10 @@ fn main() {
                             std::env::var("OMP_PROFILE").unwrap_or_default()
                         )
                     }
+                    "system-prompt" => {
+                        let at = args.iter().position(|a| a == "--append-system-prompt");
+                        text = format!("system-prompt:{:?}", at.map(|i| args[i + 1].as_str()))
+                    }
                     _ => {}
                 }
                 if text == "reject" {
