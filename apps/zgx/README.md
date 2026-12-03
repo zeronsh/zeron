@@ -114,9 +114,20 @@ edge and its WorkOS client together, in the variables the engine already reads:
 The app then signs in, calls the edge, and starts its engine with those, and
 refuses (`zeron-zgx: engine: refused …`) a data folder or port of
 production's, so production's session and the self-hosted one never share an
-engine. On macOS, apps opened from the Dock take launchd's environment, which
-a login agent can set (`launchctl setenv ZERON_EDGE_URL https://zeron.example.com`
-and so on, then reopen Zeron).
+engine.
+
+An app opened from the Dock or Finder, or relaunched by an update, gets no
+shell environment (nor `launchctl setenv`'s), so the app also reads these five
+from `~/.config/zeron/env` (`$XDG_CONFIG_HOME/zeron/env`,
+`%APPDATA%\Zeron\env` on Windows), one `KEY=value` a line, for any the
+environment doesn't set:
+
+```sh
+ZERON_EDGE_URL=https://zeron.example.com
+ZERON_WORKOS_CLIENT_ID=client_…
+ZERON_DATA_DIR=~/.zeron-self-hosted
+ZERON_IPC_PORT=27655
+```
 
 `session.json` keeps the WorkOS client its session was signed in through
 (`workosClientId`), and an engine set up for another client refuses to start
