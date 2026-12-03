@@ -1,9 +1,9 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 #[derive(Debug, Clone)]
 pub struct LoadedBase {
@@ -124,6 +124,10 @@ const MIGRATIONS: &[&str] = &[
 ];
 
 const STORE_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+const BUSY_RETRY_DEADLINE: Duration = Duration::from_secs(20);
+const BUSY_RETRY_INITIAL_BACKOFF: Duration = Duration::from_millis(25);
+const BUSY_RETRY_MAX_BACKOFF: Duration = Duration::from_millis(200);
+const OUTBOX_YIELD_MAX_WAIT: Duration = Duration::from_millis(500);
 
 const JOURNAL_SIZE_LIMIT_BYTES: i64 = 64 * 1024 * 1024;
 
@@ -132,9 +136,74 @@ const VACUUM_MIN_FREE_DENOMINATOR: i64 = 4;
 
 const MAINTENANCE_BUSY_TIMEOUT: Duration = Duration::from_millis(250);
 
+fn is_sqlite_busy(err: &rusqlite::Error) -> bool {
+    matches!(
+        err,
+        rusqlite::Error::SqliteFailure(inner, _)
+            if matches!(
+                inner.code,
+                rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+            )
+    )
+}
+
+pub(crate) fn retry_on_busy<T>(mut op: impl FnMut() -> rusqlite::Result<T>) -> Result<T, StoreError> {
+    retry_on_busy_for(BUSY_RETRY_DEADLINE, &mut op)
+}
+
+fn retry_on_busy_for<T>(
+    deadline: Duration,
+    op: &mut impl FnMut() -> rusqlite::Result<T>,
+) -> Result<T, StoreError> {
+    let started = Instant::now();
+    let mut backoff = BUSY_RETRY_INITIAL_BACKOFF;
+    loop {
+        match op() {
+            Ok(value) => return Ok(value),
+            Err(err) if is_sqlite_busy(&err) && started.elapsed() < deadline => {
+                let remaining = deadline.saturating_sub(started.elapsed());
+                std::thread::sleep(backoff.min(remaining));
+                backoff = (backoff * 2).min(BUSY_RETRY_MAX_BACKOFF);
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+}
+
+struct BusyTimeoutRestore<'a>(&'a Connection);
+
+impl Drop for BusyTimeoutRestore<'_> {
+    fn drop(&mut self) {
+        if let Err(err) = self.0.busy_timeout(STORE_BUSY_TIMEOUT) {
+            tracing::warn!(%err, "docs store: busy timeout not restored after reclaim");
+        }
+    }
+}
+
+struct OutboxWaiterGuard<'a>(&'a (Mutex<usize>, Condvar));
+
+impl<'a> OutboxWaiterGuard<'a> {
+    fn enter(gate: &'a (Mutex<usize>, Condvar)) -> Self {
+        let mut count = gate.0.lock().unwrap_or_else(PoisonError::into_inner);
+        *count += 1;
+        Self(gate)
+    }
+}
+
+impl Drop for OutboxWaiterGuard<'_> {
+    fn drop(&mut self) {
+        let mut count = self.0.0.lock().unwrap_or_else(PoisonError::into_inner);
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            self.0.1.notify_all();
+        }
+    }
+}
+
 pub struct DocsStore {
     conn: Mutex<Connection>,
     snap_conn: Mutex<Connection>,
+    outbox_gate: (Mutex<usize>, Condvar),
     failed_publications: Mutex<HashSet<String>>,
     pub snapshot_writer: std::sync::Arc<tokio::sync::Mutex<()>>,
     bases: Mutex<std::collections::HashMap<String, (u64, i64)>>,
@@ -164,10 +233,10 @@ impl DocsStore {
             })
             .transpose()?;
         let mut conn = Connection::open(&path)?;
+        conn.busy_timeout(STORE_BUSY_TIMEOUT)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "journal_size_limit", JOURNAL_SIZE_LIMIT_BYTES)?;
-        conn.busy_timeout(STORE_BUSY_TIMEOUT)?;
         migrate(&mut conn)?;
         conn.busy_timeout(MAINTENANCE_BUSY_TIMEOUT)?;
         checkpoint_truncate(&conn, &path, "open");
@@ -183,12 +252,13 @@ impl DocsStore {
             crate::store_recovery::Recovery { reason, kept_at, salvaged_rows, damaged_tables }
         });
         let snap_conn = Connection::open(&path)?;
+        snap_conn.busy_timeout(STORE_BUSY_TIMEOUT)?;
         snap_conn.pragma_update(None, "synchronous", "NORMAL")?;
         snap_conn.pragma_update(None, "journal_size_limit", JOURNAL_SIZE_LIMIT_BYTES)?;
-        snap_conn.busy_timeout(STORE_BUSY_TIMEOUT)?;
         Ok(Self {
             conn: Mutex::new(conn),
             snap_conn: Mutex::new(snap_conn),
+            outbox_gate: (Mutex::new(0), Condvar::new()),
             failed_publications: Mutex::new(HashSet::new()),
             snapshot_writer: std::sync::Arc::new(tokio::sync::Mutex::new(())),
             bases: Mutex::new(std::collections::HashMap::new()),
@@ -202,6 +272,22 @@ impl DocsStore {
             outbox_changed: tokio::sync::watch::Sender::new(0),
             outbox_changed_docs: Mutex::new(HashSet::new()),
         })
+    }
+
+    fn wait_for_outbox(&self) {
+        let count = self
+            .outbox_gate
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if *count == 0 {
+            return;
+        }
+        let _ = self
+            .outbox_gate
+            .1
+            .wait_timeout_while(count, OUTBOX_YIELD_MAX_WAIT, |c| *c > 0)
+            .unwrap_or_else(PoisonError::into_inner);
     }
 
     pub fn watch_sync_jobs(&self) -> tokio::sync::watch::Receiver<u64> {
@@ -269,10 +355,13 @@ impl DocsStore {
         batch_id: &str,
         bytes: &[u8],
     ) -> Result<(), StoreError> {
-        let result = self.conn().execute(
-            "INSERT OR IGNORE INTO chat_outbox(doc_id,batch_id,bytes) VALUES (?1,?2,?3)",
-            params![doc_id, batch_id, bytes],
-        );
+        let _waiter = OutboxWaiterGuard::enter(&self.outbox_gate);
+        let result = retry_on_busy(|| {
+            self.conn().execute(
+                "INSERT OR IGNORE INTO chat_outbox(doc_id,batch_id,bytes) VALUES (?1,?2,?3)",
+                params![doc_id, batch_id, bytes],
+            )
+        });
         if matches!(result, Ok(n) if n > 0) {
             self.note_outbox_changed(doc_id);
         }
@@ -317,10 +406,13 @@ impl DocsStore {
     }
 
     fn reject_chat_update_blocking(&self, doc_id: &str, batch_id: &str) -> Result<(), StoreError> {
-        self.conn().execute(
-            "UPDATE chat_outbox SET needs_checkpoint=1 WHERE doc_id=?1 AND batch_id=?2",
-            params![doc_id, batch_id],
-        )?;
+        let _waiter = OutboxWaiterGuard::enter(&self.outbox_gate);
+        retry_on_busy(|| {
+            self.conn().execute(
+                "UPDATE chat_outbox SET needs_checkpoint=1 WHERE doc_id=?1 AND batch_id=?2",
+                params![doc_id, batch_id],
+            )
+        })?;
         Ok(())
     }
 
@@ -344,12 +436,15 @@ impl DocsStore {
 
     pub fn journal_chat_inbox(&self, doc_id: &str, bytes: &[u8]) -> Result<i64, StoreError> {
         store_blocking(|| {
-            let conn = self.conn();
-            conn.execute(
-                "INSERT INTO chat_inbox(doc_id,bytes) VALUES (?1,?2)",
-                params![doc_id, bytes],
-            )?;
-            Ok(conn.last_insert_rowid())
+            let _waiter = OutboxWaiterGuard::enter(&self.outbox_gate);
+            retry_on_busy(|| {
+                let conn = self.conn();
+                conn.execute(
+                    "INSERT INTO chat_inbox(doc_id,bytes) VALUES (?1,?2)",
+                    params![doc_id, bytes],
+                )?;
+                Ok(conn.last_insert_rowid())
+            })
         })
     }
 
@@ -374,10 +469,13 @@ impl DocsStore {
 
     pub fn retire_chat_inbox(&self, doc_id: &str, through: i64) -> Result<(), StoreError> {
         store_blocking(|| {
-            self.conn().execute(
-                "DELETE FROM chat_inbox WHERE doc_id=?1 AND ordinal<=?2",
-                params![doc_id, through],
-            )?;
+            let _waiter = OutboxWaiterGuard::enter(&self.outbox_gate);
+            retry_on_busy(|| {
+                self.conn().execute(
+                    "DELETE FROM chat_inbox WHERE doc_id=?1 AND ordinal<=?2",
+                    params![doc_id, through],
+                )
+            })?;
             Ok(())
         })
     }
@@ -391,16 +489,19 @@ impl DocsStore {
             return Ok(());
         }
         store_blocking(|| {
-            let mut conn = self.conn();
-            let tx = conn.transaction()?;
-            {
-                let mut delete =
-                    tx.prepare_cached("DELETE FROM chat_outbox WHERE doc_id=?1 AND batch_id=?2")?;
-                for batch_id in batch_ids {
-                    delete.execute(params![doc_id, batch_id])?;
+            let _waiter = OutboxWaiterGuard::enter(&self.outbox_gate);
+            retry_on_busy(|| {
+                let mut conn = self.conn();
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                {
+                    let mut delete = tx
+                        .prepare_cached("DELETE FROM chat_outbox WHERE doc_id=?1 AND batch_id=?2")?;
+                    for batch_id in batch_ids {
+                        delete.execute(params![doc_id, batch_id])?;
+                    }
                 }
-            }
-            tx.commit()?;
+                tx.commit()
+            })?;
             Ok(())
         })
     }
@@ -410,10 +511,13 @@ impl DocsStore {
         doc_id: &str,
         batch_id: &str,
     ) -> Result<(), StoreError> {
-        self.conn().execute(
-            "DELETE FROM chat_outbox WHERE doc_id=?1 AND batch_id=?2",
-            params![doc_id, batch_id],
-        )?;
+        let _waiter = OutboxWaiterGuard::enter(&self.outbox_gate);
+        retry_on_busy(|| {
+            self.conn().execute(
+                "DELETE FROM chat_outbox WHERE doc_id=?1 AND batch_id=?2",
+                params![doc_id, batch_id],
+            )
+        })?;
         Ok(())
     }
 
@@ -446,21 +550,24 @@ impl DocsStore {
         doc_id: &str,
         updates: &[Vec<u8>],
     ) -> Result<(), StoreError> {
-        let mut conn = self.conn();
-        let tx = conn.transaction()?;
-        if tx.execute(
-            "INSERT OR IGNORE INTO chat_outbox_initialized(doc_id) VALUES (?1)",
-            params![doc_id],
-        )? != 0
-        {
-            for bytes in updates {
-                tx.execute(
-                    "INSERT INTO chat_outbox(doc_id,batch_id,bytes) VALUES (?1,?2,?3)",
-                    params![doc_id, uuid::Uuid::new_v4().to_string(), bytes],
-                )?;
+        let _waiter = OutboxWaiterGuard::enter(&self.outbox_gate);
+        retry_on_busy(|| {
+            let mut conn = self.conn();
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            if tx.execute(
+                "INSERT OR IGNORE INTO chat_outbox_initialized(doc_id) VALUES (?1)",
+                params![doc_id],
+            )? != 0
+            {
+                for bytes in updates {
+                    tx.execute(
+                        "INSERT INTO chat_outbox(doc_id,batch_id,bytes) VALUES (?1,?2,?3)",
+                        params![doc_id, uuid::Uuid::new_v4().to_string(), bytes],
+                    )?;
+                }
             }
-        }
-        tx.commit()?;
+            tx.commit()
+        })?;
         if !updates.is_empty() {
             self.note_outbox_changed(doc_id);
         }
@@ -499,29 +606,37 @@ impl DocsStore {
             if self.deltas_stopped.load(std::sync::atomic::Ordering::Acquire) {
                 return Ok(false);
             }
-            let mut conn = self.snap_conn();
-            let saved_at = match self.bases.lock().unwrap_or_else(PoisonError::into_inner).get(doc_id) {
-                Some(&(token, saved_at)) if token == base => saved_at,
-                _ => return Ok(false),
-            };
-            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            let has_base: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM snapshots WHERE doc_id = ?1)",
-                params![doc_id],
-                |row| row.get(0),
-            )?;
-            if !has_base {
-                return Ok(false);
-            }
-            tx.execute(
-                "INSERT INTO snapshot_deltas (doc_id, bytes, cursor, base_saved_at, seq)
-                 VALUES (?1, ?2, ?3, ?4, (SELECT COALESCE(MAX(seq), 0) + 1 FROM snapshot_deltas
-                                          WHERE doc_id = ?1 AND base_saved_at = ?4))",
-                params![doc_id, bytes, cursor as i64, saved_at],
-            )?;
-            self.invalidate_failed_publication(&tx, doc_id)?;
-            tx.commit()?;
-            Ok(true)
+            self.wait_for_outbox();
+            retry_on_busy(|| {
+                let mut conn = self.snap_conn();
+                let saved_at = match self
+                    .bases
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .get(doc_id)
+                {
+                    Some(&(token, saved_at)) if token == base => saved_at,
+                    _ => return Ok(false),
+                };
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let has_base: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM snapshots WHERE doc_id = ?1)",
+                    params![doc_id],
+                    |row| row.get(0),
+                )?;
+                if !has_base {
+                    return Ok(false);
+                }
+                tx.execute(
+                    "INSERT INTO snapshot_deltas (doc_id, bytes, cursor, base_saved_at, seq)
+                     VALUES (?1, ?2, ?3, ?4, (SELECT COALESCE(MAX(seq), 0) + 1 FROM snapshot_deltas
+                                              WHERE doc_id = ?1 AND base_saved_at = ?4))",
+                    params![doc_id, bytes, cursor as i64, saved_at],
+                )?;
+                self.invalidate_failed_publication(&tx, doc_id)?;
+                tx.commit()?;
+                Ok(true)
+            })
         })
     }
 
@@ -547,7 +662,7 @@ impl DocsStore {
         })
     }
 
-    fn replace_base(&self, tx: &rusqlite::Transaction<'_>, doc_id: &str) -> Result<(), StoreError> {
+    fn replace_base(&self, tx: &rusqlite::Transaction<'_>, doc_id: &str) -> rusqlite::Result<()> {
         tx.execute("DELETE FROM snapshot_deltas WHERE doc_id = ?1", params![doc_id])?;
         tx.execute("DELETE FROM row_deltas WHERE doc_id = ?1", params![doc_id])?;
         Ok(())
@@ -585,30 +700,38 @@ impl DocsStore {
             if self.deltas_stopped.load(std::sync::atomic::Ordering::Acquire) {
                 return Ok(false);
             }
-            let mut conn = self.snap_conn();
-            let saved_at = match self.bases.lock().unwrap_or_else(PoisonError::into_inner).get(doc_id) {
-                Some(&(token, saved_at)) if token == base => saved_at,
-                _ => return Ok(false),
-            };
-            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            let current: Option<i64> = tx
-                .query_row(
-                    "SELECT saved_at FROM snapshots WHERE doc_id = ?1",
-                    params![doc_id],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            if current != Some(saved_at) {
-                return Ok(false);
-            }
-            tx.execute(
-                "INSERT INTO row_deltas (doc_id, bytes, base_saved_at, seq)
-                 VALUES (?1, ?2, ?3, (SELECT COALESCE(MAX(seq), 0) + 1 FROM row_deltas
-                                      WHERE doc_id = ?1 AND base_saved_at = ?3))",
-                params![doc_id, bytes, saved_at],
-            )?;
-            tx.commit()?;
-            Ok(true)
+            self.wait_for_outbox();
+            retry_on_busy(|| {
+                let mut conn = self.snap_conn();
+                let saved_at = match self
+                    .bases
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .get(doc_id)
+                {
+                    Some(&(token, saved_at)) if token == base => saved_at,
+                    _ => return Ok(false),
+                };
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let current: Option<i64> = tx
+                    .query_row(
+                        "SELECT saved_at FROM snapshots WHERE doc_id = ?1",
+                        params![doc_id],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                if current != Some(saved_at) {
+                    return Ok(false);
+                }
+                tx.execute(
+                    "INSERT INTO row_deltas (doc_id, bytes, base_saved_at, seq)
+                     VALUES (?1, ?2, ?3, (SELECT COALESCE(MAX(seq), 0) + 1 FROM row_deltas
+                                          WHERE doc_id = ?1 AND base_saved_at = ?3))",
+                    params![doc_id, bytes, saved_at],
+                )?;
+                tx.commit()?;
+                Ok(true)
+            })
         })
     }
 
@@ -659,17 +782,21 @@ impl DocsStore {
     }
 
     fn save_snapshot_inner(&self, doc_id: &str, bytes: &[u8]) -> Result<u64, StoreError> {
-        let mut conn = self.snap_conn();
-        let saved_at = now_ms();
-        let tx = conn.transaction()?;
-        tx.execute(
-            "INSERT INTO snapshots (doc_id, bytes, saved_at) VALUES (?1, ?2, ?3)
-             ON CONFLICT(doc_id) DO UPDATE SET bytes = excluded.bytes, saved_at = excluded.saved_at",
-            params![doc_id, bytes, saved_at],
-        )?;
-        self.replace_base(&tx, doc_id)?;
-        self.invalidate_failed_publication(&tx, doc_id)?;
-        tx.commit()?;
+        self.wait_for_outbox();
+        let saved_at = retry_on_busy(|| {
+            let mut conn = self.snap_conn();
+            let saved_at = now_ms();
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute(
+                "INSERT INTO snapshots (doc_id, bytes, saved_at) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(doc_id) DO UPDATE SET bytes = excluded.bytes, saved_at = excluded.saved_at",
+                params![doc_id, bytes, saved_at],
+            )?;
+            self.replace_base(&tx, doc_id)?;
+            self.invalidate_failed_publication(&tx, doc_id)?;
+            tx.commit()?;
+            Ok(saved_at)
+        })?;
         Ok(self.new_base(doc_id, saved_at))
     }
 
@@ -690,18 +817,22 @@ impl DocsStore {
         cursor: u64,
         epoch: u32,
     ) -> Result<(), StoreError> {
-        let mut conn = self.snap_conn();
-        let saved_at = now_ms();
-        let tx = conn.transaction()?;
-        tx.execute(
-            "INSERT INTO snapshots (doc_id, bytes, saved_at, cursor, epoch) VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT(doc_id) DO UPDATE SET bytes = excluded.bytes, saved_at = excluded.saved_at,
-                 cursor = excluded.cursor, epoch = excluded.epoch, cursor_verified = 0",
-            params![doc_id, bytes, saved_at, cursor as i64, epoch as i64],
-        )?;
-        self.replace_base(&tx, doc_id)?;
-        self.invalidate_failed_publication(&tx, doc_id)?;
-        tx.commit()?;
+        self.wait_for_outbox();
+        let saved_at = retry_on_busy(|| {
+            let mut conn = self.snap_conn();
+            let saved_at = now_ms();
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute(
+                "INSERT INTO snapshots (doc_id, bytes, saved_at, cursor, epoch) VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(doc_id) DO UPDATE SET bytes = excluded.bytes, saved_at = excluded.saved_at,
+                     cursor = excluded.cursor, epoch = excluded.epoch, cursor_verified = 0",
+                params![doc_id, bytes, saved_at, cursor as i64, epoch as i64],
+            )?;
+            self.replace_base(&tx, doc_id)?;
+            self.invalidate_failed_publication(&tx, doc_id)?;
+            tx.commit()?;
+            Ok(saved_at)
+        })?;
         self.new_base(doc_id, saved_at);
         Ok(())
     }
@@ -726,18 +857,22 @@ impl DocsStore {
         cursor: u64,
         epoch: u32,
     ) -> Result<u64, StoreError> {
-        let mut conn = self.snap_conn();
-        let saved_at = now_ms();
-        let tx = conn.transaction()?;
-        tx.execute(
-            "INSERT INTO snapshots (doc_id, bytes, saved_at, cursor, epoch, cursor_verified) VALUES (?1, ?2, ?3, ?4, ?5, 1)
-             ON CONFLICT(doc_id) DO UPDATE SET bytes = excluded.bytes, saved_at = excluded.saved_at,
-                 cursor = excluded.cursor, epoch = excluded.epoch, cursor_verified = 1",
-            params![doc_id, bytes, saved_at, cursor as i64, epoch as i64],
-        )?;
-        self.replace_base(&tx, doc_id)?;
-        self.invalidate_failed_publication(&tx, doc_id)?;
-        tx.commit()?;
+        self.wait_for_outbox();
+        let saved_at = retry_on_busy(|| {
+            let mut conn = self.snap_conn();
+            let saved_at = now_ms();
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute(
+                "INSERT INTO snapshots (doc_id, bytes, saved_at, cursor, epoch, cursor_verified) VALUES (?1, ?2, ?3, ?4, ?5, 1)
+                 ON CONFLICT(doc_id) DO UPDATE SET bytes = excluded.bytes, saved_at = excluded.saved_at,
+                     cursor = excluded.cursor, epoch = excluded.epoch, cursor_verified = 1",
+                params![doc_id, bytes, saved_at, cursor as i64, epoch as i64],
+            )?;
+            self.replace_base(&tx, doc_id)?;
+            self.invalidate_failed_publication(&tx, doc_id)?;
+            tx.commit()?;
+            Ok(saved_at)
+        })?;
         Ok(self.new_base(doc_id, saved_at))
     }
 
@@ -904,19 +1039,25 @@ impl DocsStore {
     }
 
     fn park_delta_tail(&self, doc_id: &str, tail: &[Delta], kind: MergeStop) -> Result<(), StoreError> {
-        let mut conn = self.snap_conn();
-        let tx = conn.transaction()?;
-        let parked = format!("{doc_id}#parked");
-        for (i, delta) in tail.iter().enumerate() {
-            if !(i == 0 && kind == MergeStop::Undecodable) {
+        self.wait_for_outbox();
+        retry_on_busy(|| {
+            let mut conn = self.snap_conn();
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let parked = format!("{doc_id}#parked");
+            for (i, delta) in tail.iter().enumerate() {
+                if !(i == 0 && kind == MergeStop::Undecodable) {
+                    tx.execute(
+                        "INSERT INTO chat_inbox (doc_id, bytes) VALUES (?1, ?2)",
+                        params![parked, delta.bytes],
+                    )?;
+                }
                 tx.execute(
-                    "INSERT INTO chat_inbox (doc_id, bytes) VALUES (?1, ?2)",
-                    params![parked, delta.bytes],
+                    "DELETE FROM snapshot_deltas WHERE ordinal = ?1",
+                    params![delta.ordinal],
                 )?;
             }
-            tx.execute("DELETE FROM snapshot_deltas WHERE ordinal = ?1", params![delta.ordinal])?;
-        }
-        tx.commit()?;
+            tx.commit()
+        })?;
         tracing::warn!(doc = doc_id, rows = tail.len(), ?kind, "snapshot deltas after a gap moved to the parked inbox");
         Ok(())
     }
@@ -926,24 +1067,27 @@ impl DocsStore {
     }
 
     fn delete_snapshot_blocking(&self, doc_id: &str) -> Result<(), StoreError> {
-        let mut conn = self.conn();
-        let tx = conn.transaction()?;
-        tx.execute("DELETE FROM snapshots WHERE doc_id = ?1", params![doc_id])?;
-        self.replace_base(&tx, doc_id)?;
-        tx.execute("DELETE FROM chat_outbox WHERE doc_id = ?1", params![doc_id])?;
-        tx.execute(
-            "DELETE FROM chat_inbox WHERE doc_id = ?1 OR doc_id = ?1 || '#parked'",
-            params![doc_id],
-        )?;
-        tx.execute(
-            "DELETE FROM chat_sync_jobs WHERE doc_id = ?1",
-            params![doc_id],
-        )?;
-        tx.execute(
-            "DELETE FROM chat_outbox_initialized WHERE doc_id = ?1",
-            params![doc_id],
-        )?;
-        tx.commit()?;
+        let _waiter = OutboxWaiterGuard::enter(&self.outbox_gate);
+        retry_on_busy(|| {
+            let mut conn = self.conn();
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute("DELETE FROM snapshots WHERE doc_id = ?1", params![doc_id])?;
+            self.replace_base(&tx, doc_id)?;
+            tx.execute("DELETE FROM chat_outbox WHERE doc_id = ?1", params![doc_id])?;
+            tx.execute(
+                "DELETE FROM chat_inbox WHERE doc_id = ?1 OR doc_id = ?1 || '#parked'",
+                params![doc_id],
+            )?;
+            tx.execute(
+                "DELETE FROM chat_sync_jobs WHERE doc_id = ?1",
+                params![doc_id],
+            )?;
+            tx.execute(
+                "DELETE FROM chat_outbox_initialized WHERE doc_id = ?1",
+                params![doc_id],
+            )?;
+            tx.commit()
+        })?;
         self.bases
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -992,15 +1136,24 @@ impl DocsStore {
         &self,
         rows: &[(String, i64)],
     ) -> Result<usize, StoreError> {
-        let mut inserted = 0;
-        let conn = self.conn();
-        for (command_id, processed_at) in rows {
-            inserted += conn.execute(
-                "INSERT OR IGNORE INTO processed_commands (command_id, processed_at) VALUES (?1, ?2)",
-                params![command_id, processed_at],
-            )?;
+        if rows.is_empty() {
+            return Ok(0);
         }
-        Ok(inserted)
+        retry_on_busy(|| {
+            let mut conn = self.conn();
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let mut inserted = 0;
+            {
+                let mut stmt = tx.prepare_cached(
+                    "INSERT OR IGNORE INTO processed_commands (command_id, processed_at) VALUES (?1, ?2)",
+                )?;
+                for (command_id, processed_at) in rows {
+                    inserted += stmt.execute(params![command_id, processed_at])?;
+                }
+            }
+            tx.commit()?;
+            Ok(inserted)
+        })
     }
 
     pub fn is_processed(&self, command_id: &str) -> Result<bool, StoreError> {
@@ -1024,10 +1177,12 @@ impl DocsStore {
     }
 
     fn mark_processed_blocking(&self, command_id: &str) -> Result<bool, StoreError> {
-        let changed = self.conn().execute(
-            "INSERT OR IGNORE INTO processed_commands (command_id, processed_at) VALUES (?1, ?2)",
-            params![command_id, now_ms()],
-        )?;
+        let changed = retry_on_busy(|| {
+            self.conn().execute(
+                "INSERT OR IGNORE INTO processed_commands (command_id, processed_at) VALUES (?1, ?2)",
+                params![command_id, now_ms()],
+            )
+        })?;
         Ok(changed > 0)
     }
 
@@ -1035,7 +1190,7 @@ impl DocsStore {
         &self,
         tx: &rusqlite::Transaction<'_>,
         doc_id: &str,
-    ) -> Result<(), StoreError> {
+    ) -> rusqlite::Result<()> {
         if self
             .failed_publications
             .lock()
@@ -1060,10 +1215,8 @@ impl DocsStore {
                 tracing::warn!(%err, "docs store: reclaim skipped");
                 return;
             }
+            let _restore = BusyTimeoutRestore(&conn);
             maintain(&conn, &path);
-            if let Err(err) = conn.busy_timeout(STORE_BUSY_TIMEOUT) {
-                tracing::warn!(%err, "docs store: busy timeout not restored after reclaim");
-            }
         });
     }
 
@@ -1075,31 +1228,34 @@ impl DocsStore {
         content_type: &str,
         durable_body: Option<&[u8]>,
     ) -> Result<u64, StoreError> {
-        let conn = self.conn();
-        let rev: i64 = conn.query_row(
-            "INSERT INTO sidecar_blobs (blob_key, chat_id, part_id, content_type, rev, pending_rev, pending_body)
-             VALUES (?1, ?2, ?3, ?4, 1, CASE WHEN ?5 IS NOT NULL THEN 1 ELSE NULL END, ?5)
-             ON CONFLICT(blob_key) DO UPDATE SET
-                chat_id = excluded.chat_id,
-                part_id = excluded.part_id,
-                content_type = CASE
-                    WHEN excluded.pending_body IS NOT NULL THEN excluded.content_type
-                    ELSE sidecar_blobs.content_type
-                END,
-                rev = sidecar_blobs.rev + 1,
-                pending_rev = CASE
-                    WHEN excluded.pending_body IS NOT NULL THEN sidecar_blobs.rev + 1
-                    ELSE sidecar_blobs.pending_rev
-                END,
-                pending_body = CASE
-                    WHEN excluded.pending_body IS NOT NULL THEN excluded.pending_body
-                    ELSE sidecar_blobs.pending_body
-                END
-             RETURNING rev",
-            params![blob_key, chat_id, part_id, content_type, durable_body],
-            |row| row.get(0),
-        )?;
-        Ok(rev as u64)
+        store_blocking(|| {
+            let rev: i64 = retry_on_busy(|| {
+                self.conn().query_row(
+                    "INSERT INTO sidecar_blobs (blob_key, chat_id, part_id, content_type, rev, pending_rev, pending_body)
+                     VALUES (?1, ?2, ?3, ?4, 1, CASE WHEN ?5 IS NOT NULL THEN 1 ELSE NULL END, ?5)
+                     ON CONFLICT(blob_key) DO UPDATE SET
+                        chat_id = excluded.chat_id,
+                        part_id = excluded.part_id,
+                        content_type = CASE
+                            WHEN excluded.pending_body IS NOT NULL THEN excluded.content_type
+                            ELSE sidecar_blobs.content_type
+                        END,
+                        rev = sidecar_blobs.rev + 1,
+                        pending_rev = CASE
+                            WHEN excluded.pending_body IS NOT NULL THEN sidecar_blobs.rev + 1
+                            ELSE sidecar_blobs.pending_rev
+                        END,
+                        pending_body = CASE
+                            WHEN excluded.pending_body IS NOT NULL THEN excluded.pending_body
+                            ELSE sidecar_blobs.pending_body
+                        END
+                     RETURNING rev",
+                    params![blob_key, chat_id, part_id, content_type, durable_body],
+                    |row| row.get(0),
+                )
+            })?;
+            Ok(rev as u64)
+        })
     }
 
     pub fn ack_sidecar_correction(
@@ -1107,14 +1263,17 @@ impl DocsStore {
         blob_key: &str,
         acked_rev: u64,
     ) -> Result<(), StoreError> {
-        let conn = self.conn();
-        conn.execute(
-            "UPDATE sidecar_blobs
-             SET pending_rev = NULL, pending_body = NULL
-             WHERE blob_key = ?1 AND pending_rev IS NOT NULL AND pending_rev <= ?2",
-            params![blob_key, acked_rev as i64],
-        )?;
-        Ok(())
+        store_blocking(|| {
+            retry_on_busy(|| {
+                self.conn().execute(
+                    "UPDATE sidecar_blobs
+                     SET pending_rev = NULL, pending_body = NULL
+                     WHERE blob_key = ?1 AND pending_rev IS NOT NULL AND pending_rev <= ?2",
+                    params![blob_key, acked_rev as i64],
+                )
+            })?;
+            Ok(())
+        })
     }
 
     pub fn list_pending_sidecar_corrections(
@@ -1280,7 +1439,7 @@ fn migrate(conn: &mut Connection) -> Result<(), StoreError> {
         if version <= current {
             continue;
         }
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if let Some(column) = sql.strip_prefix("ADD COLUMN IF MISSING ") {
             let mut parts = column.splitn(3, ' ');
             let (Some(table), Some(name), Some(declaration)) =
@@ -2001,6 +2160,31 @@ mod publication_failure_tests {
                 (b"after".to_vec(), if cursor_save { 43 } else { 42 }, 2)
             );
         }
+    }
+
+    #[test]
+    fn enqueue_chat_update_retries_through_busy_lock_beyond_single_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = std::sync::Arc::new(DocsStore::open(dir.path()).unwrap());
+        store.initialize_chat_outbox("chat", &[]).unwrap();
+        store
+            .conn()
+            .busy_timeout(Duration::from_millis(50))
+            .unwrap();
+        let other = Connection::open(dir.path().join("docs.sqlite3")).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE; INSERT INTO chat_outbox(doc_id,batch_id,bytes) VALUES ('other','lock-holder',X'01');").unwrap();
+        let writer = {
+            let store = store.clone();
+            std::thread::spawn(move || store.enqueue_chat_update("chat", "retried-batch", b"payload"))
+        };
+        std::thread::sleep(Duration::from_millis(250));
+        other.execute_batch("COMMIT;").unwrap();
+        writer
+            .join()
+            .unwrap()
+            .expect("outbox write must retry across busy lock contention");
+        let pending = store.pending_chat_updates("chat").unwrap();
+        assert_eq!(pending, vec![("retried-batch".into(), b"payload".to_vec())]);
     }
 }
 

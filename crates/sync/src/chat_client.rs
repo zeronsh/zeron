@@ -655,6 +655,10 @@ impl ChatClient {
                 false
             }
         };
+        self.enqueue_batch_with_durability(batch_id, bytes, durable);
+    }
+
+    pub fn enqueue_batch_with_durability(&self, batch_id: String, bytes: Vec<u8>, durable: bool) {
         if bytes.len() > MAX_PUSH_BYTES {
             use std::sync::atomic::Ordering::Relaxed;
             tracing::error!(

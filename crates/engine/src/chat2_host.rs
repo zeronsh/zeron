@@ -275,9 +275,11 @@ impl ChatDocSink for EngineChatSink {
             if let Some(handle) = self.handle.upgrade()
                 && handle.republishes_imports()
                 && doc.doc().oplog_vv() != before
-                && let Ok(delta) = doc.export(loro::ExportMode::updates(&before))
+                && let Ok(chunks) = export_updates_capped(doc.doc(), &before)
             {
-                handle.republish(delta);
+                for chunk in chunks {
+                    handle.republish(chunk);
+                }
             }
             RelayImport::Applied
         };
@@ -684,38 +686,98 @@ mod tests {
     }
 }
 
-pub(crate) fn publication_updates(doc: &loro::LoroDoc) -> Result<Vec<Vec<u8>>, String> {
-    fn split(
-        doc: &loro::LoroDoc,
-        peer: u64,
-        start: i32,
-        end: i32,
-        out: &mut Vec<Vec<u8>>,
-    ) -> Result<(), String> {
-        let bytes = doc
-            .export(loro::ExportMode::updates_in_range(vec![loro::IdSpan::new(
-                peer, start, end,
-            )]))
-            .map_err(|e| e.to_string())?;
-        if bytes.len() <= zeron_sync::chat_client::MAX_PUSH_BYTES || end - start <= 1 {
-            out.push(bytes);
-        } else {
-            let middle = start + (end - start) / 2;
-            split(doc, peer, start, middle, out)?;
-            split(doc, peer, middle, end, out)?;
+fn split_peer_span(
+    doc: &loro::LoroDoc,
+    peer: u64,
+    start: i32,
+    end: i32,
+    out: &mut Vec<Vec<u8>>,
+) -> Result<(), String> {
+    let bytes = doc
+        .export(loro::ExportMode::updates_in_range(vec![loro::IdSpan::new(
+            peer, start, end,
+        )]))
+        .map_err(|e| e.to_string())?;
+    if bytes.len() <= zeron_sync::chat_client::MAX_PUSH_BYTES || end - start <= 1 {
+        out.push(bytes);
+    } else {
+        let middle = start + (end - start) / 2;
+        split_peer_span(doc, peer, start, middle, out)?;
+        split_peer_span(doc, peer, middle, end, out)?;
+    }
+    Ok(())
+}
+
+fn split_causal_spans(
+    doc: &loro::LoroDoc,
+    spans: &[loro::IdSpan],
+    out: &mut Vec<Vec<u8>>,
+) -> Result<(), String> {
+    if spans.is_empty() {
+        return Ok(());
+    }
+    let bytes = doc
+        .export(loro::ExportMode::updates_in_range(spans.to_vec()))
+        .map_err(|e| e.to_string())?;
+    if bytes.len() <= zeron_sync::chat_client::MAX_PUSH_BYTES {
+        out.push(bytes);
+        return Ok(());
+    }
+    if spans.len() == 1 {
+        let span = spans[0];
+        return split_peer_span(doc, span.peer, span.counter.start, span.counter.end, out);
+    }
+    let middle = spans.len() / 2;
+    split_causal_spans(doc, &spans[..middle], out)?;
+    split_causal_spans(doc, &spans[middle..], out)
+}
+
+pub(crate) fn export_updates_capped(
+    doc: &loro::LoroDoc,
+    since: &loro::VersionVector,
+) -> Result<Vec<Vec<u8>>, String> {
+    let vv = doc.oplog_vv();
+    if since.includes_vv(&vv) {
+        return Ok(Vec::new());
+    }
+    let whole = doc
+        .export(loro::ExportMode::updates(since))
+        .map_err(|e| e.to_string())?;
+    if whole.len() <= zeron_sync::chat_client::MAX_PUSH_BYTES {
+        return Ok(vec![whole]);
+    }
+    let mut causal = Vec::new();
+    let frontiers: Vec<loro::ID> = doc.oplog_frontiers().iter().collect();
+    let travelled = doc.travel_change_ancestors(&frontiers, &mut |change| {
+        let peer = change.id.peer;
+        let floor = since.get(&peer).copied().unwrap_or(0);
+        let change_start = change.id.counter;
+        let change_end = change_start.saturating_add(change.len as i32);
+        if change_end > floor {
+            causal.push(loro::IdSpan::new(peer, change_start.max(floor), change_end));
         }
-        Ok(())
+        std::ops::ControlFlow::Continue(())
+    });
+    if travelled.is_ok() && !causal.is_empty() {
+        causal.reverse();
+        let mut out = Vec::new();
+        split_causal_spans(doc, &causal, &mut out)?;
+        return Ok(out);
     }
     let mut out = Vec::new();
-    let vv = doc.oplog_vv();
     let mut peers: Vec<_> = vv.iter().collect();
     peers.sort_by_key(|(peer, _)| **peer);
     for (&peer, &end) in peers {
-        if end > 0 {
-            split(doc, peer, 0, end, &mut out)?;
+        let start = since.get(&peer).copied().unwrap_or(0);
+        if end > start {
+            split_peer_span(doc, peer, start, end, &mut out)?;
         }
     }
     Ok(out)
+}
+
+pub(crate) fn publication_updates(doc: &loro::LoroDoc) -> Result<Vec<Vec<u8>>, String> {
+    export_updates_capped(doc, &loro::VersionVector::default())
 }
 
 pub(crate) struct OwnOpsOrder {
@@ -748,19 +810,11 @@ impl OwnOpsOrder {
         if end <= self.next {
             return Vec::new();
         }
-        let range = |from, to| {
-            doc.export(loro::ExportMode::updates_in_range(vec![loro::IdSpan::new(
-                peer, from, to,
-            )]))
-        };
         let mut out = Vec::new();
-        if start != self.next {
-            match range(self.next, end) {
-                Ok(missing) => out.push(missing),
-                Err(err) => {
-                    tracing::warn!(%err, "chat2: couldn't reorder a local update; publishing it as is");
-                    out.push(bytes.to_vec());
-                }
+        if start != self.next || bytes.len() > zeron_sync::chat_client::MAX_PUSH_BYTES {
+            if let Err(err) = split_peer_span(doc, peer, self.next, end, &mut out) {
+                tracing::warn!(%err, "chat2: couldn't reorder or split a local update; publishing it as is");
+                out.push(bytes.to_vec());
             }
         } else {
             out.push(bytes.to_vec());
@@ -821,6 +875,95 @@ mod own_ops_order_tests {
         let (doc, mut order, hooks) = three_commits();
         let published: Vec<Vec<u8>> = hooks.iter().flat_map(|h| order.order(&doc, h)).collect();
         assert_eq!(published, hooks);
+    }
+
+    fn incompressible_text(len: usize) -> String {
+        let alphabet = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_";
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut out = String::with_capacity(len);
+        for _ in 0..len {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            out.push(alphabet[(seed as usize) % alphabet.len()] as char);
+        }
+        out
+    }
+
+    #[test]
+    fn oversized_local_commit_is_split_under_push_cap_and_replays_cleanly() {
+        let doc = loro::LoroDoc::new();
+        let hooks: Arc<Mutex<Vec<Vec<u8>>>> = Arc::default();
+        let log = hooks.clone();
+        let sub = doc.subscribe_local_update(Box::new(move |bytes| {
+            log.lock().unwrap().push(bytes.clone());
+            true
+        }));
+        let mut order = OwnOpsOrder::new(&doc);
+        let payload = incompressible_text(2 * 1024 * 1024);
+        doc.get_text("body").insert(0, &payload).unwrap();
+        doc.commit();
+        drop(sub);
+        let raw = hooks.lock().unwrap();
+        assert_eq!(raw.len(), 1);
+        assert!(raw[0].len() > zeron_sync::chat_client::MAX_PUSH_BYTES);
+
+        let chunks = order.order(&doc, &raw[0]);
+        assert!(chunks.len() >= 2, "oversized commit must split into multiple rows");
+        let reader = loro::LoroDoc::new();
+        for chunk in &chunks {
+            assert!(
+                chunk.len() <= zeron_sync::chat_client::MAX_PUSH_BYTES,
+                "chunk {} exceeded row cap",
+                chunk.len()
+            );
+            assert!(reader.import(chunk).unwrap().pending.is_none());
+        }
+        assert_eq!(reader.get_text("body").to_string(), payload);
+    }
+
+    #[test]
+    fn export_updates_capped_splits_interleaved_peers_in_causal_order() {
+        let peer_a = loro::LoroDoc::new();
+        peer_a.set_peer_id(1).unwrap();
+        let peer_b = loro::LoroDoc::new();
+        peer_b.set_peer_id(2).unwrap();
+
+        let part1 = incompressible_text(700 * 1024);
+        peer_a.get_text("t").insert(0, &part1).unwrap();
+        peer_a.commit();
+        peer_b
+            .import(&peer_a.export(loro::ExportMode::all_updates()).unwrap())
+            .unwrap();
+
+        let part2 = incompressible_text(700 * 1024);
+        peer_b.get_text("t").insert(part1.len(), &part2).unwrap();
+        peer_b.commit();
+        peer_a
+            .import(&peer_b.export(loro::ExportMode::all_updates()).unwrap())
+            .unwrap();
+
+        let part3 = incompressible_text(700 * 1024);
+        peer_a
+            .get_text("t")
+            .insert(part1.len() + part2.len(), &part3)
+            .unwrap();
+        peer_a.commit();
+
+        let chunks = super::export_updates_capped(&peer_a, &loro::VersionVector::default()).unwrap();
+        assert!(chunks.len() >= 2);
+        let reader = loro::LoroDoc::new();
+        for chunk in &chunks {
+            assert!(chunk.len() <= zeron_sync::chat_client::MAX_PUSH_BYTES);
+            assert!(
+                reader.import(chunk).unwrap().pending.is_none(),
+                "causal split must never park on a missing dependency"
+            );
+        }
+        assert_eq!(
+            reader.get_text("t").to_string(),
+            format!("{part1}{part2}{part3}")
+        );
     }
 }
 

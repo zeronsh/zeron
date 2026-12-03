@@ -1909,17 +1909,21 @@ impl DocHost {
                             let relay_state = lock(&handle.relay).clone();
                             for bytes in lock(&own_order).order(handle.doc.doc(), bytes) {
                                 let batch_id = uuid::Uuid::new_v4().to_string();
-                                if let Err(err) = publication_store.enqueue_chat_update(&publication_chat, &batch_id, &bytes) {
-                                    handle.publication_failed.store(true, Ordering::Release);
-                                    lock(&handle.chat2_pending_local).push((batch_id.clone(), bytes.clone()));
-                                    publication_kick.notify_one();
-                                    tracing::error!(chat = %publication_chat, %err, "chat2: durable outbox write failed");
-                                }
+                                let durable = match publication_store.enqueue_chat_update(&publication_chat, &batch_id, &bytes) {
+                                    Ok(()) => true,
+                                    Err(err) => {
+                                        handle.publication_failed.store(true, Ordering::Release);
+                                        lock(&handle.chat2_pending_local).push((batch_id.clone(), bytes.clone()));
+                                        publication_kick.notify_one();
+                                        tracing::error!(chat = %publication_chat, %err, "chat2: durable outbox write failed");
+                                        false
+                                    }
+                                };
                                 if relay_state.as_ref().is_some_and(|state| state.publish_local(&batch_id, &bytes)) {
                                     continue;
                                 }
                                 if let Some(client) = &*client_guard {
-                                    client.enqueue_batch(batch_id, bytes);
+                                    client.enqueue_batch_with_durability(batch_id, bytes, durable);
                                 }
                             }
                         }
@@ -2577,7 +2581,7 @@ impl DocHost {
                                 None => pending,
                             };
                             for (id, bytes) in pending {
-                                client.enqueue_batch(id, bytes);
+                                client.enqueue_batch_with_durability(id, bytes, true);
                             }
                             let pending: Vec<(String, Vec<u8>)> =
                                 lock(&handle.chat2_pending_local).clone();

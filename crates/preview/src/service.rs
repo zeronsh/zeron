@@ -335,9 +335,16 @@ impl PreviewService {
         );
         Arc::new(move || routes.any_live() || tunnels.any_live())
     }
-    pub async fn start(&self, projects: Projects, signaling: Option<signaling::Config>) {
+    pub async fn start(
+        &self,
+        projects: Projects,
+        signaling: Option<signaling::Config>,
+    ) -> std::io::Result<()> {
+        if self.0.stop.is_cancelled() {
+            return Ok(());
+        }
         if self.0.started.swap(true, Ordering::SeqCst) {
-            return;
+            return Ok(());
         }
         let connector = Arc::new(LocalConnector(
             self.0.catalog.clone(),
@@ -345,7 +352,21 @@ impl PreviewService {
             self.0.streams.clone(),
             self.0.scan_wake.clone(),
         ));
-        let local = mux::local(connector.clone(), self.0.stop.child_token());
+        let local = match mux::local(connector.clone(), self.0.stop.child_token()) {
+            Ok(local) => local,
+            Err(error) => {
+                self.0.started.store(false, Ordering::SeqCst);
+                if self.0.stop.is_cancelled() {
+                    return Ok(());
+                }
+                return Err(error);
+            }
+        };
+        if self.0.stop.is_cancelled() {
+            local.close();
+            self.0.started.store(false, Ordering::SeqCst);
+            return Ok(());
+        }
         let (peers, output) = Peers::new(
             self.0.catalog.device_id().into(),
             connector,
@@ -483,6 +504,7 @@ impl PreviewService {
                 self.signing_in(),
             )));
         }
+        Ok(())
     }
     pub fn stop(&self) {
         self.0.stop.cancel();
@@ -782,5 +804,43 @@ mod tests {
         }
         let probe = memory.plan(vec![((), listener(7, 8081))], now).probe;
         assert_eq!(probe.len(), 1, "still retried once per max backoff");
+    }
+    #[tokio::test]
+    async fn start_after_stop_exits_cleanly_without_spawning_tasks() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = PreviewService::new(
+            dir.path().join("names.json"),
+            "dev".into(),
+            "Dev".into(),
+        )
+        .unwrap();
+        service.stop();
+        service
+            .start(Arc::new(Scope::default), None)
+            .await
+            .unwrap();
+        assert!(service.0.tasks.lock().unwrap().is_empty());
+    }
+    #[cfg(unix)]
+    #[test]
+    fn start_on_shutting_down_runtime_returns_error_without_panicking() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = PreviewService::new(
+            dir.path().join("names.json"),
+            "dev".into(),
+            "Dev".into(),
+        )
+        .unwrap();
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let handle = rt.handle().clone();
+        drop(rt);
+        let _guard = handle.enter();
+        let result = futures::executor::block_on(service.start(Arc::new(Scope::default), None));
+        assert!(result.is_err());
+        assert!(!service.0.started.load(Ordering::SeqCst));
     }
 }

@@ -1,7 +1,7 @@
 use rusqlite::{OptionalExtension, params};
 
 use crate::attachment_store::{HeldPayload, HeldSend};
-use crate::store::{DocsStore, StoreError, store_blocking};
+use crate::store::{DocsStore, StoreError, retry_on_busy, store_blocking};
 
 fn encode(payload: &HeldPayload) -> Result<String, StoreError> {
     serde_json::to_string(payload)
@@ -46,10 +46,12 @@ impl DocsStore {
     ) -> Result<(), StoreError> {
         let payload = encode(payload)?;
         store_blocking(|| {
-            self.conn().execute(
-                "INSERT OR IGNORE INTO held_sends(id,chat_id,payload,created_at) VALUES (?1,?2,?3,?4)",
-                params![id, chat_id, payload, created_at],
-            )?;
+            retry_on_busy(|| {
+                self.conn().execute(
+                    "INSERT OR IGNORE INTO held_sends(id,chat_id,payload,created_at) VALUES (?1,?2,?3,?4)",
+                    params![id, chat_id, payload, created_at],
+                )
+            })?;
             Ok(())
         })
     }
@@ -108,30 +110,34 @@ impl DocsStore {
 
     pub fn fail_held_send(&self, id: &str, why: &str) -> Result<(), StoreError> {
         store_blocking(|| {
-            self.conn().execute(
-                "UPDATE held_sends SET failure=?2 WHERE id=?1",
-                params![id, why],
-            )?;
+            retry_on_busy(|| {
+                self.conn().execute(
+                    "UPDATE held_sends SET failure=?2 WHERE id=?1",
+                    params![id, why],
+                )
+            })?;
             Ok(())
         })
     }
 
     pub fn retry_held_sends(&self, chat_id: &str, now: i64) -> Result<usize, StoreError> {
         store_blocking(|| {
-            Ok(self.conn().execute(
-                "UPDATE held_sends SET failure=NULL, created_at=?2
-                 WHERE chat_id=?1 AND failure IS NOT NULL",
-                params![chat_id, now],
-            )?)
+            retry_on_busy(|| {
+                self.conn().execute(
+                    "UPDATE held_sends SET failure=NULL, created_at=?2
+                     WHERE chat_id=?1 AND failure IS NOT NULL",
+                    params![chat_id, now],
+                )
+            })
         })
     }
 
     pub fn remove_held_send(&self, id: &str) -> Result<bool, StoreError> {
         store_blocking(|| {
-            Ok(self
-                .conn()
-                .execute("DELETE FROM held_sends WHERE id=?1", params![id])?
-                > 0)
+            Ok(retry_on_busy(|| {
+                self.conn()
+                    .execute("DELETE FROM held_sends WHERE id=?1", params![id])
+            })? > 0)
         })
     }
 

@@ -656,7 +656,7 @@ struct RoomRelay {
 #[derive(Default)]
 struct Slot {
     client: Option<ChatClient>,
-    unsent: Vec<(String, Vec<u8>)>,
+    unsent: Vec<(String, Vec<u8>, bool)>,
 }
 
 pub(crate) struct RoomDeps {
@@ -730,12 +730,16 @@ impl Room {
             .subscribe_local_update(Box::new(move |bytes: &Vec<u8>| {
                 let batch_id = crate::new_id();
                 let mut slot = lock(&publish_slot);
-                if let Err(err) = store.enqueue_chat_update(&publish_chat, &batch_id, bytes) {
-                    tracing::warn!(chat = %publish_chat, error = %err, "outbox enqueue failed");
-                }
+                let durable = match store.enqueue_chat_update(&publish_chat, &batch_id, bytes) {
+                    Ok(()) => true,
+                    Err(err) => {
+                        tracing::warn!(chat = %publish_chat, error = %err, "outbox enqueue failed");
+                        false
+                    }
+                };
                 match &slot.client {
-                    Some(client) => client.enqueue_batch(batch_id, bytes.clone()),
-                    None => slot.unsent.push((batch_id, bytes.clone())),
+                    Some(client) => client.enqueue_batch_with_durability(batch_id, bytes.clone(), durable),
+                    None => slot.unsent.push((batch_id, bytes.clone(), durable)),
                 }
                 if let Some((relay, relayed)) = &shortcut
                     && relayed.load(Ordering::Acquire)
@@ -846,8 +850,12 @@ impl Room {
             {
                 let Some(room) = weak.upgrade() else { return };
                 let mut slot = lock(&room.slot);
-                for (batch_id, bytes) in std::mem::take(&mut slot.unsent) {
-                    client.enqueue_batch(batch_id, bytes);
+                for (batch_id, bytes, durable) in std::mem::take(&mut slot.unsent) {
+                    if durable {
+                        client.enqueue_batch_with_durability(batch_id, bytes, true);
+                    } else {
+                        client.enqueue_batch(batch_id, bytes);
+                    }
                 }
                 slot.client = Some(client);
             }
