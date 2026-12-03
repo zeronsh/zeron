@@ -57,6 +57,15 @@ fn no_mcp_arg(version: Option<semver::Version>) -> Option<String> {
     (version? >= NO_MCP_SINCE).then(|| "--no-mcp".to_owned())
 }
 
+pub(crate) fn append_system_prompt_args(request: &RunRequest) -> Vec<String> {
+    match request.system_instructions.as_deref().map(str::trim) {
+        Some(instr) if !instr.is_empty() => {
+            vec!["--append-system-prompt".into(), instr.to_owned()]
+        }
+        _ => Vec::new(),
+    }
+}
+
 impl PiHarness {
     pub fn new() -> Self {
         Self::default()
@@ -428,15 +437,7 @@ impl Harness for PiHarness {
                 .and_then(|exe| crate::executable::binary_version(&exe));
             args.extend(no_mcp_arg(version));
         }
-        if let Some(instr) = request
-            .system_instructions
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            args.push("--append-system-prompt".into());
-            args.push(instr.to_owned());
-        }
+        args.extend(append_system_prompt_args(&request));
         let process = self.spawn(
             Path::new(&request.cwd),
             &args,

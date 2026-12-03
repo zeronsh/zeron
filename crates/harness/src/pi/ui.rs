@@ -44,6 +44,12 @@ impl Dialogs {
             }
             return;
         }
+        if method == "form" {
+            let _ = client.send(json!({
+                "type":"extension_ui_response","id":frame["id"],"cancelled":true,"timedOut":true
+            }));
+            return;
+        }
         if !matches!(method.as_str(), "select" | "confirm" | "input" | "editor") {
             return;
         }
@@ -193,6 +199,35 @@ mod tests {
             serde_json::from_str::<Value>(&reply).unwrap(),
             json!({"type":"extension_ui_response", "id":"stopped", "cancelled":true})
         );
+    }
+
+    #[tokio::test]
+    async fn an_omp_form_falls_back_to_its_defaults_without_asking() {
+        let (writer, peer) = tokio::io::duplex(4096);
+        let (_peer_writer, reader) = tokio::io::duplex(4096);
+        let transport = super::super::rpc::Transport::new("Oh My Pi", writer, reader);
+        let (bridge, mut requests) = tokio::sync::mpsc::unbounded_channel();
+        let mut dialogs = Dialogs::new("Oh My Pi");
+        dialogs.input = Some(Arc::new(move |_| {
+            let (tx, rx) = oneshot::channel();
+            bridge.send(tx).unwrap();
+            rx
+        }));
+        let mut lines = BufReader::new(peer).lines();
+        dialogs.request(
+            transport.client.clone(),
+            &json!({"id":"f1", "method":"form", "html":"<form><input name=a></form>"}),
+        );
+        let reply = tokio::time::timeout(std::time::Duration::from_secs(1), lines.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&reply).unwrap(),
+            json!({"type":"extension_ui_response", "id":"f1", "cancelled":true, "timedOut":true})
+        );
+        assert!(requests.try_recv().is_err(), "a form was asked");
     }
 
     #[tokio::test]

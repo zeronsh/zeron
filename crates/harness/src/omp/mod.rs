@@ -309,7 +309,7 @@ impl Harness for OmpHarness {
         let mut request = request;
         let store = sessions::Store::new(self.session_store.clone(), self.agent_dir.clone());
         let mut lost_context = None;
-        let args = match &request.resume {
+        let mut args = match &request.resume {
             Some(id) => match store.resume_args(id, Path::new(&request.cwd)) {
                 Ok(args) => args,
                 Err(error) => {
@@ -324,6 +324,7 @@ impl Harness for OmpHarness {
             },
             None => vec![],
         };
+        args.extend(crate::pi::append_system_prompt_args(&request));
         let process = self.spawn(
             Path::new(&request.cwd),
             &args,

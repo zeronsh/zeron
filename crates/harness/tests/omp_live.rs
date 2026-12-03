@@ -298,6 +298,48 @@ async fn real_omp_offers_zeron_mcp_tools_to_the_model() {
     }
 }
 
+#[tokio::test]
+#[ignore = "requires Oh My Pi >= 19.1.0 installed; uses only a local mock provider"]
+async fn real_omp_ask_form_and_system_instructions() {
+    let (dir, harness) = isolated_omp();
+    let cwd = dir.path();
+    for (prompt, expected) in [("ask", "MOCK:ask-result:"), ("system", "MOCK:system:true")] {
+        let mut req = request(cwd, prompt, None);
+        req.system_instructions = Some("ZERON-PROBE-INSTRUCTIONS".into());
+        let (c, tx, _) = controls("unused");
+        drop(tx);
+        let events: Vec<_> = tokio::time::timeout(
+            Duration::from_secs(30),
+            harness
+                .run(req, c)
+                .await
+                .unwrap()
+                .map(Result::unwrap)
+                .collect(),
+        )
+        .await
+        .expect("native OMP run must settle");
+        let text: String = events
+            .iter()
+            .filter_map(|e| match e {
+                AgentEvent::TextDelta { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, AgentEvent::Done { status, .. }
+                if *status == DoneStatus::Completed)),
+            "{prompt}: {events:?}"
+        );
+        assert!(text.starts_with(expected), "{prompt}: {text}");
+        if prompt == "ask" {
+            assert!(text.contains(r#""pick": "first""#), "{text}");
+        }
+    }
+}
+
 async fn wait_probe_lines(path: &std::path::Path, count: usize) -> Vec<serde_json::Value> {
     tokio::time::timeout(Duration::from_secs(15), async {
         loop {
