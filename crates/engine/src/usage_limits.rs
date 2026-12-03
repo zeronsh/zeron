@@ -265,6 +265,9 @@ impl EngineRpc {
         // (What orchestration says of these chats: nothing while it's off.)
         let orch = self.active_orchestration();
         let state = orch.map(|o| o.state()).unwrap_or_default();
+        let is_paused = |chat: &str| {
+            state.items.iter().any(|i| !i.removed && i.paused() && i.threads.iter().any(|t| t == chat))
+        };
         // (rank, since, chat): due for a resume, not yet scheduled.
         let mut due: Vec<(u8, DateTime<Utc>, String)> = Vec::new();
         for row in &rows {
@@ -353,8 +356,7 @@ impl EngineRpc {
             }
             // Not resumed: a thread of a paused card (it waits on), an
             // archived chat, the Brain dump (their wait ends).
-            let paused = state.items.iter().any(|i| !i.removed && i.paused() && i.threads.iter().any(|t| t == chat));
-            if paused {
+            if is_paused(chat) {
                 entry.hold_until = Some(now + TimeDelta::seconds(PAUSED_RECHECK_SECS));
                 continue;
             }
@@ -399,10 +401,65 @@ impl EngineRpc {
         // turn clears its limit as it starts, and one message is enough.
         let just_resumed = self.resumes().resumed_since(now, TimeDelta::seconds(crate::restart_resume::RESUMED_GRACE_SECS));
         for (_, chat) in firing {
-            if !rows.iter().any(|r| r.chat_id == chat && r.limited.as_ref().is_some_and(SessionLimit::waiting)) {
+            let Some(limit) = rows
+                .iter()
+                .find(|r| r.chat_id == chat)
+                .and_then(|r| r.limited.as_ref())
+                .filter(|l| l.waiting())
+            else {
+                continue;
+            };
+            if just_resumed.contains(&chat) {
                 continue;
             }
-            if just_resumed.contains(&chat) {
+            if due_at(limit) > now {
+                if let Some(entry) = book.chats.get_mut(&chat) {
+                    entry.fire_at = None;
+                }
+                continue;
+            }
+            if let Some(account) = account_of(snapshot.as_ref(), limit)
+                && fresh_probe(account, limit.since, now)
+                && let Some(later) = exhausted_reset(account, now)
+            {
+                let since = limit.since;
+                if let Some(entry) = book.chats.get_mut(&chat) {
+                    entry.fire_at = None;
+                }
+                self.sessions_ref().update_limited(
+                    &chat,
+                    |l| {
+                        if let Some(l) = l.as_mut().filter(|l| l.since == since) {
+                            l.until = Some(later);
+                        }
+                    },
+                    None,
+                );
+                continue;
+            }
+            // Recheck guards that may have changed during the stagger window
+            // (a card paused, the chat archived, or a turn started since
+            // `fire_at` was scheduled).
+            if is_paused(&chat) {
+                if let Some(entry) = book.chats.get_mut(&chat) {
+                    entry.fire_at = None;
+                    entry.hold_until = Some(now + TimeDelta::seconds(PAUSED_RECHECK_SECS));
+                }
+                continue;
+            }
+            let role = orch.map_or(ChatRole::Plain, |o| o.role_of(&chat));
+            let gone = self.workspace_host().chat(&chat).ok().flatten().is_none_or(|c| c.archived);
+            if gone || matches!(role, ChatRole::BrainDump { .. }) {
+                if let Some(entry) = book.chats.get_mut(&chat) {
+                    entry.fire_at = None;
+                }
+                self.drop_limit(&chat, limit.since);
+                continue;
+            }
+            if self.sessions_ref().turn_in_flight(&chat) {
+                if let Some(entry) = book.chats.get_mut(&chat) {
+                    entry.fire_at = None;
+                }
                 continue;
             }
             let injected = zeron_doc::Injected {

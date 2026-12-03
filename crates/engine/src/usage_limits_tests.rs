@@ -330,3 +330,61 @@ async fn a_chat_a_restart_just_resumed_gets_no_second_resume_at_its_reset() {
     assert_eq!(resumes_sent(&core, "plain-a"), 1);
     core.shutdown().await;
 }
+
+#[tokio::test]
+async fn a_staggered_resume_is_skipped_if_its_card_is_paused_or_chat_archived_before_fire_at() {
+    let temp = tempfile::tempdir().unwrap();
+    let core = core_at(temp.path()).await;
+    let rpc = core.rpc_service();
+    let orch = orchestrator(&core, "Billing").await;
+    let item = op(&core, json!({"op":"upsertItem","item":{"title":"Stagger pause","orchestratorId":orch}})).await;
+    crew(&core, &orch, "crew-1", None).await;
+    crew(&core, &orch, "crew-paused", Some(&item)).await;
+    chat(&core, "plain-archived").await;
+
+    let t = Utc::now();
+    let until = t + TimeDelta::hours(1);
+    // crew-1 has the earliest since among crew, so it fires at reset while
+    // crew-paused and plain-archived get staggered future fire_at times.
+    limited(&core, "crew-1", limit(t - TimeDelta::hours(3), Some(until)));
+    limited(&core, "crew-paused", limit(t - TimeDelta::hours(2), Some(until)));
+    limited(&core, "plain-archived", limit(t - TimeDelta::hours(1), Some(until)));
+
+    let mut book = LimitBook::default();
+    let reset = until + TimeDelta::seconds(1);
+    assert_eq!(rpc.limits_pass(&mut book, reset).await, ["crew-1"]);
+    let paused_at = book.fire_at("crew-paused").expect("crew-paused scheduled");
+    let archived_at = book.fire_at("plain-archived").expect("plain-archived scheduled");
+    assert!(paused_at > reset);
+    assert!(archived_at > paused_at);
+
+    // Before their staggered fire times arrive, pause the card and archive the chat.
+    op(&core, json!({"op":"pauseItem","id":item})).await;
+    assert!(core.orchestration.item(&item).unwrap().paused());
+    call(&core, Caller::Local, methods::MUTATE, json!({"op":"setChatArchived","chatId":"plain-archived","archived":true})).await;
+
+    // Neither fires when their scheduled times arrive.
+    assert!(rpc.limits_pass(&mut book, paused_at).await.is_empty());
+    assert_eq!(resumes_sent(&core, "crew-paused"), 0);
+    assert!(book.fire_at("crew-paused").is_none(), "fire_at cleared while paused");
+    assert!(core.sessions.session_status("crew-paused").unwrap().limited.is_some(), "paused thread keeps waiting");
+
+    assert!(rpc.limits_pass(&mut book, archived_at).await.is_empty());
+    assert_eq!(resumes_sent(&core, "plain-archived"), 0);
+    assert!(core.sessions.session_status("plain-archived").unwrap().limited.is_none(), "archived chat drops its wait");
+
+    // Once the card is unpaused and the pause hold elapses, crew-paused resumes.
+    op(&core, json!({"op":"resumeItem","id":item})).await;
+    assert!(!core.orchestration.item(&item).unwrap().paused());
+    let after_hold = paused_at + TimeDelta::seconds(PAUSED_RECHECK_SECS + 1);
+    let resumed = rpc.limits_pass(&mut book, after_hold).await;
+    let next_at = book.fire_at("crew-paused").unwrap_or(after_hold);
+    let resumed = if resumed.is_empty() {
+        rpc.limits_pass(&mut book, next_at).await
+    } else {
+        resumed
+    };
+    assert_eq!(resumed, ["crew-paused"]);
+    assert_eq!(resumes_sent(&core, "crew-paused"), 1);
+    core.shutdown().await;
+}
