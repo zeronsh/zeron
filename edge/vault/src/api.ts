@@ -658,6 +658,13 @@ export interface AdminGithubBotTokenRequest {
   readonly owner?: string;
   /** `"read"` restricts to read-only contents/metadata/pull_requests. */
   readonly permissions?: "read" | "write";
+  /**
+   * Required when requesting a token for a repo outside first-party `zeronsh`.
+   * Must be the verifying admin's GitHub user token proving ownership or write
+   * access to `repo`; Vault verifies directly with GitHub and restricts the
+   * minted token to that single repository.
+   */
+  readonly ownerProofToken?: string;
 }
 
 export interface AdminGithubBotToken {

@@ -4,6 +4,7 @@ import errorsMigrationSql from "../../migrations/0001_errors.sql?raw";
 import pagesMigrationSql from "../../migrations/0002_pages.sql?raw";
 import prReviewsMigrationSql from "../../migrations/0003_pr_reviews.sql?raw";
 import prReviewUsageMigrationSql from "../../migrations/0005_pr_review_usage.sql?raw";
+import verifiedReposMigrationSql from "../../migrations/0006_verified_repos.sql?raw";
 import { handleAdminDashboard } from "../../src/admin-ui";
 import type { Env } from "../../src/env";
 import {
@@ -55,7 +56,8 @@ const clearPrTables = async (db: D1Database) => {
     db.prepare("DELETE FROM admin_pr_reviews"),
     db.prepare("DELETE FROM admin_pull_requests"),
     db.prepare("DELETE FROM admin_connections"),
-    db.prepare("DELETE FROM admin_settings")
+    db.prepare("DELETE FROM admin_settings"),
+    db.prepare("DELETE FROM admin_verified_repos")
   ]);
 };
 
@@ -114,6 +116,7 @@ describe("PR Review Dashboard, Settings, ChatGPT & GitHub Connections, PrReviewe
     await applySql(env.ERRORS_DB, pagesMigrationSql);
     await applySql(env.ERRORS_DB, prReviewsMigrationSql);
     await applySql(env.ERRORS_DB, prReviewUsageMigrationSql);
+    await applySql(env.ERRORS_DB, verifiedReposMigrationSql);
   });
 
   beforeEach(async () => {
@@ -368,13 +371,30 @@ describe("PR Review Dashboard, Settings, ChatGPT & GitHub Connections, PrReviewe
     expect(initial.models.some((m) => m.id === "gpt-6.1-terra")).toBe(true);
     expect(initial.environment.boatConfigured).toBe(true);
 
+    // Attempting to add an unowned external repo without GitHub connected returns 403
+    const rejectExternal = await callAdmin(
+      "https://admin.zeron.sh/api/settings",
+      {
+        method: "PATCH",
+        headers: authHeaders({ "content-type": "application/json" }),
+        body: JSON.stringify({
+          syncedRepos: ["zeronsh/zeron", "external-customer/private-app"]
+        })
+      },
+      customEnv
+    );
+    expect(rejectExternal.status).toBe(403);
+    const rejectBody = (await rejectExternal.json()) as { error: string; message?: string };
+    expect(rejectBody.error).toBe("github_not_connected");
+    expect(rejectBody.message).toContain("external-customer/private-app");
+
     const patchSettings = await callAdmin(
       "https://admin.zeron.sh/api/settings",
       {
         method: "PATCH",
         headers: authHeaders({ "content-type": "application/json" }),
         body: JSON.stringify({
-          syncedRepos: ["zeronsh/zeron", "zeronsh/docs", "external-customer/private-app"],
+          syncedRepos: ["zeronsh/zeron", "zeronsh/docs"],
           defaultModel: "gpt-6.2-astra",
           defaultReasoningEffort: "xhigh",
           enableBoatVm: true,
@@ -1462,5 +1482,198 @@ describe("PR Review Dashboard, Settings, ChatGPT & GitHub Connections, PrReviewe
     };
     expect(boatState.sandboxes.find((s) => s.id === orphanVmId)?.deleted).toBe(true);
   });
+
+  it("allows admins to add and sync verified external owned repos while preserving privacy for unowned repos", async () => {
+    const customEnv = makeEnv();
+
+    // 1. Connect personal GitHub PAT for @alice-gh
+    const savePat = await callAdmin(
+      "https://admin.zeron.sh/api/connections/github/pat",
+      {
+        method: "POST",
+        headers: authHeaders({ "content-type": "application/json" }),
+        body: JSON.stringify({ token: "ghp_test_admin_personal_token_12345" })
+      },
+      customEnv
+    );
+    expect(savePat.status).toBe(200);
+
+    // 2. GET /api/github/app/repos returns zeronsh bot repos AND calling admin's personalRepos (never external customers)
+    const reposRes = await callAdmin(
+      "https://admin.zeron.sh/api/github/app/repos",
+      { headers: authHeaders() },
+      customEnv
+    );
+    expect(reposRes.status).toBe(200);
+    const reposBody = (await reposRes.json()) as {
+      repos: { fullName: string }[];
+      personalRepos?: { fullName: string; ownerLogin: string }[];
+      githubLogin?: string | null;
+    };
+    expect(reposBody.githubLogin).toBe("alice-gh");
+    expect(reposBody.repos.every((r) => r.fullName.toLowerCase().startsWith("zeronsh/"))).toBe(true);
+    const personalNames = (reposBody.personalRepos ?? []).map((r) => r.fullName);
+    expect(personalNames).toContain("alice-gh/personal-app");
+    expect(personalNames).toContain("alice-gh/no-bot-app");
+    expect(personalNames).not.toContain("zeronsh/zeron");
+    expect(personalNames.some((n) => n.startsWith("external-customer/"))).toBe(false);
+
+    // 3. Even with GitHub connected, attempting to add an unowned external repo returns 403 repo_not_owned
+    const unownedRes = await callAdmin(
+      "https://admin.zeron.sh/api/settings",
+      {
+        method: "PATCH",
+        headers: authHeaders({ "content-type": "application/json" }),
+        body: JSON.stringify({
+          syncedRepos: ["zeronsh/zeron", "external-customer/private-app"]
+        })
+      },
+      customEnv
+    );
+    expect(unownedRes.status).toBe(403);
+    const unownedBody = (await unownedRes.json()) as { error: string; message?: string };
+    expect(unownedBody.error).toBe("repo_not_owned");
+    expect(unownedBody.message).toContain("external-customer/private-app");
+
+    // 4. Adding verified owned repos succeeds and persists rows in admin_verified_repos
+    const addOwnedRes = await callAdmin(
+      "https://admin.zeron.sh/api/settings",
+      {
+        method: "PATCH",
+        headers: authHeaders({ "content-type": "application/json" }),
+        body: JSON.stringify({
+          syncedRepos: ["zeronsh/zeron", "alice-gh/personal-app", "alice-gh/no-bot-app"]
+        })
+      },
+      customEnv
+    );
+    expect(addOwnedRes.status).toBe(200);
+    const addOwnedBody = (await addOwnedRes.json()) as { settings: { syncedRepos: string[] } };
+    expect(addOwnedBody.settings.syncedRepos).toEqual([
+      "zeronsh/zeron",
+      "alice-gh/personal-app",
+      "alice-gh/no-bot-app"
+    ]);
+
+    const verifiedRows = await env.ERRORS_DB.prepare(
+      "SELECT repo, owner_github_login FROM admin_verified_repos ORDER BY repo ASC"
+    ).all<{ repo: string; owner_github_login: string }>();
+    expect(verifiedRows.results).toEqual([
+      { repo: "alice-gh/no-bot-app", owner_github_login: "alice-gh" },
+      { repo: "alice-gh/personal-app", owner_github_login: "alice-gh" }
+    ]);
+
+    // 5. Sync PRs from both external repos:
+    //    - alice-gh/personal-app uses Vault single-repo bot token (ghs_alice_bot_token) via ownerProofToken
+    //    - alice-gh/no-bot-app gets Vault 404 and falls back cleanly to @alice-gh's personal GitHub token
+    await fetch("https://api.github.com/__reset", { method: "POST" });
+    const syncRes = await callAdmin(
+      "https://admin.zeron.sh/api/prs/sync",
+      {
+        method: "POST",
+        headers: authHeaders({ "content-type": "application/json" }),
+        body: JSON.stringify({
+          repos: ["alice-gh/personal-app", "alice-gh/no-bot-app"],
+          state: "open"
+        })
+      },
+      customEnv
+    );
+    expect(syncRes.status).toBe(200);
+    const syncBody = (await syncRes.json()) as { syncedCount: number; syncedRepos: string[]; errors?: unknown[] };
+    expect(syncBody.syncedCount).toBe(2);
+    expect(syncBody.syncedRepos).toEqual(["alice-gh/personal-app", "alice-gh/no-bot-app"]);
+    expect(syncBody.errors ?? []).toEqual([]);
+
+    const ghState = (await (await fetch("https://api.github.com/__state")).json()) as {
+      calls: { method: string; path: string; auth: string | null }[];
+    };
+    const personalAppCall = ghState.calls.find((c) => c.path.startsWith("/repos/alice-gh/personal-app/pulls"));
+    const noBotAppCall = ghState.calls.find((c) => c.path.startsWith("/repos/alice-gh/no-bot-app/pulls"));
+    expect(personalAppCall?.auth).toBe("Bearer ghs_alice_bot_token");
+    expect(noBotAppCall?.auth).toBe("Bearer ghp_test_admin_personal_token_12345");
+  });
+
+  it("fails loudly on upstream HTTP 200 SSE response.failed or empty stream instead of silently posting A+", async () => {
+    const customEnv = makeEnv();
+
+    // Connect OpenAI API key so review runs against fake LLM endpoint
+    await callAdmin(
+      "https://admin.zeron.sh/api/connections/chatgpt/api-key",
+      {
+        method: "POST",
+        headers: authHeaders({ "content-type": "application/json" }),
+        body: JSON.stringify({ apiKey: "sk-test-review-runner-1234567890" })
+      },
+      customEnv
+    );
+
+    // Seed PR #42 into D1
+    await callAdmin(
+      "https://admin.zeron.sh/api/prs/sync",
+      {
+        method: "POST",
+        headers: authHeaders({ "content-type": "application/json" }),
+        body: JSON.stringify({ repos: ["zeronsh/zeron"], state: "open" })
+      },
+      customEnv
+    );
+
+    await fetch("https://api.github.com/__reset", { method: "POST" });
+
+    // Trigger review whose upstream HTTP 200 SSE emits response.failed (usage_limit_reached)
+    const triggerRes = await callAdmin(
+      "https://admin.zeron.sh/api/prs/zeronsh/zeron/42/reviews",
+      {
+        method: "POST",
+        headers: authHeaders({ "content-type": "application/json" }),
+        body: JSON.stringify({
+          mode: "full",
+          useBoatVm: false,
+          focus: "simulate-sse-failed"
+        })
+      },
+      customEnv
+    );
+    expect(triggerRes.status).toBe(202);
+    const { review: triggered } = (await triggerRes.json()) as { review: { id: string } };
+
+    let finalState: {
+      status: string;
+      grade: string | null;
+      score: number | null;
+      summary: string | null;
+      postedToGithubAt: number | null;
+      postedReviewId: string | null;
+      errorMessage: string | null;
+    } | null = null;
+    for (let i = 0; i < 40; i++) {
+      const pollRes = await callAdmin(
+        `https://admin.zeron.sh/api/prs/zeronsh/zeron/42/reviews/${triggered.id}`,
+        { headers: authHeaders() },
+        customEnv
+      );
+      finalState = ((await pollRes.json()) as { review: typeof finalState }).review;
+      if (finalState && ["completed", "failed", "canceled"].includes(finalState.status)) break;
+      await new Promise((resolve) => setTimeout(resolve, 80));
+    }
+
+    expect(finalState?.status).toBe("failed");
+    expect(finalState?.grade).toBeNull();
+    expect(finalState?.score).toBeNull();
+    expect(finalState?.postedToGithubAt).toBeNull();
+    expect(finalState?.postedReviewId).toBeNull();
+    expect(finalState?.errorMessage).toContain("usage_limit_reached");
+
+    // Verify ZERO reviews were posted to GitHub!
+    const ghState = (await (await fetch("https://api.github.com/__state")).json()) as {
+      calls: { method: string; path: string }[];
+    };
+    const postedReviews = ghState.calls.filter(
+      (c) => c.method === "POST" && c.path === "/repos/zeronsh/zeron/pulls/42/reviews"
+    );
+    expect(postedReviews).toHaveLength(0);
+  });
 });
+
 

@@ -1425,8 +1425,10 @@ export const handleGitHubWebhook = async (
   const repoObj = payload.repository as Record<string, unknown> | undefined;
   const fullName = typeof repoObj?.full_name === "string" ? repoObj.full_name : "";
   if (event === "pull_request" && fullName && isValidRepoName(fullName)) {
+    const settings = await loadAdminSettings(env);
+    const isSynced = settings.syncedRepos.some((r) => r.toLowerCase() === fullName.toLowerCase());
     const pr = payload.pull_request as Record<string, unknown> | undefined;
-    if (pr && typeof pr.number === "number") {
+    if (isSynced && pr && typeof pr.number === "number") {
       await syncPullRequestsService(env, { repos: [fullName], prNumber: pr.number }, nowMs).catch(() => undefined);
     }
   }

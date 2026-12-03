@@ -623,6 +623,38 @@ export class Vault implements VaultRpc {
     }
   }
 
+  private async verifyGithubRepoOwnership(ownerProofToken: string, repo: string): Promise<boolean> {
+    const ghHeaders = {
+      accept: "application/vnd.github+json",
+      authorization: `Bearer ${ownerProofToken}`,
+      "user-agent": "zeron-vault",
+      "x-github-api-version": "2022-11-28"
+    };
+    const resp = await fetch(`https://api.github.com/repos/${repo}`, {
+      headers: ghHeaders
+    }).catch(() => null);
+    if (!resp || !resp.ok) return false;
+    const body = (await resp.json().catch(() => null)) as {
+      full_name?: unknown;
+      owner?: { login?: unknown };
+      permissions?: { admin?: unknown; maintain?: unknown; push?: unknown };
+    } | null;
+    if (!body) return false;
+    if (
+      body.permissions?.admin === true ||
+      body.permissions?.maintain === true ||
+      body.permissions?.push === true
+    ) {
+      return true;
+    }
+    const repoOwner = typeof body.owner?.login === "string" ? body.owner.login.toLowerCase() : "";
+    if (!repoOwner) return false;
+    const userResp = await fetch("https://api.github.com/user", { headers: ghHeaders }).catch(() => null);
+    if (!userResp || !userResp.ok) return false;
+    const user = (await userResp.json().catch(() => null)) as { login?: unknown } | null;
+    return typeof user?.login === "string" && user.login.toLowerCase() === repoOwner;
+  }
+
   async adminGithubBotToken(request: AdminGithubBotTokenRequest): Promise<VaultResult<AdminGithubBotToken>> {
     if (this.env.VAULT_DISABLED === "1") return fail("disabled", "the vault is disabled", 503);
     const clientId = this.env.GITHUB_APP_CLIENT_ID;
@@ -637,11 +669,22 @@ export class Vault implements VaultRpc {
     const owner = (repo ? repo.split("/")[0]! : request?.owner?.trim() || "zeronsh").toLowerCase();
     const allowedOwners = this.allowedAdminGithubOwners();
     if (!allowedOwners.has(owner)) {
-      return fail(
-        "forbidden",
-        `Zeron Admin is restricted to first-party GitHub organizations; "${owner}" is not permitted`,
-        403
-      );
+      const proofToken = request?.ownerProofToken?.trim();
+      if (!repo || !proofToken) {
+        return fail(
+          "forbidden",
+          `Zeron Admin is restricted to first-party GitHub organizations unless repository ownership is verified; "${owner}" is not permitted`,
+          403
+        );
+      }
+      const owned = await this.verifyGithubRepoOwnership(proofToken, repo);
+      if (!owned) {
+        return fail(
+          "forbidden",
+          `Connected GitHub account does not own or have write access to "${repo}"`,
+          403
+        );
+      }
     }
     const repoName = repo ? repo.split("/")[1]! : undefined;
     try {

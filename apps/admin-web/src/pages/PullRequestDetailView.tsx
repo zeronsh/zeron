@@ -567,7 +567,14 @@ function AiReviewCard(props: AiReviewCardProps) {
             }
           >
             <div class="pr-ai-impact">
-              <MarkdownBody text={props.run.prImpact!} compact />
+              <Show
+                when={/^(low|medium|high|critical)$/i.test(props.run.prImpact!.trim())}
+                fallback={<MarkdownBody text={props.run.prImpact!} compact />}
+              >
+                <span class="pr-muted-copy">
+                  PR impact: <strong>{props.run.prImpact!.trim()}</strong>
+                </span>
+              </Show>
             </div>
           </Show>
         </div>

@@ -138,6 +138,73 @@ export const createAdminReviewFake = () => {
       });
     }
 
+    if (request.method === "GET" && p === "/user/repos") {
+      const auth = request.headers.get("authorization") ?? "";
+      if (!auth.includes("ghp_") && !auth.includes("ghu_") && !auth.includes("github_pat_")) {
+        return json({ message: "Bad credentials" }, 401);
+      }
+      return json([
+        {
+          id: 5001,
+          full_name: "alice-gh/personal-app",
+          private: true,
+          default_branch: "main",
+          owner: { login: "alice-gh" },
+          permissions: { admin: true, maintain: true, push: true, pull: true }
+        },
+        {
+          id: 5002,
+          full_name: "alice-gh/no-bot-app",
+          private: false,
+          default_branch: "main",
+          owner: { login: "alice-gh" },
+          permissions: { admin: true, maintain: true, push: true, pull: true }
+        },
+        {
+          id: 5003,
+          full_name: "zeronsh/zeron",
+          private: true,
+          default_branch: "main",
+          owner: { login: "zeronsh" },
+          permissions: { admin: true, maintain: true, push: true, pull: true }
+        }
+      ]);
+    }
+
+    if (request.method === "GET" && (p === "/repos/alice-gh/personal-app" || p === "/repos/alice-gh/no-bot-app")) {
+      const auth = request.headers.get("authorization") ?? "";
+      if (!auth.includes("ghp_") && !auth.includes("ghu_") && !auth.includes("github_pat_")) {
+        return json({ message: "Bad credentials" }, 401);
+      }
+      const fullName = p.slice("/repos/".length);
+      return json({
+        full_name: fullName,
+        private: fullName.endsWith("personal-app"),
+        owner: { login: "alice-gh" },
+        permissions: { admin: true, maintain: true, push: true, pull: true }
+      });
+    }
+
+    if (request.method === "GET" && p === "/repos/external-customer/private-app") {
+      return json({ message: "Not Found" }, 404);
+    }
+
+    if (
+      request.method === "GET" &&
+      (p === "/repos/alice-gh/personal-app/pulls" || p === "/repos/alice-gh/no-bot-app/pulls")
+    ) {
+      const repoName = p.slice("/repos/".length, -"/pulls".length);
+      return json([
+        {
+          ...samplePr42,
+          number: 7,
+          title: `Personal PR in ${repoName}`,
+          html_url: `https://github.com/${repoName}/pull/7`,
+          user: { login: "alice-gh", avatar_url: "https://avatars.githubusercontent.com/u/101?v=4" }
+        }
+      ]);
+    }
+
     if (request.method === "GET" && p === "/repos/zeronsh/zeron/pulls") {
       const state = url.searchParams.get("state") ?? "open";
       const list = state === "open" ? [samplePr42] : [samplePr42, samplePr41];
@@ -323,6 +390,38 @@ export const createAdminReviewFake = () => {
         output_text: "OK",
         output: [{ type: "message", content: [{ type: "output_text", text: "OK" }] }]
       });
+    }
+
+    // Simulated upstream HTTP 200 SSE failure / empty stream regressions
+    if (inputText.includes("simulate-sse-failed")) {
+      return new Response(
+        [
+          "event: response.created",
+          'data: {"type":"response.created","response":{"id":"resp_fail_1"}}',
+          "",
+          "event: response.failed",
+          'data: {"type":"response.failed","response":{"status":"failed","error":{"code":"usage_limit_reached","message":"ChatGPT usage limit reached"}}}',
+          ""
+        ].join("\n"),
+        {
+          status: 200,
+          headers: { "content-type": "text/event-stream; charset=utf-8" }
+        }
+      );
+    }
+
+    if (inputText.includes("simulate-empty-sse")) {
+      return new Response(
+        [
+          "event: response.created",
+          'data: {"type":"response.created","response":{"id":"resp_empty_1"}}',
+          ""
+        ].join("\n"),
+        {
+          status: 200,
+          headers: { "content-type": "text/event-stream; charset=utf-8" }
+        }
+      );
     }
 
     // Independent adversarial verifier pass

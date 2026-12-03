@@ -313,63 +313,303 @@ export const extractJsonObject = (raw: string): Record<string, unknown> | undefi
   return undefined;
 };
 
+type LlmParseErrorKind = "html_challenge" | "upstream_error" | "incomplete" | "empty_stream" | "invalid_json";
+
+class LlmResponseParseError extends Error {
+  readonly kind: LlmParseErrorKind;
+  readonly code?: string;
+  constructor(kind: LlmParseErrorKind, message: string, code?: string) {
+    super(message);
+    this.name = "LlmResponseParseError";
+    this.kind = kind;
+    if (code) this.code = code;
+  }
+}
+
+const extractUpstreamErrorInfo = (
+  obj: Record<string, unknown> | undefined
+): { readonly message: string; readonly code?: string } | undefined => {
+  if (!obj) return undefined;
+  const errObj =
+    typeof obj.error === "object" && obj.error !== null ? (obj.error as Record<string, unknown>) : undefined;
+  const code =
+    (typeof errObj?.code === "string" && errObj.code) ||
+    (typeof errObj?.type === "string" && errObj.type) ||
+    (typeof obj.code === "string" && obj.code) ||
+    undefined;
+  const message =
+    (typeof errObj?.message === "string" && errObj.message.trim()) ||
+    (typeof obj.error === "string" && obj.error.trim()) ||
+    (typeof obj.message === "string" && obj.message.trim()) ||
+    (typeof obj.detail === "string" && obj.detail.trim()) ||
+    undefined;
+  if (!message && !code) return undefined;
+  return {
+    message: (message ?? code ?? "unknown upstream error").slice(0, 360),
+    ...(code ? { code } : {})
+  };
+};
+
+const extractMessageItemTexts = (item: Record<string, unknown>): string[] => {
+  const out: string[] = [];
+  if (item.type === "message" && Array.isArray(item.content)) {
+    for (const part of item.content) {
+      if (typeof part === "object" && part !== null) {
+        const p = part as Record<string, unknown>;
+        if ((p.type === "output_text" || p.type === "text") && typeof p.text === "string" && p.text) {
+          out.push(p.text);
+        }
+      }
+    }
+  }
+  return out;
+};
+
 /** Parse either a standard Responses API JSON body OR an SSE stream from `chatgpt.com/backend-api/codex/responses`. */
 const parseResponsesOutput = async (resp: Response): Promise<LlmResponseResult> => {
   const ct = (resp.headers.get("content-type") ?? "").toLowerCase();
-  if (ct.includes("text/event-stream")) {
-    const raw = await resp.text();
+  const raw = await resp.text();
+  const trimmed = raw.trim();
+
+  if (!trimmed) {
+    throw new LlmResponseParseError("empty_stream", "LLM returned an empty HTTP 200 response body.");
+  }
+  if (/<(?:!doctype|html|head|style)\b/i.test(trimmed)) {
+    throw new LlmResponseParseError(
+      "html_challenge",
+      "LLM endpoint returned an HTML challenge/error page with HTTP 200."
+    );
+  }
+
+  const looksLikeSse =
+    ct.includes("text/event-stream") ||
+    /^(?:event:|data:)/m.test(trimmed.slice(0, 512));
+
+  if (looksLikeSse) {
     let finalResponse: Record<string, unknown> | undefined;
     const textDeltas: string[] = [];
+    const doneTexts: string[] = [];
+    const itemTexts: string[] = [];
     const callItems = new Map<string, { callId: string; name: string; args: string }>();
+    const partialCallArgs = new Map<string, { callId: string; name: string; chunks: string[] }>();
+    const seenEventTypes: string[] = [];
+    let streamError: { readonly message: string; readonly code?: string } | undefined;
+    let incompleteReason: string | undefined;
 
     for (const block of raw.split(/\r?\n\r?\n/)) {
-      const dataLines = block
-        .split(/\r?\n/)
-        .filter((l) => l.startsWith("data:"))
-        .map((l) => l.slice(5).trim())
-        .filter((l) => l && l !== "[DONE]");
+      let eventName = "";
+      const dataLines: string[] = [];
+      for (const line of block.split(/\r?\n/)) {
+        if (line.startsWith("event:")) {
+          eventName = line.slice(6).trim();
+        } else if (line.startsWith("data:")) {
+          const val = line.slice(5).trim();
+          if (val && val !== "[DONE]") dataLines.push(val);
+        }
+      }
       if (dataLines.length === 0) continue;
+      const joinedData = dataLines.join("\n");
       let ev: Record<string, unknown> | undefined;
       try {
-        ev = JSON.parse(dataLines.join("\n")) as Record<string, unknown>;
+        ev = JSON.parse(joinedData) as Record<string, unknown>;
       } catch {
+        if (eventName === "error") {
+          streamError = { message: joinedData.slice(0, 320) };
+        }
         continue;
       }
-      const type = typeof ev.type === "string" ? ev.type : "";
+
+      const type = typeof ev.type === "string" ? ev.type : eventName;
+      if (type && seenEventTypes.length < 16 && !seenEventTypes.includes(type)) {
+        seenEventTypes.push(type);
+      }
+
+      if (type === "error" || eventName === "error") {
+        streamError = extractUpstreamErrorInfo(ev) ?? { message: joinedData.slice(0, 320) };
+        continue;
+      }
+
+      if (type === "response.failed") {
+        const failedResp =
+          typeof ev.response === "object" && ev.response !== null
+            ? (ev.response as Record<string, unknown>)
+            : undefined;
+        streamError =
+          extractUpstreamErrorInfo(failedResp) ??
+          extractUpstreamErrorInfo(ev) ?? { message: "Upstream model response failed." };
+        continue;
+      }
+
+      if (type === "response.incomplete") {
+        const incResp =
+          typeof ev.response === "object" && ev.response !== null
+            ? (ev.response as Record<string, unknown>)
+            : undefined;
+        if (incResp) {
+          finalResponse = incResp;
+          const details =
+            typeof incResp.incomplete_details === "object" && incResp.incomplete_details !== null
+              ? (incResp.incomplete_details as Record<string, unknown>)
+              : undefined;
+          if (typeof details?.reason === "string" && details.reason) {
+            incompleteReason = details.reason;
+          }
+        }
+        incompleteReason = incompleteReason ?? "incomplete_stream";
+        continue;
+      }
+
       if (type === "response.output_text.delta" && typeof ev.delta === "string") {
         textDeltas.push(ev.delta);
+      } else if (type === "response.output_text.done" && typeof ev.text === "string" && ev.text) {
+        doneTexts.push(ev.text);
+      } else if (type === "response.output_item.added" && typeof ev.item === "object" && ev.item !== null) {
+        const item = ev.item as Record<string, unknown>;
+        if (item.type === "function_call" && typeof item.name === "string") {
+          const itemKey = typeof item.id === "string" ? item.id : typeof item.call_id === "string" ? item.call_id : "";
+          const cid = typeof item.call_id === "string" ? item.call_id : itemKey || `call_${partialCallArgs.size}`;
+          if (itemKey) {
+            partialCallArgs.set(itemKey, { callId: cid, name: item.name, chunks: [] });
+          }
+        }
+      } else if (type === "response.function_call_arguments.delta" && typeof ev.delta === "string") {
+        const itemKey = typeof ev.item_id === "string" ? ev.item_id : "";
+        const entry = itemKey ? partialCallArgs.get(itemKey) : undefined;
+        if (entry) entry.chunks.push(ev.delta);
+      } else if (type === "response.function_call_arguments.done" && typeof ev.arguments === "string") {
+        const itemKey = typeof ev.item_id === "string" ? ev.item_id : "";
+        const entry = itemKey ? partialCallArgs.get(itemKey) : undefined;
+        if (entry) {
+          callItems.set(entry.callId, { callId: entry.callId, name: entry.name, args: ev.arguments });
+        }
       } else if (type === "response.output_item.done" && typeof ev.item === "object" && ev.item !== null) {
         const item = ev.item as Record<string, unknown>;
         if (item.type === "function_call" && typeof item.name === "string") {
-          const cid = typeof item.call_id === "string" ? item.call_id : typeof item.id === "string" ? item.id : `call_${callItems.size}`;
+          const cid =
+            typeof item.call_id === "string"
+              ? item.call_id
+              : typeof item.id === "string"
+                ? item.id
+                : `call_${callItems.size}`;
           callItems.set(cid, {
             callId: cid,
             name: item.name,
             args: typeof item.arguments === "string" ? item.arguments : JSON.stringify(item.arguments ?? {})
           });
+        } else if (item.type === "message") {
+          itemTexts.push(...extractMessageItemTexts(item));
         }
-      } else if (type === "response.completed" && typeof ev.response === "object" && ev.response !== null) {
+      } else if (
+        (type === "response.completed" || type === "response.done") &&
+        typeof ev.response === "object" &&
+        ev.response !== null
+      ) {
         finalResponse = ev.response as Record<string, unknown>;
       }
     }
 
-    if (finalResponse) {
-      const parsed = extractFromResponseObject(finalResponse);
-      if (parsed.text || parsed.toolCalls.length > 0) return parsed;
-      return {
-        text: textDeltas.join(""),
-        toolCalls: [...callItems.values()].map((c) => ({ callId: c.callId, name: c.name, arguments: c.args })),
-        ...(parsed.usage ? { usage: parsed.usage } : {})
-      };
+    if (streamError) {
+      const codeSuffix = streamError.code ? ` [${streamError.code}]` : "";
+      throw new LlmResponseParseError(
+        "upstream_error",
+        `LLM stream error${codeSuffix}: ${streamError.message}`,
+        streamError.code
+      );
     }
-    return {
-      text: textDeltas.join(""),
-      toolCalls: [...callItems.values()].map((c) => ({ callId: c.callId, name: c.name, arguments: c.args }))
-    };
+
+    // Flush any function_call items collected via deltas if output_item.done was omitted
+    for (const partial of partialCallArgs.values()) {
+      if (!callItems.has(partial.callId) && partial.chunks.length > 0) {
+        callItems.set(partial.callId, {
+          callId: partial.callId,
+          name: partial.name,
+          args: partial.chunks.join("")
+        });
+      }
+    }
+
+    const fallbackText = (textDeltas.join("") || doneTexts.join("\n") || itemTexts.join("\n")).trim();
+    const fallbackCalls = [...callItems.values()].map((c) => ({
+      callId: c.callId,
+      name: c.name,
+      arguments: c.args
+    }));
+
+    if (finalResponse) {
+      if (finalResponse.status === "failed" || finalResponse.error) {
+        const errInfo = extractUpstreamErrorInfo(finalResponse) ?? { message: "Model response failed." };
+        const codeSuffix = errInfo.code ? ` [${errInfo.code}]` : "";
+        throw new LlmResponseParseError(
+          "upstream_error",
+          `LLM response failed${codeSuffix}: ${errInfo.message}`,
+          errInfo.code
+        );
+      }
+      const parsed = extractFromResponseObject(finalResponse);
+      const mergedText = parsed.text || fallbackText;
+      const mergedCalls = parsed.toolCalls.length > 0 ? parsed.toolCalls : fallbackCalls;
+      if (mergedText || mergedCalls.length > 0) {
+        return {
+          text: mergedText,
+          toolCalls: mergedCalls,
+          ...(parsed.usage ? { usage: parsed.usage } : {})
+        };
+      }
+      if (incompleteReason || finalResponse.status === "incomplete") {
+        throw new LlmResponseParseError(
+          "incomplete",
+          `LLM response ended incomplete (${incompleteReason ?? "unknown reason"}) with no output text or tool calls.`
+        );
+      }
+      throw new LlmResponseParseError(
+        "empty_stream",
+        `LLM response completed with no output text or tool calls (status: ${String(finalResponse.status ?? "unknown")}, events: ${seenEventTypes.join(", ") || "none"}).`
+      );
+    }
+
+    if (fallbackText || fallbackCalls.length > 0) {
+      return { text: fallbackText, toolCalls: fallbackCalls };
+    }
+
+    throw new LlmResponseParseError(
+      "empty_stream",
+      `LLM SSE stream ended without output (events: ${seenEventTypes.join(", ") || "none"}; body: ${trimmed.slice(0, 220)}).`
+    );
   }
 
-  const body = (await resp.json().catch(() => ({}))) as Record<string, unknown>;
-  return extractFromResponseObject(body);
+  let body: Record<string, unknown>;
+  try {
+    const parsed = JSON.parse(trimmed) as unknown;
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+      throw new Error("Expected JSON object");
+    }
+    body = parsed as Record<string, unknown>;
+  } catch {
+    throw new LlmResponseParseError(
+      "invalid_json",
+      `LLM returned non-JSON response (content-type: ${ct || "unknown"}): ${trimmed.slice(0, 240)}`
+    );
+  }
+
+  if (body.status === "failed" || body.error || (typeof body.detail === "string" && !body.output && !body.output_text)) {
+    const errInfo = extractUpstreamErrorInfo(body) ?? { message: "Upstream model returned an error object." };
+    const codeSuffix = errInfo.code ? ` [${errInfo.code}]` : "";
+    throw new LlmResponseParseError(
+      "upstream_error",
+      `LLM API error${codeSuffix}: ${errInfo.message}`,
+      errInfo.code
+    );
+  }
+
+  const extracted = extractFromResponseObject(body);
+  if (!extracted.text && extracted.toolCalls.length === 0) {
+    const statusLabel = typeof body.status === "string" ? body.status : "unknown";
+    throw new LlmResponseParseError(
+      statusLabel === "incomplete" ? "incomplete" : "empty_stream",
+      `LLM returned an empty JSON response (status: ${statusLabel}).`
+    );
+  }
+  return extracted;
 };
 
 const extractFromResponseObject = (body: Record<string, unknown>): LlmResponseResult => {
@@ -382,18 +622,16 @@ const extractFromResponseObject = (body: Record<string, unknown>): LlmResponseRe
   for (const item of output) {
     if (typeof item !== "object" || item === null) continue;
     const obj = item as Record<string, unknown>;
-    if (obj.type === "message" && Array.isArray(obj.content)) {
-      for (const part of obj.content) {
-        if (typeof part === "object" && part !== null) {
-          const p = part as Record<string, unknown>;
-          if ((p.type === "output_text" || p.type === "text") && typeof p.text === "string") {
-            texts.push(p.text);
-          }
-        }
-      }
+    if (obj.type === "message") {
+      texts.push(...extractMessageItemTexts(obj));
     } else if (obj.type === "function_call" && typeof obj.name === "string") {
       toolCalls.push({
-        callId: typeof obj.call_id === "string" ? obj.call_id : typeof obj.id === "string" ? obj.id : `call_${toolCalls.length}`,
+        callId:
+          typeof obj.call_id === "string"
+            ? obj.call_id
+            : typeof obj.id === "string"
+              ? obj.id
+              : `call_${toolCalls.length}`,
         name: obj.name,
         arguments: typeof obj.arguments === "string" ? obj.arguments : JSON.stringify(obj.arguments ?? {})
       });
@@ -432,7 +670,13 @@ const isTransientStageError = (message: string): boolean => {
   if (
     lower.includes("anti-bot challenge") ||
     lower.includes("blocked the cloudflare worker request") ||
-    lower.includes("blocked the boat.dev vm request")
+    lower.includes("blocked the boat.dev vm request") ||
+    lower.includes("usage_limit") ||
+    lower.includes("insufficient_quota") ||
+    lower.includes("model_not_found") ||
+    lower.includes("invalid_request") ||
+    lower.includes("unauthorized") ||
+    lower.includes("invalid_api_key")
   ) {
     return false;
   }
@@ -447,6 +691,11 @@ const isTransientStageError = (message: string): boolean => {
     lower.includes("connection reset") ||
     lower.includes("overloaded") ||
     lower.includes("rate limit") ||
+    lower.includes("server_error") ||
+    lower.includes("temporarily unavailable") ||
+    lower.includes("ended without output") ||
+    lower.includes("empty http 200") ||
+    lower.includes("empty json response") ||
     /\bhttp\s*(429|500|502|503|504)\b/.test(lower)
   );
 };
@@ -1269,7 +1518,13 @@ export class PrReviewer extends DurableObject<Env> {
     files: readonly PrFileSummary[],
     botToken: string,
     creds: { readonly primary: ResolvedLlmCredential; readonly fallback?: ResolvedLlmCredential }
-  ): (systemPrompt: string, userPrompt: string, maxTurns: number, allowBoatVm: boolean) => Promise<string> {
+  ): (
+    systemPrompt: string,
+    userPrompt: string,
+    maxTurns: number,
+    allowBoatVm: boolean,
+    validateFinalText?: (text: string) => string | null
+  ) => Promise<string> {
     let boatProvider: BoatProvider | null = null;
     const boatVmAvailable = payload.useBoatVm && Boolean(this.env.BOAT_API_KEY);
 
@@ -1800,23 +2055,38 @@ export class PrReviewer extends DurableObject<Env> {
       };
 
       if (isChatGpt && checkpoint.preferBoatEgress && boatVmAvailable) {
-        const vmRes = await callViaBoatVm(cred, endpoint, body);
-        if (vmRes.ok) return recordModelUsage(vmRes.result);
-        if (vmRes.status === 401) {
-          const retried = await tryRefreshAndRetry();
-          if (retried) return retried;
+        try {
+          const vmRes = await callViaBoatVm(cred, endpoint, body);
+          if (vmRes.ok) return recordModelUsage(vmRes.result);
+          if (vmRes.status === 401) {
+            const retried = await tryRefreshAndRetry();
+            if (retried) return retried;
+          }
+          if (creds.fallback) {
+            activeCred = creds.fallback;
+            state.provider = creds.fallback.kind;
+            await this.addStep(
+              state,
+              state.stage,
+              `ChatGPT via Boat egress failed (HTTP ${vmRes.status}); switching to configured OpenAI API key`
+            );
+            return callModel(creds.fallback, systemPrompt, inputItems, activeTools);
+          }
+          throw new Error(formatLlmHttpError("chatgpt", vmRes.status, vmRes.bodyText, true, boatVmAvailable));
+        } catch (err) {
+          if (err instanceof LlmResponseParseError && creds.fallback) {
+            activeCred = creds.fallback;
+            state.provider = creds.fallback.kind;
+            await this.addStep(
+              state,
+              state.stage,
+              `ChatGPT via Boat egress returned an invalid response (${err.kind}); switching to configured OpenAI API key`,
+              err.message
+            );
+            return callModel(creds.fallback, systemPrompt, inputItems, activeTools);
+          }
+          throw err;
         }
-        if (creds.fallback) {
-          activeCred = creds.fallback;
-          state.provider = creds.fallback.kind;
-          await this.addStep(
-            state,
-            state.stage,
-            `ChatGPT via Boat egress failed (HTTP ${vmRes.status}); switching to configured OpenAI API key`
-          );
-          return callModel(creds.fallback, systemPrompt, inputItems, activeTools);
-        }
-        throw new Error(formatLlmHttpError("chatgpt", vmRes.status, vmRes.bodyText, true, boatVmAvailable));
       }
 
       const headers: Record<string, string> = isChatGpt
@@ -1876,14 +2146,53 @@ export class PrReviewer extends DurableObject<Env> {
         }
         throw new Error(formatLlmHttpError(cred.kind, resp.status, text, false, boatVmAvailable));
       }
-      return recordModelUsage(await parseResponsesOutput(resp));
+
+      try {
+        return recordModelUsage(await parseResponsesOutput(resp));
+      } catch (err) {
+        if (err instanceof LlmResponseParseError && isChatGpt) {
+          if (creds.fallback) {
+            activeCred = creds.fallback;
+            state.provider = creds.fallback.kind;
+            await this.addStep(
+              state,
+              state.stage,
+              `ChatGPT edge response failed (${err.kind}); switching to configured OpenAI API key`,
+              err.message
+            );
+            return callModel(creds.fallback, systemPrompt, inputItems, activeTools);
+          }
+          if (
+            boatVmAvailable &&
+            (err.kind === "html_challenge" || err.kind === "empty_stream" || err.kind === "invalid_json")
+          ) {
+            checkpoint.preferBoatEgress = true;
+            this.saveCheckpoint(checkpoint);
+            await this.addStep(
+              state,
+              state.stage,
+              "Routing ChatGPT API requests via isolated egress relay",
+              err.message
+            );
+            const vmRes = await callViaBoatVm(cred, endpoint, body);
+            if (vmRes.ok) return recordModelUsage(vmRes.result);
+            if (vmRes.status === 401) {
+              const retried = await tryRefreshAndRetry();
+              if (retried) return retried;
+            }
+            throw new Error(formatLlmHttpError("chatgpt", vmRes.status, vmRes.bodyText, true, boatVmAvailable));
+          }
+        }
+        throw err;
+      }
     };
 
     return async (
       systemPrompt: string,
       userPrompt: string,
       maxTurns: number,
-      allowBoatVm: boolean
+      allowBoatVm: boolean,
+      validateFinalText?: (text: string) => string | null
     ): Promise<string> => {
       const passTools: readonly LlmToolDef[] =
         allowBoatVm && boatVmAvailable ? [...staticTools, boatVmTool] : staticTools;
@@ -1895,13 +2204,35 @@ export class PrReviewer extends DurableObject<Env> {
         }
       ];
       let lastText = "";
+      let repaired = false;
 
       for (let turn = 0; turn < maxTurns; turn++) {
         this.checkCanceled(state);
         const result = await callModel(activeCred, systemPrompt, items, turn < maxTurns - 1 ? passTools : []);
         this.checkCanceled(state);
         if (result.text) lastText = result.text;
-        if (result.toolCalls.length === 0) break;
+        if (result.toolCalls.length === 0) {
+          if (validateFinalText && !repaired && turn < maxTurns - 1) {
+            const repairPrompt = validateFinalText(lastText);
+            if (repairPrompt) {
+              repaired = true;
+              if (result.text) {
+                items.push({
+                  type: "message",
+                  role: "assistant",
+                  content: [{ type: "output_text", text: result.text }]
+                });
+              }
+              items.push({
+                type: "message",
+                role: "user",
+                content: [{ type: "input_text", text: repairPrompt }]
+              });
+              continue;
+            }
+          }
+          break;
+        }
 
         for (const tc of result.toolCalls) {
           this.checkCanceled(state);
@@ -1929,7 +2260,13 @@ export class PrReviewer extends DurableObject<Env> {
     checkpoint: ReviewCheckpoint,
     pr: ScopedPrSnapshot,
     files: readonly PrFileSummary[],
-    runAgentLoop: (systemPrompt: string, userPrompt: string, maxTurns: number, allowBoatVm: boolean) => Promise<string>
+    runAgentLoop: (
+      systemPrompt: string,
+      userPrompt: string,
+      maxTurns: number,
+      allowBoatVm: boolean,
+      validateFinalText?: (text: string) => string | null
+    ) => Promise<string>
   ): Promise<void> {
     const boatVmAvailable = payload.useBoatVm && Boolean(this.env.BOAT_API_KEY);
     const prContextPrompt = buildPrContextPrompt(
@@ -1943,6 +2280,15 @@ export class PrReviewer extends DurableObject<Env> {
 
     await this.addStep(state, "analyzing", `Running primary review pass (${payload.model} · ${payload.mode})`);
 
+    const validatePrimaryReviewOutput = (text: string): string | null => {
+      const parsed = extractJsonObject(text);
+      const sum = typeof parsed?.summary === "string" ? parsed.summary.trim() : "";
+      if (!parsed || sum.length < 12 || /^review completed\.?$/i.test(sum)) {
+        return "Your previous response did not return the required JSON object with a substantive `summary`. Return ONLY valid JSON matching the schema, with a concrete 3-5 sentence `summary` explaining what the PR changes, what you verified, and why it is ready to approve (or what issues should be fixed).";
+      }
+      return null;
+    };
+
     const primaryRaw = await runAgentLoop(
       buildReviewSystemPrompt({
         repo: payload.repo,
@@ -1951,14 +2297,21 @@ export class PrReviewer extends DurableObject<Env> {
       }),
       prContextPrompt,
       payload.mode === "quick" ? 4 : payload.mode === "deep" ? 12 : 8,
-      boatVmAvailable
+      boatVmAvailable,
+      validatePrimaryReviewOutput
     );
 
     const primaryParsed = extractJsonObject(primaryRaw);
-    const summary =
+    const rawSummary =
       typeof primaryParsed?.summary === "string" && primaryParsed.summary.trim()
         ? primaryParsed.summary.trim()
-        : primaryRaw.slice(0, 1200) || "Review completed.";
+        : primaryRaw.trim().slice(0, 1200);
+    if (!rawSummary || /^review completed\.?$/i.test(rawSummary)) {
+      throw new Error(
+        "Primary review pass returned no substantive summary from the model; aborting instead of posting an empty review."
+      );
+    }
+    const summary = rawSummary;
     const rawImpact = primaryParsed?.prImpact;
     const prImpact: PrImpact =
       rawImpact === "low" || rawImpact === "medium" || rawImpact === "high" || rawImpact === "critical"
@@ -2220,7 +2573,10 @@ export class PrReviewer extends DurableObject<Env> {
     checkpoint: ReviewCheckpoint
   ): Promise<void> {
     const files = checkpoint.files ?? [];
-    const summary = checkpoint.summary ?? state.summary ?? "Review completed.";
+    const summary = (checkpoint.summary ?? state.summary ?? "").trim();
+    if (!summary || /^review completed\.?$/i.test(summary)) {
+      throw new Error("Review summary is missing; refusing to grade or post an empty review.");
+    }
     const prImpact: PrImpact = checkpoint.prImpact ?? state.prImpact ?? (state.riskTier === "high" ? "high" : "medium");
     const resolved = checkpoint.resolved ?? state.resolved ?? [];
 

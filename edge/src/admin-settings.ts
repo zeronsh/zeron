@@ -4,7 +4,19 @@
  */
 import { checkAdminCsrf, parseAdminAccess, resolveAdminAuth, type AdminActor } from "./admin-auth";
 import { getChatGptConnectionStatus } from "./admin-chatgpt";
-import { getAdminGithubConnectionStatus, isValidRepoName } from "./admin-github";
+import {
+  getAdminGithubConnectionStatus,
+  isFirstPartyOwner,
+  isFirstPartyRepo,
+  isValidRepoName,
+  listAdminOwnedGithubRepos,
+  listVerifiedExternalRepos,
+  recordVerifiedExternalRepo,
+  resolveAdminGithubToken,
+  verifyAdminOwnsGithubRepo,
+  type AdminPersonalGithubRepo,
+  type VerifiedExternalRepo
+} from "./admin-github";
 import { CLOUD_MODELS } from "./cloud/models";
 import type { Env } from "./env";
 import type { ReviewDepth } from "./pr-review-grade";
@@ -68,25 +80,37 @@ const json = (body: unknown, status = 200): Response =>
     headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" }
   });
 
-const ALLOWED_ADMIN_GITHUB_OWNERS = new Set(["zeronsh"]);
+export const isAllowedAdminOwner = (owner: string): boolean => isFirstPartyOwner(owner);
 
-export const isAllowedAdminOwner = (owner: string): boolean =>
-  ALLOWED_ADMIN_GITHUB_OWNERS.has(owner.trim().toLowerCase());
+export const isAllowedAdminRepo = (repo: string): boolean => isFirstPartyRepo(repo);
 
-export const isAllowedAdminRepo = (repo: string): boolean => {
-  const trimmed = repo.trim();
-  if (!isValidRepoName(trimmed)) return false;
-  const owner = trimmed.split("/")[0] ?? "";
-  return isAllowedAdminOwner(owner);
-};
+export class AdminRepoVerificationError extends Error {
+  readonly status: number;
+  readonly code: string;
+  constructor(status: number, code: string, message: string) {
+    super(message);
+    this.name = "AdminRepoVerificationError";
+    this.status = status;
+    this.code = code;
+  }
+}
 
-const parseReposJson = (raw: string): string[] => {
+const parseReposJson = (raw: string, verifiedExternal: ReadonlyMap<string, VerifiedExternalRepo>): string[] => {
   try {
     const parsed = JSON.parse(raw) as unknown;
     if (!Array.isArray(parsed)) return [...DEFAULT_ADMIN_SETTINGS.syncedRepos];
-    const clean = parsed
-      .filter((r): r is string => typeof r === "string" && isAllowedAdminRepo(r))
-      .map((r) => r.trim());
+    const clean: string[] = [];
+    for (const item of parsed) {
+      if (typeof item !== "string") continue;
+      const trimmed = item.trim();
+      if (!isValidRepoName(trimmed)) continue;
+      if (isAllowedAdminRepo(trimmed)) {
+        clean.push(trimmed);
+      } else {
+        const verified = verifiedExternal.get(trimmed.toLowerCase());
+        if (verified) clean.push(verified.fullName);
+      }
+    }
     return clean.length > 0 ? [...new Set(clean)] : [...DEFAULT_ADMIN_SETTINGS.syncedRepos];
   } catch {
     return [...DEFAULT_ADMIN_SETTINGS.syncedRepos];
@@ -95,14 +119,17 @@ const parseReposJson = (raw: string): string[] => {
 
 export const loadAdminSettings = async (env: Env): Promise<AdminSettings> => {
   if (!env.ERRORS_DB) return DEFAULT_ADMIN_SETTINGS;
-  const row = await env.ERRORS_DB.prepare(
-    `SELECT synced_repos_json, auto_sync_enabled, default_model, default_reasoning_effort,
-            review_depth, enable_specialists, enable_boat_vm, boat_machine,
-            auto_post_reviews, custom_instructions, updated_by, updated_at
-     FROM admin_settings WHERE id = 'default'`
-  )
-    .first<SettingsRow>()
-    .catch(() => null);
+  const [row, verifiedExternal] = await Promise.all([
+    env.ERRORS_DB.prepare(
+      `SELECT synced_repos_json, auto_sync_enabled, default_model, default_reasoning_effort,
+              review_depth, enable_specialists, enable_boat_vm, boat_machine,
+              auto_post_reviews, custom_instructions, updated_by, updated_at
+       FROM admin_settings WHERE id = 'default'`
+    )
+      .first<SettingsRow>()
+      .catch(() => null),
+    listVerifiedExternalRepos(env)
+  ]);
 
   if (!row) return DEFAULT_ADMIN_SETTINGS;
   const effort: ReasoningEffort = isValidReasoningEffort(row.default_reasoning_effort)
@@ -118,7 +145,7 @@ export const loadAdminSettings = async (env: Env): Promise<AdminSettings> => {
       : "default";
 
   return {
-    syncedRepos: parseReposJson(row.synced_repos_json),
+    syncedRepos: parseReposJson(row.synced_repos_json, verifiedExternal),
     autoSyncEnabled: row.auto_sync_enabled !== 0,
     defaultModel: row.default_model || DEFAULT_ADMIN_SETTINGS.defaultModel,
     defaultReasoningEffort: effort,
@@ -157,10 +184,60 @@ export const saveAdminSettings = async (
 
   let syncedRepos = [...current.syncedRepos];
   if (Array.isArray(patch.syncedRepos)) {
-    const clean = patch.syncedRepos
-      .map((r) => (typeof r === "string" ? r.trim() : ""))
-      .filter((r) => isAllowedAdminRepo(r));
-    syncedRepos = [...new Set(clean)].slice(0, 30);
+    const verifiedMap = await listVerifiedExternalRepos(env);
+    let cachedUserGh: Awaited<ReturnType<typeof resolveAdminGithubToken>> | null = null;
+    const seen = new Set<string>();
+    const clean: string[] = [];
+
+    for (const raw of patch.syncedRepos) {
+      if (typeof raw !== "string") continue;
+      const trimmed = raw.trim();
+      if (!isValidRepoName(trimmed)) continue;
+      const key = trimmed.toLowerCase();
+      if (seen.has(key)) continue;
+
+      if (isAllowedAdminRepo(trimmed)) {
+        seen.add(key);
+        clean.push(trimmed);
+        continue;
+      }
+
+      const existingVerified = verifiedMap.get(key);
+      if (existingVerified) {
+        seen.add(key);
+        clean.push(existingVerified.fullName);
+        continue;
+      }
+
+      // External repo outside zeronsh: verify ownership via calling admin's connected GitHub account
+      if (cachedUserGh === null) {
+        cachedUserGh = await resolveAdminGithubToken(env, actor.userId, nowMs);
+      }
+      if (!cachedUserGh.ok) {
+        throw new AdminRepoVerificationError(
+          403,
+          "github_not_connected",
+          `Connect your GitHub account under Settings → Connections to verify ownership of "${trimmed}" before adding repositories outside zeronsh.`
+        );
+      }
+      const verified = await verifyAdminOwnsGithubRepo(cachedUserGh.token, cachedUserGh.login, trimmed);
+      if (!verified.ok) {
+        throw new AdminRepoVerificationError(verified.status, "repo_not_owned", verified.error);
+      }
+      const record: VerifiedExternalRepo = {
+        repo: verified.fullName.toLowerCase(),
+        fullName: verified.fullName,
+        ownerUserId: actor.userId,
+        ownerGithubLogin: cachedUserGh.login,
+        verifiedAt: nowMs
+      };
+      await recordVerifiedExternalRepo(env, record);
+      verifiedMap.set(record.repo, record);
+      seen.add(record.repo);
+      clean.push(record.fullName);
+    }
+
+    syncedRepos = clean.slice(0, 30);
   }
 
   const next: AdminSettings = {
@@ -288,8 +365,15 @@ export const handleAdminSettingsApi = async (
     if (!env.ERRORS_DB) return json({ error: "db_not_configured" }, 503);
     const body = (await request.json().catch(() => null)) as AdminSettingsPatch | null;
     if (!body || typeof body !== "object") return json({ error: "bad_request", message: "Invalid JSON body" }, 400);
-    const updated = await saveAdminSettings(env, body, auth.actor, nowMs);
-    return json({ ok: true, settings: updated });
+    try {
+      const updated = await saveAdminSettings(env, body, auth.actor, nowMs);
+      return json({ ok: true, settings: updated });
+    } catch (err) {
+      if (err instanceof AdminRepoVerificationError) {
+        return json({ error: err.code, message: err.message }, err.status);
+      }
+      throw err;
+    }
   }
 
   if (isConnections && request.method === "GET") {
@@ -327,12 +411,35 @@ export const handleAdminSettingsApi = async (
   }
 
   if (isBotRepos && request.method === "GET") {
+    const [botInfo, userGh] = await Promise.all([
+      env.VAULT ? env.VAULT.adminGithubAppInfo().catch(() => null) : Promise.resolve(null),
+      resolveAdminGithubToken(env, auth.actor.userId, nowMs)
+    ]);
+
+    const personalRepos: readonly AdminPersonalGithubRepo[] = userGh.ok
+      ? await listAdminOwnedGithubRepos(userGh.token, userGh.login)
+      : [];
+    const githubLogin = userGh.ok ? userGh.login : null;
+
     if (!env.VAULT) {
-      return json({ configured: false, installations: [], repos: [] });
+      return json({
+        configured: false,
+        installations: [],
+        repos: [],
+        personalRepos,
+        githubLogin
+      });
     }
-    const info = await env.VAULT.adminGithubAppInfo();
-    if (!info.ok) return json({ error: info.error, message: info.message }, info.status);
-    const installations = info.value.installations
+    if (!botInfo || !botInfo.ok) {
+      return json(
+        {
+          error: botInfo ? botInfo.error : "upstream",
+          message: botInfo ? botInfo.message : "Failed to load Zeron Bot installations"
+        },
+        botInfo ? botInfo.status : 502
+      );
+    }
+    const installations = botInfo.value.installations
       .filter((inst) => isAllowedAdminOwner(inst.target))
       .map((inst) => ({
         ...inst,
@@ -342,11 +449,13 @@ export const handleAdminSettingsApi = async (
       inst.repos.map((r) => ({ ...r, installationId: inst.id, owner: inst.target }))
     );
     return json({
-      configured: info.value.configured,
-      slug: info.value.slug ?? null,
-      installUrl: info.value.installUrl ?? null,
+      configured: botInfo.value.configured,
+      slug: botInfo.value.slug ?? null,
+      installUrl: botInfo.value.installUrl ?? null,
       installations,
-      repos
+      repos,
+      personalRepos,
+      githubLogin
     });
   }
 

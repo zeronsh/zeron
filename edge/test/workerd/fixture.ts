@@ -227,10 +227,30 @@ export class VaultStub extends WorkerEntrypoint {
       }
     };
   }
-  adminGithubBotToken(request: { repo?: string; owner?: string }) {
+  adminGithubBotToken(request: { repo?: string; owner?: string; permissions?: "read" | "write"; ownerProofToken?: string }) {
     vaultCalls.push({ method: "adminGithubBotToken", args: [request] });
     const owner = (request.owner ?? request.repo?.split("/")[0] ?? "zeronsh").toLowerCase();
     if (owner !== "zeronsh") {
+      if (request.ownerProofToken && owner === "alice-gh" && request.repo) {
+        if (request.repo.toLowerCase() === "alice-gh/no-bot-app") {
+          return {
+            ok: false,
+            error: "not_found",
+            message: `Zeron GitHub App is not installed on "${owner}"`,
+            status: 404
+          };
+        }
+        return {
+          ok: true,
+          value: {
+            token: "ghs_alice_bot_token",
+            expiresAt: Date.now() + 3600_000,
+            installationId: 7030001,
+            owner: "alice-gh",
+            appSlug: "zeronsh"
+          }
+        };
+      }
       return {
         ok: false,
         error: "forbidden",

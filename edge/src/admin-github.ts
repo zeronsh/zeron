@@ -101,26 +101,320 @@ const ghHeaders = (token: string, extra: Record<string, string> = {}): Record<st
 export const isValidRepoName = (repo: string): boolean =>
   /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})\/[A-Za-z0-9._-]{1,100}$/.test(repo);
 
-/** Mint a 1-hour Zeron Bot installation token via VAULT (or fallback `GITHUB_BOT_TOKEN` env if present). */
+export const FIRST_PARTY_GITHUB_OWNERS = new Set(["zeronsh"]);
+
+export const isFirstPartyOwner = (owner: string): boolean =>
+  FIRST_PARTY_GITHUB_OWNERS.has(owner.trim().toLowerCase());
+
+export const isFirstPartyRepo = (repo: string): boolean => {
+  const trimmed = repo.trim();
+  if (!isValidRepoName(trimmed)) return false;
+  return isFirstPartyOwner(trimmed.split("/")[0] ?? "");
+};
+
+export interface VerifiedExternalRepo {
+  readonly repo: string;
+  readonly fullName: string;
+  readonly ownerUserId: string;
+  readonly ownerGithubLogin: string;
+  readonly verifiedAt: number;
+}
+
+export const lookupVerifiedExternalRepo = async (
+  env: Env,
+  repo: string
+): Promise<VerifiedExternalRepo | null> => {
+  if (!env.ERRORS_DB) return null;
+  const key = repo.trim().toLowerCase();
+  if (!key) return null;
+  const row = await env.ERRORS_DB.prepare(
+    `SELECT repo, full_name, owner_user_id, owner_github_login, verified_at
+     FROM admin_verified_repos WHERE repo = ?`
+  )
+    .bind(key)
+    .first<{
+      repo: string;
+      full_name: string;
+      owner_user_id: string;
+      owner_github_login: string;
+      verified_at: number;
+    }>()
+    .catch(() => null);
+  if (!row) return null;
+  return {
+    repo: row.repo,
+    fullName: row.full_name,
+    ownerUserId: row.owner_user_id,
+    ownerGithubLogin: row.owner_github_login,
+    verifiedAt: row.verified_at
+  };
+};
+
+export const listVerifiedExternalRepos = async (env: Env): Promise<Map<string, VerifiedExternalRepo>> => {
+  const map = new Map<string, VerifiedExternalRepo>();
+  if (!env.ERRORS_DB) return map;
+  const rows = await env.ERRORS_DB.prepare(
+    `SELECT repo, full_name, owner_user_id, owner_github_login, verified_at FROM admin_verified_repos`
+  )
+    .all<{
+      repo: string;
+      full_name: string;
+      owner_user_id: string;
+      owner_github_login: string;
+      verified_at: number;
+    }>()
+    .catch(() => ({ results: [] }));
+  for (const row of rows.results ?? []) {
+    map.set(row.repo.toLowerCase(), {
+      repo: row.repo.toLowerCase(),
+      fullName: row.full_name,
+      ownerUserId: row.owner_user_id,
+      ownerGithubLogin: row.owner_github_login,
+      verifiedAt: row.verified_at
+    });
+  }
+  return map;
+};
+
+export const recordVerifiedExternalRepo = async (
+  env: Env,
+  entry: VerifiedExternalRepo
+): Promise<void> => {
+  if (!env.ERRORS_DB) return;
+  await env.ERRORS_DB.prepare(
+    `INSERT INTO admin_verified_repos (repo, full_name, owner_user_id, owner_github_login, verified_at)
+     VALUES (?, ?, ?, ?, ?)
+     ON CONFLICT(repo) DO UPDATE SET
+       full_name = excluded.full_name,
+       owner_user_id = excluded.owner_user_id,
+       owner_github_login = excluded.owner_github_login,
+       verified_at = excluded.verified_at`
+  )
+    .bind(entry.repo.toLowerCase(), entry.fullName, entry.ownerUserId, entry.ownerGithubLogin, entry.verifiedAt)
+    .run();
+};
+
+/**
+ * Verify that the GitHub user token owns or has write/maintain/admin permissions
+ * on `repo` (`owner/name`). Prevents admins from adding arbitrary third-party
+ * customer repositories that happen to have Zeron Bot installed.
+ */
+export const verifyAdminOwnsGithubRepo = async (
+  token: string,
+  expectedLogin: string,
+  repo: string
+): Promise<
+  | { readonly ok: true; readonly fullName: string; readonly ownerLogin: string; readonly private: boolean }
+  | { readonly ok: false; readonly error: string; readonly status: number }
+> => {
+  const trimmed = repo.trim();
+  if (!isValidRepoName(trimmed)) {
+    return { ok: false, error: `Invalid repository name "${trimmed}". Use owner/repo format.`, status: 400 };
+  }
+  const resp = await fetch(`${GITHUB_API}/repos/${trimmed}`, {
+    headers: ghHeaders(token),
+    signal: AbortSignal.timeout(25_000)
+  }).catch(() => null);
+  if (!resp) {
+    return { ok: false, error: `Could not reach GitHub to verify access to ${trimmed}.`, status: 502 };
+  }
+  if (resp.status === 404 || resp.status === 403) {
+    return {
+      ok: false,
+      error: `Your connected GitHub account (@${expectedLogin}) does not have access to ${trimmed}. Only repos you own or have write access to can be added outside zeronsh.`,
+      status: 403
+    };
+  }
+  if (!resp.ok) {
+    return { ok: false, error: `GitHub repo verification failed for ${trimmed} (HTTP ${resp.status}).`, status: 502 };
+  }
+  const body = (await resp.json().catch(() => null)) as {
+    full_name?: unknown;
+    private?: unknown;
+    owner?: { login?: unknown };
+    permissions?: { admin?: unknown; maintain?: unknown; push?: unknown };
+  } | null;
+  if (!body || typeof body.full_name !== "string") {
+    return { ok: false, error: `Unexpected GitHub response while verifying ${trimmed}.`, status: 502 };
+  }
+  const ownerLogin = typeof body.owner?.login === "string" ? body.owner.login : trimmed.split("/")[0] ?? "";
+  const isOwner = ownerLogin.toLowerCase() === expectedLogin.trim().toLowerCase();
+  const hasWrite =
+    body.permissions?.admin === true ||
+    body.permissions?.maintain === true ||
+    body.permissions?.push === true;
+  if (!isOwner && !hasWrite) {
+    return {
+      ok: false,
+      error: `Your connected GitHub account (@${expectedLogin}) does not own or have write access to ${body.full_name}.`,
+      status: 403
+    };
+  }
+  return {
+    ok: true,
+    fullName: body.full_name,
+    ownerLogin,
+    private: body.private === true
+  };
+};
+
+export interface AdminPersonalGithubRepo {
+  readonly fullName: string;
+  readonly defaultBranch: string;
+  readonly private: boolean;
+  readonly owner: string;
+  readonly pushedAt: number;
+}
+
+/**
+ * List repositories owned or writable by the calling admin's personal GitHub
+ * connection (excluding first-party `zeronsh/*`, which are shown separately).
+ */
+export const listAdminOwnedGithubRepos = async (
+  token: string,
+  login: string
+): Promise<readonly AdminPersonalGithubRepo[]> => {
+  const resp = await fetch(
+    `${GITHUB_API}/user/repos?affiliation=owner,organization_member&sort=pushed&direction=desc&per_page=60`,
+    {
+      headers: ghHeaders(token),
+      signal: AbortSignal.timeout(25_000)
+    }
+  ).catch(() => null);
+  if (!resp || !resp.ok) return [];
+  const items = (await resp.json().catch(() => [])) as unknown;
+  if (!Array.isArray(items)) return [];
+  const loginLower = login.trim().toLowerCase();
+  const out: AdminPersonalGithubRepo[] = [];
+  for (const item of items) {
+    if (typeof item !== "object" || item === null) continue;
+    const r = item as {
+      full_name?: unknown;
+      default_branch?: unknown;
+      private?: unknown;
+      pushed_at?: unknown;
+      owner?: { login?: unknown };
+      permissions?: { admin?: unknown; maintain?: unknown; push?: unknown };
+    };
+    if (typeof r.full_name !== "string" || !isValidRepoName(r.full_name)) continue;
+    const owner = typeof r.owner?.login === "string" ? r.owner.login : r.full_name.split("/")[0] ?? "";
+    if (isFirstPartyOwner(owner)) continue;
+    const ownedOrWritable =
+      owner.toLowerCase() === loginLower ||
+      r.permissions?.admin === true ||
+      r.permissions?.maintain === true ||
+      r.permissions?.push === true;
+    if (!ownedOrWritable) continue;
+    const pushedMs = typeof r.pushed_at === "string" ? Date.parse(r.pushed_at) : 0;
+    out.push({
+      fullName: r.full_name,
+      defaultBranch: typeof r.default_branch === "string" && r.default_branch ? r.default_branch : "main",
+      private: r.private === true,
+      owner,
+      pushedAt: Number.isFinite(pushedMs) ? pushedMs : 0
+    });
+  }
+  return out;
+};
+
+/**
+ * Mint a 1-hour Zeron Bot installation token via VAULT for first-party `zeronsh/*`
+ * repos, or for ownership-verified external repos (proving ownership to Vault via
+ * the verifying admin's GitHub token, and falling back cleanly to that admin's
+ * personal token if Zeron Bot is not installed on the external repo).
+ */
 export const getBotTokenForRepo = async (
   env: Env,
   options: { readonly repo?: string; readonly owner?: string; readonly permissions?: "read" | "write" }
-): Promise<{ readonly ok: true; readonly token: string; readonly expiresAt: number } | { readonly ok: false; readonly error: string }> => {
+): Promise<
+  | { readonly ok: true; readonly token: string; readonly expiresAt: number; readonly identityLabel?: string }
+  | { readonly ok: false; readonly error: string }
+> => {
+  const repo = options.repo?.trim();
+  const owner = (repo ? repo.split("/")[0] : options.owner?.trim() || "zeronsh") ?? "zeronsh";
+
+  if (isFirstPartyOwner(owner)) {
+    if (env.VAULT) {
+      try {
+        const res = await env.VAULT.adminGithubBotToken(options);
+        if (res.ok) {
+          return { ok: true, token: res.value.token, expiresAt: res.value.expiresAt, identityLabel: "zeronsh[bot]" };
+        }
+        return { ok: false, error: res.message };
+      } catch (err) {
+        return {
+          ok: false,
+          error: `Zeron Vault RPC error: ${err instanceof Error ? err.message : String(err)}`
+        };
+      }
+    }
+    return { ok: false, error: "VAULT service binding is unavailable for Zeron Bot tokens." };
+  }
+
+  // External repo outside zeronsh: MUST be ownership-verified in admin_verified_repos
+  if (!repo || !isValidRepoName(repo)) {
+    return {
+      ok: false,
+      error: `External owner "${owner}" requires a verified owner/repo entry in Admin Settings.`
+    };
+  }
+  const verified = await lookupVerifiedExternalRepo(env, repo);
+  if (!verified) {
+    return {
+      ok: false,
+      error: `Repository "${repo}" is outside zeronsh and has not been ownership-verified in Admin Settings.`
+    };
+  }
+
+  const ownerProof = await resolveAdminGithubToken(env, verified.ownerUserId);
+  if (!ownerProof.ok) {
+    return {
+      ok: false,
+      error: `GitHub connection for @${verified.ownerGithubLogin} (owner of ${verified.fullName}) is unavailable: ${ownerProof.error}`
+    };
+  }
+
   if (env.VAULT) {
     try {
-      const res = await env.VAULT.adminGithubBotToken(options);
+      const res = await env.VAULT.adminGithubBotToken({
+        repo: verified.fullName,
+        permissions: options.permissions,
+        ownerProofToken: ownerProof.token
+      });
       if (res.ok) {
-        return { ok: true, token: res.value.token, expiresAt: res.value.expiresAt };
+        return { ok: true, token: res.value.token, expiresAt: res.value.expiresAt, identityLabel: "zeronsh[bot]" };
+      }
+      // Fail closed if Vault rejected ownership proof!
+      if (res.status === 403 || res.error === "forbidden") {
+        return { ok: false, error: res.message };
+      }
+      // If Zeron Bot is simply not installed on this personal/external repo, fall back cleanly to the owner's token.
+      if (res.status === 404 || res.error === "not_found" || res.error === "unavailable" || res.error === "disabled") {
+        return {
+          ok: true,
+          token: ownerProof.token,
+          expiresAt: Date.now() + 30 * 60_000,
+          identityLabel: `@${ownerProof.login}`
+        };
       }
       return { ok: false, error: res.message };
-    } catch (err) {
+    } catch {
+      // Fall back to verified owner token if Vault RPC is unreachable for a verified external repo
       return {
-        ok: false,
-        error: `Zeron Vault RPC error: ${err instanceof Error ? err.message : String(err)}`
+        ok: true,
+        token: ownerProof.token,
+        expiresAt: Date.now() + 30 * 60_000,
+        identityLabel: `@${ownerProof.login}`
       };
     }
   }
-  return { ok: false, error: "VAULT service binding is unavailable for Zeron Bot tokens." };
+
+  return {
+    ok: true,
+    token: ownerProof.token,
+    expiresAt: Date.now() + 30 * 60_000,
+    identityLabel: `@${ownerProof.login}`
+  };
 };
 
 export const getAdminGithubConnectionStatus = async (

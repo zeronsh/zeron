@@ -714,10 +714,17 @@ Tools available (fast, no VM required):
     options.customInstructions?.trim() ? `\n\nREPOSITORY / ADMIN INSTRUCTIONS:\n${options.customInstructions.trim()}` : ""
   }
 
+SUMMARY REQUIREMENTS (especially when no issues are found / A+):
+- Always write a substantive, PR-specific \`summary\` (3-5 sentences). Never output generic placeholders like "Review completed." or "Looks good."
+- Explain:
+  1. What the PR changes (core behavior/architecture updates across the key touched files/components).
+  2. What you inspected/verified (invariants, callers, error paths, edge cases, guards, or CI/tests checked).
+  3. Your verdict rationale: if you found issues, highlight the highest-severity ones; if \`findings\` is empty, explicitly explain why the changes look safe, well-scoped, and ready to approve.
+
 OUTPUT FORMAT:
 Return ONLY valid JSON matching this exact shape (no markdown fences around the JSON):
 {
-  "summary": "2-4 sentence executive engineering summary of the PR and key risk areas.",
+  "summary": "3-5 sentence concrete engineering summary explaining what the PR changes, what was verified, and either the key issues to fix or why the PR looks safe to approve.",
   "prImpact": "low" | "medium" | "high" | "critical",
   "findings": [
     {

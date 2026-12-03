@@ -258,4 +258,41 @@ describe("github installation grants", () => {
     expect(allowed.owner).toBe("zeronsh");
     expect(allowed.token).toBe("ghs_zeronsh_only_token");
   });
+
+  it("adminGithubBotToken allows an external repo only when ownerProofToken proves ownership/write access", async () => {
+    const upstream = mockUpstream({
+      [`${API}/app/installations?per_page=100`]: () =>
+        json([
+          installation(701, "external-customer"),
+          installation(703, "alice-gh")
+        ]),
+      [`${API}/repos/external-customer/secret`]: () =>
+        json({ full_name: "external-customer/secret", owner: { login: "external-customer" }, permissions: { admin: false, push: false, pull: true } }),
+      [`${API}/repos/alice-gh/my-app`]: () =>
+        json({ full_name: "alice-gh/my-app", owner: { login: "alice-gh" }, permissions: { admin: true, push: true, pull: true } }),
+      [`${API}/user`]: () => json({ login: "alice-gh" }),
+      [mintUrl(703)]: () => minted("ghs_alice_scoped_token")
+    });
+
+    // Unowned external repo rejected even with an ownerProofToken
+    const denied = await vault().adminGithubBotToken({
+      repo: "external-customer/secret",
+      ownerProofToken: "ghu_alice_token"
+    });
+    expect(denied).toMatchObject({ ok: false, error: "forbidden", status: 403 });
+    expect(upstream.count(mintUrl(701))).toBe(0);
+
+    // Owned external repo succeeds and scopes minted token strictly to the single repository
+    const allowed = value(
+      await vault().adminGithubBotToken({
+        repo: "alice-gh/my-app",
+        ownerProofToken: "ghu_alice_token",
+        permissions: "read"
+      })
+    );
+    expect(allowed.owner).toBe("alice-gh");
+    expect(allowed.token).toBe("ghs_alice_scoped_token");
+    const mintCall = upstream.calls.find((c) => c.url === mintUrl(703))!;
+    expect(JSON.parse(mintCall.body)).toMatchObject({ repositories: ["my-app"] });
+  });
 });

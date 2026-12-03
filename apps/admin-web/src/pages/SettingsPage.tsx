@@ -290,8 +290,9 @@ export function SettingsPage(props: SettingsPageProps) {
 
   const toggleRepo = (fullName: string) => {
     const cur = draft()?.syncedRepos ?? [];
-    if (cur.includes(fullName)) {
-      updateDraft({ syncedRepos: cur.filter((r) => r !== fullName) });
+    const target = fullName.toLowerCase();
+    if (cur.some((r) => r.toLowerCase() === target)) {
+      updateDraft({ syncedRepos: cur.filter((r) => r.toLowerCase() !== target) });
     } else {
       updateDraft({ syncedRepos: [...cur, fullName] });
     }
@@ -301,19 +302,19 @@ export function SettingsPage(props: SettingsPageProps) {
     e.preventDefault();
     const val = customRepoInput().trim();
     if (!/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})\/[A-Za-z0-9._-]{1,100}$/.test(val)) {
-      props.onNotify("error", "Invalid repository name", "Use owner/repo format, e.g. zeronsh/zeron");
+      props.onNotify("error", "Invalid repository name", "Use owner/repo format, e.g. zeronsh/zeron or your-user/repo");
       return;
     }
-    if (!val.toLowerCase().startsWith("zeronsh/")) {
+    if (!val.toLowerCase().startsWith("zeronsh/") && !github()?.connected) {
       props.onNotify(
         "error",
-        "Repository not permitted",
-        "Zeron Admin only syncs first-party zeronsh/* repositories.",
+        "Connect GitHub to verify ownership",
+        "Connect your personal GitHub account under Settings → Connections before adding repositories outside zeronsh.",
       );
       return;
     }
     const cur = draft()?.syncedRepos ?? [];
-    if (!cur.includes(val)) {
+    if (!cur.some((r) => r.toLowerCase() === val.toLowerCase())) {
       updateDraft({ syncedRepos: [...cur, val] });
     }
     setCustomRepoInput("");
@@ -618,9 +619,9 @@ export function SettingsPage(props: SettingsPageProps) {
                       <div>
                         <h3 class="settings-section-title">Synced Repositories</h3>
                         <p class="settings-section-desc">
-                          First-party <code>zeronsh</code> repositories synced into Zeron
-                          Admin&apos;s PR Review Dashboard. External customer installations are
-                          never enumerated.
+                          Sync first-party <code>zeronsh</code> repositories or external
+                          repositories verified via your connected GitHub account. Other
+                          customers&apos; Zeron Bot installations are never enumerated.
                         </p>
                       </div>
                       <Show when={botRepos()?.configured}>
@@ -655,7 +656,7 @@ export function SettingsPage(props: SettingsPageProps) {
                         <input
                           type="text"
                           class="field-input mono"
-                          placeholder="zeronsh/repo (e.g. zeronsh/zeron)"
+                          placeholder="owner/repo (e.g. zeronsh/zeron or your-user/repo)"
                           value={customRepoInput()}
                           onInput={(e) => setCustomRepoInput(e.currentTarget.value)}
                         />
@@ -673,7 +674,10 @@ export function SettingsPage(props: SettingsPageProps) {
                           <div class="bot-repos-grid">
                             <For each={botRepos()!.repos}>
                               {(r) => {
-                                const selected = () => d().syncedRepos.includes(r.fullName);
+                                const selected = () =>
+                                  d().syncedRepos.some(
+                                    (s) => s.toLowerCase() === r.fullName.toLowerCase(),
+                                  );
                                 return (
                                   <button
                                     type="button"
@@ -695,8 +699,50 @@ export function SettingsPage(props: SettingsPageProps) {
                         </div>
                       </Show>
 
+                      <Show when={(botRepos()?.personalRepos?.length ?? 0) > 0}>
+                        <div class="bot-repos-picker">
+                          <div class="field-label">
+                            Your GitHub repositories
+                            {botRepos()?.githubLogin ? ` (@${botRepos()!.githubLogin})` : ""} (
+                            {botRepos()!.personalRepos!.length})
+                          </div>
+                          <div class="bot-repos-grid">
+                            <For each={botRepos()!.personalRepos!}>
+                              {(r) => {
+                                const selected = () =>
+                                  d().syncedRepos.some(
+                                    (s) => s.toLowerCase() === r.fullName.toLowerCase(),
+                                  );
+                                return (
+                                  <button
+                                    type="button"
+                                    class={{ "repo-pick-item": true, selected: selected() }}
+                                    onClick={() => toggleRepo(r.fullName)}
+                                  >
+                                    <span class="repo-pick-check">
+                                      {selected() ? "✓" : ""}
+                                    </span>
+                                    <span class="mono repo-pick-name">{r.fullName}</span>
+                                    <Show when={r.private}>
+                                      <span class="badge-muted">private</span>
+                                    </Show>
+                                  </button>
+                                );
+                              }}
+                            </For>
+                          </div>
+                        </div>
+                      </Show>
+
+                      <Show when={!reposLoading() && !github()?.connected}>
+                        <div class="field-hint">
+                          Connect your personal GitHub account under <strong>Connections</strong> to
+                          add repositories you own outside <code>zeronsh</code>.
+                        </div>
+                      </Show>
+
                       <Show when={reposLoading()}>
-                        <div class="field-hint">Loading Zeron Bot installations…</div>
+                        <div class="field-hint">Loading available repositories…</div>
                       </Show>
                     </div>
                   </section>

@@ -326,6 +326,14 @@ export interface BotAppRepo {
   owner: string;
 }
 
+export interface PersonalGithubRepo {
+  fullName: string;
+  private: boolean;
+  defaultBranch?: string;
+  owner: string;
+  pushedAt?: number;
+}
+
 export interface BotAppReposResponse {
   configured: boolean;
   slug: string | null;
@@ -338,6 +346,8 @@ export interface BotAppReposResponse {
     repos: { fullName: string; private: boolean; defaultBranch?: string }[];
   }[];
   repos: BotAppRepo[];
+  personalRepos?: PersonalGithubRepo[];
+  githubLogin?: string | null;
 }
 
 // ── PR Review Dashboard & Harness ────────────────────────────────────────────

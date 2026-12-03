@@ -36,6 +36,7 @@ import {
   triggerPrReviewService
 } from "./admin-prs";
 import {
+  AdminRepoVerificationError,
   loadAdminSettings,
   saveAdminSettings,
   type BoatMachineClass,
@@ -1246,24 +1247,31 @@ const executeTool = async (
       const syncedRepos = Array.isArray(args.syncedRepos)
         ? args.syncedRepos.filter((r): r is string => typeof r === "string")
         : undefined;
-      const settings = await saveAdminSettings(
-        env,
-        {
-          syncedRepos,
-          autoSyncEnabled: boolArg(args, "autoSyncEnabled"),
-          defaultModel: strArg(args, "defaultModel"),
-          defaultReasoningEffort: strArg(args, "defaultReasoningEffort") as ReasoningEffort | undefined,
-          reviewDepth: strArg(args, "reviewDepth") as ReviewDepth | undefined,
-          enableSpecialists: boolArg(args, "enableSpecialists"),
-          enableBoatVm: boolArg(args, "enableBoatVm"),
-          boatMachine: strArg(args, "boatMachine") as BoatMachineClass | undefined,
-          autoPostReviews: boolArg(args, "autoPostReviews"),
-          customInstructions: strArg(args, "customInstructions")
-        },
-        actor,
-        nowMs
-      );
-      return { result: toolOk({ ok: true, settings } as unknown as Record<string, unknown>) };
+      try {
+        const settings = await saveAdminSettings(
+          env,
+          {
+            syncedRepos,
+            autoSyncEnabled: boolArg(args, "autoSyncEnabled"),
+            defaultModel: strArg(args, "defaultModel"),
+            defaultReasoningEffort: strArg(args, "defaultReasoningEffort") as ReasoningEffort | undefined,
+            reviewDepth: strArg(args, "reviewDepth") as ReviewDepth | undefined,
+            enableSpecialists: boolArg(args, "enableSpecialists"),
+            enableBoatVm: boolArg(args, "enableBoatVm"),
+            boatMachine: strArg(args, "boatMachine") as BoatMachineClass | undefined,
+            autoPostReviews: boolArg(args, "autoPostReviews"),
+            customInstructions: strArg(args, "customInstructions")
+          },
+          actor,
+          nowMs
+        );
+        return { result: toolOk({ ok: true, settings } as unknown as Record<string, unknown>) };
+      } catch (err) {
+        if (err instanceof AdminRepoVerificationError) {
+          return { result: toolError(err.code, err.message) };
+        }
+        throw err;
+      }
     }
     default:
       return { unknownTool: true };
