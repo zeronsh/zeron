@@ -90,7 +90,15 @@ impl LimitBook {
         let mut next = cap;
         for row in rows {
             let (Some(limit), Some(entry)) = (row.limited.as_ref(), self.chats.get(&row.chat_id)) else { continue };
-            let at = if let Some(sent) = entry.resumed_at {
+            let at = if !limit.waiting() {
+                // Switched to another account: past its reset, the turn
+                // boundary it waits for is a row change, which wakes the task.
+                let due = due_at(limit);
+                if due <= now {
+                    continue;
+                }
+                due
+            } else if let Some(sent) = entry.resumed_at {
                 sent + TimeDelta::seconds(RESUME_STALE_SECS)
             } else if let Some(fire) = entry.fire_at {
                 fire
@@ -457,6 +465,23 @@ impl EngineRpc {
                 continue;
             }
             if self.sessions_ref().turn_in_flight(&chat) {
+                if let Some(entry) = book.chats.get_mut(&chat) {
+                    entry.fire_at = None;
+                }
+                continue;
+            }
+            // `rows` was read before this pass awaited other chats' switches:
+            // the chat may since have run and met a newer limit, which this
+            // resume must neither answer nor mark as resumed.
+            let since = limit.since;
+            let current = self
+                .sessions_ref()
+                .limited_rows()
+                .into_iter()
+                .find(|r| r.chat_id == chat)
+                .and_then(|r| r.limited)
+                .is_some_and(|l| l.waiting() && l.since == since);
+            if !current {
                 if let Some(entry) = book.chats.get_mut(&chat) {
                     entry.fire_at = None;
                 }

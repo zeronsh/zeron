@@ -388,3 +388,31 @@ async fn a_staggered_resume_is_skipped_if_its_card_is_paused_or_chat_archived_be
     assert_eq!(resumes_sent(&core, "crew-paused"), 1);
     core.shutdown().await;
 }
+
+#[tokio::test]
+async fn a_switched_chat_past_its_reset_waits_for_its_turn_boundary_not_a_clock() {
+    let temp = tempfile::tempdir().unwrap();
+    let core = core_at(temp.path()).await;
+    chat(&core, "switched").await;
+    let t = Utc::now();
+    let mut switched = limit(t - TimeDelta::hours(2), Some(t - TimeDelta::minutes(5)));
+    switched.switched_to = Some(zeron_proto::usage_limit::SwitchedAccount {
+        account_slot: "other".into(),
+        account_label: "Other".into(),
+        at: t - TimeDelta::hours(2),
+        harness: None,
+        model: None,
+    });
+    limited(&core, "switched", switched.clone());
+    let mut book = LimitBook::default();
+    book.chats.insert("switched".into(), Entry { since: Some(switched.since), completed: true, ..Entry::default() });
+    let rows = core.sessions.limited_rows();
+    assert_eq!(
+        book.next_wake(&rows, t),
+        t + TimeDelta::seconds(MAX_SLEEP_SECS),
+        "past its reset, only a row change (its turn boundary) wakes the task"
+    );
+    // Before its reset, the reset itself is the next look.
+    assert_eq!(book.next_wake(&rows, t - TimeDelta::minutes(10)), t - TimeDelta::minutes(5));
+    core.shutdown().await;
+}

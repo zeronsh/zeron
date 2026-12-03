@@ -39,6 +39,9 @@ struct Chats {
     catalog_state: Cell<CatalogState>,
     /// The agents are being listed (`load_catalog`).
     listing: Cell<bool>,
+    /// Agents signed in to while a listing was in flight: each listed again
+    /// once it ends, as that listing may predate the sign-in.
+    relist_after: RefCell<Vec<String>>,
     views: RefCell<Vec<Weak<View>>>,
     listening: RefCell<Vec<engine::lists::Listening>>,
     held_watch: RefCell<Option<Watch>>,
@@ -1631,7 +1634,16 @@ impl Chats {
 
     async fn load_catalog(self: &Rc<Self>, load: Load) {
         let was = self.catalog_state.get();
-        if self.listing.get() || (load == Load::First && was != CatalogState::Looking) {
+        if self.listing.get() {
+            if let Load::Relist(harness) = &load {
+                let mut after = self.relist_after.borrow_mut();
+                if !after.contains(harness) {
+                    after.push(harness.clone());
+                }
+            }
+            return;
+        }
+        if load == Load::First && was != CatalogState::Looking {
             return;
         }
         self.catalog_state.set(CatalogState::Loading);
@@ -1639,6 +1651,7 @@ impl Chats {
         let mock = std::env::var("ZERON_ZGX_MOCK").is_ok_and(|v| v == "1");
         let list = engine::get().call("ListHarnesses", json!({ "includeRegistry": true })).await;
         self.listing.set(false);
+        self.relist_next();
         let list = match list {
             Ok(list) => list,
             Err(error) => {
@@ -1667,6 +1680,19 @@ impl Chats {
         self.publish_catalog();
         for (id, force) in asks {
             self.ask_models(id, force);
+        }
+    }
+
+    /// The next agent signed in to during the listing that just ended, listed
+    /// again (one at a time: the rest wait for that listing in turn).
+    fn relist_next(self: &Rc<Self>) {
+        let next = {
+            let mut after = self.relist_after.borrow_mut();
+            (!after.is_empty()).then(|| after.remove(0))
+        };
+        if let Some(harness) = next {
+            let me = self.clone();
+            engine::get().spawn(async move { me.load_catalog(Load::Relist(harness)).await });
         }
     }
 
@@ -7495,6 +7521,17 @@ mod tests {
             &Load::Relist("gemini".into()),
         );
         assert_eq!(asks, vec![("gemini".to_owned(), true)]);
+    }
+
+    #[test]
+    fn a_sign_in_during_a_listing_is_listed_again_after_it() {
+        let chats = listed_here();
+        chats.listing.set(true);
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        for harness in ["gemini", "gemini", "pi"] {
+            runtime.block_on(chats.load_catalog(Load::Relist(harness.into())));
+        }
+        assert_eq!(*chats.relist_after.borrow(), ["gemini", "pi"], "kept once each, not dropped");
     }
 
     #[test]

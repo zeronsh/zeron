@@ -64,6 +64,19 @@ fn named(o: &Orchestrator) -> Orchestrator {
     }
 }
 
+/// An orchestrator as a plain chat may know it: [`named`], without its
+/// state (paused, archived), look or times, which would show when its
+/// private rows change.
+fn bare(o: &Orchestrator) -> Orchestrator {
+    Orchestrator {
+        hue: 0,
+        paused: false,
+        archived: false,
+        updated_at: o.created_at,
+        ..named(o)
+    }
+}
+
 /// The board cards of `items` (each card's place goes where its item does).
 fn cards_of(state: &OrchestrationState, items: &[zeron_proto::orchestration::WorkItem]) -> Vec<zeron_proto::orchestration::BoardCard> {
     state.cards.iter().filter(|c| items.iter().any(|i| i.id == c.id)).cloned().collect()
@@ -73,12 +86,14 @@ fn cards_of(state: &OrchestrationState, items: &[zeron_proto::orchestration::Wor
 pub(crate) fn scoped(state: &OrchestrationState, chat: Option<&str>) -> OrchestrationState {
     match seen(state, chat) {
         Seen::Plain => OrchestrationState {
-            orchestrators: state.orchestrators.iter().map(named).collect(),
+            orchestrators: state.orchestrators.iter().map(bare).collect(),
             ..Default::default()
         },
         Seen::Orchestrator(id) => {
+            // Released rows stay for its history; only its crew now grants
+            // their asks.
             let crew: Vec<_> = state.crew.iter().filter(|m| m.orchestrator_id == id).cloned().collect();
-            let mine = |chat: &str| chat == id || crew.iter().any(|m| m.chat_id == chat);
+            let mine = |chat: &str| chat == id || crew.iter().any(|m| m.chat_id == chat && !m.released);
             let items: Vec<_> =
                 state.items.iter().filter(|i| i.orchestrator_id.as_deref().is_none_or(|o| o == id)).cloned().collect();
             OrchestrationState {
@@ -88,7 +103,10 @@ pub(crate) fn scoped(state: &OrchestrationState, chat: Option<&str>) -> Orchestr
                 asks: state
                     .asks
                     .iter()
-                    .filter(|a| a.orchestrator_id.as_deref() == Some(id) || mine(&a.from_chat))
+                    .filter(|a| match a.orchestrator_id.as_deref() {
+                        Some(o) => o == id,
+                        None => mine(&a.from_chat),
+                    })
                     .cloned()
                     .collect(),
                 crew,
@@ -142,7 +160,7 @@ pub(crate) fn sees(event: &CommEvent, state: &OrchestrationState, chat: Option<&
         Seen::Orchestrator(id) => state
             .crew
             .iter()
-            .filter(|m| m.orchestrator_id == id)
+            .filter(|m| m.orchestrator_id == id && !m.released)
             .any(|m| touches(&m.chat_id)),
         Seen::BrainDump(_) => event.kind == CommKind::Route,
         _ => false,
@@ -155,11 +173,19 @@ impl Orchestration {
         let mut rx = self.subscribe();
         rx.mark_unchanged();
         let first = serde_json::to_value(scoped(&self.state(), chat.as_deref())).ok();
+        // A frame only when what it may see changed: a change it may not see
+        // sends nothing, so its timing tells nothing either.
+        let last = first.clone();
         futures::stream::iter(first)
-            .chain(futures::stream::unfold((rx, chat), |(mut rx, chat)| async move {
-                rx.changed().await.ok()?;
-                let value = serde_json::to_value(scoped(&rx.borrow_and_update(), chat.as_deref())).ok()?;
-                Some((value, (rx, chat)))
+            .chain(futures::stream::unfold((rx, chat, last), |(mut rx, chat, mut last)| async move {
+                loop {
+                    rx.changed().await.ok()?;
+                    let value = serde_json::to_value(scoped(&rx.borrow_and_update(), chat.as_deref())).ok()?;
+                    if last.as_ref() != Some(&value) {
+                        last = Some(value.clone());
+                        return Some((value, (rx, chat, last)));
+                    }
+                }
             }))
             .boxed()
     }
@@ -389,5 +415,42 @@ mod tests {
         assert!(sees(&event(CommKind::Route, "y", "z"), &state, Some("brain")));
         assert!(!sees(&event(CommKind::Message, "y", "z"), &state, Some("brain")));
         assert!(!sees(&report, &state, None));
+    }
+
+    #[test]
+    fn a_released_thread_no_longer_reaches_its_former_orchestrator() {
+        let mut state = state();
+        state.crew[0].released = true;
+        state.crew.push(member("a1", "b", None));
+        state.asks.push(ask("q-new", "a1", Some("b")));
+        state.asks.push(ask("q-loose", "a1", None));
+        let event = |from: &str, to: &str| CommEvent {
+            id: "e".into(),
+            kind: CommKind::Message,
+            from: from.into(),
+            to: to.into(),
+            summary: String::new(),
+            at: Utc::now(),
+        };
+        assert!(!sees(&event("a1", "b"), &state, Some("a")), "its new traffic is b's");
+        assert!(sees(&event("a1", "b"), &state, Some("b")));
+        let a = scoped(&state, Some("a"));
+        assert!(a.crew.iter().any(|m| m.chat_id == "a1" && m.released), "its history stays");
+        let asks = ids(&a.asks, |q| &q.id);
+        assert!(asks.contains(&"q-a".to_owned()), "what it was asked as a's");
+        assert!(!asks.contains(&"q-new".to_owned()) && !asks.contains(&"q-loose".to_owned()));
+        assert!(ids(&scoped(&state, Some("b")).asks, |q| &q.id).contains(&"q-loose".to_owned()));
+    }
+
+    #[test]
+    fn a_plain_chat_sees_no_orchestrator_state_or_times() {
+        let mut state = state();
+        state.orchestrators[0].paused = true;
+        state.orchestrators[0].archived = true;
+        state.orchestrators[0].updated_at = state.orchestrators[0].created_at + chrono::TimeDelta::hours(1);
+        let s = scoped(&state, Some("x"));
+        let a = &s.orchestrators[0];
+        assert!(!a.paused && !a.archived && a.hue == 0);
+        assert_eq!(a.updated_at, a.created_at);
     }
 }
