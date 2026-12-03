@@ -42,7 +42,6 @@ import sh.zeron.android.design.ZIcon
 import sh.zeron.android.design.ZIcons
 import uniffi.zeron_core.SessionRow
 
-/** Archived sessions: open, unarchive (swipe or long press), rename. */
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 fun ArchivedScreen(model: AppModel, onBack: () -> Unit, onOpen: (String) -> Unit) {

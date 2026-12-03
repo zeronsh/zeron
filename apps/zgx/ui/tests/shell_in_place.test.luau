@@ -1,11 +1,3 @@
--- The main window's shell follows the engine's sessions in place: a
--- session's state, title and time moving, one arriving, a project
--- arriving, leave every other row (and the row itself) the same node, and
--- the sidebar where it was scrolled. The route moves with the sidebar's
--- choice, back and forward, and settings; where sessions are put by hand
--- goes to the host and comes back. On the shell in ui/shell_fixture.luau.
-
--- A node's identity under `scope`, by its kind and label: `@id`.
 local function node(app: any, scope: string, kind: string, label: string): string?
 	for line in app:tree(scope):gmatch("[^\n]+") do
 		if line:find(` {kind} "{label}"`, 1, true) then
@@ -15,7 +7,6 @@ local function node(app: any, scope: string, kind: string, label: string): strin
 	return nil
 end
 
--- Where a node stands (its top), by its label.
 local function top(app: any, scope: string, label: string): number?
 	for line in app:tree(scope):gmatch("[^\n]+") do
 		if line:find(`"{label}"`, 1, true) then
@@ -26,7 +17,6 @@ local function top(app: any, scope: string, label: string): number?
 	return nil
 end
 
--- The same, for a row that must be there (to compare against another's).
 local function top_of(app: any, scope: string, label: string): number
 	local y = top(app, scope, label)
 	if y == nil then
@@ -35,14 +25,12 @@ local function top_of(app: any, scope: string, label: string): number
 	return y
 end
 
--- What a row shows, its words and glyphs' names, as one line.
 local function row_text(app: any, label: string): string
 	return app:tree(`#shell-sidebar >> role:button "{label}"`)
 end
 
 local SIDE = "#shell-sidebar"
 
--- Whether session `id`'s panel is open.
 local function open_panel(app: any, id: string): boolean
 	return ((app:state("shell_panel_open") :: any) or {})[id] == true
 end
@@ -66,24 +54,20 @@ test("a session's state, title and arrival reach its row, every row staying its 
 	end
 	expect(row_text(app, "Write the docs")).never.to_contain("Working")
 
-	-- Write the docs starts working: its corner says so, in place.
 	app:command("work")
 	app:frames(20)
 	expect(`docs @{node(app, SIDE, "button", "Write the docs")}`).to_be(`docs @{docs}`)
 	expect(row_text(app, "Write the docs")).to_contain("Working")
 
-	-- Fix the build finishes: done, in place.
 	app:command("finish")
 	app:frames(20)
 	expect(`fix @{node(app, SIDE, "button", "Fix the build")}`).to_be(`fix @{fix}`)
 	expect(row_text(app, "Fix the build")).to_contain("Completed")
 
-	-- Renamed on another device: the same row, its new title.
 	app:command("rename_elsewhere")
 	app:frames(20)
 	expect(`tidy @{node(app, SIDE, "button", "Tidy every test")}`).to_be(`tidy @{tidy}`)
 
-	-- A new one arrives at the top of Atlas: the rest stay.
 	app:command("arrive")
 	app:frames(30)
 	expect(node(app, SIDE, "button", "Brand new")).never.to_be_nil()
@@ -111,13 +95,11 @@ test("scrolled down a long list, the sidebar holds its place as sessions change"
 	local app = open()
 	app:command("many")
 	app:frames(30)
-	-- (Borealis's past its first five, shown.)
 	app:click(`{SIDE} >> role:button "Show 397 more"`)
 	app:frames(30)
 	app:scroll(`{SIDE} >> role:button "Answer the review"`, 4000)
 	app:frames(30)
 	local label = "Many 120"
-	-- (Some row well down the list, in view now.)
 	for i = 100, 300 do
 		if top(app, SIDE, `Many {i}`) then
 			label = `Many {i}`
@@ -133,8 +115,6 @@ test("scrolled down a long list, the sidebar holds its place as sessions change"
 	app:command("finish")
 	app:frames(20)
 	expect(`{label} at {top(app, SIDE, label)}`).to_be(`{label} at {y}`)
-	-- (Where it's scrolled is kept outside the sidebar: made again, it
-	-- comes back there.)
 	expect((app:state("shell_sidebar_offset") :: number) > 0).to_be(true)
 	expect(`{label} @{node(app, SIDE, "button", label)}`).to_be(`{label} @{id}`)
 end)
@@ -150,7 +130,6 @@ test("choosing a session moves the route; back and forward move the choice", fun
 	app:frames(10)
 	expect(app:state("shell_route_path")).to_be("/session/b1")
 
-	-- Back, then back again to a new chat; forward to Fix the build.
 	app:click('#titlebar >> role:button "Back"')
 	app:frames(10)
 	expect(app:state("shell_route_path")).to_be("/session/a1")
@@ -163,13 +142,11 @@ test("choosing a session moves the route; back and forward move the choice", fun
 	app:frames(10)
 	expect(app:state("shell_route_path")).to_be("/session/a1")
 
-	-- New chat, from the sidebar's top: no step back to a session chosen.
 	app:click(`{SIDE} >> role:button "New chat"`)
 	app:frames(10)
 	expect(app:state("shell_route_path")).to_be("/")
 	expect(app:state("shell_selected")).to_be_nil()
 
-	-- Settings: from you at the foot, its pages listed.
 	app:command("shell.settings")
 	app:frames(20)
 	expect(app:state("shell_route_path")).to_be("/settings/general")
@@ -201,11 +178,9 @@ test("sessions put by hand go to the host and come back, the rows staying", func
 	expect(app:state("calls")).to_contain("place:a2")
 	expect(node(app, SIDE, "button", "Pinned")).never.to_be_nil()
 	expect(`atlas @{node(app, SIDE, "button", "Atlas")}`).to_be(`atlas @{atlas}`)
-	-- (Pinned, its row is Pinned's own: a row of another place.)
 	expect(node(app, SIDE, "button", "Write the docs")).never.to_be_nil()
 	expect(docs).never.to_be_nil()
 
-	-- Archived from its corner: gone, the host told.
 	app:hover(`{SIDE} >> role:button "Ship the release"`)
 	app:frames(10)
 	app:click(`{SIDE} >> role:button "Ship the release" >> role:button "Archive"`)
@@ -221,15 +196,11 @@ test("a screen that fails shows so in its place, and the rest goes on", function
 	expect(app:has(`#missing >> "Missing didn't load"`)).to_be(true)
 	expect(app:has(`#throws >> "Throws didn't load"`)).to_be(true)
 	expect(app:text("#beside")).to_be("Still here")
-	-- One a fallback takes (a template's: the built-in at once) shows that,
-	-- no placeholder.
 	expect(app:text("#templated >> #built-in")).to_be("The built-in screen")
 	expect(app:has(`#templated >> "Templated didn't load"`)).to_be(false)
-	-- The screens showing, by module, for the plugin system to rebuild.
 	local mounted = app:state("shell_boundary_mounted") :: any
 	expect(mounted["@app/screens/shell/templated"]).to_be(1)
 	expect(mounted["@app/screens/shell/nowhere"]).to_be(1)
-	-- Made again from its module (once swapped): that screen alone.
 	local function id(target: string): string?
 		return (app:tree(target):match("@(%d+)"))
 	end
@@ -260,11 +231,9 @@ test("a section's fold goes to the host, and one folded elsewhere folds here", f
 	app:command("section")
 	app:frames(30)
 	expect(node(app, SIDE, "button", "Answer the review")).never.to_be_nil()
-	-- Folded on another device: its session goes from the list.
 	app:command("fold_elsewhere")
 	app:frames(40)
 	expect(node(app, SIDE, "button", "Answer the review")).to_be_nil()
-	-- Opened here (a click on its title): the host hears it.
 	app:click(`{SIDE} >> "Later"`)
 	app:frames(40)
 	expect(app:state("calls")).to_contain("collapse:later:false")
@@ -279,14 +248,12 @@ test("archived sessions list in settings, and come back", function()
 	app:frames(20)
 	expect(app:state("shell_route_path")).to_be("/settings/archived")
 	expect(app:has('#settings-page >> "Old experiment"')).to_be(true)
-	-- (Its corner's Restore, under the pointer.)
 	app:hover('#settings-page >> role:group "Old experiment"')
 	app:frames(20)
 	app:click('#settings-page >> role:button "Restore to sidebar"')
 	app:frames(30)
 	expect(app:state("calls")).to_contain("unarchive:z1")
 	expect(app:has('#settings-page >> "Old experiment"')).to_be(false)
-	-- Back to the chats: it's in the sidebar again.
 	app:click('#settings-nav >> "Back to chats"')
 	app:frames(20)
 	expect(node(app, SIDE, "button", "Old experiment")).never.to_be_nil()
@@ -300,21 +267,16 @@ test("settings pages list under their groups' headings, a search over them", fun
 	local tree = app:tree("#settings-nav")
 	expect(tree).to_contain('"Personal"')
 	expect(tree).to_contain('"Devices"')
-	-- (No catch-all heading once pages have groups. The foot's Settings
-	-- button is a button, not a heading.)
 	expect(tree).never.to_contain('text "Settings"')
 	expect(app:has("#settings-nav >> #settings-search")).to_be(true)
-	-- In order: a group's heading over its pages.
 	local personal, profile = top_of(app, "#settings-nav", "Personal"), top_of(app, "#settings-nav", "Profile")
 	local devices, mac = top_of(app, "#settings-nav", "Devices"), top_of(app, "#settings-nav", "This computer")
 	expect(personal < profile and profile < devices and devices < mac).to_be(true)
-	-- The field under Back, over the pages.
 	expect(top_of(app, "#settings-nav", "Back to chats") < top_of(app, "#settings-nav", "Search settings")).to_be(true)
 	expect(top_of(app, "#settings-nav", "Search settings") < personal).to_be(true)
 	app:click('#settings-nav >> "This computer"')
 	app:frames(20)
 	expect(app:state("shell_route_path")).to_be("/settings/devices")
-	-- Something typed: the pages are put away, Back and the field stay.
 	app:command("settings_typed")
 	app:frames(20)
 	expect(app:has('#settings-nav >> "This computer"')).to_be(false)
@@ -328,12 +290,9 @@ test("a settings page chosen in the list opens at its top", function()
 	app:frames(20)
 	app:resize(1200, 600)
 	app:frames(10)
-	-- (At a point in view: the page runs on below the short window.)
 	app:scroll('#settings-page >> role:heading "General"', 400)
 	app:frames(20)
 	expect(app:state("shell_settings_scroll") > 0).to_be(true)
-	-- (The list runs past the short window too: a taller one shows its foot,
-	-- where Archived is, the page still scrolled under it.)
 	app:resize(1200, 800)
 	app:frames(20)
 	expect(app:state("shell_settings_scroll") > 0).to_be(true)
@@ -354,7 +313,6 @@ test("the palette finds a session across projects and opens it", function()
 	app:frames(20)
 	expect(app:state("shell_route_path")).to_be("/session/b1")
 	expect(app:state("shell_palette_open")).to_be(false)
-	-- An archived one is found too.
 	app:command("shell.palette")
 	app:frames(20)
 	app:type('role:textbox "Search"', "Old")
@@ -362,7 +320,6 @@ test("the palette finds a session across projects and opens it", function()
 	expect(app:has('role:option "Old experiment"')).to_be(true)
 end)
 
--- Where a node is: its top and its height, by its kind and label.
 local function box(app: any, scope: string, what: string): (number?, number?)
 	for line in app:tree(scope):gmatch("[^\n]+") do
 		if line:find(what, 1, true) then
@@ -377,14 +334,10 @@ test("a palette section's title keeps to its row as a search moves it first", fu
 	local app = open()
 	app:command("shell.palette")
 	app:frames(20)
-	-- The first section's title, as it's made first: the room under it.
 	local first_y, first_h = box(app, "#palette-list", 'text "Actions"')
 	local first_row = box(app, "#palette-list", 'option "New chat"')
 	expect(first_y).never.to_be_nil()
 	local room = (first_row :: number) - (first_y :: number) - (first_h :: number)
-	-- Settings is a later section (its title taller; maybe below the fold,
-	-- as pages are added); a search for one of its rows makes it the first:
-	-- its title stands as the first's.
 	app:type('role:textbox "Search"', "Mode")
 	app:frames(30)
 	local title_y, title_h = box(app, "#palette-list", 'text "Settings"')
@@ -407,7 +360,6 @@ test("settings is a page of its own, and the chats come back as they were", func
 	app:frames(30)
 	local offset = app:state("shell_sidebar_offset")
 	expect((offset :: number) > 0).to_be(true)
-	-- A row in view down the list: the same node, at the same place, after.
 	local label = ""
 	for i = 1, 400 do
 		if top(app, SIDE, `Many {i}`) then
@@ -418,24 +370,17 @@ test("settings is a page of its own, and the chats come back as they were", func
 	local row_y = top(app, SIDE, label)
 	expect(row_y).never.to_be_nil()
 
-	-- Settings over the whole window: no sidebar, composer or files; its
-	-- own list, the way back at its head.
 	app:command("shell.settings")
 	app:frames(20)
 	expect(app:state("shell_route_path")).to_be("/settings/general")
 	expect(app:has("#shell-settings")).to_be(true)
-	-- (The chats stay, out of sight and out of the way, kept as they are; the top bar
-	-- is still there.)
 	expect((app:tree("#shell-sidebar"):match("[^\n]+")) :: string).to_contain(" hidden")
 	expect((app:tree("#shell-page"):match("[^\n]+")) :: string).to_contain(" hidden")
 	expect(app:has('#settings-nav >> "Back to chats"')).to_be(true)
-	-- Its pages take one step of the history between them.
 	app:click('#settings-nav >> "Archived"')
 	app:frames(10)
 	expect(app:state("shell_route_path")).to_be("/settings/archived")
 
-	-- Back to the chats: the session, its files, the sidebar where it was
-	-- scrolled, the same nodes.
 	app:click('#settings-nav >> "Back to chats"')
 	app:frames(30)
 	expect(app:state("shell_route_path")).to_be("/session/a1")
@@ -445,11 +390,8 @@ test("settings is a page of its own, and the chats come back as they were", func
 	expect(open_panel(app, "a1")).to_be(true)
 	expect(app:has('#titlebar >> role:button "Panel"')).to_be(true)
 	expect(app:state("shell_sidebar_offset")).to_be(offset)
-	-- (Out of sight, the list held no room, so its rows in view are made
-	-- again: the same rows, where they were.)
 	expect(`{label} at {top(app, SIDE, label)}`).to_be(`{label} at {row_y}`)
 
-	-- Esc goes back too, and so does a step back (⌘[).
 	app:command("shell.settings")
 	app:frames(20)
 	app:key("Escape")
@@ -460,7 +402,6 @@ test("settings is a page of its own, and the chats come back as they were", func
 	app:command("router.back")
 	app:frames(20)
 	expect(app:state("shell_route_path")).to_be("/session/a1")
-	-- And forward opens settings again.
 	app:command("router.forward")
 	app:frames(20)
 	expect(app:state("shell_route_path")).to_be("/settings/archived")
@@ -506,26 +447,22 @@ test("a plugin's filter narrows the sidebar in place, says so, and Show all undo
 	expect(fix).never.to_be_nil()
 	app:command("focus")
 	app:frames(40)
-	-- Working ones alone: the rest go, Borealis (none working) with them.
 	expect(`fix @{node(app, SIDE, "button", "Fix the build")}`).to_be(`fix @{fix}`)
 	expect(`atlas @{node(app, SIDE, "button", "Atlas")}`).to_be(`atlas @{atlas}`)
 	expect(node(app, SIDE, "button", "Write the docs")).to_be_nil()
 	expect(node(app, SIDE, "button", "Borealis")).to_be_nil()
 	expect(app:text("#sidebar-filter")).to_contain("Focus is showing working sessions only")
-	-- Show all: everything back, the notice gone.
 	app:click('#sidebar-filter >> role:link "Show all"')
 	app:frames(40)
 	expect(node(app, SIDE, "button", "Write the docs")).never.to_be_nil()
 	expect(node(app, SIDE, "button", "Borealis")).never.to_be_nil()
 	expect(app:has("#sidebar-filter")).to_be(false)
-	-- A filter of the wrong shape is none.
 	app:command("focus_garbled")
 	app:frames(30)
 	expect(node(app, SIDE, "button", "Write the docs")).never.to_be_nil()
 	expect(app:has("#sidebar-filter")).to_be(false)
 end)
 
--- Where `target` stands across: its left, its width.
 local function span(app: any, target: string): (number?, number?)
 	local line = (app:tree(target):match("[^\n]+")) :: string?
 	if not line then
@@ -537,48 +474,35 @@ end
 
 test("the title bar's strip moves the window everywhere but its controls", function()
 	local app = open()
-	-- (Here, that each strip is there, edge to edge, and takes a click;
-	-- that a press anywhere along it moves the window, overlays and gaps
-	-- between controls included, is src/shell_tests.rs's, which reads what
-	-- the press asks of the window.)
 	local function bare(target: string)
 		expect(app:has(target)).to_be(true)
 		app:click(target)
 		app:frames(2)
 	end
-	-- Over the sidebar's head, then the window round the page's card (over
-	-- it, beside it) and the card's own head, edge to edge across the
-	-- window.
 	bare("#sidebar-drag")
-	-- (The window's strip runs under the tabs along the top bar.)
 	expect(app:has("#shell-drag")).to_be(true)
 	local sx, sw = span(app, "#sidebar-drag")
 	local gx, gw = span(app, "#shell-drag")
 	expect((sx :: number) + (sw :: number)).to_be(gx)
 	expect((gx :: number) + (gw :: number)).to_be(1200)
-	-- A new chat's composer, risen over the page, leaves it bare too.
 	expect(app:state("shell_route_path")).to_be("/")
-	-- Over a session's files.
 	app:click(`{SIDE} >> role:button "Fix the build"`)
 	app:frames(10)
 	app:click('#titlebar >> role:button "Panel"')
 	app:frames(40)
 	bare("#panel-strip")
-	-- The bar's controls keep their presses (over the strip).
 	app:click('#titlebar >> role:button "Panel"')
 	app:frames(20)
 	expect(open_panel(app, "a1")).to_be(false)
 	app:click('#titlebar >> role:button "Back"')
 	app:frames(10)
 	expect(app:state("shell_route_path")).to_be("/")
-	-- Collapsed: the page's strip runs from the window's edge.
 	app:click('#titlebar >> role:button "Toggle sidebar"')
 	app:frames(40)
 	local cx = span(app, "#shell-drag")
 	expect(cx).to_be(0)
 	app:click('#titlebar >> role:button "Toggle sidebar"')
 	app:frames(40)
-	-- Settings, under the top bar: its strip is the bar's.
 	app:command("shell.settings")
 	app:frames(20)
 	expect(app:has("#shell-drag")).to_be(true)
@@ -590,7 +514,6 @@ test("each session owns its panel, open or closed; a new chat shows none; the wi
 		local _, w = span(app, "#shell-files")
 		return (w or 0) > 1
 	end
-	-- Open in A.
 	app:click(`{SIDE} >> role:button "Fix the build"`)
 	app:frames(10)
 	expect(shown()).to_be(false)
@@ -598,35 +521,29 @@ test("each session owns its panel, open or closed; a new chat shows none; the wi
 	app:frames(40)
 	expect(shown()).to_be(true)
 	local _, a_width = span(app, "#shell-files")
-	-- B is still closed.
 	app:click(`{SIDE} >> role:button "Ship the release"`)
 	app:frames(40)
 	expect(open_panel(app, "b1")).to_be(false)
 	expect(shown()).to_be(false)
-	-- A again: open, as wide as it was.
 	app:click(`{SIDE} >> role:button "Fix the build"`)
 	app:frames(40)
 	expect(shown()).to_be(true)
 	local _, again = span(app, "#shell-files")
 	expect(again).to_be(a_width)
-	-- Opened in B too: one width for both (the shipping app's).
 	app:click(`{SIDE} >> role:button "Ship the release"`)
 	app:frames(10)
 	app:click('#titlebar >> role:button "Panel"')
 	app:frames(40)
 	local _, b_width = span(app, "#shell-files")
 	expect(b_width).to_be(a_width)
-	-- Closed in B: A keeps its own.
 	app:click('#titlebar >> role:button "Panel"')
 	app:frames(40)
 	expect(open_panel(app, "b1")).to_be(false)
 	expect(open_panel(app, "a1")).to_be(true)
-	-- A new chat has its own, closed, and its toggle is there.
 	app:click(`{SIDE} >> role:button "New chat"`)
 	app:frames(40)
 	expect(shown()).to_be(false)
 	expect(app:has('#titlebar >> role:button "Panel"')).to_be(true)
-	-- Settings over A keeps A's open under it.
 	app:click(`{SIDE} >> role:button "Fix the build"`)
 	app:frames(40)
 	app:command("shell.settings")
@@ -654,7 +571,6 @@ test("the composer is made once: the sessions arriving, changing and growing lea
 		app:frames(10)
 	end
 	expect(`field @{field()}`).to_be(`field @{first}`)
-	-- A session and back, and settings over it.
 	app:click(`{SIDE} >> role:button "Fix the build"`)
 	app:frames(30)
 	app:command("shell.settings")
@@ -670,7 +586,6 @@ test("signed out, the foot says Local; Star on GitHub shows over it until put aw
 	local app = open()
 	expect(app:has(`{SIDE} >> "Local"`)).to_be(true)
 	expect(app:has(`{SIDE} >> #star-banner`)).to_be(true)
-	-- (Over you at the foot.)
 	expect(top_of(app, SIDE, "Star on GitHub") < top_of(app, SIDE, "Local")).to_be(true)
 	app:click(`#star-banner >> role:button "Dismiss"`)
 	app:frames(20)
@@ -678,7 +593,6 @@ test("signed out, the foot says Local; Star on GitHub shows over it until put aw
 	expect(app:state("shell_star_banner_dismissed")).to_be(true)
 end)
 
--- A node's rectangle (its first line in the tree under `scope`): x, y, w, h.
 local function rect(app: any, scope: string): (number, number, number, number)
 	local tree: string = app:tree(scope)
 	local line: string = tree:match("[^\n]+") or ""
@@ -692,7 +606,6 @@ test("collapsed, the sidebar folds away entirely: no rail, the page the window's
 	app:frames(20)
 	app:command("shell.toggle_sidebar")
 	app:frames(40)
-	-- (A page is a card, the window's edge round it, a new chat's too.)
 	local EDGE = 5
 	local function alone(when: string, page_w: number)
 		expect(app:has("#shell-rail")).to_be(false)
@@ -702,7 +615,6 @@ test("collapsed, the sidebar folds away entirely: no rail, the page the window's
 		expect(`{when}: page {pw}`).to_be(`{when}: page {page_w}`)
 	end
 	alone("a session", 1200 - 2 * EDGE)
-	-- A new chat, and back: still nothing in the sidebar's place.
 	app:command("shell.new_chat")
 	app:frames(40)
 	alone("a new chat", 1200 - 2 * EDGE)
@@ -714,21 +626,17 @@ end)
 
 test("a launch opens the session most recently active, once the chats come; not if somewhere already", function()
 	local app = open()
-	-- (The fixture starts as launched, on a new chat: as a launch whose
-	-- chats arrive now.)
 	expect(app:state("shell_route_path")).to_be("/")
 	app:set_state("screens/shell/route.luau::shell_launch_opened", false)
 	app:command("arrive")
 	app:frames(10)
 	expect(app:state("shell_route_path")).to_be("/session/a4")
 	expect(app:state("shell_launch_opened")).to_be(true)
-	-- Once only: a new chat, then chats changing, stay where they are.
 	app:command("shell.new_chat")
 	app:frames(10)
 	app:command("work")
 	app:frames(10)
 	expect(app:state("shell_route_path")).to_be("/")
-	-- Somewhere already as the chats come: it stays.
 	app:click(`{SIDE} >> role:button "Answer the review"`)
 	app:frames(10)
 	app:set_state("screens/shell/route.luau::shell_launch_opened", false)
@@ -750,7 +658,6 @@ test("the palette archives the session open, not one whose agent is working", fu
 	app:frames(20)
 	expect(app:state("calls")).to_contain("archive:a2")
 	expect(app:state("shell_route_path")).to_be("/")
-	-- Fix the build's agent is working: none offered.
 	app:click(`{SIDE} >> role:button "Fix the build"`)
 	app:frames(10)
 	app:command("shell.palette")
@@ -765,7 +672,6 @@ test("with no sessions at all, the sidebar says so; one arriving takes it away",
 	local function says(): boolean
 		return app:tree("#sidebar"):find("No sessions yet", 1, true) ~= nil
 	end
-	-- (In one list: by project, its groups stand for themselves.)
 	app:set_state("screens/shell/sidebar.luau::shell_sidebar_organize", "none")
 	app:frames(20)
 	expect(says()).to_be(false)
@@ -819,7 +725,6 @@ test("the Archived shelf shows as asked: ten, then twenty-five more a time", fun
 	app:command("archive_many")
 	app:frames(30)
 	expect(node(app, "#sidebar", "button", "Archived")).never.to_be_nil()
-	-- (Old experiment, then Old 1…30: the first ten, and the rest to come.)
 	app:scroll("#sidebar", 4000)
 	app:frames(30)
 	expect(rows()).to_be(10)
@@ -843,7 +748,6 @@ test("the project filter narrows the list to one project, and put away shows the
 	app:frames(30)
 	expect(has("Ship the release")).to_be(true)
 	expect(has("Fix the build")).to_be(false)
-	-- Put away: everything again, the filter cleared.
 	app:set_state("screens/shell/sidebar.luau::shell_sidebar_show_project_filter", false)
 	app:frames(30)
 	expect(has("Fix the build")).to_be(true)
@@ -861,7 +765,6 @@ test("a new chat starts in the project the sidebar's filter narrows to, else the
 	expect(app:state("shell_route_path")).to_be("/")
 	expect(app:state("shell_project")).to_be("borealis")
 
-	-- under "All projects", the last choice stands
 	app:set_state("shell_project", "atlas")
 	app:set_state("screens/shell/sidebar.luau::shell_sidebar_project", nil)
 	app:frames(20)
@@ -879,13 +782,11 @@ test("New chat, and cmd+n, start in the project the list is narrowed to", functi
 	app:click(`{SIDE} >> role:button "New chat"`)
 	app:frames(30)
 	expect(app:state("shell_project")).to_be("borealis")
-	-- cmd+n too, from another project chosen.
 	app:set_state("screens/shell/route.luau::shell_project", nil)
 	app:frames(10)
 	app:command("shell.new_chat")
 	app:frames(30)
 	expect(app:state("shell_project")).to_be("borealis")
-	-- The filter put away: the project chosen is left as it was.
 	app:set_state("screens/shell/sidebar.luau::shell_sidebar_show_project_filter", false)
 	app:set_state("screens/shell/route.luau::shell_project", nil)
 	app:frames(30)
@@ -903,13 +804,11 @@ test("New chat starts where the chat last open was: its project", function()
 	app:frames(30)
 	expect(app:state("shell_route_path")).to_be("/")
 	expect(app:state("shell_project")).to_be("borealis")
-	-- Another chat, another project, cmd+n.
 	app:click(`{SIDE} >> role:button "Fix the build"`)
 	app:frames(30)
 	app:command("shell.new_chat")
 	app:frames(30)
 	expect(app:state("shell_project")).to_be("atlas")
-	-- The sidebar's filter wins over the chat last open.
 	app:click(`{SIDE} >> role:button "Ship the release"`)
 	app:frames(30)
 	app:set_state("screens/shell/sidebar.luau::shell_sidebar_show_project_filter", true)
@@ -957,7 +856,6 @@ end)
 
 test("the title bar's session details toggle shows the lanes, says which way it goes, and counts what runs", function()
 	local app = open()
-	-- (The card and its button are off by default: on here.)
 	app:set_state("chat_lanes_enabled", true)
 	app:frames(5)
 	expect(app:tree("#titlebar"):find("Show session details", 1, true)).to_be(nil)
@@ -968,7 +866,6 @@ test("the title bar's session details toggle shows the lanes, says which way it 
 	app:frames(20)
 	expect(app:state("chat_lanes_shown")).to_be(true)
 	expect(app:tree("#titlebar"):find("Hide session details", 1, true) ~= nil).to_be(true)
-	-- Three subagents under it: counted on the button.
 	app:command("subagents_3")
 	app:frames(20)
 	local count = false
@@ -986,23 +883,17 @@ test("the palette finds the session's files once typing pauses, under Files, and
 	app:frames(20)
 	app:command("shell.palette")
 	app:frames(20)
-	-- One letter: no search.
 	app:type('role:textbox "Search"', "r")
 	app:frames(5)
 	expect(app:wait('#palette-list >> role:option "README.md"', { timeout_ms = 300 })).to_be(false)
 	app:type('role:textbox "Search"', "e")
 	expect(app:wait('#palette-list >> role:option "README.md"', { timeout_ms = 3000 })).to_be(true)
-	-- (A folder isn't something it opens.)
 	expect(node(app, "#palette-list", "option", "docs")).to_be_nil()
-	-- Its Files scope (⌘4, as Zeron's): the files alone. (All of them
-	-- here: unscoped, commands matching "re", Reload Zeron among them,
-	-- come first and can push a file below the list's fold.)
 	app:key("cmd+4")
 	app:frames(20)
 	expect(node(app, "#palette-list", "option", "Ship the release")).to_be_nil()
 	expect(node(app, "#palette-list", "option", "README.md")).never.to_be_nil()
 	expect(node(app, "#palette-list", "option", "GUIDE.md")).never.to_be_nil()
-	-- Enter: the file, in the session's panel.
 	app:key("Enter")
 	app:frames(40)
 	expect(app:wait('#shell-files >> "README.md"', { timeout_ms = 3000 })).to_be(true)
@@ -1012,7 +903,6 @@ test("with nothing typed the palette lists the session's recent files, those ope
 	local app = open()
 	app:click(`{SIDE} >> role:button "Fix the build"`)
 	app:frames(20)
-	-- (Recent files head the list: its first files are theirs.)
 	local function files_in_order(): { string }
 		local out = {}
 		for line in app:tree("#palette-list"):gmatch("[^\n]+") do
@@ -1026,10 +916,7 @@ test("with nothing typed the palette lists the session's recent files, those ope
 	app:command("shell.palette")
 	expect(app:wait('#palette-list >> "Recent files"', { timeout_ms = 3000 })).to_be(true)
 	expect(files_in_order()[1]).to_be("README.md")
-	-- (Its list is there as the palette starts fading in: frames until it
-	-- shows, its field with it.)
 	app:frames(10)
-	-- GUIDE.md opened in the panel (from the palette): it leads the next time.
 	app:type('role:textbox "Search"', "gu")
 	expect(app:wait('#palette-list >> role:option "GUIDE.md"', { timeout_ms = 3000 })).to_be(true)
 	app:key("cmd+4")
@@ -1054,17 +941,12 @@ test("the palette's In Files lists lines found in the session's files, with thei
 	local list = app:tree("#palette-list")
 	expect(list:find('"In Files"', 1, true) ~= nil).to_be(true)
 	expect(list:find('"README.md:1"', 1, true) ~= nil).to_be(true)
-	-- (Its file names first, then what's in them.)
 	expect(list:find('"Files"', 1, true) < list:find('"In Files"', 1, true)).to_be(true)
 end)
 
--- At the sidebar's foot: you open your profile, chosen while it's open;
--- settings' own button beside you opens them, on while they're open, and a
--- press again leaves them. The settings window has the same foot.
 test("the foot's you opens your profile, and its settings button toggles settings", function()
 	local app = open()
 	app:frames(20)
-	-- Settings' button (a toggle): open, on, then off again.
 	expect(app:tree("#shell-sidebar")).to_contain('checkbox "Settings"')
 	app:click('#shell-sidebar >> role:checkbox "Settings"')
 	app:frames(20)
@@ -1075,19 +957,14 @@ test("the foot's you opens your profile, and its settings button toggles setting
 	app:click('#settings-nav >> role:checkbox "Settings"')
 	app:frames(20)
 	expect(app:has("#settings-nav")).to_be(false)
-	-- You: your profile.
 	app:click('#shell-sidebar >> role:button "Local"')
 	app:frames(20)
 	expect(app:has("#settings-nav")).to_be(true)
 	expect(app:tree()).to_contain('heading "Account"')
-	-- (Signed out, the page shows the card yours will be: a headless host
-	-- draws no WebP art, and says so. Nothing else may go wrong.)
 	local err = app:error()
 	expect(err == nil or string.find(err, "WebP is not supported", 1, true) ~= nil).to_be(true)
 end)
 
--- Searching settings puts its results where the pages were; you and
--- settings' button stay at the list's foot, where they always are.
 test("a settings search keeps the foot's you and settings at the foot", function()
 	local app = open()
 	app:resize(1200, 800)

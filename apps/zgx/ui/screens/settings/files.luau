@@ -1,8 +1,4 @@
--- Settings → Files: how the files pane edits and lists, the shipping app's
--- Files (crates/ui settings/files.rs), its defaults too: autosave off (and,
--- on, 900 ms after the typing stops), no wrapping, dotfiles and ignored
--- files left out of the tree. This Mac's preferences (prefs.luau), read by
--- the files pane (screens/files: its viewer and its tree) as they change.
+-- Settings → Files: how the files pane edits and lists, the shipping app's Files (crates/ui settings/files.rs), its defaults too: autosave off (and, on, 900 ms af
 
 local ds = require("@ds")
 local prefs = require("@app/screens/settings/prefs")
@@ -31,8 +27,6 @@ function M.view(): Node
 		ds.Settings.Section {
 			title = ui.t("settings.files.editor"),
 			ds.Settings.Group {
-				-- The delay hangs off Autosave: shown while it's on (one row
-				-- of the card, the rule between them coming and going with it).
 				ui.column {
 					w_full = true,
 					row("autosave", {

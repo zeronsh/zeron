@@ -4,8 +4,6 @@ use crate::HarnessError;
 
 pub(super) fn home() -> Result<PathBuf, HarnessError> {
     let cwd = std::env::current_dir()?;
-    // sign-in starts in home; anchor every launch there so project cwd changes
-    // cannot switch the settings and credentials used after authentication.
     let child_cwd = std::env::var_os("HOME")
         .map(|home| cwd.join(home))
         .unwrap_or(cwd);
@@ -126,7 +124,6 @@ pub(super) fn passwd_entry(name: Option<&str>) -> Result<(String, PathBuf), Harn
     loop {
         let mut entry = std::mem::MaybeUninit::<libc::passwd>::uninit();
         let mut result = std::ptr::null_mut();
-        // reentrant lookups keep other auth tasks from overwriting the returned strings.
         let status = unsafe {
             match &name {
                 Some(name) => libc::getpwnam_r(
@@ -154,7 +151,6 @@ pub(super) fn passwd_entry(name: Option<&str>) -> Result<(String, PathBuf), Harn
                 "cannot resolve GEMINI_HOME through the user database; set an absolute path".into(),
             ));
         }
-        // a successful lookup initializes entry; its strings live in buffer until copied.
         let (username, home) = unsafe {
             let entry = entry.assume_init();
             if entry.pw_name.is_null() || entry.pw_dir.is_null() {

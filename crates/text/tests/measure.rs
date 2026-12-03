@@ -1,5 +1,3 @@
-//! Measurement ground truth, the width cache, and the fallback measurer.
-
 mod common;
 
 use std::sync::Arc;
@@ -17,7 +15,6 @@ fn thread_safety() {
     assert_send::<WidthCache>();
 }
 
-/// Independent rustybuzz shaping, the ground truth `prepare` must reproduce.
 fn shaped(face_file: &str, size: f32, text: &str) -> f32 {
     let data = font_bytes(face_file);
     let face = rustybuzz::Face::from_slice(&data, 0).unwrap();
@@ -42,7 +39,6 @@ fn widths_match_rustybuzz_ground_truth() {
         assert_close(got, shaped("Geist.ttf", 15.0, text), text);
     }
     let got = fx.width("fn main() -> i32", fx.mono);
-    // mono has ligatures off; plain shaping may differ only if the face had liga for this text
     assert!(got > 0.0);
     assert_eq!(
         fx.fallback_calls(),
@@ -102,7 +98,6 @@ fn letter_spacing_is_per_grapheme() {
         let ls = fx.width(text, spaced);
         assert_close(ls, base + 2.0 * graphemes as f32, text);
     }
-    // per-grapheme split advances carry the spacing too: at width 0 each grapheme is a line
     let spans = [Span::new(0..5, spaced)];
     let p = fx.prep_spans("hello", &spans, PrepareOptions::default());
     let lines = p.lines(0.0);
@@ -125,7 +120,6 @@ fn grapheme_advances_sum_to_the_shaped_run() {
         let lines = p.lines(0.0);
         let sum: f32 = lines.iter().map(|l| l.width).sum();
         assert_close(sum, fx.width(text, fx.sans), text);
-        // and splitting at any width tiles the run
         for w in [10.0, 20.0, 35.0] {
             let sum: f32 = p.lines(w).iter().map(|l| l.width).sum();
             assert_close(sum, fx.width(text, fx.sans), text);
@@ -144,10 +138,8 @@ fn fallback_only_for_uncovered_text_and_cached() {
     for t in &log {
         assert!(!t.is_ascii(), "covered text reached the fallback: {t:?}");
     }
-    // deterministic fallback widths flow into layout: 😀 is 1em
     let emoji_line = fx.prep("😀");
     assert_close(emoji_line.max_content_width(), 15.0, "fallback width used");
-    // everything is cached now: preparing again makes no calls
     let before = fx.fallback_calls();
     let p2 = fx.prep(text);
     assert_eq!(fx.fallback_calls(), before);
@@ -165,7 +157,6 @@ fn emoji_presentation_forces_fallback() {
 #[test]
 fn fallback_graphemes_split_proportionally() {
     let mut fx = Fixture::new();
-    // One long uncovered word (no break opportunities inside).
     let word = "مرحبامرحبامرحبامرحبا";
     let p = fx.prep(word);
     let total = p.max_content_width();
@@ -213,7 +204,6 @@ fn cache_rebinds_to_a_different_book() {
     let mut other = FontBook::new();
     let face = other.add_face(font_bytes("GeistMono.ttf")).unwrap();
     let style = other.add_style(face, 30.0, StyleOptions::default());
-    // Same StyleId(0) in a different book must not reuse the old widths.
     assert_eq!(style, StyleId(0));
     let spans = [Span::new(0..4, style)];
     let p = prepare(

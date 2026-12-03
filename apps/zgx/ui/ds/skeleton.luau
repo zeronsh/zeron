@@ -1,10 +1,3 @@
--- A skeleton: where something is still on its way, its shape held in a
--- quiet wash that breathes, so a page keeps its layout as it loads and
--- nothing jumps when the real thing arrives.
---
--- `Skeleton { w = 120 }` a line of text; `h`, `rounded` for anything else;
--- `Skeleton.Row {}` a list row's shape, its lead and two lines.
-
 local M = {}
 
 export type Props = { w: any?, h: number?, w_full: boolean?, grow: number?, rounded: string? }
@@ -23,11 +16,6 @@ function M.Bar(props: Props): Node
 	}
 end
 
--- A row of a settings group or a list: `lead` (points) for its tile, the
--- lines' widths (`line = 0` for a row with one line), and something at its
--- end. Each bar stands in its line's own height (a Settings.Row's name on
--- its line, its description on the next), so the row is as tall as the one
--- that replaces it and nothing moves when it does.
 function M.Row(props: { lead: number?, title: number?, line: number?, trail: number? }): Node
 	local lead = props.lead or 32
 	return ui.row {

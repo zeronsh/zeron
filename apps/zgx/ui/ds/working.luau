@@ -1,22 +1,9 @@
--- That an agent is working on a reply, as Zeron's transcript says it under
--- the turn: the working loader, a word for it ("Noodling…") that rolls to
--- another every seven seconds, and how long it has been at it.
---
--- `Working { since = seconds }`: `since` in `ui.now() / 1000` seconds, when
--- the turn began (or a function of it); `seed` picks where the words start
--- (a chat's own). `sending`: the message is on its way, its turn not yet
--- begun: "Sending…" and no clock, as Zeron's trailer bridges that gap
--- (transcript.rs `sending_bridge`); the word and the clock start with the
--- turn.
-
 local RollText = require("@self/roll_text")
 local status = require("@self/status")
 local locale = require("@self/locale")
 
 export type Props = { since: number | () -> number, seed: number?, sending: (() -> boolean)? }
 
--- Zeron's words (transcript.rs, `FLAVOUR_WORDS`, their keys), each held
--- this long.
 local WORDS = {
 	"ds.working.words.zeroning",
 	"ds.working.words.thinking",
@@ -44,8 +31,6 @@ local ROTATE = 7
 
 return ui.component(function(props: Props): Node
 	local now = ui.use_state(ui.now() / 1000)
-	-- Once a second: the clock shows whole seconds, and the word turns on
-	-- one of them.
 	ui.every(1000, function()
 		now:set(ui.now() / 1000)
 	end)

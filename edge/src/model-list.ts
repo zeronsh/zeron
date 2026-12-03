@@ -2,15 +2,6 @@ import type { Env } from "./env";
 import { json } from "./http";
 import staging from "./models/staging-v1.json";
 
-/**
- * GET/HEAD /models/v1.json: the hosted model list engines lay over their
- * built-in model catalogs (crates/engine/src/hosted_models.rs has the format,
- * the checks and the merge rules). Public: it names models, nothing else.
- *
- * `MODEL_LIST` picks the list this deployment serves; only "staging" exists
- * (src/models/staging-v1.json). Unset (production today) ⇒ 404, which engines
- * read as "no list": the built-in catalog alone.
- */
 const LISTS: Record<string, unknown> = { staging };
 
 export async function modelListRoute(request: Request, env: Env, url: URL): Promise<Response | null> {

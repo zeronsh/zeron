@@ -1,6 +1,3 @@
-//! The demo workspace: devices, projects, chats (pinned, sectioned,
-//! projectless, child, archived), live statuses, and PRs in every state.
-
 use chrono::Utc;
 use zeron_doc::RegistryDoc;
 use zeron_proto::{
@@ -35,18 +32,11 @@ pub(crate) struct DemoChat {
     pub seen: bool,
     pub archived: bool,
     pub parent: Option<&'static str>,
-    /// Its agent's turn ended into a wait on a background process (the
-    /// command): it reads as Waiting.
     pub waiting_on: Option<&'static str>,
-    /// Put to sleep (the Activity view): until this far from now (ms; past,
-    /// it has woken), put to sleep this long ago.
     pub sleep: Option<(i64, i64)>,
-    /// A child its parent's agent delegated to ([`ChildKind::Subagent`]).
     pub delegated: bool,
 }
 
-/// What a parent waits on: its delegated children still at work (working,
-/// or asking the person).
 fn waiting_on_children(parent: &str, all: &[DemoChat], now: i64) -> Option<SessionWaiting> {
     let open: Vec<&DemoChat> = all
         .iter()
@@ -239,7 +229,6 @@ pub(crate) fn chats() -> Vec<DemoChat> {
             last_ago_ms: 5 * DAY,
             created_ago_ms: 6 * DAY,
             sleep: Some((3 * HOUR, 2 * HOUR)),
-            // Started without picking a model: it runs the default.
             model: "",
             ..chat(
                 "chat-blog",
@@ -249,9 +238,6 @@ pub(crate) fn chats() -> Vec<DemoChat> {
                 "## Outline",
             )
         },
-        // Background delegation: a parent that handed work to four
-        // subagents and waits on the three still open: one on another device
-        // asking to run a command, one asking a question.
         DemoChat {
             last_ago_ms: 3 * MIN,
             created_ago_ms: 20 * MIN,
@@ -400,7 +386,6 @@ pub(crate) fn spaces(now: i64) -> Vec<Space> {
         };
     let zeron = |mut space: Space| {
         space.repository_id = Some("github.com/zeronsh/zeron".into());
-        // Cloud reaches it in the demo (its fixture repositories).
         space.github_repo = Some("acme/web".into());
         space
     };
@@ -421,7 +406,6 @@ pub(crate) fn spaces(now: i64) -> Vec<Space> {
             true,
             9 * DAY,
         )),
-        // A second clone of the same repository on the VPS.
         zeron(space(
             "space-zeron-vps",
             VPS,
@@ -498,15 +482,12 @@ pub(crate) fn devices(self_id: &str, self_name: &str, now: i64) -> Vec<Device> {
     ]
 }
 
-/// Devices whose presence the demo keeps fresh.
 pub(crate) const ONLINE: &[&str] = &[MAC, VPS];
 
 pub(crate) struct Seeded {
     pub change_requests: Vec<CheckoutChangeRequestStatus>,
 }
 
-/// Write the whole dataset into the replica (as local writes, which the
-/// local-only demo replica folds straight into its rows).
 pub(crate) fn seed(
     doc: &mut RegistryDoc,
     fixture: DemoFixture,

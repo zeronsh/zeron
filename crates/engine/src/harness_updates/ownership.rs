@@ -1,24 +1,9 @@
-//! Who owns an installed agent CLI, judged from where its launcher resolves
-//! and where it really lives — never from what its own updater would guess.
-//!
-//! A CLI shipped as an npm package can be installed by npm, pnpm, bun, yarn
-//! or Volta, pinned by mise, or sit inside some project's `node_modules`.
-//! Its self-updater (`claude update`, `pi update --self`, …) reinstalls with
-//! whatever npm it finds, which may be another Node's, writing a second copy
-//! the launcher never runs. So an install is updated by the package manager
-//! that owns it, into the place it lives; one zeron can't prove is left to
-//! the user, with the reason.
-
 use std::path::{Path, PathBuf};
 
 use zeron_proto::HarnessId;
 
-/// A version-manager wrapper script is a few lines; anything larger is a
-/// real launcher.
 const MISE_WRAPPER_MAX_BYTES: u64 = 16 * 1024;
 
-/// The npm package an agent CLI ships as, when it ships as one. OpenCode's
-/// package follows the installed generation (see `opencode_release_package`).
 pub(super) fn npm_package(harness: HarnessId, installed: Option<&str>) -> Option<&'static str> {
     match harness {
         HarnessId::ClaudeCode => Some("@anthropic-ai/claude-code"),
@@ -29,30 +14,23 @@ pub(super) fn npm_package(harness: HarnessId, installed: Option<&str>) -> Option
     }
 }
 
-/// The package manager owning an npm-packaged CLI.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum PackageOwner {
-    /// `npm install -g` into this prefix (the one the package really lives in).
     Npm {
         prefix: PathBuf,
     },
     Pnpm,
     Bun,
     Yarn,
-    /// Volta's shim, with `volta_home` holding the package's image.
     Volta {
         volta_home: PathBuf,
     },
-    /// Inside some project's `node_modules`: that project owns it.
     Project,
 }
 
-/// How an install must be updated, when zeron can't do it itself.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Manual {
-    /// A mise-managed tool: its version is pinned in mise's config.
     Mise,
-    /// A copy inside a project's `node_modules`.
     Project,
 }
 
@@ -70,20 +48,14 @@ impl Manual {
     }
 }
 
-/// An update zeron can run for a package-managed install.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct PackageUpdate {
     pub program: PathBuf,
     pub args: Vec<String>,
-    /// The installation owner's lock key: one updater per owner at a time.
     pub owner: String,
-    /// What the owner's tool needs to find that install, which a Finder- or
-    /// service-launched engine's environment lacks, and what stops it asking.
     pub env: Vec<(String, String)>,
 }
 
-/// `/`-separated and ASCII-lowercased: byte offsets stay valid against the
-/// original, so a match can slice the original-case path.
 fn slash(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
 }
@@ -92,9 +64,6 @@ fn real(path: &Path) -> PathBuf {
     plain(std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()))
 }
 
-/// Where the CLI behind `resolved` really lives. On Windows a PATH lookup
-/// finds npm's `.cmd` shim (`%APPDATA%\npm\claude.cmd`), which isn't inside
-/// any package: the file the shim runs is.
 pub(super) fn real_target(resolved: &Path) -> PathBuf {
     match zeron_harness::process::npm_shim_target(resolved) {
         Some(target) if target.exists() => real(&target),
@@ -102,8 +71,6 @@ pub(super) fn real_target(resolved: &Path) -> PathBuf {
     }
 }
 
-/// Windows' canonical paths are verbatim (`\\?\C:\…`), which npm and
-/// friends don't take as a `--prefix`: the same path, spelled plainly.
 fn plain(path: PathBuf) -> PathBuf {
     let text = path.to_string_lossy();
     match text.strip_prefix(r"\\?\") {
@@ -112,14 +79,10 @@ fn plain(path: PathBuf) -> PathBuf {
     }
 }
 
-/// Whether mise owns this launcher: a mise shim or install path, mise's own
-/// binary behind a shim (also when Homebrew installed mise), or a wrapper
-/// script that hands over to `mise exec`.
 pub(super) fn mise_managed(resolved: &Path) -> bool {
     let real = real(resolved);
     let paths = [slash(resolved), slash(&real)].map(|p| p.to_ascii_lowercase());
     if paths.iter().any(|p| {
-        // Globals under mise's own Node belong to that Node's npm.
         (p.contains("/mise/installs/") && !p.contains("/mise/installs/node/"))
             || p.contains("/mise/shims/")
     }) {
@@ -155,9 +118,6 @@ fn is_mise_wrapper(path: &Path) -> bool {
             })
 }
 
-/// Who owns `resolved` (the launcher as found) as an install of `package`,
-/// `None` when it isn't package-managed at all (a vendor's native install,
-/// a system package) and the caller's other rules apply.
 pub(super) fn package_owner(resolved: &Path, package: &str) -> Option<PackageOwner> {
     let real = real_target(resolved);
     let paths = [slash(resolved), slash(&real)];
@@ -195,9 +155,6 @@ pub(super) fn package_owner(resolved: &Path, package: &str) -> Option<PackageOwn
     None
 }
 
-/// Volta links `<VOLTA_HOME>/bin/<cmd>` to its `volta-shim`, which picks the
-/// package at run time; the package's image directory proves Volta installed
-/// this one.
 fn volta_home(resolved: &Path, real: &Path, package: &str) -> Option<PathBuf> {
     let shim = real.file_name()?.to_str()?.trim_end_matches(".exe");
     if shim != "volta-shim" {
@@ -211,11 +168,6 @@ fn volta_home(resolved: &Path, real: &Path, package: &str) -> Option<PathBuf> {
     image.is_dir().then_some(home)
 }
 
-/// The global prefix `package` was installed into, read off its real path:
-/// `<prefix>/lib/node_modules/<package>/…` (Unix) or
-/// `<prefix>/node_modules/<package>/…` (Windows). A prefix that is itself
-/// inside `node_modules` is a nested (project) install, not a global one; so
-/// is a mise tool that isn't Node (mise's npm backend mimics the layout).
 fn npm_prefix(real: &str, package: &str) -> Option<PathBuf> {
     let lower = real.to_ascii_lowercase();
     let segment = if cfg!(windows) {
@@ -234,10 +186,6 @@ fn npm_prefix(real: &str, package: &str) -> Option<PathBuf> {
     Some(PathBuf::from(if at == 0 { "/" } else { &real[..at] }))
 }
 
-/// The update command for a package-managed install, installing
-/// `package@tag`. `pnpm_version` is pnpm's own version when the owner is
-/// pnpm (10.4+ needs the build of the package approved on the command line,
-/// and older pnpm rejects the flag).
 pub(super) fn package_update(
     owner: &PackageOwner,
     resolved: &Path,
@@ -256,8 +204,6 @@ pub(super) fn package_update(
         .collect::<Vec<_>>();
     Ok(match owner {
         PackageOwner::Npm { prefix } => {
-            // The prefix's own npm first: another Node's npm would install
-            // with its own engine and defaults.
             let near = if cfg!(windows) {
                 vec![prefix.clone()]
             } else {
@@ -270,9 +216,6 @@ pub(super) fn package_update(
                     "-g".into(),
                     "--prefix".into(),
                     prefix.to_string_lossy().into_owned(),
-                    // npm 12 skips install scripts unless allowed (exiting 0
-                    // with the package's postinstall never run); older npm
-                    // only warns about the unknown option.
                     format!("--allow-scripts={package}"),
                     "--include=optional".into(),
                     "--no-audit".into(),
@@ -292,23 +235,15 @@ pub(super) fn package_update(
                 args.push(format!("--allow-build={package}"));
             }
             args.push(spec);
-            // pnpm finds its global install through `PNPM_HOME`, set by the
-            // user's shell and missing from a Finder launch: without it `add
-            // -g` fails ("no global bin directory") or installs somewhere the
-            // launcher isn't. Its global bin directory is where the launcher is.
             let home = real(resolved)
                 .parent()
                 .map(Path::to_path_buf)
                 .or_else(|| launcher_dir.first().cloned());
             let mut env = vec![
-                // Asked when the global store moved; with nobody to answer
-                // pnpm fails, so say yes up front.
                 ("npm_config_confirm_modules_purge".into(), "false".into()),
             ];
             if let Some(home) = &home {
                 env.push(("PNPM_HOME".into(), home.to_string_lossy().into_owned()));
-                // …and refuses to install unless that directory is on PATH
-                // (put ahead of the child's PATH, see `run_command_output_watched`).
                 env.push(("PATH".into(), home.to_string_lossy().into_owned()));
             }
             let mut near = launcher_dir.clone();
@@ -321,8 +256,6 @@ pub(super) fn package_update(
             }
         }
         PackageOwner::Bun => {
-            // `<BUN_INSTALL>/bin/<cli>`: bun's global install is that
-            // `BUN_INSTALL`'s, which a Finder launch doesn't have set.
             let bun_install = launcher_dir
                 .first()
                 .filter(|dir| dir.file_name().is_some_and(|name| name == "bin"))
@@ -364,8 +297,6 @@ fn version_at_least(version: &str, minimum: &[u64]) -> bool {
     numbers.as_slice() >= minimum
 }
 
-/// `name` in `near` first, then on the engine's PATH, then on the login
-/// shell's PATH (an app launched from the Dock has a minimal PATH).
 fn find_program(name: &str, near: &[PathBuf]) -> Option<PathBuf> {
     let names: Vec<String> = if cfg!(windows) {
         ["cmd", "exe", "ps1"]
@@ -407,7 +338,6 @@ mod tests {
                 prefix: "/opt/homebrew".into()
             })
         );
-        // Homebrew's Node keeps its globals in its keg: that's npm's install.
         assert_eq!(
             owner(
                 "/opt/homebrew/Cellar/node/24.1.0/lib/node_modules/@anthropic-ai/claude-code/cli.js"
@@ -416,7 +346,6 @@ mod tests {
                 prefix: "/opt/homebrew/Cellar/node/24.1.0".into()
             })
         );
-        // Globals under mise's own Node are that npm's.
         assert_eq!(
             owner(
                 "/home/u/.local/share/mise/installs/node/22.4.0/lib/node_modules/@anthropic-ai/claude-code/cli.js"
@@ -438,7 +367,6 @@ mod tests {
             owner("/home/u/.config/yarn/global/node_modules/@anthropic-ai/claude-code/cli.js"),
             Some(PackageOwner::Yarn)
         );
-        // Some other package's dependency, or a project's copy.
         assert_eq!(
             owner(
                 "/opt/homebrew/lib/node_modules/some-tool/node_modules/@anthropic-ai/claude-code/cli.js"
@@ -449,10 +377,7 @@ mod tests {
             owner("/work/app/node_modules/.bin/claude"),
             Some(PackageOwner::Project)
         );
-        // A vendor's native install isn't package-managed.
         assert_eq!(owner("/home/u/.local/bin/claude"), None);
-        // Nothing real can answer here: this box's own /usr/local/bin/codex
-        // may well be an npm install.
         assert_eq!(owner("/usr/local/bin/zeron-test-no-such-cli"), None);
     }
 
@@ -485,7 +410,6 @@ mod tests {
         )
         .unwrap();
         assert!(!mise_managed(&plain));
-        // mise itself behind a shim (here: installed by Homebrew).
         let keg = dir.path().join("Cellar/mise/2025.1.0/bin");
         std::fs::create_dir_all(&keg).unwrap();
         std::fs::write(keg.join("mise"), vec![0u8; 64 * 1024]).unwrap();

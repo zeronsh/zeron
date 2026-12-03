@@ -1,15 +1,3 @@
-/**
- * Muse Code's Meta sign-ins (`muse`): the whole `auth.json` Muse writes
- * (file-backed). Its `providers.meta` login, as Muse 1.4 writes it, is
- * `{access_token, api_key, api_base_url, obtained_via, mechanism,
- * user_full_name, user_email}`: no refresh token and no expiry — Muse mints
- * its model keys (`api_key`) from the access token and refreshes nothing.
- * So the vault keeps the document as it came and never refreshes it; an
- * expiry, where the login names one (`expires_at` Unix seconds, or the
- * token's JWT `exp`), turns the account `needs_reconnect` then. Machines get
- * the document back with any refresh token emptied, and grants expire
- * hourly so a disconnect reaches them within the hour.
- */
 import { keyId } from "../crypto";
 import { utf8 } from "../encoding";
 import { jwtExpMs } from "../jwt";
@@ -20,12 +8,10 @@ const MAX_DOCUMENT = 32 * 1024;
 export interface MuseSecret {
   readonly document: Record<string, unknown>;
   readonly accessToken: string;
-  /** Unix ms; absent when the login names no expiry (Muse 1.4's don't). */
   readonly expiresAt?: number;
   readonly email?: string;
 }
 
-/** `value` with every `refresh_token` string emptied, however deep. */
 export const withoutRefreshTokens = (value: unknown): unknown => {
   if (Array.isArray(value)) return value.map(withoutRefreshTokens);
   if (!isObject(value)) return value;

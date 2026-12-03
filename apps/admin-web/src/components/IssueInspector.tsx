@@ -136,7 +136,6 @@ export function IssueInspector(props: IssueInspectorProps) {
   const [mutatingStatus, setMutatingStatus] = createSignal(false);
   const [deleteOpen, setDeleteOpen] = createSignal(false);
 
-  // Reset occurrence index and notes draft whenever the inspected issue changes
   createEffect(
     () => props.detail?.issue,
     (issue, prev) => {
@@ -283,7 +282,6 @@ export function IssueInspector(props: IssueInspectorProps) {
       >
           {(cur) => (
             <>
-              {/* Sticky Header */}
               <div class="inspector-head">
                 <div class="inspector-head-row">
                   <div class="inspector-title-group">
@@ -471,7 +469,6 @@ export function IssueInspector(props: IssueInspectorProps) {
                 </div>
               </div>
 
-              {/* Occurrence Stepper */}
               <Show when={currentEvent()}>
                 {(ev) => (
                   <div class="occurrence-bar">
@@ -524,7 +521,6 @@ export function IssueInspector(props: IssueInspectorProps) {
                 )}
               </Show>
 
-              {/* Inspector Tabs */}
               <Tabs
                 class="inspector-tabs"
                 value={activeTab()}
@@ -548,7 +544,6 @@ export function IssueInspector(props: IssueInspectorProps) {
                   <TabsIndicator />
                 </TabsList>
 
-                {/* Tab: Trace & Notes */}
                 <TabsPanel value="trace">
                   <div class="detail-section">
                     <div class="detail-section-head">
@@ -669,7 +664,6 @@ export function IssueInspector(props: IssueInspectorProps) {
                     </Show>
                   </div>
 
-                  {/* Operator Notes */}
                   <div class="detail-section">
                     <div class="detail-section-head">
                       <span class="detail-section-title">Operator notes</span>
@@ -700,7 +694,6 @@ export function IssueInspector(props: IssueInspectorProps) {
                   </div>
                 </TabsPanel>
 
-                {/* Tab: Breadcrumbs */}
                 <TabsPanel value="breadcrumbs">
                   <Show
                     when={breadcrumbs().length > 0}
@@ -730,7 +723,6 @@ export function IssueInspector(props: IssueInspectorProps) {
                   </Show>
                 </TabsPanel>
 
-                {/* Tab: Context & Metadata */}
                 <TabsPanel value="context">
                   <div class="detail-section">
                     <div class="detail-section-head">
@@ -820,7 +812,6 @@ export function IssueInspector(props: IssueInspectorProps) {
                   </Show>
                 </TabsPanel>
 
-                {/* Tab: Impact (Users & Breakdowns) */}
                 <TabsPanel value="impact">
                   <div class="detail-section">
                     <div class="detail-section-head">
@@ -904,7 +895,6 @@ export function IssueInspector(props: IssueInspectorProps) {
                 </TabsPanel>
               </Tabs>
 
-              {/* Accessible AlertDialog for Delete Confirmation */}
               <AlertDialog
                 open={deleteOpen()}
                 onOpenChange={setDeleteOpen}

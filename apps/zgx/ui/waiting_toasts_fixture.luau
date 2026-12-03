@@ -1,14 +1,7 @@
--- What's waiting for you to allow it, in the window's corner
--- (screens/plugins/waiting): the shell (ui/shell_fixture.luau, as it is) with
--- screens/plugins loaded, the host's lists made up here and the host's
--- windows stubbed. `ui.command`s change the lists as the engine would. What
--- tests/waiting_toasts.test.luau and src/waiting_toast_tests.rs drive.
-
 local node = require("./shell_fixture")
 local plugins = require("@app/screens/plugins/state")
 local templates = require("@app/screens/templates/state")
 
--- What Review asked of the host, in order.
 local calls = ui.state("waiting_calls", {} :: { string })
 local function called(what: string)
 	local list = table.clone(calls:peek())
@@ -68,7 +61,6 @@ command("waiting.five", function()
 		plugin("notes", "Notes"),
 	}
 end)
--- One of the five dealt with.
 command("waiting.five_less", function()
 	publish {
 		plugin("cua", "Cua"),
@@ -78,22 +70,18 @@ command("waiting.five_less", function()
 		plugin("notes", "Notes"),
 	}
 end)
--- Two plugins with the one name: a notice each.
 command("waiting.twins", function()
 	publish { plugin("cua", "Cua"), plugin("cua-two", "Cua") }
 end)
--- Dealt with, however it ended; both on, or one declined.
 command("waiting.allow_cua", function()
 	publish { plugin("cua", "Cua", "on"), plugin("random-number", "Random Number") }
 end)
 command("waiting.decline_random", function()
 	publish { plugin("cua", "Cua"), plugin("random-number", "Random Number", "off") }
 end)
--- Cua again, as a new version.
 command("waiting.change_cua", function()
 	publish { plugin("cua", "Cua", nil, "cua-2"), plugin("random-number", "Random Number") }
 end)
--- Not there yet (the engine not answered).
 command("waiting.none", function()
 	publish {}
 end)
@@ -111,19 +99,16 @@ command("waiting.template_done", function()
 	pending {}
 end)
 
--- Settings → Plugins, where each has its own Review.
 command("waiting.plugins_page", function()
 	require("@app/screens/shell/route").settings("plugins")
 end)
 
--- A toast whose action is a function: this load's alone.
 local toast = require("@ds/toast")
 command("waiting.function_toast", function()
 	toast.show { title = "Branch deleted", duration = 0, action = { label = "Undo", run = function()
 		called("undo")
 	end } }
 end)
--- And one asking for an action no module declared.
 command("waiting.unknown_action", function()
 	toast.show { title = "Nowhere", duration = 0, action = { label = "Go", run = "nowhere" } }
 end)

@@ -1,22 +1,3 @@
-//! Allowing a plugin, in a window of its own: `ui/consent.luau` on a host
-//! with no plugins and no templates, the only one holding `plugins.decide`
-//! and `plugins.sign`. The main window's scripts, which plugins and your
-//! templates may stand in for, can open it (`plugins.review`) but never
-//! answer it.
-//!
-//! A plugin on another of your devices (Settings → Plugins' switcher) is
-//! shown here as that device's engine lists it, named for that device, and
-//! allowed or turned down from here: the review and the decision go to its
-//! engine (`targetDeviceId`), which mints the review for this device alone
-//! and allows it there alone (each device asks for itself). Signing ("It's
-//! mine") stays this device's: it's with this device's key.
-//!
-//! What a sheet shows is what's decided: its Allow carries a review the
-//! host mints from the engine for the plugin at the hash shown
-//! (`ReviewPlugin`), taken only once the sheet has shown a moment
-//! (`ARMED`), and a plugin's own words reach it bounded and plain
-//! (`bounded`).
-
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -29,30 +10,20 @@ use super::{Bridge, json_value, remote};
 use crate::auth::text;
 use crate::engine;
 
-/// The window, in points: room for a plugin's name and a handful of lines.
 const SIZE: (f64, f64) = (460., 540.);
 
-/// Another device: its id and its name.
 type On = Option<(String, String)>;
 
-/// How long a sheet shows before the host takes its Allow: a window that
-/// opened under a click mid-way never takes it. (The sheet arms its button
-/// a little later, screens/plugins/consent.luau `ARM_MS`.)
 const ARMED: Duration = Duration::from_millis(600);
 
-/// What the sheet shows of a plugin's own words, at most: a name, a
-/// version, a description, a tool's words.
 const NAME: usize = 60;
 const VERSION: usize = 32;
 const WORDS: usize = 400;
 
-/// The sheet shown now: which plugin, at which hash, since when.
 type Seen = Rc<RefCell<Option<(String, Instant)>>>;
 
 pub struct Consent {
     window: WindowHandle,
-    /// The plugin shown, by id, and the device it's on (none: this one), by
-    /// id and name.
     id: Rc<RefCell<String>>,
     on: Rc<RefCell<On>>,
     shown: Rc<RefCell<Option<Shared>>>,
@@ -64,8 +35,6 @@ impl Consent {
         self.window.close();
     }
 
-    /// What the window shows, as the list changes (a plugin that changed
-    /// while you looked shows as it is now).
     pub fn follow(&self, bridge: &Bridge) {
         if let Some(shared) = &*self.shown.borrow() {
             shared.set(shown(bridge, &self.id.borrow(), &self.on.borrow(), false, None));
@@ -74,14 +43,11 @@ impl Consent {
     }
 }
 
-/// The plugin a sheet may show: one waiting for you (or changed since).
 fn showable(bridge: &Bridge, id: &str, on: &On) -> Option<super::Item> {
     let device = on.as_ref().map(|(d, _)| d.as_str());
     bridge.item_on(device, id).filter(|i| matches!(i.status(), "pending" | "tampered"))
 }
 
-/// Notes when the sheet started showing what it shows now (a new plugin,
-/// or this one changed).
 fn see(seen: &Seen, bridge: &Bridge, id: &str, on: &On) {
     let key = showable(bridge, id, on).map(|item| key(on, &item));
     let mut seen = seen.borrow_mut();
@@ -92,14 +58,10 @@ fn see(seen: &Seen, bridge: &Bridge, id: &str, on: &On) {
     }
 }
 
-/// Which sheet: the device, the plugin and what it is now.
 fn key(on: &On, item: &super::Item) -> String {
     format!("{}/{}@{}", on.as_ref().map_or("", |(d, _)| d.as_str()), item.id(), item.hash())
 }
 
-/// `text` shown as a plugin's words: one line of what prints, no
-/// direction overrides or invisible marks (words that read as Zeron's own,
-/// "✓ Zeron", among them), at most `most` characters.
 fn plain(text: &str, most: usize) -> String {
     let mut out: String = text
         .chars()
@@ -116,14 +78,10 @@ fn plain(text: &str, most: usize) -> String {
     out
 }
 
-/// Marks that change how text around them reads but show nothing of
-/// their own: direction overrides and isolates, joiners, the BOM.
 fn invisible(c: char) -> bool {
     matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}' | '\u{061C}')
 }
 
-/// The plugin as the sheet shows it: its own words bounded and plain
-/// (`plain`), its version only if it reads as one.
 fn bounded(item: &Json) -> Json {
     let mut item = item.clone();
     let words = |v: &mut Json, most: usize| {
@@ -146,11 +104,6 @@ fn bounded(item: &Json) -> Json {
         }
     };
     tools(&mut item["tools"]);
-    // How far each program and place it names reaches, as the engine
-    // rates them (zeron-plugin-guard): a shell or interpreter, which is full
-    // control of the computer; another program that can do anything you can
-    // (git and gh are said as what they do: the runner holds them to rules of
-    // their own); a host on this device or your network.
     use zeron_plugin_guard::commands::{Risk, full_control, held_to_its_own_rules, risk};
     let programs = |list: &Json, keep: &dyn Fn(&str) -> bool| -> Json {
         json!(list.as_array().into_iter().flatten().filter_map(Json::as_str).filter(|c| keep(c)).collect::<Vec<_>>())
@@ -160,8 +113,6 @@ fn bounded(item: &Json) -> Json {
     let local = |list: &Json| -> Json {
         json!(list.as_array().into_iter().flatten().filter_map(Json::as_str).filter(|h| *h != "*" && zeron_plugin_guard::net::risky(h)).collect::<Vec<_>>())
     };
-    // A host named exactly that doesn't read as local: nothing can tell from
-    // its name where it points, so the sheet says it might be near.
     let named = |list: &Json| -> Json {
         json!(list.as_array().into_iter().flatten().filter_map(Json::as_str).filter(|h| zeron_plugin_guard::net::names_exactly(h) && !zeron_plugin_guard::net::risky(h)).collect::<Vec<_>>())
     };
@@ -198,8 +149,6 @@ fn shown(bridge: &Bridge, id: &str, on: &On, busy: bool, error: Option<&str>) ->
     Value::record(fields)
 }
 
-/// Shows plugin `id`'s sheet (on `on`, another device, or this one): in
-/// the window if it's open, else in a new one.
 pub fn review(bridge: &Rc<Bridge>, id: &str, on: On) {
     if bridge.item_on(on.as_ref().map(|(d, _)| d.as_str()), id).is_none() {
         return;
@@ -221,7 +170,6 @@ pub fn review(bridge: &Rc<Bridge>, id: &str, on: On) {
     let window = bridge.windows.open(options(), move |cx| {
         let Some(bridge) = weak.upgrade() else { return };
         let host = host(cx, &bridge, ids.clone(), ons.clone(), slot.clone(), seen_.clone());
-        // (`ZERON_ZGX_REVIEW`, development: devtools are this window's.)
         crate::serve_sheet(cx, host, "consent.luau", crate::dev::switch("ZERON_ZGX_REVIEW").is_some());
         let weak = Rc::downgrade(&bridge);
         cx.on_closed(move || {
@@ -261,17 +209,12 @@ fn host(cx: &mut WindowContext, bridge: &Rc<Bridge>, id: Rc<RefCell<String>>, on
     let window = cx.window.clone();
     host.action("close", move |_| window.close());
 
-    // Your answer: what was shown (its hash), allowed or not, on the device
-    // it's on. The window closes once that engine has it. Only of the sheet
-    // shown now, as it is (`seen`), and an Allow only once it has shown a
-    // moment (`ARMED`).
     let (weak, window, out, ons, ids, seen_) = (Rc::downgrade(bridge), cx.window.clone(), shared.clone(), on.clone(), id.clone(), seen.clone());
     host.action("plugins.decide", move |arg| {
         let Some(b) = weak.upgrade() else { return };
         let id = arg.field("id").map(text).unwrap_or_default();
         let allow = arg.field("allow").is_some_and(Value::truthy);
         let hash = arg.field("hash").map(text).unwrap_or_default();
-        // (Where the sheet shown was: the decision goes there.)
         let on = ons.borrow().clone();
         let Some(item) = showable(&b, &id, &on).filter(|item| *ids.borrow() == id && item.hash() == hash) else {
             return;
@@ -288,10 +231,6 @@ fn host(cx: &mut WindowContext, bridge: &Rc<Bridge>, id: Rc<RefCell<String>>, on
         let (weak, window, out) = (Rc::downgrade(&b), window.clone(), out.clone());
         engine::get().spawn(async move {
             let device = on.as_ref().map(|(d, _)| d.as_str());
-            // An Allow carries a review of what was shown, minted now by the
-            // engine of the device it's on (single-use, for this plugin at
-            // this hash, for this device): only this window's host holds
-            // one, never a script.
             let mut params = json!({ "id": id, "allow": allow, "hash": hash });
             if allow {
                 match mint_review(device, &id, &hash).await {
@@ -315,9 +254,6 @@ fn host(cx: &mut WindowContext, bridge: &Rc<Bridge>, id: Rc<RefCell<String>>, on
             }
         });
     });
-    // A tampered plugin's answers (this device's alone, the one shown, as
-    // it is): removed, or installed again from where it came from, which
-    // asks again from its sheet.
     let (weak, window, out, ons, ids) = (Rc::downgrade(bridge), cx.window.clone(), shared.clone(), on.clone(), id.clone());
     host.action("plugins.remove_tampered", move |arg| {
         let Some(b) = weak.upgrade() else { return };
@@ -330,7 +266,6 @@ fn host(cx: &mut WindowContext, bridge: &Rc<Bridge>, id: Rc<RefCell<String>>, on
             let Some(b) = weak.upgrade() else { return };
             match result {
                 Ok(_) => {
-                    // Its settings go with it, as Settings → Plugins' Remove.
                     b.settings.borrow_mut().forget(&id);
                     window.close();
                 }
@@ -350,17 +285,10 @@ fn host(cx: &mut WindowContext, bridge: &Rc<Bridge>, id: Rc<RefCell<String>>, on
         engine::get().spawn(async move {
             let result = engine::get().call("InstallPlugin", json!({ "reinstall": id })).await;
             let Some(b) = weak.upgrade() else { return };
-            // The sheet follows it: installed again, it waits for you as
-            // it is now (`follow`).
             let error = result.err().map(|error| said(&error, &None));
             out.set(shown(&b, &id, &None, false, error.as_deref()));
         });
     });
-    // "It's mine": signed as yours, after which it asks only for what it
-    // needs, as your own plugins do. (This device's alone: signing is with
-    // its key, so another device's sheet doesn't offer it.)
-    // (Only the plugin shown, by someone Zeron can't name, unchanged since
-    // you allowed it: never one someone else signed.)
     let (weak, out, ids) = (Rc::downgrade(bridge), shared, id);
     host.action("plugins.sign", move |arg| {
         let Some(b) = weak.upgrade() else { return };
@@ -381,7 +309,6 @@ fn host(cx: &mut WindowContext, bridge: &Rc<Bridge>, id: Rc<RefCell<String>>, on
             };
             let Some(b) = weak.upgrade() else { return };
             match result {
-                // The list follows with it as yours (or on, asking nothing).
                 Ok(_) => {
                     out.set(shown(&b, &id, &None, false, None));
                 }
@@ -394,8 +321,6 @@ fn host(cx: &mut WindowContext, bridge: &Rc<Bridge>, id: Rc<RefCell<String>>, on
     host
 }
 
-/// The tampered plugin `arg` names, if it's the one shown, as shown, on
-/// this device.
 fn tampered_shown(bridge: &Bridge, arg: &Value, on: &On, shown_id: &str) -> Option<String> {
     if on.is_some() {
         return None;
@@ -407,29 +332,19 @@ fn tampered_shown(bridge: &Bridge, arg: &Value, on: &On, shown_id: &str) -> Opti
         .map(|_| id)
 }
 
-/// Whether an Allow of the sheet `key` may be taken `now`: it's the sheet
-/// shown (on whichever device: the key names it), and it has shown `ARMED`
-/// at least.
 fn may_allow(seen: &Option<(String, Instant)>, key: &str, now: Instant) -> bool {
     seen.as_ref().is_some_and(|(shown, since)| shown == key && now.duration_since(*since) >= ARMED)
 }
 
-/// Whether "It's mine" may sign `item`: one this device holds, by someone
-/// Zeron can't name, as it was made (not changed since you allowed it).
 fn claimable(item: &super::Item) -> bool {
     item.status() == "pending" && item.json["author"]["kind"].as_str().is_none_or(|kind| kind == "unknown")
 }
 
-/// A review of plugin `id` at `hash`, from the engine of `device` (none:
-/// this one) where it's listed: what an Allow or a signing carries, so
-/// nothing but this window's host can make one.
 async fn mint_review(device: Option<&str>, id: &str, hash: &str) -> Result<String, String> {
     let answer = engine::get().call("ReviewPlugin", review_params(device, id, hash)).await?;
     answer["review"].as_str().map(str::to_string).ok_or_else(|| "review: none given".to_string())
 }
 
-/// What asks `device`'s engine (none: this one's) for a review: the device
-/// that will be asked to allow it mints it.
 fn review_params(device: Option<&str>, id: &str, hash: &str) -> Json {
     remote::addressed(device, json!({ "id": id, "hash": hash }))
 }
@@ -446,9 +361,6 @@ fn said(error: &str, on: &On) -> String {
 mod tests {
     use super::*;
 
-    /// R27: a plugin's name, version and tools' words can't pass for
-    /// Zeron's own on the sheet (a version reading "✓ Zeron", a name
-    /// turned around by a direction override, a page of words).
     #[test]
     fn a_plugin_s_words_come_to_the_sheet_bounded_and_plain() {
         let item = json!({
@@ -469,8 +381,6 @@ mod tests {
         assert_eq!(plain(&"n".repeat(200), NAME).chars().count(), NAME);
     }
 
-    /// A shell or interpreter is rated full control, git and gh neither that
-    /// nor anything, and another program as ever; what was added since too.
     #[test]
     fn the_sheet_is_told_how_far_each_program_reaches() {
         let shown = bounded(&json!({
@@ -483,8 +393,6 @@ mod tests {
         assert_eq!(shown["digest_diff"]["commands_anything"], json!(["rg"]));
     }
 
-    /// What the sheet says of a host: near, as its name reads, or named
-    /// exactly and so maybe near; `*.` and any site neither.
     #[test]
     fn the_sheet_is_told_how_each_host_reads() {
         let shown = bounded(&json!({
@@ -496,8 +404,6 @@ mod tests {
         assert_eq!(shown["digest_diff"]["network_named"], json!(["rebind.example.com"]));
     }
 
-    /// R27: Allow is taken only for the sheet shown, once it has shown a
-    /// moment: this device's, or another of yours' (the key names which).
     #[test]
     fn allow_waits_for_the_sheet_shown_on_whichever_device() {
         let since = Instant::now();
@@ -506,15 +412,11 @@ mod tests {
         assert!(may_allow(&seen, "/focus@h1", since + ARMED));
         assert!(!may_allow(&seen, "/focus@h2", since + ARMED * 2), "changed while shown");
         assert!(!may_allow(&None, "/focus@h1", since + ARMED * 2));
-        // Another device's sheet: its own key; one for this device's isn't it.
         let devbox = Some(("devbox/focus@h1".to_string(), since));
         assert!(may_allow(&devbox, "devbox/focus@h1", since + ARMED), "another of yours");
         assert!(!may_allow(&devbox, "/focus@h1", since + ARMED * 2), "a sheet switched device");
     }
 
-    /// Beta users couldn't allow a plugin on another of their devices: the
-    /// review was minted by this device's engine, for this device's list.
-    /// It's asked of the device it's on.
     #[test]
     fn another_device_s_plugin_is_reviewed_by_that_device() {
         assert_eq!(

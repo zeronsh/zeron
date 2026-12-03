@@ -1,32 +1,3 @@
--- Toasts: short messages that come and go in the window's bottom corner,
--- over everything, taking no focus. Each is a card of the menus' glass: a
--- tone's glyph, a title and a line, an action, and a × that shows under
--- the pointer. They stack newest at the bottom, rising in; each goes by
--- itself after a while (longer for a warning; a danger stays until put
--- away), paused while the pointer is over the stack. Showing the same
--- message again restarts it rather than adding another.
---
---   toast.show { title = "Pushed to origin", tone = "success" }
---   toast.action("git.output", show_output)   -- at a module's top, each load
---   toast.show { title = "Commit failed", body = "pre-commit hook exited 1",
---     tone = "danger", action = { label = "Show output", run = "git.output", value = sha } }
---   toast.sync("waiting", { … })   -- this group's toasts are these, by `key`
---   toast.Host {}   -- once, in the window's root
---   toast.Host { front = is_up }   -- in a full-window modal (the lightbox)
---
--- `show` returns the toast's id, which `dismiss(id)` puts away. Use this,
--- never zgx's `ui.toast`: that one's stack is a zgx layer, which zgx draws
--- the modal dim behind (the whole window tinted while a toast shows).
---
--- **An action is data.** A toast is state, which outlives a load of the
--- scripts (a plugin turned on reloads them, and a launch's first look at the
--- plugins does), and a function doesn't: it dies with the VM that made it.
--- So a toast's `run` names an action, which the module that owns it declares
--- with `toast.action` at its top: every load declares it again, so a toast
--- kept across a load finds it there. `run` may be a plain function for
--- what's only worth doing now, as the gallery's: that toast goes with its
--- load, never staying up without the button it was shown with.
-
 local motion = require("@self/motion")
 local Icon = require("@self/icon")
 local IconButton = require("@self/icon_button").IconButton
@@ -37,28 +8,17 @@ local locale = require("@self/locale")
 
 local M = {}
 
--- (Its words may be messages, `ui.t`: read as text as it is shown, in the
--- locale then; the stack is a state, which holds no message.)
 export type Tone = "neutral" | "info" | "success" | "warning" | "danger"
 export type Toast = {
 	title: string | Message,
 	body: (string | Message)?,
 	tone: Tone?,
-	-- `run`: an action's name (`M.action`), called with `value`, which is
-	-- kept in state like the rest. `keep`: the toast stays after its button
-	-- is pressed (what it asks isn't done yet; it goes when it is).
 	action: { label: string | Message, run: string | (any) -> (), value: any?, keep: boolean? }?,
-	-- How long it stays, in milliseconds (0: until put away).
 	duration: number?,
-	-- Who it is, when words aren't enough: shown again, the toast with the
-	-- same key starts over, whatever else it says. Put away by you, it's
-	-- told in `M.put_away`.
 	key: string?,
 }
 
--- How many show at once; older ones wait their turn.
 local MAX = 4
--- How long each tone stays.
 local DURATION: { [Tone]: number } = { neutral = 4000, info = 4000, success = 4000, warning = 7000, danger = 0 }
 local GLYPH: { [Tone]: Icon.Name } = {
 	neutral = "info-circle",
@@ -68,39 +28,21 @@ local GLYPH: { [Tone]: Icon.Name } = {
 	danger = "danger-triangle",
 }
 
--- The stack: each toast as data, with an id and the time it was (re)shown.
 local toasts = ui.state("ds_toasts", {} :: { any })
 local hovered = ui.state("ds_toasts_hovered", false)
--- (Kept as state, as the stack is: a hot reload keeps the toasts showing,
--- so a new one mustn't take one of their ids.)
 local next_id = ui.state("ds_toasts_next", 0)
--- How many hosts in front (`front`) are up: while one is, the stack shows
--- there, over the modal that holds it, and not under it.
 local fronts = ui.state("ds_toasts_fronts", 0)
--- Where the stack stands, in points up from the window's foot: over the
--- host's own toasts (a template in preview, signing keys: drawn by Zeron
--- itself, in the same corner), as the main window's host measures them
--- (src/plugins/host_bar.rs `follow`). 16 where no host says (another
--- window; a plugin, which can't read it).
 local floor_ok, floor = pcall(ui.shared, "toast_floor", 16)
 local function foot(): number
 	local at = if floor_ok and floor then floor:get() else nil
 	return if type(at) == "number" then at else 16
 end
--- What each action runs, by its name: this load's, as `action` declared
--- them (functions can't live in state). `declared` says one was added, for a
--- stack built before the module that owns it loaded.
 local actions: { [string]: (any) -> () } = {}
 local declared = ui.state("ds_toasts_declared", 0)
--- An action given as a function has a name of its own, `fn:<toast id>`, and
--- lasts as long as this load.
 local FN = "fn:"
 
--- The keys of toasts you put away with the ×, for whoever would show them
--- again to take (and clear): `{ [key]: true }`.
 M.put_away = ui.state("ds_toasts_put_away", {} :: { [string]: boolean })
 
--- Those of a load before this one, whose function is gone, go now.
 do
 	local kept = {}
 	for _, t in toasts:peek() do
@@ -113,8 +55,6 @@ do
 	end
 end
 
--- Declares what `run = name` does. At the top of the module that owns it, so
--- each load declares it again.
 function M.action(name: string, run: (any) -> ())
 	actions[name] = run
 	declared:set(declared:peek() + 1)
@@ -128,7 +68,6 @@ function M.dismiss(id: number)
 	end
 end
 
--- The action as the stack keeps it: data, its words as strings.
 local function kept_action(given: any, id: number): any
 	if not given then
 		return nil
@@ -143,12 +82,10 @@ local function kept_action(given: any, id: number): any
 end
 
 function M.show(given: Toast): number
-	-- (Its words as strings, as it is shown.)
 	local t = table.clone(given) :: any
 	t.title = control.text(given.title) or ""
 	t.body = control.text(given.body)
 	local tone: Tone = t.tone or "neutral"
-	-- The same one again (by its key, else its words): restart it in place.
 	for _, existing in toasts:peek() do
 		local same = if t.key
 			then existing.key == t.key
@@ -177,10 +114,6 @@ function M.show(given: Toast): number
 	return id
 end
 
--- The toasts of `group` are these, each by its `key`: one missing shows, one
--- no longer here goes, one that says something else now is shown anew, and
--- one already up is left as it is. For what follows a list, so asking again
--- (each load does) changes nothing anyone can see.
 function M.sync(group: string, wanted: { Toast })
 	local want: { [string]: Toast } = {}
 	for _, w in wanted do
@@ -205,16 +138,11 @@ function M.sync(group: string, wanted: { Toast })
 	end
 end
 
--- One card. Its timer runs while the stack isn't under the pointer;
--- reshown, it starts again.
 local Card = ui.component(function(props: { toast: any }): Node
 	local t = props.toast
 	local over = ui.use_state(false)
 	local tone: Tone = t.tone
 	if t.duration > 0 then
-		-- From when it was (re)shown, as the stack says now: shown again,
-		-- it starts over; built again (a hot reload), it runs on from where
-		-- it was. (The stack's rows are made once, as they come.)
 		local timer: any = nil
 		ui.effect(function()
 			local i = toasts:index_of("id", t.id)
@@ -245,7 +173,6 @@ local Card = ui.component(function(props: { toast: any }): Node
 			end
 		end)
 	end
-	-- (Its props typed; the menus' glass laid on them in place.)
 	local card: ContainerProps = {
 		w = "$zeron.toast.width",
 		pl = "$space.4",
@@ -293,9 +220,7 @@ local Card = ui.component(function(props: { toast: any }): Node
 				}
 				else nil,
 		},
-		-- The ×: always for a toast that stays, else under the pointer.
 		ui.div {
-			-- In the corner: as far from the top as from the end, concentric.
 			mt = ui.raw(-4, "as far from the top as from the end"),
 			theme = { zeron = { icon_button = { radius = control.nest("$radius.xl", 1, "$space.2") } } },
 			shrink = 0,
@@ -321,21 +246,12 @@ local Card = ui.component(function(props: { toast: any }): Node
 	return ui.row(card)
 end)
 
--- The stack, in the bottom corner of what holds it: put one in the
--- window's root (an overlay), over the page; `show` fills it. (It is
--- not a zgx layer, which would raise it over dialogs too: zgx draws the
--- modal dim behind a layer for now.) A modal over the whole window (the
--- lightbox) puts one in itself, `front` saying whether it's up (a closed
--- modal keeps what it built): while it is, the stack shows there, and the
--- root's stands aside.
 local function Stack(up: () -> boolean): Node
 	local visible = ui.computed(function(): { any }
 		if not up() then
 			return {}
 		end
 		declared:get()
-		-- (Only those whose button is there to press: one whose action isn't
-		-- declared yet waits for the module that owns it.)
 		local list = {}
 		for _, t in toasts:get() do
 			if not t.action or actions[t.action.run] then
@@ -358,8 +274,6 @@ local function Stack(up: () -> boolean): Node
 		enter = motion.transition({ opacity = { 0, 1 }, y = { 16, 0 }, duration = 260, ease = "out(3)" }),
 		exit = motion.transition({ opacity = { 1, 0 }, scale = { 1, 0.96 }, duration = 160, ease = "in(2)" }),
 		absolute = true,
-		-- (Insets take points: space.4 off the corner, and up from the
-		-- foot as the host says.)
 		right = 16,
 		bottom = foot,
 		gap = "$space.2",

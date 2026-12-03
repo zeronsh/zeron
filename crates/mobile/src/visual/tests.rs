@@ -62,7 +62,6 @@ fn open(script: &str, width: f32) -> Open {
 }
 
 impl Open {
-    /// The first display (and the frames before it) satisfying `want`.
     fn display_where(
         &self,
         want: impl Fn(&VisualDisplay) -> bool,
@@ -73,7 +72,6 @@ impl Open {
             let left = deadline.saturating_duration_since(Instant::now());
             match self.events.recv_timeout(left).expect("a display in time") {
                 Event::Display(d) if want(&d) => {
-                    // Frames follow their display (animated ones keep coming).
                     let until = Instant::now() + Duration::from_millis(300);
                     while let Ok(event) = self
                         .events
@@ -147,11 +145,9 @@ fn rows_share_width_and_columns_stack_with_gaps() {
     let canvas = &laid.surfaces[0];
     let chart = &laid.surfaces[1];
     assert!(matches!(canvas.node, SurfaceNode::Canvas(_)));
-    // The canvas fills what the stat leaves of the row.
     let [cx, cy, cw, ch] = canvas.rect;
     assert!(cx > 40.0 && cy == 0.0 && ch == 60.0, "{:?}", canvas.rect);
     assert!((cx + cw - 300.0).abs() < 0.5, "{:?}", canvas.rect);
-    // The chart sits a gap below the row, full width, legend band on top.
     let [x, y, w, h] = chart.rect;
     assert_eq!((x, w), (0.0, 300.0));
     assert!((y - 70.0).abs() < 0.5, "{y}");
@@ -170,7 +166,6 @@ fn rows_center_shorter_children_and_justify_between() {
     );
     let button = &laid.controls[0].control;
     assert_eq!(button.x, 0.0);
-    // Centered on the 100-tall canvas.
     assert!(
         (button.y - (100.0 - layout::metrics::BUTTON_H) / 2.0).abs() < 0.5,
         "{}",
@@ -228,7 +223,6 @@ fn tables_lay_cells_in_columns_under_a_header() {
     let (region, p95, east, value) = (run("Region"), run("p95"), run("us-east"), run("182"));
     assert_eq!(region.x, layout::metrics::TABLE_CELL_PAD);
     assert!(east.baseline > region.baseline);
-    // The second column ends its cells at its right padding.
     let right = 300.0 - layout::metrics::TABLE_CELL_PAD;
     assert!((value.x + value.width - right).abs() < 0.5, "{value:?}");
     assert!((p95.x + p95.width - right).abs() < 0.5, "{p95:?}");
@@ -257,7 +251,6 @@ fn a_visual_loads_measures_its_row_and_reacts_to_controls() {
         "{}",
         text_of(&display)
     );
-    // The transcript heard the visual's height.
     assert_eq!(
         open.remeasured
             .recv_timeout(Duration::from_secs(5))
@@ -308,7 +301,6 @@ fn commands_in_one_batch_each_see_the_tree_the_last_one_left() {
     );
     let (display, _) = open.ready();
     let toggle = display.controls[0].id;
-    // A quick double tap: on, then off again (not on twice).
     open.session.activate(toggle);
     open.session.activate(toggle);
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -350,7 +342,6 @@ fn a_script_the_host_couldnt_send_loads_on_a_retry() {
     let counter = tries.clone();
     hub.set_fetch(
         Arc::new(move |path: &str| {
-            // Unreachable at first, then there.
             let first = counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
             (!first && path == PATH).then(|| br#"return ui.text "Back""#.to_vec())
         }),
@@ -411,7 +402,6 @@ fn charts_read_out_the_category_under_a_finger() {
             .iter()
             .any(|f| f.surface == chart.id && !f.paint.shapes.is_empty())
     );
-    // Over the right half of the plot: Tuesday, with both series' values.
     open.session
         .pointer(chart.id, PointerPhase::Down, chart.w * 0.8, chart.h * 0.6);
     let readout = open.frame_where(|f| f.paint.text.starts_with("Tue"));
@@ -420,7 +410,6 @@ fn charts_read_out_the_category_under_a_finger() {
         "{}",
         readout.paint.text
     );
-    // Lifting the finger clears it.
     open.session
         .pointer(chart.id, PointerPhase::Up, chart.w * 0.8, chart.h * 0.6);
     open.frame_where(|f| !f.paint.text.starts_with("Tue"));
@@ -449,12 +438,10 @@ fn scenes_and_shaders_render_premultiplied_frames_on_the_gpu() {
             .find(|f| f.surface == surface.id)
             .expect("a frame per surface");
         let image = frame.image.as_ref().expect("an image");
-        // Rendered at the pixel scale given (2×).
         assert_eq!(
             (image.width, image.height),
             ((surface.w * 2.0) as u32, (surface.h * 2.0) as u32)
         );
-        // Premultiplied: no channel above its alpha.
         assert!(
             image
                 .bgra

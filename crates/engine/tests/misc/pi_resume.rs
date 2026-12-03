@@ -1,4 +1,3 @@
-//! Pi's native session id survives an idle process crash through dispatch.
 #![cfg(unix)]
 use std::{sync::Arc, time::Duration};
 use zeron_engine::{EngineCore, HarnessRegistry};
@@ -40,6 +39,8 @@ async fn pi_idle_crash_next_dispatch_loads_stored_session() {
             resume: None,
             env: Default::default(),
             extra_mcp: Vec::new(),
+            system_instructions: None,
+            disable_native_subagents: false,
         };
         core.sessions
             .dispatch(chat, HarnessId::Pi, req, None)
@@ -54,7 +55,6 @@ async fn pi_idle_crash_next_dispatch_loads_stored_session() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         }).await.expect("fixture requires --session on the next dispatch");
-        // Let the fixture exit and the driver remove its live mailbox.
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
 }
@@ -98,6 +98,8 @@ async fn timed_out_native_question_resolves_and_finishes_without_user_input() {
                 mcp: None,
                 env: Default::default(),
                 extra_mcp: Vec::new(),
+                system_instructions: None,
+                disable_native_subagents: false,
             },
             None,
         )

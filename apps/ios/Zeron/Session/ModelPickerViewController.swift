@@ -1,11 +1,8 @@
 import UIKit
 
-/// One provider in the model picker: its tab and its models, loaded when the
-/// picker opens.
 struct ModelPickerTab {
     let harness: String
     let label: String
-    /// Over the list: what picking here does to the chat.
     var footer: String? = nil
     let load: () async -> [ModelPickerRow]
 }
@@ -16,11 +13,6 @@ struct ModelPickerRow: Equatable {
     let detail: String?
 }
 
-/// The model picker: a glass sheet sized to its list. A left-aligned title
-/// says where the chat runs; with more than one provider a switcher sits over
-/// swipeable pages (the current provider first). Models sit right on the
-/// glass — no cards, no rules — and the current one is held in a soft accent
-/// tint.
 final class ModelPickerViewController: UIViewController, UIScrollViewDelegate {
     private let tabs: [ModelPickerTab]
     private let host: (name: String, symbol: String)
@@ -34,7 +26,6 @@ final class ModelPickerViewController: UIViewController, UIScrollViewDelegate {
     private weak var sheet: UISheetPresentationController?
     private var picked = false
 
-    /// The picker in its sheet, ready to present.
     static func sheet(tabs: [ModelPickerTab], harness: String, model: String?, host: (name: String, symbol: String), note: String? = nil, onPick: @escaping (String, ModelPickerRow) -> Void) -> UIViewController {
         let picker = ModelPickerViewController(tabs: tabs, harness: harness, model: model, host: host, note: note, onPick: onPick)
         picker.modalPresentationStyle = .pageSheet
@@ -68,7 +59,6 @@ final class ModelPickerViewController: UIViewController, UIScrollViewDelegate {
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        // Clear: the sheet's own glass is the surface.
         view.backgroundColor = .clear
         buildHeader()
 
@@ -107,8 +97,6 @@ final class ModelPickerViewController: UIViewController, UIScrollViewDelegate {
             pager.bottomAnchor.constraint(equalTo: view.bottomAnchor),
         ])
         switcher?.setPosition(CGFloat(selected))
-        // The current provider first, then the rest, so a swipe lands on
-        // a loaded list.
         pages[selected].load()
         for (ix, page) in pages.enumerated() where ix != selected { page.load() }
         setContentScrollView(pages[selected].list, for: .top)
@@ -127,10 +115,6 @@ final class ModelPickerViewController: UIViewController, UIScrollViewDelegate {
         }
     }
 
-    // MARK: Header
-
-    /// "Model" over where it runs (with one provider, that provider first),
-    /// and a glass close button.
     private func buildHeader() {
         let title = UILabel()
         title.text = "Model"
@@ -189,8 +173,6 @@ final class ModelPickerViewController: UIViewController, UIScrollViewDelegate {
         ])
     }
 
-    // MARK: Paging
-
     private func select(_ ix: Int, animated: Bool) {
         guard ix != selected, pages.indices.contains(ix) else { return }
         settle(on: ix)
@@ -218,9 +200,6 @@ final class ModelPickerViewController: UIViewController, UIScrollViewDelegate {
         settle(on: Int(position.rounded()))
     }
 
-    // MARK: Sizing
-
-    /// Tall enough for the longest provider's list, up to most of the screen.
     private func fittedHeight(_ maximum: CGFloat) -> CGFloat {
         let estimate = maximum * 0.55
         guard isViewLoaded, view.window != nil, pager.bounds.width > 0 else { return estimate }
@@ -239,26 +218,18 @@ final class ModelPickerViewController: UIViewController, UIScrollViewDelegate {
         refit()
     }
 
-    // MARK: Picking
-
     private func pick(_ harness: String, _ row: ModelPickerRow) {
         guard !picked else { return }
         picked = true
         for page in pages { page.setCurrent((harness, row.id)) }
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
         onPick(harness, row)
-        // A beat to see the selection land.
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) { [weak self] in
             self?.dismiss(animated: true)
         }
     }
 }
 
-// MARK: - A provider's page
-
-/// One provider's models, straight on the glass; a notice over them when
-/// there's something to know, and a search field once the list is long
-/// (OpenCode can offer hundreds).
 private final class Page: UIView, UICollectionViewDelegate, UISearchTextFieldDelegate {
     private enum Item: Hashable {
         case model(String)
@@ -367,7 +338,6 @@ private final class Page: UIView, UICollectionViewDelegate, UISearchTextFieldDel
         }
     }
 
-    /// The list's natural height (search included), for the sheet's fit.
     var contentHeight: CGFloat {
         list.layoutIfNeeded()
         return list.collectionViewLayout.collectionViewContentSize.height + listTop.constant
@@ -446,8 +416,6 @@ private final class Page: UIView, UICollectionViewDelegate, UISearchTextFieldDel
     }
 }
 
-/// A model: its name over one or two lines of what it's for. The current
-/// one sits in a soft accent tint with an accent check; a press dims in.
 private final class ModelCell: UICollectionViewCell {
     private let plate = UIView()
     private let name = UILabel()
@@ -521,8 +489,6 @@ private final class ModelCell: UICollectionViewCell {
     }
 }
 
-/// What to know before picking ("Your next message continues this chat
-/// with Codex"): a quiet tinted line over the list.
 private final class NoticeView: UICollectionReusableView {
     private let label = UILabel()
 
@@ -565,7 +531,6 @@ private final class NoticeView: UICollectionReusableView {
     required init?(coder: NSCoder) { fatalError() }
 }
 
-/// A loading row: two soft bars that breathe until the models arrive.
 private final class SkeletonCell: UICollectionViewCell {
     private let title = UIView()
     private let detail = UIView()
@@ -619,14 +584,6 @@ private final class SkeletonCell: UICollectionViewCell {
     }
 }
 
-// MARK: - Provider switcher
-
-/// A capsule track of provider segments (logo + name) with a thumb that
-/// follows the pages under it, finger for finger. When the names don't all
-/// fit, the others shrink to their logos and the chosen one keeps its name;
-/// when even that doesn't fit (a computer offering every agent), the track
-/// scrolls, keeps the chosen one in view, and fades out at the edges with
-/// more to see.
 private final class ProviderSwitcher: UIView, UIScrollViewDelegate {
     static let height: CGFloat = 40
     private static let inset: CGFloat = 3
@@ -663,7 +620,6 @@ private final class ProviderSwitcher: UIView, UIScrollViewDelegate {
         thumb.layer.shadowRadius = 5
         scroller.addSubview(thumb)
         for (ix, item) in items.enumerated() {
-            // The tab is short on room: "Claude", not "Claude Code".
             let segment = Segment(harness: item.harness, title: item.title == "Claude Code" ? "Claude" : item.title)
             segment.addAction(UIAction { [weak self] _ in self?.onSelect?(ix) }, for: .touchUpInside)
             segments.append(segment)
@@ -679,7 +635,6 @@ private final class ProviderSwitcher: UIView, UIScrollViewDelegate {
         thumb.layer.shadowOpacity = traitCollection.userInterfaceStyle == .dark ? 0 : 0.1
     }
 
-    /// Fractional: 1.4 = 40% of the way from the second provider to the third.
     func setPosition(_ position: CGFloat) {
         self.position = position
         setNeedsLayout()
@@ -697,7 +652,6 @@ private final class ProviderSwitcher: UIView, UIScrollViewDelegate {
         let a = frames(selected: lower), b = frames(selected: upper)
         let compact = isCompact
         for (k, segment) in segments.enumerated() {
-            // Bounds + center, not frame: a pressed segment is scaled.
             let f = lerp(a[k], b[k], t)
             segment.bounds = CGRect(origin: .zero, size: f.size)
             segment.center = CGPoint(x: f.midX, y: f.midY)
@@ -710,7 +664,6 @@ private final class ProviderSwitcher: UIView, UIScrollViewDelegate {
         thumb.layer.cornerRadius = thumb.bounds.height / 2
         let content = max(bounds.width, (segments.last?.frame.maxX ?? 0) + Self.inset)
         scroller.contentSize = CGSize(width: content, height: bounds.height)
-        // Keep the chosen provider in the middle of the view.
         let maxOffset = content - bounds.width
         if maxOffset > 0 {
             scroller.contentOffset.x = min(max(thumb.frame.midX - bounds.width / 2, 0), maxOffset)
@@ -720,7 +673,6 @@ private final class ProviderSwitcher: UIView, UIScrollViewDelegate {
 
     func scrollViewDidScroll(_ scrollView: UIScrollView) { updateEdges() }
 
-    /// Fade the side(s) that have more providers past them.
     private func updateEdges() {
         let maxOffset = scroller.contentSize.width - bounds.width
         guard maxOffset > 0.5, bounds.width > 0 else {
@@ -754,7 +706,6 @@ private final class ProviderSwitcher: UIView, UIScrollViewDelegate {
             let extra = (available - natural.reduce(0, +)) / n
             widths = natural.map { $0 + extra }
         } else {
-            // Past this the track scrolls rather than squeezing logos.
             widths = segments.indices.map { $0 == selected ? natural[$0] : Segment.logoWidth }
             let extra = max(0, (available - widths.reduce(0, +)) / n)
             widths = widths.map { $0 + extra }
@@ -773,8 +724,6 @@ private final class ProviderSwitcher: UIView, UIScrollViewDelegate {
     }
 }
 
-/// One provider in the switcher. Two stacked names (muted, full) cross-fade
-/// with `emphasis`, so the color follows the finger too.
 private final class Segment: UIControl {
     static let logoWidth: CGFloat = 46
     private static let logo: CGFloat = 17
@@ -831,7 +780,6 @@ private final class Segment: UIControl {
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        // Frames in bounds space: the press scale is a transform.
         let size = bounds.size
         let content = Self.logo + (Self.gap + nameWidth) * nameVisibility
         let x0 = ((size.width - content) / 2).rounded()

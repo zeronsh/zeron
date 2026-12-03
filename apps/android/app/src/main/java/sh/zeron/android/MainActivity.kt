@@ -12,12 +12,6 @@ import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import sh.zeron.android.core.LaunchOptions
 import sh.zeron.android.ui.ZeronRoot
 
-/**
- * Launch extras mirror the iOS launch arguments, e.g.
- * `adb shell am start -n sh.zeron.android/.MainActivity --ez demo true --es route chat:chat-veil`
- * (`--es wallpaper <path>` sets the wallpaper from a file the app can read).
- * A real stack in a debuggable build: `--es dev-user <id> --es dev-org <id> --es edge http://10.0.2.2:<port>`.
- */
 class MainActivity : ComponentActivity() {
     private val model get() = (application as ZeronApplication).model
 
@@ -26,7 +20,6 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
         val extras = intent.extras
-        // Rig switches: this activity is exported, so a release build ignores them.
         val debuggable = applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0
         val rig = extras.takeIf { debuggable }
         model.boot(
@@ -58,10 +51,6 @@ class MainActivity : ComponentActivity() {
         setContent { ZeronRoot(model) }
     }
 
-    // Some OEMs (Nothing OS) hold third-party windows below the panel's peak rate unless they ask for
-    // a display mode. Ask while the user is touching the app and for a while after (flings, the next
-    // gesture: each switch costs one long frame), then hand the choice back so an idle screen doesn't
-    // stay pinned at the peak rate.
     private val fastestModeId by lazy { fastestDisplayModeId() }
     private val releaseFastestMode = Runnable { preferDisplayMode(0) }
 
@@ -98,7 +87,6 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun handleCallback(intent: Intent?) {
-        // The call notification (or `zeron://voice`) returns to the stage.
         if (sh.zeron.android.voice.VoiceController.opensStage(intent)) {
             if (model.voice.live) model.voice.requestStage()
             return

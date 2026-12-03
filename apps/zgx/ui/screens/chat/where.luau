@@ -1,39 +1,4 @@
--- Where a new chat works, as the shipping app's new-chat location picker has
--- it (crates/ui pickers.rs, composer.rs; crates/proto view.rs
--- `checkout_plan`): the device it runs on, the project there (or none), a
--- local checkout or a worktree, and the ref.
---
--- - Devices: your computers, this one first; one whose presence has gone
---   quiet (no beat in 70 s) is shown, dimmed, with when it was last seen,
---   and can't be picked. Then Cloud, while it's on and can open a
---   project's GitHub repository (account/cloud), whichever project is chosen
---   now: the chat runs on a machine of its own that clones the repository,
---   from the ref chosen among GitHub's branches (`ListCloudBranches`). On
---   Cloud, the projects are those Cloud can open, on whichever device, and
---   never none (a Cloud chat needs a repository): picking Cloud keeps the
---   project if Cloud can open it, else the one last used on Cloud, else the
---   first.
--- - Projects: the chosen device's, searchable, "No project" among them.
---   Picking another device brings that device's projects (the one last used
---   there, else its first); picking a project on another device moves the
---   device with it. A project no longer there stays named, warned and
---   dimmed, and the chat can't start in it.
--- - Refs: the project's branches from git where it is (`ListRefs`, forwarded
---   to its device), the current first; the chip shows the one chosen, else
---   the project's current branch.
--- - Remembered: the last device (never Cloud: chosen afresh), and the last
---   project on each device, Cloud's too.
--- - Sent: a local checkout runs in the project's folder (or, for a ref
---   checked out in a worktree of its own, in that worktree), the ref named
---   on the chat; a worktree is made off the ref as the run starts (HEAD if
---   the refs never came). A folder with no git runs in place, whichever
---   checkout was picked. On Cloud, the chat is made there (`cloud`) and runs
---   in its machine's checkout.
---
--- `Where.bind { device, project, checkout, branch, active, slot?, remember? }`
--- (in a component): the composer's choices, and while `active` (a new chat,
--- or a side chat before its first message) it keeps them in step; it gives
--- back what the composer lists and how to send.
+-- Where a new chat works, as the shipping app's new-chat location picker has it (crates/ui pickers.rs, composer.rs; crates/proto view.rs `checkout_plan`): the dev
 
 local sessions = require("@account/sessions")
 local cloud = require("@account/cloud")
@@ -44,15 +9,9 @@ local store = require("@app/screens/chat/store")
 local M = {}
 
 M.NO_PROJECT = "none"
--- The device Cloud is picked as (the engine's name for Cloud's own: its
--- agents and models are Cloud's).
 M.CLOUD = "cloud"
--- A device is out of reach once its presence heartbeat (every 15 s) has been
--- quiet this long (the shipping app's `DEVICE_ONLINE_WINDOW_SECS`).
 local ONLINE_WINDOW = 70
 
--- The last device a new chat ran on, and the last project on each device
--- ("none": no project), kept across launches.
 M.remembered = ui.persist("chat_where", {
 	device = nil :: string?,
 	projects = {} :: { [string]: string },
@@ -64,34 +23,21 @@ export type Choices = {
 	checkout: State<string?>,
 	branch: State<string?>,
 	active: () -> boolean,
-	-- Another composer's choices (a side chat's, by its id): its refs kept
-	-- apart from the chat page's. Nil: the chat page's own.
 	slot: string?,
-	-- Whether its device and project are remembered for the next new chat
-	-- (the chat page's are; a side chat's, made where its parent is, aren't).
 	remember: boolean?,
 }
 
--- What a send does: where the chat is made (createChat), and where and how
--- its first run goes.
 export type Plan = {
-	-- The project (nil: none), else the device it's made on.
 	project: string?,
 	device: string?,
-	-- The ref named on the chat from its first frame.
 	branch: string?,
-	-- Where it runs; nil, the device's own folder for it.
 	cwd: string?,
-	-- A worktree made off `branch` (HEAD with none) as it starts.
 	worktree: boolean,
-	-- On a Cloud machine of its own, cloning the project's repository.
 	cloud: boolean?,
 }
 
--- How long ago, in words ("2 min ago").
 local function ago(seconds: number): string
 	local s = math.max(0, math.floor(seconds))
-	-- (To the nearest of its unit.)
 	local function near(unit: number): number
 		return math.max(1, math.floor(s / unit + 0.5))
 	end
@@ -105,14 +51,10 @@ local function ago(seconds: number): string
 	return ui.t("chat.where.ago.days", { n = near(86400) }):get()
 end
 
--- The refs loaded: for which project (and where), how it went, the list.
 type Refs = { key: string, state: "idle" | "loading" | "ready" | "error" | "away", list: { store.Ref } }
 
 function M.bind(c: Choices)
-	-- Presence is judged as time passes, not only as the sessions change.
 	local clock = ui.state("chat_where_clock", ui.now() / 1000)
-	-- (Only while it's a new chat's: a session's composer has no devices to
-	-- judge. The tick belongs to the effect's run, so it stops with it.)
 	ui.effect(function()
 		if not c.active() then
 			return
@@ -126,7 +68,6 @@ function M.bind(c: Choices)
 		if d.here then
 			return true
 		end
-		-- (Never seen: not up, as the host says.)
 		if d.seen then
 			return clock:get() - d.seen <= ONLINE_WINDOW
 		end
@@ -155,14 +96,9 @@ function M.bind(c: Choices)
 		end
 		return nil
 	end
-	-- A project that lives on Cloud alone (New project's Cloud: a
-	-- repository, on the account's Cloud device, no folder anywhere).
 	local function lives_on_cloud(p: sessions.Project?): boolean
 		return p ~= nil and string.sub(p.device, 1, 6) == "cloud-"
 	end
-	-- The repository Cloud would clone for a project, if Cloud can open it.
-	-- (One on Cloud runs there even before Cloud's repositories are read, as
-	-- the shipping app's does: the engine takes the repository from it.)
 	local function cloud_repo(p: sessions.Project?): cloud.Repo?
 		if not p then
 			return nil
@@ -179,15 +115,12 @@ function M.bind(c: Choices)
 	local function on_device(device: string?): { sessions.Project }
 		local out = {}
 		for _, p in sessions.projects:get() do
-			-- (On Cloud: those it can open, on whichever device.)
 			if if device == M.CLOUD then cloud_repo(p) ~= nil else p.device == device then
 				table.insert(out, p)
 			end
 		end
 		return out
 	end
-	-- Cloud is offered while it can open any project, whichever is chosen
-	-- (picking it brings one it can open).
 	local function cloud_offered(): boolean
 		if not cloud.on() then
 			return false
@@ -195,8 +128,6 @@ function M.bind(c: Choices)
 		return #on_device(M.CLOUD) > 0
 	end
 
-	-- The devices offered: yours, this one first; one out of reach dimmed,
-	-- saying when it was last seen.
 	local devices = ui.computed(function(): { any }
 		local out = {}
 		for _, d in computers() do
@@ -219,15 +150,10 @@ function M.bind(c: Choices)
 		return out
 	end)
 
-	-- The projects offered: the chosen device's. The one chosen, if it's no
-	-- longer there, stays named (warned, dimmed) so the choice reads as it is.
 	local projects = ui.computed(function(): { any }
 		local out = {}
 		local chosen = c.project:get()
 		local list = on_device(c.device:get())
-		-- On Cloud, Cloud's machines' copies of a repository once (each Cloud
-		-- chat's machine has its own): where the first stands, reading as
-		-- screens/shell/cloud_projects says, the one chosen kept chosen.
 		local copies: { [string]: { sessions.Project } } = {}
 		if c.device:get() == M.CLOUD then
 			for _, p in list do
@@ -282,21 +208,17 @@ function M.bind(c: Choices)
 		return out
 	end)
 
-	-- Kept in step while it's a new chat's.
-	-- A project on another device moves the device with it.
 	ui.effect(function()
 		if not c.active() then
 			return
 		end
 		local p = project_row(c.project:get())
-		-- A project on Cloud alone runs on Cloud.
 		if lives_on_cloud(p) then
 			if cloud_repo(p) and c.device:peek() ~= M.CLOUD then
 				c.device:set(M.CLOUD)
 			end
 			return
 		end
-		-- (On Cloud, a project Cloud can open stays there.)
 		if c.device:peek() == M.CLOUD and cloud_repo(p) then
 			return
 		end
@@ -304,8 +226,6 @@ function M.bind(c: Choices)
 			c.device:set(p.device)
 		end
 	end)
-	-- Cloud no longer offered (turned off, or the repository out of its
-	-- reach): back to the project's device.
 	ui.effect(function()
 		if not c.active() or not on_cloud() or cloud.now:get().phase ~= "ready" then
 			return
@@ -315,7 +235,6 @@ function M.bind(c: Choices)
 			c.device:set(if p and device_row(p.device) then p.device else sessions.now:peek().here)
 		end
 	end)
-	-- No device yet, or one no longer yours: the one last used, else this one.
 	ui.effect(function()
 		if not c.active() then
 			return
@@ -330,8 +249,6 @@ function M.bind(c: Choices)
 			c.device:set(pick)
 		end
 	end)
-	-- Another device: its projects. The project stays if it's there; else
-	-- the one last used there, else its first, else none.
 	local device_was: string? = c.device:peek()
 	ui.effect(function()
 		local d = c.device:get()
@@ -342,7 +259,6 @@ function M.bind(c: Choices)
 		device_was = d
 		local chosen = c.project:peek()
 		local here = on_device(d)
-		-- (On Cloud, never none: its machine clones a project's repository.)
 		local function there(id: string?): boolean
 			if id == M.NO_PROJECT then
 				return d ~= M.CLOUD
@@ -361,12 +277,8 @@ function M.bind(c: Choices)
 		local pick = if last and there(last) then last elseif here[1] then here[1].id else M.NO_PROJECT
 		c.project:set(pick)
 	end)
-	-- None chosen yet (a new chat the route gave no project): the one last
-	-- used on the device, else its first, else none.
 	ui.effect(function()
 		local d = c.device:get()
-		-- (Only once the sessions have come: before, every device has no
-		-- projects, and none would be picked for good.)
 		if not c.active() or c.project:get() ~= nil or not d or sessions.state:get() ~= "ready" then
 			return
 		end
@@ -387,7 +299,6 @@ function M.bind(c: Choices)
 		end
 		c.project:set(pick)
 	end)
-	-- Remembered: the device, and the project on it.
 	ui.effect(function()
 		if not c.active() or c.remember == false then
 			return
@@ -397,8 +308,6 @@ function M.bind(c: Choices)
 			return
 		end
 		local r = M.remembered:peek()
-		-- (Cloud is chosen afresh each time; the project used there is kept,
-		-- for the next time it's picked.)
 		if d == M.CLOUD then
 			if p and p ~= M.NO_PROJECT and project_row(p) and r.projects[M.CLOUD] ~= p then
 				local next = table.clone(r.projects)
@@ -422,21 +331,14 @@ function M.bind(c: Choices)
 		M.remembered:set { device = d, projects = next }
 	end)
 
-	-- The project's refs, from git where it is: loaded as the project (or
-	-- where it is) changes; the chip's ref the one chosen, else the current.
 	local refs = ui.state(if c.slot then `chat_where_refs.{c.slot}` else "chat_where_refs", { key = "", state = "idle", list = {} } :: Refs)
 	local project_was: string? = c.project:peek()
-	-- The refs this build asked for (a load's answer comes to the build
-	-- that asked).
 	local asked: string? = nil
 	ui.effect(function()
 		local id = c.project:get()
 		if not c.active() then
 			return
 		end
-		-- Another project: its own ref, chosen afresh. The first project can
-		-- arrive with an inherited branch (a side chat's seed effect runs
-		-- after bind during mounting); that is initialization, not a move.
 		if id ~= project_was then
 			local moved = project_was ~= nil
 			project_was = id
@@ -445,7 +347,6 @@ function M.bind(c: Choices)
 			end
 		end
 		local p = project_row(id)
-		-- On Cloud: GitHub's branches of the repository, the default first.
 		local repo = if on_cloud() then cloud_repo(p) else nil
 		if p and repo then
 			local key = `cloud|{repo.name}`
@@ -481,17 +382,12 @@ function M.bind(c: Choices)
 			return
 		end
 		local was = refs:peek()
-		-- Loaded, or being loaded by this composer: as it is. (A load another
-		-- build of it began, before a reload, may never answer it: asked
-		-- again.)
 		if was.key == key and (was.state == "ready" or was.state == "error" or (was.state == "loading" and asked == key)) then
 			return
 		end
 		asked = key
 		refs:set { key = key, state = "loading", list = if was.key == key then was.list else {} }
 		local here = sessions.now:peek().here
-		-- (A host with no way to ask, which raises or gives nothing: as if git
-		-- didn't answer.)
 		local ok, answer = pcall(store.refs, p.path, if p.device ~= here then p.device else nil)
 		if not ok or answer == nil then
 			refs:set { key = key, state = "error", list = {} }
@@ -507,7 +403,6 @@ function M.bind(c: Choices)
 			end
 		end)
 	end)
-	-- The ref shown: the one chosen while it's among them, else the current.
 	ui.effect(function()
 		local r = refs:get()
 		if not c.active() or r.state ~= "ready" or #r.list == 0 then
@@ -528,8 +423,6 @@ function M.bind(c: Choices)
 		c.branch:set(pick.name)
 	end)
 
-	-- The branches as the ref list shows them: each its name, tagged
-	-- current, or checked out in a worktree of its own.
 	local branches = ui.computed(function(): { any }
 		local out = {}
 		for _, ref in refs:get().list do
@@ -562,7 +455,6 @@ function M.bind(c: Choices)
 		return { title = ui.t("chat.where.branches_empty.none"), hint = ui.t("chat.where.branches_empty.none_hint") }
 	end
 
-	-- Why a new chat can't start where it's set to, if it can't.
 	local blocked = ui.computed(function(): string?
 		if not c.active() then
 			return nil
@@ -579,25 +471,18 @@ function M.bind(c: Choices)
 		end
 		return nil
 	end)
-	-- What a send does, from the choices as they stand.
 	local function plan(): Plan
 		local p = project_row(c.project:peek())
 		if not p then
 			return { project = nil, device = c.device:peek(), branch = nil, cwd = nil, worktree = false }
 		end
 		local name = c.branch:peek()
-		-- On Cloud: made there, run in its machine's checkout of the
-		-- repository (its folder comes back as the chat is made).
 		if c.device:peek() == M.CLOUD and cloud_repo(p) then
 			return { project = p.id, device = nil, branch = name, cwd = nil, worktree = false, cloud = true }
 		end
-		-- (Only a repository can make a worktree: in a plain folder the host
-		-- would refuse the run, so the pick waits for the next repository.)
 		if c.checkout:peek() == "worktree" and p.git then
 			return { project = p.id, device = p.device, branch = name, cwd = p.path, worktree = true }
 		end
-		-- A local checkout: the folder as it is; a ref checked out in a
-		-- worktree of its own runs there.
 		for _, ref in refs:peek().list do
 			if ref.name == name and ref.worktree then
 				return { project = p.id, device = p.device, branch = name, cwd = ref.worktree, worktree = false }

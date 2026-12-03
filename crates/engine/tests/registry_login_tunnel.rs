@@ -1,12 +1,3 @@
-//! Signing in to an agent from the ACP registry from another device, end to
-//! end: the agent (tests/fixtures/fake-registry-login.py, added on device B
-//! as the registry would add it) runs its own sign-in on B, its browser
-//! captured; B's login reports the page and publishes the page's loopback
-//! callback for device A alone; A forwards the same port over the P2P login
-//! tunnel (two preview services, paired through a stand-in for the edge's
-//! room); A's "browser" lands the redirect, which reaches the agent on B,
-//! and the sign-in finishes. Unix: the recording browser is a shell script.
-
 #![cfg(unix)]
 
 use futures::{SinkExt, StreamExt};
@@ -31,7 +22,6 @@ impl signaling::TokenSource for Token {
 
 type Sockets = Arc<Mutex<std::collections::HashMap<String, mpsc::UnboundedSender<String>>>>;
 
-/// Relays `signal`s between connected devices, as the edge's preview room.
 async fn coordinator() -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -106,8 +96,6 @@ fn fixture() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-registry-login.py")
 }
 
-/// Device B's agents: the fake agent added there, as the registry would add
-/// it (one folder for both tests: the environment is the process's).
 fn added() -> RegistryAgent {
     static AGENTS: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
     let dir = AGENTS.get_or_init(|| {
@@ -118,7 +106,6 @@ fn added() -> RegistryAgent {
             "program": fixture(), "args": [], "env": {}, "verified": true
         });
         std::fs::write(dir.path().join("fake-login/agent.json"), record.to_string()).unwrap();
-        // SAFETY: set once, before either test reads it.
         unsafe { std::env::set_var("ZERON_AGENTS_DIR", dir.path()) };
         dir
     });
@@ -135,10 +122,6 @@ fn has_python() -> bool {
         .is_ok_and(|s| s.success())
 }
 
-/// B runs the sign-in for A: its page reported, its loopback callback
-/// published for A alone; then the browser's redirect lands (over the P2P
-/// tunnel from A's loopback, or, `tunnel` off, straight at the port B
-/// published, as B's end of the tunnel dials it) and the sign-in finishes.
 async fn sign_in(tunnel: bool) {
     let _ = tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
@@ -155,7 +138,6 @@ async fn sign_in(tunnel: bool) {
         host.callback_routes(),
     );
 
-    // A asks B to sign the agent in: B runs it, the page comes with a poll.
     let start = accounts
         .start_login_for(HarnessId::Registry(agent), Some("device-a"))
         .await
@@ -172,12 +154,9 @@ async fn sign_in(tunnel: bool) {
     }
     let (url, port) = page.expect("the sign-in's page, with its loopback callback");
     assert!(url.starts_with("https://auth.example.com/authorize"), "{url}");
-    // Published for A alone.
     assert!(host.callback_routes().is_registered(&start.login_id));
     assert!(host.callback_routes().port_for(&start.login_id, "device-c").is_err());
 
-    // A forwards a port of its own (the same number in production; both
-    // run on this machine here) and its browser lands the redirect.
     let published = host.callback_routes().port_for(&start.login_id, "device-a").unwrap();
     assert_eq!(published, port);
     let local = if tunnel {
@@ -205,7 +184,6 @@ async fn sign_in(tunnel: bool) {
         .unwrap();
     assert!(reply.ends_with("signed in"), "{reply:?}");
 
-    // The agent finished its sign-in; the login says so.
     let mut done = false;
     for _ in 0..100 {
         let poll = accounts.poll_login(&start.login_id).await.unwrap();
@@ -231,9 +209,6 @@ async fn a_registry_agents_sign_in_publishes_its_callback_for_the_requester_and_
     }
 }
 
-/// The whole way, over WebRTC between two preview services on this machine
-/// (as `zeron-preview`'s login_tunnel_e2e; a network that refuses loopback
-/// WebRTC fails both alike).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_registry_agents_sign_in_finishes_through_the_requesters_browser() {
     if has_python() {

@@ -1,8 +1,3 @@
-/**
- * The SandboxProvider contract (src/cloud/sandbox-provider.ts), run against
- * every provider: Boat (over the same fake Boat HTTP API the workerd tier
- * uses) and the in-memory fake. A new provider joins this list.
- */
 import { describe, expect, it } from "vitest";
 import { BoatProvider } from "../../src/cloud/providers/boat";
 import { FakeProvider } from "../../src/cloud/providers/fake";

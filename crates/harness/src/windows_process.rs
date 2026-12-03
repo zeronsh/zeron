@@ -1,4 +1,3 @@
-//! Windows process-tree ownership. Job handles are never inherited by children.
 use std::io;
 use std::os::windows::io::{AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle};
 use windows_sys::Win32::System::Console::HPCON;
@@ -13,13 +12,9 @@ use windows_sys::Win32::System::Threading::{
     UpdateProcThreadAttribute,
 };
 
-/// Owns a session's entire process tree, including descendants of exited parents.
-/// Closing the owner process also closes this handle and kills the job.
 #[derive(Debug)]
 pub struct Job(OwnedHandle);
 
-/// Creation-time job and inherited-handle lists. Values are borrowed until
-/// CreateProcessW returns; the opaque attribute buffer is word-aligned and owned.
 pub struct Attributes<'a> {
     buffer: Vec<usize>,
     initialized: bool,
@@ -53,13 +48,11 @@ impl<'a> Attributes<'a> {
         Ok(attrs)
     }
 
-    /// Borrow a live pseudoconsole and job list through process creation.
     pub fn for_console(
         console: &'a HPCON,
         jobs: &'a [std::os::windows::io::RawHandle],
     ) -> io::Result<Self> {
         let mut attrs = Self::new(2)?;
-        // PSEUDOCONSOLE takes the handle value, unlike the pointer-to-list attributes.
         attrs.add(
             PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
             *console as *const _,
@@ -91,7 +84,6 @@ impl<'a> Attributes<'a> {
         Ok(attrs)
     }
 
-    // Private: constructors supply valid values borrowed for the list's lifetime.
     fn add(
         &mut self,
         attribute: u32,
@@ -127,23 +119,19 @@ impl Drop for Attributes<'_> {
 }
 
 impl Job {
-    /// Borrow the non-inheritable job for a creation-time JOB_LIST attribute.
     pub fn as_handle(&self) -> BorrowedHandle<'_> {
         use std::os::windows::io::AsHandle;
         self.0.as_handle()
     }
 
     pub fn new() -> io::Result<Self> {
-        // SAFETY: null security attributes create a non-inheritable, unnamed job.
         let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
         if handle.is_null() {
             return Err(io::Error::last_os_error());
         }
-        // SAFETY: CreateJobObjectW returned an owned, valid handle.
         let job = Self(unsafe { OwnedHandle::from_raw_handle(handle) });
         let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
         limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        // SAFETY: the job and fixed-size information buffer remain valid for the call.
         if unsafe {
             SetInformationJobObject(
                 job.0.as_raw_handle(),
@@ -159,7 +147,6 @@ impl Job {
     }
 
     pub fn terminate(&self) -> io::Result<()> {
-        // SAFETY: this handle owns only processes assigned to this session.
         if unsafe { TerminateJobObject(self.0.as_raw_handle(), 1) } == 0 {
             return Err(io::Error::last_os_error());
         }
@@ -169,12 +156,6 @@ impl Job {
 
 const MACHINE_ENVIRONMENT: &str = r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment";
 
-/// The persisted PATH a new login session would get (machine entries, then
-/// the user's), read now rather than inherited at our start: a Node or CLI
-/// installed while zeron runs updates the registry, not our environment.
-/// `%VAR%` references resolve against our environment first, then the
-/// persisted user and machine variables (nvm-windows' `%NVM_SYMLINK%` is
-/// defined by the same install that adds it to PATH).
 pub(crate) fn registry_path() -> Option<std::ffi::OsString> {
     use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
     let machine = read_registry_string(HKEY_LOCAL_MACHINE, MACHINE_ENVIRONMENT, "Path");
@@ -193,13 +174,11 @@ pub(crate) fn registry_path() -> Option<std::ffi::OsString> {
                 .map(|entry| crate::executable::expand_windows_vars(entry.trim(), &lookup))
                 .collect::<Vec<_>>()
         })
-        // An entry naming a variable nobody defines is not a directory.
         .filter(|entry| !entry.is_empty() && !entry.contains('%'))
         .collect();
     (!entries.is_empty()).then(|| entries.join(";").into())
 }
 
-/// A REG_SZ / REG_EXPAND_SZ value, unexpanded.
 fn read_registry_string(
     root: windows_sys::Win32::System::Registry::HKEY,
     subkey: &str,
@@ -211,13 +190,10 @@ fn read_registry_string(
     };
     let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
     let (subkey, name) = (wide(subkey), wide(name));
-    // RRF_RT_REG_EXPAND_SZ is only valid together with RRF_NOEXPAND.
     let flags = RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND;
     let mut buffer: Vec<u16> = vec![0; 1024];
     for _ in 0..4 {
         let mut bytes = (buffer.len() * 2) as u32;
-        // SAFETY: the key/value names are NUL-terminated and `bytes` is the
-        // buffer's true size; the call writes at most that many bytes.
         let status = unsafe {
             RegGetValueW(
                 root,
@@ -237,7 +213,6 @@ fn read_registry_string(
                 }
                 return Some(String::from_utf16_lossy(&buffer));
             }
-            // A concurrent writer can grow the value between calls.
             ERROR_MORE_DATA => buffer.resize((bytes as usize).div_ceil(2) + 1, 0),
             _ => return None,
         }

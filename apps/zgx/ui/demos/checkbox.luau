@@ -1,6 +1,3 @@
--- Checkbox and radio group, and a staging list whose folder box is
--- tri-state.
-
 local Checkbox = require("@ds/checkbox")
 local RadioGroup = require("@ds/radio")
 local kit = require("@demos/kit")
@@ -10,7 +7,6 @@ local b = ui.state("cb_b", false)
 local c = ui.state("cb_c", true)
 local strategy = ui.state("rg_strategy", "squash")
 local density = ui.state("rg_density", "regular")
--- A folder's files, each staged or not.
 local staged = ui.state("cb_staged", { true, false, true })
 local FILES = { "ds/badge.luau", "ds/checkbox.luau", "ds/tokens.luau" }
 

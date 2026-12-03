@@ -37,8 +37,6 @@ describe("/vault routes → VAULT service binding", () => {
     expect((await call("POST", "/vault/org1/github/device/f1", bearer)).status).toBe(200);
     expect((await lastCall("githubDevicePoll")).args).toEqual([caller, "f1"]);
 
-    // The repositories across logins, as an old client still parses them, with
-    // the App installations they come through alongside.
     const listing = (await (await call("GET", "/vault/org1/github/repos?q=app", bearer)).json()) as {
       repos: Record<string, unknown>[];
       installations: Record<string, unknown>[];
@@ -55,8 +53,6 @@ describe("/vault routes → VAULT service binding", () => {
     expect(listing.installations).toEqual([{ id: 7, target: "acme", targetType: "Organization", reachedBy: ["ada"] }]);
     expect((await lastCall("githubListing")).args).toEqual([caller, "app"]);
 
-    // A login is forgotten by its own route, and a user's grant names no parent
-    // whatever its body says.
     expect(await (await call("DELETE", "/vault/org1/accounts/github/a1", bearer)).json()).toEqual({ accounts: [] });
     expect((await lastCall("forgetAccount")).args).toEqual([caller, "github", "a1"]);
     expect((await call("POST", "/vault/org1/grant", bearer, { ...grant, inheritFrom: "cloud-other" })).status).toBe(200);
@@ -106,14 +102,12 @@ describe("/vault routes → VAULT service binding", () => {
       ((await (await call("GET", "/vault/org1", bearer, undefined, headers)).json()) as { connections: { provider: string }[] }).connections.map(
         (c) => c.provider
       );
-    // A client from before the header: the original five only.
     expect(await providers()).toEqual(["codex"]);
     expect(await providers({ "x-zeron-vault-providers": "codex, grok,openrouter-key,some-later-key" })).toEqual([
       "codex",
       "grok",
       "openrouter-key"
     ]);
-    // Every status a change answers with is filtered the same way.
     const patched = (await (
       await call("PATCH", "/vault/org1/credentials/grok", bearer, { authorizedDevices: ["cloud-1"] })
     ).json()) as { connections: { provider: string }[] };
@@ -157,7 +151,6 @@ describe("/vault routes → VAULT service binding", () => {
     expect(thrown.status).toBe(503);
     expect(await thrown.json()).toMatchObject({ error: "unavailable" });
 
-    // A non-error status on a failed result is a contract bug: bad gateway.
     expect((await call("GET", "/vault/org1", userBearer(newUser("vault-weird")))).status).toBe(502);
   });
 
@@ -186,7 +179,6 @@ describe("/vault routes → VAULT service binding", () => {
     expect(await putRes.json()).toMatchObject({ id: "mcp:linear", kind: "mcp", name: "Linear" });
     expect((await lastCall("putConnection")).args).toEqual([caller, "mcp:linear", putBody]);
 
-    // Percent-encoded connection id works too
     expect((await call("PATCH", "/vault/org1/connections/mcp%3Alinear", bearer, { enabled: false, accountLabel: null })).status).toBe(200);
     expect((await lastCall("updateConnection")).args).toEqual([caller, "mcp:linear", { enabled: false, accountLabel: null }]);
 
@@ -210,7 +202,6 @@ describe("/vault routes → VAULT service binding", () => {
     });
     expect((await lastCall("grantConnections")).args).toEqual([caller, batchBody]);
 
-    // Bad shapes rejected with 400
     expect((await call("PUT", "/vault/org1/connections/bogus:id", bearer, putBody)).status).toBe(400);
     expect((await call("POST", "/vault/org1/connections/grant", bearer, { ...grantBody, id: "nope" })).status).toBe(400);
     expect((await call("POST", "/vault/org1/connections/grants", bearer, { ...batchBody, ids: [] })).status).toBe(400);

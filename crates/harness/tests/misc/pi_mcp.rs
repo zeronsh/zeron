@@ -1,4 +1,3 @@
-//! Exercise the production Pi extension against an actual stdio MCP peer.
 #[tokio::test]
 async fn mcp_injection_pi_discovers_calls_cancels_and_reaps() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));

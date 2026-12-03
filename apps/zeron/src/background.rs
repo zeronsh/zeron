@@ -1,12 +1,5 @@
-//! The desktop app's background engine process (`zeron-engine`, or
-//! `zeron engine` where no separate executable ships): the app starts it
-//! when nothing serves its port and attaches to it; it keeps running —
-//! sessions, desktop banners — with the app closed
-//! ([`zeron_engine::managed`]).
-
 use std::path::{Path, PathBuf};
 
-/// Run the background engine until it's stopped.
 pub fn run() -> anyhow::Result<()> {
     crate::crash::install_panic_hook();
     crate::init_logging(true, "engine", false);
@@ -14,8 +7,6 @@ pub fn run() -> anyhow::Result<()> {
     let config = crate::engine_config_from_env();
     zeron_engine::desktop_notify::enable();
     let app = std::env::var_os(zeron_engine::managed::APP_ENV).map(PathBuf::from);
-    // Banners carry the app's name and icon (the development bundle's for
-    // the development app), and a click opens the app on the banner's chat.
     if let Some(id) = app.as_deref().and_then(zeron_notify::bundle_id_of) {
         zeron_notify::set_app_bundle_id(&id);
     }
@@ -23,8 +14,6 @@ pub fn run() -> anyhow::Result<()> {
     run_engine(config)
 }
 
-/// A clicked banner: bring the app up on its target. The app may not be
-/// running — opening its link launches it.
 fn open_in_app(app: Option<&Path>, target: &str) {
     let link = zeron_notify::link(target);
     #[cfg(target_os = "macos")]
@@ -59,13 +48,8 @@ fn run_engine(config: zeron_engine::EngineConfig) -> anyhow::Result<()> {
     })
 }
 
-/// macOS: the engine runs on Tokio threads while the main thread runs a
-/// CoreFoundation run loop, which services the main dispatch queue banners
-/// are posted on and delivers their clicks.
 #[cfg(target_os = "macos")]
 fn run_engine(config: zeron_engine::EngineConfig) -> anyhow::Result<()> {
-    // Before the engine starts: its sockets then never start the polling
-    // wake detector (`zeron_sync::wake`).
     main_loop::watch_power();
     let worker = std::thread::Builder::new()
         .name("engine".into())
@@ -98,10 +82,8 @@ mod main_loop {
     use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 
     static DONE: AtomicBool = AtomicBool::new(false);
-    /// The source [`finish`] signals; null until [`run`] makes it.
     static STOP: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 
-    /// `CFRunLoopSourceContext`, version 0: only `perform` is used.
     #[repr(C)]
     struct SourceContext {
         version: isize,
@@ -144,18 +126,14 @@ mod main_loop {
         fn IOAllowPowerChange(kernel_port: u32, notification_id: isize) -> i32;
     }
 
-    // IOKit's power messages (IOKit/IOMessage.h).
     const CAN_SYSTEM_SLEEP: u32 = 0xe000_0270;
     const SYSTEM_WILL_SLEEP: u32 = 0xe000_0280;
     const SYSTEM_HAS_POWERED_ON: u32 = 0xe000_0300;
 
-    /// The root power domain's connection, for acknowledging sleep.
     static ROOT_PORT: AtomicU32 = AtomicU32::new(0);
 
     extern "C" fn power(_refcon: *mut c_void, _service: u32, message: u32, argument: *mut c_void) {
         match message {
-            // Every registered client must answer these, or the Mac waits
-            // up to 30 s before it sleeps.
             CAN_SYSTEM_SLEEP | SYSTEM_WILL_SLEEP => unsafe {
                 IOAllowPowerChange(ROOT_PORT.load(Ordering::Acquire), argument as isize);
             },
@@ -164,10 +142,6 @@ mod main_loop {
         }
     }
 
-    /// Hear the Mac's sleep and wake from IOKit on the main run loop, so the
-    /// engine's sockets redial on wake without a detector waking the
-    /// process every second to compare clocks. Falls back to that detector
-    /// if registering fails.
     pub(super) fn watch_power() {
         unsafe {
             let mut port = std::ptr::null_mut();
@@ -187,15 +161,8 @@ mod main_loop {
         zeron_sync::wake::use_os_wake_events();
     }
 
-    /// The stop source fired: [`run`]'s wait returns and it reads `DONE`.
     extern "C" fn stop(_info: *mut c_void) {}
 
-    /// Serve the main run loop until [`finish`]. It sleeps until something
-    /// arrives (a banner's click, the stop source) rather than on a timer:
-    /// an idle engine's main thread never wakes. The stop source both keeps
-    /// the loop from returning at once for want of sources and makes a
-    /// `finish` that comes before the wait begins end it at once (a signaled
-    /// source is served as soon as the loop runs).
     pub(super) fn run() {
         unsafe {
             let main = CFRunLoopGetMain();
@@ -215,13 +182,11 @@ mod main_loop {
             CFRunLoopAddSource(main, source, kCFRunLoopCommonModes);
             STOP.store(source, Ordering::SeqCst);
             while !DONE.load(Ordering::SeqCst) {
-                // (Returns after each source served, so `DONE` is read then.)
                 CFRunLoopRunInMode(kCFRunLoopDefaultMode, 1.0e10, 1);
             }
         }
     }
 
-    /// End [`run`] (any thread).
     pub(super) fn finish() {
         DONE.store(true, Ordering::SeqCst);
         let source = STOP.load(Ordering::SeqCst);

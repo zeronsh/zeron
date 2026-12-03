@@ -1,9 +1,3 @@
--- A chat left mid-scroll and come back to later comes back to the same
--- message at the same height: after other chats were opened, a new chat, the
--- chat reopened from the engine (its rows let go), a reply
--- landing or a turn running meanwhile, and across a relaunch. On the chat
--- fixture's s7 (replies far taller than the list's row estimate).
-
 local function view(app: any): (number, number)
 	for line in app:tree("#transcript"):gmatch("[^\n]+") do
 		local y, h = line:match("#transcript scroll .-%-?%d+,(%-?%d+) %d+x(%d+)")
@@ -14,8 +8,6 @@ local function view(app: any): (number, number)
 	error("no transcript")
 end
 
--- The first text block in view (a reply's paragraph, a question's words) and
--- how far below the view's top it starts.
 local function place(app: any): string
 	local top, h = view(app)
 	local best, best_y = nil, 0
@@ -40,7 +32,6 @@ local function go(app: any, command: string)
 	settle(app)
 end
 
--- s7 opened and scrolled well up into it, by trackpad.
 local function open_mid(): (any, string)
 	local app: any = mount("chat_fixture.luau")
 	app:resize(960, 700)
@@ -62,7 +53,6 @@ local function back_there(app: any, here: string)
 	app:frames(30)
 	settle(app)
 	expect(place(app)).to_be(here)
-	-- And it stays there as its rows measure.
 	app:frames(60)
 	settle(app)
 	expect(place(app)).to_be(here)
@@ -108,7 +98,6 @@ end)
 
 test("mid-scroll, back after a relaunch", function()
 	local first, here = open_mid()
-	-- (A while at rest: its place noted, as a person waits before quitting.)
 	first:wait("#never-shown", { timeout_ms = 400 })
 	first:frames(10)
 	local app = mount("chat_fixture.luau")

@@ -1,48 +1,9 @@
--- Cloud, Billing and GitHub for Cloud, answered here as the host would (no
--- engine or edge in a test host): account/cloud, account/billing and
--- account/github's calls. Required by ui/settings_stub.luau (the shell's
--- fixture) and ui/chat_fixture.luau; tests/cloud_billing.test.luau and
--- tests/chat_where_cloud.test.luau drive it.
---
--- The account has no Cloud until `cloud_stub.offer`. What was asked, in
--- order, is `cloud_stub_calls` (a state). `ui.command`s change the data as
--- the edge would on its own:
---   cloud_stub.offer           the account has Cloud, on, GitHub connected,
---                              acme/atlas and two more repositories reachable
---   cloud_stub.reload          Cloud's status read again
---   cloud_stub.no_repos        GitHub connected, no repositories chosen
---   cloud_stub.repos_fail      the next repositories read fails
---   cloud_stub.last_7_days     Settings → Cloud's usage over the last 7 days
---   cloud_stub.no_github       GitHub not connected (no repositories)
---   cloud_stub.two_logins      a second GitHub login, with repositories of its
---                              own and one it shares with the first
---   cloud_stub.login_dead      the second login needs reconnecting
---   cloud_stub.already_connected  the next approval is a login already there
---   cloud_stub.approve         the code's approved on GitHub
---   cloud_stub.old_host        an engine from before several logins: no list
---   cloud_stub.purchase_lands  a Stripe page's purchase lands: 12,000 extra
---   cloud_stub.fail_next       the next Cloud or Billing call fails ("failed")
---   cloud_stub.old_edge        an edge from before machines: no sizes, plain
---                              sessions
---   cloud_stub.session.<case>  the chat's Cloud session, as `cloud_stub_sessions`
---                              says: sleeping, waking, staged, provisioning,
---                              ready, updating, slow, restored, failed, blocked,
---                              blocked_none, disk_ok,
---                              disk_warn, disk_critical, expiring, expires_today,
---                              expired, gone
---   cloud_stub.refuse_wake     the next wake is refused as too small
---   cloud_stub.age_held        what's held back was written two days ago
---   cloud_stub.age_held_ten_days  ... ten days ago (past any message's week)
---   cloud_stub.clear_held      nothing's held back
---   cloud_stub.refuse_machine  the default size can't be changed
-
 local auth = require("@account/auth")
 local cloud = require("@account/cloud")
 local billing = require("@account/billing")
 local github = require("@account/github")
 
 local calls = ui.state("cloud_stub_calls", {} :: { string })
--- (Kept across launches in the app: here, each fixture starts with none.)
 local Held = require("@app/screens/chat/held")
 Held.all:set({})
 local function log(entry: string)
@@ -51,7 +12,6 @@ end
 
 local offered = ui.state("cloud_stub_offered", false)
 local connected = ui.state("cloud_stub_github", true)
--- The logins, as the host lists them.
 local logins = ui.state("cloud_stub_logins", {
 	{ slot = "a1", login = "octo-example", status = "connected" },
 } :: { github.Account })
@@ -59,7 +19,6 @@ local old_host = ui.state("cloud_stub_old_host", false)
 local approves_as = ui.state("cloud_stub_approves_as", "home-example")
 local fail = ui.state("cloud_stub_fail", false)
 
--- A promise already settled, as the host's settle: `:after` at once.
 local function settled(value: any, word: string?): any
 	local p = { done = true }
 	function p.after(_self: any, ok: ((any) -> ())?, bad: ((any) -> ())?)
@@ -81,7 +40,6 @@ local function answer(value: any): any
 	return settled(value)
 end
 
--- The sizes the edge offers (absent on an old edge), and the default chosen.
 local MACHINES: { cloud.Machine } = {
 	{ id = "small", name = "Small", vcpu = 1, memory_gb = 2, disk_gb = 20, rate = 0.5 },
 	{ id = "default", name = "Standard", vcpu = 2, memory_gb = 4, disk_gb = 50, rate = 1 },
@@ -94,7 +52,6 @@ local refuse_wake = ui.state("cloud_stub_refuse_wake", false)
 local refuse_machine = ui.state("cloud_stub_refuse_machine", false)
 local chosen_reach = ui.state("cloud_stub_reach", "devices")
 local refuse_reach = ui.state("cloud_stub_refuse_reach", false)
--- The chat's session, as the edge says it now.
 local session_now = ui.state("cloud_stub_session", nil :: any)
 
 local DEVICE = "cloud-account-1"
@@ -121,7 +78,6 @@ local REPOS: { cloud.Repo } = {
 	{ name = "acme/site", private = false, branch = "main", clone_url = "https://github.com/acme/site.git", pushed = 2000 },
 	{ name = "octo/tools", private = false, branch = "trunk", clone_url = "https://github.com/octo/tools.git", pushed = 2500 },
 }
--- A second login's, and who reaches what with it there.
 local HOME_REPO: cloud.Repo = { name = "home/blog", private = true, branch = "main", clone_url = "https://github.com/home/blog.git", pushed = 3500, account = "home-example", accounts = { "home-example" }, installation = 200 }
 local function with_logins(list: { cloud.Repo }): { cloud.Repo }
 	local has_home = false
@@ -134,7 +90,6 @@ local function with_logins(list: { cloud.Repo }): { cloud.Repo }
 		repo.installation = 100
 		repo.account = "octo-example"
 		repo.accounts = { "octo-example" }
-		-- (Reached by both, new chats on it take the newer login.)
 		if has_home and r.name == "acme/site" then
 			repo.account = "home-example"
 			repo.accounts = { "home-example", "octo-example" }
@@ -146,8 +101,6 @@ local function with_logins(list: { cloud.Repo }): { cloud.Repo }
 	end
 	return out
 end
--- What the next repositories read answers: "ok", "none" (connected, none
--- chosen), "fail" (the edge out of reach).
 local repos_next = ui.state("cloud_stub_repos_next", "ok")
 
 local c = cloud :: any
@@ -181,7 +134,6 @@ c.load_repos = function(done: (() -> ())?)
 end
 c.usage = function(from: string, to: string): any
 	log(`cloud.usage:{from}:{to}`)
-	-- Thirty days, three of them busy.
 	local days = {}
 	for i = 1, 30 do
 		local credits = if i == 17 then 604 elseif i == 19 then 786 elseif i == 20 then 115 else 0
@@ -189,7 +141,6 @@ c.usage = function(from: string, to: string): any
 	end
 	return answer { days = days, credits = 1505, balance = 44095, available = true }
 end
--- (The host's calls alone: account/cloud's own handling of them runs.)
 c.ask_sessions = function(): any
 	log("cloud.sessions")
 	return answer(if session_now:peek() then { session_now:peek() } else {})
@@ -204,8 +155,6 @@ c.ask_wake = function(args: any): any
 		return answer(nil)
 	end
 	local s = table.clone(session_now:peek() or {})
-	-- (As the edge: an expired machine only comes back fresh; one that's up
-	-- won't change size.)
 	if s.state == "data_expired" then
 		return settled(nil, "This machine's files were deleted after it slept for too long.")
 	elseif s.state == "ready" and args.machine and args.machine ~= s.machine then
@@ -284,7 +233,6 @@ local function billing_status(): billing.Status
 			price_cents = 2000,
 			monthly_credits = 45000,
 			status = "active",
-			-- (Nov 25, 2026, noon UTC.)
 			period_end = 1795608000,
 			cancel_at_period_end = false,
 		},
@@ -371,7 +319,6 @@ ui.command {
 	run = function()
 		offered:set(true)
 		state = "ready"
-		-- (Cloud is an account's: signed in, if the fixture isn't yet.)
 		if auth.state:peek() ~= "signed_in" then
 			auth.account:set({ state = "signed_in", env = "staging", user = { id = "user_ada", email = "ada@example.net", first_name = "Ada" } } :: any)
 		end
@@ -400,8 +347,6 @@ ui.command {
 		cloud.load()
 	end,
 }
--- (The usage range picked: Select's menu is the platform's, out of a test's
--- reach.)
 ui.command {
 	id = "cloud_stub.last_7_days",
 	title = "Usage over the last 7 days",
@@ -547,11 +492,7 @@ ui.command {
 		refuse_wake:set(true)
 	end,
 }
--- The session the fixture's chat has, by what the edge would say. (Its chat
--- and machine ids the fixture's: `cloud_stub.session_ids` sets them.)
 local chat_id, device_id = "s2", "cloud-s2"
--- When the `restored` case's machine rebuilt its store: one rebuild, however
--- often it's read.
 local RESTORED_AT = os.time() - 3600
 local function session_of(fields: { [string]: any }): any
 	local s: { [string]: any } = {

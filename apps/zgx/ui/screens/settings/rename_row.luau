@@ -1,25 +1,9 @@
--- A Settings row renamed where it stands (Devices', Projects'): its name
--- turns into a field over the row, the field's words exactly where the
--- name's were, Save and Cancel where the row's control was. Enter saves,
--- Escape cancels; nothing moves, the row's height and its neighbours stay
--- put. One row of a page renames at a time (`renaming`, the page's).
---
---   rename.lead(icon)      a row's 28-point glyph box, as Settings.Row draws
---                          its `icon` (the field's copy of it stands on it)
---   rename.Row { row, lead, editing, value, name, can_save, on_save, on_cancel }
---     row        the Settings.Row as it is when not renaming
---     lead       builds the row's lead again (the field's own copy)
---     editing    whether this row is renaming now
---     value      the name being typed (a state)
---     name       the field's accessible name ("Name for devbox")
---     can_save   whether the typed name would do
---     on_save, on_cancel
+-- A Settings row renamed where it stands (Devices', Projects'): its name turns into a field over the row, the field's words exactly where the name's were, Save an
 
 local ds = require("@ds")
 
 local M = {}
 
--- A row's glyph in its box (ds/settings `Row`'s for `icon`).
 function M.lead(icon: any): Node
 	return ui.row {
 		w = 28,
@@ -54,7 +38,6 @@ function M.Row(props: Props): Node
 	return ui.div {
 		w_full = true,
 		relative = true,
-		-- The row as ever, kept for its size while the field stands over it.
 		ui.div {
 			w_full = true,
 			opacity = function(): number
@@ -63,7 +46,6 @@ function M.Row(props: Props): Node
 			pointer_events = function(): any
 				return if props.editing() then "none" else "auto"
 			end,
-			-- (Nor Tab's way past the field: its ⋯ waits under it.)
 			disabled = props.editing,
 			props.row,
 		},
@@ -76,8 +58,6 @@ function M.Row(props: Props): Node
 				top = 0,
 				bottom = 0,
 				px = "$space.4",
-				-- (The field's words on the name's: the row's 12 between its
-				-- lead and its name, less the field's 8 of padding and 1 edge.)
 				gap = ui.raw(3, "the field's text on the row's name"),
 				items = "center",
 				props.lead(),

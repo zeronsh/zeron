@@ -63,7 +63,6 @@ describe("hlc", () => {
     expect(hlc(2) > hlc(1)).toBe(true);
     expect(encodeHlc(1, 2, "a") > encodeHlc(1, 1, "a")).toBe(true);
     expect(encodeHlc(1, 1, "b") > encodeHlc(1, 1, "a")).toBe(true);
-    // Fixed width: a 4-digit ms never compares below a 1-digit one.
     expect(hlc(10000) > hlc(999)).toBe(true);
     expect(hlcNewer(hlc(1), undefined)).toBe(true);
     expect(hlcNewer(hlc(1), hlc(1))).toBe(false);
@@ -84,7 +83,6 @@ describe("applyOp", () => {
 
   it("field-level LWW: newer clock wins, older loses, ties lose", () => {
     let row = applied(undefined, upsert());
-    // Older write on one field: ignored, other fields untouched.
     const older = applyOp(row, {
       kind: "chats",
       id: "chat-1",
@@ -93,11 +91,8 @@ describe("applyOp", () => {
       hlc: hlc(500)
     });
     expect(older.changed).toBe(false);
-    // Equal clock (same device, same instant): strict > means no-op — the
-    // property that makes reconnect re-pushes idempotent.
     const replay = applyOp(row, upsert());
     expect(replay.changed).toBe(false);
-    // Newer write on one field leaves the other's clock alone.
     row = applied(row, {
       kind: "chats",
       id: "chat-1",
@@ -115,7 +110,6 @@ describe("applyOp", () => {
     const fromB: Op = { kind: "chats", id: "chat-1", op: "update", set: { title: "B" }, hlc: hlc(5000, "dev-b") };
     const ab = applyOp(applyOp(base, fromA).row, fromB);
     const ba = applyOp(applyOp(base, fromB).row, fromA);
-    // Same winner regardless of arrival order (dev-b > dev-a).
     expect((ab.row as Row).fields.title).toBe("B");
     expect((ba.row as Row).fields.title).toBe("B");
   });
@@ -131,7 +125,6 @@ describe("applyOp", () => {
     });
     expect(row.fields).toEqual({ title: "x" });
     expect(row.clocks.name).toBe(hlc(2000));
-    // A write older than the deletion cannot resurrect the field.
     const stale = applyOp(row, {
       kind: "chats",
       id: "chat-1",
@@ -144,15 +137,12 @@ describe("applyOp", () => {
 
   it("delete tombstones only when causally newer than the row", () => {
     const row = applied(undefined, upsert({ hlc: hlc(1000) }));
-    // A delete older than the newest field write loses wholesale.
     const staleDelete = applyOp(row, { kind: "chats", id: "chat-1", op: "delete", hlc: hlc(500) });
     expect(staleDelete.changed).toBe(false);
-    // A newer delete wins and clears fields.
     const gone = applied(row, { kind: "chats", id: "chat-1", op: "delete", hlc: hlc(2000) });
     expect(gone.deleted).toBe(true);
     expect(gone.delHlc).toBe(hlc(2000));
     expect(gone.fields).toEqual({});
-    // Updates never touch a tombstone.
     const update = applyOp(gone, {
       kind: "chats",
       id: "chat-1",
@@ -161,10 +151,8 @@ describe("applyOp", () => {
       hlc: hlc(3000)
     });
     expect(update.changed).toBe(false);
-    // An older upsert cannot revive it…
     const staleRevive = applyOp(gone, upsert({ hlc: hlc(1500) }));
     expect(staleRevive.changed).toBe(false);
-    // …a newer one can, and starts from ONLY its own fields.
     const revived = applied(gone, upsert({ set: { title: "back" }, hlc: hlc(4000) }));
     expect(revived.deleted).toBe(false);
     expect(revived.fields).toEqual({ title: "back" });
@@ -173,7 +161,6 @@ describe("applyOp", () => {
   it("delete on a missing row plants a guard tombstone", () => {
     const gone = applied(undefined, { kind: "chats", id: "chat-9", op: "delete", hlc: hlc(1000) });
     expect(gone.deleted).toBe(true);
-    // The guard blocks the late create it exists for.
     const late = applyOp(gone, upsert({ id: "chat-9", hlc: hlc(500) }));
     expect(late.changed).toBe(false);
   });
@@ -187,11 +174,9 @@ describe("applyOp", () => {
       set: { status: "working" },
       hlc: hlc(9000)
     });
-    // Re-seed the row elsewhere from its seed op…
     const seeded = applied(undefined, rowToSeedOp(row));
     expect(seeded.fields).toEqual(row.fields);
     expect(seeded.clocks).toEqual(row.clocks);
-    // …and a mid-history write STILL loses against the preserved clocks.
     const stale = applyOp(seeded, {
       kind: "chats",
       id: "chat-1",
@@ -210,9 +195,6 @@ describe("applyOp", () => {
   });
 
   it("converges over every causally-valid arrival order", () => {
-    // The server sees each device's ops in push order, and a device only
-    // updates rows it has seen — so the row's create always precedes the
-    // updates. Permute everything AFTER the create (cross-device races).
     const create = upsert({ hlc: hlc(1000) });
     const races: Op[] = [
       { kind: "chats", id: "chat-1", op: "update", set: { title: "renamed" }, hlc: hlc(3000, "dev-b") },
@@ -244,8 +226,6 @@ describe("applyOp", () => {
   });
 
   it("drops an update that outruns its row's create (never invent rows)", () => {
-    // Causally impossible on the wire (per-device batches are ordered), but a
-    // hand-crafted client could send it: the update is dropped, not deferred.
     const early = applyOp(undefined, {
       kind: "chats",
       id: "chat-1",

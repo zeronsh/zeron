@@ -1,12 +1,9 @@
 import os
 
-/// Signposts for Instruments / XCTOSSignpostMetric: every hot path on the
-/// transcript's main-thread budget is an interval.
 enum Signposts {
     static let transcript = OSSignposter(subsystem: "sh.zeron.ios", category: "transcript")
 }
 
-/// Main-thread cost counters for the transcript (read by `-bench`).
 enum TranscriptPerf {
     nonisolated(unsafe) static var maxLayoutMs = 0.0
     nonisolated(unsafe) static var maxApplyMs = 0.0

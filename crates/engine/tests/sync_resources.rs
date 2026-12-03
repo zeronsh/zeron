@@ -1,4 +1,3 @@
-//! Resource tests run in a child: lowering RLIMIT must not affect the test runner.
 #[cfg(unix)]
 #[test]
 fn sync_keeps_git_available_with_256_file_descriptors() {
@@ -86,7 +85,6 @@ async fn stress() {
     });
     let dir = tempfile::tempdir().unwrap();
     let store = Arc::new(DocsStore::open(dir.path()).unwrap());
-    // A thousand durable wakeups; no eager document construction.
     for i in 0..1000 {
         store
             .schedule_sync_job(&format!("chat-{i:04}"), "wake")

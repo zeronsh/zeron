@@ -1,17 +1,3 @@
--- Make it yours: how Zeron looks, chosen in three rows, each seen as it's
--- made. The colour scheme (System, Light, Dark), each a small window drawn
--- in that scheme; the window's material (Frosted, the desktop showing
--- through it softly, or Opaque); and the accent, Zeron's presets after the
--- theme's own (ds/look). Setup's first step after sign-in is this, and the
--- gallery's Make it yours draws it too.
---
---   AppearancePicker { scheme = state, frosted = state, accent = state }
---
--- It only sets the states: the window round it takes each choice (the app
--- applies its scheme, material and accent; the gallery previews them in its
--- stage), so the step is its own preview, the accent showing in the ring of
--- the chosen card and in each small window's send button.
-
 local Settings = require("@self/settings")
 local Segmented = require("@self/segmented")
 local control = require("@self/control")
@@ -20,29 +6,19 @@ local locale = require("@self/locale")
 local palettes = require("@self/palettes")
 
 export type Props = {
-	-- "system", "light" or "dark".
 	scheme: State<string>,
 	frosted: State<boolean>,
-	-- An accent's value (ds/look's ACCENTS).
 	accent: State<string>,
 }
 
--- The scheme cards' geometry: three across the list's measure (480) with a
--- gap of 12; the small window inside each at the card's even inset.
 local CARD_W = 152
 local INSET = 4
 local PREVIEW_W = CARD_W - 2 * (1 + INSET)
--- Near a window's own proportions (the user found 56 squished).
 local PREVIEW_H = 72
--- The small window's own parts: its sidebar, a row of it, the composer.
 local SIDE_W = 44
 local SIDE_ROW = 10
 local COMPOSER = 14
 
--- A small window in one scheme: its sidebar with the chosen chat in the
--- sidebar's wash, two lines of a chat, and the composer with the accent's
--- send button at its end. Drawn in the scheme's own tokens, whatever the
--- window around it shows.
 local function miniature(on_dark: boolean, chosen_ink: () -> string): Node
 	local function line(w: string): Node
 		return ui.div { h = 4, w = w, shrink = 0, rounded = "$radius.full", bg = "$border.strong" }
@@ -60,7 +36,6 @@ local function miniature(on_dark: boolean, chosen_ink: () -> string): Node
 		}
 	end
 	return ui.row {
-		-- (The scheme as worn now: a template's colours, or Zeron's.)
 		theme = if on_dark then palettes.scheme.dark else palettes.scheme.light,
 		w = PREVIEW_W,
 		h = PREVIEW_H,
@@ -95,7 +70,6 @@ local function miniature(on_dark: boolean, chosen_ink: () -> string): Node
 				rounded = "$radius.full",
 				border = 1,
 				border_color = "$border",
-				-- (A pill's contents are pills.)
 				ui.div {
 					w = COMPOSER - 2 * 3,
 					h_full = true,
@@ -107,8 +81,6 @@ local function miniature(on_dark: boolean, chosen_ink: () -> string): Node
 	}
 end
 
--- System: the two schemes side by side, dark at the left, light at the
--- right, one window cut down the middle.
 local function halves(chosen_ink: () -> string): Node
 	local half = PREVIEW_W / 2
 	return ui.row {
@@ -120,9 +92,6 @@ local function halves(chosen_ink: () -> string): Node
 	}
 end
 
--- A scheme as an option card: the small window, its name under it. Chosen,
--- the accent's ring over its edge (onboarding's option cards: a ring,
--- never a fill or a shadow), easing in.
 local function scheme_card(scheme: State<string>, chosen_ink: () -> string, value: string, label: string | Message): Node
 	local function on(): boolean
 		return scheme:get() == value
@@ -156,7 +125,6 @@ local function scheme_card(scheme: State<string>, chosen_ink: () -> string, valu
 			end
 			return false
 		end,
-		-- The small window follows the card's corner, its inset in.
 		ui.div {
 			w_full = true,
 			shrink = 0,
@@ -167,7 +135,6 @@ local function scheme_card(scheme: State<string>, chosen_ink: () -> string, valu
 		ui.text {
 			label,
 			w_full = true,
-			-- Room under the name to the card's edge, as much as over it.
 			py = "$space.1",
 			align = "center",
 			text_size = "$font.size.sm",
@@ -194,9 +161,6 @@ local function scheme_card(scheme: State<string>, chosen_ink: () -> string, valu
 	}
 end
 
--- An accent as a swatch, its ring (the text's ink, round the dot with a
--- gap) easing in when it's chosen. Each preset's swatch shows the ink it
--- would take in the scheme shown.
 local SWATCH = 16
 local RING = 24
 local function swatch(accent: State<string>, a: look.Accent): Node
@@ -209,7 +173,6 @@ local function swatch(accent: State<string>, a: look.Accent): Node
 	return ui.row {
 		role = "radio",
 		checked = on,
-		-- (Read in a function: its name follows the locale.)
 		label = function(): string
 			return a.label
 		end,
@@ -254,8 +217,6 @@ local function swatch(accent: State<string>, a: look.Accent): Node
 	}
 end
 
--- The accents as a row of swatches, one chosen (Settings → Appearance's
--- Accent row; this picker's own).
 local function accents(accent: State<string>): Node
 	local swatches: { Node } = {}
 	for _, a in look.ACCENTS do
@@ -274,8 +235,6 @@ local function picker(props: Props): Node
 	local function chosen_ink(): string
 		return look.ink(look.find(accent:get()))
 	end
-	-- The cards and the rows under them a step closer than a form's own
-	-- gap: one set of choices, and the window's room.
 	return ui.column {
 		w_full = true,
 		gap = "$space.3",
@@ -315,8 +274,6 @@ local function picker(props: Props): Node
 	}
 end
 
--- `AppearancePicker { scheme, frosted, accent }`, and its accents alone
--- (`AppearancePicker.Accents { value = state }`).
 return setmetatable({
 	Accents = function(p: { value: State<string> }): Node
 		return accents(p.value)

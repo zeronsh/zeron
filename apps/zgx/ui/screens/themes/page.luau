@@ -1,22 +1,4 @@
 --!strict
--- Settings → Themes: every theme Zeron can wear, laid out as Plugins and
--- Templates are (ds.Settings.Catalog): the same search, tabs, card of rows
--- and empty states. A theme is only colours, so it's worn with whichever
--- template runs, and it needs no allowing: it's data (src/themes.rs).
---
--- Its tabs: all of them; Zeron's built in; those templates bring (a
--- template's own colours, worn where you haven't chosen a theme); and
--- yours, imported from VS Code (a theme's .json, or an extension's folder,
--- by Import theme or dropped on the page).
---
--- Each row is its theme's as the list changes: its swatch (ds/theme_swatch,
--- a half for each scheme it has), its name, which schemes it has, where it
--- came from, and what it's worn for now ("In use", or "Light" or "Dark"
--- while following the system with another theme for the other); Use (worn
--- for each scheme it has) or nothing once it's worn for all it can be; and a
--- ⋯ menu: Use only for light or for dark, for one with both; a template's,
--- Show in Templates; yours, Rename and Remove. What's at a row's end swaps
--- only when its use does.
 
 local ds = require("@ds")
 local Menu = require("@ds/menu")
@@ -36,7 +18,6 @@ local renaming_open = ui.state("themes_renaming_open", false)
 local new_name = ui.state("themes_new_name", "")
 local removing = ui.state("themes_removing", nil :: string?)
 local removing_open = ui.state("themes_removing_open", false)
--- Files carried over the page from outside.
 local carrying = ui.state("themes_carrying", false)
 
 local TABS = { builtin = "builtin", templates = "template", yours = "imported" }
@@ -50,7 +31,6 @@ local function template_name(id: string?): string
 	return id or ""
 end
 
--- Which schemes it has, or what's wrong with an imported one.
 local function about(e: state.Entry): string
 	if e.status and e.status.ok == false then
 		return e.status.message or ui.t("themes.page.needs_fixing"):get()
@@ -63,7 +43,6 @@ local function about(e: state.Entry): string
 	return ui.t(`themes.page.about.{key}`):get()
 end
 
--- Where it came from, on its own line.
 local function byline(e: state.Entry): string
 	if e.source == "template" then
 		return ui.t("themes.page.byline.template", { name = template_name(e.template) }):get()
@@ -80,7 +59,6 @@ local function matches(e: state.Entry, q: string): boolean
 	return string.find(string.lower(`{e.name} {byline(e)}`), q, 1, true) ~= nil
 end
 
--- The themes the tab holds that the search finds.
 local found = ui.computed(function(): { state.Entry }
 	local q = string.lower(query:get())
 	local source = TABS[tab:get()]
@@ -117,7 +95,6 @@ local function imported(done: any)
 	end
 end
 
--- `path` brought in, said once it's in (or its error over the card).
 local function import(path: string)
 	local p: any = state.import(path)
 	if p ~= nil then
@@ -125,7 +102,6 @@ local function import(path: string)
 	end
 end
 
--- Pick a file, then import it.
 local function pick()
 	ui.task(function()
 		local files = ui.open_files({
@@ -139,7 +115,6 @@ local function pick()
 	end)
 end
 
--- Files dropped on the page: each brought in (a folder as an extension).
 function M.dropped(files: { any })
 	carrying:set(false)
 	for _, f in files do
@@ -149,7 +124,6 @@ function M.dropped(files: { any })
 	end
 end
 
--- What it's worn for now, after its name.
 local function badge(e: state.Entry): string?
 	local fills = state.fills(e)
 	local showing = state.showing()
@@ -165,8 +139,6 @@ local function badge(e: state.Entry): string?
 	return nil
 end
 
--- Use and its empty slot take the same width, the wider as laid out, so a
--- row's end never shifts as its use changes (as Templates').
 local slot = ui.state("themes_use_w", 0)
 local function slot_w(): number
 	return slot:get()
@@ -177,8 +149,6 @@ local function grow(size: any)
 	end
 end
 
--- Use, or its slot kept empty; then its ⋯ menu (or the menu's room, for a
--- theme with nothing more to do, so the column stays one down the list).
 local function controls(e: state.Entry, now: State<any>): Node
 	local id = e.id
 	local menu_open = ui.use_state(false)
@@ -269,7 +239,6 @@ local function controls(e: state.Entry, now: State<any>): Node
 			end
 			table.insert(panel, g)
 		end
-		-- (The menu draws its anchor, the ⋯, in place.)
 		more = ui.menu(Menu.panel(panel))
 	end
 	return ui.row {
@@ -330,7 +299,6 @@ local function row(e: state.Entry, _i: number, now: State<any>): Node
 	}
 end
 
--- What a tab with nothing in it says (All and Built in always hold Zeron's).
 local function none(which: string): Node
 	if which == "templates" then
 		return ds.EmptyState {
@@ -349,7 +317,6 @@ local function none(which: string): Node
 	}
 end
 
--- An import's error, over the card until the next one.
 local function notice(): Node
 	return ds.Callout {
 		tone = "danger",
@@ -403,14 +370,12 @@ local function dialogs(): { Node }
 end
 
 function M.View(): Node
-	-- The swatches' themes, kept while the page is open.
 	state.swatches()
 	return ui.column {
 		id = "themes-page",
 		w_full = true,
 		items = "center",
 		relative = true,
-		-- A theme file or an extension's folder dropped anywhere on it.
 		on_file_hover = function(inside: boolean)
 			carrying:set(inside)
 		end,

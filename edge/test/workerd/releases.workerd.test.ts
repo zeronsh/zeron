@@ -5,7 +5,6 @@ describe("release artifacts (zeron.sh/releases/*)", () => {
   it("caches artifacts for good, pointers briefly, and honors an upload's own policy", async () => {
     await env.RELEASES.put("zeron-1.2.3-linux-x86_64.tar.gz", "tarball");
     await env.RELEASES.put("latest.txt", "1.2.3");
-    // The Android APK's stable name: replaced by every build.
     await env.RELEASES.put("zeron-android-arm64.apk", "apk", {
       httpMetadata: { contentType: "application/vnd.android.package-archive", cacheControl: "no-cache" }
     });

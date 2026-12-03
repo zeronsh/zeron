@@ -1,10 +1,3 @@
-//! Codex app-server notification/item → [`AgentEvent`] mapping, ported from
-//! codex.ts's `mapItem`/notification switch.
-//!
-//! Tolerant by construction: both field spellings the app server has shipped
-//! (`delta`/`textDelta`, `exitCode`/`exit_code`, camelCase/snake_case item
-//! types) are accepted, and unknown item types map to nothing.
-
 use serde_json::Value;
 use zeron_proto::{
     AgentEvent, DoneStatus, TodoItem, TodoStatus, ToolCall, ToolReview, ToolReviewStatus,
@@ -27,8 +20,6 @@ fn str_field(v: &Value, keys: &[&str]) -> String {
         .to_owned()
 }
 
-/// Delta text under either spelling the app server has used
-/// (`delta` on agentMessage, `textDelta` on some reasoning builds).
 pub(crate) fn delta_text(params: &Value) -> Option<String> {
     field(params, &["delta", "textDelta"])
         .and_then(Value::as_str)
@@ -36,11 +27,6 @@ pub(crate) fn delta_text(params: &Value) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// Codex streams independent reasoning items and indexed parts without text
-/// separators. Preserve those boundaries before the document folds deltas
-/// together; otherwise adjacent Markdown headings become `**one****two**`.
-/// One instance belongs to one thread, so child activity cannot split a
-/// parent's in-flight paragraph.
 #[derive(Default)]
 pub(crate) struct ReasoningStream {
     last_part: Option<(String, bool, u64)>,
@@ -99,11 +85,6 @@ impl ReasoningStream {
     }
 }
 
-/// `item/autoApprovalReview/started` and `/completed` (Auto's reviewer,
-/// codex's auto-review): its verdict on the call it names, for the call's
-/// part. Nothing for a review that names no call (a network check) or that
-/// was aborted with its turn. (Codex marks this payload unstable: read
-/// tolerantly, and an unknown status is no verdict.)
 pub(crate) fn auto_review_event(params: &Value) -> Option<AgentEvent> {
     let id = str_field(params, &["targetItemId", "target_item_id"]);
     if id.is_empty() {
@@ -132,7 +113,6 @@ pub(crate) fn item_id(params: &Value) -> String {
     str_field(params, &["itemId", "item_id"])
 }
 
-/// `params.turn.id` on the turn/* lifecycle notifications.
 pub(crate) fn turn_id(params: &Value) -> String {
     params
         .get("turn")
@@ -140,9 +120,6 @@ pub(crate) fn turn_id(params: &Value) -> String {
         .unwrap_or_default()
 }
 
-/// `params.turn.error` as display text (turn/completed carries an optional
-/// error; turn/failed always should). `limits` is the account's latest
-/// `account/rateLimits/updated` snapshot, for a limit error's reset time.
 pub(crate) fn turn_error_message(params: &Value, limits: Option<&Value>) -> Option<String> {
     params
         .get("turn")
@@ -151,18 +128,9 @@ pub(crate) fn turn_error_message(params: &Value, limits: Option<&Value>) -> Opti
         .map(|e| codex_error_text(e, limits))
 }
 
-/// What the person reads when the provider refuses Codex's credentials (a
-/// 401): a missing or expired ChatGPT login, or an API key — OpenAI's or a
-/// custom provider's — that is wrong or revoked. The UI offers its sign-in
-/// action on this text (`zeron_proto::run_errors` matches "run codex login").
 pub(crate) const SIGNED_OUT_MESSAGE: &str = "Codex's credentials were rejected. Run codex login \
      (or check the API key for your model provider), then send again.";
 
-/// A Codex `TurnError` (`turn.error`, or an `error` notification's `error`)
-/// as display text. The structured `codexErrorInfo` decides the sign-in and
-/// limit cases instead of the prose (a retry note mentioning "rate limit"
-/// is not a limit); `additionalDetails`, when present, says more than the
-/// generic message.
 pub(crate) fn codex_error_text(error: &Value, limits: Option<&Value>) -> String {
     let message = str_field(error, &["message"]);
     let details = error
@@ -176,9 +144,6 @@ pub(crate) fn codex_error_text(error: &Value, limits: Option<&Value>) -> String 
         Value::Object(variant) => variant.keys().next().map(String::as_str),
         _ => None,
     };
-    // The transport variants carry the upstream status: a missing or dead
-    // login fails as `httpConnectionFailed { httpStatusCode: 401 }` (live,
-    // 0.164.0), and retries exhausted on a 429 are a rate limit.
     let http_status = info
         .as_object()
         .and_then(|variant| variant.values().next())
@@ -210,10 +175,6 @@ pub(crate) fn codex_error_text(error: &Value, limits: Option<&Value>) -> String 
     }
 }
 
-/// Seconds until an exhausted rate-limit window of `limits` (a
-/// `RateLimitSnapshot`) resets: the latest one, since usage resumes only
-/// when every exhausted window has. `None` when no window is exhausted —
-/// the limit hit is one the snapshot doesn't describe.
 fn limit_reset_in(limits: &Value, now: i64) -> Option<i64> {
     ["primary", "secondary"]
         .iter()
@@ -242,8 +203,6 @@ fn describe_wait(secs: i64) -> String {
     }
 }
 
-/// Fold a sparse `account/rateLimits/updated` snapshot into the last one:
-/// a window or field the update leaves out (or null) keeps its value.
 pub(crate) fn merge_rate_limits(held: &mut Option<Value>, params: &Value) {
     let Some(update) = params.get("rateLimits").and_then(Value::as_object) else {
         return;
@@ -258,12 +217,8 @@ pub(crate) fn merge_rate_limits(held: &mut Option<Value>, params: &Value) {
     }
 }
 
-/// An `error` notification. 0.146.x nests it (`params.error`); older builds
-/// were flat (`params.message`).
 pub(crate) struct ErrorNotice {
     pub(crate) message: String,
-    /// Codex is retrying the request itself ("Reconnecting… 2/5"): progress,
-    /// not an outcome. Missing on old builds, which only sent final errors.
     pub(crate) will_retry: bool,
 }
 
@@ -285,12 +240,6 @@ pub(crate) fn error_notice(params: &Value, limits: Option<&Value>) -> ErrorNotic
     }
 }
 
-/// How a settled turn reports its error, given the last final `error`
-/// notification it raised (`held`). The doc writes an error part for both
-/// an [`AgentEvent::Error`] and a `Done` error, so a message goes to exactly
-/// one: `turn.error` wins; a failed turn without one takes `held`; a turn
-/// that did not fail keeps `held` as a standalone notice. Returns the Done
-/// error and that notice.
 pub(crate) fn settle_turn_error(
     params: &Value,
     held: Option<String>,
@@ -307,8 +256,6 @@ pub(crate) fn settle_turn_error(
     }
 }
 
-/// `thread/tokenUsage/updated` → a [`AgentEvent::Usage`] snapshot of the LAST
-/// turn's tokens (held by the session loop, emitted before `Done`).
 pub(crate) fn usage_event(params: &Value) -> Option<AgentEvent> {
     let last = field(params, &["tokenUsage", "token_usage"])?.get("last")?;
     let count = |keys: &[&str]| {
@@ -344,9 +291,6 @@ pub(crate) fn context_usage_event(params: &Value) -> Option<AgentEvent> {
     (tokens.is_some() || window.is_some()).then_some(AgentEvent::ContextUsage { tokens, window })
 }
 
-/// Tool-shaped Codex items must always close the lifecycle they open: started
-/// opens the ToolCall, completed refreshes its metadata and resolves the same
-/// stable id (port of codex.ts `toolLifecycle`).
 fn tool_lifecycle(phase: Phase, id: String, call: ToolCall, is_error: bool) -> Vec<AgentEvent> {
     match phase {
         Phase::Started => vec![AgentEvent::ToolCall { id, call }],
@@ -368,9 +312,6 @@ fn tool_lifecycle(phase: Phase, id: String, call: ToolCall, is_error: bool) -> V
     }
 }
 
-/// A `fileChange` item's `changes` array reduced to the typed [`ToolCall`] the
-/// UI renders: a lone `add` is a file write, a lone `update` an edit, anything
-/// else (deletes, multi-file changes) a patch.
 fn file_change_call(changes: &[(String, String)]) -> ToolCall {
     match changes {
         [(path, kind)] if kind == "add" => ToolCall::WriteFile {
@@ -389,9 +330,6 @@ fn file_change_call(changes: &[(String, String)]) -> ToolCall {
     }
 }
 
-/// `turn/plan/updated` → the live checklist chip. Steps carry
-/// `pending | inProgress | completed`; like ACP plans the update has no item
-/// id, so it refreshes the singleton [`zeron_proto::LIVE_PLAN_TOOL_ID`] in place.
 pub(crate) fn plan_update_events(params: &Value) -> Vec<AgentEvent> {
     let Some(plan) = params.get("plan").and_then(Value::as_array) else {
         return Vec::new();
@@ -427,8 +365,6 @@ pub(super) fn is_collab_spawn(item: &Value) -> bool {
     )
 }
 
-/// A v1 spawn names its child in the completed result. Other collaboration
-/// tools can address several receivers, but only a spawn owns a transcript.
 pub(super) fn collab_spawn_child(item: &Value) -> Option<&str> {
     if !is_collab_spawn(item)
         || matches!(
@@ -445,9 +381,6 @@ pub(super) fn collab_spawn_child(item: &Value) -> Option<&str> {
     }
 }
 
-/// Map one `item/started` or `item/completed` payload's item to events.
-/// `agentMessage` and `reasoning` flow through their delta channels and are
-/// handled by the session loop, not here.
 pub(crate) fn map_item(phase: Phase, item: &Value) -> Vec<AgentEvent> {
     let id = str_field(item, &["id"]);
     let status = str_field(item, &["status"]);
@@ -460,8 +393,6 @@ pub(crate) fn map_item(phase: Phase, item: &Value) -> Vec<AgentEvent> {
             if phase == Phase::Started {
                 return vec![AgentEvent::ToolCall { id, call }];
             }
-            // `result` can be megabytes of inline media. Never inspect, clone,
-            // log, or forward it: savedPath is the sole supported source.
             let path = str_field(item, &["savedPath", "saved_path"]);
             let failure = item.get("failure").filter(|v| !v.is_null());
             let error = if let Some(failure) = failure {
@@ -524,9 +455,6 @@ pub(crate) fn map_item(phase: Phase, item: &Value) -> Vec<AgentEvent> {
                 },
             }],
             Phase::Completed => {
-                // Absent when the command never ran (declined) or Codex lost
-                // it; the doc keeps the output's tail (see zeron-doc's
-                // `command_output_tail`), this its end only.
                 let exit_code = field(item, &["exitCode", "exit_code"])
                     .and_then(Value::as_i64)
                     .and_then(|code| i32::try_from(code).ok());
@@ -552,7 +480,6 @@ pub(crate) fn map_item(phase: Phase, item: &Value) -> Vec<AgentEvent> {
                 .unwrap_or_default()
                 .iter()
                 .map(|c| {
-                    // Unknown kinds degrade to "update", like codex.ts.
                     let kind = c
                         .get("kind")
                         .and_then(Value::as_str)
@@ -568,9 +495,6 @@ pub(crate) fn map_item(phase: Phase, item: &Value) -> Vec<AgentEvent> {
                 status == "failed" || status == "declined",
             )
         }
-        // `view_image`: the model looked at an image on disk. It reads like
-        // any file read, so the chip opens the file and previews the image
-        // instead of the turn showing nothing (#962).
         "imageView" | "image_view" => tool_lifecycle(
             phase,
             id,
@@ -657,13 +581,7 @@ pub(crate) fn map_item(phase: Phase, item: &Value) -> Vec<AgentEvent> {
                 matches!(status.as_str(), "failed" | "errored"),
             )
         }
-        // A subagent spawn/lifecycle marker on the PARENT thread (multi-agent
-        // v2, codex 0.146.x): the parent-feed chip for the child thread. The
-        // child's own traffic routes separately (see `route_child_notification`
-        // in mod.rs); this is only the spawn tool call the chip folds from.
         "subAgentActivity" | "sub_agent_activity" => {
-            // A lifecycle marker has its own item id. It is not another
-            // spawn; the child's turn notifications carry its terminal state.
             if !matches!(
                 item.get("kind").and_then(Value::as_str),
                 Some("started" | "spawned")
@@ -685,17 +603,10 @@ pub(crate) fn map_item(phase: Phase, item: &Value) -> Vec<AgentEvent> {
                 matches!(str_field(item, &["kind"]).as_str(), "failed" | "errored"),
             )
         }
-        // reasoning / agentMessage flow through delta channels; the PARENT
-        // feed's userMessage items are echoes of prompts we sent (already in
-        // the doc). A CHILD thread's userMessage is different — the parent
-        // steering its subagent — and is mapped where child items route
-        // (mod.rs child branch), not here.
         _ => Vec::new(),
     }
 }
 
-/// The text of a `userMessage` thread item. Codex builds have carried both
-/// shapes: a plain `text` field and a `content` array of text blocks.
 pub(crate) fn user_message_text(item: &Value) -> Option<String> {
     let text = str_field(item, &["text"]);
     if !text.trim().is_empty() {
@@ -713,9 +624,6 @@ pub(crate) fn user_message_text(item: &Value) -> Option<String> {
     (!joined.trim().is_empty()).then_some(joined)
 }
 
-/// Per-child stream state, retained across parent turns and follow-up tasks.
-/// Completion-only messages need the same text fallback as the root. Replayed
-/// user items must not reopen a finished document or duplicate a steering entry.
 #[derive(Default)]
 pub(super) struct ChildStream {
     reasoning: ReasoningStream,
@@ -723,7 +631,6 @@ pub(super) struct ChildStream {
     completed_items: std::collections::VecDeque<String>,
     completed_turns: std::collections::VecDeque<String>,
     settled: bool,
-    /// The last final `error` notification, reported by the turn's end.
     held_error: Option<String>,
 }
 
@@ -750,9 +657,6 @@ impl ChildStream {
             }
             if self.settled {
                 self.settled = false;
-                // v2 followup_task starts a new child turn without echoing a
-                // userMessage. Reopen the existing document without inventing
-                // a user prompt or attributing an activity id as a new spawn.
                 return vec![AgentEvent::Steered {
                     assistant_message_id: None,
                     next_assistant_message_id: None,
@@ -860,8 +764,6 @@ impl ChildStream {
                     }])
                     .collect()
             }
-            // Same rules as the parent turn: a retry is progress, and a final
-            // error is reported once, by the turn's end.
             "error" => {
                 let notice = error_notice(params, None);
                 if notice.will_retry {
@@ -879,9 +781,6 @@ impl ChildStream {
     }
 }
 
-/// The thread a notification is addressed to: `thread/started` carries it at
-/// `params.thread.id`, everything else at `params.threadId`. `None` for
-/// thread-less methods (old builds, account noise).
 pub(crate) fn notification_thread_id(method: &str, params: &Value) -> Option<String> {
     if method == "thread/started" {
         return params
@@ -895,22 +794,6 @@ pub(crate) fn notification_thread_id(method: &str, params: &Value) -> Option<Str
         .map(str::to_owned)
 }
 
-/// How a notification addressed to a REGISTERED child thread is handled.
-///
-/// Exported and pure so the table can be asserted directly. The shape (and
-/// the fail-open default) is load-bearing: two shipped bugs in t3code's codex
-/// runtime came from a catch-all that swallowed everything a child emitted —
-/// a child's `error` vanished (the agent card stayed running forever) and a
-/// swallowed `serverRequest/resolved` left the parent's approvals stuck.
-///
-/// - `Subagent`: content/lifecycle attributed to the child (item lifecycles,
-///   errors, closure) — mapped to tagged [`AgentEvent::Subagent`] events.
-/// - `Consumed`: child bookkeeping with no parent or subagent-doc meaning,
-///   plus child thread-lifecycle methods that would rewrite PARENT state if
-///   let through (`thread/started` repeats, status/name/usage updates).
-/// - `Parent`: pass through to the parent path — unknown methods land here BY
-///   DESIGN, so a codex update that adds a notification degrades to "the
-///   parent sees it", never to silent loss.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ChildRoute {
     Subagent,
@@ -920,13 +803,6 @@ pub(crate) enum ChildRoute {
 
 pub(crate) fn route_child_notification(method: &str) -> ChildRoute {
     match method {
-        // Child message/reasoning deltas DO stream on this wire tagged with
-        // the child's threadId (live-verified against codex-cli 0.146.1
-        // multi-agent capture) — the subagent transcript is token-level live
-        // without touching the rollout file. Child TURN ends are the
-        // subagent's terminal signal: `thread/closed` fires only via the
-        // collab close_agent tool, which real fan-outs never call
-        // (live-verified — chips stayed "running" forever without this).
         "item/started"
         | "item/completed"
         | "item/agentMessage/delta"
@@ -939,12 +815,8 @@ pub(crate) fn route_child_notification(method: &str) -> ChildRoute {
         | "turn/aborted"
         | "error"
         | "thread/closed" => ChildRoute::Subagent,
-        // Child status bookkeeping with no subagent meaning: consumed
-        // so it can never settle the PARENT turn (the exact bug class the
-        // explicit table exists for).
         "thread/status/changed"
         | "thread/tokenUsage/updated"
-        // Child chatter with no consumer on this wire.
         | "item/commandExecution/outputDelta"
         | "item/fileChange/outputDelta"
         | "item/fileChange/patchUpdated"
@@ -954,13 +826,10 @@ pub(crate) fn route_child_notification(method: &str) -> ChildRoute {
         | "thread/name/updated"
         | "thread/settings/updated"
         | "rawResponseItem/completed"
-        // Child-owned thread lifecycle that maps onto PARENT state in a
-        // naive passthrough (archived/compacted), plus repeat thread/started.
         | "thread/archived"
         | "thread/unarchived"
         | "thread/compacted"
         | "thread/started" => ChildRoute::Consumed,
-        // Unknown or parent-owned (approvals bookkeeping, account noise).
         _ => ChildRoute::Parent,
     }
 }
@@ -1000,7 +869,6 @@ mod tests {
                 ..
             })
         ));
-        // A network check names no call; an aborted review is no verdict.
         assert_eq!(
             auto_review_event(&json!({ "targetItemId": null, "review": { "status": "approved" } })),
             None
@@ -1019,7 +887,6 @@ mod tests {
             json!({"itemId":"r1", "contentIndex":0, "textDelta":"**First"}),
             json!({"itemId":"r1", "contentIndex":0, "textDelta":" heading**\n"}),
             json!({"itemId":"r1", "contentIndex":1, "delta":"\nSecond paragraph.\n\n"}),
-            // An empty delta must not consume the next item's boundary.
             json!({"itemId":"r2", "contentIndex":0, "delta":""}),
             json!({"item_id":"r2", "content_index":0, "delta":"Third paragraph."}),
         ] {
@@ -1060,8 +927,6 @@ mod tests {
         assert_eq!(delta_text(&json!({})), None);
     }
 
-    /// A command's aggregated output and exit code ride its result, and the
-    /// doc keeps only their tail: 10 lines / 1 KB, flagged, redacted.
     #[test]
     fn command_execution_output_folds_to_a_short_tail() {
         let output: String = (1..=400)
@@ -1104,7 +969,6 @@ mod tests {
         assert!(tail.contains("[redacted]"));
     }
 
-    /// Codex's other tools (an MCP call here) still leave no output in the doc.
     #[test]
     fn a_non_command_tool_keeps_no_output() {
         let mut parts = Vec::new();
@@ -1414,8 +1278,6 @@ mod tests {
 
     #[test]
     fn child_routing_table_fails_open_to_parent() {
-        // Child content/lifecycle → the subagent path, deltas included
-        // (live-verified: child threads stream them on this wire).
         for m in [
             "item/started",
             "item/completed",
@@ -1426,22 +1288,16 @@ mod tests {
         ] {
             assert_eq!(route_child_notification(m), ChildRoute::Subagent, "{m}");
         }
-        // Child TURN ENDS are the subagent's terminal signal…
         for m in ["turn/completed", "turn/aborted", "turn/failed"] {
             assert_eq!(route_child_notification(m), ChildRoute::Subagent, "{m}");
         }
-        // A child turn start can reopen a completed assignment. It must never
-        // reach the parent turn router.
         assert_eq!(
             route_child_notification("turn/started"),
             ChildRoute::Subagent
         );
-        // Child-owned thread lifecycle would rewrite parent state — consumed.
         for m in ["thread/archived", "thread/compacted", "thread/started"] {
             assert_eq!(route_child_notification(m), ChildRoute::Consumed, "{m}");
         }
-        // Unknown methods degrade to "parent sees it", never silent loss
-        // (the two-shipped-bugs rule).
         for m in [
             "serverRequest/resolved",
             "thread/somethingBrandNew",
@@ -1487,7 +1343,6 @@ mod tests {
             turn_error_message(&json!({"turn": {"error": null}}), None),
             None
         );
-        // The longer explanation wins over the generic message.
         assert_eq!(
             turn_error_message(
                 &json!({"turn": {"error": {"message": "stream error", "additionalDetails": "  upstream 502 from the model  "}}}),
@@ -1505,7 +1360,6 @@ mod tests {
             None,
         );
         assert_eq!(signed_out, SIGNED_OUT_MESSAGE);
-        // Live 0.164.0 with no login at all: the 401 rides a transport variant.
         assert_eq!(
             codex_error_text(
                 &json!({"message": "unexpected status 401 Unauthorized: Missing bearer or basic authentication in header", "codexErrorInfo": {"httpConnectionFailed": {"httpStatusCode": 401}}, "additionalDetails": null}),
@@ -1517,7 +1371,6 @@ mod tests {
             provider_problem(&signed_out),
             Some(ProviderProblem::SignedOut)
         );
-        // A 401 is not always a ChatGPT login: API-key users are told too.
         assert!(signed_out.contains("API key"), "{signed_out}");
 
         let now = std::time::SystemTime::now()
@@ -1537,7 +1390,6 @@ mod tests {
             provider_problem(&limited),
             Some(ProviderProblem::LimitReached)
         );
-        // No exhausted window known: keep Codex's own explanation.
         assert_eq!(
             codex_error_text(
                 &json!({"message": "Slow down", "codexErrorInfo": "rateLimitExceeded"}),
@@ -1545,7 +1397,6 @@ mod tests {
             ),
             "Codex rate limit reached. Slow down"
         );
-        // Retries exhausted on a 429 are a rate limit too.
         assert!(
             codex_error_text(
                 &json!({"message": "exceeded retry limit", "codexErrorInfo": {"responseTooManyFailedAttempts": {"httpStatusCode": 429}}}),
@@ -1553,7 +1404,6 @@ mod tests {
             )
             .starts_with("Codex rate limit reached")
         );
-        // Prose alone never classifies: a 500 that mentions limits stays as is.
         assert_eq!(
             codex_error_text(
                 &json!({"message": "internal error near rate limit middleware", "codexErrorInfo": {"responseTooManyFailedAttempts": {"httpStatusCode": 500}}}),
@@ -1594,13 +1444,11 @@ mod tests {
         assert!(!last.will_retry);
         assert_eq!(last.message, "flat legacy error");
 
-        // turn.error wins and the held notice is dropped (never both).
         let failed = json!({"turn": {"id": "t", "status": "failed", "error": {"message": "boom"}}});
         assert_eq!(
             settle_turn_error(&failed, Some("held".into()), None),
             (Some("boom".into()), None)
         );
-        // A failed turn without its own error takes the held one.
         let bare = json!({"turn": {"id": "t", "status": "failed"}});
         assert_eq!(
             settle_turn_error(&bare, Some("held".into()), None),
@@ -1610,7 +1458,6 @@ mod tests {
             settle_turn_error(&bare, None, None),
             (Some("Codex turn failed".into()), None)
         );
-        // A turn that did not fail keeps it as a notice.
         let done = json!({"turn": {"id": "t", "status": "completed"}});
         assert_eq!(
             settle_turn_error(&done, Some("held".into()), None),

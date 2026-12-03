@@ -1,22 +1,3 @@
--- An agent visual's ink: the colour words its script may use (crates/visual
--- style.rs: `text`, `muted`, `faint`, `accent`, `on-accent`, `success`,
--- `warning`, `danger`, `border`, `chart1` to `chart6`) as this design
--- system's theme tokens, so a visual follows the theme, light or dark, and
--- any template's. And its numbers as the script formats them.
---
---   ink.paint(color)       a token ("$accent"), or for a colour the script
---                          mixed or faded, its value in the theme now
---   ink.canvas(color)      the same for a canvas's paint (a plain string)
---   ink.hex(color)         `#rrggbbaa` in the theme now (a scene's, a
---                          shader's: drawn off the window)
---   ink.series(i)          the i-th chart colour (1-based, cycling)
---   ink.format(n, fmt)     `fmt` = { prefix, unit, decimals? }, as
---                          crates/visual `NumberFormat`: 1,234.5 ms
---
--- The chart colours: the accent first, then five fixed hues of the six
--- (`zeron.visual.series.*`), the one nearest the accent's hue left out, so
--- no two series read alike whatever the accent (the shipping app's rule).
-
 local M = {}
 
 local TOKENS: { [string]: string } = {
@@ -31,8 +12,6 @@ local TOKENS: { [string]: string } = {
 	["border"] = "$border",
 }
 
--- The fixed hues, by their hue in turns (OKLCH-ish, enough to tell which
--- sits nearest the accent).
 local HUES = {
 	{ name = "teal", hue = 0.486 },
 	{ name = "amber", hue = 0.106 },
@@ -50,7 +29,6 @@ local function channels(hex: string): (number, number, number, number)
 	return r / 255, g / 255, b / 255, a / 255
 end
 
--- A colour's hue in turns and its saturation.
 local function hue_of(hex: string): (number, number)
 	local r, g, b = channels(hex)
 	local hi, lo = math.max(r, g, b), math.min(r, g, b)
@@ -71,8 +49,6 @@ local function hue_of(hex: string): (number, number)
 	return h / 6, s
 end
 
--- The series tokens for the theme now (read tracked: inside a computed or a
--- draw, a theme change picks them again).
 local function series_tokens(): { string }
 	ui.theme.current:get()
 	local accent = ui.theme.get("accent")
@@ -104,8 +80,6 @@ function M.series(i: number): string
 	return list[((i - 1) % #list) + 1]
 end
 
--- The theme token a colour word names (nil for a physical colour, which
--- only scenes take).
 local function token_of(name: string): string?
 	local plain = TOKENS[name]
 	if plain then
@@ -118,7 +92,6 @@ local function token_of(name: string): string?
 	return nil
 end
 
--- A token's value now, as `#rrggbbaa`.
 local function resolve(name: string): string
 	if string.sub(name, 1, 1) == "#" then
 		return if #name == 7 then name .. "ff" else name
@@ -135,11 +108,9 @@ local function to_hex(r: number, g: number, b: number, a: number): string
 	return string.format("#%02x%02x%02x%02x", byte(r), byte(g), byte(b), byte(a))
 end
 
--- Mixed and faded colours made, by what they're made of (at most 4096).
 local MIXED: { [string]: string } = {}
 local MIXED_COUNT = 0
 
--- A colour (a word, or `{ token, mix?, t?, alpha }`) as `#rrggbbaa` now.
 function M.hex(color: any): string
 	if type(color) == "string" then
 		return resolve(color)
@@ -150,8 +121,6 @@ function M.hex(color: any): string
 	ui.theme.current:get()
 	local base = resolve(color.token or "text")
 	local other = if color.mix then resolve(color.mix) else nil
-	-- (Kept by the colours it's made of, as they are now: a canvas drawing
-	-- every frame, or hundreds of marks, asks again for the same ones.)
 	local key = `{base}{other or ""}{color.t or ""}/{color.alpha or 1}`
 	local kept = MIXED[key]
 	if kept then
@@ -172,8 +141,6 @@ function M.hex(color: any): string
 	return out
 end
 
--- How a colour paints a node or a canvas: its token while it is one, so it
--- follows the theme without the visual drawing again; else its value now.
 function M.paint(color: any, fallback: string?): any
 	if color == nil then
 		return fallback or "$text.primary"
@@ -191,9 +158,6 @@ function M.paint(color: any, fallback: string?): any
 	return ui.raw(M.hex(color), "a visual's colour the script mixed or faded")
 end
 
--- How a colour paints on a canvas: its token while it is one (the canvas
--- follows the theme), else its value now as plain `#rrggbbaa` (a canvas
--- takes a string, not a node style's `ui.raw`).
 function M.canvas(color: any, fallback: string?): string
 	if color == nil then
 		return fallback or "$text.primary"
@@ -211,7 +175,6 @@ function M.canvas(color: any, fallback: string?): string
 	return M.hex(color)
 end
 
--- Every colour word's value now, for a scene or shader drawn off the window.
 function M.palette(): { [string]: string }
 	local out: { [string]: string } = {}
 	for name in TOKENS do
@@ -223,10 +186,6 @@ function M.palette(): { [string]: string }
 	return out
 end
 
--- A number as the script formats it (crates/visual `NumberFormat::format`):
--- grouped thousands, its decimals (or 0 for whole numbers and from 100 up,
--- 1 from 10, else 2), the prefix before and the unit after (a space before
--- it, unless it is a percent).
 function M.format(value: number, fmt: any?): string
 	local f = fmt or {}
 	local decimals = f.decimals
@@ -256,8 +215,6 @@ function M.format(value: number, fmt: any?): string
 	return `{sign}{f.prefix or ""}{grouped}{frac or ""}{space}{unit}`
 end
 
--- The transcript's type scale for a visual's sizes (`zeron.visual.text.*`):
--- size and line, in points.
 function M.size(name: string?): (string, string)
 	local n = if name == "2xl" then "xxl" else (name or "body")
 	return `$zeron.visual.text.{n}.size`, `$zeron.visual.text.{n}.line`

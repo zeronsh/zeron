@@ -65,7 +65,7 @@ fn composer_transition_rules_cover_width_clip_headers_and_interruption() {
 fn composer_transition_retargets_from_the_presented_frame_and_ignores_equal_destinations() {
     let mut c = Controller::new();
     c.height(132.);
-    c.height(22.); // Reversed before the first display frame: already home.
+    c.height(22.);
     assert_eq!(c.report().field("active"), Some(&Value::Bool(false)));
     c.height(132.);
     c.frames(3);
@@ -81,7 +81,7 @@ fn composer_transition_retargets_from_the_presented_frame_and_ignores_equal_dest
     assert_eq!(num(&replaced, "progress"), 0.);
     c.frames(3);
     let growing = c.report();
-    c.height(900.); // Same capped geometry, different natural content height.
+    c.height(900.);
     let unchanged = c.report();
     assert_eq!(num(&unchanged, "progress"), num(&growing, "progress"));
     assert_eq!(unchanged.field("origin"), growing.field("origin"));
@@ -120,9 +120,9 @@ fn composer_transition_context_and_reduce_motion_snap_and_cancel_the_running_cli
     let snapped = c.report();
     assert_eq!(snapped.field("frame"), snapped.field("destination"));
     assert_eq!(snapped.field("active"), Some(&Value::Bool(false)));
-    c.frames(100); // Readiness is independent of how long the machine takes.
+    c.frames(100);
     assert_eq!(c.report().field("settling"), Some(&Value::Bool(true)));
-    c.height(500.); // A late measurement still belongs to the same context.
+    c.height(500.);
     assert_eq!(c.report().field("frame"), c.report().field("destination"));
     c.set("fixture_transition_revision", Value::Num(2.));
     c.set("fixture_transition_ready", Value::Bool(true));
@@ -177,7 +177,6 @@ fn composer_transition_unmount_freezes_progress_and_remount_owns_a_new_controlle
 fn composer_transition_replaced_context_cannot_acknowledge_a_pending_revision() {
     let mut c = Controller::new();
     c.set("fixture_transition_snap", Value::Num(1.));
-    // Replace the context before its deferred acknowledgement can run.
     c.set("fixture_transition_ready", Value::Bool(false));
     c.set("fixture_transition_revision", Value::Num(2.));
     c.set("fixture_transition_snap", Value::Num(2.));
@@ -231,8 +230,6 @@ fn removing_last_attachment_to_skinny_avoids_transcript_repaint_storm() {
         app.frames(2);
         assert!(app.host.run_command("go_s6"));
         app.frames(30);
-        // Populate a rich multi-message transcript so any accidental per-frame
-        // transcript layout/repaint shows up unmistakably in damage area.
         let mut rows = Vec::new();
         for i in 0..8 {
             let text = format!(
@@ -366,8 +363,6 @@ fn removing_last_attachment_to_skinny_avoids_transcript_repaint_storm() {
     let img = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("ui/assets/favicons/zgx.png");
     let mut img_app = verify_shrink("image", img.clone());
 
-    // Re-attaching an image after 1 -> 0 must still open the Lightbox cleanly
-    // (Lightbox.Host stays mounted on the composer root across 0 <-> 1 cargo).
     drop_path(&mut img_app, img);
     img_app.click(r#"#chat-composer >> role:button ~"zgx""#);
     img_app.frames(6);

@@ -46,7 +46,6 @@ class CompanionsTest {
                 agent("audit", chat = "c-audit", asks = true),
             ),
         )
-        // Spawns live first; then delegated chats, the one that asks first, live before done.
         assertEquals(listOf("spawn-live", "spawn-done", "audit", "notes", "bench"), order.map { it.id })
     }
 

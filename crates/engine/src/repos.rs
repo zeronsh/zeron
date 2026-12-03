@@ -1,16 +1,3 @@
-//! Repos — this device's git repositories, branches, worktrees, and the folder
-//! browser (feature-inventory §3.5; port of zeron's `repos.ts` + `folder-lister.ts`).
-//!
-//! Repos are device-local (paths differ per machine), so the known set is a plain
-//! JSON list (`{data_dir}/repos.json`) — no sync. Existing repos can live anywhere
-//! the user points us; cloned/created ones land in `{data_dir}/repos`. Worktrees are
-//! created under `~/.zeron/worktrees/<repoName>/<worktreeName>` (NOT the data
-//! dir — worktrees are user-facing working checkouts), with an auto-generated name +
-//! matching `zeron/<name>` branch. Device preferences can choose another root;
-//! `ZERON_WORKTREES_DIR` takes precedence over those preferences.
-//!
-//! All git access is via subprocess (`tokio::process`) — never libgit2.
-
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -28,26 +15,14 @@ use crate::EngineError;
 use crate::WorkspaceSearch;
 use crate::workspace_search::{NameKinds, normalize_name_query};
 
-/// Existence probe timeout for user-chosen / remembered paths, which can point at
-/// dead network mounts where a bare `stat` hangs for minutes.
 const PATH_EXISTS_TIMEOUT: Duration = Duration::from_secs(2);
-/// Hard wall-clock ceiling for a folder listing (the walk runs in a disposable
-/// blocking task; on expiry the caller unblocks and the task is abandoned).
 const FOLDER_LIST_TIMEOUT: Duration = Duration::from_secs(6);
-/// Cap on returned folder entries (bounds response size).
 const FOLDER_LIST_MAX_ENTRIES: usize = 500;
-/// Cap on returned drives (a machine with more mounts than this is a server
-/// farm, not a laptop picking a project folder).
 const DRIVE_LIST_MAX_ENTRIES: usize = 50;
-/// File mentions should remain responsive even in very large checkouts.
 const FILE_SEARCH_MAX_RESULTS: usize = 8;
-/// A dead network mount must not leave the composer search spinning forever.
 const FILE_SEARCH_TIMEOUT: Duration = Duration::from_secs(6);
-/// Folders `SearchHomeFolders` returns by default, and at most.
 pub const HOME_FOLDER_RESULTS: usize = 20;
 pub const HOME_FOLDER_MAX_RESULTS: usize = 50;
-/// Candidates taken from the index before re-ranking by name; more for a
-/// `/` query, which searches only its last segment.
 const HOME_FOLDER_CANDIDATES: usize = 300;
 const HOME_FOLDER_PATH_CANDIDATES: usize = 2_000;
 const GITHUB_AVATAR_TIMEOUT: Duration = Duration::from_secs(6);
@@ -63,18 +38,13 @@ const NOUNS: &[&str] = &[
     "onyx", "quartz", "raven", "summit", "willow", "aspen",
 ];
 
-/// Canonical identity shared by every chat operating in this exact worktree.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckoutIdentity {
-    /// `sha256(deviceId ‖ NUL ‖ canonical git dir)` — device-scoped, path-stable.
     pub id: String,
-    /// Canonical worktree root (`rev-parse --show-toplevel`, symlinks resolved).
     pub root: PathBuf,
-    /// Canonical git dir (worktree-specific for linked worktrees).
     pub git_dir: PathBuf,
 }
 
-/// Best-effort home directory (the `ListFolders` default and worktree root base).
 pub(crate) fn home_dir() -> PathBuf {
     let variables = if cfg!(windows) {
         ["USERPROFILE", "HOME"]
@@ -91,8 +61,6 @@ pub(crate) fn home_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("/"))
 }
 
-/// `~` / `~/…` → this host's home directory. Anything else passes through.
-/// An unavailable home is an error so `~` never silently becomes `/`.
 pub(crate) fn expand_home(cwd: &str) -> Result<String, &'static str> {
     match cwd.strip_prefix('~') {
         Some("") => Ok(session_home_dir()?.to_string_lossy().into_owned()),
@@ -104,9 +72,6 @@ pub(crate) fn expand_home(cwd: &str) -> Result<String, &'static str> {
     }
 }
 
-/// A chat cwd on this host: [`expand_home`], or a projectless chat's scratch
-/// folder under `scratch_root`, created on first use — createChat only names
-/// it, possibly on another device.
 pub(crate) fn resolve_chat_cwd(cwd: &str, scratch_root: &Path) -> Result<String, String> {
     if !zeron_proto::projectless::is_scratch_cwd(cwd) {
         return expand_home(cwd).map_err(str::to_string);
@@ -122,8 +87,6 @@ pub(crate) fn resolve_chat_cwd(cwd: &str, scratch_root: &Path) -> Result<String,
     Ok(folder.to_string_lossy().into_owned())
 }
 
-/// Resolve the host user's home for a session that explicitly uses `~`.
-/// An absent home must not silently turn a projectless session into `/`.
 pub(crate) fn session_home_dir() -> Result<PathBuf, &'static str> {
     session_home_dir_with(|name| std::env::var_os(name))
 }
@@ -154,11 +117,7 @@ struct ReposInner {
     http: reqwest::Client,
     github_avatars: std::sync::Mutex<HashMap<String, String>>,
     github_avatar_pages: std::sync::Mutex<HashSet<String>>,
-    /// The engine's one workspace search index set (`@`, file tree, cmd+K).
     workspace_search: WorkspaceSearch,
-    /// HEAD commit → its trunk's root commit. History behind a commit never
-    /// changes, so the full first-parent walk runs once per HEAD, not on
-    /// every spaces repair pass.
     trunk_roots: std::sync::Mutex<HashMap<String, String>>,
 }
 
@@ -172,9 +131,6 @@ impl Repos {
         &self.inner.data_dir
     }
 
-    /// Where projectless chats' folders live on this host: the engine data
-    /// dir's `scratch` (`~/.zeron/scratch` for the default data dir), as
-    /// t3code keeps its under `~/.t3/scratch`.
     pub(crate) fn scratch_root(&self) -> PathBuf {
         self.inner.data_dir.join("scratch")
     }
@@ -183,9 +139,6 @@ impl Repos {
         &self.inner.workspace_search
     }
 
-    /// Device preferences live in `data_dir`. New worktrees use the custom
-    /// location or `~/.zeron/worktrees`; a nonempty `$ZERON_WORKTREES_DIR`
-    /// overrides both (including test isolation).
     pub fn new(data_dir: &Path, device_id: &str) -> Self {
         Self::with_worktree_preferences(
             data_dir,
@@ -197,7 +150,6 @@ impl Repos {
         )
     }
 
-    /// Explicit default worktree root, without the environment override (tests).
     pub fn with_worktrees_root(data_dir: &Path, device_id: &str, worktrees_root: PathBuf) -> Self {
         Self::with_worktree_preferences(data_dir, device_id, worktrees_root, None)
     }
@@ -241,8 +193,6 @@ impl Repos {
         self.inner.worktrees.set(settings).await
     }
 
-    // ── registry (repos.json) ───────────────────────────────────────────────
-
     fn registry_path(&self) -> PathBuf {
         self.inner.data_dir.join("repos.json")
     }
@@ -270,16 +220,12 @@ impl Repos {
         self.save_paths(&paths)
     }
 
-    // ── git plumbing ────────────────────────────────────────────────────────
-
-    /// Run `git <args>` (optionally under `cwd`), returning trimmed stdout.
     async fn git(&self, args: &[&str], cwd: Option<&Path>) -> Result<String, EngineError> {
         let mut cmd = tokio::process::Command::new("git");
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
             cmd.as_std_mut().creation_flags(0x08000000);
-            // Let Git handle long native paths without persisting user config.
             cmd.args(["-c", "core.longpaths=true"]);
         }
         if let Some(cwd) = cwd {
@@ -306,9 +252,6 @@ impl Repos {
         Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
     }
 
-    /// Like [`Self::git`], for commands that answer "no" with a silent exit
-    /// status 1 (`rev-parse --verify --quiet`): `Ok(None)` then, `Err` for
-    /// any other failure.
     async fn git_probe(
         &self,
         args: &[&str],
@@ -346,8 +289,6 @@ impl Repos {
         )))
     }
 
-    /// Async existence probe with a timeout: a wedged network mount just reads
-    /// as "gone" instead of hanging every caller.
     pub(crate) async fn path_exists(path: &Path) -> bool {
         let path = path.to_path_buf();
         matches!(
@@ -356,8 +297,6 @@ impl Repos {
         )
     }
 
-    /// Is `path` inside a git work tree? (Also the SpacesSync git-presence probe.)
-    /// The GitHub repository (`owner/name`) of `path`'s `origin` remote.
     pub async fn github_repo(&self, path: &Path) -> Option<String> {
         let remote = self
             .git(&["remote", "get-url", "origin"], Some(path))
@@ -367,10 +306,7 @@ impl Repos {
         Some(format!("{owner}/{name}"))
     }
 
-    /// [`Self::github_repo`], telling "no GitHub origin" (`Ok(None)`) from
-    /// a git call that failed (`Err`).
     pub async fn github_repo_checked(&self, path: &Path) -> Result<Option<String>, EngineError> {
-        // Exit 1 with nothing said: no `origin` configured.
         if self
             .git_probe(&["config", "--get", "remote.origin.url"], Some(path))
             .await?
@@ -389,7 +325,6 @@ impl Repos {
         )
     }
 
-    /// The branch currently checked out at a repo/worktree path (`"HEAD"` when detached).
     pub async fn current_branch(&self, path: &Path) -> Result<String, EngineError> {
         let branch = self.git(&["branch", "--show-current"], Some(path)).await?;
         Ok(if branch.is_empty() {
@@ -399,8 +334,6 @@ impl Repos {
         })
     }
 
-    /// Commit checked out at `path`, or `None` for a repository without an
-    /// initial commit.
     pub async fn head_sha(&self, path: &Path) -> Result<Option<String>, EngineError> {
         match self
             .git(&["rev-parse", "--verify", "HEAD^{commit}"], Some(path))
@@ -413,15 +346,12 @@ impl Repos {
         }
     }
 
-    /// Fetch every configured remote without pruning or integrating anything
-    /// into the active branch. This intentionally updates refs only.
     pub async fn fetch_all(&self, repo_path: &Path) -> Result<(), EngineError> {
         self.git(&["fetch", "--all", "--quiet"], Some(repo_path))
             .await
             .map(drop)
     }
 
-    /// The absolute Git `HEAD` file for event-driven external branch reconciliation.
     pub async fn git_head_path(&self, path: &Path) -> Result<PathBuf, EngineError> {
         let git_dir = self
             .git(&["rev-parse", "--absolute-git-dir"], Some(path))
@@ -429,8 +359,6 @@ impl Repos {
         Ok(PathBuf::from(git_dir).join("HEAD"))
     }
 
-    /// Canonical identity shared by every chat operating in this exact worktree:
-    /// `sha256(deviceId ‖ NUL ‖ canonical git dir)`.
     pub async fn checkout_identity(&self, path: &Path) -> Result<CheckoutIdentity, EngineError> {
         let out = self
             .git(
@@ -446,7 +374,6 @@ impl Repos {
         let mut lines = out.lines();
         let (root, git_dir) = match (lines.next(), lines.next(), lines.next()) {
             (Some(root), Some(git_dir), None) => (root.to_owned(), git_dir.to_owned()),
-            // Fallback for a path with a `\n` in its name.
             _ => (
                 self.git(&["rev-parse", "--show-toplevel"], Some(path))
                     .await?,
@@ -472,26 +399,6 @@ impl Repos {
         })
     }
 
-    /// Identity shared by every clone and worktree of one repository: the
-    /// root commit its trunk grew from, `commit:<sha>`. Unlike a remote URL it
-    /// survives repository renames and transfers, SSH host aliases and
-    /// transport spellings, and it needs no network. Forks share it with
-    /// their upstream (the same codebase).
-    ///
-    /// A history that cannot vouch for its root — a shallow clone, or no
-    /// commits yet — falls back to the normalized `origin` remote (else the
-    /// first remote) as `host/owner/repo`, then to
-    /// `local:sha256(deviceId ‖ NUL ‖ canonical common git dir)`, so the
-    /// repository's worktrees on this device still match each other.
-    ///
-    /// A folder below the repository's top level carries its in-repository
-    /// path (`<identity>:apps/web`): sibling folders of one monorepo, or
-    /// plain folders inside an enclosing repository, stay separate projects,
-    /// while the same subfolder in another clone or worktree still matches.
-    ///
-    /// Errors are real failures (git missing, a lock, I/O) — never a silent
-    /// fallback to a different identity form, which would regroup the
-    /// sidebar on a transient hiccup. Callers keep their last value.
     pub async fn repository_identity(&self, path: &Path) -> Result<String, EngineError> {
         let base = match self.trunk_root_commit(path).await? {
             Some(root) => format!("commit:{root}"),
@@ -508,7 +415,6 @@ impl Repos {
         })
     }
 
-    /// The normalized remote, else the device-scoped common-git-dir hash.
     async fn remote_or_local_identity(&self, path: &Path) -> Result<String, EngineError> {
         let remote = match self.git(&["remote", "get-url", "origin"], Some(path)).await {
             Ok(url) => Some(url),
@@ -547,11 +453,6 @@ impl Repos {
         Ok(format!("local:{}", hex(&hasher.finalize())))
     }
 
-    /// The root of HEAD's first-parent chain — the trunk's first commit. A
-    /// merged-in unrelated history arrives as a second parent, so its roots
-    /// never displace this one. `Ok(None)` when the history can't vouch for
-    /// a root: a shallow clone (its boundary commits only look parentless,
-    /// and differ with the fetch depth) or an unborn HEAD.
     async fn trunk_root_commit(&self, path: &Path) -> Result<Option<String>, EngineError> {
         let shallow = self
             .git(&["rev-parse", "--is-shallow-repository"], Some(path))
@@ -566,7 +467,7 @@ impl Repos {
             )
             .await?
         else {
-            return Ok(None); // unborn HEAD: no commits yet
+            return Ok(None);
         };
         if let Some(root) = self
             .inner
@@ -612,10 +513,6 @@ impl Repos {
         })
     }
 
-    // ── ListRepos / AddRepo / CloneRepo / CreateRepo ────────────────────────
-
-    /// Known repos that still exist, each with its current branch. Never fails:
-    /// vanished paths and non-repos are silently dropped.
     pub async fn list(&self) -> Vec<Repo> {
         let mut repos = Vec::new();
         for path in self.load_paths() {
@@ -633,7 +530,6 @@ impl Repos {
         repos
     }
 
-    /// Remember an existing repository the user pointed us at.
     pub async fn add(&self, path: &str) -> Result<Repo, EngineError> {
         let abs = absolutize(Path::new(path));
         if !Self::path_exists(&abs).await {
@@ -652,22 +548,11 @@ impl Repos {
         self.to_repo(&abs).await
     }
 
-    /// `git clone <url>` under `{data_dir}/repos`. (Named `clone_repo` to keep
-    /// `Clone::clone` unambiguous on the service handle.)
-    ///
-    /// Idempotent: when the destination already holds a clone whose `origin`
-    /// is the same repository (scheme, `.git`, trailing slash, embedded
-    /// credentials and owner/name case ignored), that checkout is the answer —
-    /// same reply as a fresh clone. A destination holding anything else stays
-    /// an "Already exists" error.
     pub async fn clone_repo(&self, url: &str) -> Result<Repo, EngineError> {
         let repos_dir = self.inner.data_dir.join("repos");
         self.clone_repo_into(url, &repos_dir).await
     }
 
-    /// [`Self::clone_repo`] into `<parent>/<name>` instead: where the user
-    /// chose to keep it (New project → a folder → clone here). `parent`
-    /// must be an existing folder; the same idempotence holds.
     pub async fn clone_repo_in(&self, url: &str, parent: &str) -> Result<Repo, EngineError> {
         let parent = absolutize(Path::new(parent));
         if !parent.is_dir() {
@@ -684,8 +569,6 @@ impl Repos {
         let name = clone_folder_name(trimmed);
         let target = repos_dir.join(&name);
         if target.exists() {
-            // `.git` must be the destination's own: `git remote` inside a
-            // plain folder would answer for an enclosing repository.
             let origin = if target.join(".git").exists() {
                 self.git(&["remote", "get-url", "origin"], Some(&target))
                     .await
@@ -703,14 +586,12 @@ impl Repos {
             )));
         }
         std::fs::create_dir_all(repos_dir)?;
-        // `--`: a URL is never read as an option (`--upload-pack=…`).
         self.git(&["clone", "--", trimmed, &target.to_string_lossy()], None)
             .await?;
         self.register(&target.to_string_lossy())?;
         self.to_repo(&target).await
     }
 
-    /// `git init -b main` a fresh repository under `{data_dir}/repos`.
     pub async fn create(&self, name: &str) -> Result<Repo, EngineError> {
         let clean: String = name
             .trim()
@@ -739,10 +620,6 @@ impl Repos {
         self.to_repo(&target).await
     }
 
-    // ── branches ────────────────────────────────────────────────────────────
-
-    /// All branches (`git branch -a`), local first, deduped against their remote
-    /// counterparts, with the repo's default branch first.
     pub async fn branches(&self, repo_path: &Path) -> Result<Vec<String>, EngineError> {
         let out = self
             .git(&["branch", "-a", "--format=%(refname)"], Some(repo_path))
@@ -754,7 +631,6 @@ impl Repos {
                 names.push(name.to_string());
             }
         };
-        // Locals first, then remote-only branches (stripped of their remote prefix).
         for line in out.lines().map(str::trim) {
             if let Some(local) = line.strip_prefix("refs/heads/") {
                 push(local);
@@ -767,7 +643,6 @@ impl Repos {
                 push(name);
             }
         }
-        // Default branch first: origin/HEAD's target, else the checked-out branch.
         let default = match self
             .git(
                 &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"],
@@ -795,16 +670,9 @@ impl Repos {
         Ok(names)
     }
 
-    /// [`Self::branches`] enriched with checkout state: which branch the MAIN
-    /// folder has checked out (`current`) and which branches are materialized
-    /// as linked worktrees (`worktree_path`). Feeds the composer's ref picker
-    /// and its checkout-kind selector.
     pub async fn refs(&self, repo_path: &Path) -> Result<Vec<RepoRef>, EngineError> {
         let names = self.branches(repo_path).await?;
         let current = self.current_branch(repo_path).await.ok();
-        // `git worktree list --porcelain`: stanzas of `worktree <path>` /
-        // `HEAD <sha>` / `branch refs/heads/<name>`. The first stanza is the
-        // main checkout — excluded (it's `current`, not a linked worktree).
         let mut worktrees: std::collections::HashMap<String, String> =
             std::collections::HashMap::new();
         if let Ok(out) = self
@@ -816,7 +684,6 @@ impl Repos {
             for line in out.lines().map(str::trim) {
                 if let Some(p) = line.strip_prefix("worktree ") {
                     stanza += 1;
-                    // The first stanza is the main checkout, not a linked tree.
                     path = (stanza > 1).then(|| p.to_string());
                 } else if let Some(branch) = line.strip_prefix("branch refs/heads/")
                     && let Some(path) = path.take()
@@ -835,9 +702,6 @@ impl Repos {
             .collect())
     }
 
-    /// Public commit history in topological order. Only user-facing branches,
-    /// remotes, and tags seed the walk, so Zeron's internal refs never leak
-    /// into the graph or keep otherwise-unreachable checkpoints visible.
     pub async fn history(
         &self,
         repo_path: &Path,
@@ -899,10 +763,6 @@ impl Repos {
         let has_next = commits.len() > limit;
         commits.truncate(limit);
 
-        // Branch tips are deliberately independent from history pagination.
-        // `--no-walk` resolves every local/remote tip while deduplicating refs
-        // that point at the same commit. Include HEAD as a useful anchor for a
-        // detached checkout, but do not let tags seed extra overview rows.
         let branch_tips = if cursor == 0 {
             let mut tip_args = vec![
                 "log",
@@ -961,12 +821,7 @@ impl Repos {
         })
     }
 
-    /// Compare the checked-out branch with the best locally available
-    /// integration ref. This deliberately never talks to the network: `Fetch
-    /// all` refreshes remote-tracking refs, then the next History load sees
-    /// those new counts.
     async fn history_comparison(&self, repo_path: &Path) -> Option<GitHistoryComparison> {
-        // Detached checkouts do not have a branch relationship to present.
         self.git(
             &["symbolic-ref", "--quiet", "--short", "HEAD"],
             Some(repo_path),
@@ -974,9 +829,6 @@ impl Repos {
         .await
         .ok()?;
 
-        // An integration remote is more useful than the branch's push/tracking
-        // ref: a feature usually tracks origin/feature, whereas the status the
-        // user needs in History is its relationship to upstream/main.
         let mut candidates = Vec::new();
         for remote in ["upstream", "origin"] {
             let remote_head = format!("refs/remotes/{remote}/HEAD");
@@ -991,16 +843,12 @@ impl Repos {
                 candidates.push(base);
             }
         }
-        // A remote HEAD is not guaranteed to have been configured locally.
-        // Conventional default names keep the result useful in that case.
         candidates.extend([
             "upstream/main".to_string(),
             "origin/main".to_string(),
             "upstream/master".to_string(),
             "origin/master".to_string(),
         ]);
-        // Fall back to the configured tracking ref only after integration
-        // defaults. This still gives sensible data in a single-remote repo.
         if let Ok(base) = self
             .git(
                 &[
@@ -1059,9 +907,6 @@ impl Repos {
         None
     }
 
-    /// Fuzzy subject / SHA search across the complete public history. Results
-    /// stay in `--topo-order`; fuzzy score decides inclusion, never row order,
-    /// so the client can keep rendering a meaningful commit graph.
     pub async fn search_history(
         &self,
         repo_path: &Path,
@@ -1149,9 +994,6 @@ impl Repos {
         })
     }
 
-    /// Best-effort GitHub profile images for the authors in one history page.
-    /// Git itself only stores names and emails, so this resolves the hosting
-    /// metadata separately and caches it by both commit and normalized email.
     pub async fn history_avatar_urls(
         &self,
         repo_path: &Path,
@@ -1244,7 +1086,6 @@ impl Repos {
                     }
                 }
             } else if let Ok(mut pages) = self.inner.github_avatar_pages.lock() {
-                // A transient network/auth failure may be retried on refresh.
                 pages.remove(&page_key);
             }
         }
@@ -1309,15 +1150,12 @@ impl Repos {
         Some(path.to_string_lossy().into_owned())
     }
 
-    /// Every checkout of the repository at `repo_path`, main one first.
-    /// NUL-terminated so a `\n` in a worktree's path can't forge another entry.
     async fn worktree_paths(&self, repo_path: &Path) -> Result<Vec<PathBuf>, EngineError> {
         let out = match self
             .git(&["worktree", "list", "--porcelain", "-z"], Some(repo_path))
             .await
         {
             Ok(out) => out,
-            // Git before 2.36 has no `-z`.
             Err(_) => self
                 .git(&["worktree", "list", "--porcelain"], Some(repo_path))
                 .await?
@@ -1330,9 +1168,6 @@ impl Repos {
             .collect())
     }
 
-    /// Whether `candidate` is the repository root or one of its linked
-    /// worktrees. Filesystem resolution happens on a disposable thread because
-    /// user-selected paths may be dead mounts.
     pub async fn workspace_checkout(&self, repo_path: &Path, candidate: &Path) -> Option<PathBuf> {
         let repo_path = repo_path.to_path_buf();
         let candidate = candidate.to_path_buf();
@@ -1349,9 +1184,6 @@ impl Repos {
         .flatten()
     }
 
-    /// [`Self::workspace_checkout`] for a folder that is not a repository: it
-    /// has no linked worktrees, so only the folder itself matches, and no git
-    /// runs. Resolved on a disposable thread for the same dead-mount reason.
     pub(crate) async fn same_folder(&self, folder: &Path, candidate: &Path) -> Option<PathBuf> {
         let folder = folder.to_path_buf();
         let candidate = candidate.to_path_buf();
@@ -1363,12 +1195,6 @@ impl Repos {
         .flatten()
     }
 
-    /// Switch the checkout at `cwd` (a main folder OR a linked worktree) to
-    /// `ref_name` — the t3code `switchRef` port: an existing local branch is
-    /// checked out directly; a remote-only branch gets a local tracking
-    /// branch (`checkout --track origin/<ref>`). A dirty tree or a branch
-    /// already checked out in another worktree fails with git's own message.
-    /// Returns the resulting current branch.
     pub async fn switch_ref(&self, cwd: &Path, ref_name: &str) -> Result<String, EngineError> {
         let local = self
             .git(
@@ -1402,7 +1228,6 @@ impl Repos {
                 self.git(&["checkout", "--track", &remote], Some(cwd))
                     .await?;
             } else {
-                // Unknown ref: let git produce the authoritative error.
                 self.git(&["checkout", ref_name], Some(cwd)).await?;
             }
         }
@@ -1410,11 +1235,6 @@ impl Repos {
         Ok(out.trim().to_string())
     }
 
-    // ── worktrees ───────────────────────────────────────────────────────────
-
-    /// `git worktree add` an isolated checkout under
-    /// `{worktrees_root}/<repoName>/<generatedName>`, on a fresh `zeron/<name>`
-    /// branch off `branch`.
     pub async fn create_worktree(
         &self,
         repo_path: &Path,
@@ -1424,12 +1244,7 @@ impl Repos {
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_else(|| "repo".to_string());
-        // Snapshot the destination once per creation. Changes never relocate
-        // existing worktrees or alter the cwd already stored on a chat.
         let base = self.inner.worktrees.root().join(&repo_name);
-        // A location that contains the repository (e.g. its parent folder)
-        // would nest checkouts inside the primary one, where they show up as
-        // untracked embedded repositories.
         let root = self.inner.worktrees.root();
         if let (Ok(root), Ok(repo)) = (
             std::fs::canonicalize(&root),
@@ -1441,7 +1256,6 @@ impl Repos {
                 repo_path.display()
             )));
         }
-        // Auto-generate a name colliding with neither an existing dir nor branch.
         let existing: HashSet<String> = self
             .branches(repo_path)
             .await
@@ -1499,12 +1313,6 @@ impl Repos {
         })
     }
 
-    /// Git's built-in checkout passes `<destination>/.git` in GIT_DIR, whose
-    /// separate PATH_MAX - 40 check rejects some launchable Windows paths even
-    /// with core.longpaths enabled. Register first, then reset from the new
-    /// checkout using a short, relative GIT_DIR. Keep native add's hook and
-    /// failure semantics: incomplete checkouts are removed, hook failures
-    /// retain the populated worktree (the hook may have written user data).
     #[cfg(any(windows, test))]
     async fn add_worktree_in_two_steps(
         &self,
@@ -1554,9 +1362,6 @@ impl Repos {
         let head = match checkout {
             Ok(head) => head,
             Err(error) => {
-                // Force is limited to the checkout this call just registered;
-                // a failed reset may have left partially written files. Like
-                // native worktree add, keep the new branch on failure.
                 if let Err(cleanup) = self
                     .git(
                         &["worktree", "remove", "--force", &git_path],
@@ -1573,9 +1378,6 @@ impl Repos {
             }
         };
 
-        // Match worktree add's null old OID, initial commit, and branch flag.
-        // Let Git find the configured hook and run it from the checkout, with
-        // no explicit GIT_DIR/GIT_WORK_TREE override in the hook environment.
         let null_oid = "0".repeat(head.len());
         self.git(
             &[
@@ -1608,15 +1410,6 @@ impl Repos {
         .is_ok()
     }
 
-    /// Rename a zeron-created worktree branch after its chat's generated title
-    /// (port of zeron's `renameWorktreeBranch`). Guards:
-    /// - respect an external checkout/rename: only act while the worktree is still
-    ///   on `expected_branch` AND that branch is the original `zeron/<folderName>`;
-    /// - a title-slug collision gets a stable 6-hex suffix (hash of the worktree
-    ///   path); a collision on THAT too fails.
-    ///
-    /// Returns the branch the worktree ends up on (re-read after the rename so a
-    /// concurrent external checkout always wins the metadata race).
     pub async fn rename_worktree_branch(
         &self,
         worktree_path: &Path,
@@ -1656,9 +1449,6 @@ impl Repos {
         self.current_branch(worktree_path).await
     }
 
-    /// Best-effort worktree removal (if it still exists), then prune stale refs.
-    /// Deletes the worktree's branch ONLY when zeron created it (`zeron/…`) — the
-    /// user may have checked out their own branch inside the worktree.
     pub async fn delete_worktree(
         &self,
         repo_path: &Path,
@@ -1682,7 +1472,6 @@ impl Repos {
                 )
                 .await;
             if removed.is_err() {
-                // git refused (or the dir is half-gone) — delete the folder directly.
                 let _ = std::fs::remove_dir_all(worktree_path);
             }
         }
@@ -1693,24 +1482,11 @@ impl Repos {
         Ok(())
     }
 
-    // ── ListFolders ─────────────────────────────────────────────────────────
-
-    /// One directory level (home by default): dotfiles hidden, directories first,
-    /// capped at [`FOLDER_LIST_MAX_ENTRIES`] with a `truncated` flag. The walk runs
-    /// in a spawned blocking task under a 6s wall-clock ceiling — a wedged path
-    /// (dead mount, permission-gated folder) fails this listing without blocking
-    /// anything else; the abandoned task unwinds on its own thread.
     pub async fn list_folders(&self, path: Option<String>) -> Result<FolderListing, EngineError> {
         self.list_folders_with(path, FOLDER_LIST_TIMEOUT, false)
             .await
     }
 
-    // ── SearchHomeFolders ───────────────────────────────────────────────────
-
-    /// Folders anywhere under home whose names match `query`, from the home
-    /// workspace search index — the one projectless chats use, so it skips
-    /// dot folders, dependency and cache folders, and each repository's
-    /// ignored paths. An empty query only starts the index.
     pub async fn search_home_folders(
         &self,
         query: String,
@@ -1727,18 +1503,12 @@ impl Repos {
         }
     }
 
-    /// The new-project picker is done with the home index: drop it now
-    /// unless a projectless chat warmed it.
     pub fn release_home_folder_search(&self) {
         if let Ok(home) = home_search_root() {
             self.inner.workspace_search.release_unless_warmed(&home);
         }
     }
 
-    /// Search a checkout's files and directories by fuzzy relative path,
-    /// from the workspace search index (fff), which honors `.gitignore`,
-    /// `.ignore`, and global git excludes. An empty query lists the chat's
-    /// featured paths first, then recently changed files.
     pub async fn search_files(
         &self,
         root: PathBuf,
@@ -1756,13 +1526,6 @@ impl Repos {
         }
     }
 
-    /// `hang_for_test` makes the worker never respond — exercises the timeout path.
-    ///
-    /// The walk runs on a DETACHED OS thread (not the tokio blocking pool): a
-    /// readdir wedged in the kernel can't be cancelled, and a poisoned blocking
-    /// pool — or a runtime shutdown waiting on it — must never be possible. On
-    /// timeout the thread is simply abandoned (the zeron backend's disposable
-    /// worker, minus the terminate()).
     #[doc(hidden)]
     pub async fn list_folders_with(
         &self,
@@ -1779,8 +1542,6 @@ impl Repos {
             .name("folder-list".into())
             .spawn(move || {
                 if hang_for_test {
-                    // Hold the sender without responding (detached thread; process
-                    // exit reclaims it) — the caller must hit its timeout.
                     std::thread::sleep(Duration::from_secs(3600));
                 }
                 let _ = tx.send(list_folders_blocking(&target));
@@ -1797,12 +1558,6 @@ impl Repos {
         }
     }
 
-    // ── ListDrives ──────────────────────────────────────────────────────────
-
-    /// Mounted drives/volumes — the browse roots beyond home. Same disposable
-    /// worker + wall-clock ceiling as `ListFolders`: a dead network mount can
-    /// wedge the probe (macOS `canonicalize` stats each volume), and that must
-    /// fail this listing, not the runtime.
     pub async fn list_drives(&self) -> Result<Vec<DriveEntry>, EngineError> {
         let worker = disposable_worker("drive-list", list_drives_blocking);
         match tokio::time::timeout(FOLDER_LIST_TIMEOUT, worker).await {
@@ -1829,8 +1584,6 @@ async fn disposable_worker<T: Send + 'static>(
     rx.await.ok()
 }
 
-/// The blocking walk: ONE readdir of the target; `is_repo` is a cheap `.git`
-/// existence probe per directory entry.
 fn list_folders_blocking(target: &Path) -> Result<FolderListing, EngineError> {
     let read = std::fs::read_dir(target).map_err(|e| match e.kind() {
         std::io::ErrorKind::PermissionDenied => {
@@ -1852,7 +1605,6 @@ fn list_folders_blocking(target: &Path) -> Result<FolderListing, EngineError> {
             is_repo,
         });
     }
-    // Directories first, each group name-sorted (case-insensitive).
     entries.sort_by(|a, b| {
         b.is_dir
             .cmp(&a.is_dir)
@@ -1867,9 +1619,6 @@ fn list_folders_blocking(target: &Path) -> Result<FolderListing, EngineError> {
     })
 }
 
-/// The blocking drive walk. Best-effort everywhere: the list is navigation
-/// sugar for the folder browser, so an unreadable source means fewer rows,
-/// never an error (home always remains reachable without it).
 fn list_drives_blocking() -> Vec<DriveEntry> {
     #[cfg(target_os = "macos")]
     let drives = macos_drives();
@@ -1882,9 +1631,6 @@ fn list_drives_blocking() -> Vec<DriveEntry> {
     finish_drives(drives)
 }
 
-/// `/Volumes` holds every mounted volume; the boot volume is a symlink to `/`,
-/// which `canonicalize` resolves — so the system drive arrives under its real
-/// name ("Macintosh HD") and the fallback "System" row never shows on macOS.
 #[cfg(target_os = "macos")]
 fn macos_drives() -> Vec<DriveEntry> {
     let mut drives: Vec<DriveEntry> = Vec::new();
@@ -1895,7 +1641,6 @@ fn macos_drives() -> Vec<DriveEntry> {
                 continue;
             }
             let path = entry.path();
-            // Follows the symlink — a dangling one (mid-eject) drops out here.
             if !path.is_dir() {
                 continue;
             }
@@ -1909,10 +1654,6 @@ fn macos_drives() -> Vec<DriveEntry> {
     drives
 }
 
-/// Top-level directories the FHS (or its de-facto extensions) owns. A
-/// depth-one mount point OUTSIDE this set is a user-created drive root
-/// (`/disk2`, `/data`, `/tank`) — the system's own split partitions
-/// (`/boot`, a separate `/var` or `/home`) are plumbing, not drives.
 #[cfg(any(target_os = "linux", test))]
 const FHS_TOP_LEVEL: &[&str] = &[
     "bin",
@@ -1942,13 +1683,6 @@ const FHS_TOP_LEVEL: &[&str] = &[
     "var",
 ];
 
-/// Mounted drives from `/proc/mounts`: the conventional removable locations
-/// (`/media`, `/run/media`, `/mnt` — udisks, WSL drive letters, manual
-/// mounts, whatever the filesystem) plus block-device partitions mounted at
-/// custom top-level paths like `/disk2` (PR #144 feedback) — `/dev/*`
-/// sources at depth-one non-FHS points, minus squashfs/erofs images (snaps).
-/// Plus "System" for `/`: anything mounted deeper stays reachable by
-/// browsing from the root, and the palette accepts typed paths besides.
 #[cfg(any(target_os = "linux", test))]
 fn linux_drives(mounts: &str) -> Vec<DriveEntry> {
     let mut drives: Vec<DriveEntry> = Vec::new();
@@ -1987,8 +1721,6 @@ fn linux_drives(mounts: &str) -> Vec<DriveEntry> {
     drives
 }
 
-/// Probe the drive letters. `exists` on a wedged network letter can hang —
-/// covered by the caller's disposable-worker timeout.
 #[cfg(windows)]
 fn windows_drives() -> Vec<DriveEntry> {
     ('A'..='Z')
@@ -2002,8 +1734,6 @@ fn windows_drives() -> Vec<DriveEntry> {
         .collect()
 }
 
-/// Dedupe by mount point (first mention wins — the named row beats a
-/// late generic duplicate), system root first, then name order, capped.
 fn finish_drives(mut drives: Vec<DriveEntry>) -> Vec<DriveEntry> {
     let mut seen = HashSet::new();
     drives.retain(|d| seen.insert(d.path.clone()));
@@ -2016,7 +1746,6 @@ fn finish_drives(mut drives: Vec<DriveEntry>) -> Vec<DriveEntry> {
     drives
 }
 
-/// `/proc/mounts` octal-escapes whitespace in mount points (`\040` = space).
 #[cfg(any(target_os = "linux", test))]
 fn unescape_mount_point(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
@@ -2037,8 +1766,6 @@ fn unescape_mount_point(raw: &str) -> String {
     out
 }
 
-/// Case-insensitive subsequence score. Lower is better: adjacent and earlier
-/// characters win, while still allowing `cmp rs` to find `composer.rs`.
 fn fuzzy_score(query: &str, candidate: &str) -> Option<usize> {
     let candidate = candidate.to_lowercase();
     query
@@ -2061,10 +1788,6 @@ fn fuzzy_score(query: &str, candidate: &str) -> Option<usize> {
         })
 }
 
-/// Match a history commit using the same semantics as the history UI.
-///
-/// This remains the shared entry point so RPC filtering and client-side
-/// filtering cannot disagree about Unicode case normalization.
 pub fn git_history_matches(query: &str, commit: &GitHistoryCommit) -> bool {
     let query = query.trim();
     if query.is_empty() {
@@ -2075,8 +1798,6 @@ pub fn git_history_matches(query: &str, commit: &GitHistoryCommit) -> bool {
         || fuzzy_score(query, &format!("{} {}", commit.sha, commit.subject)).is_some()
 }
 
-/// Contract hidden commits to their nearest visible ancestors. Search results
-/// remain sparse without leaving graph lanes aimed at rows that are absent.
 fn compact_history_commits(
     commits: &[GitHistoryCommit],
     visible: &HashSet<String>,
@@ -2086,9 +1807,6 @@ fn compact_history_commits(
         .map(|commit| (commit.sha.as_str(), commit))
         .collect();
 
-    /// Resolve a hidden commit to its nearest visible ancestors without using
-    /// the call stack. Completed nodes are cached across visible commits so a
-    /// shared hidden branch is contracted only once.
     fn nearest_visible_parents(
         sha: &str,
         visible: &HashSet<String>,
@@ -2158,8 +1876,6 @@ fn compact_history_commits(
             } else if let Some(cached) = memo.get(&parent) {
                 Some(cached.clone())
             } else if visiting.contains(&parent) {
-                // Git commit graphs are acyclic, but keep malformed input from
-                // looping forever just as the previous `visiting` guard did.
                 Some(Vec::new())
             } else {
                 None
@@ -2195,13 +1911,6 @@ fn compact_history_commits(
         .collect()
 }
 
-/// Whether two remote URLs name the same repository: `https://`, `ssh://` and
-/// scp-style spellings, a `.git` suffix, a trailing slash, embedded
-/// credentials, and host/owner/name case are all ignored.
-/// The folder a clone of `url` lands in: its last path segment minus
-/// `.git`. Local paths split on `\\` too (a Windows path must not become an
-/// absolute "name" that replaces the destination), and a segment that would
-/// step out of the destination (`.`, `..`) falls back to `repo`.
 fn clone_folder_name(url: &str) -> String {
     url.trim_end_matches(['/', '\\'])
         .trim_end_matches(".git")
@@ -2222,8 +1931,6 @@ pub(crate) fn same_remote(a: &str, b: &str) -> bool {
                 remote.repository.to_ascii_lowercase()
             );
         }
-        // Not owner/name shaped (nested groups, local paths): compare the
-        // URL minus scheme, credentials, trailing slash and `.git`.
         let url = url.trim().trim_end_matches('/');
         let url = url.strip_suffix(".git").unwrap_or(url);
         let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
@@ -2306,7 +2013,6 @@ fn search_files_blocking(
     Ok(matches)
 }
 
-/// The home folder as the workspace search index keys it.
 fn home_search_root() -> Result<PathBuf, EngineError> {
     let home = session_home_dir().map_err(|error| EngineError::Other(error.to_string()))?;
     canonical_search_root(&home)
@@ -2318,10 +2024,6 @@ fn search_home_folders_blocking(
     limit: usize,
 ) -> Result<HomeFolderSearchResult, EngineError> {
     let mut found = search_folders_under(search, &home_search_root()?, query, limit)?;
-    // The index keys Home by its canonical path; clients compare results
-    // with Home and existing projects as the folder browser spells them. A
-    // symlinked Home (`/home/me` → `/data/home/me`) must not read as a
-    // second copy of every folder.
     if let Ok(home) = session_home_dir() {
         for found in &mut found.matches {
             found.path = folder_browser_path(&home.join(&found.relative));
@@ -2330,7 +2032,6 @@ fn search_home_folders_blocking(
     Ok(found)
 }
 
-/// `SearchHomeFolders` against an already-resolved (canonical) root.
 fn search_folders_under(
     search: &WorkspaceSearch,
     home: &Path,
@@ -2339,9 +2040,6 @@ fn search_folders_under(
 ) -> Result<HomeFolderSearchResult, EngineError> {
     let query = normalize_name_query(query);
     let query = query.as_ref();
-    // fff scores a `/` query against whole paths, where a folder loses to
-    // its many descendants; ask for the last segment's folders instead and
-    // let `rank_home_folders` check the leading segments.
     let (index_query, candidates) = match query.trim().trim_end_matches('/').rsplit_once('/') {
         Some((_, last)) if !last.is_empty() => (last, HOME_FOLDER_PATH_CANDIDATES),
         _ => (query, HOME_FOLDER_CANDIDATES),
@@ -2349,8 +2047,6 @@ fn search_folders_under(
     let found = search
         .search_names(home, index_query, candidates, NameKinds::Directories)
         .map_err(|e| EngineError::Other(e.to_string()))?;
-    // A `.git` probe per candidate (a few hundred stats) lets repositories
-    // rank first.
     let candidates = found
         .matches
         .into_iter()
@@ -2375,23 +2071,12 @@ fn search_folders_under(
     })
 }
 
-/// Keep canonical index keys internal. Ordinary Windows paths are easier for
-/// browser clients to compare with Home and existing spaces; retain extended
-/// paths when their length or names require them, and for UNC shares.
 fn folder_browser_path(path: &Path) -> String {
     #[cfg(windows)]
     let path = dunce::simplified(path);
     path.to_string_lossy().into_owned()
 }
 
-/// Re-rank fuzzy folder candidates `(relative path, is a repository)`, given
-/// in index order, by how well the folder itself matches: an exact name,
-/// then a name starting with the query, then one containing it. A query
-/// with `/` matches the path's last segments instead, each query segment a
-/// prefix of its path segment (`dev/com` → `…/development/comet`). Within a
-/// tier repositories go first, then shallower folders. Candidates matching
-/// only through a typo or a parent's name are kept only when nothing better
-/// matched, ordered the same way.
 fn rank_home_folders(query: &str, candidates: Vec<(String, bool)>) -> Vec<(String, bool)> {
     let query = query.trim().to_lowercase();
     let segments: Vec<&str> = query.split('/').filter(|s| !s.is_empty()).collect();
@@ -2441,7 +2126,6 @@ fn rank_home_folders(query: &str, candidates: Vec<(String, bool)>) -> Vec<(Strin
     ranked.into_iter().map(|(.., found)| found).collect()
 }
 
-/// Repository metadata is never offered, even if an index surfaced it.
 fn is_git_metadata(relative: &str) -> bool {
     relative.split('/').any(|component| component == ".git")
 }
@@ -2451,15 +2135,11 @@ fn canonical_search_root(root: &Path) -> Result<PathBuf, EngineError> {
         .map_err(|e| EngineError::Other(format!("could not search workspace: {e}")))
 }
 
-/// Turn a generated chat title into the semantic portion of a Zeron branch
-/// (port of zeron's `worktreeBranchFromTitle`). Zeron NFKD-normalizes accented
-/// letters first; native keeps it ASCII-only (generated titles are Title Case
-/// English), so non-ASCII characters collapse into the `-` separator.
 pub fn worktree_branch_from_title(title: &str) -> String {
     let mut slug = String::new();
     for c in title.trim().chars() {
         if matches!(c, '\'' | '"' | '`') {
-            continue; // dropped entirely (cafe's → cafes), not a separator
+            continue;
         }
         if c.is_ascii_alphanumeric() {
             slug.push(c.to_ascii_lowercase());
@@ -2613,7 +2293,6 @@ fn parse_history_refs(output: &str) -> HashMap<String, Vec<GitHistoryRef>> {
     refs_by_sha
 }
 
-/// Absolute form of a possibly-relative path (no filesystem access).
 fn absolutize(path: &Path) -> PathBuf {
     if path.is_absolute() {
         path.to_path_buf()
@@ -2632,10 +2311,6 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
     out
 }
 
-/// Win32 process working directories remain limited to MAX_PATH even when
-/// file I/O supports extended paths. A usable worktree must be able to launch
-/// Git, hooks, and agents, not merely be created on disk. Count UTF-16 units,
-/// excluding the verbatim prefix and reserving the terminating NUL.
 #[cfg(any(windows, test))]
 pub(crate) fn validate_windows_worktree_path(path: &str) -> Result<(), EngineError> {
     if windows_git_worktree_path(path).encode_utf16().count() >= 260 {
@@ -2646,9 +2321,6 @@ pub(crate) fn validate_windows_worktree_path(path: &str) -> Result<(), EngineErr
     Ok(())
 }
 
-/// Git's worktree command normalizes backslashes to slashes, which breaks
-/// Win32 verbatim prefixes (`\\?\` becomes `//?/`). Keep native paths for
-/// filesystem access, but pass drive/UNC paths without that prefix to Git.
 #[cfg(any(windows, test))]
 fn windows_git_worktree_path(path: &str) -> String {
     let path = path.replace('\\', "/");
@@ -2744,7 +2416,6 @@ mod tests {
                 .all(|b| !b.starts_with("zeron/"))
         );
 
-        // A sibling location for the same parent is fine.
         let sibling =
             Repos::with_worktrees_root(&tmp.path().join("data2"), "test", code.join("wt"));
         let worktree = sibling.create_worktree(&repo, "main").await.unwrap();
@@ -2985,13 +2656,11 @@ mod tests {
             .unwrap();
         assert_eq!(repo.path, code.join("app").to_string_lossy());
         assert!(code.join("app/README.md").exists());
-        // Again: the same checkout, not an error.
         let again = repos
             .clone_repo_in(bare.to_str().unwrap(), code.to_str().unwrap())
             .await
             .unwrap();
         assert_eq!(again, repo);
-        // A folder that isn't there is refused, not created.
         let err = repos
             .clone_repo_in(
                 bare.to_str().unwrap(),
@@ -3037,7 +2706,6 @@ mod tests {
                 .unwrap();
             assert!(status.status.success(), "git {args:?}: {status:?}");
         };
-        // Two different upstreams that would both clone into `repos/src`.
         let mut upstreams = Vec::new();
         for dir in ["a", "b"] {
             let work = root.path().join(dir).join("work");
@@ -3066,14 +2734,12 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(first.path, data.join("repos").join("src").to_string_lossy());
-        // Same repository again (different spelling): the same success reply.
         let again = repos
             .clone_repo(&format!("file://{}/", upstreams[0].display()))
             .await
             .unwrap();
         assert_eq!(again, first);
         assert_eq!(repos.list().await.len(), 1, "registered once");
-        // A different repository with the same folder name stays an error.
         let err = repos
             .clone_repo(upstreams[1].to_str().unwrap())
             .await
@@ -3211,9 +2877,6 @@ tmpfs /run tmpfs rw 0 0
 ";
         let drives = finish_drives(linux_drives(mounts));
         let rows: Vec<&str> = drives.iter().map(|d| d.path.as_str()).collect();
-        // /disk2 and /tank are user drive roots; a loop-mounted ext4 image at
-        // a custom root counts too (it's squashfs snaps that are noise). The
-        // system's own split partitions and deep mounts stay out.
         assert_eq!(rows, vec!["/", "/disk2", "/disk3", "/tank"]);
     }
 
@@ -3246,7 +2909,6 @@ tmpfs /run tmpfs rw 0 0
         let data = tempfile::tempdir().unwrap();
         let repos =
             Repos::with_worktrees_root(data.path(), "device", data.path().join("worktrees"));
-        // Content is machine-dependent; the call must succeed and dedupe.
         let drives = repos.list_drives().await.unwrap();
         let mut paths: Vec<&String> = drives.iter().map(|d| &d.path).collect();
         paths.dedup();
@@ -3300,7 +2962,6 @@ tmpfs /run tmpfs rw 0 0
         std::fs::write(home.path().join("notes/comet-ideas/todo.md"), b"").unwrap();
         let home = std::fs::canonicalize(home.path()).unwrap();
         let search = WorkspaceSearch::new();
-        // The first call starts the index; wait out its scan.
         let deadline = std::time::Instant::now() + Duration::from_secs(20);
         let result = loop {
             let result = search_folders_under(&search, &home, "comet", 20).unwrap();
@@ -3315,7 +2976,6 @@ tmpfs /run tmpfs rw 0 0
             .iter()
             .map(|m| (m.relative.as_str(), m.is_repo))
             .collect();
-        // The exact name outranks the shallower prefix match.
         assert_eq!(
             found,
             [("work/clients/comet", true), ("notes/comet-ideas", false)]
@@ -3434,7 +3094,6 @@ tmpfs /run tmpfs rw 0 0
             [
                 "dev/comet",
                 "old/comet-archive",
-                // Same tier, repo flag and depth: the index's order decides.
                 "Drive/notes about comet launch",
                 "dev/mycomet",
             ]
@@ -3448,8 +3107,6 @@ tmpfs /run tmpfs rw 0 0
             ranked("comet", &candidates),
             ["b/c/comet-app", "a/comet-docs"]
         );
-        // Typo matches survive only when nothing contains the query, and
-        // order the same way.
         let candidates = [
             ("Models/Comfy/comfy_types", false),
             ("dev/comet", true),
@@ -3486,7 +3143,6 @@ tmpfs /run tmpfs rw 0 0
     #[test]
     fn search_files_obeys_gitignore_and_returns_directories() {
         let root = tempfile::tempdir().unwrap();
-        // Dotfiles are indexed only inside a real repository.
         let init = std::process::Command::new("git")
             .args(["init", "-q"])
             .current_dir(root.path())
@@ -3632,7 +3288,6 @@ tmpfs /run tmpfs rw 0 0
                 checkout.display()
             );
         }
-        // A newline in a worktree's path must not smuggle in another entry.
         #[cfg(unix)]
         {
             let forged = tmp

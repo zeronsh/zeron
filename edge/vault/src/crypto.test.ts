@@ -106,14 +106,12 @@ describe("rotation", () => {
     const sealedA = await seal(a, "token", aad);
     const untouched = await seal(a, "never accessed", aad);
 
-    // Rotate: B current, A previous. A's envelope opens and asks for a re-wrap.
     const rotated = await ring(0xb, 0xa);
     const opened = await open(rotated, sealedA, aad);
     expect(opened).toEqual({ plaintext: "token", kid: a.current.kid, rewrap: true });
     const rewrapped = await seal(rotated, opened.plaintext, aad);
     expect(envelopeKid(rewrapped)).toBe(rotated.current.kid);
 
-    // Retire A: the re-wrapped record still opens; the untouched one is stranded.
     const bOnly = await ring(0xb);
     expect(await open(bOnly, rewrapped, aad)).toMatchObject({ plaintext: "token", rewrap: false });
     const stranded = open(bOnly, untouched, aad);

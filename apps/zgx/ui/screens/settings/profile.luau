@@ -1,21 +1,4 @@
--- Settings → Account (id `profile`): who you are to your team, the gallery's Profile
--- (demos/example_profile) on your account: the fields at the left, and
--- your member card beside them as the live preview (your name on it as you
--- type it), its address and the ways to share it under it. Someone with no
--- card yet sees the card's outline in the same place, and the way to one,
--- which is a username. Too narrow for two columns, the card stands over
--- the fields.
---
--- Your name is the account's (`PATCH /auth/me`; the card's name follows),
--- your title and your photo the edge's (`PATCH /auth/me {title}`,
--- `PUT /auth/me/photo`: a square you place in a picture of yours, shown
--- everywhere your face is). Deleting the account is the last row, behind
--- typing your address.
--- The username is chosen once. Under who you are, your account: whom
--- you're signed in as and in which organization, the computers your
--- sessions sync across, and signing out (out of plugins' reach: it ends the
--- engine's session and opens setup again). Settings' old Account page is
--- this one now: `settings/account` lands here, on the account's rows.
+-- Settings → Account (id `profile`): who you are to your team, the gallery's Profile (demos/example_profile) on your account: the fields at the left, and your mem
 
 local host = require("@app/screens/settings/host")
 local ds = require("@ds")
@@ -30,7 +13,6 @@ local visits = require("@app/screens/settings/visits")
 local M = {}
 
 M.ID = "profile"
--- (Its id stays `profile`: the sidebar foot's you opens and selects it.)
 M.TITLE = "Account"
 
 search.index(M.ID, ui.t("settings.profile.title"), ui.t("settings.profile.terms"), {
@@ -52,7 +34,6 @@ local function toast_failed(title: string, body: string)
 	toast.show { title = title, body = body, tone = "danger" }
 end
 
--- Signing out, once asked (the row holds still while it goes).
 local leaving = ui.state("settings_signing_out", false)
 local confirming = ui.state("settings_sign_out_confirm", false)
 local function sign_out()
@@ -63,20 +44,14 @@ local function sign_out()
 	auth.sign_out(function()
 		store.forget()
 		leaving:set(false)
-		-- (The shell may ask too, as it sees this window signed out: the host opens
-		-- setup once a window.)
 		host.invoke("app.onboard")
 	end)
 end
 
--- The card beside the fields: a card's 300 by 420 at this, its column as
--- wide as it.
 local ZOOM = 0.6
 local W, H = 300, 420
 local CARD_W = W * ZOOM
 
--- The name being typed, and whether it's been touched since it was loaded
--- (until then it follows the account's).
 local draft = ui.state("settings_name_draft", "")
 local touched = ui.state("settings_name_touched", false)
 local saving = ui.state("settings_name_saving", false)
@@ -92,8 +67,6 @@ local function saved_name(): string
 	return name_of(store.me:get(), auth.user:get())
 end
 
--- Untouched, the field follows the account's name; typed in, it's yours
--- until saved.
 ui.effect(function()
 	local n = saved_name()
 	if not touched:peek() and draft:peek() ~= n then
@@ -120,7 +93,6 @@ local function name_error(): string?
 	return nil
 end
 
--- Your title, typed the same way: it follows the account's until touched.
 local title_draft = ui.state("settings_title_draft", "")
 local title_touched = ui.state("settings_title_touched", false)
 local function saved_title(): string
@@ -162,7 +134,6 @@ local function save()
 		return
 	end
 	saving:set(true)
-	-- Each that changed; saved once all have answered.
 	local waiting = 0
 	local function one(was_touched: State<boolean>): (ok: boolean) -> ()
 		waiting += 1
@@ -186,10 +157,6 @@ local function save()
 	end
 end
 
--- Your photo: a picture of yours, the square of it you place (dragged,
--- zoomed) in a circle `VIEW` wide, cut by the host and kept by the edge.
--- Where the square is: its centre in the picture (0 to 1 each way), and how
--- far in (1: the picture's short side fills the circle).
 local VIEW = 240
 local cropping = ui.state("settings_photo_cropping", false)
 local crop_path = ui.state("settings_photo_path", "")
@@ -198,12 +165,10 @@ local zoom = ui.state("settings_photo_zoom", 1)
 local centre = ui.state("settings_photo_centre", { x = 0.5, y = 0.5 })
 local uploading = ui.state("settings_photo_uploading", false)
 
--- Points one of the picture's pixels takes in the circle (tracked).
 local function scale(): number
 	local px = crop_px:get()
 	return VIEW * zoom:get() / math.max(1, math.min(px.w, px.h))
 end
--- A centre moved back to where the picture still fills the circle.
 local function placed(x: number, y: number): (number, number)
 	local px = crop_px:peek()
 	local k = VIEW * zoom:peek() / math.max(1, math.min(px.w, px.h))
@@ -216,7 +181,6 @@ local function settle()
 	local x, y = placed(c.x, c.y)
 	centre:set({ x = x, y = y })
 end
--- The square as the host cuts it: its corner and side, in pixels.
 function M.crop(): { x: number, y: number, side: number }
 	local px, c = crop_px:peek(), centre:peek()
 	local side = math.max(1, math.min(px.w, px.h)) / zoom:peek()
@@ -259,8 +223,6 @@ local function use_photo()
 	end)
 end
 
--- The circle: the picture under it, dragged to place and zoomed with the
--- slider (or the wheel).
 local function cropper(): Node
 	local from: { x: number, y: number, cx: number, cy: number }? = nil
 	return ui.column {
@@ -325,11 +287,8 @@ local function cropper(): Node
 	}
 end
 
--- Deleting the account: the dialog's word to type is your address.
 local deleting = ui.state("settings_deleting_account", false)
 local delete_busy = ui.state("settings_delete_busy", false)
--- Waiting for you to sign in again in the browser: only just after
--- signing in can the account be deleted (no agent on this Mac can).
 local delete_signing_in = ui.state("settings_delete_signing_in", false)
 local function delete_account(email: string)
 	if delete_busy:peek() then
@@ -339,7 +298,6 @@ local function delete_account(email: string)
 	store.delete_account(email, function(word: string?)
 		delete_signing_in:set(false)
 		if word == "cancelled" then
-			-- (Closed while signing in: you stopped it; nothing to say.)
 			delete_busy:set(false)
 			return
 		end
@@ -349,7 +307,6 @@ local function delete_account(email: string)
 			toast_failed(ui.t("settings.profile.delete.failed"):get(), store.says(word))
 			return
 		end
-		-- Gone: signed out here too, and setup opens again.
 		auth.sign_out(function()
 			store.forget()
 			delete_busy:set(false)
@@ -360,14 +317,12 @@ local function delete_account(email: string)
 		delete_signing_in:set(true)
 	end)
 end
--- Closed while waiting for that sign-in (Cancel, Escape): stop waiting.
 ui.effect(function()
 	if not deleting:get() and delete_signing_in:peek() then
 		store.cancel_delete()
 	end
 end)
 
--- Your photo's address now ("" none): the profile's, else the one kept.
 local function photo(): string
 	local me = store.me:get()
 	if me and me.avatar then
@@ -375,12 +330,10 @@ local function photo(): string
 	end
 	return store.photo()
 end
--- Whether it's one you chose (the edge's), not your sign-in's.
 local function own_photo(): boolean
 	return string.find(photo(), "/auth/avatars/", 1, true) ~= nil
 end
 
--- What the card says as you type: the first word of the name.
 local function card_name(): string
 	local first = string.match(draft:get(), "^%s*(%S+)")
 	if first then
@@ -390,8 +343,6 @@ local function card_name(): string
 	return if c then c.first_name else "—"
 end
 
--- The card as it will be, its address, and the ways to share it in a
--- quiet pill of glyphs as wide as the card.
 local function preview(): Node
 	return ui.column {
 		w = CARD_W,
@@ -401,8 +352,6 @@ local function preview(): Node
 		ui.div {
 			zoom = ZOOM,
 			shrink = 0,
-			-- (Its face is fixed as it's built: built again only if the card
-			-- itself is another, keyed by its number.)
 			ui.presence(function(): number
 				local c = store.card:get()
 				return if c then c.number else 0
@@ -451,8 +400,6 @@ local function preview(): Node
 	}
 end
 
--- Claiming a username, in a dialog: the name typed, the address it makes,
--- whether it's free as it's typed, and Claim.
 local claiming = ui.state("settings_claiming", false)
 local wanted = ui.state("settings_claim_name", "")
 local claim_status = ui.state("settings_claim_status", "idle")
@@ -532,9 +479,6 @@ local function claim_dialog(): Node
 		},
 	}
 end
--- Whether what's typed is free, asked 300 ms after the typing stops, and
--- only while the dialog is open: never on a launch or a reload alone. (The
--- timer is this run's: a keystroke's run ends the one before.)
 ui.effect(function()
 	wanted:get()
 	if claiming:get() then
@@ -542,7 +486,6 @@ ui.effect(function()
 	end
 end)
 
--- No card yet: its outline in the same place, and the way to one.
 local function missing(): Node
 	return ui.column {
 		w = CARD_W,
@@ -573,13 +516,9 @@ local function missing(): Node
 	}
 end
 
--- The card's column: loading (its outline, quiet), the card, or the way to
--- one.
 local function aside(): Node
 	return search.anchor(
 		"card",
-		-- (The card's own width, wherever it stands: beside the fields, or
-		-- centred over them.)
 		ui.column { w = CARD_W, shrink = 0, ui.presence(function(): string
 			local s = store.state("card")
 			if s ~= "ready" and store.card:get() == nil then
@@ -602,10 +541,6 @@ local function row(key: string, props: any): Node
 	return search.anchor(key, ds.Settings.Row(props))
 end
 
--- Signed out: the page as it will be, with nothing to fill in. The card
--- yours will be, made out to you, where your card stands once you're in;
--- what an account gives, as the rows the page will hold; and the one way
--- in, where Save changes stands (setup, as signing out leaves you).
 local PREVIEW_SEED = "zeron-account-preview"
 local function today(): string
 	local d = os.date("*t") :: any
@@ -660,7 +595,6 @@ end
 
 local device_icon = require("@app/screens/settings/devices").icon
 
--- The page's width, kept so a rebuild knows it before it's measured.
 local width = ui.state("settings_profile_w", 720)
 
 function M.view(): Node
@@ -682,14 +616,10 @@ function M.view(): Node
 			width:set(w)
 		end
 	end)
-	-- Two columns only while the fields keep a comfortable width beside
-	-- the card (about 416 of a 620 page, the card's 180 and the gap);
-	-- narrower, the card stands over them.
 	local TWO_COLUMNS = 620
 	local function narrow(): boolean
 		return width:get() < TWO_COLUMNS
 	end
-	-- Where you're signed in: your devices, not Cloud sessions' machines.
 	local devices = ui.computed(function(): { sessions.Device }
 		return sessions.computers(sessions.devices:get())
 	end)
@@ -697,10 +627,6 @@ function M.view(): Node
 		ref = room,
 		w_full = true,
 		items = "center",
-		-- (The card moves between beside the fields and over them as the
-		-- width crosses two columns' worth, in place: the page is built
-		-- once, so a field being typed in keeps its focus.)
-		-- Signed out: nothing to fill in, only the way in.
 		ui.show(function(): boolean
 			return auth.state:get() == "signed_out" or auth.state:get() == "waiting"
 		end, signed_out(narrow)),
@@ -719,16 +645,12 @@ function M.view(): Node
 					ds.Settings.Group {
 						row("photo", {
 							label = ui.t("settings.profile.photo.label"),
-							-- (Its buttons stay at the end beside it; a line too
-							-- long fades instead.)
 							truncate = true,
 							description = function(): string
 								return if own_photo()
 									then ui.t("settings.profile.photo.own"):get()
 									else ui.t("settings.profile.photo.from_sign_in"):get()
 							end,
-							-- (Yours: another account signed in is another face, the
-							-- one swap; its seed is fixed as it's made.)
 							lead = ui.presence(function(): string
 								local u = auth.user:get()
 								return if u then u.id else "you"
@@ -807,15 +729,12 @@ function M.view(): Node
 							ui.t("settings.profile.save"),
 							busy = saving,
 							disabled = function()
-								-- (Not while saving: busy shows the spinner, undimmed.)
 								return not saving:get() and (name_error() ~= nil or title_error() ~= nil or not changed())
 							end,
 							on_click = save,
 						},
 					},
 				},
-				-- Your account: whom you're signed in as, where your sessions
-				-- sync.
 				search.anchor(
 					"email",
 					ds.Settings.Section {
@@ -866,9 +785,7 @@ function M.view(): Node
 						}),
 					}
 				),
-				-- The keys your devices sign what you make with.
 				search.anchor("signing_keys", signing_keys.section()),
-				-- Signing out, last: out of plugins' reach.
 				ui.column {
 					hook = false,
 					w_full = true,
@@ -876,8 +793,6 @@ function M.view(): Node
 						"sign_out",
 						ds.Settings.Section {
 							ds.Settings.Group {
-								-- (One child: the Group rules between its children, and Delete
-								-- account brings its own.)
 								ui.column {
 									w_full = true,
 									ds.Settings.Row {
@@ -887,7 +802,6 @@ function M.view(): Node
 												else ui.t("settings.profile.sign_out.label"):get()
 										end,
 										description = ui.t("settings.profile.sign_out.description"),
-										-- (Signed out, the page is the way in instead.)
 										danger = true,
 										on_click = function()
 											if not leaving:peek() then
@@ -935,8 +849,6 @@ function M.view(): Node
 			confirm = { label = ui.t("settings.profile.crop.confirm"), keep_open = true, on_click = use_photo },
 			cropper(),
 		},
-		-- (The word to type is your address: a new dialog for another
-		-- account, the one swap.)
 		ui.presence(function(): string
 			local me = store.me:get()
 			local u = auth.user:get()
@@ -962,7 +874,6 @@ function M.view(): Node
 						delete_account(email)
 					end,
 				},
-				-- Signing in again, in the browser, before it goes.
 				ui.show(
 					delete_signing_in,
 					ui.column {

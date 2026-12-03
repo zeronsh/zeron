@@ -1,20 +1,8 @@
-//! A picture on this computer, for the lightbox (ui/ds/lightbox.luau): copied to
-//! the clipboard, or shown in Finder. A script can't load a file into a
-//! `Bitmap` for `ui.clipboard.write_image`, so the host does it.
-//!
-//!   image.copy { path }     its pixels on the clipboard, read and decoded
-//!                           off the window's thread; true once it took them
-//!   image.reveal { path }   shown in Finder (elsewhere, its folder opened)
-//!
-//! (A picture's size and whether its file is there are zgx's own now:
-//! `ui.image_size`, and `ui.image`'s `on_error` and `fallback`.)
-
 use std::{cell::RefCell, path::Path, rc::Rc, sync::Arc};
 
 use zgx::platform::PlatformService;
 use zgx_script::{ScriptHost, Value};
 
-/// The largest file read for a copy: past this it is refused, not decoded.
 const MAX_BYTES: u64 = 64 * 1024 * 1024;
 
 pub fn install(host: &ScriptHost, platform: Rc<RefCell<Option<PlatformService>>>) {
@@ -49,7 +37,6 @@ fn path_of(arg: &Value) -> Result<String, String> {
     Ok(path)
 }
 
-/// The file's pixels, decoded as `ui.image` decodes it.
 fn decode(path: &str) -> Result<Arc<zgx::image::ImageData>, String> {
     let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
     if meta.len() > MAX_BYTES {
@@ -59,8 +46,6 @@ fn decode(path: &str) -> Result<Arc<zgx::image::ImageData>, String> {
     zgx_gpu::assets::decode_image(&bytes).map_err(|e| e.to_string())
 }
 
-/// `work` on a thread of its own, its answer awaited here (None only if it
-/// panicked), as chat.rs's.
 async fn off_thread<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Option<T> {
     let (tx, mut rx) = zgx::task::latest();
     std::thread::spawn(move || {
@@ -74,9 +59,6 @@ fn reveal(path: &Path) -> std::io::Result<()> {
     reveal_with("/usr/bin/open", path).map(|_| ())
 }
 
-/// `program -R path` started and waited on when it ends (files.rs's
-/// `spawn_reaped`: a child never waited on stays a zombie, one per Reveal).
-/// Its pid.
 #[cfg(unix)]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn reveal_with(program: &str, path: &Path) -> std::io::Result<u32> {
@@ -115,7 +97,6 @@ mod tests {
     #[test]
     fn a_child_started_to_reveal_is_waited_on() {
         let pid = reveal_with("/usr/bin/true", Path::new("/tmp")).expect("started");
-        // Gone once it ends: a zombie (never waited on) would still answer.
         let mut gone = false;
         for _ in 0..100 {
             if unsafe { libc::kill(pid as i32, 0) } != 0 {

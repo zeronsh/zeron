@@ -1,13 +1,3 @@
--- A chat opened again where it was read shows its newest rows first, then its
--- history arrives above them: the message read stays where it was, from the
--- frame the rows come in, not only once a correction lands. (Nov 11, beta.5:
--- going back to a chat, the view showed older rows for a few frames, then
--- jumped back; the transcript scrolled to the message first, by estimates of
--- rows not measured yet, though the list kept it in place.) At the very top
--- of the rows shown, where the list keeps nothing in place, the view is put
--- back once laid out. On chat_fixture's long working chat.
-
--- Where message `id` starts below the view's top, if it's laid out.
 local function top_of(app: any, id: string): number?
 	local escaped = string.gsub(id, "%-", "%%-")
 	local view: number? = nil
@@ -24,7 +14,6 @@ local function top_of(app: any, id: string): number?
 	return nil
 end
 
--- The first message starting at least `below` points down the view.
 local function first_below(app: any, below: number): string
 	local view = 0
 	for line in app:tree("#transcript"):gmatch("[^\n]+") do
@@ -45,8 +34,6 @@ local function settle(app: any)
 	app:frames(10)
 end
 
--- The long chat, read up into, left, and opened again with its newest rows
--- first (their history held back until `history`).
 local function opened_again(up: number): any
 	local app = mount("chat_fixture.luau")
 	app:resize(960, 700)
@@ -77,7 +64,6 @@ test("history arriving above the message read leaves it where it was, from the f
 	local was = top_of(app, id)
 	expect(was).never.to_be(nil)
 	app:command("history")
-	-- (Read before any frame's timers run: what the rows' arrival itself did.)
 	expect(`{id} at {top_of(app, id)}`).to_be(`{id} at {was}`)
 	for _ = 1, 6 do
 		app:frames(1)
@@ -90,7 +76,6 @@ end)
 
 test("history arriving above the top of the rows shown puts the view back on the message read", function()
 	local app = opened_again(30)
-	-- Up to the first of the newest rows, where the list keeps nothing in place.
 	for _ = 1, 60 do
 		app:wheel("#transcript", { dy = -80 })
 		app:frames(1)

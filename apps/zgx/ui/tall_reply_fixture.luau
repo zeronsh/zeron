@@ -1,8 +1,3 @@
--- A short chat with one very tall reply (chat_fixture's `tall_reply`):
--- a short prompt and a single reply made of a collapsed tool group and a
--- long markdown report with three wide wrapping tables and lists. Used to
--- verify scrolling up from the end when earlier blocks remount.
-
 local PROMPT = "Audit the runtime dependency tree for the worker service and estimate how much memory a native rewrite would save."
 
 local REPLY = [==[Checked the workspace dependency graph on the latest revision (`a1b2c3d4e5` -> `f6e7d8c9b0`, `perf: coalesce batch queries and trim startup work`).

@@ -1,15 +1,3 @@
-//! What a steady scroll of the transcript costs in script: the chat page's
-//! fixture (ui/chat_fixture.luau) mounted headless, with an inspector so
-//! each run is named, its transcript a long chat of markdown replies built
-//! by src/chat.rs, scrolled a wheel's step (8 points) a frame. For each
-//! frame of the scroll, the script's instructions (`ZGX_PROFILE`) and the
-//! runs it made, by name; a steady scroll's frames should run none.
-//!
-//!   cargo test --release --bin zeron-zgx scroll_script -- --ignored --nocapture
-//!
-//! (`SCROLL_TURNS`, 60 unless set: how many prompt-and-reply turns;
-//! `SCROLL_STEPS`, 120: how many frames of the scroll.)
-
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
@@ -21,7 +9,6 @@ fn ui() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("ui")
 }
 
-/// A reply of markdown: headings, prose, a list, code and a table.
 fn markdown(i: usize) -> String {
     format!(
         "## Part {i}: what changed\n\n\
@@ -42,14 +29,10 @@ fn built(entry: &Json) -> Value {
 #[test]
 #[ignore = "a benchmark: run it --release"]
 fn scroll_script() {
-    // SAFETY: set before any thread reads the environment.
     unsafe { std::env::set_var("ZGX_PROFILE", "1") };
     assert!(profile::enabled());
     let turns: usize = std::env::var("SCROLL_TURNS").ok().and_then(|v| v.parse().ok()).unwrap_or(60);
     let fixture = ui().join("chat_fixture.luau");
-    // (With time frames leave over, as a window has: rows built ahead of the
-    // scroll in it, not in its frames. `SCROLL_NAMED=1`: an inspector names
-    // the runs instead, with no spare time.)
     let named = std::env::var_os("SCROLL_NAMED").is_some();
     let inspector = zgx::inspect::Inspector::new();
     let mut app = if named {
@@ -70,7 +53,6 @@ fn scroll_script() {
     }
     messages.set(Value::List(rows.into()));
     app.frames(90);
-    // Up from the end a way, then a steady scroll on up.
     let node = app.find("transcript").expect("the transcript");
     for _ in 0..20 {
         zgx_script::driver::scroll(&mut app.ui, node, -200.);
@@ -139,13 +121,6 @@ fn scroll_script() {
     }
 }
 
-/// What the transcript draws as it scrolls, frame by frame: a long chat of
-/// markdown replies, every tenth long (a reply of many windowed runs),
-/// drawn offscreen on the test's clock, each drawn frame's pixels hashed.
-/// A steady scroll, a fling and jumps (to the top, the end, the middle): run
-/// on two trees, the lists the same is the transcript drawing the same.
-///
-///   SCROLL_PIXELS=<dir> cargo test --release --bin zeron-zgx scroll_pixels -- --ignored --nocapture
 #[test]
 #[ignore = "a comparison: run it --release"]
 fn scroll_pixels() {
@@ -154,14 +129,11 @@ fn scroll_pixels() {
     const W: f32 = 1240.;
     const H: f32 = 820.;
     const SCALE: f32 = 2.;
-    // (Not asked for, as `scroll_script` runs it too: nothing to do.)
     let Some(out) = std::env::var_os("SCROLL_PIXELS").map(PathBuf::from) else {
         eprintln!("scroll_pixels: SCROLL_PIXELS=<dir> runs it");
         return;
     };
     std::fs::create_dir_all(&out).unwrap();
-    // (`SCROLL_PIXELS_KEEP=steady:150,rest:90`: those frames' pixels too,
-    // raw RGBA at 2x, 16 MB each.)
     let keep: Vec<String> = std::env::var("SCROLL_PIXELS_KEEP").map(|v| v.split(',').map(str::to_owned).collect()).unwrap_or_default();
     let clock = zgx::clock::VirtualClock::new();
     let mut at = Duration::ZERO;
@@ -205,8 +177,6 @@ fn scroll_pixels() {
             let pixels = gpu.readback().expect("the frame's pixels");
             let mut h = std::collections::hash_map::DefaultHasher::new();
             pixels.hash(&mut h);
-            // (And all but the rail's strip, the window's last 12 points:
-            // what the transcript shows, apart from where its thumb is.)
             let row = (W * SCALE) as usize * 4;
             let keep_w = ((W - 12.) * SCALE) as usize * 4;
             let mut c = std::collections::hash_map::DefaultHasher::new();

@@ -58,7 +58,6 @@ const builds = Object.entries(DESKTOP_BUILDS) as [BuildId, (typeof DESKTOP_BUILD
 </section>
 
 <script>
-  // The sentence about the latest release shows once downloads.ts has it.
   for (const el of document.querySelectorAll<HTMLElement>("[data-release-version]")) {
     new MutationObserver(() => {
       const line = el.closest<HTMLElement>(".version");

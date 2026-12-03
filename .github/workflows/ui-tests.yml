@@ -1,7 +1,5 @@
 name: Linux tests
 
-# Called by ci.yml, which decides which of these run and holds the runners for
-# them (scripts/ci/plan.py, scripts/ci/admit.py).
 on:
   workflow_call:
     inputs:
@@ -16,17 +14,11 @@ on:
 permissions:
   contents: read
 
-# Pull requests and main leave out the slow and soak tests (scripts/ci/nextest.toml
-# `ci` profile) and run the cursor_shim stress test for 14 rounds; the nightly
-# run (schedule) runs everything in full.
 env:
   NEXTEST_PROFILE: ${{ github.event_name == 'schedule' && 'default' || 'ci' }}
   ZERON_STRESS_ROUNDS: ${{ github.event_name == 'schedule' && '100' || '14' }}
 
 jobs:
-  # The Linux Rust tests: one build, one nextest run (see
-  # scripts/ci/test-core.sh), including the voice protocol and transport tests
-  # and zeron-voice's dictation tests (fake microphones and models).
   core-tests:
     if: inputs.core
     runs-on: ubuntu-24.04
@@ -37,7 +29,6 @@ jobs:
         with:
           rust-cache: core
           save-rust-cache: 'true'
-          # zeron-voice builds transcribe.cpp (CMake) and CPAL (ALSA).
           apt-cache: core
           apt-packages: libasound2-dev pkg-config cmake
       - name: Harness, engine, sync, update, doc, preview, MCP and voice tests

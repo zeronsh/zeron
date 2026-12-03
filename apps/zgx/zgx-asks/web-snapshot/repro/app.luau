@@ -1,5 +1,3 @@
--- Repro: a web page's node snapshots as an empty box. Expected: a Web
--- snapshot API (see ../browser-panel-asks.md).
 local web = ui.web({ profile = "ephemeral" })
 local box = ui.ref()
 local shot = ui.state("shot", nil :: string?)

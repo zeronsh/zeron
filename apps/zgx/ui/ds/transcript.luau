@@ -1,46 +1,3 @@
--- A conversation: what a person sent and what the agent did and said, as
--- Zeron's transcript shows it (crates/ui/src/transcript.rs), virtualized so
--- a chat of thousands of turns costs what the few in view cost.
---
--- Each message is a row of a `ui.list`, measured as it mounts and keyed by
--- its id; only the rows in view (and a couple past each edge) are built. A
--- reply's row is built once and follows its message as it grows: only the
--- block being written is parsed and drawn again (`ui.markdown`'s `key`),
--- and no other row runs.
---
--- Reading:
--- - Both sides keep to one measure (`$zeron.prose.measure`), centred, so a
---   wide window doesn't stretch a reply's lines past easy reading; the
---   person's bubbles hold its right edge.
--- - A turn opens with more room above it than lies between a reply's parts,
---   so the conversation reads in turns.
--- - Text selects across messages, as a page's does, and copies rows scrolled
---   away (`row_text`).
---
--- Scrolling:
--- - Resting at the end, it stays there as a reply grows and rows arrive;
---   scrolled up, it stays where it was (a reply streaming below doesn't
---   pull the reader down).
--- - Away from the end, "Jump to latest" floats over its foot ("New reply"
---   while one is being written); taking it goes to the end and follows again.
--- - Rows measured above the view (scrolling up into rows not yet seen, a
---   bubble opening) don't move the rows in it.
---
--- Quoting:
--- - A selection (one message or several; a code block, a tool's row) offers
---   Mention and Attach under its last line, clear of the text: above its
---   first line if the view has no room below, and at the view's foot if the
---   selection fills it. It goes on a scroll, or when the selection does. zgx
---   gives scripts no selection, so the host reads it (`read_selection`), each
---   time a press lets go in the list. Its context menu (ds/selection_menu)
---   offers the same two.
---
--- `Transcript { messages = state, offset = state }`; `latest()`
--- goes to the end (a person sending goes there too, whatever they were
--- reading).
-
--- When a transcript was last made: a reply already streaming then keeps what it shows,
--- only what comes after fading in.
 local opened_at = 0
 local Icon = require("@self/icon")
 local Markdown = require("@self/markdown")
@@ -65,156 +22,59 @@ local locale = require("@self/locale")
 export type Tool = Activity.Tool
 export type Message = {
 	id: string,
-	-- A person's, a reply, or the seam where the chat moved to another
-	-- agent (`[mark] From → [mark] To` over the prompt that moved it).
-	-- ("wake": Zeron's, not a person's: its subagents came to something, and
-	-- the agent goes on. Nothing of it shows but the working line while its
-	-- turn starts, as a native subagent's return shows nothing.)
 	role: "user" | "assistant" | "switch" | "wake",
 	text: string,
-	-- A person's: what came with it.
 	attachments: { UserMessage.Attachment }?,
-	-- When it was sent, or a reply settled ("Jul 1, 4:12 PM"), and the
-	-- words its Copy copies: under it, shown on hover. A reply being
-	-- written has neither yet.
 	at: string?,
 	copy: string?,
-	-- A reply's model, for naming who said a selection.
 	model: string?,
 	tools: { Tool }?,
-	-- Its parts in order, as Zeron lays a reply out: its text, and between
-	-- the text each run of tools as a group of its own (keyed by its first
-	-- part), open while it is the tail of a reply being written. Given,
-	-- they are what shows (`text` and `tools` then only say what it holds).
 	blocks: { Block }?,
-	-- A long settled reply's runs, its blocks then the host's (src/chat.rs
-	-- `set_aside`, asked for a run at a time as it's built: `chat.reply_run`).
 	runs: { { key: string, n: number, guess: number, sum: string } }?,
-	-- Being written: the reply grows, its tools open.
 	streaming: boolean?,
-	-- When it began (`ui.now() / 1000`), and how long it worked, once done.
 	started: number?,
 	worked: number?,
-	-- When its turn began, before the reply did (a Cloud machine's setup
-	-- opens the turn of the message that woke it, begun at the send): what
-	-- its working clock counts from, so the wake doesn't start it again.
 	turn_from: number?,
-	-- A person's newest, its reply not yet begun: on its way ("sending"),
-	-- its turn under way ("working", since `since`), or not delivered
-	-- ("failed", to send again). The line under it says so at once, in its
-	-- reply's place.
 	waiting: ("sending" | "working" | "failed")?,
 	since: number?,
-	-- Its blocks laid out compact (Settings' compact transcript): its work
-	-- folded into one group, the reply it ends on shown.
 	compact: { Block }?,
-	-- A switch's sides: each agent's name and mark.
 	from: string?,
 	to: string?,
 	from_mark: Mark.Name?,
 	to_mark: Mark.Name?,
-	-- A person's that another chat sent: which, and its title when it was sent.
 	sender: { chat: string, title: string }?,
 }
 
 export type Props = {
 	messages: State<{ Message }>,
 	offset: State<number>?,
-	-- Its name, for a transcript shown beside the chat page's (a side
-	-- chat's): its kept states are its own, and `send` and `latest` reach
-	-- it by name. None: the chat page's.
 	name: string?,
-	-- The list, for `latest`.
 	ref: Ref?,
-	-- The text of the reply being written, apart from the list: a reply
-	-- growing writes here, a small state, rather than into the whole list
-	-- on every word; its message takes the text once it's done.
 	draft: State<Draft>?,
-	-- What a selection's Mention and Attach do with it. With neither, a
-	-- selection offers nothing.
 	on_mention: ((q: Quote.Quote) -> ())?,
 	on_attach: ((q: Quote.Quote) -> ())?,
-	-- A prompt that wasn't delivered, sent again (by its id).
 	on_retry: ((id: string) -> ())?,
-	-- What an unfinished turn's foot says in its working word's place, when
-	-- there's no turn to speak of (its host gone, its machine asleep): the
-	-- caller's, for a message (nil: the working word). `sending`: a prompt
-	-- whose reply hasn't begun.
 	turn_state: ((m: Message, sending: boolean) -> TurnLine?)?,
-	-- "Jump to latest" pressed. (It has the keys, and leaves as the view
-	-- arrives: this says where they go instead of the next control's, which
-	-- may be another chat's.)
 	on_jump: (() -> ())?,
-	-- The way back's pill: its width while it shows, nil once it goes (the
-	-- composer's own pill moves aside for it).
 	on_jump_width: ((w: number?) -> ())?,
-	-- The composer's own pill beside it: its width while it shows. The two
-	-- are then a centred pair, the way back on the left.
 	beside: (() -> number?)?,
-	-- Kept outside the view (shared state), it brings a view made again
-	-- back where it was: the message at the view's top, and how far above
-	-- the top it started, written as the view goes; nil at the end.
 	keep: State<Anchor?>?,
-	-- Replies laid out compact (each one's work folded into one group),
-	-- as the setting says.
 	compact: (() -> boolean)?,
-	-- The widest the conversation runs (points; a function follows a
-	-- setting as it changes); by default the theme's measure.
 	measure: (number | () -> number)?,
-	-- Its rows' inset each side, in points; by default the theme's.
 	side: number?,
-	-- How far over what floats at its foot its fade starts. (A fade's first fifth
-	-- hardly shows: this has it show from where it should start.)
 	fade_lead: number?,
-	-- What floats over its foot (a composer, docked), in points: the
-	-- conversation runs under it, its end held clear of it, fading out as
-	-- it passes behind (Zeron's band, from the composer's top to the
-	-- window's foot), and the way back to the latest stands over it.
 	foot: (() -> number)?,
-	-- Settled/destination foot height when the docked composer animates: list-
-	-- wide properties (`fade`, `scroll_padding`) follow this once per transition
-	-- instead of invalidating the full transcript viewport on every frame.
 	foot_target: (() -> number)?,
-	-- Whether the view this one is made for rested at its end (a chat
-	-- switched back to: the session page keeps each chat's place); else the
-	-- last transcript's, as a reload's rebuild has it. (With `session`, asked
-	-- of each chat as it's shown, by its id: nil, as without one.)
 	was_at_end: (boolean | (id: string) -> boolean?)?,
-	-- The chat it shows, for a transcript that stays as one chat after
-	-- another is shown in it (the session page's): another one swaps its
-	-- rows (its list, made for that chat, opening where it was left or at
-	-- its latest), and what stands round them (the scrollbar, the way back
-	-- to the latest, a selection's bar, its lightbox) stays as it is. Its
-	-- reading place, runway, glide and hover start again for each chat.
 	session: State<string?>?,
-	-- What a reply's pictures (`![alt](path)`) are, read as they're asked
-	-- for (screens/chat/reply_images): without it, their alt text.
 	pictures: ReplyPicture.Pictures?,
-	-- Where the pictures sent with its messages show from (a chat on
-	-- another device reads them from there: screens/chat/reply_images'
-	-- `for_attachments`); without it, each path as it is.
 	sent_pictures: ReplyPicture.Pictures?,
-	-- A link in the conversation that isn't the web's (a file a reply
-	-- names, a prompt's file mention): what opens it. Without it, it's
-	-- styled only.
 	open_link: ((target: string) -> ())?,
-	-- A chat as it's listed now: its title and agent's mark. Nil for one that
-	-- isn't listed, which a message from it can't open.
 	chat_of: ((id: string) -> { title: string, mark: Mark.Name?, status: string?, detail: string? }?)?,
-	-- What pressing `Message from Chat` does: opens that chat beside this one.
 	open_sender: ((chat: string, title: string) -> ())?,
-	-- Those links' context menus where they aren't the web's (ds/markdown's
-	-- `link_menu`).
 	link_menu: ((target: string) -> { Markdown.LinkEntry }?)?,
-	-- What a link is drawn as: one of the chat's files or its agent's
-	-- skills, as a chip (ds/markdown `link_chip`).
 	link_chip: ((target: string) -> { file: boolean?, skill: string? }?)?,
-	-- A find over the conversation (screens/chat/find): its matches marked
-	-- in every message, the current one's message scrolled to and its block
-	-- into view. `current().row` is its message's place in `messages`.
 	find: TranscriptFind?,
-	-- A subagent's spawn (an agent row naming its doc): what opens it (a
-	-- lane of its own). Without it, the row opens its call as any does.
 	on_open_subagent: ((sub: { ref: string, title: string?, status: string? }) -> ())?,
 }
 export type Anchor = { id: string, dy: number }
@@ -222,24 +82,12 @@ export type TranscriptFind = {
 	query: () -> string,
 	current: () -> { key: string, block: number, k: number, row: number }?,
 }
--- The words being written: the whole reply's (`text`), and, with blocks,
--- the text block they grow (`part`) and its words alone (`part_text`).
--- (`thought`, `thought_text`: the thought the reply is at, and its words so far.)
 export type Draft = { id: string, text: string, part: string?, part_text: string?, thought: string?, thought_text: string? }
--- A block of a reply: a text, or a group of tools (its line, and whether
--- it is open while the reply is written).
--- In a compact transcript, a reply's work is one group ("work") holding
--- its own blocks, opened.
 export type Block = {
 	id: string,
 	kind: "text" | "tools" | "work" | "visual" | "display_failed" | "images" | "delegated",
 	text: string?,
-	-- Pictures an agent showed (`show_image`, a generated image), one after
-	-- another: each a path on the chat's host and its name (ds/reply_picture).
 	images: { { id: string, path: string, name: string? } }?,
-	-- A visual's (ds/visual): its script on the chat's host, its title, and
-	-- that host's device when it isn't this one; or its script itself, when
-	-- the message carries it (a fixture's).
 	path: string?,
 	source: string?,
 	title: string?,
@@ -248,23 +96,12 @@ export type Block = {
 	summary: string?,
 	live: boolean?,
 	blocks: { Block }?,
-	-- Work handed to other chats ("delegated"): how, and to which.
 	what: ("subagents" | "chats" | "message")?,
 	tasks: { Handed }?,
 }
--- A chat work was handed to: what it was called, its chat once there is one,
--- its agent, and whether the call is still out, or refused.
 export type Handed = { title: string?, chat: string?, agent: Mark.Name?, pending: boolean?, failed: boolean? }
 
--- Rows not yet measured: about a short message.
 local ESTIMATE = 96
--- Rows not yet measured, as their messages make them (`ui.list`'s
--- `estimate`, worked out in Rust from each row's data, no script a row):
--- a prompt's words; a reply's blocks, its prose wrapped in the column
--- (24-point lines; a paragraph's room, a code line's, a table row's), each
--- group of tools a folded line; a long reply's runs at about what one
--- holds. Measured, a row takes its real height; this keeps a chat opening
--- from building rows it then finds are far out of view.
 local PROSE: any = {
 	field = "text",
 	size = 15,
@@ -300,24 +137,13 @@ local ROW_ESTIMATE: any = {
 	},
 	default = { height = ESTIMATE },
 }
--- A selection's action: its words' height and its height round them (the
--- bar's even inset and its border, each side), what it keeps from the
--- selection and from the view's edges, and the room the way back to the end
--- takes at the foot.
 local WORD, ACTION, CLEAR, MARGIN, FOOT = 26, 32, 6, 8, 46
--- How often a shown action looks whether the selection is still there.
 local WATCH = 200
 
--- The room left under the conversation's last row, over what floats at its
--- foot: Zeron's (transcript.rs, the fade band and 8).
 local TAIL = 32
--- Zeron's gaps over a message (transcript.rs `top_gap_for`): a turn's, and
--- a prompt's under the switch seam over it.
 local TURN_GAP = 16
 local SEAM_GAP = 6
 
--- `ZERON_ZGX_TRACE_TRANSCRIPT=1`: the transcript's hover and layout, a line
--- each to the app's output (off, nothing is made or printed).
 local TRACING = ui.shared("trace.transcript", false):peek() == true
 local function trace(what: string, ...: any)
 	if TRACING then
@@ -325,16 +151,9 @@ local function trace(what: string, ...: any)
 	end
 end
 
--- The lane under a message, as Zeron's (transcript.rs, the hover strip):
--- always there, so nothing moves as it shows; under the pointer, the
--- message's time and Copy, then what plugins add (`chat.message.actions`).
--- A person's sits under their bubble's right edge, a reply's on its text's
--- left. 8 above its 24-point line.
 local LANE = 32
 local LANE_TOP = 8
 
--- The messages copied a moment ago (each for 1.2 s, then gone): one map,
--- holding only those, not a state per message.
 local COPIED = ui.state("transcript_copied", {} :: { [string]: boolean })
 
 local function strip(m: Message, row: State<Message>, hovered: () -> boolean): Node
@@ -358,7 +177,6 @@ local function strip(m: Message, row: State<Message>, hovered: () -> boolean): N
 		if stop then
 			stop()
 		end
-		-- (Zeron clears it after 1.2 s.)
 		stop = ui.after(1200, function()
 			stop = nil
 			set_copied(false)
@@ -372,9 +190,6 @@ local function strip(m: Message, row: State<Message>, hovered: () -> boolean): N
 		justify = if mine then "end" else "start",
 		selectable = false,
 		ui.presence(function(): string?
-			-- (Never while a reply is written. A settled message shows it
-			-- with or without its time: a time missing, as on a platform
-			-- that couldn't read one, mustn't take Copy with it.)
 			local now = row:get()
 			return if hovered() and (now.at or now.copy) and not now.streaming then "shown" else nil
 		end, function(): Node
@@ -418,15 +233,12 @@ local function strip(m: Message, row: State<Message>, hovered: () -> boolean): N
 						},
 					}
 				),
-				-- Where plugins add a message's actions: beside Copy.
 				ui.row { hook = "chat.message.actions", gap = "$space.2", items = "center" },
 			}
 		end, { enter = { opacity = { 0, 1 }, duration = 150 } }),
 	}
 end
 
--- Where the chat moved to another agent: `[mark] From → [mark] To`, muted,
--- on the right over the prompt that moved it (Zeron's `switch_marker`).
 local function switch_side(name: string?, mark: Mark.Name?): Node
 	return ui.row {
 		gap = ui.raw(5, "Zeron's caption mark-to-name gap"),
@@ -461,12 +273,10 @@ local function seam(m: Message): Node
 	}
 end
 
--- A chat as it's listed now (the chat page's `chat_of`).
 type Listed = { title: string, mark: Mark.Name?, status: string?, detail: string? }
 type ChatOf = ((id: string) -> Listed?)?
 type OpenChat = ((chat: string, title: string) -> ())?
 
--- How many of these there are, said: "2 running", "1 needs you".
 local function standing_note(rows: { Delegation.Row }): string?
 	local running, asks = 0, 0
 	for _, r in rows do
@@ -484,8 +294,6 @@ local function standing_note(rows: { Delegation.Row }): string?
 	return nil
 end
 
--- Work handed to other chats, as the agent hands it over: whom to, each as a
--- row that says what its chat is doing now and opens it.
 local DELEGATED: { [string]: { string } } = {
 	subagents = { "ds.transcript.delegated.delegating", "ds.transcript.delegated.delegated" },
 	chats = { "ds.transcript.delegated.starting", "ds.transcript.delegated.started" },
@@ -530,8 +338,6 @@ local function delegated_row(now: () -> Block, chat_of: ChatOf, open: OpenChat):
 			local words = DELEGATED[b.what or "subagents"] or DELEGATED.subagents
 			return locale.s(words[if b.live then 1 else 2], { n = #(b.tasks or {}) })
 		end,
-		-- (While the call is out, its line says that much. A message's chats
-		-- aren't this one's to wait on: nothing to count.)
 		note = function(): string?
 			local b = now()
 			return if b.live or b.what == "message" then nil else standing_note(rows:get())
@@ -543,10 +349,6 @@ local function delegated_row(now: () -> Block, chat_of: ChatOf, open: OpenChat):
 	}
 end
 
--- A message another chat sent: `Message from [mark] Chat`, muted, on the right
--- over its bubble (Zeron's `render_agent_sender`). The chat's title as it is
--- now, and a click opens it in the panel; one that isn't listed reads as it
--- did when sent.
 local function sender_line(m: Message, props: Props): Node
 	local from = m.sender :: { chat: string, title: string }
 	local function now(): { title: string, mark: Mark.Name? }?
@@ -593,7 +395,6 @@ local function sender_line(m: Message, props: Props): Node
 				return `{locale.s("ds.transcript.message_from")} {if live then live.title else from.title}`
 			end
 			line.cursor = "pointer"
-			-- (A line of text that opens, not a control: no box of its own.)
 			line.h, line.px, line.py, line.bg = "auto" :: any, 0, 0, "#00000000"
 			line.hover = { color = "$text.primary" }
 			line.active = { color = "$text.primary" }
@@ -611,12 +412,6 @@ local function sender_line(m: Message, props: Props): Node
 	end, { w_full = true, pb = ui.raw(6, "Zeron's USER_CAPTION_GAP") })
 end
 
--- A reply's row: its tools, its text, and while it waits for either, that it
--- is working.
--- Where a turn's working words start: from its message's id, so the word
--- shown is the same however often the line is made (a reload, a row
--- scrolled back), as Zeron seeds it per chat (transcript.rs
--- `flavour_seed`).
 local function seed_of(id: string): number
 	local n = 0
 	for i = 1, #id do
@@ -625,11 +420,6 @@ local function seed_of(id: string): number
 	return n
 end
 
--- Under a person's newest prompt while its reply hasn't begun, in that
--- reply's place: "Sending…" while it is on its way, then the turn's working
--- word and clock, as Zeron's working trailer (transcript.rs); not
--- delivered, a line to send it again. The reply's own row takes over once
--- it comes.
 local function waiting_line(row: State<Message>, on_retry: ((id: string) -> ())?, turn_state: ((m: Message, sending: boolean) -> TurnLine?)?): Node
 	local function said(): TurnLine?
 		local m = row:get()
@@ -646,9 +436,6 @@ local function waiting_line(row: State<Message>, on_retry: ((id: string) -> ())?
 		if kind == "said" then
 			return ui.row { w_full = true, mt = "$space.4", turn_line(said) }
 		end
-		-- Its Cloud machine coming up for it: the machine's first setup step,
-		-- a tool row as the reply's own are, in the reply's place, under the
-		-- id the machine's own step comes with (which takes over from it).
 		if kind == "step" then
 			local id = row:peek().id
 			return ui.column {
@@ -715,13 +502,6 @@ local function waiting_line(row: State<Message>, on_retry: ((id: string) -> ())?
 	end, { w_full = true, exit = { opacity = 0, duration = 120 } })
 end
 
--- A reply's blocks in order, each its own row (keyed by its id): a group
--- of tools stays the same node as tools join it and the reply streams on,
--- and a new group or text joins after the last. A compact reply's work is
--- one group whose fold holds its blocks, laid out the same way.
--- Each reply's top-level blocks as they are laid out (a paragraph, a list,
--- a code block), by message: where a reader is, finer than a whole reply,
--- for keeping that place as the width changes and lines rewrap.
 local BLOCKS: { [string]: { [Ref]: boolean } } = {}
 local function track(id: string): (block: Ref) -> () -> ()
 	return function(block: Ref): () -> ()
@@ -743,15 +523,8 @@ local function track(id: string): (block: Ref) -> () -> ()
 	end
 end
 
--- Where a reply's words are windowed: the transcript's list and its scroll
--- (Markdown's `window`), so a long reply builds only what's near the view.
--- (And the pictures its replies show: Props' `pictures`.)
--- (`at_end`: whether the list rests at its end, the end then what it holds.)
--- (`step`: said as a setup step's tool row, `summary` its group's line.)
 export type TurnLine = { text: string, spinner: boolean?, step: string?, summary: string? }
 
--- The line said in a working word's place: a ring while it's still on its
--- way, then its words, in the working word's quiet ink.
 local function turn_line(line: () -> TurnLine?): Node
 	return ui.row {
 		gap = "$space.2",
@@ -778,24 +551,17 @@ type View = {
 	view: Ref,
 	offset: State<number>,
 	at_end: State<boolean>?,
-	-- The list's row holding the reply (Markdown's `window`).
 	row: Ref?,
 	pictures: ReplyPicture.Pictures?,
-	-- Where the pictures an agent showed are read from (Props'
-	-- `sent_pictures`: they're files on the chat's host, as sent ones are).
 	shown_pictures: ReplyPicture.Pictures?,
 	open: ((target: string) -> ())?,
 	link_menu: ((target: string) -> { Markdown.LinkEntry }?)?,
 	open_subagent: ((sub: any) -> ())?,
-	-- A chat work was handed to: as it's listed now, and what opens it.
 	chat_of: ((id: string) -> { title: string, mark: Mark.Name?, status: string?, detail: string? }?)?,
 	open_chat: ((chat: string, title: string) -> ())?,
-	-- A message text's find (its key: `<id>:u`, `<id>:<block>`, `<id>:r`).
 	find: ((key: string) -> any)?,
 }
 
--- A reply's thought being written, for its row (ds/activity's `thought`): the
--- draft's words while it's the one the reply is at.
 local function thought_of(m: Message, now: () -> Message, draft: State<Draft>?): Activity.Writing
 	return {
 		words = function(id: string): string?
@@ -811,28 +577,11 @@ local function thought_of(m: Message, now: () -> Message, draft: State<Draft>?):
 	}
 end
 
--- A long reply's blocks are windowed, as a long text's are (ds/markdown's
--- `window`): in runs of about RUN blocks, each run built while its reach
--- (the run and RUN_OVERSCAN either side) touches the view; away, a box of its
--- last height (a guess until it has been laid out). A reply of a thousand steps,
--- each a text and a tool (ademark's A11 thread), otherwise built all its
--- blocks' rows, texts and tools, every time it opened, though its end alone
--- shows. Only a reply of more than LONG_REPLY blocks, or one being written.
 local RUN = 32
 local RUN_MOST = 64
 local RUN_OVERSCAN = 600
 local LONG_REPLY = 48
--- How much of a long reply's end is built as it's first made, before the
--- view has said what's near it (its runs' heights, kept or guessed, from its
--- end): the view a transcript opens on, at its end, and RUN_OVERSCAN past
--- it, so the first frame shows its end whole and nothing near it is built a
--- frame later. (A view not laid out yet: about a tall window's.)
 local OPENING_VIEW = 1000
--- What windowed runs keep by their reply and first block (`<id>:<block id>`):
--- each one's height as last laid out, and whether it was built when last
--- judged, so a reply opened again holds its runs at their heights and builds
--- the same ones. Plain tables a key at a time (ds/markdown's `kept`, the oldest half
--- going as they fill).
 local KEPT_RUNS = 8192
 local function kept_runs<T>(): { get: (string) -> T?, set: (string, T) -> () }
 	local now: { [string]: T }, older: { [string]: T }, count = {}, {}, 0
@@ -862,9 +611,6 @@ end
 local RUN_HEIGHTS = kept_runs() :: { get: (string) -> number?, set: (string, number) -> () }
 local RUN_NEAR = kept_runs() :: { get: (string) -> boolean?, set: (string, boolean) -> () }
 
--- About how tall a block will be before it's laid out: a text's lines at a
--- reply's width (about 85 characters a line) and its code blocks by their
--- lines (ds/markdown's `estimate`), a group of tools its summary's line.
 local function guess_block(b: Block): number
 	if b.kind == "text" then
 		local h, chars, code, fenced = 0, 0, 0, false
@@ -908,10 +654,6 @@ local function guess_run(blocks: { Block }): number
 	return math.max(0, h - 12)
 end
 
--- A long settled reply's blocks are the host's (src/chat.rs `set_aside`): its
--- row says its runs (`runs`: each `{ key, n, guess, sum }`) and a run's blocks
--- are asked for as it's built (`chat.reply_run`), so opening it hands this
--- script its end's blocks alone, not its thousands.
 local function run_blocks(id: string, key: string): { Block }
 	local ok, list = pcall(ui.call_sync, "chat.reply_run", { id = id, key = key })
 	return if ok and type(list) == "table" then list else {}
@@ -921,7 +663,6 @@ local function aside_blocks(id: string): { Block }
 	return if ok and type(list) == "table" then list else {}
 end
 
--- (`aside`: the reply's blocks are the host's, its runs said by its row.)
 local function blocks_of(list: () -> { Block }, m: Message, now: () -> Message, draft: State<Draft>?, view: View?, aside: boolean?): Node
 	local function block(b: Block, brow: State<Block>): Node
 		if b.kind == "tools" or b.kind == "work" then
@@ -929,8 +670,6 @@ local function blocks_of(list: () -> { Block }, m: Message, now: () -> Message, 
 				key = `{m.id}:{b.id}`,
 				open_subagent = if view then view.open_subagent else nil,
 				pictures = if view then view.shown_pictures else nil,
-				-- (A long group builds only what's near the view, as a long
-				-- reply does.)
 				window = if view
 					then { key = `{m.id}:{b.id}`, view = view.view, offset = view.offset, at_end = view.at_end, row = view.row }
 					else nil,
@@ -962,13 +701,9 @@ local function blocks_of(list: () -> { Block }, m: Message, now: () -> Message, 
 				return brow:get()
 			end, if view then view.chat_of else nil, if view then view.open_chat else nil)
 		end
-		-- An agent's visual: built once, followed by the host (src/visuals.rs).
 		if b.kind == "visual" then
 			return Visual { id = b.id, path = b.path, source = b.source, title = b.title, device = b.device }
 		end
-		-- Pictures an agent showed: one alone, or several on a tray, among
-		-- the reply's pictures in the lightbox. More arriving while it works
-		-- join the same tray (keyed by their parts, nothing built again).
 		if b.kind == "images" and view and view.shown_pictures then
 			local shown = view.shown_pictures :: ReplyPicture.Pictures
 			local group = `reply:{m.id}`
@@ -989,11 +724,7 @@ local function blocks_of(list: () -> { Block }, m: Message, now: () -> Message, 
 				return ReplyPicture.Single { pictures = shown, src = first.src, alt = first.alt, group = group, set = entries }
 			end, { w_full = true, min_w = 0 })
 		end
-		-- A display tool (`show_visual`, `show_image`) that failed: no tool
-		-- row, only a quiet line saying why (src/chat.rs DISPLAY_TOOLS).
 		if b.kind == "display_failed" then
-			-- (ds/reply_picture's caption line: which it was, in a few words;
-			-- why, in plain words, on hover, never the script's own text.)
 			local tool = (b :: any).tool
 			return ReplyPicture.Line {
 				icon = if tool == "visual" then "widget" else "gallery",
@@ -1004,7 +735,6 @@ local function blocks_of(list: () -> { Block }, m: Message, now: () -> Message, 
 				reason = ReplyPicture.plain(b.text),
 			}
 		end
-		-- Its words: the draft's while this is the text being written.
 		local function words(): string
 			local n = now()
 			if n.streaming and draft then
@@ -1018,7 +748,6 @@ local function blocks_of(list: () -> { Block }, m: Message, now: () -> Message, 
 		local streaming = now().streaming == true
 		return Markdown {
 			text = words,
-			-- Parsed incrementally only while it can grow.
 			key = if streaming then `reply:{m.id}:{b.id}` else nil,
 			veil = streaming,
 			veil_seed = ui.now() - opened_at < 300,
@@ -1046,8 +775,6 @@ local function blocks_of(list: () -> { Block }, m: Message, now: () -> Message, 
 	local function key(b: Block): string
 		return b.id
 	end
-	-- (A reply being written may grow long as it's watched: windowed from
-	-- the start, one run while it's short.)
 	if aside and not view then
 		list = function(): { Block }
 			local _ = now().runs
@@ -1060,13 +787,6 @@ local function blocks_of(list: () -> { Block }, m: Message, now: () -> Message, 
 		end, { key = key, w_full = true, gap = "$space.3" })
 	end
 	local w = view :: View
-	-- Its runs. Where one ends is said by its blocks' ids alone (a block
-	-- whose id falls on RUN starts a run; none runs past RUN_MOST), so blocks
-	-- coming before or after (the engine's opening tail, then the whole reply;
-	-- a reply being written) leave the runs they don't reach as they were.
-	-- Each is kept (its very table) while its blocks are the same ones, so
-	-- only a run whose blocks changed is looked at again; and keyed by its
-	-- first block.
 	local starts: { [string]: boolean } = {}
 	local function starts_run(id: string): boolean
 		local yes = starts[id]
@@ -1082,7 +802,6 @@ local function blocks_of(list: () -> { Block }, m: Message, now: () -> Message, 
 	end
 	type Run = { key: string, blocks: { Block }?, guess: number?, sum: string?, n: number? }
 	local made: { [string]: Run } = {}
-	-- (Set aside: a run's blocks as asked for, while it's the same run.)
 	local fetched: { [string]: { sum: string?, blocks: { Block } } } = {}
 	local function blocks_in(run: Run): { Block }
 		if run.blocks ~= nil then
@@ -1098,15 +817,11 @@ local function blocks_of(list: () -> { Block }, m: Message, now: () -> Message, 
 	local function guess_of(run: Run): number
 		return run.guess or guess_run(run.blocks or {})
 	end
-	-- The runs within the opening's reach of its end (by their heights, kept or
-	-- guessed), as they last stood: one made there is built from the start.
 	local reach: { [string]: boolean } = {}
 	local runs = ui.computed(function(): { Run }
 		local out: { Run } = {}
 		local now_made: { [string]: Run } = {}
 		if aside then
-			-- As the host cut them: each kept (its very table, its blocks
-			-- if asked for) while it says the same run.
 			for _, r in now().runs or {} do
 				local was = made[r.key]
 				local run = if was and was.sum == r.sum and was.n == r.n
@@ -1157,15 +872,11 @@ local function blocks_of(list: () -> { Block }, m: Message, now: () -> Message, 
 		end
 		return out
 	end)
-	-- A find's current match, if it's in this reply: the key of its text.
 	local found = if w.find then w.find("") else nil
 	local function current_key(): string?
 		local c = if found then found.current() else nil
 		return if c then c.key else nil
 	end
-	-- Each run's judge, by its key: all judged again as what holds one
-	-- built changes (a find's current match moving, the reply's writing
-	-- ending); each judges itself as it comes near the view or goes.
 	local judges: { [string]: () -> () } = {}
 	ui.effect(function()
 		current_key()
@@ -1177,31 +888,20 @@ local function blocks_of(list: () -> { Block }, m: Message, now: () -> Message, 
 	return ui.each(runs, function(run: Run, _i: number, row: State<any>): Node
 		local k = `{m.id}:{run.key}`
 		local was_near = RUN_NEAR.get(k)
-		-- Built if it was when last judged (a reply opened again where it was
-		-- read), and if it's near the reply's end (where a transcript opens,
-		-- and where a reply being written grows); else held at its height
-		-- until the view says it's near.
 		local near = ui.use_state(was_near == true or reach[run.key] == true)
 		local held = ui.use_state(RUN_HEIGHTS.get(k) or guess_of(run))
 		local r = ui.ref()
-		-- Built again after being held: its first layout makes up the
-		-- difference to the height it was held at, as ds/markdown's runs do.
 		local returning = false
-		-- Near the view, as zgx says (`on_visible`, its box grown by
-		-- `visible_margin`): nil until its first layout.
 		local seen: boolean? = nil
 		local function judge()
 			if seen == nil then
 				return
 			end
-			-- (Always built: the last run of a reply being written, where its
-			-- words arrive; and the run holding a find's current match.)
 			local all = runs:peek()
 			local live = now().streaming == true and #all > 0 and all[#all].key == run.key
 			local c = current_key()
 			local holds = false
 			if c and aside and string.sub(c, 1, #m.id + 1) == `{m.id}:` then
-				-- (Its blocks not asked for yet: the host says which run has it.)
 				local ok, at = pcall(ui.call_sync, "chat.reply_run_of", { id = m.id, block = string.sub(c, #m.id + 2) })
 				holds = ok and at == run.key
 			elseif c and not aside then
@@ -1221,8 +921,6 @@ local function blocks_of(list: () -> { Block }, m: Message, now: () -> Message, 
 				near:set(shows)
 			end
 		end
-		-- (Its blocks, made only once it's near: a component's body runs as it
-		-- mounts, so a run held away from the view asks for none of them.)
 		local Blocks = ui.component(function(_: {}): Node
 			return ui.each(ui.computed(function(): { Block }
 				local r = row:get()
@@ -1243,9 +941,6 @@ local function blocks_of(list: () -> { Block }, m: Message, now: () -> Message, 
 			min_w = 0,
 			visible_margin = RUN_OVERSCAN,
 			on_visible = function(visible: boolean)
-				-- (Built as it was made, and not near at its first layout: kept
-				-- until the view has been near it and gone. Let go of at once,
-				-- it took a frame of its own after the one the reply opened in.)
 				if seen == nil and not visible and near:peek() then
 					seen = false
 					return
@@ -1268,8 +963,6 @@ local function blocks_of(list: () -> { Block }, m: Message, now: () -> Message, 
 				if not back or (w.at_end and w.at_end:peek()) then
 					return
 				end
-				-- Above the view's top (it came in from there): the view moves
-				-- with it, so what shows doesn't (ds/markdown's runs, the same).
 				local el, list_el = r:peek(), w.view:peek()
 				local outer = if w.row then w.row:peek() else nil
 				local row_above = outer ~= nil
@@ -1282,8 +975,6 @@ local function blocks_of(list: () -> { Block }, m: Message, now: () -> Message, 
 					w.offset:set(math.max(0, w.offset:peek() + size.h - before))
 				end
 			end,
-			-- Away from the view, this box alone, as tall as the run last was
-			-- (or its guess); near, its blocks.
 			min_h = function(): number
 				return if near:get() then 0 else held:get()
 			end,
@@ -1309,7 +1000,6 @@ local function reply(
 	local function now(): Message
 		return row:get()
 	end
-	-- Its text: the draft's while it's being written, then its own.
 	local function text(): string
 		local n = now()
 		if n.streaming and draft then
@@ -1329,9 +1019,6 @@ local function reply(
 		w_full = true,
 		gap = "$space.3",
 		if m.runs ~= nil or (m.blocks ~= nil and m.streaming)
-			-- Its blocks set aside by the host (a long settled reply), or
-			-- soon may be (one being written, once it settles): as its row
-			-- says, laid out compact, from its runs, or from its blocks.
 			then ui.presence(function(): string
 				local n = now()
 				if compact and compact() and n.compact then
@@ -1378,7 +1065,6 @@ local function reply(
 		),
 		if m.blocks ~= nil or m.runs ~= nil then nil else Markdown {
 			text = text,
-			-- Parsed incrementally only while it can grow.
 			key = if row:peek().streaming == true then `reply:{m.id}` else nil,
 			veil = row:peek().streaming == true,
 			veil_seed = ui.now() - opened_at < 300,
@@ -1390,9 +1076,6 @@ local function reply(
 			group = `reply:{m.id}`,
 			track = track(m.id),
 		},
-		-- Its foot, one lane: while the turn runs, that it's working and how
-		-- long; once it settles, its time and Copy on hover. The lane keeps
-		-- its height through the change, so the end of a turn moves nothing.
 		ui.overlay {
 			w_full = true,
 			h = LANE,
@@ -1401,7 +1084,6 @@ local function reply(
 				if not now().streaming then
 					return nil
 				end
-				-- (No turn to speak of: why, in the working word's place.)
 				local said = view and view.turn_state and view.turn_state(now(), false)
 				return if said then "said" else "working"
 			end, function(kind: string)
@@ -1414,8 +1096,6 @@ local function reply(
 					}
 				end
 				return ui.column {
-					-- (Where it stood as a slot of its own: the block gap less
-					-- the 4 its own line height already gives.)
 					mt = ui.raw(8, "the block gap less the indicator's own line spacing"),
 					Working {
 						since = function(): number
@@ -1431,16 +1111,9 @@ local function reply(
 	}
 end
 
--- The end: its last rows measured as they land (`scroll_to_row`), then the
--- offset past the end, which clamps to it, the list's foot included; a list
--- at its end follows again.
 local PAST_END = 1e9
--- A send's glide: how long the prompt takes from the composer to the view's
--- top (Zeron's send, about this), and how far clear of the end the list
--- steps first, so it doesn't follow the new rows to the end at once.
 local GLIDE_MS = 380
 local GLIDE_CLEAR = 1
--- How long a steer's glide waits for the host's copy of its prompt.
 local LANDING_MS = 2000
 local function to_end(list: Ref, offset: State<number>, rows: number)
 	local el = list:peek()
@@ -1449,10 +1122,6 @@ local function to_end(list: Ref, offset: State<number>, rows: number)
 	end
 	offset:set(PAST_END)
 end
--- The prompts sent from this window (kept across a reload): only a turn
--- sent here holds the runway under its prompt, as Zeron reserves the view
--- for a turn sent locally (transcript.rs `OwnTurnAnchor`); a conversation
--- opened as it stands shows its end.
 local SENT = ui.state("transcript_sent_here", {} :: { [string]: boolean })
 local function sent_here(id: string): boolean
 	return SENT:get()[id] == true
@@ -1465,19 +1134,14 @@ local function mark_sent(id: string)
 	all[id] = true
 	SENT:set(all)
 end
--- The transcript shown last, for `latest` and `send`.
--- (`landing`: the id of a prompt the host adds after `push`, a steer's.)
 local shown: (() -> ())? = nil
 local sending: ((push: () -> (), landing: string?) -> ())? = nil
--- A named transcript's (`name`: a side chat's), by its name.
 local named_shown: { [string]: () -> () } = {}
 local named_sending: { [string]: (push: () -> (), landing: string?) -> () } = {}
 
 local function Transcript(props: Props): Node
 	opened_at = ui.now()
 	local messages = props.messages
-	-- (Its own kept states, by its name: a side chat's beside the chat
-	-- page's never shares the chat page's glide, runway or hover.)
 	local kept = if props.name then `.{props.name}` else ""
 	local function foot(): number
 		return if props.foot then props.foot() else 0
@@ -1487,13 +1151,7 @@ local function Transcript(props: Props): Node
 	end
 	local offset = props.offset or ui.state(`transcript_offset{kept}`, 0)
 	local list = props.ref or ui.ref()
-	-- Whether the list rests at its end, as the list itself says (its
-	-- `at_end`, written as it changes). (It was a mark at the last row's
-	-- foot reporting when it showed; a virtualized row going out of view
-	-- didn't always say so, and the way back never appeared.)
 	local at_end = ui.state(`transcript_at_end{kept}`, true)
-	-- A find's: each text's marks, and its current match brought into view
-	-- (its message scrolled to, if it's away; then the block holding it).
 	local find_for: ((key: string) -> any)? = nil
 	local find = props.find
 	if find then
@@ -1505,7 +1163,6 @@ local function Transcript(props: Props): Node
 			end
 			local top, h = view.y :: number, view.height :: number
 			local y, bh = el.y :: number, el.height :: number
-			-- In view (clear of the composer's room at the foot): stays.
 			local foot = if props.foot then props.foot() else 0
 			if y >= top + 8 and y + math.min(bh, 120) <= top + h - foot - 8 then
 				return
@@ -1516,13 +1173,7 @@ local function Transcript(props: Props): Node
 			return { key = key, query = f.query, current = f.current, reveal = reveal }
 		end
 	end
-	-- The chat shown (`session`): the one it's made for, then each shown in
-	-- it (`fresh`).
 	local showing: string? = if props.session then props.session:peek() else nil
-	-- Whether the transcript this one replaces rested at its end (kept
-	-- state: a reload's rebuild knows it; `keep` brings a view back only if
-	-- it didn't). Then a new one starts at its end. (Asked again of each
-	-- chat shown, by its id.)
 	local function was_at_end_of(id: string?): boolean
 		local given: any = props.was_at_end
 		if type(given) == "function" then
@@ -1532,30 +1183,11 @@ local function Transcript(props: Props): Node
 		return if given ~= nil then given else at_end:peek()
 	end
 	local was_at_end = was_at_end_of(showing)
-	-- A new one starts at its end; one made again where the last was
-	-- scrolled up (a reload, `keep` holding its place) stays away from it,
-	-- its way back to the latest still out. (The list writes the state only
-	-- as it changes, so it must start right.)
 	local restoring = props.keep ~= nil and props.keep:peek() ~= nil and not was_at_end
-	-- (Away from it, putting itself back: a launch's state, at its end by
-	-- default, would hold it at the end through the window's first resizes.)
 	at_end:set(not restoring)
-	-- Putting itself back where it was (`keep`, after a reload): the list
-	-- can say it's at its end a moment, its rows above not yet measured;
-	-- the way back to the latest stays out meanwhile rather than blinking.
 	local placing = ui.use_state(restoring)
-	-- Where the reader is, as last noted (`remember`): the message at the
-	-- view's top, how far above the top it starts, and its place in the
-	-- list then. Rows coming or going above it (a chat's history arriving
-	-- after its newest rows, as the engine sends a chat it opens) move it
-	-- in the list but not on the screen: the view goes back to it.
 	local here: { id: string, dy: number, index: number }? = nil
-	-- A place to go back to whose message hasn't come yet (a chat opened
-	-- with its newest rows first, the rest on their way): gone back to as
-	-- it comes, unless the reader goes somewhere first.
 	local waiting: Anchor? = nil
-	-- (The last message alone: reading the whole list would copy every
-	-- message into the script on each word a reply writes.)
 	local writing = ui.computed(function(): boolean
 		local n = messages:len()
 		local last = if n > 0 then messages:at(n) else nil
@@ -1565,10 +1197,6 @@ local function Transcript(props: Props): Node
 		return messages:len()
 	end)
 
-	-- How long the conversation is, for its scrollbar: the rail over the
-	-- list, not the list's own bar, which its edge fades would fade with the
-	-- rows. As the list itself knows it: each row's height once it has been
-	-- measured (kept as it scrolls out of view), the estimate until then.
 	local sizes: { [string]: number } = {}
 	local known, seen_n = 0, 0
 	local sized = ui.state(`transcript_sized{kept}`, 0)
@@ -1591,27 +1219,11 @@ local function Transcript(props: Props): Node
 		return known + math.max(0, count:get() - seen_n) * ESTIMATE
 	end
 
-	-- The runway. The last reply's row (its foot's room included) is always
-	-- at least as tall as the view less its prompt's row (and any provider
-	-- switch seam directly above it), so the turn fills the view exactly: at
-	-- the end the seam (or prompt) starts at the view's top, nothing before
-	-- it showing. A reply being written grows into that room with the view
-	-- still, rather than scrolling a line at a time. `pin`: the last prompt's
-	-- id and its inner height (excluding its top gap, which depends on
-	-- whether a switch seam sits above it).
 	local pin = ui.state(`transcript_pin{kept}`, { id = "", h = 0 })
-	-- Each mounted reply's runway (how tall it must be), its own unpadded
-	-- height, and its current rendered outer height (including trailing pb),
-	-- by id: the last one's room above what it fills is what a send takes
-	-- back.
 	local runways: { [string]: { need: () -> number, own: () -> number, outer_h: () -> number } } = {}
-	-- Each mounted prompt or switch seam's outer row, by id: where a send's
-	-- glide lands.
 	local tops: { [string]: Ref } = {}
-	-- Each mounted row, by id: what a place in the window is part of.
 	local rows: { [string]: { outer: Ref, inner: Ref, index: State<number>, m: Message, state: State<Message> } } = {}
 
-	-- A provider-switch seam directly above the message at `prompt_idx`, if any.
 	local function switch_above_index(prompt_idx: number): Message?
 		if prompt_idx <= 1 then
 			return nil
@@ -1622,7 +1234,6 @@ local function Transcript(props: Props): Node
 		end
 		return nil
 	end
-	-- Reactive rendered height of a switch seam above `prompt_idx` (0 if none).
 	local function switch_height_above(prompt_idx: number): number
 		sized:get()
 		local sw = switch_above_index(prompt_idx)
@@ -1635,8 +1246,6 @@ local function Transcript(props: Props): Node
 		end
 		return sizes[sw.id] or 0
 	end
-	-- The row a send's glide anchors to the top of the viewport: a switch seam
-	-- right above `prompt_id` when present, otherwise `prompt_id` itself.
 	local function anchor_id_for(prompt_id: string): string
 		local idx = messages:index_of("id", prompt_id)
 		if idx then
@@ -1657,27 +1266,9 @@ local function Transcript(props: Props): Node
 	else
 		shown = show_end
 	end
-	-- A send, as a person sees it: their prompt (with any provider switch seam
-	-- directly above it) rises from the foot to the top of the view, its
-	-- reply's room opening under it, in one glide. While it glides the old
-	-- last row keeps its full outer height (`held`, including its trailing
-	-- tail/foot padding), so the content above the new turn doesn't shrink
-	-- under the glide; once it lands, that room above the view is let go, and
-	-- a post-layout check verifies the anchor sits flush at the view's top
-	-- with zero upward drift. The glide starts clear of the end (stepping
-	-- offset back by 1px, or when offset is already 0, extending `held` 2px
-	-- below the fold so nothing visible moves while `at_end` flips false), so
-	-- the list's `follow` never teleports the new turn straight to the end.
 	local held = ui.state(`transcript_held{kept}`, { id = "", h = 0 })
-	-- A send's glide under way (from its step off the end to its landing).
 	local gliding = ui.state(`transcript_gliding{kept}`, false)
 	local glide: any = nil
-	-- While a send has stepped off the end and pushed its new rows, pull back
-	-- only if `ui.list`'s `follow_end` jumps `offset` forward past `freeze_at`
-	-- (e.g. a short chat whose `from == 0` when the new row's runway first
-	-- measures). Never push `offset` upward when the list clamps it down to
-	-- `max_scroll`, and strictly bound corrections so a reactive cycle inside
-	-- `Runtime::flush` is impossible.
 	local freeze_at: number? = nil
 	local freeze_budget = 0
 	ui.effect(function()
@@ -1694,13 +1285,8 @@ local function Transcript(props: Props): Node
 			offset:set(pin_off)
 		end
 	end)
-	-- (Each send's turn: a later one takes over from one still on its way.)
 	local glides = 0
-	-- (Each chat shown in it, with `session`: a glide or a place being put
-	-- back for one leaves the next alone.)
 	local shown_turn = 0
-	-- When a person last scrolled the list (declared here so post-landing
-	-- verification immediately stands down if the reader scrolls).
 	local wheeled_at = -math.huge
 	local glide_from: (push: () -> (), from: number, last: Message, r: any, landing: string?) -> ()
 	local function send_here(push: () -> (), landing: string?)
@@ -1718,10 +1304,6 @@ local function Transcript(props: Props): Node
 			glide_from(push, from, last, r, landing)
 			return
 		end
-		-- At the end by the sentinel alone (as a conversation opens or after a
-		-- resize): hold `gliding` immediately so `on_resize` cannot overwrite
-		-- `offset` back to `PAST_END`, ask the list to scroll to its last row,
-		-- and wait up to a few frames for the real offset to settle.
 		if glide then
 			glide:pause()
 			glide = nil
@@ -1749,9 +1331,6 @@ local function Transcript(props: Props): Node
 				return
 			end
 			tries += 1
-			-- If all rows fit inside the viewport (`max_scroll == 0`), the list
-			-- may leave the sentinel untouched while the last row's bottom is
-			-- already inside the viewport: real offset is 0.
 			if tries >= 2 then
 				local list_el = list:peek()
 				local last_row = rows[(last :: Message).id]
@@ -1789,11 +1368,7 @@ local function Transcript(props: Props): Node
 		end
 		glides += 1
 		local turn = glides
-		-- (The chat it's in: another shown meanwhile (`fresh`) leaves it.)
 		local view = shown_turn
-		-- Hold at least `last`'s current rendered outer height (including its
-		-- trailing `pb = TAIL + foot()`), so when `push()` appends the new turn
-		-- and `last()` flips false, content above the new turn never collapses.
 		local base_h = math.max(r.need(), r.outer_h())
 		local start = math.max(0, from - GLIDE_CLEAR)
 		freeze_at = start
@@ -1803,10 +1378,7 @@ local function Transcript(props: Props): Node
 			held:set { id = last.id, h = base_h }
 			offset:set(start)
 		end)
-		-- Nothing to glide to: the old reply lets go of its room, and the
-		-- view goes to the end.
 		local function let_go()
-			-- (Another chat shown meanwhile (`fresh`): its view is its own.)
 			if shown_turn ~= view or glides ~= turn then
 				return
 			end
@@ -1818,10 +1390,6 @@ local function Transcript(props: Props): Node
 			end)
 			to_end(list, offset, count:peek())
 		end
-		-- Once the new rows are laid out under the old end: glide to where the
-		-- turn's anchor (the provider-switch seam above the prompt, or the
-		-- prompt itself) starts. Retry across a few frames if layout hasn't
-		-- reported its `y` yet rather than aborting into a hard cut.
 		local function rise(prompt: Message?)
 			if not prompt then
 				let_go()
@@ -1849,14 +1417,8 @@ local function Transcript(props: Props): Node
 				freeze_budget = 0
 				local cur_off = offset:peek()
 				local target = cur_off + (row_el.y :: number) - (list_el.y :: number)
-				-- If `follow_end` moved `offset` forward before `start_rise` ran
-				-- (e.g. a short chat whose `from == 0`), animate from `start`
-				-- rather than cutting; never step above `cur_off` (which may
-				-- have been clamped to `max_scroll`).
 				local glide_start = math.min(cur_off, start)
 				if target <= glide_start + 0.5 then
-					-- Already at or past target: still release held room cleanly
-					-- and verify landing so we never drift upward.
 					local h = held:peek()
 					local old = runways[h.id]
 					local excess = if old then math.max(0, h.h - old.own()) else 0
@@ -1896,11 +1458,6 @@ local function Transcript(props: Props): Node
 						if shown_turn ~= view or glides ~= turn then
 							return
 						end
-						-- Landed: measure any live drift of the anchor (e.g. a
-						-- switch seam or composer height change during the 380ms
-						-- glide), release the held room above the view, and
-						-- verify post-layout that the anchor sits flush at the
-						-- viewport's top (never scrolled upward).
 						local h = held:peek()
 						local old = runways[h.id]
 						local excess = if old then math.max(0, h.h - old.own()) else 0
@@ -1933,8 +1490,6 @@ local function Transcript(props: Props): Node
 								return
 							end
 							local delta = (cur_el.y :: number) - (list_now.y :: number)
-							-- If the reply already outgrew the viewport and we're
-							-- at the end, don't pull the user back up.
 							if at_end:peek() and delta < 0 then
 								return
 							end
@@ -1954,11 +1509,6 @@ local function Transcript(props: Props): Node
 			if shown_turn ~= view or glides ~= turn then
 				return
 			end
-			-- Nudge `offset` by 0.01pt in the same batch as `push()` so zgx's
-			-- virtual list sees `requested ~= previous.position` on this
-			-- revision and never engages `follow_end` to teleport the newly
-			-- pushed turn straight to the end (even when `from == 0` in a
-			-- short chat or `previous.at_end` was still true within tolerance).
 			ui.batch(function()
 				push()
 				if not landing then
@@ -1966,11 +1516,6 @@ local function Transcript(props: Props): Node
 					offset:set(if cur >= 0.02 then cur - 0.01 else 0.01)
 				end
 			end)
-			-- A steer's prompt: the host adds it (its copy, under the queued
-			-- message's id) a moment after it's handed over, the view held
-			-- clear of the end meanwhile; it rises once it's there. One that
-			-- doesn't come (it didn't go, or waits for the turn's end) lets
-			-- the view go back to the end; it holds its runway when it comes.
 			if landing then
 				local waited = 0
 				local function look()
@@ -1990,7 +1535,6 @@ local function Transcript(props: Props): Node
 				look()
 				return
 			end
-			-- The prompt sent: the newest of the person's.
 			local prompt: Message? = nil
 			for i = count:peek(), 1, -1 do
 				local m = messages:at(i)
@@ -2003,7 +1547,6 @@ local function Transcript(props: Props): Node
 		end)
 	end
 	local away = ui.state(`transcript_away{kept}`, false)
-	-- The way back's width, as last laid out; said while it shows.
 	local jump_w: number? = nil
 	ui.effect(function()
 		local shown = away:get()
@@ -2011,17 +1554,12 @@ local function Transcript(props: Props): Node
 			props.on_jump_width(if shown then jump_w else nil)
 		end
 	end)
-	-- (Gone with it: a pill beside it no longer moves aside for it.)
 	if props.on_jump_width then
 		local say = props.on_jump_width
 		ui.on_cleanup(function()
 			say(nil)
 		end)
 	end
-	-- A find's current match in a message that isn't laid out (the list
-	-- virtualizes): that message scrolled to, its block revealed once it's
-	-- built. (One that is laid out is left to the reveal: a reply taller
-	-- than the view would otherwise jump to its start.)
 	if find then
 		local f = find :: TranscriptFind
 		ui.effect(function()
@@ -2042,12 +1580,7 @@ local function Transcript(props: Props): Node
 			end)
 		end)
 	end
-	-- The row a view made again goes back to, and how far above the top it
-	-- stood: set as the list mounts, put right as soon as that row is laid
-	-- out (its own `on_resize`, the frame it lands), not on the clock.
 	local returning: { id: string, dy: number }? = nil
-	-- The view moved by however far message `at.id` stands from `at.dy` below
-	-- its top, where it's laid out. False if it isn't laid out.
 	local function hold_on(at: { id: string, dy: number }): boolean
 		local r = rows[at.id]
 		local row_el = r and r.outer:peek()
@@ -2068,22 +1601,12 @@ local function Transcript(props: Props): Node
 		end
 		return hold_on(back)
 	end
-	-- The view put back on message `at.id`, `at.dy` from its top as it was.
-	-- Rows above it not measured yet stand at an estimate, so the row can
-	-- land off its place: as it lays out (`put_back`), a frame on, and again
-	-- as the rows it brought into view measure, where it really is says how
-	-- far, and the view moves by that. Then the way back to the latest
-	-- follows the list again. (Each armed here: a timer armed in another's
-	-- callback can run late.) False if the message isn't there.
 	local function go_back(at: Anchor): boolean
 		local index = messages:index_of("id", at.id)
 		local el = list:peek()
 		if not index or not el then
 			return false
 		end
-		-- Not laid out yet (a launch's first frames): it has no rows to put
-		-- the message among. Held until it is (its `on_resize`), as a place
-		-- still to come back to is.
 		if not el.height or el.height <= 0 then
 			waiting = { id = at.id, dy = at.dy }
 			return true
@@ -2108,9 +1631,6 @@ local function Transcript(props: Props): Node
 		end)
 		return true
 	end
-	-- Rows coming or going above the reader's place (or the message a place
-	-- still to come back to waits for, arriving): the view goes back to it.
-	-- (At the end it follows the list; a send's glide owns the offset.)
 	ui.effect(function()
 		local target: any = waiting or here
 		if not target then
@@ -2126,14 +1646,6 @@ local function Transcript(props: Props): Node
 			waiting = nil
 			go_back(w)
 		elseif index ~= target.index and not at_end:peek() and not gliding:peek() then
-			-- The list keeps the rows in view where they are as rows come or
-			-- go above them (it anchors on its rows' keys), so the view stays,
-			-- and is only moved by however far the message stands off its
-			-- place once laid out (at the list's very top nothing anchors).
-			-- One no longer laid out is gone back to. (Scrolled to it first,
-			-- by rows above it not measured yet, the view showed older rows
-			-- for the frames until the correction: a chat's history arriving
-			-- after its newest rows, as one is opened.)
 			local at = { id = target.id, dy = target.dy }
 			here = { id = target.id, dy = target.dy, index = index }
 			ui.after(0, function()
@@ -2146,12 +1658,6 @@ local function Transcript(props: Props): Node
 			end)
 		end
 	end)
-	-- The message under the pointer, its lane shown ("" for none), by id:
-	-- each row's `on_hover` says so as the pointer crosses into it, and as
-	-- content scrolls under a still pointer (zgx hovers again what the
-	-- resting pointer is over once layout moves it): the lane goes with the
-	-- pointer, never with a row scrolled away, and a scroll's frames run
-	-- nothing here.
 	local hover = ui.state(`transcript_hover{kept}`, "")
 	local function set_hover(id: string)
 		if hover:peek() ~= id then
@@ -2159,11 +1665,7 @@ local function Transcript(props: Props): Node
 			hover:set(id)
 		end
 	end
-	-- Where it is, written once a scroll settles (at its end, nowhere: it
-	-- opens there again), for a view made again to come back to.
 	local keep = props.keep
-	-- How wide the conversation runs: the caller's (followed), else the
-	-- theme's measure.
 	local function measure(): number
 		local given: any = props.measure
 		if type(given) == "function" then
@@ -2175,12 +1677,10 @@ local function Transcript(props: Props): Node
 		return ui.theme.get("zeron.prose.measure") :: number
 	end
 	local function remember()
-		-- (Not yet back where it was: nothing new to say.)
 		if waiting then
 			return
 		end
 		local el = list:peek()
-		-- (Not laid out yet, a view just made: nothing to say.)
 		if not el or not el.y or not el.height or el.height <= 0 then
 			return
 		end
@@ -2198,41 +1698,18 @@ local function Transcript(props: Props): Node
 			keep:set(if best then { id = best.id, dy = best.y - el.y } else nil)
 		end
 	end
-	-- The reading place: the block (a paragraph, a list, a code block)
-	-- crossing the view's top, and how far down its message it stands. As
-	-- the width changes the list holds that message's top still (its rows
-	-- above the view measured again without moving it), but a tall reply's
-	-- lines above the block rewrap inside it: the view moves by however far
-	-- the block moved in its message, so the block stays put, as Zeron's
-	-- rows (each a block) do.
 	local reading: { row: string, block: Ref, within: number, view: number? }? = nil
 	local last_w: number? = nil
 	local last_h: number? = nil
-	-- At the end before the view's size changed: it stays at the end through
-	-- the change (a window shrunk shorter or narrower, a panel easing open),
-	-- whatever the list says of itself mid-change. Set as the list reaches
-	-- its end; let go only when a scroll rests away from it with no change
-	-- of size under way.
 	local end_held = at_end:peek()
 	ui.effect(function()
-		-- (Not while it puts itself back where it was: the list rests at its
-		-- end a moment first, before the place it goes back to is laid out.)
 		if at_end:get() and not placing:get() then
 			end_held = true
 		end
 	end)
-	-- When a person last scrolled the list (a wheel or trackpad over its
-	-- rows, heard before the list takes it): what tells their scroll from
-	-- the list moving itself as rows measure.
 	local function wheeled(): boolean?
 		wheeled_at = ui.now()
-		-- (Taken somewhere of their own: a place still to come back to is
-		-- let go.)
 		waiting = nil
-		-- A send's glide under way (or its prompt still to land, a steer's):
-		-- the scroll is theirs, so the glide stops where it is rather than
-		-- pulling the view back to the end. The old reply keeps the room it
-		-- held until it's out of view (`rested`), so nothing shown moves.
 		if gliding:peek() then
 			glides += 1
 			freeze_at = nil
@@ -2245,13 +1722,8 @@ local function Transcript(props: Props): Node
 		end
 		return nil
 	end
-	-- When focus last came to something in the list (Tab, ⇧Tab to a row's
-	-- control): taken there, the reader is somewhere of their own.
 	local focused_at = -math.huge
-	-- While the width is changing (and a moment after): the reading row
-	-- puts the place back as its lines rewrap, the frame they do.
 	local resizing_until = 0
-	-- When the view's size last changed.
 	local resized_at = -math.huge
 	local function find_reading()
 		reading = nil
@@ -2260,7 +1732,6 @@ local function Transcript(props: Props): Node
 			return
 		end
 		local top = el.y :: number
-		-- The rows in view, top first.
 		local shown: { { id: string, el: any } } = {}
 		for id, r in rows do
 			local row = r.outer:peek()
@@ -2271,10 +1742,6 @@ local function Transcript(props: Props): Node
 		table.sort(shown, function(a, b)
 			return a.el.y < b.el.y
 		end)
-		-- The first block starting in view (what is read, whole lines of it
-		-- in sight), in whichever row: a row of no blocks (a prompt) is
-		-- itself one. Else, nothing starting in view, the block the view's
-		-- top crosses.
 		local crossing: { row: string, block: Ref, at: number, row_y: number }? = nil
 		for _, r in shown do
 			local set = BLOCKS[r.id]
@@ -2324,25 +1791,12 @@ local function Transcript(props: Props): Node
 		end
 		r.within = within
 	end
-	-- Once the offset has rested 150 ms: where it is remembered, the reading
-	-- place found again, the end let go if it was scrolled away from. Told
-	-- by zgx's own timer, begun again at each change (`ui.debounced`), so a
-	-- scroll's frames run nothing here; at every rest (`every`), an offset
-	-- back where it last rested included (a view opened at its end and
-	-- scrolled to its top), which would otherwise change nothing there and
-	-- leave the place unwritten.
 	local function rested()
 		remember()
 		find_reading()
-		-- Resting away from the end: let go of it once no change of size is
-		-- under way, or at once if a person scrolled since the last one (a
-		-- scroll begun just after a resize is theirs; held, the next resize,
-		-- however much later, would pull the view back to the end).
 		if not at_end:peek() and not gliding:peek() and (ui.now() >= resizing_until or wheeled_at >= resized_at) then
 			end_held = false
 		end
-		-- A send's glide a scroll stopped (`wheeled`): the old reply's held
-		-- room goes once that reply is out of view, where it moves nothing.
 		local h = held:peek()
 		if h.id ~= "" and not gliding:peek() then
 			local r = rows[h.id]
@@ -2362,7 +1816,6 @@ local function Transcript(props: Props): Node
 		end
 	end
 	local rest = ui.debounced(offset, 150, { every = true })
-	-- (A view just made: its place told once it has stood 150 ms.)
 	ui.after(150, rested)
 	local first = true
 	ui.effect(function()
@@ -2373,8 +1826,6 @@ local function Transcript(props: Props): Node
 		end
 		rested()
 	end)
-	-- The selection the host read, and where its action stands: `y` from
-	-- the view's top, and its right edge, or its left when it stands above.
 	local spot = ui.state(`transcript_spot{kept}`, nil :: any)
 	local read = SelectionMenu.read
 	local function row_at(y: number): any
@@ -2386,8 +1837,6 @@ local function Transcript(props: Props): Node
 		end
 		return nil
 	end
-	-- Who said it: one name, two, or how many messages it runs across. With
-	-- an end scrolled out of reach, there's no telling how many.
 	local function who(s: any): string
 		local first = if s.top then row_at(s.top.y + s.top.h / 2) else nil
 		local final = if s.bottom then row_at(s.bottom.y + s.bottom.h / 2) else nil
@@ -2406,8 +1855,6 @@ local function Transcript(props: Props): Node
 		end
 		return locale.s("ds.transcript.n_messages", { n = tostring(span) })
 	end
-	-- Where the action stands for a selection: under its last line, ending
-	-- with it; else over its first, starting with it; else at the view's foot.
 	local function place(s: any): any
 		local el = list:peek()
 		if not el or not el.x or not el.y or not el.width or not el.height then
@@ -2428,14 +1875,10 @@ local function Transcript(props: Props): Node
 		end
 		return { y = floor, right = b.x + b.w - el.x }
 	end
-	-- What a selection quotes: from its first word, whoever said it.
 	local function quote_of(s: any): Quote.Quote
 		local first = if s.top then row_at(s.top.y + s.top.h / 2) else nil
-		-- (The message as it is now: a reply written since its row was made
-		-- has its words and its time.)
 		local said: Message? = if first then first.state:peek() else nil
 		local lead = if said then Quote.lead(s.text, said.text) else ""
-		-- Where it was said: its message's time, when it lies in one.
 		local final = if s.bottom then row_at(s.bottom.y + s.bottom.h / 2) else nil
 		local from = if said and first == final then said.at else nil
 		return { text = lead .. s.text, who = who(s), from = from }
@@ -2456,7 +1899,6 @@ local function Transcript(props: Props): Node
 			act(q)
 		end
 	end
-	-- What the bar offers, in the selection's menu (which then stands for it).
 	local function offers(s: any): { any }
 		spot:set(nil)
 		local q = quote_of(s)
@@ -2481,9 +1923,6 @@ local function Transcript(props: Props): Node
 		end
 		return out
 	end
-	-- A scroll takes it away: it no longer stands by what it offers.
-	-- (The offset is read only while there is one: no work a scroll frame
-	-- otherwise.)
 	ui.effect(function()
 		local at = spot:get()
 		if at and math.abs(offset:get() - at.offset) > 1 then
@@ -2492,8 +1931,6 @@ local function Transcript(props: Props): Node
 	end)
 	local Action = ui.component(function(): Node
 		local pill = ui.ref()
-		-- However the selection went (a press elsewhere, a key, its row
-		-- rebuilt), the action goes with it.
 		ui.every(WATCH, function()
 			if read() == nil then
 				spot:set(nil)
@@ -2506,7 +1943,6 @@ local function Transcript(props: Props): Node
 				label = label,
 				h = WORD,
 				px = "$zeron.space.snug",
-				-- A pill in a pill, its curve parallel to the bar's.
 				rounded = "$radius.full",
 				bg = "#00000000",
 				color = "$text.primary",
@@ -2522,7 +1958,6 @@ local function Transcript(props: Props): Node
 				text,
 			}
 		end
-		-- Where it stands: the last place it was given, so it fades out there.
 		local stood: any = nil
 		local function standing(): any
 			stood = spot:get() or stood
@@ -2555,8 +1990,6 @@ local function Transcript(props: Props): Node
 		control.contain(glass.style(bar, "menu"), { radius = "$radius.full", inset = "$zeron.space.hair", border = 1 })
 		return ui.row(bar)
 	end)
-	-- Away from the end long enough to mean it: a moment's leaving isn't,
-	-- nor a send's glide (it steps off the end to rise to it again).
 	local pending: (() -> ())? = nil
 	ui.effect(function()
 		local here = (at_end:get() and not placing:get()) or gliding:get()
@@ -2576,12 +2009,6 @@ local function Transcript(props: Props): Node
 
 	local function row(m: Message, index: State<number>, state: State<Message>): Node
 		local mine = m.role == "user"
-		-- The runway: the room under the newest prompt (and any provider-switch
-		-- seam directly above it) that lets the turn start at the view's top
-		-- while its reply is written under it. A prompt sent alone holds the
-		-- view less its switch seam's height; once its reply is under it, the
-		-- reply holds the view less the prompt's height and the switch seam's
-		-- height, so nothing moves as the reply arrives.
 		local function need(): number
 			local h = held:get()
 			if h.id == m.id then
@@ -2615,16 +2042,11 @@ local function Transcript(props: Props): Node
 		local inner = ui.ref()
 		local outer = ui.ref()
 		local row_w: number? = nil
-		-- (`state`: the message as it is now; `m`, as the row was made.)
 		rows[m.id] = { outer = outer, inner = inner, index = index, m = m, state = state }
 		ui.on_cleanup(function()
 			rows[m.id] = nil
 		end)
-		-- Zeron's gaps: a message opens 16 under the lane of the one before;
-		-- a prompt sits 6 under the switch seam over it.
 		local function pt(): number
-			-- (A wake takes no room of its own: the reply after it goes on
-			-- from the one before.)
 			if m.role == "wake" then
 				return 0
 			end
@@ -2666,8 +2088,6 @@ local function Transcript(props: Props): Node
 				end
 				size_row(m.id, size.h)
 				put_back(m.id)
-				-- Its width changed (the view's did): its lines rewrapped this
-				-- frame; if the reading place is in it, put that back now.
 				local width_changed = row_w ~= nil and math.abs(size.w - (row_w :: number)) >= 0.5
 				row_w = size.w
 				if not end_held and reading and reading.row == m.id and (width_changed or ui.now() < resizing_until) then
@@ -2681,8 +2101,6 @@ local function Transcript(props: Props): Node
 			pt = function(): number
 				return ui.raw(pt(), "Zeron's gaps over a message (transcript.rs top_gap_for)")
 			end,
-			-- The air at the conversation's end, on its last row: on the list
-			-- itself it would clip every row short of the list's foot.
 			pb = function(): number
 				return if last() then ui.raw(TAIL + foot_target(), "the air at its end, and the room held for what floats over its foot") else 0
 			end,
@@ -2690,10 +2108,6 @@ local function Transcript(props: Props): Node
 			min_h = need,
 			ui.column {
 				ref = inner,
-				-- A prompt's own inner height (its words and strip, excluding
-				-- its top gap and any runway): `need()` adds the live top gap
-				-- (SEAM_GAP or TURN_GAP) so a switch seam arriving above never
-				-- stales the pin.
 				on_resize = if mine
 					then function(size: { w: number, h: number })
 						if index:peek() >= count:peek() - 1 then
@@ -2704,7 +2118,6 @@ local function Transcript(props: Props): Node
 				w_full = true,
 				max_w = measure,
 				min_w = 0,
-				-- Anywhere on a message shows its lane (Zeron's entry hover).
 				on_hover = if m.role == "switch"
 					then nil
 					else function(inside: boolean)
@@ -2722,8 +2135,6 @@ local function Transcript(props: Props): Node
 					}
 					elseif mine then ui.column {
 						hook = "chat.message.prompt",
-						-- What it is, for a plugin's selector (and the
-						-- message it's in, for what lands in it).
 						class = "message message-user",
 						provide = { message = m.id },
 						w_full = true,
@@ -2732,8 +2143,6 @@ local function Transcript(props: Props): Node
 							id = m.id,
 							text = m.text,
 							attachments = m.attachments,
-							-- (Its pictures follow the message: sent from here,
-							-- this Mac's files, then the chat's copies.)
 							now = function(): any
 								return state:get()
 							end,
@@ -2750,8 +2159,6 @@ local function Transcript(props: Props): Node
 		}
 	end
 
-	-- Its rows: the chat's messages, virtualized. With `session`, one list
-	-- for each chat shown (`fresh` first), the rest of the transcript staying.
 	local function List(): Node
 		return ui.list {
 			id = "transcript",
@@ -2765,17 +2172,11 @@ local function Transcript(props: Props): Node
 				return if m then m.text else ""
 			end,
 			offset = offset,
-			-- A conversation opens at its latest; with `keep`, where it was
-			-- (a view made again by a reload): its top message back at the
-			-- top, as far above it as it was.
 			on_mount = function(_el)
 				local at = if keep and not was_at_end then keep:peek() else nil
 				if at and go_back(at) then
 					return
 				end
-				-- Its message not come yet (a chat opened with its newest
-				-- rows first): at the end meanwhile, and back there as it
-				-- comes. Its place is kept until then.
 				if at then
 					waiting = { id = at.id, dy = at.dy }
 				end
@@ -2783,12 +2184,7 @@ local function Transcript(props: Props): Node
 				to_end(list, offset, count:peek())
 			end,
 			measured = true,
-			-- Its width changed (a pane's edge dragged, a panel easing open,
-			-- the window resized): the reading place put back, then taken
-			-- again where it now stands.
 			on_resize = function(size: { w: number, h: number })
-				-- Laid out at last: a place held for it (`go_back` before its
-				-- first layout) is gone back to now.
 				local held = waiting
 				if held and size.h > 0 and messages:index_of("id", held.id) then
 					waiting = nil
@@ -2797,13 +2193,6 @@ local function Transcript(props: Props): Node
 				local widened = last_w ~= nil and math.abs(size.w - last_w) >= 0.5
 				local changed = widened or (last_h ~= nil and math.abs(size.h - last_h) >= 0.5)
 				last_w, last_h = size.w, size.h
-				-- (Its width changed in one step (the window maximized, a
-				-- panel's page taking its width at once): every row above the
-				-- reading place rewraps too, in the same layout, past what the
-				-- reading row's own line puts back. A frame on, and twice more
-				-- as the rows it brought into view measure, the reading place
-				-- goes back where it stood in the view, by where it really is,
-				-- as a place returned to is.)
 				local r = reading
 				if widened and r and not end_held and r.view ~= nil then
 					local function settle()
@@ -2826,20 +2215,11 @@ local function Transcript(props: Props): Node
 				if changed then
 					resized_at = ui.now()
 					resizing_until = resized_at + 300
-					-- At the end: on it still, every frame of the change.
 					if end_held and not gliding:peek() then
-						-- (Asked of the list itself, which lands it as it lays
-						-- out; an offset written mid-layout it would keep its
-						-- place over. Then the offset, once this layout is done.)
 						local el = list:peek()
 						if el then
 							el:scroll_to_row(count:peek(), { align = "end" })
 						end
-						-- (Unless the view was scrolled away from the end in
-						-- between, a person's scroll landing between the change
-						-- and this: it stays where they took it, and the end is
-						-- let go. Nor while a send glides: the glide owns the
-						-- offset, and lands at the end itself.)
 						local armed = ui.now()
 						ui.after(0, function()
 							if not end_held or gliding:peek() then
@@ -2850,10 +2230,6 @@ local function Transcript(props: Props): Node
 								end_held = false
 								return
 							end
-							-- (Nor once focus came into the list meanwhile: a
-							-- row Tab brought into view stays in view. The
-							-- wait is real time, so a launch's can land after
-							-- a key.)
 							if focused_at >= armed then
 								trace("focus came in mid-resize: the end let go", offset:peek())
 								end_held = false
@@ -2876,36 +2252,17 @@ local function Transcript(props: Props): Node
 			height = ESTIMATE,
 			estimate = ROW_ESTIMATE,
 			overscan = 3,
-			-- (Its scrollbar is the rail below, over it: a bar of its own
-			-- would fade at its edges with the rows.)
 			w_full = true,
 			h_full = true,
-			-- (Zeron's 24 under the title bar; at the foot, the band the
-			-- composer covers, or 24.)
 			fade = function(): { number }
 				return { 24, math.max(24, foot_target()) + (props.fade_lead or 0) }
 			end,
-			-- A row Tab (or ⇧Tab) focuses scrolls clear of both bands: the
-			-- title bar's fade at the top, the composer at the foot (followed
-			-- as it grows).
 			scroll_padding = function(): { top: number, bottom: number }
 				return { top = 24 + 8, bottom = math.max(24, foot_target()) + 8 }
 			end,
-			-- Always (a list's runs past its edges aren't measured, so a
-			-- band "as far as content runs past" stayed shut). At rest
-			-- nothing is under either band: the first row's room above it,
-			-- and the room held for the foot below the last.
-			-- On whole points, so a scroll moves its pixels rather than
-			-- painting them again (a view between device pixels can't).
 			snap = true,
 		}
 	end
-	-- Another chat shown (`session`): its list is made for it, and what was
-	-- the last chat's own here goes, as a transcript made for this one would
-	-- start: where it opens (its place kept, or its latest), its runway and
-	-- glide, the hover and a selection's bar, the reading place and its
-	-- sizes. (The list's own `on_mount` then opens it where it should.)
-	-- (Each chat shown in it, for the scrollbar.)
 	local placed = ui.use_state(0)
 	local function fresh(id: string?)
 		if id == showing then
@@ -2914,7 +2271,6 @@ local function Transcript(props: Props): Node
 		showing = id
 		shown_turn += 1
 		opened_at = ui.now()
-		-- (Its own list's: the last list, going, lets go of its own.)
 		if not props.ref then
 			list = ui.ref()
 		end
@@ -2941,16 +2297,13 @@ local function Transcript(props: Props): Node
 			spot:set(nil)
 			sized:set(sized:peek() + 1)
 		end)
-		-- (Its place told once it has stood 150 ms, as a view just made's.)
 		ui.after(150, rested)
-		-- (The scrollbar too: placing the next chat's rows is no scroll.)
 		placed:set(placed:peek() + 1)
 	end
 
 	return ui.overlay {
 		w_full = true,
 		h_full = true,
-		-- The lightbox a message's pictures open in (one a window draws).
 		Lightbox.Host(),
 		on_hover = function(inside: boolean)
 			if not inside then
@@ -2969,7 +2322,6 @@ local function Transcript(props: Props): Node
 				more = offers,
 				on_release = if props.on_mention or props.on_attach
 					then function()
-						-- (A turn on: the release ends the gesture first.)
 						ui.after(0, settle)
 					end
 					else nil,
@@ -2983,13 +2335,9 @@ local function Transcript(props: Props): Node
 					else List(),
 			},
 		},
-		-- The scrollbar, over the list and never faded, running its whole
-		-- height: at the window's edge, beside the composer rather than
-		-- under it, so scrolled to the end it reaches the page's end.
 		Rail {
 			id = "transcript-rail",
 			offset = offset,
-			-- (Another chat's rows placing themselves: no scroll to show.)
 			settle = function(): number
 				return placed:get()
 			end,
@@ -3001,7 +2349,6 @@ local function Transcript(props: Props): Node
 				return list.height or 0
 			end,
 		},
-		-- What a selection offers.
 		ui.presence(function()
 			return if spot:get() then "shown" else nil
 		end, function()
@@ -3016,7 +2363,6 @@ local function Transcript(props: Props): Node
 			enter = { opacity = { 0, 1 }, y = { 4, 0 }, duration = 140, ease = "outQuad" },
 			exit = { opacity = 0, duration = 90 },
 		}),
-		-- Away from the end: the way back, over the list's foot.
 		ui.row {
 			absolute = true,
 			left = 0,
@@ -3025,8 +2371,6 @@ local function Transcript(props: Props): Node
 			pb = ui.raw(6, "Zeron's: the pill floats six above the composer"),
 			justify = "center",
 			pointer_events = "none",
-			-- (The composer's pill beside it: half its width and the gap between
-			-- them to the left, the two centred together.)
 			x = motion.spring(ui.computed(function(): number
 				local other = if props.beside then props.beside() else nil
 				return if other and other > 0 then -(other + 8) / 2 else 0
@@ -3034,8 +2378,6 @@ local function Transcript(props: Props): Node
 			ui.presence(function()
 				return if away:get() then "away" else nil
 			end, function()
-				-- The menus' glass (solid when opaque), a closer shadow: a pill
-				-- over the reply, firming to the solid fill as it is touched.
 				local pill = glass.style({
 					label = locale.t("ds.transcript.jump_to_latest"),
 					h = 30,
@@ -3060,8 +2402,6 @@ local function Transcript(props: Props): Node
 					end
 				end
 				pill.on_click = function()
-					-- (It leaves as the view arrives: the keys go where it's
-					-- told, not on to the next control.)
 					if props.on_jump then
 						local el = pill_ref:peek()
 						if el then
@@ -3117,7 +2457,6 @@ local function harness_side(catalog: any, id: string): (string, Mark.Name?)
 	return id, nil
 end
 
--- Resolve a session's active harness from `agent`, `harness`, or its `model`.
 local function session_harness(catalog: any, sess: any): string?
 	if not sess then
 		return nil
@@ -3141,8 +2480,6 @@ local function session_harness(catalog: any, sess: any): string?
 	return nil
 end
 
--- Build an optimistic provider-switch seam row for `mid` when switching from
--- `from_harness` to `to_harness` in a chat that already has messages.
 local function switch_row(catalog: any, from_harness: string?, to_harness: string?, mid: string): Message?
 	if not from_harness or not to_harness or from_harness == "" or to_harness == "" or from_harness == to_harness then
 		return nil
@@ -3162,27 +2499,16 @@ end
 
 return {
 	Transcript = Transcript,
-	-- An offset past any conversation's end, which the list clamps to it.
-	-- (`math.huge` is the end too since zgx beff48c5b; a finite one also
-	-- reads as a plain number in state.)
 	PAST_END = PAST_END,
-	-- A prompt sent from here (a new chat's first, sent through the host):
-	-- its turn holds the runway once it shows.
 	sent_here = mark_sent,
 	session_harness = session_harness,
 	switch_row = switch_row,
-	-- Goes to the end of the transcript shown (a person sending goes there,
-	-- whatever they were reading).
 	latest = function(name: string?)
 		local go = if name then named_shown[name] else shown
 		if go then
 			go()
 		end
 	end,
-	-- A person sending: `push` adds their prompt and its reply, and the
-	-- transcript shown glides the prompt to the top (or jumps to the end
-	-- from far up). `id`: the prompt's, which then holds the runway.
-	-- (`name`: a named transcript's, a side chat's; none, the chat page's.)
 	send = function(push: () -> (), id: string?, name: string?)
 		if id then
 			mark_sent(id)
@@ -3194,10 +2520,6 @@ return {
 			push()
 		end
 	end,
-	-- A queued message sent on (steered in, or sent now), as a send is: the
-	-- transcript shown steps clear of the end, `deliver` hands it to the
-	-- host, and its prompt glides to the top as the host's copy of it (its
-	-- id, `id`, the queued message's) joins, then holds the runway.
 	steer = function(deliver: () -> (), id: string, name: string?)
 		mark_sent(id)
 		local go = if name then named_sending[name] else sending

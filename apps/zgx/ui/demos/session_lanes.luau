@@ -1,7 +1,3 @@
--- The gallery's Session lanes page: a session's side chats and subagents as
--- its details card lists them (ds/session_lanes), with lanes that come, run
--- and finish, and the card with nothing in it yet.
-
 local ds = require("@ds")
 local SessionLanes = require("@ds/session_lanes")
 

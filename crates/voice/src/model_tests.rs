@@ -1,8 +1,3 @@
-//! The real models on real speech. Needs the downloads (740 MB and 1.8 GB):
-//! `ZERON_VOICE_MODELS` is a folder of them (`<id>/`, as Zeron keeps them),
-//! else they're fetched into the temp folder.
-//!
-//!     cargo test -p zeron-voice --release model_ -- --ignored --nocapture
 use super::*;
 
 fn clip(wav: &[u8]) -> (Vec<f32>, u32) {
@@ -26,16 +21,12 @@ fn model_each_transcribes_english_and_french() {
         if !m.installed(&dir) {
             m.download(&dir, &AtomicBool::new(false), |_| {}).unwrap();
         }
-        // Loaded twice: the first load in a process (Metal compiles its
-        // shaders) against one after the worker's idle unload.
         for load in ["first load", "reload"] {
             let started = Instant::now();
             drop(Recognizer::load(&dir).unwrap());
             println!("{}: {load} {:?}", m.name, started.elapsed());
         }
         let mut model = Recognizer::load(&dir).unwrap();
-        // Someone whose system speaks only English: a model that can't
-        // tell the language still hears French when it's spoken.
         model.speaks(&["en"]);
         for (wav, says) in [
             (
@@ -57,8 +48,6 @@ fn model_each_transcribes_english_and_french() {
             let started = Instant::now();
             let text = model.transcribe(samples, rate).unwrap();
             println!("{}: {:?}: {text}", m.name, started.elapsed());
-            // Written as a sentence, in every language. (Not LibriSpeech:
-            // Cohere answers it in that corpus's own style, bare lowercase.)
             assert!(
                 text.starts_with(char::is_uppercase) && text.ends_with('.'),
                 "{}: {text:?}",

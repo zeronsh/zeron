@@ -1,5 +1,3 @@
--- ⇧Tab from the field below a list viewed at its top: the first step lands
--- on the list's last row (r60), and the next go on up from there.
 local function focused(app: any): string
 	for line in app:tree():gmatch("[^\n]+") do
 		if line:find(" focused", 1, true) then

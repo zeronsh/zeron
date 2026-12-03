@@ -1,5 +1,3 @@
-//! The files a plugin is made of (contract "Files hashed").
-
 use std::path::Path;
 
 use super::manifest::MANIFEST_FILE;
@@ -9,9 +7,6 @@ pub const MAX_FILES: usize = 2_000;
 pub const MAX_BYTES: u64 = 50 * 1024 * 1024;
 pub const LINK_ERROR: &str = "Plugins can't contain links.";
 
-/// Every regular file under `root` (recursively) as `/`-separated relative
-/// paths → hex sha256, except the manifest and anything under a dot-named
-/// component. A symlink anywhere hashed (the root included) is an error.
 pub fn hash_files(root: &Path) -> Result<FileHashes, String> {
     let meta =
         std::fs::symlink_metadata(root).map_err(|_| "Its folder can't be read".to_string())?;
@@ -51,7 +46,6 @@ fn walk(dir: &Path, prefix: &str, files: &mut FileHashes, total: &mut u64) -> Re
             continue;
         }
         if !file_type.is_file() {
-            // Sockets, fifos: not part of a plugin.
             continue;
         }
         if rel == MANIFEST_FILE {
@@ -103,7 +97,6 @@ mod tests {
         std::os::unix::fs::symlink("/etc/hosts", dir.path().join("lib/hosts")).unwrap();
         assert_eq!(hash_files(dir.path()).unwrap_err(), LINK_ERROR);
 
-        // A linked folder too, and a plugin folder that is itself a link.
         let other = tempfile::tempdir().unwrap();
         std::fs::write(other.path().join("init.luau"), "a").unwrap();
         let link = dir.path().join("linked");

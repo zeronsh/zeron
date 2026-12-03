@@ -1,22 +1,3 @@
-//! A Cloud machine answers on the latest release. It's woken by a message, and a
-//! machine that sleeps most of the time would otherwise run whatever it last had,
-//! so before it starts any work its engine looks for a release: newer, it installs
-//! it, restarts into it and only then answers.
-//!
-//! Work is held from the moment the engine assembles, the way an update trial holds
-//! it, turns a dying machine left to resume included. Everything else (the token,
-//! the rooms) goes on meanwhile, so with nothing to update the check only costs
-//! whatever it outlasts them by.
-//!
-//! The message always gets answered. Each step is bounded, and whatever goes wrong
-//! lifts the hold on the version already running; the background updater tries
-//! again once it's idle. A machine can't loop: a release it went back from, or
-//! couldn't install, isn't tried again from a boot (`zeron_update::BootCheck`).
-//!
-//! After the restart it's the update trial's turn: the new version holds work until
-//! it's proven and commits (`update_trial`), and a new version that fails or hangs
-//! gives way to the old one, which boots here again and answers.
-
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -26,24 +7,13 @@ use zeron_update::{BootCheck, BootSkipReason, Manifest, PreparedBootUpdate, Upda
 use crate::wake_trace::{self, Stage};
 use crate::{EngineCore, doc_host::DocHost, sessions::SessionsEngine, terminals::Terminals};
 
-/// Release metadata is one small file. Longer than this, and the network is the
-/// problem: answer now, and let the background updater find it.
 const CHECK_LIMIT: Duration = Duration::from_secs(5);
-/// Room check, download, verify, unpack, and the new binary answering `--version`,
-/// on a disk still arriving. The download floor elsewhere is 1 MiB/s, and a release
-/// is about 70 MiB.
 const INSTALL_LIMIT: Duration = Duration::from_secs(120);
-/// From a restart accepted to this process being stopped. Past it the restart isn't
-/// coming, and this version answers.
 const RESTART_LIMIT: Duration = Duration::from_secs(30);
-/// A new version that hangs holds the message until this, then gives way. Updates
-/// nobody is waiting on get longer.
 const TRIAL_LIMIT: Duration = Duration::from_secs(5 * 60);
 
 static ARMED: AtomicBool = AtomicBool::new(false);
 
-/// This boot looks for a release before it works. Before assembly: it decides what
-/// assembly holds back.
 pub fn arm() {
     let armed = crate::runner::session().is_some()
         && !zeron_update::transaction::in_trial()
@@ -55,7 +25,6 @@ pub fn armed() -> bool {
     ARMED.load(Ordering::SeqCst)
 }
 
-/// For tests: boot as a machine that can update, on any platform.
 #[doc(hidden)]
 pub fn force_armed(armed: bool) {
     ARMED.store(armed, Ordering::SeqCst);
@@ -65,22 +34,15 @@ pub fn force_armed(armed: bool) {
 pub enum Found {
     Current,
     Newer(String),
-    /// A release not to try now, and why (the timeline's `updateResult`).
     Skip(&'static str),
 }
 
-/// What the gate does, apart from deciding. Separate so its failures can be tested
-/// without really replacing an engine; `crates/update` tests the steps themselves.
 #[async_trait::async_trait]
 pub trait Steps: Send + Sync {
     async fn check(&self) -> anyhow::Result<Found>;
-    /// Something this restart would cut off: nothing starts a turn while work is
-    /// held, but a person can open a terminal.
     fn busy(&self) -> bool;
     async fn install(&self, limit: Duration) -> anyhow::Result<()>;
-    /// Couldn't install it: later boots shouldn't all wait on it.
     fn install_failed(&self, version: &str);
-    /// `Ok`: the restart was accepted, and this process is about to stop.
     async fn restart(&self, trial_limit: Duration) -> anyhow::Result<()>;
     fn restart_never_came(&self);
 }
@@ -100,8 +62,6 @@ pub const LIMITS: Limits = Limits {
     trial: TRIAL_LIMIT,
 };
 
-/// Why work may start on this version (the timeline's `updateResult`). Doesn't
-/// return while an update's restart is under way.
 pub async fn gate(steps: &dyn Steps, limits: Limits) -> &'static str {
     let found = tokio::time::timeout(limits.check, steps.check()).await;
     wake_trace::mark(Stage::UpdateChecked);
@@ -124,7 +84,6 @@ pub async fn gate(steps: &dyn Steps, limits: Limits) -> &'static str {
     tracing::info!(%version, "wake update: installing it before answering");
     wake_trace::note_updating(&version);
     wake_trace::announce_stage(Some("updating"));
-    // The real step cuts itself off at the limit; this is for one that can't.
     let outer = limits.install + Duration::from_secs(1);
     match tokio::time::timeout(outer, steps.install(limits.install)).await {
         Ok(Ok(())) => {}
@@ -220,7 +179,6 @@ impl Steps for RealSteps {
     }
 }
 
-/// [`gate`] over `core`, then let work start.
 pub async fn gate_then_release(
     core: &EngineCore,
     steps: &dyn Steps,
@@ -236,7 +194,6 @@ pub async fn gate_then_release(
     result
 }
 
-/// Look for a release, then let work start, unless a restart gets there first.
 pub(crate) fn start(core: &EngineCore) {
     if !armed() {
         return;
@@ -262,7 +219,6 @@ pub(crate) fn start(core: &EngineCore) {
     });
 }
 
-/// What every other start does during assembly, then what was waiting.
 fn release(
     doc_host: DocHost,
     sessions: SessionsEngine,
@@ -286,8 +242,6 @@ fn release(
     });
 }
 
-/// The wait for an update is over, on whichever version: the timeline says so, and
-/// a machine that said it was updating stops saying it.
 pub(crate) fn finished(result: &'static str) {
     wake_trace::note_result(result);
     wake_trace::mark(Stage::Released);
@@ -382,7 +336,6 @@ mod tests {
             check: found(Found::Newer("9.9.9".into())),
             ..Scripted::default()
         };
-        // A long restart wait: this never finishes, as the process would be stopped.
         let limits = Limits {
             restart: Duration::from_secs(600),
             ..FAST
@@ -427,7 +380,6 @@ mod tests {
             ..Scripted::default()
         };
         assert_eq!(gate(&steps, LIMITS).await, "checkFailed");
-        // The next wake looks again: a check costs little.
         assert!(lock(&steps.failures_noted).is_empty());
     }
 
@@ -468,8 +420,6 @@ mod tests {
         assert_eq!(*lock(&steps.failures_noted), ["9.9.9"]);
     }
 
-    /// What the old version sees booting after a bad new version's rollback: it
-    /// doesn't try again, so it answers, and the machine doesn't loop.
     #[tokio::test]
     async fn after_going_back_from_a_release_it_answers_without_trying_again() {
         let steps = Scripted {
@@ -481,8 +431,6 @@ mod tests {
         assert_eq!(steps.restarts.load(Ordering::SeqCst), 0);
     }
 
-    /// Something a restart would cut off is never cut off, before or after the
-    /// download, and isn't held against the release.
     #[tokio::test]
     async fn nothing_running_is_restarted_under() {
         let steps = Scripted {

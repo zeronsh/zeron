@@ -1,4 +1,3 @@
-"""Exercise development runtime projection and reject incompatible or altered inputs."""
 import importlib.util
 import io
 import json
@@ -76,7 +75,6 @@ class RuntimePackagingTests(unittest.TestCase):
                     self.assertNotIn('\\', name)
                     self.assertEqual(packager.checksum(destination / name), digest)
                 self.assertFalse((destination / 'bin/codex').exists())
-                # Windows hosts cannot represent POSIX execute bits.
                 if os.name != 'nt' and not target.endswith('windows-msvc'):
                     self.assertTrue((destination / helper).stat().st_mode & 0o111)
 
@@ -116,7 +114,7 @@ class RuntimePackagingTests(unittest.TestCase):
                     try:
                         (source / 'linked').symlink_to(source / helper)
                     except OSError:
-                        continue  # Windows may not grant symlink creation.
+                        continue
                 with self.assertRaises((ValueError, FileNotFoundError)):
                     packager.install(root / 'source', root / 'app/codex-resources/voice', target)
 

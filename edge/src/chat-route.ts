@@ -9,10 +9,6 @@ import {
 } from "./env";
 import type { RunnerDrop } from "./runner-revocation";
 
-/** Canonical chat identity comes from the authenticated route, never a
- * sender-supplied query. Also used by the workerd routing fixture. `runner`:
- * a Cloud runner its session's reach admitted, at that epoch
- * (runner-revocation.ts). */
 export function chatRoute(
   request: Request,
   env: Pick<Env, "CHAT_ROOMS">,
@@ -47,7 +43,6 @@ export function chatRoute(
   url.pathname = `/${route}`;
   const headers = new Headers(request.headers);
   headers.delete(ROOM_KIND_HEADER);
-  // Worker-controlled runner identity: never passed through from a caller.
   headers.delete(RUNNER_DEVICE_HEADER);
   headers.delete(RUNNER_ACCOUNT_HEADER);
   headers.delete(RUNNER_EPOCH_HEADER);

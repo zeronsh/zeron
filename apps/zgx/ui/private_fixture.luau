@@ -1,13 +1,6 @@
--- ds.PrivateText on its own, with no engine: three addresses in settings
--- rows and one in a line of text, what tests/private_text.test.luau drives.
--- Each address's stand-in is in state (`private_stand_ins`), so a test can
--- hold it to the rules (the same each time, separators kept).
-
 ui.theme.strict("warn")
 local ds = require("@ds")
 ds.setup()
--- Addresses plain to start (hiding is the app's default): the tests read
--- them, and private_text's turn hiding on themselves.
 ds.PrivateText.hidden:set(false)
 
 local EMAILS = { "mara@halcyon.dev", "theo.lindqvist@halcyon.dev", "ines_duarte+zeron@north-wind.io" }

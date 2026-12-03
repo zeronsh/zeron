@@ -6,9 +6,6 @@ import { MAX_CHECKPOINT_BYTES, MAX_CHECKPOINT_PART_BYTES } from "../../src/chat-
 
 const user = { [AUTH_USER_HEADER]: "user" };
 
-/** A large synthetic checkpoint, made a piece at a time (never whole in the
- * test's memory either): each byte says where it is, so a misplaced part or
- * a wrong range shows. */
 const byteAt = (i: number): number => (i * 31 + (i >>> 16)) & 0xff;
 const slice = (from: number, to: number): Uint8Array => {
   const bytes = new Uint8Array(to - from);
@@ -27,8 +24,6 @@ const sendInParts = async (stub: DurableObjectStub, size: number): Promise<numbe
   return statuses;
 };
 
-/** A response's body read as it streams, checked against `byteAt` from
- * `from`: its length, and the first byte that's wrong (-1: none). */
 const check = async (res: Response, from: number): Promise<{ length: number; wrongAt: number }> => {
   const reader = res.body!.getReader();
   let at = from;
@@ -47,8 +42,6 @@ it("takes a checkpoint past one request's cap in parts, and serves it whole and 
   await runInDurableObject(stub, (_instance, state) => {
     for (let i = 1; i <= 3; i++) appendRow(state.storage.sql, "host", `row-${i}`, new Uint8Array([i]), 0);
   });
-  // Past what one request may carry (that stays refused: the 413 test in
-  // chat-checkpoint), sent in parts: each taken, then committed by its size.
   const size = MAX_CHECKPOINT_BYTES + 3 * 1024 * 1024 + 12345;
   expect(new Set(await sendInParts(stub, size))).toEqual(new Set([200]));
   const commit = await stub.fetch(`https://chat/checkpoint?seqCovered=2&staged=${size}`, {
@@ -64,7 +57,6 @@ it("takes a checkpoint past one request's cap in parts, and serves it whole and 
   expect(read.status).toBe(200);
   expect(read.headers.get("content-length")).toBe(String(size));
   expect(await check(read, 0)).toEqual({ length: size, wrongAt: -1 });
-  // Resumed mid-row (a chunk row is 1.5 MB): the rest, exactly.
   const at = 5_000_001;
   const resumed = await stub.fetch("https://chat/checkpoint", { headers: { ...user, range: `bytes=${at}-` } });
   expect(resumed.status).toBe(206);
@@ -83,18 +75,13 @@ it("keeps a checkpoint sent in parts whole: out of order, cut short or too large
     return out;
   };
   expect((await post("/checkpoint-part?offset=0", new Uint8Array(10).fill(1))).status).toBe(200);
-  // A part not where the staged one ends.
   expect(await post("/checkpoint-part?offset=4", new Uint8Array(10))).toEqual({ status: 409, body: { error: "offset", staged: 10 } });
-  // Committed short of its size: refused, the old checkpoint (none) stands.
   expect(await post("/checkpoint?seqCovered=1&staged=20")).toEqual({ status: 409, body: { error: "incomplete" } });
-  // Offset 0 starts it again.
   expect((await post("/checkpoint-part?offset=0", new Uint8Array(4).fill(2))).status).toBe(200);
   expect((await post("/checkpoint?seqCovered=1&staged=4")).status).toBe(200);
   const read = await stub.fetch("https://chat/checkpoint", { headers: user });
   expect(new Uint8Array(await read.arrayBuffer())).toEqual(new Uint8Array(4).fill(2));
-  // Committed again with nothing staged: refused.
   expect(await post("/checkpoint?seqCovered=1&staged=4")).toEqual({ status: 409, body: { error: "empty" } });
-  // A part over the part cap.
   expect((await post("/checkpoint-part?offset=0", new Uint8Array(MAX_CHECKPOINT_PART_BYTES + 1))).status).toBe(413);
 });
 
@@ -112,7 +99,6 @@ it("backs a large checkpoint up as an object of its own, streamed", async () => 
   expect(commit.status).toBe(200);
   await commit.arrayBuffer();
   const id = await runInDurableObject(stub, async (instance, state) => {
-    // (The nightly backup, run now.)
     await (instance as unknown as { backup(): Promise<void> }).backup();
     return state.id.toString();
   });

@@ -1,11 +1,3 @@
-//! Loopback MCP Gateway implementing [`zeron_mcp::http::ExternalMcpProxy`].
-//!
-//! Forwards authenticated `/mcp/server/{server_id}` requests to the configured
-//! upstream remote MCP server with managed credentials injected by the engine,
-//! streaming responses (including SSE) with zero buffering and performing one
-//! automatic token refresh + retry on upstream `401 Unauthorized`.
-
-use std::convert::Infallible;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -22,20 +14,17 @@ use zeron_mcp::http::{ExternalMcpProxy, ExternalProxyRequest, ExternalProxyRespo
 
 use super::{McpServers, ResolvedUpstream};
 
-/// Safe client headers forwarded to upstream MCP servers.
-const FORWARDED_CLIENT_HEADERS: [&str; 5] = [
+const FORWARDED_CLIENT_HEADERS: [&str; 7] = [
     "content-type",
     "accept",
     "mcp-protocol-version",
     "mcp-session-id",
+    "mcp-method",
+    "mcp-name",
     "last-event-id",
 ];
 
-/// `Authorization: bearer …` (a token endpoint's own `token_type`, kept as
-/// it said it) as `Bearer …`. The scheme is case-insensitive (RFC 9110), but
-/// servers that match `Bearer ` exactly (Linear's) take the lower-case one for
-/// no credential at all and answer 401.
-fn canonical_bearer(value: &str) -> std::borrow::Cow<'_, str> {
+pub(super) fn canonical_bearer(value: &str) -> std::borrow::Cow<'_, str> {
     match value.split_once(' ') {
         Some((scheme, token)) if scheme.eq_ignore_ascii_case("bearer") && scheme != "Bearer" => {
             std::borrow::Cow::Owned(format!("Bearer {token}"))
@@ -44,8 +33,6 @@ fn canonical_bearer(value: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
-/// A URL's origin alone, with nothing of its path or query (where some
-/// services put a key).
 pub(super) fn url_origin(url: &str) -> Option<String> {
     let origin = reqwest::Url::parse(url).ok()?.origin();
     origin.is_tuple().then(|| origin.ascii_serialization())
@@ -66,20 +53,14 @@ fn is_hop_by_hop(name: &str) -> bool {
     )
 }
 
-/// Loopback gateway forwarding external MCP traffic with managed credentials.
 pub struct McpGateway {
     servers: Arc<McpServers>,
-    /// Dedicated HTTP client with no overall request timeout so long-lived SSE
-    /// streams (`GET /mcp/server/{id}` or streaming `POST`) never time out.
-    http: reqwest::Client,
+    http: Result<reqwest::Client, String>,
 }
 
 impl McpGateway {
     pub fn new(servers: Arc<McpServers>) -> Self {
         let http = reqwest::Client::builder()
-            // A server's credentials go to that server: a redirect off its
-            // origin isn't followed with them (reqwest keeps custom headers,
-            // an `X-Api-Key`, on one).
             .redirect(reqwest::redirect::Policy::custom(|attempt| {
                 let same = attempt
                     .previous()
@@ -90,7 +71,7 @@ impl McpGateway {
             .connect_timeout(Duration::from_secs(30))
             .user_agent(concat!("zeron/", env!("CARGO_PKG_VERSION")))
             .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+            .map_err(|e| format!("failed to construct MCP gateway HTTP client: {e}"));
         Self { servers, http }
     }
 
@@ -101,9 +82,10 @@ impl McpGateway {
         client_headers: &HeaderMap,
         body: &Bytes,
     ) -> Result<reqwest::Response, String> {
+        let http = self.http.as_ref().map_err(Clone::clone)?;
         let reqwest_method = reqwest::Method::from_bytes(method.as_str().as_bytes())
             .map_err(|e| format!("unsupported HTTP method {method}: {e}"))?;
-        let mut builder = self.http.request(reqwest_method, &upstream.url);
+        let mut builder = http.request(reqwest_method, &upstream.url);
 
         for name in FORWARDED_CLIENT_HEADERS {
             if let Some(value) = client_headers.get(name)
@@ -113,7 +95,6 @@ impl McpGateway {
             }
         }
 
-        // Injected auth / custom headers always override client headers.
         for (name, value) in &upstream.headers {
             let value = if name.eq_ignore_ascii_case("authorization") {
                 canonical_bearer(value)
@@ -130,8 +111,6 @@ impl McpGateway {
         builder
             .send()
             .await
-            // (Without its URL, which a key may be in: this is logged and
-            // answered to the agent.)
             .map_err(|e| format!("upstream MCP request failed: {}", e.without_url()))
     }
 }
@@ -149,33 +128,67 @@ impl ExternalMcpProxy for McpGateway {
                 .servers
                 .resolve_upstream(&req.server_id, false)
                 .await?;
+            let initial_origin = url_origin(&upstream.url).ok_or_else(|| {
+                format!(
+                    "MCP server '{}' has an invalid upstream URL",
+                    req.server_id
+                )
+            })?;
+            let initial_binding = (
+                upstream.config_revision,
+                upstream.vault_config_revision,
+                upstream.url.clone(),
+                initial_origin,
+                upstream.transport,
+            );
 
             let mut resp = gateway
                 .send_upstream(&upstream, &req.method, &req.headers, &req.body)
                 .await?;
 
-            // If upstream returns 401 for an OAuth server, force a single refresh
-            // and retry once with the fresh token.
             if resp.status() == reqwest::StatusCode::UNAUTHORIZED && upstream.is_oauth {
                 tracing::debug!(
                     server_id = %req.server_id,
+                    failed_generation = ?upstream.generation,
                     "mcp gateway: upstream returned 401; forcing OAuth refresh and retrying once"
                 );
-                if let Ok(refreshed) = gateway
+                match gateway
                     .servers
-                    .resolve_upstream(&req.server_id, true)
+                    .resolve_upstream_with_generation(&req.server_id, true, upstream.generation)
                     .await
                 {
-                    resp = gateway
-                        .send_upstream(&refreshed, &req.method, &req.headers, &req.body)
-                        .await?;
+                    Ok(refreshed) => {
+                        let refreshed_origin = url_origin(&refreshed.url);
+                        let same_target = refreshed.config_revision == initial_binding.0
+                            && refreshed.vault_config_revision == initial_binding.1
+                            && refreshed.url == initial_binding.2
+                            && refreshed_origin.as_deref() == Some(initial_binding.3.as_str())
+                            && refreshed.transport == initial_binding.4;
+                        if !same_target {
+                            return Err(format!(
+                                "MCP server '{}' target or configuration changed during OAuth refresh; retry request",
+                                req.server_id
+                            ));
+                        }
+                        resp = gateway
+                            .send_upstream(&refreshed, &req.method, &req.headers, &req.body)
+                            .await?;
+                    }
+                    Err(refresh_err) => {
+                        tracing::warn!(
+                            server_id = %req.server_id,
+                            error = %refresh_err,
+                            "mcp gateway: OAuth refresh after 401 failed"
+                        );
+                        return Err(format!(
+                            "MCP server '{}' needs re-authentication in Zeron (Settings → MCP): {refresh_err}",
+                            req.server_id
+                        ));
+                    }
                 }
             }
 
             if !resp.status().is_success() {
-                // What the upstream said of the credential (never the
-                // credential): its WWW-Authenticate, and the shape of what
-                // was sent.
                 let challenge = resp
                     .headers()
                     .get(reqwest::header::WWW_AUTHENTICATE)
@@ -198,17 +211,22 @@ impl ExternalMcpProxy for McpGateway {
                     challenge = %challenge,
                     auth_scheme = %scheme,
                     token_len,
-                    // (Its origin: a key may be in the rest of it.)
                     origin = %url_origin(&upstream.url).unwrap_or_default(),
                     "mcp gateway: upstream answered with an error"
                 );
+                if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+                    return Err(format!(
+                        "MCP server '{}' rejected its credentials (HTTP 401); sign in again in Zeron (Settings → MCP)",
+                        req.server_id
+                    ));
+                }
             }
             let status = StatusCode::from_u16(resp.status().as_u16())
                 .unwrap_or(StatusCode::BAD_GATEWAY);
             let mut headers = HeaderMap::new();
             for (name, value) in resp.headers() {
                 let lower = name.as_str().to_ascii_lowercase();
-                if is_hop_by_hop(&lower) {
+                if is_hop_by_hop(&lower) || lower == "www-authenticate" {
                     continue;
                 }
                 if let (Ok(h_name), Ok(h_val)) = (
@@ -219,14 +237,11 @@ impl ExternalMcpProxy for McpGateway {
                 }
             }
 
-            // Stream upstream bytes directly into ExternalProxyResponse with zero buffering.
-            let stream = resp.bytes_stream().filter_map(|chunk| async move {
-                match chunk {
-                    Ok(bytes) => Some(Ok::<Frame<Bytes>, Infallible>(Frame::data(bytes))),
-                    Err(err) => {
-                        tracing::debug!(error = %err, "mcp gateway: upstream stream closed with error");
-                        None
-                    }
+            let stream = resp.bytes_stream().map(|chunk| match chunk {
+                Ok(bytes) => Ok(Frame::data(bytes)),
+                Err(err) => {
+                    tracing::warn!(error = %err, "mcp gateway: upstream stream failed mid-response");
+                    Err(std::io::Error::other(format!("upstream stream error: {err}")))
                 }
             });
             let body = BodyExt::boxed_unsync(StreamBody::new(stream));
@@ -249,7 +264,6 @@ mod tests {
         assert_eq!(canonical_bearer("bearer abc.def"), "Bearer abc.def");
         assert_eq!(canonical_bearer("BEARER abc"), "Bearer abc");
         assert_eq!(canonical_bearer("Bearer abc"), "Bearer abc");
-        // Another scheme, or no scheme, stays as it is.
         assert_eq!(canonical_bearer("Basic dXNlcjpwYXNz"), "Basic dXNlcjpwYXNz");
         assert_eq!(canonical_bearer("token-only"), "token-only");
     }

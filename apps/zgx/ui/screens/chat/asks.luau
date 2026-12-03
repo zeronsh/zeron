@@ -1,19 +1,4 @@
--- What a chat's composer shows of its session beyond its draft, and what's
--- done with it, for one chat by its id: what the agent asks (a question,
--- an approval), the queue, the todos and the background tasks (the tray).
--- The window's composer (the chat shown) and a split pane's (its own chat,
--- focused or not) are made from the same, so a chat shows the same in
--- either, and a pane out of focus is as live as the one in it.
---
---   local a = Asks.bind { id = fn, session = fn, chosen = state, asked = state }
---   ds.Composer { question = a.question, approval = a.approval, chosen = a.chosen,
---     on_pick = a.on_pick, on_answer = a.on_answer, …, queue = a.queue, todos = a.todos,
---     tasks = a.tasks }
---
--- `session` is the chat's record as the host publishes it (the window's
--- chat's, or a lane's); `chosen` the options picked in its question, which
--- start afresh as another question is asked (`asked`, the request they're
--- for, and its chat).
+-- What a chat's composer shows of its session beyond its draft, and what's done with it, for one chat by its id: what the agent asks (a question, an approval), th
 
 local store = require("@app/screens/chat/store")
 local Carried = require("@app/screens/chat/carried")
@@ -22,11 +7,6 @@ local T = require("@ds/transcript")
 
 local M = {}
 
--- A queued message edited in a chat's composer, by whichever composer shows
--- that chat: `text` its draft, `editing` which message and the draft it set
--- aside (put back as the edit ends), `focus` gives it the keys, `say` a
--- notice. `cargo`/`set_cargo`: the draft's chips, where the message's
--- files show while it's edited (the draft's own set aside meanwhile).
 export type Edits = {
 	id: () -> string?,
 	text: State<string>,
@@ -39,7 +19,6 @@ export type Edits = {
 }
 
 local chips = 0
--- A queued message's files (the host's `queued_attachment`s) as chips.
 local function chips_of(attachments: { any }?): { any }
 	local out = {}
 	for _, a in attachments or {} do
@@ -57,7 +36,6 @@ local function chips_of(attachments: { any }?): { any }
 end
 
 function M.queue_edits(e: Edits): { [string]: any }
-	-- ("commit" saves what's in the draft, "cancel" leaves it as it was.)
 	local function finish(action: string)
 		local now = e.editing:peek()
 		local id = e.id()
@@ -66,7 +44,6 @@ function M.queue_edits(e: Edits): { [string]: any }
 		end
 		local raw_words = e.text:peek()
 		local words = if e.atoms then ComposerAtoms.encode(raw_words, ComposerAtoms.live(e.atoms)) else raw_words
-		-- The files it carries now: its chips, as edited.
 		local files = if e.cargo then Carried.pack(e.cargo(), "", "").attachments else nil
 		ui.batch(function()
 			e.editing:set(nil)
@@ -126,11 +103,7 @@ export type Bind = {
 	session: () -> any,
 	chosen: State<{ [string]: boolean }>,
 	asked: State<any>,
-	-- A notice, when a queued message's send or steer doesn't go.
 	say: ((tone: string, key: string) -> ())?,
-	-- Its transcript's name (ds/transcript's: a side chat's); none, the
-	-- chat page's. (A function: the one it names as it steers, the window's
-	-- composer's following the pane at its foot.)
 	name: (string | () -> string?)?,
 }
 
@@ -147,8 +120,6 @@ function M.bind(b: Bind): { [string]: any }
 		local a = ask:get()
 		return if a and a.kind == "approval" then a.approval else nil
 	end)
-	-- (Fresh for another question of the same chat: moving to another
-	-- chat brings its own picks with its draft, screens/chat/shared.)
 	ui.effect(function()
 		local a = ask:get()
 		local now = { id = b.id(), request = if a then a.request else nil }
@@ -167,8 +138,6 @@ function M.bind(b: Bind): { [string]: any }
 		end)
 	end
 	local queue = list("queue")
-	-- Each act is on the chat and the question it was asked about, as they
-	-- are as it's taken.
 	local function on_ask(f: (id: string, request: string) -> ())
 		return function()
 			local id, a = b.id(), ask:peek()
@@ -199,7 +168,6 @@ function M.bind(b: Bind): { [string]: any }
 			end
 		end,
 		on_close_question = on_ask(store.deny),
-		-- Back a page: it shows again with what was picked on it.
 		on_back = on_ask(function(id: string, request: string)
 			store.question_back(id, request):after(function(picked: any)
 				local now: { [string]: boolean } = {}
@@ -209,7 +177,6 @@ function M.bind(b: Bind): { [string]: any }
 				b.chosen:set(now)
 			end, function() end)
 		end),
-		-- (The engine allows once, each time it's asked.)
 		can_always = false,
 		on_approve = function(scope: string)
 			local id, a = b.id(), ask:peek()
@@ -222,8 +189,6 @@ function M.bind(b: Bind): { [string]: any }
 		on_queue_send = function(item: string)
 			local id = b.id()
 			if id then
-				-- Its prompt glides to the top and holds the runway, as a
-				-- sent one does (the host's copy has the queued row's id).
 				T.steer(function()
 					store.queue(id, { op = "send", item = item }, function()
 						if b.say then

@@ -1,9 +1,3 @@
--- Settings → Voice: a row a speech model (ui/settings_stub.luau lists
--- Parakeet Ultra here and in use, Cohere Transcribe not downloaded, slower
--- here). Removing the model in use leaves dictation without one, as before
--- any download; a model downloaded but not in use offers Use. How long the
--- model stays ready is chosen under them.
-
 local PAGE = "#settings-page"
 
 local function voice(stub: any?): any
@@ -30,7 +24,6 @@ test("each model says its size and languages, the one in use marked", function()
 	expect(shows(app, "1.8 GB · 14 languages · Slower on this computer")).to_be(true)
 	expect(shows(app, "In use")).to_be(true)
 	expect(app:has(`{PAGE} >> role:button "Download"`)).to_be(true)
-	-- How long it stays ready, 5 minutes unless chosen, and what that holds.
 	expect(shows(app, "Keep the model ready")).to_be(true)
 	expect(shows(app, "5 minutes")).to_be(true)
 	expect(shows(app, "Parakeet Ultra holds 1.1 GB of memory")).to_be(true)
@@ -78,7 +71,6 @@ test("a second model downloads on its own row, the switch left as it is", functi
 	expect(shows(app, "Downloading · 900 MB of 1.8 GB")).to_be(true)
 	expect(app:has(`{PAGE} >> role:button "Cancel"`)).to_be(true)
 	expect(app:state("settings_voice_on")).to_be(true)
-	-- It stops: the switch still says dictation is on (Ultra in use).
 	app:set_state("dictation", { phase = "cancelled" })
 	app:frames(5)
 	expect(app:has(`{PAGE} >> role:button "Cancel"`)).to_be(false)

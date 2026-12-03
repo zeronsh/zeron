@@ -1,7 +1,3 @@
-//! live probe: the installed antigravity acp server's raw model catalog and,
-//! with `--prompt`, the session updates and usage one short turn produces.
-//! run from a directory outside any zeron project so preview discovery never
-//! probes the server's ports.
 use std::process::Stdio;
 
 use serde_json::{Value, json};

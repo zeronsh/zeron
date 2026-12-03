@@ -1,6 +1,3 @@
--- Rest the pointer on the button: a card painting its own shadow shows in
--- a dark rim the shadow's reach bigger than it (the window server outlines
--- the soft shadow too). Without its shadow, one frame.
 local card = ui.column {
 	w = 240,
 	p = 12,

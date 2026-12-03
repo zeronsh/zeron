@@ -1,6 +1,3 @@
-//! Bounded, bidirectional streams over either a socket or an ordered DataChannel.
-//! Each stream has an independent receive window, so a stalled response does
-//! not stall other requests. END is a half-close; CANCEL aborts both directions.
 use std::{
     collections::HashMap,
     io,
@@ -36,16 +33,12 @@ pub type BoxIo = Box<dyn Io>;
 #[async_trait::async_trait]
 pub trait Connector: Send + Sync + 'static {
     async fn connect(&self, service: &str) -> anyhow::Result<BoxIo>;
-    /// [`Self::connect`] for a stream a known peer device opened. Services
-    /// scoped to one device (sign-in callbacks) check `peer`; the rest ignore it.
     async fn connect_from(&self, peer: Option<&str>, service: &str) -> anyhow::Result<BoxIo> {
         let _ = peer;
         self.connect(service).await
     }
 }
 
-/// A connector serving one authenticated peer: every open it handles is
-/// attributed to that device.
 pub struct PeerScoped {
     peer: String,
     inner: Arc<dyn Connector>,
@@ -196,7 +189,6 @@ impl Mux {
     pub fn is_closed(&self) -> bool {
         self.0.stop.is_cancelled()
     }
-    /// Streams open on this connection right now.
     pub fn stream_count(&self) -> usize {
         self.0.slots.lock().unwrap().len()
     }
@@ -273,8 +265,6 @@ impl Mux {
             };
             let graceful = tokio::select! { _ = cancel.cancelled() => false, result = async { tokio::try_join!(sending, receiving) } => result.is_ok() };
             mux.0.slots.lock().unwrap().remove(&id);
-            // Queue cancellation with backpressure; closing the connection also
-            // interrupts this send. No unbounded task/frame queue on stream drop.
             if !graceful {
                 let _ = mux.send(Frame::new(CANCEL, id, Vec::new())).await;
             }
@@ -337,7 +327,7 @@ impl Mux {
         let slot = self.0.slots.lock().unwrap().get(&frame.id).cloned();
         let Some(slot) = slot else {
             return Ok(());
-        }; // late frames after cancellation
+        };
         match frame.kind {
             READY => {
                 if let Some(ready) = slot.ready.lock().unwrap().take() {
@@ -362,8 +352,6 @@ impl Mux {
                 slot.credit.add_permits(count);
             }
             DATA | WS_DATA | END | WS_CLOSE => {
-                // The peer cannot queue more than its advertised window. Tiny
-                // frames are bounded too: abusive streams are cancelled.
                 if matches!(frame.kind, DATA | WS_DATA) {
                     anyhow::ensure!(
                         !frame.data.is_empty()
@@ -434,7 +422,6 @@ impl AsyncWrite for Stream {
 }
 
 pub fn local(connector: Arc<dyn Connector>, stop: CancellationToken) -> Mux {
-    // An actual local socket keeps the framing/flow-control path identical to P2P.
     #[cfg(unix)]
     let (a, b) = tokio::net::UnixStream::pair().expect("local preview socket pair");
     #[cfg(not(unix))]

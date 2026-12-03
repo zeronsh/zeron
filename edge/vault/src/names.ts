@@ -1,5 +1,3 @@
-/** Durable Object naming. Both are versioned prefixes so a future layout can
- * live beside this one without colliding. */
 import type { VaultProviderId } from "./api";
 import type { Env } from "./env";
 

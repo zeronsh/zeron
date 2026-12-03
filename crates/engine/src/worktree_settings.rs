@@ -1,5 +1,3 @@
-//! Device-local worktree destinations. Existing chats retain their saved cwd.
-
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
@@ -91,8 +89,6 @@ impl WorktreePreferences {
                 .custom_directory
                 .clone()
                 .ok_or_else(|| EngineError::Other("Choose a worktree folder".into()))?;
-            // A disconnected disk must not block an engine worker or leave the
-            // settings save pending forever. A late probe cannot publish settings.
             let (tx, rx) = tokio::sync::oneshot::channel();
             std::thread::Builder::new()
                 .name("worktree-folder-check".into())
@@ -107,9 +103,6 @@ impl WorktreePreferences {
         }
         {
             let mut current = self.settings.lock().unwrap_or_else(PoisonError::into_inner);
-            // Disabling must work even if the previous disk is disconnected,
-            // and preserve the last validated directory for the next enable.
-            // Disabling without a folder is a reset and forgets it.
             if !next.use_custom_directory && next.custom_directory.is_some() {
                 next.custom_directory = current.custom_directory.clone();
             }
@@ -163,7 +156,6 @@ fn validate_directory(value: &str) -> Result<PathBuf, EngineError> {
             "Choose a folder outside Git's .git directory".into(),
         ));
     }
-    // Test actual write access instead of relying on permission bits/ACLs.
     let _probe = tempfile::Builder::new()
         .prefix(".zeron-write-check-")
         .tempfile_in(&path)?;
@@ -200,7 +192,6 @@ mod tests {
         );
         let reloaded = WorktreePreferences::open(tmp.path(), default.clone(), None);
         assert_eq!(prefs.status(), reloaded.status());
-        // A disconnected location must not prevent reverting to the default.
         std::fs::remove_dir_all(&chosen).unwrap();
         let disabled = reloaded
             .set(WorktreeSettings {
@@ -218,7 +209,6 @@ mod tests {
         assert!(!chosen.exists());
         let restarted = WorktreePreferences::open(tmp.path(), default.clone(), None);
         assert_eq!(restarted.status(), disabled);
-        // Reset: disabling without a folder forgets the remembered one.
         let reset = restarted.set(WorktreeSettings::default()).await.unwrap();
         assert_eq!(reset.settings, WorktreeSettings::default());
         assert_eq!(
@@ -247,7 +237,6 @@ mod tests {
             );
             assert_eq!(prefs.status(), original);
         }
-        // A failed atomic replacement must not publish an in-memory change.
         std::fs::create_dir(tmp.path().join("worktree-settings.json")).unwrap();
         assert!(prefs.set(custom(&tmp.path().join("valid"))).await.is_err());
         assert_eq!(prefs.status(), original);

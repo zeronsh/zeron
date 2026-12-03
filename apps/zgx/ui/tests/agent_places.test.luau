@@ -1,8 +1,3 @@
--- An agent from the ACP registry named outside Providers: every place draws
--- its registry icon, found by its harness (`acp.<id>`) alone, not the empty
--- slot or the glyph standing in for it. Factory Droid in ui/chat_fixture.luau
--- (s9: a chat moved from Devin to it), its icon among `agent_icons`.
-
 local function settle(app: any)
 	app:frames(30)
 end
@@ -19,7 +14,6 @@ test("Agent places: the switch line draws both sides' marks", function()
 	local app = chat()
 	local seam = '"Switched from Devin to Factory Droid"'
 	expect(app:has(seam)).to_be(true)
-	-- Factory Droid's from its registry icon, Devin's its own.
 	expect(app:has(`{seam} >> .registry-mark`)).to_be(true)
 	expect(app:has(`{seam} >> .registry-mark-glyph`)).to_be(false)
 end)
@@ -52,8 +46,6 @@ end)
 
 test("Agent places: a registry agent's mark waits for its icon, then draws it", function()
 	local app = chat()
-	-- (Its icon not heard of yet: the glyph holds the place, not an empty
-	-- slot; then the icon, in place.)
 	app:command("forget_icons")
 	settle(app)
 	local seam = '"Switched from Devin to Factory Droid"'

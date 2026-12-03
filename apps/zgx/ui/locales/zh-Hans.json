@@ -75,7 +75,7 @@
       "name_taken_file": "此文件夹中已有名为“{name}”的文件",
       "into_itself": "文件夹不能移入自身",
       "open_new_tab": "在新标签页中打开",
-      "reveal": "在访达中显示",
+      "reveal": "在{platform, select, linux {文件管理器} windows {资源管理器} other {访达}}中显示",
       "new_file": "新建文件…",
       "new_folder": "新建文件夹…",
       "add_to_chat": "添加到对话",
@@ -241,7 +241,7 @@
       "fit": "适合窗口",
       "actual_size": "实际大小",
       "copy_path": "拷贝路径",
-      "reveal": "在访达中显示",
+      "reveal": "在{platform, select, linux {文件管理器} windows {资源管理器} other {访达}}中显示",
       "open_in_editor": "在编辑器中打开",
       "find": "查找",
       "deleted_on_disk": "已从磁盘删除",
@@ -562,7 +562,7 @@
       "image_copied": "已拷贝图像",
       "copy_failed": "无法拷贝图像",
       "path_copied": "已拷贝路径",
-      "reveal_failed": "无法在访达中显示",
+      "reveal_failed": "无法在{platform, select, linux {文件管理器} windows {资源管理器} other {访达}}中显示",
       "image": "图像",
       "image_named": "图像 {name}",
       "previous": "上一张图像",
@@ -574,7 +574,7 @@
       "copy_image": "拷贝图像",
       "copy_image_menu": "拷贝图像",
       "copy_path": "拷贝路径",
-      "show_in_finder": "在访达中显示",
+      "show_in_finder": "在{platform, select, linux {文件管理器} windows {资源管理器} other {访达}}中显示",
       "not_shown_named": "无法显示 {name}",
       "not_shown": "无法显示图片",
       "gone": "文件已不存在。",
@@ -801,7 +801,7 @@
       "copy_image": "拷贝图片",
       "copy_image_menu": "拷贝图片",
       "copy_path": "拷贝路径",
-      "show_in_finder": "在访达中显示",
+      "show_in_finder": "在{platform, select, linux {文件管理器} windows {资源管理器} other {访达}}中显示",
       "open": "打开",
       "actions": "图片操作"
     },
@@ -1022,7 +1022,7 @@
       "key_provider": "提供方",
       "key_body": "{agent} 会用这个密钥调用 {name} 的模型。",
       "key_field": "API 密钥",
-      "key_kept": "保存在这台 Mac 上 {agent} 的设置中。",
+      "key_kept": "保存在此电脑上 {agent} 的设置中。",
       "key_name_label": "名称",
       "key_name_placeholder": "工作、个人…",
       "rename": "重命名",
@@ -1084,7 +1084,7 @@
       "copy_link": "拷贝链接",
       "copy_address": "拷贝地址",
       "copy_path": "拷贝路径",
-      "reveal": "在访达中显示",
+      "reveal": "在{platform, select, linux {文件管理器} windows {资源管理器} other {访达}}中显示",
       "copied_link": "已拷贝链接",
       "link_not_ready": "此聊天的链接尚未就绪"
     },
@@ -1695,7 +1695,7 @@
       },
       "couldnt_switch": "无法切换账户",
       "cloud": "云端",
-      "cloud_key_kept": "保存在 Zeron 的保管库中供 Cloud 使用，绝不存放在这台 Mac 上。每台 Cloud 机器从下一轮起，在未使用登录的地方使用它。",
+      "cloud_key_kept": "保存在 Zeron 的保管库中供 Cloud 使用，绝不存放在此电脑上。每台 Cloud 机器从下一轮起，在未使用登录的地方使用它。",
       "zeron_mcp_only": {
         "label": "仅使用 Zeron 的 MCP 服务器",
         "description": "隐藏 {name} 自带的 MCP 服务器和连接器，让它只使用「设置 → MCP」中的服务器，避免重复和多余的 token。",
@@ -1742,7 +1742,7 @@
     "projects": {
       "title": "项目",
       "description": "你的会话所在的文件夹，按设备列出。",
-      "terms": "项目 文件夹 仓库 重命名 移除 删除 访达 projects folders repositories repos rename remove delete forget finder 图标 表情 颜色 icon emoji color picture",
+      "terms": "项目 文件夹 仓库 重命名 移除 删除 访达 文件管理器 资源管理器 projects folders repositories repos rename remove delete forget finder file manager explorer 图标 表情 颜色 icon emoji color picture",
       "yours": {
         "label": "你的项目",
         "terms": "文件夹 路径 设备 会话 folders paths devices sessions"
@@ -1768,7 +1768,7 @@
       "icon_of": "更改{name}的图标",
       "change_icon": "更改图标…",
       "change_icon_tip": "更改图标",
-      "show": "在访达中显示",
+      "show": "在{platform, select, linux {文件管理器} windows {资源管理器} other {访达}}中显示",
       "remove": "移除…",
       "remove_title": "移除“{name}”？",
       "remove_sessions": "{n, plural, other {它的 # 个会话将在所有设备上被永久删除。}}",
@@ -3504,7 +3504,7 @@
         "saved": "已保存",
         "failed": "无法下载",
         "failed_why": "无法下载：{why}",
-        "show": "在访达中显示",
+        "show": "在{platform, select, linux {文件管理器} windows {资源管理器} other {访达}}中显示",
         "dismiss": "关闭 {name}",
         "saving": "正在保存…"
       },
@@ -3617,7 +3617,7 @@
       "not_made": "无法创建 {name}",
       "cant_delete": "无法在此删除文件",
       "not_deleted": "无法删除 {name}",
-      "not_revealed": "无法在访达中显示 {name}",
+      "not_revealed": "无法在{platform, select, linux {文件管理器} windows {资源管理器} other {访达}}中显示 {name}",
       "not_opened": "无法打开 {name}"
     }
   },

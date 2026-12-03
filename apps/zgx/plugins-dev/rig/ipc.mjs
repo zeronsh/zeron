@@ -1,16 +1,4 @@
 #!/usr/bin/env node
-// One IPC call to a rig engine, its reply printed as JSON.
-//
-//   node ipc.mjs <port> <method> [jsonParams] [--stream N] [--data <dir>] [--timeout ms]
-//
-//   node ipc.mjs 27891 EngineInfo
-//   node ipc.mjs 27891 WatchDevices --stream 1
-//   node ipc.mjs 27892 PluginSend '{"plugin":"ping","to":"*","data":{}}'
-//
-// The port picks the rig engine (A1 27891, A2 27892, B 27893) and so its
-// data dir's ipc-token; --data names another engine's data dir. Stream
-// methods print one JSON line per item and exit after N (or when the stream
-// ends). Never the production engine (27654).
 
 import { Ipc, engineByPort } from "./lib.mjs";
 

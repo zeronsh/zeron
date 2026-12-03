@@ -1,30 +1,4 @@
 --!strict
--- The pieces of a session's panel home (screens/panel/home): the right
--- panel's page while no tab is in front. What the session is (its device,
--- project and branch), the project's run actions, what can open here (each
--- with the one key that opens it), and the session's lanes, folded.
--- Flat rows on the page, no cards: a row's wash shows under the pointer,
--- cornered as the row is, and what stands inside a row (a key's cap, an
--- edit button) is cornered concentrically with it.
---
---   PanelHome.Row { icon = name | Node, label, trail?, on_click?, id?,
---                   tooltip?, tone? }     a row: interactive with `on_click`
---   PanelHome.Choice { id, icon, label, key, on_click }   what opens here,
---                                         its key's cap at its end
---   PanelHome.Heading { label, trail? }   a part's title
---   PanelHome.Lanes { id, list, label, icon, open, on_toggle, items, name,
---                     on_open, expanded, on_expand, harness?,
---                     working_first?, options? }
---                                         a part of lanes (side chats,
---                                         subagents) drawn as the sidebar's
---                                         groups (ds/session_row): it folds,
---                                         only its rows in view built; with
---                                         `options`, its own menu (a "…" on
---                                         its title, a secondary click on it)
---   PanelHome.inner(inset)                a corner `inset` in from a row's
---
--- Plugins' rows on the page (`hook:panel.empty`) take `Choice` for the
--- same look: a plugin is lent the design system.
 
 local Icon = require("@self/icon")
 local Kbd = require("@self/kbd")
@@ -33,7 +7,6 @@ local status = require("@self/status")
 local motion = require("@self/motion")
 local locale = require("@self/locale")
 local Tooltip = require("@self/tooltip")
--- Side chats and subagents listed as the sidebar lists sessions.
 local SessionRow = require("@self/session_row")
 local Tile = require("@self/tile")
 local ContextMenu = require("@self/context_menu")
@@ -41,26 +14,15 @@ local IconButton = require("@self/icon_button").IconButton
 
 local M = {}
 
--- A row: its height, its corner and its side padding. The corner is a
--- step rounder than a menu's so what stands inside it (a key's cap 8 in,
--- an edit button 6 in) keeps a curve of its own.
--- (The left sidebar's own row: its one-line height and its corner, so the
--- two read as one list.)
 M.ROW_H = SessionRow.SLOT
 M.ROW_RADIUS = "$radius.lg"
 M.ICON = 18
 local PAD = "$space.2"
 local PAD_PT = 8
--- A lane's row: a list's, shorter, as the lanes card's.
 M.LANE_H = 32
--- How many lanes show before "Show N more" (as the sidebar's groups: those
--- at work or waiting on you show past them). A list is always as tall as
--- its rows: the panel scrolls, never a part inside it.
 M.LANE_FIRST = 5
--- How a list opens and closes: the sidebar's own move.
 local SLIDE = { duration = 260, ease = "out(3)" }
 
--- The corner `inset` points in from a row's edge (control.nest).
 function M.inner(inset: number, outer: any?): any
 	return ui.raw(control.nest(outer or M.ROW_RADIUS, inset), "nested in the panel home's row")
 end
@@ -71,12 +33,9 @@ export type RowProps = {
 	trail: Node?,
 	on_click: (() -> ())?,
 	id: string?,
-	-- Read out for it (else its label).
 	name: (string | Message | () -> string)?,
 	tooltip: (string | () -> string)?,
-	-- `muted`: a quieter row (Add action, a note).
 	tone: ("normal" | "muted")?,
-	-- What its glyph's slot holds instead of a glyph (a project's tile).
 	lead: Node?,
 	class: string?,
 	h: number?,
@@ -112,8 +71,6 @@ function M.Row(props: RowProps): Node
 		items = "center",
 		rounded = M.ROW_RADIUS,
 		color = if muted then "$text.secondary" else "$text.primary",
-		-- (What stands inside takes the nested corner: a key's cap, an
-		-- edit button.)
 		theme = { radius = { sm = control.nest(M.ROW_RADIUS, (h - 20) / 2) } },
 		glyph(props.icon, props.lead, muted),
 		ui.text { props.label, grow = 1, min_w = 0, truncate = true, text_size = "$font.size.md" },
@@ -170,15 +127,7 @@ function M.Heading(props: { label: string | Message | () -> string, trail: Node?
 	}
 end
 
--- A lane's group, as the sidebar would group it (its view's Organize):
--- a project's (its tile: hue and initial, or its own picture), a device's
--- (this Mac's laptop, another's server); nil, one list with no groups.
 export type LaneGroup = { key: string, name: string, kind: "project" | "device", hue: string?, src: string?, emoji: string?, here: boolean?, cloud: boolean? }
--- A lane, as it comes: what it is, and where it runs. Its `status` as it
--- should show (done or failed only while unseen); `at` when it last moved,
--- `created` when it was made (the view's Sort); its project and device
--- (its group, its second line, its title's tile, as the sidebar's view
--- shows them; a lane with neither stands in one list).
 export type Lane = {
 	id: string,
 	title: string,
@@ -186,86 +135,49 @@ export type Lane = {
 	agent: string?,
 	at: number?,
 	created: number?,
-	-- What its corner says instead of when it moved (a port's `:3000`).
 	corner: string?,
 	project: { id: string, name: string, hue: string?, src: string?, emoji: string? }?,
 	device: { id: string, name: string, here: boolean?, cloud: boolean? }?,
 	branch: string?,
-	-- A second line of its own, whatever the view (a port's address).
 	detail: string?,
-	-- Drawn faded: gone, kept a while (a port closed).
 	faded: boolean?,
-	-- (Its group, as the view makes it: the list's own.)
 	group: LaneGroup?,
 }
--- The sidebar's view, whole, as the shell publishes it (`sidebar.view`):
--- its density, how it groups and sorts, and every one of its Show options
--- by name (`details`, as ds/sidebar reads them). An option it doesn't know
--- reads as on, as the sidebar's defaults are.
 export type View = { compact: boolean?, organize: string?, sort: string?, details: { [string]: any }? }
 export type LanesProps = {
-	-- The part's id (its title `{id}-head`), and its list's (a group's
-	-- pager `{list}-pager`).
 	id: string,
 	list: string,
 	label: string | Message,
 	open: () -> boolean,
 	on_toggle: () -> (),
 	items: () -> { Lane },
-	-- What it's read out as ("Open side chat {title}").
 	name: (lane: Lane) -> string,
 	on_open: (lane: Lane) -> (),
-	-- Each group's fold and whether it's shown whole ("Show less"), by the
-	-- group's key ("all" with no groups).
 	group_open: (key: string) -> boolean,
 	on_group_toggle: (key: string) -> (),
 	expanded: (key: string) -> boolean,
 	on_expand: (key: string, whole: boolean) -> (),
-	-- The sidebar's view, whole: the lanes drawn as it draws sessions.
 	view: (() -> View)?,
-	-- Never grouped (subagents, ports: always their session's), one list
-	-- as the sidebar's "None" draws it.
 	flat: boolean?,
-	-- Archive under the pointer, in the corner, as the sidebar's rows have
-	-- it (side chats); nil, none.
 	on_archive: ((lane: Lane) -> ())?,
-	-- A lane's menu on a secondary click (the sidebar's session menu, for
-	-- side chats); nil, none.
 	menu: ((lane: Lane) -> { any }?)?,
-	-- A glyph leading each lane instead of its harness's mark (a port's).
 	icon: ((lane: Lane) -> Icon.Name?)?,
-	-- Each lane's tooltip (a port's command line); nil, none.
 	tooltip: ((lane: Lane) -> string)?,
-	-- Those at work (working, running) above the rest, each kept in the
-	-- view's order otherwise.
 	working_first: (() -> boolean)?,
-	-- The part's own menu (ds/context_menu's entries, asked as it opens):
-	-- a "…" on its title under the pointer, as the sidebar's own sections
-	-- have, and a secondary click on its title or round its rows (a row's
-	-- own menu, where it has one, stays the row's). Nil, none.
 	options: (() -> { ContextMenu.Entry }?)?,
-	-- A "+" on each group's header under the pointer, as the sidebar's
-	-- project headers have: `new_label` names it ("New side chat in
-	-- zeron"), and `on_new` is handed the header's groups, the outermost
-	-- first and its own last (a project's, a device's, or both). Nil, none.
 	on_new: ((groups: { LaneGroup }) -> ())?,
 	new_label: ((group: LaneGroup) -> string)?,
 }
 
--- Whether a lane shows past the first few, and in a folded group: at
--- work, waiting on you, or done or failed and not yet seen.
 local function active(l: Lane): boolean
 	local k = l.status
 	return k == "working" or k == "running" or k == "input" or k == "approval" or k == "done" or k == "failed"
 end
 
--- At work now: above the rest with `working_first`.
 local function at_work(l: Lane): boolean
 	return l.status == "working" or l.status == "running"
 end
 
--- A lane as a session's row reads it (ds/session_row): its state one the
--- sidebar draws ("running" is working; a word it doesn't know, none).
 local function as_session(l: Lane): SessionRow.Session
 	local k = if l.status == "running" then "working" else l.status
 	return {
@@ -277,41 +189,22 @@ local function as_session(l: Lane): SessionRow.Session
 	}
 end
 
--- One row of a part's list: a group's header, a lane, or a group's pager.
 type Item = {
 	kind: "group" | "lane" | "pager",
 	key: string,
 	gkey: string,
 	group: LaneGroup?,
 	lane: Lane?,
-	-- A header's: how many it holds, and its most pressing; a pager's: how
-	-- many it hides, and whether all show.
 	n: number?,
 	pressing: string?,
 	whole: boolean?,
-	-- The last on its group's trunk.
 	last: boolean?,
-	-- How many groups the part has (one: its pager is `{list}-pager`).
 	groups: number?,
-	-- Its groups from the outermost (a header's: those above it; a lane's
-	-- and a pager's: those it's in), for its trunks.
 	path: { LaneGroup }?,
-	-- An outer group's trunk runs on past it (two levels of groups).
 	through: boolean?,
 }
 
--- A part of lanes (side chats, subagents) as the sidebar draws its own: a
--- section's title (`Section`: folded, how many), then its lanes grouped as
--- the sidebar's view groups sessions (each group's header, `Header`, its
--- tile a project's or a device's; or one list), each group's first few and
--- those in a state, then "Show N more" / "Show less", a folded group still
--- listing those in a state while the view keeps them. Its rows are the
--- sidebar's session rows (ds/session_row), off their group's trunk. One
--- list, rows by what they are (a lane by its id, moving between groups the
--- same node); as tall as all its rows, so the home scrolls and never a
--- list inside it.
 function M.Lanes(props: LanesProps): Node
-	-- The sidebar's view, read as ds/sidebar reads it.
 	local function view(): View
 		return if props.view then props.view() else {}
 	end
@@ -319,7 +212,6 @@ function M.Lanes(props: LanesProps): Node
 		local d = view().details
 		return not (d and d[option] == false)
 	end
-	-- (A lane with a glyph of its own, a port, always leads with it.)
 	local function harness(): boolean
 		return props.icon ~= nil or on("harness")
 	end
@@ -329,18 +221,12 @@ function M.Lanes(props: LanesProps): Node
 	local function compact(): boolean
 		return view().compact ~= false
 	end
-	-- How it groups: the sidebar's levels in order (project, device; both,
-	-- a tree; none, one list), as a key ("project>device"); a flat part's,
-	-- one list.
 	local function levels(): { string }
 		return if props.flat then {} else SessionRow.levels(view().organize)
 	end
 	local function organize(): string
 		return SessionRow.organize_key(levels())
 	end
-	-- A lane's group at one level, as the sidebar's would be: its project's
-	-- (none, the sidebar's "Chats"), its device's; its key under `prefix`.
-	-- None for a lane with neither.
 	local function group_at(l: Lane, level: string, prefix: string): LaneGroup?
 		if not (l.project or l.device) then
 			return nil
@@ -361,7 +247,6 @@ function M.Lanes(props: LanesProps): Node
 			cloud = d ~= nil and d.cloud == true,
 		}
 	end
-	-- Its second line, by the sidebar's rule (ds/session_row `detail`).
 	local function detail_of(l: Lane): string
 		if l.detail then
 			return l.detail
@@ -375,7 +260,6 @@ function M.Lanes(props: LanesProps): Node
 			on("branch")
 		)
 	end
-	-- When it moved, or was made, as the view sorts.
 	local function sort_key(l: Lane): number
 		if view().sort == "created" then
 			return l.created or l.at or -math.huge
@@ -383,19 +267,15 @@ function M.Lanes(props: LanesProps): Node
 		return l.at or -math.huge
 	end
 	local all = ui.computed(props.items)
-	-- The one group's pager, when the part has one group (under the list).
 	local solo: Item? = nil
 	local solo_state = ui.use_state(nil :: Item?)
 	local items = ui.computed(function(): { Item }
 		solo = nil
-		-- Its lanes in the view's order (the most recent first, by when they
-		-- moved or were made; else as they came).
 		local list = table.clone(all:get())
 		local came: { [Lane]: number } = {}
 		for i, l in list do
 			came[l] = i
 		end
-		-- (Those at work first, as asked: each side in that order still.)
 		local first = props.working_first ~= nil and props.working_first()
 		table.sort(list, function(a: Lane, b: Lane): boolean
 			if first then
@@ -410,8 +290,6 @@ function M.Lanes(props: LanesProps): Node
 			end
 			return came[a] < came[b]
 		end)
-		-- Its groups as the view groups them, at each of its levels (the most
-		-- recently active first at each, as the sidebar orders them).
 		type Node_ = { group: LaneGroup?, lanes: { Lane }, children: { Node_ }? }
 		local function grouped(lanes: { Lane }, level: string?, prefix: string): { Node_ }
 			local order: { string } = {}
@@ -474,8 +352,6 @@ function M.Lanes(props: LanesProps): Node
 			end
 			return false
 		end
-		-- A group's header and what's under it (`path`: its groups from the
-		-- outermost; `only_active`: folded away above it).
 		local function emit(g: Node_, path: { LaneGroup }, only_active: boolean)
 			local gkey = if g.group then g.group.key else "all"
 			local here = table.clone(path)
@@ -485,9 +361,6 @@ function M.Lanes(props: LanesProps): Node
 			end
 			local open = (g.group == nil or props.group_open(gkey)) and not only_active
 			if g.children then
-				-- Paged as the sidebar's: its first few inner groups, those
-				-- with a lane at work or waiting on you past them, then "Show N
-				-- more" on its trunk (shown whole by `{key}/groups`).
 				local pkey = `{gkey}/groups`
 				local whole = props.expanded(pkey)
 				local spans: { { from: number, to: number } } = {}
@@ -548,9 +421,6 @@ function M.Lanes(props: LanesProps): Node
 			end
 			if paged then
 				local pager: Item = { kind = "pager", key = `p:{gkey}`, gkey = gkey, group = g.group, path = here, n = hidden, whole = whole, last = true, groups = #tops }
-				-- (One group's pager stands under the list, reachable with
-				-- its rows shown whole and scrolled; several groups', each
-				-- after its own rows.)
 				if #tops == 1 and not g.children and #path == 0 then
 					solo = pager
 				else
@@ -575,8 +445,6 @@ function M.Lanes(props: LanesProps): Node
 		end
 		solo_state:set(if now then table.clone(now) else nil)
 	end)
-	-- Each row's height in the list (with the list's gap under it): a lane's
-	-- as the sidebar's density makes it, a header's and a pager's a line.
 	local GAP = M.LANE_H - SessionRow.SLOT
 	local function item_h(it: Item): number
 		if it.kind == "lane" then
@@ -591,14 +459,9 @@ function M.Lanes(props: LanesProps): Node
 		end
 		return h
 	end
-	-- As tall as all its rows ("Show N more" keeps a group short).
 	local height = ui.computed(function(): number
 		return total_h(items:get())
 	end)
-	-- The rows the list draws: the part's and, while "Show less" closes it up,
-	-- those it has just put away, after them, so what it closes over is still
-	-- there. (Only a lone group's, whose pager is under the list: with several,
-	-- the rows put away would stand under the wrong group.)
 	local was = items:peek()
 	local was_whole = solo ~= nil and solo.whole == true
 	local away: { Item }? = nil
@@ -638,14 +501,9 @@ function M.Lanes(props: LanesProps): Node
 	local drawn_h = ui.computed(function(): number
 		return total_h(drawn:get())
 	end)
-	-- How much of the list shows: easing to its height, and never past the
-	-- rows there are. (Ours, not a tween on the box: the fold around it, and
-	-- so what's under it, go with it.)
 	local shown = ui.use_state(height:peek())
 	local target = shown:peek()
 	local going: any = nil
-	-- (By number: a callback holding its own clip would keep both for good, what
-	-- Rust keeps of a clip being out of the collector's sight.)
 	local slide = 0
 	ui.effect(function()
 		local to = height:get()
@@ -653,7 +511,6 @@ function M.Lanes(props: LanesProps): Node
 			return
 		end
 		target = to
-		-- (With motion reduced it lands at once: what it puts away is known first.)
 		drawn:peek()
 		if going then
 			going:cancel()
@@ -678,10 +535,6 @@ function M.Lanes(props: LanesProps): Node
 	local function list_h(): number
 		return math.floor(math.min(shown:get(), drawn_h:get()) + 0.5)
 	end
-	-- Under a group's tile: the trunk at the tile's middle, as the
-	-- sidebar's groups draw it (a project's tile hidden by the view, a
-	-- little further in, as the sidebar's); an inner group's past its
-	-- outer group's gutter. With no groups, none.
 	local function trunk_of(g: LaneGroup?): number
 		if g and g.kind == "project" and not on("project_icon") then
 			return 12.5
@@ -695,8 +548,6 @@ function M.Lanes(props: LanesProps): Node
 		end
 		return x
 	end
-	-- A row's place on its groups' trees: a lane's or a pager's, on its
-	-- group's trunk; a header's, on its outer group's (an inner group's).
 	local function tree_of(now: State<any>): () -> SessionRow.Tree?
 		return function(): SessionRow.Tree?
 			local it = now:get() :: Item?
@@ -727,7 +578,6 @@ function M.Lanes(props: LanesProps): Node
 			}
 		end
 	end
-	-- A group's "Show N more" / "Show less", the last leaf on its trunk.
 	local function pager(now: State<any>, id: string): Node
 		local function whole(): boolean
 			local it = now:get() :: Item?
@@ -781,11 +631,8 @@ function M.Lanes(props: LanesProps): Node
 				h = M.LANE_H,
 				SessionRow.Header {
 					trail = plus,
-					-- (An inner group's hangs off its outer group's trunk.)
 					tree = tree_of(now),
 					gap = M.LANE_H - SessionRow.SLOT,
-					-- (A project's tile as the view's "Project icon" shows it,
-					-- as the sidebar's group headers; a device's always.)
 					leads = if g.kind == "project" then function(): boolean
 						return on("project_icon")
 					end else nil,
@@ -848,7 +695,6 @@ function M.Lanes(props: LanesProps): Node
 				branch = function(): boolean
 					return on("branch") and lane().branch ~= nil
 				end,
-				-- Its project's tile beside its title, while the view shows it.
 				title_lead = ui.presence(function(): string
 					local p = lane().project
 					return if p then `{p.name}\0{p.hue or ""}\0{p.src or ""}\0{p.emoji or ""}` else ""
@@ -859,8 +705,6 @@ function M.Lanes(props: LanesProps): Node
 					end
 					return Tile { label = p.name, hue = p.hue, src = p.src, emoji = p.emoji, size = 16, project = p.id }
 				end),
-				-- (Where its group isn't its project, and the view shows project
-				-- icons: as the sidebar's rows.)
 				title_lead_shown = function(): boolean
 					return on("project_icon") and lane().project ~= nil and not SessionRow.groups_by(organize(), "project")
 				end,
@@ -901,9 +745,6 @@ function M.Lanes(props: LanesProps): Node
 			},
 		}
 	end
-	-- Its own menu: a "…" at its title's end under the pointer (or while
-	-- the menu is open), as the sidebar's own sections have it, opening
-	-- under it at its end; the same menu on a secondary click.
 	local options = props.options
 	local menu_open = ui.use_state(false)
 	local hovered = ui.use_state(false)
@@ -977,8 +818,6 @@ function M.Lanes(props: LanesProps): Node
 			h = function(): number
 				return list_h() + (if solo_state:get() then M.LANE_H else 0)
 			end,
-			-- (No gap between the list and its pager: each row keeps its
-			-- own under it, the trunk running through it.)
 			body = ui.column {
 				w_full = true,
 				gap = 0,
@@ -998,11 +837,6 @@ function M.Lanes(props: LanesProps): Node
 							return heights:get()
 						end,
 						w_full = true,
-						-- Never a scroll of its own: the home is the one that
-						-- scrolls (the wheel over these rows is its), and the list,
-						-- as tall as all its rows, builds only those the home and
-						-- the window show, as the home scrolls (hundreds of side
-						-- chats shown whole build a screenful).
 						virtualize = "ancestor",
 					},
 				},
@@ -1029,7 +863,6 @@ function M.Lanes(props: LanesProps): Node
 	}
 end
 
--- (The row's own side padding, for what lines up with its text.)
 M.PAD_PT = PAD_PT
 
 return M

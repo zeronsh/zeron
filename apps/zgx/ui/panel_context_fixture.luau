@@ -1,4 +1,3 @@
--- Real shell, panel tabs and composers over the in-memory files host.
 require("@app/files_stub")
 local shell = require("@app/shell_fixture")
 local Panel = require("@app/screens/panel")

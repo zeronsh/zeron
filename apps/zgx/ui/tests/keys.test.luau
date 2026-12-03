@@ -1,6 +1,3 @@
--- The shell's shortcuts, one list (screens/shell/keys): Zeron's defaults,
--- each id and each key once, each in a group Settings lists.
-
 local keys = require("../screens/shell/keys")
 
 test("each shortcut is one command's, on one key, in a known group", function()
@@ -10,7 +7,6 @@ test("each shortcut is one command's, on one key, in a known group", function()
 	for _, k in keys.LIST do
 		expect(ids[k.id]).to_be(nil)
 		ids[k.id] = true
-		-- (Those with none have none to share.)
 		if k.key ~= "" then
 			expect(`{k.key}: {taken[k.key] or "free"}`).to_be(`{k.key}: free`)
 			taken[k.key] = k.id
@@ -44,7 +40,6 @@ test("Zeron's defaults", function()
 end)
 
 test("a shortcut another screen makes is listed as it makes it", function()
-	-- (The browser tab's annotate: its own command, screens/panel/browser.)
 	local k = keys.get("panel.annotate") :: any
 	expect(k.key).to_be("cmd+shift+i")
 	expect(k.group).to_be("Panels")

@@ -1,28 +1,4 @@
--- New project, as the shipping app adds one (crates/ui shell/spaces.rs
--- `AddSpaceFlow`): a palette, its steps a page each. Your devices; on one,
--- Home and its drives; then its folders, one inside another, each its own
--- page, "Add this folder" first. Every device is browsed through the engine,
--- this Mac's too (no folder dialog). Under Home, what's typed also finds
--- folders anywhere under it ("In Home", the engine's index). A path typed
--- (`~/code`, `/mnt`; ⌘L starts from the folder's) goes there. A git address
--- typed in a folder offers to clone it there. Added (`createSpace`, named after its folder), the
--- window lands in a new chat in it; a folder that's a project already just
--- opens it.
---
--- Cloud, while it's on, is the devices' last row (one for all of Cloud: its
--- sessions' machines are never devices here): its page lists the GitHub
--- repositories Cloud can open, by owner, newest push first, each saying if
--- it's private or a project on a device already; one picked is a Cloud
--- project (`createSpace` on Cloud's device, the repository named, as the
--- shipping app's `add_space_create_cloud`), or the one Cloud has already,
--- and the window lands in a new chat in it. Without GitHub, or without a
--- repository, the page says so and leads to Settings → Cloud. A folder's
--- search also offers those repositories (From GitHub), to clone there.
---
---   AddProject()            placed once in the window
---   add_project.open()      ⌘⇧N, the palette's and the project filter's
---                           "New project", the composer's
---   add_project.shown       whether it's open (a state)
+-- New project, as the shipping app adds one (crates/ui shell/spaces.rs `AddSpaceFlow`): a palette, its steps a page each.
 
 local CommandPalette = require("@ds/command_palette")
 local toast = require("@ds/toast")
@@ -40,15 +16,12 @@ function M.open()
 	view.palette:set(false)
 	M.shown:set(true)
 end
--- Its steps as a page of ⌘K's own (its "New project": the palette slides
--- to it as to "New chat in…", Back returning), while ⌘K shows it.
 M.hosted = ui.state("shell_add_project_hosted", false)
 ui.effect(function()
 	if not view.palette:get() and M.hosted:peek() then
 		M.hosted:set(false)
 	end
 end)
--- Whether the flow is showing, in its own palette or in ⌘K's.
 local function showing(): boolean
 	return M.shown:get() or M.hosted:get()
 end
@@ -59,7 +32,6 @@ end
 type Item = any
 type Page = any
 
--- The engine's refusal, as the flow says it (production's own words).
 local function says(err: any, path: string?): string
 	local text = if type(err) == "string" then err elseif type(err) == "table" and err.message then tostring(err.message) else locale.s("shell.add_project.something_went_wrong")
 	if string.find(text, "not connected", 1, true) or text == "offline" then
@@ -72,8 +44,6 @@ local function says(err: any, path: string?): string
 	return text
 end
 
--- The project added and waiting to arrive (the engine tells the sessions a
--- beat after it answers): the window lands in it once it's there.
 local arriving = ui.state("shell_add_project_arriving", nil :: string?)
 ui.effect(function()
 	local id = arriving:get()
@@ -89,9 +59,6 @@ ui.effect(function()
 	end
 end)
 
--- A folder as a project on `device`: the one there already, else made.
--- (`repo`: a Cloud project's repository; Cloud's same repository is the
--- same project.)
 function M.add(device: string, path: string, git: boolean, repo: string?)
 	for _, p in sessions.now:peek().projects do
 		local same_repo = repo ~= nil and p.github ~= nil and string.lower(p.github :: string) == string.lower(repo :: string)
@@ -109,7 +76,6 @@ function M.add(device: string, path: string, git: boolean, repo: string?)
 	end)
 end
 
--- `name` inside `parent`, with the separator the path already uses.
 local function join(parent: string, name: string): string
 	local sep = if string.find(parent, "\\", 1, true) and not string.find(parent, "/", 1, true) then "\\" else "/"
 	if string.sub(parent, -1) == sep then
@@ -118,7 +84,6 @@ local function join(parent: string, name: string): string
 	return parent .. sep .. name
 end
 
--- A git address (production's `git_url`): its owner/name, else nil.
 local function git_url(text: string): string?
 	local t = string.match(text, "^%s*(.-)%s*$") or ""
 	local tail: string? = nil
@@ -139,16 +104,8 @@ local function git_url(text: string): string?
 	return if owner and name then `{owner}/{name}` else nil
 end
 
--- A folder on `device` (nil `path`: its home), as a page: "Add this folder",
--- then the folders inside it. (`git`: whether it's a repository, as the
--- folder above listed it.)
 local folder_page: (device: string, path: string?, title: string, git: boolean, home: boolean) -> Page
 
--- Searching under a device's home (Zeron's "In Home"): its folders anywhere
--- under it, through the engine's index. The first ask on Home starts the
--- index (an empty query), so the first real search is quick; closing New
--- project lets it go. Two letters or more, not a path; asked again while it
--- indexes (½ s, doubling to 2 s), each answer replacing the last.
 local HOME_LEAST, HOME_RETRY, HOME_RETRY_MOST = 2, 500, 2000
 local warmed: { [string]: boolean } = {}
 local function warm(device: string)
@@ -166,8 +123,6 @@ ui.effect(function()
 	end
 	table.clear(warmed)
 end)
--- Whether what's typed is a path (absolute, home's, a drive's). (`~foo`
--- is a folder's name.)
 local function typed_path(text: string): boolean
 	return string.sub(text, 1, 1) == "/"
 		or text == "~"
@@ -176,11 +131,7 @@ local function typed_path(text: string): boolean
 		or string.sub(text, 1, 2) == "\\\\"
 end
 
--- Each device's home, as its listing said (for `~`).
 local homes: { [string]: string } = {}
--- What's typed as the path it names on `device`: trimmed, its trailing
--- separator dropped (a root's kept), `~` its home (asked for, not yet
--- known). `done(path)`, or `done(nil, why)`.
 local function resolve(device: string, text: string, done: (string?, any?) -> ())
 	local t = string.match(text, "^%s*(.-)%s*$") or ""
 	if not (t == "/" or string.match(t, "^%a:[\\/]$")) then
@@ -209,7 +160,6 @@ local function resolve(device: string, text: string, done: (string?, any?) -> ()
 		done(nil, err)
 	end)
 end
--- A path as typed: under its device's home, `~/…`.
 local function tilde(device: string, path: string): string
 	local home = homes[device]
 	if home and path == home then
@@ -219,7 +169,6 @@ local function tilde(device: string, path: string): string
 	end
 	return path
 end
--- Whether a listing is a repository's (a `.git` inside).
 local function has_git(listing: any): boolean
 	for _, e in (if type(listing) == "table" and type(listing.entries) == "table" then listing.entries else {}) do
 		if e.name == ".git" then
@@ -228,11 +177,9 @@ local function has_git(listing: any): boolean
 	end
 	return false
 end
--- A path as a key (no trailing separator).
 local function key_of(path: string): string
 	return (string.gsub(path, "[/\\]+$", ""))
 end
--- A match's name, and where it lives (`~/…`), from its path under home.
 local function home_place(relative: string): (string, string)
 	local parent, name = string.match(relative, "^(.*)/([^/]+)$")
 	if parent then
@@ -241,14 +188,9 @@ local function home_place(relative: string): (string, string)
 	return relative, "~"
 end
 
--- How much of `name` `typed` starts, any case (production's
--- `completion_prefix_len`): whether it does.
 local function starts(name: string, typed: string): boolean
 	return string.lower(string.sub(name, 1, #typed)) == string.lower(typed)
 end
--- The folder of `dirs` a name typed means (production's `segment_target`):
--- the one named so exactly, else in any case, else the one it starts, if
--- only one.
 type Dir = { name: string, repo: boolean }
 local function named(dirs: { Dir }, typed: string): Dir?
 	for _, d in dirs do
@@ -272,7 +214,6 @@ local function named(dirs: { Dir }, typed: string): Dir?
 	end
 	return only
 end
--- The one a name typed completes to: named so, else the first it starts.
 local function completing(dirs: { Dir }, typed: string): Dir?
 	for _, d in dirs do
 		if d.name == typed then
@@ -286,8 +227,6 @@ local function completing(dirs: { Dir }, typed: string): Dir?
 	end
 	return nil
 end
--- `text` split at its last separator: the folder (separator kept) and the
--- name after it.
 local function leaf(text: string): (string, string)
 	local folder, name = string.match(text, "^(.*[/\\])([^/\\]*)$")
 	if folder then
@@ -296,7 +235,6 @@ local function leaf(text: string): (string, string)
 	return "", text
 end
 
--- A path typed: that folder, opened (↵) or added (⌘↵), wherever it is.
 local function go_to(device: string, query: string): any
 	local typed = string.match(query, "^%s*(.-)%s*$") or query
 	local name = string.match((string.gsub(typed, "[/\\]+$", "")), "([^/\\]+)$") or typed
@@ -319,7 +257,6 @@ local function go_to(device: string, query: string): any
 						return
 					end
 					local found = at :: string
-					-- (Listed first: there, a folder, and whether it's a repository.)
 					projects.folders(device, found):after(function(listing: any)
 						M.add(device, found, has_git(listing))
 					end, function(err: any)
@@ -331,10 +268,6 @@ local function go_to(device: string, query: string): any
 	}
 end
 
--- What's typed that is a path ending in its separator (`~/code/`,
--- `/var/folders/`), as the page it goes to at once; a disk's root alone
--- (`/`, `C:\`) waits for more (it's how any path starts), its "Go to" row
--- there for ↵.
 local function jump(device: string, query: string): Page?
 	local q = string.match(query, "^%s*(.-)%s*$") or ""
 	local last = string.sub(q, -1)
@@ -347,7 +280,6 @@ local function jump(device: string, query: string): Page?
 	local name = string.match(key_of(q), "([^/\\]+)$") or q
 	return folder_page(device, q, name, false, string.sub(q, 1, 1) == "~")
 end
--- A path typed, as the one row offered (a promise of it).
 local function offer(row: any): any
 	return {
 		after = function(_, ok: (any) -> ())
@@ -355,7 +287,6 @@ local function offer(row: any): any
 		end,
 	}
 end
--- Rows already known, as a promise of them.
 local function offer_all(rows: { any }): any
 	return {
 		after = function(_, ok: (any) -> ())
@@ -363,7 +294,6 @@ local function offer_all(rows: { any }): any
 		end,
 	}
 end
--- How many of your GitHub repositories a folder's search offers to clone.
 local CLONE_MATCHES = 5
 
 folder_page = function(device: string, path: string?, title: string, git: boolean, home: boolean): Page
@@ -374,12 +304,9 @@ folder_page = function(device: string, path: string?, title: string, git: boolea
 		loading = { title = locale.s("shell.add_project.loading_folders") },
 	}
 	local here: string? = path
-	-- What this page lists (itself and its folders), left out of Home's.
 	local listed: { [string]: boolean } = {}
-	-- Its folders, for a name typed (`name/`, Tab); and what else it holds.
 	local dirs: { Dir } = {}
 	local others: { Dir } = {}
-	-- (A typed path's `~` asked for first.)
 	local function list(ok: (any) -> (), fail: (any) -> ())
 		if not path then
 			projects.folders(device, nil):after(ok, fail)
@@ -402,7 +329,6 @@ folder_page = function(device: string, path: string?, title: string, git: boolea
 			if not path and here then
 				homes[device] = here :: string
 			end
-			-- (Typed, it may be a repository nobody said.)
 			git = git or has_git(listing)
 			local out: { Item } = {}
 			if here then
@@ -423,7 +349,6 @@ folder_page = function(device: string, path: string?, title: string, git: boolea
 				if not e.is_dir and type(e.name) == "string" then
 					table.insert(others, { name = e.name, repo = false })
 				end
-				-- (Folders, the hidden ones left out.)
 				if e.is_dir and type(e.name) == "string" and string.sub(e.name, 1, 1) ~= "." and here then
 					local child = join(here :: string, e.name)
 					local repo = e.is_repo == true
@@ -438,7 +363,6 @@ folder_page = function(device: string, path: string?, title: string, git: boolea
 						page = function(): Page
 							return folder_page(device, child, e.name, repo, home)
 						end,
-						-- (⌘↵: this one added, as it stands.)
 						alt = {
 							label = locale.s("shell.add_project.add_project"),
 							run = function()
@@ -455,8 +379,6 @@ folder_page = function(device: string, path: string?, title: string, git: boolea
 		end)
 	end
 	page.empty = { title = locale.s("shell.add_project.no_folders_match"), hint = locale.s("shell.add_project.no_folders_hint") }
-	-- ⌘L: this folder's path, a separator after it, so a name typed goes
-	-- inside.
 	page.path = function(): string?
 		if not here then
 			return nil
@@ -465,9 +387,6 @@ folder_page = function(device: string, path: string?, title: string, git: boolea
 		local sep = if string.find(at, "\\", 1, true) and not string.find(at, "/", 1, true) then "\\" else "/"
 		return if string.sub(at, -1) == sep then at else at .. sep
 	end
-	-- What's typed ending in a separator goes there at once: a folder's
-	-- `name/` into it, a path (`~/code/`, `/mnt/`) to it; not here again
-	-- (⌘L's own path).
 	page.typed = function(query: string): Page?
 		local q = string.match(query, "^%s*(.-)%s*$") or ""
 		local last = string.sub(q, -1)
@@ -485,8 +404,6 @@ folder_page = function(device: string, path: string?, title: string, git: boolea
 		if typed == "" or string.find(typed, "[/\\]") then
 			return nil
 		end
-		-- (Else an entry that isn't listed as a folder: a link to one is
-		-- listed so, and opens; a file says it isn't one.)
 		local d = named(dirs, typed) or named(others, typed)
 		if not d then
 			return nil
@@ -494,14 +411,11 @@ folder_page = function(device: string, path: string?, title: string, git: boolea
 		local dir = d :: Dir
 		return folder_page(device, join(here :: string, dir.name), dir.name, dir.repo, home)
 	end
-	-- Tab: a folder's name completed (here's folders), its separator after,
-	-- so it goes in.
 	page.complete = function(query: string): string?
 		local folder, name = leaf(query)
 		if name == "" or name == "." or name == ".." then
 			return nil
 		end
-		-- (A path's: only one in this folder.)
 		if folder ~= "" then
 			local at = page.path()
 			if not (at and folder == at) and not (here and key_of(folder) == key_of(here :: string)) then
@@ -515,7 +429,6 @@ folder_page = function(device: string, path: string?, title: string, git: boolea
 		local sep = if string.sub(folder, -1) == "\\" then "\\" else "/"
 		return folder .. (d :: Dir).name .. sep
 	end
-	-- Home's folders matching what's typed, each a page as the listed ones.
 	local asked = 0
 	local function in_home(query: string): any
 		asked += 1
@@ -530,7 +443,6 @@ folder_page = function(device: string, path: string?, title: string, git: boolea
 				local wait = HOME_RETRY
 				local function look()
 					projects.search_home(device, q):after(function(found: any)
-						-- (Typed past, or New project closed: not this one's now.)
 						if mine ~= asked or not showing_now() then
 							return
 						end
@@ -574,7 +486,6 @@ folder_page = function(device: string, path: string?, title: string, git: boolea
 			end,
 		}
 	end
-	-- A repository cloned into this folder, then added.
 	local function clone_into(url: string, repo: string)
 		local parent = here
 		if not parent then
@@ -589,9 +500,6 @@ folder_page = function(device: string, path: string?, title: string, git: boolea
 			toast.show { title = locale.s("shell.add_project.couldnt_clone", { repo = repo }), body = says(err), tone = "danger" }
 		end)
 	end
-	-- Your GitHub repositories a name typed matches (Cloud's, GitHub
-	-- connected), a few, newest push first, to clone here (production's From
-	-- GitHub).
 	local function from_github(query: string): { Item }
 		local needle = string.lower(string.match(query, "^%s*(.-)%s*$") or "")
 		if needle == "" or string.find(needle, "^[/~%.]") then
@@ -620,9 +528,6 @@ folder_page = function(device: string, path: string?, title: string, git: boolea
 		end
 		return out
 	end
-	-- A git address typed here: cloned into this folder, then added (the
-	-- one thing offered); else, under Home, Home's folders; and your GitHub
-	-- repositories it names, after them.
 	page.search = function(query: string): any
 		local repo = git_url(query)
 		if not repo then
@@ -635,7 +540,6 @@ folder_page = function(device: string, path: string?, title: string, git: boolea
 			if not found then
 				return if #github > 0 then offer_all(github) else nil
 			end
-			-- (Told again as Home's come: theirs, then GitHub's.)
 			return {
 				after = function(_, ok: (any) -> ())
 					if #github > 0 then
@@ -673,7 +577,6 @@ folder_page = function(device: string, path: string?, title: string, git: boolea
 	return page
 end
 
--- A device's places to start from: Home, then its drives.
 local function locations_page(device: string, name: string): Page
 	local page: Page = {
 		id = `places:{device}`,
@@ -682,8 +585,6 @@ local function locations_page(device: string, name: string): Page
 		loading = { title = locale.s("shell.add_project.loading_locations") },
 		empty = { title = locale.s("shell.add_project.no_locations"), hint = locale.s("shell.add_project.no_locations_hint") },
 	}
-	-- A path typed here too: anywhere on the device, not only under Home
-	-- or a drive.
 	page.search = function(query: string): any
 		if typed_path(string.match(query, "^%s*(.-)%s*$") or "") then
 			return offer(go_to(device, query))
@@ -726,17 +627,12 @@ local function locations_page(device: string, name: string): Page
 			end
 			done(out)
 		end, function()
-			-- (Its drives unknown: Home alone, as production.)
 			done({ home() })
 		end)
 	end
 	return page
 end
 
--- Cloud's page: the GitHub repositories Cloud can open, read afresh as it
--- opens, each owner's together (the owners by their newest push, theirs
--- newest first); one picked is a Cloud project. Without GitHub, or with no
--- repository yet, the way to Settings → Cloud; a read that fails says why.
 local function cloud_page(): Page
 	local page: Page = {
 		id = "cloud-repos",
@@ -780,7 +676,6 @@ local function cloud_page(): Page
 			local function owner(r: cloud.Repo): string
 				return string.match(r.name, "^([^/]+)/") or r.name
 			end
-			-- Each owner's newest push, to order the owners by.
 			local newest: { [string]: number } = {}
 			for _, r in repos do
 				local o = owner(r)
@@ -799,8 +694,6 @@ local function cloud_page(): Page
 				end
 				return string.lower(a.name) < string.lower(b.name)
 			end)
-			-- Already a project on one of your devices: where (production's
-			-- "On …"), so a Cloud one of it is a deliberate pick.
 			local snap = sessions.now:peek()
 			local names: { [string]: string } = {}
 			for _, d in snap.devices do
@@ -834,7 +727,6 @@ local function cloud_page(): Page
 						if not at then
 							return
 						end
-						-- Where a Cloud machine checks it out.
 						local short = string.match(name, "([^/]+)$") or name
 						M.add(at :: string, `/home/user/{short}`, true, name)
 					end,
@@ -846,8 +738,6 @@ local function cloud_page(): Page
 	return page
 end
 
--- Your devices, this Mac first (never Cloud's machines: they're its
--- sessions'); then Cloud, while it's on.
 local function devices(): { Item }
 	local out: { Item } = {}
 	local here_id = sessions.here:get()
@@ -886,8 +776,6 @@ end
 
 local recent = ui.state("shell_add_project_recent", {} :: { string })
 
--- Its first step: your devices. (Its words read as they're drawn, the
--- locale shown then: its palette's root is made once.)
 local function root(): Page
 	return setmetatable({ id = "new-project", items = devices }, {
 		__index = function(_, field: string): any

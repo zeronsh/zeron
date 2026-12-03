@@ -1,14 +1,3 @@
--- Onboarding: a step at a time in setup's window (ds.Onboarding.Frame),
--- each step its own module with its footer, the numbered ones with their
--- dots. Two ways through (state.PATHS): signed in, the look, the account's
--- name and card, naming its organization and inviting to it, GitHub and
--- the agents; without an
--- account, the look and the agents. Sign-in opens both, and You're all set
--- ends them. A session that was kept starts on the look, an account that
--- already has its username passes over claiming one (its card still
--- shows), and one already in an organization works in it, past naming one
--- (and inviting, unless it's its own).
-
 local ds = require("@ds")
 local Onboarding = ds.Onboarding
 local state = require("@self/state")
@@ -24,28 +13,15 @@ local github = require("@self/github")
 local providers = require("@self/providers")
 local done = require("@self/done")
 
--- The ways back and on. (The dots are the frame's, drawn once over every
--- step, so a step draws none of its own.)
 local function nav(_step: state.Step): { [string]: any }
 	return { on_back = actions.back, on_continue = actions.next }
 end
 
--- While the intro hands over (the host's `onboarding.arrived` false), the
--- window holds opaque: the intro's copy of it, drawn over it, has no glass
--- under it, and the two must match until the copy goes.
 local arrived = ui.shared("onboarding.arrived", true)
--- Sign in has been shown in this launch (signed out, or handed over).
 local signin_seen = ui.state("signin_seen", false)
 
 local STEPS: { [state.Step]: () -> Node } = {
 	signin = function()
-		-- A launch with a kept session goes straight to the look: Sign in
-		-- (its card wall) isn't drawn while the Keychain is read, nor once
-		-- it turns out signed in, until the step moves on. Once shown
-		-- (signed out, or the intro's hand-off, whose copy shows it), it
-		-- stays as a sign-in from it moves on.
-		-- (Kept as state: a hot reload in the moment after a sign-in, Sign in
-		-- still standing, keeps it standing.)
 		ui.effect(function()
 			local s = auth.state:get()
 			if s == "signed_out" or s == "waiting" or not arrived:get() then
@@ -112,16 +88,6 @@ local STEPS: { [state.Step]: () -> Node } = {
 
 
 return function(): Node
-	-- A launch that finds you signed in (the session restored from the
-	-- Keychain) has no Sign in to show: on past it, as a sign-in would go.
-	-- Not while the intro hands over: its copy of this window, which has no
-	-- account, shows Sign in, and the two must match until it's gone; the
-	-- step moves on as the window becomes yours.
-	-- Once, and outside the effect: what it starts (a call to Zeron) is no
-	-- dependency of it. The same after a hot reload in the middle of a
-	-- sign-in (Sign in still waiting on the browser, or on Zeron's
-	-- answers): the load that asked is gone, and with it what it would
-	-- have done with the answers, so this load asks again.
 	local skipped = false
 	ui.effect(function()
 		if skipped or auth.state:get() ~= "signed_in" or not arrived:get() then
@@ -138,8 +104,6 @@ return function(): Node
 			end
 		end)
 	end)
-	-- The scheme chosen, from the start and as it's picked (Make it yours
-	-- sets it; every step is seen in it).
 	ui.effect(function()
 		actions.apply_scheme(state.appearance:get())
 	end)
